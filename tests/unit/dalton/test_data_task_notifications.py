@@ -770,12 +770,13 @@ async def test_gateway_transport_and_wrapping_layers_preserve_uncertain_state_an
         encoding="utf-8",
     )
 
+    import src.dalton.access_tiers as access_tiers_mod
     import src.dalton.data_jobs.scheduler as sched_mod
 
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=["pm-synth-1"]),
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-synth-1"),
     )
 
     marked_calls: list[dict[str, Any]] = []
@@ -998,7 +999,16 @@ async def test_group_authorization_succeeds_without_personal_identity_while_dm_s
 
     conn.cursor.side_effect = _cur_cm
 
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={pm_uid: "admin"},
+        holder_user_id=pm_uid,
+        patch_members_db=False,
+    )
     monkeypatch.setattr(
         dtn_db,
         "evaluate_user_notify_eligibility",
@@ -2005,7 +2015,16 @@ async def test_bounded_run_metadata_and_database_precedence_across_scheduler_and
         yield _Conn()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm_meta_owner")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm_meta_owner": "admin"},
+        holder_user_id="pm_meta_owner",
+        patch_members_db=False,
+    )
     monkeypatch.setattr(
         dtn_db,
         "get_db_connection",
@@ -3010,10 +3029,12 @@ async def test_native_send_cancellation_and_stale_scanner_version_guards(
         encoding="utf-8",
     )
 
+    import src.dalton.access_tiers as access_tiers_mod
+
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=["pm-cancel-1"]),
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-cancel-1"),
     )
 
     sched_started = asyncio.Event()
@@ -3373,10 +3394,12 @@ async def test_outer_mark_operational_error_and_shielded_cleanup_cancellation_pr
     #    after native `sent` and after native `unknown` -> fallback writes `pending/delivery_uncertain`
     # -------------------------------------------------------------------------
     path_map = build_path_map(host_var_dir=tmp_path / "h8", backend_var_dir=tmp_path / "b8")
+    import src.dalton.access_tiers as access_tiers_mod
+
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=["pm-r8-1"]),
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-r8-1"),
     )
     monkeypatch.setattr(
         sched_mod,
@@ -4103,10 +4126,12 @@ async def test_claim_target_delivery_with_attempt_and_scheduler_expected_attempt
     # 2. `dispatch_data_task_run_notification` passes per-target `expected_attempt_count`
     # -------------------------------------------------------------------------
     path_map = build_path_map(host_var_dir=tmp_path / "hb", backend_var_dir=tmp_path / "bb")
+    from src.dalton import access_tiers as access_tiers_mod
+
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=["pm-b-1"]),
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-b-1"),
     )
     monkeypatch.setattr(
         sched_mod,
@@ -5746,7 +5771,16 @@ def test_feishu_credentials_endpoint_live_vault_rotation_and_env_saved_sources(
     pm_uid = "pm-vault-rotation-test-001"
     monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={pm_uid: "admin"},
+        holder_user_id=pm_uid,
+        patch_members_db=False,
+    )
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")

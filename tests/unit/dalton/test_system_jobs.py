@@ -2062,6 +2062,17 @@ class _InMemoryDataTaskStore:
         monkeypatch.setattr(access_tiers_mod, "get_user_tier", mock_get_tier)
         monkeypatch.setattr(system_jobs_mod, "get_user_tier", mock_get_tier)
         monkeypatch.setattr(router_mod, "_require_dalton_enabled", lambda: None)
+        monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+        admins = [uid for uid, t in tier_by_user.items() if t == "admin"]
+        primary_admin = USER_ID if USER_ID in admins else (admins[0] if admins else None)
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id=dict(tier_by_user),
+            holder_user_id=primary_admin,
+            patch_members_db=False,
+        )
 
         async def _fake_lock_prefs(user_id: str, *, conn: Any = None) -> dict[str, Any] | None:
             mp = self.user_model_prefs.get(user_id)
@@ -2227,16 +2238,24 @@ async def test_data_jobs_visibility_permissions_http_and_service_and_cos_tool(
         == 403
     )
 
-    # Missing DALTON_PM_USER_IDS returns HTTP 503 for internal member
+    # Missing primary admin in DB returns HTTP 503 with neutral copy for internal member
     current_uid["uid"] = "internal-colleague"
     with monkeypatch.context() as mp:
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
         mp.setenv("DALTON_PM_USER_IDS", "")
+        wire_db_roster_doubles(
+            mp,
+            roles_by_id={"internal-colleague": "internal", "external-guest": "external"},
+            holder_user_id=None,
+            patch_members_db=False,
+        )
         resp_503 = http_client.post(
             "/api/v1/dalton/system-jobs/data:cn-leverage-daily",
             json={"enabled": True},
         )
         assert resp_503.status_code == 503
-        assert "DALTON_PM_USER_IDS" in resp_503.json()["detail"]
+        assert "未配置主管理员" in resp_503.json()["detail"]
 
     # Non-standard route shorthands (`personal:...`, `group:...`) are rejected with HTTP 400
     for invalid_route in ("personal:feishu_dm", "group:oc_macro_grp"):
@@ -3608,8 +3627,20 @@ async def test_legacy_rollback_uses_live_pm_routes_not_historical_snapshot_for_w
         notify_routes=["feishu:user:ou_admin1", old_pm_wx],
     )
 
-    # Switch primary admin to new_pm_id, whose live preferences have NO route for cn-leverage-daily
+    # Switch primary admin in DB to new_pm_id, whose live preferences have NO route for cn-leverage-daily
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
     monkeypatch.setenv("DALTON_PM_USER_IDS", new_pm_id)
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            new_pm_id: "admin",
+            USER_ID: "admin",
+            "internal-colleague": "internal",
+        },
+        holder_user_id=new_pm_id,
+        patch_members_db=False,
+    )
     data_store.user_model_prefs[new_pm_id] = {
         "dalton_notify_targets": ["feishu:user:ou_new_pm"],
         "dalton_notify_routes": {},

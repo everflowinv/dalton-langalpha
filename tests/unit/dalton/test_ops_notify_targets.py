@@ -433,9 +433,16 @@ def _setup_supabase_auth(
     caller_uid: str,
 ) -> None:
     from src.dalton.deployment_credentials import auth as dc_auth
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
 
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", _ADMIN_UID)
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={_ADMIN_UID: "admin", _MEMBER_UID: "internal"},
+        holder_user_id=_ADMIN_UID,
+        patch_members_db=False,
+    )
 
     async def _fake_verify(_credentials: Any, **_kwargs: Any) -> AuthInfo:
         info = create_autospec(AuthInfo, instance=True)

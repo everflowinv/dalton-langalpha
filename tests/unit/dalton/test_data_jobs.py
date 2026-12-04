@@ -1773,12 +1773,13 @@ async def test_vault_secrets_loaded_from_primary_pm_admin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import src.dalton.access_tiers as access_tiers_mod
     import src.dalton.data_jobs.scheduler as sched_mod
 
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=["pm-admin-1", "pm-admin-2"]),
+        access_tiers_mod,
+        "get_primary_admin_user_id_strict",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id_strict, return_value="pm-admin-1"),
     )
     mock_get_secrets = create_autospec(
         sched_mod.get_user_secrets_decrypted,
@@ -4586,7 +4587,6 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.dalton.data_jobs.scheduler as sched_mod
     from src.dalton.data_jobs.scheduler import (
         build_data_task_notify_automation,
         dispatch_data_task_run_notification,
@@ -4599,12 +4599,19 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
         post_bridge_notify,
     )
 
+    from src.dalton import access_tiers as access_tiers_mod
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-admin-1": "admin"},
+        holder_user_id="pm-admin-1",
+        patch_members_db=False,
+    )
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(
-            sched_mod.get_configured_pm_user_ids, return_value=["pm-admin-1"]
-        ),
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-admin-1"),
     )
 
     path_map = build_path_map(
@@ -6908,7 +6915,6 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.dalton.data_jobs.scheduler as sched_mod
     import src.dalton.notify.dispatch as dispatch_mod
     from src.dalton.data_jobs.scheduler import (
         _resolve_run_notify_payload,
@@ -6926,11 +6932,13 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
         retry_failed_notify_deliveries,
     )
 
+    import src.dalton.access_tiers as access_tiers_mod
+
     monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
+        access_tiers_mod,
+        "get_primary_admin_user_id",
         create_autospec(
-            sched_mod.get_configured_pm_user_ids, return_value=["pm-user-1"]
+            access_tiers_mod.get_primary_admin_user_id, return_value="pm-user-1"
         ),
     )
     # Card progress is stored per delivery row; this test has no database.

@@ -104,6 +104,9 @@ class _FakeMigrationConn:
             hits = [(name,) for name in sorted(self.deployment_rows) if name in wanted]
             return _FakeResult(hits)
 
+        if "FROM dalton_roster_import_state" in sql:
+            return _FakeResult([(False,)])
+
         if "FROM dalton_credential_holder h JOIN dalton_user_roles r" in sql:
             if self.holder_user_id and self.holder_user_id in self.admin_users:
                 return _FakeResult([(self.holder_user_id,)])
@@ -336,6 +339,7 @@ def test_d068_fails_when_vault_has_pair_but_encryption_key_missing(
 def test_d068_non_local_auth_does_not_fallback_to_local_admin_tables(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """In Step 2, supabase mode reads unified DB admin tables (dalton_credential_holder / dalton_user_roles)."""
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
 
@@ -352,9 +356,9 @@ def test_d068_non_local_auth_does_not_fallback_to_local_admin_tables(
         },
     )
     res = migrate_feishu_vault_credentials(conn, enc_key=FAKE_ENC_KEY)
-    assert res.migrated is False
-    assert res.reason == "owner_unconfigured"
-    assert conn.deployment_rows == {}
+    assert res.migrated is True
+    assert res.reason == "migrated"
+    assert conn.deployment_rows["DALTON_FEISHU_APP_ID"][0] == FAKE_APP_ID
 
 
 def test_d068_single_query_decrypt_decodes_bytes_and_memoryview() -> None:

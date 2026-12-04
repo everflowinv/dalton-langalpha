@@ -277,9 +277,16 @@ async def test_local_mode_redeem_invite_atomic_role_assignment_and_replay_reject
 
 @pytest.mark.asyncio
 async def test_access_tiers_admin_helpers_local_vs_everflow(monkeypatch):
-    # Everflow (supabase): reads DALTON_PM_USER_IDS
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS, wire_db_roster_doubles
+
+    # Everflow (supabase): unified DB-backed admin helpers (Step 2)
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-1,pm-2")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-1": "admin", "pm-2": "admin"},
+        holder_user_id="pm-1",
+        patch_members_db=False,
+    )
     assert await access_tiers.is_admin_user("pm-1") is True
     assert await access_tiers.is_admin_user("other-user") is False
     assert access_tiers.is_admin_user_sync("pm-2") is True
@@ -290,23 +297,24 @@ async def test_access_tiers_admin_helpers_local_vs_everflow(monkeypatch):
     monkeypatch.setenv("DALTON_AUTH_MODE", "local")
     from src.dalton.auth import roles as local_roles
 
+    access_tiers.reset_access_tier_caches_for_test()
     monkeypatch.setattr(
         local_roles,
         "get_user_role",
         create_autospec(
-            local_roles.get_user_role,
+            _ROSTER_ORIGINALS["get_user_role"],
             side_effect=lambda uid, **_kw: "admin" if uid == "local-admin-1" else "external",
         ),
     )
     monkeypatch.setattr(
         local_roles,
         "list_admin_user_ids",
-        create_autospec(local_roles.list_admin_user_ids, return_value=["local-admin-1"]),
+        create_autospec(_ROSTER_ORIGINALS["list_admin_user_ids"], return_value=["local-admin-1"]),
     )
     monkeypatch.setattr(
         local_roles,
         "get_credential_holder_id",
-        create_autospec(local_roles.get_credential_holder_id, return_value="local-admin-1"),
+        create_autospec(_ROSTER_ORIGINALS["get_credential_holder_id"], return_value="local-admin-1"),
     )
 
     assert await access_tiers.is_admin_user("local-admin-1") is True
@@ -1095,13 +1103,16 @@ async def test_sharing_list_team_workspaces_forwards_conn_and_batches_local_role
 
     async def _fake_batch_roles(uids, *, conn=None):
         batch_calls.append((tuple(sorted(uids)), conn))
-        return {"u-internal": "internal", "u-external": "external"}
+        return {
+            "u-internal": ("internal", "int@team.local"),
+            "u-external": ("external", "ext@team.local"),
+        }
 
     monkeypatch.setattr(sharing_mod, "require_team_reader", create_autospec(sharing_mod.require_team_reader, side_effect=_fake_req_reader))
     monkeypatch.setattr(sharing_mod, "get_user_tier", create_autospec(sharing_mod.get_user_tier, side_effect=_fake_get_tier))
     monkeypatch.setattr(sharing_mod, "get_team_member_emails", create_autospec(sharing_mod.get_team_member_emails, side_effect=_fake_emails))
     monkeypatch.setattr(sharing_mod, "is_team_member", create_autospec(sharing_mod.is_team_member, side_effect=_fake_is_member))
-    monkeypatch.setattr(local_roles, "get_user_roles_batch", create_autospec(local_roles.get_user_roles_batch, side_effect=_fake_batch_roles))
+    monkeypatch.setattr(local_roles, "get_owner_tier_rows_batch", create_autospec(local_roles.get_owner_tier_rows_batch, side_effect=_fake_batch_roles))
 
     # Guard: get_db_connection must reuse sentinel_conn (not open a new pool connection)
     @asynccontextmanager
@@ -1387,7 +1398,7 @@ async def test_build_units_view_batches_non_admin_write_checks_by_owner(monkeypa
         assert conn is sentinel_conn
         key = tuple(sorted(set(uids)))
         batch_role_calls.append(key)
-        return {u: role_map.get(u) for u in key}
+        return {u: (role_map.get(u), f"{u}@team.local") for u in key}
 
     caller_reader_calls: list[str] = []
 
@@ -1417,7 +1428,7 @@ async def test_build_units_view_batches_non_admin_write_checks_by_owner(monkeypa
         }
 
     monkeypatch.setattr(local_roles, "get_user_role", create_autospec(local_roles.get_user_role, side_effect=_fake_get_role))
-    monkeypatch.setattr(local_roles, "get_user_roles_batch", create_autospec(local_roles.get_user_roles_batch, side_effect=_fake_roles_batch))
+    monkeypatch.setattr(local_roles, "get_owner_tier_rows_batch", create_autospec(local_roles.get_owner_tier_rows_batch, side_effect=_fake_roles_batch))
     monkeypatch.setattr(sharing_mod, "require_team_reader", create_autospec(sharing_mod.require_team_reader, side_effect=_fake_req_reader))
     monkeypatch.setattr(sharing_mod, "batch_check_team_readers", create_autospec(sharing_mod.batch_check_team_readers, side_effect=_fake_batch_readers))
     monkeypatch.setattr(sharing_mod, "get_workspaces_sharing_batch", create_autospec(sharing_mod.get_workspaces_sharing_batch, side_effect=_fake_batch_sharing))

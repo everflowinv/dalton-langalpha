@@ -405,22 +405,11 @@ async def test_company_tier_and_no_workspace_sharing_expansion(
 
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setattr(
-        access_tiers,
-        "is_invite_pm",
-        create_autospec(access_tiers.is_invite_pm, side_effect=lambda uid: uid == ADMIN_UID),
-    )
-    monkeypatch.setattr(
-        access_tiers,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            access_tiers.get_dalton_allowed_emails,
-            return_value=frozenset({"internal@dalton.test", "admin@dalton.test"}),
-        ),
-    )
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
 
-    async def _fake_get_user(uid: str) -> dict[str, Any] | None:
-        roster = {
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id={
             INTERNAL_UID: {"user_id": INTERNAL_UID, "email": "internal@dalton.test"},
             ADMIN_UID: {"user_id": ADMIN_UID, "email": "admin@dalton.test"},
             EXTERNAL_UID: {"user_id": EXTERNAL_UID, "email": "guest@client.test"},
@@ -428,13 +417,12 @@ async def test_company_tier_and_no_workspace_sharing_expansion(
                 "user_id": COMPANY_SYSTEM_USER_ID,
                 "email": COMPANY_SYSTEM_EMAIL,
             },
-        }
-        return roster.get(uid)
-
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(user_db.get_user, side_effect=_fake_get_user),
+        },
+        roles_by_id={
+            ADMIN_UID: "admin",
+            INTERNAL_UID: "internal",
+            EXTERNAL_UID: "external",
+        },
     )
     assert await access_tiers.is_internal_or_admin(ADMIN_UID) is True
     assert await access_tiers.is_internal_or_admin(INTERNAL_UID) is True
@@ -2513,23 +2501,17 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
     import psycopg
     from psycopg_pool import PoolTimeout
 
-    from src.dalton import invites as dalton_invites, settings as dalton_settings
-    from src.server.database import pool as pool_mod, user as user_db
+    from src.server.database import pool as pool_mod
 
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     group_target = "feishu:chat:oc_0123456789abcdef0123456789abcdef"
     missing_uid = "user-missing-from-users-table"
 
-    # Internal owner (INTERNAL_UID) is OUTSIDE configured admin list (only ADMIN_UID is PM).
-    monkeypatch.setattr(
-        dalton_invites,
-        "get_configured_pm_user_ids",
-        lambda: (ADMIN_UID,),
-    )
-    monkeypatch.setattr(
-        dalton_settings,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"internal@dalton.test", "admin@dalton.test"}),
-    )
+    # Internal owner (INTERNAL_UID) has tier='internal'; ADMIN_UID has tier='admin'; EXTERNAL_UID has no role row.
+    roles_table: dict[str, str] = {
+        ADMIN_UID: "admin",
+        INTERNAL_UID: "internal",
+    }
 
     users_table: dict[str, dict[str, Any]] = {
         INTERNAL_UID: {"user_id": INTERNAL_UID, "email": "internal@dalton.test"},
@@ -2567,12 +2549,16 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
         async def execute(self, sql: str, params: Any = None) -> None:
             norm_sql = " ".join(sql.split())
             self._conn.executed_sql.append(norm_sql)
-            if "FROM users WHERE user_id = %s" in norm_sql:
+            if "FROM users WHERE user_id = %s" in norm_sql or "FROM users u LEFT JOIN dalton_user_roles" in norm_sql:
                 pool_state["users_queries"] += 1
                 if pool_state["fail_users_lookup"]:
                     raise psycopg.OperationalError("simulated users lookup failure")
                 uid = str(params[0]) if params else ""
-                self._one = users_table.get(uid)
+                u_row = users_table.get(uid)
+                if u_row is None:
+                    self._one = None
+                else:
+                    self._one = {**u_row, "tier": roles_table.get(uid)}
             elif "FROM user_preferences WHERE user_id = %s" in norm_sql:
                 self._one = dict(pref_row)
             elif "FROM automations WHERE user_id = %s" in norm_sql and "file_name" in norm_sql:
@@ -2716,7 +2702,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
 
     # 3. Verify admin, external, missing user row, and company/task_row semantics on conn:
     async with _single_slot_get_db_connection() as held_conn:
-        # Admin user in DALTON_PM_USER_IDS -> "admin" without querying users table
+        # Admin user resolved via single-conn DB query (users LEFT JOIN dalton_user_roles), 0 extra pool acquisitions
         q_before = pool_state["users_queries"]
         assert (
             await company_auto_db.resolve_owner_tier_for_snapshot(
@@ -2724,7 +2710,8 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
             )
             == "admin"
         )
-        assert pool_state["users_queries"] == q_before
+        assert pool_state["users_queries"] == q_before + 1
+        assert pool_state["additional_acquisitions"] == 0
 
         # External user -> "external", group route dropped
         assert (

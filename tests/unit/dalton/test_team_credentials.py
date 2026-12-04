@@ -72,10 +72,20 @@ def _enable_team_sharing(
     monkeypatch.setenv("DALTON_AUTH_MODE", auth_mode)
     if pm_ids is None:
         monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+        parsed_pms: list[str] = []
     else:
         monkeypatch.setenv("DALTON_PM_USER_IDS", pm_ids)
+        parsed_pms = [u.strip() for u in pm_ids.split(",") if u.strip()]
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-encryption-key-for-unit-tests")
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={uid: "admin" for uid in parsed_pms},
+        holder_user_id=parsed_pms[0] if parsed_pms else None,
+        patch_members_db=False,
+    )
 
     if sharing != "team":
         base_cfg = settings_mod.DaltonConfig(
@@ -101,6 +111,7 @@ def _make_autospec_db(
     """Build an autospecced `(get_db_connection, cursor, executed_queries)` triple."""
     executed: list[tuple[str, Any]] = []
     cur = create_autospec(AsyncCursor, instance=True)
+    next_override: list[Any] = []
 
     async def _execute(
         query: Any,
@@ -109,11 +120,30 @@ def _make_autospec_db(
         prepare: bool | None = None,
         binary: bool | None = None,
     ) -> Any:
-        executed.append((str(query), params))
+        q_str = str(query)
+        q_norm = " ".join(q_str.split())
+        if "FROM dalton_credential_holder" in q_norm:
+            holder = cred_mod._fetch_local_holder_id_sync()
+            next_override.clear()
+            next_override.append({"holder_user_id": holder} if holder else None)
+            return cur
+        if "FROM dalton_user_roles" in q_norm and "FOR SHARE" in q_norm:
+            uid = str(params[0]) if params else ""
+            is_adm = cred_mod._fetch_local_is_admin_sync(uid)
+            next_override.clear()
+            next_override.append({"tier": "admin"} if is_adm else {"tier": "external"})
+            return cur
+        next_override.clear()
+        executed.append((q_str, params))
         return cur
 
+    async def _fetchone() -> Any:
+        if next_override:
+            return next_override.pop(0)
+        return fetchone_row
+
     cur.execute.side_effect = _execute
-    cur.fetchone.return_value = fetchone_row
+    cur.fetchone.side_effect = _fetchone
     cur.fetchall.return_value = fetchall_rows if fetchall_rows is not None else []
     cur.rowcount = rowcount
 
@@ -155,6 +185,14 @@ def test_credential_user_id_three_cases(
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", f"{HOLDER_ID},{SECOND_PM_ID}")
     monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={HOLDER_ID: "admin", SECOND_PM_ID: "admin"},
+        holder_user_id=HOLDER_ID,
+        patch_members_db=False,
+    )
 
     yaml_unquoted_off = tmp_path / "dalton_unquoted_off.yaml"
     yaml_unquoted_off.write_text("enabled: true\ncredentials:\n  sharing: off\n", encoding="utf-8")
@@ -463,7 +501,7 @@ async def test_oauth_refresh_lock_key_uses_holder_id_and_events_record_actor(
 
     caplog.clear()
     await muse_oauth_mod.save_minted_credentials(
-        MEMBER_ID,
+        SECOND_PM_ID,
         {
             "api_key": "muse-minted-api-key",
             "base_url": "https://api.meta.ai/v1",
@@ -476,8 +514,8 @@ async def test_oauth_refresh_lock_key_uses_holder_id_and_events_record_actor(
     assert muse_tok is not None
     assert muse_tok["access_token"] == "muse-minted-api-key"
     assert executed_refresh[-1][1][0] == HOLDER_ID
-    assert f"upsert user_id={MEMBER_ID} credential_user_id={HOLDER_ID} provider=muse-oauth" in caplog.text
-    assert muse_events == [(MEMBER_ID, "refresh_ok")]
+    assert f"upsert user_id={SECOND_PM_ID} credential_user_id={HOLDER_ID} provider=muse-oauth" in caplog.text
+    assert muse_events == [(SECOND_PM_ID, "refresh_ok")]
 
     # 3e. Claude OAuth when lock is acquired: the unified protocol refreshes on
     # the holder's stored refresh token and saves over the holder's row.
@@ -636,23 +674,23 @@ async def test_member_writes_land_on_holder_and_user_status_checks_holder_only(
         create_autospec(lambda: fake_cache, return_value=fake_cache),
     )
 
-    # 4a. OAuth token upsert & delete -> writes HOLDER_ID and logs both actor and credential_user_id
+    # 4a. Non-holder admin OAuth token upsert & delete -> writes HOLDER_ID and logs both actor and credential_user_id
     get_db_conn_oauth, _, executed_oauth = _make_autospec_db(
         fetchone_row={"user_id": HOLDER_ID, "provider": "antigravity-oauth"}
     )
     monkeypatch.setattr(oauth_tokens_db, "get_db_connection", get_db_conn_oauth)
     await oauth_tokens_db.upsert_oauth_tokens(
-        user_id=MEMBER_ID,
+        user_id=SECOND_PM_ID,
         provider="antigravity-oauth",
         access_token="member-connected-tok",
         refresh_token="member-refresh-tok",
         account_id="proj-1",
-        email="member@everflow.ai",
+        email="pm2@everflow.ai",
         plan_type="standard-tier",
         expires_at=expires,
     )
     assert executed_oauth[0][1][0] == HOLDER_ID
-    assert f"upsert user_id={MEMBER_ID} credential_user_id={HOLDER_ID}" in caplog.text
+    assert f"upsert user_id={SECOND_PM_ID} credential_user_id={HOLDER_ID}" in caplog.text
 
     await oauth_tokens_db.delete_oauth_tokens(SECOND_PM_ID, "antigravity-oauth")
     assert executed_oauth[1][1] == (HOLDER_ID, "antigravity-oauth")
@@ -662,21 +700,21 @@ async def test_member_writes_land_on_holder_and_user_status_checks_holder_only(
     get_db_conn_upsert, _, executed_upsert = _make_autospec_db(fetchone_row=None)
     monkeypatch.setattr(api_keys_db, "get_db_connection", get_db_conn_upsert)
     await api_keys_db.upsert_api_key(
-        user_id=MEMBER_ID,
+        user_id=SECOND_PM_ID,
         provider="openai",
         api_key="sk-team",
         base_url="https://api.openai.com/v1",
     )
     assert executed_upsert[-1][1][0] == HOLDER_ID
-    assert f"upsert_key user_id={MEMBER_ID} credential_user_id={HOLDER_ID}" in caplog.text
+    assert f"upsert_key user_id={SECOND_PM_ID} credential_user_id={HOLDER_ID}" in caplog.text
 
     get_db_conn_key, _, executed_key = _make_autospec_db(
         fetchone_row={"byok_enabled": True}
     )
     monkeypatch.setattr(api_keys_db, "get_db_connection", get_db_conn_key)
-    await api_keys_db.set_byok_enabled(MEMBER_ID, True)
+    await api_keys_db.set_byok_enabled(SECOND_PM_ID, True)
     assert executed_key[0][1] == (True, HOLDER_ID)
-    assert f"set_byok_enabled user_id={MEMBER_ID} credential_user_id={HOLDER_ID}" in caplog.text
+    assert f"set_byok_enabled user_id={SECOND_PM_ID} credential_user_id={HOLDER_ID}" in caplog.text
 
     # Non-holder admin cannot modify existing shared key's base_url; only holder can.
     with pytest.raises(HTTPException) as exc_base_url_403:
@@ -1822,6 +1860,19 @@ async def test_all_oauth_and_key_write_entrypoints_reject_non_admin_and_external
     _enable_team_sharing(monkeypatch)
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "owner@everflow.ai,member@everflow.ai")
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            HOLDER_ID: "admin",
+            SECOND_PM_ID: "admin",
+            MEMBER_ID: "internal",
+            EXTERNAL_ID: "external",
+        },
+        holder_user_id=HOLDER_ID,
+        patch_members_db=False,
+    )
 
     from src.dalton.access_tiers import get_user_tier
     from src.dalton.app.oauth_native import AntigravityCallbackRequest
@@ -2069,9 +2120,8 @@ async def test_oauth_demotion_mid_flow_rejects_callback_and_poll_without_write(
     store.store[f"oauth:antigravity:{HOLDER_ID}"] = agy_flow
     store.store[f"oauth:antigravity:current:{HOLDER_ID}"] = agy_oauth_mod._flow_id(agy_flow)
 
-    # 2. Demote SECOND_PM_ID so only HOLDER_ID remains admin
-    monkeypatch.setenv("DALTON_PM_USER_IDS", HOLDER_ID)
-    settings_mod.get_dalton_config.cache_clear()
+    # 2. Demote SECOND_PM_ID in DB so only HOLDER_ID remains admin
+    _enable_team_sharing(monkeypatch, pm_ids=HOLDER_ID)
     assert cred_mod.is_credential_admin(SECOND_PM_ID) is False
     assert cred_mod.is_credential_admin(HOLDER_ID) is True
 

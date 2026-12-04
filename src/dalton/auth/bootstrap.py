@@ -219,7 +219,7 @@ async def run_auth_db_startup_hook(
 
     if is_dalton_supabase_auth_enabled():
         try:
-            await import_env_roster_to_db(seal=False, target_logger=log)
+            await import_env_roster_to_db(seal=True, target_logger=log)
         except Exception as exc:
             log.warning(
                 "DALTON_AUTH_MODE=supabase: startup roster import failed (%s); continuing startup.",
@@ -536,10 +536,32 @@ async def import_env_roster_to_db(
         }
 
     if conn is not None:
-        return await _run(conn)
-    async with get_db_connection() as db_conn:
-        async with db_conn.transaction():
-            return await _run(db_conn)
+        result = await _run(conn)
+    else:
+        async with get_db_connection() as db_conn:
+            async with db_conn.transaction():
+                result = await _run(db_conn)
+
+    if not result.get("skipped"):
+        try:
+            from src.dalton.access_tiers import invalidate_role_cache
+
+            invalidate_role_cache(None)
+        except Exception:
+            pass
+        try:
+            from src.dalton.credentials import invalidate_local_credential_cache
+
+            invalidate_local_credential_cache()
+        except Exception:
+            pass
+        try:
+            from src.dalton.invites import invalidate_team_members_cache
+
+            invalidate_team_members_cache()
+        except Exception:
+            pass
+    return result
 
 
 async def _read_post_lock_clock(cur: Any) -> datetime:

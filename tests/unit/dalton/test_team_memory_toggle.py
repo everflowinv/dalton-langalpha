@@ -68,6 +68,20 @@ def _enable_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
     monkeypatch.setenv("DALTON_PM_USER_IDS", "u-pm")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id=USERS_BY_ID,
+        roles_by_id={
+            "u-pm": "admin",
+            "u-richard": "internal",
+            "u-chao": "internal",
+            "u-external": "external",
+        },
+        holder_user_id="u-pm",
+        member_emails={"ext.user@partner.test"},
+    )
 
     async def _fake_get_user(uid: str) -> dict[str, Any] | None:
         return USERS_BY_ID.get(uid)

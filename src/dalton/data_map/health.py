@@ -1760,11 +1760,11 @@ async def _is_data_health_paused_by_user(*, conn: Any = None) -> bool:
     """
     from psycopg.rows import dict_row
 
+    from src.dalton.access_tiers import list_admin_user_ids
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
-    from src.dalton.credentials import get_configured_pm_user_ids
     from src.server.database.pool import get_db_connection
 
-    pm_ids = list(get_configured_pm_user_ids() or ["local-dev-user"])
+    pm_ids = list((await list_admin_user_ids(conn=conn)) or ["local-dev-user"])
     async with get_db_connection(conn) as db:
         async with db.cursor(row_factory=dict_row) as cur:
             await cur.execute(

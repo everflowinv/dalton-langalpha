@@ -317,31 +317,46 @@ class TestLocalAccessTiersAndTransactionalCredentials:
         failing_role = create_autospec(
             roles_mod.get_user_role, side_effect=RuntimeError("db down")
         )
+        failing_owner = create_autospec(
+            roles_mod.get_owner_tier_row, side_effect=RuntimeError("db down")
+        )
         monkeypatch.setattr(roles_mod, "get_user_role", failing_role)
+        monkeypatch.setattr(roles_mod, "get_owner_tier_row", failing_owner)
+        access_tiers.reset_access_tier_caches_for_test()
         assert await access_tiers.get_user_tier(ADMIN_1) == "external"
         assert await access_tiers.classify_owner_tier(ADMIN_1) == "unknown"
 
     def test_credentials_no_cache_and_503_on_db_failure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
         monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
         monkeypatch.setenv("DALTON_PM_USER_IDS", HOLDER_SUPABASE)
 
-        # Supabase mode keeps DALTON_PM_USER_IDS[0]
+        # Supabase mode reads unified DB holder & admin roles
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={HOLDER_SUPABASE: "admin", MEMBER_1: "internal"},
+            holder_user_id=HOLDER_SUPABASE,
+            patch_members_db=False,
+        )
         assert credentials.get_team_credential_holder_id() == HOLDER_SUPABASE
         assert credentials.credential_user_id(MEMBER_1) == HOLDER_SUPABASE
         assert credentials.is_credential_admin(HOLDER_SUPABASE) is True
         assert credentials.is_credential_admin(MEMBER_1) is False
 
-        # Local mode reads live DB on EVERY call (no 15s cache!) and raises 503 on DB errors
+        # Local mode reads live DB on write guards (no stale cache!) and raises 503 on DB errors
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
+
         admin_set = {HOLDER_LOCAL, ADMIN_1}
         mock_holder = create_autospec(
-            credentials._fetch_local_holder_id_sync, return_value=HOLDER_LOCAL
+            _ROSTER_ORIGINALS["_fetch_local_holder_id_sync"], return_value=HOLDER_LOCAL
         )
         mock_is_admin = create_autospec(
-            credentials._fetch_local_is_admin_sync,
+            _ROSTER_ORIGINALS["_fetch_local_is_admin_sync"],
             side_effect=lambda uid: uid in admin_set,
         )
         monkeypatch.setattr(credentials, "_fetch_local_holder_id_sync", mock_holder)

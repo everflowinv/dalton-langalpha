@@ -354,6 +354,12 @@ async def test_a_session_user_outside_the_allowlist_is_refused_in_supabase_mode(
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_unit_test_key")
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "analyst1@dalton.org")
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        pending_emails={"analyst1@dalton.org"},
+    )
     monkeypatch.setattr(dalton_auth, "_auth_settings_cache", None)
     fetch = create_autospec(dalton_auth._fetch_supabase_auth_settings)
     fetch.return_value = {

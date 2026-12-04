@@ -519,6 +519,14 @@ async def _lifespan(app: FastAPI):
         logger.warning(f"Redis cache initialization failed: {e}")
         logger.warning("Server will continue without caching")
 
+    # DALTON-HOOK(dalton-auth): start Redis dalton:user_roles:changed invalidation listener after init_cache()
+    from src.dalton.access_tiers import (
+        start_user_roles_invalidation_listener,
+        stop_user_roles_invalidation_listener,
+    )
+
+    start_user_roles_invalidation_listener()
+
     # Report-back state an earlier build wrote under the Flash agent's names
     # is renamed before this worker serves; nothing reads the old names.
     from src.server.services.report_back.handoff.retired_names import (
@@ -1231,20 +1239,8 @@ async def _lifespan(app: FastAPI):
             name="dalton-team-model-catalog-follow",
         )
 
-    # DALTON-HOOK(dalton-auth): start Step 1 background batch tier shadow audit (startup + every 30 min)
-    from src.dalton.auth.tier_shadow import (
-        is_tier_shadow_audit_enabled,
-        run_tier_shadow_audit_loop,
-    )
-
-    _dalton_tier_shadow_audit_task = (
-        asyncio.create_task(
-            run_tier_shadow_audit_loop(target_logger=logger),
-            name="dalton-tier-shadow-audit",
-        )
-        if is_tier_shadow_audit_enabled()
-        else None
-    )
+    # DALTON-HOOK(dalton-auth): Step 2 reads tiers directly from PostgreSQL; shadow audit task retired
+    _dalton_tier_shadow_audit_task = None
 
     # A built-in remote server still down after boot's retry budget is retried
     # in the background, so this worker heals when it answers instead of
@@ -1316,7 +1312,8 @@ async def _lifespan(app: FastAPI):
         _dalton_team_catalog_follow_task.cancel()
         await asyncio.gather(_dalton_team_catalog_follow_task, return_exceptions=True)
         _dalton_team_catalog_follow_task = None
-    # DALTON-HOOK(dalton-auth): cancel background batch tier shadow audit task on shutdown
+    # DALTON-HOOK(dalton-auth): stop Redis dalton:user_roles:changed listener on shutdown
+    await stop_user_roles_invalidation_listener()
     if _dalton_tier_shadow_audit_task is not None:
         _dalton_tier_shadow_audit_task.cancel()
         await asyncio.gather(_dalton_tier_shadow_audit_task, return_exceptions=True)

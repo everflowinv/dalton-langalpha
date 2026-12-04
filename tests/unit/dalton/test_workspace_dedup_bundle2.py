@@ -667,7 +667,9 @@ async def test_bd6_r3_locked_recheck_matches_proposal_and_phase1_colleague_predi
 
             async def execute(self, sql: str, _params: Any = None) -> None:
                 text = " ".join(sql.split())
-                if "FROM workspaces w" in text:
+                if "FROM dalton_user_roles" in text:
+                    self._rows = [{"user_id": USER_ID}, {"user_id": COLLEAGUE_ID}]
+                elif "FROM workspaces w" in text:
                     self._rows = [dict(ws_row)]
                 else:
                     self._rows = []
@@ -679,13 +681,14 @@ async def test_bd6_r3_locked_recheck_matches_proposal_and_phase1_colleague_predi
 
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@team.com", "bob@team.com"}),
-    )
-    monkeypatch.setattr(sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(sharing_mod, "is_company_system_user", lambda _u: False)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={USER_ID: "internal", "user-colleague-1": "internal"},
+        patch_members_db=False,
+    )
 
     # Colleague 'Aapl' (no unit_ticker) vs new 'aapl': locked Phase 2 agrees with Phase 0 & 1 (True).
     ok_mixed = await ws_db.check_duplicate_snapshot_unchanged(

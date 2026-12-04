@@ -1,19 +1,24 @@
 """Team-shared model credential resolution and admin guard (`DALTON-HOOK(team-credentials)`).
 
-- ``supabase`` auth mode (Everflow): when ``credentials.sharing == "team"`` and
-  ``DALTON_PM_USER_IDS`` is non-empty, resolves to ``DALTON_PM_USER_IDS[0]`` and checks
-  admin membership against ``DALTON_PM_USER_IDS`` (unchanged).
-- ``local`` auth mode (standalone core): reads ``dalton_credential_holder`` and
-  ``dalton_user_roles`` directly from PostgreSQL with NO in-process role caching.
-  Database query failures raise HTTP ``503`` (fail-closed) rather than treating team
-  sharing as disabled. Transactional credential writes use
-  :func:`resolve_credential_write_holder` to lock and pin both the holder and operator
-  admin role inside the write transaction.
+All multi-user auth modes (``supabase`` and ``local``) read ``dalton_credential_holder``
+and ``dalton_user_roles`` from PostgreSQL:
+- ``get_team_credential_holder_id(_async)`` retains an in-process last-known-good
+  ``_last_good: tuple[bool, str | None]`` (updated on every successful DB read; never
+  cleared by invalidation broadcasts). On transient DB failure with an existing LKG,
+  logs a warning and returns LKG. On cold-start DB failure with no LKG, raises HTTP 503
+  for credential-dependent requests, while status-only profile reads (``/users/me``)
+  use non-throwing :func:`try_resolve_credential_holder_id`.
+- While ``dalton_roster_import_state.holder_sealed`` is ``FALSE`` in ``supabase`` mode
+  and ``dalton_credential_holder`` has no row (``PM[0]`` has not yet landed in ``users``),
+  falls back to ``DALTON_PM_USER_IDS[0]`` (removed in Step 4).
+- Administrator write guards (``resolve_credential_write_holder``, ``is_catalog_admin(_async)``,
+  ``is_credential_admin``) always query live PostgreSQL fail-closed (HTTP 503 on DB failure).
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, NoReturn
@@ -24,11 +29,14 @@ from psycopg.rows import dict_row
 from src.dalton.settings import (
     get_configured_pm_user_ids as _settings_configured_pm_user_ids,
     get_dalton_config,
-    is_dalton_local_auth_enabled,
+    is_dalton_auth_enabled,
     is_dalton_supabase_auth_enabled,
 )
 
 logger = logging.getLogger(__name__)
+
+_holder_lkg_lock = threading.RLock()
+_last_good: tuple[bool, str | None] = (False, None)
 
 TEAM_CREDENTIAL_DISCONNECT_FORBIDDEN_DETAIL = "团队共用凭据只能由管理员断开"
 TEAM_CREDENTIAL_WRITE_FORBIDDEN_DETAIL = "团队共用凭据只能由管理员设置"
@@ -47,14 +55,35 @@ _ROUTING_HEADER_CONTAINER_KEYS = (
 
 
 def invalidate_local_credential_cache() -> None:
-    """No-op hook retained for callers; local mode reads PostgreSQL directly without caching."""
+    """No-op hook retained for callers; broadcasts trigger re-read without clearing LKG (§3.2 #2)."""
     return None
+
+
+def reset_credential_caches_for_test() -> None:
+    """Clear in-process credential-holder LKG (tests only)."""
+    global _last_good
+    with _holder_lkg_lock:
+        _last_good = (False, None)
+
+
+def _record_holder_lkg(holder_id: str | None) -> str | None:
+    global _last_good
+    with _holder_lkg_lock:
+        _last_good = (True, holder_id)
+    return holder_id
+
+
+def _get_holder_lkg() -> tuple[bool, str | None]:
+    with _holder_lkg_lock:
+        return _last_good
 
 
 def _fetch_local_holder_id_sync() -> str | None:
     """Read singleton ``dalton_credential_holder.holder_user_id`` directly from PostgreSQL.
 
-    Returns ``None`` ONLY when the table genuinely has no row; raises HTTP 503 on DB failure.
+    In ``supabase`` mode, when no row exists and ``holder_sealed`` is ``FALSE`` (``PM[0]``
+    has not landed in ``users`` yet), falls back to ``DALTON_PM_USER_IDS[0]``.
+    Raises HTTP 503 on DB failure.
     """
     try:
         import psycopg
@@ -67,8 +96,18 @@ def _fetch_local_holder_id_sync() -> str | None:
                     "SELECT holder_user_id FROM dalton_credential_holder WHERE singleton_id = 1"
                 )
                 row = cur.fetchone()
-        if row and row[0]:
-            return str(row[0]).strip() or None
+                if row and row[0] and str(row[0]).strip():
+                    return str(row[0]).strip()
+                if is_dalton_supabase_auth_enabled():
+                    cur.execute(
+                        "SELECT holder_sealed FROM dalton_roster_import_state WHERE singleton_id = 1"
+                    )
+                    st = cur.fetchone()
+                    holder_sealed = bool(st[0]) if st and st[0] is not None else False
+                    if not holder_sealed:
+                        pm_ids = get_configured_pm_user_ids()
+                        if pm_ids:
+                            return pm_ids[0]
         return None
     except HTTPException:
         raise
@@ -107,7 +146,7 @@ def _fetch_local_is_admin_sync(user_id: str) -> bool:
         raise
     except Exception as exc:
         logger.warning(
-            "Failed to verify local admin role in dalton_user_roles (fail-closed 503): %s",
+            "Failed to verify admin role in dalton_user_roles (fail-closed 503): %s",
             type(exc).__name__,
         )
         raise HTTPException(
@@ -115,47 +154,60 @@ def _fetch_local_is_admin_sync(user_id: str) -> bool:
         ) from exc
 
 
-async def get_team_credential_holder_id_async(*, conn: Any = None) -> str | None:
-    """Async lookup for the team credential holder; raises HTTP 503 on DB error in local mode."""
+async def get_team_credential_holder_id_async(
+    *,
+    conn: Any = None,
+    use_lkg: bool = True,
+) -> str | None:
+    """Async lookup for the team credential holder with LKG fallback; raises 503 on cold-start DB error."""
     cfg = get_dalton_config()
     if not cfg.enabled or cfg.credentials.sharing != "team":
         return None
-    if is_dalton_local_auth_enabled():
-        from src.dalton.auth.roles import get_credential_holder_id
+    if not is_dalton_auth_enabled():
+        return None
+    from src.dalton.auth.roles import get_credential_holder_id, get_roster_import_state
 
-        try:
-            return await get_credential_holder_id(conn=conn)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Async read of dalton_credential_holder failed (fail-closed 503): %s",
-                type(exc).__name__,
-            )
-            raise HTTPException(
-                status_code=503, detail=TEAM_CREDENTIAL_DB_UNAVAILABLE_DETAIL
-            ) from exc
-    if not is_dalton_supabase_auth_enabled():
-        return None
-    pm_ids = get_configured_pm_user_ids()
-    if not pm_ids:
-        return None
-    return pm_ids[0]
+    try:
+        holder = await get_credential_holder_id(conn=conn)
+        if not holder and is_dalton_supabase_auth_enabled():
+            st = await get_roster_import_state(conn=conn)
+            holder_sealed = bool((st or {}).get("holder_sealed"))
+            if not holder_sealed:
+                pm_ids = get_configured_pm_user_ids()
+                if pm_ids:
+                    holder = pm_ids[0]
+        return _record_holder_lkg(holder)
+    except HTTPException as exc:
+        if use_lkg and exc.status_code == 503:
+            has_lkg, lkg_val = _get_holder_lkg()
+            if has_lkg:
+                logger.warning(
+                    "Async read of dalton_credential_holder returned 503; returning last-known-good holder"
+                )
+                return lkg_val
+        raise
+    except Exception as exc:
+        if use_lkg:
+            has_lkg, lkg_val = _get_holder_lkg()
+            if has_lkg:
+                logger.warning(
+                    "Async read of dalton_credential_holder failed (%s); returning last-known-good holder",
+                    type(exc).__name__,
+                )
+                return lkg_val
+        logger.warning(
+            "Async read of dalton_credential_holder failed (fail-closed 503): %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503, detail=TEAM_CREDENTIAL_DB_UNAVAILABLE_DETAIL
+        ) from exc
 
 
 @asynccontextmanager
 async def credential_write_tx(db: Any, *, external_conn: Any = None) -> AsyncIterator[Any]:
-    """Ensure standalone credential writes run inside a DB transaction in ``local`` mode.
-
-    When a caller passes an open transaction (``external_conn is not None``) or when
-    running outside ``local`` mode, yields ``db`` untouched so callers and existing
-    Supabase/OSS paths preserve their exact transaction boundaries.
-    When ``external_conn is None`` in ``local`` mode, opens ``db.transaction()`` so
-    :func:`resolve_credential_write_holder`'s ``FOR SHARE`` locks on
-    ``dalton_credential_holder`` and ``dalton_user_roles`` remain held until the write
-    statement commits.
-    """
-    if external_conn is None and is_dalton_local_auth_enabled():
+    """Ensure team credential writes run inside a DB transaction under multi-user auth."""
+    if external_conn is None and is_dalton_auth_enabled():
         async with db.transaction():
             yield db
         return
@@ -171,18 +223,12 @@ async def resolve_credential_write_holder(
 ) -> str:
     """Pin team credential holder AND authorize ``actor_user_id`` inside the write transaction.
 
-    - Outside ``local`` mode (including ``supabase`` and ``oss``): preserves existing
-      ``credential_user_id(actor_user_id)`` without issuing extra SQL statements, and
-      enforces ``require_holder`` when requested.
-    - In ``local`` mode when team sharing is configured: locks ``dalton_credential_holder``
-      and ``dalton_user_roles`` with ``FOR SHARE`` inside ``conn``, raises ``403`` if the
-      actor is not an ``admin`` (or not the holder when ``require_holder=True``), raises
-      ``503`` on any DB failure, and returns the pinned ``holder_user_id`` for the write
-      statement to target.
+    Runs live ``FOR SHARE`` checks against ``dalton_credential_holder`` and
+    ``dalton_user_roles`` in both ``local`` and ``supabase`` multi-user auth modes.
     """
     if not actor_user_id:
         return actor_user_id
-    if not is_dalton_local_auth_enabled():
+    if not is_dalton_auth_enabled():
         holder_id = credential_user_id(actor_user_id)
         if require_holder and holder_id != actor_user_id:
             raise HTTPException(
@@ -203,9 +249,23 @@ async def resolve_credential_write_holder(
                 "WHERE singleton_id = 1 FOR SHARE"
             )
             holder_row = await cur.fetchone()
-            if not holder_row or not holder_row.get("holder_user_id"):
+            holder_id = (
+                str(holder_row["holder_user_id"]).strip()
+                if holder_row and holder_row.get("holder_user_id")
+                else ""
+            )
+            if not holder_id and is_dalton_supabase_auth_enabled():
+                await cur.execute(
+                    "SELECT holder_sealed FROM dalton_roster_import_state WHERE singleton_id = 1"
+                )
+                st = await cur.fetchone()
+                holder_sealed = bool((st or {}).get("holder_sealed"))
+                if not holder_sealed:
+                    pm_ids = get_configured_pm_user_ids()
+                    if pm_ids:
+                        holder_id = pm_ids[0]
+            if not holder_id:
                 return actor_user_id
-            holder_id = str(holder_row["holder_user_id"]).strip()
 
             await cur.execute(
                 "SELECT tier FROM dalton_user_roles WHERE user_id = %s FOR SHARE",
@@ -242,7 +302,7 @@ async def resolve_credential_write_holder(
 
 
 def get_configured_pm_user_ids() -> list[str]:
-    """Return explicitly configured PM user IDs from `DALTON_PM_USER_IDS` (empty when unset or blank)."""
+    """Return explicitly configured PM user IDs from `DALTON_PM_USER_IDS` (unsealed fallback / import only)."""
     return [
         str(u).strip()
         for u in (_settings_configured_pm_user_ids() or [])
@@ -250,24 +310,47 @@ def get_configured_pm_user_ids() -> list[str]:
     ]
 
 
-def get_team_credential_holder_id() -> str | None:
+def get_team_credential_holder_id(*, use_lkg: bool = True) -> str | None:
     """Return the single team credential holder user_id when sharing is active, else None.
 
-    - ``local`` auth mode: reads ``dalton_credential_holder`` directly from PostgreSQL
-      (raises HTTP 503 on DB error; never falls back to None on failure).
-    - ``supabase`` auth mode: preserves ``DALTON_PM_USER_IDS[0]`` unchanged.
+    Reads ``dalton_credential_holder`` from PostgreSQL in both ``local`` and ``supabase``
+    auth modes, updating in-process ``_last_good`` on every successful read. On transient
+    DB failure when ``use_lkg=True`` and an LKG exists, logs a warning and returns LKG;
+    on cold-start DB failure (or ``use_lkg=False``), raises HTTP 503.
     """
     cfg = get_dalton_config()
     if not cfg.enabled or cfg.credentials.sharing != "team":
         return None
-    if is_dalton_local_auth_enabled():
-        return _fetch_local_holder_id_sync()
-    if not is_dalton_supabase_auth_enabled():
+    if not is_dalton_auth_enabled():
         return None
-    pm_ids = get_configured_pm_user_ids()
-    if not pm_ids:
-        return None
-    return pm_ids[0]
+    try:
+        holder = _fetch_local_holder_id_sync()
+        return _record_holder_lkg(holder)
+    except HTTPException as exc:
+        if use_lkg and exc.status_code == 503:
+            has_lkg, lkg_val = _get_holder_lkg()
+            if has_lkg:
+                logger.warning(
+                    "Sync read of dalton_credential_holder returned 503; returning last-known-good holder"
+                )
+                return lkg_val
+        raise
+    except Exception as exc:
+        if use_lkg:
+            has_lkg, lkg_val = _get_holder_lkg()
+            if has_lkg:
+                logger.warning(
+                    "Sync read of dalton_credential_holder failed (%s); returning last-known-good holder",
+                    type(exc).__name__,
+                )
+                return lkg_val
+        logger.warning(
+            "Sync read of dalton_credential_holder failed (fail-closed 503): %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503, detail=TEAM_CREDENTIAL_DB_UNAVAILABLE_DETAIL
+        ) from exc
 
 
 def is_team_credential_sharing_enabled() -> bool:
@@ -289,19 +372,88 @@ def credential_user_id(user_id: str) -> str:
     return holder_id
 
 
+def try_resolve_credential_holder_id(user_id: str) -> tuple[str, bool]:
+    """Non-throwing credential holder lookup for status-display profile reads (sync).
+
+    Returns ``(effective_user_id, credential_status_unavailable)``. When a fresh worker
+    cannot confirm the team credential holder on cold start (HTTP 503 / DB error with no
+    LKG), falls back to ``(user_id, True)`` so profile reads still return HTTP 200 with
+    ``credential_status_unavailable=True`` instead of failing the page load.
+    """
+    if not user_id:
+        return user_id, False
+    try:
+        return credential_user_id(user_id), False
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            logger.warning(
+                "Cold-start credential holder unavailable for profile read (user_id=%s); "
+                "degrading with credential_status_unavailable=True",
+                str(user_id)[:8],
+            )
+            return user_id, True
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Credential holder lookup error on profile read (user_id=%s, %s); "
+            "degrading with credential_status_unavailable=True",
+            str(user_id)[:8],
+            type(exc).__name__,
+        )
+        return user_id, True
+
+
+async def try_resolve_credential_holder_id_async(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> tuple[str, bool]:
+    """Async non-throwing credential holder lookup for profile reads (``/users/me``).
+
+    Uses the async DB pool via :func:`get_team_credential_holder_id_async` so async
+    request handlers never open a synchronous psycopg connection on the event loop.
+    Returns ``(effective_user_id, credential_status_unavailable)``; on cold-start DB
+    failure (HTTP 503 / exception with no LKG) falls back to ``(user_id, True)``.
+    """
+    if not user_id:
+        return user_id, False
+    try:
+        holder_id = await get_team_credential_holder_id_async(conn=conn)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            logger.warning(
+                "Cold-start credential holder unavailable for async profile read (user_id=%s); "
+                "degrading with credential_status_unavailable=True",
+                str(user_id)[:8],
+            )
+            return user_id, True
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Credential holder async lookup error on profile read (user_id=%s, %s); "
+            "degrading with credential_status_unavailable=True",
+            str(user_id)[:8],
+            type(exc).__name__,
+        )
+        return user_id, True
+    if not holder_id or user_id == holder_id:
+        return user_id, False
+    return holder_id, False
+
+
 def is_credential_admin(user_id: str) -> bool:
     """Return True if `user_id` may disconnect or write team-shared credentials.
 
-    In ``local`` mode, queries live PostgreSQL state without in-process caching and
-    raises HTTP 503 on DB errors (fail-closed).
+    Write guard: always queries live PostgreSQL state (no LKG) and raises HTTP 503
+    on DB errors (fail-closed).
     """
-    if not is_team_credential_sharing_enabled():
+    if get_team_credential_holder_id(use_lkg=False) is None:
         return True
     if not user_id:
         return False
-    if is_dalton_local_auth_enabled():
+    if is_dalton_auth_enabled():
         return _fetch_local_is_admin_sync(user_id)
-    return str(user_id).strip() in set(get_configured_pm_user_ids())
+    return False
 
 
 def require_credential_admin(user_id: str) -> None:
@@ -324,7 +476,7 @@ def require_credential_write_admin(user_id: str) -> None:
 
 def require_credential_holder(user_id: str) -> None:
     """Raise HTTP 403 if team credential sharing is active and `user_id` is not the holder."""
-    holder_id = get_team_credential_holder_id()
+    holder_id = get_team_credential_holder_id(use_lkg=False)
     if holder_id and str(user_id or "").strip() != holder_id:
         raise HTTPException(
             status_code=403,
@@ -335,9 +487,8 @@ def require_credential_holder(user_id: str) -> None:
 def is_catalog_admin(user_id: str | None) -> bool:
     """Unified 3-auth-mode catalog admin predicate (§3.1 #1).
 
-    - ``local`` auth mode: live PG check on ``dalton_user_roles.tier == 'admin'``
+    - ``local`` & ``supabase`` auth modes: live PG check on ``dalton_user_roles.tier == 'admin'``
       (raises HTTP 503 on DB error, fail-closed).
-    - ``supabase`` auth mode: ``user_id`` in ``DALTON_PM_USER_IDS``.
     - ``oss`` loopback trial mode: authenticated non-empty user that is not
       ``COMPANY_SYSTEM_USER_ID`` is the local owner and treated as ``admin``.
     """
@@ -348,16 +499,13 @@ def is_catalog_admin(user_id: str | None) -> bool:
     if not uid or is_company_system_user(uid):
         return False
     mode = get_dalton_auth_mode()
-    if mode == "local" or is_dalton_local_auth_enabled():
+    if mode in ("local", "supabase") or is_dalton_auth_enabled():
         return _fetch_local_is_admin_sync(uid)
-    if mode == "supabase" or is_dalton_supabase_auth_enabled():
-        return uid in set(get_configured_pm_user_ids())
-    # DALTON_AUTH_MODE=oss (local loopback owner trial mode)
     return mode == "oss"
 
 
 async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bool:
-    """Async counterpart of :func:`is_catalog_admin` (fail-closed 503 on DB error in local mode)."""
+    """Async counterpart of :func:`is_catalog_admin` (live DB check, fail-closed 503 on DB error)."""
     from src.dalton.company_identity import is_company_system_user
     from src.dalton.settings import get_dalton_auth_mode
 
@@ -365,7 +513,7 @@ async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bo
     if not uid or is_company_system_user(uid):
         return False
     mode = get_dalton_auth_mode()
-    if mode == "local" or is_dalton_local_auth_enabled():
+    if mode in ("local", "supabase") or is_dalton_auth_enabled():
         from src.dalton.auth.roles import get_user_role
 
         try:
@@ -380,8 +528,6 @@ async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bo
             raise HTTPException(
                 status_code=503, detail=TEAM_CREDENTIAL_DB_UNAVAILABLE_DETAIL
             ) from exc
-    if mode == "supabase" or is_dalton_supabase_auth_enabled():
-        return uid in set(get_configured_pm_user_ids())
     return mode == "oss"
 
 

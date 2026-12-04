@@ -197,7 +197,7 @@ async def internal_llm_complete(
     if not primary_admin_id:
         raise HTTPException(
             status_code=503,
-            detail="DALTON_PM_USER_IDS is not configured for internal LLM calls.",
+            detail="Primary administrator is not configured for internal LLM calls.",
         )
 
     from src.dalton.llm.unattended_fallback import (

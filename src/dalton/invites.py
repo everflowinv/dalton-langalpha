@@ -24,8 +24,6 @@ from psycopg.types.json import Json
 from src.dalton.company_identity import COMPANY_SYSTEM_EMAIL
 from src.dalton.database import members as members_db
 from src.dalton.settings import (
-    get_configured_pm_user_ids,
-    get_dalton_allowed_emails,
     get_dalton_frontend_url,
     get_dalton_invite_email_domain,
     get_dalton_trusted_proxies,
@@ -86,26 +84,31 @@ def record_team_member_cached(
     target[normalized] = time.monotonic() + MEMBER_CACHE_TTL_S
 
 
+TEAM_ROSTER_UNAVAILABLE_DETAIL = "Team roster verification unavailable"
+
+
 async def _fetch_db_member_emails_live(
     *,
     cache: dict[str, float] | None = None,
     conn: Any = None,
 ) -> set[str]:
-    """Query `dalton_members` directly and populate positive cache entries for found emails."""
+    """Query `dalton_members` directly and populate positive cache entries for found emails.
+
+    Raises HTTP 503 on database errors without populating cache.
+    """
     try:
         emails = (
             await members_db.list_member_emails(conn=conn)
             if conn is not None
             else await members_db.list_member_emails()
         )
-    except RuntimeError as exc:
-        if "pool is not open" in str(exc):
-            return set()
-        logger.debug("Failed to query dalton_members emails: %s", exc)
-        return set()
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.debug("Failed to query dalton_members emails: %s", exc)
-        return set()
+        logger.warning("Failed to query dalton_members emails (fail-closed 503): %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503, detail=TEAM_ROSTER_UNAVAILABLE_DETAIL
+        ) from exc
 
     target = _positive_member_cache if cache is None else cache
     exp = time.monotonic() + MEMBER_CACHE_TTL_S
@@ -118,35 +121,65 @@ async def _fetch_db_member_emails_live(
     return normalized_set
 
 
+async def _fetch_db_roster_emails_live(
+    *,
+    cache: dict[str, float] | None = None,
+    conn: Any = None,
+) -> set[str]:
+    """Return ``dalton_user_roles (joined users.email) ∪ dalton_roster_pending ∪ dalton_members``.
+
+    If any roster query fails, raises HTTP 503 without updating cache or classifying
+    callers as non-members.
+    """
+    try:
+        raw_role_emails = (
+            await members_db.list_local_role_member_emails(conn=conn)
+            if conn is not None
+            else await members_db.list_local_role_member_emails()
+        )
+        raw_pending_emails: set[str] = set()
+        if not is_dalton_local_auth_enabled():
+            raw_pending_emails = (
+                await members_db.list_roster_pending_emails(conn=conn)
+                if conn is not None
+                else await members_db.list_roster_pending_emails()
+            )
+        raw_member_emails = (
+            await members_db.list_member_emails(conn=conn)
+            if conn is not None
+            else await members_db.list_member_emails()
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Failed to query Dalton team roster emails from database (fail-closed 503): %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503, detail=TEAM_ROSTER_UNAVAILABLE_DETAIL
+        ) from exc
+
+    combined: set[str] = set()
+    for raw in (*raw_role_emails, *raw_pending_emails, *raw_member_emails):
+        cleaned = str(raw or "").strip().lower()
+        if cleaned:
+            combined.add(cleaned)
+    if combined and not is_dalton_local_auth_enabled():
+        target = _positive_member_cache if cache is None else cache
+        exp = time.monotonic() + MEMBER_CACHE_TTL_S
+        for em in combined:
+            target[em] = exp
+    return combined
+
+
 async def get_team_member_emails(
     *,
     bypass_cache: bool = False,
     conn: Any = None,
 ) -> set[str]:
-    """Return the union ``DALTON_ALLOWED_EMAILS ∪ dalton_members`` (or local role users in ``local`` mode)."""
-    if is_dalton_local_auth_enabled():
-        try:
-            role_emails = (
-                await members_db.list_local_role_member_emails(conn=conn)
-                if conn is not None
-                else await members_db.list_local_role_member_emails()
-            )
-        except Exception as exc:
-            logger.debug("Failed to query local role member emails: %s", exc)
-            role_emails = set()
-        db_emails = (
-            await _fetch_db_member_emails_live(conn=conn)
-            if conn is not None
-            else await _fetch_db_member_emails_live()
-        )
-        return role_emails | db_emails
-    env_emails = set(get_dalton_allowed_emails())
-    db_emails = (
-        await _fetch_db_member_emails_live(conn=conn)
-        if conn is not None
-        else await _fetch_db_member_emails_live()
-    )
-    return env_emails | db_emails
+    """Return the unified DB team member email set (roles ∪ roster_pending ∪ dalton_members)."""
+    return await _fetch_db_roster_emails_live(conn=conn)
 
 
 async def is_team_member(
@@ -156,63 +189,40 @@ async def is_team_member(
     cache: dict[str, float] | None = None,
     conn: Any = None,
 ) -> bool:
-    """Return True if ``email`` belongs to ``DALTON_ALLOWED_EMAILS`` or ``dalton_members``.
+    """Return True if ``email`` is in ``dalton_user_roles``, ``dalton_roster_pending``, or ``dalton_members``.
 
-    In ``local`` auth mode, checks ``dalton_user_roles`` (joined with ``users``) and
-    ``dalton_members``.
-    Only positive memberships are cached (max 60s TTL). Cache misses always query
-    PostgreSQL directly and never cache negative results.
+    Only positive memberships are cached (max 60s TTL, evicted on role-change broadcast).
+    Cache misses, ``conn is not None``, and ``local`` auth mode always query PostgreSQL
+    directly and never cache negative results.
     """
     normalized = str(email or "").strip().lower()
     if not normalized:
         return False
     if is_dalton_local_auth_enabled():
-        try:
-            role_emails = (
-                await members_db.list_local_role_member_emails(conn=conn)
-                if conn is not None
-                else await members_db.list_local_role_member_emails()
-            )
-            if normalized in role_emails:
-                return True
-        except Exception as exc:
-            logger.debug("Failed to query local role member emails: %s", exc)
-        db_emails = (
-            await _fetch_db_member_emails_live(cache=cache, conn=conn)
-            if conn is not None
-            else await _fetch_db_member_emails_live(cache=cache)
-        )
-        return normalized in db_emails
-    if normalized in get_dalton_allowed_emails():
-        return True
+        emails = await _fetch_db_roster_emails_live(cache=cache, conn=conn)
+        return normalized in emails
 
     target_cache = _positive_member_cache if cache is None else cache
     now = time.monotonic()
-    if not bypass_cache:
+    if not bypass_cache and conn is None:
         expires_at = target_cache.get(normalized)
         if expires_at is not None:
             if now < expires_at:
                 return True
             target_cache.pop(normalized, None)
 
-    db_emails = (
-        await _fetch_db_member_emails_live(cache=target_cache, conn=conn)
-        if conn is not None
-        else await _fetch_db_member_emails_live(cache=target_cache)
-    )
+    db_emails = await _fetch_db_roster_emails_live(cache=target_cache, conn=conn)
     return normalized in db_emails
 
 
 def is_invite_pm(user_id: str | None) -> bool:
-    """Return True if ``user_id`` is an admin (``dalton_user_roles`` in ``local`` mode, ``DALTON_PM_USER_IDS`` otherwise)."""
+    """Return True if ``user_id`` is an administrator in ``dalton_user_roles``."""
     uid = str(user_id or "").strip()
     if not uid:
         return False
-    if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import is_admin_user_sync
+    from src.dalton.access_tiers import is_admin_user_sync
 
-        return is_admin_user_sync(uid)
-    return uid in set(get_configured_pm_user_ids())
+    return is_admin_user_sync(uid)
 
 
 async def get_user_tier(user_id: str | None, *, conn: Any = None) -> str:
@@ -1033,7 +1043,15 @@ async def redeem_invite_token(
                 email,
                 conn=conn,
             )
-            if existing_by_email is not None or email in get_dalton_allowed_emails():
+            existing_roster_emails = (
+                set()
+                if existing_by_email is not None
+                else (
+                    (await members_db.list_roster_pending_emails(conn=conn))
+                    | (await members_db.list_local_role_member_emails(conn=conn))
+                )
+            )
+            if existing_by_email is not None or email in existing_roster_emails:
                 raise HTTPException(status_code=409, detail="用户名已被占用")
 
             invite_id = str(invite["invite_id"])

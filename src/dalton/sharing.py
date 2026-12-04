@@ -27,11 +27,9 @@ from src.dalton.company_identity import is_company_system_user
 from src.dalton.coverage.identity import is_historical_duplicate_workspace
 from src.dalton.invites import (
     get_team_member_emails,
-    is_invite_pm,
     is_team_member,
 )
 from src.dalton.settings import (
-    get_dalton_allowed_emails,
     get_dalton_settings,
     is_colleague_dispatch_enabled,
     is_dalton_local_auth_enabled,
@@ -120,30 +118,10 @@ class OwnerTierUnavailable(HTTPException):
 
 
 def _classify_owner_row_tier(owner_id: str | None, owner_email: Any) -> str:
-    """Classify a workspace owner from the row's joined email (or ``dalton_user_roles`` in ``local`` mode)."""
-    if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import classify_owner_tier_sync
+    """Classify a workspace owner via the unified DB-backed ``classify_owner_tier_sync``."""
+    from src.dalton.access_tiers import classify_owner_tier_sync
 
-        return classify_owner_tier_sync(owner_id, owner_email)
-    uid = str(owner_id or "").strip()
-    if not uid:
-        return "unknown"
-    if is_company_system_user(uid):
-        return "company"
-    try:
-        if is_invite_pm(uid):
-            return "admin"
-    except Exception:
-        return "unknown"
-    email = str(owner_email or "").strip().lower()
-    if not email:
-        return "unknown"
-    try:
-        if email in get_dalton_allowed_emails():
-            return "internal"
-        return "external"
-    except Exception:
-        return "unknown"
+    return classify_owner_tier_sync(owner_id, owner_email)
 
 
 def is_internal_team_owner(
@@ -905,66 +883,57 @@ async def require_team_reader(user_id: str | None, *, conn: Any = None) -> str:
 
     Raises:
         HTTPException(401): Missing or empty user_id.
-        HTTPException(403): Caller is not a team member (``dalton_user_roles`` in ``local`` mode,
-            ``DALTON_ALLOWED_EMAILS ∪ dalton_members`` in ``supabase`` mode).
+        HTTPException(403): Caller is not a team member in PostgreSQL roster tables.
+        HTTPException(503): Database unavailable while verifying membership.
     """
     uid = (user_id or "").strip()
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication required")
 
     if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import is_team_member_user
+        from src.dalton.access_tiers import check_team_member_status_live
 
-        is_member = (
-            await is_team_member_user(uid, conn=conn)
+        status = (
+            await check_team_member_status_live(uid, conn=conn)
             if conn is not None
-            else await is_team_member_user(uid)
+            else await check_team_member_status_live(uid)
         )
-        if is_member:
+        if status == "active":
             return uid
+        if status == "lookup_error":
+            raise HTTPException(
+                status_code=503, detail="Team reader verification unavailable"
+            )
         raise HTTPException(status_code=403, detail="Forbidden")
 
     if not is_dalton_supabase_auth_enabled():
         return uid
 
     verified = _verified_token_identity.get()
+    verified_email: str | None = None
     if verified is not None and verified[0] == uid:
-        verified_email = (verified[1] or "").strip().lower()
-        is_member = (
-            await is_team_member(verified_email, conn=conn)
-            if conn is not None
-            else await is_team_member(verified_email)
-        )
-        if is_member:
-            return uid
-        raise HTTPException(status_code=403, detail="Forbidden")
+        verified_email = (verified[1] or "").strip().lower() or None
 
-    try:
-        user_row = (
-            await user_db.get_user(uid, conn=conn)
-            if conn is not None
-            else await user_db.get_user(uid)
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Failed to verify team reader user %s: %s", uid, exc)
+    from src.dalton.access_tiers import check_team_member_status_live
+
+    status = (
+        await check_team_member_status_live(uid, email=verified_email, conn=conn)
+        if conn is not None
+        else await check_team_member_status_live(uid, email=verified_email)
+    )
+    if status == "active":
+        return uid
+    if status == "lookup_error":
         raise HTTPException(
             status_code=503, detail="Team reader verification unavailable"
-        ) from exc
-
-    if not user_row:
-        raise HTTPException(status_code=403, detail="Forbidden")
-
-    email = str(user_row.get("email") or "").strip().lower()
-    if not email or not (
-        await is_team_member(email, conn=conn)
+        )
+    if verified_email and (
+        await is_team_member(verified_email, conn=conn)
         if conn is not None
-        else await is_team_member(email)
+        else await is_team_member(verified_email)
     ):
-        raise HTTPException(status_code=403, detail="Forbidden")
-
-    return uid
+        return uid
+    raise HTTPException(status_code=403, detail="Forbidden")
 
 
 async def _is_home_stand_in_workspace(
@@ -1163,11 +1132,6 @@ async def batch_check_team_readers(
     if not is_dalton_supabase_auth_enabled():
         return set(unique_ids)
 
-    allowed_emails = (
-        await get_team_member_emails(conn=conn)
-        if conn is not None
-        else await get_team_member_emails()
-    )
     try:
         async with get_db_connection(conn) as owned_conn:
             async with owned_conn.cursor(row_factory=dict_row) as cur:
@@ -1175,12 +1139,14 @@ async def batch_check_team_readers(
                     """
                     SELECT
                         u.user_id,
-                        LOWER(BTRIM(u.email)) AS email,
+                        (r.user_id IS NOT NULL) AS has_role,
                         EXISTS (
                             SELECT 1 FROM dalton_members dm
-                            WHERE dm.email = LOWER(BTRIM(u.email))
+                            WHERE LOWER(BTRIM(dm.email)) = LOWER(BTRIM(COALESCE(u.email, '')))
+                              AND BTRIM(COALESCE(u.email, '')) <> ''
                         ) AS in_members
                     FROM users u
+                    LEFT JOIN dalton_user_roles r ON r.user_id = u.user_id
                     WHERE u.user_id = ANY(%s::text[])
                     """,
                     (unique_ids,),
@@ -1197,8 +1163,7 @@ async def batch_check_team_readers(
     valid: set[str] = set()
     for row in rows or []:
         uid = str(row.get("user_id") or "").strip()
-        email = str(row.get("email") or "").strip().lower()
-        if uid and email and (email in allowed_emails or bool(row.get("in_members"))):
+        if uid and (bool(row.get("has_role")) or bool(row.get("in_members"))):
             valid.add(uid)
     return valid
 
@@ -2757,10 +2722,14 @@ async def list_team_workspaces(current_user_id: str, *, conn: Any = None) -> lis
                       AND w.status <> 'deleted'
                       AND w.status <> 'unbound'
                       AND (
-                          LOWER(BTRIM(u.email)) = ANY(%s)
+                          EXISTS (
+                              SELECT 1 FROM dalton_user_roles dr
+                              WHERE dr.user_id = w.user_id
+                          )
+                          OR LOWER(BTRIM(u.email)) = ANY(%s)
                           OR EXISTS (
                               SELECT 1 FROM dalton_members dm
-                              WHERE dm.email = LOWER(BTRIM(u.email))
+                              WHERE LOWER(BTRIM(dm.email)) = LOWER(BTRIM(u.email))
                           )
                       )
                     ORDER BY
@@ -2795,10 +2764,14 @@ async def list_team_workspaces(current_user_id: str, *, conn: Any = None) -> lis
                       AND w.status <> 'deleted'
                       AND w.status <> 'unbound'
                       AND (
-                          LOWER(BTRIM(u.email)) = ANY(%s)
+                          EXISTS (
+                              SELECT 1 FROM dalton_user_roles dr
+                              WHERE dr.user_id = w.user_id
+                          )
+                          OR LOWER(BTRIM(u.email)) = ANY(%s)
                           OR EXISTS (
                               SELECT 1 FROM dalton_members dm
-                              WHERE dm.email = LOWER(BTRIM(u.email))
+                              WHERE LOWER(BTRIM(dm.email)) = LOWER(BTRIM(u.email))
                           )
                       )
                     ORDER BY
@@ -2809,7 +2782,7 @@ async def list_team_workspaces(current_user_id: str, *, conn: Any = None) -> lis
                     (uid, allowed_emails),
                 )
             rows = [dict(r) for r in await cur.fetchall()]
-        if is_dalton_local_auth_enabled() and rows:
+        if _multiuser_auth_enabled() and rows:
             from src.dalton.access_tiers import classify_owner_tiers_batch
 
             owner_ids = [
@@ -2963,10 +2936,14 @@ async def list_colleague_cos_workspaces(
                       AND w.status <> 'deleted'
                       AND w.status <> 'unbound'
                       AND (
-                          LOWER(BTRIM(u.email)) = ANY(%s)
+                          EXISTS (
+                              SELECT 1 FROM dalton_user_roles dr
+                              WHERE dr.user_id = w.user_id
+                          )
+                          OR LOWER(BTRIM(u.email)) = ANY(%s)
                           OR EXISTS (
                               SELECT 1 FROM dalton_members dm
-                              WHERE dm.email = LOWER(BTRIM(u.email))
+                              WHERE LOWER(BTRIM(dm.email)) = LOWER(BTRIM(u.email))
                           )
                       )
                     ORDER BY
@@ -3000,10 +2977,14 @@ async def list_colleague_cos_workspaces(
                       AND w.status <> 'deleted'
                       AND w.status <> 'unbound'
                       AND (
-                          LOWER(BTRIM(u.email)) = ANY(%s)
+                          EXISTS (
+                              SELECT 1 FROM dalton_user_roles dr
+                              WHERE dr.user_id = w.user_id
+                          )
+                          OR LOWER(BTRIM(u.email)) = ANY(%s)
                           OR EXISTS (
                               SELECT 1 FROM dalton_members dm
-                              WHERE dm.email = LOWER(BTRIM(u.email))
+                              WHERE LOWER(BTRIM(dm.email)) = LOWER(BTRIM(u.email))
                           )
                       )
                     ORDER BY
@@ -3014,7 +2995,7 @@ async def list_colleague_cos_workspaces(
                     (uid, allowed_emails),
                 )
             rows = [dict(r) for r in await cur.fetchall()]
-        if is_dalton_local_auth_enabled() and rows:
+        if _multiuser_auth_enabled() and rows:
             from src.dalton.access_tiers import classify_owner_tiers_batch
 
             owner_ids = [

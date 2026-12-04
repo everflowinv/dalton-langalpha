@@ -50,6 +50,8 @@ export function useSetupGate({ enabled = true }: { enabled?: boolean } = {}): { 
   const covered = !!user && (
     Boolean(user.has_api_key)
     || Boolean(user.has_oauth_token)
+    // DALTON-HOOK(team-credentials): do not redirect to setup wizard when team credential status is temporarily unavailable
+    || Boolean(user.credential_status_unavailable)
     || (user.access_tier ?? -1) >= 0
     || Boolean(user.deployment_serves)
     // Rules that keep both the user's own keys and sign-ins off leave setup

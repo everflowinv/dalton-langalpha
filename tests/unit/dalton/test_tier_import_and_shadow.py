@@ -200,7 +200,7 @@ class FakeRosterDB:
                     return cur
                 if "FROM dalton_roster_pending" in sql and sql.startswith("SELECT"):
                     cur._rows = [
-                        {"email_norm": k.strip().lower()}
+                        {"email": k.strip().lower(), "email_norm": k.strip().lower()}
                         for k in db.roster_pending.keys()
                         if k.strip()
                     ]
@@ -246,6 +246,31 @@ class FakeRosterDB:
                             "source": "pending_pm",
                             "granted_by": "env_import",
                         }
+                    return cur
+
+                # --- users LEFT JOIN dalton_user_roles ---
+                if "FROM users u LEFT JOIN dalton_user_roles r" in sql:
+                    uid = str(p[0])
+                    urow = db.users.get(uid)
+                    if urow is not None:
+                        rrow = db.roles.get(uid)
+                        cur._rows = [
+                            {
+                                "user_id": uid,
+                                "email": str(urow.get("email") or "").strip().lower(),
+                                "tier": rrow["tier"] if rrow else None,
+                            }
+                        ]
+                    return cur
+
+                # --- dalton_user_roles JOIN users ---
+                if "FROM dalton_user_roles r JOIN users u" in sql:
+                    rows = []
+                    for uid in db.roles:
+                        urow = db.users.get(uid)
+                        if urow and str(urow.get("email") or "").strip():
+                            rows.append({"email": str(urow["email"]).strip().lower()})
+                    cur._rows = rows
                     return cur
 
                 # --- dalton_members ---
@@ -542,7 +567,7 @@ def test_d073_migration_schema_and_revision() -> None:
 
 
 @pytest.mark.asyncio
-async def test_online_functions_do_not_access_new_tables_in_step1(
+async def test_online_functions_read_unified_db_tables_in_step2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM1_ID}")
@@ -555,16 +580,18 @@ async def test_online_functions_do_not_access_new_tables_in_step1(
         INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
         OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
     }
-    # Legacy padded email in dalton_members: main-branch exact match must still return 'removed'
-    db.members = {
-        " outsider@other.example.com ": {
-            "email": " outsider@other.example.com ",
-            "username": "padded",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
-        }
-    }
     _wire_fake_db(monkeypatch, db)
+    await bootstrap_mod.import_env_roster_to_db(seal=True)
+    monkeypatch.setattr(
+        cred_mod,
+        "_fetch_local_holder_id_sync",
+        create_autospec(cred_mod._fetch_local_holder_id_sync, return_value=PM0_ID),
+    )
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "_fetch_local_primary_admin_sync",
+        create_autospec(access_tiers_mod._fetch_local_primary_admin_sync, return_value=PM0_ID),
+    )
 
     assert await access_tiers_mod.get_user_tier(PM0_ID) == "admin"
     assert await access_tiers_mod.get_user_tier(INTERNAL_ID) == "internal"
@@ -580,18 +607,7 @@ async def test_online_functions_do_not_access_new_tables_in_step1(
     assert await access_tiers_mod.get_primary_admin_user_id() == PM0_ID
     assert await access_tiers_mod.get_primary_admin_user_id_strict() == PM0_ID
     assert access_tiers_mod.get_primary_admin_user_id_sync() == PM0_ID
-
-    forbidden_tables = (
-        "dalton_user_roles",
-        "dalton_roster_pending",
-        "dalton_pending_roles_by_uuid",
-        "dalton_roster_import_state",
-        "dalton_credential_holder",
-        "dalton_user_role_audit",
-    )
-    for sql in db.sql_log:
-        for tbl in forbidden_tables:
-            assert tbl not in sql, f"Online path unexpectedly touched {tbl}: {sql}"
+    assert any("dalton_user_roles" in sql for sql in db.sql_log)
 
 
 # ---------------------------------------------------------------------------

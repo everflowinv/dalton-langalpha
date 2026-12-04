@@ -357,8 +357,17 @@ def test_internal_llm_complete_auth_whitelist_forward_and_failure(
 
     valid_token = "top-secret-internal-service-token-123456"
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", valid_token)
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-user-01")
     get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-user-01": "admin"},
+        holder_user_id="pm-user-01",
+        patch_members_db=False,
+    )
 
     valid_body = {
         "model": "gemini-4-hydrogen-high-oauth",

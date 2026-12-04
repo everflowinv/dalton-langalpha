@@ -22,7 +22,6 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from src.dalton.invites import is_team_member
 from src.dalton.settings import (
-    get_dalton_allowed_emails,
     get_dalton_auth_mode,
     get_supabase_publishable_key,
     is_dalton_local_auth_enabled,
@@ -610,17 +609,10 @@ async def verify_dalton_token(token: str) -> AuthInfo:
         )
 
     if not email or not await is_team_member(email):
-        allowed_emails = get_dalton_allowed_emails()
-        if not allowed_emails:
-            logger.warning(
-                "Dalton Supabase auth rejected request (allowlist is empty, fail-closed): email=%s",
-                email or "<missing>",
-            )
-        else:
-            logger.warning(
-                "Dalton Supabase auth rejected email not in allowlist: email=%s",
-                email or "<missing>",
-            )
+        logger.warning(
+            "Dalton Supabase auth rejected email not in team roster: email=%s",
+            email or "<missing>",
+        )
         raise HTTPException(status_code=403, detail="Email is not on the Dalton allowlist")
 
     object.__setattr__(auth_info, "email", email)
@@ -945,29 +937,10 @@ async def log_dalton_auth_startup_if_enabled(
         )
         has_error = True
 
-    allowed = get_dalton_allowed_emails()
-    if not allowed:
-        log.error(
-            "HOST_MODE=oss, DALTON_AUTH_MODE=supabase: Dalton Supabase 认证已启用，"
-            "但 DALTON_ALLOWED_EMAILS 为空，所有请求将被拒绝 (fail-closed)。"
-        )
-        has_error = True
-
-    raw_pm = os.getenv("DALTON_PM_USER_IDS", "")
-    pm_ids = [u.strip() for u in raw_pm.split(",") if u.strip()]
-    if not pm_ids or any(not _is_valid_uuid(u) for u in pm_ids):
-        log.error(
-            "HOST_MODE=oss, DALTON_AUTH_MODE=supabase: DALTON_PM_USER_IDS 为空、仅含默认开发账号 "
-            "或含非 UUID 的值 (%r)，PM 专属接口将无法访问。",
-            raw_pm,
-        )
-        has_error = True
-
     if not has_error:
         log.info(
             "HOST_MODE=oss, DALTON_AUTH_MODE=supabase: Dalton Supabase 认证已启用 "
-            "(allowed_emails=%d, disable_signup=True)。",
-            len(allowed),
+            "(disable_signup=True)。"
         )
     return True
 

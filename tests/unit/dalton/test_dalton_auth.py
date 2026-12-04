@@ -276,6 +276,26 @@ class TestSwitchOnDaltonSupabaseAuth:
             },
         )
         monkeypatch.setattr(dalton_auth, "_fetch_supabase_auth_settings", fetch_mock)
+        from src.dalton.database import members as members_db
+
+        monkeypatch.setattr(
+            members_db,
+            "list_local_role_member_emails",
+            create_autospec(members_db.list_local_role_member_emails, return_value=set()),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "list_roster_pending_emails",
+            create_autospec(
+                members_db.list_roster_pending_emails,
+                side_effect=lambda **_kw: set(get_dalton_allowed_emails()),
+            ),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "list_member_emails",
+            create_autospec(members_db.list_member_emails, return_value=set()),
+        )
         yield
         dalton_auth._cancel_background_auth_retry()
 
@@ -663,10 +683,11 @@ class TestSwitchOnDaltonSupabaseAuth:
             await verify_dalton_token(raw_token)
         assert exc_info.value.status_code == 403
 
+        # Step 2: startup log no longer reads DALTON_ALLOWED_EMAILS; DB roster governs access.
         mock_logger = create_autospec(logging.Logger, instance=True)
         assert await log_dalton_auth_startup_if_enabled(mock_logger) is True
-        mock_logger.error.assert_called_once()
-        mock_logger.info.assert_not_called()
+        mock_logger.error.assert_not_called()
+        mock_logger.info.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_service_token_takes_priority_and_rejects_short_token(
@@ -1072,6 +1093,7 @@ class TestSwitchOnDaltonSupabaseAuth:
     async def test_startup_logs_error_when_pm_user_ids_invalid(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Step 2: startup log no longer validates DALTON_PM_USER_IDS; admin roles live in DB.
         for bad_pm in (
             "",
             "local-dev-user",
@@ -1080,8 +1102,8 @@ class TestSwitchOnDaltonSupabaseAuth:
             monkeypatch.setenv("DALTON_PM_USER_IDS", bad_pm)
             mock_logger = create_autospec(logging.Logger, instance=True)
             assert await log_dalton_auth_startup_if_enabled(mock_logger) is True
-            mock_logger.error.assert_called_once()
-            mock_logger.info.assert_not_called()
+            mock_logger.error.assert_not_called()
+            mock_logger.info.assert_called_once()
 
 
 class TestNoOwnerFallbackWhenUserMissing:
@@ -2198,6 +2220,13 @@ class TestDaltonAuthRound6WriteIsolation:
         # 3. Valid AutomationExecutor._stored_workspace and _resolve_thread for owner
         monkeypatch.setenv("HOST_MODE", "oss")
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={"user-alice": "internal"},
+            patch_members_db=False,
+        )
         owned_auto = {
             "automation_id": "11111111-1111-1111-1111-111111111111",
             "name": "dalton-meta-watch",
@@ -2767,6 +2796,26 @@ class TestAuthSettingsStaleGraceAndBackgroundRefresh:
 
         decode_mock = create_autospec(_decode_token, return_value=AuthInfo(user_id="user-grace-1"))
         monkeypatch.setattr(jwt_bearer, "_decode_token", decode_mock)
+        from src.dalton.database import members as members_db
+
+        monkeypatch.setattr(
+            members_db,
+            "list_local_role_member_emails",
+            create_autospec(members_db.list_local_role_member_emails, return_value=set()),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "list_roster_pending_emails",
+            create_autospec(
+                members_db.list_roster_pending_emails,
+                side_effect=lambda **_kw: set(get_dalton_allowed_emails()),
+            ),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "list_member_emails",
+            create_autospec(members_db.list_member_emails, return_value=set()),
+        )
         yield
         dalton_auth._cancel_background_auth_retry()
 

@@ -34,6 +34,8 @@ from src.dalton.settings import DaltonConfig
 
 _ORIG_GET_DB_CONN = cu_db.get_db_connection
 _ORIG_IS_INVITE_PM = _invites_mod.is_invite_pm
+_ORIG_IS_ADMIN_USER = _tiers_mod.is_admin_user
+_ORIG_IS_ADMIN_USER_SYNC = _tiers_mod.is_admin_user_sync
 _ORIG_IS_INTERNAL_OR_ADMIN = _tiers_mod.is_internal_or_admin
 _ORIG_CLASSIFY_OWNER_TIER = _tiers_mod.classify_owner_tier
 _ORIG_REQUIRE_WS_ACCESS = _sharing_mod.require_workspace_access
@@ -346,6 +348,22 @@ def _install_bind_db(
         invites_mod,
         "is_invite_pm",
         create_autospec(_ORIG_IS_INVITE_PM, side_effect=lambda uid: str(uid) in pm_set),
+    )
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "is_admin_user",
+        create_autospec(
+            _ORIG_IS_ADMIN_USER,
+            side_effect=lambda uid, **_kw: str(uid) in pm_set,
+        ),
+    )
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "is_admin_user_sync",
+        create_autospec(
+            _ORIG_IS_ADMIN_USER_SYNC,
+            side_effect=lambda uid, **_kw: str(uid) in pm_set,
+        ),
     )
     if internal_set is not None:
         monkeypatch.setattr(

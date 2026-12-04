@@ -284,8 +284,7 @@ def _compile_test_catalog(
 class TestAuthModesAndRevisionCache:
     def test_oss_mode_treats_non_company_owner_as_admin(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "oss")
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_local_auth_enabled", lambda: False)
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_supabase_auth_enabled", lambda: False)
+        monkeypatch.setattr("src.dalton.credentials.is_dalton_auth_enabled", lambda: False)
 
         assert is_catalog_admin("local-dev-user") is True
         require_catalog_admin("local-dev-user")
@@ -295,10 +294,16 @@ class TestAuthModesAndRevisionCache:
         assert exc_info.value.status_code == 403
 
     def test_supabase_mode_requires_pm_user_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
         monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "supabase")
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_local_auth_enabled", lambda: False)
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_supabase_auth_enabled", lambda: True)
-        monkeypatch.setattr("src.dalton.credentials.get_configured_pm_user_ids", lambda: ["pm-1"])
+        monkeypatch.setattr("src.dalton.credentials.is_dalton_auth_enabled", lambda: True)
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={"pm-1": "admin", "member-2": "internal"},
+            holder_user_id="pm-1",
+            patch_members_db=False,
+        )
 
         assert is_catalog_admin("pm-1") is True
         assert is_catalog_admin("member-2") is False
@@ -310,7 +315,7 @@ class TestAuthModesAndRevisionCache:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "local")
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_local_auth_enabled", lambda: True)
+        monkeypatch.setattr("src.dalton.credentials.is_dalton_auth_enabled", lambda: True)
 
         async def _fake_role(uid: str, conn: Any = None) -> str:
             if uid == "db-err":

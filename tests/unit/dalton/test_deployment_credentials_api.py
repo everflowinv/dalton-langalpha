@@ -431,6 +431,14 @@ class TestAuthMatrix:
         # Supabase admin vs regular member
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={"pm-admin-1": "admin", "regular-member-2": "internal"},
+            holder_user_id="pm-admin-1",
+            patch_members_db=False,
+        )
 
         class _SupaUser:
             def __init__(self, uid: str) -> None:
@@ -1798,6 +1806,14 @@ class TestBatch2DeploymentCredentials:
             monkeypatch.setenv("DALTON_PROFILE", "everflow")
             monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
             monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
+            from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+            wire_db_roster_doubles(
+                monkeypatch,
+                roles_by_id={"pm-admin-1": "admin"},
+                holder_user_id="pm-admin-1",
+                patch_members_db=False,
+            )
 
             class _SupaUser:
                 def __init__(self, uid: str) -> None:

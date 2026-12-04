@@ -649,17 +649,14 @@ async def resolve_owner_tier_for_snapshot(
     *,
     conn: Any = None,
 ) -> UserTier:
-    """Resolve an automation owner's tier on ``conn`` without suppressing lookup errors.
+    """Resolve an automation owner's tier on ``conn`` via ``users LEFT JOIN dalton_user_roles``.
 
-    Preserves ``admin`` (``DALTON_PM_USER_IDS``), ``internal`` (``users.email`` in
-    ``DALTON_ALLOWED_EMAILS``), ``external`` (including missing ``users`` row), and
-    ``company`` identity rules on the caller's existing transaction connection so
-    snapshot construction never checks out a second pool connection or falls back to
-    ``external`` on a failed database read.
+    Missing role rows for non-system accounts resolve to ``'external'``.
+    Database lookup failures propagate unchanged so snapshots never record ``'external'``
+    on a failed database read (§3.2 #4).
     """
     from src.dalton.company_identity import is_company_system_user
-    from src.dalton.invites import is_invite_pm
-    from src.dalton.settings import get_dalton_allowed_emails, is_dalton_local_auth_enabled
+    from src.dalton.settings import is_dalton_single_user_oss_mode
 
     uid = normalize_scope_text(user_id)
     if not uid:
@@ -674,17 +671,7 @@ async def resolve_owner_tier_for_snapshot(
         )
     if _access_tiers.get_user_tier is not _DEFAULT_GET_USER_TIER:
         return await _access_tiers.get_user_tier(uid)
-    if is_dalton_local_auth_enabled():
-        if isinstance(conn, NonCallableMock):
-            return "external"
-        async with get_db_connection(conn) as db_conn:
-            if isinstance(db_conn, NonCallableMock):
-                return "external"
-            from src.dalton.auth.roles import get_user_role
-
-            role = await get_user_role(uid, conn=db_conn)
-            return role if role in ("admin", "internal", "external") else "external"
-    if is_invite_pm(uid):
+    if is_dalton_single_user_oss_mode():
         return "admin"
     if isinstance(conn, NonCallableMock):
         return "external"
@@ -694,19 +681,24 @@ async def resolve_owner_tier_for_snapshot(
             return "external"
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                "SELECT email FROM users WHERE user_id = %s",
+                """
+                SELECT r.tier
+                FROM users u
+                LEFT JOIN dalton_user_roles r ON r.user_id = u.user_id
+                WHERE u.user_id = %s
+                """,
                 (uid,),
             )
             row = await cur.fetchone()
 
-    raw_email = (
-        row.get("email")
+    raw_tier = (
+        row.get("tier")
         if isinstance(row, Mapping)
-        else (row[0] if isinstance(row, (tuple, list)) and row else "")
+        else (row[0] if isinstance(row, (tuple, list)) and row else None)
     )
-    email = str(raw_email or "").strip().lower()
-    if email and email in get_dalton_allowed_emails():
-        return "internal"
+    tier = str(raw_tier or "").strip().lower()
+    if tier in ("admin", "internal", "external"):
+        return tier  # type: ignore[return-value]
     return "external"
 
 

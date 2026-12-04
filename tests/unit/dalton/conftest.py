@@ -168,3 +168,175 @@ def _no_external_access_db_overrides_by_default(
         "open_db_pool",
         create_autospec(rh_app.ResearchHostRuntime.open_db_pool, return_value=None),
     )
+
+
+@pytest.fixture(autouse=True)
+def _reset_tier_and_credential_caches() -> Any:
+    """Keep access-tier 5s fenced cache and primary-admin/holder LKG hermetic per test."""
+    from src.dalton import access_tiers as access_tiers_mod
+    from src.dalton import credentials as credentials_mod
+    from src.dalton import invites as invites_mod
+
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    credentials_mod.reset_credential_caches_for_test()
+    invites_mod.invalidate_team_members_cache()
+    yield
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    credentials_mod.reset_credential_caches_for_test()
+    invites_mod.invalidate_team_members_cache()
+
+
+def _capture_roster_originals() -> dict[str, Any]:
+    from src.dalton import access_tiers as at_mod
+    from src.dalton import credentials as cred_mod
+    from src.dalton.auth import roles as roles_mod
+    from src.dalton.database import members as members_db
+
+    return {
+        "get_user_role": roles_mod.get_user_role,
+        "get_owner_tier_row": roles_mod.get_owner_tier_row,
+        "get_owner_tier_rows_batch": roles_mod.get_owner_tier_rows_batch,
+        "list_admin_user_ids": roles_mod.list_admin_user_ids,
+        "get_credential_holder_id": roles_mod.get_credential_holder_id,
+        "get_roster_import_state": roles_mod.get_roster_import_state,
+        "_fetch_local_role_sync": at_mod._fetch_local_role_sync,
+        "_fetch_owner_tier_sync_row": at_mod._fetch_owner_tier_sync_row,
+        "_list_local_admin_ids_sync": at_mod._list_local_admin_ids_sync,
+        "_fetch_local_primary_admin_sync": at_mod._fetch_local_primary_admin_sync,
+        "_fetch_local_holder_id_sync": cred_mod._fetch_local_holder_id_sync,
+        "_fetch_local_is_admin_sync": cred_mod._fetch_local_is_admin_sync,
+        "list_local_role_member_emails": members_db.list_local_role_member_emails,
+        "list_roster_pending_emails": members_db.list_roster_pending_emails,
+        "get_member_by_email": members_db.get_member_by_email,
+        "list_member_emails": members_db.list_member_emails,
+    }
+
+
+_ROSTER_ORIGINALS: dict[str, Any] = _capture_roster_originals()
+
+
+def wire_db_roster_doubles(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    users_by_id: dict[str, dict[str, Any]] | None = None,
+    roles_by_id: dict[str, str] | None = None,
+    holder_user_id: str | None = None,
+    member_emails: set[str] | None = None,
+    pending_emails: set[str] | None = None,
+    holder_sealed: bool = True,
+    patch_members_db: bool = True,
+) -> None:
+    """Install ``create_autospec`` DB doubles for Step 2 unified DB tier/credential lookups."""
+    from src.dalton import access_tiers as at_mod
+    from src.dalton import credentials as cred_mod
+    from src.dalton.auth import roles as roles_mod
+    from src.dalton.database import members as members_db
+
+    users = dict(users_by_id or {})
+    roles = {str(k).strip(): str(v).strip().lower() for k, v in (roles_by_id or {}).items()}
+    members = {str(e).strip().lower() for e in (member_emails or set()) if str(e).strip()}
+    pending = {str(e).strip().lower() for e in (pending_emails or set()) if str(e).strip()}
+    admins = [uid for uid, t in roles.items() if t == "admin"]
+    if holder_user_id and holder_user_id in admins and admins[0] != holder_user_id:
+        admins = [holder_user_id, *[u for u in admins if u != holder_user_id]]
+
+    async def _get_user_role(uid: str, *, conn: Any = None) -> Any:
+        return roles.get(str(uid or "").strip())
+
+    async def _get_owner_tier_row(uid: str, *, conn: Any = None) -> tuple[Any, str, bool]:
+        c = str(uid or "").strip()
+        urow = users.get(c)
+        if urow is None:
+            if c in roles:
+                return roles[c], "", True
+            return None, "", False
+        email = str(urow.get("email") or "").strip().lower()
+        return roles.get(c), email, True
+
+    async def _get_owner_tier_rows_batch(uids: Any, *, conn: Any = None) -> dict[str, tuple[Any, str]]:
+        out: dict[str, tuple[Any, str]] = {}
+        for raw in uids:
+            c = str(raw or "").strip()
+            if not c:
+                continue
+            urow = users.get(c)
+            if urow is not None:
+                out[c] = (roles.get(c), str(urow.get("email") or "").strip().lower())
+            elif c in roles:
+                out[c] = (roles[c], "")
+        return out
+
+    async def _list_admins(*, conn: Any = None) -> list[str]:
+        return list(admins)
+
+    async def _get_holder(*, conn: Any = None) -> str | None:
+        return holder_user_id
+
+    async def _get_import_state(*, conn: Any = None) -> dict[str, Any]:
+        return {"singleton_id": 1, "roles_sealed": True, "holder_sealed": holder_sealed, "imported_at": None}
+
+    def _fetch_role_sync(uid: str) -> Any:
+        return roles.get(str(uid or "").strip())
+
+    def _fetch_owner_sync(uid: str) -> tuple[Any, str, bool]:
+        c = str(uid or "").strip()
+        urow = users.get(c)
+        if urow is None:
+            if c in roles:
+                return roles[c], "", True
+            return None, "", False
+        return roles.get(c), str(urow.get("email") or "").strip().lower(), True
+
+    def _fetch_holder_sync() -> str | None:
+        return holder_user_id
+
+    def _fetch_is_admin_sync(uid: str) -> bool:
+        return roles.get(str(uid or "").strip()) == "admin"
+
+    def _fetch_primary_admin_sync() -> str | None:
+        if holder_user_id and roles.get(holder_user_id) == "admin":
+            return holder_user_id
+        return admins[0] if admins else holder_user_id
+
+    monkeypatch.setattr(roles_mod, "get_user_role", create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=_get_user_role))
+    monkeypatch.setattr(roles_mod, "get_owner_tier_row", create_autospec(_ROSTER_ORIGINALS["get_owner_tier_row"], side_effect=_get_owner_tier_row))
+    monkeypatch.setattr(roles_mod, "get_owner_tier_rows_batch", create_autospec(_ROSTER_ORIGINALS["get_owner_tier_rows_batch"], side_effect=_get_owner_tier_rows_batch))
+    monkeypatch.setattr(roles_mod, "list_admin_user_ids", create_autospec(_ROSTER_ORIGINALS["list_admin_user_ids"], side_effect=_list_admins))
+    monkeypatch.setattr(roles_mod, "get_credential_holder_id", create_autospec(_ROSTER_ORIGINALS["get_credential_holder_id"], side_effect=_get_holder))
+    monkeypatch.setattr(roles_mod, "get_roster_import_state", create_autospec(_ROSTER_ORIGINALS["get_roster_import_state"], side_effect=_get_import_state))
+    monkeypatch.setattr(at_mod, "_fetch_local_role_sync", create_autospec(_ROSTER_ORIGINALS["_fetch_local_role_sync"], side_effect=_fetch_role_sync))
+    monkeypatch.setattr(at_mod, "_fetch_owner_tier_sync_row", create_autospec(_ROSTER_ORIGINALS["_fetch_owner_tier_sync_row"], side_effect=_fetch_owner_sync))
+    monkeypatch.setattr(at_mod, "_list_local_admin_ids_sync", create_autospec(_ROSTER_ORIGINALS["_list_local_admin_ids_sync"], return_value=list(admins)))
+    monkeypatch.setattr(at_mod, "_fetch_local_primary_admin_sync", create_autospec(_ROSTER_ORIGINALS["_fetch_local_primary_admin_sync"], side_effect=_fetch_primary_admin_sync))
+    monkeypatch.setattr(cred_mod, "_fetch_local_holder_id_sync", create_autospec(_ROSTER_ORIGINALS["_fetch_local_holder_id_sync"], side_effect=_fetch_holder_sync))
+    monkeypatch.setattr(cred_mod, "_fetch_local_is_admin_sync", create_autospec(_ROSTER_ORIGINALS["_fetch_local_is_admin_sync"], side_effect=_fetch_is_admin_sync))
+
+    if patch_members_db:
+        role_emails = {
+            str(users[uid].get("email") or "").strip().lower()
+            for uid in roles
+            if uid in users and str(users[uid].get("email") or "").strip()
+        }
+
+        async def _list_role_emails(*, conn: Any = None) -> set[str]:
+            return set(role_emails)
+
+        async def _list_pending_emails(*, conn: Any = None) -> set[str]:
+            return set(pending)
+
+        async def _get_member(email: str, *, conn: Any = None) -> dict[str, Any] | None:
+            norm = str(email or "").strip().lower()
+            if norm in members:
+                return {"email": norm, "username": norm.split("@", 1)[0], "source": "invite", "invited_by_user_id": holder_user_id}
+            return None
+
+        async def _list_member_emails(*, conn: Any = None) -> set[str]:
+            return set(members)
+
+        monkeypatch.setattr(members_db, "list_local_role_member_emails", create_autospec(_ROSTER_ORIGINALS["list_local_role_member_emails"], side_effect=_list_role_emails))
+        monkeypatch.setattr(members_db, "list_roster_pending_emails", create_autospec(_ROSTER_ORIGINALS["list_roster_pending_emails"], side_effect=_list_pending_emails))
+        monkeypatch.setattr(members_db, "get_member_by_email", create_autospec(_ROSTER_ORIGINALS["get_member_by_email"], side_effect=_get_member))
+        monkeypatch.setattr(members_db, "list_member_emails", create_autospec(_ROSTER_ORIGINALS["list_member_emails"], side_effect=_list_member_emails))
+
+    at_mod.reset_access_tier_caches_for_test()
+    cred_mod.reset_credential_caches_for_test()

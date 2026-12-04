@@ -473,6 +473,36 @@ describe('AuthContext', () => {
       daltonAuthState.isDaltonAuth = false;
     });
 
+    // DALTON-HOOK(dalton-auth): /auth/sync 503 (temporary roster DB unavailability) must NOT sign out the user
+    it('does not sign out when /auth/sync returns 503 in Dalton auth mode', async () => {
+      daltonAuthState.isDaltonAuth = true;
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(null, { status: 503 }));
+
+      renderWithQueryClient(
+        <AuthProvider>
+          <TestConsumer />
+        </AuthProvider>
+      );
+      await waitFor(() => expect(mockOnAuthStateChange).toHaveBeenCalled());
+      const handler = mockOnAuthStateChange.mock.calls[0][0] as (
+        event: string,
+        session: unknown,
+      ) => void;
+
+      await act(async () => {
+        handler('INITIAL_SESSION', session);
+      });
+
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+      expect(mockSignOut).not.toHaveBeenCalled();
+      expect(mockToast).not.toHaveBeenCalled();
+
+      fetchSpy.mockRestore();
+      daltonAuthState.isDaltonAuth = false;
+    });
+
     it('does not coalesce /auth/sync across users or sign out account B when account A in-flight sync returns 403', async () => {
       daltonAuthState.isDaltonAuth = true;
 

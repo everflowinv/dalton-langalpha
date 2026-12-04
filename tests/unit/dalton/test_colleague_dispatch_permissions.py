@@ -110,6 +110,19 @@ def _setup_roles(
         "u-internal-b": "internal",
         "u-external": "external",
     }
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id=tier_by_uid,
+        member_emails={
+            "chao.yu@dalton.test",
+            "richard.lu@dalton.test",
+            "rex.yuan@dalton.test",
+            "motang@external.test",
+        },
+        holder_user_id="u-admin",
+    )
 
     async def _fake_get_user_tier(uid: str, *, conn: Any = None) -> str:
         return tier_by_uid.get(str(uid), "external")

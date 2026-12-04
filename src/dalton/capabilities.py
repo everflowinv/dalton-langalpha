@@ -2495,7 +2495,6 @@ BACKGROUND_LOOP_REGISTRY: Mapping[str, CapabilityId | None] = MappingProxyType(
         "dalton-data-task-scheduler": CapabilityId.DATA_JOBS,
         "dalton-chat-upload-cleanup": CORE_CAPABILITY,
         "dalton-team-model-catalog-follow": CORE_CAPABILITY,
-        "dalton-tier-shadow-audit": CORE_CAPABILITY,
         "dalton-startup-watchlist-reconcile": CORE_CAPABILITY,
         "dalton-personal-purge-resume": CORE_CAPABILITY,
         "dalton-integration-revoke-retry": CORE_CAPABILITY,

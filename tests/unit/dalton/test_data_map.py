@@ -828,7 +828,14 @@ async def test_startup_health_check_loop_cross_day_exception_and_cancel(
 
     from psycopg import AsyncCursor
 
+    import src.dalton.access_tiers as access_tiers_mod
+
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin")
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "list_admin_user_ids",
+        create_autospec(access_tiers_mod.list_admin_user_ids, return_value=["pm-admin"]),
+    )
     current_day = [date(2026, 10, 22)]
     mock_today = create_autospec(
         health_mod.today_cache_date,

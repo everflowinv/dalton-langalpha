@@ -108,6 +108,25 @@ def _enable_team_mode(
         "DALTON_ALLOWED_EMAILS",
         f"{EMAIL_CALLER},{EMAIL_RICHARD},{EMAIL_CY},alice@everflow.ai,bob@everflow.ai",
     )
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id={
+            USER_CALLER: {"user_id": USER_CALLER, "email": EMAIL_CALLER},
+            USER_RICHARD: {"user_id": USER_RICHARD, "email": EMAIL_RICHARD},
+            USER_CY: {"user_id": USER_CY, "email": EMAIL_CY},
+            USER_EXTERNAL: {"user_id": USER_EXTERNAL, "email": EMAIL_EXTERNAL},
+        },
+        roles_by_id={
+            USER_CALLER: caller_tier,
+            USER_RICHARD: "admin",
+            USER_CY: "internal",
+            USER_EXTERNAL: "external",
+        },
+        holder_user_id=USER_RICHARD if supabase_auth else None,
+        member_emails={EMAIL_EXTERNAL},
+    )
 
     async def _tier(user_id: str | None) -> str:
         if user_id == USER_EXTERNAL:
@@ -1296,7 +1315,6 @@ async def test_identity_lookup_failure_or_fallback_default_allows_creation(
     import src.config.settings as app_settings
     from src.dalton import auth as dalton_auth
     import src.dalton.settings as dalton_settings_mod
-    from src.server.database import user as user_db
 
     monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
@@ -1335,16 +1353,29 @@ async def test_identity_lookup_failure_or_fallback_default_allows_creation(
         lambda **_kw: _ok_result([{"id": "c1", "confidence": "high", "reason": "match"}]),
     )
 
-    _real_get_user = user_db.get_user
+    import src.dalton.auth.roles as roles_mod
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS, wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            USER_CALLER: "internal",
+            USER_RICHARD: "internal",
+            USER_CY: "internal",
+            USER_EXTERNAL: "external",
+        },
+        patch_members_db=False,
+    )
+    _real_get_role = _ROSTER_ORIGINALS["get_user_role"]
 
     # Case 1: initial caller identity lookup fails -> proceeds and logs only exception class.
-    async def _fail_first(uid: str) -> dict[str, Any]:
+    async def _fail_first(uid: str, *, conn: Any = None) -> str | None:
         raise TimeoutError("secret-dsn-caller-host")
 
     monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(_real_get_user, side_effect=_fail_first),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_real_get_role, side_effect=_fail_first),
     )
     with caplog.at_level(logging.WARNING):
         res_first = await find_existing_company_workspace(USER_CALLER, "Anthropic")
@@ -1353,22 +1384,21 @@ async def test_identity_lookup_failure_or_fallback_default_allows_creation(
     assert "secret-dsn-caller-host" not in caplog.text
     assert "Anthropic" not in caplog.text
 
-    # Case 2: initial identity check succeeds, then get_user inside
-    # require_workspace_access -> get_user_tier times out and returns fallback
-    # 'external'; dedup treats it as lookup error (503) and proceeds.
+    # Case 2: initial identity check succeeds, then role lookup inside
+    # require_workspace_access fails; dedup treats it as lookup error (503) and proceeds.
     caplog.clear()
     call_count = {"n": 0}
 
-    async def _fail_second(uid: str) -> dict[str, Any]:
+    async def _fail_second(uid: str, *, conn: Any = None) -> str | None:
         call_count["n"] += 1
         if call_count["n"] == 1:
-            return {"user_id": uid, "email": EMAIL_CALLER}
+            return "internal"
         raise TimeoutError("secret-pool-timeout-second")
 
     monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(_real_get_user, side_effect=_fail_second),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_real_get_role, side_effect=_fail_second),
     )
     token = dalton_auth._verified_token_identity.set((USER_CALLER, EMAIL_CALLER))
     try:
@@ -1386,15 +1416,12 @@ async def test_identity_lookup_failure_or_fallback_default_allows_creation(
     assert "secret-pool-timeout-second" not in caplog.text
     assert "Anthropic" not in caplog.text
 
-    # Case 3: real external member (get_user returns non-allowlisted email) checks only own workspaces (0 here) without warning.
+    # Case 3: real external member (get_user_role returns 'external') checks only own workspaces (0 here) without warning.
     caplog.clear()
     monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(
-            _real_get_user,
-            return_value={"user_id": USER_EXTERNAL, "email": EMAIL_EXTERNAL},
-        ),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_real_get_role, return_value="external"),
     )
     with caplog.at_level(logging.WARNING):
         res_ext = await find_existing_company_workspace(USER_EXTERNAL, "Anthropic")

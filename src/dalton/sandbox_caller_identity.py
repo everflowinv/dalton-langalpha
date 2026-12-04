@@ -149,12 +149,15 @@ async def resolve_caller_tier(user_id: Any) -> str:
 
 
 async def resolve_caller_tier_from_config(config: Any) -> str:
-    """Resolve caller tier from a LangGraph ``RunnableConfig`` (cached or live)."""
+    """Resolve caller tier live (via 5s fenced cache) whenever ``user_id`` is present (§3.3)."""
     cfg = dict((config or {}).get("configurable") or {})
+    user_id = cfg.get("user_id")
+    if isinstance(user_id, str) and user_id.strip():
+        return await resolve_caller_tier(user_id)
     cached = cfg.get("caller_tier")
     if isinstance(cached, str) and cached.strip():
         return normalize_caller_tier(cached)
-    return await resolve_caller_tier(cfg.get("user_id"))
+    return "external"
 
 
 def sign_caller_token(

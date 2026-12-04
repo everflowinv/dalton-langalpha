@@ -660,7 +660,16 @@ async def test_personal_targets_use_the_binding_check(monkeypatch: pytest.Monkey
         enabled = True
 
     monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch4")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-batch4": "admin"},
+        holder_user_id="pm-batch4",
+        patch_members_db=False,
+    )
     monkeypatch.delenv("DALTON_DISCORD_BOT_TOKEN", raising=False)
     monkeypatch.setattr(
         dtn_db,

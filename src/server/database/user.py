@@ -22,7 +22,7 @@ from src.server.database.user_lock import lock_user_profile
 from src.server.models.onboarding import ACCOUNT_SETUP_KEY
 from src.server.models.profile_vocabulary import structured_preferences
 from src.server.utils.db import UpdateQueryBuilder
-from src.dalton.credentials import credential_user_id  # DALTON-HOOK(team-credentials): resolve shared team credential holder
+from src.dalton.credentials import try_resolve_credential_holder_id_async  # DALTON-HOOK(team-credentials): async non-throwing team credential holder resolution for profile reads
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,7 @@ async def create_user(
             # lands in the home office zone; the login flow's browser timezone
             # arrives non-empty and is kept as-is.
             timezone = (timezone or "").strip() or DEFAULT_USER_TIMEZONE
-            cred_user_id = credential_user_id(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder only
+            cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder (async, cold-start non-throwing)
             if cred_user_id != user_id:
                 await cur.execute("""
                     INSERT INTO users (
@@ -161,7 +161,11 @@ async def create_user(
             await maybe_seed_user_role_on_login(user_id=user_id, email=email, conn=conn)
 
             logger.info(f"[user_db] create_user user_id={user_id}")
-            return dict(result)
+            user_out = dict(result)
+            # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+            if cred_status_unavailable:
+                user_out["credential_status_unavailable"] = True
+            return user_out
 
 
 async def find_user_by_email(email: str) -> Optional[Dict[str, Any]]:
@@ -231,7 +235,7 @@ async def create_user_from_auth(
     # the conflict-update keeps reading the raw value, so a login never writes
     # the default over an existing row, not even one still holding NULL.
     timezone = (timezone or "").strip() or None
-    cred_user_id = credential_user_id(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder only
+    cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder (async, cold-start non-throwing)
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             # DALTON-HOOK(user-defaults): the user row and its seeded
@@ -328,7 +332,11 @@ async def create_user_from_auth(
                 await maybe_seed_user_role_on_login(user_id=user_id, email=email, conn=conn)
 
             logger.info(f"[user_db] create_user_from_auth user_id={user_id}")
-            return dict(result)
+            user_out = dict(result)
+            # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+            if cred_status_unavailable:
+                user_out["credential_status_unavailable"] = True
+            return user_out
 
 
 # DALTON-HOOK(colleague-dispatch): allow callers holding a transaction to reuse their connection
@@ -343,8 +351,8 @@ async def get_user(user_id: str, *, conn: Any = None) -> Optional[Dict[str, Any]
     Returns:
         User dict or None if not found
     """
-    # DALTON-HOOK(team-credentials): resolve credential status (has_api_key / has_oauth_token) from holder only
-    cred_user_id = credential_user_id(user_id)
+    # DALTON-HOOK(team-credentials): resolve credential status (has_api_key / has_oauth_token) from holder (async, cold-start non-throwing)
+    cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)
     async with get_db_connection(conn) as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             if cred_user_id != user_id:
@@ -375,7 +383,13 @@ async def get_user(user_id: str, *, conn: Any = None) -> Optional[Dict[str, Any]
                 """, (user_id,))
 
             result = await cur.fetchone()
-            return dict(result) if result else None
+            if not result:
+                return None
+            user_out = dict(result)
+            # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+            if cred_status_unavailable:
+                user_out["credential_status_unavailable"] = True
+            return user_out
 
 
 async def update_user(
@@ -427,7 +441,7 @@ async def update_user(
     if not builder.has_updates():
         return await get_user(user_id)
 
-    cred_user_id = credential_user_id(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder only
+    cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder (async, cold-start non-throwing)
     returning_columns = [
         "user_id", "email", "name", "avatar_url", "timezone", "locale",
         "onboarding_completed",
@@ -454,7 +468,12 @@ async def update_user(
             result = await cur.fetchone()
             if result:
                 logger.info(f"[user_db] update_user user_id={user_id}")
-            return dict(result) if result else None
+                user_out = dict(result)
+                # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+                if cred_status_unavailable:
+                    user_out["credential_status_unavailable"] = True
+                return user_out
+            return None
 
 
 async def upsert_user(
@@ -481,7 +500,7 @@ async def upsert_user(
     Returns:
         User dict (created or updated)
     """
-    cred_user_id = credential_user_id(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder only
+    cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)  # DALTON-HOOK(team-credentials): resolve credential status from holder (async, cold-start non-throwing)
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             if cred_user_id != user_id:
@@ -535,7 +554,11 @@ async def upsert_user(
 
             result = await cur.fetchone()
             logger.info(f"[user_db] upsert_user user_id={user_id}")
-            return dict(result)
+            user_out = dict(result)
+            # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+            if cred_status_unavailable:
+                user_out["credential_status_unavailable"] = True
+            return user_out
 
 
 # ==================== User Preferences Operations ====================
@@ -958,8 +981,8 @@ async def get_user_with_preferences(user_id: str) -> Optional[Dict[str, Any]]:
     Returns:
         Dict with 'user' and 'preferences' keys, or None if user not found
     """
-    # DALTON-HOOK(team-credentials): resolve credential status (has_api_key / has_oauth_token) from holder only
-    cred_user_id = credential_user_id(user_id)
+    # DALTON-HOOK(team-credentials): resolve credential status (has_api_key / has_oauth_token) from holder (async, cold-start non-throwing)
+    cred_user_id, cred_status_unavailable = await try_resolve_credential_holder_id_async(user_id)
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             if cred_user_id != user_id:
@@ -1018,6 +1041,9 @@ async def get_user_with_preferences(user_id: str) -> Optional[Dict[str, Any]]:
                 'updated_at': result['updated_at'],
                 'last_login_at': result['last_login_at'],
             }
+            # DALTON-HOOK(team-credentials): flag unavailable team credential status on cold-start failure
+            if cred_status_unavailable:
+                user['credential_status_unavailable'] = True
 
             preferences = None
             if result['user_preference_id']:

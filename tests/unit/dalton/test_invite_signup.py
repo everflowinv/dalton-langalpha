@@ -53,6 +53,24 @@ def _reset_caches_and_redis(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SUPABASE_SECRET_KEY", SECRET_KEY_VALUE)
     monkeypatch.setenv("DALTON_FRONTEND_URL", "https://dalton.example.com")
     monkeypatch.setenv("DALTON_INVITE_EMAIL_DOMAIN", "team.dalton.local")
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS, wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={PM_USER_ID: "admin"},
+        holder_user_id=PM_USER_ID,
+        patch_members_db=False,
+    )
+    monkeypatch.setattr(
+        members_db,
+        "list_local_role_member_emails",
+        create_autospec(_ROSTER_ORIGINALS["list_local_role_member_emails"], return_value=set()),
+    )
+    monkeypatch.setattr(
+        members_db,
+        "list_roster_pending_emails",
+        create_autospec(_ROSTER_ORIGINALS["list_roster_pending_emails"], return_value=set()),
+    )
 
     # Default healthy Redis counter for public endpoints unless a test overrides it.
     counts: dict[str, int] = {}
@@ -643,13 +661,22 @@ async def test_username_rules_and_all_conflict_sources(
     assert exc_conflict_email.value.status_code == 409
     assert "用户名已被占用" in str(exc_conflict_email.value.detail)
 
-    # 4c. `DALTON_ALLOWED_EMAILS` contains synthesized `{username}@{domain}` -> 409
+    # 4c. DB roster (`dalton_roster_pending` / `dalton_user_roles`) contains synthesized `{username}@{domain}` -> 409
     monkeypatch.setattr(
         members_db,
         "get_member_by_email",
         create_autospec(orig_by_email, return_value=None),
     )
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "env_taken@team.dalton.local")
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
+
+    monkeypatch.setattr(
+        members_db,
+        "list_roster_pending_emails",
+        create_autospec(
+            _ROSTER_ORIGINALS["list_roster_pending_emails"],
+            return_value={"env_taken@team.dalton.local"},
+        ),
+    )
     with pytest.raises(HTTPException) as exc_conflict_env:
         await dalton_router.redeem_invite_endpoint(
             body=InviteRedeemRequest(
@@ -1251,7 +1278,7 @@ async def test_positive_only_cache_across_workers_and_db_failure_rejects(
     )
     assert db_query_count == 2
 
-    # Member query failure -> fail-closed (returns False / rejects with 403)
+    # Member query failure -> fail-closed HTTP 503 (never treated as non-member / 403)
     invites_mod.invalidate_team_members_cache()
     monkeypatch.setattr(
         members_db,
@@ -1261,7 +1288,9 @@ async def test_positive_only_cache_across_workers_and_db_failure_rejects(
             side_effect=RuntimeError("database connection error"),
         ),
     )
-    assert await invites_mod.is_team_member("unknown@team.dalton.local") is False
+    with pytest.raises(HTTPException) as exc_member_503:
+        await invites_mod.is_team_member("unknown@team.dalton.local")
+    assert exc_member_503.value.status_code == 503
 
     users_by_id = {
         "u-db-err": {
@@ -1277,7 +1306,7 @@ async def test_positive_only_cache_across_workers_and_db_failure_rejects(
     )
     with pytest.raises(HTTPException) as exc_fail_closed:
         await dalton_sharing.require_team_reader("u-db-err")
-    assert exc_fail_closed.value.status_code == 403
+    assert exc_fail_closed.value.status_code == 503
 
 
 # ---------------------------------------------------------------------------
@@ -1422,6 +1451,19 @@ async def test_verify_dalton_token_and_list_team_workspaces_with_db_members(
         ),
     )
     monkeypatch.setattr(
+        members_db,
+        "get_member_by_email",
+        create_autospec(
+            members_db.get_member_by_email,
+            side_effect=lambda email, **kw: (
+                {"email": email.strip().lower()}
+                if str(email or "").strip().lower()
+                in {"invited.alice@team.dalton.local", "invited.bob@team.dalton.local"}
+                else None
+            ),
+        ),
+    )
+    monkeypatch.setattr(
         dalton_auth,
         "_ensure_dalton_auth_ready",
         create_autospec(dalton_auth._ensure_dalton_auth_ready, return_value=None),
@@ -1527,6 +1569,19 @@ async def test_p2_internal_employee_invites_own_list_revoke_and_sql_ownership(
         "internal.a@dalton.test,internal.b@dalton.test",
     )
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            PM_USER_ID: "admin",
+            internal_a: "internal",
+            internal_b: "internal",
+            external_u: "external",
+        },
+        holder_user_id=PM_USER_ID,
+        patch_members_db=False,
+    )
 
     users_by_id = {
         PM_USER_ID: {"user_id": PM_USER_ID, "email": "pm@dalton.test", "name": "PM"},
@@ -1761,6 +1816,17 @@ async def test_p2_internal_employee_active_invite_cap_20_locking_and_concurrency
     monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "internal.a@dalton.test")
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            PM_USER_ID: "admin",
+            internal_a: "internal",
+        },
+        holder_user_id=PM_USER_ID,
+        patch_members_db=False,
+    )
 
     users_by_id = {
         PM_USER_ID: {"user_id": PM_USER_ID, "email": "pm@dalton.test", "name": "PM"},
@@ -1972,6 +2038,17 @@ async def test_p2_internal_employee_invite_redeemed_user_tier_is_external(
     monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "internal.a@dalton.test")
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            PM_USER_ID: "admin",
+            internal_a: "internal",
+        },
+        holder_user_id=PM_USER_ID,
+        patch_members_db=False,
+    )
 
     users_by_id = {
         internal_a: {

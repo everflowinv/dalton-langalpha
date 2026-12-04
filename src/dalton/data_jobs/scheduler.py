@@ -13,7 +13,7 @@ from pathlib import Path
 import shutil
 import socket
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -96,9 +96,7 @@ from src.dalton.notify.dispatch import (
     mark_target_delivery,
 )
 from src.dalton.settings import (
-    get_configured_pm_user_ids,
     get_data_task_min_free_mem_mb,
-    is_dalton_local_auth_enabled,
     is_data_jobs_enabled,
 )
 from src.server.database.pool import (
@@ -153,6 +151,18 @@ class _TerminalRollback(Exception):
     """Internal control-flow exception to force transaction rollback when terminal UPDATE affects != 1 row."""
 
 
+class TaskSecretsUnavailableError(RuntimeError):
+    """Raised when required Vault secrets cannot be resolved before claiming/starting a data task."""
+
+    def __init__(
+        self,
+        reason: Literal["primary_admin_unavailable", "vault_query_failed"],
+        message: str,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass
 class ClaimedTaskRun:
     """Metadata for a run transitioned from ``queued`` to ``starting`` in ``claim_next_queued_run``."""
@@ -173,6 +183,7 @@ class ClaimedTaskRun:
     host_mode: str | None = None
     trigger_source: str = "cron"
     is_trial: bool = False
+    resolved_secrets: dict[str, str] | None = None
 
 
 def is_data_jobs_scheduler_enabled() -> bool:
@@ -240,21 +251,36 @@ async def check_scheduler_lock(lock_conn: Any) -> None:
 
 
 async def resolve_task_vault_secrets(secret_names: Sequence[str]) -> dict[str, str]:
-    """Fetch decrypted Vault secrets for ``secret_names`` from the primary PM admin."""
+    """Fetch decrypted Vault secrets for ``secret_names`` from the primary administrator.
+
+    Raises :class:`TaskSecretsUnavailableError` distinguishing:
+    - ``reason="primary_admin_unavailable"`` when ``get_primary_admin_user_id_strict`` fails or returns ``None``
+    - ``reason="vault_query_failed"`` when decrypting/querying ``user_vault_secrets`` fails.
+    """
     names = [str(s).strip() for s in secret_names if str(s).strip()]
     if not names:
         return {}
-    if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import get_primary_admin_user_id
+    from src.dalton.access_tiers import get_primary_admin_user_id_strict
 
-        pm_user_id = str((await get_primary_admin_user_id()) or "").strip()
-    else:
-        pm_ids = get_configured_pm_user_ids()
-        pm_user_id = str(pm_ids[0]).strip() if pm_ids else ""
+    try:
+        pm_user_id = str((await get_primary_admin_user_id_strict()) or "").strip()
+    except Exception as exc:
+        raise TaskSecretsUnavailableError(
+            "primary_admin_unavailable",
+            f"Primary administrator lookup failed for Vault secret fetch ({type(exc).__name__})",
+        ) from exc
     if not pm_user_id:
-        logger.warning("No primary administrator configured; skipping Vault secret fetch for %s", names)
-        return {}
-    return await get_user_secrets_decrypted(pm_user_id, names=names)
+        raise TaskSecretsUnavailableError(
+            "primary_admin_unavailable",
+            "No primary administrator configured for Vault secret fetch",
+        )
+    try:
+        return await get_user_secrets_decrypted(pm_user_id, names=names)
+    except Exception as exc:
+        raise TaskSecretsUnavailableError(
+            "vault_query_failed",
+            f"Vault secret decryption/query failed ({type(exc).__name__})",
+        ) from exc
 
 
 def read_host_available_memory_mb(meminfo_path: Path | str = "/proc/meminfo") -> int:
@@ -899,6 +925,48 @@ async def claim_next_queued_run(
                         )
                 return None
 
+        # Pre-claim required Vault secrets verification (unified for BOTH container and host tasks,
+        # BEFORE slot claim and queued -> starting transition, §3.2 #3).
+        raw_cand_secrets = cand.get("required_secrets") or []
+        if isinstance(raw_cand_secrets, str):
+            raw_cand_secrets = json.loads(raw_cand_secrets)
+        declared_cand_secrets = [
+            str(s).strip() for s in raw_cand_secrets if str(s).strip()
+        ]
+        prefetched_secrets: dict[str, str] | None = None
+        if declared_cand_secrets:
+            try:
+                resolved_cand_secrets = await resolve_task_vault_secrets(declared_cand_secrets)
+            except TaskSecretsUnavailableError as exc:
+                logger.warning(
+                    "Deferring claim for data task %s (run_id=%s, runner=%s): "
+                    "vault_secrets_unavailable reason=%s",
+                    job_key,
+                    run_id,
+                    runner,
+                    exc.reason,
+                )
+                continue
+            missing_cand_secrets = [
+                name
+                for name in declared_cand_secrets
+                if not str((resolved_cand_secrets or {}).get(name) or "")
+            ]
+            if missing_cand_secrets:
+                logger.warning(
+                    "Data task %s (run_id=%s, runner=%s) missing declared Vault secret(s) %s; "
+                    "continuing claim with available subset",
+                    job_key,
+                    run_id,
+                    runner,
+                    ",".join(missing_cand_secrets),
+                )
+            prefetched_secrets = {
+                name: str(resolved_cand_secrets[name])
+                for name in declared_cand_secrets
+                if str((resolved_cand_secrets or {}).get(name) or "")
+            }
+
         # Single-transaction atomic claim: lock task def FOR SHARE, update slot, and update run (§3.2.3).
         # 不变式：认领事务通过 FOR SHARE 锁定任务定义行，且试跑进行中禁止开启任务，保证试跑从入队到终态 enabled 恒为 FALSE。
         claimed_generation: int | None = None
@@ -1087,6 +1155,7 @@ async def claim_next_queued_run(
             host_mode=host_mode,
             trigger_source=trigger_source,
             is_trial=is_trial,
+            resolved_secrets=prefetched_secrets,
         )
 
     return None
@@ -1117,7 +1186,7 @@ async def start_claimed_container_run(
        without any Docker call).
     """
     paths = path_map or build_path_map()
-    effective_secrets = decrypted_secrets
+    effective_secrets = decrypted_secrets if decrypted_secrets is not None else claimed.resolved_secrets
     if effective_secrets is None and claimed.required_secrets:
         effective_secrets = await resolve_task_vault_secrets(claimed.required_secrets)
     write_run_secrets_dir(claimed.run_id, effective_secrets, path_map=paths)
@@ -3951,13 +4020,17 @@ async def execute_claimed_host_run(
         slot_dt = slot_dt.replace(tzinfo=timezone.utc)
     scheduled_slot_iso = slot_dt.astimezone(timezone.utc).isoformat()
 
-    # DALTON-HOOK(host-job-secrets): resolve Vault secrets from primary PM admin for host runs
+    # DALTON-HOOK(host-job-secrets): resolve Vault secrets from primary admin for host runs
     host_secrets: dict[str, str] = {}
     declared_secret_names = [
         str(s).strip() for s in (claimed.required_secrets or ()) if str(s).strip()
     ]
     if declared_secret_names:
-        resolved = await resolve_task_vault_secrets(declared_secret_names)
+        resolved = (
+            dict(claimed.resolved_secrets)
+            if claimed.resolved_secrets is not None
+            else await resolve_task_vault_secrets(declared_secret_names)
+        )
         missing_secrets = [
             name for name in declared_secret_names if not str(resolved.get(name) or "")
         ]
@@ -4981,13 +5054,9 @@ async def dispatch_data_task_run_notification(
     )
     data_key = str(automation["automation_id"])
 
-    if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import get_primary_admin_user_id
+    from src.dalton.access_tiers import get_primary_admin_user_id
 
-        pm_user_id = str((await get_primary_admin_user_id()) or "").strip()
-    else:
-        pm_ids = get_configured_pm_user_ids()
-        pm_user_id = str(pm_ids[0]).strip() if pm_ids else ""
+    pm_user_id = str((await get_primary_admin_user_id()) or "").strip()
 
     await check_scheduler_lock(lock_conn)
     allowed, skip_reason, targets = await evaluate_eligibility_fn(

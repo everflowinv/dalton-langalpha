@@ -98,6 +98,24 @@ def _enable_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setattr(app_settings, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id=USERS_BY_ID,
+        roles_by_id={
+            "u-richard": "internal",
+            "u-chao": "internal",
+            "u-rex": "internal",
+            "u-mark": "internal",
+        },
+        pending_emails={
+            "richard.lu@dalton.test",
+            "chao.yu@dalton.test",
+            "rex.yuan@dalton.test",
+            "mark.xie@dalton.test",
+        },
+    )
 
     async def _fake_get_user(uid: str) -> dict[str, Any] | None:
         return USERS_BY_ID.get(uid)
@@ -131,6 +149,24 @@ def _disable_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id=USERS_BY_ID,
+        roles_by_id={
+            "u-richard": "internal",
+            "u-chao": "internal",
+            "u-rex": "internal",
+            "u-mark": "internal",
+        },
+        pending_emails={
+            "richard.lu@dalton.test",
+            "chao.yu@dalton.test",
+            "rex.yuan@dalton.test",
+            "mark.xie@dalton.test",
+        },
+    )
 
 
 # Captured at import, before any fixture patches the module: the spec source
@@ -2946,27 +2982,17 @@ class TestAccessTierInternalGate:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.dalton import access_tiers as tiers_mod
-        from src.server.database import user as user_db
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
 
-        # Exercise Supabase multi-user roster checks (single-user OSS mode treats the sole local
-        # user as 'admin' per external-member-permissions Decision 8).
         monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-        monkeypatch.setattr(
-            tiers_mod, "get_dalton_allowed_emails", lambda: frozenset({"internal@firm.com"})
-        )
-        monkeypatch.setattr(tiers_mod, "is_invite_pm", lambda uid: False)
-        monkeypatch.setattr(tiers_mod, "is_company_system_user", lambda uid: False)
-
-        async def _fake_get_user(uid: str) -> dict[str, Any] | None:
-            if uid == "u-external":
-                return {"user_id": uid, "email": "ext@guest.com"}
-            return {"user_id": uid, "email": "internal@firm.com"}
-
-        monkeypatch.setattr(
-            user_db,
-            "get_user",
-            create_autospec(user_db.get_user, side_effect=_fake_get_user),
+        wire_db_roster_doubles(
+            monkeypatch,
+            users_by_id={
+                "u-external": {"user_id": "u-external", "email": "ext@guest.com"},
+                "u-internal": {"user_id": "u-internal", "email": "internal@firm.com"},
+            },
+            roles_by_id={"u-external": "external", "u-internal": "internal"},
         )
 
         assert await tiers_mod.is_internal_or_admin("u-external") is False
