@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.dalton.budget.service import (
@@ -41,6 +42,7 @@ from src.dalton.services.provider_status import (
     get_providers_status,
     probe_provider,
 )
+from src.dalton.deployment_credentials.auth import AdminSessionUserId
 from src.dalton.settings import get_dalton_settings, is_dalton_enabled
 from src.server.dependencies.principal import CurrentPrincipal
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
@@ -3698,6 +3700,168 @@ async def dalton_notify_test_endpoint(
     from src.dalton.notify.dispatch import send_dalton_notify_test
 
     return await send_dalton_notify_test(user_id, body.target)
+
+
+_OPS_NOTIFY_NO_STORE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+
+class OpsNotifyTargetsUpdateRequest(BaseModel):
+    """Payload for ``PUT /api/v1/dalton/ops-notify-targets``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = None
+    targets: list[str]
+
+
+class OpsNotifyTargetTestRequest(BaseModel):
+    """Payload for ``POST /api/v1/dalton/ops-notify-targets/test``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str = Field(..., min_length=1, max_length=320)
+
+
+def _ops_notify_error_response(exc: Exception) -> JSONResponse | None:
+    from src.dalton.deployment_credentials.store import (
+        DeploymentSettingConflictError,
+        DeploymentSettingEncryptionUnavailableError,
+        DeploymentSettingValidationError,
+    )
+
+    if isinstance(exc, DeploymentSettingValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"code": "validation_error", "errors": exc.errors},
+            headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+        )
+    if isinstance(exc, DeploymentSettingConflictError):
+        payload: dict[str, Any] = {"code": exc.code}
+        if exc.setting_name is not None:
+            payload["setting_name"] = exc.setting_name
+        if exc.current_revision is not None:
+            payload["current_revision"] = exc.current_revision
+        return JSONResponse(
+            status_code=409,
+            content=payload,
+            headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+        )
+    if isinstance(exc, DeploymentSettingEncryptionUnavailableError):
+        return JSONResponse(
+            status_code=503,
+            content={"code": exc.code},
+            headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+        )
+    return None
+
+
+@router.get(
+    "/ops-notify-targets",
+    dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],
+)
+@handle_api_exceptions("get ops notify targets", logger)
+async def get_ops_notify_targets_endpoint(
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Return global ops notify targets, revision, and registered chat/DM candidates."""
+    _require_dalton_enabled()
+    require_capability(CapabilityId.CHANNEL_GATEWAY)
+    from src.dalton.ops_notify_targets import (
+        MAX_OPS_NOTIFY_TARGETS,
+        list_ops_notify_target_candidates,
+        read_ops_notify_targets,
+    )
+    from src.server.database.encryption import encryption_configured
+
+    snapshot = await read_ops_notify_targets()
+    candidates = await list_ops_notify_target_candidates(user_id)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": snapshot.revision,
+            "configured": snapshot.configured,
+            "targets": list(snapshot.targets),
+            "updated_at": snapshot.updated_at.isoformat() if snapshot.updated_at else None,
+            "encryption_configured": encryption_configured(),
+            "max_targets": MAX_OPS_NOTIFY_TARGETS,
+            "candidates": candidates,
+        },
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
+
+
+@router.put(
+    "/ops-notify-targets",
+    dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],
+)
+@handle_api_exceptions("update ops notify targets", logger)
+async def put_ops_notify_targets_endpoint(
+    request: Request,
+    body: OpsNotifyTargetsUpdateRequest,
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Atomically save or clear global ops notify targets with optimistic locking."""
+    _require_dalton_enabled()
+    require_capability(CapabilityId.CHANNEL_GATEWAY)
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.ops_notify_targets import write_ops_notify_targets
+
+    try:
+        result = await write_ops_notify_targets(
+            body.targets,
+            expected_revision=body.expected_revision,
+            actor_user_id=user_id,
+            client_ip=extract_client_ip(request),
+        )
+    except Exception as exc:
+        err_resp = _ops_notify_error_response(exc)
+        if err_resp is not None:
+            return err_resp
+        raise
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": result.revision,
+            "changed": result.changed,
+            "configured": result.configured,
+            "targets": list(result.targets),
+        },
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
+
+
+@router.post(
+    "/ops-notify-targets/test",
+    dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],
+)
+@handle_api_exceptions("test ops notify target", logger)
+async def test_ops_notify_target_endpoint(
+    body: OpsNotifyTargetTestRequest,
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Send a plain-text test ops notification to one target via the channel gateway."""
+    _ = user_id
+    _require_dalton_enabled()
+    require_capability(CapabilityId.CHANNEL_GATEWAY)
+    from src.dalton.ops_notify_targets import send_ops_notify_target_test
+
+    try:
+        res = await send_ops_notify_target_test(body.target)
+    except Exception as exc:
+        err_resp = _ops_notify_error_response(exc)
+        if err_resp is not None:
+            return err_resp
+        raise
+
+    return JSONResponse(
+        status_code=200,
+        content=res,
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
 
 
 @router.get("/admin/diagnostics/redis")

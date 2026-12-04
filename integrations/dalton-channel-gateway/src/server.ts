@@ -16,7 +16,15 @@ import {
 import type { GatewayConfig } from "./config.js";
 import { AutomationNotificationService } from "./automation-notifications.js";
 import { DataTaskNotificationService } from "./data-task-notifications.js";
-import { handleOpsAlert } from "./ops-alerts.js";
+import {
+  createBackendOpsAlertTargetsFetcher,
+  handleOpsAlert,
+  handleOpsAlertTest,
+  OPS_ALERT_TARGETS_REFRESH_INTERVAL_MS,
+  type OpsAlertSender,
+  OpsAlertTargetResolver,
+  type OpsAlertTargetsFetcher,
+} from "./ops-alerts.js";
 import { DeliveryService } from "./delivery-service.js";
 import {
   GatewayLeaseManager,
@@ -192,6 +200,93 @@ export function sanitizePublicWeixinQrResponse(
   return out;
 }
 
+export function createOpsAlertSender(options: {
+  adapters: ReadonlyMap<ChannelPlatform, ChannelAdapter>;
+  backend: BackendClient;
+}): OpsAlertSender {
+  const { adapters, backend } = options;
+  return async (
+    targetAddress: string,
+    text: string,
+  ): Promise<{ messageId: string }> => {
+    if (
+      targetAddress.startsWith("feishu:chat:") ||
+      targetAddress.startsWith("feishu:user:")
+    ) {
+      const feishuAdapter = adapters.get("feishu");
+      if (typeof feishuAdapter?.sendPlainText !== "function") {
+        throw new Error("Feishu adapter is not configured for ops alerts.");
+      }
+      return feishuAdapter.sendPlainText({ targetAddress, text });
+    }
+    if (targetAddress.startsWith("discord:channel:")) {
+      const discordAdapter = adapters.get("discord");
+      if (!discordAdapter) {
+        throw new Error("Discord adapter is not configured for ops alerts.");
+      }
+      const channelId = targetAddress.slice("discord:channel:".length);
+      const sent = await discordAdapter.sendTextChunk({
+        targetAddress: `discord:${channelId}`,
+        text,
+        chunkIndex: 0,
+        totalChunks: 1,
+      });
+      return { messageId: sent.messageId };
+    }
+    if (targetAddress.startsWith("discord:user:")) {
+      const discordAdapter = adapters.get("discord");
+      if (!discordAdapter) {
+        throw new Error("Discord adapter is not configured for ops alerts.");
+      }
+      const userId = targetAddress.slice("discord:user:".length);
+      const sent = await discordAdapter.sendTextChunk({
+        targetAddress: "discord:@me",
+        recipientPlatformUserId: userId,
+        text,
+        chunkIndex: 0,
+        totalChunks: 1,
+      });
+      return { messageId: sent.messageId };
+    }
+    if (targetAddress.startsWith("weixin:user:")) {
+      const weixinAdapter = adapters.get("weixin");
+      if (!weixinAdapter) {
+        throw new Error("Weixin adapter is not configured for ops alerts.");
+      }
+      const ilinkUserId = targetAddress.slice("weixin:user:".length);
+      const reconcile = await backend.reconcileWeixinAccounts(undefined);
+      const matched = reconcile.enabled
+        ? reconcile.accounts.find(
+            (acc) =>
+              acc.status === "active" &&
+              acc.ilink_user_id === ilinkUserId,
+          )
+        : undefined;
+      if (!matched) {
+        throw new Error("No active Weixin account found for ops alert recipient.");
+      }
+      const detail = await backend.getWeixinAccountDetail(matched.account_id, {
+        recipient_platform_user_id: ilinkUserId,
+      });
+      const contextToken = detail.weixin_context_token?.trim() ?? "";
+      if (!contextToken) {
+        throw new Error("Missing active Weixin context_token for ops alert recipient.");
+      }
+      const sent = await weixinAdapter.sendTextChunk({
+        targetAddress: "weixin:@me",
+        recipientPlatformUserId: ilinkUserId,
+        text,
+        chunkIndex: 0,
+        totalChunks: 1,
+        weixinAccountId: matched.account_id,
+        weixinContextToken: contextToken,
+      });
+      return { messageId: sent.messageId };
+    }
+    throw new Error(`Unsupported ops alert target prefix: ${targetAddress}`);
+  };
+}
+
 export function createGatewayApp(options: {
   config: GatewayConfig;
   backend: BackendClient;
@@ -208,6 +303,9 @@ export function createGatewayApp(options: {
   preflightRetryMaxElapsedMs?: number;
   claim503MaxAttempts?: number;
   pendingFinalizeFlushIntervalMs?: number;
+  opsAlertTargetsFetcher?: OpsAlertTargetsFetcher;
+  opsAlertTargetsCachePath?: string;
+  opsAlertTargetsRefreshIntervalMs?: number;
   onLeaseLost?: (reason: string, error?: unknown) => void;
 }): GatewayApp {
   const { config, backend, adapters } = options;
@@ -255,12 +353,41 @@ export function createGatewayApp(options: {
     backend,
     dataTaskNotifications,
   );
-  const feishuAdapter = adapters.get("feishu");
-  const sendOpsPlainText =
-    typeof feishuAdapter?.sendPlainText === "function"
-      ? (targetAddress: string, text: string) =>
-          feishuAdapter.sendPlainText!({ targetAddress, text })
-      : undefined;
+  const sendOpsPlainText = createOpsAlertSender({ adapters, backend });
+  const opsAlertTargetsFetcher =
+    options.opsAlertTargetsFetcher ??
+    (config.backendUrl && config.serviceToken
+      ? createBackendOpsAlertTargetsFetcher({
+          backendUrl: config.backendUrl,
+          serviceToken: config.serviceToken,
+        })
+      : undefined);
+  const opsAlertTargetResolver = new OpsAlertTargetResolver({
+    configPath: config.opsAlertsFile,
+    cachePath: options.opsAlertTargetsCachePath,
+    fetcher: opsAlertTargetsFetcher,
+    nowFn: options.nowFn,
+  });
+  const opsAlertRefreshIntervalMs =
+    options.opsAlertTargetsRefreshIntervalMs ??
+    OPS_ALERT_TARGETS_REFRESH_INTERVAL_MS;
+  let opsAlertRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  const stopOpsAlertRefreshTimer = (): void => {
+    if (opsAlertRefreshTimer !== null) {
+      clearInterval(opsAlertRefreshTimer);
+      opsAlertRefreshTimer = null;
+    }
+  };
+  const startOpsAlertRefreshTimer = (): void => {
+    stopOpsAlertRefreshTimer();
+    if (!opsAlertTargetsFetcher || opsAlertRefreshIntervalMs <= 0) {
+      return;
+    }
+    opsAlertRefreshTimer = setInterval(() => {
+      void opsAlertTargetResolver.refresh();
+    }, opsAlertRefreshIntervalMs);
+    opsAlertRefreshTimer.unref?.();
+  };
   const agentRoutes = new AgentRoutesHandler({
     backend,
     adapters,
@@ -292,6 +419,7 @@ export function createGatewayApp(options: {
     // attachment uploads, in-delivery retry waits, and long-polling loops BEFORE waiting on
     // any async teardown, and prevent any post-lease-loss I-7 settlement.
     leaseReady = false;
+    stopOpsAlertRefreshTimer();
     agentRoutes.dispose();
     deliveryService.abortOnLeaseLost();
     dataTaskNotifications.abortOnLeaseLost();
@@ -410,6 +538,27 @@ export function createGatewayApp(options: {
           body,
           remoteAddress: req.socket.remoteAddress,
           configPath: config.opsAlertsFile,
+          sendPlainText: sendOpsPlainText,
+          targetResolver: opsAlertTargetResolver,
+        });
+        sendJson(res, result.status, result.data);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/internal/ops-alerts/test") {
+        let body: unknown;
+        try {
+          body = await readJsonBody<unknown>(req);
+        } catch {
+          sendJson(res, 400, {
+            ok: false,
+            code: "invalid_json",
+            message: "Malformed JSON request body.",
+          });
+          return;
+        }
+        const result = await handleOpsAlertTest({
+          body,
           sendPlainText: sendOpsPlainText,
         });
         sendJson(res, result.status, result.data);
@@ -855,7 +1004,9 @@ export function createGatewayApp(options: {
           // Dispatch long-running recovery streams/tasks in background after HTTP listen & adapters are ready.
           orchestrator.dispatchStartupRecoverySnapshot(startupRecoverySnapshot);
         }
+        void opsAlertTargetResolver.warmup();
       }
+      startOpsAlertRefreshTimer();
       agentRoutes.startPendingFinalizationSweeper();
       const addr = server.address() as AddressInfo;
       return { host: addr.address, port: addr.port };
@@ -863,6 +1014,7 @@ export function createGatewayApp(options: {
     async stop(): Promise<void> {
       stopInProgress = true;
       leaseReady = false;
+      stopOpsAlertRefreshTimer();
       agentRoutes.dispose();
       deliveryService.setStartupBlocked(true);
       dataTaskNotifications.setStartupBlocked(true);

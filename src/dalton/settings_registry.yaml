@@ -2094,3 +2094,14 @@ settings:
       - PUT /api/v1/dalton/deployment-settings/research-sources
     route_fields:
       - overrides
+
+  - key: deployment_settings.DALTON_OPS_NOTIFY_TARGETS
+    stored_in: deployment_settings（name = 'DALTON_OPS_NOTIFY_TARGETS'，pgcrypto 加密，复用 dalton_deployment_settings_audit 审计）
+    web_entry: 设置 → 团队管理 → 团队渠道与运维（/settings?tab=teamChannels#dalton-ops-notify-targets）→ 运维通知接收位置
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+    capability: channel_gateway
+    routes:
+      - PUT /api/v1/dalton/ops-notify-targets
+    route_fields:
+      - targets

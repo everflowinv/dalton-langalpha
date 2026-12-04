@@ -150,6 +150,7 @@ NO_USER_CREDENTIAL = {
     ("POST", "/api/v1/dalton/monitors/internal/data-jobs/{job_key}/publish"),
     # DALTON-HOOK(dalton-notify): internal service-to-service routes guarded by X-Service-Token.
     ("GET", "/api/v1/dalton/channels/internal/automation-runs/finishing"),
+    ("GET", "/api/v1/dalton/channels/internal/ops-alert-targets"),  # DALTON-HOOK(dalton-notify): gateway service-token read of ops alert destinations
     ("GET", "/api/v1/dalton/channels/internal/data-task-notifications/runs/{run_id}/artifacts/{artifact_id}"),
     ("GET", "/api/v1/dalton/channels/internal/recover"),
     ("GET", "/api/v1/dalton/channels/internal/state"),

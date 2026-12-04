@@ -31,6 +31,7 @@ from scripts.dalton.monitor_feeds.common import (
     ASHARE_REQUIRED_PUBLISH_SOURCES,
     CN_TZ,
     CalendarLookupError,
+    SourceStatus,
     SourceStatusStore,
     atomic_write_json,
     is_trading_day,
@@ -86,10 +87,9 @@ ETF_GROUPS = (
 )
 ETF_DIRECTIONS = tuple((cat, direction) for cat, direction, _ in ETF_GROUPS)
 
-ETF_PAGE_SIZE = 100
-# Full ETF and stock scans are ~70 Eastmoney requests; at the original 30s/120s
-# cadence (plus the old OpenClaw terminal) the host throttled this IP to 502s
-# (2026-11-17). Breadth and indices still refresh every minute.
+# Full ETF and stock scans use batched Eastmoney ulist.np requests; fetch
+# single-threaded with ~1s pause between batches, retry push2delay, and fall
+# back to push2 on the last attempt.
 ETF_SCAN_TTL_TRADING = 120
 ETF_SCAN_TTL_CLOSED = 300
 ETF_REPRESENTATIVES = 3
@@ -100,45 +100,45 @@ ETF_LEADER_MIN_TURNOVER_YI = 0.30
 ETF_LEADER_MIN_FLOW_YI = 0.10
 RADAR_ALERT_SCORE = 60
 OFFICIAL_SHARE_TTL = 30 * 60
-STOCK_PAGE_SIZE = 100
-# Eastmoney's clist endpoint answers 502 for a large share of pages under six
-# concurrent requests (measured 2026-11-17: 9/14 pages at 6 workers, 14/14 at
-# 2). Fetch with two workers, back off between attempts, and try the second
-# host on the last attempt before a page counts as missing.
-EASTMONEY_PAGE_WORKERS = 2
 EASTMONEY_HOSTS = ("push2delay.eastmoney.com", "push2.eastmoney.com")
 EASTMONEY_PAGE_ATTEMPTS = 3
+EASTMONEY_ULIST_BATCH_SIZE = 500
+EASTMONEY_BATCH_SLEEP_SEC = 1.0
+EASTMONEY_REQUEST_TIMEOUT = 10.0
+EASTMONEY_BATCH_MIN_COVERAGE_NUM = 4
+EASTMONEY_BATCH_MIN_COVERAGE_DEN = 5
+SINA_ETF_LIST_PAGE_SIZE = 500
+SINA_ETF_LIST_REFERER = "https://vip.stock.finance.sina.com.cn/"
 
 
-def _fetch_page_with_retry(fetch, validate, page: int) -> tuple[list[dict[str, Any]], str | None]:
+def _fetch_eastmoney_with_retry(
+    fetch: Callable[[str], Any],
+    validate: Callable[[Any], tuple[Any, str | None]],
+) -> tuple[Any, str | None]:
     last_err: str | None = None
     for attempt in range(EASTMONEY_PAGE_ATTEMPTS):
         host = EASTMONEY_HOSTS[-1] if attempt == EASTMONEY_PAGE_ATTEMPTS - 1 else EASTMONEY_HOSTS[0]
         try:
-            pdiff, _, perr = validate(fetch(host), page=page)
-            if not perr:
-                return pdiff, None
-            last_err = perr
-        except Exception as exc:  # network errors become a missing page, never a silent gap
-            last_err = str(exc)
-        time.sleep(1.0 * (attempt + 1))
-    return [], last_err
-
-
-def _fetch_first_page_with_retry(fetch, validate) -> tuple[list[dict[str, Any]], int, str | None]:
-    """Page 1 carries the total, so it gets the same paced retries as the rest."""
-    last_err: str | None = None
-    for attempt in range(EASTMONEY_PAGE_ATTEMPTS):
-        host = EASTMONEY_HOSTS[-1] if attempt == EASTMONEY_PAGE_ATTEMPTS - 1 else EASTMONEY_HOSTS[0]
-        try:
-            pdiff, total, perr = validate(fetch(host), page=1)
-            if not perr:
-                return pdiff, total, None
-            last_err = perr
+            result, err = validate(fetch(host))
+            if not err:
+                return result, None
+            last_err = err
         except Exception as exc:
             last_err = str(exc)
-        time.sleep(1.0 * (attempt + 1))
-    return [], 0, last_err
+        if attempt < EASTMONEY_PAGE_ATTEMPTS - 1:
+            time.sleep(1.0 * (attempt + 1))
+    return None, last_err
+
+
+def _stock_secid(code: str) -> str | None:
+    c = str(code or "").strip()
+    if len(c) != 6 or not c.isdigit():
+        return None
+    if c.startswith("6"):
+        return f"1.{c}"
+    if c.startswith(("0", "3", "8", "9")):
+        return f"0.{c}"
+    return None
 STOCK_SCAN_TTL_TRADING = 300
 STOCK_SCAN_TTL_CLOSED = 600
 HISTORY_TTL = 15 * 60
@@ -555,96 +555,173 @@ class AShareCollector:
         except Exception as exc:
             return [], {}, f"指数行情拉取失败: {exc}"
 
-    def fetch_breadth(self) -> tuple[dict[str, Any] | None, str | None]:
-        try:
-            j = self._get_json(
-                "https://push2.eastmoney.com/api/qt/ulist.np/get"
-                "?fields=f104,f105,f106&secids=1.000001,0.399001,0.899050",
-                timeout=10,
-            )
-            data = j.get("data") if isinstance(j, dict) else None
-            diff = data.get("diff") if isinstance(data, dict) else None
-            if not isinstance(diff, list) or not diff:
-                return None, "涨跌家数接口返回空"
-            if len(diff) != 3:
-                return None, f"涨跌家数返回市场数不足（仅 {len(diff)}/3 个市场）"
-            up = 0
-            down = 0
-            flat = 0
-            seen_markets: set[str] = set()
-            for item in diff:
-                if not isinstance(item, dict):
-                    return None, "涨跌家数记录格式无效"
-                mkt = item.get("f12")
-                if mkt is not None:
-                    mkt_key = str(mkt).strip()
-                    if not mkt_key or mkt_key in seen_markets:
-                        return None, f"涨跌家数存在重复或无效市场代码: {mkt!r}"
-                    seen_markets.add(mkt_key)
-                vals: list[int] = []
-                for field in ("f104", "f105", "f106"):
-                    raw_val = item.get(field)
-                    if raw_val is None or isinstance(raw_val, bool):
-                        return None, f"涨跌家数缺少字段 {field}"
-                    if isinstance(raw_val, float) and (not math.isfinite(raw_val) or not raw_val.is_integer()):
-                        return None, f"涨跌家数数值无效 {field}={raw_val!r}"
-                    val = int(raw_val)
-                    if val < 0:
-                        return None, f"涨跌家数出现负值 {field}={val}"
-                    vals.append(val)
-                up += vals[0]
-                down += vals[1]
-                flat += vals[2]
-            if up + down + flat <= 0:
-                return None, "涨跌家数合计为 0"
-            ratio = round(up / down, 2) if down else 0.0
-            return {"up": up, "down": down, "flat": flat, "ratio": ratio}, None
-        except Exception as exc:
-            return None, f"涨跌家数拉取失败: {exc}"
+    @staticmethod
+    def _parse_breadth_payload(j: Any) -> tuple[dict[str, Any] | None, str | None]:
+        data = j.get("data") if isinstance(j, dict) else None
+        diff = data.get("diff") if isinstance(data, dict) else None
+        if not isinstance(diff, list) or not diff:
+            return None, "涨跌家数接口返回空"
+        if len(diff) != 3:
+            return None, f"涨跌家数返回市场数不足（仅 {len(diff)}/3 个市场）"
+        up = 0
+        down = 0
+        flat = 0
+        seen_markets: set[str] = set()
+        for item in diff:
+            if not isinstance(item, dict):
+                return None, "涨跌家数记录格式无效"
+            mkt = item.get("f12")
+            if mkt is not None:
+                mkt_key = str(mkt).strip()
+                if not mkt_key or mkt_key in seen_markets:
+                    return None, f"涨跌家数存在重复或无效市场代码: {mkt!r}"
+                seen_markets.add(mkt_key)
+            vals: list[int] = []
+            for field in ("f104", "f105", "f106"):
+                raw_val = item.get(field)
+                if raw_val is None or isinstance(raw_val, bool):
+                    return None, f"涨跌家数缺少字段 {field}"
+                if isinstance(raw_val, float) and (not math.isfinite(raw_val) or not raw_val.is_integer()):
+                    return None, f"涨跌家数数值无效 {field}={raw_val!r}"
+                val = int(raw_val)
+                if val < 0:
+                    return None, f"涨跌家数出现负值 {field}={val}"
+                vals.append(val)
+            up += vals[0]
+            down += vals[1]
+            flat += vals[2]
+        if up + down + flat <= 0:
+            return None, "涨跌家数合计为 0"
+        ratio = round(up / down, 2) if down else 0.0
+        return {"up": up, "down": down, "flat": flat, "ratio": ratio}, None
 
-    def _fetch_etf_page(self, page: int, host: str = EASTMONEY_HOSTS[0]) -> dict[str, Any]:
+    def fetch_breadth(self) -> tuple[dict[str, Any] | None, str | None]:
+        result, err = _fetch_eastmoney_with_retry(
+            lambda host: self._get_json(
+                f"https://{host}/api/qt/ulist.np/get"
+                "?fields=f104,f105,f106&secids=1.000001,0.399001,0.899050",
+                timeout=EASTMONEY_REQUEST_TIMEOUT,
+            ),
+            self._parse_breadth_payload,
+        )
+        if err:
+            msg = err if err.startswith("涨跌家数") else f"涨跌家数拉取失败: {err}"
+            return None, msg
+        return result, None
+
+    def _fetch_ulist_batch(
+        self,
+        secids: list[str],
+        *,
+        fields: str,
+        host: str = EASTMONEY_HOSTS[0],
+        timeout: float = EASTMONEY_REQUEST_TIMEOUT,
+    ) -> dict[str, Any]:
         params = urllib.parse.urlencode(
             {
-                "pn": page,
-                "pz": ETF_PAGE_SIZE,
-                "po": 1,
-                "np": 1,
                 "fltt": 2,
                 "invt": 2,
-                "fid": "f6",
-                "fs": "b:MK0021",
-                "fields": "f2,f3,f6,f12,f13,f14,f20,f62,f184",
-            }
+                "fields": fields,
+                "secids": ",".join(secids),
+            },
+            safe=",",
         )
         return self._get_json(
-            f"https://{host}/api/qt/clist/get?" + params,
-            timeout=15,
+            f"https://{host}/api/qt/ulist.np/get?" + params,
+            timeout=timeout,
         )
 
     @staticmethod
-    def _validate_clist_page(payload: Any, *, page: int) -> tuple[list[dict[str, Any]], int, str | None]:
+    def _validate_ulist_batch(
+        payload: Any, *, batch: int, requested: int, requested_codes: frozenset[str] = frozenset()
+    ) -> tuple[list[dict[str, Any]], str | None]:
         if not isinstance(payload, dict):
-            return [], 0, f"第 {page} 页响应格式无效"
+            return [], f"第 {batch} 批响应格式无效"
         data = payload.get("data")
         if not isinstance(data, dict):
-            return [], 0, f"第 {page} 页返回 data:null"
+            return [], f"第 {batch} 批返回 data:null"
         diff = data.get("diff")
         if not isinstance(diff, list) or not diff:
-            return [], 0, f"第 {page} 页返回空 diff"
-        if page == 1:
-            raw_total = data.get("total")
-            if raw_total is None or isinstance(raw_total, bool):
-                return [], 0, "第 1 页缺少 total"
-            try:
-                if isinstance(raw_total, float) and not raw_total.is_integer():
-                    raise ValueError("non-integer total")
-                total = int(raw_total)
-            except (TypeError, ValueError):
-                return [], 0, f"第 1 页 total 无效 ({raw_total!r})"
-            if total <= 0:
-                return [], 0, f"第 1 页 total={total} 无效（diff 非空）"
-            return list(diff), total, None
-        return list(diff), 0, None
+            return [], f"第 {batch} 批返回空 diff"
+        # Only rows for codes this batch asked for count toward coverage, so a
+        # stray or malformed row cannot carry a short batch past the retry.
+        valid_codes = {
+            str(item.get("f12") or "").strip()
+            for item in diff
+            if isinstance(item, dict) and str(item.get("f12") or "").strip()
+            and (not requested_codes or str(item.get("f12") or "").strip() in requested_codes)
+        }
+        if (
+            requested > 0
+            and len(valid_codes) * EASTMONEY_BATCH_MIN_COVERAGE_DEN
+            < requested * EASTMONEY_BATCH_MIN_COVERAGE_NUM
+        ):
+            return [], f"第 {batch} 批返回不足 ({len(valid_codes)}/{requested})"
+        return list(diff), None
+
+    def _fetch_ulist_batches(
+        self,
+        secids: list[str],
+        *,
+        fields: str,
+        batch_size: int = EASTMONEY_ULIST_BATCH_SIZE,
+        timeout: float = EASTMONEY_REQUEST_TIMEOUT,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        raw: list[dict[str, Any]] = []
+        batches = [secids[i : i + batch_size] for i in range(0, len(secids), batch_size)]
+        for idx, batch in enumerate(batches, start=1):
+            if idx > 1:
+                time.sleep(EASTMONEY_BATCH_SLEEP_SEC)
+            bdiff, berr = _fetch_eastmoney_with_retry(
+                lambda host, _b=batch: self._fetch_ulist_batch(
+                    _b, fields=fields, host=host, timeout=timeout
+                ),
+                lambda payload, _i=idx, _n=len(batch), _codes=frozenset(
+                    sid.split(".", 1)[-1] for sid in batch
+                ): self._validate_ulist_batch(
+                    payload, batch=_i, requested=_n, requested_codes=_codes
+                ),
+            )
+            if berr:
+                return [], berr
+            raw.extend(bdiff)
+        return raw, None
+
+    def _fetch_sina_etf_secids(self) -> list[str]:
+        secids: list[str] = []
+        seen: set[str] = set()
+        for page in range(1, 21):
+            url = (
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                "Market_Center.getHQNodeDataSimple"
+                f"?page={page}&num={SINA_ETF_LIST_PAGE_SIZE}&sort=symbol&asc=1&node=etf_hq_fund"
+            )
+            text = self._get(url, referer=SINA_ETF_LIST_REFERER, timeout=15)
+            payload = json.loads(text)
+            if payload is None or payload == []:
+                if page == 1:
+                    raise RuntimeError("新浪 ETF 清单返回空")
+                break
+            if not isinstance(payload, list):
+                raise RuntimeError(f"新浪 ETF 清单第 {page} 页响应格式无效")
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(item.get("symbol") or "").strip().lower()
+                if symbol.startswith("sh") and len(symbol) > 2:
+                    sid = f"1.{symbol[2:]}"
+                elif symbol.startswith("sz") and len(symbol) > 2:
+                    sid = f"0.{symbol[2:]}"
+                else:
+                    continue
+                if sid not in seen:
+                    seen.add(sid)
+                    secids.append(sid)
+            if len(payload) < SINA_ETF_LIST_PAGE_SIZE:
+                break
+        if not secids:
+            raise RuntimeError("新浪 ETF 清单未解析到有效代码")
+        return secids
 
     def fetch_etf_market(self) -> tuple[list[dict[str, Any]], int, str | None]:
         now = time.time()
@@ -653,43 +730,26 @@ class AShareCollector:
         eff_ttl = min(base_ttl, 55.0) if self._etf_scan_cache.get("error") else base_ttl
         if self._etf_scan_cache["rows"] and now - self._etf_scan_cache["ts"] < eff_ttl:
             return (
-                self._etf_scan_cache["rows"],
+                [dict(r) for r in self._etf_scan_cache["rows"]],
                 self._etf_scan_cache["total"],
                 self._etf_scan_cache.get("error"),
             )
         if self._etf_scan_cache.get("error") and now - self._etf_scan_cache["ts"] < eff_ttl:
             return [], 0, self._etf_scan_cache["error"]
         try:
-            raw, total, first_err = _fetch_first_page_with_retry(
-                lambda host: self._fetch_etf_page(1, host=host), self._validate_clist_page
+            secids = self._fetch_sina_etf_secids()
+            raw, batch_err = self._fetch_ulist_batches(
+                secids,
+                fields="f2,f3,f6,f10,f12,f13,f14,f20,f62,f184",
+                batch_size=EASTMONEY_ULIST_BATCH_SIZE,
+                timeout=EASTMONEY_REQUEST_TIMEOUT,
             )
-            if first_err:
-                raise RuntimeError(first_err)
-            pages = max(1, math.ceil(total / ETF_PAGE_SIZE))
-            page_errors = 0
-            page_err_msgs: list[str] = []
-            if pages > 1:
-                def _safe(p: int):
-                    return _fetch_page_with_retry(
-                        lambda host: self._fetch_etf_page(p, host=host),
-                        self._validate_clist_page,
-                        p,
-                    )
-
-                with ThreadPoolExecutor(max_workers=EASTMONEY_PAGE_WORKERS) as ex:
-                    for pdiff, perr in ex.map(_safe, range(2, pages + 1)):
-                        if perr:
-                            page_errors += 1
-                            page_err_msgs.append(perr)
-                        raw.extend(pdiff)
-
-            if page_errors > 0 or len(raw) != total:
+            if batch_err:
                 prev_ok = self._prior_source_success("etf_radar")
-                detail = page_err_msgs[0] if page_err_msgs else f"记录数({len(raw)})与总数({total})不符"
-                err = f"ETF 分页不完整 ({detail}；上次成功：{prev_ok or '无'})"
+                err = f"ETF 扫描失败：批次不完整 ({batch_err}；上次成功：{prev_ok or '无'})"
                 self._etf_scan_cache["ts"] = now
                 self._etf_scan_cache["error"] = err
-                return self._etf_scan_cache["rows"], self._etf_scan_cache["total"], err
+                return [dict(r) for r in self._etf_scan_cache["rows"]], self._etf_scan_cache["total"], err
 
             rows: list[dict[str, Any]] = []
             seen: set[str] = set()
@@ -722,6 +782,15 @@ class AShareCollector:
                 price = d.get("f2")
                 pct = d.get("f3")
                 mcap = d.get("f20")
+                raw_vratio = d.get("f10")
+                vratio = (
+                    round(float(raw_vratio), 2)
+                    if isinstance(raw_vratio, (int, float))
+                    and not isinstance(raw_vratio, bool)
+                    and math.isfinite(float(raw_vratio))
+                    and float(raw_vratio) >= 0
+                    else None
+                )
                 rows.append(
                     {
                         "secid": f"{market}.{code}",
@@ -736,111 +805,61 @@ class AShareCollector:
                         "inflow_yi": round(flow / 1e8, 3) if isinstance(flow, (int, float)) and not isinstance(flow, bool) and math.isfinite(flow) else 0.0,
                         "share": d.get("f184") if isinstance(d.get("f184"), (int, float)) and not isinstance(d.get("f184"), bool) and math.isfinite(d.get("f184")) else None,
                         "market_cap_yi": round(mcap / 1e8, 2) if isinstance(mcap, (int, float)) and not isinstance(mcap, bool) and math.isfinite(mcap) else None,
+                        "vratio": vratio,
                     }
                 )
-            if bad_rows > 0 or dups > 0 or len(seen) != total:
+            if bad_rows > 0 or dups > 0:
                 prev_ok = self._prior_source_success("etf_radar")
                 err = (
-                    f"ETF 分页完整性异常 (唯一代码 {len(seen)}/{total}，重复 {dups}，无效 {bad_rows}"
+                    f"ETF 扫描失败：批次完整性异常 (唯一代码 {len(seen)}，重复 {dups}，无效 {bad_rows}"
                     f"；上次成功：{prev_ok or '无'})"
                 )
                 self._etf_scan_cache["ts"] = now
                 self._etf_scan_cache["error"] = err
-                return self._etf_scan_cache["rows"], self._etf_scan_cache["total"], err
+                return [dict(r) for r in self._etf_scan_cache["rows"]], self._etf_scan_cache["total"], err
             if not rows:
                 raise RuntimeError("场内 ETF 扫描返回空列表")
+            scanned = len(seen)
             self._etf_scan_cache = {
                 "ts": now,
                 "rows": rows,
-                "total": total,
+                "total": scanned,
                 "error": None,
             }
-            return rows, total, None
+            return [dict(r) for r in rows], scanned, None
         except Exception as exc:
             prev_ok = self._prior_source_success("etf_radar")
             err = f"场内 ETF 扫描失败（上次成功：{prev_ok or '无'}）: {exc}"
             self._etf_scan_cache["ts"] = now
             self._etf_scan_cache["error"] = err
-            return self._etf_scan_cache["rows"], self._etf_scan_cache["total"], err
+            return [dict(r) for r in self._etf_scan_cache["rows"]], self._etf_scan_cache["total"], err
 
-    def _etf_vratio(self, secid: str) -> tuple[float | None, str | None]:
-        try:
-            j = self._get_json(
-                f"https://push2delay.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f50,f57",
-                timeout=10,
-            )
-            data = j.get("data") if isinstance(j, dict) else None
-            if not isinstance(data, dict):
-                return None, f"量比返回缺少 data ({secid})"
-            f50 = data.get("f50")
-            if isinstance(f50, (int, float)) and not isinstance(f50, bool) and not math.isnan(float(f50)) and float(f50) >= 0:
-                return round(float(f50) / 100.0, 2), None
-            return None, f"量比缺少有效 f50 ({secid})"
-        except Exception as exc:
-            return None, f"量比拉取失败 ({secid}): {exc}"
-
-    def _fetch_representative_vratios(self, reps: list[dict[str, Any]]) -> str | None:
-        now = time.time()
-        need: list[dict[str, Any]] = []
+    def _apply_representative_vratios(self, reps: list[dict[str, Any]]) -> str | None:
+        prev_ok = self._prior_source_success("etf_vratio")
+        errs: list[str] = []
         seen_secids: set[str] = set()
         for r in reps:
             sid = r["secid"]
-            if sid in seen_secids:
-                continue
+            val = r.get("vratio")
+            valid = (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+                and float(val) >= 0
+            )
+            if valid:
+                rounded = round(float(val), 2)
+                r["vratio"] = rounded
+                self._vratio_cache[sid] = {"val": rounded, "error": None}
+            else:
+                prev = self._vratio_cache.get(sid) or {}
+                r["vratio"] = prev.get("val")
+                if sid not in seen_secids:
+                    errs.append(f"量比缺少有效 f10 ({sid})（上次成功：{prev_ok or '无'}）")
             seen_secids.add(sid)
-            ent = self._vratio_cache.get(sid)
-            ttl = 55.0 if (ent and ent.get("error")) else 60.0
-            if not ent or now - ent["ts"] > ttl:
-                need.append(r)
-
-        if need:
-            prev_ok = self._prior_source_success("etf_vratio")
-            with ThreadPoolExecutor(max_workers=min(12, len(need))) as ex:
-                vals = ex.map(self._etf_vratio, [r["secid"] for r in need])
-                for r, (val, err) in zip(need, vals):
-                    sid = r["secid"]
-                    prev = self._vratio_cache.get(sid) or {}
-                    if err:
-                        self._vratio_cache[sid] = {
-                            "ts": now,
-                            "val": prev.get("val"),
-                            "error": f"{err}（上次成功：{prev_ok or '无'}）",
-                        }
-                    else:
-                        self._vratio_cache[sid] = {
-                            "ts": now,
-                            "val": val,
-                            "error": None,
-                        }
-
-        errs: list[str] = []
-        for r in reps:
-            ent = self._vratio_cache.get(r["secid"]) or {}
-            r["vratio"] = ent.get("val")
-            if ent.get("error") and ent["error"] not in errs:
-                errs.append(str(ent["error"]))
         if errs:
-            return f"ETF 量比拉取异常 ({len(errs)} 只，如 {errs[0]})"
+            return f"ETF 量比缺失 ({len(errs)} 只，如 {errs[0]})"
         return None
-
-    def _fetch_stock_page(self, page: int, host: str = EASTMONEY_HOSTS[0]) -> dict[str, Any]:
-        params = urllib.parse.urlencode(
-            {
-                "pn": page,
-                "pz": STOCK_PAGE_SIZE,
-                "po": 1,
-                "np": 1,
-                "fltt": 2,
-                "invt": 2,
-                "fid": "f12",
-                "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048",
-                "fields": "f3,f6,f12,f14,f62",
-            }
-        )
-        return self._get_json(
-            f"https://{host}/api/qt/clist/get?" + params,
-            timeout=25,
-        )
 
     def fetch_stock_market(self) -> tuple[list[dict[str, Any]], str | None]:
         now = time.time()
@@ -852,33 +871,26 @@ class AShareCollector:
         if self._stock_scan_cache.get("error") and now - self._stock_scan_cache["ts"] < eff_ttl:
             return [], self._stock_scan_cache["error"]
         try:
-            raw, total, first_err = _fetch_first_page_with_retry(
-                lambda host: self._fetch_stock_page(1, host=host), self._validate_clist_page
+            mapping = self._load_sw3_mapping()
+            stocks_map = mapping.get("stocks") if isinstance(mapping, dict) else None
+            if not isinstance(stocks_map, dict) or not stocks_map:
+                raise RuntimeError("申万三级行业映射文件不可用")
+            secids = [
+                sid
+                for code in sorted(stocks_map.keys())
+                if (sid := _stock_secid(code)) is not None
+            ]
+            if not secids:
+                raise RuntimeError("申万三级行业映射中无有效股票代码")
+            raw, batch_err = self._fetch_ulist_batches(
+                secids,
+                fields="f3,f6,f12,f13,f14,f62",
+                batch_size=EASTMONEY_ULIST_BATCH_SIZE,
+                timeout=EASTMONEY_REQUEST_TIMEOUT,
             )
-            if first_err:
-                raise RuntimeError(first_err)
-            pages = max(1, math.ceil(total / STOCK_PAGE_SIZE))
-            page_errors = 0
-            page_err_msgs: list[str] = []
-            if pages > 1:
-                def _safe(p: int):
-                    return _fetch_page_with_retry(
-                        lambda host: self._fetch_stock_page(p, host=host),
-                        self._validate_clist_page,
-                        p,
-                    )
-
-                with ThreadPoolExecutor(max_workers=EASTMONEY_PAGE_WORKERS) as pool:
-                    for pdiff, perr in pool.map(_safe, range(2, pages + 1)):
-                        if perr:
-                            page_errors += 1
-                            page_err_msgs.append(perr)
-                        raw.extend(pdiff)
-
-            if page_errors > 0 or len(raw) != total:
+            if batch_err:
                 prev_ok = self._prior_source_success("industry")
-                detail = page_err_msgs[0] if page_err_msgs else f"记录数({len(raw)})与总数({total})不符"
-                err = f"个股资金分页不完整 ({detail}；上次成功：{prev_ok or '无'})"
+                err = f"个股资金批次不完整 ({batch_err}；上次成功：{prev_ok or '无'})"
                 # Preserve last complete rows; do not cache incomplete rows
                 self._stock_scan_cache["ts"] = now
                 self._stock_scan_cache["error"] = err
@@ -895,12 +907,18 @@ class AShareCollector:
                 raw_code = str(item.get("f12") or "").strip()
                 code = raw_code.zfill(6) if raw_code else ""
                 turnover, flow, pct = item.get("f6"), item.get("f62"), item.get("f3")
-                if (
-                    not code.isdigit()
-                    or not isinstance(turnover, (int, float))
-                    or isinstance(turnover, bool)
-                    or not math.isfinite(turnover)
+                if not code.isdigit():
+                    bad_rows += 1
+                    continue
+                if turnover in (None, "-"):
+                    turnover_yi = 0.0
+                elif (
+                    isinstance(turnover, (int, float))
+                    and not isinstance(turnover, bool)
+                    and math.isfinite(turnover)
                 ):
+                    turnover_yi = turnover / 1e8
+                else:
                     bad_rows += 1
                     continue
                 if code in seen_codes:
@@ -922,14 +940,14 @@ class AShareCollector:
                         "code": code,
                         "name": item.get("f14") or "",
                         "pct": pct_val,
-                        "turnover_yi": turnover / 1e8,
+                        "turnover_yi": turnover_yi,
                         "inflow_yi": inflow_val,
                     }
                 )
-            if bad_rows > 0 or dups > 0 or len(seen_codes) != total:
+            if bad_rows > 0 or dups > 0:
                 prev_ok = self._prior_source_success("industry")
                 err = (
-                    f"个股资金分页完整性异常 (唯一代码 {len(seen_codes)}/{total}，重复 {dups}，无效 {bad_rows}"
+                    f"个股资金批次完整性异常 (唯一代码 {len(seen_codes)}，重复 {dups}，无效 {bad_rows}"
                     f"；上次成功：{prev_ok or '无'})"
                 )
                 # Preserve last complete rows; do not cache incomplete rows
@@ -1750,7 +1768,7 @@ class AShareCollector:
 
     def build_etf_radar(self) -> tuple[dict[str, Any], str | None]:
         market_rows, scanned, etf_err = self.fetch_etf_market()
-        if not market_rows:
+        if etf_err or not market_rows:
             return {
                 "scanned": 0,
                 "matched": 0,
@@ -1798,7 +1816,7 @@ class AShareCollector:
                 }
             )
 
-        vratio_err1 = self._fetch_representative_vratios(all_reps)
+        vratio_err1 = self._apply_representative_vratios(all_reps)
         self.record_direction_samples(directions)
         for row in directions:
             row.update(
@@ -1835,7 +1853,7 @@ class AShareCollector:
             ),
             reverse=True,
         )[:ETF_LEADER_POOL]
-        vratio_err2 = self._fetch_representative_vratios(leader_pool)
+        vratio_err2 = self._apply_representative_vratios(leader_pool)
         vratio_err = vratio_err1 or vratio_err2
         for item in leader_pool:
             item.update(
@@ -1936,12 +1954,102 @@ class AShareCollector:
                 }
             )
 
+    @staticmethod
+    def _extract_by_source(doc: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(doc, dict) or not doc:
+            return {}
+        raw = doc.get("by_source")
+        if isinstance(raw, dict):
+            return dict(raw)
+        out: dict[str, Any] = {}
+        if doc.get("indices"):
+            out["indices"] = doc["indices"]
+        if doc.get("two_market_yi") is not None:
+            out["turnover"] = {
+                "two_market_yi": doc.get("two_market_yi"),
+                "projected_yi": doc.get("projected_yi"),
+            }
+        if doc.get("breadth"):
+            out["breadth"] = doc["breadth"]
+        if (doc.get("etf_radar") or {}).get("directions"):
+            out["etf_radar"] = doc["etf_radar"]
+        if (doc.get("industry") or {}).get("rows"):
+            out["industry"] = doc["industry"]
+        if doc.get("daily_history"):
+            out["daily_history"] = doc["daily_history"]
+        return out
+
+    @staticmethod
+    def _extract_by_source_as_of(doc: dict[str, Any] | None) -> dict[str, str]:
+        if not isinstance(doc, dict) or not doc:
+            return {}
+        raw = doc.get("by_source_as_of")
+        if isinstance(raw, dict):
+            return {
+                str(k): v.strip()
+                for k, v in raw.items()
+                if isinstance(v, str) and v.strip()
+            }
+        out: dict[str, str] = {}
+        doc_sources = doc.get("sources")
+        if isinstance(doc_sources, dict):
+            for k, ent in doc_sources.items():
+                if isinstance(ent, dict):
+                    ts = ent.get("last_success_at") or (ent.get("as_of") if ent.get("ok") else None)
+                    if isinstance(ts, str) and ts.strip():
+                        out[str(k)] = ts.strip()
+        top_as_of = doc.get("as_of") if isinstance(doc.get("as_of"), str) and doc.get("as_of").strip() else None
+        if top_as_of:
+            prev_sources = AShareCollector._extract_by_source(doc)
+            for k in prev_sources:
+                if k not in out and not (
+                    isinstance(doc_sources, dict)
+                    and isinstance(doc_sources.get(k), dict)
+                    and not doc_sources[k].get("ok")
+                    and not doc_sources[k].get("last_success_at")
+                ):
+                    out[k] = top_as_of
+            if "etf_radar" in prev_sources:
+                for sub_k in ("etf_vratio", "etf_official_shares"):
+                    if sub_k not in out and not (
+                        isinstance(doc_sources, dict)
+                        and isinstance(doc_sources.get(sub_k), dict)
+                        and not doc_sources[sub_k].get("ok")
+                        and not doc_sources[sub_k].get("last_success_at")
+                    ):
+                        out[sub_k] = top_as_of
+        return out
+
     def collect_snapshot(self, *, commit_status: bool = True) -> dict[str, Any]:
         """Collect all A-share intraday panels, computing unified SourceStatusStore evaluation."""
         cur = self._now().astimezone(CN_TZ)
         now_full = cur.strftime("%Y-%m-%d %H:%M:%S")
         session = market_session_state("cn", cur)
         prev = dict(self._last_good or {})
+        prev_sources = self._extract_by_source(prev)
+        prev_as_of = self._extract_by_source_as_of(prev)
+
+        def _src_result(
+            name: str,
+            *,
+            reason: str | None,
+            label: str,
+            used_fallback: bool = False,
+        ) -> SourceStatus:
+            if not reason:
+                return make_source_result(
+                    name, ok=True, stale=False, reason=None, as_of=now_full, label=label
+                )
+            fb_ts = prev_as_of.get(name) if used_fallback else None
+            return SourceStatus(
+                name=name,
+                ok=False,
+                stale=True,
+                reason=reason,
+                last_success_at=fb_ts,
+                as_of=fb_ts,
+                label=label,
+            )
 
         def _call_safe(fn, fallback):
             try:
@@ -1986,118 +2094,75 @@ class AShareCollector:
             )
 
         idx_fail_reason = idx_err or ("指数行情缺失" if not indices else None)
-        if (idx_fail_reason or not indices) and prev.get("indices"):
-            indices = prev["indices"]
+        idx_used_fb = bool((idx_fail_reason or not indices) and prev_sources.get("indices"))
+        if idx_used_fb:
+            indices = prev_sources["indices"]
         source_results.append(
-            make_source_result(
-                "indices",
-                ok=not bool(idx_fail_reason),
-                stale=bool(idx_fail_reason),
-                reason=idx_fail_reason,
-                as_of=now_full,
-                label="核心指数",
-            )
+            _src_result("indices", reason=idx_fail_reason, label="核心指数", used_fallback=idx_used_fb)
         )
 
         # Unified two-market turnover: SH Composite (s_sh000001) + SZ Composite (s_sz399106).
         sh = by_code.get("s_sh000001", {})
         sz_comp = by_code.get("s_sz399106", {})
+        prev_turnover = prev_sources.get("turnover") if isinstance(prev_sources.get("turnover"), dict) else {}
         if sh.get("amount_wan") is not None and sz_comp.get("amount_wan") is not None:
             two_market_yi = round((sh["amount_wan"] + sz_comp["amount_wan"]) / 10000.0, 0)
             turn_reason = None
+            turn_used_fb = False
         else:
-            two_market_yi = prev.get("two_market_yi")
+            two_market_yi = prev_turnover.get("two_market_yi")
             turn_reason = idx_err or "上证综指或深证综指成交额缺失，沿用上次有效值"
+            turn_used_fb = two_market_yi is not None
         source_results.append(
-            make_source_result(
-                "turnover",
-                ok=not bool(turn_reason),
-                stale=bool(turn_reason),
-                reason=turn_reason,
-                as_of=now_full,
-                label="两市成交额",
-            )
+            _src_result("turnover", reason=turn_reason, label="两市成交额", used_fallback=turn_used_fb)
         )
 
         brd_reason = brd_err or ("涨跌家数缺失" if breadth is None else None)
-        if (brd_reason or breadth is None) and prev.get("breadth"):
-            breadth = prev["breadth"]
+        brd_used_fb = bool((brd_reason or breadth is None) and prev_sources.get("breadth"))
+        if brd_used_fb:
+            breadth = prev_sources["breadth"]
         source_results.append(
-            make_source_result(
-                "breadth",
-                ok=not bool(brd_reason),
-                stale=bool(brd_reason),
-                reason=brd_reason,
-                as_of=now_full,
-                label="三市涨跌家数",
-            )
+            _src_result("breadth", reason=brd_reason, label="三市涨跌家数", used_fallback=brd_used_fb)
         )
 
-        etf_reason = etf_err or ("ETF 扫描异常" if not (etf_radar or {}).get("directions") else None)
-        if not (etf_radar or {}).get("directions") and prev.get("etf_radar"):
-            etf_radar = prev["etf_radar"]
+        etf_reason = etf_err or ("ETF 扫描失败" if not (etf_radar or {}).get("directions") else None)
+        etf_fallback = bool(etf_err) or not (etf_radar or {}).get("directions")
+        etf_used_fb = bool(etf_fallback and prev_sources.get("etf_radar"))
+        if etf_used_fb:
+            etf_radar = prev_sources["etf_radar"]
         source_results.append(
-            make_source_result(
-                "etf_radar",
-                ok=not bool(etf_reason),
-                stale=bool(etf_reason),
-                reason=etf_reason,
-                as_of=now_full,
-                label="场内ETF扫描",
-            )
+            _src_result("etf_radar", reason=etf_reason, label="场内ETF扫描", used_fallback=etf_used_fb)
         )
 
-        sub_errors = etf_radar.get("sub_errors") if isinstance(etf_radar, dict) else None
-        vr_reason = (sub_errors or {}).get("etf_vratio") if isinstance(sub_errors, dict) else None
-        off_reason = (sub_errors or {}).get("etf_official_shares") if isinstance(sub_errors, dict) else None
+        if etf_fallback:
+            vr_reason = "ETF 扫描失败"
+            off_reason = "ETF 扫描失败"
+        else:
+            sub_errors = etf_radar.get("sub_errors") if isinstance(etf_radar, dict) else None
+            vr_reason = (sub_errors or {}).get("etf_vratio") if isinstance(sub_errors, dict) else None
+            off_reason = (sub_errors or {}).get("etf_official_shares") if isinstance(sub_errors, dict) else None
         source_results.append(
-            make_source_result(
-                "etf_vratio",
-                ok=not bool(vr_reason),
-                stale=bool(vr_reason),
-                reason=vr_reason,
-                as_of=now_full,
-                label="ETF量比",
-            )
+            _src_result("etf_vratio", reason=vr_reason, label="ETF量比", used_fallback=etf_used_fb)
         )
         source_results.append(
-            make_source_result(
-                "etf_official_shares",
-                ok=not bool(off_reason),
-                stale=bool(off_reason),
-                reason=off_reason,
-                as_of=now_full,
-                label="交易所官方份额",
-            )
+            _src_result("etf_official_shares", reason=off_reason, label="交易所官方份额", used_fallback=etf_used_fb)
         )
 
         mapping_missing = ind_err == "申万三级行业映射文件不可用"
         ind_reason = ind_err or ("申万三级行业资金缺失" if not (industry or {}).get("rows") else None)
-        if not mapping_missing and not (industry or {}).get("rows") and prev.get("industry"):
-            industry = prev["industry"]
+        ind_used_fb = bool(not mapping_missing and not (industry or {}).get("rows") and prev_sources.get("industry"))
+        if ind_used_fb:
+            industry = prev_sources["industry"]
         source_results.append(
-            make_source_result(
-                "industry",
-                ok=not bool(ind_reason),
-                stale=bool(ind_reason),
-                reason=ind_reason,
-                as_of=now_full,
-                label="申万三级行业资金",
-            )
+            _src_result("industry", reason=ind_reason, label="申万三级行业资金", used_fallback=ind_used_fb)
         )
 
         hist_reason = hist_err or ("30日历史行情缺失" if not daily_history else None)
-        if not daily_history and prev.get("daily_history"):
-            daily_history = prev["daily_history"]
+        hist_used_fb = bool(not daily_history and prev_sources.get("daily_history"))
+        if hist_used_fb:
+            daily_history = prev_sources["daily_history"]
         source_results.append(
-            make_source_result(
-                "daily_history",
-                ok=not bool(hist_reason),
-                stale=bool(hist_reason),
-                reason=hist_reason,
-                as_of=now_full,
-                label="30日历史行情",
-            )
+            _src_result("daily_history", reason=hist_reason, label="30日历史行情", used_fallback=hist_used_fb)
         )
 
         # Only record minute bar into SQLite when fresh values were actually fetched.
@@ -2107,10 +2172,10 @@ class AShareCollector:
             self._push_alerts(etf_radar, cur)
 
         elapsed, total_min, frac = trading_progress(cur)
-        if two_market_yi is not None:
+        if not turn_reason and two_market_yi is not None:
             projected_yi = round(two_market_yi / frac, 0) if frac > 0.02 else two_market_yi
         else:
-            projected_yi = prev.get("projected_yi")
+            projected_yi = prev_turnover.get("projected_yi")
 
         # Single source of truth for per-source & board last_success_at: SourceStatusStore
         status_doc = (
@@ -2173,7 +2238,53 @@ class AShareCollector:
             "volume_series": self.volume_series(),
             "alerts": list(self._alerts)[:15],
         }
-        if not is_stale or not self._last_good:
-            self._last_good = snapshot
-            atomic_write_json(self.snapshot_cache_path, snapshot)
+        by_source = dict(prev_sources)
+        by_source_as_of = dict(prev_as_of)
+        fresh_updates: dict[str, Any] = {}
+        if not idx_fail_reason and indices:
+            by_source["indices"] = indices
+            by_source_as_of["indices"] = now_full
+            fresh_updates["indices"] = indices
+        if not turn_reason and two_market_yi is not None:
+            by_source["turnover"] = {
+                "two_market_yi": two_market_yi,
+                "projected_yi": projected_yi,
+            }
+            by_source_as_of["turnover"] = now_full
+            fresh_updates["two_market_yi"] = two_market_yi
+            fresh_updates["projected_yi"] = projected_yi
+        if not brd_reason and breadth is not None:
+            by_source["breadth"] = breadth
+            by_source_as_of["breadth"] = now_full
+            fresh_updates["breadth"] = breadth
+        if not etf_reason and (etf_radar or {}).get("directions"):
+            by_source["etf_radar"] = etf_radar
+            by_source_as_of["etf_radar"] = now_full
+            fresh_updates["etf_radar"] = etf_radar
+        if not vr_reason:
+            by_source_as_of["etf_vratio"] = now_full
+        if not off_reason:
+            by_source_as_of["etf_official_shares"] = now_full
+        if not ind_reason and (industry or {}).get("rows"):
+            by_source["industry"] = industry
+            by_source_as_of["industry"] = now_full
+            fresh_updates["industry"] = industry
+        if not hist_reason and daily_history:
+            by_source["daily_history"] = daily_history
+            by_source_as_of["daily_history"] = now_full
+            fresh_updates["daily_history"] = daily_history
+
+        if not is_stale or not prev:
+            saved = dict(snapshot)
+            saved["by_source"] = by_source
+            saved["by_source_as_of"] = by_source_as_of
+            self._last_good = saved
+            atomic_write_json(self.snapshot_cache_path, saved)
+        elif fresh_updates:
+            saved = dict(prev)
+            saved.update(fresh_updates)
+            saved["by_source"] = by_source
+            saved["by_source_as_of"] = by_source_as_of
+            self._last_good = saved
+            atomic_write_json(self.snapshot_cache_path, saved)
         return snapshot

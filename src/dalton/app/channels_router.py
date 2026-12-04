@@ -2874,3 +2874,54 @@ async def internal_channel_runtime_credentials_endpoint(
         content=payload,
         headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
     )
+
+
+@channels_router.get(
+    "/internal/ops-alert-targets",
+    dependencies=[Depends(require_channel_service_token)],
+)
+async def internal_ops_alert_targets_endpoint() -> JSONResponse:
+    """Return global ops alert targets for the channel gateway (read-only, service-token auth)."""
+    from src.dalton.ops_notify_targets import read_ops_notify_targets
+    from src.dalton.settings import get_dalton_settings
+
+    if not get_dalton_settings().enabled:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "code": "dalton_disabled",
+                "message": "Dalton mode is disabled.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+    try:
+        snapshot = await read_ops_notify_targets(
+            filter_enabled=True,
+            raise_on_decrypt_error=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to read ops alert targets for channel gateway (%s)",
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "code": "ops_alert_targets_unavailable",
+                "message": "Failed to read ops alert targets.",
+            },
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "revision": snapshot.revision,
+            "configured": snapshot.configured,
+            "targets": list(snapshot.targets),
+        },
+        headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+    )
