@@ -135,6 +135,12 @@ vi.mock('../utils/api', async (importOriginal) => {
 
 beforeEach(() => {
   home.getHomeWorkspace.mockResolvedValue({ workspace_id: 'home-1', is_home: true });
+  vi.mocked(api.listAutomations).mockResolvedValue({
+    data: { automations: [], total: 0 },
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+  });
 });
 
 afterEach(() => {
@@ -364,5 +370,244 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
       keep_flag: true,
       report_profile: null,
     });
+  });
+
+  it('defaults new form failure_targets to follow global (omitted) and preserves omitted failure_targets when editing', async () => {
+    // 1. New form omits failure_targets by default (does NOT send []) and dialog shows follow-global label
+    confirmMocks.precheck.mockResolvedValue({
+      data: {
+        needs_confirmation: true,
+        action: 'create',
+        automation_id: null,
+        automation_name: 'Global Failure Default',
+        config_version: null,
+        profile: 'daily-filing-alert',
+        report_targets: ['feishu:chat:oc_group_1'],
+        text_targets: null,
+        failure_targets: null,
+        group_targets: ['feishu:chat:oc_group_1'],
+        non_caller_dm_targets: [],
+        target_labels: { 'feishu:chat:oc_group_1': 'Group One' },
+      },
+    });
+    confirmMocks.issue.mockResolvedValue({
+      data: {
+        needs_confirmation: true,
+        confirmation_id: 'conf-global-1',
+        confirmation_token: 'tok-global-1',
+        expires_at: '2026-12-04T01:00:00Z',
+        action: 'create',
+        automation_id: null,
+        automation_name: 'Global Failure Default',
+        config_version: null,
+        profile: 'daily-filing-alert',
+        report_targets: ['feishu:chat:oc_group_1'],
+        text_targets: null,
+        failure_targets: null,
+        target_labels: { 'feishu:chat:oc_group_1': 'Group One' },
+      },
+    });
+
+    const { unmount } = renderWithProviders(<Automations />, { route: '/automations' });
+    fireEvent.click(await screen.findByText(label('automation:blankAutomation')));
+    fireEvent.change(await screen.findByLabelText(label('common.name')), {
+      target: { value: 'Global Failure Default' },
+    });
+    fireEvent.change(screen.getByLabelText(label('automation:instruction')), {
+      target: { value: 'Run report.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(label('automation:moreOptions')) }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: label('automation:reportDeliveryConfigure') }),
+    );
+    fireEvent.change(await screen.findByLabelText(label('automation:reportDeliveryConfirmProfile')), {
+      target: { value: 'daily-filing-alert' },
+    });
+    fireEvent.change(
+      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
+      { target: { value: 'feishu:chat:oc_group_1' } },
+    );
+
+    const failureModeSelect = screen.getByLabelText(
+      label('automation:reportDeliveryFailureMode'),
+    ) as HTMLSelectElement;
+    expect(failureModeSelect.value).toBe('inherit');
+
+    fireEvent.click(screen.getByRole('button', { name: label('common.create') }));
+    await waitFor(() => {
+      expect(confirmMocks.precheck).toHaveBeenCalledTimes(1);
+    });
+    const precheckProfile = confirmMocks.precheck.mock.calls[0]?.[0]?.report_profile;
+    expect(precheckProfile).toEqual({
+      profile: 'daily-filing-alert',
+      report_targets: ['feishu:chat:oc_group_1'],
+    });
+    expect('failure_targets' in precheckProfile).toBe(false);
+    expect(
+      (await screen.findAllByText(label('automation:reportDeliveryFailureInherited'))).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole('button', { name: label('automation:reportDeliveryConfirmCreate') }));
+    await waitFor(() => {
+      expect(api.createAutomation).toHaveBeenCalledTimes(1);
+    });
+    const createdMeta = vi.mocked(api.createAutomation).mock.calls[0]?.[0]?.metadata as Record<
+      string,
+      unknown
+    >;
+    const createdProfile = createdMeta?.report_profile as Record<string, unknown>;
+    expect(createdProfile).toEqual({
+      profile: 'daily-filing-alert',
+      report_targets: ['feishu:chat:oc_group_1'],
+    });
+    expect('failure_targets' in createdProfile).toBe(false);
+    unmount();
+
+    // 2. Editing an existing task with omitted failure_targets preserves omission (never turns into [])
+    vi.clearAllMocks();
+    const existingFollowGlobal: Automation = {
+      automation_id: 'auto-follow-global',
+      user_id: 'user-1',
+      name: 'Follow Global Task',
+      description: null,
+      trigger_type: 'cron',
+      cron_expression: '0 9 * * 1-5',
+      timezone: 'America/New_York',
+      trigger_config: null,
+      next_run_at: null,
+      last_run_at: null,
+      instruction: 'Run daily filing alert report.',
+      workspace_id: 'ws-1',
+      llm_model: null,
+      thread_strategy: 'continue',
+      conversation_thread_id: null,
+      status: 'active',
+      max_failures: 3,
+      failure_count: 0,
+      disable_reason: null,
+      delivery_config: null,
+      metadata: {
+        report_profile: {
+          profile: 'daily-filing-alert',
+          report_targets: ['feishu:user:ou_old_1'],
+        },
+      },
+      created_at: '2026-12-04T00:00:00Z',
+      updated_at: '2026-12-04T00:00:00Z',
+      last_execution: null,
+    };
+    vi.mocked(api.listAutomations).mockResolvedValue({
+      data: { automations: [existingFollowGlobal], total: 1 },
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+    });
+    confirmMocks.precheck.mockResolvedValue({
+      data: {
+        needs_confirmation: false,
+        action: 'update',
+        automation_id: 'auto-follow-global',
+        automation_name: 'Follow Global Task',
+        config_version: null,
+        profile: 'daily-filing-alert',
+        report_targets: ['feishu:user:ou_new_2'],
+        text_targets: null,
+        failure_targets: null,
+        group_targets: [],
+        non_caller_dm_targets: [],
+        target_labels: {},
+      },
+    });
+
+    renderWithProviders(<Automations />, { route: '/automations?view=manage&id=auto-follow-global' });
+    fireEvent.click(await screen.findByRole('button', { name: label('automation:edit') }));
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(label('automation:moreOptions')) }));
+    fireEvent.change(
+      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
+      { target: { value: 'feishu:user:ou_new_2' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: label('automation:saveChanges') }));
+
+    await waitFor(() => {
+      expect(api.updateAutomation).toHaveBeenCalledTimes(1);
+    });
+    const [, patchPayload] = vi.mocked(api.updateAutomation).mock.calls[0] ?? [];
+    const updatedProfile = (patchPayload?.metadata as Record<string, unknown>)
+      ?.report_profile as Record<string, unknown>;
+    expect(updatedProfile).toEqual({
+      profile: 'daily-filing-alert',
+      report_targets: ['feishu:user:ou_new_2'],
+    });
+    expect('failure_targets' in updatedProfile).toBe(false);
+  });
+
+  it('distinguishes disabled ([]) and custom target list in failure_targets selector and confirm dialog', async () => {
+    confirmMocks.precheck.mockResolvedValue({
+      data: {
+        needs_confirmation: true,
+        action: 'create',
+        automation_id: null,
+        automation_name: 'Custom Failure Alert',
+        config_version: null,
+        profile: 'daily-filing-alert',
+        report_targets: ['feishu:chat:oc_group_1'],
+        text_targets: null,
+        failure_targets: ['feishu:chat:oc_example_ops_group'],
+        group_targets: ['feishu:chat:oc_group_1', 'feishu:chat:oc_example_ops_group'],
+        non_caller_dm_targets: [],
+        target_labels: {
+          'feishu:chat:oc_group_1': 'Group One',
+          'feishu:chat:oc_example_ops_group': 'Ops Alert Group',
+        },
+      },
+    });
+
+    renderWithProviders(<Automations />, { route: '/automations' });
+    fireEvent.click(await screen.findByText(label('automation:blankAutomation')));
+    fireEvent.change(await screen.findByLabelText(label('common.name')), {
+      target: { value: 'Custom Failure Alert' },
+    });
+    fireEvent.change(screen.getByLabelText(label('automation:instruction')), {
+      target: { value: 'Run report.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(label('automation:moreOptions')) }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: label('automation:reportDeliveryConfigure') }),
+    );
+    fireEvent.change(await screen.findByLabelText(label('automation:reportDeliveryConfirmProfile')), {
+      target: { value: 'daily-filing-alert' },
+    });
+    fireEvent.change(
+      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
+      { target: { value: 'feishu:chat:oc_group_1' } },
+    );
+
+    const failureModeSelect = screen.getByLabelText(label('automation:reportDeliveryFailureMode'));
+
+    // Switch to "none" (explicit []) then to "custom" with a group target
+    fireEvent.change(failureModeSelect, { target: { value: 'none' } });
+    expect(
+      screen.queryByLabelText(label('automation:reportDeliveryConfirmFailureTargets'), {
+        selector: 'input',
+      }),
+    ).toBeNull();
+
+    fireEvent.change(failureModeSelect, { target: { value: 'custom' } });
+    const failureInput = await screen.findByLabelText(
+      label('automation:reportDeliveryConfirmFailureTargets'),
+      { selector: 'input' },
+    );
+    fireEvent.change(failureInput, { target: { value: 'feishu:chat:oc_example_ops_group' } });
+
+    fireEvent.click(screen.getByRole('button', { name: label('common.create') }));
+    await waitFor(() => {
+      expect(confirmMocks.precheck).toHaveBeenCalledTimes(1);
+    });
+    expect(confirmMocks.precheck.mock.calls[0]?.[0]?.report_profile).toEqual({
+      profile: 'daily-filing-alert',
+      report_targets: ['feishu:chat:oc_group_1'],
+      failure_targets: ['feishu:chat:oc_example_ops_group'],
+    });
+    expect(await screen.findByText('Ops Alert Group')).toBeTruthy();
   });
 });

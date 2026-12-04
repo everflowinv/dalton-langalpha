@@ -142,7 +142,11 @@ export default function ReportDeliveryConfirmDialog({
               label={t('automation:reportDeliveryConfirmFailureTargets', '失败告警目标')}
               targets={precheck.failure_targets}
               labels={labels}
-              emptyText={t('automation:reportDeliveryTargetNone', '无')}
+              emptyText={
+                precheck.failure_targets === null
+                  ? t('automation:reportDeliveryFailureInherited', '跟随全局运维通知设置')
+                  : t('automation:reportDeliveryFailureDisabled', '已关闭（不发送失败提醒）')
+              }
             />
           </div>
 

@@ -352,7 +352,7 @@ async def test_market_alert_ta_screen_profile_passes_report_validation_and_deliv
     assert len(captured_cards) == 1
     assert captured_cards[0][0] == "dalton_report_delivery_set"
     assert captured_cards[0][1]["report_targets"] == [_FEISHU_CHAT]
-    assert captured_cards[0][1]["failure_targets"] == [_DISCORD_DM]
+    assert captured_cards[0][1]["failure_targets"] is None
     update = getattr(cmd, "update", None)
     assert isinstance(update, dict) and update.get("messages")
     res = json.loads(update["messages"][0].content)
@@ -360,7 +360,6 @@ async def test_market_alert_ta_screen_profile_passes_report_validation_and_deliv
     assert res["report_profile"] == {
         "profile": "market-alert-ta-screen",
         "report_targets": [_FEISHU_CHAT],
-        "failure_targets": [_DISCORD_DM],
     }
 
 

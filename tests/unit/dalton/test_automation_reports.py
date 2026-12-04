@@ -237,7 +237,7 @@ def test_profile_absent_is_not_invalid_and_malformed_is() -> None:
         _profile(report_targets=[], failure_targets=[]),
         _profile(report_targets=[], failure_targets=["discord:user:424242424242424242"]),
         _profile(report_targets=["discord:user:424242424242424242"]),
-        _profile(failure_targets=["feishu:chat:oc_msftboard"]),
+        _profile(failure_targets=["feishu:@me"]),
         _profile(report_targets=["feishu:chat:oc_msftboard"] * 2),
         _profile(report_targets=[f"feishu:chat:oc_target{i}" for i in range(6)]),
         _profile(report_targets=["feishu:@me"]),

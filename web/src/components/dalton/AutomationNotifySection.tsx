@@ -113,8 +113,13 @@ export function extractValidReportProfileId(automation: NotifySectionTask): stri
   const reportTargets = Array.isArray(rp.report_targets)
     ? rp.report_targets.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     : null;
-  const failureTargets = Array.isArray(rp.failure_targets) ? rp.failure_targets : null;
-  if (!reportTargets || !failureTargets) return null;
+  const hasFailureKey = Object.prototype.hasOwnProperty.call(rp, 'failure_targets');
+  const failureTargets = hasFailureKey
+    ? Array.isArray(rp.failure_targets)
+      ? rp.failure_targets
+      : null
+    : null;
+  if (!reportTargets || (hasFailureKey && failureTargets === null)) return null;
   const hasTextKey = Object.prototype.hasOwnProperty.call(rp, 'text_targets');
   const textTargets = hasTextKey
     ? Array.isArray(rp.text_targets)

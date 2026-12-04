@@ -149,7 +149,8 @@ def _build_confirm_card_payload(
     report_targets = list(snapshot.get("report_targets") or [])
     raw_text = snapshot.get("text_targets")
     text_targets = list(raw_text) if isinstance(raw_text, list) else None
-    failure_targets = list(snapshot.get("failure_targets") or [])
+    raw_failure = snapshot.get("failure_targets")
+    failure_targets = list(raw_failure) if isinstance(raw_failure, list) else None
     group_targets = list(snapshot.get("group_targets") or [])
     non_caller_dm_targets = list(snapshot.get("non_caller_dm_targets") or [])
     raw_labels = snapshot.get("target_labels")
@@ -168,7 +169,7 @@ def _build_confirm_card_payload(
         text_targets, report_targets, target_labels
     )
     failure_display = _format_card_targets(
-        failure_targets, target_labels, empty_text="无"
+        failure_targets, target_labels, empty_text="无", none_text="跟随全局运维通知设置"
     )
     card_args: dict[str, Any] = {
         "任务": automation_name,
@@ -237,7 +238,7 @@ def create_report_delivery_tools() -> list[BaseTool]:
           - `profile`：需在 `REPORT_PROFILES` 中且与任务指令引用的技能匹配；若任务指令可唯一推断（如 `dalton-daily-filing-alert` -> `daily-filing-alert`）可省略，推断不出时必须显式传入。
           - `report_targets`：报告卡片目标列表（仅支持已授权 `feishu:chat:oc_*` 或已绑定 `feishu:user:ou_*`）。
           - `text_targets`：可选纯文字摘要目标列表（支持飞书、Discord 或个人微信 `weixin:user:*`）。
-          - `failure_targets`：可选失败告警目标列表（仅支持 `discord:user:*` 或 `[]`；省略时默认使用任务属主的私信（已绑定的 Discord 私信），无绑定则为 `[]`）。
+          - `failure_targets`：可选失败提醒目标。省略时跟随全局的「运维通知发送位置」；传入目标列表（支持飞书群/私聊、Discord 频道/私信、微信私信）会覆盖本任务的失败提醒位置；传 `[]` 会关闭本任务的失败提醒。
           - 真实用户确认机制：若目标包含任何群/频道（`feishu:chat:*` / `discord:channel:*`）或非调用者本人的私信目标，服务端会自动弹出交互确认卡片，待用户在界面核对并批准后生效；仅设置调用者本人已绑定私信目标无需确认。未在群报告授权名单里的群或非群成员会被拒绝；后台无人值守自动化轮次禁止配置群/频道或非本人私信目标。
         - `action="clear"`：撤销指定任务的 `report_profile` 并清理其 `automation:<id>` 路由（无需额外确认，审计记录同步写入任务审计历史 `audit_history`）。
 
@@ -310,7 +311,7 @@ def create_report_delivery_tools() -> list[BaseTool]:
                 verified_profile: str | None = None
                 verified_report_targets: list[str] = []
                 verified_text_targets: list[str] | None = None
-                verified_failure_targets: list[str] = []
+                verified_failure_targets: list[str] | None = None
                 write_expected_cv: int | None = None
 
                 if pending_snapshot is None:
@@ -329,7 +330,11 @@ def create_report_delivery_tools() -> list[BaseTool]:
                         if precheck.text_targets is not None
                         else None
                     )
-                    verified_failure_targets = list(precheck.failure_targets)
+                    verified_failure_targets = (
+                        list(precheck.failure_targets)
+                        if precheck.failure_targets is not None
+                        else None
+                    )
                     write_expected_cv = precheck.config_version
 
                     if precheck.needs_confirmation:
@@ -363,7 +368,11 @@ def create_report_delivery_tools() -> list[BaseTool]:
                                 if verified_text_targets is not None
                                 else None
                             ),
-                            "failure_targets": list(verified_failure_targets),
+                            "failure_targets": (
+                                list(verified_failure_targets)
+                                if verified_failure_targets is not None
+                                else None
+                            ),
                             "group_targets": list(precheck.group_targets),
                             "non_caller_dm_targets": list(precheck.non_caller_dm_targets),
                             "target_labels": dict(precheck.target_labels),
@@ -407,7 +416,11 @@ def create_report_delivery_tools() -> list[BaseTool]:
                         if pending_snapshot.get("text_targets") is not None
                         else None
                     )
-                    snap_failure = list(pending_snapshot["failure_targets"])
+                    snap_failure = (
+                        list(pending_snapshot["failure_targets"])
+                        if pending_snapshot.get("failure_targets") is not None
+                        else None
+                    )
                     snap_cv = pending_snapshot.get("config_version")
 
                     # Re-check authorization and config_version against the exact
@@ -449,7 +462,11 @@ def create_report_delivery_tools() -> list[BaseTool]:
                         if precheck_now.text_targets is not None
                         else None
                     )
-                    verified_failure_targets = list(precheck_now.failure_targets)
+                    verified_failure_targets = (
+                        list(precheck_now.failure_targets)
+                        if precheck_now.failure_targets is not None
+                        else None
+                    )
                     write_expected_cv = precheck_now.config_version
 
                 res = await set_report_delivery_config(

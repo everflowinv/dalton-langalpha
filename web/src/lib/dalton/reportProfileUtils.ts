@@ -12,13 +12,28 @@ export function extractReportProfile(metadata: Record<string, unknown> | null | 
       ? v.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim())
       : [];
   const report_targets = toList(rec.report_targets);
-  const failure_targets = toList(rec.failure_targets);
-  const text_targets = rec.text_targets === undefined || rec.text_targets === null ? undefined : toList(rec.text_targets);
+  const failure_targets =
+    rec.failure_targets === undefined || rec.failure_targets === null ? undefined : toList(rec.failure_targets);
+  const text_targets =
+    rec.text_targets === undefined || rec.text_targets === null ? undefined : toList(rec.text_targets);
   return {
     profile,
     report_targets,
-    failure_targets,
     ...(text_targets !== undefined ? { text_targets } : {}),
+    ...(failure_targets !== undefined ? { failure_targets } : {}),
+  };
+}
+
+export function serializeReportProfileForPayload(profile: ReportProfileConfig): ReportProfileConfig {
+  return {
+    profile: profile.profile.trim(),
+    report_targets: [...profile.report_targets],
+    ...(profile.text_targets !== undefined && profile.text_targets !== null
+      ? { text_targets: [...profile.text_targets] }
+      : {}),
+    ...(profile.failure_targets !== undefined && profile.failure_targets !== null
+      ? { failure_targets: [...profile.failure_targets] }
+      : {}),
   };
 }
 
@@ -28,7 +43,10 @@ function canonicalProfileJson(profile: ReportProfileConfig | null): string | nul
     profile: profile.profile,
     report_targets: [...profile.report_targets].sort(),
     text_targets: profile.text_targets === undefined || profile.text_targets === null ? null : [...profile.text_targets].sort(),
-    failure_targets: [...profile.failure_targets].sort(),
+    failure_targets:
+      profile.failure_targets === undefined || profile.failure_targets === null
+        ? null
+        : [...profile.failure_targets].sort(),
   });
 }
 

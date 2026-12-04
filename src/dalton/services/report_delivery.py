@@ -536,7 +536,7 @@ async def list_caller_dm_identities(
                 "target": target,
                 "supports_report_cards": plat == "feishu",
                 "supports_text_targets": plat in {"feishu", "discord", "weixin"},
-                "supports_failure_targets": plat == "discord",
+                "supports_failure_targets": plat in {"feishu", "discord", "weixin"},
             }
         )
     return result
@@ -2063,7 +2063,7 @@ class ReportProfilePrecheckResult:
     profile: str | None
     report_targets: list[str]
     text_targets: list[str] | None
-    failure_targets: list[str]
+    failure_targets: list[str] | None
     stored_profile: dict[str, Any] | None
     group_targets: list[str]
     non_caller_dm_targets: list[str]
@@ -2087,7 +2087,7 @@ def compute_report_delivery_confirm_token(
     profile: str,
     report_targets: Sequence[str],
     text_targets: Sequence[str] | None,
-    failure_targets: Sequence[str],
+    failure_targets: Sequence[str] | None,
 ) -> str:
     """Compute SHA-256 confirm_token / payload digest binding all three target lists and config_version."""
     canonical_payload = {
@@ -2102,7 +2102,11 @@ def compute_report_delivery_confirm_token(
             if text_targets is not None
             else None
         ),
-        "failure_targets": sorted(str(t).strip() for t in failure_targets if str(t).strip()),
+        "failure_targets": (
+            sorted(str(t).strip() for t in failure_targets if str(t).strip())
+            if failure_targets is not None
+            else None
+        ),
     }
     encoded = json.dumps(
         canonical_payload,
@@ -2218,7 +2222,7 @@ def verify_report_delivery_interrupt_resume(
         and returned_token
         and returned_token == expected_token
         and isinstance(raw_report, list)
-        and isinstance(raw_failure, list)
+        and (raw_failure is None or isinstance(raw_failure, list))
         and (raw_text is None or isinstance(raw_text, list))
     ):
         recomputed = compute_report_delivery_confirm_token(
@@ -2251,6 +2255,7 @@ def _normalize_hitl_snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
     raw_labels = row.get("target_labels")
     labels = dict(raw_labels) if isinstance(raw_labels, Mapping) else {}
     raw_text = row.get("text_targets")
+    raw_failure = row.get("failure_targets")
     return {
         "thread_id": str(row.get("thread_id") or ""),
         "tool_call_id": str(row.get("tool_call_id") or ""),
@@ -2261,7 +2266,7 @@ def _normalize_hitl_snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "profile": str(row.get("profile") or ""),
         "report_targets": list(row.get("report_targets") or []),
         "text_targets": list(raw_text) if isinstance(raw_text, list) else None,
-        "failure_targets": list(row.get("failure_targets") or []),
+        "failure_targets": list(raw_failure) if isinstance(raw_failure, list) else None,
         "group_targets": list(row.get("group_targets") or []),
         "non_caller_dm_targets": list(row.get("non_caller_dm_targets") or []),
         "target_labels": labels,
@@ -2430,7 +2435,7 @@ async def issue_report_delivery_confirmation(
     profile: str,
     report_targets: Sequence[str],
     text_targets: Sequence[str] | None,
-    failure_targets: Sequence[str],
+    failure_targets: Sequence[str] | None,
     ttl_seconds: int = REPORT_DELIVERY_CONFIRMATION_TTL_S,
     conn: Any = None,
 ) -> dict[str, Any]:
@@ -2509,7 +2514,7 @@ async def consume_report_delivery_confirmation(
     profile: str,
     report_targets: Sequence[str],
     text_targets: Sequence[str] | None,
-    failure_targets: Sequence[str],
+    failure_targets: Sequence[str] | None,
     conn: Any = None,
 ) -> str:
     """Verify and atomically consume a single-use REST confirmation credential."""
@@ -2647,7 +2652,7 @@ async def precheck_report_profile_change(
             profile=None,
             report_targets=[],
             text_targets=None,
-            failure_targets=[],
+            failure_targets=None,
             stored_profile=None,
             group_targets=[],
             non_caller_dm_targets=[],
@@ -2658,14 +2663,14 @@ async def precheck_report_profile_change(
 
     if not isinstance(new_profile, Mapping):
         raise ReportDeliveryError(
-            "report_profile 必须是包含 profile、report_targets、failure_targets 的对象。",
+            "report_profile 必须是包含 profile、report_targets 的对象。",
             code="profile_invalid",
         )
 
     parsed_ok, parse_err = parse_report_profile({"report_profile": new_profile})
     if parse_err or parsed_ok is None:
         raise ReportDeliveryError(
-            "发送目标格式与 report_profile 规则不兼容：report_targets 仅支持 feishu:chat:oc_* / feishu:user:ou_*，failure_targets 仅支持 discord:user:*，text_targets 支持飞书/Discord/微信，且至少需有一个有效报告/文字目标。",
+            "发送目标格式与 report_profile 规则不兼容：report_targets 仅支持 feishu:chat:oc_* / feishu:user:ou_*，text_targets 与 failure_targets 支持飞书/Discord/微信，且至少需有一个有效报告/文字目标。",
             code="profile_invalid",
         )
 
@@ -2695,8 +2700,12 @@ async def precheck_report_profile_change(
 
     norm_report = list(parsed_ok.get("report_targets") or [])
     norm_text = list(parsed_ok["text_targets"]) if parsed_ok.get("text_targets") is not None else None
-    norm_failure = list(parsed_ok.get("failure_targets") or [])
-    all_raw_targets = norm_report + (norm_text or []) + norm_failure
+    norm_failure = (
+        list(parsed_ok["failure_targets"])
+        if parsed_ok.get("failure_targets") is not None
+        else None
+    )
+    all_raw_targets = norm_report + (norm_text or []) + (norm_failure or [])
 
     prev_weixin_dm_targets: set[str] = set()
     raw_prev_dms: list[str] = []
@@ -2815,8 +2824,9 @@ async def precheck_report_profile_change(
     stored_profile: dict[str, Any] = {
         "profile": parsed_ok["profile"],
         "report_targets": norm_report,
-        "failure_targets": norm_failure,
     }
+    if norm_failure is not None:
+        stored_profile["failure_targets"] = norm_failure
     if norm_text is not None:
         stored_profile["text_targets"] = norm_text
 
@@ -2833,7 +2843,7 @@ async def precheck_report_profile_change(
         next_meta.pop(REPORT_PROFILE_MISSING_NOTICE_KEY, None)
 
     route_targets: list[str] = []
-    for t in norm_report + (norm_text or []) + norm_failure:
+    for t in norm_report + (norm_text or []) + (norm_failure or []):
         if t not in route_targets:
             route_targets.append(t)
 
@@ -3083,11 +3093,21 @@ async def get_report_delivery_config(
             if not ok and err_msg and status_code != "not_member":
                 available_groups[idx]["membership_error"] = err_msg
 
+    default_failure_targets: list[str] = []
+    if caller_tier == "admin":
+        try:
+            from src.dalton.ops_notify_targets import read_ops_notify_targets
+
+            ops_snap = await read_ops_notify_targets(filter_enabled=True)
+            default_failure_targets = list(ops_snap.targets)
+        except Exception:
+            default_failure_targets = []
+
     result: dict[str, Any] = {
         "ok": True,
         "action": "get",
         "caller_tier": caller_tier,
-        "default_failure_targets": default_failure_targets_for_identities(identities),
+        "default_failure_targets": default_failure_targets,
         "available_dm_targets": identities,
         "available_group_targets": available_groups,
     }
@@ -3788,7 +3808,11 @@ async def execute_report_profile_rest_mutation(
                         if prof.get("text_targets") is not None
                         else None
                     ),
-                    failure_targets=list(prof.get("failure_targets") or []),
+                    failure_targets=(
+                        list(prof["failure_targets"])
+                        if prof.get("failure_targets") is not None
+                        else None
+                    ),
                     conn=db_conn,
                 )
             change_aid = str(change.automation_id or "").strip()
@@ -3880,17 +3904,14 @@ async def precheck_report_delivery_set(
 
     norm_report = _dedup_parse(report_targets)
     norm_text = _dedup_parse(text_targets) if text_targets is not None else None
-    if failure_targets is None:
-        owner_identities = await list_caller_dm_identities(owner_user_id)
-        norm_failure = default_failure_targets_for_identities(owner_identities)
-    else:
-        norm_failure = _dedup_parse(failure_targets)
+    norm_failure = _dedup_parse(failure_targets) if failure_targets is not None else None
 
     candidate_profile: dict[str, Any] = {
         "profile": resolved_profile,
         "report_targets": norm_report,
-        "failure_targets": norm_failure,
     }
+    if norm_failure is not None:
+        candidate_profile["failure_targets"] = norm_failure
     if norm_text is not None:
         candidate_profile["text_targets"] = norm_text
 
@@ -3902,7 +3923,7 @@ async def precheck_report_delivery_set(
             automation=auto,
             delivery_config=auto.get("delivery_config"),
             metadata={**old_meta, "report_profile": candidate_profile},
-            notify_routes=[*norm_report, *(norm_text or []), *norm_failure],
+            notify_routes=[*norm_report, *(norm_text or []), *(norm_failure or [])],
             conn=conn,
         )
     except AutomationRefusal as exc:
@@ -3973,22 +3994,14 @@ async def set_report_delivery_config(
 
     norm_report = _dedup_parse(report_targets)
     norm_text = _dedup_parse(text_targets) if text_targets is not None else None
-    if failure_targets is None:
-        if hitl_confirmed:
-            raise ReportDeliveryError(
-                "已核验的写入必须显式提供规范化后的 failure_targets，不能在确认后重新推导属主默认绑定。",
-                code="invalid_request",
-            )
-        owner_identities = await list_caller_dm_identities(owner_user_id)
-        norm_failure = default_failure_targets_for_identities(owner_identities)
-    else:
-        norm_failure = _dedup_parse(failure_targets)
+    norm_failure = _dedup_parse(failure_targets) if failure_targets is not None else None
 
     candidate_profile: dict[str, Any] = {
         "profile": resolved_profile,
         "report_targets": norm_report,
-        "failure_targets": norm_failure,
     }
+    if norm_failure is not None:
+        candidate_profile["failure_targets"] = norm_failure
     if norm_text is not None:
         candidate_profile["text_targets"] = norm_text
 
@@ -4000,7 +4013,7 @@ async def set_report_delivery_config(
             automation=auto,
             delivery_config=auto.get("delivery_config"),
             metadata={**old_meta, "report_profile": candidate_profile},
-            notify_routes=[*norm_report, *(norm_text or []), *norm_failure],
+            notify_routes=[*norm_report, *(norm_text or []), *(norm_failure or [])],
             conn=conn,
         )
     except AutomationRefusal as exc:

@@ -235,11 +235,14 @@ async def read_ops_notify_targets(
     """Read ``DALTON_OPS_NOTIFY_TARGETS`` and metadata revision in ``REPEATABLE READ``."""
 
     async def _run(db_conn: Any) -> OpsNotifyTargetsSnapshot:
+        tx_status = getattr(getattr(db_conn, "info", None), "transaction_status", None)
+        already_in_tx = isinstance(tx_status, int) and not isinstance(tx_status, bool) and tx_status != 0
         async with db_conn.transaction():
             async with db_conn.cursor() as cur:
-                await cur.execute(
-                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-                )
+                if not already_in_tx:
+                    await cur.execute(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    )
                 await cur.execute(
                     "SELECT revision FROM dalton_deployment_settings_meta WHERE singleton = TRUE"
                 )
@@ -410,37 +413,31 @@ async def write_ops_notify_targets(
                         raw_plain if isinstance(raw_plain, str) else None
                     )
 
-                if (not had_row and not normalized) or (
-                    had_row and existing_targets == normalized
-                ):
+                if had_row and existing_targets == normalized:
                     return OpsNotifyTargetsWriteResult(
                         revision=current_revision,
                         changed=False,
-                        configured=bool(normalized),
+                        configured=True,
                         targets=tuple(normalized),
                     )
 
+                payload_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+                await cur.execute(
+                    """
+                    INSERT INTO deployment_settings (name, value, updated_at)
+                    VALUES (%s, pgp_sym_encrypt(%s, %s), NOW())
+                    ON CONFLICT (name) DO UPDATE
+                    SET value = EXCLUDED.value, updated_at = NOW()
+                    """,
+                    (OPS_NOTIFY_TARGETS_SETTING_KEY, payload_json, enc_key),
+                )
                 if normalized:
-                    payload_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
-                    await cur.execute(
-                        """
-                        INSERT INTO deployment_settings (name, value, updated_at)
-                        VALUES (%s, pgp_sym_encrypt(%s, %s), NOW())
-                        ON CONFLICT (name) DO UPDATE
-                        SET value = EXCLUDED.value, updated_at = NOW()
-                        """,
-                        (OPS_NOTIFY_TARGETS_SETTING_KEY, payload_json, enc_key),
-                    )
                     action = "rotate" if had_row else "set"
                     prev_source = "saved" if had_row else "unset"
                     fingerprint: str | None = _summarize_targets_fingerprint(normalized)
                 else:
-                    await cur.execute(
-                        "DELETE FROM deployment_settings WHERE name = %s",
-                        (OPS_NOTIFY_TARGETS_SETTING_KEY,),
-                    )
                     action = "clear"
-                    prev_source = "saved"
+                    prev_source = "saved" if had_row else "unset"
                     fingerprint = None
 
                 new_revision = current_revision + 1
@@ -480,7 +477,7 @@ async def write_ops_notify_targets(
                 return OpsNotifyTargetsWriteResult(
                     revision=new_revision,
                     changed=True,
-                    configured=bool(normalized),
+                    configured=True,
                     targets=tuple(normalized),
                 )
 
