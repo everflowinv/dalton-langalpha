@@ -132,3 +132,6 @@ mcp_descriptions:
 # (21600s), so a longer run would lose relay access mid-run.
 workflow:
   child_timeout: 5400
+  # full-coverage assembles to ~217 KB with the shared modeling stages; the
+  # upstream 200 KB default refused every launch (12-04). Keep headroom.
+  max_script_bytes: 262144
