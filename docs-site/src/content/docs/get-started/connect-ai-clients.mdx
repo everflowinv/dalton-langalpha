@@ -73,29 +73,36 @@ claude mcp add --transport http dalton {{MCP_ENDPOINT_URL}} \
   --header "Authorization: Bearer dmcp_你的个人访问令牌"
 ```
 
-### 4. Codex（OpenAI 命令行工具）
+### 4. Codex（桌面应用与命令行）
 
-Codex 同样支持浏览器 OAuth 登录和个人访问令牌两种方式：
+**Codex 桌面应用：使用个人访问令牌**
 
-**方式一：OAuth 浏览器登录（推荐）**
+1. 先在网页设置中生成个人访问令牌（见下文「个人访问令牌」一节）。
+2. 打开 Codex 应用的 **设置 → MCP 服务器**，点击 **添加服务器**，名称填 `dalton`，类型选 **Streamable HTTP**，地址填上方的连接地址。
+3. 在 **标头（键和值）** 中添加一项：键填 `Authorization`，值填 `Bearer dmcp_你的个人访问令牌`（`Bearer` 后保留一个空格）。「Bearer 令牌环境变量」与「来自环境变量的标头」两项保持留空。
+4. 保存后完全退出并重新打开 Codex，新建一个对话，让它调用 `get_account_context`，返回你的账号与权限即表示连接成功。
+
+令牌以明文保存在本机的 Codex 配置里，请只在自己的电脑上这样配置；需要更换时，在网页设置中吊销旧令牌并生成新令牌即可。
+
+**Codex 命令行：浏览器 OAuth 登录**
 
 ```bash
 codex mcp add dalton --url {{MCP_ENDPOINT_URL}}
 codex mcp login dalton
 ```
 
-运行 `codex mcp login dalton` 后会自动打开浏览器，登录账号并点击 **「允许连接」** 即完成授权，之后会自动续期。重新打开 Codex，输入 `/mcp` 即可看到 `dalton` 及其工具列表。
+运行 `codex mcp login dalton` 后会自动打开浏览器，登录账号并点击 **「允许连接」** 即完成授权，之后会自动续期。在终端重新启动 `codex`，输入 `/mcp` 即可看到 `dalton` 及其工具列表。
 
-**方式二：使用个人访问令牌（免浏览器弹窗）**
+**Codex 命令行：使用个人访问令牌**
 
-先在网页设置中生成个人访问令牌（见下文「个人访问令牌」一节），把它写入环境变量（例如加到 `~/.zshrc`），再添加服务器：
+把令牌写入环境变量（例如加到 `~/.zshrc`），再添加服务器：
 
 ```bash
 export DALTON_MCP_TOKEN=dmcp_你的个人访问令牌
 codex mcp add dalton --url {{MCP_ENDPOINT_URL}} --bearer-token-env-var DALTON_MCP_TOKEN
 ```
 
-Codex 每次启动时从 `DALTON_MCP_TOKEN` 读取令牌，令牌本身只保存在你的环境变量里。
+命令行版 Codex 每次启动时从 `DALTON_MCP_TOKEN` 读取令牌。
 
 ### 5. Cursor（`mcp.json` 配置）
 
