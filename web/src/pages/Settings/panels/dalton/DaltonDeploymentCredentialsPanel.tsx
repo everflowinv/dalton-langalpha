@@ -4366,7 +4366,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                     </div>
                     {isSharingSwitch && colleagueSharingCapDraftDirty && (
                       <div
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-border-muted)] bg-[var(--color-surface-subtle)] px-3 py-2"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)] px-3 py-2"
                         data-testid="colleague-sharing-switch-draft-notice"
                       >
                         <span
@@ -5026,7 +5026,7 @@ export default function DaltonDeploymentCredentialsPanel() {
 
               {hasDirtyChannelCapDrafts && (
                 <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-border-muted)] bg-[var(--color-surface-subtle)] px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)] px-3 py-2"
                   data-testid="channels-switch-draft-notice"
                 >
                   <span className="text-xs text-[var(--color-text-secondary)]">

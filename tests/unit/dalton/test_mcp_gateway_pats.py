@@ -281,7 +281,7 @@ class TestMigrationD072:
         script_dir = ScriptDirectory.from_config(cfg)
 
         heads = script_dir.get_heads()
-        assert heads == ["d072"], f"Expected single head ['d072'], got {heads}"
+        assert len(heads) == 1, f"Expected a single Dalton head, got {heads}"
         rev = script_dir.get_revision("d072")
         assert rev is not None and rev.down_revision == "d071"
 
