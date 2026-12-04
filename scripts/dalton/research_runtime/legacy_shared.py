@@ -1739,6 +1739,7 @@ def alphaengine_usage_op(operation: str) -> str:
         "get_recording_status": "meta",
         "get_recording_task": "meta",
         "get_document": "read",
+        "book_institution_meeting": "write",
         "auth_status": "status",
     }.get(op_clean, op_clean or "call")
 
@@ -1919,6 +1920,7 @@ def extract_alphaengine_usage_count(operation: str, payload: Mapping[str, Any] |
         "get_document_info",
         "get_recording_status",
         "get_recording_task",
+        "book_institution_meeting",
         "auth_status",
     ):
         return 1
@@ -1959,6 +1961,7 @@ def build_alphaengine_usage_entry(
         "search": "检索",
         "meta": "元数据",
         "read": "read",
+        "write": "写操作",
         "status": "状态",
     }.get(op_code, op_code)
     eff_date_from = (

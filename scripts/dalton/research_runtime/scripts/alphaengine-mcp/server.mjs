@@ -22,12 +22,20 @@ import { fileURLToPath } from "node:url";
 
 const VERSION = "1.1.0";
 const API_BASE = "https://www.alphaengine.top/api/v1/kmpsummary";
+const BOOKING_API_PATH = "/alphameeting/kmpassistant/api/v1/assistant/web/msg/insert";
 const HOST = process.env.ALPHAENGINE_MCP_HOST || "127.0.0.1";
 const PORT = Number(process.env.ALPHAENGINE_MCP_PORT || 8950);
 const WORKSPACE = process.env.DALTON_RESEARCH_HOME || process.env.OPENCLAW_WORKSPACE || path.join(homedir(), ".openclaw", "workspace"); // 兼容旧服务默认目录
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const SEARCH_CURSOR_TTL_MS = 15 * 60 * 1000;
+const BOOKING_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
+const BOOKING_POLL_TIMEOUT_MS = 60 * 1000;
+const BOOKING_POLL_INTERVAL_MS = 3 * 1000;
+const BOOKING_POLL_INITIAL_DELAY_MS = 2 * 1000;
+const BOOKING_SNAPSHOT_TIMEOUT_MS = 15 * 1000;
+const BOOKING_MAX_LIST_PAGES = 50;
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 const CATEGORY_DEFS = {
   sell_side: {
@@ -84,6 +92,7 @@ const SOURCE_ALIASES = {
 
 const cache = new Map();
 const searchCursorStates = new Map();
+const bookingDedupCache = new Map();
 
 function cached(key) {
   const entry = cache.get(key);
@@ -118,6 +127,9 @@ const DEFAULT_QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const EXPIRY_ALERT_WINDOW_SECONDS = 3 * 24 * 60 * 60;
 const EXPIRY_ALERT_GRACE_SECONDS = 7 * 24 * 60 * 60;
 const GATEWAY_ENV_FILE = process.env.DALTON_CHANNEL_GATEWAY_ENV_FILE || path.join(homedir(), ".config", "dalton", "channel-gateway.env");
+const ALPHAENGINE_ENV_FILE = process.env.ALPHAENGINE_ENV_FILE || path.join(homedir(), ".config", "dalton", "alphaengine.env");
+const RESEARCH_HOST_ENV_FILE = process.env.DALTON_RESEARCH_HOST_ENV_FILE || path.join(homedir(), ".config", "dalton", "research-host.env");
+const BRIDGE_ENV_FILE = process.env.DALTON_BRIDGE_ENV_FILE || path.join(homedir(), ".config", "dalton", "researchdata-bridge.env");
 const GATEWAY_OPS_ALERTS_URL = process.env.DALTON_OPS_ALERTS_URL || "http://127.0.0.1:8962/internal/ops-alerts";
 const SENSITIVE_KEY_RE = /(?:token|authorization|cookie|password|passcode|secret)/i;
 
@@ -126,6 +138,7 @@ const ENDPOINT_QUOTA_RULES = [
   { match: "prefix", pattern: "/summary/private/detail/", quotaType: "read" },
   { match: "prefix", pattern: "/summary/attachment/list/", quotaType: "read" },
   { match: "exact", pattern: "/summary/doc/base", quotaType: "read" },
+  { match: "exact", pattern: BOOKING_API_PATH, quotaType: "write" },
   { match: "exact", pattern: "/summary/search/list/new", quotaType: "search" },
   { match: "exact", pattern: "/summary/search/category", quotaType: "search" },
   { match: "exact", pattern: "/summary/search/booked/list", quotaType: "search" },
@@ -165,6 +178,13 @@ function defaultAccountsStateFile() {
       ? path.dirname(path.resolve(process.env.DALTON_ALPHAENGINE_CACHE_DB))
       : path.join(homedir(), "Library", "Caches", "dalton-researchdata-bridge");
   return path.join(cacheDir, "alphaengine_accounts_state.json");
+}
+
+function defaultBookingDedupStateFile() {
+  if (process.env.ALPHAENGINE_BOOKING_STATE_FILE) {
+    return path.resolve(process.env.ALPHAENGINE_BOOKING_STATE_FILE);
+  }
+  return path.join(path.dirname(defaultAccountsStateFile()), "alphaengine_booking_dedup.json");
 }
 
 function resolveQuotaCooldownMs(overrideMs) {
@@ -392,17 +412,45 @@ function createMacOsKeychain({
   };
 }
 
-function readGatewayServiceToken(envFile = GATEWAY_ENV_FILE) {
+function readEnvFileValue(envFile, key) {
+  if (!envFile || !key) return "";
   try {
     const raw = readFileSync(envFile, "utf8");
+    const prefix = `${key}=`;
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
-      if (!trimmed.startsWith("INTERNAL_SERVICE_TOKEN=")) continue;
-      return trimmed.slice("INTERNAL_SERVICE_TOKEN=".length).trim().replace(/^["']|["']$/g, "");
+      const normalized = trimmed.startsWith("export ") ? trimmed.slice("export ".length).trim() : trimmed;
+      if (!normalized.startsWith(prefix)) continue;
+      return normalized.slice(prefix.length).trim().replace(/^["']|["']$/g, "");
     }
   } catch {
     // Missing or unreadable env file degrades gracefully.
+  }
+  return "";
+}
+
+function readGatewayServiceToken(envFile = GATEWAY_ENV_FILE) {
+  return readEnvFileValue(envFile, "INTERNAL_SERVICE_TOKEN");
+}
+
+function resolveInstitutionChatId({ institutionChatId, env = process.env, envFiles } = {}) {
+  if (institutionChatId !== undefined) {
+    return String(institutionChatId || "").trim();
+  }
+  const direct = String(env?.ALPHAENGINE_INSTITUTION_CHAT_ID || "").trim();
+  if (direct) return direct;
+  const candidateFiles =
+    envFiles !== undefined
+      ? envFiles
+      : [
+          env?.ALPHAENGINE_ENV_FILE || ALPHAENGINE_ENV_FILE,
+          env?.DALTON_RESEARCH_HOST_ENV_FILE || RESEARCH_HOST_ENV_FILE,
+          env?.DALTON_BRIDGE_ENV_FILE || BRIDGE_ENV_FILE,
+        ];
+  for (const file of candidateFiles) {
+    const value = readEnvFileValue(file, "ALPHAENGINE_INSTITUTION_CHAT_ID");
+    if (value) return value;
   }
   return "";
 }
@@ -465,6 +513,7 @@ function sanitizeAccountRecord(userId, raw) {
     quota: {
       search: sanitizeQuotaBucket(raw?.quota?.search),
       read: sanitizeQuotaBucket(raw?.quota?.read),
+      write: sanitizeQuotaBucket(raw?.quota?.write),
     },
     last_expiry_alert_date:
       typeof raw?.last_expiry_alert_date === "string" && raw.last_expiry_alert_date
@@ -697,6 +746,7 @@ function createAccountManager({
       quota: {
         search: mergeQuotaBucket(diskRec.quota?.search, incRec.quota?.search, clearBucketsForUser?.search),
         read: mergeQuotaBucket(diskRec.quota?.read, incRec.quota?.read, clearBucketsForUser?.read),
+        write: mergeQuotaBucket(diskRec.quota?.write, incRec.quota?.write, clearBucketsForUser?.write),
       },
       last_expiry_alert_date: mergedAlert,
     });
@@ -1180,7 +1230,9 @@ function createAccountManager({
     return alerted;
   }
 
-  async function executeWithFailover(quotaType, invokeWithToken) {
+  async function executeWithFailover(quotaType, invokeWithToken, options = {}) {
+    const allowFailover = options.allowFailover !== undefined ? Boolean(options.allowFailover) : quotaType !== "write";
+    const preferredUserId = options.preferredUserId ? String(options.preferredUserId).trim() : null;
     const requestStartMs = nowMs();
     const statusInfo = statusSummary();
     const snapshot = statusInfo._snapshot;
@@ -1192,12 +1244,20 @@ function createAccountManager({
     if (!validAccounts.length) {
       throw new Error(`${statusInfo.error}。${statusInfo.hint}`);
     }
-    if (!available.length) {
-      const quotaLabel = quotaType === "read" ? "阅读额度" : "检索额度";
-      throw new Error(`E_UPSTREAM_API: 额度已达上限（所有已保存 AlphaEngine 账号当前${quotaLabel}均处于冷却期，quota_exceeded）`);
+    let primary = null;
+    if (preferredUserId) {
+      primary = available.find((acc) => acc.userId === preferredUserId) || null;
+      if (!primary) {
+        const quotaLabel = quotaType === "read" ? "阅读额度" : quotaType === "write" ? "预约写操作额度" : "检索额度";
+        throw new Error(`E_UPSTREAM_API: 指定 AlphaEngine 账号当前${quotaLabel}不可用或处于冷却期（quota_exceeded）`);
+      }
+    } else {
+      if (!available.length) {
+        const quotaLabel = quotaType === "read" ? "阅读额度" : quotaType === "write" ? "预约写操作额度" : "检索额度";
+        throw new Error(`E_UPSTREAM_API: 额度已达上限（所有已保存 AlphaEngine 账号当前${quotaLabel}均处于冷却期，quota_exceeded）`);
+      }
+      primary = available[0];
     }
-
-    const primary = available[0];
     try {
       const result = await invokeWithToken(primary.token, primary, secrets);
       clearQuotaExhausted(primary.userId, quotaType, requestStartMs);
@@ -1207,12 +1267,11 @@ function createAccountManager({
       safePrimaryErr.message = redactSecrets(safePrimaryErr.message, secrets);
 
       const errKind = classifyUpstreamError(safePrimaryErr);
-      if (errKind === "none") {
-        throw safePrimaryErr;
-      }
-
       if (errKind === "quota") {
         markQuotaExhausted(primary.userId, quotaType, nowMs());
+      }
+      if (errKind === "none" || !allowFailover) {
+        throw safePrimaryErr;
       }
 
       // Re-evaluate retry candidates against current marks and 30s expiry buffer.
@@ -1245,11 +1304,18 @@ function createAccountManager({
     }
   }
 
+  function selectPrimaryUserId(quotaType) {
+    const statusInfo = statusSummary({ readOnly: true });
+    const { available } = selectCandidates(statusInfo._snapshot, quotaType);
+    return available[0]?.userId || null;
+  }
+
   return {
     syncAccounts,
     statusSummary,
     checkExpiringAccountsAndAlert,
     executeWithFailover,
+    selectPrimaryUserId,
     loadState,
     getKnownSecrets: () => [...ephemeralSecrets],
   };
@@ -1260,8 +1326,11 @@ const defaultAccountManager = createAccountManager();
 async function fetchWithToken(apiPath, options = {}, token, knownSecrets = []) {
   const { quotaType: _quotaType, ...fetchOptions } = options;
   const secrets = [token, ...knownSecrets].filter(Boolean);
-  // Additional fixed, read-only dictionary endpoints live under kmpadmin/kmpstock.
-  const url = apiPath.startsWith("/api/v1/") ? `https://www.alphaengine.top${apiPath}` : `${API_BASE}${apiPath}`;
+  // Additional fixed dictionary endpoints live under kmpadmin/kmpstock, and meeting assistant endpoints live under /alphameeting/.
+  const url =
+    apiPath.startsWith("/api/v1/") || apiPath.startsWith("/alphameeting/")
+      ? `https://www.alphaengine.top${apiPath}`
+      : `${API_BASE}${apiPath}`;
   const response = await fetch(url, {
     ...fetchOptions,
     headers: {
@@ -1320,8 +1389,11 @@ async function fetchWithToken(apiPath, options = {}, token, knownSecrets = []) {
 
 async function apiRequest(apiPath, options = {}, manager = defaultAccountManager) {
   const quotaType = options.quotaType || resolveEndpointQuotaType(apiPath);
-  return manager.executeWithFailover(quotaType, (token, _acc, secrets) =>
-    fetchWithToken(apiPath, options, token, secrets),
+  const { allowFailover, preferredUserId, ...fetchOpts } = options;
+  return manager.executeWithFailover(
+    quotaType,
+    (token, _acc, secrets) => fetchWithToken(apiPath, fetchOpts, token, secrets),
+    { allowFailover, preferredUserId },
   );
 }
 
@@ -2118,6 +2190,1038 @@ async function getRecordingTask(args, request = apiRequest) {
     detail: safeMetadata(await request(`/summary/search/reservation/info/${type}/${encodeURIComponent(args.roadshow_id)}${suffix}`)) };
 }
 
+function shanghaiDateParts(epochMs) {
+  const shifted = new Date(epochMs + SHANGHAI_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = shifted.getUTCMonth() + 1;
+  const day = shifted.getUTCDate();
+  const hour = String(shifted.getUTCHours()).padStart(2, "0");
+  const minute = String(shifted.getUTCMinutes()).padStart(2, "0");
+  const beijingDate = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    beijingDate,
+    beijingDateTime: `${beijingDate} ${hour}:${minute}`,
+  };
+}
+
+function parseIsoDateTimeToEpochMs(raw, { defaultZone = "+08:00" } = {}) {
+  const text = String(raw || "").trim();
+  const match = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|z|[+-]\d{2}:?\d{2})?$/,
+  );
+  if (!match) return null;
+  const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr = "00", fracStr = "", rawTz = ""] = match;
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  const hour = Number(hourStr);
+  const minute = Number(minStr);
+  const second = Number(secStr);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  let tz = defaultZone;
+  if (rawTz) {
+    if (rawTz === "Z" || rawTz === "z") {
+      tz = "Z";
+    } else {
+      const sign = rawTz[0];
+      const digits = rawTz.slice(1).replace(":", "");
+      const tzHour = Number(digits.slice(0, 2));
+      const tzMin = Number(digits.slice(2, 4));
+      if (tzHour > 23 || tzMin > 59) return null;
+      tz = `${sign}${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
+    }
+  }
+  const msPart = fracStr ? `.${fracStr.slice(0, 3).padEnd(3, "0")}` : "";
+  const iso = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr}${msPart}${tz}`;
+  const epochMs = Date.parse(iso);
+  return Number.isFinite(epochMs) ? epochMs : null;
+}
+
+function parseMeetingStartTime(raw, currentNowMs = Date.now()) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("E_BAD_START_TIME: start_time 必填，须为 ISO 时间（如 2026-12-05T10:00:00）");
+  }
+  const epochMs = parseIsoDateTimeToEpochMs(raw, { defaultZone: "+08:00" });
+  if (epochMs === null) {
+    throw new Error(
+      "E_BAD_START_TIME: start_time 格式无效，须为 ISO 时间（如 2026-12-05T10:00:00 或 2026-12-05T02:00:00Z）",
+    );
+  }
+  const parts = shanghaiDateParts(epochMs);
+  const currentYear = shanghaiDateParts(currentNowMs).year;
+  const displayTime =
+    parts.year === currentYear
+      ? `${parts.month} 月 ${parts.day} 日 ${parts.hour}:${parts.minute}`
+      : `${parts.year} 年 ${parts.month} 月 ${parts.day} 日 ${parts.hour}:${parts.minute}`;
+  return {
+    epochMs,
+    ...parts,
+    displayTime,
+  };
+}
+
+function parseMeetingLink(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) {
+    throw new Error("E_BAD_LINK: link 必填，须为 http 或 https 会议链接");
+  }
+  if (/[\s\r\n\0]/.test(trimmed)) {
+    throw new Error("E_BAD_LINK: link 不能包含空白字符");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("E_BAD_LINK: link 须为有效的 http 或 https 会议链接");
+  }
+  if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
+    throw new Error("E_BAD_LINK: link 须为有效的 http 或 https 会议链接");
+  }
+  return {
+    link: trimmed,
+    domain: parsed.hostname,
+  };
+}
+
+function formatInstitutionMeetingContent(args = {}, { nowMs = () => Date.now() } = {}) {
+  const parsedTime = parseMeetingStartTime(args.start_time, nowMs());
+  const cleanTopic = String(args.topic || "")
+    .replace(/\r?\n+/g, " ")
+    .trim();
+  if (!cleanTopic) {
+    throw new Error("E_BAD_ARGS: topic 必填");
+  }
+  const { link: cleanLink, domain: linkDomain } = parseMeetingLink(args.link);
+  const cleanNote =
+    args.note !== undefined && args.note !== null
+      ? String(args.note).replace(/\r\n/g, "\n").trim()
+      : "";
+  const lines = [parsedTime.displayTime, cleanTopic, cleanLink];
+  if (cleanNote) lines.push(cleanNote);
+  return {
+    content: lines.join("\n"),
+    parsedTime,
+    topic: cleanTopic,
+    link: cleanLink,
+    linkDomain,
+    note: cleanNote || null,
+  };
+}
+
+function parseUpstreamTaskTimeMillis(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (value >= 1e12) return value;
+    if (value >= 1e9 && value < 1e12) return value * 1000;
+    return null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d{13}$/.test(trimmed)) return Number(trimmed);
+    if (/^\d{10}$/.test(trimmed)) return Number(trimmed) * 1000;
+    return parseIsoDateTimeToEpochMs(trimmed, { defaultZone: "+08:00" });
+  }
+  return null;
+}
+
+const START_TIME_FIELDS = [
+  "start_time",
+  "meeting_start_time",
+  "begin_time",
+  "scheduled_time",
+  "meeting_time",
+  "roadshow_time",
+];
+
+const TASK_LINK_KEY_RE = /(?:link|url|join|meeting_addr|conference|web_url|room_url|live_url)/i;
+
+function normalizeMeetingLink(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).href;
+  } catch {
+    return trimmed;
+  }
+}
+
+function extractSubmittedTaskId(resp) {
+  if (!resp || typeof resp !== "object") return null;
+  const candidates = [
+    resp.roadshow_id,
+    resp.task_id,
+    resp.reservation_id,
+    resp.booking_id,
+    resp.data?.roadshow_id,
+    resp.data?.task_id,
+    resp.data?.reservation_id,
+    resp.data?.booking_id,
+  ];
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && String(val).trim()) {
+      return String(val).trim();
+    }
+  }
+  return null;
+}
+
+function extractRowTaskId(row) {
+  if (!row || typeof row !== "object") return null;
+  for (const val of [row.roadshow_id, row.task_id, row.reservation_id, row.booking_id, row.id]) {
+    if (val !== undefined && val !== null && String(val).trim()) {
+      return String(val).trim();
+    }
+  }
+  return null;
+}
+
+function extractRowLinks(row, seen = new WeakSet(), out = []) {
+  if (!row || typeof row !== "object") return out;
+  if (seen.has(row)) return out;
+  seen.add(row);
+  if (Array.isArray(row)) {
+    for (const item of row) extractRowLinks(item, seen, out);
+    return out;
+  }
+  for (const [key, val] of Object.entries(row)) {
+    if (typeof val === "string" && /^https?:\/\//i.test(val.trim()) && TASK_LINK_KEY_RE.test(key)) {
+      out.push(normalizeMeetingLink(val));
+    } else if (val && typeof val === "object") {
+      extractRowLinks(val, seen, out);
+    }
+  }
+  return unique(out);
+}
+
+function extractRowStartTimeMillis(row) {
+  if (!row || typeof row !== "object") return null;
+  for (const field of START_TIME_FIELDS) {
+    const raw = row[field];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+      return parseUpstreamTaskTimeMillis(raw);
+    }
+  }
+  return null;
+}
+
+function rowTitleCandidates(row) {
+  if (!row || typeof row !== "object") return [];
+  return [
+    row.title,
+    row.title_cn,
+    row.search_title,
+    row.meeting_name,
+    row.roadshow_name,
+    row.name,
+    row.topic,
+  ]
+    .filter((value) => typeof value === "string")
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+function rowHasExactTopic(row, targetTopic) {
+  const trimmedTarget = String(targetTopic || "").trim();
+  if (!trimmedTarget) return false;
+  return rowTitleCandidates(row).some((cand) => cand === trimmedTarget);
+}
+
+function bookingTaskMatches(task, targetTopic, targetBeijingDateTime) {
+  if (!task || typeof task !== "object") return false;
+  if (!rowHasExactTopic(task, targetTopic)) return false;
+  const ms = extractRowStartTimeMillis(task);
+  return ms !== null && shanghaiDateParts(ms).beijingDateTime === targetBeijingDateTime;
+}
+
+function rowSnapshotFingerprint(row) {
+  const titles = rowTitleCandidates(row).join("|");
+  const startMs = extractRowStartTimeMillis(row);
+  const startKey = startMs !== null ? shanghaiDateParts(startMs).beijingDateTime : "";
+  const links = extractRowLinks(row).sort().join("|");
+  return `${titles}::${startKey}::${links}`;
+}
+
+function buildBookingSnapshot(rows = []) {
+  const ids = new Set();
+  const fingerprintCounts = new Map();
+  for (const row of rows) {
+    const id = extractRowTaskId(row);
+    if (id) {
+      ids.add(id);
+    } else {
+      const fp = rowSnapshotFingerprint(row);
+      fingerprintCounts.set(fp, (fingerprintCounts.get(fp) || 0) + 1);
+    }
+  }
+  return { ids, fingerprintCounts };
+}
+
+function filterNewBookingRows(rows, preSnapshot) {
+  const remainingFpCounts = new Map(preSnapshot?.fingerprintCounts || []);
+  const seenNewIds = new Set();
+  const newRows = [];
+  for (const row of rows || []) {
+    const id = extractRowTaskId(row);
+    if (id) {
+      if (preSnapshot?.ids?.has(id) || seenNewIds.has(id)) continue;
+      seenNewIds.add(id);
+      newRows.push(row);
+      continue;
+    }
+    const fp = rowSnapshotFingerprint(row);
+    const priorCount = remainingFpCounts.get(fp) || 0;
+    if (priorCount > 0) {
+      remainingFpCounts.set(fp, priorCount - 1);
+      continue;
+    }
+    newRows.push(row);
+  }
+  return newRows;
+}
+
+function sanitizeBookingRow(row) {
+  return {
+    ...safeMetadata(row),
+    state_name: RECORDING_STATES[row?.transcribe_state] || "未知",
+  };
+}
+
+function evaluateBookingConfirmation({
+  rows,
+  complete,
+  submittedTaskId,
+  targetLink,
+  targetTopic,
+  targetBeijingDateTime,
+  preSnapshot,
+  baselineAvailable,
+}) {
+  // All confirmation modes (ID, link, snapshot diff) require a complete day listing.
+  if (!complete) {
+    return { state: "incomplete" };
+  }
+  const allRows = Array.isArray(rows) ? rows : [];
+  const normalizedTargetLink = normalizeMeetingLink(targetLink);
+
+  // 1. Confirm by explicit task ID when returned by POST.
+  if (submittedTaskId) {
+    const idMatches = allRows.filter((row) => extractRowTaskId(row) === submittedTaskId);
+    if (idMatches.length === 1) {
+      return { state: "confirmed", task: sanitizeBookingRow(idMatches[0]), matchBy: "task_id" };
+    }
+    if (idMatches.length > 1) {
+      return { state: "ambiguous", count: idMatches.length };
+    }
+    return { state: "pending" };
+  }
+
+  // Without a task ID, require a complete pre-submit baseline snapshot so existing rows are never confirmed.
+  if (!baselineAvailable) {
+    return { state: "no_baseline" };
+  }
+
+  const newRows = filterNewBookingRows(allRows, preSnapshot);
+
+  // 2. Confirm by exact meeting link on newly appeared rows only.
+  const linkMatches = newRows.filter((row) => {
+    const links = extractRowLinks(row);
+    return links.length > 0 && links.includes(normalizedTargetLink);
+  });
+  if (linkMatches.length === 1) {
+    return { state: "confirmed", task: sanitizeBookingRow(linkMatches[0]), matchBy: "link" };
+  }
+  if (linkMatches.length > 1) {
+    return { state: "ambiguous", count: linkMatches.length };
+  }
+
+  // 3. Fallback: unique newly appeared row with exact trimmed topic and identical Beijing start minute.
+  const fallbackMatches = newRows.filter((row) => {
+    const links = extractRowLinks(row);
+    // If the task exposes link(s) and none match our link, it is a different meeting.
+    if (links.length > 0 && !links.includes(normalizedTargetLink)) return false;
+    return bookingTaskMatches(row, targetTopic, targetBeijingDateTime);
+  });
+  if (fallbackMatches.length === 1) {
+    return { state: "confirmed", task: sanitizeBookingRow(fallbackMatches[0]), matchBy: "snapshot_diff" };
+  }
+  if (fallbackMatches.length > 1) {
+    return { state: "ambiguous", count: fallbackMatches.length };
+  }
+  return { state: "pending" };
+}
+
+function sanitizeBookingErrorForLog(rawText, { secrets = [], link = "", note = "", businessId = "" } = {}) {
+  const noteParts = String(note || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+  const allSecrets = [...secrets, link, note, ...noteParts, businessId].filter(Boolean);
+  let out = redactSecrets(String(rawText || ""), allSecrets);
+  // Strip ALL http(s) URLs down to hostname so even truncated URLs with query tokens never leak.
+  out = out.replace(/https?:\/\/[^\s"',}\]]+/gi, (matchedUrl) => {
+    try {
+      const u = new URL(matchedUrl);
+      return `[url:${u.hostname}]`;
+    } catch {
+      return "[link omitted]";
+    }
+  });
+  out = out.replace(
+    /(\b(?:pwd|passcode|password|code|sig|signature|token|access_token|auth|secret)\s*[=:]\s*)[^&\s"',}\]]+/gi,
+    "$1[REDACTED]",
+  );
+  return out.slice(0, 300);
+}
+
+function isUncertainWriteError(err) {
+  if (!err) return false;
+  const name = String(err.name || "");
+  const code = String(err.code || err.cause?.code || "");
+  const msg = String(err.message || err);
+  const httpStatus = Number(err.httpStatus || 0);
+
+  if (/^(?:E_DESKTOP_|E_MISSING_CONFIG|E_BAD_)/.test(msg)) return false;
+  if (msg.includes("所有已保存 AlphaEngine 账号当前") && msg.includes("冷却期")) return false;
+  if (msg.includes("指定 AlphaEngine 账号当前") && msg.includes("冷却期")) return false;
+
+  if (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    /^(?:ETIMEDOUT|ECONNRESET|EPIPE|ECONNABORTED|ENETRESET|EHOSTUNREACH|UND_ERR_)/i.test(code) ||
+    /\b(?:timed?\s*out|timeout|aborted|socket hang up|fetch failed|network error|ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED)\b/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  if ([408, 502, 503, 504].includes(httpStatus)) return true;
+  if (msg.startsWith("E_UPSTREAM_RESPONSE:")) return true;
+  if (!httpStatus && !err.upstreamBody && !msg.startsWith("E_UPSTREAM_API:")) {
+    return true;
+  }
+  return false;
+}
+
+const PERSISTED_BOOKING_STATUSES = new Set(["submitting", "confirmed", "submitted_unconfirmed", "unknown"]);
+const UNKNOWN_BOOKING_MESSAGE = "可能已提交，请先用 list_recording_tasks 核对再决定是否重试";
+
+function sanitizePersistedBookingResult(result, status) {
+  const exposedStatus = status === "submitting" ? "unknown" : status;
+  const isConfirmed = exposedStatus === "confirmed";
+  const isUnknown = exposedStatus === "unknown";
+  return {
+    dry_run: false,
+    status: exposedStatus,
+    submitted: isUnknown ? null : true,
+    ...(isUnknown ? { uncertain: true } : {}),
+    confirmed: isConfirmed,
+    start_time_beijing: result?.start_time_beijing || null,
+    meeting_date: result?.meeting_date || null,
+    topic: result?.topic || null,
+    link_domain: result?.link_domain || null,
+    task: isConfirmed ? safeMetadata(result?.task || null) : null,
+    ...(result?.match_by ? { match_by: result.match_by } : {}),
+    ...(result?.polls !== undefined ? { polls: result.polls } : {}),
+    ...(typeof result?.note === "string" && result.note ? { note: result.note } : {}),
+    message: String(result?.message || (isUnknown ? UNKNOWN_BOOKING_MESSAGE : "")),
+  };
+}
+
+function createBookingDedupStore({
+  stateFile = defaultBookingDedupStateFile(),
+  inFlightMap = bookingDedupCache,
+  memoryEntries = new Map(),
+  ttlMs = BOOKING_DEDUP_TTL_MS,
+  log = defaultLogWarning,
+} = {}) {
+  let warnedWriteFailure = false;
+
+  function pruneEntries(entriesObj, currentNowMs) {
+    const clean = {};
+    for (const [key, entry] of Object.entries(entriesObj || {})) {
+      if (!entry || typeof entry !== "object") continue;
+      const completedAt = Number(entry.completed_at);
+      if (!Number.isFinite(completedAt)) continue;
+      if (currentNowMs - completedAt >= ttlMs) continue;
+      const status = PERSISTED_BOOKING_STATUSES.has(entry.status) ? entry.status : "unknown";
+      clean[key] = {
+        completed_at: completedAt,
+        status,
+        result: sanitizePersistedBookingResult(entry.result, status),
+      };
+    }
+    return clean;
+  }
+
+  function readDiskEntries(currentNowMs) {
+    if (!stateFile) return {};
+    try {
+      const raw = readFileSync(stateFile, "utf8");
+      const parsed = JSON.parse(raw);
+      return pruneEntries(parsed?.entries || {}, currentNowMs);
+    } catch {
+      return {};
+    }
+  }
+
+  function loadMergedEntries(currentNowMs) {
+    const disk = readDiskEntries(currentNowMs);
+    const merged = { ...disk };
+    for (const [key, entry] of memoryEntries.entries()) {
+      if (currentNowMs - entry.completed_at >= ttlMs) {
+        memoryEntries.delete(key);
+        continue;
+      }
+      if (!merged[key] || entry.completed_at >= merged[key].completed_at) {
+        merged[key] = entry;
+      }
+    }
+    return merged;
+  }
+
+  function persistEntries(entriesMap) {
+    if (!stateFile) return true;
+    const payload = { version: 1, entries: entriesMap };
+    try {
+      const dir = path.dirname(stateFile);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmpFile = `${stateFile}.tmp.${process.pid}.${randomUUID()}`;
+      writeFileSync(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(tmpFile, 0o600);
+      renameSync(tmpFile, stateFile);
+      chmodSync(stateFile, 0o600);
+      return true;
+    } catch (err) {
+      if (!warnedWriteFailure) {
+        warnedWriteFailure = true;
+        log(`[alphaengine-mcp] failed to persist booking dedup state (${err?.code || "write_error"}), continuing in-memory`);
+      }
+      return false;
+    }
+  }
+
+  function saveEntry(key, entry, currentNowMs) {
+    const status = PERSISTED_BOOKING_STATUSES.has(entry.status) ? entry.status : "unknown";
+    const sanitized = {
+      completed_at: Number(entry.completed_at ?? currentNowMs),
+      status,
+      result: sanitizePersistedBookingResult(entry.result, status),
+    };
+    memoryEntries.set(key, sanitized);
+    if (!stateFile) return true;
+    const merged = loadMergedEntries(currentNowMs);
+    merged[key] = sanitized;
+    return persistEntries(merged);
+  }
+
+  function deleteEntry(key, currentNowMs) {
+    memoryEntries.delete(key);
+    if (!stateFile) return true;
+    const merged = loadMergedEntries(currentNowMs);
+    delete merged[key];
+    return persistEntries(merged);
+  }
+
+  return {
+    getInFlight(key) {
+      const entry = inFlightMap.get(key);
+      return entry?.promise || null;
+    },
+    setInFlight(key, promise) {
+      inFlightMap.set(key, { promise });
+    },
+    clearInFlight(key, promise) {
+      const cur = inFlightMap.get(key);
+      if (cur && cur.promise === promise) inFlightMap.delete(key);
+    },
+    getCompleted(key, currentNowMs) {
+      const merged = loadMergedEntries(currentNowMs);
+      return merged[key] || null;
+    },
+    saveCompleted(key, entry, currentNowMs) {
+      return saveEntry(key, entry, currentNowMs);
+    },
+    deleteCompleted(key, currentNowMs) {
+      return deleteEntry(key, currentNowMs);
+    },
+  };
+}
+
+const defaultBookingMemoryEntries = new Map();
+
+async function fetchAllDayOwnRecordingTasks({
+  beijingDate,
+  query = "",
+  request = apiRequest,
+  deadlineMs = Infinity,
+  nowMs = () => Date.now(),
+  preferredUserId = null,
+  maxPages = BOOKING_MAX_LIST_PAGES,
+  pageSize = 100,
+} = {}) {
+  const allRows = [];
+  let page = 1;
+  let complete = false;
+  let lastTotal = null;
+  while (page <= maxPages) {
+    let signal;
+    if (Number.isFinite(deadlineMs)) {
+      const remainingMs = deadlineMs - nowMs();
+      if (remainingMs <= 0) {
+        complete = false;
+        break;
+      }
+      if (typeof AbortSignal?.timeout === "function") {
+        signal = AbortSignal.timeout(Math.max(1, remainingMs));
+      }
+    }
+    const payload = {
+      type: "institutionMeeting",
+      page_num: page,
+      size: pageSize,
+      own_subscribe_flag: true,
+      optional_flag: false,
+      query: String(query || ""),
+      transcribe_state: [],
+      institution_id: [],
+      industry_id: [],
+      start_time: dateToMillis(beijingDate),
+      end_time: dateToMillis(beijingDate, true),
+    };
+    const reqOpts = {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
+      ...(preferredUserId ? { preferredUserId, allowFailover: false } : {}),
+    };
+    const data = await request("/summary/search/booked/list", reqOpts);
+    if (!Array.isArray(data?.results)) {
+      complete = false;
+      break;
+    }
+    const rows = data.results;
+    allRows.push(...rows);
+    const total = typeof data?.total === "number" && Number.isFinite(data.total) && data.total >= 0 ? data.total : null;
+    if (total !== null) lastTotal = total;
+
+    if (lastTotal !== null) {
+      if (allRows.length === lastTotal) {
+        complete = true;
+        break;
+      }
+      if (allRows.length > lastTotal || rows.length === 0 || page >= maxPages) {
+        complete = false;
+        break;
+      }
+      page += 1;
+      continue;
+    }
+
+    // Without a numeric total, only a strictly short page (< pageSize) proves we reached the last page.
+    if (rows.length < pageSize) {
+      complete = true;
+      break;
+    }
+    if (page >= maxPages) {
+      complete = false;
+      break;
+    }
+    page += 1;
+  }
+  return { rows: allRows, complete, pages: page };
+}
+
+async function bookInstitutionMeeting(args = {}, request = apiRequest, options = {}) {
+  const nowMs = options.nowMs || (() => Date.now());
+  const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const pollTimeoutMs = Number.isFinite(options.pollTimeoutMs) ? Math.max(0, options.pollTimeoutMs) : BOOKING_POLL_TIMEOUT_MS;
+  const pollIntervalMs = Number.isFinite(options.pollIntervalMs) ? Math.max(1, options.pollIntervalMs) : BOOKING_POLL_INTERVAL_MS;
+  const pollInitialDelayMs = Number.isFinite(options.pollInitialDelayMs)
+    ? Math.max(0, options.pollInitialDelayMs)
+    : BOOKING_POLL_INITIAL_DELAY_MS;
+  const dedupTtlMs = Number.isFinite(options.dedupTtlMs) ? Math.max(0, options.dedupTtlMs) : BOOKING_DEDUP_TTL_MS;
+  const log = options.log || defaultLogWarning;
+  const manager = options.manager || defaultAccountManager;
+  const getKnownSecrets =
+    typeof options.knownSecrets === "function"
+      ? options.knownSecrets
+      : Array.isArray(options.knownSecrets)
+        ? () => options.knownSecrets
+        : () => manager.getKnownSecrets();
+
+  const stateFile =
+    options.dedupStateFile !== undefined
+      ? options.dedupStateFile
+      : options.dedupCache !== undefined
+        ? null
+        : defaultBookingDedupStateFile();
+  const dedupStore = createBookingDedupStore({
+    stateFile,
+    inFlightMap: options.dedupCache || bookingDedupCache,
+    memoryEntries:
+      options.dedupMemoryEntries ||
+      (options.dedupCache !== undefined || options.dedupStateFile !== undefined ? new Map() : defaultBookingMemoryEntries),
+    ttlMs: dedupTtlMs,
+    log,
+  });
+
+  const formatted = formatInstitutionMeetingContent(args, { nowMs });
+  const businessId = resolveInstitutionChatId({
+    institutionChatId: options.institutionChatId,
+    env: options.env,
+    envFiles: options.envFiles,
+  });
+  if (!businessId) {
+    throw new Error(
+      "E_MISSING_CONFIG: 未配置机构会话标识，请在环境变量 ALPHAENGINE_INSTITUTION_CHAT_ID 或 ~/.config/dalton/alphaengine.env 中配置后重试",
+    );
+  }
+
+  if (Boolean(args.dry_run)) {
+    return {
+      dry_run: true,
+      submitted: false,
+      content: formatted.content,
+      start_time_beijing: formatted.parsedTime.beijingDateTime,
+      meeting_date: formatted.parsedTime.beijingDate,
+      topic: formatted.topic,
+      link_domain: formatted.linkDomain,
+      ...(formatted.note ? { note: formatted.note } : {}),
+      next_step: "确认以上预约内容无误后，将 dry_run 设为 false 再次调用 book_institution_meeting 提交。",
+    };
+  }
+
+  const force = args.force === true;
+  const currentNowMs = nowMs();
+  const dedupKey = createHash("sha256")
+    .update(
+      JSON.stringify([
+        businessId,
+        formatted.parsedTime.beijingDateTime,
+        formatted.topic,
+        formatted.link,
+        formatted.note || "",
+      ]),
+    )
+    .digest("hex");
+
+  const inFlight = dedupStore.getInFlight(dedupKey);
+  if (inFlight) {
+    const prior = await inFlight;
+    return { ...prior, deduplicated: true };
+  }
+
+  const priorPersisted = dedupStore.getCompleted(dedupKey, currentNowMs);
+  if (!force && priorPersisted) {
+    const exposedStatus = priorPersisted.status === "submitting" ? "unknown" : priorPersisted.status;
+    return {
+      ...priorPersisted.result,
+      status: exposedStatus,
+      ...(exposedStatus === "unknown"
+        ? {
+            submitted: null,
+            uncertain: true,
+            confirmed: false,
+            message: priorPersisted.result?.message || UNKNOWN_BOOKING_MESSAGE,
+          }
+        : { confirmed: exposedStatus === "confirmed" }),
+      content: formatted.content,
+      deduplicated: true,
+    };
+  }
+
+  const writeAuditLog = (resultStatus, extra = {}) => {
+    const secrets = getKnownSecrets();
+    const safeExtra = Object.fromEntries(
+      Object.entries(extra).map(([k, v]) => [
+        k,
+        typeof v === "string"
+          ? sanitizeBookingErrorForLog(v, {
+              secrets,
+              link: formatted.link,
+              note: formatted.note || "",
+              businessId,
+            })
+          : v,
+      ]),
+    );
+    const entry = {
+      event: "book_institution_meeting",
+      timestamp: new Date(nowMs()).toISOString(),
+      start_time: formatted.parsedTime.beijingDateTime,
+      topic: formatted.topic,
+      link_domain: formatted.linkDomain,
+      result: resultStatus,
+      ...safeExtra,
+    };
+    const noteParts = String(formatted.note || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 3);
+    const safeEntry = redactSecrets(JSON.stringify(entry), [
+      ...secrets,
+      formatted.link,
+      formatted.note || "",
+      ...noteParts,
+      businessId,
+    ]).replace(/https?:\/\/[^\s"',}\]]+/gi, (matchedUrl) => {
+      try {
+        return `[url:${new URL(matchedUrl).hostname}]`;
+      } catch {
+        return "[link omitted]";
+      }
+    });
+    log(`[alphaengine-mcp] ${safeEntry}`);
+  };
+
+  // Pin a single account across pre-snapshot, single-shot write, and confirmation poll when using apiRequest.
+  const pinnedUserId = request === apiRequest ? manager.selectPrimaryUserId("write") : null;
+  const invokeRequest =
+    request === apiRequest
+      ? (apiPath, reqOpts = {}) => apiRequest(apiPath, reqOpts, manager)
+      : request;
+
+  const runPromise = (async () => {
+    // Capture full-day baseline snapshot BEFORE submitting POST so existing bookings are never misattributed.
+    let preSnapshot = buildBookingSnapshot([]);
+    let baselineAvailable = false;
+    try {
+      const snapshotDeadline = nowMs() + Math.min(BOOKING_SNAPSHOT_TIMEOUT_MS, Math.max(5000, pollTimeoutMs));
+      const preFetched = await fetchAllDayOwnRecordingTasks({
+        beijingDate: formatted.parsedTime.beijingDate,
+        query: formatted.topic,
+        request: invokeRequest,
+        deadlineMs: snapshotDeadline,
+        nowMs,
+        preferredUserId: pinnedUserId,
+        pageSize: options.pageSize || 100,
+      });
+      preSnapshot = buildBookingSnapshot(preFetched.rows);
+      baselineAvailable = preFetched.complete;
+    } catch {
+      baselineAvailable = false;
+    }
+
+    const payload = {
+      data_type: 10,
+      business: "institution",
+      business_id: businessId,
+      content: formatted.content,
+    };
+
+    // Persist a "submitting" record BEFORE sending POST so a mid-flight restart never double-submits.
+    const submittingStartedMs = nowMs();
+    const submittingSaved = dedupStore.saveCompleted(
+      dedupKey,
+      {
+        completed_at: submittingStartedMs,
+        status: "submitting",
+        result: {
+          dry_run: false,
+          status: "unknown",
+          submitted: null,
+          uncertain: true,
+          confirmed: false,
+          start_time_beijing: formatted.parsedTime.beijingDateTime,
+          meeting_date: formatted.parsedTime.beijingDate,
+          topic: formatted.topic,
+          link_domain: formatted.linkDomain,
+          task: null,
+          note: "预约正在提交中或服务曾重启，当前状态未知。",
+          message: UNKNOWN_BOOKING_MESSAGE,
+        },
+      },
+      submittingStartedMs,
+    );
+    if (submittingSaved === false) {
+      writeAuditLog("failed", { note: "dedup record not writable before submit" });
+      throw new Error("E_DEDUP_STORE: 去重记录写不进磁盘，为避免重复预约，本次没有提交");
+    }
+
+    let postResponse;
+    try {
+      postResponse = await invokeRequest(BOOKING_API_PATH, {
+        method: "POST",
+        body: JSON.stringify(payload),
+        allowFailover: false,
+        ...(pinnedUserId ? { preferredUserId: pinnedUserId } : {}),
+      });
+    } catch (err) {
+      const safeErr = sanitizeBookingErrorForLog(String(err?.message || err), {
+        secrets: getKnownSecrets(),
+        link: formatted.link,
+        note: formatted.note || "",
+        businessId,
+      });
+      if (isUncertainWriteError(err)) {
+        const unknownResult = {
+          dry_run: false,
+          status: "unknown",
+          submitted: null,
+          uncertain: true,
+          confirmed: false,
+          deduplicated: false,
+          content: formatted.content,
+          start_time_beijing: formatted.parsedTime.beijingDateTime,
+          meeting_date: formatted.parsedTime.beijingDate,
+          topic: formatted.topic,
+          link_domain: formatted.linkDomain,
+          task: null,
+          note: safeErr,
+          message: UNKNOWN_BOOKING_MESSAGE,
+        };
+        dedupStore.saveCompleted(
+          dedupKey,
+          { completed_at: nowMs(), status: "unknown", result: unknownResult },
+          nowMs(),
+        );
+        writeAuditLog("unknown", { note: safeErr });
+        return unknownResult;
+      }
+      if (priorPersisted) {
+        dedupStore.saveCompleted(dedupKey, priorPersisted, nowMs());
+      } else {
+        dedupStore.deleteCompleted(dedupKey, nowMs());
+      }
+      writeAuditLog("failed", { note: safeErr });
+      throw err;
+    }
+
+    const submittedTaskId = extractSubmittedTaskId(postResponse);
+    const deadline = nowMs() + pollTimeoutMs;
+    if (pollInitialDelayMs > 0 && nowMs() < deadline) {
+      await sleep(Math.min(pollInitialDelayMs, Math.max(0, deadline - nowMs())));
+    }
+
+    let finalOutcome = !submittedTaskId && !baselineAvailable ? { state: "no_baseline" } : { state: "pending" };
+    let polls = 0;
+    let lastPollError = null;
+    while (finalOutcome.state !== "no_baseline") {
+      const remainingBeforePoll = deadline - nowMs();
+      if (polls > 0 && remainingBeforePoll <= 0) break;
+      polls += 1;
+      try {
+        const fetched = await fetchAllDayOwnRecordingTasks({
+          beijingDate: formatted.parsedTime.beijingDate,
+          query: formatted.topic,
+          request: invokeRequest,
+          deadlineMs: deadline,
+          nowMs,
+          preferredUserId: pinnedUserId,
+          pageSize: options.pageSize || 100,
+        });
+        const outcome = evaluateBookingConfirmation({
+          rows: fetched.rows,
+          complete: fetched.complete,
+          submittedTaskId,
+          targetLink: formatted.link,
+          targetTopic: formatted.topic,
+          targetBeijingDateTime: formatted.parsedTime.beijingDateTime,
+          preSnapshot,
+          baselineAvailable,
+        });
+        finalOutcome = outcome;
+        if (outcome.state === "confirmed" || outcome.state === "ambiguous" || outcome.state === "no_baseline") {
+          break;
+        }
+      } catch (pollErr) {
+        lastPollError = sanitizeBookingErrorForLog(String(pollErr?.message || pollErr), {
+          secrets: getKnownSecrets(),
+          link: formatted.link,
+          note: formatted.note || "",
+          businessId,
+        });
+      }
+
+      const remaining = deadline - nowMs();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollIntervalMs, remaining));
+    }
+
+    let result;
+    let status;
+    if (finalOutcome.state === "confirmed") {
+      status = "confirmed";
+      result = {
+        dry_run: false,
+        status,
+        submitted: true,
+        confirmed: true,
+        deduplicated: false,
+        content: formatted.content,
+        start_time_beijing: formatted.parsedTime.beijingDateTime,
+        meeting_date: formatted.parsedTime.beijingDate,
+        topic: formatted.topic,
+        link_domain: formatted.linkDomain,
+        task: finalOutcome.task,
+        match_by: finalOutcome.matchBy,
+        polls,
+        message: "已提交并在机构预约列表中确认。",
+      };
+    } else {
+      status = "submitted_unconfirmed";
+      const reasonMessage =
+        finalOutcome.state === "ambiguous"
+          ? `预约列表出现多条符合条件的新增任务（${finalOutcome.count} 条），暂待确认对应条目，请用 list_recording_tasks(own_reservations_only=true) 核对。`
+          : finalOutcome.state === "no_baseline"
+            ? "已提交；提交前仅获取到部分当日预约列表，暂待核实新增记录，请稍后用 list_recording_tasks(own_reservations_only=true) 核对。"
+            : finalOutcome.state === "incomplete"
+              ? "已提交；当前仅获取到部分当日预约列表，暂待确认结果，请稍后用 list_recording_tasks(own_reservations_only=true) 核对。"
+              : "已提交，请稍后用 list_recording_tasks 核对";
+      result = {
+        dry_run: false,
+        status,
+        submitted: true,
+        confirmed: false,
+        deduplicated: false,
+        content: formatted.content,
+        start_time_beijing: formatted.parsedTime.beijingDateTime,
+        meeting_date: formatted.parsedTime.beijingDate,
+        topic: formatted.topic,
+        link_domain: formatted.linkDomain,
+        task: null,
+        polls,
+        message: reasonMessage,
+        ...(lastPollError ? { poll_warning: lastPollError } : {}),
+      };
+    }
+
+    const taskId = result.task?.roadshow_id || result.task?.id || null;
+    writeAuditLog(status, {
+      ...(taskId ? { roadshow_id: String(taskId) } : {}),
+    });
+
+    dedupStore.saveCompleted(
+      dedupKey,
+      { completed_at: nowMs(), status, result },
+      nowMs(),
+    );
+    return result;
+  })();
+
+  dedupStore.setInFlight(dedupKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    dedupStore.clearInFlight(dedupKey, runPromise);
+  }
+}
+
 async function getDocumentInfo(args, request = apiRequest) {
   if (!args.doc_id) throw new Error("E_BAD_ARGS: doc_id 必填");
   return { doc_id: args.doc_id, ...safeMetadata(await request(`/summary/doc/base?doc_id=${encodeURIComponent(args.doc_id)}`)),
@@ -2287,6 +3391,36 @@ const TOOLS = {
     }, required: ["roadshow_id"], additionalProperties: false },
     call: getRecordingTask,
   },
+  book_institution_meeting: {
+    description:
+      "预约 AlphaEngine 机构会议录制。当用户要求预约或录制某场机构会议，或自动化任务从会议邀请中提取出时间、主题和链接时使用。提交前先传 dry_run=true（预览模式）生成待发送的预约内容，待用户确认后再设 dry_run=false 提交。提交后会在约 60 秒内自动核对当日机构预约列表；若返回 confirmed=false（尚未确认）或 status=unknown（状态未知），先用 list_recording_tasks(own_reservations_only=true) 核对，确认列表中尚无该预约后再传 force=true（强制重试）提交。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        start_time: {
+          type: "string",
+          description:
+            "会议开始时间，ISO 8601 标准时间格式（如 2026-12-05T10:00:00 或 2026-12-05T02:00:00Z）；未带时区时默认按北京时间（Asia/Shanghai）处理，发送前统一换算为北京时间",
+        },
+        topic: { type: "string", description: "会议主题" },
+        link: { type: "string", description: "会议链接（http 或 https）" },
+        note: { type: "string", description: "可选备注，例如入会密码或参会说明" },
+        dry_run: {
+          type: "boolean",
+          default: false,
+          description: "设为 true 时仅返回待发送的预约内容用于确认；设为 false 时正式提交并自动核对",
+        },
+        force: {
+          type: "boolean",
+          default: false,
+          description: "设为 true 时跳过 24 小时防重复提交记录再次提交；仅在通过 list_recording_tasks 核对、确认列表中尚无该预约后使用",
+        },
+      },
+      required: ["start_time", "topic", "link"],
+      additionalProperties: false,
+    },
+    call: bookInstitutionMeeting,
+  },
   auth_status: {
     description:
       "检查 AlphaEngine Desktop 与已保存多账号状态（含昵称、手机号后四位、过期时间、检索/阅读额度与当前账号）；不会返回 token。status 区分 ready / app_not_running / no_module_page / token_expired。",
@@ -2430,6 +3564,10 @@ function isValidDocumentId(id) { return typeof id === "string" && /^[A-Za-z0-9][
 
 // Local ingestion reuses the authenticated reader; importing must not start a server.
 export { isValidDocumentId, fetchDocumentDetail, searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, getRecordingTask,
+  bookInstitutionMeeting, formatInstitutionMeetingContent, parseMeetingStartTime, parseMeetingLink, bookingTaskMatches,
+  evaluateBookingConfirmation, buildBookingSnapshot, isUncertainWriteError, sanitizeBookingErrorForLog,
+  createBookingDedupStore, defaultBookingDedupStateFile,
+  resolveInstitutionChatId, readEnvFileValue, BOOKING_API_PATH,
   getDocumentInfo, listAttachments, selectDocumentText, documentFileCandidates, extensionFor, compactSearchResult,
   documentMetadata, resultMatches, requireDatePair, TOOLS, handleRpc,
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
