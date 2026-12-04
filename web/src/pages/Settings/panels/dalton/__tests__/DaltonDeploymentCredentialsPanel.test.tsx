@@ -530,7 +530,7 @@ describe('DaltonDeploymentCredentialsPanel', () => {
     renderPanel();
     await screen.findByTestId('google-oauth-card');
 
-    // 1) Half-filled unset group sends identical payload (with null partner) to Save and Test
+    // 1) Half-filled unset group omits blank secret key (never sending null) to both Save and Test
     fireEvent.change(screen.getByTestId('input-google-client-id'), {
       target: { value: 'google-client-id-1' },
     });
@@ -552,7 +552,6 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       expected_revision: 5,
       values: {
         DALTON_GOOGLE_OAUTH_CLIENT_ID: 'google-client-id-1',
-        DALTON_GOOGLE_OAUTH_CLIENT_SECRET: null,
       },
     });
 
@@ -569,7 +568,6 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       'google_oauth',
       {
         DALTON_GOOGLE_OAUTH_CLIENT_ID: 'google-client-id-1',
-        DALTON_GOOGLE_OAUTH_CLIENT_SECRET: null,
       },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
@@ -1577,10 +1575,23 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     renderPanel();
     await screen.findByTestId('general-policy-card');
 
-    // Card D: colleague dispatch toggle is disabled when colleague_sharing capability is off
-    const dispatchRow = screen.getByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED');
-    expect(dispatchRow.querySelector('button[role="switch"]')).toBeDisabled();
-    expect(screen.getByTestId('colleague-dispatch-prerequisite-hint')).toBeInTheDocument();
+    // Card D: colleague dispatch row is collapsed when colleague_sharing capability is off,
+    // and expands immediately in draft (without calling PUT) when toggled on.
+    expect(
+      screen.queryByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED'),
+    ).not.toBeInTheDocument();
+    const sharingSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    expect(sharingSwitch).not.toBeNull();
+    fireEvent.click(sharingSwitch!);
+    expect(screen.getByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED')).toBeInTheDocument();
+    expect(screen.getByTestId('colleague-sharing-switch-draft-notice')).toBeInTheDocument();
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('cancel-cap-DALTON_CAP_COLLEAGUE_SHARING-btn'));
+    expect(
+      screen.queryByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED'),
+    ).not.toBeInTheDocument();
 
     // Card E: APNs is collapsed by default and expands to show env-locked APNS_PRIVATE_KEY_PATH notice
     expect(screen.queryByTestId('apns-section-body')).not.toBeInTheDocument();
@@ -2649,6 +2660,9 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       applied_revision: 40,
       pending_apply: false,
       fields: makeBatch3ChannelFields({
+        DALTON_CAP_CHANNEL_FEISHU: { effective_value: true },
+        DALTON_CAP_CHANNEL_DISCORD: { effective_value: true },
+        DALTON_CAP_CHANNEL_WEIXIN: { effective_value: true },
         DALTON_FEISHU_APP_ID: {
           source: 'saved',
           readonly: false,
@@ -2743,7 +2757,16 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       .getByTestId('switch-row-DALTON_CAP_CHANNEL_WEIXIN')
       .querySelector('button[role="switch"]');
     expect(weixinCapSwitch).not.toBeNull();
+    // Toggling Weixin in draft collapses its subordinate fields immediately without issuing a PUT
     fireEvent.click(weixinCapSwitch!);
+    expect(
+      screen.queryByTestId('input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS'),
+    ).not.toBeInTheDocument();
+    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId('save-channel-caps-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledTimes(2);
+    });
     expect(
       await screen.findByTestId('deployment-credentials-gateway-restart-banner'),
     ).toBeInTheDocument();
@@ -2804,5 +2827,783 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     renderPanel();
     await screen.findByTestId('extensions-push-card');
     expect(screen.queryByTestId('channels-card')).not.toBeInTheDocument();
+  });
+
+  function makeBatch4Fields(
+    overrides: Record<string, Partial<DeploymentSettingField>> = {},
+    options: { includeEmbedding?: boolean; includeWhisper?: boolean } = {},
+  ): DeploymentSettingField[] {
+    const base: DeploymentSettingField[] = [
+      {
+        name: 'OPENAI_API_KEY',
+        section: 'llm_embedding_asr',
+        label_zh: 'OpenAI API 密钥',
+        label_en: 'OpenAI API Key',
+        secret: true,
+        credential_group: 'openai_llm',
+        pair_with: null,
+        input_kind: 'secret',
+        requires_restart: 'none',
+        test_kind: 'openai_llm',
+        batch: 4,
+        owner: { kind: 'llm_provider', provider: 'openai' },
+        owner_enabled: true,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+      },
+      {
+        name: 'GEMINI_API_KEY',
+        section: 'llm_embedding_asr',
+        label_zh: 'Google Gemini API 密钥',
+        label_en: 'Google Gemini API Key',
+        secret: true,
+        credential_group: 'gemini_llm',
+        pair_with: null,
+        input_kind: 'secret',
+        requires_restart: 'none',
+        test_kind: 'gemini_llm',
+        batch: 4,
+        owner: { kind: 'llm_provider', provider: 'gemini' },
+        owner_enabled: true,
+        configured: true,
+        source: 'env',
+        readonly: true,
+        locked_by_env_key: 'GOOGLE_API_KEY',
+        updated_at: null,
+      },
+      {
+        name: 'ACME_LLM_API_KEY',
+        section: 'llm_embedding_asr',
+        label_zh: 'Acme LLM API 密钥',
+        label_en: 'Acme LLM API Key',
+        secret: true,
+        credential_group: 'acme_llm_llm',
+        pair_with: null,
+        input_kind: 'secret',
+        requires_restart: 'none',
+        test_kind: 'acme_llm_llm',
+        batch: 4,
+        owner: { kind: 'llm_provider', provider: 'acme_llm' },
+        owner_enabled: true,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+      },
+      {
+        name: 'DALTON_CAP_CONVERSATION_ARCHIVE',
+        section: 'llm_embedding_asr',
+        label_zh: '历史对话语义归档与检索能力开关',
+        label_en: 'Conversation Archive Capability',
+        secret: false,
+        credential_group: null,
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 4,
+        owner: { kind: 'platform' },
+        owner_enabled: true,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+      {
+        name: 'DALTON_CAP_TRANSCRIPTION',
+        section: 'llm_embedding_asr',
+        label_zh: '音视频会议录音转写能力总开关',
+        label_en: 'Audio Transcription Capability',
+        secret: false,
+        credential_group: 'transcription',
+        pair_with: null,
+        input_kind: 'boolean',
+        requires_restart: 'none',
+        test_kind: null,
+        batch: 4,
+        owner: { kind: 'platform' },
+        owner_enabled: true,
+        configured: false,
+        source: 'unset',
+        readonly: false,
+        updated_at: null,
+        effective_value: false,
+      },
+    ];
+
+    if (options.includeEmbedding) {
+      base.push(
+        {
+          name: 'DALTON_EMBEDDING_PROVIDER',
+          section: 'llm_embedding_asr',
+          label_zh: '向量嵌入服务提供商',
+          label_en: 'Embedding Provider',
+          secret: false,
+          credential_group: 'embedding',
+          pair_with: null,
+          input_kind: 'select',
+          requires_restart: 'none',
+          test_kind: 'embedding',
+          batch: 4,
+          owner: { kind: 'capability', capabilities: ['conversation_archive'] },
+          owner_enabled: true,
+          configured: false,
+          source: 'unset',
+          readonly: false,
+          updated_at: null,
+          value: null,
+        },
+        {
+          name: 'DALTON_EMBEDDING_DIMENSIONS',
+          section: 'llm_embedding_asr',
+          label_zh: '向量维度大小（1–4000）',
+          label_en: 'Embedding Dimensions (1–4000)',
+          secret: false,
+          credential_group: 'embedding',
+          pair_with: null,
+          input_kind: 'text',
+          requires_restart: 'none',
+          test_kind: 'embedding',
+          batch: 4,
+          owner: { kind: 'capability', capabilities: ['conversation_archive'] },
+          owner_enabled: true,
+          configured: false,
+          source: 'unset',
+          readonly: false,
+          updated_at: null,
+          value: null,
+        },
+        {
+          name: 'DALTON_EMBEDDING_API_KEY',
+          section: 'llm_embedding_asr',
+          label_zh: '向量嵌入服务专用 API 密钥',
+          label_en: 'Embedding Dedicated API Key',
+          secret: true,
+          credential_group: 'embedding',
+          pair_with: null,
+          input_kind: 'secret',
+          requires_restart: 'none',
+          test_kind: 'embedding',
+          batch: 4,
+          owner: { kind: 'capability', capabilities: ['conversation_archive'] },
+          owner_enabled: true,
+          configured: false,
+          source: 'unset',
+          readonly: false,
+          updated_at: null,
+        },
+      );
+    }
+
+    if (options.includeWhisper) {
+      base.push(
+        {
+          name: 'DALTON_WHISPER_API_KEY',
+          section: 'llm_embedding_asr',
+          label_zh: 'Whisper 语音识别专用 API 密钥',
+          label_en: 'Whisper Dedicated API Key',
+          secret: true,
+          credential_group: 'whisper_asr',
+          pair_with: null,
+          input_kind: 'secret',
+          requires_restart: 'transcription_hint',
+          test_kind: 'whisper_asr',
+          batch: 4,
+          owner: {
+            kind: 'capability',
+            capabilities: ['transcription'],
+            predicate: 'whisper_worker',
+          },
+          owner_enabled: true,
+          configured: false,
+          source: 'unset',
+          readonly: false,
+          updated_at: null,
+        },
+        {
+          name: 'DALTON_WHISPER_MODEL',
+          section: 'llm_embedding_asr',
+          label_zh: 'Whisper 转写模型名称',
+          label_en: 'Whisper Model Name',
+          secret: false,
+          credential_group: 'whisper_asr',
+          pair_with: null,
+          input_kind: 'text',
+          requires_restart: 'transcription_hint',
+          test_kind: 'whisper_asr',
+          batch: 4,
+          owner: {
+            kind: 'capability',
+            capabilities: ['transcription'],
+            predicate: 'whisper_worker',
+          },
+          owner_enabled: true,
+          configured: false,
+          source: 'unset',
+          readonly: false,
+          updated_at: null,
+          value: null,
+        },
+      );
+    }
+
+    return base.map((f) => (overrides[f.name] ? { ...f, ...overrides[f.name] } : f));
+  }
+
+  it('Batch 4 Card G renders dynamic LLM keys, expands/collapses embedding & Whisper on draft toggle, shows dimension hint & transcription restart banner', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'core';
+    mocks.brandName = 'Dalton';
+    mocks.capabilities = new Set<CapabilityId>(['company_wiki']);
+
+    // Backend owner filtering omits Batch 1 Google/Feishu fields when not returned,
+    // and reports backend-computed whisper_worker_eligible=true on default Core.
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'core',
+        revision: 50,
+        whisper_worker_eligible: true,
+        fields: makeBatch4Fields(),
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('llm-embedding-asr-card');
+
+    // Batch 1 cards hidden when backend owner filter omits their fields
+    expect(screen.queryByTestId('google-oauth-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('feishu-credentials-card')).not.toBeInTheDocument();
+
+    // Sub-section 1: Dynamic LLM fallback keys (including custom team-catalog provider & Gemini alias)
+    expect(screen.getByTestId('llm-fallback-count-badge')).toHaveTextContent('3');
+    expect(screen.getByTestId('llm-provider-row-OPENAI_API_KEY')).toBeInTheDocument();
+    expect(screen.getByTestId('llm-provider-row-ACME_LLM_API_KEY')).toBeInTheDocument();
+    expect(screen.getByTestId('source-badge-GEMINI_API_KEY')).toHaveTextContent('GOOGLE_API_KEY');
+    expect(screen.getByTestId('env-locked-notice-GEMINI_API_KEY')).toHaveTextContent(
+      'GOOGLE_API_KEY',
+    );
+
+    // Probe and save a dynamic custom LLM provider key
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'llm_verified',
+    });
+    fireEvent.change(screen.getByTestId('input-ACME_LLM_API_KEY'), {
+      target: { value: 'sk-acme-dynamic-0001' },
+    });
+    fireEvent.click(screen.getByTestId('test-ACME_LLM_API_KEY-btn'));
+    await waitFor(() => {
+      expect(mocks.testMock).toHaveBeenCalledWith(
+        'acme_llm_llm',
+        { ACME_LLM_API_KEY: 'sk-acme-dynamic-0001' },
+        expect.objectContaining({ expectedRevision: 50 }),
+      );
+    });
+    expect(await screen.findByTestId('acme_llm_llm-probe-result')).toHaveTextContent('凭据有效');
+
+    // Sub-section 2: Embedding starts collapsed when DALTON_CAP_CONVERSATION_ARCHIVE is off
+    expect(screen.queryByTestId('embedding-subordinate-fields')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('embedding-dimensions-hint')).not.toBeInTheDocument();
+
+    const archiveSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CONVERSATION_ARCHIVE')
+      .querySelector('button[role="switch"]');
+    expect(archiveSwitch).not.toBeNull();
+    fireEvent.click(archiveSwitch!);
+
+    // Draft toggle immediately expands embedding fields and shows vector dimension consistency hint
+    expect(screen.getByTestId('embedding-subordinate-fields')).toBeInTheDocument();
+    expect(screen.getByTestId('embedding-dimensions-hint')).toHaveTextContent('向量维度');
+    expect(screen.getByTestId('archive-switch-draft-notice')).toBeInTheDocument();
+
+    // Toggling back off immediately collapses subordinate fields without issuing a PUT
+    fireEvent.click(archiveSwitch!);
+    expect(screen.queryByTestId('embedding-subordinate-fields')).not.toBeInTheDocument();
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+
+    // Re-expand, fill embedding config, and commit capability + credentials in one atomic PUT
+    fireEvent.click(archiveSwitch!);
+    fireEvent.change(screen.getByTestId('select-DALTON_EMBEDDING_PROVIDER'), {
+      target: { value: 'openai' },
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_EMBEDDING_DIMENSIONS'), {
+      target: { value: '1536' },
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_EMBEDDING_API_KEY'), {
+      target: { value: 'sk-emb-atomic-0001' },
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 51,
+      changed: [
+        'DALTON_CAP_CONVERSATION_ARCHIVE',
+        'DALTON_EMBEDDING_PROVIDER',
+        'DALTON_EMBEDDING_DIMENSIONS',
+        'DALTON_EMBEDDING_API_KEY',
+      ],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-embedding-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 50,
+        values: {
+          DALTON_CAP_CONVERSATION_ARCHIVE: 'true',
+          DALTON_EMBEDDING_PROVIDER: 'openai',
+          DALTON_EMBEDDING_DIMENSIONS: '1536',
+          DALTON_EMBEDDING_API_KEY: 'sk-emb-atomic-0001',
+        },
+      });
+    });
+
+    // Sub-section 3: Whisper starts collapsed; toggling DALTON_CAP_TRANSCRIPTION expands it
+    expect(screen.queryByTestId('whisper-subordinate-fields')).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('deployment-credentials-transcription-restart-banner'),
+    ).not.toBeInTheDocument();
+
+    const transcriptionSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_TRANSCRIPTION')
+      .querySelector('button[role="switch"]');
+    expect(transcriptionSwitch).not.toBeNull();
+    fireEvent.click(transcriptionSwitch!);
+    expect(screen.getByTestId('whisper-subordinate-fields')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('input-DALTON_WHISPER_API_KEY'), {
+      target: { value: 'sk-whisper-0001' },
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_WHISPER_MODEL'), {
+      target: { value: 'whisper-1' },
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 52,
+      changed: ['DALTON_CAP_TRANSCRIPTION', 'DALTON_WHISPER_API_KEY', 'DALTON_WHISPER_MODEL'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-whisper-asr-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenLastCalledWith({
+        expected_revision: 50,
+        values: {
+          DALTON_CAP_TRANSCRIPTION: 'true',
+          DALTON_WHISPER_API_KEY: 'sk-whisper-0001',
+          DALTON_WHISPER_MODEL: 'whisper-1',
+        },
+      });
+    });
+
+    // Saving Whisper settings displays the transcription_hint restart banner
+    const trBanner = await screen.findByTestId(
+      'deployment-credentials-transcription-restart-banner',
+    );
+    expect(trBanner).toHaveTextContent('重启转写容器');
+    expect(screen.getByTestId('transcription-restart-command')).toHaveTextContent(
+      'docker compose --profile transcription restart transcription',
+    );
+    fireEvent.click(screen.getByTestId('dismiss-transcription-restart-banner-btn'));
+    expect(
+      screen.queryByTestId('deployment-credentials-transcription-restart-banner'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('Batch 4 hides Whisper fields when researchdata_bridge capability is active and supports Discord draft expand-and-fill', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.brandName = 'Everflow';
+    mocks.capabilities = new Set<CapabilityId>(['researchdata_bridge', 'channel_gateway']);
+
+    // Backend omits DALTON_DISCORD_BOT_TOKEN while DALTON_CAP_CHANNEL_DISCORD is off,
+    // and omits Whisper fields because researchdata_bridge uses host seed_asr.
+    const ownerFilteredChannelFields = makeBatch3ChannelFields().filter(
+      (f) => f.name !== 'DALTON_DISCORD_BOT_TOKEN' && f.name !== 'DALTON_DISCORD_APPLICATION_ID',
+    );
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'everflow',
+        revision: 60,
+        whisper_worker_eligible: false,
+        fields: [...ownerFilteredChannelFields, ...makeBatch4Fields()],
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('llm-embedding-asr-card');
+
+    // Non-Whisper deployment shows host ASR hint instead of Whisper fields when transcription switch is toggled on
+    const trSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_TRANSCRIPTION')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(trSwitch!);
+    expect(screen.getByTestId('transcription-non-whisper-hint')).toBeInTheDocument();
+    expect(screen.queryByTestId('whisper-subordinate-fields')).not.toBeInTheDocument();
+
+    // Discord bot section starts collapsed when owner-filtered out; toggling DALTON_CAP_CHANNEL_DISCORD expands it in draft
+    expect(screen.queryByTestId('discord-bot-section')).not.toBeInTheDocument();
+    const discordCapSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_DISCORD')
+      .querySelector('button[role="switch"]');
+    expect(discordCapSwitch).not.toBeDisabled();
+    fireEvent.click(discordCapSwitch!);
+    expect(screen.getByTestId('discord-bot-section')).toBeInTheDocument();
+
+    // Saving Discord bot token submits DALTON_CAP_CHANNEL_DISCORD=true and bot token atomically
+    fireEvent.change(screen.getByTestId('input-DALTON_DISCORD_BOT_TOKEN'), {
+      target: { value: 'disc-atomic-token-0001' },
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 61,
+      changed: ['DALTON_CAP_CHANNEL_DISCORD', 'DALTON_DISCORD_BOT_TOKEN'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-discord-bot-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 60,
+        values: {
+          DALTON_CAP_CHANNEL_DISCORD: 'true',
+          DALTON_DISCORD_BOT_TOKEN: 'disc-atomic-token-0001',
+        },
+      });
+    });
+  });
+
+  it('Round 2 fixes: omits blank secret on Discord re-enable, sends unsaved capabilityDrafts on probes, collapses channels in draft, and uses backend whisper_worker_eligible', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.brandName = 'Everflow';
+    mocks.capabilities = new Set<CapabilityId>(['researchdata_bridge', 'channel_gateway']);
+
+    // Everflow with explicit whisper_worker_eligible=true (e.g. DALTON_ASR_WORKER_MODE=whisper)
+    // and Discord initially off (token omitted by GET), Feishu enabled.
+    const channelFields = makeBatch3ChannelFields({
+      DALTON_CAP_CHANNEL_FEISHU: { effective_value: true },
+      DALTON_CAP_CHANNEL_DISCORD: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'false',
+        effective_value: false,
+      },
+      DALTON_FEISHU_APP_ID: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'cli_ef_01',
+      },
+      DALTON_FEISHU_APP_SECRET: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+      },
+    }).filter(
+      (f) => f.name !== 'DALTON_DISCORD_BOT_TOKEN' && f.name !== 'DALTON_DISCORD_APPLICATION_ID',
+    );
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'everflow',
+        revision: 70,
+        whisper_worker_eligible: true,
+        fields: [...channelFields, ...makeBatch4Fields()],
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('channels-card');
+
+    // 1. Item 8: backend whisper_worker_eligible=true expands Whisper even when researchdata_bridge is active
+    const trSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_TRANSCRIPTION')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(trSwitch!);
+    expect(screen.getByTestId('whisper-subordinate-fields')).toBeInTheDocument();
+
+    // 2. Item 7: probing Whisper while DALTON_CAP_TRANSCRIPTION is only enabled in draft passes capabilityDrafts
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'whisper_verified',
+    });
+    fireEvent.change(screen.getByTestId('input-DALTON_WHISPER_API_KEY'), {
+      target: { value: 'sk-whisper-draft-probe-0001' },
+    });
+    fireEvent.click(screen.getByTestId('test-whisper-asr-btn'));
+    await waitFor(() => {
+      expect(mocks.testMock).toHaveBeenCalledWith(
+        'whisper_asr',
+        { DALTON_WHISPER_API_KEY: 'sk-whisper-draft-probe-0001' },
+        expect.objectContaining({
+          expectedRevision: 70,
+          capabilityDrafts: { DALTON_CAP_TRANSCRIPTION: true },
+        }),
+      );
+    });
+    fireEvent.click(screen.getByTestId('cancel-switch-draft-DALTON_CAP_TRANSCRIPTION'));
+    expect(screen.queryByTestId('whisper-subordinate-fields')).not.toBeInTheDocument();
+
+    // 3. Item 6: toggling Channel Gateway OFF in draft collapses all subordinate channel sections without PUT
+    const gwSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_GATEWAY')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(gwSwitch!);
+    expect(screen.queryByTestId('channels-backend-runtime-section')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('channels-gateway-runtime-section')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('switch-row-DALTON_CAP_CHANNEL_FEISHU')).not.toBeInTheDocument();
+    expect(mocks.updateMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('cancel-channel-caps-btn'));
+    expect(screen.getByTestId('channels-backend-runtime-section')).toBeInTheDocument();
+
+    // 4. Item 3 + Item 6 + Item 7: re-enabling Discord in draft with blank token input
+    //    - Probe carries capabilityDrafts={DALTON_CAP_CHANNEL_DISCORD: true}
+    //    - Save omits DALTON_DISCORD_BOT_TOKEN (never sends null) so backend reuses stored token
+    const discordSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_DISCORD')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(discordSwitch!);
+    expect(screen.getByTestId('discord-bot-section')).toBeInTheDocument();
+
+    mocks.testMock.mockResolvedValueOnce({
+      ok: true,
+      network_reachable: true,
+      credentials_valid: true,
+      verdict: 'valid',
+      detail_code: 'discord_verified',
+    });
+    fireEvent.click(screen.getByTestId('test-discord-bot-btn'));
+    await waitFor(() => {
+      expect(mocks.testMock).toHaveBeenLastCalledWith(
+        'discord_bot',
+        {},
+        expect.objectContaining({
+          expectedRevision: 70,
+          capabilityDrafts: { DALTON_CAP_CHANNEL_DISCORD: true },
+        }),
+      );
+    });
+
+    const enabledChannelFields = makeBatch3ChannelFields({
+      DALTON_CAP_CHANNEL_FEISHU: { effective_value: true },
+      DALTON_CAP_CHANNEL_DISCORD: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'true',
+        effective_value: true,
+      },
+      DALTON_DISCORD_BOT_TOKEN: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+      },
+      DALTON_FEISHU_APP_ID: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'cli_ef_01',
+      },
+      DALTON_FEISHU_APP_SECRET: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+      },
+    });
+    mocks.fetchMock.mockResolvedValueOnce(
+      makeResponse({
+        profile: 'everflow',
+        revision: 71,
+        whisper_worker_eligible: true,
+        fields: [...enabledChannelFields, ...makeBatch4Fields()],
+      }),
+    );
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 71,
+      changed: ['DALTON_CAP_CHANNEL_DISCORD'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-discord-bot-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 70,
+        values: {
+          DALTON_CAP_CHANNEL_DISCORD: 'true',
+        },
+      });
+    });
+
+    // Toggling Feishu OFF in draft collapses Feishu timeout & adapter switches without PUT
+    const feishuSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_FEISHU')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(feishuSwitch!);
+    expect(screen.queryByTestId('input-FEISHU_SEND_CARD_TIMEOUT_S')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('switch-row-DALTON_FEISHU_ENABLED')).not.toBeInTheDocument();
+    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+
+    // Toggling an already-enabled Discord OFF in draft collapses discord-bot-section without PUT
+    await waitFor(() => {
+      expect(
+        screen
+          .getByTestId('switch-row-DALTON_CAP_CHANNEL_DISCORD')
+          .querySelector('button[role="switch"]'),
+      ).toHaveAttribute('aria-checked', 'true');
+    });
+    const enabledDiscordSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_DISCORD')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(enabledDiscordSwitch!);
+    expect(screen.queryByTestId('discord-bot-section')).not.toBeInTheDocument();
+    expect(mocks.updateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('Round 3 fixes: shows catalog-unavailable notice without blocking non-LLM fields, co-disables colleague dispatch (or blocks if env-locked), and reflects saved channel switches when opening gateway draft', async () => {
+    await i18n.changeLanguage('zh-CN');
+    mocks.profile = 'everflow';
+    mocks.brandName = 'Everflow';
+    mocks.capabilities = new Set<CapabilityId>(['colleague_sharing']);
+
+    // Gateway is OFF on server, but Discord was previously saved ON (`channel_subordinate_switch_states`).
+    // Model catalog is temporarily unavailable (`model_catalog_available: false`), while FMP & sharing stay usable.
+    const gwOnlyField = makeBatch3ChannelFields({
+      DALTON_CAP_CHANNEL_GATEWAY: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'false',
+        effective_value: false,
+      },
+    }).filter((f) => f.name === 'DALTON_CAP_CHANNEL_GATEWAY');
+
+    const batch2FieldsSavedDispatch = makeBatch2Fields({
+      DALTON_CAP_COLLEAGUE_SHARING: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'true',
+        effective_value: true,
+      },
+      DALTON_COLLEAGUE_DISPATCH_ENABLED: {
+        source: 'saved',
+        readonly: false,
+        configured: true,
+        value: 'true',
+        effective_value: true,
+      },
+    });
+
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'everflow',
+        revision: 80,
+        model_catalog_available: false,
+        whisper_worker_eligible: false,
+        channel_subordinate_switch_states: {
+          DALTON_CAP_CHANNEL_DISCORD: true,
+          DALTON_CAP_CHANNEL_FEISHU: false,
+          DALTON_CAP_CHANNEL_WEIXIN: false,
+          DALTON_DISCORD_ENABLED: true,
+        },
+        fields: [...batch2FieldsSavedDispatch, ...gwOnlyField],
+      }),
+    );
+
+    const { unmount } = renderPanel();
+    await screen.findByTestId('llm-embedding-asr-card');
+
+    // 1. Item 1: LLM section displays catalog-unavailable warning & badge while FMP remains editable
+    expect(screen.getByTestId('llm-fallback-count-badge')).toHaveTextContent('目录暂时不可用');
+    expect(screen.getByTestId('llm-catalog-unavailable-notice')).toBeInTheDocument();
+    expect(screen.getByTestId('input-FMP_API_KEY')).toBeEnabled();
+
+    // 2. Item 4: Opening Channel Gateway in draft shows saved Discord=ON (with discord-bot-section expanded)
+    //    and Feishu=OFF, matching what saving Gateway=true produces.
+    const gwSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_CHANNEL_GATEWAY')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(gwSwitch!);
+    expect(
+      screen
+        .getByTestId('switch-row-DALTON_CAP_CHANNEL_DISCORD')
+        .querySelector('button[role="switch"]'),
+    ).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('discord-bot-section')).toBeInTheDocument();
+    expect(
+      screen
+        .getByTestId('switch-row-DALTON_CAP_CHANNEL_FEISHU')
+        .querySelector('button[role="switch"]'),
+    ).toHaveAttribute('aria-checked', 'false');
+
+    // 3. Item 3a: Disabling colleague sharing while dispatch is saved ON sends both false in one PUT
+    const sharingSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(sharingSwitch!);
+    expect(
+      screen.queryByTestId('switch-row-DALTON_COLLEAGUE_DISPATCH_ENABLED'),
+    ).not.toBeInTheDocument();
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 81,
+      changed: ['DALTON_CAP_COLLEAGUE_SHARING', 'DALTON_COLLEAGUE_DISPATCH_ENABLED'],
+      pending_apply: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByTestId('save-cap-DALTON_CAP_COLLEAGUE_SHARING-btn'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 80,
+        values: {
+          DALTON_CAP_COLLEAGUE_SHARING: 'false',
+          DALTON_COLLEAGUE_DISPATCH_ENABLED: 'false',
+        },
+      });
+    });
+
+    unmount();
+
+    // 4. Item 3b: When dispatch is env-locked ON, disabling sharing shows explicit env-locked hint & disables save
+    mocks.updateMock.mockClear();
+    mocks.fetchMock.mockResolvedValue(
+      makeResponse({
+        profile: 'everflow',
+        revision: 82,
+        fields: makeBatch2Fields({
+          DALTON_CAP_COLLEAGUE_SHARING: {
+            source: 'saved',
+            readonly: false,
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+          DALTON_COLLEAGUE_DISPATCH_ENABLED: {
+            source: 'env',
+            readonly: true,
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+        }),
+      }),
+    );
+
+    renderPanel();
+    await screen.findByTestId('general-policy-card');
+    const envSharingSwitch = screen
+      .getByTestId('switch-row-DALTON_CAP_COLLEAGUE_SHARING')
+      .querySelector('button[role="switch"]');
+    fireEvent.click(envSharingSwitch!);
+    expect(screen.getByTestId('colleague-dispatch-env-locked-hint')).toHaveTextContent(
+      '环境变量锁定',
+    );
+    expect(screen.getByTestId('save-cap-DALTON_CAP_COLLEAGUE_SHARING-btn')).toBeDisabled();
+    expect(mocks.updateMock).not.toHaveBeenCalled();
   });
 });

@@ -164,6 +164,12 @@ class DeploymentSettingEncryptionUnavailableError(RuntimeError):
     code = "encryption_key_unconfigured"
 
 
+class DeploymentSettingCatalogUnavailableError(RuntimeError):
+    """Raised with 503 when the team model catalog is unavailable for an LLM-field write or probe."""
+
+    code = "team_model_catalog_unavailable"
+
+
 @dataclass(frozen=True)
 class WriteResult:
     """Result returned after committing a deployment settings transaction."""
@@ -376,9 +382,27 @@ def _validate_apns_private_key_pem(pem_text: str) -> bool:
     return isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1)
 
 
+def _resolve_in_memory_dalton_meta() -> Mapping[str, Any]:
+    """Return ``dalton_meta`` from the in-memory compiled catalog with zero sync DB I/O."""
+    from src.dalton.services.team_model_catalog.compiled import (
+        get_cached_compiled_catalog_no_io,
+        get_compiled_catalog_sync,
+    )
+
+    cached = get_cached_compiled_catalog_no_io()
+    if cached is not None and isinstance(cached.dalton_meta, Mapping):
+        return cached.dalton_meta
+    compiled = get_compiled_catalog_sync(allow_db=False)
+    return compiled.dalton_meta if isinstance(compiled.dalton_meta, Mapping) else {}
+
+
 def _validate_assist_fallback_models(raw: str) -> tuple[str | None, str | None]:
     """Validate comma-separated assist fallback models against non-contributor catalog entries."""
     from src.dalton.llm.role_policy import is_forbidden_for_roles
+    from src.dalton.services.team_model_catalog.billing import (
+        _SCOPED_DALTON_META,
+        bind_billing_dalton_meta,
+    )
 
     items = [m.strip() for m in raw.split(",") if m.strip()]
     if not items:
@@ -389,17 +413,23 @@ def _validate_assist_fallback_models(raw: str) -> tuple[str | None, str | None]:
     except Exception:
         catalog_models = {}
 
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        if is_forbidden_for_roles(item):
-            return None, "forbidden_model_variant"
-        if catalog_models and item not in catalog_models:
-            return None, "unknown_model"
-        if item not in seen:
-            seen.add(item)
-            deduped.append(item)
-    return ",".join(deduped), None
+    def _check_items() -> tuple[str | None, str | None]:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            if is_forbidden_for_roles(item):
+                return None, "forbidden_model_variant"
+            if catalog_models and item not in catalog_models:
+                return None, "unknown_model"
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        return ",".join(deduped), None
+
+    if _SCOPED_DALTON_META.get() is not None:
+        return _check_items()
+    with bind_billing_dalton_meta(_resolve_in_memory_dalton_meta()):
+        return _check_items()
 
 
 def _drop_incomplete_failed_groups(
@@ -1086,7 +1116,47 @@ async def write_settings(
     6. Post-commit ``try/except/finally`` local ``apply.refresh()`` and ``follow.publish_changed()``
     """
     active_profile = resolve_profile() if profile is None else profile
-    normalized = _validate_and_normalize_changes(changes, profile=active_profile)
+    loaded_catalog, catalog_available = (
+        await dc_catalog.try_ensure_team_catalog_loaded_for_deployment_credentials()
+    )
+    if not catalog_available:
+        llm_env_keys = dc_catalog.catalog_dependent_llm_env_names()
+        touches_catalog_dependent = any(
+            k in llm_env_keys
+            or (k == DALTON_ASSIST_FALLBACK_MODEL_KEY and changes[k] is not None)
+            for k in changes
+        )
+        if touches_catalog_dependent:
+            raise DeploymentSettingCatalogUnavailableError(
+                "Team model catalog is temporarily unavailable"
+            )
+    if DALTON_ASSIST_FALLBACK_MODEL_KEY in changes and changes[DALTON_ASSIST_FALLBACK_MODEL_KEY] is not None:
+        from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
+
+        if loaded_catalog is None:
+            from src.dalton.database.team_model_catalog import is_conversation_db_pool_open
+            from src.dalton.services.team_model_catalog.compiled import (
+                get_cached_compiled_catalog_no_io,
+                get_compiled_catalog_async,
+            )
+
+            loaded_catalog = get_cached_compiled_catalog_no_io()
+            if loaded_catalog is None and is_conversation_db_pool_open():
+                try:
+                    loaded_catalog = await get_compiled_catalog_async(fail_on_db_error=True)
+                except Exception as exc:
+                    raise DeploymentSettingCatalogUnavailableError(
+                        "Team model catalog is temporarily unavailable"
+                    ) from exc
+        scoped_meta = (
+            loaded_catalog.dalton_meta
+            if loaded_catalog is not None and isinstance(loaded_catalog.dalton_meta, Mapping)
+            else _resolve_in_memory_dalton_meta()
+        )
+        with bind_billing_dalton_meta(scoped_meta):
+            normalized = _validate_and_normalize_changes(changes, profile=active_profile)
+    else:
+        normalized = _validate_and_normalize_changes(changes, profile=active_profile)
     firecrawl_pool_ops = _validate_key_pools_shape(key_pools)
 
     if not encryption_configured():
@@ -1248,9 +1318,12 @@ async def write_settings(
                         )
 
                 # Unified owner-enablement check against merged draft env (§2.1):
-                # Enforced for Batch 4+ fields (Batches 1–3 wait for Step 4d UI wiring).
+                # Enforced for all active owner-filtered batches (Step 4d: Batches 1–4).
                 # Allows enabling a capability switch and filling its subordinate credentials
-                # in the same PUT request; rejects fields whose owner remains disabled (422 owner_disabled).
+                # in the same PUT request, as well as turning off/clearing a subordinate
+                # boolean while disabling its owning capability in the same PUT; rejects
+                # fields whose owner remains disabled (422 owner_disabled).
+                pre_env = _build_merged_env_for_validation(existing_values, at_start)
                 owner_errors: list[dict[str, str]] = []
                 for name in normalized:
                     spec = get_field_spec(
@@ -1258,22 +1331,30 @@ async def write_settings(
                     )
                     if (
                         spec is not None
-                        and is_owner_filter_active(spec)
+                        and is_owner_filter_active(spec, profile=active_profile)
                         and not is_field_owner_enabled(
                             spec.owner, merged_env, profile=active_profile
                         )
                     ):
-                        owner_errors.append(
-                            {
-                                "setting_name": name,
-                                "reason": "owner_disabled",
-                            }
+                        disabling_active_subordinate_bool = (
+                            spec.input_kind in ("boolean", "boolean_one")
+                            and normalized[name] in (None, "false")
+                            and is_field_owner_enabled(
+                                spec.owner, pre_env, profile=active_profile
+                            )
                         )
+                        if not disabling_active_subordinate_bool:
+                            owner_errors.append(
+                                {
+                                    "setting_name": name,
+                                    "reason": "owner_disabled",
+                                }
+                            )
                 if firecrawl_pool_ops is not None:
                     fc_spec = get_field_spec(FIRECRAWL_API_KEY, profile=active_profile)
                     if (
                         fc_spec is not None
-                        and is_owner_filter_active(fc_spec)
+                        and is_owner_filter_active(fc_spec, profile=active_profile)
                         and not is_field_owner_enabled(
                             fc_spec.owner, merged_env, profile=active_profile
                         )

@@ -30,6 +30,7 @@ from src.dalton.deployment_credentials.catalog import (
     DaltonDeploymentFieldSpec,
     get_field_specs,
     is_field_owner_enabled,
+    is_owner_filter_active,
     serialize_field_owner,
 )
 from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential_probe
@@ -42,6 +43,7 @@ from src.dalton.deployment_credentials.snapshot import (
     resolve_firecrawl_key_pool,
 )
 from src.dalton.deployment_credentials.store import (
+    DeploymentSettingCatalogUnavailableError,
     DeploymentSettingConflictError,
     DeploymentSettingEncryptionUnavailableError,
     DeploymentSettingValidationError,
@@ -85,6 +87,7 @@ _REQUEST_MODEL_FIELDS: frozenset[str] = frozenset(
     {
         "expected_revision",
         "values",
+        "capability_drafts",
         "key_pools",
         "confirm_url_rebind",
         "confirm_cloud_key_rotation",
@@ -118,7 +121,7 @@ def _sanitize_request_validation_error(exc: RequestValidationError) -> list[dict
             if isinstance(last, int) and not isinstance(last, bool):
                 setting_name = "_body"
             else:
-                if len(loc) >= 3 and str(loc[1]) == "values":
+                if len(loc) >= 3 and str(loc[1]) in ("values", "capability_drafts"):
                     candidate = str(loc[2])
                 else:
                     candidate = str(last)
@@ -179,7 +182,10 @@ class RedactedDeploymentSettingsRoute(APIRoute):
                     content=payload,
                     headers=_NO_STORE_HEADERS,
                 )
-            except DeploymentSettingEncryptionUnavailableError as exc:
+            except (
+                DeploymentSettingEncryptionUnavailableError,
+                DeploymentSettingCatalogUnavailableError,
+            ) as exc:
                 return JSONResponse(
                     status_code=503,
                     content={"code": exc.code},
@@ -220,6 +226,7 @@ class DeploymentSettingsTestRequest(BaseModel):
 
     target: ProbeTarget
     values: dict[str, Any] = Field(default_factory=dict)
+    capability_drafts: dict[str, bool] = Field(default_factory=dict)
     expected_revision: int | None = None
     slot: int | None = None
     confirm_url_rebind: bool = False
@@ -394,6 +401,9 @@ async def get_deployment_settings_endpoint(
     """Return profile-filtered deployment credential metadata, sources, and callback URLs."""
     _ = user_id
     profile = resolve_profile()
+    _loaded_catalog, catalog_available = (
+        await dc_catalog.try_ensure_team_catalog_loaded_for_deployment_credentials()
+    )
     revision, saved_rows, updated_at_map = await read_settings_snapshot_detailed()
     at_start = setup_env._snapshot()
     current_env = _build_merged_env_for_validation(saved_rows, at_start)
@@ -405,14 +415,17 @@ async def get_deployment_settings_endpoint(
             saved_rows=saved_rows,
             updated_at_map=updated_at_map,
             profile=profile,
-            owner_enabled=is_field_owner_enabled(
-                spec.owner, current_env, profile=profile
+            owner_enabled=(
+                is_field_owner_enabled(spec.owner, current_env, profile=profile)
+                if is_owner_filter_active(spec, profile=profile)
+                else True
             ),
         )
         for spec in get_field_specs(
             profile=profile,
             env_view=current_env,
             only_enabled=True,
+            include_llm=catalog_available,
         )
     ]
 
@@ -448,6 +461,32 @@ async def get_deployment_settings_endpoint(
             await read_existing_cloud_computer_counts()
         )
         content["search_routing"] = resolve_deployment_search_routing(
+            profile=profile,
+        )
+
+    if dc_catalog.DEFAULT_MAX_BATCH >= 3:
+        env_with_gateway_on = dict(current_env)
+        env_with_gateway_on[dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY] = "true"
+        channel_sub_states: dict[str, bool] = {}
+        for spec in get_field_specs(profile=profile, include_llm=False):
+            if (
+                spec.section == "channels"
+                and spec.input_kind in ("boolean", "boolean_one")
+                and spec.name != dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY
+            ):
+                channel_sub_states[spec.name] = resolve_runtime_boolean_setting(
+                    spec.name,
+                    input_kind=spec.input_kind,
+                    profile=profile,
+                    environ=env_with_gateway_on,
+                )
+        if channel_sub_states:
+            content["channel_subordinate_switch_states"] = channel_sub_states
+
+    if dc_catalog.DEFAULT_MAX_BATCH >= 4:
+        content["model_catalog_available"] = catalog_available
+        content["whisper_worker_eligible"] = dc_catalog.is_whisper_worker_eligible(
+            current_env,
             profile=profile,
         )
 
@@ -497,6 +536,7 @@ async def test_deployment_settings_endpoint(
     probe_result = await run_credential_probe(
         body.target,
         body.values,
+        capability_drafts=body.capability_drafts,
         profile=resolve_profile(),
         expected_revision=body.expected_revision,
         slot=body.slot,

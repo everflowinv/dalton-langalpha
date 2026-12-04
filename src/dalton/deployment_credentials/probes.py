@@ -68,6 +68,7 @@ from src.dalton.deployment_credentials.snapshot import (
 )
 from src.dalton.deployment_credentials.store import (
     _MAX_VALUE_LENGTH,
+    DeploymentSettingCatalogUnavailableError,
     DeploymentSettingConflictError,
     DeploymentSettingValidationError,
     _build_merged_env_for_validation,
@@ -257,12 +258,47 @@ def _resolve_probe_target_spec(
     )
 
 
+def _validate_capability_drafts(
+    capability_drafts: Mapping[str, Any] | None,
+    *,
+    profile: DeploymentProfile,
+) -> dict[str, str]:
+    """Validate optional unsaved ``DALTON_CAP_*`` boolean drafts for probe owner checks.
+
+    Only allowlisted ``DALTON_CAP_*`` boolean fields registered for ``profile``
+    (at ``batch <= DEFAULT_MAX_BATCH``) are accepted; draft toggles are evaluated
+    in memory and never persisted to PostgreSQL.
+    """
+    if not capability_drafts:
+        return {}
+    allowed_caps = {
+        spec.name
+        for spec in get_field_specs(profile=profile)
+        if spec.name.startswith("DALTON_CAP_") and spec.input_kind == "boolean"
+    }
+    errors: list[dict[str, str]] = []
+    cleaned: dict[str, str] = {}
+    for key, raw in capability_drafts.items():
+        if key not in allowed_caps:
+            errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
+            continue
+        if not isinstance(raw, bool):
+            errors.append({"setting_name": key, "reason": "non_printable"})
+            continue
+        cleaned[key] = "true" if raw else "false"
+    if errors:
+        raise DeploymentSettingValidationError(errors)
+    return cleaned
+
+
 async def _assert_probe_owner_enabled(
     target_spec: DaltonDeploymentFieldSpec,
     profile: DeploymentProfile,
+    *,
+    capability_drafts: Mapping[str, str] | None = None,
 ) -> None:
-    """Verify ``target_spec.owner`` is currently enabled before probing (Batch 4+, §2.1)."""
-    if not is_owner_filter_active(target_spec):
+    """Verify ``target_spec.owner`` is currently enabled (or enabled by draft toggles) before probing."""
+    if not is_owner_filter_active(target_spec, profile=profile):
         return
     owner = target_spec.owner
     if (
@@ -276,7 +312,10 @@ async def _assert_probe_owner_enabled(
             _rev, saved_rows = await read_settings_snapshot()
         except Exception:
             saved_rows = {}
-        env_view = _build_merged_env_for_validation(saved_rows, at_start)
+        merged_rows = dict(saved_rows)
+        if capability_drafts:
+            merged_rows.update(capability_drafts)
+        env_view = _build_merged_env_for_validation(merged_rows, at_start)
     if not is_field_owner_enabled(owner, env_view, profile=profile):
         raise DeploymentSettingValidationError(
             [{"setting_name": target_spec.name, "reason": "owner_disabled"}]
@@ -2395,6 +2434,7 @@ async def run_credential_probe(
     target: ProbeTarget,
     draft_values: Mapping[str, Any] | None = None,
     *,
+    capability_drafts: Mapping[str, Any] | None = None,
     profile: DeploymentProfile | None = None,
     expected_revision: int | None = None,
     slot: int | None = None,
@@ -2405,10 +2445,21 @@ async def run_credential_probe(
 
     Enforces ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates, saved-secret
     ``expected_revision`` fencing, and a single end-to-end deadline
-    (``PROBE_TOTAL_TIMEOUT_SECONDS``).
+    (``PROBE_TOTAL_TIMEOUT_SECONDS``). Optional ``capability_drafts`` are overlaid
+    in memory for owner evaluation only and never persisted.
     """
     active_profile = resolve_profile() if profile is None else profile
+    _loaded_catalog, catalog_available = (
+        await dc_catalog.try_ensure_team_catalog_loaded_for_deployment_credentials()
+    )
+    if not catalog_available and isinstance(target, str) and target.endswith("_llm"):
+        raise DeploymentSettingCatalogUnavailableError(
+            "Team model catalog is temporarily unavailable"
+        )
     target_spec = _resolve_probe_target_spec(target, active_profile)
+    cleaned_cap_drafts = _validate_capability_drafts(
+        capability_drafts, profile=active_profile
+    )
 
     cleaned_draft, cleared_keys, format_error = _validate_draft_values(
         target, draft_values or {}
@@ -2422,7 +2473,11 @@ async def run_credential_probe(
 
     try:
         async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):
-            await _assert_probe_owner_enabled(target_spec, active_profile)
+            await _assert_probe_owner_enabled(
+                target_spec,
+                active_profile,
+                capability_drafts=cleaned_cap_drafts,
+            )
 
             if target == "firecrawl_keys":
                 return await _run_firecrawl_probe(
