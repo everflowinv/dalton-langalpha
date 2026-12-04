@@ -196,6 +196,14 @@ async def sync_user(
         if updates:
             await db_update_user(user_id=user_id, **updates)
 
+        # DALTON-HOOK(dalton-auth): idempotently seed missing dalton_user_roles on existing-user /auth/sync
+        from src.dalton.auth.roles import maybe_seed_user_role_on_login
+
+        await maybe_seed_user_role_on_login(
+            user_id=user_id,
+            email=sync_email or existing.get("email"),
+        )
+
         result = await get_user_with_preferences(user_id)
         if not result:
             raise_not_found("User")

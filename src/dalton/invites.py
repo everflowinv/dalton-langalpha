@@ -1107,6 +1107,17 @@ async def redeem_invite_token(
             )
             if marked is None:
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+            if supabase_user_id:
+                raw_tier = str(locked_invite.get("tier") or "external").strip().lower()
+                invite_tier = raw_tier if raw_tier in VALID_INVITE_TIERS else "external"
+                from src.dalton.auth.roles import record_pending_invite_role
+
+                await record_pending_invite_role(
+                    user_id=supabase_user_id,
+                    tier=invite_tier,  # type: ignore[arg-type]
+                    granted_by=invited_by_user_id or "invite",
+                    conn=conn,
+                )
 
     record_team_member_cached(email)
     return {

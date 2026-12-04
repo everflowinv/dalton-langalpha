@@ -155,6 +155,11 @@ async def create_user(
                 ON CONFLICT (user_id) DO NOTHING
             """, (user_id, Json(DEFAULT_OTHER_PREFERENCE)))
 
+            # DALTON-HOOK(dalton-auth): idempotently seed dalton_user_roles on first user creation in Supabase auth mode
+            from src.dalton.auth.roles import maybe_seed_user_role_on_login
+
+            await maybe_seed_user_role_on_login(user_id=user_id, email=email, conn=conn)
+
             logger.info(f"[user_db] create_user user_id={user_id}")
             return dict(result)
 
@@ -316,6 +321,11 @@ async def create_user_from_auth(
                     Json(DEFAULT_OTHER_PREFERENCE),
                     inserted_now,
                 ))
+
+                # DALTON-HOOK(dalton-auth): idempotently seed dalton_user_roles atomically with auth user creation
+                from src.dalton.auth.roles import maybe_seed_user_role_on_login
+
+                await maybe_seed_user_role_on_login(user_id=user_id, email=email, conn=conn)
 
             logger.info(f"[user_db] create_user_from_auth user_id={user_id}")
             return dict(result)
