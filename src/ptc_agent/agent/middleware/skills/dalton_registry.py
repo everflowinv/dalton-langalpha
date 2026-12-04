@@ -106,6 +106,10 @@ SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
     "company-profile",       # dalton-company-background + dalton-company-profile
     "trade-pitch",           # dalton-call + dalton-bullbear
     "sector-overview",       # dalton-init-sector + dalton-topic-research
+    "check-deck",            # dalton-check-deck
+    "idea-generation",       # dalton-idea-generation
+    "impact-analysis",       # dalton-impact-analysis
+    "competitive-analysis",  # dalton-competitive-analysis
 })
 
 # Upstream `onboarding` (in `langalpha-service`) fires at the exact same
@@ -116,8 +120,8 @@ UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS
 })
 
 # Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
-# Everflow default off): the 12 non-superseded research skills plus `onboarding`.
-# The 9 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
+# Everflow default off): the 8 non-superseded research skills plus `onboarding`.
+# The 13 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
 UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
     UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
 ) | frozenset({"onboarding"})

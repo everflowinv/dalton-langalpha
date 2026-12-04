@@ -4,6 +4,93 @@
 // - If initial review passes and post-pass language edit modifies the draft, a revise on the 2nd review enters the same revision loop (still capped at 3 reviews)
 // - Hands off to PM with ${R}/review-open-items.md when the 3rd review still does not pass
 
+const _STR = { type: 'string', minLength: 1 }
+const _STR_ARR = { type: 'array', items: _STR }
+const _OPT_ARR = { type: 'array', items: { type: 'string' } }
+const OUT = {
+  type: 'object',
+  properties: { files: _STR_ARR, summary: _STR, sha256: { type: 'string', minLength: 64 }, gaps: _OPT_ARR },
+  required: ['files', 'summary'],
+}
+const VERDICT = {
+  type: 'object',
+  properties: {
+    files: _STR_ARR,
+    verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
+    summary: _STR,
+    must_fix: _STR_ARR,
+    nice_to_have: _OPT_ARR,
+    items: { type: 'array', items: { type: 'object' } },
+  },
+  required: ['files', 'verdict', 'summary', 'items'],
+}
+const HASH = { type: 'object', properties: { files: _STR_ARR }, required: ['files'] }
+const SHA_RE = /^[0-9a-f]{64}$/
+
+const stripDotSlash = (p) => (typeof p === 'string' ? p.replace(/^\.\//, '') : '')
+const verdictOf = (r) =>
+  r && typeof r === 'object' && r.verdict === 'pass' && Array.isArray(r.must_fix) && r.must_fix.length
+    ? 'revise'
+    : r && typeof r === 'object' ? r.verdict : null
+const completeReview = (r, expectedFiles = [], matchFilesFn = null) => {
+  if (!r || typeof r !== 'object') return false
+  const has = typeof matchFilesFn === 'function' ? matchFilesFn : (fs, t) => fs.some((rf) => stripDotSlash(rf) === stripDotSlash(t))
+  if (!Array.isArray(r.files) || expectedFiles.some((f) => !has(r.files, f))) return false
+  const done = new Set()
+  for (const it of Array.isArray(r.items) ? r.items : []) {
+    if (it && typeof it === 'object' && Number.isInteger(it.check) && it.check >= 1 && it.check <= 9 && (it.result === 'pass' || it.result === 'revise')) {
+      done.add(it.check)
+    }
+  }
+  return done.size === 9
+}
+const shaOf = (r) => (r && typeof r === 'object' && typeof r.sha256 === 'string' && SHA_RE.test(r.sha256) ? r.sha256 : null)
+
+async function verifyDeliverables(files, shouldRun, incomplete, strictList = false, reportNull = true) {
+  const check = !shouldRun
+    ? null
+    : await agent(
+        `只读核对以下文件是否存在并计算 sha256（用 bash 的 test -e 与 sha256sum，不写任何文件）${strictList ? '。只返回下面列出的文件，一个不能少、不能多、不能夹带其他条目' : ''}：\n${files.map((p) => '- ' + p).join('\n')}\n返回 files 字符串数组：存在的文件写 “<路径>|<sha256>”，不存在的只写 “<路径>”（不带竖线）。`,
+        { agentType: 'dalton-evidence', label: '产物核验', phase: '产物核验', schema: HASH, checkFiles: false }
+      )
+  const exp = new Set(files)
+  const got = new Set()
+  for (const e of check && Array.isArray(check.files) ? check.files : []) {
+    const i = e.indexOf('|')
+    const p = i > 0 ? e.slice(0, i) : ''
+    if (!p || !SHA_RE.test(e.slice(i + 1)) || !exp.has(p)) {
+      incomplete.push(`产物核验返回无效条目：${e}`)
+      continue
+    }
+    got.add(p)
+  }
+  for (const p of files) if (!got.has(p)) incomplete.push(`产物缺失或未报哈希：${p}`)
+  if (reportNull && check === null && shouldRun) incomplete.push('产物核验子任务失败')
+  return check
+}
+
+const _langAgent = (p, label, phase, schema) => agent(p, { agentType: 'general-purpose', label, phase, schema })
+const _langRule = (ex = '') =>
+  `（只改语言表达，保持事实、数字、术语、引用编号与判断强度原样${ex}；工具报错则保持原稿并在 summary 里原样汇报错误）`
+const runDraftLang1 = (draftPath, schema, postCmd = '', extra = '') =>
+  _langAgent(
+    `对 ${draftPath} 做第 1 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=1)（只标问题），读 ${draftPath}.language.md 清单，按清单逐条修改 ${draftPath}${_langRule(extra)}。${postCmd ? `改完${postCmd}，并` : '改完'}返回 ${draftPath} 的 sha256。`,
+    '语言审查 1', '语言审查', schema
+  )
+const runDraftLang2 = (draftPath, sha, phaseName, schema, postCmd = '', extra = '') =>
+  _langAgent(
+    `对 ${draftPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改${_langRule(extra)}。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json）${postCmd ? `，并${postCmd}` : ''}。返回 ${draftPath} 最终 sha256。`,
+    '语言审查 2', phaseName, schema
+  )
+const runNotesLangReview = (noteFiles, draftPath, phaseName, schema, opts = {}) => {
+  const pre = opts.skipChecked ? '每个文件先检查 <文件>.language.json 是否已有绑定当前文件 sha256 的 round=2 记录，已有则跳过；否则依次：' : '每个文件依次：'
+  const excl = opts.excludeNote || 'json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车跳过不审'
+  return _langAgent(
+    `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。${pre}1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改${_langRule(opts.extra)}；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n${noteFiles.map((p) => `- ${p}`).join('\n')}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改），${excl}。返回处理过的文件列表与摘要。`,
+    '笔记语言审查', phaseName, schema
+  )
+}
+
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =

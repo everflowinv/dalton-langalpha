@@ -10,8 +10,8 @@ description: "在同一报告期、汇率与市值锚点下，拉取一手财报
 
 本技能把基金的三把核心“财务镜头”（净现金双口径、隐含资产、股东回报 R1/R2/R3）及完整覆盖 Stage 0 所需的盈利质量指标（Sloan 比率、CFO/NI、CCC）统一在同一家公司、同一报告期、同一汇率和同一美元市值锚点下完成。它既可通过 `/dalton-financial-lenses` 独立触发，也被 `dalton-company-background`、`dalton-bullbear`、`initial-coverage` 和 `full-coverage`（数字底表 `facts.md`）复用。
 
-<!-- DALTON_CAP:batch4_connectors -->**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。美股走 `dalton_sec` 与 `get_sec_filing`；港股与 A 股<!-- DALTON_CAP:cn_hk -->走 `dalton_cnhk`（`ask` / `filings`；平台财务表 `dalton_cnhk.ask` 仅作二手初值线索，核心财务数字与附注拆细必须用 `dalton_cnhk.filings` 回巨潮法定公告核实，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网获取法定公告与附注原文<!-- /DALTON_CAP -->，并通过 `anchors.py` 严格锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径。
-<!-- DALTON_CAP_ELSE -->**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。<!-- DALTON_CAP:researchdata_bridge -->美股走 `dalton_sec` 与 `researchdata.finance(route="sec")`；港股与 A 股走 `researchdata.finance(route="cn-hk", operation="ask"|"filings", ...)`（平台财务表 `operation="ask"` 仅作二手初值线索，核心财务数字与附注拆细必须用 `operation="filings"` 回巨潮法定公告核实，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接）<!-- DALTON_CAP_ELSE -->美股走 `dalton_sec` 与 `get_sec_filing`；港股与 A 股通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网获取法定公告与附注原文<!-- /DALTON_CAP -->，并通过 `anchors.py` 严格锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径。
+<!-- DALTON_CAP:batch4_connectors -->**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。美股走 `dalton_sec` 与 `get_sec_filing`；港股与 A 股<!-- DALTON_CAP:cn_hk -->走 `dalton_cnhk`（`ask` / `filings`，未覆盖时用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网获取法定公告与附注原文<!-- /DALTON_CAP -->，并通过 `anchors.py` 锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径（港股与 A 股二手初值核实与币种复权规则，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行）。
+<!-- DALTON_CAP_ELSE -->**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。<!-- DALTON_CAP:researchdata_bridge -->美股走 `dalton_sec` 与 `researchdata.finance(route="sec")`；港股与 A 股走 `researchdata.finance(route="cn-hk", operation="ask"|"filings", ...)`（未覆盖时用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->美股走 `dalton_sec` 与 `get_sec_filing`；港股与 A 股通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网获取法定公告与附注原文<!-- /DALTON_CAP -->，并通过 `anchors.py` 锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径（港股与 A 股二手初值核实与币种复权规则，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行）。
 <!-- /DALTON_CAP -->
 ---
 
@@ -36,12 +36,12 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
 ### 第 3 步：获取一手 Filing 财务与附注数据
 
 <!-- DALTON_CAP:batch4_connectors -->#### 3.1 美股（含美股上市 ADR）
-1. 用 `dalton_sec.get_company_facts(ticker=..., concepts=..., period=...)` 获取最新 10-Q/10-K/20-F 资产负债表、利润表、现金流量表科目（严格遵守 R1–R10 规则，带单位、期间与 accession）。
+1. 用 `dalton_sec.get_company_facts(ticker=..., concepts=..., period=...)` 获取最新 10-Q/10-K/20-F 资产负债表、利润表、现金流量表科目（单季须取 3 个月口径，仅披露累计期间时按 `Q2 = H1 − Q1`、`Q3 = 9M − H1`、`Q4 = FY − 9M` 推导并标为 `Derived filing actual`〔由法定申报累计值推导的单季实际值〕，带齐单位、期间与 accession〔SEC 申报受理号〕；一手 Filing〔监管申报文件〕来源台账、累计拆单季与期间单位完整细则见 `.agents/skills/dalton-conventions/references/model-standards.md` §2、§3、§8）。
 2. 用 `dalton_sec`（`read_filing_item` / `search_filing_text` / `list_filings`）或自带 `get_sec_filing` 读取资产负债表附注（现金及短期投资构成、受限资金、有息债务明细、合同负债/递延收入、联营合营与股权投资、回购授权与执行 `share repurchase program`）。
 
 <!-- DALTON_CAP:cn_hk -->#### 3.2 港股与 A 股（`dalton_cnhk`：平台初值 + 法定公告核实）
 1. **平台三表与分红回购初值提取（`dalton_cnhk.ask`，仅作二手初值线索）**：
-   - 在 PTC（`execute_code`）中按单一意图分别调用 `dalton_cnhk.ask(...)`（注意：港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称；每次 `ask` 只查一个意图）：
+   - 在 PTC（程序化工具调用，`execute_code`）中按单一意图分别调用 `dalton_cnhk.ask(...)`（港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称）：
    ```python
    # 1) 资产负债表、利润表、现金流量表初值（各自单独调用一条 ask；港股加“港股”前缀，A 股直接传代码/名称）
    dalton_cnhk.ask(query=f"{code_or_name} 港股资产负债表", limit=50)
@@ -55,7 +55,7 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
    dalton_cnhk.ask(query=f"{code_or_name} 十大股东", limit=50)
    ```
 2. **回法定公告原文核实核心数字与附注拆细（`dalton_cnhk.filings` + 披露易退路，必做）**：
-   - **铁律**：`dalton_cnhk.ask` 返回的平台财务表属二手聚合数据，且不含附注拆细（如受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数）。所有进入三把镜头与 `facts.md` 的核心数字，必须调用 `dalton_cnhk.filings` 检索巨潮资讯（cninfo）法定定期报告（年报/中报/季报）、业绩公告、回购实施公告与派息公告原文（`pdf_link`）逐项核实：
+   - 进入三把镜头与 `facts.md` 的核心数字与附注拆细（受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数），调用 `dalton_cnhk.filings` 检索巨潮资讯（cninfo）法定公告原文（`pdf_link`）逐项核实；港股未被覆盖时用 `WebSearch` 查披露易（`site:hkexnews.hk`）或公司 IR 官网：
    ```python
    # ticker 必传 5 位（港股，如 "00700"）或 6 位（A 股，如 "600519"）纯数字，不带 .HK/.SS/.SZ 后缀
    # as_of 是估值基准日（而非报告期截止日 period_end，且不得晚于当天 TODAY），确保报告期后才发布的年报/中报及期后公告也在检索窗口内
@@ -66,18 +66,16 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
        limit=20,
    )
    ```
-   - **港股披露易（HKEXnews）退路**：若港股某份业绩公告、年报/中报、或股份回购“翌日披露报表（Next Day Disclosure Return）”未被 `dalton_cnhk.filings` 覆盖，必须使用 `WebSearch` 检索港交所披露易（`site:hkexnews.hk`）或公司 IR 官网，核对官方公告原文链接与具体表格数字。
-   - **币种与复权核对**：核实财报列报币种（`CNY` / `HKD` / `USD`）与单位（元 / 千元 / 百万元），所有报表科目统一通过 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算；以交易币种（如 HKD）披露的回购支出或派息总额通过 `listing_fx.rate`（`listing_currency -> USD`）换算；核对区间内送转股、拆股与前/后复权状态（`dalton_cnhk` A 股日线默认前复权 `qfq`，港股日线默认不复权，跨源回退时核查 `plan.source`）。<!-- DALTON_CAP_ELSE -->#### 3.2 港股与 A 股（法定公告与附注核实）
-1. **获取法定定期报告与附注原文**：通过 `WebSearch` 与港交所披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）或公司 IR 官网，获取最新年报/中报/季报、业绩公告、权益分派实施公告及股份回购披露文件（港股含翌日披露报表 Next Day Disclosure Return）。
-2. **逐项核实核心科目与附注拆细**：回法定公告原文核实受限资金、定期存款期限、理财底层性质、有息债务明细、联营合营与上市股权投资及实际回购注销股数。
-3. **币种与复权核对**：核实财报列报币种（`CNY` / `HKD` / `USD`）与单位（元 / 千元 / 百万元），所有报表科目统一通过 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算；以交易币种（如 HKD）披露的回购支出或派息总额通过 `listing_fx.rate`（`listing_currency -> USD`）换算；核对区间内送转股、拆股与前/后复权状态。<!-- /DALTON_CAP -->
+   - **币种与复权核对**：报表科目统一用 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算，以交易币种披露的回购支出或派息总额用 `listing_fx.rate`（`listing_currency -> USD`）换算；港股与 A 股核实及复权口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行。<!-- DALTON_CAP_ELSE -->#### 3.2 港股与 A 股（法定公告与附注核实）
+1. **获取法定定期报告与附注原文**：通过 `WebSearch` 与港交所披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）或公司 IR 官网，获取最新年报/中报/季报、业绩公告、权益分派实施公告及股份回购披露文件（港股含翌日披露报表 Next Day Disclosure Return），逐项核实受限资金、定期存款期限、理财底层性质、有息债务明细、联营合营与上市股权投资及实际回购注销股数。
+2. **币种与复权核对**：报表科目统一用 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算，以交易币种披露的回购支出或派息总额用 `listing_fx.rate`（`listing_currency -> USD`）换算；港股与 A 股核实及复权口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行。<!-- /DALTON_CAP -->
 <!-- DALTON_CAP_ELSE -->#### 3.1 美股（含美股上市 ADR）
-1. 用 `dalton_sec.get_company_facts(ticker=..., concepts=..., period=...)` 获取最新 10-Q/10-K/20-F 资产负债表、利润表、现金流量表科目（严格遵守 R1–R10 规则，带单位、期间与 accession）。
+1. 用 `dalton_sec.get_company_facts(ticker=..., concepts=..., period=...)` 获取最新 10-Q/10-K/20-F 资产负债表、利润表、现金流量表科目（单季须取 3 个月口径，仅披露累计期间时按 `Q2 = H1 − Q1`、`Q3 = 9M − H1`、`Q4 = FY − 9M` 推导并标为 `Derived filing actual`〔由法定申报累计值推导的单季实际值〕，带齐单位、期间与 accession〔SEC 申报受理号〕；一手 Filing〔监管申报文件〕来源台账、累计拆单季与期间单位完整细则见 `.agents/skills/dalton-conventions/references/model-standards.md` §2、§3、§8）。
 2. 用<!-- DALTON_CAP:researchdata_bridge --> `researchdata.finance(route="sec", ...)` 的 `read-item` / `search-text`（或自带 `get_sec_filing`）<!-- DALTON_CAP_ELSE --> `get_sec_filing` 与 `dalton_sec.list_filings` <!-- /DALTON_CAP -->读取资产负债表附注（现金及短期投资构成、受限资金、有息债务明细、合同负债/递延收入、联营合营与股权投资、回购授权与执行 `share repurchase program`）。
 
 <!-- DALTON_CAP:researchdata_bridge -->#### 3.2 港股与 A 股（`route="cn-hk"`：平台初值 + 法定公告核实）
 1. **平台三表与分红回购初值提取（`operation="ask"`，仅作二手初值线索）**：
-   - 在 PTC（`execute_code`）中按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", ...)`（注意：港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称；`cn-hk` 只用 `operation`、`ticker`、`query`、`start`、`end`、`limit`，每次 `ask` 只查一个意图）：
+   - 在 PTC（程序化工具调用，`execute_code`）中按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", ...)`（港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称；`cn-hk` 只用 `operation`、`ticker`、`query`、`start`、`end`、`limit`）：
    ```python
    # 1) 资产负债表、利润表、现金流量表初值（各自单独调用一条 ask；港股加“港股”前缀，A 股直接传代码/名称）
    researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股资产负债表", limit=50)
@@ -91,7 +89,7 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
    researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 十大股东", limit=50)
    ```
 2. **回法定公告原文核实核心数字与附注拆细（`operation="filings"` + 披露易退路，必做）**：
-   - **铁律**：`operation="ask"` 返回的平台财务表属二手聚合数据，且不含附注拆细（如受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数）。所有进入三把镜头与 `facts.md` 的核心数字，必须调用 `operation="filings"` 检索巨潮资讯（cninfo）法定定期报告（年报/中报/季报）、业绩公告、回购实施公告与派息公告原文（`pdf_link`）逐项核实：
+   - 进入三把镜头与 `facts.md` 的核心数字与附注拆细（受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数），调用 `operation="filings"` 检索巨潮资讯（cninfo）法定公告原文（`pdf_link`）逐项核实；港股未被覆盖时用 `WebSearch` 查披露易（`site:hkexnews.hk`）或公司 IR 官网：
    ```python
    # ticker 必传 5 位（港股，如 "00700"）或 6 位（A 股，如 "600519"）纯数字，不带 .HK/.SS/.SZ 后缀
    # as_of 是估值基准日（而非报告期截止日 period_end，且不得晚于当天 TODAY），确保报告期后才发布的年报/中报及期后公告也在检索窗口内
@@ -104,11 +102,9 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
        limit=20,
    )
    ```
-   - **港股披露易（HKEXnews）退路**：若港股某份业绩公告、年报/中报、或股份回购“翌日披露报表（Next Day Disclosure Return）”未被 `cn-hk` 的 `operation="filings"` 覆盖，必须使用 `WebSearch` 检索港交所披露易（`site:hkexnews.hk`）或公司 IR 官网，核对官方公告原文链接与具体表格数字。
-   - **币种与复权核对**：核实财报列报币种（`CNY` / `HKD` / `USD`）与单位（元 / 千元 / 百万元），所有报表科目统一通过 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算；以交易币种（如 HKD）披露的回购支出或派息总额通过 `listing_fx.rate`（`listing_currency -> USD`）换算；核对区间内送转股、拆股与前/后复权状态（`cn-hk` A 股日线默认前复权 `qfq`，港股日线默认不复权，跨源回退时核查 `plan.source`）。<!-- DALTON_CAP_ELSE -->#### 3.2 港股与 A 股（法定公告与附注核实）
-1. **获取法定定期报告与附注原文**：通过 `WebSearch` 与港交所披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）或公司 IR 官网，获取最新年报/中报/季报、业绩公告、权益分派实施公告及股份回购披露文件（港股含翌日披露报表 Next Day Disclosure Return）。
-2. **逐项核实核心科目与附注拆细**：回法定公告原文核实受限资金、定期存款期限、理财底层性质、有息债务明细、联营合营与上市股权投资及实际回购注销股数。
-3. **币种与复权核对**：核实财报列报币种（`CNY` / `HKD` / `USD`）与单位（元 / 千元 / 百万元），所有报表科目统一通过 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算；以交易币种（如 HKD）披露的回购支出或派息总额通过 `listing_fx.rate`（`listing_currency -> USD`）换算；核对区间内送转股、拆股与前/后复权状态。<!-- /DALTON_CAP -->
+   - **币种与复权核对**：报表科目统一用 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算，以交易币种披露的回购支出或派息总额用 `listing_fx.rate`（`listing_currency -> USD`）换算；港股与 A 股核实及复权口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行。<!-- DALTON_CAP_ELSE -->#### 3.2 港股与 A 股（法定公告与附注核实）
+1. **获取法定定期报告与附注原文**：通过 `WebSearch` 与港交所披露易（`site:hkexnews.hk`）、巨潮资讯（cninfo）或公司 IR 官网，获取最新年报/中报/季报、业绩公告、权益分派实施公告及股份回购披露文件（港股含翌日披露报表 Next Day Disclosure Return），逐项核实受限资金、定期存款期限、理财底层性质、有息债务明细、联营合营与上市股权投资及实际回购注销股数。
+2. **币种与复权核对**：报表科目统一用 `anchors.json` 的 `fx.rate`（`financial_currency -> USD`）换算，以交易币种披露的回购支出或派息总额用 `listing_fx.rate`（`listing_currency -> USD`）换算；港股与 A 股核实及复权口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行。<!-- /DALTON_CAP -->
 <!-- /DALTON_CAP -->
 ### 第 4 步：按口径与确定性脚本计算三把镜头（及盈利质量）
 > **硬规则**：以下三个脚本必须统一传入 `--anchors anchors.json` 读取第 2 步锁定的市值、汇率与期间；同时传入 `--anchors` 与手填 `--market-cap-usd-mn` / `--fx-rate` 会直接报错退出（仅手填时输出会标记 `anchors_source: "manual"`）。
@@ -166,4 +162,4 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
 - [ ] 其他应收/其他应付占流动资产/流动负债 > 20% 时已显式预警；已执行“大存大贷”检查；租赁负债已列示备查。
 - [ ] 已实现回购只计实际现金支出，未将董事会授权额度混入已实现回报。
 - [ ] 股东回报评分由 `return_score.py` 算出，只做最后一步一位小数四舍五入。
-- [ ] **分析口径一致性**：链式指数不能当份额相减或直接比较（须换算到统一分母）；预测与一致预期的差额不能写成某几项成本的合计（除非逐项拆分加总确实相等）。
+- [ ] **分析口径一致性**：按 `.agents/skills/dalton-conventions/SKILL.md` §3 第 10 条（口径一致才能比较）核对链式指数、份额与预测差额的口径一致。

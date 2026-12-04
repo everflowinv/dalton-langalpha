@@ -216,11 +216,15 @@ def _format_channel_list(labels: list[str]) -> str:
 
 def render_automations_readme(*, capabilities: frozenset[Any] | None = None) -> str:
     """Render `.agents/user/automations/README.md` according to active capabilities."""
-    from src.dalton.capabilities import CapabilityId, effective_capabilities
+    from src.dalton.capabilities import (
+        CapabilityId,
+        effective_capabilities,
+        is_ops_jobs_enabled,
+    )
 
     active = effective_capabilities() if capabilities is None else capabilities
     data_jobs_on = CapabilityId.DATA_JOBS in active
-    bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active
+    ops_jobs_on = is_ops_jobs_enabled(capabilities=active)
     native_oauth_on = CapabilityId.NATIVE_OAUTH_SYNC in active
     gateway_on = CapabilityId.CHANNEL_GATEWAY in active
     feishu_on = gateway_on and (CapabilityId.CHANNEL_FEISHU in active)
@@ -229,7 +233,7 @@ def render_automations_readme(*, capabilities: frozenset[Any] | None = None) -> 
 
     if (
         data_jobs_on
-        and bridge_on
+        and ops_jobs_on
         and native_oauth_on
         and feishu_on
         and discord_on
@@ -262,6 +266,7 @@ def render_automations_readme(*, capabilities: frozenset[Any] | None = None) -> 
     text = text.replace(orig_delivery_bullet, new_delivery_bullet, 1)
 
     # 2. Managed-task split paragraph
+    # DALTON-HOOK(standalone-core): gate ops-jobs wording on is_ops_jobs_enabled() rather than researchdata_bridge
     orig_managed_para = (
         "Personal automations are managed through these files. Automations managed by a\n"
         "coverage unit refuse direct file create, update, delete, or rename: use\n"
@@ -269,7 +274,7 @@ def render_automations_readme(*, capabilities: frozenset[Any] | None = None) -> 
         "for standard coverage tracking, and `dalton_system_jobs` for company public data\n"
         "jobs (ops jobs are read-only)."
     )
-    if data_jobs_on and bridge_on:
+    if data_jobs_on and ops_jobs_on:
         new_managed_para = orig_managed_para
     elif data_jobs_on:
         new_managed_para = (
@@ -279,12 +284,12 @@ def render_automations_readme(*, capabilities: frozenset[Any] | None = None) -> 
             "for standard coverage tracking, and `dalton_system_jobs` for company public data\n"
             "jobs."
         )
-    elif bridge_on:
+    elif ops_jobs_on:
         new_managed_para = (
             "Personal automations are managed through these files. Automations managed by a\n"
             "coverage unit refuse direct file create, update, delete, or rename: use\n"
             "`dalton_schedule_automation` for earnings schedules and `dalton_coverage_tracking`\n"
-            "for standard coverage tracking (ops jobs are read-only)."
+            "for standard coverage tracking. Ops jobs are read-only."
         )
     else:
         new_managed_para = (

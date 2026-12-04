@@ -3195,8 +3195,8 @@ class TestUpstreamResearchSkillsGate:
         core_cmds = get_command_to_skill_map()
         core_outside = skills_outside_sandbox()
 
-        # Decision 1: all 9 SUPERSEDED_UPSTREAM_SKILLS stay hidden in Core too
-        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 9
+        # Decision 1 (12-02 update): all 13 SUPERSEDED_UPSTREAM_SKILLS stay hidden in Core too
+        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 13
         for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
             assert get_skill(sup_name) is None, sup_name
             assert sup_name not in core_registry, sup_name
@@ -3204,8 +3204,8 @@ class TestUpstreamResearchSkillsGate:
             assert sup_name not in core_cmds.values(), sup_name
             assert sup_name in core_outside, sup_name
 
-        # Non-superseded 12 research skills + onboarding stay enabled in Core
-        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 13
+        # Non-superseded 8 research skills + onboarding stay enabled in Core
+        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 9
         for kept_name in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
             if kept_name == "market-watch":
                 assert kept_name in get_skill_registry(feature_resolver=lambda k: True)
@@ -3215,7 +3215,7 @@ class TestUpstreamResearchSkillsGate:
                 assert kept_name in core_listed, kept_name
                 assert kept_name not in core_outside, kept_name
 
-        # Explicit override re-enables the 12+1 under Everflow, still hiding the 9 superseded
+        # Explicit override re-enables the 8+1 under Everflow, still hiding the 13 superseded
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
         assert is_upstream_research_skills_enabled() is True
@@ -3241,7 +3241,7 @@ class TestUpstreamResearchSkillsGate:
         assert any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
         assert get_skill("comps-analysis") is not None
         assert get_skill("onboarding") is not None
-        # Core explicit override disabling upstream_research_skills hides the 12+1
+        # Core explicit override disabling upstream_research_skills hides the 8+1
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "false")
         assert is_upstream_research_skills_enabled() is False

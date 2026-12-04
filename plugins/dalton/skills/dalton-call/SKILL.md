@@ -29,7 +29,7 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
   - **路径 B（倍数 regime 切换，五条条件必须全部满足）**：① 点名是**增长持续期、资本强度 / 现金转化、资本配置、尾部折价**四类中的哪一类发生变化，并给出可观测的领先指标；② 给出**同一份盈利预测下**新旧估值倍数的价格桥，盈利变动贡献与估值倍数变动贡献分开列示；③ 给出**历史或同业估值倍数锚，并说明为什么适用于当前环境**；④ 存在 **1–4 个季度内**可观测的证伪或去折价催化剂节点与量化阈值；⑤ **同一原因不能在 EPS 和估值倍数里各算一次**（此外当估值倍数变动对目标回报贡献超过 50% 时，除非重估机制已在当期或近期现金流中实际兑现〔`underwriting.rerating_observed=true` 且附 `rerating_sources`〕，否则 `conviction` 最高只能标 `medium`）。**“估值终将回到历史均值”仍判 `FAIL`**。
 - **Gate 5 赔率与高确信路径检查（直接取 `knowledge_update(doc="thesis", dry_run=True)` 返回的赔率计算摘要，严禁心算）**：
   - 所主张方向的 `underwriting.breakeven_verdict` 中每条 `verdict` 必须为 `"clearly_above"`（显著高于门槛），且不利方向价带端点相对基准股价的亏损幅度在上限之内（`act_now` 默认 ≤ 25%，空头须同时具备逼空压力情景 `underwriting.stress` 且借券成本 `underwriting.borrow_cost_annual` 已知）；
-  - 若拟给 `conviction="high"`（高确信），必须满足两条路径之一：① **有来源支撑的权重区间整体达标**（`weight_bounds` 有历史基率或二元事件来源支撑、`rationale` 不得为风险中性期权口径，且赔率计算摘要显示全部权重组合都过最低回报要求，包括对所主张方向最不利的那组权重）；或 ② **不需要乐观情景兑现即可达标**（在 `b=25%` 与 `b=50%` 两行测试权重下，赔率计算摘要显示价格区间下端〔多头〕或上端〔空头〕也无需 bull/bear 即可达标，且满足立即行动的不利波动上限）；并且若估值倍数变动占目标回报比例 > 50%，重估机制必须已在现金流中兑现（`underwriting.rerating_observed=true` 且附 `rerating_sources`）；
+  - 若拟给 `conviction="high"`（高确信），必须满足两条路径之一（完整细则见 `.agents/skills/dalton-conventions/references/risk-reward.md` §6）：① **有来源支撑的权重区间整体达标**（`weight_bounds` 有历史基率或二元事件来源支撑、`rationale` 不得为风险中性期权口径，且赔率计算摘要显示全部权重组合都过最低回报要求，包括对所主张方向最不利的那组权重）；或 ② **不需要乐观情景兑现即可达标**（在 `b=25%` 与 `b=50%` 两行测试权重下，赔率计算摘要显示价格区间下端〔多头〕或上端〔空头〕也无需 bull/bear 即可达标，且满足立即行动的不利波动上限）；并且若估值倍数变动占目标回报比例 > 50%，重估机制必须已在现金流中兑现（`underwriting.rerating_observed=true` 且附 `rerating_sources`）；
   - **融资型增长前置核查**：若投资逻辑依赖尚未落地的外部融资，须在 Gate 5 同步执行 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的五项核查；五项缺任一项即判 Gate 5 为 `FAIL`，走下方 `passed=false` 门禁未通过分支（写明缺失项、交付赔率卡与议程验证项并按门禁未过分支过完成检查，不进入正式高确信推荐与发布审批）。
 - **Gate 6 支柱健康度检查**：
   - 近 30 天的 `verdicts.md` 中无未处理的 `THESIS_BROKEN`；
@@ -58,7 +58,7 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 1. 构建 **Bear / Base / Bull** 三档情景并写入 `thesis.underwriting`（字段结构见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）：
    - 每档 `states[]` 必须写明：情景名称 `name`（`bear` / `base` / `bull`）、成立与失效条件 `condition`、计算定义 `calc`（`method="eps_pe"` 时填目标期 `period`、盈利口径 `basis`、EPS 区间 `eps`、估值倍数区间 `multiple` 与来源引用 `sources`；完整覆盖有已登记模型时优先用 `method="reference"`，填 `price_range` 与指向 `data/models.json` 已登记模型工作表单元格的 `ref`，如 `"model/META-model-v01.xlsx#Valuation!G18"`，或指向 `thesis.evidence` 中计算类证据的 `ref`），以及期限内每股现金回报 `cash_return_per_share` 与关联分歧 `debate_ids`。
    - **悲观情景生存检查（`protection.survival`）**：核验低谷流动性、债务契约（covenant）余量与持有期内债务到期墙（依赖尚未落地外部融资的标的须已在 Step 2 Gate 5 通过 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的五项核查，此处将核查结论写入生存层）。
-   - **情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率或二元事件，填 `bear`、`base`、`bull` 区间与 `rationale`、`sources`；若为风险中性期权隐含概率，必须在 `rationale` 中写明“风险中性”且仅作展示参考，不能支撑 `high` 确信）时填写，严禁编造无来源的概率点值。
+   - **情景权重区间可选**（`weight_bounds`；完整细则见 `.agents/skills/dalton-conventions/references/risk-reward.md` §2、§6）：仅在有客观依据（历史基率或二元事件，填 `bear`、`base`、`bull` 区间与 `rationale`、`sources`；若为风险中性期权隐含概率，必须在 `rationale` 中写明“风险中性”且仅作展示参考，不能支撑 `high` 确信）时填写，严禁编造无来源的概率点值。
 2. **先调用 `knowledge_update(doc="thesis", dry_run=True, ...)` 查看赔率计算摘要**（严禁心算）：
    - 直接读取返回摘要中的：三情景价格区间与含现金终值、达标终值、两行固定测试权重（`base` 权重占 25% 与 50%）下的盈亏平衡所需概率（中点与自洽端点展示区间）、全部权重组合是否都过最低回报要求、最不利情景相对基准股价的不利变动幅度、估值倍数变动占目标回报比例及标签、基准股价是否过期。
    - 将上述计算结果填入 `thesis.underwriting.breakeven_verdict` 与报告正文的赔率卡，确认无误后在收尾传 `dry_run=False` 正式写入 `thesis`（正文数字与 `thesis.underwriting` 严格一致，不另算一套）。
@@ -81,18 +81,17 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 4. **交接给持续跟踪**：在 Step 9 写入知识层时完成结构化交接（字段照 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）——Step 4 主张按 ID 更新已有 `thesis.pillars`（新增支柱时补齐 `thresholds` 下的 `confirm` / `warn` / `break` 数组），证伪条件写入 `thresholds.break`；监控触发项写入 `agenda`（验证项用 `next_validations[].due`，日期唤醒用 `wake_conditions[].params.date`），并将验证项 ID 回链至对应支柱的 `next_proof_point.validation_id`，供 `dalton-thesis-delta` 持续盯盘。
 
 ### Step 9：撰写草稿、质检、更新知识层与发布审批
-1. 按 [templates/call.md](templates/call.md) 写入 `drafts/<YYYY-MM-DD>-call-<TICKER>.md`（赔率卡数字直接取 `knowledge_update(doc="thesis", dry_run=True)` 的计算摘要）。
-2. **第 1 轮语言审查**：调用 `check_language(draft_path="drafts/<YYYY-MM-DD>-call-<TICKER>.md", round=1)`（只标问题），读 `<草稿>.language.md` 清单并逐条修改草稿（只改语言表达，不动事实、数字、术语、引用编号与判断强度）。工具报错不算通过，不得跳过。
-3. **第 2 轮语言审查（终稿）**：内容定稿后、`check_draft` 之前，调用 `check_language(round=2)` 并按清单完成终稿语言修改；草稿有改动就再调用一次 `check_language(round=2)` 对终稿复核（记录追加在同一 json），使最后一条第 2 轮记录绑定终稿哈希。本次产出中其他给人读的 .md 笔记（research/ 检索与对账笔记等）同样各审两轮：第 1 轮审完按清单改，第 2 轮复核，改过就再跑一次 round=2 确认；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/、知识层渲染文件与 .audit/.annotated/.language 侧车不审。
-4. 确认报告末尾 `## 引用` 表存在且每个 `[引用N]` 都能在表里找到（指向 `evidence:`、`model:`、`prov:` 或 `f:`），调用 `check_draft` 执行数字核验并查看 `.audit.md` 报告（知识层更新仍按第 5 步顺序执行；后续如改动正文，须再跑一次 `check_language(round=2)` 与 `check_draft` 绑定当前稿，再提交发布）。
-5. 先按需调用 `knowledge_update` 更新 `drivers`、`agenda`（及 `models`、`debate`，确保 `thesis` 引用的 ID 已落库），再调用 `knowledge_update(doc="thesis", dry_run=False, ...)` 正式写入 `thesis`（含 `underwriting`、`house_view`、`market_view`），并调用 `knowledge_append_verdict`（`verdict="NEW_THESIS"` 或 `"THESIS_STRENGTHENED"`）。
-6. 调用 `publish_report(draft_path="drafts/<YYYY-MM-DD>-call-<TICKER>.md", title="<公司名>（<TICKER>）Conviction Call", kind="conviction_call", slug="call-<TICKER>", updates_thesis=False)` 提交 PM 审批。
+1. 写作前先读 `.agents/skills/dalton-conventions/references/writing.md` §2、§4、§6 并按其执行，按 [templates/call.md](templates/call.md) 写入 `drafts/<YYYY-MM-DD>-call-<TICKER>.md`（赔率卡数字直接取 `knowledge_update(doc="thesis", dry_run=True)` 的计算摘要）。
+2. **两轮语言审查**：成稿后先调用 `check_language(draft_path="drafts/<YYYY-MM-DD>-call-<TICKER>.md", round=1)`（只标问题），读 `<草稿>.language.md` 清单并逐条修改草稿（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错不算通过，不得跳过）；内容定稿后、`check_draft` 之前调用 `check_language(round=2)` 完成终稿语言修改（有改动就再跑一次 `round=2` 绑定终稿哈希）。本次产出中其他给人读的 .md 笔记（research/ 检索与对账笔记等）同样各审两轮；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/、知识层渲染文件与 .audit/.annotated/.language 附属文件免审（完整细则见 `.agents/skills/dalton-language/SKILL.md`）。
+3. 按 `.agents/skills/dalton-conventions/references/writing.md` §6 核对报告末尾 `## 引用` 表（确保每个 `[引用N]` 都能在表里找到），再调用 `check_draft` 执行数字核验并查看 `.audit.md` 报告（后续如改动正文，须再跑一次 `check_language(round=2)` 与 `check_draft` 绑定当前稿，再提交发布）。
+4. 先按需调用 `knowledge_update` 更新 `drivers`、`agenda`（及 `models`、`debate`，确保 `thesis` 引用的 ID 已落库），再调用 `knowledge_update(doc="thesis", dry_run=False, ...)` 正式写入 `thesis`（含 `underwriting`、`house_view`、`market_view`），并调用 `knowledge_append_verdict`（`verdict="NEW_THESIS"` 或 `"THESIS_STRENGTHENED"`）。
+5. 调用 `publish_report(draft_path="drafts/<YYYY-MM-DD>-call-<TICKER>.md", title="<公司名>（<TICKER>）Conviction Call", kind="conviction_call", slug="call-<TICKER>", updates_thesis=False)` 提交 PM 审批。
 
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
 - 向 PM 汇报“完成”前（两个分支都要），必须调用 `dalton_check_done(workflow="dalton-call", params={"ticker": ..., "as_of": "<本稿日期 YYYY-MM-DD，与草稿文件名一致>"})`。
 - 契约按本轮的门禁结果分两支核对：
   - 本轮的 `research/<日期>-call.gates.json` 为 `passed=false`＝**门禁未过分支**，要求：`failed_gates` 至少一条且各带原因、本轮调用 `knowledge_append_verdict` 追加了五词结论之一（`NO_CHANGE` / `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS`，按论点实际变化选择，上一轮的记录不算数）、且当工作区 `thesis` 为 v2（或结论非 `NO_CHANGE`）时本轮已用 `knowledge_update(doc="thesis", ...)` 更新 `thesis`（v2 工作区写入降级后的 `house_view.actionability` 与已完成的 `underwriting` 赔率卡；若工作区 `thesis` 仍为 v1，不单独加 v2 字段，在门禁结果文件写明 `actionability_after` 并把降级结论与赔率卡写在报告正文里，结论非 `NO_CHANGE` 时只更新 `thesis` 的 v1 字段）；这一支不要求草稿和语言审查。
-  - 门禁结果为 `passed=true` 或本轮没有门禁未过的记录＝**门禁全过分支**，要求：`drafts/<日期>-call-<TICKER>.md` 是本轮新写的完整草稿、`check_draft` 侧车哈希与当前稿一致、且 `<草稿>.language.json` 含两轮语言审查（第 2 轮哈希与终稿一致）。
+  - 门禁结果为 `passed=true` 或本轮没有门禁未过的记录＝**门禁全过分支**，要求：`drafts/<日期>-call-<TICKER>.md` 是本轮新写的完整草稿、`check_draft` 附属文件哈希与当前稿一致、且 `<草稿>.language.json` 含两轮语言审查（第 2 轮哈希与终稿一致）。
   - 两支的条件都不满足＝无法判定门禁结果，记为 `missing`。
 - `done=false` 时按 `missing` 先补齐再查（有草稿但 check_draft 用了旧草稿就对最终稿重跑 `check_draft`；语言审查缺轮次或第 2 轮哈希对不上就补跑对应轮次的 `check_language`；门禁未过就补写 `research/<日期>-call.gates.json`〔含 `actionability_after`〕、先补记本轮的五词结论 `verdict` 与 `agenda` 待验证项，再按 v2/v1 规则用 `knowledge_update` 更新 `thesis`）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。
