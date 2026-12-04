@@ -314,6 +314,7 @@ async def test_wait_for_thread_handoff_then_resume_skips_turn_when_no_new_signal
     dismiss_stale_mock.assert_awaited_once_with(
         str(pinned_auto["automation_id"]),
         excluding_execution_id=_EXEC_ID,
+        manual=False,
     )
 
 
@@ -450,5 +451,6 @@ async def test_budget_exhausted_precheck_skip_does_not_dismiss_stale_failure() -
     res_ok.dismiss_stale.assert_awaited_once_with(
         "auto-dalton-1",
         excluding_execution_id=_EXEC_ID,
+        manual=False,
     )
 

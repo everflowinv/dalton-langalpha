@@ -1984,7 +1984,12 @@ async def trigger_automation(
         checked_computer_id=checked_computer_id,
     )
 
-    scheduler.dispatch(current, execution_id, name=f"manual_exec_{automation_id[:8]}")
+    # DALTON-HOOK(precheck-hidden): mark a manual run so a normal precheck skip clears the old failure at once
+    from src.dalton.autonomy.preflight import MANUAL_TRIGGER_KEY
+
+    scheduler.dispatch(
+        {**current, MANUAL_TRIGGER_KEY: True}, execution_id, name=f"manual_exec_{automation_id[:8]}"
+    )
 
     logger.info(
         f"[AUTOMATION] Manual trigger: automation_id={automation_id} "
