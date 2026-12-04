@@ -296,7 +296,15 @@ class SubagentCompiler:
                 definition.description,
                 path=f"agents/{definition.name}.md",
             )
-            if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE) and (
+            proprietary_research_caps = (
+                CapabilityId.RESEARCHDATA_BRIDGE,
+                CapabilityId.ALPHAENGINE,
+                CapabilityId.GUIDEPOINT,
+                CapabilityId.SALES_NOTES,
+                CapabilityId.TMTB,
+                CapabilityId.FUNDA_AI,
+            )
+            if not any(has_capability(cap) for cap in proprietary_research_caps) and (
                 "fund research library, wiki, " in assembled_desc
             ):
                 assembled_desc = assembled_desc.replace("fund research library, wiki, ", "")

@@ -33,6 +33,11 @@ from src.dalton.autonomy.tracking import (
     resolve_workspace_id_by_ticker_any_owner,
     system_job_viewer_context,
 )
+from src.dalton.capabilities import (
+    CapabilityId,
+    has_capability,
+    is_ops_jobs_enabled,
+)
 from src.dalton.coverage.models import (
     canonical_ledger_sha256,
     validate_earnings_calendar_ledger,
@@ -373,6 +378,78 @@ async def _resolve_system_job_owner_ws(
                 return resolved
         return None
     return None
+
+
+def _build_system_jobs_description(
+    *,
+    data_jobs_enabled: bool,
+    ops_jobs_enabled: bool,
+) -> str:
+    """Build capability-gated docstring for ``dalton_system_jobs``."""
+    scope_parts = ["company", "Home"]
+    if data_jobs_enabled:
+        scope_parts.append("data")
+    if ops_jobs_enabled:
+        scope_parts.append("ops")
+    if len(scope_parts) == 2:
+        scopes_str = f"{scope_parts[0]} and {scope_parts[1]} scopes"
+    else:
+        scopes_str = ", ".join(scope_parts[:-1]) + f", and {scope_parts[-1]} scopes"
+
+    verbs = (
+        "Inspect, toggle, update, rollback, or immediately trigger"
+        if data_jobs_enabled
+        else "Inspect, toggle, or immediately trigger"
+    )
+    data_use_line = (
+        "\nmanage company-wide data tasks (`data:<job_key>`),"
+        if data_jobs_enabled
+        else ""
+    )
+    data_detail_block = (
+        "\nFor `data:<job_key>` (Chief of Staff + internal/admin only),\n"
+        "`update`/`enable`/`disable` also support modifying schedule (`cron_expr`, `timezone`) and `notify_routes`, and `rollback` restores the previous version."
+        if data_jobs_enabled
+        else ""
+    )
+    ops_prefix = "Ops jobs (`ops-*`) are strictly read-only. " if ops_jobs_enabled else ""
+    action_desc = (
+        '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.'
+        if data_jobs_enabled
+        else '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.'
+    )
+    key_examples = ['`"dalton-data-health"`', '`"company:NVDA"`']
+    if data_jobs_enabled:
+        key_examples.append('`"data:softbank-nav-monitor"`')
+    if ops_jobs_enabled:
+        key_examples.append('`"ops-db-backup"`')
+    key_examples_str = ", ".join(key_examples)
+    data_args_block = (
+        "\n    cron_expr: Optional 5-field cron expression when updating a `data:<job_key>` task."
+        "\n    timezone: Optional IANA timezone name (e.g. `\"Asia/Shanghai\"`, `\"America/New_York\"`) when updating a `data:<job_key>` task."
+        "\n    notify_routes: Optional list of notification target strings when updating a `data:<job_key>` task."
+        if data_jobs_enabled
+        else ""
+    )
+    version_clause = " config version details," if data_jobs_enabled else ""
+
+    return (
+        f"{verbs} Dalton system jobs across {scopes_str}.\n\n"
+        "Use when the user asks to view all scheduled jobs, enable/disable global Home tasks\n"
+        "(`dalton-earnings-calendar`, `dalton-director-daily`, `dalton-director-weekly`, `dalton-data-health`),\n"
+        f"manage company auto-tracking (`company:<TICKER>`),{data_use_line}\n"
+        'or read/update the unattended cash fallback daily cap (`action="get_cash_fallback_cap"` / `action="set_cash_fallback_cap"`,\n'
+        f'`scope="personal" | "company"`, `cap_usd >= 0`, Chief of Staff only; company scope requires admin).{data_detail_block}\n'
+        f'{ops_prefix}When `action="run_now"` succeeds, always inform the user\n'
+        "that the job runs asynchronously in the background and state where to check the result (`where_to_check`).\n\n"
+        "Args:\n"
+        f"    action: {action_desc}\n"
+        f'    key: Job key (e.g. {key_examples_str}). Required except for `"list"`, `"get_cash_fallback_cap"`, `"set_cash_fallback_cap"`.{data_args_block}\n'
+        '    scope: Optional scope for cash fallback daily cap (`"personal"` or `"company"`).\n'
+        '    cap_usd: Optional non-negative USD daily cap for `action="set_cash_fallback_cap"` (`0` disables cash fallback for that subject).\n\n'
+        "Returns:\n"
+        f"    JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`),{version_clause} async `run_now` dispatch details (`async`, `where_to_check`, `message`), or unattended cash fallback daily cap settings."
+    )
 
 
 def build_director_tools(
@@ -1913,8 +1990,7 @@ def build_director_tools(
                 raise
         return json.dumps(res, ensure_ascii=False, default=str)
 
-    @tool("dalton_system_jobs")
-    async def dalton_system_jobs(
+    async def _dalton_system_jobs_impl(
         action: str = "list",
         key: str | None = None,
         cron_expr: str | None = None,
@@ -1924,31 +2000,6 @@ def build_director_tools(
         cap_usd: float | None = None,
         config: RunnableConfig = None,
     ) -> str:
-        """Inspect, toggle, update, rollback, or immediately trigger Dalton system jobs across company, Home, data, and ops scopes.
-
-        Use when the user asks to view all scheduled jobs, enable/disable global Home tasks
-        (`dalton-earnings-calendar`, `dalton-director-daily`, `dalton-director-weekly`, `dalton-data-health`),
-        manage company auto-tracking (`company:<TICKER>`),
-        manage company-wide data tasks (`data:<job_key>`),
-        or read/update the unattended cash fallback daily cap (`action="get_cash_fallback_cap"` / `action="set_cash_fallback_cap"`,
-        `scope="personal" | "company"`, `cap_usd >= 0`, Chief of Staff only; company scope requires admin).
-        For `data:<job_key>` (Chief of Staff + internal/admin only),
-        `update`/`enable`/`disable` also support modifying schedule (`cron_expr`, `timezone`) and `notify_routes`, and `rollback` restores the previous version.
-        Ops jobs (`ops-*`) are strictly read-only. When `action="run_now"` succeeds, always inform the user
-        that the job runs asynchronously in the background and state where to check the result (`where_to_check`).
-
-        Args:
-            action: `"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.
-            key: Job key (e.g. `"dalton-data-health"`, `"company:NVDA"`, `"data:softbank-nav-monitor"`, `"ops-db-backup"`). Required except for `"list"`, `"get_cash_fallback_cap"`, `"set_cash_fallback_cap"`.
-            cron_expr: Optional 5-field cron expression when updating a `data:<job_key>` task.
-            timezone: Optional IANA timezone name (e.g. `"Asia/Shanghai"`, `"America/New_York"`) when updating a `data:<job_key>` task.
-            notify_routes: Optional list of notification target strings when updating a `data:<job_key>` task.
-            scope: Optional scope for cash fallback daily cap (`"personal"` or `"company"`).
-            cap_usd: Optional non-negative USD daily cap for `action="set_cash_fallback_cap"` (`0` disables cash fallback for that subject).
-
-        Returns:
-            JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`), config version details, async `run_now` dispatch details (`async`, `where_to_check`, `message`), or unattended cash fallback daily cap settings.
-        """
         from src.dalton.autonomy.system_jobs import (
             classify_system_job_key,
             get_system_job_status,
@@ -2631,6 +2682,12 @@ def build_director_tools(
                 {"ok": False, "error": "system_job_error", "message": str(exc)},
                 ensure_ascii=False,
             )
+
+    _dalton_system_jobs_impl.__doc__ = _build_system_jobs_description(
+        data_jobs_enabled=has_capability(CapabilityId.DATA_JOBS),
+        ops_jobs_enabled=is_ops_jobs_enabled(),
+    )
+    dalton_system_jobs = tool("dalton_system_jobs")(_dalton_system_jobs_impl)
 
     if role == "chief_of_staff":
         # 跨层请求台账与覆盖单元登记工具只在覆盖单元开关开启时挂载：
