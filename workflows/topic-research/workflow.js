@@ -4,6 +4,7 @@ export const meta = {
 }
 
 /* DALTON_INCLUDE:_shared/review_loop.js */
+/* DALTON_INCLUDE:_shared/branch_probe.js */
 
 const { topic, slug, horizon, workspace_dir: W, as_of: D } = args
 const related = args.related_tickers || []
@@ -34,125 +35,7 @@ const PLAN_SCHEMA = {
   required: ['file', 'clusters', 'questions'],
 }
 
-const OUT = {
-  type: 'object',
-  properties: {
-    files: { type: 'array', items: { type: 'string', minLength: 1 } },
-    summary: { type: 'string', minLength: 1 },
-    sha256: { type: 'string', minLength: 64 },
-    gaps: { type: 'array', items: { type: 'string' } },
-  },
-  required: ['files', 'summary'],
-}
-
-const VERDICT = {
-  type: 'object',
-  properties: {
-    files: { type: 'array', items: { type: 'string', minLength: 1 } },
-    verdict: { type: 'string', enum: ['pass', 'revise', 'block'] },
-    summary: { type: 'string', minLength: 1 },
-    must_fix: { type: 'array', items: { type: 'string', minLength: 1 } },
-    nice_to_have: { type: 'array', items: { type: 'string' } },
-    // items 元素的键（check/result/reason/lines）由 dalton-reviewer 的提示词契约约束，
-    // 结构深度保持在平台 schema_max_depth 限制内（元素键不展开为 schema 节点）。
-    items: { type: 'array', items: { type: 'object' } },
-  },
-  required: ['files', 'verdict', 'summary', 'items'],
-}
-
-const HASH = {
-  type: 'object',
-  properties: {
-    files: { type: 'array', items: { type: 'string', minLength: 1 } },
-  },
-  required: ['files'],
-}
-const verdictOf = (r) => {
-  // pass 但 must_fix 非空按 revise 处理，与服务端 publish/review.py 的规则一致
-  //（提示词第 1 批第 2 轮 #2）。
-  if (r && typeof r === 'object' && r.verdict === 'pass' && Array.isArray(r.must_fix) && r.must_fix.length) {
-    return 'revise'
-  }
-  return r && typeof r === 'object' ? r.verdict : null
-}
-// 审稿结果与 dalton-reviewer 提示词、服务端发布审稿（publish/review.py）同一契约：
-// items 必须逐项覆盖 1–9 项检查，且 files 必须声明审稿子任务实际读取检查的全部文件。
-const REVIEW_CHECKS = [1, 2, 3, 4, 5, 6, 7, 8, 9]
-const normPath = (p) => (typeof p === 'string' ? p.replace(/^\.\//, '') : '')
-const completeReview = (r, expectedFiles = []) => {
-  if (!r || typeof r !== 'object') return false
-  if (
-    !Array.isArray(r.files) ||
-    expectedFiles.some((f) => !r.files.some((rf) => normPath(rf) === normPath(f)))
-  ) {
-    return false
-  }
-  const items = Array.isArray(r.items) ? r.items : []
-  const done = new Set()
-  for (const it of items) {
-    if (
-      it &&
-      typeof it === 'object' &&
-      Number.isInteger(it.check) &&
-      it.check >= 1 &&
-      it.check <= 9 &&
-      (it.result === 'pass' || it.result === 'revise')
-    ) {
-      done.add(it.check)
-    }
-  }
-  return REVIEW_CHECKS.every((c) => done.has(c))
-}
 const DRAFT_OUT = { ...OUT, required: ['files', 'summary', 'sha256'] }
-const shaOf = (r) =>
-  r && typeof r === 'object' && typeof r.sha256 === 'string' && /^[0-9a-f]{64}$/.test(r.sha256)
-    ? r.sha256
-    : null
-
-// B1：支线产物缺失判定（各 workflow 同一实现；workflow 之间没有共用 js 模块的
-// 机制，改动需同步全部 workflow.js）。子任务返回 null、files/file 为空、或（经
-// 只读核验子任务确认）声明的产物文件不存在/为空（0 字节或只有空白），都算缺失；
-// workflow 自己碰不到文件系统，最后一项由支线核验子任务在盘上确认。
-const branchArtifacts = (v) => {
-  if (v === null || typeof v !== 'object') return []
-  const out = []
-  if (typeof v.file === 'string' && v.file.trim()) out.push(v.file.split('|', 1)[0].trim())
-  for (const f of Array.isArray(v.files) ? v.files : []) {
-    if (typeof f === 'string' && f.trim()) out.push(f.split('|', 1)[0].trim())
-  }
-  return out.filter(Boolean)
-}
-const PROBE_OUT = {
-  type: 'object',
-  properties: {
-    files: { type: 'array', items: { type: 'string', minLength: 1 } },
-  },
-  required: ['files'],
-}
-// 返回每个路径的 "<路径>|ok" / "<路径>|missing"；结果不完整（漏路径、格式不对）
-// 一律算核验失败（fail-closed），返回 null。paths 的每一项可以是路径或
-// [路径, 最小字节数]（契约 min_bytes；缺省 1，即非空白即可）。
-const probeBranchFiles = async (paths) => {
-  const entries = paths.map((p) => (Array.isArray(p) ? p : [p, 1]))
-  const r = await agent(
-    `只读核验以下支线产物文件是否存在、非空白且达到字节数下限（不写任何文件）。逐个执行 bash：f='<路径>'；n=<字节数下限>；test -e "$f" && [ "$(wc -c < "$f")" -ge "$n" ] && [ -n "$(tr -d '[:space:]' < "$f")" ] && echo "$f|ok" || echo "$f|missing"。返回 files 数组：每项为上述一行的原样输出（<路径>|ok 或 <路径>|missing）：\n${entries
-      .map(([p, min]) => `- ${p}（至少 ${min} 字节）`)
-      .join('\n')}`,
-    { agentType: 'dalton-evidence', label: '支线核验', phase: '分簇取证', schema: PROBE_OUT, checkFiles: false }
-  )
-  if (r === null || typeof r !== 'object' || !Array.isArray(r.files)) return null
-  const answered = new Set()
-  for (const entry of r.files) {
-    if (typeof entry !== 'string') return null
-    const bar = entry.lastIndexOf('|')
-    const path = bar > 0 ? entry.slice(0, bar) : ''
-    const verdict = bar > 0 ? entry.slice(bar + 1) : ''
-    if (!path || (verdict !== 'ok' && verdict !== 'missing')) return null
-    answered.add(path)
-  }
-  if (entries.some(([p]) => !answered.has(p))) return null
-  return r.files
-}
 // B1 共用出口：缺口凑不满契约底线（含全部缺失）与核验失败都停在交叉验证之前，
 // 文案与审稿 block 一致，主线程补数后用原参数 resume 重跑（已完派发按 journal
 // 复用）。
@@ -296,7 +179,7 @@ const toProbe = [
 /* /DALTON_CAP *//* DALTON_CAP:guidepoint */  ...(guidepointOnDisk ? [[guidepointFile, 50]] : []),
 /* /DALTON_CAP */]
 if (toProbe.length) {
-  const probe = await probeBranchFiles(toProbe)
+  const probe = await probeBranchFiles(toProbe, '分簇取证')
   if (probe === null) {
     return {
       ok: false,
@@ -378,13 +261,8 @@ const draft = await agent(
 // 第 1 轮语言审查：专题报告写完之后、数字核验与第一次独立审稿之前（改稿会换哈希，必须先改再送审）。
 const draftSha0 = draft === null ? null : shaOf(draft)
 phase('语言审查')
-const lang1 =
-  draftSha0 === null
-    ? null
-    : await agent(
-        `对 ${draftPath} 做第 1 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=1)（只标问题），读 ${draftPath}.language.md 清单，按清单逐条修改 ${draftPath}（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。改完跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过，返回 ${draftPath} 的 sha256。`,
-        { agentType: 'general-purpose', label: '语言审查 1', phase: '语言审查', schema: DRAFT_OUT }
-      )
+const checkTopicCmd = `跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过`
+const lang1 = draftSha0 === null ? null : await runDraftLang1(draftPath, DRAFT_OUT, checkTopicCmd)
 const lang1Sha = lang1 === null ? null : shaOf(lang1)
 const lang1Failed = draftSha0 !== null && lang1Sha === null
 
@@ -403,11 +281,7 @@ if (missingClusters.length)
   incomplete.push(`分簇取证失败（${missingClusters.join('、')}），缺口已传给写作并在报告中交代`)
 const reviewTracker = createReviewTracker()
 const openItemsPath = `${R}/review-open-items.md`
-const runLang2 = async (sha) =>
-  await agent(
-    `对 ${draftPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json），并跑 python ${S}/scripts/validate_topic.py --input ${draftPath} --json 确认仍通过。返回 ${draftPath} 最终 sha256。`,
-    { agentType: 'general-purpose', label: '语言审查 2', phase: '独立审稿与修订', schema: DRAFT_OUT }
-  )
+const runLang2 = (sha) => runDraftLang2(draftPath, sha, '独立审稿与修订', DRAFT_OUT, checkTopicCmd)
 const draftSha = lang1Sha || draftSha0
 const draftOk = draft !== null && draftSha !== null
 const handoffToPm = async (lastReview, currentRounds) => ({
@@ -510,13 +384,15 @@ let { rounds, finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed }
 
 // 笔记两轮：一次写完、不再改的取证/核验笔记同样审两轮——第 1 轮审完按清单改，
 // 第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
-const notesReview =
-  !draftOk || !reviewPassed
-    ? null
-    : await agent(
-        `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。每个文件依次：1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改（只改语言表达，不动事实、数字、术语、引用编号与判断强度；工具报错就不改稿并在 summary 里原样汇报错误）；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n- ${R}/plan.md\n- ${R}/primary.md\n/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */${_runInternalBranch ? `- ${R}/internal-memory.md\n` : ''}/* /DALTON_CAP *//* DALTON_CAP:guidepoint */${_runGuidepointBranch ? `- ${R}/guidepoint.md\n` : ''}/* /DALTON_CAP */- ${R}/cross-check.md\n- ${R}/number-audit.md\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改，不得修改），json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车不审。返回处理过的文件列表与摘要。`,
-        { agentType: 'general-purpose', label: '笔记语言审查', phase: '独立审稿与修订', schema: OUT }
-      )
+const noteFiles = [
+  `${R}/plan.md`,
+  `${R}/primary.md`,
+/* DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai */  ...(_runInternalBranch ? [`${R}/internal-memory.md`] : []),
+/* /DALTON_CAP *//* DALTON_CAP:guidepoint */  ...(_runGuidepointBranch ? [`${R}/guidepoint.md`] : []),
+/* /DALTON_CAP */  `${R}/cross-check.md`,
+  `${R}/number-audit.md`,
+]
+const notesReview = !draftOk || !reviewPassed ? null : await runNotesLangReview(noteFiles, draftPath, '独立审稿与修订', OUT)
 if (draftOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（取证/核验笔记未完成两轮语言审查）')
 }
@@ -592,32 +468,7 @@ const deliverables = [
   `${R}/number-audit.md.language.json`,
   `${R}/knowledge-revision.json`,
 ]
-const check =
-  !draftOk
-    ? null
-    : await agent(
-        `只读核对以下文件是否存在并计算 sha256（用 bash 的 test -e 与 sha256sum，不写任何文件）：\n${deliverables
-          .map((p) => '- ' + p)
-          .join('\n')}\n返回 files 字符串数组：存在的文件写 “<路径>|<sha256>”，不存在的只写 “<路径>”（不带竖线）。`,
-        { agentType: 'dalton-evidence', label: '产物核验', phase: '产物核验', schema: HASH, checkFiles: false }
-      )
-const SHA_RE = /^[0-9a-f]{64}$/
-const expected = new Set(deliverables)
-const reported = new Set()
-for (const entry of check && Array.isArray(check.files) ? check.files : []) {
-  const bar = entry.indexOf('|')
-  const path = bar > 0 ? entry.slice(0, bar) : ''
-  const sha = bar > 0 ? entry.slice(bar + 1) : ''
-  if (!path || !SHA_RE.test(sha) || !expected.has(path)) {
-    incomplete.push(`产物核验返回无效条目：${entry}`)
-    continue
-  }
-  reported.add(path)
-}
-for (const path of deliverables) {
-  if (!reported.has(path)) incomplete.push(`产物缺失或未报哈希：${path}`)
-}
-if (check === null && draftOk) incomplete.push('产物核验子任务失败')
+await verifyDeliverables(deliverables, draftOk, incomplete)
 
 return {
   ok: draftOk && reviewPassed && incomplete.length === 0,
