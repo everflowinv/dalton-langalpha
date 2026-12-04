@@ -8,9 +8,11 @@ import math
 from pathlib import Path
 import signal
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
+import urllib.parse
 
 import akshare as ak
 import exchange_calendars as xcals
@@ -155,6 +157,13 @@ def _make_ashare_handlers():
     def base_get(url: str, **_kw) -> str:
         if "hq.sinajs.cn" in url:
             return sina_txt
+        if "Market_Center.getHQNodeDataSimple" in url:
+            return json.dumps(
+                [
+                    {"symbol": "sh512480", "code": "512480", "name": "半导体ETF"},
+                    {"symbol": "sh510300", "code": "510300", "name": "沪深300ETF"},
+                ]
+            )
         if "q.stock.sohu.com" in url:
             return sohu_html
         if "query.sse.com.cn" in url:
@@ -179,31 +188,36 @@ def _make_ashare_handlers():
             return json.dumps([{"data": []}])
         return ""
 
+    stock_samples = {
+        "000001": {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
+        "600036": {"f12": "600036", "f13": 1, "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
+        "600000": {"f12": "600000", "f13": 1, "f14": "浦发银行", "f3": 0.8, "f6": 1.2e9, "f62": 0.5e8},
+    }
+
     def base_json(url: str, **_kw) -> Any:
-        if "ulist.np/get" in url:
+        if "ulist.np/get" in url and "f104" in url:
             return breadth_json
-        if "MK0021" in url:
+        if "ulist.np/get" in url and "f184" in url:
             return {
                 "data": {
-                    "total": 2,
                     "diff": [
-                        {"f12": "512480", "f13": 1, "f14": "半导体ETF", "f2": 1.05, "f3": 2.4, "f6": 2.5e9, "f20": 3.0e10, "f62": 1.8e8, "f184": 7.2},
-                        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.02, "f3": 0.4, "f6": 5.0e9, "f20": 3.0e11, "f62": 2.1e8, "f184": 4.2},
+                        {"f12": "512480", "f13": 1, "f14": "半导体ETF", "f2": 1.05, "f3": 2.4, "f6": 2.5e9, "f10": 1.45, "f20": 3.0e10, "f62": 1.8e8, "f184": 7.2},
+                        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.02, "f3": 0.4, "f6": 5.0e9, "f10": 1.45, "f20": 3.0e11, "f62": 2.1e8, "f184": 4.2},
                     ],
                 }
             }
-        if "qt/stock/get" in url:
-            return {"data": {"f50": 145}}
-        return {
-            "data": {
-                "total": 3,
-                "diff": [
-                    {"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
-                    {"f12": "600036", "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
-                    {"f12": "600000", "f14": "浦发银行", "f3": 0.8, "f6": 1.2e9, "f62": 0.5e8},
-                ],
-            }
-        }
+        if "ulist.np/get" in url and "f62" in url:
+            secids_param = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("secids", [""])[0]
+            secids = [s for s in secids_param.split(",") if "." in s]
+            diff = []
+            for sid in secids:
+                mkt, code = sid.split(".", 1)
+                if code in stock_samples:
+                    diff.append(dict(stock_samples[code]))
+                else:
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股票{code}", "f3": 0.0, "f6": 0.0, "f62": 0.0})
+            return {"data": {"diff": diff}}
+        return {"data": {"diff": []}}
 
     return base_get, base_json
 
@@ -721,7 +735,7 @@ def test_ashare_parametrized_failure_matrix(
     expect_advance: bool,
 ) -> None:
     """Real AShareCollector + ashare_monitor.run.main() across all sources & modes."""
-    monkeypatch.setattr(ashare_collect.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     orig_http_get = ashare_collect.default_http_get
     orig_http_get_json = ashare_collect.default_http_get_json
     base_get, base_json = _make_ashare_handlers()
@@ -784,6 +798,18 @@ def test_ashare_parametrized_failure_matrix(
                 return "<html><body><table><tr><td>日期</td><td>涨停</td></tr></table></body></html>"
             if mode == "duplicate_or_meta":
                 return "<html><body><table><tr><td>invalid-date</td><td>bad</td></tr></table></body></html>"
+        if source == "etf_radar" and "Market_Center.getHQNodeDataSimple" in url:
+            if mode == "partial":
+                # Emit 501 ETFs across 2 Sina pages -> 2 ulist.np batches so batch 2 can fail!
+                if "page=1" in url:
+                    items = [{"symbol": "sh512480", "code": "512480", "name": "半导体ETF"}] + [
+                        {"symbol": f"sh51{i:04d}", "code": f"51{i:04d}", "name": f"ETF{i}"}
+                        for i in range(1000, 1499)
+                    ]
+                    return json.dumps(items)
+                if "page=2" in url:
+                    return json.dumps([{"symbol": "sh510300", "code": "510300", "name": "沪深300ETF"}])
+                return json.dumps([])
         if source == "etf_official_shares" and "query.sse.com.cn" in url:
             if mode == "exception":
                 raise RuntimeError("SSE 503")
@@ -797,10 +823,13 @@ def test_ashare_parametrized_failure_matrix(
                 return 'jsonpCallback(' + json.dumps({"result": [{"SEC_CODE": "512480", "STAT_DATE": "2026-11-13", "TOT_VOL": "100000"}, {"SEC_CODE": "510300", "STAT_DATE": "2026-11-13", "TOT_VOL": "500000"}]}) + ')'
         return base_get(url, **kw)
 
+    etf_batch_seen = {"n": 0}
+    stock_batch_seen = {"n": 0}
+
     def _fault_json(url: str, **kw) -> Any:
         if mode == "success":
             return base_json(url, **kw)
-        if source == "breadth" and "ulist.np/get" in url:
+        if source == "breadth" and "ulist.np/get" in url and "f104" in url:
             base_b = base_json(url, **kw)
             if mode == "exception":
                 raise RuntimeError("Breadth 502")
@@ -812,41 +841,58 @@ def test_ashare_parametrized_failure_matrix(
             if mode == "duplicate_or_meta":
                 # 3 items with duplicate f12 market code!
                 return {"data": {"diff": [{**d, "f12": "000001"} for d in base_b["data"]["diff"]]}}
-        if source == "etf_radar" and "MK0021" in url:
+        if source == "etf_radar" and "ulist.np/get" in url and "f184" in url:
             base_e = base_json(url, **kw)
             if mode == "exception":
                 raise RuntimeError("ETF 502")
             if mode == "empty":
-                return {"data": {"total": 2, "diff": []}}
+                return {"data": {"diff": []}}
             if mode == "partial":
-                return {"data": {"total": 100, "diff": [base_e["data"]["diff"][0]]}}
+                etf_batch_seen["n"] += 1
+                if etf_batch_seen["n"] >= 2:
+                    return {"data": {"diff": []}}
+                secids_param = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("secids", [""])[0]
+                secids = [s for s in secids_param.split(",") if "." in s]
+                b1_diff = [base_e["data"]["diff"][0]] + [
+                    {"f12": s.split(".", 1)[1], "f13": int(s.split(".", 1)[0]), "f14": f"基金{s}", "f2": 1.0, "f3": 0.0, "f6": 0.0, "f10": 1.0, "f20": 1e9, "f62": 0.0, "f184": 0.0}
+                    for s in secids[1:]
+                ]
+                return {"data": {"diff": b1_diff}}
             if mode == "duplicate_or_meta":
-                # len(diff) == total == 2, but duplicate 512480 code!
                 dup_item = base_e["data"]["diff"][0]
-                return {"data": {"total": 2, "diff": [dup_item, dup_item]}}
-        if source == "etf_vratio" and "qt/stock/get" in url:
+                return {"data": {"diff": [dup_item, dup_item]}}
+        if source == "etf_vratio" and "ulist.np/get" in url and "f184" in url:
+            base_e = base_json(url, **kw)
+            items = [dict(d) for d in base_e["data"]["diff"]]
             if mode == "exception":
-                raise RuntimeError("vratio timeout")
+                return {"data": {"diff": [{**d, "f10": "-"} for d in items]}}
             if mode == "empty":
-                return {"data": {"f50": None}}
-            if mode == "partial" and "510300" in url:
-                return {"data": {"f50": None}}
+                return {"data": {"diff": [{**d, "f10": None} for d in items]}}
+            if mode == "partial":
+                return {
+                    "data": {
+                        "diff": [
+                            {**d, "f10": None} if d["f12"] == "510300" else d
+                            for d in items
+                        ]
+                    }
+                }
             if mode == "duplicate_or_meta":
-                return {"data": {"f50": -1.5}}
-        if source == "industry" and ("m%3A0" in url or "m:0" in url):
+                return {"data": {"diff": [{**d, "f10": -1.5} for d in items]}}
+        if source == "industry" and "ulist.np/get" in url and "f62" in url and "f184" not in url:
             base_s = base_json(url, **kw)
             if mode == "exception":
                 raise RuntimeError("Stock scan 502")
             if mode == "empty":
-                return {"data": {"total": 3, "diff": []}}
+                return {"data": {"diff": []}}
             if mode == "partial":
-                if "pn=2" in url:
+                stock_batch_seen["n"] += 1
+                if stock_batch_seen["n"] >= 2:
                     return {"data": {"diff": []}}
-                return {"data": {"total": 150, "diff": [{"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8}]}}
+                return base_s
             if mode == "duplicate_or_meta":
-                # len(diff) == total == 3, but duplicate 000001 code!
-                d0, _, d2 = base_s["data"]["diff"]
-                return {"data": {"total": 3, "diff": [d0, d0, d2]}}
+                d0 = base_s["data"]["diff"][0]
+                return {"data": {"diff": [d0, *base_s["data"]["diff"]]}}
         return base_json(url, **kw)
 
     orig_write = ashare_render.write_ashare_panel
@@ -885,20 +931,29 @@ def test_ashare_parametrized_failure_matrix(
         assert sdoc["overall"]["last_success_at"] == prior_ok
         assert sdoc["sources"][source]["last_success_at"] == prior_ok
         if source != "html_render":
-            assert json.loads((st_dir / "last_snapshot.json").read_text(encoding="utf-8")) == prior_snap
+            disk_snap = json.loads((st_dir / "last_snapshot.json").read_text(encoding="utf-8"))
+            assert disk_snap["last_success_at"] == prior_ok
             snap_out = rendered_snapshots[-1]
             if source == "indices":
                 assert snap_out["indices"] == prior_snap["indices"]
+                assert disk_snap["by_source"]["indices"] == prior_snap["indices"]
             elif source == "breadth":
                 assert snap_out["breadth"] == prior_snap["breadth"]
+                assert disk_snap["by_source"]["breadth"] == prior_snap["breadth"]
             elif source == "turnover":
                 assert snap_out["two_market_yi"] == prior_snap["two_market_yi"]
+                assert disk_snap["by_source"]["turnover"]["two_market_yi"] == prior_snap["two_market_yi"]
             elif source == "etf_radar":
                 assert snap_out["etf_radar"] == prior_snap["etf_radar"]
+                assert disk_snap["by_source"]["etf_radar"] == prior_snap["etf_radar"]
+                assert sdoc["sources"]["etf_vratio"]["reason"] == "ETF 扫描失败"
+                assert sdoc["sources"]["etf_official_shares"]["reason"] == "ETF 扫描失败"
             elif source == "industry":
                 assert snap_out["industry"] == prior_snap["industry"]
+                assert disk_snap["by_source"]["industry"] == prior_snap["industry"]
             elif source == "daily_history":
                 assert snap_out["daily_history"] == prior_snap["daily_history"]
+                assert disk_snap["by_source"]["daily_history"] == prior_snap["daily_history"]
             html_txt = (out_dir / "index.html").read_text(encoding="utf-8")
             assert prior_ok in html_txt
 
@@ -2557,8 +2612,11 @@ def test_hkmom_weekend_holiday_snapshot_uses_target_trade_date_close(tmp_path: P
     assert "formatCloseTag" in html_sat
 
 
-def test_ashare_target_trade_date_0025_and_history_staleness(tmp_path: Path) -> None:
+def test_ashare_target_trade_date_0025_and_history_staleness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """At 00:25 BJT, A-share trade_date is previous trading day (2026-11-17) and stale history blocks last_success_at."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     base_get, base_json = _make_ashare_handlers()
     tick = [datetime(2026, 11, 17, 14, 30, 0, tzinfo=feeds_common.CN_TZ)]
     sohu_mode = {"dates": [("11/16", "2026-11-16")]}
@@ -2648,8 +2706,11 @@ def test_ashare_target_trade_date_0025_and_history_staleness(tmp_path: Path) -> 
     assert snap_stale_sse["last_success_at"] == "2026-11-18 00:25:00"
 
 
-def test_ashare_official_shares_0900_cutoff_and_cache_staleness(tmp_path: Path) -> None:
+def test_ashare_official_shares_0900_cutoff_and_cache_staleness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Official ETF shares expected date switches at 09:00 BJT; at 09:25 data only through 11-16 (live or cached) is stale."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     base_get, base_json = _make_ashare_handlers()
     tick = [datetime(2026, 11, 18, 8, 55, 0, tzinfo=feeds_common.CN_TZ)]
     sse_mode = {"latest": "2026-11-16", "prev": "2026-11-13"}

@@ -9,9 +9,11 @@ import math
 from pathlib import Path
 import re
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
+import urllib.parse
 
 import akshare as ak
 import numpy as np
@@ -312,6 +314,15 @@ def _fixture_http_handlers(
             if fail_sina:
                 raise RuntimeError("Sina timeout")
             return sina_txt
+        if "Market_Center.getHQNodeDataSimple" in url:
+            if fail_etf:
+                raise RuntimeError("Sina ETF list 502")
+            return json.dumps(
+                [
+                    {"symbol": "sh512480", "code": "512480", "name": "半导体ETF"},
+                    {"symbol": "sh510300", "code": "510300", "name": "沪深300ETF"},
+                ]
+            )
         if "q.stock.sohu.com" in url:
             return sohu_html
         if "query.sse.com.cn" in url:
@@ -336,35 +347,40 @@ def _fixture_http_handlers(
             return json.dumps([{"data": []}])
         return ""
 
+    stock_samples = {
+        "000001": {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
+        "600036": {"f12": "600036", "f13": 1, "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
+        "600000": {"f12": "600000", "f13": 1, "f14": "浦发银行", "f3": 0.8, "f6": 1.2e9, "f62": 0.5e8},
+    }
+
     def fake_get_json(url: str, **kwargs) -> Any:
-        if "ulist.np/get" in url:
+        if "ulist.np/get" in url and "f104" in url:
             if fail_breadth:
                 raise RuntimeError("Breadth 502")
             return breadth_json
-        if "MK0021" in url:
+        if "ulist.np/get" in url and "f184" in url:
             if fail_etf:
                 raise RuntimeError("ETF 502")
             return {
                 "data": {
-                    "total": 2,
                     "diff": [
-                        {"f12": "512480", "f13": 1, "f14": "半导体ETF", "f2": 1.05, "f3": 2.4, "f6": 2.5e9, "f20": 3.0e10, "f62": 1.8e8, "f184": 7.2},
-                        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.02, "f3": 0.4, "f6": 5.0e9, "f20": 3.0e11, "f62": 2.1e8, "f184": 4.2},
+                        {"f12": "512480", "f13": 1, "f14": "半导体ETF", "f2": 1.05, "f3": 2.4, "f6": 2.5e9, "f10": 1.45, "f20": 3.0e10, "f62": 1.8e8, "f184": 7.2},
+                        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.02, "f3": 0.4, "f6": 5.0e9, "f10": 1.45, "f20": 3.0e11, "f62": 2.1e8, "f184": 4.2},
                     ],
                 }
             }
-        if "qt/stock/get" in url:
-            return {"data": {"f50": 145}}
-        return {
-            "data": {
-                "total": 3,
-                "diff": [
-                    {"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
-                    {"f12": "600036", "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
-                    {"f12": "600000", "f14": "浦发银行", "f3": 0.8, "f6": 1.2e9, "f62": 0.5e8},
-                ],
-            }
-        }
+        if "ulist.np/get" in url and "f62" in url:
+            secids_param = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("secids", [""])[0]
+            secids = [s for s in secids_param.split(",") if "." in s]
+            diff = []
+            for sid in secids:
+                mkt, code = sid.split(".", 1)
+                if code in stock_samples:
+                    diff.append(dict(stock_samples[code]))
+                else:
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股票{code}", "f3": 0.0, "f6": 0.0, "f62": 0.0})
+            return {"data": {"diff": diff}}
+        return {"data": {"diff": []}}
 
     return (
         create_autospec(ashare_collect.default_http_get, side_effect=fake_get),
@@ -372,7 +388,10 @@ def _fixture_http_handlers(
     )
 
 
-def test_ashare_turnover_uses_sz_composite_and_marks_stale_on_failure(tmp_path: Path) -> None:
+def test_ashare_turnover_uses_sz_composite_and_marks_stale_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     trading_dt = datetime(2026, 11, 16, 10, 30, 0, tzinfo=feeds_common.CN_TZ)
     get_mock, json_mock = _fixture_http_handlers()
 
@@ -908,8 +927,9 @@ def test_frontend_poller_has_fetch_timeout_and_3min_stale_guard() -> None:
 
 
 def test_ashare_subsource_failures_cached_with_original_time_and_no_sw3_fallback(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     t0 = datetime(2026, 11, 16, 10, 30, 0, tzinfo=feeds_common.CN_TZ)
     now_holder = {"dt": t0}
 
@@ -923,9 +943,12 @@ def test_ashare_subsource_failures_cached_with_original_time_and_no_sw3_fallback
     )
     snap_ok = collector.collect_snapshot()
     assert snap_ok["stale"] is False
+    initial_stock_count = len(collector._stock_scan_cache["rows"])
+    assert initial_stock_count >= 3
 
-    # Case A: official share fetch + vratio + stock page 2 partial failure + history failure -> NEVER swallowed, even on cache hit
-    call_flags = {"fail_stock_p2": True, "fail_vratio": True, "fail_sse": True, "fail_sohu": True}
+    # Case A: official share fetch + vratio + stock batch 2 partial failure + history failure -> NEVER swallowed, even on cache hit
+    call_flags = {"fail_stock_b2": True, "fail_vratio": True, "fail_sse": True, "fail_sohu": True}
+    stock_batch_calls = {"n": 0}
 
     def _custom_get(url: str, **kwargs):
         if "query.sse.com.cn" in url and call_flags["fail_sse"]:
@@ -935,26 +958,24 @@ def test_ashare_subsource_failures_cached_with_original_time_and_no_sw3_fallback
         return g_ok(url, **kwargs)
 
     def _custom_json(url: str, **kwargs):
-        if "qt/stock/get" in url and call_flags["fail_vratio"]:
-            raise RuntimeError("Vratio 502")
-        if "m%3A0" in url or "m:0" in url:
-            if "pn=2" in url and call_flags["fail_stock_p2"]:
-                raise RuntimeError("Stock page 2 timeout")
+        if "ulist.np/get" in url and "f184" in url and call_flags["fail_vratio"]:
+            payload = j_ok(url, **kwargs)
             return {
                 "data": {
-                    "total": 150,  # 2 pages -> triggers page 2!
-                    "diff": [
-                        {"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
-                        {"f12": "600036", "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
-                    ],
+                    "diff": [{**item, "f10": "-"} for item in payload["data"]["diff"]],
                 }
             }
+        if "ulist.np/get" in url and "f62" in url and "f184" not in url:
+            stock_batch_calls["n"] += 1
+            if stock_batch_calls["n"] >= 2 and call_flags["fail_stock_b2"]:
+                raise RuntimeError("Stock batch 2 timeout")
         return j_ok(url, **kwargs)
 
     collector._get = create_autospec(ashare_collect.default_http_get, side_effect=_custom_get)
     collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_custom_json)
     # Expire caches so this tick attempts refresh
     collector._stock_scan_cache["ts"] = 0.0
+    collector._etf_scan_cache["ts"] = 0.0
     collector._history_cache["ts"] = 0.0
     collector._official_cache["ts"] = 0.0
     collector._vratio_cache.clear()
@@ -965,9 +986,9 @@ def test_ashare_subsource_failures_cached_with_original_time_and_no_sw3_fallback
     for expected_src in ("industry", "daily_history", "etf_vratio", "etf_official_shares"):
         assert expected_src in snap_fail["stale_sources"]
     assert snap_fail["last_success_at"] == "2026-11-16 10:30:00"
-    # Partial 1-page industry data was NOT cached over complete 3-stock cache
+    # Partial batch-1 industry data was NOT cached over complete stock cache
     assert collector._stock_scan_cache["error"] is not None
-    assert len(collector._stock_scan_cache["rows"]) == 3
+    assert len(collector._stock_scan_cache["rows"]) == initial_stock_count
 
     # Case B: Missing sw3_mapping.json -> NO Eastmoney industry fallback; leaves area empty & marks stale
     missing_map_collector = ashare_collect.AShareCollector(
@@ -1539,7 +1560,10 @@ def test_hkmom_compute_completeness_checks_block_freeze(tmp_path: Path) -> None:
     assert not (st_dir / "frozen_history.json").exists()
 
 
-def test_ashare_pagination_rejects_null_empty_diff_and_count_mismatch(tmp_path: Path) -> None:
+def test_ashare_pagination_rejects_null_empty_diff_and_count_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     t0 = datetime(2026, 11, 16, 10, 30, 0, tzinfo=feeds_common.CN_TZ)
     g_ok, j_ok = _fixture_http_handlers()
     collector = ashare_collect.AShareCollector(
@@ -1549,46 +1573,53 @@ def test_ashare_pagination_rejects_null_empty_diff_and_count_mismatch(tmp_path: 
         now_fn=lambda: t0,
     )
     rows_init, err_init = collector.fetch_stock_market()
-    assert err_init is None and len(rows_init) == 3
+    assert err_init is None and len(rows_init) >= 3
+    init_count = len(rows_init)
 
-    for bad_case, bad_p2 in [
+    for bad_case, bad_b2 in [
         ("data_null", {"data": None}),
         ("empty_diff", {"data": {"diff": []}}),
-        ("count_mismatch", {"data": {"diff": [{"f12": "000002", "f14": "万科A", "f3": 0.5, "f6": 5e8, "f62": 1e7}]}}),
+        ("duplicate_code", "dup_first"),
     ]:
-        def _bad_json(url: str, *, _p2=bad_p2, **kw):
-            if "m%3A0" in url or "m:0" in url:
-                if "pn=2" in url:
-                    return _p2
-                return {
-                    "data": {
-                        "total": 103,  # forces 2 pages; 1 item on p1 + 1 on p2 != 103
-                        "diff": [{"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8}],
-                    }
-                }
+        batch_seen = {"n": 0}
+
+        def _bad_json(url: str, *, _b2=bad_b2, _seen=batch_seen, **kw):
+            if "ulist.np/get" in url and "f62" in url and "f184" not in url:
+                _seen["n"] += 1
+                if _seen["n"] >= 2:
+                    if _b2 == "dup_first":
+                        payload = j_ok(url, **kw)
+                        return {
+                            "data": {
+                                "diff": [
+                                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
+                                    *payload["data"]["diff"],
+                                ]
+                            }
+                        }
+                    return _b2
+                return j_ok(url, **kw)
             return j_ok(url, **kw)
 
         collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_bad_json)
         collector._stock_scan_cache["ts"] = 0.0
         rows_res, err_res = collector.fetch_stock_market()
         assert err_res is not None, f"Failed to detect {bad_case}"
-        assert len(rows_res) == 3  # original 3-row complete cache preserved!
+        assert len(rows_res) == init_count  # original complete cache preserved!
         assert collector._stock_scan_cache["error"] is not None
 
-    # Item 4: total missing / invalid / zero with non-empty diff MUST fail on BOTH stock & ETF!
-    for bad_total in (None, 0, -5, "NaN", True):
-        def _bad_total_stock(url: str, *, _tot=bad_total, **kw):
-            if "m%3A0" in url or "m:0" in url:
-                return {"data": {"total": _tot, "diff": [{"f12": "000001", "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8}]}}
-            if "MK0021" in url:
-                return {"data": {"total": _tot, "diff": [{"f12": "512480", "f13": 1, "f14": "半导体ETF", "f2": 1.05, "f3": 2.4, "f6": 2.5e9, "f20": 3.0e10, "f62": 1.8e8}]}}
+    # Empty / null diff MUST fail on BOTH stock & ETF batches!
+    for bad_payload in ({"data": None}, {"data": {"diff": []}}, "not-a-dict"):
+        def _bad_batch(url: str, *, _bp=bad_payload, **kw):
+            if "ulist.np/get" in url and ("f184" in url or "f62" in url):
+                return _bp
             return j_ok(url, **kw)
 
-        collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_bad_total_stock)
+        collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_bad_batch)
         collector._stock_scan_cache["ts"] = 0.0
         collector._etf_scan_cache["ts"] = 0.0
         rows_s, err_s = collector.fetch_stock_market()
-        assert err_s is not None and len(rows_s) == 3
+        assert err_s is not None and len(rows_s) == init_count
         _, _, err_e = collector.fetch_etf_market()
         assert err_e is not None
 
@@ -1825,8 +1856,9 @@ def test_unified_source_status_store_and_pm_partial_valuation_recovery(
 
 
 def test_ashare_official_shares_empty_and_all_sources_status_matrix(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(time.sleep, return_value=None))
     base_txt, base_json = _fixture_http_handlers()
     tick = [datetime(2026, 11, 16, 14, 30, 0, tzinfo=feeds_common.CN_TZ)]
     collector = ashare_collect.AShareCollector(
@@ -1886,8 +1918,8 @@ def test_ashare_official_shares_empty_and_all_sources_status_matrix(
     snap_ind_empty = _run_degraded(
         "industry_empty",
         json_override=lambda url, **kw: (
-            {"data": {"total": 0, "diff": []}}
-            if "cl=2" in url or "fs=m%3A0" in url or "fs=m:0" in url
+            {"data": {"diff": []}}
+            if "ulist.np/get" in url and "f62" in url and "f184" not in url
             else base_json(url, **kw)
         ),
     )

@@ -10,6 +10,7 @@ import time
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
+import urllib.parse
 
 import akshare as ak
 import exchange_calendars as xcals
@@ -20,6 +21,7 @@ import requests
 import yfinance as yf
 
 from scripts.dalton.monitor_feeds import common as feeds_common
+from scripts.dalton.monitor_feeds.ashare_monitor import collect as ashare_collect
 from scripts.dalton.monitor_feeds.hk_momentum import compute as hkmom_compute
 from scripts.dalton.monitor_feeds.hk_momentum import fetch_data as hkmom_fetch
 from scripts.dalton.monitor_feeds.hk_momentum import render as hkmom_render
@@ -3276,3 +3278,815 @@ def test_hkmom_missing_suspension_record_before_frozen_date_carries_and_not_coun
     assert carry_items[0]["code"] == "00626"
     assert carry_items[0]["reason"] == "missing_price"
     assert "suspended_on_last_date" not in res["frozen_payload"]
+
+
+# ---------------------------------------------------------------------------
+# A-share Intraday Monitor (cn-intraday) Eastmoney ulist.np + Sina + Snapshot Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_ashare_ulist_batch_502_retries_and_switches_host_plus_breadth_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ulist.np batches pause between batches, retry push2delay on 502, and switch to push2 on the last attempt;
+    fetch_breadth and ulist.np both use 10s per-request timeout."""
+    sleep_mock = create_autospec(_REAL_SLEEP, return_value=None)
+    monkeypatch.setattr(ashare_collect.time, "sleep", sleep_mock)
+
+    batch_calls: list[tuple[str, float]] = []
+    batch2_attempts = {"n": 0}
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        host = urllib.parse.urlparse(url).netloc
+        batch_calls.append((host, timeout))
+        if "f104" in url:
+            if host == "push2delay.eastmoney.com":
+                raise RuntimeError("HTTP Error 502: Bad Gateway")
+            return {
+                "data": {
+                    "diff": [
+                        {"f12": "000001", "f104": 1200, "f105": 900, "f106": 50},
+                        {"f12": "399001", "f104": 1500, "f105": 1100, "f106": 60},
+                        {"f12": "899050", "f104": 150, "f105": 100, "f106": 10},
+                    ]
+                }
+            }
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if "1.600501" in secids:
+            batch2_attempts["n"] += 1
+            if host == "push2delay.eastmoney.com":
+                raise RuntimeError("HTTP Error 502: Bad Gateway")
+            return {
+                "data": {
+                    "diff": [
+                        {"f12": s.split(".", 1)[1], "f13": 1, "f14": f"测试{s}", "f3": 1.0, "f6": 2e8, "f62": 1e7}
+                        for s in secids
+                    ]
+                }
+            }
+        # Batch 1: return 495/500 valid rows (>= 80%, simulating 5 delisted)
+        return {
+            "data": {
+                "diff": [
+                    {"f12": s.split(".", 1)[1], "f13": 1, "f14": f"测试{s}", "f3": 0.5, "f6": 1e8, "f62": 5e6}
+                    for s in secids[:495]
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_retry",
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    # 1) 502 secids -> 2 batches (500 + 2); batch 2 fails twice on push2delay then succeeds on push2
+    secids = [f"1.{600000 + i:06d}" for i in range(1, 503)]
+    raw, err = collector._fetch_ulist_batches(secids, fields="f3,f6,f12,f13,f14,f62")
+    assert err is None
+    assert len(raw) == 497
+    assert raw[0]["f12"] == "600001"
+    assert raw[-1]["f12"] == "600502"
+    assert batch_calls == [
+        ("push2delay.eastmoney.com", 10.0),  # batch 1 attempt 1
+        ("push2delay.eastmoney.com", 10.0),  # batch 2 attempt 1 -> 502
+        ("push2delay.eastmoney.com", 10.0),  # batch 2 attempt 2 -> 502
+        ("push2.eastmoney.com", 10.0),       # batch 2 attempt 3 -> OK
+    ]
+    assert batch2_attempts["n"] == 3
+    # Inter-batch 1.0s sleep + retry backoff sleeps
+    assert sleep_mock.call_args_list[0].args == (1.0,)
+
+    # 2) fetch_breadth uses push2delay twice then switches to push2 with timeout=10.0
+    batch_calls.clear()
+    breadth, brd_err = collector.fetch_breadth()
+    assert brd_err is None
+    assert breadth == {"up": 2850, "down": 2100, "flat": 120, "ratio": 1.36}
+    assert batch_calls == [
+        ("push2delay.eastmoney.com", 10.0),
+        ("push2delay.eastmoney.com", 10.0),
+        ("push2.eastmoney.com", 10.0),
+    ]
+
+
+def test_ashare_ulist_truncated_batch_below_80_pct_retries_and_switches_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ulist.np batch returning fewer than 80% valid unique rows is treated as failed,
+    retries push2delay, and switches to push2; if all attempts stay below 80%, the batch fails."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    hosts_seen: list[str] = []
+
+    def _recover_on_push2(url: str, *, timeout: float = 15.0) -> Any:
+        host = urllib.parse.urlparse(url).netloc
+        hosts_seen.append(host)
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        # push2delay returns truncated 399/500 (< 80%); push2 returns 400/500 (== 80%)
+        keep = 399 if host == "push2delay.eastmoney.com" else 400
+        return {
+            "data": {
+                "diff": [
+                    {"f12": s.split(".", 1)[1], "f13": 1, "f14": f"股{s}", "f3": 0.1, "f6": 1e7, "f62": 1e6}
+                    for s in secids[:keep]
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_trunc",
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_recover_on_push2),
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    secids = [f"1.{600000 + i:06d}" for i in range(1, 501)]
+    raw, err = collector._fetch_ulist_batches(secids, fields="f3,f6,f12,f13,f14,f62")
+    assert err is None
+    assert len(raw) == 400
+    assert hosts_seen == [
+        "push2delay.eastmoney.com",
+        "push2delay.eastmoney.com",
+        "push2.eastmoney.com",
+    ]
+
+    # Always truncated (399/500 on both hosts) -> fails cleanly
+    def _always_truncated(url: str, *, timeout: float = 15.0) -> Any:
+        secids_q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        return {
+            "data": {
+                "diff": [
+                    {"f12": s.split(".", 1)[1], "f13": 1, "f14": f"股{s}", "f3": 0.1, "f6": 1e7, "f62": 1e6}
+                    for s in secids_q[:399]
+                ]
+            }
+        }
+
+    collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_always_truncated)
+    raw_bad, err_bad = collector._fetch_ulist_batches(secids, fields="f3,f6,f12,f13,f14,f62")
+    assert raw_bad == []
+    assert err_bad is not None and "399/500" in err_bad
+
+
+def test_ashare_etf_two_step_sina_and_ulist_f10_vratio_without_stock_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ETF scan fetches list from Sina (with Referer, sh->1., sz->0.) then batches ulist.np;
+    f10 lands on representative ETF vratio with zero calls to stock/get or clist/get."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    get_calls: list[tuple[str, str | None]] = []
+    json_calls: list[tuple[str, float]] = []
+
+    def _fake_get(url: str, *, referer: str | None = None, decode: str = "utf-8", timeout: float = 15.0) -> str:
+        get_calls.append((url, referer))
+        if "Market_Center.getHQNodeDataSimple" in url:
+            if "page=1&" in url:
+                items = [{"symbol": "sh512480", "code": "512480", "name": "半导体ETF"}] + [
+                    {"symbol": f"sh51{i:04d}", "code": f"51{i:04d}", "name": f"其他基金{i}"}
+                    for i in range(1000, 1499)
+                ]
+                return json.dumps(items)
+            if "page=2&" in url:
+                return json.dumps(
+                    [
+                        {"symbol": "sz159915", "code": "159915", "name": "创业板ETF"},
+                        {"symbol": "sz159901", "code": "159901", "name": "其他基金A"},
+                        {"symbol": "sz159902", "code": "159902", "name": "其他基金B"},
+                        {"symbol": "sz159903", "code": "159903", "name": "其他基金C"},
+                        {"symbol": "sz159999", "code": "159999", "name": "已退市ETF"},
+                    ]
+                )
+            return json.dumps([])
+        if "query.sse.com.cn" in url:
+            if "STAT_DATE=2026-12-02" in url:
+                return 'jsonpCallback({"result":[{"SEC_CODE":"512480","STAT_DATE":"2026-12-02","TOT_VOL":"95000"}]})'
+            return 'jsonpCallback({"result":[{"SEC_CODE":"512480","STAT_DATE":"2026-12-03","TOT_VOL":"100000"}]})'
+        if "szse.cn" in url:
+            return json.dumps(
+                [
+                    {
+                        "data": [
+                            {"fund_code": "159915", "size_date": "2026-12-03", "current_size": "200000"},
+                            {"fund_code": "159915", "size_date": "2026-12-02", "current_size": "195000"},
+                        ]
+                    }
+                ]
+            )
+        return ""
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        json_calls.append((url, timeout))
+        assert "qt/stock/get" not in url
+        assert "qt/clist/get" not in url
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if "1.512480" in secids:
+            # Return 495/500 valid rows (>= 80%, 5 delisted omitted)
+            diff = [
+                {
+                    "f12": "512480",
+                    "f13": 1,
+                    "f14": "半导体ETF",
+                    "f2": 1.05,
+                    "f3": 2.4,
+                    "f6": 2.5e9,
+                    "f10": 1.85,
+                    "f20": 3.0e10,
+                    "f62": 1.8e8,
+                    "f184": 7.2,
+                }
+            ] + [
+                {
+                    "f12": s.split(".", 1)[1],
+                    "f13": 1,
+                    "f14": f"其他基金{s}",
+                    "f2": 1.0,
+                    "f3": 0.0,
+                    "f6": 1e6,
+                    "f10": 1.0,
+                    "f20": 1e9,
+                    "f62": 0.0,
+                    "f184": 0.0,
+                }
+                for s in secids[1:495]
+            ]
+            return {"data": {"diff": diff}}
+        assert "0.159915" in secids
+        # Return 4/5 valid rows (80%, sz159999 omitted as delisted)
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": "159915",
+                        "f13": 0,
+                        "f14": "创业板ETF",
+                        "f2": 2.15,
+                        "f3": 1.8,
+                        "f6": 4.0e9,
+                        "f10": 2.15,
+                        "f20": 5.0e10,
+                        "f62": 3.2e8,
+                        "f184": 8.0,
+                    },
+                    {"f12": "159901", "f13": 0, "f14": "其他基金A", "f2": 1.0, "f3": 0.0, "f6": 1e6, "f10": 1.0, "f20": 1e9, "f62": 0.0, "f184": 0.0},
+                    {"f12": "159902", "f13": 0, "f14": "其他基金B", "f2": 1.0, "f3": 0.0, "f6": 1e6, "f10": 1.0, "f20": 1e9, "f62": 0.0, "f184": 0.0},
+                    {"f12": "159903", "f13": 0, "f14": "其他基金C", "f2": 1.0, "f3": 0.0, "f6": 1e6, "f10": 1.0, "f20": 1e9, "f62": 0.0, "f184": 0.0},
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_etf_twostep",
+        http_get=create_autospec(ashare_collect.default_http_get, side_effect=_fake_get),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    radar, err = collector.build_etf_radar()
+    assert err is None
+    assert radar["sub_errors"] == {"etf_vratio": None, "etf_official_shares": None}
+    assert not hasattr(collector, "_etf_vratio")
+
+    sina_calls = [(u, ref) for u, ref in get_calls if "Market_Center.getHQNodeDataSimple" in u]
+    assert len(sina_calls) == 2
+    assert all(ref == "https://vip.stock.finance.sina.com.cn/" for _, ref in sina_calls)
+    assert len(json_calls) == 2
+    assert all("ulist.np/get" in u and "f10" in u and t == 10.0 for u, t in json_calls)
+
+    by_dir = {d["direction"]: d for d in radar["directions"]}
+    assert by_dir["半导体"]["representatives"][0]["vratio"] == 1.85
+    assert by_dir["半导体"]["avg_vratio"] == 1.85
+    assert by_dir["创业板"]["representatives"][0]["vratio"] == 2.15
+    assert by_dir["创业板"]["avg_vratio"] == 2.15
+
+
+def test_ashare_stock_market_batches_by_sw3_mapping_and_ignores_missing_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fetch_stock_market batches all codes from sw3_mapping.json (6->1., 0/3/8/9->0.) via ulist.np;
+    missing/delisted codes (within >=80% batch coverage) and suspended '-' turnover do not fail."""
+    sleep_mock = create_autospec(_REAL_SLEEP, return_value=None)
+    monkeypatch.setattr(ashare_collect.time, "sleep", sleep_mock)
+
+    stocks_map: dict[str, dict[str, str]] = {}
+    # 500 codes starting with 0 (batch 1) + 5 codes spanning 3, 6, 8, 9 (batch 2)
+    for i in range(500):
+        code = f"{i + 1:06d}"
+        stocks_map[code] = {
+            "stock_code": code,
+            "industry_code": "480201",
+            "industry_name": "国有大型银行",
+            "parent_name": "银行",
+        }
+    for code in ("300001", "600001", "600002", "830001", "920001"):
+        stocks_map[code] = {
+            "stock_code": code,
+            "industry_code": "270104",
+            "industry_name": "数字芯片设计",
+            "parent_name": "半导体",
+        }
+    mapping_file = tmp_path / "sw3_mapping.json"
+    mapping_file.write_text(
+        json.dumps({"asof": "2026-07-31", "source": "申万2021三级行业", "stocks": stocks_map}),
+        encoding="utf-8",
+    )
+
+    seen_secid_batches: list[list[str]] = []
+    seen_timeouts: list[float] = []
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        seen_timeouts.append(timeout)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        assert qs["fields"] == ["f3,f6,f12,f13,f14,f62"]
+        secids = qs["secids"][0].split(",")
+        seen_secid_batches.append(secids)
+        if len(seen_secid_batches) == 1:
+            # Return 495/500 (>= 80%, 5 delisted omitted) including 1 suspended ("-")
+            diff = [
+                {"f12": "000001", "f13": 0, "f14": "银行A", "f3": 1.0, "f6": 2e8, "f62": 5e7},
+                {"f12": "000002", "f13": 0, "f14": "银行B", "f3": 1.5, "f6": 3e8, "f62": 6e7},
+                {"f12": "000003", "f13": 0, "f14": "银行C", "f3": 0.5, "f6": 1.5e8, "f62": 2e7},
+                {"f12": "000004", "f13": 0, "f14": "停牌D", "f3": "-", "f6": "-", "f62": "-"},
+            ] + [
+                {"f12": s.split(".", 1)[1], "f13": 0, "f14": f"银行{s}", "f3": 0.0, "f6": 0.0, "f62": 0.0}
+                for s in secids[4:495]
+            ]
+            return {"data": {"diff": diff}}
+        # Batch 2: return 4 of 5 codes (80%, 920001 omitted as delisted)
+        return {
+            "data": {
+                "diff": [
+                    {"f12": "300001", "f13": 0, "f14": "芯片A", "f3": 2.0, "f6": 4e8, "f62": 1e8},
+                    {"f12": "600001", "f13": 1, "f14": "芯片B", "f3": 3.0, "f6": 5e8, "f62": 1.5e8},
+                    {"f12": "600002", "f13": 1, "f14": "芯片C", "f3": 1.0, "f6": 3e8, "f62": 0.5e8},
+                    {"f12": "830001", "f13": 0, "f14": "芯片D", "f3": 0.0, "f6": 0.0, "f62": 0.0},
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_sw3",
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    industry, err = collector.fetch_industry_flow()
+    assert err is None
+    assert seen_timeouts == [10.0, 10.0]
+    assert len(seen_secid_batches) == 2
+    assert len(seen_secid_batches[0]) == 500
+    assert seen_secid_batches[0][0] == "0.000001"
+    assert seen_secid_batches[1] == ["0.300001", "1.600001", "1.600002", "0.830001", "0.920001"]
+    assert sleep_mock.call_args_list == [((1.0,), {})]
+    by_name = {r["name"]: r for r in industry["rows"]}
+    assert set(by_name.keys()) == {"国有大型银行", "数字芯片设计"}
+    assert by_name["数字芯片设计"]["inflow_yi"] == 3.0
+
+
+def _build_ashare_prod_fix_handlers(
+    *,
+    breadth_up: int = 2500,
+    two_market_sh_wan: float = 50000000.0,
+    two_market_sz_wan: float = 70000000.0,
+    fail_breadth: bool = False,
+    fail_etf: bool = False,
+    fail_sse: bool = False,
+    hist_day_mmdd: str = "12/03",
+    sse_latest: str = "2026-12-03",
+    sse_prev: str = "2026-12-02",
+) -> tuple[Any, Any]:
+    sina_lines = "\n".join(
+        [
+            f'var hq_str_s_sh000001="上证指数,3300.0,10.0,0.30,1000,{two_market_sh_wan}";',
+            'var hq_str_s_sh000852="中证1000,6000.0,20.0,0.33,1000,20000000";',
+            'var hq_str_s_sh000905="中证500,5800.0,15.0,0.26,1000,18000000";',
+            'var hq_str_s_sz399006="创业板指,2200.0,12.0,0.55,1000,25000000";',
+            'var hq_str_s_sh000300="沪深300,3900.0,8.0,0.21,1000,30000000";',
+            'var hq_str_s_sz399001="深证成指,10500.0,30.0,0.29,1000,35000000";',
+            'var hq_str_s_sh000688="科创50,980.0,5.0,0.51,1000,12000000";',
+            f'var hq_str_s_sz399106="深证综指,2100.0,6.0,0.29,1000,{two_market_sz_wan}";',
+        ]
+    )
+    sohu_html = (
+        "<html><body><table>"
+        "<tr><th>日期</th><th>涨停</th><th>跌停</th><th>停牌</th><th>成交额</th>"
+        '<th colspan="3">沪</th><th colspan="3">深</th><th colspan="3">京</th></tr>'
+        f"<tr><td>{hist_day_mmdd}</td><td>60</td><td>4</td><td>5</td><td>15000.0</td>"
+        "<td>1200</td><td>80</td><td>900</td><td>1400</td><td>90</td><td>1000</td><td>110</td><td>10</td><td>80</td></tr>"
+        "</table></body></html>"
+    )
+
+    def _get(url: str, *, referer: str | None = None, decode: str = "utf-8", timeout: float = 15.0) -> str:
+        if "hq.sinajs.cn" in url:
+            return sina_lines
+        if "Market_Center.getHQNodeDataSimple" in url:
+            if fail_etf:
+                raise RuntimeError("Sina ETF 502")
+            return json.dumps([{"symbol": "sh512480", "code": "512480", "name": "半导体ETF"}])
+        if "q.stock.sohu.com" in url:
+            return sohu_html
+        if "query.sse.com.cn" in url:
+            if fail_sse:
+                raise RuntimeError("SSE 503")
+            if f"STAT_DATE={sse_prev}" in url:
+                return f'jsonpCallback({{"result":[{{"SEC_CODE":"512480","STAT_DATE":"{sse_prev}","TOT_VOL":"95000"}}]}})'
+            return f'jsonpCallback({{"result":[{{"SEC_CODE":"512480","STAT_DATE":"{sse_latest}","TOT_VOL":"100000"}}]}})'
+        return ""
+
+    def _json(url: str, *, timeout: float = 15.0) -> Any:
+        if "ulist.np/get" in url and "f104" in url:
+            if fail_breadth:
+                raise RuntimeError("Breadth 502")
+            return {
+                "data": {
+                    "diff": [
+                        {"f12": "000001", "f104": breadth_up, "f105": 1000, "f106": 50},
+                        {"f12": "399001", "f104": 1000, "f105": 1000, "f106": 50},
+                        {"f12": "899050", "f104": 100, "f105": 100, "f106": 10},
+                    ]
+                }
+            }
+        if "ulist.np/get" in url and "f184" in url:
+            if fail_etf:
+                raise RuntimeError("ETF ulist 502")
+            return {
+                "data": {
+                    "diff": [
+                        {
+                            "f12": "512480",
+                            "f13": 1,
+                            "f14": "半导体ETF",
+                            "f2": 1.05,
+                            "f3": 2.4,
+                            "f6": 2.5e9,
+                            "f10": 1.55,
+                            "f20": 3.0e10,
+                            "f62": 1.8e8,
+                            "f184": 7.2,
+                        }
+                    ]
+                }
+            }
+        return {
+            "data": {
+                "diff": [
+                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
+                    {"f12": "600036", "f13": 1, "f14": "招商银行", "f3": 1.4, "f6": 2.8e9, "f62": 1.5e8},
+                    {"f12": "600000", "f13": 1, "f14": "浦发银行", "f3": 0.8, "f6": 1.2e9, "f62": 0.5e8},
+                ]
+            }
+        }
+
+    return (
+        create_autospec(ashare_collect.default_http_get, side_effect=_get),
+        create_autospec(ashare_collect.default_http_get_json, side_effect=_json),
+    )
+
+
+def test_ashare_per_source_last_good_persists_independently_and_reads_legacy_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each source updates its own last-good snapshot entry even while another source stays stale;
+    legacy last_snapshot.json files without by_source remain readable."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    st_dir = tmp_path / "ashare_persource"
+    st_dir.mkdir(parents=True)
+
+    mapping_file = tmp_path / "sw3_small.json"
+    mapping_file.write_text(
+        json.dumps(
+            {
+                "asof": "2026-07-31",
+                "source": "申万2021三级行业",
+                "stocks": {
+                    "000001": {"stock_code": "000001", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600036": {"stock_code": "600036", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600000": {"stock_code": "600000", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Seed a legacy 11-18 last_snapshot.json WITHOUT by_source
+    legacy_snap = {
+        "as_of": "2026-11-18 14:30:00",
+        "last_success_at": "2026-11-18 14:30:00",
+        "breadth": {"up": 1111, "down": 2222, "flat": 33, "ratio": 0.5},
+        "two_market_yi": 9999.0,
+        "projected_yi": 10000.0,
+    }
+    (st_dir / "last_snapshot.json").write_text(json.dumps(legacy_snap), encoding="utf-8")
+
+    # 2) On 12-03: breadth fails -> falls back to legacy 11-18 breadth; turnover succeeds (15000亿) while SSE fails (stale=True)
+    g1, j1 = _build_ashare_prod_fix_handlers(
+        two_market_sh_wan=60000000.0,
+        two_market_sz_wan=90000000.0,
+        fail_breadth=True,
+        fail_sse=True,
+        hist_day_mmdd="12/02",
+        sse_latest="2026-12-02",
+        sse_prev="2026-12-01",
+    )
+    col1 = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        mapping_path=mapping_file,
+        http_get=g1,
+        http_get_json=j1,
+        now_fn=lambda: datetime(2026, 12, 3, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap1 = col1.collect_snapshot()
+    assert snap1["stale"] is True
+    assert snap1["breadth"] == {"up": 1111, "down": 2222, "flat": 33, "ratio": 0.5}
+    assert snap1["two_market_yi"] == 15000.0
+
+    # 3) Later on 12-03: breadth succeeds (up=3500+1000+100=4600) while SSE STILL fails (so overall is_stale=True)
+    g2, j2 = _build_ashare_prod_fix_handlers(
+        breadth_up=3500,
+        two_market_sh_wan=65000000.0,
+        two_market_sz_wan=95000000.0,
+        fail_breadth=False,
+        fail_sse=True,
+        hist_day_mmdd="12/02",
+        sse_latest="2026-12-02",
+        sse_prev="2026-12-01",
+    )
+    col2 = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        mapping_path=mapping_file,
+        http_get=g2,
+        http_get_json=j2,
+        now_fn=lambda: datetime(2026, 12, 3, 14, 0, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap2 = col2.collect_snapshot()
+    assert snap2["stale"] is True
+    assert snap2["breadth"]["up"] == 4600
+    assert snap2["two_market_yi"] == 16000.0
+
+    # 4) On 12-04 (fresh process): breadth fails -> MUST fall back to 12-03 (up=4600), NOT 11-18 (up=1111)!
+    g3, j3 = _build_ashare_prod_fix_handlers(
+        fail_breadth=True,
+        fail_sse=True,
+        hist_day_mmdd="12/03",
+        sse_latest="2026-12-03",
+        sse_prev="2026-12-02",
+    )
+    col3 = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        mapping_path=mapping_file,
+        http_get=g3,
+        http_get_json=j3,
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap3 = col3.collect_snapshot()
+    assert snap3["stale"] is True
+    assert snap3["breadth"]["up"] == 4600
+    disk_doc = json.loads((st_dir / "last_snapshot.json").read_text(encoding="utf-8"))
+    assert disk_doc["by_source"]["breadth"]["up"] == 4600
+
+
+def test_ashare_etf_fallback_sets_sub_source_reasons_to_etf_scan_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ETF scan fails and etf_radar falls back to an old snapshot, etf_vratio and
+    etf_official_shares are marked stale with reason='ETF 扫描失败' instead of carrying old sub_errors."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    st_dir = tmp_path / "ashare_etf_fallback"
+    st_dir.mkdir(parents=True)
+
+    mapping_file = tmp_path / "sw3_small.json"
+    mapping_file.write_text(
+        json.dumps(
+            {
+                "asof": "2026-07-31",
+                "source": "申万2021三级行业",
+                "stocks": {
+                    "000001": {"stock_code": "000001", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600036": {"stock_code": "600036", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600000": {"stock_code": "600000", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    old_etf_radar = {
+        "scanned": 1,
+        "matched": 1,
+        "directions": [{"category": "industry", "direction": "半导体", "score": 50, "net_flow_yi": 1.2}],
+        "etf_leaders": [],
+        "sub_errors": {
+            "etf_vratio": "旧快照量比错误（11-18）",
+            "etf_official_shares": "旧快照SSE错误（11-18）",
+        },
+    }
+    (st_dir / "last_snapshot.json").write_text(
+        json.dumps({"as_of": "2026-11-18 14:30:00", "etf_radar": old_etf_radar}),
+        encoding="utf-8",
+    )
+
+    g_fail, j_fail = _build_ashare_prod_fix_handlers(fail_etf=True)
+    collector = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        mapping_path=mapping_file,
+        http_get=g_fail,
+        http_get_json=j_fail,
+        now_fn=lambda: datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap = collector.collect_snapshot()
+    assert snap["etf_radar"] == old_etf_radar
+    assert snap["sources"]["etf_radar"]["ok"] is False
+    assert snap["sources"]["etf_vratio"]["ok"] is False
+    assert snap["sources"]["etf_vratio"]["stale"] is True
+    assert snap["sources"]["etf_vratio"]["reason"] == "ETF 扫描失败"
+    assert snap["sources"]["etf_official_shares"]["ok"] is False
+    assert snap["sources"]["etf_official_shares"]["stale"] is True
+    assert snap["sources"]["etf_official_shares"]["reason"] == "ETF 扫描失败"
+
+
+def test_ashare_warm_cache_etf_failure_marks_subsources_stale_and_skips_direction_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the same AShareCollector instance: after a clean ETF scan succeeds, a subsequent ETF scan
+    failure (with warm _etf_scan_cache rows) marks etf_radar, etf_vratio, and etf_official_shares
+    all stale with 'ETF 扫描失败', preserves prior as_of/last_success_at, and does NOT call
+    record_direction_samples."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    st_dir = tmp_path / "ashare_warm_etf"
+    mapping_file = tmp_path / "sw3_small.json"
+    mapping_file.write_text(
+        json.dumps(
+            {
+                "asof": "2026-07-31",
+                "source": "申万2021三级行业",
+                "stocks": {
+                    "000001": {"stock_code": "000001", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600036": {"stock_code": "600036", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600000": {"stock_code": "600000", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tick = {"dt": datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ)}
+    g_ok, j_ok = _build_ashare_prod_fix_handlers()
+    collector = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        mapping_path=mapping_file,
+        http_get=g_ok,
+        http_get_json=j_ok,
+        now_fn=lambda: tick["dt"],
+    )
+
+    # 1) First scan succeeds cleanly -> warms _etf_scan_cache["rows"] & records 10:30 direction samples
+    snap_ok = collector.collect_snapshot()
+    assert snap_ok["stale"] is False
+    assert len(collector._etf_scan_cache["rows"]) > 0
+    for key in ("etf_radar", "etf_vratio", "etf_official_shares"):
+        assert snap_ok["sources"][key]["ok"] is True
+        assert snap_ok["sources"][key]["as_of"] == "2026-12-04 10:30:00"
+        assert snap_ok["sources"][key]["last_success_at"] == "2026-12-04 10:30:00"
+
+    # 2) Same instance, 5 minutes later: expire ETF cache and inject ETF scan failure
+    record_spy = create_autospec(collector.record_direction_samples, side_effect=collector.record_direction_samples)
+    collector.record_direction_samples = record_spy
+    g_fail, j_fail = _build_ashare_prod_fix_handlers(fail_etf=True)
+    collector._get = g_fail
+    collector._get_json = j_fail
+    collector._etf_scan_cache["ts"] = 0.0
+    tick["dt"] = datetime(2026, 12, 4, 10, 35, 0, tzinfo=feeds_common.CN_TZ)
+
+    snap_fail = collector.collect_snapshot()
+    assert snap_fail["stale"] is True
+    assert record_spy.call_count == 0
+    assert snap_fail["etf_radar"] == snap_ok["etf_radar"]
+    for key in ("etf_radar", "etf_vratio", "etf_official_shares"):
+        assert snap_fail["sources"][key]["ok"] is False
+        assert snap_fail["sources"][key]["stale"] is True
+        assert "ETF 扫描失败" in (snap_fail["sources"][key]["reason"] or "")
+        assert snap_fail["sources"][key]["as_of"] == "2026-12-04 10:30:00"
+        assert snap_fail["sources"][key]["last_success_at"] == "2026-12-04 10:30:00"
+    assert snap_fail["sources"]["etf_vratio"]["reason"] == "ETF 扫描失败"
+    assert snap_fail["sources"]["etf_official_shares"]["reason"] == "ETF 扫描失败"
+
+    # 3) Next tick within error-cache TTL still treats warm cached rows + error as fallback
+    tick["dt"] = datetime(2026, 12, 4, 10, 35, 20, tzinfo=feeds_common.CN_TZ)
+    snap_fail2 = collector.collect_snapshot()
+    assert record_spy.call_count == 0
+    for key in ("etf_radar", "etf_vratio", "etf_official_shares"):
+        assert snap_fail2["sources"][key]["ok"] is False
+        assert snap_fail2["sources"][key]["as_of"] == "2026-12-04 10:30:00"
+        assert snap_fail2["sources"][key]["last_success_at"] == "2026-12-04 10:30:00"
+
+
+def test_ashare_fallback_preserves_snapshot_timestamp_without_status_and_freezes_projected_yi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When status.json has no entry and only last_snapshot.json exists:
+    - fallback sources take as_of and last_success_at from the snapshot (per-source or top-level as_of),
+      never the current run time;
+    - turnover fallback reuses the snapshot's projected_yi verbatim instead of dividing old cumulative
+      turnover by the current trading progress."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    mapping_file = tmp_path / "sw3_small.json"
+    mapping_file.write_text(
+        json.dumps(
+            {
+                "asof": "2026-07-31",
+                "source": "申万2021三级行业",
+                "stocks": {
+                    "000001": {"stock_code": "000001", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600036": {"stock_code": "600036", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                    "600000": {"stock_code": "600000", "industry_code": "480301", "industry_name": "股份制银行", "parent_name": "银行"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Case A: Snapshot with by_source + by_source_as_of, NO status.json
+    st_a = tmp_path / "ashare_no_status_new"
+    st_a.mkdir(parents=True)
+    (st_a / "last_snapshot.json").write_text(
+        json.dumps(
+            {
+                "as_of": "2026-12-03 10:30:00",
+                "by_source": {
+                    "breadth": {"up": 2200, "down": 1800, "flat": 90, "ratio": 1.22},
+                    "turnover": {"two_market_yi": 8000.0, "projected_yi": 32000.0},
+                },
+                "by_source_as_of": {
+                    "breadth": "2026-12-03 10:25:00",
+                    "turnover": "2026-12-03 10:30:00",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    g_base, j_base = _build_ashare_prod_fix_handlers(fail_breadth=True)
+
+    def _get_no_indices(url: str, *, referer: str | None = None, decode: str = "utf-8", timeout: float = 15.0) -> str:
+        if "hq.sinajs.cn" in url:
+            raise RuntimeError("Sina indices timeout")
+        return g_base(url, referer=referer, decode=decode, timeout=timeout)
+
+    col_a = ashare_collect.AShareCollector(
+        state_dir=st_a,
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, side_effect=_get_no_indices),
+        http_get_json=j_base,
+        # 14:30 BJT -> frac = 210/240 = 0.875; recomputing 8000/0.875 would give 9143 instead of 32000!
+        now_fn=lambda: datetime(2026, 12, 4, 14, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap_a = col_a.collect_snapshot()
+    assert snap_a["two_market_yi"] == 8000.0
+    assert snap_a["projected_yi"] == 32000.0
+    assert snap_a["sources"]["breadth"]["as_of"] == "2026-12-03 10:25:00"
+    assert snap_a["sources"]["breadth"]["last_success_at"] == "2026-12-03 10:25:00"
+    assert snap_a["sources"]["turnover"]["as_of"] == "2026-12-03 10:30:00"
+    assert snap_a["sources"]["turnover"]["last_success_at"] == "2026-12-03 10:30:00"
+
+    # Case B: Legacy snapshot (no by_source / by_source_as_of, only top-level as_of), NO status.json
+    st_b = tmp_path / "ashare_no_status_legacy"
+    st_b.mkdir(parents=True)
+    (st_b / "last_snapshot.json").write_text(
+        json.dumps(
+            {
+                "as_of": "2026-11-18 10:30:00",
+                "breadth": {"up": 1500, "down": 2500, "flat": 80, "ratio": 0.6},
+                "two_market_yi": 7000.0,
+                "projected_yi": 28000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    col_b = ashare_collect.AShareCollector(
+        state_dir=st_b,
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, side_effect=_get_no_indices),
+        http_get_json=j_base,
+        now_fn=lambda: datetime(2026, 12, 4, 14, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    snap_b = col_b.collect_snapshot()
+    assert snap_b["two_market_yi"] == 7000.0
+    assert snap_b["projected_yi"] == 28000.0
+    assert snap_b["sources"]["breadth"]["as_of"] == "2026-11-18 10:30:00"
+    assert snap_b["sources"]["breadth"]["last_success_at"] == "2026-11-18 10:30:00"
+    assert snap_b["sources"]["turnover"]["as_of"] == "2026-11-18 10:30:00"
+    assert snap_b["sources"]["turnover"]["last_success_at"] == "2026-11-18 10:30:00"
+
+
+def test_ashare_ulist_batch_coverage_counts_only_requested_codes() -> None:
+    from scripts.dalton.monitor_feeds.ashare_monitor.collect import AShareCollector
+
+    requested = frozenset(f"{i:06d}" for i in range(500))
+    diff = [{"f12": f"{i:06d}"} for i in range(399)] + [{"f12": "999999"}]
+    rows, err = AShareCollector._validate_ulist_batch(
+        {"data": {"diff": diff}}, batch=1, requested=500, requested_codes=requested
+    )
+    assert rows == [] and err is not None
+    rows, err = AShareCollector._validate_ulist_batch(
+        {"data": {"diff": diff[:399] + [{"f12": "000399"}]}}, batch=1, requested=500, requested_codes=requested
+    )
+    assert err is None and len(rows) == 400
