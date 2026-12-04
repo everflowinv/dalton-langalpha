@@ -24064,10 +24064,15 @@ def _ai_finance_transport(
         timeout_s: float,
     ) -> dict[str, Any]:
         env = bridge._effective_capability_env()
+        # The shared repo .env names the container address (host.docker.internal);
+        # on the host that name resolves through the proxy's fake-IP DNS, so map it
+        # to loopback the same way the b3b forwarders do.
         base_url = (
-            str(getattr(bridge.cfg, "research_host_url", "") or "").strip()
-            or str(env.get("DALTON_RESEARCH_HOST_URL") or "").strip()
-            or str(env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()
+            _normalize_research_host_url(
+                str(getattr(bridge.cfg, "research_host_url", "") or "").strip()
+                or str(env.get("DALTON_RESEARCH_HOST_URL") or "").strip()
+                or str(env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()
+            )
             or "http://127.0.0.1:8951"
         ).rstrip("/")
         if base_url.endswith("/mcp/alphaengine"):
