@@ -323,6 +323,8 @@ async def build_ptc_graph_with_session(
     # DALTON-HOOK(colleague-dispatch): workspace owner identity and tail-turn tool trimming
     workspace_owner_id: str | None = None,
     tail_turn_no_new_work: bool = False,
+    # DALTON-HOOK(dalton-tools): mount automation-only Dalton tools only on automation turns
+    is_automation_turn: bool = False,
     reached_computers: set[str] | None = None,
     claude_code_launcher: Any | None = None,
     thread_history: Any | None = None,
@@ -503,6 +505,7 @@ async def build_ptc_graph_with_session(
         project=project,
         role=role,
         user_tier=caller_tier,  # DALTON-HOOK(dalton-tools)
+        is_automation_turn=is_automation_turn,  # DALTON-HOOK(dalton-tools)
         harness_blocks=harness_blocks,
         subagent_switch=subagent_switch,
         window_coverage=window_coverage,

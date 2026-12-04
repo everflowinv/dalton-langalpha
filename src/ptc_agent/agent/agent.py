@@ -354,8 +354,9 @@ class PTCAgent:
         project: ProjectContext | None = None,
         role: AgentRole = "analyst",
         # DALTON-HOOK(dalton-tools): the caller's tier withholds internal-only
-        # Dalton tools at mount time.
+        # Dalton tools at mount time; is_automation_turn gates automation-only tools.
         user_tier: str | None = None,
+        is_automation_turn: bool = False,
         harness_blocks: Mapping[str, str | None] | None = None,
         subagent_switch: SubagentSwitchReader | None = None,
         window_coverage: WindowCoverage | None = None,
@@ -1249,6 +1250,7 @@ class PTCAgent:
             role,
             filesystem_backend,
             user_tier=user_tier,
+            is_automation_turn=is_automation_turn,
             allow_personal_watchlist=is_personal_watchlist_turn_allowed(
                 own_data=own_data,
                 user_id=user_id,

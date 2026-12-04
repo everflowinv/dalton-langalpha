@@ -840,6 +840,14 @@ async def astream_ptc_workflow(
                     # turn it replaced.
                     query_metadata[UNTYPED_KEY] = True
 
+                # DALTON-HOOK(dalton-tools): preserve mount-only marker across consecutive HITL resumes of an automation run
+                from src.dalton.tools import is_automation_tool_mount_turn
+
+                _hitl_resumes_automation = is_automation_tool_mount_turn(
+                    hitl_resume=bool(request.hitl_response),
+                    latest_attempt=prior.latest,
+                )
+
                 run_handle = await begin_run(
                     request,
                     scope=scope,
@@ -892,6 +900,12 @@ async def astream_ptc_workflow(
                         **identity.stamp(run_metadata),
                         # DALTON-HOOK(agent-switch-model): persist retried_origin on retry run row so retry-of-retry preserves it
                         **({"retried_origin": retried_origin} if retried_origin else {}),
+                        # DALTON-HOOK(dalton-tools): persist mount-only marker so consecutive HITL resumes keep automation tools
+                        **(
+                            {"automation_tool_mount": True}
+                            if _hitl_resumes_automation
+                            else {}
+                        ),
                         # DALTON-HOOK(colleague-access): persist agent_role and initial cross-user analyst outbound guard flag
                         "agent_role": route.role,
                         **(
@@ -1222,6 +1236,13 @@ async def astream_ptc_workflow(
             work_dir=_deliverable_work_dir,
         )
         _graph_snap = getattr(run_handle, "catalog_snapshot", None)
+        # DALTON-HOOK(dalton-tools): mount automation-only tools on automation turns, retries, and HITL resumes
+        is_automation_turn = is_automation_tool_mount_turn(
+            run_origin=getattr(run_handle, "origin", None),
+            retried_origin=retried_origin,
+            hitl_resume=bool(request.hitl_response),
+            latest_attempt=prior.latest,
+        )
         # DALTON-HOOK(colleague-dispatch): strip Task/schedule_wakeup on post-revocation tail turn
         with bind_catalog_snapshot(_graph_snap) if _graph_snap is not None else nullcontext():
             ptc_graph = await build_ptc_graph_with_session(
@@ -1251,6 +1272,7 @@ async def astream_ptc_workflow(
                     if tail_turn_no_new_work
                     else {}
                 ),
+                is_automation_turn=is_automation_turn,  # DALTON-HOOK(dalton-tools)
                 order_ledger=order_ledger_for_turn(
                     user_id=user_id,
                     workspace_id=workspace_id,

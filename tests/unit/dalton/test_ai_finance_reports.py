@@ -916,13 +916,21 @@ async def test_hash_mismatch_does_not_submit(monkeypatch: pytest.MonkeyPatch, tm
 @pytest.mark.parametrize("role", ["analyst", "chief_of_staff"])
 @pytest.mark.parametrize("tier", ["internal", "admin", None])
 def test_report_tool_mounts_for_internal_admin_and_unresolved_tier(role: str, tier: str | None) -> None:
-    names = {item.name for item in build_dalton_tools(role, user_tier=tier)}
-    assert "ai_finance_report" in names
+    auto_names = {
+        item.name
+        for item in build_dalton_tools(role, user_tier=tier, is_automation_turn=True)
+    }
+    assert "ai_finance_report" in auto_names
+    normal_names = {item.name for item in build_dalton_tools(role, user_tier=tier)}
+    assert "ai_finance_report" not in normal_names
 
 
 @pytest.mark.parametrize("role", ["analyst", "chief_of_staff"])
 def test_external_tier_does_not_mount_the_report_tool(role: str) -> None:
-    names = {item.name for item in build_dalton_tools(role, user_tier="external")}
+    names = {
+        item.name
+        for item in build_dalton_tools(role, user_tier="external", is_automation_turn=True)
+    }
     assert "ai_finance_report" not in names
 
 

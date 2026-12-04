@@ -268,12 +268,17 @@ async def _thread_agent(
         history=inputs.thread_history,
         transcript_borrowed=inputs.transcript_borrowed,
     )
+    # DALTON-HOOK(dalton-tools): align automation-only tool mount with thread's latest run for cache prefix parity
+    from src.dalton.tools import resolve_thread_automation_tool_mount
+
+    is_automation_turn = await resolve_thread_automation_tool_mount(thread_id)
     graph = await build_ptc_graph_with_session(
         session=session,
         config=effective_config,
         checkpointer=checkpointer,
         # Only a summary reads the cache clock (see ``_previous_run``).
         turn_context=await _previous_run(thread_id) if verb in ("compact", "idle_compact") else None,
+        is_automation_turn=is_automation_turn,  # DALTON-HOOK(dalton-tools)
         **inputs.build_kwargs(),
     )
 
