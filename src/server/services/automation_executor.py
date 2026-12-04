@@ -1448,6 +1448,7 @@ class AutomationExecutor:
                         await dalton_preflight.dismiss_stale_failed_execution(
                             str(firing.automation["automation_id"]),
                             excluding_execution_id=execution_id,
+                            manual=bool(automation.get(dalton_preflight.MANUAL_TRIGGER_KEY)),
                         )
                     _exec_span.set_attribute("status", "precheck_skipped")
                     return

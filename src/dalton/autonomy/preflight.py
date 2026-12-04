@@ -2989,12 +2989,20 @@ def _ensure_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+# Set on the automation dict a manual "run now" dispatches (in memory only).
+MANUAL_TRIGGER_KEY = "_dalton_manual_trigger"
+
+
 async def dismiss_stale_failed_execution(
     automation_id: str,
     *,
     excluding_execution_id: str | None = None,
+    manual: bool = False,
 ) -> bool:
     """Dismiss the latest non-skipped failed/timeout run when a normal precheck skips.
+
+    ``manual``: the user pressed "run now" and the precheck found the task
+    healthy with nothing new, so the failure is cleared at once (no 24-hour wait).
 
     Only dismisses that latest non-skipped execution when ALL hold:
     - ``status IN ('failed', 'timeout')`` and ``dismissed_at IS NULL``
@@ -3041,9 +3049,9 @@ async def dismiss_stale_failed_execution(
                       AND l.dismissed_at IS NULL
                       AND l.completed_at IS NOT NULL
                       AND l.completed_at < cur.created_at
-                      AND l.completed_at <= NOW() - INTERVAL '24 hours'
+                      AND (%s OR l.completed_at <= NOW() - INTERVAL '24 hours')
                     """,
-                    (cleaned_auto_id, cleaned_excl, cleaned_excl, cleaned_auto_id),
+                    (cleaned_auto_id, cleaned_excl, cleaned_excl, cleaned_auto_id, manual),
                 )
                 latest = await cur.fetchone()
         if not latest:
@@ -3060,7 +3068,7 @@ async def dismiss_stale_failed_execution(
         current_created_utc = _ensure_utc(current_created_at)
         if completed_utc >= current_created_utc:
             return False
-        if (datetime.now(timezone.utc) - completed_utc) < STALE_FAILED_DISMISS_AGE:
+        if not manual and (datetime.now(timezone.utc) - completed_utc) < STALE_FAILED_DISMISS_AGE:
             return False
         return await exec_db.dismiss_execution(
             str(latest["automation_execution_id"]),

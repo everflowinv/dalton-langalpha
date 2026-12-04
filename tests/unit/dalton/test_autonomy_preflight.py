@@ -8254,6 +8254,17 @@ async def test_precheck_skip_dismisses_latest_undismissed_failed_execution(
     )
     dismiss_mock.assert_not_awaited()
 
+    # 2b. Same recent failure, but the user pressed "run now" -> dismissed at once
+    assert (
+        await preflight_mod.dismiss_stale_failed_execution(
+            auto_id, excluding_execution_id=precheck_exec_id, manual=True
+        )
+        is True
+    )
+    dismiss_mock.assert_awaited_once_with(failed_exec_id, automation_id=auto_id)
+    assert state["params"][-1] is True
+    dismiss_mock.reset_mock()
+
     # 3. Failed run completed AFTER current precheck created_at -> NOT dismissed
     state["row"] = {
         "automation_execution_id": failed_exec_id,
