@@ -714,7 +714,13 @@ class TestUnifiedBackendEntrypoints:
         other_hdr = {"Authorization": f"Bearer {other_token}"}
 
         from src.dalton import sharing as dalton_sharing
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
 
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={TEST_USER_ID: "admin"},
+            holder_user_id=TEST_USER_ID,
+        )
         tier_spy = create_autospec(dalton_sharing.get_user_tier, return_value="internal")
         monkeypatch.setattr(dalton_sharing, "get_user_tier", tier_spy)
 

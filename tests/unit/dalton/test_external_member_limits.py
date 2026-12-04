@@ -81,6 +81,22 @@ def _enable_dalton_auth(
     )
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
     monkeypatch.setenv("DALTON_PM_USER_IDS", "u-pm")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id=USERS_BY_ID,
+        roles_by_id={
+            "u-pm": "admin",
+            "u-richard": "internal",
+            "u-chao": "internal",
+            "u-ext": "external",
+            "u-ext2": "external",
+        },
+        holder_user_id="u-pm",
+        member_emails={"alice01@team.dalton.local", "bob02@team.dalton.local"},
+        pending_emails={"richard.lu@dalton.test", "chao.yu@dalton.test"},
+    )
     _set_sharing(monkeypatch)
     if not patch_users:
         return
@@ -1122,24 +1138,25 @@ class TestUnknownOwnerTier:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.dalton.access_tiers import classify_owner_tier
+        from src.dalton.auth import roles as roles_mod
+        from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
 
         _enable_dalton_auth(monkeypatch, patch_users=False)
-        real_get_user = user_db.get_user
 
-        async def _raise_get_user(uid: str) -> dict[str, Any] | None:
+        async def _raise_owner(uid: str, *, conn: Any = None) -> Any:
             raise RuntimeError("db down")
 
         monkeypatch.setattr(
-            user_db,
-            "get_user",
-            create_autospec(real_get_user, side_effect=_raise_get_user),
+            roles_mod,
+            "get_owner_tier_row",
+            create_autospec(_ROSTER_ORIGINALS["get_owner_tier_row"], side_effect=_raise_owner),
         )
-        monkeypatch.setenv("DALTON_PM_USER_IDS", "u-pm")
-        settings_mod.get_dalton_config.cache_clear()
         assert await classify_owner_tier("u-richard") == "unknown"
 
         monkeypatch.setattr(
-            user_db, "get_user", create_autospec(real_get_user, return_value=None)
+            roles_mod,
+            "get_owner_tier_row",
+            create_autospec(_ROSTER_ORIGINALS["get_owner_tier_row"], return_value=(None, "", False)),
         )
         assert await classify_owner_tier("u-ghost") == "unknown"  # no row: unknown
         assert await classify_owner_tier("") == "unknown"
@@ -1148,7 +1165,7 @@ class TestUnknownOwnerTier:
     async def test_lists_do_not_lookup_owner_tiers_per_row(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Round 3, item 5: owner tiers come from the joined email, never from
+        """Round 3, item 5: owner tiers come from one batch DB query, never from
         a per-owner `get_user` call (N+1 regression guard)."""
         _enable_dalton_auth(monkeypatch)
         _admit_team_members(monkeypatch)
@@ -1158,7 +1175,7 @@ class TestUnknownOwnerTier:
         await dalton_sharing.list_colleague_cos_workspaces("u-chao")
 
         looked_up = {call.args[0] for call in user_db.get_user.call_args_list}
-        assert looked_up == {"u-chao"}  # caller only, never an owner
+        assert looked_up <= {"u-chao"}  # never an owner
 
 
 class TestSharingPutExistenceLeak:
@@ -1507,19 +1524,19 @@ class TestClassifierConsistency:
         expected_row: str,
     ) -> None:
         import src.dalton.access_tiers as access_tiers_mod
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
 
-        _enable_dalton_auth(monkeypatch, patch_users=False)  # roster env only
-        # Make the PM arm match the row exactly for the pm=True case.
-        monkeypatch.setenv(
-            "DALTON_PM_USER_IDS", self.OWNER_UID if pm else "u-other-pm"
-        )
-        settings_mod.get_dalton_config.cache_clear()
+        _enable_dalton_auth(monkeypatch, patch_users=False)
         row = self._owner_row(email)
-        monkeypatch.setattr(
-            user_db,
-            "get_user",
-            create_autospec(user_db.get_user, return_value=row),
-        )
+        users_map = {self.OWNER_UID: row} if row is not None else {}
+        norm_email = str(email or "").strip().lower()
+        roles_map: dict[str, str] = {}
+        if pm:
+            roles_map[self.OWNER_UID] = "admin"
+        elif norm_email in {e.strip().lower() for e in TEAM_EMAILS.split(",")}:
+            roles_map[self.OWNER_UID] = "internal"
+        wire_db_roster_doubles(monkeypatch, users_by_id=users_map, roles_by_id=roles_map)
+
         assert await access_tiers_mod.get_user_tier(self.OWNER_UID) == expected_caller
         assert (
             await access_tiers_mod.classify_owner_tier(self.OWNER_UID) == expected_owner
@@ -1533,28 +1550,28 @@ class TestClassifierConsistency:
     async def test_pm_check_failure_diverges_by_side(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A raising PM check: the caller check falls through (unchanged
-        semantics), the owner checks return unknown."""
+        """A raising DB role lookup: caller fails closed to external, owner checks return unknown."""
         import src.dalton.access_tiers as access_tiers_mod
+        from src.dalton.auth import roles as roles_mod
+        from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
 
         _enable_dalton_auth(monkeypatch, patch_users=False)
         monkeypatch.setattr(
-            user_db,
-            "get_user",
-            create_autospec(
-                user_db.get_user,
-                return_value=self._owner_row("chao.yu@dalton.test"),
-            ),
+            roles_mod,
+            "get_user_role",
+            create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=RuntimeError("db read failed")),
         )
-        for module in (access_tiers_mod, dalton_sharing):
-            monkeypatch.setattr(
-                module,
-                "is_invite_pm",
-                create_autospec(
-                    module.is_invite_pm, side_effect=RuntimeError("roster read failed")
-                ),
-            )
-        assert await access_tiers_mod.get_user_tier(self.OWNER_UID) == "internal"
+        monkeypatch.setattr(
+            roles_mod,
+            "get_owner_tier_row",
+            create_autospec(_ROSTER_ORIGINALS["get_owner_tier_row"], side_effect=RuntimeError("db read failed")),
+        )
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "_fetch_owner_tier_sync_row",
+            create_autospec(_ROSTER_ORIGINALS["_fetch_owner_tier_sync_row"], side_effect=RuntimeError("db read failed")),
+        )
+        assert await access_tiers_mod.get_user_tier(self.OWNER_UID) == "external"
         assert await access_tiers_mod.classify_owner_tier(self.OWNER_UID) == "unknown"
         assert (
             dalton_sharing._classify_owner_row_tier(
@@ -1568,25 +1585,25 @@ class TestClassifierConsistency:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import src.dalton.access_tiers as access_tiers_mod
+        from src.dalton.auth import roles as roles_mod
+        from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
 
         _enable_dalton_auth(monkeypatch, patch_users=False)
         monkeypatch.setattr(
-            user_db,
-            "get_user",
-            create_autospec(
-                user_db.get_user,
-                return_value=self._owner_row("chao.yu@dalton.test"),
-            ),
+            roles_mod,
+            "get_user_role",
+            create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=RuntimeError("db read failed")),
         )
-        for module in (access_tiers_mod, dalton_sharing):
-            monkeypatch.setattr(
-                module,
-                "get_dalton_allowed_emails",
-                create_autospec(
-                    module.get_dalton_allowed_emails,
-                    side_effect=RuntimeError("env read failed"),
-                ),
-            )
+        monkeypatch.setattr(
+            roles_mod,
+            "get_owner_tier_row",
+            create_autospec(_ROSTER_ORIGINALS["get_owner_tier_row"], side_effect=RuntimeError("db read failed")),
+        )
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "_fetch_owner_tier_sync_row",
+            create_autospec(_ROSTER_ORIGINALS["_fetch_owner_tier_sync_row"], side_effect=RuntimeError("db read failed")),
+        )
         assert await access_tiers_mod.get_user_tier(self.OWNER_UID) == "external"
         assert await access_tiers_mod.classify_owner_tier(self.OWNER_UID) == "unknown"
         assert (

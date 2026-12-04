@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from src.dalton.credentials import credential_user_id, get_configured_pm_user_ids
+from src.dalton.credentials import credential_user_id
 from src.dalton.database.provider_events import sanitize_error_text
 from src.dalton.llm import native_catalog
 from src.dalton.llm.native_catalog import NATIVE_LISTING_PROVIDERS
@@ -77,20 +77,16 @@ def iter_subscription_providers() -> tuple[str, ...]:
 
 
 def resolve_credential_holder_user_id() -> str:
-    """Resolve the team credential holder user_id (``dalton_credential_holder`` in ``local`` mode, ``DALTON_PM_USER_IDS[0]`` otherwise)."""
+    """Resolve the team credential holder user_id from PostgreSQL."""
     from src.dalton.access_tiers import get_primary_admin_user_id_sync
-    from src.dalton.settings import is_dalton_local_auth_enabled
 
-    if is_dalton_local_auth_enabled():
-        primary = get_primary_admin_user_id_sync()
-        if not primary:
-            raise RuntimeError("No local administrator or credential holder is configured; cannot resolve team credential holder")
-        holder = credential_user_id(primary)
-    else:
-        pm_ids = get_configured_pm_user_ids()
-        if not pm_ids:
-            raise RuntimeError("DALTON_PM_USER_IDS is not configured; cannot resolve team credential holder")
-        holder = credential_user_id(pm_ids[0])
+    primary = get_primary_admin_user_id_sync()
+    if not primary:
+        raise RuntimeError(
+            "No primary administrator or credential holder is configured; "
+            "cannot resolve team credential holder"
+        )
+    holder = credential_user_id(primary)
     if not holder:
         raise RuntimeError("Failed to resolve team credential holder user_id")
     return holder

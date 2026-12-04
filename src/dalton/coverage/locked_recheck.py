@@ -406,71 +406,36 @@ async def check_duplicate_snapshot_unchanged(
                     return False
 
         if check_colleague_duplicate:
-            from src.dalton import settings as dalton_settings
             from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
-            from src.dalton.invites import get_configured_pm_user_ids
-            from src.dalton.sharing import (
-                get_dalton_allowed_emails,
-                is_internal_team_owner,
-            )
+            from src.dalton.sharing import is_internal_team_owner
 
-            internal_user_ids: Optional[set[str]] = None
             sql_params: dict[str, Any] = {}
-            if dalton_settings.is_dalton_local_auth_enabled():
-                await check_cur.execute(
-                    """
-                    SELECT user_id
-                    FROM dalton_user_roles
-                    WHERE tier IN ('admin', 'internal')
-                    """
+            await check_cur.execute(
+                """
+                SELECT user_id
+                FROM dalton_user_roles
+                WHERE tier IN ('admin', 'internal')
+                """
+            )
+            internal_user_ids: Optional[set[str]] = {
+                str(r["user_id"]).strip()
+                for r in await check_cur.fetchall()
+                if r and r.get("user_id")
+            }
+            scoped_ids = sorted(
+                uid for uid in internal_user_ids if uid != COMPANY_SYSTEM_USER_ID
+            )
+            sql_params["internal_user_ids"] = scoped_ids
+            sql_params["verified_ids"] = sorted(verified_ids)
+            if verified_ids:
+                owner_scope_clause = (
+                    "AND (w.user_id = ANY(%(internal_user_ids)s::text[]) "
+                    "OR w.workspace_id = ANY(%(verified_ids)s::uuid[]))"
                 )
-                internal_user_ids = {
-                    str(r["user_id"]).strip()
-                    for r in await check_cur.fetchall()
-                    if r and r.get("user_id")
-                }
-                scoped_ids = sorted(
-                    uid for uid in internal_user_ids if uid != COMPANY_SYSTEM_USER_ID
-                )
-                sql_params["internal_user_ids"] = scoped_ids
-                sql_params["verified_ids"] = sorted(verified_ids)
-                if verified_ids:
-                    owner_scope_clause = (
-                        "AND (w.user_id = ANY(%(internal_user_ids)s::text[]) "
-                        "OR w.workspace_id = ANY(%(verified_ids)s::uuid[]))"
-                    )
-                else:
-                    owner_scope_clause = (
-                        "AND w.user_id = ANY(%(internal_user_ids)s::text[])"
-                    )
             else:
-                pm_ids = sorted(
-                    uid
-                    for uid in get_configured_pm_user_ids()
-                    if uid and uid != COMPANY_SYSTEM_USER_ID
+                owner_scope_clause = (
+                    "AND w.user_id = ANY(%(internal_user_ids)s::text[])"
                 )
-                allowed_emails = sorted(get_dalton_allowed_emails())
-                sql_params["pm_user_ids"] = pm_ids
-                sql_params["allowed_emails"] = allowed_emails
-                sql_params["company_system_user_id"] = COMPANY_SYSTEM_USER_ID
-                sql_params["verified_ids"] = sorted(verified_ids)
-                internal_match_sql = (
-                    "w.user_id = ANY(%(pm_user_ids)s::text[]) "
-                    "OR w.user_id IN ("
-                    "    SELECT u_int.user_id FROM users u_int "
-                    "    WHERE LOWER(BTRIM(COALESCE(u_int.email, ''))) = ANY(%(allowed_emails)s::text[])"
-                    ")"
-                )
-                if verified_ids:
-                    owner_scope_clause = (
-                        f"AND (({internal_match_sql}) OR w.workspace_id = ANY(%(verified_ids)s::uuid[])) "
-                        "AND w.user_id <> %(company_system_user_id)s"
-                    )
-                else:
-                    owner_scope_clause = (
-                        f"AND ({internal_match_sql}) "
-                        "AND w.user_id <> %(company_system_user_id)s"
-                    )
 
             await check_cur.execute(
                 f"""

@@ -507,13 +507,15 @@ def _parse_env_pm_user_ids() -> list[str] | None:
 
 
 def get_pm_user_ids_source() -> str:
-    """Return whether ``pm_user_ids`` comes from ``env`` (``DALTON_PM_USER_IDS``) or ``default``."""
+    """Return the active admin/PM identity source (``dalton_user_roles`` in multi-user auth)."""
+    if is_dalton_auth_enabled():
+        return "dalton_user_roles"
     return "env" if _parse_env_pm_user_ids() is not None else "default"
 
 
 def get_configured_pm_user_ids() -> list[str]:
-    """Return explicitly configured PM user IDs from ``DALTON_PM_USER_IDS`` (empty when unset or blank)."""
-    return list(get_dalton_config().configured_pm_user_ids)
+    """Return explicitly configured PM user IDs from ``DALTON_PM_USER_IDS`` (import/rollback only; removed in Step 4)."""
+    return list(_parse_env_pm_user_ids() or [])
 
 
 def _merge_dalton_yaml(
@@ -609,10 +611,11 @@ def get_dalton_config() -> DaltonConfig:
     """Return DaltonConfig for the active profile with runtime env overrides applied (L39)."""
     base = _load_base_dalton_config()
     updates: dict[str, Any] = {}
-    env_pm = _parse_env_pm_user_ids()
-    if env_pm is not None:
-        updates["pm_user_ids"] = env_pm
-        updates["configured_pm_user_ids"] = env_pm
+    if not is_dalton_auth_enabled():
+        env_pm = _parse_env_pm_user_ids()
+        if env_pm is not None:
+            updates["pm_user_ids"] = env_pm
+            updates["configured_pm_user_ids"] = env_pm
     env_tz = os.getenv("DALTON_TIMEZONE", "").strip()
     if env_tz:
         updates["timezone"] = env_tz

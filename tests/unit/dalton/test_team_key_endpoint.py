@@ -71,9 +71,19 @@ def _configure_team_sharing(
     monkeypatch.setenv("DALTON_AUTH_MODE", auth_mode)
     if pm_ids is None:
         monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+        parsed_pms: list[str] = []
     else:
         monkeypatch.setenv("DALTON_PM_USER_IDS", pm_ids)
+        parsed_pms = [u.strip() for u in pm_ids.split(",") if u.strip()]
     settings_mod.get_dalton_config.cache_clear()
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={uid: "admin" for uid in parsed_pms},
+        holder_user_id=parsed_pms[0] if parsed_pms else None,
+        patch_members_db=False,
+    )
 
     if sharing != "team":
         base_cfg = settings_mod.DaltonConfig(
@@ -1155,13 +1165,30 @@ async def test_r2_only_holder_can_modify_existing_shared_key_base_url_in_tx(
 
     def _make_db(existing_row: dict[str, Any] | None):
         cur = create_autospec(AsyncCursor, instance=True)
+        next_override: list[Any] = []
 
         async def _exec(q: Any, p: Any = None, **kw: Any) -> Any:
+            q_norm = " ".join(str(q).split())
+            if "FROM dalton_credential_holder" in q_norm:
+                next_override.clear()
+                next_override.append({"holder_user_id": HOLDER_ID})
+                return cur
+            if "FROM dalton_user_roles" in q_norm and "FOR SHARE" in q_norm:
+                uid = str(p[0]) if p else ""
+                next_override.clear()
+                next_override.append({"tier": "admin" if uid in (HOLDER_ID, SECOND_PM_ID) else "external"})
+                return cur
+            next_override.clear()
             executed.append((str(q), p))
             return cur
 
+        async def _fetchone() -> Any:
+            if next_override:
+                return next_override.pop(0)
+            return existing_row
+
         cur.execute.side_effect = _exec
-        cur.fetchone.return_value = existing_row
+        cur.fetchone.side_effect = _fetchone
         cur.rowcount = 1
 
         @asynccontextmanager

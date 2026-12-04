@@ -1213,13 +1213,13 @@ async def _atomic_fenced_publish_on_backend(
 def archive_owner_user_id() -> str:
     """Return the owner user ID for conversation archive billing and workspace rendering.
 
-    With Supabase sign-in on, `DALTON_PM_USER_IDS` names the owner's account;
-    falls back to `LOCAL_DEV_USER_ID` when unconfigured.
+    Resolves the primary administrator from PostgreSQL when multi-user auth is enabled;
+    falls back to ``LOCAL_DEV_USER_ID`` when unconfigured or in single-user OSS mode.
     """
-    from src.dalton.settings import get_dalton_config
+    from src.dalton.access_tiers import get_primary_admin_user_id_sync
 
-    pm_ids = [u for u in (get_dalton_config().pm_user_ids or []) if str(u).strip()]
-    return str(pm_ids[0]).strip() if pm_ids else LOCAL_DEV_USER_ID
+    primary = get_primary_admin_user_id_sync()
+    return primary if primary else LOCAL_DEV_USER_ID
 
 
 def company_conversation_path(date_et: str | date) -> str:

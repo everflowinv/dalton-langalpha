@@ -2521,7 +2521,7 @@ async def _authorize_system_job_mutation(key: str, user_id: str) -> str:
         if not primary_admin:
             raise HTTPException(
                 status_code=503,
-                detail="未配置首位管理员 DALTON_PM_USER_IDS，无法操作数据任务",
+                detail="未配置主管理员，无法操作数据任务",
             )
         return primary_admin
 

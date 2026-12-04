@@ -2812,6 +2812,14 @@ async def test_sector_tracking_enable_disable_and_director_status_respect_web_re
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-viewer")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-viewer": "admin", "colleague-owner": "internal"},
+        holder_user_id="pm-viewer",
+        patch_members_db=False,
+    )
 
     owner_id = "colleague-owner"
     pm_id = "pm-viewer"
@@ -3019,6 +3027,14 @@ async def test_toggle_sector_system_job_three_entrypoints_filter_hidden_stale_ta
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-viewer")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-viewer": "admin", "colleague-owner": "internal"},
+        holder_user_id="pm-viewer",
+        patch_members_db=False,
+    )
 
     owner_id = "colleague-owner"
     pm_id = "pm-viewer"

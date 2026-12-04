@@ -119,7 +119,11 @@ def _make_in_memory_workspace_db(
     ticker_locks: dict[str, asyncio.Lock] = {}
     lock_events: list[str] = []
     executed_sql: list[tuple[str, Any]] = []
-    local_roles = list(local_internal_users or [])
+    local_roles = (
+        list(local_internal_users)
+        if local_internal_users is not None
+        else [USER_A, USER_B]
+    )
 
     def _get_lock(uid: str) -> asyncio.Lock:
         return user_locks.setdefault(uid, asyncio.Lock())
@@ -331,7 +335,8 @@ def _make_in_memory_workspace_db(
                     wid_filter = str(params[0])
                     pool = [w for w in workspaces if str(w["workspace_id"]) == wid_filter]
                 elif (
-                    params
+                    "FROM dalton_user_roles" not in text
+                    and params
                     and isinstance(params, tuple)
                     and len(params) == 1
                     and isinstance(params[0], str)
@@ -587,19 +592,6 @@ def _patch_web_create_env(monkeypatch: pytest.MonkeyPatch, db_state: dict[str, A
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(sharing_mod.is_dalton_local_auth_enabled, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            sharing_mod.get_dalton_allowed_emails,
-            return_value=frozenset({"alice@team.com", "bob@team.com"}),
-        ),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(sharing_mod.is_invite_pm, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -1659,24 +1651,11 @@ async def test_locked_recheck_scopes_team_scan_to_internal_members_in_sql(
     db_state = _make_in_memory_workspace_db(local_internal_users=[USER_A, USER_B])
     monkeypatch.setattr(
         sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            sharing_mod.get_dalton_allowed_emails,
-            return_value=frozenset({"alice@team.com", "bob@team.com"}),
-        ),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(sharing_mod.is_invite_pm, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
         "is_company_system_user",
         create_autospec(sharing_mod.is_company_system_user, return_value=False),
     )
 
-    # 1. Supabase auth mode: scopes by pm_user_ids / allowed_emails in SQL.
+    # 1. Supabase auth mode: Step 2 unified DB query scopes by internal_user_ids from dalton_user_roles.
     monkeypatch.setattr(
         "src.dalton.settings.is_dalton_local_auth_enabled",
         create_autospec(
@@ -1699,10 +1678,9 @@ async def test_locked_recheck_scopes_team_scan_to_internal_members_in_sql(
     ]
     assert len(team_sql_supa) == 1
     sql_text, sql_params = team_sql_supa[0]
-    assert "allowed_emails" in sql_text
-    assert "pm_user_ids" in sql_text
+    assert "internal_user_ids" in sql_text
     assert "ORDER BY w.created_at ASC, w.workspace_id ASC" in sql_text
-    assert sorted(sql_params["allowed_emails"]) == ["alice@team.com", "bob@team.com"]
+    assert sorted(sql_params["internal_user_ids"]) == sorted([USER_A, USER_B])
 
     # 2. Local auth mode: scopes by internal_user_ids from dalton_user_roles in SQL.
     db_state["executed_sql"].clear()
@@ -1893,19 +1871,6 @@ async def test_bd4_locked_recheck_matches_colleague_company_knowledge_doc_ticker
     )
     monkeypatch.setattr(
         sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            sharing_mod.get_dalton_allowed_emails,
-            return_value=frozenset({"alice@team.com", "bob@team.com"}),
-        ),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(sharing_mod.is_invite_pm, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
         "is_company_system_user",
         create_autospec(sharing_mod.is_company_system_user, return_value=False),
     )
@@ -1950,19 +1915,6 @@ async def test_bd4_locked_recheck_matches_own_company_knowledge_doc_ticker_and_d
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(sharing_mod.is_dalton_local_auth_enabled, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            sharing_mod.get_dalton_allowed_emails,
-            return_value=frozenset({"alice@team.com"}),
-        ),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(sharing_mod.is_invite_pm, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -2051,19 +2003,6 @@ async def test_bd4_locked_recheck_matches_explicit_target_ticker_against_doc_tic
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(sharing_mod.is_dalton_local_auth_enabled, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            sharing_mod.get_dalton_allowed_emails,
-            return_value=frozenset({"alice@team.com", "bob@team.com"}),
-        ),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(sharing_mod.is_invite_pm, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,

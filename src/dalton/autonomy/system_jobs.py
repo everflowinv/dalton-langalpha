@@ -1849,7 +1849,7 @@ async def rollback_data_task_config(
 
     pm_user_id = await get_primary_admin_user_id()
     if not pm_user_id:
-        raise RuntimeError("未配置首位管理员 DALTON_PM_USER_IDS，无法操作数据任务")
+        raise RuntimeError("未配置主管理员，无法操作数据任务")
 
     manifest_entry = _get_data_tasks_manifest_map()[target]
     now_iso = datetime.now(UTC).isoformat()
@@ -2770,7 +2770,7 @@ async def toggle_system_job(
 
         pm_user_id = await get_primary_admin_user_id()
         if not pm_user_id:
-            raise RuntimeError("未配置首位管理员 DALTON_PM_USER_IDS，无法操作数据任务")
+            raise RuntimeError("未配置主管理员，无法操作数据任务")
         manifest_entry = _get_data_tasks_manifest_map()[target]
         now_iso = datetime.now(UTC).isoformat()
         route_key = f"data:{target}"
@@ -3274,7 +3274,7 @@ async def run_system_job_now(
 
         primary_admin = await get_primary_admin_user_id()
         if not primary_admin:
-            raise RuntimeError("未配置首位管理员 DALTON_PM_USER_IDS，无法操作数据任务")
+            raise RuntimeError("未配置主管理员，无法操作数据任务")
         manifest_entry = _get_data_tasks_manifest_map()[target]
         now_utc = datetime.now(UTC)
 

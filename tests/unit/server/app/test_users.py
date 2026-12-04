@@ -2120,7 +2120,16 @@ async def test_dalton_preferences_allows_non_data_route_edits_and_auto_prunes_da
             "automation:a-1": ["feishu:user:ou_kept"],
         },
     }
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "test-user-123")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"test-user-123": "admin"},
+        holder_user_id="test-user-123",
+        patch_members_db=False,
+    )
     audit_mock = create_autospec(
         system_jobs_mod.record_auto_pruned_data_task_routes, return_value=None
     )
@@ -2213,7 +2222,16 @@ async def test_delete_preferences_preserves_data_task_routes_for_primary_admin_o
     import src.server.app.users as users_mod
     import src.server.database.user as user_db_mod
 
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "test-user-123")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"test-user-123": "admin"},
+        holder_user_id="test-user-123",
+        patch_members_db=False,
+    )
     audit_mock = create_autospec(
         system_jobs_mod.record_auto_pruned_data_task_routes, return_value=None
     )
@@ -2252,8 +2270,14 @@ async def test_delete_preferences_preserves_data_task_routes_for_primary_admin_o
     upsert_mock.assert_not_awaited()
     audit_mock.assert_not_awaited()
 
-    # Non-primary-admin user calls the exact same reset function without preserve_dalton_notify
+    # DALTON-HOOK(data-jobs): switch primary admin in DB to another user so caller is non-primary-admin
     monkeypatch.setenv("DALTON_PM_USER_IDS", "other-primary-admin")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"other-primary-admin": "admin", "test-user-123": "internal"},
+        holder_user_id="other-primary-admin",
+        patch_members_db=False,
+    )
     upsert_mock.reset_mock()
     delete_mock.reset_mock()
     with (

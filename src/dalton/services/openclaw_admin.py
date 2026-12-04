@@ -259,7 +259,7 @@ async def probe_health(user_id: str | None = None) -> dict[str, Any]:
     broker.
     """
     from src.dalton.access_tiers import is_admin_user
-    from src.dalton.settings import is_dalton_local_auth_enabled
+    from src.dalton.settings import is_dalton_auth_enabled
 
     git_sha, git_dirty = get_startup_git_info()
     caller_is_pm = bool(
@@ -274,7 +274,7 @@ async def probe_health(user_id: str | None = None) -> dict[str, Any]:
         "deployment": _DEPLOYMENT_MODE,
         "pm_user_ids_source": (
             "dalton_user_roles"
-            if is_dalton_local_auth_enabled()
+            if is_dalton_auth_enabled()
             else get_pm_user_ids_source()
         ),
     }

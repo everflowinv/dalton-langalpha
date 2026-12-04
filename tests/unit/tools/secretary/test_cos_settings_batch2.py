@@ -1155,6 +1155,12 @@ async def test_real_langgraph_approve_two_phase_dedup_matches_expected_workspace
             if "SELECT dir_name FROM workspaces" in text:
                 self._rows = []
                 return
+            if "FROM dalton_user_roles" in text:
+                known_uids = {USER_ID, "user-b2", "user-colleague-1"} | {
+                    str(r.get("user_id")) for r in live_workspaces if r.get("user_id")
+                }
+                self._rows = [{"user_id": u} for u in sorted(known_uids)]
+                return
             if "FROM dalton_members" in text:
                 self._rows = [{"email": "alice@team.com"}, {"email": "bob@team.com"}]
                 return
@@ -1280,12 +1286,6 @@ async def test_real_langgraph_approve_two_phase_dedup_matches_expected_workspace
     monkeypatch.setattr(dedup_mod, "is_dalton_supabase_auth_enabled", lambda: True)
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(dedup_mod.sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        dedup_mod.sharing_mod,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@team.com", "bob@team.com"}),
-    )
-    monkeypatch.setattr(dedup_mod.sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(dedup_mod.sharing_mod, "is_company_system_user", lambda _u: False)
     monkeypatch.setattr(
         dedup_mod,
@@ -1611,6 +1611,12 @@ async def test_in_lock_deterministic_recheck_uses_single_conn_no_llm_and_catches
 
         async def execute(self, sql: str, params: Any = None) -> None:
             text = " ".join(sql.split())
+            if "FROM dalton_user_roles" in text:
+                known_uids = {USER_ID, "user-colleague-1"} | {
+                    str(r.get("user_id")) for r in team_workspaces if r.get("user_id")
+                }
+                self._rows = [{"user_id": u} for u in sorted(known_uids)]
+                return
             if "FROM dalton_members" in text:
                 raise AssertionError(
                     "Phase 2 must not query dalton_members (it contains invited external members)"
@@ -1678,12 +1684,6 @@ async def test_in_lock_deterministic_recheck_uses_single_conn_no_llm_and_catches
     monkeypatch.setattr(dedup_mod, "dalton_complete", _forbid_llm)
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@team.com", "bob@team.com"}),
-    )
-    monkeypatch.setattr(sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(sharing_mod, "is_company_system_user", lambda _u: False)
 
     # (a) Colleague added '0700.HK' between Phase 1 and Phase 2 -> refused on single conn.
@@ -1874,6 +1874,12 @@ async def test_in_lock_recheck_catches_colleague_workspace_with_registered_unit_
                     }
                 ]
                 return
+            if "FROM dalton_user_roles" in text:
+                known_uids = {USER_ID, "user-colleague-1"} | {
+                    str(r.get("user_id")) for r in team_workspaces if r.get("user_id")
+                }
+                self._rows = [{"user_id": u} for u in sorted(known_uids)]
+                return
             if "FROM workspaces w" in text:
                 self._rows = [dict(r) for r in team_workspaces]
                 return
@@ -1944,12 +1950,6 @@ async def test_in_lock_recheck_catches_colleague_workspace_with_registered_unit_
     monkeypatch.setattr(ws_db, "lock_user_writes", _noop_lock)
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@team.com", "bob@team.com"}),
-    )
-    monkeypatch.setattr(sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(sharing_mod, "is_company_system_user", lambda _u: False)
     monkeypatch.setattr(
         "src.dalton.coverage.dedup.recheck_company_workspace_before_create",
@@ -2031,12 +2031,23 @@ async def test_invited_external_member_with_0700hk_yields_consistent_result_acro
 
         async def execute(self, sql: str, params: Any = None) -> None:
             text = " ".join(sql.split())
+            if "FROM dalton_user_roles" in text:
+                self._rows = [{"user_id": u} for u in sorted(internal_uids)]
+                return
             if "FROM dalton_members" in text:
                 raise AssertionError(
                     "Neither Phase 1 nor Phase 2 should query dalton_members for internal classification"
                 )
             if "FROM workspaces w" in text:
-                self._rows = [dict(external_ws_row)]
+                if "ANY(%(internal_user_ids)s" in text and isinstance(params, dict):
+                    allowed_ids = set(params.get("internal_user_ids") or [])
+                    self._rows = (
+                        [dict(external_ws_row)]
+                        if external_ws_row["user_id"] in allowed_ids
+                        else []
+                    )
+                else:
+                    self._rows = [dict(external_ws_row)]
                 return
             if "FROM workspaces" in text and isinstance(params, dict) and "user_id" in params:
                 self._rows = []
@@ -2061,7 +2072,7 @@ async def test_invited_external_member_with_0700hk_yields_consistent_result_acro
     async def _use_conn(c=None):
         yield c or _ConsistentConn()
 
-    allowed = {"alice@team.com"}
+    internal_uids = {USER_ID}
     monkeypatch.setattr(dedup_mod, "get_db_connection", _use_conn)
     monkeypatch.setattr(dedup_mod, "is_coverage_units_enabled", lambda: True)
     monkeypatch.setattr(dedup_mod, "is_dalton_supabase_auth_enabled", lambda: True)
@@ -2073,13 +2084,17 @@ async def test_invited_external_member_with_0700hk_yields_consistent_result_acro
             side_effect=lambda *_a, **_kw: _async_val("internal"),
         ),
     )
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        sharing_mod, "get_dalton_allowed_emails", lambda: frozenset(allowed)
-    )
-    monkeypatch.setattr(sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(sharing_mod, "is_company_system_user", lambda _u: False)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={USER_ID: "internal"},
+        patch_members_db=False,
+    )
     monkeypatch.setattr(
         dedup_mod,
         "resolve_assist_model",
@@ -2114,8 +2129,13 @@ async def test_invited_external_member_with_0700hk_yields_consistent_result_acro
         )
     assert phase2 is True
 
-    # Control: when that email IS an internal allowlisted colleague, BOTH phases reject.
-    allowed.add("ext@guest.com")
+    # Control: when that user IS an internal colleague in dalton_user_roles, BOTH phases reject.
+    internal_uids.add("user-external-invited")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={USER_ID: "internal", "user-external-invited": "internal"},
+        patch_members_db=False,
+    )
     phase1_internal = await recheck_company_workspace_before_create(
         USER_ID, "700.HK", channel="cos"
     )
@@ -2619,6 +2639,9 @@ async def test_own_00700_workspace_listed_on_card_and_approved_700hk_creates_wit
             if "FROM computers" in text:
                 self._rows = [dict(healthy_computer)]
                 return
+            if "FROM dalton_user_roles" in text:
+                self._rows = [{"user_id": USER_ID}]
+                return
             if "SELECT dir_name FROM workspaces" in text:
                 self._rows = [{"dir_name": "00700"}]
                 return
@@ -2735,12 +2758,6 @@ async def test_own_00700_workspace_listed_on_card_and_approved_700hk_creates_wit
     monkeypatch.setattr(dedup_mod, "is_dalton_supabase_auth_enabled", lambda: True)
     monkeypatch.setattr("src.dalton.settings.is_dalton_local_auth_enabled", lambda: False)
     monkeypatch.setattr(sharing_mod, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@team.com"}),
-    )
-    monkeypatch.setattr(sharing_mod, "is_invite_pm", lambda _u: False)
     monkeypatch.setattr(sharing_mod, "is_company_system_user", lambda _u: False)
     monkeypatch.setattr(
         dedup_mod,

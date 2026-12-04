@@ -97,6 +97,18 @@ def _install_real_access_chain(
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "0")
     monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={
+            PM_USER_ID: "admin",
+            COLLEAGUE_USER_ID: "internal",
+            ANOTHER_PM_USER_ID: "admin",
+            OTHER_COLLEAGUE_USER_ID: "internal",
+        },
+        holder_user_id=PM_USER_ID,
+    )
 
     async def _get_user(uid: str) -> dict[str, Any] | None:
         return USERS_BY_ID.get(uid)

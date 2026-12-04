@@ -248,11 +248,14 @@ async def test_missing_token_is_unavailable_and_does_not_call_http(
         calls["n"] += 1
         return httpx.Response(200, json=_sample())
 
+    import src.dalton.access_tiers as access_tiers_mod
+
     token_lookup = create_autospec(valid_token, return_value=None)
     monkeypatch.setattr("src.server.services.oauth_health.valid_token", token_lookup)
     monkeypatch.setattr(
-        "src.dalton.settings.get_configured_pm_user_ids",
-        lambda: ["pm-admin"],
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-admin"),
     )
     cache = _Cache()
     cache.install(monkeypatch)
@@ -274,10 +277,14 @@ async def test_reauth_and_missing_admin_are_unavailable(
     async def _reauth(user_id: str, provider: str) -> None:
         raise OAuthReauthRequired(provider, "needs_reauth")
 
+    import src.dalton.access_tiers as access_tiers_mod
+
+    orig_primary = access_tiers_mod.get_primary_admin_user_id
     monkeypatch.setattr("src.server.services.oauth_health.valid_token", _reauth)
     monkeypatch.setattr(
-        "src.dalton.settings.get_configured_pm_user_ids",
-        lambda: ["pm-admin"],
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(orig_primary, return_value="pm-admin"),
     )
     cache = _Cache()
     cache.install(monkeypatch)
@@ -289,7 +296,11 @@ async def test_reauth_and_missing_admin_are_unavailable(
 
     lookup = create_autospec(valid_token)
     monkeypatch.setattr("src.server.services.oauth_health.valid_token", lookup)
-    monkeypatch.setattr("src.dalton.settings.get_configured_pm_user_ids", lambda: [])
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(orig_primary, return_value=None),
+    )
     content, artifact = await tool.coroutine(query="NVDA again")
     assert content == "X 搜索暂不可用"
     lookup.assert_not_called()
@@ -323,11 +334,14 @@ async def test_cache_hit_does_not_request_or_load_a_token(
     class _Held:
         access_token = TOKEN
 
+    import src.dalton.access_tiers as access_tiers_mod
+
     lookup = create_autospec(valid_token, return_value=_Held())
     monkeypatch.setattr("src.server.services.oauth_health.valid_token", lookup)
     monkeypatch.setattr(
-        "src.dalton.settings.get_configured_pm_user_ids",
-        lambda: ["pm-admin"],
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-admin"),
     )
     cache = _Cache()
     cache.install(monkeypatch)

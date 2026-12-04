@@ -27,7 +27,7 @@ from src.dalton.database.coverage_units import (
     is_coverage_multiuser_auth_enabled,
     load_active_units_by_workspace,
 )
-from src.dalton.invites import is_invite_pm
+from src.dalton.invites import is_invite_pm as _default_is_invite_pm
 from src.dalton.settings import (
     is_dalton_local_auth_enabled,
     is_dalton_supabase_auth_enabled as _default_is_dalton_supabase_auth_enabled,
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 # Preserved as a module attribute so Everflow unit tests that monkeypatch
 # `units_view.is_dalton_supabase_auth_enabled` continue to work unchanged.
 is_dalton_supabase_auth_enabled = _default_is_dalton_supabase_auth_enabled
+is_invite_pm = _default_is_invite_pm
 
 
 def _is_multiuser_auth_enabled() -> bool:
@@ -52,15 +53,15 @@ async def _is_coverage_pm(user_id: str | None, *, conn: Any = None) -> bool:
     """Return True when ``user_id`` is a coverage admin for the active auth mode."""
     if user_id is None:
         return False
-    if is_dalton_local_auth_enabled():
-        from src.dalton.access_tiers import is_admin_user
+    if is_invite_pm is not _default_is_invite_pm:
+        return bool(is_invite_pm(user_id))
+    from src.dalton.access_tiers import is_admin_user
 
-        return (
-            await is_admin_user(user_id, conn=conn)
-            if conn is not None
-            else await is_admin_user(user_id)
-        )
-    return is_invite_pm(user_id)
+    return (
+        await is_admin_user(user_id, conn=conn)
+        if conn is not None
+        else await is_admin_user(user_id)
+    )
 
 
 @asynccontextmanager

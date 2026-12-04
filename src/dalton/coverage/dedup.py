@@ -539,28 +539,19 @@ def _is_excluded_workspace(
 
 
 async def _resolve_caller_tier(uid: str) -> str:
-    """Resolve caller tier strictly so roster/DB lookup failures raise instead of masquerading as 'external'."""
+    """Resolve caller tier strictly from PostgreSQL so DB failures raise instead of masquerading as 'external'."""
     if get_user_tier is not _REAL_GET_USER_TIER:
         return await get_user_tier(uid)
+    from src.dalton.auth.roles import get_user_role
     from src.dalton.company_identity import is_company_system_user
-    from src.dalton.invites import is_invite_pm
-    from src.dalton.settings import get_dalton_allowed_emails, is_dalton_local_auth_enabled
-    from src.server.database.user import get_user as get_user_row
+    from src.dalton.settings import is_dalton_single_user_oss_mode
 
     if is_company_system_user(uid):
         return "company"
-    if is_dalton_local_auth_enabled():
-        from src.dalton.auth.roles import get_user_role
-
-        role = await get_user_role(uid)
-        return role if role in ("admin", "internal", "external") else "external"
-    if is_invite_pm(uid):
+    if is_dalton_single_user_oss_mode():
         return "admin"
-    user = await get_user_row(uid)
-    email = str((user or {}).get("email") or "").strip().lower()
-    if email and email in get_dalton_allowed_emails():
-        return "internal"
-    return "external"
+    role = await get_user_role(uid)
+    return role if role in ("admin", "internal", "external") else "external"
 
 
 async def _check_workspace_readable(

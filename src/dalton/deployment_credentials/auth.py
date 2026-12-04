@@ -25,8 +25,8 @@ from src.config.settings import LOCAL_DEV_USER_ID
 from src.dalton.auth import verify_dalton_bearer
 from src.dalton.auth.dispatch import dispatch_oss_user_id
 from src.dalton.company_identity import is_company_system_user
-from src.dalton.credentials import require_catalog_admin_async
-from src.dalton.settings import get_configured_pm_user_ids, get_dalton_auth_mode
+from src.dalton.credentials import is_catalog_admin_async, require_catalog_admin_async
+from src.dalton.settings import get_dalton_auth_mode
 from src.server.auth import oauth_resource, pats
 from src.server.database.shared_workspaces import is_holder
 from src.server.services import cli_tokens
@@ -119,7 +119,7 @@ async def require_deployment_admin_session(
                 "Interactive web session authentication is required.",
             )
         note_caller(request, user_id, "session")
-        if user_id not in set(get_configured_pm_user_ids()):
+        if not await is_catalog_admin_async(user_id):
             raise _forbid(
                 "admin_required",
                 "Administrator privileges are required.",

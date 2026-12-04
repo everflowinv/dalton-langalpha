@@ -370,6 +370,11 @@ class UserResponse(UserBase):
     has_oauth_token: bool = Field(
         default=False, description="Whether user has at least one OAuth token connected"
     )
+    # DALTON-HOOK(team-credentials): set True when cold-start team holder lookup is temporarily unavailable
+    credential_status_unavailable: bool = Field(
+        default=False,
+        description="Whether team credential status could not be confirmed temporarily",
+    )
     access_tier: int = Field(
         default=-1, description="Platform access tier. -1 = no access, 0+ = tier level."
     )

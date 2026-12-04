@@ -888,18 +888,25 @@ async def _call_with_optional_conn(
 
 
 async def _resolve_live_tier_in_cur(cur: Any, user_id: str) -> str:
-    """Resolve user tier inside an active transaction cursor (`FOR SHARE` on `dalton_user_roles` in `local` mode)."""
+    """Resolve user tier inside an active transaction cursor (``FOR SHARE`` on ``dalton_user_roles``)."""
     from collections.abc import Mapping
 
+    from src.dalton import access_tiers as _access_tiers_mod
     from src.dalton.monitors import permissions as monitor_perms
-    from src.dalton.settings import is_dalton_local_auth_enabled
+    from src.dalton.settings import is_dalton_auth_enabled, is_dalton_single_user_oss_mode
 
     uid = str(user_id or "").strip()
     if not uid:
         return "external"
     if is_company_system_user(uid):
         return "company"
-    if is_dalton_local_auth_enabled():
+    if monitor_perms.get_user_tier is not _access_tiers_mod.get_user_tier:
+        return await _call_with_optional_conn(
+            monitor_perms.get_user_tier, uid, conn=getattr(cur, "connection", None)
+        )
+    if is_dalton_single_user_oss_mode():
+        return "admin"
+    if is_dalton_auth_enabled():
         await cur.execute(
             "SELECT tier FROM dalton_user_roles WHERE user_id = %s FOR SHARE",
             (uid,),

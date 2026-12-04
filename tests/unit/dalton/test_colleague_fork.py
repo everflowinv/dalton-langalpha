@@ -595,9 +595,11 @@ async def test_colleague_fork_succeeds_with_single_connection_pool(
             norm = " ".join(sql.lower().split())
             if "from conversation_threads" in norm and "join workspaces" in norm:
                 self._one = dict(source_meta)
+            elif "from dalton_user_roles" in norm:
+                self._one = {"tier": "internal"}
             elif "from users" in norm:
                 uid = str(params[-1]) if params else ""
-                self._one = dict(users_by_id[uid]) if uid in users_by_id else None
+                self._one = {**users_by_id[uid], "tier": "internal"} if uid in users_by_id else None
             elif "from workspaces" in norm:
                 self._one = dict(workspace_row)
             elif "from dalton_workspace_sharing" in norm:

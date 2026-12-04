@@ -26,6 +26,19 @@ from src.server.services.llm.provider_models import service as pm_service
 from src.server.services.llm.provider_models import wire as pm_wire
 
 
+@pytest.fixture(autouse=True)
+def _wire_primary_admin_holder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-holder-1": "admin", "pm-2": "admin"},
+        holder_user_id="pm-holder-1",
+        patch_members_db=False,
+    )
+
+
 def test_t87_manifest_entry_and_bridge_acceptance(tmp_path: Path) -> None:
     manifest = load_data_task_manifest()
     by_code = manifest.by_task_code()

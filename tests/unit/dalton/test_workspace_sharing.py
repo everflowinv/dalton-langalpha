@@ -89,6 +89,24 @@ def _enable_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", TEAM_EMAILS)
     monkeypatch.setenv("DALTON_PM_USER_IDS", "u-pm")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id=USERS_BY_ID,
+        roles_by_id={
+            "u-pm": "admin",
+            "u-richard": "internal",
+            "u-chao": "internal",
+        },
+        holder_user_id="u-pm",
+        pending_emails={
+            "richard.lu@dalton.test",
+            "chao.yu@dalton.test",
+            "rex.yuan@dalton.test",
+            "mark.xie@dalton.test",
+        },
+    )
 
     async def _fake_get_user(uid: str) -> dict[str, Any] | None:
         return USERS_BY_ID.get(uid)

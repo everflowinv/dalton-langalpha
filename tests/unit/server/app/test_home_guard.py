@@ -96,6 +96,14 @@ async def test_owned_workspace_on_computer_respects_dalton_sharing_need(monkeypa
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setattr(app_settings, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "owner@dalton.test,peer@dalton.test")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"u-owner": "internal", "u-peer": "internal"},
+        pending_emails={"owner@dalton.test", "peer@dalton.test"},
+        holder_user_id="u-owner",
+    )
     monkeypatch.setattr(
         user_db,
         "get_user",

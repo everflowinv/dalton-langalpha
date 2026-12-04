@@ -421,9 +421,15 @@ async def test_company_agent_and_task_row_script_use_saved_task_config_not_owner
             )
             yield cur
 
+    from unittest.mock import create_autospec
+    import src.dalton.access_tiers as access_tiers_mod
+
     monkeypatch.setattr(data_scheduler, "check_scheduler_lock", AsyncMock())
-    monkeypatch.setattr(data_scheduler, "is_dalton_local_auth_enabled", lambda: False)
-    monkeypatch.setattr(data_scheduler, "get_configured_pm_user_ids", lambda: ["pm-1"])
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "get_primary_admin_user_id",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="pm-1"),
+    )
 
     dispatched_targets: list[str] = []
 

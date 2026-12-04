@@ -1425,7 +1425,16 @@ async def test_authorize_failure_notify_and_skip_discord_group_binding(
         enabled = True
 
     monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch3")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-batch3": "admin"},
+        holder_user_id="pm-batch3",
+        patch_members_db=False,
+    )
     monkeypatch.delenv("DALTON_DISCORD_BOT_TOKEN", raising=False)
 
     no_report = create_autospec(dtn_db._authorize_saved_report_in_tx, return_value=None)
@@ -2078,7 +2087,16 @@ async def test_discord_channel_target_must_be_guild_text(
         enabled = True
 
     monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch3")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-batch3": "admin"},
+        holder_user_id="pm-batch3",
+        patch_members_db=False,
+    )
     monkeypatch.delenv("DALTON_DISCORD_BOT_TOKEN", raising=False)
     unchecked, unchecked_message = await dtn_db.verify_discord_channel_is_guild_text("1481256083589697566")
     assert unchecked is True

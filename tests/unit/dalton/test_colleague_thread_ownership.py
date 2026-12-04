@@ -102,6 +102,14 @@ def _setup_internal_team(
         "is_team_member",
         create_autospec(_ORIG_IS_TEAM_MEMBER, side_effect=_fake_is_team_member),
     )
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={uid: "internal" for uid in USERS_BY_ID},
+        member_emails={"alice@dalton.test", "bob@dalton.test", "carol@dalton.test"},
+        holder_user_id="u-alice",
+    )
 
     cos_map = cos_sharing_by_owner or {}
 

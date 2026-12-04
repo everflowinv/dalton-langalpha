@@ -40,10 +40,29 @@ async def list_local_role_member_emails(*, conn: Any = None) -> set[str]:
         async with c.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
-                SELECT u.email
+                SELECT LOWER(BTRIM(u.email)) AS email
                 FROM dalton_user_roles r
                 JOIN users u ON u.user_id = r.user_id
-                WHERE u.email IS NOT NULL AND u.email <> ''
+                WHERE u.email IS NOT NULL AND BTRIM(u.email) <> ''
+                """
+            )
+            rows = await cur.fetchall()
+            return {
+                str(r["email"]).strip().lower()
+                for r in rows
+                if r and r.get("email") and str(r["email"]).strip()
+            }
+
+
+async def list_roster_pending_emails(*, conn: Any = None) -> set[str]:
+    """Return lowercase emails staged in ``dalton_roster_pending`` awaiting first login."""
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT LOWER(BTRIM(email_norm)) AS email
+                FROM dalton_roster_pending
+                WHERE email_norm IS NOT NULL AND BTRIM(email_norm) <> ''
                 """
             )
             rows = await cur.fetchall()
@@ -59,7 +78,7 @@ async def get_member_by_email(
     *,
     conn: Any = None,
 ) -> dict[str, Any] | None:
-    """Return the ``dalton_members`` row for ``email`` (case-insensitive via lowercase PK)."""
+    """Return the ``dalton_members`` row for ``email`` via ``LOWER(BTRIM(...))``."""
     normalized = str(email or "").strip().lower()
     if not normalized:
         return None
@@ -69,7 +88,8 @@ async def get_member_by_email(
                 """
                 SELECT email, username, source, invited_by_user_id, created_at
                 FROM dalton_members
-                WHERE email = %s
+                WHERE LOWER(BTRIM(email)) = LOWER(BTRIM(%s))
+                LIMIT 1
                 """,
                 (normalized,),
             )

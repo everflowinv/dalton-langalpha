@@ -24,8 +24,17 @@ NON_PM_USER_ID = "22222222-2222-4222-8222-222222222222"
 
 @pytest.fixture(autouse=True)
 def _pm_roster(monkeypatch: pytest.MonkeyPatch):
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
     settings_mod.get_dalton_config.cache_clear()
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={PM_USER_ID: "admin", NON_PM_USER_ID: "internal"},
+        holder_user_id=PM_USER_ID,
+        patch_members_db=False,
+    )
     yield
     settings_mod.get_dalton_config.cache_clear()
 

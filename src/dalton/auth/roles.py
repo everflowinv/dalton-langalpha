@@ -63,6 +63,116 @@ def _invalidate_credentials_cache() -> None:
         pass
 
 
+def _invalidate_role_caches(user_id: str | None = None) -> None:
+    _invalidate_credentials_cache()
+    try:
+        from src.dalton.access_tiers import invalidate_role_cache
+
+        invalidate_role_cache(user_id)
+    except Exception:
+        pass
+    try:
+        from src.dalton.invites import invalidate_team_members_cache
+
+        invalidate_team_members_cache()
+    except Exception:
+        pass
+
+
+async def _notify_roles_changed(user_id: str | None = None, *, publish: bool = True) -> None:
+    _invalidate_role_caches(user_id)
+    if not publish:
+        return
+    try:
+        from src.dalton.access_tiers import publish_user_roles_changed
+
+        await publish_user_roles_changed(user_id)
+    except Exception:
+        pass
+
+
+async def get_owner_tier_row(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> tuple[RoleTier | None, str, bool]:
+    """Single-query ``users LEFT JOIN dalton_user_roles`` lookup for owner classification.
+
+    Returns ``(role_tier_or_none, normalized_email, user_row_exists)``.
+    Database exceptions propagate to callers so they can fail closed to ``'unknown'``.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return None, "", False
+    sql = """
+        SELECT
+            u.user_id,
+            LOWER(BTRIM(COALESCE(u.email, ''))) AS email,
+            r.tier
+        FROM users u
+        LEFT JOIN dalton_user_roles r ON r.user_id = u.user_id
+        WHERE u.user_id = %s
+    """
+    if conn is not None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql, (uid,))
+            row = await cur.fetchone()
+    else:
+        async with get_db_connection() as db_conn:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(sql, (uid,))
+                row = await cur.fetchone()
+    if not isinstance(row, Mapping):
+        return None, "", False
+    raw_tier = row.get("tier")
+    tier = raw_tier.strip().lower() if isinstance(raw_tier, str) else ""
+    valid_tier: RoleTier | None = tier if tier in VALID_ROLE_TIERS else None  # type: ignore[assignment]
+    norm_email = str(row.get("email") or "").strip().lower()
+    return valid_tier, norm_email, True
+
+
+async def get_owner_tier_rows_batch(
+    user_ids: Iterable[str],
+    *,
+    conn: Any = None,
+) -> dict[str, tuple[RoleTier | None, str]]:
+    """Batch ``users LEFT JOIN dalton_user_roles`` lookup for owner classification."""
+    cleaned = sorted({str(u or "").strip() for u in user_ids if str(u or "").strip()})
+    if not cleaned:
+        return {}
+    sql = """
+        SELECT
+            u.user_id,
+            LOWER(BTRIM(COALESCE(u.email, ''))) AS email,
+            r.tier
+        FROM users u
+        LEFT JOIN dalton_user_roles r ON r.user_id = u.user_id
+        WHERE u.user_id = ANY(%s::text[])
+    """
+    if conn is not None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql, (cleaned,))
+            rows = await cur.fetchall()
+    else:
+        async with get_db_connection() as db_conn:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(sql, (cleaned,))
+                rows = await cur.fetchall()
+    out: dict[str, tuple[RoleTier | None, str]] = {}
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        uid = str(row.get("user_id") or "").strip()
+        if not uid:
+            continue
+        raw_tier = row.get("tier")
+        tier = raw_tier.strip().lower() if isinstance(raw_tier, str) else ""
+        valid_tier: RoleTier | None = tier if tier in VALID_ROLE_TIERS else None  # type: ignore[assignment]
+        norm_email = str(row.get("email") or "").strip().lower()
+        out[uid] = (valid_tier, norm_email)
+    return out
+
+
 async def get_user_role(user_id: str, *, conn: Any = None) -> RoleTier | None:
     """Return the ``tier`` for ``user_id`` from ``dalton_user_roles``, or ``None``."""
     uid = str(user_id or "").strip()
@@ -204,11 +314,12 @@ async def set_user_role(
 
     if conn is not None:
         result = await _run(conn)
+        await _notify_roles_changed(uid, publish=False)
     else:
         async with get_db_connection() as db_conn:
             async with db_conn.transaction():
                 result = await _run(db_conn)
-    _invalidate_credentials_cache()
+        await _notify_roles_changed(uid, publish=True)
     return result
 
 
@@ -264,12 +375,14 @@ async def delete_user_role(user_id: str, *, conn: Any = None) -> bool:
 
     if conn is not None:
         removed = await _run(conn)
+        if removed:
+            await _notify_roles_changed(uid, publish=False)
     else:
         async with get_db_connection() as db_conn:
             async with db_conn.transaction():
                 removed = await _run(db_conn)
-    if removed:
-        _invalidate_credentials_cache()
+        if removed:
+            await _notify_roles_changed(uid, publish=True)
     return removed
 
 
@@ -323,11 +436,12 @@ async def set_credential_holder_id(
 
     if conn is not None:
         result = await _run(conn)
+        await _notify_roles_changed(None, publish=False)
     else:
         async with get_db_connection() as db_conn:
             async with db_conn.transaction():
                 result = await _run(db_conn)
-    _invalidate_credentials_cache()
+        await _notify_roles_changed(None, publish=True)
     return result
 
 
@@ -695,9 +809,9 @@ async def seed_user_role_on_first_login(
                     new_tier=chosen_tier,
                     conn=db_conn,
                 )
-            if pending_source == "pending_pm" and chosen_tier == "admin":
+            if pending_source == "pending_pm" and chosen_tier == "admin" and not holder_sealed:
                 pm_ids = get_configured_pm_user_ids()
-                if pm_ids and pm_ids[0] == uid and not holder_sealed:
+                if pm_ids and pm_ids[0] == uid:
                     await cur.execute(
                         """
                         INSERT INTO dalton_credential_holder (
@@ -711,7 +825,7 @@ async def seed_user_role_on_first_login(
                         """,
                         (uid,),
                     )
-                    if seal_holder:
+                    if seal_holder or roles_sealed:
                         await cur.execute(
                             """
                             UPDATE dalton_roster_import_state
@@ -722,10 +836,16 @@ async def seed_user_role_on_first_login(
         return chosen_tier
 
     if conn is not None:
-        return await _run(conn)
+        seeded = await _run(conn)
+        if seeded is not None:
+            await _notify_roles_changed(uid, publish=False)
+        return seeded
     async with get_db_connection() as db_conn:
         async with db_conn.transaction():
-            return await _run(db_conn)
+            seeded = await _run(db_conn)
+    if seeded is not None:
+        await _notify_roles_changed(uid, publish=True)
+    return seeded
 
 
 async def maybe_seed_user_role_on_login(

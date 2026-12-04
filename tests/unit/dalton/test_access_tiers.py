@@ -12,7 +12,6 @@ import pytest
 import src.dalton.settings as settings_mod
 from src.config import settings as app_settings
 from src.dalton.access_tiers import get_user_tier
-from src.server.database import user as user_db
 
 PM_USER_ID = "11111111-1111-4111-8111-111111111111"
 INTERNAL_USER_ID = "22222222-2222-4222-8222-222222222222"
@@ -34,38 +33,32 @@ def _roster(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_admin_tier_from_pm_list_without_user_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    # No users-table row at all: PM-list membership alone decides admin.
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(user_db.get_user, return_value=None),
-    )
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(monkeypatch, roles_by_id={PM_USER_ID: "admin"})
     assert await get_user_tier(PM_USER_ID) == "admin"
 
 
 @pytest.mark.asyncio
 async def test_internal_tier_for_allowed_email(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(
-            user_db.get_user,
-            return_value={"user_id": INTERNAL_USER_ID, "email": "Internal@Example.com"},
-        ),
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id={INTERNAL_USER_ID: {"user_id": INTERNAL_USER_ID, "email": "Internal@Example.com"}},
+        roles_by_id={INTERNAL_USER_ID: "internal"},
     )
     assert await get_user_tier(INTERNAL_USER_ID) == "internal"
 
 
 @pytest.mark.asyncio
 async def test_external_tier_for_everyone_else(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Invite-signup synthetic domain is not in DALTON_ALLOWED_EMAILS -> external.
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(
-            user_db.get_user,
-            return_value={"user_id": EXTERNAL_USER_ID, "email": "alice01@team.dalton.local"},
-        ),
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    wire_db_roster_doubles(
+        monkeypatch,
+        users_by_id={EXTERNAL_USER_ID: {"user_id": EXTERNAL_USER_ID, "email": "alice01@team.dalton.local"}},
+        roles_by_id={},
     )
     assert await get_user_tier(EXTERNAL_USER_ID) == "external"
     assert await get_user_tier("") == "external"
@@ -74,52 +67,39 @@ async def test_external_tier_for_everyone_else(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 async def test_lookup_failure_fails_closed_to_external(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.dalton.auth import roles as roles_mod
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
+
     monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(user_db.get_user, side_effect=RuntimeError("db down")),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=RuntimeError("db down")),
     )
     assert await get_user_tier(EXTERNAL_USER_ID) == "external"
 
 
 @pytest.mark.asyncio
 async def test_admin_roster_failure_falls_through_not_admin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A raising PM check must not grant admin; the email check still runs (here: internal)."""
-    import src.dalton.access_tiers as access_tiers_mod
+    """A raising DB role lookup must fail closed to external (never grant admin)."""
+    from src.dalton.auth import roles as roles_mod
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
 
     monkeypatch.setattr(
-        access_tiers_mod,
-        "is_invite_pm",
-        create_autospec(access_tiers_mod.is_invite_pm, side_effect=RuntimeError("roster read failed")),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=RuntimeError("roster read failed")),
     )
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(
-            user_db.get_user,
-            return_value={"user_id": PM_USER_ID, "email": "internal@example.com"},
-        ),
-    )
-    assert await get_user_tier(PM_USER_ID) == "internal"
+    assert await get_user_tier(PM_USER_ID) == "external"
 
 
 @pytest.mark.asyncio
 async def test_allowed_emails_failure_fails_closed_to_external(monkeypatch: pytest.MonkeyPatch) -> None:
-    import src.dalton.access_tiers as access_tiers_mod
+    from src.dalton.auth import roles as roles_mod
+    from tests.unit.dalton.conftest import _ROSTER_ORIGINALS
 
     monkeypatch.setattr(
-        access_tiers_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            access_tiers_mod.get_dalton_allowed_emails, side_effect=RuntimeError("env read failed")
-        ),
-    )
-    monkeypatch.setattr(
-        user_db,
-        "get_user",
-        create_autospec(
-            user_db.get_user,
-            return_value={"user_id": INTERNAL_USER_ID, "email": "internal@example.com"},
-        ),
+        roles_mod,
+        "get_user_role",
+        create_autospec(_ROSTER_ORIGINALS["get_user_role"], side_effect=RuntimeError("db read failed")),
     )
     assert await get_user_tier(INTERNAL_USER_ID) == "external"

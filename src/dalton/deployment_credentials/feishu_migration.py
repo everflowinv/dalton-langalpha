@@ -26,7 +26,6 @@ from src.dalton.deployment_credentials.catalog import (
 )
 from src.dalton.deployment_credentials.snapshot import _validate_credential_value
 from src.dalton.deployment_credentials.store import _ADVISORY_LOCK_KEY, _secret_fingerprint
-from src.dalton.settings import get_configured_pm_user_ids, is_dalton_local_auth_enabled
 from src.server.database.encryption import encryption_configured, get_encryption_key
 
 logger = logging.getLogger(__name__)
@@ -83,26 +82,29 @@ def _resolve_primary_admin_sync(
     pm_user_ids: Sequence[str] | None = None,
     local_auth: bool | None = None,
 ) -> str | None:
-    """Resolve the primary administrator user ID using the same logic as ``access_tiers``.
+    """Resolve the primary administrator user ID using the same DB-first logic as ``access_tiers``.
 
-    Strictly matches ``get_primary_admin_user_id_strict`` / ``get_primary_admin_user_id_sync``:
-    non-local auth never falls back to ``dalton_credential_holder`` / ``dalton_user_roles``.
+    Probes ``to_regclass('public.dalton_roster_import_state')`` before reading it so
+    running ``d068`` ahead of ``d073`` on an empty database skips cleanly when unconfigured.
     """
-    if pm_user_ids is None and local_auth is None:
+    if local_auth is True:
+        return _fetch_local_primary_admin_on_sa_conn(
+            conn,
+            allow_unsealed_env_fallback=False,
+        )
+    if pm_user_ids is not None:
+        for raw_uid in pm_user_ids:
+            uid = str(raw_uid or "").strip()
+            if uid:
+                return uid
+        return None
+    if local_auth is None:
         return get_primary_admin_user_id_sync(sa_conn=conn)
 
-    is_local = is_dalton_local_auth_enabled() if local_auth is None else bool(local_auth)
-    if is_local:
-        return _fetch_local_primary_admin_on_sa_conn(conn)
-
-    configured_pms = (
-        list(pm_user_ids) if pm_user_ids is not None else list(get_configured_pm_user_ids())
+    return _fetch_local_primary_admin_on_sa_conn(
+        conn,
+        allow_unsealed_env_fallback=True,
     )
-    for raw_uid in configured_pms:
-        uid = str(raw_uid or "").strip()
-        if uid:
-            return uid
-    return None
 
 
 def _read_vault_feishu_pair_sync(

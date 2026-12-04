@@ -1829,7 +1829,7 @@ async def test_roster_three_states_allowlist_priority_and_lookup_error_503(
     """Verify check_team_member_status_live 3-state semantics in local & Supabase modes + role delete hook."""
     # Local auth mode
     orig_get_user_role = dalton_roles.get_user_role
-    monkeypatch.setattr(access_tiers, "is_dalton_local_auth_enabled", lambda: True)
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
     monkeypatch.setattr(
         dalton_roles,
         "get_user_role",
@@ -1852,13 +1852,16 @@ async def test_roster_three_states_allowlist_priority_and_lookup_error_503(
     assert await access_tiers.check_team_member_status_live("u-1") == "lookup_error"
     monkeypatch.setattr(dalton_roles, "get_user_role", orig_get_user_role)
 
-    # Supabase mode: allowlist short-circuit takes precedence over DB
+    # Supabase mode: dalton_user_roles short-circuit takes precedence over dalton_members lookup
     orig_get_user = user_db.get_user
-    monkeypatch.setattr(access_tiers, "is_dalton_local_auth_enabled", lambda: False)
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setattr(
-        access_tiers,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"alice@example.com"}),
+        dalton_roles,
+        "get_user_role",
+        create_autospec(
+            orig_get_user_role,
+            side_effect=lambda uid, **_kw: "internal" if uid == "u-alice" else None,
+        ),
     )
     monkeypatch.setattr(
         user_db,
@@ -1872,7 +1875,7 @@ async def test_roster_three_states_allowlist_priority_and_lookup_error_503(
     assert await access_tiers.check_team_member_status_live("u-alice") == "active"
     assert mock_member_err.call_count == 0
 
-    # Non-allowlist email hits DB -> error yields lookup_error (never silently removed!)
+    # No role row falls through to dalton_members -> error yields lookup_error (never silently removed!)
     monkeypatch.setattr(
         user_db,
         "get_user",

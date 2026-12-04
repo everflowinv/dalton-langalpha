@@ -94,6 +94,15 @@ async def test_scheduler_host_run_resolves_vault_sends_secrets_and_scrubs_db_log
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-01")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-admin-01": "admin"},
+        holder_user_id="pm-admin-01",
+        patch_members_db=False,
+    )
     vault_vals = {
         "GEMINI_API_KEY": "vault-gem-secret-1111",
         "INTERNAL_SERVICE_TOKEN": "vault-svc-secret-2222",
