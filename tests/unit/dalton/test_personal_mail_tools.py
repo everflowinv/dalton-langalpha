@@ -648,6 +648,47 @@ async def test_dalton_mail_feishu_scan_cap_100_and_skips_404(
 
 
 @pytest.mark.asyncio
+async def test_dalton_mail_feishu_retries_rate_limited_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Feishu throttles per-user mail reads with code 99991400; a throttled read is retried, not surfaced."""
+    _enable_mail_caps(monkeypatch, feishu=True, google=False)
+    _wire_mail_tool_common(
+        monkeypatch,
+        conns=[_sample_conn(provider="feishu")],
+        tokens_by_provider={"feishu": _sample_token(provider="feishu")},
+    )
+    f_cli = create_autospec(FeishuPersonalMailClientProtocol, instance=True)
+    f_cli.list_messages.side_effect = [{"items": ["m-1", "m-2"], "has_more": False, "page_token": None}]
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    eml = _make_raw_eml(sender="forum@research.meritco-group.com", subject="Meeting", plain_body="body")
+    calls: dict[str, int] = {}
+
+    async def _fake_get(*, access_token: str, message_id: str) -> dict[str, Any]:
+        _ = access_token
+        calls[message_id] = calls.get(message_id, 0) + 1
+        if calls[message_id] == 1:
+            raise FeishuMailAPIError("rate limited", status_code=400, code=99991400)
+        return {"message_id": message_id, "internal_date_ms": now_ms, "raw": eml}
+
+    f_cli.get_message.side_effect = _fake_get
+    monkeypatch.setattr("src.dalton.tools.mail_tools.asyncio.sleep", create_autospec(asyncio.sleep))
+    tool_obj = create_mail_tools(feishu_client=f_cli)[0]
+    cfg = {"configurable": {"user_id": "user-1", "workspace_id": str(uuid4()), "thread_id": str(uuid4()), "run_id": str(uuid4())}}
+    cmd = await tool_obj.coroutine(
+        action="search_messages",
+        provider="feishu",
+        sender="forum@research.meritco-group.com",
+        config=cfg,
+        tool_call_id="tc-feishu-rate",
+    )
+    payload = _tool_payload(cmd)
+    assert payload["ok"] is True
+    assert payload["count"] == 2
+    assert calls == {"m-1": 2, "m-2": 2}
+
+
+@pytest.mark.asyncio
 async def test_dalton_mail_google_native_search_truncates_body_keeps_post_clip_links_and_read_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

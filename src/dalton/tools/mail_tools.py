@@ -111,7 +111,10 @@ _FEISHU_PAGE_SIZE = 20
 _FEISHU_MAX_SCAN_MESSAGES = 100
 _FEISHU_SCAN_TIMEOUT_SECONDS = 30.0
 _FEISHU_CONSECUTIVE_OLDER_STOP = 3
-_FETCH_CONCURRENCY = 5
+# Feishu throttles per-user mail reads (code 99991400) well below 5 parallel calls.
+_FETCH_CONCURRENCY = 2
+_FEISHU_RATE_LIMIT_CODE = 99991400
+_FEISHU_RATE_LIMIT_RETRIES = 3
 
 _SEARCH_BODY_MAX_CHARS = 2_000
 _SEARCH_LINKS_MAX = 100
@@ -1121,20 +1124,31 @@ def create_mail_tools(
                                 rem = deadline - time.monotonic()
                                 if rem <= 0:
                                     return _TIMED_OUT
-                                try:
-                                    return await asyncio.wait_for(
-                                        f_cli.get_message(
-                                            access_token=tok.access_token,
-                                            message_id=mid,
-                                        ),
-                                        timeout=rem,
-                                    )
-                                except TimeoutError:
-                                    return _TIMED_OUT
-                                except FeishuMailAPIError as fetch_exc:
-                                    if fetch_exc.status_code == 404:
-                                        return None
-                                    raise
+                                for attempt in range(_FEISHU_RATE_LIMIT_RETRIES + 1):
+                                    rem = deadline - time.monotonic()
+                                    if rem <= 0:
+                                        return _TIMED_OUT
+                                    try:
+                                        return await asyncio.wait_for(
+                                            f_cli.get_message(
+                                                access_token=tok.access_token,
+                                                message_id=mid,
+                                            ),
+                                            timeout=rem,
+                                        )
+                                    except TimeoutError:
+                                        return _TIMED_OUT
+                                    except FeishuMailAPIError as fetch_exc:
+                                        if fetch_exc.status_code == 404:
+                                            return None
+                                        if (
+                                            getattr(fetch_exc, "code", None) == _FEISHU_RATE_LIMIT_CODE
+                                            and attempt < _FEISHU_RATE_LIMIT_RETRIES
+                                        ):
+                                            await asyncio.sleep(min(0.5 * (2**attempt), max(0.0, deadline - time.monotonic())))
+                                            continue
+                                        raise
+                                return _TIMED_OUT
 
                         while scanned_count < _FEISHU_MAX_SCAN_MESSAGES:
                             rem = deadline - time.monotonic()
