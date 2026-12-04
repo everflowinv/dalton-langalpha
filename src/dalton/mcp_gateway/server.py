@@ -206,6 +206,30 @@ def _is_origin_allowed(origin: str) -> bool:
     return cleaned in allowed
 
 
+
+def _log_rejected_oauth_token(token: str, reason: str, scope: Scope) -> None:
+    """Say why a client's OAuth token was refused; the 401 body alone never reaches us.
+
+    Logs only unverified, non-secret claims (never the token or its signature).
+    """
+    try:
+        import jwt
+
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except Exception:
+        claims = {}
+    sid = str(claims.get("sid") or "")
+    logger.warning(
+        "MCP OAuth token rejected: reason=%s client_id=%s sid=%s iat=%s exp=%s aud=%s ua=%s",
+        reason,
+        claims.get("client_id"),
+        sid[:8],
+        claims.get("iat"),
+        claims.get("exp"),
+        claims.get("aud"),
+        (_get_header(scope, b"user-agent") or "")[:80],
+    )
+
 def _new_stateless_session_manager(server: MCPServer) -> StreamableHTTPSessionManager:
     return StreamableHTTPSessionManager(
         app=server._lowlevel_server,
@@ -297,6 +321,11 @@ class McpGatewayASGIApp:
 
         token = _extract_bearer_token(scope)
         if not token:
+            if scope.get("method") == "POST":
+                logger.info(
+                    "MCP request without bearer token: ua=%s",
+                    (_get_header(scope, b"user-agent") or "")[:80],
+                )
             resp = JSONResponse(
                 status_code=401,
                 content={"error": "invalid_token", "error_description": "Missing Bearer access token"},
@@ -363,6 +392,8 @@ class McpGatewayASGIApp:
             try:
                 oauth_principal = await verify_mcp_access_token(token)
             except HTTPException as exc:
+                if exc.status_code != 503:
+                    _log_rejected_oauth_token(token, str(exc.detail), scope)
                 if exc.status_code == 503:
                     headers = dict(exc.headers or {})
                     resp = JSONResponse(
@@ -388,6 +419,7 @@ class McpGatewayASGIApp:
             # Defense-in-depth exact audience assertion.
             expected_resource = get_mcp_resource_url()
             if not expected_resource or oauth_principal.audience != expected_resource:
+                _log_rejected_oauth_token(token, "audience mismatch", scope)
                 resp = JSONResponse(
                     status_code=401,
                     content={

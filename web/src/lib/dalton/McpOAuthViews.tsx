@@ -105,6 +105,14 @@ const TIER_LABELS: Record<string, string> = {
   external: '外部账号',
 };
 
+// The app shell locks body scrolling, so the consent page scrolls itself; the
+// card's auto margin keeps it centred when short and reachable when tall.
+const CONSENT_PAGE_SCROLL_STYLE: React.CSSProperties = {
+  height: '100dvh',
+  overflowY: 'auto',
+  alignItems: 'flex-start',
+};
+
 function parseApiErrorMeta(err: unknown): { status?: number; code?: string } {
   if (!err || typeof err !== 'object') return {};
   const errObj = err as {
@@ -256,8 +264,8 @@ export function OAuthMcpConsentPage() {
 
   if (!gatewayEnabled) {
     return (
-      <div className="login-page owns-its-edge">
-        <div className="login-page__card" style={{ maxWidth: '420px', width: '100%' }}>
+      <div className="login-page owns-its-edge" style={CONSENT_PAGE_SCROLL_STYLE}>
+        <div className="login-page__card" style={{ maxWidth: '420px', width: '100%', margin: 'auto' }}>
           <div className="login-page__card-header">
             <BrandMark className="login-page__logo-icon" />
             <h1 className="login-page__title">未找到</h1>
@@ -339,8 +347,8 @@ export function OAuthMcpConsentPage() {
   const isSelfAssertedName = details?.client_name_self_asserted ?? !isCimd;
 
   return (
-    <div className="login-page owns-its-edge">
-      <div className="login-page__card" style={{ maxWidth: '500px', width: '100%' }}>
+    <div className="login-page owns-its-edge" style={CONSENT_PAGE_SCROLL_STYLE}>
+      <div className="login-page__card" style={{ maxWidth: '500px', width: '100%', margin: 'auto' }}>
         <div className="login-page__card-header">
           <BrandMark className="login-page__logo-icon" />
           <h1 className="login-page__title">{BRAND_NAME} 远程 MCP 授权</h1>
