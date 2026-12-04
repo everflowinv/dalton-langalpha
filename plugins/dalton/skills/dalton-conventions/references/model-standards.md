@@ -5,7 +5,7 @@
 所有 Dalton 财务模型（`<TICKER>-model-v<NN>.xlsx`）必须满足以下期间跨度要求：
 - **年度历史（Annual Actuals）**：至少从 **FY2018A** 起连续覆盖至最近完整财年（若公司上市较晚，则从招股书最早完整财年起）。
 - **单季历史（Quarterly Actuals）**：至少从 **2024Q1A** 起连续覆盖至最近已披露季度。
-- **年度预测（Annual Forecasts）**：向前滚动预测至少 **3 个完整财年**（如当前为 FY26，须覆盖 FY26E、FY27E、FY28E）。
+- **年度预测（Annual Forecasts）**：从第一个尚未完整披露的财年起，连续覆盖 **3 个完整预测财年**（以建模检查脚本为准）。例：最新实际季度为 2026Q3A 时，年度预测列覆盖 FY26E、FY27E、FY28E；最新完整年报为 FY26A 时，年度预测列覆盖 FY27E、FY28E、FY29E。
 - **季度预测（Quarterly Forecasts）**：向前滚动预测至少覆盖至**次年 Q4**（如当前在 2026 年内，季度预测须逐季覆盖至 2027Q4E）。
 - **单向扩展原则**：随着新财报披露，模型的历史与预测覆盖期**只能向后扩展，严禁缩短或删除早期历史列**。
 
@@ -59,7 +59,7 @@
 
 ## 6. 模型修订日志与事后对账（Model Revision & Post-Earnings Reconciliation）
 
-- **每次修改模型版本（`vNN -> vNN+1`）必须记录四项**：
+- **每次修改模型版本（`vNN -> vNN+1`）必须记录三项**：
   1. **旧值（Old Value）** vs **新值（New Value）**（含关键假设与 FY/Q 收入、利润、EPS 变化幅度）；
   2. **修改原因（Reason & Evidence）**（哪条新披露或新证据触发了修改，绝不允许"因为卖方一致预期变了所以跟着改"）；
   3. **受影响的 Thesis 支柱或 Debate 编号**（如 `P1`、`D2`）。
@@ -69,14 +69,14 @@
 
 ## 7. 四大财务镜头（Financial Lenses）标准定义
 
-在深度覆盖与模型分析中，统一使用以下四组买方财务镜头（自动化计算由 P2 的 `dalton-financial-lenses` 负责，此处定义口径）：
+在深度覆盖与模型分析中，统一使用以下四组买方财务镜头（自动化计算由 `dalton-financial-lenses` 技能负责，此处定义口径）：
 
 ### 7.1 净现金（Net Cash）双口径
 - **狭义净现金（Strict Net Cash）**：`现金及现金等价物 + 短期定期存款/短期国债 (Short-term investments / Marketable securities) − 总有息债务（短期借款 + 一年内到期长期负债 + 长期借款 + 融资租赁负债）`。
-- **广义净现金（Broad Net Cash）**：在狭义口径基础上，加上可随时变现的长期理财/非受限可出售金融资产，并扣除受限现金（Restricted Cash）及明确定性的准债务项（须逐项列明细）。计算净现金占市值比（Net Cash / Market Cap）与 Ex-Cash P/E。
+- **广义净现金（Broad Net Cash）**：在狭义口径基础上，加上可随时变现的长期理财/非受限可出售金融资产，并扣除受限现金（Restricted Cash）及明确定性的准债务项（须逐项列明细）。计算净现金相当于市值的比例（Net Cash / Market Cap）与剔除净现金市盈率（Ex-Cash P/E）。
 
 ### 7.2 隐蔽资产（Hidden Assets）
-- 识别未合并报表但具重大价值的股权投资（Equity Method / Cost Method Investments，按公允市值或最新融资估值折算）、超额土地/不动产、NOL 税务盾或亏损业务分部（SOTP 还原核心主业真实盈利）。
+- 识别未合并报表但具重大价值的股权投资（Equity Method / Cost Method Investments，按公允市值或最新融资估值折算）、超额土地/不动产、净经营亏损递延抵税（NOL 税务盾）或亏损业务分部（通过分部加总估值 SOTP 还原核心主业真实盈利）。
 
 ### 7.3 股东回报三层次（Shareholder Return R1 / R2 / R3）
 - **R1（现金分红率 Dividend Yield）**：`年度现金股息总额 / 当前市值`。
@@ -84,13 +84,13 @@
 - **R3（净股东回报率 Net Shareholder Yield，扣除 SBC 稀释）**：`(年度现金股息 + 年度股票回购总额 − 年度股份支付费用 SBC) / 当前市值`（或用期末稀释总股本 YoY 真实缩减率验证回购是否仅用于抵消员工期权稀释）。
 
 ### 7.4 盈利质量（Earnings Quality）
-- **Sloan Ratio（应计比率）**：`(Net Income − CFO − CFI) / Average Total Assets`（绝对值超过 ±10% 需警惕应计利润操纵或激进资本化）。
-- **现金流转化率（Cash Conversion）**：`CFO / Net Income` 与 `FCF / Non-GAAP Net Income`（连续多年显著低于 80% 必须追查原因）。
+- **Sloan Ratio（应计比率）**：`(Net Income − CFO − CFI) / Average Total Assets`（CFO 为经营性现金流，CFI 为投资性现金流；绝对值超过 ±10% 需警惕应计利润操纵或激进资本化）。
+- **现金流转化率（Cash Conversion）**：`CFO / Net Income` 与 `FCF / Non-GAAP Net Income`（FCF 为自由现金流；连续多年显著低于 80% 必须追查原因）。
 - **营运资金周期（CCC）**：`DSO（应收账款周转天数）+ DIO（存货周转天数）− DPO（应付账款周转天数）` 的边际变化趋势（警惕塞渠道导致的 DSO 异常拉长）。
 
 ---
 
-## 8. 期间命名、单位与市场数据口径（与 `dalton_sec` R1–R10 对齐）
+## 8. 期间命名、单位与市场数据口径（与 `dalton_sec` 对齐）
 
 - **期间键命名与财年对齐**：季度和财年标签照抄公司的报告事件名称（如 1 月底结账的公司 2 月发的财报为 `Q4 FY2026`，不按自然月推算），年度统一写 `FY2024`、`FY2025`（或 `FY24A`、`FY26E`），季度按公司财年写 `2025Q1`（正文可写 `1Q25`），非自然年结账时在表头注明财年截止月（如 `FY26 ends June 2026`）。跨公司比较前先对齐到日历季度，混用不同财季截止日时在列头标明。
 - **LTM / NTM 与具名财年倍数口径**：估值倍数必须显式标注属于以下三类中的哪一类，严禁混算或混标：

@@ -77,6 +77,14 @@ NON_PRIVATE_SURFACE_GUIDE = (
     "个人日历仅支持在私密会话中使用，请前往本人私人 Home 会话、1:1 私聊，"
     "或仅本人可见的私密工作区中操作。"
 )
+NON_PRIVATE_SURFACE_GUIDE_MAIL = (
+    "个人邮箱仅支持在私密会话或个人自动任务中使用，请前往本人私人 Home 会话、1:1 私聊，"
+    "或仅本人可见的私密工作区中操作。"
+)
+
+
+def _non_private_surface_guide(service: str) -> str:
+    return NON_PRIVATE_SURFACE_GUIDE_MAIL if service == "mail" else NON_PRIVATE_SURFACE_GUIDE
 
 PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE = (
     "本次结果含个人日历内容，已发送到你的私聊"
@@ -436,6 +444,7 @@ async def _verify_channel_dm_surface_tx(
     request_key: str | None,
     external_thread_id: str | None,
     platform: str | None,
+    service: str = "calendar",
 ) -> tuple[str, str]:
     """Verify from authoritative server-side channel records that this channel turn is caller's 1:1 DM.
 
@@ -443,6 +452,7 @@ async def _verify_channel_dm_surface_tx(
     owner mismatch, or missing channel identity binding all deny access.
     Returns ``(verified_platform, "dm")``.
     """
+    guide = _non_private_surface_guide(service)
     expected_plat = _base_platform(platform)
     rec = await _lookup_server_channel_record_tx(
         conn,
@@ -455,7 +465,7 @@ async def _verify_channel_dm_surface_tx(
     if rec is None:
         raise PersonalSurfaceDeniedError(
             "non_private_surface",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
 
     rec_user = str(rec.get("dalton_user_id") or "").strip()
@@ -463,19 +473,19 @@ async def _verify_channel_dm_surface_tx(
     if not rec_user or rec_user != caller_user_id or not rec_plat:
         raise PersonalSurfaceDeniedError(
             "non_private_surface",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
     if expected_plat and rec_plat != expected_plat:
         raise PersonalSurfaceDeniedError(
             "non_private_surface",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
 
     src_table = str(rec.get("_source_table") or "")
     scope_key = str(rec.get("thread_scope_key") or "").strip()
     target_address = str(rec.get("target_address") or "").strip()
 
-    if src_table == "background_runs":
+    if src_table == "background_runs" and service == "calendar":
         raise PersonalSurfaceDeniedError(
             "unattended_turn_unsupported",
             "个人日历只能在你本人的对话里使用，自动任务暂不支持。",
@@ -486,28 +496,28 @@ async def _verify_channel_dm_surface_tx(
         if rec_chat_type != "dm":
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
         if scope_key and not scope_key.lower().startswith("dm:"):
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
         if not _is_dm_channel_address(rec_plat, target_address):
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
     else:
         if scope_key and not scope_key.lower().startswith("dm:"):
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
         if not _is_dm_channel_address(rec_plat, target_address):
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
     expected_puid: str | None = None
@@ -525,7 +535,7 @@ async def _verify_channel_dm_surface_tx(
     if not bound_ok:
         raise PersonalSurfaceDeniedError(
             "non_private_surface",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
     return rec_plat, "dm"
 
@@ -665,15 +675,18 @@ async def verify_personal_integration_surface(
     request_key = ctx["request_key"]
     external_thread_id = ctx["external_thread_id"]
 
+    guide = _non_private_surface_guide(service)
     if not caller_user_id:
         raise PersonalSurfaceDeniedError(
             "missing_identity",
-            "无法识别当前调用者身份，请在本人登录会话中使用个人日历功能。",
+            "无法识别当前调用者身份，请在本人登录会话或个人自动任务中使用个人邮箱功能。"
+            if service == "mail"
+            else "无法识别当前调用者身份，请在本人登录会话中使用个人日历功能。",
         )
     if not thread_id or normalize_uuid(thread_id) is None:
         raise PersonalSurfaceDeniedError(
             "missing_thread",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
 
     # Analyst outbound block check (§4.4 item 1)
@@ -689,7 +702,7 @@ async def verify_personal_integration_surface(
     if chat_type is not None and chat_type != "dm":
         raise PersonalSurfaceDeniedError(
             "non_private_surface",
-            NON_PRIVATE_SURFACE_GUIDE,
+            guide,
         )
 
     async def _run(db_conn: Any) -> PersonalSurfaceVerificationResult:
@@ -738,7 +751,7 @@ async def verify_personal_integration_surface(
         if row is None:
             raise PersonalSurfaceDeniedError(
                 "thread_not_found",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
         ws_id = str(row["workspace_id"])
@@ -749,7 +762,7 @@ async def verify_personal_integration_surface(
         if thread_owner != caller_user_id:
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
         # Reject channel group/channel threads even if accessed later without platform
@@ -758,7 +771,7 @@ async def verify_personal_integration_surface(
         ):
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
         verified_platform = platform
@@ -773,6 +786,7 @@ async def verify_personal_integration_surface(
                 request_key=request_key,
                 external_thread_id=external_thread_id or thread_external_id,
                 platform=platform,
+                service=service,
             )
             is_dm_channel = True
 
@@ -822,13 +836,15 @@ async def verify_personal_integration_surface(
             ):
                 raise PersonalSurfaceDeniedError(
                     "connection_changed",
-                    "日历连接状态或绑定账号已变更，已中止本次操作，请重试。",
+                    "邮箱连接状态或绑定账号已变更，已中止本次操作，请重试。"
+                    if service == "mail"
+                    else "日历连接状态或绑定账号已变更，已中止本次操作，请重试。",
                 )
 
         if bool(row.get("is_shared")) or row.get("workspace_shared_at") is not None:
             raise PersonalSurfaceDeniedError(
                 "thread_shared",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
         ws_private = await _is_workspace_effectively_private_tx(
@@ -841,7 +857,7 @@ async def verify_personal_integration_surface(
         if not ws_private:
             raise PersonalSurfaceDeniedError(
                 "non_private_surface",
-                NON_PRIVATE_SURFACE_GUIDE,
+                guide,
             )
 
         turn_index = await _resolve_turn_index_tx(
@@ -1378,6 +1394,7 @@ __all__ = [
     "FIRST_TOUCH_NOTICE_CALENDAR",
     "FIRST_TOUCH_NOTICE_GENERIC",
     "NON_PRIVATE_SURFACE_GUIDE",
+    "NON_PRIVATE_SURFACE_GUIDE_MAIL",
     "PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE",
     "PERSONAL_INTEGRATION_NOT_SHARABLE_CODE",
     "PERSONAL_INTEGRATION_NOT_SHARABLE_MESSAGE",

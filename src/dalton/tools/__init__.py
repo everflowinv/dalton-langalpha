@@ -475,6 +475,21 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         single_tool=True,
         setting_gate="transcription",
     ),
+    DaltonToolRegistration(
+        id="mail_tools",
+        module="src.dalton.tools.mail_tools",
+        builder_name="create_mail_tools",
+        tool_names=("dalton_mail",),
+        roles=_ALL_ROLES,
+        min_tier="non_external",
+        capability=CORE_CAPABILITY,
+        any_capabilities=(
+            CapabilityId.FEISHU_MAIL,
+            CapabilityId.GOOGLE_GMAIL,
+        ),
+        description="个人邮箱只读查询（飞书邮箱与 Gmail，按已启用能力门控）",
+        setting_gate="dalton_enabled",
+    ),
 )
 
 
@@ -624,7 +639,7 @@ def build_dalton_tools(
             continue
         if entry.id in _PERSONAL_WATCHLIST_TOOL_IDS and not allow_personal_watchlist:
             continue
-        if entry.id == "calendar_tools" and is_langsmith_tracing_active():
+        if entry.id in ("calendar_tools", "mail_tools") and is_langsmith_tracing_active():
             continue
         if not _passes_tier_gate(
             entry.min_tier,

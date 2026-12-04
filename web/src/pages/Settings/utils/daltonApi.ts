@@ -592,6 +592,76 @@ export async function sendDaltonNotifyTest(target: string): Promise<DaltonNotify
   return data;
 }
 
+export type DaltonOpsNotifyTargetPlatform = 'feishu' | 'discord' | 'weixin';
+export type DaltonOpsNotifyTargetKind = 'group' | 'dm';
+
+export interface DaltonOpsNotifyTargetCandidate {
+  target: string;
+  platform: DaltonOpsNotifyTargetPlatform;
+  kind: DaltonOpsNotifyTargetKind;
+  label: string;
+}
+
+export interface DaltonOpsNotifyTargetsResponse {
+  revision: number;
+  configured: boolean;
+  targets: string[];
+  updated_at: string | null;
+  encryption_configured: boolean;
+  max_targets: number;
+  candidates: DaltonOpsNotifyTargetCandidate[];
+}
+
+export interface DaltonOpsNotifyTargetsUpdatePayload {
+  expected_revision: number | null;
+  targets: string[];
+}
+
+export interface DaltonOpsNotifyTargetsUpdateResponse {
+  revision: number;
+  changed: boolean;
+  configured: boolean;
+  targets: string[];
+}
+
+export interface DaltonOpsNotifyTargetTestResponse {
+  ok: boolean;
+  target: string;
+  message_id: string | null;
+  error_code: string | null;
+  detail: string | null;
+}
+
+/** Admin-only read of global ops notify targets, revision, and registered candidates. */
+export async function fetchDaltonOpsNotifyTargets(): Promise<DaltonOpsNotifyTargetsResponse> {
+  const { data } = await api.get<DaltonOpsNotifyTargetsResponse>(
+    '/api/v1/dalton/ops-notify-targets',
+  );
+  return data;
+}
+
+/** Admin-only optimistic-locked save (or clear with `targets: []`) of global ops notify targets. */
+export async function updateDaltonOpsNotifyTargets(
+  payload: DaltonOpsNotifyTargetsUpdatePayload,
+): Promise<DaltonOpsNotifyTargetsUpdateResponse> {
+  const { data } = await api.put<DaltonOpsNotifyTargetsUpdateResponse>(
+    '/api/v1/dalton/ops-notify-targets',
+    payload,
+  );
+  return data;
+}
+
+/** Admin-only live plain-text test send to a single ops notify target via the channel gateway. */
+export async function testDaltonOpsNotifyTarget(
+  target: string,
+): Promise<DaltonOpsNotifyTargetTestResponse> {
+  const { data } = await api.post<DaltonOpsNotifyTargetTestResponse>(
+    '/api/v1/dalton/ops-notify-targets/test',
+    { target },
+  );
+  return data;
+}
+
 export interface DaltonFeishuGroup {
   chat_id: string;
   name: string;

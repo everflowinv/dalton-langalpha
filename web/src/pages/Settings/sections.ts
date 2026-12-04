@@ -54,6 +54,22 @@ export function canShowDaltonDiscordChannelsCard(
   return ctx.callerTier === 'admin';
 }
 
+// DALTON-HOOK(settings-section): ops notify targets card visibility predicate
+// DALTON-HOOK(standalone-core): require admin tier + channel_gateway + at least one enabled channel
+/** Global ops notification targets card & search visibility: requires admin tier, channel_gateway, and an enabled sub-channel. */
+export function canShowDaltonOpsNotifyTargetsCard(
+  ctx?: DaltonSettingVisibilityContext | null,
+): boolean {
+  if (!ctx || ctx.capabilitiesLoading) return false;
+  if (ctx.callerTier !== 'admin') return false;
+  if (!hasRequiredCapability(ctx.capabilities, 'channel_gateway')) return false;
+  return hasRequiredCapability(ctx.capabilities, [
+    'channel_feishu',
+    'channel_discord',
+    'channel_weixin',
+  ]);
+}
+
 export {
   canShowDaltonCosSharingCard,
   canShowDaltonHomeTeamMemoryCard,
@@ -374,7 +390,9 @@ export const SETTINGS = {
   daltonInvites: { section: 'teamMembers', anchor: 'dalton-invites', labelKey: 'settings:dalton.invitesLabel', descKey: 'settings:dalton.invitesDesc', keywords: '团队邀请 成员权限 邀请链接 team invites allowlist', visibleWhen: canShowDaltonInviteAdminCard },
   daltonFeishuScopes: { section: 'teamMembers', anchor: 'dalton-feishu-scopes', labelKey: 'settings:dalton.feishuScopesLabel', descKey: 'settings:dalton.feishuScopesDesc', keywords: '飞书读取权限 飞书授权 文档 知识库 多维表格 feishu read scopes', capability: 'feishu_docs', visibleWhen: canShowDaltonFeishuScopesCard },
 
+  // DALTON-HOOK(settings-section): register global ops notify targets card under Team Channels & Ops
   // DALTON-HOOK(standalone-core): gate team channel cards on respective channel capabilities
+  daltonOpsNotifyTargets: { section: 'teamChannels', anchor: 'dalton-ops-notify-targets', labelKey: 'settings:dalton.opsNotifyTargetsLabel', descKey: 'settings:dalton.opsNotifyTargetsDesc', keywords: '运维通知 接收位置 系统告警 失败提醒 失败回执 ops notify targets alerts', capability: 'channel_gateway', visibleWhen: canShowDaltonOpsNotifyTargetsCard },
   // DALTON-HOOK(weixin-multi-account): admin team WeChat channel management card
   daltonWeixinBot: { section: 'teamChannels', anchor: 'dalton-weixin-bot', labelKey: 'settings:dalton.weixinBotLabel', descKey: 'settings:dalton.weixinBotDesc', keywords: '团队微信渠道管理 个人微信 微信接入 外部成员 槽位 代解除 wechat channel admin', capability: 'channel_weixin', visibleWhen: (ctx) => ctx?.callerTier === 'admin' },
   daltonFeishuGroups: { section: 'teamChannels', anchor: 'dalton-feishu-groups', labelKey: 'settings:dalton.feishuGroupsLabel', descKey: 'settings:dalton.feishuGroupsDesc', keywords: '飞书群 团队群 群聊绑定 feishu groups', capability: 'channel_feishu' },
@@ -550,6 +568,20 @@ export function settingSearchText(
       tokens.push('飞书 feishu 飞书日历 飞书邮箱');
     }
     keywords = tokens.join(' ');
+  }
+  // DALTON-HOOK(standalone-core): append enabled channel search terms for ops notify targets
+  if (entry.anchor === 'dalton-ops-notify-targets') {
+    const channelTokens: string[] = [];
+    if (hasRequiredCapability(ctx?.capabilities, 'channel_feishu')) {
+      channelTokens.push('飞书 飞书群 feishu');
+    }
+    if (hasRequiredCapability(ctx?.capabilities, 'channel_discord')) {
+      channelTokens.push('Discord 频道 discord');
+    }
+    if (hasRequiredCapability(ctx?.capabilities, 'channel_weixin')) {
+      channelTokens.push('微信 weixin wechat');
+    }
+    keywords = `${keywords} ${channelTokens.join(' ')}`.trim();
   }
   // DALTON-HOOK(deployment-credentials): delegate dynamic capability-gated search keywords to Dalton helper
   if (entry.anchor === 'dalton-deployment-credentials') {

@@ -572,6 +572,8 @@ export const queryKeys = {
     userSharing:     () => [...queryKeys.dalton.all, 'sharing', 'user-settings'],
     // DALTON-HOOK(notify-routes): the notify bot's own chats for the admin group-push card (server caches 5 min).
     feishuGroups:    () => [...queryKeys.dalton.all, 'notify', 'feishu-groups'],
+    // DALTON-HOOK(query-keys): global ops notify targets settings query key
+    opsNotifyTargets: () => [...queryKeys.dalton.all, 'ops-notify-targets'],
     // DALTON-HOOK(user-coverage): Dashboard earnings calendar query key scoped by tab ('mine' | 'market') and user
     earningsCalendar: (
       scope: 'mine' | 'market',

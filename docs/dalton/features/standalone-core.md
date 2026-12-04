@@ -316,6 +316,7 @@ flowchart TD
 6. **桥接地址解析、后台协程与系统任务层**：Batch 2 在 `settings.py:1057-1101,1160-1174` 中让桥接与渠道网关地址解析在对应能力关闭时直接返回空字符串，`setup.py:900-959`、`health.py:176-178,1343` 以及 `system_jobs.py:242-260,1931`（在能力关闭时直接过滤掉默认宿主机运维任务列表并跳过 `/jobs/ops` 请求）统一先判断能力再执行。
 7. **通知投递与 API 路由直接拦截层**：`notify/dispatch.py`、`notify/channel_transport.py` 以及 `router.py:1944,2413,2575`、`channels_router.py`、`transcriptions.py`、`oauth_native.py` 统一在发起处理前校验能力依赖，能力关闭时直接返回 `404` / `403` 明确拒绝。
 8. **前端设置、搜索索引与 `/help` 帮助站层**：`GET /api/v1/dalton/capabilities` 返回已启用能力集合与品牌名；前端 `useCapabilities()` 采用加载前默认关闭策略，统一裁剪设置页分组、设置搜索索引（`sections.ts:316-328`）和监控面板数据源选择器；`docs-site/` 构建在核心模式下排除 `src/content/docs/everflow/` 全部专有文档。
+   - **运维通知接收位置配置**：启用 `channel_gateway`（及任一已启用的飞书 / Discord / 微信子渠道）后，管理员可在网页端 **「设置 → 团队管理 → 团队渠道与运维」** 顶部的 **「运维通知接收位置」** 卡片（`?tab=teamChannels#dalton-ops-notify-targets`）统一管理跟随全局设置的运维消息（系统运行告警、定时报告投递失败提醒与数据任务失败回执）的发送位置；支持从已登记候选列表中增删多个位置、对单个位置即时发送测试消息，保存为空列表时跟随全局设置的运维通知将在约 30 秒内停发（单独指定了失败提醒位置的任务继续按各自配置投递）。关闭 `channel_gateway` 时该卡片自动隐藏。
 
 ### 3.3 Everflow 安装零改动保障与 `dalton_sec` 禁用兼容
 
