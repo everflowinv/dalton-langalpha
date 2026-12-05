@@ -535,6 +535,45 @@ export async function redeemDaltonInviteToken(payload: {
   return data;
 }
 
+export type DaltonMemberTier = 'admin' | 'internal' | 'external';
+
+export interface DaltonMemberItem {
+  user_id: string;
+  name: string | null;
+  email: string | null;
+  display_name: string;
+  tier: DaltonMemberTier;
+  granted_by: string | null;
+  updated_at: string | null;
+  is_credential_holder: boolean;
+}
+
+export interface DaltonMembersListResponse {
+  members: DaltonMemberItem[];
+}
+
+export interface DaltonMemberUpdateResponse {
+  member: DaltonMemberItem;
+}
+
+/** Admin-only list of team members and their current access tiers. */
+export async function fetchDaltonMembers(): Promise<DaltonMembersListResponse> {
+  const { data } = await api.get<DaltonMembersListResponse>('/api/v1/dalton/members');
+  return data;
+}
+
+/** Admin-only update of a team member's access tier. */
+export async function updateDaltonMemberTier(
+  userId: string,
+  tier: DaltonMemberTier,
+): Promise<DaltonMemberUpdateResponse> {
+  const { data } = await api.patch<DaltonMemberUpdateResponse>(
+    `/api/v1/dalton/members/${encodeURIComponent(userId)}`,
+    { tier },
+  );
+  return data;
+}
+
 
 export interface DaltonFeishuReadScope {
   space_id: string;

@@ -9,10 +9,11 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.dalton.budget.service import (
@@ -42,10 +43,17 @@ from src.dalton.services.provider_status import (
     get_providers_status,
     probe_provider,
 )
-from src.dalton.deployment_credentials.auth import AdminSessionUserId
+from src.dalton.deployment_credentials.auth import (
+    AdminSessionUserId,
+    require_deployment_admin_session,
+)
 from src.dalton.settings import get_dalton_settings, is_dalton_enabled
 from src.server.dependencies.principal import CurrentPrincipal
-from src.server.utils.api import CurrentUserId, handle_api_exceptions
+from src.server.utils.api import (
+    CurrentUserId,
+    get_current_user_id,
+    handle_api_exceptions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3084,10 +3092,31 @@ class InviteRedeemRequest(BaseModel):
     password: str
 
 
+_invite_optional_bearer = HTTPBearer(auto_error=False)
+
+
+async def _resolve_invite_creator_user_id(
+    request: Request,
+    body: InviteCreateRequest | None = None,
+    credentials: HTTPAuthorizationCredentials | None = Depends(
+        _invite_optional_bearer
+    ),
+) -> str:
+    """Require interactive admin web session for ``internal``/``admin`` invites; keep ``CurrentUserId`` for ``external``."""
+    raw_tier = body.tier if body is not None else None
+    target_tier = (
+        str(raw_tier if raw_tier is not None else "external").strip().lower()
+        or "external"
+    )
+    if target_tier in ("internal", "admin"):
+        return await require_deployment_admin_session(request, credentials)
+    return await get_current_user_id(request, credentials)
+
+
 @router.post("/invites")
 @handle_api_exceptions("create dalton invite", logger)
 async def create_invite_endpoint(
-    user_id: CurrentUserId,
+    user_id: Annotated[str, Depends(_resolve_invite_creator_user_id)],
     body: InviteCreateRequest | None = None,
 ) -> dict[str, Any]:
     from src.dalton.invites import create_invite_for_pm
@@ -3154,6 +3183,124 @@ async def redeem_invite_endpoint(
         token=body.token,
         username=body.username,
         password=body.password,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Team member roster & tier management (admin interactive web session only)
+# ---------------------------------------------------------------------------
+
+_MEMBERS_NO_STORE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+
+class MemberTierUpdateRequest(BaseModel):
+    """Payload for ``PATCH /api/v1/dalton/members/{user_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tier: Literal["admin", "internal", "external"]
+
+
+@router.get("/members")
+@handle_api_exceptions("list dalton members", logger)
+async def list_members_endpoint(
+    admin_user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """List team members with their role tier, grantor, updated_at, and holder flag."""
+    _ = admin_user_id
+    _require_dalton_enabled()
+    from src.dalton.database import members as members_db
+
+    members = await members_db.list_members_with_roles()
+    return JSONResponse(
+        status_code=200,
+        content={"members": members},
+        headers=_MEMBERS_NO_STORE_HEADERS,
+    )
+
+
+@router.patch("/members/{user_id}")
+@handle_api_exceptions("update dalton member tier", logger)
+async def update_member_tier_endpoint(
+    user_id: str,
+    body: MemberTierUpdateRequest,
+    request: Request,
+    admin_user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Update a member's tier with last-admin/holder protection, audit, and cache invalidation."""
+    _require_dalton_enabled()
+    from src.dalton.auth import roles as auth_roles
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.company_identity import is_company_system_user
+    from src.dalton.database import members as members_db
+    from src.server.database.pool import get_db_connection
+
+    target_uid = str(user_id or "").strip()
+    if not target_uid or is_company_system_user(target_uid):
+        raise HTTPException(status_code=400, detail="无效的成员 ID")
+
+    client_ip = extract_client_ip(request)
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            existing = await members_db.get_member_with_role(target_uid, conn=conn)
+            if existing is None:
+                raise HTTPException(status_code=404, detail="成员不存在")
+
+            try:
+                updated_role = await auth_roles.set_user_role(
+                    target_uid,
+                    body.tier,
+                    granted_by=admin_user_id,
+                    conn=conn,
+                )
+            except auth_roles.LastAdminProtectedError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="至少需要保留一位管理员，请先将其他成员设为管理员后再调整。",
+                ) from exc
+            except auth_roles.CredentialHolderProtectedError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="当前成员是团队凭据持有人，请先转移凭据持有人身份后再调整档位。",
+                ) from exc
+
+            await auth_roles.record_role_audit(
+                target_user_id=target_uid,
+                actor_user_id=admin_user_id,
+                action="set_tier",
+                previous_tier=updated_role.get("previous_tier"),
+                new_tier=body.tier,
+                client_ip=client_ip,
+                conn=conn,
+            )
+
+            if body.tier == "external":
+                await members_db.disable_user_cos_sharing(target_uid, conn=conn)
+
+            updated_at = updated_role.get("updated_at")
+            member_payload = {
+                **existing,
+                "tier": str(updated_role.get("tier") or body.tier),
+                "granted_by": updated_role.get("granted_by"),
+                "updated_at": (
+                    updated_at.isoformat()
+                    if hasattr(updated_at, "isoformat")
+                    else (
+                        str(updated_at)
+                        if updated_at is not None
+                        else existing.get("updated_at")
+                    )
+                ),
+            }
+
+    await auth_roles._notify_roles_changed(target_uid, publish=True)
+    return JSONResponse(
+        status_code=200,
+        content={"member": member_payload},
+        headers=_MEMBERS_NO_STORE_HEADERS,
     )
 
 
