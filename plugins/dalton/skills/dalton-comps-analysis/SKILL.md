@@ -264,7 +264,7 @@ Every comps workbook carries a `Checks` sheet. The four-column layout, the verdi
 | Every peer has an as-of | `=COUNTA(<ticker block>)-COUNT(<as-of block>)`; column C tests `=0` | FAIL |
 | No tier 1 row is stale | `=MAX(<today> - <tier 1 as-of block>)`; column C tests against the four-quarter bound | WARN |
 | Market cap reconciles | For each peer, the largest absolute percentage gap between the computed market cap and the reference market cap; column C tests `<0.02` | WARN |
-| Enterprise value reconciles | Same, for enterprise value against its reference, over the peers that have an EV; column C tests `<0.02` | WARN |
+| Enterprise value reconciles | Same, for enterprise value against its same-day `key_metrics.enterpriseValue` reference, over the peers that have both an EV and a reference (a peer with no reference is listed as an evidence gap and left out of the gap); column C tests `<0.02` | WARN |
 | Diluted share count exceeds basic | `=MIN(<diluted block> - <basic block>)`; column C tests `>=0` | FAIL |
 | Multiples equal EV or price over the denominator | For each multiple column, the largest absolute difference across the peer block between the multiple cell and enterprise value (or price) divided by its metric | FAIL |
 | Median and mean rows are formulas over the tier 1 block | Median cell minus `=MEDIAN(<tier 1 block>)`, and mean cell minus `=AVERAGE(<tier 1 block>)`, one row each (mark `N/A` when fewer than three tier 1 peers survive and tier 1 summary stats are not computed) | FAIL / N/A |
