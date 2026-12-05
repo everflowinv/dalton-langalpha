@@ -86,20 +86,76 @@ def _build_mock_download_panel(
 # ---------------------------------------------------------------------------
 
 
-def test_universe_counts_and_core_sync() -> None:
-    cov = screen_movers.covered(screen_movers.TICKERS)
-    core = screen_movers.covered(screen_movers.TICKERS, "Core")
-    watch = screen_movers.covered(screen_movers.TICKERS, "Watch")
-    assert len(cov) == 106
-    assert len(core) == 28
-    assert len(watch) == 78
-    assert len(cli.CORE) == 28
-    assert {c["name"] for c in cli.CORE} == set(core)
-    raw_tickers = [v[0] for v in screen_movers.TICKERS.values()]
-    assert len(raw_tickers) == len(set(raw_tickers))
+def test_universe_counts_and_core_sync(tmp_path: Path) -> None:
+    assert not hasattr(screen_movers, "TICKERS")
+    assert not hasattr(cli, "CORE")
+
+    peers = screen_movers.load_peer_benchmarks()
+    assert len(peers) == 219
+    assert all(v[3] == "" for v in peers.values())
+    peer_tickers = [v[0] for v in peers.values()]
+    assert len(peer_tickers) == len(set(peer_tickers))
+
+    cov_yaml = tmp_path / "owner_coverage.yaml"
+    cov_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "companies": [
+                    {
+                        "ticker": "GOOGL",
+                        "name": "Google",
+                        "tier": "core",
+                        "peer_group": "megacap",
+                        "sheet_section": "Live Position",
+                        "aliases": {"search_names": ["Alphabet", "Google", "GOOGL"]},
+                    },
+                    {
+                        "ticker": "AAPL",
+                        "name": "Apple",
+                        "tier": "watch",
+                        "peer_group": "megacap",
+                        "sheet_section": "US Mega Tech",
+                    },
+                    {
+                        "ticker": "NET",
+                        "name": "Cloudflare",
+                        "tier": "radar",
+                        "peer_group": "infra_software",
+                        "sheet_section": "Radar",
+                    },
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    uni, unmapped = screen_movers.build_universe(coverage_file=cov_yaml)
+    assert unmapped == []
+    assert len(screen_movers.covered(uni)) == 3
+    assert set(screen_movers.covered(uni, "Core")) == {"Google"}
+    assert set(screen_movers.covered(uni, "Watch")) == {"Apple"}
+    assert set(screen_movers.covered(uni, "Radar")) == {"Cloudflare"}
+    all_tickers = [v[0] for v in uni.values()]
+    assert len(all_tickers) == len(set(all_tickers))
 
 
 def test_parse_sheet_retags_tiers_and_reports_unmapped(tmp_path: Path) -> None:
+    cov_yaml = tmp_path / "owner_coverage.yaml"
+    cov_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "companies": [
+                    {"ticker": "GOOGL", "name": "Google", "tier": "core", "peer_group": "megacap", "sheet_section": "Live Position"},
+                    {"ticker": "AAPL", "name": "Apple", "tier": "watch", "peer_group": "megacap", "sheet_section": "US Mega Tech"},
+                    {"ticker": "MSFT", "name": "Microsoft", "tier": "core", "peer_group": "megacap", "sheet_section": "US Mega Tech"},
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
     csv_path = tmp_path / "sheet.csv"
     csv_path.write_text(
         "\n".join(
@@ -115,7 +171,7 @@ def test_parse_sheet_retags_tiers_and_reports_unmapped(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    uni, unmapped = screen_movers.build_universe(csv_path)
+    uni, unmapped = screen_movers.build_universe(csv_path, coverage_file=cov_yaml)
     assert uni["Apple"][3] == "Core"
     assert uni["Microsoft"][3] == "Watch"
     assert uni["Google"][3] == ""

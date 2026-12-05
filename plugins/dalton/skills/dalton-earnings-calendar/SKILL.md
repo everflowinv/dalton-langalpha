@@ -81,13 +81,13 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### Step 1：预检（Pre-check）
 
-读取覆盖名单 `Home/dalton/coverage.yaml` 与台账 `Home/dalton/earnings-calendar.json`，运行 CLI 核对唯一代码数、分层（Core / Watch）与工作区激活状态：
+读取覆盖名单 `Home/dalton/coverage.yaml` 与台账 `Home/dalton/earnings-calendar.json`，运行 CLI（命令行工具）核对唯一代码数、分档与工作区激活状态；进入财报日历的分档由各档「加入财报日历」开关决定（Radar 雷达档默认关闭），逐家核查以 `list` 的结果为准：
 
 ```bash
 python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json list
 ```
 
-只读台账或确认无过期条目不等于完成扫描。
+当 `list` 返回 0 家时，脚本会自动写出本轮空扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl`，执行 `roll` 后直接进入 Step 6 对账与 Step 7 发布收尾。只读台账或确认无过期条目不等于完成扫描。
 
 ### Step 2：滚动（Roll）
 
@@ -148,9 +148,9 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
      python3 .agents/skills/dalton-earnings-calendar/scripts/trading_days.py --date 2026-10-28 --plus 1 --exchange XNYS --at 20:00 --timezone America/New_York --json
      ```
    - **按实时分档与策略建链（以 `check` 返回的 `allowed_stages` 为准）**：
-     - `Core`（核心，有活跃工作区）：默认建 `["tm3", "t0", "tp1"]` 三条；若无工作区，仅记录日历不建任务。
+     - `Core`（核心，有活跃工作区）：默认建 `["tm3", "t0", "tp1"]` 三条；无工作区时仅记录日历。
      - `Watch`（跟踪，有活跃工作区）：默认仅建 `["t0"]` 快讯一条。
-     - `Radar`（雷达）：默认仅记录个人财报日历，不创建自动任务。
+     - `Radar`（雷达）：「加入财报日历」默认关；开启后默认仅记录个人财报日历，自动任务按 `allowed_stages` 执行。
 3. **调用 `dalton_schedule_automation` 写入自动任务**：
    调用 `dalton_schedule_automation(action="upsert", name="dalton-<t>-earn-<period>-<tm3|t0|tp1>", trigger_type="once", next_run_at=..., instruction=..., description=..., timezone_name=..., workspace_id=..., ticker=...)` 创建或更新自动任务（模板见下节；`<t>` 为小写 ticker、`.` 换 `-`，`<period>` 为小写财季如 `fy26q3`）。
 4. **候选日期（`pending` + `tentative_date`）处理**：
@@ -183,7 +183,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
    ```
    检查 `missing` 与 `date_mismatch`。
 2. **自动任务读回核验**：
-   按 `chain_by_tier` 核对该公司应有的自动化任务（如 Core 为 `tm3`/`t0`/`tp1`，Watch 默认仅 `t0`）；仅标待确认日期（`pending`）的公司，只核对应建的日期复查任务：
+   按各档策略与 `check` 返回的 `allowed_stages` 核对该公司应有的自动化任务（Core 默认 `tm3`/`t0`/`tp1`，Watch 默认 `t0`；本轮 `list` 为 0 家时跳过此项）；仅标待确认日期（`pending`）的公司，只核对应建的日期复查任务：
    - 未执行的任务核对 `status` 为 `"active"` 及计划时间（读回 `state.next_run_at` 或顶层 `next_run_at`，带时区偏移的时间先转换到公司所在市场时区如 `America/New_York` 再比对日期与时点，**严禁直接截取字符串前 10 位**）；
    - 已执行的一次性任务（`status` 可为 `"completed"`）核对运行记录；
    - 若读回不可用，只能报告“本地已记录”，严禁报告“对账通过”；
@@ -214,7 +214,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 
 - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片按该节要求写作：`## 结论` 一两句话说清「近期有哪些重点公司发布财报、有哪些日期新确认或改期」（不新增原文没有的操作建议），状态按对照表写全，其余代号替换与数字精简一并遵循，公司明细放 `## 要点`，未落库或扫描失败在 `## 来源` 简要交代。
 - 向投资经理汇报“完成”前，必须在 Home 调用 `dalton_check_done(workflow="dalton-earnings-calendar", params={"as_of": "<YYYY-MM-DD>"})`。完成前会检查：
-  1. 本轮扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl` 必须已写入且非空，且每条带日期的记录要么已官方确认（`status` 为 `"confirmed"`），要么标为“待确认”（`status` 为 `"pending"`，且 `confidence` 为 `"estimated"` 或 `notes` 含“待确认”），或属于本期已发布、下季未公布（`status` 为 `"already_reported"`）；
+  1. 本轮扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl` 必须已写入且非空（本轮 `list` 为 0 家时，接受脚本写入的 `status` 为 `"empty_scan"` 空扫描结果），每条带日期的记录要么已官方确认（`status` 为 `"confirmed"`），要么标为“待确认”（`status` 为 `"pending"`，且 `confidence` 为 `"estimated"` 或 `notes` 含“待确认”），或属于本期已发布、下季未公布（`status` 为 `"already_reported"`）；
   2. 台账 `dalton/earnings-calendar.json` 中每个带日期的条目要么已官方确认（`status` 为 `"confirmed"` 且 `date_status="confirmed"`），要么标为“待确认”（`status` 为 `"pending"` 且 `date_status="estimated"`），且本轮已调用 `dalton_publish_earnings_calendar` 发布服务端镜像、调用 `dalton_resolve_signals` 关闭本周日历唤醒信号；
   3. 推送稿 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 已完成两轮 `check_language`。
 - `done=false` 时按 `missing` 先补齐再查（扫描文件未写入或日期状态未标明、推送稿缺失或语言审查缺轮次、第 2 轮哈希对不上就补跑 `check_language`）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。
