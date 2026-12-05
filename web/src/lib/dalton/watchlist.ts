@@ -85,6 +85,7 @@ export interface WatchlistTierPolicy {
   delta_timezone: string;
   move_enabled: boolean;
   move_threshold_pct: number;
+  earnings_calendar: boolean;
   earnings_stages: string[];
 }
 
@@ -126,6 +127,7 @@ export interface WatchlistTierPolicyPreviewRequest {
   delta_timezone?: string;
   move_enabled?: boolean;
   move_threshold_pct?: number;
+  earnings_calendar?: boolean;
   earnings_stages?: string[];
   override_user_pause?: boolean;
 }

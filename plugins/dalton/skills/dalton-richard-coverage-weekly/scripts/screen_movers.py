@@ -2,6 +2,12 @@
 """
 screen_movers.py — weekly price/volume screen for Richard's coverage list.
 
+Reads the task owner's personal watchlist (Core / Watch / Radar) from the per-run
+isolated input file passed via ``--coverage-file <path>`` inside ``--workspace-dir``
+(provided by the turn wake note) and merges it with the static 219-company external
+peer benchmark table (``references/peer_benchmarks.json``). Never reads shared
+company Home.
+
 For every covered name: window return vs peer-group median, daily excess return vs peers,
 z-score of daily excess (60-day history), and volume ratio vs the prior 20-day average.
 Core names (deep tier) are always reported in full; Watch names are flagged when they move
@@ -23,6 +29,10 @@ from typing import Any
 
 warnings.filterwarnings("ignore")
 
+HERE = Path(__file__).resolve().parent
+SKILL_ROOT = HERE.parent
+PEER_BENCHMARKS_PATH = SKILL_ROOT / "references" / "peer_benchmarks.json"
+
 
 def _load_richard_cov_io() -> Any:
     cached = sys.modules.get("richard_cov_io")
@@ -42,354 +52,6 @@ _io = _load_richard_cov_io()
 workspace_file = _io.workspace_file
 resolve_workspace_target = _io.resolve_workspace_target
 write_target_text = _io.write_target_text
-
-# name -> (ticker, peer group, sheet section, tier). Names follow the Weekly Risk Reward (Richard)
-# sheet of 2026-10-09. Tier "Core" = deep tier (searched one by one); "Watch" = screened by
-# relative performance first; "" = not covered, used only as a peer in its group.
-# Tickers checked against the sheet's 2026-10-08 closes. Renames: EchoStar ECHO (ex-SATS),
-# Marsh MRSH, Fiserv FISV, Block XYZ; A-shares use Yahoo's .SS / .SZ suffix.
-TICKERS: dict[str, tuple[str, str, str, str]] = {
-    # Live Position
-    "Google": ("GOOGL", "megacap", "Live Position", "Core"),
-    "Amazon": ("AMZN", "megacap", "Live Position", "Core"),
-    "DoorDash": ("DASH", "delivery", "Live Position", "Core"),
-    "Affirm": ("AFRM", "bnpl", "Live Position", "Core"),
-    "EchoStar": ("ECHO", "space", "Live Position", "Watch"),
-    "D.R. Horton": ("DHI", "homebuilder", "Live Position", "Watch"),
-    "唯品会": ("VIPS", "cn_ecom_vertical", "Live Position", "Watch"),
-    "亚朵": ("ATAT", "cn_travel_local", "Live Position", "Core"),
-    "Boss直聘": ("BZ", "cn_internet_small", "Live Position", "Core"),
-    # US Mega Tech
-    "Apple": ("AAPL", "megacap", "US Mega Tech", "Watch"),
-    "Microsoft": ("MSFT", "megacap", "US Mega Tech", "Core"),
-    "SpaceX": ("SPCX", "space", "US Mega Tech", "Core"),
-    "Meta": ("META", "megacap", "US Mega Tech", "Core"),
-    "Tesla": ("TSLA", "megacap", "US Mega Tech", "Watch"),
-    # AI Native
-    "Anthropic": ("ANT", "ai", "AI Native", "Core"),
-    "智谱": ("2513.HK", "cn_ai", "AI Native", "Core"),
-    "Minimax": ("0100.HK", "cn_ai", "AI Native", "Watch"),
-    # US Internet
-    "Netflix": ("NFLX", "streaming_media", "US Internet", "Watch"),
-    "Spotify": ("SPOT", "streaming_media", "US Internet", "Watch"),
-    "MercadoLibre": ("MELI", "ecom", "US Internet", "Watch"),
-    "Sea": ("SE", "ecom", "US Internet", "Watch"),
-    "Coupang": ("CPNG", "ecom", "US Internet", "Watch"),
-    "Grab": ("GRAB", "delivery", "US Internet", ""),
-    "Uber": ("UBER", "delivery", "US Internet", "Core"),
-    "Instacart": ("CART", "delivery", "US Internet", ""),
-    "Lyft": ("LYFT", "delivery", "US Internet", ""),
-    "Booking": ("BKNG", "online_travel", "US Internet", "Watch"),
-    "Airbnb": ("ABNB", "online_travel", "US Internet", "Watch"),
-    "Expedia": ("EXPE", "online_travel", "US Internet", "Watch"),
-    "eBay": ("EBAY", "ecom", "US Internet", ""),
-    "Wayfair": ("W", "ecom", "US Internet", ""),
-    "Chewy": ("CHWY", "ecom", "US Internet", ""),
-    "Etsy": ("ETSY", "ecom", "US Internet", ""),
-    "Zillow": ("ZG", "property_info", "US Internet", ""),
-    "Take-Two": ("TTWO", "games_adtech", "US Internet", ""),
-    "Roblox": ("RBLX", "games_adtech", "US Internet", "Watch"),
-    "Duolingo": ("DUOL", "social_apps", "US Internet", "Watch"),
-    "AppLovin": ("APP", "games_adtech", "US Internet", "Watch"),
-    "Unity": ("U", "games_adtech", "US Internet", "Watch"),
-    "Reddit": ("RDDT", "social_apps", "US Internet", "Watch"),
-    "Pinterest": ("PINS", "social_apps", "US Internet", ""),
-    "Snap": ("SNAP", "social_apps", "US Internet", ""),
-    "Match": ("MTCH", "social_apps", "US Internet", "Watch"),
-    "Disney": ("DIS", "streaming_media", "US Internet", ""),
-    "Fox": ("FOXA", "streaming_media", "US Internet", ""),
-    "Formula One": ("FWONK", "streaming_media", "US Internet", ""),
-    "Roku": ("ROKU", "streaming_media", "US Internet", ""),
-    "Warner Music": ("WMG", "streaming_media", "US Internet", ""),
-    # US Financial
-    "JPMorgan": ("JPM", "banks", "US Financial", "Watch"),
-    "BofA": ("BAC", "banks", "US Financial", "Watch"),
-    "Wells Fargo": ("WFC", "banks", "US Financial", ""),
-    "Citi": ("C", "banks", "US Financial", ""),
-    "Morgan Stanley": ("MS", "banks", "US Financial", ""),
-    "Goldman Sachs": ("GS", "banks", "US Financial", ""),
-    "BNY": ("BNY", "banks", "US Financial", ""),
-    "State Street": ("STT", "banks", "US Financial", ""),
-    "Visa": ("V", "networks", "US Financial", "Core"),
-    "Mastercard": ("MA", "networks", "US Financial", "Core"),
-    "Shopify": ("SHOP", "ecom", "US Financial", "Watch"),
-    "PayPal": ("PYPL", "payments", "US Financial", "Watch"),
-    "Block": ("XYZ", "payments", "US Financial", "Watch"),
-    "Adyen": ("ADYEY", "payments", "US Financial", ""),
-    "Corpay": ("CPAY", "payments", "US Financial", ""),
-    "Fiserv": ("FISV", "payments", "US Financial", ""),
-    "Global Payments": ("GPN", "payments", "US Financial", ""),
-    "FIS": ("FIS", "payments", "US Financial", ""),
-    "Toast": ("TOST", "payments", "US Financial", ""),
-    "Chime": ("CHYM", "fintech_lenders", "US Financial", "Watch"),
-    "Amex": ("AXP", "networks", "US Financial", ""),
-    "Capital One": ("COF", "card_lenders", "US Financial", ""),
-    "Synchrony": ("SYF", "card_lenders", "US Financial", ""),
-    "SoFi": ("SOFI", "fintech_lenders", "US Financial", "Watch"),
-    "Ally": ("ALLY", "card_lenders", "US Financial", ""),
-    "Enova": ("ENVA", "fintech_lenders", "US Financial", ""),
-    "Klarna": ("KLAR", "bnpl", "US Financial", "Watch"),
-    "Sezzle": ("SEZL", "bnpl", "US Financial", "Watch"),
-    "Upstart": ("UPST", "fintech_lenders", "US Financial", "Watch"),
-    "Zip": ("ZIP.AX", "bnpl", "US Financial", ""),
-    "Pagaya": ("PGY", "fintech_lenders", "US Financial", ""),
-    "Robinhood": ("HOOD", "brokers", "US Financial", "Core"),
-    "Coinbase": ("COIN", "crypto", "US Financial", ""),
-    "Circle": ("CRCL", "crypto", "US Financial", ""),
-    "Rocket": ("RKT", "fintech_lenders", "US Financial", "Watch"),
-    "Figure": ("FIGR", "fintech_lenders", "US Financial", "Watch"),
-    "Schwab": ("SCHW", "brokers", "US Financial", ""),
-    "Raymond James": ("RJF", "brokers", "US Financial", ""),
-    "LPL": ("LPLA", "brokers", "US Financial", ""),
-    "Interactive Brokers": ("IBKR", "brokers", "US Financial", "Core"),
-    "Virtu": ("VIRT", "brokers", "US Financial", ""),
-    "StoneX": ("SNEX", "brokers", "US Financial", ""),
-    "Blackstone": ("BX", "alts", "US Financial", "Watch"),
-    "KKR": ("KKR", "alts", "US Financial", "Watch"),
-    "Apollo": ("APO", "alts", "US Financial", "Watch"),
-    "Ares": ("ARES", "alts", "US Financial", ""),
-    "Blue Owl": ("OWL", "alts", "US Financial", ""),
-    "BlackRock": ("BLK", "alts", "US Financial", ""),
-    "T. Rowe Price": ("TROW", "alts", "US Financial", ""),
-    "FICO": ("FICO", "bureaus", "US Financial", ""),
-    "Experian": ("EXPN.L", "bureaus", "US Financial", ""),
-    "Equifax": ("EFX", "bureaus", "US Financial", ""),
-    "TransUnion": ("TRU", "bureaus", "US Financial", ""),
-    "S&P Global": ("SPGI", "ratings_info", "US Financial", "Core"),
-    "Moody's": ("MCO", "ratings_info", "US Financial", "Core"),
-    "MSCI": ("MSCI", "ratings_info", "US Financial", ""),
-    "Thomson Reuters": ("TRI", "ratings_info", "US Financial", ""),
-    "Wolters Kluwer": ("WKL.AS", "ratings_info", "US Financial", ""),
-    "RELX": ("REL.L", "ratings_info", "US Financial", ""),
-    "Verisk": ("VRSK", "ratings_info", "US Financial", ""),
-    "CoStar": ("CSGP", "property_info", "US Financial", ""),
-    "Berkshire": ("BRK-B", "insurers", "US Financial", "Watch"),
-    "Chubb": ("CB", "insurers", "US Financial", ""),
-    "Progressive": ("PGR", "insurers", "US Financial", "Watch"),
-    "Travelers": ("TRV", "insurers", "US Financial", ""),
-    "Berkley": ("WRB", "insurers", "US Financial", ""),
-    "Kinsale": ("KNSL", "insurers", "US Financial", ""),
-    "Lemonade": ("LMND", "insurers", "US Financial", ""),
-    "Root": ("ROOT", "insurers", "US Financial", ""),
-    "Marsh": ("MRSH", "ins_brokers", "US Financial", "Watch"),
-    "Aon": ("AON", "ins_brokers", "US Financial", "Watch"),
-    "Gallagher": ("AJG", "ins_brokers", "US Financial", "Watch"),
-    "WTW": ("WTW", "ins_brokers", "US Financial", ""),
-    "Brown & Brown": ("BRO", "ins_brokers", "US Financial", ""),
-    "Ryan": ("RYAN", "ins_brokers", "US Financial", ""),
-    "CME": ("CME", "exchanges", "US Financial", "Watch"),
-    "ICE": ("ICE", "exchanges", "US Financial", "Watch"),
-    "Cboe": ("CBOE", "exchanges", "US Financial", "Watch"),
-    "Nasdaq": ("NDAQ", "exchanges", "US Financial", "Core"),
-    "Nubank": ("NU", "fintech_lenders", "US Financial", ""),
-    "AerCap": ("AER", "lessors", "US Financial", ""),
-    "Wise": ("WISE.L", "payments", "US Financial", ""),
-    # US Software
-    "Palantir": ("PLTR", "infra_software", "US Software", "Watch"),
-    "Salesforce": ("CRM", "app_software", "US Software", "Watch"),
-    "ServiceNow": ("NOW", "app_software", "US Software", ""),
-    "SAP": ("SAP", "app_software", "US Software", ""),
-    "Adobe": ("ADBE", "app_software", "US Software", ""),
-    "Intuit": ("INTU", "app_software", "US Software", ""),
-    "Atlassian": ("TEAM", "app_software", "US Software", ""),
-    "Autodesk": ("ADSK", "app_software", "US Software", ""),
-    "Veeva": ("VEEV", "app_software", "US Software", ""),
-    "Workday": ("WDAY", "app_software", "US Software", ""),
-    "Roper": ("ROP", "app_software", "US Software", ""),
-    "Zoom": ("ZM", "app_software", "US Software", ""),
-    "Palo Alto Networks": ("PANW", "infra_software", "US Software", ""),
-    "CrowdStrike": ("CRWD", "infra_software", "US Software", ""),
-    "Fortinet": ("FTNT", "infra_software", "US Software", ""),
-    "Cloudflare": ("NET", "infra_software", "US Software", "Watch"),
-    "Okta": ("OKTA", "infra_software", "US Software", ""),
-    "Zscaler": ("ZS", "infra_software", "US Software", ""),
-    "Snowflake": ("SNOW", "infra_software", "US Software", ""),
-    "Datadog": ("DDOG", "infra_software", "US Software", ""),
-    "Twilio": ("TWLO", "infra_software", "US Software", ""),
-    "MongoDB": ("MDB", "infra_software", "US Software", ""),
-    "Rubrik": ("RBRK", "infra_software", "US Software", ""),
-    "JFrog": ("FROG", "infra_software", "US Software", ""),
-    "Verisign": ("VRSN", "infra_software", "US Software", ""),
-    "GoDaddy": ("GDDY", "infra_software", "US Software", ""),
-    "IBM": ("IBM", "it_services", "US Software", ""),
-    "Accenture": ("ACN", "it_services", "US Software", ""),
-    "Cognizant": ("CTSH", "it_services", "US Software", ""),
-    "Capgemini": ("CAP.PA", "it_services", "US Software", ""),
-    "Huron": ("HURN", "it_services", "US Software", "Watch"),
-    # Global Consumer
-    "Nike": ("NKE", "consumer_brands", "Global Consumer", ""),
-    "Adidas": ("ADS.DE", "consumer_brands", "Global Consumer", ""),
-    "ASICS": ("7936.T", "consumer_brands", "Global Consumer", ""),
-    "Amer": ("AS", "consumer_brands", "Global Consumer", ""),
-    "On": ("ONON", "consumer_brands", "Global Consumer", ""),
-    "Deckers": ("DECK", "consumer_brands", "Global Consumer", ""),
-    "Lululemon": ("LULU", "consumer_brands", "Global Consumer", ""),
-    "LVMH": ("MC.PA", "consumer_brands", "Global Consumer", ""),
-    "Hermès": ("RMS.PA", "consumer_brands", "Global Consumer", ""),
-    "Richemont": ("CFR.SW", "consumer_brands", "Global Consumer", ""),
-    "Dior": ("CDI.PA", "consumer_brands", "Global Consumer", ""),
-    "Kering": ("KER.PA", "consumer_brands", "Global Consumer", ""),
-    "Tapestry": ("TPR", "consumer_brands", "Global Consumer", ""),
-    "Ralph Lauren": ("RL", "consumer_brands", "Global Consumer", ""),
-    "SharkNinja": ("SN", "consumer_brands", "Global Consumer", ""),
-    "Estée Lauder": ("EL", "staples", "Global Consumer", ""),
-    "Coca-Cola": ("KO", "staples", "Global Consumer", ""),
-    "PepsiCo": ("PEP", "staples", "Global Consumer", ""),
-    "Monster": ("MNST", "staples", "Global Consumer", ""),
-    "Constellation": ("STZ", "staples", "Global Consumer", ""),
-    "Mondelez": ("MDLZ", "staples", "Global Consumer", ""),
-    "Hershey": ("HSY", "staples", "Global Consumer", ""),
-    "Kraft Heinz": ("KHC", "staples", "Global Consumer", ""),
-    "P&G": ("PG", "staples", "Global Consumer", ""),
-    "Colgate": ("CL", "staples", "Global Consumer", ""),
-    "Philip Morris": ("PM", "staples", "Global Consumer", "Watch"),
-    "Altria": ("MO", "staples", "Global Consumer", ""),
-    "Walmart": ("WMT", "mass_retail", "Global Consumer", "Watch"),
-    "Costco": ("COST", "mass_retail", "Global Consumer", ""),
-    "Target": ("TGT", "mass_retail", "Global Consumer", ""),
-    "Kroger": ("KR", "mass_retail", "Global Consumer", ""),
-    "Dollar General": ("DG", "mass_retail", "Global Consumer", ""),
-    "Home Depot": ("HD", "specialty_retail", "Global Consumer", ""),
-    "Lowe's": ("LOW", "specialty_retail", "Global Consumer", ""),
-    "TJX": ("TJX", "mass_retail", "Global Consumer", ""),
-    "Ross": ("ROST", "mass_retail", "Global Consumer", ""),
-    "Ulta": ("ULTA", "specialty_retail", "Global Consumer", ""),
-    "O'Reilly": ("ORLY", "specialty_retail", "Global Consumer", ""),
-    "Carvana": ("CVNA", "specialty_retail", "Global Consumer", ""),
-    "AutoZone": ("AZO", "specialty_retail", "Global Consumer", ""),
-    "Copart": ("CPRT", "specialty_retail", "Global Consumer", ""),
-    "McDonald's": ("MCD", "restaurants", "Global Consumer", ""),
-    "Starbucks": ("SBUX", "restaurants", "Global Consumer", ""),
-    "Chipotle": ("CMG", "restaurants", "Global Consumer", ""),
-    "Yum": ("YUM", "restaurants", "Global Consumer", ""),
-    "Marriott": ("MAR", "lodging_cruise", "Global Consumer", "Watch"),
-    "Hilton": ("HLT", "lodging_cruise", "Global Consumer", "Watch"),
-    "Royal Caribbean": ("RCL", "lodging_cruise", "Global Consumer", ""),
-    "Viking": ("VIK", "lodging_cruise", "Global Consumer", ""),
-    "Carnival": ("CCL", "lodging_cruise", "Global Consumer", ""),
-    "Flutter": ("FLUT", "leisure", "Global Consumer", ""),
-    "DraftKings": ("DKNG", "leisure", "Global Consumer", ""),
-    "Live Nation": ("LYV", "leisure", "Global Consumer", ""),
-    "TKO": ("TKO", "leisure", "Global Consumer", ""),
-    "ADM": ("ADM", "food_ag", "Global Consumer", ""),
-    "Bunge": ("BG", "food_ag", "Global Consumer", ""),
-    "Sysco": ("SYY", "food_ag", "Global Consumer", ""),
-    "US Foods": ("USFD", "food_ag", "Global Consumer", ""),
-    # US Space
-    "Rocket Lab": ("RKLB", "space", "US Space", "Watch"),
-    "AST SpaceMobile": ("ASTS", "space", "US Space", ""),
-    "Planet Labs": ("PL", "space", "US Space", "Watch"),
-    "MP Materials": ("MP", "space", "US Space", ""),
-    "RBC Bearings": ("RBC", "space", "US Space", ""),
-    # AI Construction
-    "Quanta": ("PWR", "ai_construction", "AI Construction", "Watch"),
-    "Comfort Systems": ("FIX", "ai_construction", "AI Construction", "Watch"),
-    "EMCOR": ("EME", "ai_construction", "AI Construction", ""),
-    "MasTec": ("MTZ", "ai_construction", "AI Construction", ""),
-    "Sterling": ("STRL", "ai_construction", "AI Construction", "Watch"),
-    # Homebuilder
-    "Pulte": ("PHM", "homebuilder", "Homebuilder", "Watch"),
-    "Lennar": ("LEN", "homebuilder", "Homebuilder", ""),
-    "NVR": ("NVR", "homebuilder", "Homebuilder", ""),
-    "Toll Brothers": ("TOL", "homebuilder", "Homebuilder", "Watch"),
-    # China Internet
-    "腾讯": ("0700.HK", "cn_mega", "China Internet", "Core"),
-    "阿里巴巴": ("BABA", "cn_mega", "China Internet", "Core"),
-    "拼多多": ("PDD", "cn_mega", "China Internet", "Core"),
-    "网易": ("NTES", "cn_mega", "China Internet", "Core"),
-    "美团": ("3690.HK", "cn_mega", "China Internet", "Core"),
-    "京东": ("JD", "cn_mega", "China Internet", "Watch"),
-    "百度": ("BIDU", "cn_mega", "China Internet", "Watch"),
-    "携程": ("TCOM", "cn_travel_local", "China Internet", "Core"),
-    "贝壳": ("BEKE", "cn_internet_small", "China Internet", "Core"),
-    "希音": ("0625.HK", "cn_ecom_vertical", "China Internet", "Watch"),
-    "快手": ("1024.HK", "cn_content", "China Internet", "Watch"),
-    "滴滴": ("DIDIY", "cn_travel_local", "China Internet", "Watch"),
-    "富途": ("FUTU", "cn_brokers_exch", "China Internet", "Core"),
-    "中通": ("ZTO", "cn_logistics", "China Internet", "Watch"),
-    "京东健康": ("6618.HK", "cn_health", "China Internet", "Watch"),
-    "腾讯音乐": ("TME", "cn_content", "China Internet", "Watch"),
-    "极兔速递": ("1519.HK", "cn_logistics", "China Internet", "Watch"),
-    "京东物流": ("2618.HK", "cn_logistics", "China Internet", ""),
-    "满帮": ("YMM", "cn_logistics", "China Internet", "Watch"),
-    "哔哩哔哩": ("BILI", "cn_content", "China Internet", "Watch"),
-    "万国数据": ("GDS", "cn_cloud_idc", "China Internet", ""),
-    "阿里健康": ("0241.HK", "cn_health", "China Internet", ""),
-    "京东工业": ("7618.HK", "cn_ecom_vertical", "China Internet", ""),
-    "欢聚": ("JOYY", "cn_content", "China Internet", "Watch"),
-    "东方甄选": ("1797.HK", "cn_ecom_vertical", "China Internet", ""),
-    "同程旅行": ("0780.HK", "cn_travel_local", "China Internet", ""),
-    "阅文": ("0772.HK", "cn_content", "China Internet", ""),
-    "金山云": ("KC", "cn_cloud_idc", "China Internet", ""),
-    "汇量科技": ("1860.HK", "games_adtech", "China Internet", "Watch"),
-    "心动": ("2400.HK", "cn_games", "China Internet", "Watch"),
-    "汽车之家": ("ATHM", "cn_internet_small", "China Internet", ""),
-    "网易云": ("9899.HK", "cn_content", "China Internet", ""),
-    "美图": ("1357.HK", "cn_content", "China Internet", ""),
-    "大麦娱乐": ("1060.HK", "cn_content", "China Internet", ""),
-    "赤子城": ("9911.HK", "cn_content", "China Internet", ""),
-    "平安好医生": ("1833.HK", "cn_health", "China Internet", ""),
-    "世纪互联": ("VNET", "cn_cloud_idc", "China Internet", ""),
-    "老虎证券": ("TIGR", "cn_brokers_exch", "China Internet", ""),
-    "爱回收": ("RERE", "cn_ecom_vertical", "China Internet", ""),
-    "奇富": ("QFIN", "cn_consumer_finance", "China Internet", ""),
-    "信也": ("FINV", "cn_consumer_finance", "China Internet", ""),
-    "声网": ("API", "cn_internet_small", "China Internet", ""),
-    "芒果超媒": ("300413.SZ", "cn_a_media", "China Internet", ""),
-    "世纪华通": ("002602.SZ", "cn_games", "China Internet", ""),
-    "巨人网络": ("002558.SZ", "cn_games", "China Internet", ""),
-    "三七互娱": ("002555.SZ", "cn_games", "China Internet", ""),
-    "恺英网络": ("002517.SZ", "cn_games", "China Internet", ""),
-    "分众传媒": ("002027.SZ", "cn_a_media", "China Internet", ""),
-    "蓝色光标": ("300058.SZ", "cn_a_media", "China Internet", ""),
-    "光线传媒": ("300251.SZ", "cn_a_media", "China Internet", ""),
-    # China Software
-    "深演智能": ("2723.HK", "cn_ai", "China Software", ""),
-    "商汤": ("0020.HK", "cn_ai", "China Software", ""),
-    "迅策": ("3317.HK", "cn_ai", "China Software", ""),
-    "英矽智能": ("3696.HK", "cn_ai", "China Software", "Watch"),
-    "金蝶": ("0268.HK", "cn_ai", "China Software", ""),
-    "迈富时": ("2556.HK", "cn_ai", "China Software", "Watch"),
-    "第四范式": ("6682.HK", "cn_ai", "China Software", ""),
-    "海致科技": ("2706.HK", "cn_ai", "China Software", ""),
-    "滴普科技": ("1384.HK", "cn_ai", "China Software", ""),
-    "金山办公": ("688111.SS", "cn_a_software", "China Software", ""),
-    "科大讯飞": ("002230.SZ", "cn_a_software", "China Software", ""),
-    "紫光股份": ("000938.SZ", "cn_a_software", "China Software", ""),
-    "中控技术": ("688777.SS", "cn_a_software", "China Software", ""),
-    "深信服": ("300454.SZ", "cn_a_software", "China Software", ""),
-    "三六零": ("601360.SS", "cn_a_software", "China Software", ""),
-    # China Consumer
-    "安踏": ("2020.HK", "cn_consumer", "China Consumer", ""),
-    "泡泡玛特": ("9992.HK", "cn_consumer", "China Consumer", "Watch"),
-    "周大福": ("1929.HK", "cn_consumer", "China Consumer", ""),
-    "华住": ("HTHT", "cn_travel_local", "China Consumer", "Core"),
-    "老铺黄金": ("6181.HK", "cn_consumer", "China Consumer", "Watch"),
-    "思摩尔": ("6969.HK", "cn_consumer", "China Consumer", ""),
-    "波司登": ("3998.HK", "cn_consumer", "China Consumer", ""),
-    "申洲": ("2313.HK", "cn_consumer", "China Consumer", ""),
-    "布鲁可": ("0325.HK", "cn_consumer", "China Consumer", ""),
-    "悦刻": ("RLX", "cn_consumer", "China Consumer", ""),
-    "创想三维": ("3388.HK", "cn_consumer", "China Consumer", ""),
-    # China Others
-    "港交所": ("0388.HK", "cn_brokers_exch", "China Others", "Watch"),
-    "中国移动": ("0941.HK", "cn_telecom", "China Others", ""),
-    "中国联通": ("0762.HK", "cn_telecom", "China Others", ""),
-    "中国电信": ("0728.HK", "cn_telecom", "China Others", ""),
-    # Humanoid
-    "宇树科技": ("688836.SS", "humanoid", "Humanoid", ""),
-    "优必选": ("9880.HK", "humanoid", "Humanoid", ""),
-    "三花智控": ("002050.SZ", "humanoid", "Humanoid", ""),
-    "恒立液压": ("601100.SS", "humanoid", "Humanoid", "Watch"),
-    "拓普集团": ("601689.SS", "humanoid", "Humanoid", ""),
-    "绿的谐波": ("688017.SS", "humanoid", "Humanoid", ""),
-    "敏实": ("0425.HK", "humanoid", "Humanoid", ""),
-    "来福谐波": ("3952.HK", "humanoid", "Humanoid", ""),
-    "Harmonic Drive": ("6324.T", "humanoid", "Humanoid", ""),
-    "Nabtesco": ("6268.T", "humanoid", "Humanoid", ""),
-    "Ouster": ("OUST", "humanoid", "Humanoid", ""),
-    "Vishay Precision": ("VPG", "humanoid", "Humanoid", ""),
-}
 
 # Sheet rows with no market data that are companies, not section headers.
 PRIVATE_ROWS = {"OpenAI"}
@@ -415,7 +77,8 @@ EXTRA_PEERS: dict[str, list[str]] = {
 }
 BENCH = ["SPY", "QQQ", "KWEB", "XLF", "XLY", "IWM", "IGV", "^HSI"]
 DEEP_TIERS = {"Core"}
-TIERS = ("Core", "Watch")
+TIERS = ("Core", "Watch", "Radar")
+_TIER_MAP = {"core": "Core", "watch": "Watch", "radar": "Radar"}
 
 # Flag thresholds for Watch names
 WK_EXCESS_PP = 0.06
@@ -425,8 +88,120 @@ DAY_Z = 3.0
 VOL_RATIO = 2.5
 
 
+class WatchlistOwnerSkippedError(RuntimeError):
+    """Raised when the isolated input file marks the task owner as unbound or inactive."""
+
+    def __init__(self, status: str, reason: str | None = None) -> None:
+        self.status = status
+        self.reason = reason
+        detail = f" ({reason})" if reason else ""
+        super().__init__(f"Personal watchlist skipped: {status}{detail}")
+
+
+def load_peer_benchmarks(path: Path | None = None) -> dict[str, tuple[str, str, str, str]]:
+    """Load the static external peer benchmarks table (all tier == '')."""
+    target = path or PEER_BENCHMARKS_PATH
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"peer_benchmarks.json must be a list: {target}")
+    peers: dict[str, tuple[str, str, str, str]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        ticker = str(item.get("ticker") or "").strip()
+        group = str(item.get("group") or "default").strip() or "default"
+        section = str(item.get("section") or "").strip()
+        if name and ticker:
+            peers[name] = (ticker, group, section, "")
+    return peers
+
+
+def _parse_yaml_or_json(text: str) -> Any:
+    try:
+        import yaml  # type: ignore
+
+        return yaml.safe_load(text)
+    except Exception:
+        return json.loads(text)
+
+
+def load_coverage_input(
+    coverage_path: str | Path,
+) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, list[str]], dict[str, set[str]]]:
+    """Load covered companies (Core/Watch/Radar) from a per-run isolated input YAML file.
+
+    Returns ``(covered_entries, search_names_by_ticker, extra_group_peers)``.
+    """
+    path = Path(coverage_path)
+    if path.is_symlink():
+        raise ValueError("refusing symlink coverage file")
+    if not path.is_file():
+        raise FileNotFoundError(f"coverage input file not found: {path}")
+    data = _parse_yaml_or_json(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid coverage input payload in {path}")
+    owner_status = str(data.get("watchlist_owner_status") or "").strip()
+    if owner_status in ("owner_unbound", "owner_inactive"):
+        raise WatchlistOwnerSkippedError(
+            owner_status,
+            str(data.get("watchlist_owner_reason") or "").strip() or None,
+        )
+
+    companies = data.get("companies")
+    if not isinstance(companies, list):
+        raise ValueError(f"coverage input missing 'companies' list: {path}")
+
+    entries: dict[str, tuple[str, str, str, str]] = {}
+    search_names_by_ticker: dict[str, list[str]] = {}
+    extra_group_peers: dict[str, set[str]] = {}
+    seen_tickers: set[str] = set()
+
+    for row in companies:
+        if not isinstance(row, dict):
+            continue
+        ticker = str(row.get("ticker") or "").strip()
+        if not ticker:
+            continue
+        tk_key = ticker.upper()
+        if tk_key in seen_tickers:
+            continue
+        raw_tier = str(row.get("tier") or "").strip().lower()
+        tier = _TIER_MAP.get(raw_tier, "")
+        if not tier:
+            continue
+        seen_tickers.add(tk_key)
+        name = str(row.get("name") or ticker).strip() or ticker
+        group = str(row.get("peer_group") or "default").strip() or "default"
+        section = str(row.get("sheet_section") or "").strip() or tier
+        if name in entries:
+            name = f"{name} ({ticker})"
+        entries[name] = (ticker, group, section, tier)
+
+        aliases = row.get("aliases") if isinstance(row.get("aliases"), dict) else {}
+        raw_sn = aliases.get("search_names") if isinstance(aliases, dict) else None
+        sn_list: list[str] = []
+        if isinstance(raw_sn, list):
+            for item in raw_sn:
+                s = str(item or "").strip()
+                if s and s not in sn_list:
+                    sn_list.append(s)
+        if not sn_list:
+            sn_list = [name, ticker] if name != ticker else [ticker]
+        search_names_by_ticker[ticker] = sn_list
+
+        peers = row.get("peers") if isinstance(row.get("peers"), list) else []
+        etfs = row.get("etfs") if isinstance(row.get("etfs"), list) else []
+        for p in (*peers, *etfs):
+            ps = str(p or "").strip()
+            if ps:
+                extra_group_peers.setdefault(group, set()).add(ps)
+
+    return entries, search_names_by_ticker, extra_group_peers
+
+
 def parse_sheet(path: str | Path) -> dict[str, tuple[str | None, str]]:
-    """Return {name: (section, tier)} for rows tagged Core/Watch, in sheet order (first occurrence wins)."""
+    """Return {name: (section, tier)} for rows tagged Core/Watch/Radar, in sheet order."""
     with open(path, encoding="utf-8-sig") as handle:
         rows = list(csv.reader(handle))
     section: str | None = None
@@ -445,21 +220,44 @@ def parse_sheet(path: str | Path) -> dict[str, tuple[str | None, str]]:
     return out
 
 
-def build_universe(sheet: str | Path | None) -> tuple[dict[str, tuple[str, str, str, str]], list[dict[str, Any]]]:
-    """Return (universe, unmapped). universe: name -> (ticker, group, section, tier); tier '' = peer only."""
-    if not sheet:
-        return dict(TICKERS), []
-    tagged = parse_sheet(sheet)
-    uni: dict[str, tuple[str, str, str, str]] = {}
+def build_universe(
+    sheet: str | Path | None = None,
+    *,
+    coverage_file: str | Path | None = None,
+) -> tuple[dict[str, tuple[str, str, str, str]], list[dict[str, Any]]]:
+    """Return ``(universe, unmapped)``.
+
+    ``universe`` maps ``name -> (ticker, group, section, tier)`` where ``tier == ''``
+    denotes an uncovered external peer benchmark loaded from ``references/peer_benchmarks.json``.
+    Covered companies (Core / Watch / Radar) are loaded strictly from ``coverage_file``
+    (never hardcoded, never read from shared company Home).
+    """
+    uni: dict[str, tuple[str, str, str, str]] = dict(load_peer_benchmarks())
     unmapped: list[dict[str, Any]] = []
-    for name, (ticker, group, sec, _) in TICKERS.items():
-        uni[name] = (ticker, group, sec, "")
-    for name, (sec, tier) in tagged.items():
-        if name in TICKERS:
-            ticker, group, _, _ = TICKERS[name]
-            uni[name] = (ticker, group, sec or TICKERS[name][2], tier)
-        else:
-            unmapped.append({"name": name, "section": sec, "tier": tier})
+
+    if coverage_file is not None:
+        cov_entries, _, _ = load_coverage_input(coverage_file)
+        # Drop any peer benchmark entry whose ticker is now covered, avoiding duplicate tickers.
+        covered_tickers = {v[0].upper() for v in cov_entries.values()}
+        uni = {k: v for k, v in uni.items() if v[0].upper() not in covered_tickers}
+        uni.update(cov_entries)
+    elif not sheet:
+        raise FileNotFoundError(
+            "Missing isolated watchlist input file: pass --coverage-file <path> "
+            "from the turn wake note (or --sheet in interactive mode)."
+        )
+
+    if sheet and not (coverage_file is not None and Path(sheet).name == "universe.csv"):
+        tagged = parse_sheet(sheet)
+        known = dict(uni)
+        uni = {name: (ticker, group, sec, "") for name, (ticker, group, sec, _) in known.items()}
+        for name, (sec, tier) in tagged.items():
+            if name in known:
+                ticker, group, orig_sec, _ = known[name]
+                uni[name] = (ticker, group, sec or orig_sec, tier)
+            else:
+                unmapped.append({"name": name, "section": sec, "tier": tier})
+
     return uni, unmapped
 
 
@@ -539,6 +337,8 @@ def run_screen(
     history_start: str,
     *,
     downloader: Callable[[list[str], str, str], Any] | None = None,
+    extra_group_peers: dict[str, set[str]] | None = None,
+    search_names_by_ticker: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, float | None]]:
     import numpy as np
     import pandas as pd
@@ -550,6 +350,10 @@ def run_screen(
     for group, extra in EXTRA_PEERS.items():
         if group in groups:
             groups[group].update(extra)
+    if extra_group_peers:
+        for group, extra in extra_group_peers.items():
+            if group in groups:
+                groups[group].update(extra)
     tickers = sorted({ticker for vals in groups.values() for ticker in vals} | set(BENCH))
 
     fetch = downloader or _default_download
@@ -586,6 +390,7 @@ def run_screen(
 
     out: list[dict[str, Any]] = []
     missing: list[str] = []
+    sn_map = search_names_by_ticker or {}
     for name, (ticker, group, sec, tier) in uni.items():
         if not tier:
             continue  # peer only
@@ -639,24 +444,25 @@ def run_screen(
                 elif x["vol_ratio"] is not None and x["vol_ratio"] >= VOL_RATIO:
                     flags.append({"type": "volume", **x})
         last_d, _ = last_on_or_before(s, end_ts)
-        out.append(
-            {
-                "name": name,
-                "ticker": ticker,
-                "group": group,
-                "section": sec,
-                "tier": tier,
-                "deep": tier in DEEP_TIERS,
-                "last_date": str(last_d.date()) if last_d is not None else None,
-                "peers": peers,
-                "window_ret": w,
-                "peer_median": peer_med,
-                "window_excess": wk_exc,
-                "window_z": wk_z,
-                "days": days,
-                "flags": flags,
-            }
-        )
+        row_entry: dict[str, Any] = {
+            "name": name,
+            "ticker": ticker,
+            "group": group,
+            "section": sec,
+            "tier": tier,
+            "deep": tier in DEEP_TIERS,
+            "last_date": str(last_d.date()) if last_d is not None else None,
+            "peers": peers,
+            "window_ret": w,
+            "peer_median": peer_med,
+            "window_excess": wk_exc,
+            "window_z": wk_z,
+            "days": days,
+            "flags": flags,
+        }
+        if ticker in sn_map:
+            row_entry["search_names"] = list(sn_map[ticker])
+        out.append(row_entry)
     bench = {b: window_ret(b) for b in BENCH}
     return out, missing, bench
 
@@ -695,7 +501,8 @@ def build_screen_result(
         "end": end,
         "count": len(rows),
         "core_count": sum(1 for r in rows if r["deep"]),
-        "watch_count": sum(1 for r in rows if not r["deep"]),
+        "watch_count": sum(1 for r in rows if r.get("tier") == "Watch"),
+        "radar_count": sum(1 for r in rows if r.get("tier") == "Radar"),
         "missing": missing,
         "unmapped": unmapped,
         "bench": bench,
@@ -705,13 +512,32 @@ def build_screen_result(
     }
 
 
-def _resolve_sheet_path(sheet_arg: str | None, workspace_dir: str | None) -> Path | None:
+def _resolve_sheet_path(
+    sheet_arg: str | None,
+    workspace_dir: str | None,
+    *,
+    coverage_file: str | Path | None = None,
+) -> Path | None:
     ws = Path(workspace_dir) if workspace_dir else Path.cwd()
+    if coverage_file is not None:
+        if sheet_arg:
+            target = resolve_workspace_target(ws, sheet_arg)
+            if target.name == "universe.csv":
+                return None
+            return target
+        return None
     if sheet_arg:
         return resolve_workspace_target(ws, sheet_arg)
     candidate = workspace_file(ws, "state/richard-coverage-weekly/universe.csv")
     if candidate.is_file():
         return candidate
+    return None
+
+
+def _resolve_coverage_file_path(coverage_arg: str | None, workspace_dir: str | None) -> Path | None:
+    ws = Path(workspace_dir) if workspace_dir else Path.cwd()
+    if coverage_arg:
+        return resolve_workspace_target(ws, coverage_arg)
     return None
 
 
@@ -722,6 +548,11 @@ def main() -> None:
     ap.add_argument("--base", help="Base close date (YYYY-MM-DD); default end - 8 days")
     ap.add_argument("--end", help="End close date (YYYY-MM-DD); default today")
     ap.add_argument("--sheet", help="Weekly Risk Reward CSV export (optional)")
+    ap.add_argument(
+        "--coverage-file",
+        default=None,
+        help="Required per-run isolated owner watchlist YAML path from <watchlist_input>",
+    )
     ap.add_argument("--out", help="Write full JSON result to this file")
     ap.add_argument("--workspace-dir", default=None, help="Optional workspace root for relative paths")
     args = ap.parse_args()
@@ -736,17 +567,28 @@ def main() -> None:
             checks["imports"] = {"ok": True}
         except Exception as exc:  # noqa: BLE001
             checks["imports"] = {"ok": False, "error": str(exc), "hint": "needs yfinance/pandas/numpy in python"}
-        cov = covered(TICKERS)
-        tickers = [v[0] for v in TICKERS.values()]
-        checks["universe"] = {
-            "ok": all(len(v) == 4 and v[3] in TIERS + ("",) for v in TICKERS.values())
-            and len(set(tickers)) == len(tickers)
-            and len(cov) > 0,
-            "mapped": len(TICKERS),
-            "covered": len(cov),
-            "core": len(covered(TICKERS, "Core")),
-            "watch": len(covered(TICKERS, "Watch")),
+        peers = load_peer_benchmarks()
+        peer_tickers = [v[0] for v in peers.values()]
+        checks["peer_benchmarks"] = {
+            "ok": all(len(v) == 4 and v[3] == "" for v in peers.values())
+            and len(set(peer_tickers)) == len(peer_tickers)
+            and len(peers) == 219,
+            "count": len(peers),
         }
+        cov_path = _resolve_coverage_file_path(args.coverage_file, args.workspace_dir)
+        if cov_path is not None:
+            try:
+                cov_entries, _, _ = load_coverage_input(cov_path)
+                checks["coverage_file"] = {
+                    "ok": len(cov_entries) > 0,
+                    "path": str(cov_path),
+                    "covered": len(cov_entries),
+                    "core": len(covered(cov_entries, "Core")),
+                    "watch": len(covered(cov_entries, "Watch")),
+                    "radar": len(covered(cov_entries, "Radar")),
+                }
+            except Exception as exc:  # noqa: BLE001
+                checks["coverage_file"] = {"ok": False, "error": str(exc)}
         ok = all(c["ok"] for c in checks.values())
         print(json.dumps({"ok": ok, "checks": checks}, ensure_ascii=False))
         sys.exit(0 if ok else 1)
@@ -754,10 +596,48 @@ def main() -> None:
     end = args.end or date.today().isoformat()
     base = args.base or (date.fromisoformat(end) - timedelta(days=8)).isoformat()
     hist_start = (date.fromisoformat(base) - timedelta(days=140)).isoformat()
-    sheet_path = _resolve_sheet_path(args.sheet, args.workspace_dir)
-    uni, unmapped = build_universe(str(sheet_path) if sheet_path else None)
+    cov_path = _resolve_coverage_file_path(args.coverage_file, args.workspace_dir)
+    sheet_path = _resolve_sheet_path(
+        args.sheet,
+        args.workspace_dir,
+        coverage_file=args.coverage_file or cov_path,
+    )
+    search_names_map: dict[str, list[str]] = {}
+    extra_group_peers: dict[str, set[str]] = {}
     try:
-        rows, missing, bench = run_screen(uni, base, end, hist_start)
+        if cov_path is not None:
+            _, search_names_map, extra_group_peers = load_coverage_input(cov_path)
+        uni, unmapped = build_universe(
+            str(sheet_path) if sheet_path else None,
+            coverage_file=str(cov_path) if cov_path else None,
+        )
+    except WatchlistOwnerSkippedError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "status": exc.status,
+                    "reason": exc.reason,
+                    "error": str(exc),
+                },
+                ensure_ascii=False,
+            )
+        )
+        sys.exit(2)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
+
+    try:
+        rows, missing, bench = run_screen(
+            uni,
+            base,
+            end,
+            hist_start,
+            extra_group_peers=extra_group_peers,
+            search_names_by_ticker=search_names_map,
+        )
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": str(exc), "hint": "check network / yfinance; retry once"}))
         sys.exit(1)

@@ -146,6 +146,11 @@ class PromptLoader:
             "ops_jobs_enabled",
             dalton_on and is_ops_jobs_enabled(capabilities=active_caps),
         )
+        # DALTON-HOOK(watchlist): gate industry-weekly Radar quick-add prompt guidance on fund automations
+        context.setdefault(
+            "industry_weekly_radar_enabled",
+            dalton_on and CapabilityId.FUND_AUTOMATIONS in active_caps,
+        )
         context.setdefault(
             "data_jobs_enabled",
             CapabilityId.DATA_JOBS in active_caps,

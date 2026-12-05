@@ -4802,14 +4802,13 @@ def _setup_legacy_migration_db(
                 elif "WHERE M.MONITOR_ID = %S::UUID" in upper:
                     row = monitors_table.get(params[0])
                 elif "WHERE M.SOURCE_KIND = 'DATA_JOB' AND M.SOURCE_REF = %S" in upper:
-                    row = next(
-                        (
-                            r
-                            for r in monitors_table.values()
-                            if r["source_kind"] == "data_job" and r["source_ref"] == params[0]
-                        ),
-                        None,
-                    )
+                    matched = [
+                        _monitor_join_row(r)
+                        for r in monitors_table.values()
+                        if r["source_kind"] == "data_job" and r["source_ref"] == params[0]
+                    ]
+                    cur._rows = matched
+                    return
                 else:
                     row = None
                 cur._rows = [_monitor_join_row(row)] if row else []
@@ -4956,6 +4955,16 @@ def _setup_legacy_migration_db(
             if "UPDATE DALTON_MONITORS SET SOURCE_REF = %S" in upper:
                 src_ref, mid = params
                 monitors_table[mid]["source_ref"] = src_ref
+                cur._rows = []
+                return
+            if "UPDATE DALTON_MONITORS SET TITLE = COALESCE(%S, TITLE)" in upper:
+                title, cat, sort_order, mid = params
+                if title is not None:
+                    monitors_table[mid]["title"] = title
+                if cat is not None:
+                    monitors_table[mid]["category"] = cat
+                if sort_order is not None:
+                    monitors_table[mid]["sort_order"] = sort_order
                 cur._rows = []
                 return
             if "UPDATE DALTON_MONITORS SET PUBLISHED_SEQ = %S" in upper:
@@ -5610,4 +5619,710 @@ async def test_monitor_detail_derives_version_entry_path_from_files_and_loads_mi
         detail["monitor_grant"], "2", detail["versions"][0]["entry_path"]
     )
     assert b"HK v2 migrated" in served_v2.body
+
+
+@pytest.mark.asyncio
+async def test_data_job_refresh_syncs_registry_title_category_and_sort_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Data-job refresh overwrites stale monitor title/category/sort_order from registry (single & batch)."""
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
+    monkeypatch.setenv("DALTON_MONITOR_MULTI_BINDING_PUBLISH_MODE", "all_or_nothing")
+    monkeypatch.setattr(
+        monitor_service,
+        "has_capability",
+        create_autospec(monitor_service.has_capability, return_value=True),
+    )
+
+    data_root = tmp_path / "openclaw-data"
+    cn_dir = data_root / "research-outputs" / "cn-intraday"
+    cn_dir.mkdir(parents=True)
+    (cn_dir / "index.html").write_text("<html><body>CN v2</body></html>", encoding="utf-8")
+
+    cn_aid = "61000000-0000-4000-8000-000000002271"
+    cn_mid = "60000000-0000-4000-8000-000000002271"
+    v1_body = b"<html><body>CN v1</body></html>"
+    share_links: dict[str, dict[str, Any]] = {
+        cn_aid: {
+            "artifact_id": cn_aid,
+            "code": "cn227code",
+            "workspace_id": WS_ID,
+            "path": "cn-intraday/index.html",
+            "latest_seq": 1,
+            "shared_at": None,
+            "files": None,
+            "revision": 1,
+            "shared_seq": 0,
+        }
+    }
+    artifact_versions: dict[tuple[str, int], dict[str, Any]] = {
+        (cn_aid, 1): {
+            "seq": 1,
+            "entry_path": "cn-intraday/index.html",
+            "origin": "owner",
+            "title": "港股动量指数",
+            "label": None,
+            "byte_len": len(v1_body),
+            "published_at": NOW,
+        }
+    }
+    artifact_version_files: dict[tuple[str, int, str], dict[str, Any]] = {
+        (cn_aid, 1, "cn-intraday/index.html"): {
+            "user_id": COMPANY_SYSTEM_USER_ID,
+            "sha256": hashlib.sha256(v1_body).hexdigest(),
+            "byte_len": len(v1_body),
+            "content_type": "text/html",
+            "content": v1_body,
+        }
+    }
+    monitors_table: dict[str, dict[str, Any]] = {
+        cn_mid: {
+            "monitor_id": cn_mid,
+            "slug": "cn-intraday",
+            "artifact_id": cn_aid,
+            "owner_user_id": COMPANY_SYSTEM_USER_ID,
+            "title": "港股动量指数",
+            "category": "hk",
+            "sort_order": 45,
+            "visibility": "members",
+            "published_seq": 1,
+            "last_verified_seq": 1,
+            "keep_updated": True,
+            "source_kind": "data_job",
+            "source_ref": "cn-intraday",
+            "acl_revision": 2,
+            "last_publish_run_id": "run-old",
+            "last_publish_error": None,
+            "last_publish_failed_at": None,
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+    }
+    monitor_members: dict[str, set[str]] = {cn_mid: {"alice"}}
+    monitor_versions: dict[str, set[int]] = {cn_mid: {1}}
+    publish_runs: set[tuple[str, str]] = {(cn_mid, "run-old")}
+
+    _setup_legacy_migration_db(
+        monkeypatch,
+        share_links=share_links,
+        artifact_versions=artifact_versions,
+        artifact_version_files=artifact_version_files,
+        monitors_table=monitors_table,
+        monitor_members=monitor_members,
+        monitor_versions=monitor_versions,
+        monitor_data={},
+        publish_runs=publish_runs,
+    )
+
+    # 1) Single-binding refresh corrects stale title/category/sort_order while preserving ACL/members
+    res = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-cn-sync-1", data_root=data_root
+    )
+    assert res["status"] == "published"
+    assert monitors_table[cn_mid]["title"] == "A股盘中监测"
+    assert monitors_table[cn_mid]["category"] == "cn"
+    assert monitors_table[cn_mid]["sort_order"] == 32
+    assert artifact_versions[(cn_aid, 2)]["title"] == "A股盘中监测"
+    assert monitors_table[cn_mid]["visibility"] == "members"
+    assert monitor_members[cn_mid] == {"alice"}
+    assert monitors_table[cn_mid]["acl_revision"] == 2
+
+    # 2) Unchanged HTML content with a new run_id still corrects drifted display metadata
+    monitors_table[cn_mid]["title"] = "港股动量指数"
+    monitors_table[cn_mid]["category"] = "hk"
+    monitors_table[cn_mid]["sort_order"] = 99
+    res_same = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-cn-sync-2", data_root=data_root
+    )
+    assert res_same["status"] == "unchanged"
+    assert monitors_table[cn_mid]["title"] == "A股盘中监测"
+    assert monitors_table[cn_mid]["category"] == "cn"
+    assert monitors_table[cn_mid]["sort_order"] == 32
+
+    # 3) Multi-binding all_or_nothing batch also syncs drifted title/category/sort_order from registry
+    pm_us_dir = data_root / "research-outputs" / "pm-market-state" / "pm-market-state"
+    pm_cn_dir = data_root / "research-outputs" / "pm-market-state" / "cn-sector-rotation"
+    pm_us_dir.mkdir(parents=True)
+    pm_cn_dir.mkdir(parents=True)
+    (pm_us_dir / "index.html").write_text("<html><body>PM US v2</body></html>", encoding="utf-8")
+    (pm_cn_dir / "index.html").write_text("<html><body>PM CN v2</body></html>", encoding="utf-8")
+    status_path = data_root / "state" / "monitor-feeds" / "pm_cockpit" / "status.json"
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    status_path.write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "us": {"ok": True, "stale": False},
+                    "cn": {"ok": True, "stale": False},
+                    "cn_valuation": {"ok": True, "stale": False},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pm_us_aid = "61000000-0000-4000-8000-000000002272"
+    pm_cn_aid = "61000000-0000-4000-8000-000000002273"
+    pm_us_mid = "60000000-0000-4000-8000-000000002272"
+    pm_cn_mid = "60000000-0000-4000-8000-000000002273"
+    share_links[pm_us_aid] = {
+        "artifact_id": pm_us_aid,
+        "code": "pmuscode",
+        "workspace_id": WS_ID,
+        "path": "pm-market-state/index.html",
+        "latest_seq": 1,
+        "shared_at": None,
+        "files": None,
+        "revision": 1,
+        "shared_seq": 0,
+    }
+    share_links[pm_cn_aid] = {
+        "artifact_id": pm_cn_aid,
+        "code": "pmcncode",
+        "workspace_id": WS_ID,
+        "path": "cn-sector-rotation/index.html",
+        "latest_seq": 1,
+        "shared_at": None,
+        "files": None,
+        "revision": 1,
+        "shared_seq": 0,
+    }
+    monitors_table[pm_us_mid] = {
+        "monitor_id": pm_us_mid,
+        "slug": "pm-market-state",
+        "artifact_id": pm_us_aid,
+        "owner_user_id": COMPANY_SYSTEM_USER_ID,
+        "title": "旧美股标题",
+        "category": "other",
+        "sort_order": 999,
+        "visibility": "company",
+        "published_seq": 1,
+        "last_verified_seq": 1,
+        "keep_updated": True,
+        "source_kind": "data_job",
+        "source_ref": "pm-market-state",
+        "acl_revision": 1,
+        "last_publish_run_id": None,
+        "last_publish_error": None,
+        "last_publish_failed_at": None,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    monitors_table[pm_cn_mid] = {
+        "monitor_id": pm_cn_mid,
+        "slug": "cn-sector-rotation",
+        "artifact_id": pm_cn_aid,
+        "owner_user_id": COMPANY_SYSTEM_USER_ID,
+        "title": "旧行业标题",
+        "category": "hk",
+        "sort_order": 888,
+        "visibility": "company",
+        "published_seq": 1,
+        "last_verified_seq": 1,
+        "keep_updated": True,
+        "source_kind": "data_job",
+        "source_ref": "pm-market-state",
+        "acl_revision": 1,
+        "last_publish_run_id": None,
+        "last_publish_error": None,
+        "last_publish_failed_at": None,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    monitor_versions[pm_us_mid] = {1}
+    monitor_versions[pm_cn_mid] = {1}
+
+    batch_res = await monitor_service.republish_data_job_monitor(
+        job_key="pm-market-state", run_id="run-pm-sync-1", data_root=data_root
+    )
+    assert batch_res["status"] == "published"
+    assert monitors_table[pm_us_mid]["title"] == "市场状态与板块强弱"
+    assert monitors_table[pm_us_mid]["category"] == "us"
+    assert monitors_table[pm_us_mid]["sort_order"] == 25
+    assert monitors_table[pm_cn_mid]["title"] == "A股申万行业强弱与估值"
+    assert monitors_table[pm_cn_mid]["category"] == "cn"
+    assert monitors_table[pm_cn_mid]["sort_order"] == 35
+
+
+@pytest.mark.asyncio
+async def test_data_job_refresh_preserves_existing_fields_when_registry_omits_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a registry binding omits title/category/sort_order, refresh keeps existing monitor values."""
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
+    monkeypatch.setattr(
+        monitor_service,
+        "has_capability",
+        create_autospec(monitor_service.has_capability, return_value=True),
+    )
+
+    data_root = tmp_path / "openclaw-data"
+    panel_dir = data_root / "research-outputs" / "cn-intraday"
+    panel_dir.mkdir(parents=True)
+    (panel_dir / "index.html").write_text("<html><body>v2</body></html>", encoding="utf-8")
+
+    cn_aid = "61000000-0000-4000-8000-000000002274"
+    cn_mid = "60000000-0000-4000-8000-000000002274"
+    share_links: dict[str, dict[str, Any]] = {
+        cn_aid: {
+            "artifact_id": cn_aid,
+            "code": "cnsparse",
+            "workspace_id": WS_ID,
+            "path": "cn-intraday/index.html",
+            "latest_seq": 1,
+            "shared_at": None,
+            "files": None,
+            "revision": 1,
+            "shared_seq": 0,
+        }
+    }
+    artifact_versions: dict[tuple[str, int], dict[str, Any]] = {}
+    artifact_version_files: dict[tuple[str, int, str], dict[str, Any]] = {}
+    monitors_table: dict[str, dict[str, Any]] = {
+        cn_mid: {
+            "monitor_id": cn_mid,
+            "slug": "cn-intraday",
+            "artifact_id": cn_aid,
+            "owner_user_id": COMPANY_SYSTEM_USER_ID,
+            "title": "沿用旧标题",
+            "category": "us",
+            "sort_order": 77,
+            "visibility": "company",
+            "published_seq": 1,
+            "last_verified_seq": 1,
+            "keep_updated": True,
+            "source_kind": "data_job",
+            "source_ref": "cn-intraday",
+            "acl_revision": 1,
+            "last_publish_run_id": None,
+            "last_publish_error": None,
+            "last_publish_failed_at": None,
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+    }
+
+    _setup_legacy_migration_db(
+        monkeypatch,
+        share_links=share_links,
+        artifact_versions=artifact_versions,
+        artifact_version_files=artifact_version_files,
+        monitors_table=monitors_table,
+        monitor_members={},
+        monitor_versions={cn_mid: {1}},
+        monitor_data={},
+        publish_runs=set(),
+    )
+
+    sparse_binding = data_job_registry.MonitorDataJobBinding(
+        job_key="cn-intraday",
+        slug="cn-intraday",
+        title="",
+        category="",  # type: ignore[arg-type]
+        visibility="company",
+        rel_dir="research-outputs/cn-intraday",
+        entry_file="index.html",
+        sort_order=None,  # type: ignore[arg-type]
+    )
+    bindings_mock = create_autospec(
+        data_job_registry.get_registered_monitor_bindings,
+        return_value=(sparse_binding,),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "get_registered_monitor_bindings",
+        bindings_mock,
+    )
+
+    res = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-sparse-1", data_root=data_root
+    )
+    assert res["status"] == "published"
+    assert monitors_table[cn_mid]["title"] == "沿用旧标题"
+    assert monitors_table[cn_mid]["category"] == "us"
+    assert monitors_table[cn_mid]["sort_order"] == 77
+    assert artifact_versions[(cn_aid, 2)]["title"] == "沿用旧标题"
+
+    # Partial binding: only title is provided -> updates title while preserving category & sort_order
+    partial_binding = data_job_registry.MonitorDataJobBinding(
+        job_key="cn-intraday",
+        slug="cn-intraday",
+        title="仅更新标题",
+        category="",  # type: ignore[arg-type]
+        visibility="company",
+        rel_dir="research-outputs/cn-intraday",
+        entry_file="index.html",
+        sort_order=None,  # type: ignore[arg-type]
+    )
+    bindings_mock.return_value = (partial_binding,)
+    (panel_dir / "index.html").write_text("<html><body>v3</body></html>", encoding="utf-8")
+
+    res2 = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-sparse-2", data_root=data_root
+    )
+    assert res2["status"] == "published"
+    assert monitors_table[cn_mid]["title"] == "仅更新标题"
+    assert monitors_table[cn_mid]["category"] == "us"
+    assert monitors_table[cn_mid]["sort_order"] == 77
+    assert artifact_versions[(cn_aid, 3)]["title"] == "仅更新标题"
+
+
+@pytest.mark.asyncio
+async def test_manual_publish_with_explicit_title_keeps_user_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual publish with explicit payload.title uses the user-supplied title/category/sort_order."""
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
+    owner_id = "user-owner"
+    existing = _make_monitor(
+        slug="my-panel",
+        owner_user_id=owner_id,
+        title="旧面板标题",
+        category="other",
+        sort_order=5,
+        visibility="company",
+        published_seq=1,
+    )
+    art = _make_artifact(artifact_id=existing.artifact_id, path="reports/panel.html", latest_seq=1)
+    html_bytes = "<html><title>HTML标题</title></html>".encode("utf-8")
+    snap = Snapshot(
+        entries=[ManifestEntry("reports/panel.html", len(html_bytes), "entry")],
+        left_out=[],
+        files=[
+            VersionFile(
+                path="reports/panel.html",
+                sha256=hashlib.sha256(html_bytes).hexdigest(),
+                byte_len=len(html_bytes),
+                content_type="text/html",
+                content=html_bytes,
+            )
+        ],
+        blobs={},
+        title="HTML标题",
+    )
+    updated = _make_monitor(
+        monitor_id=existing.monitor_id,
+        slug="my-panel",
+        artifact_id=existing.artifact_id,
+        owner_user_id=owner_id,
+        title="用户手动指定标题",
+        category="portfolio",
+        sort_order=99,
+        visibility="company",
+        published_seq=2,
+        last_verified_seq=2,
+    )
+
+    monkeypatch.setattr(
+        monitor_service,
+        "validate_publish_permissions",
+        create_autospec(monitor_service.validate_publish_permissions, return_value=[]),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "owned_workspace_on_computer",
+        create_autospec(
+            monitor_service.owned_workspace_on_computer,
+            return_value={"workspace_id": WS_ID, "user_id": owner_id, "status": "running"},
+        ),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "_normalize_workspace_entry_path",
+        create_autospec(
+            monitor_service._normalize_workspace_entry_path,
+            return_value="reports/panel.html",
+        ),
+    )
+    monkeypatch.setattr(
+        monitor_service.artifacts_db,
+        "ensure_artifact",
+        create_autospec(monitor_service.artifacts_db.ensure_artifact, return_value=art),
+    )
+    monkeypatch.setattr(
+        monitor_db,
+        "get_monitor_by_artifact_id",
+        create_autospec(monitor_db.get_monitor_by_artifact_id, return_value=existing),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "get_user_tier",
+        create_autospec(monitor_service.get_user_tier, return_value="internal"),
+    )
+    monkeypatch.setattr(
+        monitor_service.artifact_snapshot,
+        "capture_workspace_monitor_snapshot",
+        create_autospec(
+            monitor_service.artifact_snapshot.capture_workspace_monitor_snapshot,
+            return_value=snap,
+        ),
+    )
+    stage_spy = create_autospec(
+        monitor_db.stage_monitor_candidate_version_tx,
+        return_value=monitor_db.StagedMonitorCandidate(
+            artifact_id=art.artifact_id,
+            candidate_seq=2,
+            cut=True,
+            existing_monitor=existing,
+            share_revision=1,
+            share_audience=None,
+            monitor_acl_revision=1,
+            left_out_files=(),
+        ),
+    )
+    verify_spy = create_autospec(
+        monitor_service.monitor_verify.verify_candidate_monitor_version,
+        return_value=None,
+    )
+    promote_spy = create_autospec(
+        monitor_db.promote_verified_monitor_version_tx,
+        return_value=monitor_db.PromotedMonitorResult(monitor=updated, promoted=True),
+    )
+    monkeypatch.setattr(monitor_db, "stage_monitor_candidate_version_tx", stage_spy)
+    monkeypatch.setattr(
+        monitor_service.monitor_verify,
+        "verify_candidate_monitor_version",
+        verify_spy,
+    )
+    monkeypatch.setattr(monitor_db, "promote_verified_monitor_version_tx", promote_spy)
+    monkeypatch.setattr(
+        monitor_service,
+        "_build_monitor_detail_payload",
+        create_autospec(
+            monitor_service._build_monitor_detail_payload,
+            return_value={"monitor": {"title": updated.title}},
+        ),
+    )
+
+    payload = PublishMonitorRequest(
+        workspace_id=WS_ID,
+        path="reports/panel.html",
+        title="用户手动指定标题",
+        category="portfolio",
+        sort_order=99,
+        visibility="company",
+    )
+    detail = await monitor_service.publish_workspace_monitor(payload, caller_id=owner_id)
+
+    assert detail["monitor"]["title"] == "用户手动指定标题"
+    stage_spy.assert_awaited_once()
+    assert stage_spy.await_args.kwargs["title"] == "用户手动指定标题"
+    promote_spy.assert_awaited_once()
+    assert promote_spy.await_args.kwargs["title"] == "用户手动指定标题"
+    assert promote_spy.await_args.kwargs["category"] == "portfolio"
+    assert promote_spy.await_args.kwargs["sort_order"] == 99
+    assert promote_spy.await_args.kwargs["update_metadata"] is True
+
+
+@pytest.mark.asyncio
+async def test_data_job_refresh_omitted_sort_order_preserves_existing_sort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Registry binding omitting sort_order defaults to 0 on create and preserves existing sort on refresh."""
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
+    monkeypatch.setattr(
+        monitor_service,
+        "has_capability",
+        create_autospec(monitor_service.has_capability, return_value=True),
+    )
+
+    demo_binding = data_job_registry.get_registered_monitor_job("monitor-live-demo")
+    assert demo_binding is not None
+    assert demo_binding.sort_order is None
+
+    data_root = tmp_path / "openclaw-data"
+    demo_dir = data_root / "research-outputs" / "monitor-demo"
+    demo_dir.mkdir(parents=True)
+    (demo_dir / "index.html").write_text("<html><body>demo v1</body></html>", encoding="utf-8")
+
+    share_links: dict[str, dict[str, Any]] = {}
+    artifact_versions: dict[tuple[str, int], dict[str, Any]] = {}
+    artifact_version_files: dict[tuple[str, int, str], dict[str, Any]] = {}
+    monitors_table: dict[str, dict[str, Any]] = {}
+    monitor_versions: dict[str, set[int]] = {}
+    publish_runs: set[tuple[str, str]] = set()
+
+    _setup_legacy_migration_db(
+        monkeypatch,
+        share_links=share_links,
+        artifact_versions=artifact_versions,
+        artifact_version_files=artifact_version_files,
+        monitors_table=monitors_table,
+        monitor_members={},
+        monitor_versions=monitor_versions,
+        monitor_data={},
+        publish_runs=publish_runs,
+    )
+
+    # First-time publish creates monitor with sort_order=0
+    res_create = await monitor_service.republish_data_job_monitor(
+        job_key="monitor-live-demo", run_id="run-demo-create", data_root=data_root
+    )
+    assert res_create["status"] == "published"
+    mid = res_create["monitor_id"]
+    assert monitors_table[mid]["sort_order"] == 0
+
+    # Admin updates sort_order manually; subsequent refresh preserves it instead of resetting to 0
+    monitors_table[mid]["sort_order"] = 42
+    (demo_dir / "index.html").write_text("<html><body>demo v2</body></html>", encoding="utf-8")
+    res_refresh = await monitor_service.republish_data_job_monitor(
+        job_key="monitor-live-demo", run_id="run-demo-refresh", data_root=data_root
+    )
+    assert res_refresh["status"] == "published"
+    assert monitors_table[mid]["sort_order"] == 42
+
+
+@pytest.mark.asyncio
+async def test_data_job_promote_tx_receives_none_for_omitted_registry_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omitted registry display fields are passed as None into promote tx so fallback uses locked row."""
+    monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
+    monkeypatch.setattr(
+        monitor_service,
+        "has_capability",
+        create_autospec(monitor_service.has_capability, return_value=True),
+    )
+
+    data_root = tmp_path / "openclaw-data"
+    panel_dir = data_root / "research-outputs" / "cn-intraday"
+    panel_dir.mkdir(parents=True)
+    (panel_dir / "index.html").write_text("<html><body>v2</body></html>", encoding="utf-8")
+
+    cn_aid = "61000000-0000-4000-8000-000000002275"
+    cn_mid = "60000000-0000-4000-8000-000000002275"
+    share_links: dict[str, dict[str, Any]] = {
+        cn_aid: {
+            "artifact_id": cn_aid,
+            "code": "cnnone",
+            "workspace_id": WS_ID,
+            "path": "cn-intraday/index.html",
+            "latest_seq": 1,
+            "shared_at": None,
+            "files": None,
+            "revision": 1,
+            "shared_seq": 0,
+        }
+    }
+    monitors_table: dict[str, dict[str, Any]] = {
+        cn_mid: {
+            "monitor_id": cn_mid,
+            "slug": "cn-intraday",
+            "artifact_id": cn_aid,
+            "owner_user_id": COMPANY_SYSTEM_USER_ID,
+            "title": "初始标题",
+            "category": "us",
+            "sort_order": 15,
+            "visibility": "company",
+            "published_seq": 1,
+            "last_verified_seq": 1,
+            "keep_updated": True,
+            "source_kind": "data_job",
+            "source_ref": "cn-intraday",
+            "acl_revision": 1,
+            "last_publish_run_id": None,
+            "last_publish_error": None,
+            "last_publish_failed_at": None,
+            "created_at": NOW,
+            "updated_at": NOW,
+        }
+    }
+
+    _setup_legacy_migration_db(
+        monkeypatch,
+        share_links=share_links,
+        artifact_versions={},
+        artifact_version_files={},
+        monitors_table=monitors_table,
+        monitor_members={},
+        monitor_versions={cn_mid: {1}},
+        monitor_data={},
+        publish_runs=set(),
+    )
+
+    sparse_binding = data_job_registry.MonitorDataJobBinding(
+        job_key="cn-intraday",
+        slug="cn-intraday",
+        title="",
+        category="cn",
+        visibility="company",
+        rel_dir="research-outputs/cn-intraday",
+        entry_file="index.html",
+    )
+    bindings_mock = create_autospec(
+        data_job_registry.get_registered_monitor_bindings,
+        return_value=(sparse_binding,),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "get_registered_monitor_bindings",
+        bindings_mock,
+    )
+
+    # Simulate an admin editing display fields while candidate verification runs
+    real_verify = monitor_service.monitor_verify.verify_candidate_monitor_version
+    concurrent_edits: dict[str, Any] = {"title": "并发手动新标题", "sort_order": 88}
+
+    async def _verify_with_concurrent_edit(*args: Any, **kwargs: Any) -> Any:
+        monitors_table[cn_mid].update(concurrent_edits)
+        return await real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(
+        monitor_service.monitor_verify,
+        "verify_candidate_monitor_version",
+        create_autospec(
+            monitor_service.monitor_verify.verify_candidate_monitor_version,
+            side_effect=_verify_with_concurrent_edit,
+        ),
+    )
+
+    real_promote = monitor_db.promote_verified_monitor_version_tx
+    promote_spy = create_autospec(
+        monitor_db.promote_verified_monitor_version_tx,
+        side_effect=real_promote,
+    )
+    monkeypatch.setattr(monitor_db, "promote_verified_monitor_version_tx", promote_spy)
+
+    res = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-none-fallback-1", data_root=data_root
+    )
+    assert res["status"] == "published"
+    promote_spy.assert_awaited_once()
+    assert promote_spy.await_args.kwargs["title"] is None
+    assert promote_spy.await_args.kwargs["category"] == "cn"
+    assert promote_spy.await_args.kwargs["sort_order"] is None
+    assert promote_spy.await_args.kwargs["sync_display_metadata"] is True
+    # Locked-row concurrent manual edits are preserved while registry-specified category updates
+    assert monitors_table[cn_mid]["title"] == "并发手动新标题"
+    assert monitors_table[cn_mid]["category"] == "cn"
+    assert monitors_table[cn_mid]["sort_order"] == 88
+
+    # Also verify omitted category/title/sort_order all pass None into promote tx
+    all_omitted_binding = data_job_registry.MonitorDataJobBinding(
+        job_key="cn-intraday",
+        slug="cn-intraday",
+        title="",
+        category="",  # type: ignore[arg-type]
+        visibility="company",
+        rel_dir="research-outputs/cn-intraday",
+        entry_file="index.html",
+    )
+    bindings_mock.return_value = (all_omitted_binding,)
+    concurrent_edits.clear()
+    concurrent_edits["category"] = "hk"
+    (panel_dir / "index.html").write_text("<html><body>v3</body></html>", encoding="utf-8")
+
+    res2 = await monitor_service.republish_data_job_monitor(
+        job_key="cn-intraday", run_id="run-none-fallback-2", data_root=data_root
+    )
+    assert res2["status"] == "published"
+    assert promote_spy.await_count == 2
+    assert promote_spy.await_args.kwargs["title"] is None
+    assert promote_spy.await_args.kwargs["category"] is None
+    assert promote_spy.await_args.kwargs["sort_order"] is None
+    assert monitors_table[cn_mid]["title"] == "并发手动新标题"
+    assert monitors_table[cn_mid]["category"] == "hk"
+    assert monitors_table[cn_mid]["sort_order"] == 88
+
+
 

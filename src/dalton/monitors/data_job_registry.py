@@ -55,7 +55,7 @@ class MonitorDataJobBinding:
     rel_dir: str
     entry_file: str = "index.html"
     data_keys: tuple[str, ...] = ()
-    sort_order: int = 0
+    sort_order: int | None = None
     shared_rel_dir: str | None = None
     # Required when visibility == "public": the approving administrator whose current
     # admin tier is re-verified on every public data-job republish.

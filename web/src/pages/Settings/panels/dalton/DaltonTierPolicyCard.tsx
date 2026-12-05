@@ -60,6 +60,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     delta_timezone: 'Asia/Shanghai',
     move_enabled: true,
     move_threshold_pct: 4,
+    earnings_calendar: true,
     earnings_stages: ['tm3', 't0', 'tp1'],
   },
   watch: {
@@ -72,6 +73,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     delta_timezone: 'Asia/Shanghai',
     move_enabled: true,
     move_threshold_pct: 4,
+    earnings_calendar: true,
     earnings_stages: ['t0'],
   },
   radar: {
@@ -84,6 +86,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     delta_timezone: 'Asia/Shanghai',
     move_enabled: false,
     move_threshold_pct: 6,
+    earnings_calendar: false,
     earnings_stages: [],
   },
 };
@@ -102,6 +105,7 @@ function policiesEqual(a: WatchlistTierPolicy, b: WatchlistTierPolicy): boolean 
     a.delta_timezone.trim() === b.delta_timezone.trim() &&
     a.move_enabled === b.move_enabled &&
     Number(a.move_threshold_pct) === Number(b.move_threshold_pct) &&
+    a.earnings_calendar === b.earnings_calendar &&
     JSON.stringify([...a.earnings_stages].sort()) === JSON.stringify([...b.earnings_stages].sort())
   );
 }
@@ -255,6 +259,7 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 delta_timezone: d.delta_timezone.trim() || 'Asia/Shanghai',
                 move_enabled: d.move_enabled,
                 move_threshold_pct: Number(d.move_threshold_pct),
+                earnings_calendar: d.earnings_calendar,
                 earnings_stages: d.earnings_stages,
               }
             : {}),
@@ -683,7 +688,27 @@ export function DaltonTierPolicyCard(): React.ReactElement {
               </div>
             </div>
 
-            {/* 4. Earnings Auto-Write */}
+            {/* 4. Earnings Calendar */}
+            <div className="rounded-lg border p-3" style={{ borderColor: 'var(--color-border-muted)' }}>
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
+                    {t('settings:dalton.tierPolicies.earningsCalendar.title')}
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                    {t('settings:dalton.tierPolicies.earningsCalendar.desc')}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={activeDraft.earnings_calendar}
+                  onChange={() => patchDraft({ earnings_calendar: !activeDraft.earnings_calendar })}
+                  ariaLabel={t('settings:dalton.tierPolicies.earningsCalendar.title')}
+                  testId="tier-policy-earnings-calendar-toggle"
+                />
+              </div>
+            </div>
+
+            {/* 5. Earnings Auto-Write */}
             <div className="rounded-lg border p-3 space-y-2" style={{ borderColor: 'var(--color-border-muted)' }}>
               <div>
                 <div className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>

@@ -247,6 +247,60 @@ def _retain_protected_migration_metadata(
     effective_kwargs["metadata"] = merged
 
 
+async def _reconcile_watchlist_owner_metadata(
+    principal: Principal,
+    locked_row: Mapping[str, Any],
+    effective_kwargs: dict[str, Any],
+    locked_conn: Any,
+) -> None:
+    """Enforce admin-only binding of ``metadata.watchlist_owner_user_id`` to active internal/admin users."""
+    if "metadata" not in effective_kwargs:
+        return
+    incoming = effective_kwargs.get("metadata")
+    if not isinstance(incoming, Mapping):
+        return
+    from src.dalton.access_tiers import is_admin_user
+    from src.dalton.watchlist.task_owner import (
+        WATCHLIST_OWNER_METADATA_KEY,
+        extract_watchlist_owner_user_id,
+        validate_watchlist_owner_candidate,
+    )
+
+    stored_owner = extract_watchlist_owner_user_id(locked_row.get("metadata"))
+    merged = dict(incoming)
+    if WATCHLIST_OWNER_METADATA_KEY not in merged:
+        if stored_owner is not None:
+            merged[WATCHLIST_OWNER_METADATA_KEY] = stored_owner
+            effective_kwargs["metadata"] = merged
+        return
+
+    new_owner = extract_watchlist_owner_user_id(merged)
+    if new_owner is None:
+        merged.pop(WATCHLIST_OWNER_METADATA_KEY, None)
+    else:
+        merged[WATCHLIST_OWNER_METADATA_KEY] = new_owner
+    effective_kwargs["metadata"] = merged
+
+    if new_owner == stored_owner:
+        return
+
+    if not await is_admin_user(principal.user_id, conn=locked_conn):
+        raise HTTPException(
+            status_code=403,
+            detail="Only administrators can bind or change watchlist_owner_user_id",
+        )
+    if new_owner is not None:
+        resolution = await validate_watchlist_owner_candidate(new_owner, conn=locked_conn)
+        if not resolution.is_valid:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"watchlist_owner_user_id must be an active internal or admin member "
+                    f"({resolution.reason or resolution.status})"
+                ),
+            )
+
+
 async def _company_write_allowed(principal: Principal, automation_id: str) -> bool:
     """True when ``automation_id`` is a live shared company agent this caller may write.
 
@@ -337,6 +391,9 @@ async def update_company_agent(
         assert_locked_company_agent(locked_row)
         _strip_company_protected_kwargs(effective_kwargs)
         _retain_protected_migration_metadata(locked_row, effective_kwargs)
+        await _reconcile_watchlist_owner_metadata(
+            principal, locked_row, effective_kwargs, locked_conn
+        )
         if not prepared.update_kwargs:
             return
         from src.dalton.services.team_model_catalog.service import (

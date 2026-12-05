@@ -1592,6 +1592,9 @@ async def test_r5_earnings_guard_refuses_removed_ticker_and_catches_claimed_pend
 
     cov_yaml = tmp_path / "coverage.yaml"
     cov_yaml.write_text(
+        "tier_policies:\n"
+        "  radar:\n"
+        "    earnings_calendar: true\n"
         "companies:\n"
         "  - ticker: NET\n"
         "    name: Cloudflare\n"

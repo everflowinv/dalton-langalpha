@@ -562,6 +562,7 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
                 delta_tz,
                 move_enabled,
                 move_pct,
+                earnings_calendar,
                 stages_json,
             ) = params
             prev = stored_policies[p_tier]
@@ -576,6 +577,7 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
                 "delta_timezone": delta_tz,
                 "move_enabled": move_enabled,
                 "move_threshold_pct": move_pct,
+                "earnings_calendar": earnings_calendar,
                 "earnings_stages": json.loads(stages_json),
                 "policy_version": next_ver,
             }
@@ -780,3 +782,284 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
     assert r_reset.json()["policy"]["policy_version"] == 4
     assert r_reset.json()["policy"]["watch_cron"] == policies_mod.WATCH_CRON_CORE_DEFAULT
     assert r_reset.json()["policy"]["move_threshold_pct"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_tier_policy_earnings_calendar_defaults_yaml_api_cos_and_d068(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defaults, policy_from_mapping, coverage.yaml render, REST API, CoS tool, and migration d068 for earnings_calendar."""
+    import importlib
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import yaml
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    from src.dalton.coverage import service as cov_svc
+
+    # 1. Defaults: Core/Watch True, Radar/unknown False
+    assert policies_mod.DEFAULT_TIER_POLICIES["core"].earnings_calendar is True
+    assert policies_mod.DEFAULT_TIER_POLICIES["watch"].earnings_calendar is True
+    assert policies_mod.DEFAULT_TIER_POLICIES["radar"].earnings_calendar is False
+    assert policies_mod.get_default_tier_policy("unknown").earnings_calendar is False
+
+    yaml_defaults = policies_mod.default_tier_policies_yaml_dict()
+    assert yaml_defaults["core"]["earnings_calendar"] is True
+    assert yaml_defaults["watch"]["earnings_calendar"] is True
+    assert yaml_defaults["radar"]["earnings_calendar"] is False
+
+    # 2. policy_from_mapping & validation
+    assert policies_mod.policy_from_mapping("core", {}).earnings_calendar is True
+    assert policies_mod.policy_from_mapping("watch", {"earnings_calendar": None}).earnings_calendar is True
+    assert policies_mod.policy_from_mapping("radar", {}).earnings_calendar is False
+    assert policies_mod.policy_from_mapping("radar", {"earnings_calendar": True}).earnings_calendar is True
+    assert policies_mod.policy_from_mapping("core", {"earnings_calendar": False}).earnings_calendar is False
+
+    updated_radar = policies_mod.validate_tier_policy_update(
+        policies_mod.DEFAULT_TIER_POLICIES["radar"],
+        {"earnings_calendar": True},
+    )
+    assert updated_radar.earnings_calendar is True
+    with pytest.raises(ValueError, match="earnings_calendar"):
+        policies_mod.validate_tier_policy_update(
+            policies_mod.DEFAULT_TIER_POLICIES["radar"],
+            {"earnings_calendar": "yes"},
+        )
+
+    # 3. Migration d074 chains directly off d073 as single head and backfills tier <> 'radar'
+    repo_root = Path(__file__).resolve().parents[4]
+    cfg = Config(str(repo_root / "src" / "dalton" / "alembic.ini"))
+    cfg.set_main_option("script_location", str(repo_root / "src" / "dalton" / "migrations"))
+    script_dir = ScriptDirectory.from_config(cfg)
+    assert script_dir.get_heads() == ["d074"]
+    rev_d074 = script_dir.get_revision("d074")
+    assert rev_d074 is not None and rev_d074.down_revision == "d073"
+
+    d068_mod = importlib.import_module("src.dalton.migrations.versions.d074_tier_policy_earnings_calendar")
+    up_sql: list[str] = []
+    down_sql: list[str] = []
+    with patch.object(d068_mod.op, "execute", side_effect=up_sql.append):
+        d068_mod.upgrade()
+    with patch.object(d068_mod.op, "execute", side_effect=down_sql.append):
+        d068_mod.downgrade()
+    joined_up = "\n".join(up_sql)
+    assert "earnings_calendar" in joined_up
+    assert "tier <> 'radar'" in joined_up
+    assert any("DROP COLUMN IF EXISTS earnings_calendar" in s for s in down_sql)
+
+    # 4. REST API GET / preview / PUT / reset + coverage.yaml render + CoS tool
+    uid = "u-ec-1"
+    rows = [
+        {"user_id": uid, "ticker": "NET", "name": "Cloudflare", "tier": "radar", "is_private": False},
+    ]
+    stored_policies: dict[str, policies_mod.TierPolicy] = dict(policies_mod.DEFAULT_TIER_POLICIES)
+    roster_state = {"roster_revision": 1, "last_yaml_synced_revision": 1}
+    snapshots: dict[str, dict[str, Any]] = {}
+
+    monkeypatch.setattr(coverage_db, "get_db_connection", _fake_db_ctx())
+    monkeypatch.setattr(
+        coverage_db,
+        "acquire_coverage_advisory_lock",
+        create_autospec(coverage_db.acquire_coverage_advisory_lock, return_value=None),
+    )
+    monkeypatch.setattr(
+        coverage_db,
+        "list_coverage_rows",
+        create_autospec(coverage_db.list_coverage_rows, side_effect=lambda *_a, **_kw: list(rows)),
+    )
+    monkeypatch.setattr(
+        coverage_db,
+        "count_coverage_rows",
+        create_autospec(coverage_db.count_coverage_rows, return_value=len(rows)),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "_user_workspace_tickers",
+        create_autospec(service_mod._user_workspace_tickers, return_value={}),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "resolve_company_workspace_id",
+        create_autospec(service_mod.resolve_company_workspace_id, return_value=None),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "resolve_workspace_tracking_owner",
+        create_autospec(service_mod.resolve_workspace_tracking_owner, return_value=uid),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "list_all_user_automations",
+        create_autospec(service_mod.list_all_user_automations, return_value=[]),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "get_user_tier_policies",
+        create_autospec(
+            policies_mod.get_user_tier_policies,
+            side_effect=lambda *_a, **_kw: dict(stored_policies),
+        ),
+    )
+    monkeypatch.setattr(
+        watchlist_router_mod,
+        "get_user_tier_policies",
+        create_autospec(
+            policies_mod.get_user_tier_policies,
+            side_effect=lambda *_a, **_kw: dict(stored_policies),
+        ),
+    )
+    monkeypatch.setattr(
+        policies_mod,
+        "get_user_tier_policies",
+        create_autospec(
+            policies_mod.get_user_tier_policies,
+            side_effect=lambda *_a, **_kw: dict(stored_policies),
+        ),
+    )
+    monkeypatch.setattr(
+        service_mod,
+        "get_user_roster_state",
+        create_autospec(
+            policies_mod.get_user_roster_state,
+            side_effect=lambda *_a, **_kw: dict(roster_state),
+        ),
+    )
+
+    async def _ins_snap(_u: str, payload: dict[str, Any], **_kw: Any) -> str:
+        sid = f"00000000-0000-0000-0000-00000000020{len(snapshots) + 1}"
+        snapshots[sid] = {"snapshot_id": sid, "payload": dict(payload), "consumed_at": None, "is_expired": False}
+        return sid
+
+    async def _get_snap(_u: str, sid: str, **_kw: Any) -> dict[str, Any] | None:
+        return snapshots.get(sid)
+
+    async def _consume_snap(_u: str, sid: str, **_kw: Any) -> bool:
+        s = snapshots.get(sid)
+        if not s or s["consumed_at"] is not None:
+            return False
+        s["consumed_at"] = "now"
+        return True
+
+    async def _upsert(_u: str, tier: str, *, policy: Any, **_kw: Any) -> policies_mod.TierPolicy:
+        prev = stored_policies[tier]
+        merged = policies_mod.validate_tier_policy_update(prev, policy)
+        updated = policies_mod.TierPolicy(
+            **{**merged.to_dict(), "earnings_stages": tuple(merged.earnings_stages), "policy_version": prev.policy_version + 1}
+        )
+        stored_policies[tier] = updated
+        return updated
+
+    async def _bump(_u: str, **_kw: Any) -> int:
+        roster_state["roster_revision"] += 1
+        return roster_state["roster_revision"]
+
+    async def _ins_job(_u: str, **kw: Any) -> dict[str, Any]:
+        return {"job_id": "job-ec-1", **kw}
+
+    monkeypatch.setattr(service_mod, "insert_confirm_snapshot", create_autospec(policies_mod.insert_confirm_snapshot, side_effect=_ins_snap))
+    monkeypatch.setattr(service_mod, "get_confirm_snapshot", create_autospec(policies_mod.get_confirm_snapshot, side_effect=_get_snap))
+    monkeypatch.setattr(service_mod, "consume_confirm_snapshot", create_autospec(policies_mod.consume_confirm_snapshot, side_effect=_consume_snap))
+    monkeypatch.setattr(service_mod, "upsert_tier_policy", create_autospec(policies_mod.upsert_tier_policy, side_effect=_upsert))
+    monkeypatch.setattr(service_mod, "bump_user_roster_revision", create_autospec(policies_mod.bump_user_roster_revision, side_effect=_bump))
+    monkeypatch.setattr(service_mod, "insert_reconcile_job", create_autospec(policies_mod.insert_reconcile_job, side_effect=_ins_job))
+    monkeypatch.setattr(
+        service_mod,
+        "ensure_user_earnings_calendar_automation",
+        create_autospec(service_mod.ensure_user_earnings_calendar_automation, return_value={"action": "exists"}),
+    )
+    monkeypatch.setattr(
+        reconciler_mod.TierPolicyReconciler,
+        "reconcile_job",
+        create_autospec(
+            reconciler_mod.TierPolicyReconciler.reconcile_job,
+            return_value={"status": "completed", "yaml_synced": True, "failed_items": []},
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(watchlist_router_mod.router)
+    app.dependency_overrides[get_current_user_id] = lambda: uid
+    monkeypatch.setattr(
+        watchlist_router_mod,
+        "get_dalton_settings",
+        lambda: type("_S", (), {"enabled": True})(),
+    )
+    client = TestClient(app)
+
+    r_get = client.get("/api/v1/dalton/watchlist/tier-policies")
+    assert r_get.status_code == 200
+    body_get = r_get.json()
+    assert body_get["policies"]["core"]["earnings_calendar"] is True
+    assert body_get["policies"]["watch"]["earnings_calendar"] is True
+    assert body_get["policies"]["radar"]["earnings_calendar"] is False
+    assert body_get["defaults"]["radar"]["earnings_calendar"] is False
+
+    # Preview & commit toggling radar earnings_calendar -> True via REST API
+    r_prev = client.post(
+        "/api/v1/dalton/watchlist/tier-policies/preview",
+        json={"tier": "radar", "earnings_calendar": True},
+    )
+    assert r_prev.status_code == 200
+    prev_body = r_prev.json()
+    assert prev_body["policy_diff"]["changed_fields"] == ["earnings_calendar"]
+    assert prev_body["policy_diff"]["before"]["earnings_calendar"] is False
+    assert prev_body["policy_diff"]["after"]["earnings_calendar"] is True
+
+    r_put = client.put(
+        "/api/v1/dalton/watchlist/tier-policies/radar",
+        json={
+            "snapshot_id": prev_body["snapshot_id"],
+            "expected_policy_version": prev_body["expected_policy_version"],
+            "expected_roster_hash": prev_body["expected_roster_hash"],
+        },
+    )
+    assert r_put.status_code == 200
+    assert r_put.json()["policy"]["earnings_calendar"] is True
+
+    # coverage.yaml render reflects updated tier_policies.radar.earnings_calendar == True
+    monkeypatch.setattr(
+        cov_svc,
+        "get_user_coverage",
+        create_autospec(
+            cov_svc.get_user_coverage,
+            return_value={
+                "schema_version": 1,
+                "tiers": {"core": {"count": 0}, "watch": {"count": 0}},
+                "companies": [{"ticker": "NET", "name": "Cloudflare", "tier": "radar"}],
+            },
+        ),
+    )
+    rendered_yaml = yaml.safe_load(await cov_svc.render_coverage_yaml(uid))
+    assert rendered_yaml["tier_policies"]["core"]["earnings_calendar"] is True
+    assert rendered_yaml["tier_policies"]["watch"]["earnings_calendar"] is True
+    assert rendered_yaml["tier_policies"]["radar"]["earnings_calendar"] is True
+
+    # CoS tool toggles radar earnings_calendar back to False via StandingApprovalMiddleware snapshot
+    snap_cos = await approvals_mod.build_watchlist_confirmation_snapshot(
+        uid,
+        {
+            "id": "tc-ec-cos-1",
+            "name": "dalton_coverage",
+            "args": {"action": "set_tier_policy", "tier": "radar", "policy": {"earnings_calendar": False}},
+        },
+    )
+    assert snap_cos is not None
+    assert snap_cos["policy_diff"]["changed_fields"] == ["earnings_calendar"]
+    monkeypatch.setattr(
+        "src.dalton.tools.coverage_tools.hitl_confirm",
+        create_autospec(real_hitl_confirm, return_value=(True, {"decisions": [{"type": "approve"}]})),
+    )
+    cov_tool = build_coverage_tools(role="chief_of_staff")[0]
+    res_cos = await cov_tool.coroutine(
+        action="set_tier_policy",
+        tier="radar",
+        policy={"earnings_calendar": False},
+        config={"configurable": {"user_id": uid}},
+        state={"approval_snapshots": {"tc-ec-cos-1": snap_cos}},
+        tool_call_id="tc-ec-cos-1",
+    )
+    cos_payload = json.loads(res_cos.update["messages"][0].content)
+    assert cos_payload["ok"] is True
+    assert cos_payload["policy"]["earnings_calendar"] is False

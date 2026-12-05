@@ -1187,6 +1187,30 @@ def test_richard_earnings_self_test_calls_health_check_and_preserves_universe_ok
     mod = _load_richard_earnings_module()
     ws = tmp_path / "ws"
     ws.mkdir()
+    seed_rows = json.loads(
+        (mod.SKILL_ROOT / "references" / "watchlist_universe.json").read_text(encoding="utf-8")
+    )
+    cov_file = ws / "state" / "watchlist_input" / "owner_coverage.yaml"
+    cov_file.parent.mkdir(parents=True, exist_ok=True)
+    cov_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "companies": [
+                    {
+                        "ticker": r["ticker"],
+                        "name": r["name"],
+                        "tier": "core" if r["group"] == "A" else "watch",
+                        "aliases": {"earnings_tracker": r["ticker"]},
+                        "earnings": {"group": r["group"], "note": r.get("note", "")},
+                    }
+                    for r in seed_rows
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     seen_calls: list[dict[str, Any]] = []
 
@@ -1203,7 +1227,7 @@ def test_richard_earnings_self_test_calls_health_check_and_preserves_universe_ok
     mod.call_research = create_autospec(mod.call_research, side_effect=_fake_call_research)
     mod.now_et = lambda: datetime(2026, 11, 14, 7, 0, tzinfo=ZoneInfo("America/New_York"))
     try:
-        ns = argparse.Namespace(workspace_dir=str(ws))
+        ns = argparse.Namespace(workspace_dir=str(ws), coverage_file=str(cov_file))
         out = mod.cmd_self_test(ns)
     finally:
         mod.call_research = orig_call

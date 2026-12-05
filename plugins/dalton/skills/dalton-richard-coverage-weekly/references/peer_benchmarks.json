@@ -1,0 +1,1316 @@
+[
+  {
+    "name": "Grab",
+    "ticker": "GRAB",
+    "group": "delivery",
+    "section": "US Internet"
+  },
+  {
+    "name": "Instacart",
+    "ticker": "CART",
+    "group": "delivery",
+    "section": "US Internet"
+  },
+  {
+    "name": "Lyft",
+    "ticker": "LYFT",
+    "group": "delivery",
+    "section": "US Internet"
+  },
+  {
+    "name": "eBay",
+    "ticker": "EBAY",
+    "group": "ecom",
+    "section": "US Internet"
+  },
+  {
+    "name": "Wayfair",
+    "ticker": "W",
+    "group": "ecom",
+    "section": "US Internet"
+  },
+  {
+    "name": "Chewy",
+    "ticker": "CHWY",
+    "group": "ecom",
+    "section": "US Internet"
+  },
+  {
+    "name": "Etsy",
+    "ticker": "ETSY",
+    "group": "ecom",
+    "section": "US Internet"
+  },
+  {
+    "name": "Zillow",
+    "ticker": "ZG",
+    "group": "property_info",
+    "section": "US Internet"
+  },
+  {
+    "name": "Take-Two",
+    "ticker": "TTWO",
+    "group": "games_adtech",
+    "section": "US Internet"
+  },
+  {
+    "name": "Pinterest",
+    "ticker": "PINS",
+    "group": "social_apps",
+    "section": "US Internet"
+  },
+  {
+    "name": "Snap",
+    "ticker": "SNAP",
+    "group": "social_apps",
+    "section": "US Internet"
+  },
+  {
+    "name": "Disney",
+    "ticker": "DIS",
+    "group": "streaming_media",
+    "section": "US Internet"
+  },
+  {
+    "name": "Fox",
+    "ticker": "FOXA",
+    "group": "streaming_media",
+    "section": "US Internet"
+  },
+  {
+    "name": "Formula One",
+    "ticker": "FWONK",
+    "group": "streaming_media",
+    "section": "US Internet"
+  },
+  {
+    "name": "Roku",
+    "ticker": "ROKU",
+    "group": "streaming_media",
+    "section": "US Internet"
+  },
+  {
+    "name": "Warner Music",
+    "ticker": "WMG",
+    "group": "streaming_media",
+    "section": "US Internet"
+  },
+  {
+    "name": "Wells Fargo",
+    "ticker": "WFC",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "Citi",
+    "ticker": "C",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "Morgan Stanley",
+    "ticker": "MS",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "Goldman Sachs",
+    "ticker": "GS",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "BNY",
+    "ticker": "BNY",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "State Street",
+    "ticker": "STT",
+    "group": "banks",
+    "section": "US Financial"
+  },
+  {
+    "name": "Adyen",
+    "ticker": "ADYEY",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "Corpay",
+    "ticker": "CPAY",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "Fiserv",
+    "ticker": "FISV",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "Global Payments",
+    "ticker": "GPN",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "FIS",
+    "ticker": "FIS",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "Toast",
+    "ticker": "TOST",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "Amex",
+    "ticker": "AXP",
+    "group": "networks",
+    "section": "US Financial"
+  },
+  {
+    "name": "Capital One",
+    "ticker": "COF",
+    "group": "card_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "Synchrony",
+    "ticker": "SYF",
+    "group": "card_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "Ally",
+    "ticker": "ALLY",
+    "group": "card_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "Enova",
+    "ticker": "ENVA",
+    "group": "fintech_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "Zip",
+    "ticker": "ZIP.AX",
+    "group": "bnpl",
+    "section": "US Financial"
+  },
+  {
+    "name": "Pagaya",
+    "ticker": "PGY",
+    "group": "fintech_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "Coinbase",
+    "ticker": "COIN",
+    "group": "crypto",
+    "section": "US Financial"
+  },
+  {
+    "name": "Circle",
+    "ticker": "CRCL",
+    "group": "crypto",
+    "section": "US Financial"
+  },
+  {
+    "name": "Schwab",
+    "ticker": "SCHW",
+    "group": "brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Raymond James",
+    "ticker": "RJF",
+    "group": "brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "LPL",
+    "ticker": "LPLA",
+    "group": "brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Virtu",
+    "ticker": "VIRT",
+    "group": "brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "StoneX",
+    "ticker": "SNEX",
+    "group": "brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Ares",
+    "ticker": "ARES",
+    "group": "alts",
+    "section": "US Financial"
+  },
+  {
+    "name": "Blue Owl",
+    "ticker": "OWL",
+    "group": "alts",
+    "section": "US Financial"
+  },
+  {
+    "name": "BlackRock",
+    "ticker": "BLK",
+    "group": "alts",
+    "section": "US Financial"
+  },
+  {
+    "name": "T. Rowe Price",
+    "ticker": "TROW",
+    "group": "alts",
+    "section": "US Financial"
+  },
+  {
+    "name": "FICO",
+    "ticker": "FICO",
+    "group": "bureaus",
+    "section": "US Financial"
+  },
+  {
+    "name": "Experian",
+    "ticker": "EXPN.L",
+    "group": "bureaus",
+    "section": "US Financial"
+  },
+  {
+    "name": "Equifax",
+    "ticker": "EFX",
+    "group": "bureaus",
+    "section": "US Financial"
+  },
+  {
+    "name": "TransUnion",
+    "ticker": "TRU",
+    "group": "bureaus",
+    "section": "US Financial"
+  },
+  {
+    "name": "MSCI",
+    "ticker": "MSCI",
+    "group": "ratings_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "Thomson Reuters",
+    "ticker": "TRI",
+    "group": "ratings_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "Wolters Kluwer",
+    "ticker": "WKL.AS",
+    "group": "ratings_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "RELX",
+    "ticker": "REL.L",
+    "group": "ratings_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "Verisk",
+    "ticker": "VRSK",
+    "group": "ratings_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "CoStar",
+    "ticker": "CSGP",
+    "group": "property_info",
+    "section": "US Financial"
+  },
+  {
+    "name": "Chubb",
+    "ticker": "CB",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Travelers",
+    "ticker": "TRV",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Berkley",
+    "ticker": "WRB",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Kinsale",
+    "ticker": "KNSL",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Lemonade",
+    "ticker": "LMND",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Root",
+    "ticker": "ROOT",
+    "group": "insurers",
+    "section": "US Financial"
+  },
+  {
+    "name": "WTW",
+    "ticker": "WTW",
+    "group": "ins_brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Brown & Brown",
+    "ticker": "BRO",
+    "group": "ins_brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Ryan",
+    "ticker": "RYAN",
+    "group": "ins_brokers",
+    "section": "US Financial"
+  },
+  {
+    "name": "Nubank",
+    "ticker": "NU",
+    "group": "fintech_lenders",
+    "section": "US Financial"
+  },
+  {
+    "name": "AerCap",
+    "ticker": "AER",
+    "group": "lessors",
+    "section": "US Financial"
+  },
+  {
+    "name": "Wise",
+    "ticker": "WISE.L",
+    "group": "payments",
+    "section": "US Financial"
+  },
+  {
+    "name": "ServiceNow",
+    "ticker": "NOW",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "SAP",
+    "ticker": "SAP",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Adobe",
+    "ticker": "ADBE",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Intuit",
+    "ticker": "INTU",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Atlassian",
+    "ticker": "TEAM",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Autodesk",
+    "ticker": "ADSK",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Veeva",
+    "ticker": "VEEV",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Workday",
+    "ticker": "WDAY",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Roper",
+    "ticker": "ROP",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Zoom",
+    "ticker": "ZM",
+    "group": "app_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Palo Alto Networks",
+    "ticker": "PANW",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "CrowdStrike",
+    "ticker": "CRWD",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Fortinet",
+    "ticker": "FTNT",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Okta",
+    "ticker": "OKTA",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Zscaler",
+    "ticker": "ZS",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Snowflake",
+    "ticker": "SNOW",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Datadog",
+    "ticker": "DDOG",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Twilio",
+    "ticker": "TWLO",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "MongoDB",
+    "ticker": "MDB",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Rubrik",
+    "ticker": "RBRK",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "JFrog",
+    "ticker": "FROG",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "Verisign",
+    "ticker": "VRSN",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "GoDaddy",
+    "ticker": "GDDY",
+    "group": "infra_software",
+    "section": "US Software"
+  },
+  {
+    "name": "IBM",
+    "ticker": "IBM",
+    "group": "it_services",
+    "section": "US Software"
+  },
+  {
+    "name": "Accenture",
+    "ticker": "ACN",
+    "group": "it_services",
+    "section": "US Software"
+  },
+  {
+    "name": "Cognizant",
+    "ticker": "CTSH",
+    "group": "it_services",
+    "section": "US Software"
+  },
+  {
+    "name": "Capgemini",
+    "ticker": "CAP.PA",
+    "group": "it_services",
+    "section": "US Software"
+  },
+  {
+    "name": "Nike",
+    "ticker": "NKE",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Adidas",
+    "ticker": "ADS.DE",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "ASICS",
+    "ticker": "7936.T",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Amer",
+    "ticker": "AS",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "On",
+    "ticker": "ONON",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Deckers",
+    "ticker": "DECK",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Lululemon",
+    "ticker": "LULU",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "LVMH",
+    "ticker": "MC.PA",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Hermès",
+    "ticker": "RMS.PA",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Richemont",
+    "ticker": "CFR.SW",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Dior",
+    "ticker": "CDI.PA",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Kering",
+    "ticker": "KER.PA",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Tapestry",
+    "ticker": "TPR",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Ralph Lauren",
+    "ticker": "RL",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "SharkNinja",
+    "ticker": "SN",
+    "group": "consumer_brands",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Estée Lauder",
+    "ticker": "EL",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Coca-Cola",
+    "ticker": "KO",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "PepsiCo",
+    "ticker": "PEP",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Monster",
+    "ticker": "MNST",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Constellation",
+    "ticker": "STZ",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Mondelez",
+    "ticker": "MDLZ",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Hershey",
+    "ticker": "HSY",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Kraft Heinz",
+    "ticker": "KHC",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "P&G",
+    "ticker": "PG",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Colgate",
+    "ticker": "CL",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Altria",
+    "ticker": "MO",
+    "group": "staples",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Costco",
+    "ticker": "COST",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Target",
+    "ticker": "TGT",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Kroger",
+    "ticker": "KR",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Dollar General",
+    "ticker": "DG",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Home Depot",
+    "ticker": "HD",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Lowe's",
+    "ticker": "LOW",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "TJX",
+    "ticker": "TJX",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Ross",
+    "ticker": "ROST",
+    "group": "mass_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Ulta",
+    "ticker": "ULTA",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "O'Reilly",
+    "ticker": "ORLY",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Carvana",
+    "ticker": "CVNA",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "AutoZone",
+    "ticker": "AZO",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Copart",
+    "ticker": "CPRT",
+    "group": "specialty_retail",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "McDonald's",
+    "ticker": "MCD",
+    "group": "restaurants",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Starbucks",
+    "ticker": "SBUX",
+    "group": "restaurants",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Chipotle",
+    "ticker": "CMG",
+    "group": "restaurants",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Yum",
+    "ticker": "YUM",
+    "group": "restaurants",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Royal Caribbean",
+    "ticker": "RCL",
+    "group": "lodging_cruise",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Viking",
+    "ticker": "VIK",
+    "group": "lodging_cruise",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Carnival",
+    "ticker": "CCL",
+    "group": "lodging_cruise",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Flutter",
+    "ticker": "FLUT",
+    "group": "leisure",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "DraftKings",
+    "ticker": "DKNG",
+    "group": "leisure",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Live Nation",
+    "ticker": "LYV",
+    "group": "leisure",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "TKO",
+    "ticker": "TKO",
+    "group": "leisure",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "ADM",
+    "ticker": "ADM",
+    "group": "food_ag",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Bunge",
+    "ticker": "BG",
+    "group": "food_ag",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "Sysco",
+    "ticker": "SYY",
+    "group": "food_ag",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "US Foods",
+    "ticker": "USFD",
+    "group": "food_ag",
+    "section": "Global Consumer"
+  },
+  {
+    "name": "AST SpaceMobile",
+    "ticker": "ASTS",
+    "group": "space",
+    "section": "US Space"
+  },
+  {
+    "name": "MP Materials",
+    "ticker": "MP",
+    "group": "space",
+    "section": "US Space"
+  },
+  {
+    "name": "RBC Bearings",
+    "ticker": "RBC",
+    "group": "space",
+    "section": "US Space"
+  },
+  {
+    "name": "EMCOR",
+    "ticker": "EME",
+    "group": "ai_construction",
+    "section": "AI Construction"
+  },
+  {
+    "name": "MasTec",
+    "ticker": "MTZ",
+    "group": "ai_construction",
+    "section": "AI Construction"
+  },
+  {
+    "name": "Lennar",
+    "ticker": "LEN",
+    "group": "homebuilder",
+    "section": "Homebuilder"
+  },
+  {
+    "name": "NVR",
+    "ticker": "NVR",
+    "group": "homebuilder",
+    "section": "Homebuilder"
+  },
+  {
+    "name": "京东物流",
+    "ticker": "2618.HK",
+    "group": "cn_logistics",
+    "section": "China Internet"
+  },
+  {
+    "name": "万国数据",
+    "ticker": "GDS",
+    "group": "cn_cloud_idc",
+    "section": "China Internet"
+  },
+  {
+    "name": "阿里健康",
+    "ticker": "0241.HK",
+    "group": "cn_health",
+    "section": "China Internet"
+  },
+  {
+    "name": "京东工业",
+    "ticker": "7618.HK",
+    "group": "cn_ecom_vertical",
+    "section": "China Internet"
+  },
+  {
+    "name": "东方甄选",
+    "ticker": "1797.HK",
+    "group": "cn_ecom_vertical",
+    "section": "China Internet"
+  },
+  {
+    "name": "同程旅行",
+    "ticker": "0780.HK",
+    "group": "cn_travel_local",
+    "section": "China Internet"
+  },
+  {
+    "name": "阅文",
+    "ticker": "0772.HK",
+    "group": "cn_content",
+    "section": "China Internet"
+  },
+  {
+    "name": "金山云",
+    "ticker": "KC",
+    "group": "cn_cloud_idc",
+    "section": "China Internet"
+  },
+  {
+    "name": "汽车之家",
+    "ticker": "ATHM",
+    "group": "cn_internet_small",
+    "section": "China Internet"
+  },
+  {
+    "name": "网易云",
+    "ticker": "9899.HK",
+    "group": "cn_content",
+    "section": "China Internet"
+  },
+  {
+    "name": "美图",
+    "ticker": "1357.HK",
+    "group": "cn_content",
+    "section": "China Internet"
+  },
+  {
+    "name": "大麦娱乐",
+    "ticker": "1060.HK",
+    "group": "cn_content",
+    "section": "China Internet"
+  },
+  {
+    "name": "赤子城",
+    "ticker": "9911.HK",
+    "group": "cn_content",
+    "section": "China Internet"
+  },
+  {
+    "name": "平安好医生",
+    "ticker": "1833.HK",
+    "group": "cn_health",
+    "section": "China Internet"
+  },
+  {
+    "name": "世纪互联",
+    "ticker": "VNET",
+    "group": "cn_cloud_idc",
+    "section": "China Internet"
+  },
+  {
+    "name": "老虎证券",
+    "ticker": "TIGR",
+    "group": "cn_brokers_exch",
+    "section": "China Internet"
+  },
+  {
+    "name": "爱回收",
+    "ticker": "RERE",
+    "group": "cn_ecom_vertical",
+    "section": "China Internet"
+  },
+  {
+    "name": "奇富",
+    "ticker": "QFIN",
+    "group": "cn_consumer_finance",
+    "section": "China Internet"
+  },
+  {
+    "name": "信也",
+    "ticker": "FINV",
+    "group": "cn_consumer_finance",
+    "section": "China Internet"
+  },
+  {
+    "name": "声网",
+    "ticker": "API",
+    "group": "cn_internet_small",
+    "section": "China Internet"
+  },
+  {
+    "name": "芒果超媒",
+    "ticker": "300413.SZ",
+    "group": "cn_a_media",
+    "section": "China Internet"
+  },
+  {
+    "name": "世纪华通",
+    "ticker": "002602.SZ",
+    "group": "cn_games",
+    "section": "China Internet"
+  },
+  {
+    "name": "巨人网络",
+    "ticker": "002558.SZ",
+    "group": "cn_games",
+    "section": "China Internet"
+  },
+  {
+    "name": "三七互娱",
+    "ticker": "002555.SZ",
+    "group": "cn_games",
+    "section": "China Internet"
+  },
+  {
+    "name": "恺英网络",
+    "ticker": "002517.SZ",
+    "group": "cn_games",
+    "section": "China Internet"
+  },
+  {
+    "name": "分众传媒",
+    "ticker": "002027.SZ",
+    "group": "cn_a_media",
+    "section": "China Internet"
+  },
+  {
+    "name": "蓝色光标",
+    "ticker": "300058.SZ",
+    "group": "cn_a_media",
+    "section": "China Internet"
+  },
+  {
+    "name": "光线传媒",
+    "ticker": "300251.SZ",
+    "group": "cn_a_media",
+    "section": "China Internet"
+  },
+  {
+    "name": "深演智能",
+    "ticker": "2723.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "商汤",
+    "ticker": "0020.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "迅策",
+    "ticker": "3317.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "金蝶",
+    "ticker": "0268.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "第四范式",
+    "ticker": "6682.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "海致科技",
+    "ticker": "2706.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "滴普科技",
+    "ticker": "1384.HK",
+    "group": "cn_ai",
+    "section": "China Software"
+  },
+  {
+    "name": "金山办公",
+    "ticker": "688111.SS",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "科大讯飞",
+    "ticker": "002230.SZ",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "紫光股份",
+    "ticker": "000938.SZ",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "中控技术",
+    "ticker": "688777.SS",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "深信服",
+    "ticker": "300454.SZ",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "三六零",
+    "ticker": "601360.SS",
+    "group": "cn_a_software",
+    "section": "China Software"
+  },
+  {
+    "name": "安踏",
+    "ticker": "2020.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "周大福",
+    "ticker": "1929.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "思摩尔",
+    "ticker": "6969.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "波司登",
+    "ticker": "3998.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "申洲",
+    "ticker": "2313.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "布鲁可",
+    "ticker": "0325.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "悦刻",
+    "ticker": "RLX",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "创想三维",
+    "ticker": "3388.HK",
+    "group": "cn_consumer",
+    "section": "China Consumer"
+  },
+  {
+    "name": "中国移动",
+    "ticker": "0941.HK",
+    "group": "cn_telecom",
+    "section": "China Others"
+  },
+  {
+    "name": "中国联通",
+    "ticker": "0762.HK",
+    "group": "cn_telecom",
+    "section": "China Others"
+  },
+  {
+    "name": "中国电信",
+    "ticker": "0728.HK",
+    "group": "cn_telecom",
+    "section": "China Others"
+  },
+  {
+    "name": "宇树科技",
+    "ticker": "688836.SS",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "优必选",
+    "ticker": "9880.HK",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "三花智控",
+    "ticker": "002050.SZ",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "拓普集团",
+    "ticker": "601689.SS",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "绿的谐波",
+    "ticker": "688017.SS",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "敏实",
+    "ticker": "0425.HK",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "来福谐波",
+    "ticker": "3952.HK",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "Harmonic Drive",
+    "ticker": "6324.T",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "Nabtesco",
+    "ticker": "6268.T",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "Ouster",
+    "ticker": "OUST",
+    "group": "humanoid",
+    "section": "Humanoid"
+  },
+  {
+    "name": "Vishay Precision",
+    "ticker": "VPG",
+    "group": "humanoid",
+    "section": "Humanoid"
+  }
+]

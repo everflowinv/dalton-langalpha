@@ -35,7 +35,38 @@ CHAIN_BY_TIER = {
     "watch": ["t0"],
     "radar": [],
 }
+DEFAULT_EARNINGS_CALENDAR_BY_TIER = {
+    "core": True,
+    "watch": True,
+    "radar": False,
+}
 VALID_STAGES = ("tm3", "t0", "tp1")
+EMPTY_SCAN_STATUS = "empty_scan"
+
+
+def _default_scan_path(state_path: Path, today_str: str | None = None) -> Path:
+    day = today_str or date.today().isoformat()
+    return state_path.parent / "research" / f"earnings-scan-{day}.jsonl"
+
+
+def _write_empty_scan_file(scan_path: Path, *, as_of: str) -> Path:
+    scan_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "status": EMPTY_SCAN_STATUS,
+        "eligible_count": 0,
+        "as_of": as_of,
+        "notes": "本轮符合财报日历条件的覆盖公司为 0 家",
+    }
+    scan_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    return scan_path
+
+
+def _is_empty_scan_record(rec: Any) -> bool:
+    return (
+        isinstance(rec, dict)
+        and not str(rec.get("ticker") or "").strip()
+        and str(rec.get("status") or "").strip().lower() == EMPTY_SCAN_STATUS
+    )
 
 
 def _default_state_path() -> Path:
@@ -86,16 +117,20 @@ def _load_yaml_or_json(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore
-
+    except ImportError:
+        yaml = None
+    if yaml is not None:
         data = yaml.safe_load(text)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
+        if not isinstance(data, dict):
+            raise ValueError(f"Coverage file must decode to a mapping: {path}")
+        return data
     try:
-        return json.loads(text)
+        data = json.loads(text)
     except Exception:
         return _minimal_coverage_yaml_parse(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"Coverage file must decode to a JSON object: {path}")
+    return data
 
 
 def _minimal_coverage_yaml_parse(text: str) -> dict:
@@ -141,14 +176,25 @@ def _minimal_coverage_yaml_parse(text: str) -> dict:
     return {"companies": companies}
 
 
-def load_coverage_doc(coverage_path: Path | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+def load_coverage_doc(
+    coverage_path: Path | None = None,
+    *,
+    required: bool = False,
+) -> tuple[dict[str, dict], dict[str, dict]]:
     """Return ``(companies_by_ticker, tier_policies_by_tier)`` from ``coverage.yaml``."""
-    p = coverage_path or _default_coverage_path()
+    p = coverage_path if coverage_path is not None else _default_coverage_path()
     if not p or not p.exists():
+        if required:
+            raise FileNotFoundError(
+                f"Coverage file not found: {p}" if p else "Coverage file not found"
+            )
         return {}, {}
     raw = _load_yaml_or_json(p)
+    raw_companies = raw.get("companies")
+    if raw_companies is not None and not isinstance(raw_companies, list):
+        raise ValueError(f"Coverage file 'companies' must be a list: {p}")
     result: dict[str, dict] = {}
-    for item in raw.get("companies") or []:
+    for item in raw_companies or []:
         if isinstance(item, dict) and item.get("ticker"):
             t = str(item["ticker"]).upper()
             result[t] = item
@@ -235,6 +281,57 @@ def slug_ticker(ticker: str) -> str:
     return ticker.strip().lower().replace(".", "-")
 
 
+def resolve_earnings_calendar_enabled(
+    tier: str | None,
+    *,
+    tier_policies: dict[str, dict] | None = None,
+    task_overrides: dict | None = None,
+) -> bool:
+    """Resolve whether ``tier`` (with optional company override) is included in the earnings calendar.
+
+    Order of precedence: per-company ``task_overrides.earnings_calendar`` ->
+    user ``tier_policies[tier].earnings_calendar`` -> ``DEFAULT_EARNINGS_CALENDAR_BY_TIER``
+    (``core`` / ``watch`` default True; ``radar`` and unknown tiers default False).
+    """
+    if isinstance(task_overrides, dict) and isinstance(task_overrides.get("earnings_calendar"), bool):
+        return task_overrides["earnings_calendar"]
+    tier_key = str(tier or "").strip().lower()
+    if isinstance(tier_policies, dict):
+        pol = tier_policies.get(tier_key)
+        if isinstance(pol, dict) and isinstance(pol.get("earnings_calendar"), bool):
+            return pol["earnings_calendar"]
+    return bool(DEFAULT_EARNINGS_CALENDAR_BY_TIER.get(tier_key, False))
+
+
+def _is_calendar_enabled_for_ticker(
+    ticker: str,
+    *,
+    coverage: dict[str, dict[str, Any]],
+    tier_policies: dict[str, dict[str, Any]] | None,
+    entry: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when ``ticker`` should be included in the earnings calendar under live policies."""
+    sym = str(ticker or "").strip().upper()
+    cov = coverage.get(sym) if isinstance(coverage, dict) else None
+    if isinstance(cov, dict):
+        raw_tier = str(
+            cov.get("tier") or (entry.get("tier") if isinstance(entry, dict) else "") or ""
+        ).strip().lower()
+        if not raw_tier:
+            # Ticker-only shared Home coverage entry has no tier metadata; keep eligible
+            return True
+        return resolve_earnings_calendar_enabled(
+            raw_tier,
+            tier_policies=tier_policies,
+            task_overrides=cov.get("task_overrides") if isinstance(cov.get("task_overrides"), dict) else None,
+        )
+    if isinstance(entry, dict):
+        raw_tier = str(entry.get("tier") or "").strip().lower()
+        if raw_tier:
+            return resolve_earnings_calendar_enabled(raw_tier, tier_policies=tier_policies)
+    return True
+
+
 def resolve_earnings_stages(
     tier: str | None,
     *,
@@ -290,20 +387,44 @@ def default_automations_for(
     return default_automations_for_stages(ticker, quarter, keys)
 
 
-def cmd_list(args: argparse.Namespace) -> int:
-    state_path = Path(args.state) if args.state else _default_state_path()
-    cov_path = Path(args.coverage) if args.coverage else _default_coverage_path()
-    coverage = load_coverage(cov_path)
-    ledger = load_ledger(state_path, create=False)
-    entries = ledger.get("entries", {})
-
-    merged: list[dict] = []
+def _eligible_calendar_tickers(
+    *,
+    coverage: dict[str, dict[str, Any]],
+    tier_policies: dict[str, dict[str, Any]] | None,
+    entries: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return ordered tickers eligible for the earnings calendar under live coverage & ledger."""
+    eligible: list[str] = []
     all_tickers = list(dict.fromkeys(list(coverage.keys()) + list(entries.keys())))
     for t in all_tickers:
         cov = coverage.get(t, {})
         ent = entries.get(t, {})
         if cov.get("is_private") and not ent:
             continue
+        if not _is_calendar_enabled_for_ticker(
+            t, coverage=coverage, tier_policies=tier_policies, entry=ent or None
+        ):
+            continue
+        eligible.append(t)
+    return eligible
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    state_path = Path(args.state) if args.state else _default_state_path()
+    cov_path = Path(args.coverage) if args.coverage else _default_coverage_path()
+    coverage, tier_policies = load_coverage_doc(cov_path, required=True)
+    ledger = load_ledger(state_path, create=False)
+    entries = ledger.get("entries", {})
+
+    eligible_tickers = _eligible_calendar_tickers(
+        coverage=coverage,
+        tier_policies=tier_policies,
+        entries=entries,
+    )
+    merged: list[dict] = []
+    for t in eligible_tickers:
+        cov = coverage.get(t, {})
+        ent = entries.get(t, {})
         tier = str(cov.get("tier") or ent.get("tier") or "Watch").capitalize()
         grp = (cov.get("earnings") or {}).get("group") if isinstance(cov.get("earnings"), dict) else None
         status = ent.get("status", "pending")
@@ -346,21 +467,26 @@ def cmd_list(args: argparse.Namespace) -> int:
         "reported_history_count": len(ledger.get("reported", [])),
     }
 
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "state_path": str(state_path),
-                    "coverage_path": str(cov_path) if cov_path else None,
-                    "updated": ledger.get("updated"),
-                    "counts": counts,
-                    "companies": merged,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+    empty_scan_path: Path | None = None
+    if len(eligible_tickers) == 0 and len(merged) == 0 and not (args.tier or args.group or args.status):
+        today_str = getattr(args, "today", None) or date.today().isoformat()
+        empty_scan_path = _write_empty_scan_file(
+            _default_scan_path(state_path, today_str),
+            as_of=today_str,
         )
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "state_path": str(state_path),
+            "coverage_path": str(cov_path) if cov_path else None,
+            "updated": ledger.get("updated"),
+            "counts": counts,
+            "companies": merged,
+        }
+        if empty_scan_path is not None:
+            payload["empty_scan_file"] = str(empty_scan_path)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(
             f"Ledger: {state_path} (updated {ledger.get('updated')}) | "
@@ -368,6 +494,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             f"pending={counts['pending']} (待确认={counts['estimated_pending']}) "
             f"reported={counts['reported_history_count']}"
         )
+        if empty_scan_path is not None:
+            print(f"Empty scan written: {empty_scan_path}")
         for r in merged:
             d_str = r["date"] or "-"
             if r["date_status"] == "estimated" and r["date"]:
@@ -400,10 +528,17 @@ def _resolve_live_stage_scope(
     live_tier = live_tier_raw or None
     if not live_tier or bool(cov.get("is_private")) or not workspace_id:
         return live_tier, []
+    task_overrides = cov.get("task_overrides") if isinstance(cov, dict) else None
+    if not resolve_earnings_calendar_enabled(
+        live_tier,
+        tier_policies=tier_policies,
+        task_overrides=task_overrides,
+    ):
+        return live_tier, []
     stages = resolve_earnings_stages(
         live_tier,
         tier_policies=tier_policies,
-        task_overrides=cov.get("task_overrides") if isinstance(cov, dict) else None,
+        task_overrides=task_overrides,
     )
     return live_tier, stages
 
@@ -506,6 +641,31 @@ def cmd_check(args: argparse.Namespace) -> int:
         tier_policies=tier_policies,
         entry=entry,
     )
+    calendar_enabled = _is_calendar_enabled_for_ticker(
+        ticker,
+        coverage=coverage,
+        tier_policies=tier_policies,
+        entry=entry,
+    )
+    if not calendar_enabled:
+        payload = {
+            "ok": True,
+            "ticker": ticker,
+            "tier": tier_val,
+            "workspace_id": effective_ws_id,
+            "earnings_calendar": False,
+            "allowed_stages": [],
+            "query_date": args.date,
+            "recorded": False,
+            "date_changed": False,
+            "old_date": old_date,
+            "action": "skip",
+            "skipped_reason": "earnings_calendar_disabled",
+            "entry": entry,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     existing_autos = _entry_automations_for_workspace(entry, effective_ws_id)
     has_autos = (not expected_stages) or all(stage in existing_autos for stage in expected_stages)
     recorded = bool(same_date and has_autos)
@@ -517,6 +677,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         "ticker": ticker,
         "tier": tier_val,
         "workspace_id": effective_ws_id,
+        "earnings_calendar": True,
         "allowed_stages": expected_stages,
         "query_date": args.date,
         "recorded": recorded,
@@ -538,6 +699,36 @@ def cmd_mark(args: argparse.Namespace) -> int:
     ticker = args.ticker.upper()
     cov = coverage.get(ticker, {})
     existing = ledger["entries"].get(ticker, {})
+    calendar_enabled = _is_calendar_enabled_for_ticker(
+        ticker,
+        coverage=coverage,
+        tier_policies=tier_policies,
+        entry=existing or None,
+    )
+    if not calendar_enabled:
+        removed_from_ledger = ticker in ledger["entries"]
+        if removed_from_ledger:
+            ledger["entries"].pop(ticker, None)
+            ledger["updated"] = date.today().isoformat()
+            save_ledger_atomic(state_path, ledger)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "ticker": ticker,
+                    "skipped": True,
+                    "reason": "earnings_calendar_disabled",
+                    "earnings_calendar": False,
+                    "removed_from_ledger": removed_from_ledger,
+                    "filtered_out_stages": [],
+                    "state_path": str(state_path),
+                    "entry": None,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
     name = args.name or existing.get("name") or cov.get("name") or ticker
@@ -695,23 +886,38 @@ def cmd_mark(args: argparse.Namespace) -> int:
 
 def cmd_roll(args: argparse.Namespace) -> int:
     state_path = Path(args.state) if args.state else _default_state_path()
+    cov_path = Path(args.coverage) if getattr(args, "coverage", None) else _default_coverage_path()
+    coverage, tier_policies = load_coverage_doc(cov_path) if cov_path else ({}, {})
     today_d = date.fromisoformat(args.today) if args.today else date.today()
     ledger = load_ledger(state_path, create=True)
 
     rolled: list[dict] = []
+    pruned: list[dict] = []
     entries = ledger.get("entries", {})
     reported = ledger.get("reported", [])
     existing_reported_keys = {(r.get("ticker"), r.get("quarter"), r.get("date")) for r in reported}
 
     for ticker, ent in list(entries.items()):
-        if ent.get("status") != "confirmed" or not ent.get("date"):
-            continue
-        try:
-            rel_d = date.fromisoformat(ent["date"])
-        except ValueError:
-            continue
+        calendar_disabled = bool(
+            coverage
+            and ticker in coverage
+            and not _is_calendar_enabled_for_ticker(
+                ticker,
+                coverage=coverage,
+                tier_policies=tier_policies,
+                entry=ent,
+            )
+        )
+        past_confirmed = False
+        if ent.get("status") == "confirmed" and ent.get("date"):
+            try:
+                rel_d = date.fromisoformat(ent["date"])
+                past_confirmed = rel_d < today_d
+            except ValueError:
+                past_confirmed = False
+
         # Roll only when earnings release date (not call date) has strictly passed
-        if rel_d < today_d:
+        if past_confirmed:
             rep_item = {
                 "ticker": ticker,
                 "quarter": ent.get("quarter"),
@@ -723,6 +929,17 @@ def cmd_roll(args: argparse.Namespace) -> int:
             if rep_key not in existing_reported_keys:
                 reported.append(rep_item)
                 existing_reported_keys.add(rep_key)
+
+            if calendar_disabled:
+                entries.pop(ticker, None)
+                pruned.append(
+                    {
+                        "ticker": ticker,
+                        "tier": str(coverage[ticker].get("tier") or ent.get("tier") or "").capitalize(),
+                        "reason": "earnings_calendar_disabled",
+                    }
+                )
+                continue
 
             next_q = advance_quarter_label(ent.get("quarter"))
             rolled.append(
@@ -752,6 +969,15 @@ def cmd_roll(args: argparse.Namespace) -> int:
                 "checked_at": ent.get("checked_at"),
                 "history": ent.get("history", []),
             }
+        elif calendar_disabled:
+            entries.pop(ticker, None)
+            pruned.append(
+                {
+                    "ticker": ticker,
+                    "tier": str(coverage[ticker].get("tier") or ent.get("tier") or "").capitalize(),
+                    "reason": "earnings_calendar_disabled",
+                }
+            )
 
     ledger["updated"] = today_d.isoformat()
     save_ledger_atomic(state_path, ledger)
@@ -763,6 +989,8 @@ def cmd_roll(args: argparse.Namespace) -> int:
                 "today": today_d.isoformat(),
                 "rolled_count": len(rolled),
                 "rolled": rolled,
+                "pruned_count": len(pruned),
+                "pruned": pruned,
                 "state_path": str(state_path),
             },
             ensure_ascii=False,
@@ -855,6 +1083,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     records: list[dict] = []
     bad_lines: list[dict] = []
+    empty_scan_markers = 0
     for sf in scan_files:
         with open(sf, "r", encoding="utf-8") as f:
             for line_no, raw in enumerate(f, 1):
@@ -863,6 +1092,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
                     continue
                 try:
                     rec = json.loads(s)
+                    if _is_empty_scan_record(rec):
+                        empty_scan_markers += 1
+                        continue
                     if not isinstance(rec, dict) or not rec.get("ticker"):
                         raise ValueError("Missing 'ticker' key in JSON object")
                     records.append(rec)
@@ -905,10 +1137,40 @@ def cmd_diff(args: argparse.Namespace) -> int:
     automation_issues: list[dict] = []
 
     cov_path = Path(getattr(args, "coverage", None)) if getattr(args, "coverage", None) else _default_coverage_path()
-    coverage, tier_policies = load_coverage_doc(cov_path)
+    coverage, tier_policies = load_coverage_doc(cov_path, required=empty_scan_markers > 0)
+
+    if empty_scan_markers > 0:
+        eligible_tickers = _eligible_calendar_tickers(
+            coverage=coverage,
+            tier_policies=tier_policies,
+            entries=entries,
+        )
+        if eligible_tickers:
+            payload = {
+                "ok": False,
+                "reconciled": False,
+                "empty_scan": False,
+                "error": (
+                    f"Empty scan record is invalid: {len(eligible_tickers)} eligible "
+                    f"company/companies require scanning ({', '.join(eligible_tickers[:10])})"
+                ),
+                "eligible_count": len(eligible_tickers),
+                "eligible_tickers": eligible_tickers,
+                "scan_files": scan_files,
+                "hint": "Run scan for eligible companies and regenerate the scan JSONL file.",
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 1
 
     for r in confirmed_scans:
         t = str(r["ticker"]).upper()
+        if t in coverage and not _is_calendar_enabled_for_ticker(
+            t,
+            coverage=coverage,
+            tier_policies=tier_policies,
+            entry=entries.get(t),
+        ):
+            continue
         scan_date = r.get("earnings_date")
         ent = entries.get(t)
         if not ent or ent.get("status") != "confirmed" or ent.get("date_status") != "confirmed":
@@ -975,6 +1237,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
     out = {
         "ok": reconciled,
         "reconciled": reconciled,
+        "empty_scan": bool(empty_scan_markers > 0 and len(records) == 0),
         "scan_files": scan_files,
         "total_parsed_records": len(records),
         "confirmed_in_scan": len(confirmed_scans),
@@ -1143,6 +1406,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_list.add_argument("--tier", choices=["core", "watch", "radar", "Core", "Watch", "Radar"], default=None)
     sp_list.add_argument("--group", default=None)
     sp_list.add_argument("--status", choices=["pending", "confirmed", "reported"], default=None)
+    sp_list.add_argument("--today", default=None, help="Scan date YYYY-MM-DD for empty scan output (default: today)")
     sp_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     sp_list.set_defaults(fn=cmd_list)
 

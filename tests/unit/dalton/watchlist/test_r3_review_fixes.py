@@ -130,10 +130,13 @@ def test_calendar_state_live_tier_priority_and_radar_cli_choices(tmp_path: Path,
     cov_path = tmp_path / "coverage.yaml"
     state_path = tmp_path / "earnings-calendar.json"
 
-    # Coverage has NVDA downgraded to radar & AAPL upgraded to core
+    # Coverage has NVDA downgraded to radar (with earnings_calendar enabled to test live tier priority) & AAPL upgraded to core
     cov_path.write_text(
         """
 schema_version: 1
+tier_policies:
+  radar:
+    earnings_calendar: true
 companies:
   - ticker: NVDA
     name: NVIDIA

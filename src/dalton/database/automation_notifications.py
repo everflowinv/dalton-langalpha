@@ -47,12 +47,14 @@ _GATEWAY_NOTIFY_SOURCES = frozenset(
         "notify_test",
         "report_delivery_admin_notice",
         "report_delivery_missing_profile_notice",
+        "watchlist_owner_rebind_notice",
     }
 )
 _NOTICE_SOURCES = frozenset(
     {
         "report_delivery_admin_notice",
         "report_delivery_missing_profile_notice",
+        "watchlist_owner_rebind_notice",
     }
 )
 _RETRYABLE_CHANNEL_FAILURE = "target_failed"
@@ -384,7 +386,7 @@ async def _eligibility(
             return True, None
         return False, "target_removed"
 
-    if source == "report_delivery_admin_notice":
+    if source in ("report_delivery_admin_notice", "watchlist_owner_rebind_notice"):
         if not user_id:
             return False, "missing_user_id"
         from src.dalton.access_tiers import is_admin_user

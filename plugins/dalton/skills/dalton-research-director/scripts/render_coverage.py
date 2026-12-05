@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+FALLBACK_TIMEZONE = "Asia/Shanghai"
+
 
 STATUS_DOT = {
     "intact": ("#16a34a", "稳固"),
@@ -38,7 +40,8 @@ def _esc(val: Any) -> str:
 
 def render_coverage_html(board: dict[str, Any]) -> str:
     b_date = _esc(board.get("date") or "")
-    tz = _esc(board.get("tz") or "Asia/Shanghai")
+    raw_tz = board.get("tz")
+    tz = _esc(raw_tz.strip() if isinstance(raw_tz, str) and raw_tz.strip() else FALLBACK_TIMEZONE)
     budget = board.get("budget") or {}
     cap = float(budget.get("cap_usd") or budget.get("daily_cap_usd") or 0.0)
     spent = float(budget.get("spent_usd") or budget.get("spent_today_usd") or 0.0)
@@ -110,7 +113,7 @@ def render_coverage_html(board: dict[str, Any]) -> str:
     pm_block = (
         "<ul>\n" + "\n".join(pm_items_html) + "\n</ul>"
         if pm_items_html
-        else '<p class="muted">当前无待批发布或等待 PM 裁决的事项。</p>'
+        else '<p class="muted">当前无待批发布或等待投资经理裁决的事项。</p>'
     )
 
     return f"""<!DOCTYPE html>
@@ -209,11 +212,11 @@ def render_coverage_html(board: dict[str, Any]) -> str:
   <div class="summary-bar">
     <div><strong>今日花费 / 日预算：</strong> ${spent:.2f} / ${cap:.2f}</div>
     <div><strong>剩余可用额度：</strong> ${rem:.2f}</div>
-    <div><strong>待 PM 审批发布：</strong> {len(pending_approvals)} 篇</div>
-    <div><strong>待 PM 裁决事项：</strong> {len(pm_handoffs)} 项</div>
+    <div><strong>待投资经理审批发布：</strong> {len(pending_approvals)} 篇</div>
+    <div><strong>待投资经理裁决事项：</strong> {len(pm_handoffs)} 项</div>
   </div>
 
-  <h2>等你处理（PM Attention）</h2>
+  <h2>待投资经理处理</h2>
   {pm_block}
 
   <h2>覆盖公司状态一览</h2>

@@ -79,7 +79,7 @@ DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_EXEMPT_HOURS = 26.0
 DEFAULT_PG_BASEBACKUP_WEEKLY_FULL_INCR_GRACE_HOURS = 62.0
 DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8962"
-DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/healthz"
+DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/admin/health"
 DEFAULT_LEGACY_BRIDGE_HEALTH_URL = "http://127.0.0.1:8960/healthz"
 SHORT_OBS_SCHEMA_VERSION = 1
 SHORT_OBS_MAX_GAP_SECONDS = 300.0
@@ -128,6 +128,14 @@ def _import_public_stdio_metrics() -> Any:
     from src.dalton import public_stdio_metrics
 
     return public_stdio_metrics
+
+
+def _import_preflight() -> Any:
+    """Import ``scripts.dalton.ops.prod.preflight`` safely from direct script execution."""
+    _ensure_repo_root_on_sys_path()
+    from scripts.dalton.ops.prod import preflight
+
+    return preflight
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -1886,12 +1894,20 @@ def dispatch_redis_diag_alerts(
     return dispatched
 
 
-def _fetch_health_json(url: str, timeout_s: float = 3.0) -> tuple[int | None, dict[str, Any] | None]:
-    """Fetch a local `/healthz` JSON payload without using outbound proxies."""
+def _fetch_health_json(
+    url: str,
+    timeout_s: float = 3.0,
+    *,
+    bearer_token: str | None = None,
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Fetch a local health JSON payload without using outbound proxies (the token stays on loopback)."""
     cleaned = str(url or "").strip()
     if not cleaned:
         return None, None
-    req = urllib.request.Request(cleaned, headers={"Accept": "application/json"})
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(cleaned, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=timeout_s) as resp:
@@ -1907,6 +1923,50 @@ def _fetch_health_json(url: str, timeout_s: float = 3.0) -> tuple[int | None, di
         return int(exc.code), parsed if isinstance(parsed, dict) else None
     except Exception:
         return None, None
+
+
+def _research_host_base_url(url: str) -> str:
+    """Derive the research-host base URL from a base, `/healthz`, or `/admin/health` URL."""
+    cleaned = str(url or "").strip().rstrip("/")
+    for suffix in ("/admin/health", "/healthz"):
+        if cleaned.endswith(suffix):
+            return cleaned[: -len(suffix)].rstrip("/")
+    return cleaned
+
+
+def _fetch_research_host_health_json(
+    url: str,
+    *,
+    timeout_s: float = 3.0,
+    admin_token: str | None = None,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> tuple[int | None, dict[str, Any] | None, str | None]:
+    """Fetch full research-host `/admin/health` JSON (token from preflight's resolver, request without proxies)."""
+    rh_base = _research_host_base_url(url)
+    if not rh_base:
+        return None, None, None
+    preflight = _import_preflight()
+    tok = (
+        str(admin_token).strip()
+        if admin_token is not None
+        else preflight._resolve_research_host_admin_token(
+            repo_root=repo_root if repo_root is not None else _repo_root_default(),
+            home_dir=home_dir,
+        )
+    )
+    if not tok:
+        return None, None, "missing_admin_token"
+    status, health_dict = _fetch_health_json(
+        f"{rh_base.rstrip('/')}/admin/health",
+        timeout_s=timeout_s,
+        bearer_token=tok,
+    )
+    if status != 200 or health_dict is None:
+        if status is not None and status != 200:
+            return status, health_dict, f"http_{status}"
+        return status, health_dict, "admin_health_fetch_failed"
+    return status, health_dict, None
 
 
 def _accumulate_nested_counter_map_checked(
@@ -2305,6 +2365,7 @@ def update_short_observation_state(
     research_host_health: dict[str, Any] | None,
     legacy_bridge_status: int | None,
     legacy_bridge_health: dict[str, Any] | None,
+    research_host_error_reason: str | None = None,
     public_stdio_metrics: dict[str, Any] | None = None,
     public_stdio_probes: dict[str, Any] | None = None,
     public_stdio_unobservable_reason: str | None = None,
@@ -2399,7 +2460,12 @@ def update_short_observation_state(
                 if gap_s > float(max_gap_seconds):
                     reason = "gap_exceeded"
                 elif not both_live:
-                    reason = "service_not_live"
+                    clean_rh_reason = (
+                        str(research_host_error_reason).strip()
+                        if (not rh_live and research_host_error_reason)
+                        else ""
+                    )
+                    reason = f"service_not_live:{clean_rh_reason}" if clean_rh_reason else "service_not_live"
                 else:
                     reason = "recovered_from_invalid_sample"
                 windows.append(
@@ -2442,6 +2508,7 @@ def update_short_observation_state(
         counter_fields: tuple[str, ...],
         *,
         svc_valid: bool,
+        unlive_reason: str | None = None,
     ) -> None:
         svc = services.setdefault(
             svc_key,
@@ -2457,6 +2524,7 @@ def update_short_observation_state(
                 "draining_true_samples": 0,
                 "forwarding_persist_failure_samples": 0,
                 "last_http_status": None,
+                "last_error_reason": None,
                 "last_draining": None,
                 "last_forwarding_persisted": None,
                 "last_raw_counters": {},
@@ -2469,9 +2537,15 @@ def update_short_observation_state(
         svc.setdefault("unreconciled_boot_changes", [])
         svc.setdefault("counter_regressions", [])
         svc.setdefault("forwarding_persist_failure_samples", 0)
+        svc.setdefault("last_error_reason", None)
         svc.setdefault("last_forwarding_persisted", None)
         svc.setdefault("last_cumulative_counters", {})
         svc["last_http_status"] = http_status
+        svc["last_error_reason"] = (
+            None
+            if svc_valid
+            else ((str(unlive_reason).strip() or None) if unlive_reason else None)
+        )
         if http_status == 200 and isinstance(health, dict):
             svc["http_200_samples"] = int(svc.get("http_200_samples", 0)) + 1
             raw_draining = health.get("draining")
@@ -2647,6 +2721,7 @@ def update_short_observation_state(
         research_host_health,
         _RESEARCH_HOST_REQUIRED_COUNTER_FIELDS,
         svc_valid=rh_live,
+        unlive_reason=research_host_error_reason,
     )
     _update_service(
         "legacy_bridge_8960",
@@ -2752,7 +2827,7 @@ def sample_short_observation_metrics(
     max_gap_seconds: float = SHORT_OBS_MAX_GAP_SECONDS,
     fetcher: Callable[[str], tuple[int | None, dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
-    """Sample `:8951/healthz`, `:8960/healthz`, and public stdio metrics and atomically persist `short_observation_metrics.json`."""
+    """Sample `:8951/admin/health`, `:8960/healthz`, and public stdio metrics and atomically persist `short_observation_metrics.json`."""
     prev_state: dict[str, Any] | None = None
     if output_path.is_file():
         try:
@@ -2761,9 +2836,15 @@ def sample_short_observation_metrics(
                 prev_state = loaded
         except (OSError, ValueError):
             prev_state = None
-    fetch_fn = fetcher or _fetch_health_json
-    rh_status, rh_health = fetch_fn(research_host_health_url)
-    lb_status, lb_health = fetch_fn(legacy_bridge_health_url)
+    if fetcher is not None:
+        rh_status, rh_health = fetcher(research_host_health_url)
+        rh_error_reason: str | None = None
+        lb_status, lb_health = fetcher(legacy_bridge_health_url)
+    else:
+        rh_status, rh_health, rh_error_reason = _fetch_research_host_health_json(
+            research_host_health_url,
+        )
+        lb_status, lb_health = _fetch_health_json(legacy_bridge_health_url)
     stdio_unobservable_reason: str | None = None
     if public_stdio_metrics is not None:
         eff_stdio: dict[str, Any] | None = public_stdio_metrics
@@ -2786,6 +2867,7 @@ def sample_short_observation_metrics(
         research_host_health=rh_health,
         legacy_bridge_status=lb_status,
         legacy_bridge_health=lb_health,
+        research_host_error_reason=rh_error_reason,
         public_stdio_metrics=eff_stdio,
         public_stdio_probes=eff_probes,
         public_stdio_unobservable_reason=stdio_unobservable_reason,

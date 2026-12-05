@@ -7781,6 +7781,455 @@ async def test_b5b_earnings_calendar_scan_persisted_and_dates_confirmed_or_pendi
 
 
 @pytest.mark.asyncio
+async def test_earnings_calendar_zero_eligible_list_roll_diff_and_check_done(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When 0 companies are eligible (e.g. Radar-only roster with Radar calendar off),
+    list -> roll -> diff -> publish/close -> dalton_check_done succeeds end-to-end."""
+    import importlib.util
+    import sys
+
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = (
+        repo_root
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-earnings-calendar"
+        / "scripts"
+        / "calendar_state.py"
+    )
+    spec = importlib.util.spec_from_file_location("calendar_state_zero_eligible", script_path)
+    assert spec is not None and spec.loader is not None
+    cal = importlib.util.module_from_spec(spec)
+    sys.modules["calendar_state_zero_eligible"] = cal
+    spec.loader.exec_module(cal)
+
+    as_of = "2026-10-23"
+    dalton_dir = tmp_path / "dalton"
+    dalton_dir.mkdir(parents=True, exist_ok=True)
+    cov_file = dalton_dir / "coverage.yaml"
+    state_file = dalton_dir / "earnings-calendar.json"
+
+    cov_file.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "tier_policies": {
+                    "core": {"earnings_calendar": True, "earnings_stages": ["tm3", "t0", "tp1"]},
+                    "watch": {"earnings_calendar": True, "earnings_stages": ["t0"]},
+                    "radar": {"earnings_calendar": False, "earnings_stages": []},
+                },
+                "companies": [
+                    {
+                        "ticker": "NET",
+                        "name": "Cloudflare",
+                        "tier": "radar",
+                        "market": "US",
+                        "workspace": {"name": "NET", "status": "none"},
+                        "earnings": {"group": "C"},
+                    }
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    # Pre-seed an existing Radar entry so weekly roll must prune it before publish.
+    state_file.write_text(
+        json.dumps(
+            {
+                "updated": "2026-10-16",
+                "entries": {
+                    "NET": {
+                        "name": "Cloudflare",
+                        "tier": "Radar",
+                        "workspace_id": None,
+                        "status": "confirmed",
+                        "date_status": "confirmed",
+                        "quarter": "FY26Q3",
+                        "date": "2026-11-05",
+                        "automations": {},
+                    }
+                },
+                "reported": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. list returns 0 eligible companies and writes a valid empty scan JSONL file.
+    rc_list = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "list",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc_list == 0
+    list_out = json.loads(capsys.readouterr().out)
+    assert list_out["counts"]["total"] == 0
+    assert list_out["companies"] == []
+    scan_file = Path(list_out["empty_scan_file"])
+    assert scan_file == dalton_dir / "research" / f"earnings-scan-{as_of}.jsonl"
+    assert scan_file.is_file()
+    scan_text = scan_file.read_text(encoding="utf-8")
+    scan_row = json.loads(scan_text.strip())
+    assert scan_row["status"] == "empty_scan"
+    assert scan_row["eligible_count"] == 0
+    assert scan_row["as_of"] == as_of
+
+    # 2. roll prunes disabled Radar entry, leaving a clean empty entries ledger.
+    rc_roll = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "roll",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc_roll == 0
+    roll_out = json.loads(capsys.readouterr().out)
+    assert roll_out["pruned_count"] == 1
+    assert roll_out["pruned"][0]["ticker"] == "NET"
+    cleaned_ledger_text = state_file.read_text(encoding="utf-8")
+    cleaned_ledger = json.loads(cleaned_ledger_text)
+    assert cleaned_ledger["entries"] == {}
+
+    # 3. diff reconciles the empty scan file cleanly with exit code 0.
+    rc_diff = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "diff",
+            "--scan",
+            str(scan_file),
+        ]
+    )
+    assert rc_diff == 0
+    diff_out = json.loads(capsys.readouterr().out)
+    assert diff_out["ok"] is True
+    assert diff_out["reconciled"] is True
+    assert diff_out["empty_scan"] is True
+    assert diff_out["total_parsed_records"] == 0
+    assert diff_out["bad_lines"] == []
+    assert diff_out["missing"] == []
+
+    # 4. dalton_check_done accepts the 0-company scan + cleaned mirror + resolved signal.
+    _patch_knowledge(monkeypatch, [])
+    _patch_calendar_signal(monkeypatch, status="resolved")
+    _patch_home_workspace(monkeypatch)
+    _patch_calendar_mirror(monkeypatch, cleaned_ledger)
+
+    push_text = (
+        "# 财报日历周报（2026-10-23）\n\n"
+        "## 结论\n\n"
+        "本轮符合财报日历条件的覆盖公司为 0 家，已清理已关闭分档条目并发布更新后的台账镜像。\n\n"
+        "## 要点\n\n"
+        "1. 本轮覆盖名单中仅有已关闭财报日历的分档公司，台账已清空并同步。\n\n"
+        "## 来源\n\n"
+        "- 本地台账 `Home/dalton/earnings-calendar.json` 与 `coverage.yaml`。\n"
+    )
+    zero_files = {
+        f"dalton/research/earnings-scan-{as_of}.jsonl": scan_text,
+        CAL_LEDGER_PATH: cleaned_ledger_text,
+        CAL_PUSH: push_text,
+        f"{CAL_PUSH}.language.json": _language_json(push_text),
+    }
+    res_ok = await run_check_done(
+        workflow="dalton-earnings-calendar",
+        params={"as_of": as_of},
+        backend=_make_backend(zero_files),
+        workspace_id=None,
+        user_id="user-1",
+        thread_id="short-1",
+    )
+    assert res_ok["done"] is True, res_ok["missing"]
+
+    # 5. Negative checks: 0-byte empty file and malformed empty_scan rows stay rejected.
+    res_zero_bytes = await run_check_done(
+        workflow="dalton-earnings-calendar",
+        params={"as_of": as_of},
+        backend=_make_backend(
+            {**zero_files, f"dalton/research/earnings-scan-{as_of}.jsonl": ""}
+        ),
+        workspace_id=None,
+        user_id="user-1",
+        thread_id="short-1",
+    )
+    assert res_zero_bytes["done"] is False
+
+    spoofed_scan = json.dumps(
+        {"ticker": "META", "status": "empty_scan", "earnings_date": "2026-10-30"},
+        ensure_ascii=False,
+    ) + "\n"
+    res_spoofed = await run_check_done(
+        workflow="dalton-earnings-calendar",
+        params={"as_of": as_of},
+        backend=_make_backend(
+            {**zero_files, f"dalton/research/earnings-scan-{as_of}.jsonl": spoofed_scan}
+        ),
+        workspace_id=None,
+        user_id="user-1",
+        thread_id="short-1",
+    )
+    assert res_spoofed["done"] is False
+
+    # 6. Filtered list (--tier radar) returning 0 does not write an empty scan file.
+    filtered_dir = tmp_path / "filtered_case"
+    filtered_dir.mkdir(parents=True, exist_ok=True)
+    filtered_state = filtered_dir / "earnings-calendar.json"
+    rc_filtered = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(filtered_state),
+            "--json",
+            "list",
+            "--tier",
+            "radar",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc_filtered == 0
+    filtered_out = json.loads(capsys.readouterr().out)
+    assert "empty_scan_file" not in filtered_out
+    assert not (filtered_dir / "research" / f"earnings-scan-{as_of}.jsonl").exists()
+
+
+def test_calendar_state_list_missing_or_unreadable_coverage_fails_without_writing_empty_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When coverage.yaml is missing or unreadable, `calendar_state.py list` exits non-zero
+    and must NOT write an empty scan JSONL file."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = (
+        repo_root
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-earnings-calendar"
+        / "scripts"
+        / "calendar_state.py"
+    )
+    spec = importlib.util.spec_from_file_location("calendar_state_r8_missing_cov", script_path)
+    assert spec is not None and spec.loader is not None
+    cal = importlib.util.module_from_spec(spec)
+    sys.modules["calendar_state_r8_missing_cov"] = cal
+    spec.loader.exec_module(cal)
+
+    as_of = "2026-10-23"
+
+    # 1. Explicit --coverage points to a missing file.
+    case1_dir = tmp_path / "explicit_missing"
+    case1_dir.mkdir(parents=True, exist_ok=True)
+    rc1 = cal.main(
+        [
+            "--coverage",
+            str(case1_dir / "does-not-exist.yaml"),
+            "--state",
+            str(case1_dir / "earnings-calendar.json"),
+            "--json",
+            "list",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc1 != 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["ok"] is False
+    assert not (case1_dir / "research" / f"earnings-scan-{as_of}.jsonl").exists()
+
+    # 2. No --coverage and no default coverage.yaml in cwd or env.
+    case2_dir = tmp_path / "implicit_missing"
+    case2_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("DALTON_COVERAGE_PATH", raising=False)
+    monkeypatch.chdir(case2_dir)
+    rc2 = cal.main(
+        [
+            "--state",
+            str(case2_dir / "earnings-calendar.json"),
+            "--json",
+            "list",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc2 != 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is False
+    assert not (case2_dir / "research" / f"earnings-scan-{as_of}.jsonl").exists()
+
+    # 3. Unparseable / corrupt coverage.yaml must also fail without writing empty_scan.
+    case3_dir = tmp_path / "corrupt_cov"
+    case3_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_cov = case3_dir / "coverage.yaml"
+    corrupt_cov.write_text("companies: [unclosed\n", encoding="utf-8")
+    rc3 = cal.main(
+        [
+            "--coverage",
+            str(corrupt_cov),
+            "--state",
+            str(case3_dir / "earnings-calendar.json"),
+            "--json",
+            "list",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc3 != 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["ok"] is False
+    assert not (case3_dir / "research" / f"earnings-scan-{as_of}.jsonl").exists()
+
+
+def test_calendar_state_diff_rejects_empty_scan_when_tier_switch_re_enabled(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After an empty_scan file is generated with Radar off, enabling Radar makes eligible_count > 0
+    and `calendar_state.py diff` must return 1 (missing scan) instead of reconciling."""
+    import importlib.util
+    import sys
+
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = (
+        repo_root
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-earnings-calendar"
+        / "scripts"
+        / "calendar_state.py"
+    )
+    spec = importlib.util.spec_from_file_location("calendar_state_r8_diff_empty", script_path)
+    assert spec is not None and spec.loader is not None
+    cal = importlib.util.module_from_spec(spec)
+    sys.modules["calendar_state_r8_diff_empty"] = cal
+    spec.loader.exec_module(cal)
+
+    as_of = "2026-10-23"
+    dalton_dir = tmp_path / "dalton"
+    dalton_dir.mkdir(parents=True, exist_ok=True)
+    cov_file = dalton_dir / "coverage.yaml"
+    state_file = dalton_dir / "earnings-calendar.json"
+
+    def _write_cov(*, radar_enabled: bool) -> None:
+        cov_file.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "tier_policies": {
+                        "core": {"earnings_calendar": True, "earnings_stages": ["tm3", "t0", "tp1"]},
+                        "watch": {"earnings_calendar": True, "earnings_stages": ["t0"]},
+                        "radar": {"earnings_calendar": radar_enabled, "earnings_stages": []},
+                    },
+                    "companies": [
+                        {
+                            "ticker": "NET",
+                            "name": "Cloudflare",
+                            "tier": "radar",
+                            "market": "US",
+                            "workspace": {"name": "NET", "status": "none"},
+                            "earnings": {"group": "C"},
+                        }
+                    ],
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    _write_cov(radar_enabled=False)
+
+    # Generate empty_scan while 0 companies are eligible.
+    rc_list = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "list",
+            "--today",
+            as_of,
+        ]
+    )
+    assert rc_list == 0
+    list_out = json.loads(capsys.readouterr().out)
+    scan_file = Path(list_out["empty_scan_file"])
+    assert scan_file.is_file()
+
+    # With Radar still off, diff accepts the empty_scan file.
+    rc_diff_ok = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "diff",
+            "--scan",
+            str(scan_file),
+        ]
+    )
+    assert rc_diff_ok == 0
+    diff_ok_out = json.loads(capsys.readouterr().out)
+    assert diff_ok_out["ok"] is True
+    assert diff_ok_out["empty_scan"] is True
+
+    # Turn Radar earnings_calendar switch ON -> NET is now eligible -> diff must return 1.
+    _write_cov(radar_enabled=True)
+    rc_diff_stale = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "--json",
+            "diff",
+            "--scan",
+            str(scan_file),
+        ]
+    )
+    assert rc_diff_stale == 1
+    diff_stale_out = json.loads(capsys.readouterr().out)
+    assert diff_stale_out["ok"] is False
+    assert diff_stale_out["reconciled"] is False
+    assert diff_stale_out["empty_scan"] is False
+    assert diff_stale_out["eligible_count"] == 1
+    assert diff_stale_out["eligible_tickers"] == ["NET"]
+
+
+@pytest.mark.asyncio
 async def test_p0b_r3_deep_update_args_json_missing_corrupt_or_unreadable_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
