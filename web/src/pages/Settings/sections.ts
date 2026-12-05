@@ -294,7 +294,7 @@ export const SETTINGS = {
   turnDisplay: { section: 'chat', anchor: 'stream-reasoning', labelKey: 'settings:turnDisplay', descKey: 'settings:turnDisplayDesc' },
   streamingMode: { section: 'chat', anchor: 'response-delivery', labelKey: 'settings:streamingMode', descKey: 'settings:streamingModeDesc' },
   toolCallLayout: { section: 'chat', anchor: 'tool-calls', labelKey: 'settings:toolCallLayout', descKey: 'settings:toolCallLayoutDesc' },
-  turnEndScroll: { section: 'chat', anchor: 'turn-end', labelKey: 'settings:turnEndScroll', descKey: 'settings:turnEndScrollDesc' },
+  replyScroll: { section: 'chat', anchor: 'reply-scroll', labelKey: 'settings:replyScroll', descKey: 'settings:replyScrollDesc' },
   composerTray: { section: 'chat', anchor: 'composer-tray', labelKey: 'settings:composerTray', descKey: 'settings:composerTrayDesc' },
   voiceInput: { section: 'chat', anchor: 'voice-input', labelKey: 'settings:voiceInput', descKey: 'settings:voiceInputDesc' },
   // DALTON-HOOK(settings-section): bilingual search keywords for artifacts & output settings

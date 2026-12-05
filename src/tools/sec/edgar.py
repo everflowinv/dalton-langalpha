@@ -32,6 +32,10 @@ from edgar_engine.filings import FilingRef, base_form, companyfacts_labels, refs
 from edgar_engine.statements import Financials
 from edgar_engine.submission import TruncatedSubmission
 
+<<<<<<< HEAD
+=======
+from src.data_client.edgar_access import apply_edgar_identity
+>>>>>>> upstream/main
 from src.data_client.ginlix_data.sec_filings import FilingCalendar, sec_filings_client
 # DALTON-HOOK(standalone-core): unify SEC_USER_AGENT / EDGAR_IDENTITY resolution with Dalton settings
 # DALTON-HOOK(deployment-credentials): defer EDGAR_IDENTITY env sync until call time (no import-time mutation)
@@ -43,8 +47,13 @@ from .types import EIGHT_K_FORMS, PERIODIC_FORMS
 
 logger = logging.getLogger(__name__)
 
+<<<<<<< HEAD
 # DALTON-HOOK(deployment-credentials): skip upstream's import-time edgar_identity() call;
 # run() and _shared() synchronize EDGAR_IDENTITY via ensure_edgar_identity_env() at call time.
+=======
+apply_edgar_identity()
+
+>>>>>>> upstream/main
 #: EDGAR's recent page holds at least the last year or this many filings, so a page this long that starts within
 #: the 8-K window may not reach back to its start.
 RECENT_PAGE_MIN = 1000
