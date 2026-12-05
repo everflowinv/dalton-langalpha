@@ -1795,6 +1795,7 @@ class PromoteMonitorItem:
     check_pending_outbound_confirm: bool = False
     reject_if_pending_outbound_confirm: bool = False
     update_metadata: bool = False
+    sync_display_metadata: bool = False
     is_update_flow: bool = False
     expected_share_revision: int | None = None
     expected_share_audience: Any = _UNSET
@@ -2381,6 +2382,7 @@ async def _promote_verified_monitor_in_cur(
     check_pending_outbound_confirm: bool = False,
     reject_if_pending_outbound_confirm: bool = False,
     update_metadata: bool = False,
+    sync_display_metadata: bool = False,
     is_update_flow: bool = False,
     expected_share_revision: int | None = None,
     expected_share_audience: Any = _UNSET,
@@ -2462,6 +2464,8 @@ async def _promote_verified_monitor_in_cur(
                    source_kind,
                    source_ref,
                    title,
+                   category,
+                   sort_order,
                    published_seq,
                    last_verified_seq,
                    acl_revision
@@ -2482,6 +2486,8 @@ async def _promote_verified_monitor_in_cur(
                    source_kind,
                    source_ref,
                    title,
+                   category,
+                   sort_order,
                    published_seq,
                    last_verified_seq,
                    acl_revision
@@ -2748,6 +2754,41 @@ async def _promote_verified_monitor_in_cur(
                 """,
                 [(resolved_monitor_id, mid) for mid in next_members],
             )
+    elif sync_display_metadata:
+        next_title = (title or "").strip() or None
+        next_category = (
+            ((category or "").strip() or None)
+            if isinstance(category, str)
+            else category
+        )
+        next_sort_order = int(sort_order) if sort_order is not None else None
+        if (
+            (next_title is not None and next_title != existing.get("title"))
+            or (
+                next_category is not None
+                and next_category != existing.get("category")
+            )
+            or (
+                next_sort_order is not None
+                and next_sort_order != existing.get("sort_order")
+            )
+        ):
+            await cur.execute(
+                """
+                UPDATE dalton_monitors
+                   SET title = COALESCE(%s, title),
+                       category = COALESCE(%s, category),
+                       sort_order = COALESCE(%s, sort_order),
+                       updated_at = NOW()
+                 WHERE monitor_id = %s::uuid
+                """,
+                (
+                    next_title,
+                    next_category,
+                    next_sort_order,
+                    resolved_monitor_id,
+                ),
+            )
 
     if candidate_seq > current_published_seq:
         await cur.execute(
@@ -2857,6 +2898,7 @@ async def promote_verified_monitor_version_tx(
     check_pending_outbound_confirm: bool = False,
     reject_if_pending_outbound_confirm: bool = False,
     update_metadata: bool = False,
+    sync_display_metadata: bool = False,
     is_update_flow: bool = False,
     expected_claim_epoch: int | None = None,
     check_superseded: bool = False,
@@ -2927,6 +2969,7 @@ async def promote_verified_monitor_version_tx(
                     check_pending_outbound_confirm=check_pending_outbound_confirm,
                     reject_if_pending_outbound_confirm=reject_if_pending_outbound_confirm,
                     update_metadata=update_metadata,
+                    sync_display_metadata=sync_display_metadata,
                     is_update_flow=is_update_flow,
                     expected_share_revision=expected_share_revision,
                     expected_share_audience=expected_share_audience,
@@ -3009,6 +3052,7 @@ async def promote_verified_monitor_batch_tx(
                             check_pending_outbound_confirm=item.check_pending_outbound_confirm,
                             reject_if_pending_outbound_confirm=item.reject_if_pending_outbound_confirm,
                             update_metadata=item.update_metadata,
+                            sync_display_metadata=item.sync_display_metadata,
                             is_update_flow=item.is_update_flow,
                             expected_share_revision=item.expected_share_revision,
                             expected_share_audience=item.expected_share_audience,

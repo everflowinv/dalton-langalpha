@@ -687,12 +687,15 @@ async def _sync_home_coverage_for_preflight(
     ticker: Optional[str],
     persist: bool = True,
     sync_timeout_s: float = HOME_COVERAGE_SYNC_TIMEOUT_S,
+    automation: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """Render `coverage.yaml` into Home before any step that could time out and wake.
 
     Company execution renders the internal/admin union and does not refresh
-    member groups or create member calendar tasks. Personal calendar refresh
-    is unchanged. Both paths keep the existing sync timeout.
+    member groups or create member calendar tasks, EXCEPT for owner-watchlist
+    company tasks (Richard coverage weekly / Richard earnings), which read only
+    their per-run isolated owner input file and never write the union into
+    shared company Home. Personal calendar refresh is unchanged.
     """
     # 行业自动化（P3）没有 ticker，但它是工作区级任务而非 Home 任务，
     # 不能落进 "not ticker ⇒ home" 的旧判据里去刷 Home 的 coverage.yaml。
@@ -703,6 +706,15 @@ async def _sync_home_coverage_for_preflight(
         return None
 
     company_execution = is_company_system_user(user_id)
+    if company_execution and automation is not None:
+        from src.dalton.watchlist.task_owner import automation_uses_owner_watchlist
+
+        if automation_uses_owner_watchlist(automation):
+            logger.debug(
+                "[DALTON_PREFLIGHT] skipping shared company Home coverage sync for owner-watchlist task=%s",
+                automation.get("automation_id"),
+            )
+            return None
     eff_sync_timeout = max(0.05, float(sync_timeout_s or HOME_COVERAGE_SYNC_TIMEOUT_S))
 
     # Item 11: ANY personal preflight belonging to user_id (including company-ticker tasks)
@@ -1911,6 +1923,7 @@ async def _preflight_check_inner(
             kind=kind,
             ticker=ticker,
             persist=persist,
+            automation=automation,
         )
 
     if not settings.autonomy.enabled:
@@ -2615,6 +2628,7 @@ async def preflight_check(
             kind=kind,
             ticker=ticker,
             persist=persist,
+            automation=automation,
         )
         home_synced_in_outer = True
 

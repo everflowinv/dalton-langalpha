@@ -1298,6 +1298,28 @@ def _binding_entry_path(binding: MonitorDataJobBinding, *, is_multi: bool = Fals
     return f"{binding.slug}/{binding.entry_file}"
 
 
+def _resolve_data_job_display_metadata(
+    binding: MonitorDataJobBinding,
+) -> tuple[str | None, Any, int | None]:
+    """Return registry-declared display fields, leaving omitted fields as None for locked-row fallback."""
+    title = (binding.title or "").strip() or None
+    category = (
+        ((binding.category or "").strip() or None)
+        if isinstance(binding.category, str)
+        else binding.category
+    )
+    return title, category, binding.sort_order
+
+
+def _resolve_data_job_version_title(
+    binding: MonitorDataJobBinding,
+    monitor: MonitorRecord | None,
+) -> str:
+    """Resolve a concrete version title from the registry binding or existing monitor."""
+    binding_title = (binding.title or "").strip()
+    return binding_title or (monitor.title if monitor is not None else binding.title)
+
+
 def _open_binding_reader_source(
     data_root: Path, binding: MonitorDataJobBinding, *, is_multi: bool = False
 ) -> tuple[Any, str, tuple[str, ...]]:
@@ -1592,6 +1614,7 @@ async def _prepare_and_verify_single_binding(
                 "verify_fn": _verify_job_public_in_tx,
             }
 
+        version_title = _resolve_data_job_version_title(binding, monitor)
         eff_visibility: Any = monitor.visibility if monitor is not None else binding.visibility
         staged_share_revision: int | None = int(artifact.revision)
         staged_share_audience: Any = artifact.audience
@@ -1616,7 +1639,7 @@ async def _prepare_and_verify_single_binding(
                 artifact_id=artifact.artifact_id,
                 workspace_owner_id=COMPANY_SYSTEM_USER_ID,
                 files=snap.files,
-                title=monitor.title if monitor is not None else binding.title,
+                title=version_title,
                 read_basis=ReadBasis.of(artifact),
                 origin="owner",
                 monitor_id=monitor.monitor_id if monitor is not None else None,
@@ -1729,6 +1752,10 @@ async def _promote_prepared_binding(
                 "status": "superseded",
             }
 
+    sync_title, sync_category, sync_sort_order = _resolve_data_job_display_metadata(
+        binding
+    )
+    version_title = _resolve_data_job_version_title(binding, monitor)
     try:
         if kind == "legacy_migrate":
             assert monitor is not None
@@ -1750,7 +1777,7 @@ async def _promote_prepared_binding(
                 expected_slug=binding.slug,
                 target_source_ref=binding.job_key,
                 files=snap.files,
-                title=monitor.title,
+                title=version_title,
                 origin="owner",
                 run_id=clean_run_id,
                 verify_public_authority=verify_fn,
@@ -1763,9 +1790,9 @@ async def _promote_prepared_binding(
                     slug=binding.slug,
                     artifact_id=artifact.artifact_id,
                     owner_user_id=COMPANY_SYSTEM_USER_ID,
-                    title=binding.title,
-                    category=binding.category,
-                    sort_order=binding.sort_order,
+                    title=sync_title or binding.title,
+                    category=sync_category or binding.category,
+                    sort_order=sync_sort_order if sync_sort_order is not None else 0,
                     visibility=binding.visibility,
                     keep_updated=True,
                     source_kind="data_job",
@@ -1776,7 +1803,7 @@ async def _promote_prepared_binding(
                 monitor=monitor,
                 owner_user_id=COMPANY_SYSTEM_USER_ID,
                 files=snap.files,
-                title=monitor.title,
+                title=version_title,
                 read_basis=ReadBasis.of(artifact),
                 origin="owner",
                 run_id=clean_run_id,
@@ -1795,9 +1822,9 @@ async def _promote_prepared_binding(
                 monitor_id=monitor.monitor_id if monitor is not None else None,
                 slug=binding.slug,
                 monitor_owner_id=COMPANY_SYSTEM_USER_ID,
-                title=monitor.title if monitor is not None else binding.title,
-                category=binding.category,
-                sort_order=binding.sort_order,
+                title=sync_title,
+                category=sync_category,
+                sort_order=sync_sort_order,
                 visibility=monitor.visibility if monitor is not None else binding.visibility,
                 keep_updated=True,
                 source_kind="data_job",
@@ -1806,6 +1833,7 @@ async def _promote_prepared_binding(
                 run_id=clean_run_id,
                 verify_public_authority=verify_fn,
                 update_metadata=False,
+                sync_display_metadata=True,
                 is_update_flow=monitor is not None,
                 expected_claim_epoch=claim_epoch,
                 check_superseded=check_superseded,
@@ -2086,39 +2114,52 @@ async def republish_data_job_monitor(
                 non_verified_entries.append((binding, prepared))
 
         if verified_entries:
-            batch_items = [
-                monitor_db.PromoteMonitorItem(
-                    artifact_id=prep["artifact"].artifact_id,
-                    candidate_seq=prep["candidate_seq"],
-                    workspace_owner_id=COMPANY_SYSTEM_USER_ID,
-                    paths=[f.path for f in prep["snap"].files],
-                    monitor_id=prep["monitor"].monitor_id if prep["monitor"] is not None else None,
-                    slug=bnd.slug,
-                    monitor_owner_id=COMPANY_SYSTEM_USER_ID,
-                    title=prep["monitor"].title if prep["monitor"] is not None else bnd.title,
-                    category=bnd.category,
-                    sort_order=bnd.sort_order,
-                    visibility=(
-                        prep["monitor"].visibility if prep["monitor"] is not None else bnd.visibility
-                    ),
-                    keep_updated=True,
-                    source_kind="data_job",
-                    source_ref=bnd.job_key,
-                    member_user_ids=(),
-                    verify_public_authority=prep["verify_fn"],
-                    update_metadata=False,
-                    is_update_flow=prep["monitor"] is not None,
-                    expected_share_revision=prep.get("share_revision"),
-                    expected_share_audience=prep.get("share_audience", monitor_db._UNSET),
-                    expected_acl_revision=prep.get("monitor_acl_revision"),
-                    expected_left_out_files=prep.get("left_out_files"),
-                    migrate_entry_path=prep.get("migrate_entry_path"),
-                    migrate_legacy_entry_path=prep.get("migrate_legacy_entry_path"),
-                    migrate_source_ref=prep.get("migrate_source_ref"),
-                    migrate_workspace_id=prep.get("migrate_workspace_id"),
+            batch_items = []
+            for bnd, prep in verified_entries:
+                sync_title, sync_category, sync_sort_order = (
+                    _resolve_data_job_display_metadata(bnd)
                 )
-                for bnd, prep in verified_entries
-            ]
+                batch_items.append(
+                    monitor_db.PromoteMonitorItem(
+                        artifact_id=prep["artifact"].artifact_id,
+                        candidate_seq=prep["candidate_seq"],
+                        workspace_owner_id=COMPANY_SYSTEM_USER_ID,
+                        paths=[f.path for f in prep["snap"].files],
+                        monitor_id=(
+                            prep["monitor"].monitor_id
+                            if prep["monitor"] is not None
+                            else None
+                        ),
+                        slug=bnd.slug,
+                        monitor_owner_id=COMPANY_SYSTEM_USER_ID,
+                        title=sync_title,
+                        category=sync_category,
+                        sort_order=sync_sort_order,
+                        visibility=(
+                            prep["monitor"].visibility
+                            if prep["monitor"] is not None
+                            else bnd.visibility
+                        ),
+                        keep_updated=True,
+                        source_kind="data_job",
+                        source_ref=bnd.job_key,
+                        member_user_ids=(),
+                        verify_public_authority=prep["verify_fn"],
+                        update_metadata=False,
+                        sync_display_metadata=True,
+                        is_update_flow=prep["monitor"] is not None,
+                        expected_share_revision=prep.get("share_revision"),
+                        expected_share_audience=prep.get(
+                            "share_audience", monitor_db._UNSET
+                        ),
+                        expected_acl_revision=prep.get("monitor_acl_revision"),
+                        expected_left_out_files=prep.get("left_out_files"),
+                        migrate_entry_path=prep.get("migrate_entry_path"),
+                        migrate_legacy_entry_path=prep.get("migrate_legacy_entry_path"),
+                        migrate_source_ref=prep.get("migrate_source_ref"),
+                        migrate_workspace_id=prep.get("migrate_workspace_id"),
+                    )
+                )
             try:
                 batch_res = await monitor_db.promote_verified_monitor_batch_tx(
                     batch_items,

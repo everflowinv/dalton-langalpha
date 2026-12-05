@@ -22,7 +22,7 @@ SKILL_NAME = "dalton-richard-earnings"
 SKILL_ROOT = REPO_ROOT / "plugins" / "dalton" / "skills" / SKILL_NAME
 CLI_PATH = SKILL_ROOT / "scripts" / "richard_earnings.py"
 PROFILE = "richard-earnings"
-DESCRIPTION = "无人值守的 Richard 财报日期周扫：按 105 家名单核查官方披露日期，写入日历并提交纯文本汇总。"
+DESCRIPTION = "无人值守的 Richard 财报日期周扫：按本轮输入名单核查官方披露日期，写入日历并提交纯文本汇总。"
 ET = ZoneInfo("America/New_York")
 FIXED_NOW = datetime(2026, 11, 14, 7, 0, tzinfo=ET)
 SCAN_DAY = "2026-11-14"
@@ -67,9 +67,29 @@ def _run(module, argv: list[str]) -> tuple[int, dict]:
     return code, json.loads(buffer.getvalue())
 
 
-def _workspace(tmp_path: Path) -> Path:
+def _workspace(tmp_path: Path, *, with_coverage: bool = True) -> Path:
     workspace = tmp_path / "ws"
     workspace.mkdir(parents=True)
+    if with_coverage:
+        seed_rows = json.loads(
+            (SKILL_ROOT / "references" / "watchlist_universe.json").read_text(encoding="utf-8")
+        )
+        companies = [
+            {
+                "ticker": row["ticker"],
+                "name": row["name"],
+                "tier": "core" if row["group"] == "A" else "watch",
+                "aliases": {"earnings_tracker": row["ticker"]},
+                "earnings": {"group": row["group"], "note": row.get("note", "")},
+            }
+            for row in seed_rows
+        ]
+        cov_path = workspace / "state" / "watchlist_input" / "test-run.yaml"
+        cov_path.parent.mkdir(parents=True, exist_ok=True)
+        cov_path.write_text(
+            yaml.safe_dump({"schema_version": 1, "companies": companies}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
     return workspace
 
 
@@ -92,7 +112,10 @@ def _prepare(module, responses: list[dict[str, Any]] | None = None) -> list[dict
 
 
 def _argv(workspace: Path, command: str, *extra: str) -> list[str]:
-    return ["--json", command, "--workspace-dir", str(workspace), *extra]
+    base = ["--json", command, "--workspace-dir", str(workspace)]
+    if command != "roll" and "--coverage-file" not in extra:
+        base.extend(["--coverage-file", "state/watchlist_input/test-run.yaml"])
+    return [*base, *extra]
 
 
 def _write_watch(workspace: Path, payload: dict[str, Any]) -> None:
@@ -713,7 +736,7 @@ def test_summary_formats(tmp_path: Path) -> None:
     apply_path.write_text(json.dumps(apply_doc), encoding="utf-8")
     _code, text = _run(module, _argv(partial, "summary"))
     lines = text["text"].splitlines()
-    assert lines[0] == "日历未写入：并集 10，不等于 105"
+    assert lines[0] == "已核查 2/105"
     assert lines[1] == "日历：新增 1 / 改期 0 / 跳过 1，watchlist confirmed 4 + pending 6 = 10"
     assert "跳过：MSFT weaker" in text["text"]
     assert "新增或改期：Affirm 2026-11-20 BMO https://example.test/ir" in text["text"]
@@ -1483,7 +1506,7 @@ def test_scan_failed_stays_queued_until_a_valid_record(tmp_path: Path) -> None:
     assert calls == []
 
 
-def test_scan_failed_outside_watchlist_is_skipped(tmp_path: Path) -> None:
+def test_scan_failed_for_input_roster_company_is_recorded_as_error(tmp_path: Path) -> None:
     module = _load()
     workspace = _workspace(tmp_path)
     calls = _prepare(module, [])
@@ -1498,8 +1521,11 @@ def test_scan_failed_outside_watchlist_is_skipped(tmp_path: Path) -> None:
     code, applied = _run(module, _argv(workspace, "apply"))
     assert code == 1
     assert applied["ok"] is False
-    assert applied["skipped"] == [{"ticker": "AAPL", "reason": "not in watchlist"}]
-    assert applied["errors"] == [{"ticker": "AFRM", "name": "Affirm", "error": "search timeout"}]
+    assert applied["skipped"] == []
+    assert applied["errors"] == [
+        {"ticker": "AAPL", "name": "Apple", "error": "offline"},
+        {"ticker": "AFRM", "name": "Affirm", "error": "search timeout"},
+    ]
     assert calls == []
 
 

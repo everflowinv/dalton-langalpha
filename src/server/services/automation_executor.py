@@ -1506,6 +1506,44 @@ class AutomationExecutor:
                     return
                 firing.wake_context = decision.context if decision else None
 
+            # DALTON-HOOK(watchlist): materialize per-run isolated personal watchlist input for company tasks
+            from src.dalton.watchlist.task_owner import (
+                automation_uses_owner_watchlist,
+                prepare_company_task_watchlist_input,
+            )
+
+            if automation_uses_owner_watchlist(firing.automation):
+                try:
+                    wl_prep = await prepare_company_task_watchlist_input(
+                        firing.automation,
+                        workspace_id=route.workspace_id,
+                        execution_id=execution_id,
+                    )
+                    if wl_prep.wake_note:
+                        firing.wake_context = (
+                            f"{firing.wake_context}\n\n{wl_prep.wake_note}"
+                            if firing.wake_context
+                            else wl_prep.wake_note
+                        )
+                except Exception as wl_exc:
+                    logger.warning(
+                        f"[AUTOMATION_EXEC] Company task watchlist input prep failed: "
+                        f"automation_id={automation_id} error={wl_exc}"
+                    )
+                    fallback_note = (
+                        "<watchlist_owner_notice>\n"
+                        "status: write_failed\n"
+                        f"reason: {type(wl_exc).__name__}\n"
+                        "本轮个人观察名单输入文件准备失败，已跳过个人观察名单部分；"
+                        "本轮无可用输入文件，按技能跳过分支直接提交说明后结束。\n"
+                        "</watchlist_owner_notice>"
+                    )
+                    firing.wake_context = (
+                        f"{firing.wake_context}\n\n{fallback_note}"
+                        if firing.wake_context
+                        else fallback_note
+                    )
+
             # ─── Credential check + credit gate ───────────────────
             # Again past the wait, which a suspension may have landed in.
             (await read_standing(user_id)).refuse_if_suspended()

@@ -10,6 +10,8 @@ import { useModelName } from '@/hooks/useModelName';
 import { useNow } from '@/hooks/useNow';
 // DALTON-HOOK(automation-effort): format stored reasoning_effort label in automation inspector
 import { effortLabelFor } from '@/lib/modelTuning';
+// DALTON-HOOK(watchlist): extract highlighted tickers from vertical industry weekly runs for one-click Radar add
+import { extractIndustryReportTickers, isIndustryWeeklyAutomation } from '@/lib/dalton/industryReportRadar';
 import { scrollMotion } from '@/lib/reducedMotion';
 import { cn } from '@/lib/utils';
 import type { Automation, AutomationExecution, DeliveryAttempt } from '@/types/automation';
@@ -299,6 +301,8 @@ export default function AutomationInspector({
                 ? () => skip.mutate({ automationId: a.automation_id, executionId: shownRun.automation_execution_id })
                 : undefined
             }
+            // DALTON-HOOK(watchlist): offer one-click Radar add for highlighted companies in vertical industry weekly reports
+            radarTickers={isIndustryWeeklyAutomation(a) ? extractIndustryReportTickers(shownRun.excerpt) : undefined}
           />
         ) : (
           <p className="automations-quiet-note">{t('automation:noRunsForThis')}</p>
@@ -406,6 +410,7 @@ function Instruction({ text }: { text: string }) {
 
 // DALTON-HOOK(company-automations): skip is omitted when the open task is a company agent.
 // DALTON-HOOK(execution-delivery-status): forward deliveryNames to RunReport for per-target detail rows
+// DALTON-HOOK(watchlist): forward radarTickers to RunReport for vertical industry weekly Radar quick-add
 function RunCard({
   execution: e,
   deliveryNames,
@@ -413,6 +418,7 @@ function RunCard({
   busy,
   onOpen,
   onSkip,
+  radarTickers,
 }: {
   execution: AutomationExecution;
   deliveryNames: DeliveryNames;
@@ -420,6 +426,7 @@ function RunCard({
   busy: boolean;
   onOpen: () => void;
   onSkip?: () => void;
+  radarTickers?: string[];
 }) {
   const { t } = useTranslation();
   const locale = useLocale();
@@ -439,6 +446,8 @@ function RunCard({
         links={links}
         // DALTON-HOOK(execution-delivery-status): pass deliveryNames to RunReport
         deliveryNames={deliveryNames}
+        // DALTON-HOOK(watchlist): pass highlighted tickers for Radar quick-add
+        radarTickers={radarTickers}
       />
     </div>
   );

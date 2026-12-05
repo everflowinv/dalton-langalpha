@@ -22,6 +22,7 @@ import signal
 import sys
 import time
 from typing import Any
+import urllib.parse
 from zoneinfo import ZoneInfo
 
 _RUNTIME_DIR = str(Path(__file__).resolve().parent)
@@ -2626,6 +2627,32 @@ def read_market_regime_csv_sync(
     return ("ok", rows, None)
 
 
+def normalize_research_host_url(raw_url: str) -> str:
+    """Normalize a ``DALTON_RESEARCH_HOST_URL`` for direct host-side HTTP requests.
+
+    When running on the Mac host (outside Docker), ``host.docker.internal`` in
+    shared repo ``.env`` is mapped to loopback ``127.0.0.1`` so it reaches
+    ``com.dalton.research-host`` directly without hitting proxy fake-IP DNS.
+    """
+    cleaned = str(raw_url or "").strip().rstrip("/")
+    if not cleaned or (cleaned.startswith("${") and cleaned.endswith("}")):
+        return ""
+    in_docker = os.path.exists("/.dockerenv")
+    if "{HOST_IP}" in cleaned:
+        cleaned = cleaned.replace("{HOST_IP}", "host.docker.internal" if in_docker else "127.0.0.1")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if (
+        parsed.scheme
+        and (parsed.hostname or "").lower() == "host.docker.internal"
+        and not in_docker
+    ):
+        netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+        return urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+        ).rstrip("/")
+    return cleaned
+
+
 __all__ = [
     "BUSINESS_NO_MATCH_REASONS",
     "FAILURE_STATUSES",
@@ -2683,6 +2710,7 @@ __all__ = [
     "name_variants",
     "normalize_alphaengine_doc_id",
     "normalize_financial_script_output",
+    "normalize_research_host_url",
     "normalize_x_timeline_output",
     "normalize_xreach_item",
     "parse_xreach_created_at",

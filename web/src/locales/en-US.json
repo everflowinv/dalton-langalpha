@@ -2057,6 +2057,7 @@
         "watch": "Intraday Watch",
         "delta": "Thesis Delta",
         "move": "Price Move Alert",
+        "earningsCalendar": "Earnings Calendar",
         "earnings": "Earnings Brief"
       },
       "summary": {
@@ -2076,6 +2077,7 @@
       "affectedCompanies": "Affected companies ({{count}})",
       "affectedWorkspaces": "Affected workspaces & tasks ({{count}})",
       "policyDiffTitle": "Policy changes (before → after)",
+      "policyOn": "On",
       "policyOff": "Off",
       "confirm": "Confirm",
       "submitting": "Applying…",

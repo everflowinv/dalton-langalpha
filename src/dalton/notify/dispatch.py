@@ -5218,7 +5218,8 @@ async def retry_failed_notify_deliveries(
                       AND COALESCE(d.payload_json ->> 'source', '') <> 'notify_test'
                       AND COALESCE(d.payload_json ->> 'source', '') NOT IN (
                           'report_delivery_admin_notice',
-                          'report_delivery_missing_profile_notice'
+                          'report_delivery_missing_profile_notice',
+                          'watchlist_owner_rebind_notice'
                       )
                       AND d.created_at >= NOW() - make_interval(hours => %s)
                       AND (

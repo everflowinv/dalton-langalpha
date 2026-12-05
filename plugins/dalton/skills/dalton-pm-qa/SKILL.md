@@ -3,14 +3,14 @@ name: dalton-pm-qa
 description: "基于覆盖公司既有知识层并按需补查实时数据，围绕五项核心要素（结论、依据、与现有观点关系、改判条件、下一步，可合并成段）回答关于已覆盖公司的日常提问并同步判断日志。用户针对已覆盖公司追问观点、假设或边际变化时使用；快速或几分钟内完成。"
 ---
 
-# PM 日常互动问答（PM Q&A）
+# 投资经理日常互动问答（Q&A）
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.
 公司认知按 `.agents/skills/dalton-knowledge/SKILL.md` 的读序读（`agent.md` 托管块 → `thesis.md` → `debate.md` → 按需 `drivers.md`、`management.md`、`verdicts.md`、`agenda.md`）；收尾按 `.agents/skills/dalton-agenda/SKILL.md` 的三步。
 
 ## 1. 第一步：先读知识层（Knowledge Layer First）
 
-回答 PM 任何关于覆盖公司或行业的问题前，**必须先读知识层**，确保回答与本基金已沉淀的 House View 前后一致：
+回答投资经理任何关于覆盖公司或行业的问题前，**必须先读知识层**，确保回答与投资团队已沉淀的观点（House View）前后一致：
 1. `agent.md` 受管区块（当前 thesis 状态与速览）
 2. `thesis.md`（核心论点、支柱状态与三档阈值）
 3. `debate.md`（核心多空焦点与我们站在哪一边）
@@ -37,17 +37,17 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 <!-- DALTON_CAP_ELSE -->     - 单项数据核实 → 调用<!-- DALTON_CAP:company_wiki|sales_notes|tmtb|funda_ai|guidepoint -->独立研究连接器（<!-- DALTON_CAP:company_wiki -->`dalton_company_wiki`<!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki,guidepoint|company_wiki,sales_notes|company_wiki,tmtb|company_wiki,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->`dalton_guidepoint`<!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint,sales_notes|guidepoint,tmtb|guidepoint,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->、`dalton_research_all`<!-- /DALTON_CAP -->）、<!-- /DALTON_CAP --><!-- DALTON_CAP:researchdata_bridge -->`researchdata`（`finance` / `research` / `macro` / `community`）<!-- DALTON_CAP_ELSE -->`dalton_sec`、`fundamentals`、`yf_price` / `yf_fundamentals` 或 `WebSearch`<!-- /DALTON_CAP -->定向拉取一手数据。
 <!-- /DALTON_CAP -->
 ### 类型 (c)：需要全新深度研究
-- **场景**：PM 问及知识层尚未覆盖的新竞争对手、新技改路线、未建模的新业务分部、或跨行业专题。
+- **场景**：投资经理问及知识层尚未覆盖的新竞争对手、新技改路线、未建模的新业务分部、或跨行业专题。
 - **动作**：
   1. 先基于现有知识层给出**初步判断、已知事实边界与核心未知项**（绝不不懂装懂）；
-  2. 明确向 PM 提议启动 `/topic-research`（或 `/bullbear`、`/dalton-earnings-deep`），说明拟拆解的核心问题；
-  3. 若 PM 同意立即深挖则启动对应工作流；若暂不深挖，通过 `agenda_ops` 将该问题记入 `agenda.md` 的 `open_questions`（标记 `origin="pm"`）。
+  2. 明确向投资经理提议启动 `/topic-research`（或 `/bullbear`、`/dalton-earnings-deep`），说明拟拆解的核心问题；
+  3. 若投资经理同意立即深挖则启动对应工作流；若暂不深挖，通过 `agenda_ops` 将该问题记入 `agenda.md` 的 `open_questions`（标记 `origin="pm"`）。
 
 ---
 
 ## 3. 第三步：五项回答要素（可合并成段，不必各自单列）
 
-对 PM 的实质性研究问答对照 [templates/pm-qa.md](templates/pm-qa.md) 覆盖以下五项检查要素——**五项是检查要素，可以按问题复杂度合并成段，不必每题机械拆成五个独立小节**：
+对投资经理的实质性研究问答对照 [templates/pm-qa.md](templates/pm-qa.md) 覆盖以下五项检查要素——**五项是检查要素，可以按问题复杂度合并成段，不必每题机械拆成五个独立小节**：
 
 1. **直接回答**：第一句话直接亮明立场与量化结论（“是/否/强化/削弱 + 核心数字”），不铺垫背景。
 2. **依据**：清晰区分 **【既有研究定论】**（说明来自既有研究论点、关键驱动假设或本方财务模型，正文不写文件名或模型单元格坐标）与 **【本次新查证据】**（标明具体来源、日期与六类证据标签：`事实` / `公司表态` / `一致预期` / `模型推导` / `判断` / `假设`）。
@@ -63,20 +63,20 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 只要回答过程中查询并采纳了新证据、修正了驱动变量、或触发了支柱状态变化，必须在回答结尾调用：
      - `knowledge_append_verdict`（`trigger.kind="pm_question"`，写明事件五词结论与摘要）；
      - 若需同步更新 `thesis` / `drivers` / `debate`，调用 `knowledge_update`；
-     - 将 PM 的关切点或衍生出的待验证问题通过 `agenda_ops` 写入 `agenda`（`open_questions`，`origin="pm"`）。
+     - 将投资经理的关切点或衍生出的待验证问题通过 `agenda_ops` 写入 `agenda`（`open_questions`，`origin="pm"`）。
 2. **仅复述解释既有知识层时（不写 Verdict）**：
-   - 若本次仅向 PM 解释或引用知识层已有结论、未引入任何新外部证据且观点无变化，**不要调用 `knowledge_append_verdict`**（保持 `verdicts.md` 信噪比）；
-   - 但若 PM 的提问指出了新的研究方向或优先级调整，仍应通过 `agenda_ops` 更新 `agenda.md`（`origin="pm"`）。
+   - 若本次仅向投资经理解释或引用知识层已有结论、未引入任何新外部证据且观点无变化，**不要调用 `knowledge_append_verdict`**（保持 `verdicts.md` 信噪比）；
+   - 但若投资经理的提问指出了新的研究方向或优先级调整，仍应通过 `agenda_ops` 更新 `agenda.md`（`origin="pm"`）。
 
 ---
 
 ## 5. Home（研究总监）路由规则
 
-当 PM 在 **Home 工作区**向研究总监提问时：
+当投资经理在 **Home 工作区**向研究总监提问时：
 1. **单公司已有结论查询**：直接只读读取 `../<TICKER>/` 下的 `thesis.md`、`debate.md`、`drivers.md`、`verdicts.md` 作答，说明依据哪一天更新的既有研究，必要时给出报告链接。知识文件名、知识文件版本号和模型单元格位置不在正文出现，仅用于知识层写入及文末 ## 引用。
 2. **跨公司横向对比 / 组合层面提问**：先调用 `dalton_coverage_board` 获取全覆盖面板，再按需读取相关公司的知识层文件做横向对比表。
-3. **需要单公司新分析或更新知识层**：先基于现有知识层给出初步回答，随后调用 `delegate_to_analyst` 将深挖任务或知识层修改提案派发给对应 `<TICKER>` 分析师工作区，并在【下一步】中告知 PM 已交办。
-4. **PM 下达研究优先级变更**：调用 `dalton_agenda_note` 写入对应公司的议程。
+3. **需要单公司新分析或更新知识层**：先基于现有知识层给出初步回答，随后调用 `delegate_to_analyst` 将深挖任务或知识层修改提案派发给对应 `<TICKER>` 分析师工作区，并在【下一步】中告知投资经理已交办。
+4. **投资经理下达研究优先级变更**：调用 `dalton_agenda_note` 写入对应公司的议程。
 5. **边界红线**：严禁在 Home 直接做单公司重型深度检索或直接跨目录修改 `../<TICKER>/data/*.json`。
 
 ---
@@ -84,6 +84,6 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 6. 四条硬性禁令（Prohibitions）
 
 1. **严禁不读知识层直接靠搜索或通用记忆作答**：导致前后口径矛盾是严重失职。
-2. **严禁把卖方一致预期（Street Consensus）当成本基金观点（House View）**：必须明确区分“卖方普遍预期 X，但我们认为 Y”。
-3. **严禁只罗列正反两面事实而不给明确立场**：“一方面…另一方面…”而无倾向性判断对 PM 毫无价值。
+2. **严禁把卖方一致预期（Street Consensus）当成投资团队观点（House View）**：必须明确区分“卖方普遍预期 X，但我们认为 Y”。
+3. **严禁只罗列正反两面事实而不给明确立场**：“一方面…另一方面…”而无倾向性判断对投资经理毫无价值。
 4. **公司观点不写入 Memory（长期记忆）**：Memory 保存用户明确表达的长期偏好、工作方式和资源位置。Dalton 公司观点、模型假设及事件判断写入公司知识层（`knowledge_update` / `knowledge_append_verdict`）；任务进度和临时分析写入任务记录（checkpoint note）。

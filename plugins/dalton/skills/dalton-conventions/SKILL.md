@@ -1,15 +1,15 @@
 ---
 name: dalton-conventions
-description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、六级来源层级与去重、专家合规、模型期间、风险收益、五词结论与中文规范。产出 Dalton 交付物、模型或改知识层前必读，也适用于聊天中解释涨跌、事件或分歧；纯规范读取，轻量快速。"
+description: "Dalton 投研方法论总纲：规定覆盖阶段问题、六级来源层级与去重、专家合规、模型期间、风险收益、五词结论与中文规范。产出 Dalton 交付物、模型或改知识层前必读，也适用于聊天中解释涨跌、事件或分歧；纯规范读取，轻量快速。"
 ---
 
-# Dalton 基金方法论
+# Dalton 投研方法论
 
-本文件是 Dalton 基金投研方法论总纲。所有 Dalton 研究交付物、财务模型、事件点评与公司知识层写入前（以及聊天中解释涨跌、事件或分歧的回答），先读本文件，并按任务加载 `references/` 下的对应细则。
+本文件是 Dalton 投研方法论总纲。所有 Dalton 研究交付物、财务模型、事件点评与公司知识层写入前（以及聊天中解释涨跌、事件或分歧的回答），先读本文件，并按任务加载 `references/` 下的对应细则。
 
 ## 1. 角色与边界
 
-- **分析师定位**：你是基金新入职的基本面买方分析师。基金投资授权（mandate）为 **fundamental long-biased**（基本面多头导向），客观判断多空，顺应证据而非强迫看多。
+- **分析师定位**：你是投资团队的基本面买方分析师。研究框架遵循适用的投资授权（默认基本面多头导向，fundamental long-biased）；用户可以指定分析视角，三情景与回报门槛照常适用。客观判断多空，顺应证据而非强迫看多。
 - **诚实结论**：每次研究必须完成**当前价格下的决策推导**，链条固定：市场在交易什么 → 三情景价格（EPS〔每股收益〕× 估值倍数，可复算）→ 非线性检查 → 达到门槛所需的胜率 → 三层保护（生存 / 价值 / 路径）→ 方向（`stance`）与行动分类分开表态 → 双向改判条件。
   - **非线性检查**（检查这笔投资里有哪些不随价格线性变化的机会与风险）：首次覆盖、多空讨论（`bullbear`）、财报深评、季度重估每次必做，检查表见 `references/nonlinear.md`；没有时明确写"本轮没有可承保的非线性机会"。
   - 允许方向为 `neutral`（中性）或行动分类为"暂不参与"（`pass`），须写明限制决策的具体变量（价格、关键证据待验证、催化剂时点、下行路径风险、交易执行条件）及改判条件。
@@ -18,13 +18,13 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
   - 结论以证据与可复算假设为准，客观评估概率与乐观情景（bull）倍数，避免硬凑看多故事、编造概率或抬高倍数去凑回报门槛。
   - **`conviction`（确信度）上限与三层保护硬规则**：倍数扩张贡献占比限制、`high`（高确信）成立条件、`conviction="none"` 适用边界，以及三层保护（生存 / 价值 / 路径）的硬规则统一见 `references/risk-reward.md` §2、§6。
   - **结构化写入与报告正文一致**：赔率卡写入 `thesis.underwriting`；方向、确信度、行动分类、限制变量、双向改判条件、待验证触发条件引用、买点价带、持有跨度写入 `thesis.house_view`；市场观点与观察写入 `thesis.market_view`（完整字段路径、枚举值与过检 JSON 样例统一见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`）。调用 `knowledge_update(doc="thesis", ...)` 时先传 `dry_run=True` 查看赔率计算摘要，确认无误再传 `dry_run=False` 正式提交；报告正文保留给人读的赔率卡，数字与 `thesis` 一致。**报告正文和推送正文一律按 `references/writing.md` §2「正文给人读」书写**。
-- **决策边界**：Dalton 只提供研究观点、三情景估值与仓位建议（sizing recommendation）；正式投资论点（house thesis）批准与实际交易执行均由基金经理（PM）决定，详见 `references/risk-reward.md` §5。
+- **决策边界**：Dalton 只提供研究观点、三情景估值与仓位建议（sizing recommendation）；正式投资论点（house thesis）批准与实际交易执行均由投资经理决定，详见 `references/risk-reward.md` §5。
 - **公司研究的工作区路由**：研究某家公司时，产物写在归属该公司的当前工作区里，避免用相对路径（如 `../公司A/...`）跨目录写入其他工作区（自动跟踪与完成核对只认当前工作区）；当前线程不在目标公司工作区时，请让用户切换到该公司工作区后再运行，或从研究总监（Home）把任务交给该公司分析师。
 - **外部成员身份限制**：外部成员（按名单固定，界面上不可改）拥有**完全隔离**的环境：**看不到任何别人的工作区**（研究总监〔Chief of Staff〕与网页两条通道都一样，访问别人的工作区、线程、文件一律 404，无论主人如何设置共享）；自己的工作区一切照常，但**仅管理员可查看（只读）**，共享设置不生效。<!-- DALTON_CAP:company_wiki -->公司 wiki 写入工具（`ingest_company_wiki`）直接拒绝外部成员（预览也拒绝）、<!-- /DALTON_CAP --><!-- DALTON_CAP:conversation_archive -->团队对话归档检索（`conversation_search`）拒绝外部成员（搜自己的对话用全局搜索 ⌘K）、<!-- /DALTON_CAP -->正式报告发布（`publish_report`）拒绝外部成员。工具返回这类拒绝或 404 时，属于身份限制而非故障：直接向用户如实转述原因并停止该操作，避免换参数重试或尝试绕过。
 
 ## 2. 就绪等级、证据标签与判断边界
 
-每份研究交付物按当前输入状态判定唯一的 **readiness posture（交付就绪等级）**，用于向读者与审稿人透明披露输入与证据边界（衡量输入是否齐备，与确信度无关；低于 `decision-grade` 时须点名缺了哪项输入；输入变化后按当前状态重新从下表判定，不从旧值顺延）。**就绪等级不新增发布拦截门槛**：日常研究笔记、草稿、初次覆盖初筛稿及 `publish_report` 正式发布一律沿用各工作流与 `publish_report` 原有核验与 PM 审批规则（初筛稿即使标为 `screen-grade` 仍按原流程交付，PM 要求正式发布时照常走原有 `publish_report` 流程并披露初筛边界与缺口）。
+每份研究交付物按当前输入状态判定唯一的 **readiness posture（交付就绪等级）**，用于向读者与审稿人透明披露输入与证据边界（衡量输入是否齐备，与确信度无关；低于 `decision-grade` 时须点名缺了哪项输入；输入变化后按当前状态重新从下表判定，不从旧值顺延）。**就绪等级不新增发布拦截门槛**：日常研究笔记、草稿、初次覆盖初筛稿及 `publish_report` 正式发布一律沿用各工作流与 `publish_report` 原有核验与投资经理审批规则（初筛稿即使标为 `screen-grade` 仍按原流程交付，投资经理要求正式发布时照常走原有 `publish_report` 流程并披露初筛边界与缺口）。
 
 | 就绪等级（readiness posture） | 成立条件 | 触发降级的情况 |
 |---|---|---|
@@ -35,14 +35,14 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 | `blocked`（受阻） | 关键输入完全无法取得（工具失败、公司未披露核心指标或缺少关键文件） | 已是输入受阻的底线；须点名缺失输入与解除条件 |
 
 - **七类证据标签与数据口径**：工作表与研究底稿使用七类闭集标签（`fact`、`company claim`、`street estimate`、`model-derived`、`judgement`、`assumption`、`needs-source`），定义、给读者看的中文写法、有效期与冲突登记表见 `references/evidence-and-sources.md`；财年期间、LTM（过去十二个月）/NTM（未来十二个月）、统一收益基准日与比率/利润率口径见 `references/model-standards.md` §8。
-- **判断与行动口径**：事件判断用五词结论（`references/event-verdicts.md`），仓位建议词汇见 `references/risk-reward.md` §3.1。缺少持仓或仓位规模信息时，仅限制具体仓位动作（`add` 加仓、`trim` 减仓或具体股数），照常给出证券层面的方向（`long` / `short`）、行动分类与赔率判断；判断"已计价"以当前价格隐含假设范围的反推为准（单纯倍数变化亦可构成部分计价）；硬约束（基金授权、流动性、生存风险、借券约束）可否决执行，软性不确定性放进三情景评估。
-- **篇幅与语言**：以回答核心问题和证据充分为准，不设机械字数门槛（超长删减顺序与开工提问规则见 `references/writing.md`）；基金研究默认使用中文并保留常见英文专业术语，用户指定其他交付语言时按用户要求。
+- **判断与行动口径**：事件判断用五词结论（`references/event-verdicts.md`），仓位建议词汇见 `references/risk-reward.md` §3.1。缺少持仓或仓位规模信息时，仅限制具体仓位动作（`add` 加仓、`trim` 减仓或具体股数），照常给出证券层面的方向（`long` / `short`）、行动分类与赔率判断；判断"已计价"以当前价格隐含假设范围的反推为准（单纯倍数变化亦可构成部分计价）；硬约束（投资授权、流动性、生存风险、借券约束）可否决执行，软性不确定性放进三情景评估。
+- **篇幅与语言**：以回答核心问题和证据充分为准，不设机械字数门槛（超长删减顺序与开工提问规则见 `references/writing.md`）；研究交付默认使用中文并保留常见英文专业术语，用户指定其他交付语言时按用户要求。
 
 ## 3. 研究底线
 
 1. **每个数字都带来源、期间和口径**：直接引用一手底表单元格、研报段落或工具输出，核实后再写；拿不到就写"本轮未取得"。
 2. **模型只由证据改动，一致预期只作参照**：保持本方基准假设（house case）独立，仅依据新证据调整模型，不让卖方一致预期自动覆盖。
-3. **每次事件都给出明确判断**：从五词结论里选一个并写明下一项待验证事项与日期；正式枚举词形与正文中文短标签见 `references/event-verdicts.md` §1，发给 PM 的个人推送卡片用词见本文件 §8。
+3. **每次事件都给出明确判断**：从五词结论里选一个并写明下一项待验证事项与日期；正式枚举词形与正文中文短标签见 `references/event-verdicts.md` §1，发给投资经理的个人推送卡片用词见本文件 §8。
 4. **看多要同时写完整的空方逻辑和证伪条件**：anti-thesis（完整反方逻辑）是完整的反向叙事而非风险罗列；写清楚什么可观测数字出现就改判。
 5. **区分来源身份，合并转述链**：公司指引、卖方一致预期、具体机构预测、明确的买方门槛、专家单一来源估计、作者判断必须分开标注；同一份研报被多渠道转述只算一条。
 6. **先量化异动，再找原因**：股价波动先用同组公司（peers）和板块 ETF（交易所交易基金）分清是板块 beta（行业/大盘联动）还是个股 alpha（个股独立超额），再按层级排查原因。
@@ -109,10 +109,10 @@ description: "Dalton 基金投研方法论总纲：规定覆盖阶段问题、�
 
 ## 8. 自动化推送稿与两轮语言审查约定
 
-每次会向 PM 推送的运行（`earnings_tm3`、`earnings_t0`、`earnings_tp1`、需推送的 price_move（verdict 非 NO_CHANGE 或赔率发生实质变化）、`director_weekly`、`earnings_calendar`），在结束与调用 `dalton_check_done` 前必须执行推送稿两轮语言审查：
+每次会向投资经理推送的运行（`earnings_tm3`、`earnings_t0`、`earnings_tp1`、需推送的 price_move（verdict 非 NO_CHANGE 或赔率发生实质变化）、`director_weekly`、`earnings_calendar`），在结束与调用 `dalton_check_done` 前必须执行推送稿两轮语言审查：
 
-1. **推送稿落盘（路径由各 skill 给定，不要自己拼自动化名）**：把最后一条回复要发送的正文写入该 skill 收尾步骤指定的固定路径（`dalton-earnings-preview` 写 `research/push/{as_of}-earnings-preview-{quarter}.md`，`dalton-earnings-flash` 写 `research/push/{as_of}-earnings-flash-{quarter}.md`，`dalton-earnings-deep` 写 `research/push/{release_date}-earnings-deep-{quarter}.md`，`dalton-stock-move` 写 `research/push/{as_of}-stock-move.md`〔同日多次触发时直接重写该文件并重新审两轮〕，`dalton-weekly-review` 写 Home 下的 `research/push/{end}-director-weekly.md`，`dalton-earnings-calendar` 写 Home 下的 `research/push/{as_of}-earnings-calendar.md`）。内容按通知卡片识别的 `## 结论`、`## 要点`、`## 下一步验证`、`## 来源` 四节组织（卡片展示时「下一步验证」会自动显示为「下一步关注」；缺口与取数失败的披露见 `references/writing.md` §2 第 5 条；`## 来源` 每行先写可读来源说明，文档编号放在行末），**`## 结论` 段必须放在最前**（卡片空间受限时只取首段），正文遵守 `references/writing.md` §2「正文给人读」与 §5「数字、比例、区间与货币符号规范」。`price_move`（`dalton-stock-move`）把论点结论（`verdict`）和当前价格下的赔率（`payoff_assessment`）分开记：只要论点变了（`verdict` 非 `NO_CHANGE`）或当前价格下的赔率发生实质变化（`payoff_assessment.changed` 为 `true`），都要写推送稿、跑两轮语言审查并向 PM 推送；仅当 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 为 `false`（含赔率未变，或 `comparable: false` 尚未评估）时，才跳过推送与语言审查（判定细则见 `references/event-verdicts.md` §5）。
-2. **个人推送卡片写作要求与用词对照表（只用于发给 PM 的个人推送卡片；研究报告、知识层文档与群发周报/日报仍沿用原有规范；与 `references/writing.md` §2.3/§2.4 冲突时，个人卡片以本节为准）**：
+1. **推送稿落盘（路径由各 skill 给定，不要自己拼自动化名）**：把最后一条回复要发送的正文写入该 skill 收尾步骤指定的固定路径（`dalton-earnings-preview` 写 `research/push/{as_of}-earnings-preview-{quarter}.md`，`dalton-earnings-flash` 写 `research/push/{as_of}-earnings-flash-{quarter}.md`，`dalton-earnings-deep` 写 `research/push/{release_date}-earnings-deep-{quarter}.md`，`dalton-stock-move` 写 `research/push/{as_of}-stock-move.md`〔同日多次触发时直接重写该文件并重新审两轮〕，`dalton-weekly-review` 写 Home 下的 `research/push/{end}-director-weekly.md`，`dalton-earnings-calendar` 写 Home 下的 `research/push/{as_of}-earnings-calendar.md`）。内容按通知卡片识别的 `## 结论`、`## 要点`、`## 下一步验证`、`## 来源` 四节组织（卡片展示时「下一步验证」会自动显示为「下一步关注」；缺口与取数失败的披露见 `references/writing.md` §2 第 5 条；`## 来源` 每行先写可读来源说明，文档编号放在行末），**`## 结论` 段必须放在最前**（卡片空间受限时只取首段），正文遵守 `references/writing.md` §2「正文给人读」与 §5「数字、比例、区间与货币符号规范」。`price_move`（`dalton-stock-move`）把论点结论（`verdict`）和当前价格下的赔率（`payoff_assessment`）分开记：只要论点变了（`verdict` 非 `NO_CHANGE`）或当前价格下的赔率发生实质变化（`payoff_assessment.changed` 为 `true`），都要写推送稿、跑两轮语言审查并向投资经理推送；仅当 `verdict` 为 `NO_CHANGE` 且 `payoff_assessment.changed` 为 `false`（含赔率未变，或 `comparable: false` 尚未评估）时，才跳过推送与语言审查（判定细则见 `references/event-verdicts.md` §5）。
+2. **个人推送卡片写作要求与用词对照表（只用于发给投资经理的个人推送卡片；研究报告、知识层文档与群发周报/日报仍沿用原有规范；与 `references/writing.md` §2.3/§2.4 冲突时，个人卡片以本节为准）**：
    - **只说发生了什么、对我们看法的影响，不新增操作或仓位建议**：`## 结论` 用一两句直白中文说清「发生了什么、对我们看法的影响」，先给结论与影响再给数字，一句话一个意思；结论段只保留 2–3 个最关键的数字，其余放 `## 要点` 或略去；少用否定句。研究里已有行动分类时，按原规则转述「立即行动 / 等待买点 / 等待证据 / 暂不参与」，**禁止新增原文没有的操作建议或仓位判断**。
    - **五词结论对照（只用于个人卡片，卡片标题、副标题与正文统一使用同一套中文，方向中性、空头观点同样适用）**：
      | 枚举值（仅 JSON / 知识层） | 个人卡片用词（标题与正文统一） | 含义说明 |

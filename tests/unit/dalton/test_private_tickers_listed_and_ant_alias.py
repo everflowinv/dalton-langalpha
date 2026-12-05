@@ -149,16 +149,42 @@ companies:
     assert any("PRIVATE_CO" in s for s in skipped)
 
 
-def test_richard_coverage_weekly_screen_movers_does_not_mark_anthropic_private() -> None:
+def test_richard_coverage_weekly_screen_movers_does_not_mark_anthropic_private(
+    tmp_path: Path,
+) -> None:
     """dalton-richard-coverage-weekly screen_movers must not hardcode Anthropic in PRIVATE_ROWS
-    and should map Anthropic -> ANT."""
+    and loads Anthropic -> ANT from the isolated owner coverage input file."""
+    import yaml
+
     rcw = _load_module(
         "test_richard_cov_screen_movers_item6",
         "plugins/dalton/skills/dalton-richard-coverage-weekly/scripts/screen_movers.py",
     )
     assert "Anthropic" not in rcw.PRIVATE_ROWS
-    assert "Anthropic" in rcw.TICKERS
-    assert rcw.TICKERS["Anthropic"][0] == "ANT"
+    assert not hasattr(rcw, "TICKERS")
+    cov = tmp_path / "owner_coverage.yaml"
+    cov.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "companies": [
+                    {
+                        "ticker": "ANT",
+                        "name": "Anthropic",
+                        "tier": "core",
+                        "peer_group": "ai",
+                        "sheet_section": "AI Native",
+                    }
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    uni, _ = rcw.build_universe(coverage_file=cov)
+    assert "Anthropic" in uni
+    assert uni["Anthropic"][0] == "ANT"
+    assert uni["Anthropic"][3] == "Core"
 
 
 def test_ai_app_weekly_monitor_universe_moves_anthropic_from_private_watchlist_to_listed_ant() -> None:

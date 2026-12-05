@@ -2041,7 +2041,21 @@ def test_richard_earnings_dry_run_and_apply_dry_run_do_not_write(
         create_autospec(skill.call_research, side_effect=_fake_call_research),
     )
 
-    args = skill._build_parser().parse_args(["--workspace-dir", str(tmp_path), "--json", "dry-run"])
+    cov_file = tmp_path / "state" / "watchlist_input" / "owner_coverage.yaml"
+    cov_file.parent.mkdir(parents=True, exist_ok=True)
+    cov_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "companies": [
+                    {"ticker": "AFRM", "name": "Affirm", "tier": "core", "earnings": {"group": "A"}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    args = skill._build_parser().parse_args(["--workspace-dir", str(tmp_path), "--coverage-file", str(cov_file), "--json", "dry-run"])
     out = skill.cmd_dry_run(args)
     assert out["ok"] is True
     assert out["mode"] == "dry_run"
@@ -2057,7 +2071,7 @@ def test_richard_earnings_dry_run_and_apply_dry_run_do_not_write(
     orig_bytes = json.dumps({"confirmed": [], "pending": [], "reported": []}).encode("utf-8")
     wl_file.write_bytes(orig_bytes)
     args_apply = skill._build_parser().parse_args(
-        ["--workspace-dir", str(tmp_path), "--json", "apply", "--dry-run"]
+        ["--workspace-dir", str(tmp_path), "--coverage-file", str(cov_file), "--json", "apply", "--dry-run"]
     )
     assert args_apply.dry_run is True
     res_apply = skill.cmd_apply(args_apply)
@@ -2066,7 +2080,7 @@ def test_richard_earnings_dry_run_and_apply_dry_run_do_not_write(
 
     # Round 4 Item 5: self-test --expect-backend verifies actual channel returned by health_check
     args_ok = skill._build_parser().parse_args(
-        ["--workspace-dir", str(tmp_path), "--json", "self-test", "--expect-backend", "official_mcp"]
+        ["--workspace-dir", str(tmp_path), "--coverage-file", str(cov_file), "--json", "self-test", "--expect-backend", "official_mcp"]
     )
     st_ok = skill.cmd_self_test(args_ok)
     assert st_ok["ok"] is True
@@ -2075,7 +2089,7 @@ def test_richard_earnings_dry_run_and_apply_dry_run_do_not_write(
     assert st_ok["backend_matched"] is True
 
     args_mismatch = skill._build_parser().parse_args(
-        ["--workspace-dir", str(tmp_path), "--json", "self-test", "--expect-backend", "legacy_gws"]
+        ["--workspace-dir", str(tmp_path), "--coverage-file", str(cov_file), "--json", "self-test", "--expect-backend", "legacy_gws"]
     )
     st_bad = skill.cmd_self_test(args_mismatch)
     assert st_bad["ok"] is False

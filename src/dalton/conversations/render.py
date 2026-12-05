@@ -5,7 +5,7 @@ Rules:
   writes `<workspace>/conversations/<date_et>.md`.
 - For industry topics (cards with no ticker or multiple tickers):
   writes `research/topics/conversations/<date_et>.md` in the user's Home workspace.
-- Private companies (`OpenAI`, `Anthropic`, etc.) stay in `entities[]` and never create a company workspace.
+- Private companies (e.g. `OpenAI`) stay in `entities[]` and never create a company workspace.
 - Never uses the term "wiki" in rendered files; explicitly labels source type as `conversation`.
 """
 

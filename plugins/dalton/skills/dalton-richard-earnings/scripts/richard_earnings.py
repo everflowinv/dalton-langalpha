@@ -1,7 +1,10 @@
 """Richard earnings weekly scan: roll, record, calendar apply, and summary.
 
-The script calls ``research(route="gcal")``. It does not run ``gws`` and does
-not import the watchlist. Calendar ids stay on the host.
+Reads the task owner's personal watchlist from the per-run isolated input file
+passed via ``--coverage-file <path>`` inside ``--workspace-dir`` (provided by
+the turn wake note). Maintains its own ``state/richard-earnings/`` ledger and
+syncs Google Calendar via ``dalton_office.gcal`` / ``research(route="gcal")``,
+independent from ``dalton-earnings-calendar``. Never reads shared company Home.
 """
 
 from __future__ import annotations
@@ -18,12 +21,9 @@ from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
-UNIVERSE_PATH = SKILL_ROOT / "references" / "watchlist_universe.json"
 WATCHLIST_REL = "state/richard-earnings/watchlist.json"
 SCAN_ROOT = "state/richard-earnings/scans"
 ET = ZoneInfo("America/New_York")
-EXPECTED_COUNT = 105
-GROUP_COUNTS = {"A": 27, "B": 34, "C": 22, "D": 22}
 GROUPS = ("A", "B", "C", "D")
 STATUSES = ("announced", "already_reported", "not_announced", "scan_failed")
 TIMINGS = ("BMO", "AMC", "unknown")
@@ -117,6 +117,10 @@ def report_run_id(day: date) -> str:
     return f"richard-earnings-{day.isoformat()}"
 
 
+def skipped_report_run_id(day: date) -> str:
+    return f"richard-earnings-{day.isoformat()}-skipped"
+
+
 def _fail(error: str, **extra: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {"ok": False, "error": error}
     payload.update(extra)
@@ -158,30 +162,126 @@ def parse_iso_date(value: Any) -> date | None:
         return None
 
 
-def load_universe() -> list[dict[str, Any]]:
-    data = json.loads(UNIVERSE_PATH.read_text(encoding="utf-8"))
-    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
-        raise ValueError("universe")
-    return data
+def _parse_yaml_or_json(text: str) -> Any:
+    try:
+        import yaml  # type: ignore
+
+        return yaml.safe_load(text)
+    except Exception:
+        return json.loads(text)
 
 
-def universe_index() -> dict[str, dict[str, Any]]:
-    return {str(row["ticker"]): row for row in load_universe()}
+def _resolve_coverage_file(
+    workspace: Path | None = None,
+    coverage_file: str | Path | None = None,
+) -> Path:
+    if coverage_file is not None and str(coverage_file).strip():
+        raw = Path(str(coverage_file).strip())
+        if workspace is not None and not raw.is_absolute():
+            path = workspace_file(workspace, str(raw))
+        else:
+            path = raw
+    else:
+        raise ValueError("missing_coverage_file")
+    if path.is_symlink():
+        raise ValueError("refusing symlink")
+    return path
+
+
+def _derive_group(entry: dict[str, Any], ticker: str, tier: str) -> str:
+    earnings = entry.get("earnings") if isinstance(entry.get("earnings"), dict) else {}
+    raw_group = str(earnings.get("group") or entry.get("group") or "").strip().upper()
+    if raw_group in GROUPS:
+        return raw_group
+    if tier == "core":
+        return "A"
+    market = str(entry.get("market") or "").strip().upper()
+    upper_tk = ticker.upper()
+    if market in ("HK", "CN") or upper_tk.endswith((".HK", ".SH", ".SS", ".SZ")):
+        return "D"
+    section = str(entry.get("sheet_section") or "").strip()
+    if section == "US Financial":
+        return "C"
+    return "B"
+
+
+def _derive_note(entry: dict[str, Any]) -> str:
+    earnings = entry.get("earnings") if isinstance(entry.get("earnings"), dict) else {}
+    fye = str(earnings.get("fiscal_year_end") or "").strip()
+    if fye:
+        return f"FY ends {fye}"
+    return str(earnings.get("note") or "").strip()
+
+
+def _company_to_universe_row(entry: dict[str, Any]) -> dict[str, Any] | None:
+    aliases = entry.get("aliases") if isinstance(entry.get("aliases"), dict) else {}
+    ticker = str(aliases.get("earnings_tracker") or entry.get("ticker") or "").strip()
+    if not ticker:
+        return None
+    name = str(entry.get("name") or ticker).strip() or ticker
+    tier = str(entry.get("tier") or "").strip().lower()
+    group = _derive_group(entry, ticker, tier)
+    note = _derive_note(entry)
+    row: dict[str, Any] = {
+        "ticker": ticker,
+        "name": name,
+        "group": group,
+        "note": note,
+    }
+    if tier in ("core", "watch", "radar"):
+        row["tier"] = tier
+    return row
+
+
+def load_universe(
+    workspace: Path | None = None,
+    coverage_file: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    path = _resolve_coverage_file(workspace, coverage_file)
+    if not path.is_file():
+        raise ValueError("missing_coverage_file")
+    data = _parse_yaml_or_json(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        owner_status = str(data.get("watchlist_owner_status") or "").strip()
+        if owner_status in ("owner_unbound", "owner_inactive", "write_failed"):
+            raise ValueError(f"watchlist_{owner_status}")
+        companies = data.get("companies")
+        if not isinstance(companies, list):
+            raise ValueError("universe")
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in companies:
+            if not isinstance(item, dict):
+                continue
+            parsed = _company_to_universe_row(item)
+            if parsed is None or parsed["ticker"] in seen:
+                continue
+            seen.add(parsed["ticker"])
+            rows.append(parsed)
+        return rows
+    if isinstance(data, list) and all(isinstance(row, dict) for row in data):
+        return data
+    raise ValueError("universe")
+
+
+def universe_index(
+    workspace: Path | None = None,
+    coverage_file: str | Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    return {str(row["ticker"]): row for row in load_universe(workspace, coverage_file)}
 
 
 def _universe_ok(rows: list[dict[str, Any]]) -> bool:
-    if len(rows) != EXPECTED_COUNT:
+    if not rows:
         return False
     seen: set[str] = set()
-    counts = {group: 0 for group in GROUPS}
     for row in rows:
         ticker = row.get("ticker")
         group = row.get("group")
-        if not isinstance(ticker, str) or ticker in seen or group not in counts:
+        if not isinstance(ticker, str) or not ticker.strip() or ticker in seen or group not in GROUPS:
             return False
         seen.add(ticker)
-        counts[group] += 1
-    return counts == GROUP_COUNTS
+    return True
 
 
 def _watchlist_exists(workspace: Path) -> bool:
@@ -308,10 +408,17 @@ def _ticker_map(rows: list[Any]) -> dict[str, dict[str, Any]]:
     return found
 
 
-def _load_scans(workspace: Path, day: str) -> tuple[dict[str, dict[str, Any]], list[Any]]:
+def _load_scans(
+    workspace: Path,
+    day: str,
+    *,
+    coverage_file: str | Path | None = None,
+    index: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[Any]]:
     scan_dir = workspace_file(workspace, _scan_rel(day, "placeholder")).parent
     if not scan_dir.is_dir():
         return {}, []
+    uni_idx = index if index is not None else universe_index(workspace, coverage_file)
     recs: dict[str, dict[str, Any]] = {}
     bad: list[Any] = []
     paths = sorted(
@@ -321,24 +428,24 @@ def _load_scans(workspace: Path, day: str) -> tuple[dict[str, dict[str, Any]], l
     )
     for path in paths:
         text = path.read_text(encoding="utf-8")
-        for index, line in enumerate(text.splitlines()):
+        for line_no, line in enumerate(text.splitlines()):
             if not line.strip():
                 continue
             try:
                 row = json.loads(line)
             except json.JSONDecodeError as exc:
-                bad.append(f"{path.name}:{index + 1} {exc}")
+                bad.append(f"{path.name}:{line_no + 1} {exc}")
                 continue
             if not isinstance(row, dict):
-                bad.append(f"{path.name}:{index + 1} not an object")
+                bad.append(f"{path.name}:{line_no + 1} not an object")
                 continue
-            checked = _normalize_record(row, date.fromisoformat(day))
+            checked = _normalize_record(row, date.fromisoformat(day), index=uni_idx)
             if checked.get("ok") is not True:
                 ticker = row.get("ticker") if isinstance(row.get("ticker"), str) else None
                 bad.append(
                     {
                         "file": path.name,
-                        "line": index + 1,
+                        "line": line_no + 1,
                         "ticker": ticker,
                         "error": checked.get("error"),
                     }
@@ -360,7 +467,12 @@ def _blank(value: Any) -> Any:
     return value
 
 
-def _normalize_record(raw: dict[str, Any], day: date) -> dict[str, Any]:
+def _normalize_record(
+    raw: dict[str, Any],
+    day: date,
+    *,
+    index: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
     missing = [key for key in RECORD_KEYS if key not in raw]
     if missing:
         return _fail("missing_fields", fields=missing)
@@ -380,7 +492,7 @@ def _normalize_record(raw: dict[str, Any], day: date) -> dict[str, Any]:
         return _fail("invalid_status")
     if not isinstance(group, str) or group not in GROUPS:
         return _fail("group_mismatch")
-    known = universe_index().get(ticker)
+    known = index.get(ticker)
     if known is None:
         return _fail("unknown_ticker")
     if known.get("group") != group:
@@ -638,26 +750,48 @@ def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
                 gcal_backend = raw_backend.strip()
     except Exception:  # noqa: BLE001 - self-test records calendar failure without the exception text
         calendar_ok = False
-    try:
-        rows = load_universe()
-        universe_ok = _universe_ok(rows)
-        universe_count = len(rows)
-    except (OSError, ValueError):
+    coverage_file = getattr(args, "coverage_file", None)
+    explicit_owner_status = str(getattr(args, "owner_status", None) or "").strip() or None
+    owner_status: str | None = explicit_owner_status
+    calendar_only = owner_status is None and coverage_file is None
+    if owner_status is not None or calendar_only:
+        # No list for this check: an operator verifying the calendar channel
+        # outside a run (cutover, rollback, reconnect) has no per-run file.
         universe_ok = False
         universe_count = 0
+    else:
+        try:
+            rows = load_universe(workspace, coverage_file)
+            universe_ok = _universe_ok(rows)
+            universe_count = len(rows)
+        except (OSError, ValueError) as exc:
+            universe_ok = False
+            universe_count = 0
+            if str(exc) in (
+                "watchlist_owner_unbound",
+                "watchlist_owner_inactive",
+                "watchlist_write_failed",
+            ):
+                owner_status = str(exc)
     expected_backend = getattr(args, "expect_backend", None)
     backend_matched = True
     if expected_backend:
         backend_matched = gcal_backend == expected_backend
+    skipped_personal_watchlist = owner_status is not None
     out: dict[str, Any] = {
-        "ok": calendar_ok and universe_ok and backend_matched,
+        "ok": calendar_ok and backend_matched and (universe_ok or skipped_personal_watchlist or calendar_only),
         "calendar_ok": calendar_ok,
         "universe_ok": universe_ok,
         "universe_count": universe_count,
         "watchlist_exists": _watchlist_exists(workspace),
-        "report_run_id": report_run_id(day),
+        "report_run_id": skipped_report_run_id(day) if skipped_personal_watchlist else report_run_id(day),
         "date": day.isoformat(),
     }
+    if calendar_only:
+        out["calendar_only"] = True
+    if owner_status is not None:
+        out["owner_status"] = owner_status
+        out["skipped_personal_watchlist"] = True
     if gcal_backend is not None:
         out["backend"] = gcal_backend
     if expected_backend:
@@ -724,8 +858,9 @@ def cmd_dry_run(args: argparse.Namespace) -> dict[str, Any]:
         list_ok = False
         list_error = "list_events_exception"
 
+    coverage_file = getattr(args, "coverage_file", None)
     try:
-        rows = load_universe()
+        rows = load_universe(workspace, coverage_file)
         universe_ok = _universe_ok(rows)
         universe_count = len(rows)
     except (OSError, ValueError):
@@ -755,8 +890,8 @@ def cmd_dry_run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_list(args: argparse.Namespace) -> dict[str, Any]:
-    require_workspace(args.workspace_dir)
-    rows = load_universe()
+    workspace = require_workspace(args.workspace_dir)
+    rows = load_universe(workspace, getattr(args, "coverage_file", None))
     counts = {group: 0 for group in GROUPS}
     for row in rows:
         group = str(row.get("group"))
@@ -830,12 +965,13 @@ def cmd_record(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _fail("invalid_record")
     day_value = today_et()
-    checked = _normalize_record(raw, day_value)
+    idx = universe_index(workspace, getattr(args, "coverage_file", None))
+    checked = _normalize_record(raw, day_value, index=idx)
     if checked.get("ok") is not True:
         return checked
     row = checked["row"]
     day = day_value.isoformat()
-    recs, _bad = _load_scans(workspace, day)
+    recs, _bad = _load_scans(workspace, day, index=idx)
     existing = recs.get(row["ticker"])
     if existing is not None and existing.get("status") != "scan_failed":
         return {
@@ -849,7 +985,14 @@ def cmd_record(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": True, "status": "recorded", "ticker": row["ticker"], "date": day, "group": row["group"]}
 
 
-def _queue(workspace: Path, day: date, recorded: set[str]) -> list[dict[str, str]]:
+def _queue(
+    workspace: Path,
+    day: date,
+    recorded: set[str],
+    *,
+    universe_rows: list[dict[str, Any]] | None = None,
+    coverage_file: str | Path | None = None,
+) -> list[dict[str, str]]:
     """A→D, and inside each group: pending, then future confirmed, then the rest."""
     watchlist = _load_watchlist(workspace)
     pending_ids: set[str] = set()
@@ -860,7 +1003,8 @@ def _queue(workspace: Path, day: date, recorded: set[str]) -> list[dict[str, str
     buckets: dict[str, dict[str, list[dict[str, str]]]] = {
         group: {"pending": [], "confirmed": [], "rest": []} for group in GROUPS
     }
-    for row in load_universe():
+    rows = universe_rows if universe_rows is not None else load_universe(workspace, coverage_file)
+    for row in rows:
         ticker = str(row["ticker"])
         if ticker in recorded:
             continue
@@ -887,6 +1031,9 @@ def _queue(workspace: Path, day: date, recorded: set[str]) -> list[dict[str, str
 
 def cmd_progress(args: argparse.Namespace) -> dict[str, Any]:
     workspace = require_workspace(args.workspace_dir)
+    coverage_file = getattr(args, "coverage_file", None)
+    universe_rows = load_universe(workspace, coverage_file)
+    expected_count = len(universe_rows)
     now = now_et()
     day = now.date()
     started_rel = _scan_rel(day.isoformat(), "started.json")
@@ -903,7 +1050,7 @@ def cmd_progress(args: argparse.Namespace) -> dict[str, Any]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=ET)
     elapsed = (now - parsed).total_seconds() / 60
-    recs, bad = _load_scans(workspace, day.isoformat())
+    recs, bad = _load_scans(workspace, day.isoformat(), coverage_file=coverage_file)
     finished = {
         ticker: row for ticker, row in recs.items() if row.get("status") != "scan_failed"
     }
@@ -912,16 +1059,17 @@ def cmd_progress(args: argparse.Namespace) -> dict[str, Any]:
         group = row.get("group")
         if group in counts:
             counts[group] += 1
-    remaining = _queue(workspace, day, set(finished))
+    remaining = _queue(workspace, day, set(finished), universe_rows=universe_rows)
     unique = len(finished)
     return {
         "ok": True,
         "date": day.isoformat(),
         "started_at": started_at,
         "elapsed_minutes": elapsed,
-        "gate_open": elapsed >= GATE_MINUTES or unique == EXPECTED_COUNT,
+        "gate_open": elapsed >= GATE_MINUTES or unique == expected_count,
         "counts": counts,
         "unique": unique,
+        "total": expected_count,
         "invalid_lines": bad,
         "invalid_count": len(bad),
         "remaining": remaining,
@@ -1009,7 +1157,11 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
     dry_run = bool(getattr(args, "dry_run", False))
     workspace = require_workspace(args.workspace_dir)
     scan_date = today_et().isoformat()
-    recs, bad = _load_scans(workspace, scan_date)
+    recs, bad = _load_scans(
+        workspace,
+        scan_date,
+        coverage_file=getattr(args, "coverage_file", None),
+    )
     try:
         watchlist = _load_watchlist(workspace)
     except ValueError as exc:
@@ -1058,12 +1210,14 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         return result
     pending = _ticker_map(watchlist["pending"])
     confirmed = _ticker_map(watchlist["confirmed"])
-    universe = set(pending) | set(confirmed)
+    coverage_file = getattr(args, "coverage_file", None)
+    input_universe = universe_index(workspace, coverage_file)
+    allowed_tickers = set(input_universe) | set(pending) | set(confirmed)
     plan: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for ticker in sorted(recs):
         row = recs[ticker]
-        if ticker not in universe:
+        if ticker not in allowed_tickers:
             skipped.append({"ticker": ticker, "reason": "not in watchlist"})
             continue
         if row.get("status") == "scan_failed":
@@ -1088,12 +1242,18 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
             continue
-        if ticker in pending:
+        if ticker not in confirmed:
+            display_name = (
+                (pending[ticker].get("name") if ticker in pending else None)
+                or (input_universe[ticker].get("name") if ticker in input_universe else None)
+                or row.get("name")
+                or ticker
+            )
             plan.append(
                 {
                     "action": "create",
                     "ticker": ticker,
-                    "name": pending[ticker].get("name") or ticker,
+                    "name": display_name,
                     "quarter": row.get("quarter_label") or "",
                     "date": earnings_date,
                     "timing": timing,
@@ -1201,7 +1361,14 @@ def _section_names(rows: list[dict[str, Any]]) -> str:
     return "、".join(names)
 
 
-def _gate_remaining(workspace: Path, day: date, recorded: set[str]) -> list[dict[str, str]]:
+def _gate_remaining(
+    workspace: Path,
+    day: date,
+    recorded: set[str],
+    *,
+    universe_rows: list[dict[str, Any]] | None = None,
+    coverage_file: str | Path | None = None,
+) -> list[dict[str, str]]:
     """Unfinished names once the 75-minute gate has opened. Empty before that."""
     started_path = workspace_file(workspace, _scan_rel(day.isoformat(), "started.json"))
     if not started_path.is_file() or started_path.is_symlink():
@@ -1215,31 +1382,66 @@ def _gate_remaining(workspace: Path, day: date, recorded: set[str]) -> list[dict
     elapsed = (now_et() - parsed).total_seconds() / 60
     if elapsed < GATE_MINUTES:
         return []
-    return _queue(workspace, day, recorded)
+    return _queue(workspace, day, recorded, universe_rows=universe_rows, coverage_file=coverage_file)
 
 
 def cmd_summary(args: argparse.Namespace) -> dict[str, Any]:
     workspace = require_workspace(args.workspace_dir)
+    coverage_file = getattr(args, "coverage_file", None)
     day = today_et()
     day_text = day.isoformat()
-    apply_path = workspace_file(workspace, _scan_rel(day_text, "apply.json"))
     base = {
         "ok": True,
         "report_run_id": report_run_id(day),
         "date": day_text,
     }
-    if not apply_path.is_file():
-        return {**base, "text": "日历未写入：apply 没有运行"}
-    applied_doc = _read_json_file(apply_path)
-    if not isinstance(applied_doc, dict):
-        raise ValueError("apply_unreadable")
     roll_path = workspace_file(workspace, _scan_rel(day_text, "roll.json"))
     moved: list[dict[str, Any]] = []
     if roll_path.is_file():
         roll_doc = _read_json_file(roll_path)
         if isinstance(roll_doc, dict) and isinstance(roll_doc.get("moved"), list):
             moved = [item for item in roll_doc["moved"] if isinstance(item, dict)]
-    recs, _bad = _load_scans(workspace, day_text)
+
+    explicit_owner_status = str(getattr(args, "owner_status", None) or "").strip() or None
+    explicit_owner_reason = str(getattr(args, "owner_reason", None) or "").strip() or None
+    owner_status: str | None = explicit_owner_status
+    universe_rows: list[dict[str, Any]] = []
+    if owner_status is None:
+        try:
+            universe_rows = load_universe(workspace, coverage_file)
+        except ValueError as exc:
+            if str(exc) in (
+                "watchlist_owner_unbound",
+                "watchlist_owner_inactive",
+                "watchlist_write_failed",
+                "missing_coverage_file",
+            ):
+                owner_status = str(exc)
+            else:
+                raise
+    if owner_status is not None:
+        reason_detail = explicit_owner_reason or owner_status
+        skip_lines = [
+            f"本轮未读取个人名单（原因：{reason_detail}），已跳过个人关注列表财报核查与日历写入。"
+        ]
+        if moved:
+            skip_lines.append(f"滚动移回 pending：{_section_names(moved)}")
+        return {
+            **base,
+            "report_run_id": skipped_report_run_id(day),
+            "skipped_personal_watchlist": True,
+            "owner_status": owner_status,
+            "text": "\n".join(skip_lines),
+        }
+
+    expected_count = len(universe_rows)
+    apply_path = workspace_file(workspace, _scan_rel(day_text, "apply.json"))
+    if not apply_path.is_file():
+        return {**base, "text": "日历未写入：apply 没有运行"}
+    applied_doc = _read_json_file(apply_path)
+    if not isinstance(applied_doc, dict):
+        raise ValueError("apply_unreadable")
+    recs, _bad = _load_scans(workspace, day_text, coverage_file=coverage_file)
     already = [row for row in recs.values() if row.get("status") == "already_reported"]
     not_announced = [row for row in recs.values() if row.get("status") == "not_announced"]
     failed = [row for row in recs.values() if row.get("status") == "scan_failed"]
@@ -1249,10 +1451,9 @@ def cmd_summary(args: argparse.Namespace) -> dict[str, Any]:
     union = applied_doc.get("union") if isinstance(applied_doc.get("union"), int) else 0
     confirmed = applied_doc.get("confirmed") if isinstance(applied_doc.get("confirmed"), int) else 0
     pending = applied_doc.get("pending") if isinstance(applied_doc.get("pending"), int) else 0
-    unfinished = _gate_remaining(workspace, day, set(recs))
+    unfinished = _gate_remaining(workspace, day, set(recs), universe_rows=universe_rows)
     quiet = (
-        union == EXPECTED_COUNT
-        and not applied
+        not applied
         and not skipped
         and not moved
         and not already
@@ -1263,10 +1464,7 @@ def cmd_summary(args: argparse.Namespace) -> dict[str, Any]:
     if quiet:
         text = f"{confirmed} 家已确认 / {pending} 家未披露"
         return {**base, "text": text}
-    if union != EXPECTED_COUNT:
-        line_1 = f"日历未写入：并集 {union}，不等于 105"
-    else:
-        line_1 = f"已核查 {len(recs)}/105"
+    line_1 = f"已核查 {len(recs)}/{expected_count}"
     creates = sum(1 for item in applied if isinstance(item, dict) and item.get("action") == "create")
     replaces = sum(1 for item in applied if isinstance(item, dict) and item.get("action") == "replace")
     line_2 = (
@@ -1314,9 +1512,11 @@ def cmd_summary(args: argparse.Namespace) -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Richard earnings weekly helper")
     parser.add_argument("--workspace-dir", default=None)
+    parser.add_argument("--coverage-file", default=None)
     parser.add_argument("--json", action="store_true")
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--workspace-dir", default=argparse.SUPPRESS)
+    shared.add_argument("--coverage-file", default=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
 
     probe = sub.add_parser("self-test", parents=[shared])
@@ -1325,6 +1525,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("official_mcp", "legacy_gws"),
         default=None,
     )
+    probe.add_argument("--owner-status", default=None)
     probe.set_defaults(func=cmd_self_test)
 
     dry = sub.add_parser("dry-run", parents=[shared])
@@ -1348,6 +1549,8 @@ def _build_parser() -> argparse.ArgumentParser:
     apply.set_defaults(func=cmd_apply)
 
     summary = sub.add_parser("summary", parents=[shared])
+    summary.add_argument("--owner-status", default=None)
+    summary.add_argument("--owner-reason", default=None)
     summary.set_defaults(func=cmd_summary)
     return parser
 

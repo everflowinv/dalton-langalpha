@@ -219,6 +219,10 @@ def test_calendar_state_radar_unknown_tier_and_no_workspace_entry(tmp_path: Path
     assert cal.CHAIN_BY_TIER["core"] == ["tm3", "t0", "tp1"]
     assert cal.CHAIN_BY_TIER["watch"] == ["t0"]
     assert cal.CHAIN_BY_TIER["radar"] == []
+    assert cal.resolve_earnings_calendar_enabled("core") is True
+    assert cal.resolve_earnings_calendar_enabled("watch") is True
+    assert cal.resolve_earnings_calendar_enabled("radar") is False
+    assert cal.resolve_earnings_calendar_enabled("unknown_tier") is False
     # Unknown tier must default to empty chain []
     assert cal.resolve_earnings_stages("unknown_tier") == []
     assert cal.default_automations_for("NET", "FY26Q4", tier="radar") == {}
@@ -229,41 +233,139 @@ def test_calendar_state_radar_unknown_tier_and_no_workspace_entry(tmp_path: Path
     cov_file = tmp_path / "coverage.yaml"
     state_file = tmp_path / "earnings-calendar.json"
     scan_file = tmp_path / "scan.jsonl"
+    base_companies = [
+        {
+            "ticker": "NET",
+            "name": "Cloudflare",
+            "tier": "radar",
+            "market": "US",
+            "workspace": {"name": "NET", "status": "none"},
+            "earnings": {"group": "C"},
+        },
+        {
+            "ticker": "CRWD",
+            "name": "CrowdStrike",
+            "tier": "watch",
+            "market": "US",
+            "workspace": {"name": "CRWD", "status": "none"},
+            "earnings": {"group": "B"},
+        },
+        {
+            "ticker": "SPCX",
+            "name": "SpaceX",
+            "tier": "core",
+            "market": "PRIVATE",
+            "is_private": True,
+            "workspace": {"name": "SPCX", "status": "active"},
+        },
+    ]
+
+    # Part A: Default radar (earnings_calendar=False) is excluded from list, skipped by check/mark,
+    # and naturally pruned from an existing ledger on the next weekly roll.
     cov_file.write_text(
         yaml.safe_dump(
             {
                 "schema_version": 1,
                 "tier_policies": {
-                    "core": {"earnings_stages": ["tm3", "t0", "tp1"]},
-                    "watch": {"earnings_stages": ["t0"]},
-                    "radar": {"earnings_stages": []},
+                    "core": {"earnings_calendar": True, "earnings_stages": ["tm3", "t0", "tp1"]},
+                    "watch": {"earnings_calendar": True, "earnings_stages": ["t0"]},
+                    "radar": {"earnings_calendar": False, "earnings_stages": []},
                 },
-                "companies": [
-                    {
-                        "ticker": "NET",
+                "companies": base_companies,
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    # Pre-seed an existing Radar entry in the ledger to verify natural removal on weekly roll
+    state_file.write_text(
+        json.dumps(
+            {
+                "updated": "2026-10-01",
+                "entries": {
+                    "NET": {
                         "name": "Cloudflare",
-                        "tier": "radar",
-                        "market": "US",
-                        "workspace": {"name": "NET", "status": "none"},
-                        "earnings": {"group": "C"},
-                    },
-                    {
-                        "ticker": "CRWD",
-                        "name": "CrowdStrike",
-                        "tier": "watch",
-                        "market": "US",
-                        "workspace": {"name": "CRWD", "status": "none"},
-                        "earnings": {"group": "B"},
-                    },
-                    {
-                        "ticker": "SPCX",
-                        "name": "SpaceX",
-                        "tier": "core",
-                        "market": "PRIVATE",
-                        "is_private": True,
-                        "workspace": {"name": "SPCX", "status": "active"},
-                    },
-                ],
+                        "tier": "Radar",
+                        "workspace_id": None,
+                        "status": "confirmed",
+                        "date_status": "confirmed",
+                        "quarter": "FY26Q3",
+                        "date": "2026-11-05",
+                        "automations": {},
+                    }
+                },
+                "reported": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc_list_default = cal.main(
+        ["--coverage", str(cov_file), "--state", str(state_file), "--json", "list"]
+    )
+    assert rc_list_default == 0
+    list_default = json.loads(capsys.readouterr().out)
+    default_tickers = [c["ticker"] for c in list_default["companies"]]
+    assert "NET" not in default_tickers
+    assert "CRWD" in default_tickers
+    assert "SPCX" not in default_tickers
+
+    rc_chk_off = cal.main(
+        ["--coverage", str(cov_file), "--state", str(state_file), "check", "--ticker", "NET", "--date", "2026-11-05"]
+    )
+    assert rc_chk_off == 0
+    chk_off = json.loads(capsys.readouterr().out)
+    assert chk_off["earnings_calendar"] is False
+    assert chk_off["action"] == "skip"
+    assert chk_off["skipped_reason"] == "earnings_calendar_disabled"
+
+    # Weekly roll naturally prunes NET (radar, earnings_calendar=False) from active entries
+    rc_roll = cal.main(
+        ["--coverage", str(cov_file), "--state", str(state_file), "--json", "roll", "--today", "2026-10-15"]
+    )
+    assert rc_roll == 0
+    roll_out = json.loads(capsys.readouterr().out)
+    assert roll_out["pruned_count"] == 1
+    assert roll_out["pruned"][0]["ticker"] == "NET"
+    rolled_ledger = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "NET" not in rolled_ledger["entries"]
+
+    # mark on disabled-calendar tier skips writing back to ledger
+    rc_mark_off = cal.main(
+        [
+            "--coverage",
+            str(cov_file),
+            "--state",
+            str(state_file),
+            "mark",
+            "--ticker",
+            "NET",
+            "--status",
+            "confirmed",
+            "--date",
+            "2026-11-05",
+            "--quarter",
+            "FY26Q3",
+        ]
+    )
+    assert rc_mark_off == 0
+    mark_off = json.loads(capsys.readouterr().out)
+    assert mark_off["skipped"] is True
+    assert mark_off["reason"] == "earnings_calendar_disabled"
+    assert "NET" not in json.loads(state_file.read_text(encoding="utf-8"))["entries"]
+
+    # Part B: Enabling radar.earnings_calendar=True includes NET in list, mark, check, and diff (with zero automations)
+    cov_file.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "tier_policies": {
+                    "core": {"earnings_calendar": True, "earnings_stages": ["tm3", "t0", "tp1"]},
+                    "watch": {"earnings_calendar": True, "earnings_stages": ["t0"]},
+                    "radar": {"earnings_calendar": True, "earnings_stages": []},
+                },
+                "companies": base_companies,
             },
             allow_unicode=True,
             sort_keys=False,
@@ -271,7 +373,7 @@ def test_calendar_state_radar_unknown_tier_and_no_workspace_entry(tmp_path: Path
         encoding="utf-8",
     )
 
-    # list includes no-workspace radar & watch stocks, skips unlisted private company
+    # list includes no-workspace radar (when enabled) & watch stocks, skips unlisted private company
     rc_list = cal.main(
         ["--coverage", str(cov_file), "--state", str(state_file), "--json", "list"]
     )

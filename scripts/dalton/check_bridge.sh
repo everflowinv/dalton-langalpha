@@ -60,6 +60,9 @@ if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
 
+from scripts.dalton.research_runtime.legacy_shared import (  # noqa: E402
+    normalize_research_host_url as _normalize_research_host_url,
+)
 from src.dalton.capabilities import (  # noqa: E402
     ConnectorCutoverState,
     load_deployment_capability_env,
@@ -115,7 +118,7 @@ if not token:
     raise SystemExit("ERROR: DALTON_BRIDGE_TOKEN missing in env file")
 
 research_host_url = (
-    merged_env.get("DALTON_RESEARCH_HOST_URL")
+    _normalize_research_host_url(merged_env.get("DALTON_RESEARCH_HOST_URL") or "")
     or "http://127.0.0.1:8951"
 ).rstrip("/")
 research_host_token = (

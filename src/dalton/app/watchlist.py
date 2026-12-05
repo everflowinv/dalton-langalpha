@@ -105,6 +105,7 @@ class TierPolicyPreviewRequest(BaseModel):
     delta_timezone: str | None = None
     move_enabled: bool | None = None
     move_threshold_pct: float | None = None
+    earnings_calendar: bool | None = None
     earnings_stages: list[str] | None = None
     override_user_pause: bool = False
 
@@ -126,6 +127,7 @@ def _extract_tier_policy_patch(body: TierPolicyPreviewRequest) -> dict[str, Any]
         "delta_timezone",
         "move_enabled",
         "move_threshold_pct",
+        "earnings_calendar",
         "earnings_stages",
     ):
         val = getattr(body, field, None)

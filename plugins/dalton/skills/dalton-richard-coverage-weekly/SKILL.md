@@ -1,11 +1,11 @@
 ---
 name: dalton-richard-coverage-weekly
-description: "Richard 覆盖 105 家公司周报（Core 核心 27 家逐家深查 + Watch 观察 78 家按相对同组异动筛选），生成飞书文档并在定时模式下提交简报"
+description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按相对同组异动筛选），生成飞书文档并在定时模式下提交简报"
 ---
 
 # Richard 覆盖周报（Core 逐家深查 + Watch 异动筛选）
 
-为 Richard Lu 覆盖的 105 家公司生成周度更新：Core（核心覆盖，27 家）逐家深入检索；Watch（观察名单，78 家）先按相对同组的表现筛选，只对异动公司定向检索；最终生成飞书文档。
+按本轮任务所有者个人关注列表生成周度更新：Core（核心覆盖）逐家深入检索；Watch（观察名单）先按相对同组的表现筛选，只对异动公司定向检索；最终生成飞书文档。
 
 自行撰写的标题、正文、摘要、日志和最终回复遵守文末「撰写硬规则」。逐字引文、原始转写、链接、代码、命令和固定协议字段保持原样。
 
@@ -26,21 +26,21 @@ description: "Richard 覆盖 105 家公司周报（Core 核心 27 家逐家深�
 
 ## 覆盖名单与分类规则
 
-- 名单以最新的 Weekly Risk Reward（Richard）表格为准：Coverage（覆盖层级）列标 `Core` 为逐家深查层，标 `Watch` 为筛选层，空白行作为同组对比公司（peer，未纳入覆盖名单的可比同行）。
-- 用户在对话中提供新表格时传入 `--sheet <CSV路径>`（`screen_movers.py` 直接读取 Coverage 列）；未提供时默认使用内置名单（2026-10-09 版：Core 27 家、Watch 78 家，共 105 家；若工作区存在 `state/richard-coverage-weekly/universe.csv` 则优先读取）。
-- **Live Position（当前实盘持仓，下称「持仓」）规则**：持仓公司仍按表格各自所属标签处理——Google、Amazon、DoorDash、Affirm、亚朵、Boss直聘为持仓 Core；EchoStar、D.R. Horton、唯品会为持仓 Watch。持仓 Watch 公司即使未触发异动阈值，也必须进入 `targets.json`，并在飞书文档 Watch 行情对比表最前面单独列出涨跌与同组对比。
-- 股票代码、同组分组、所属板块与标签定义在 `scripts/screen_movers.py` 的 `TICKERS`（324 家全映射，含未覆盖的同组对比公司），ETF（交易型开放式指数基金）和额外对比公司定义在 `EXTRA_PEERS`。CLI（命令行工具）中的 `CORE` 列表补充了 Core 27 家的中英文检索别名，`self-test` 子命令会校验两边 Core 名单严格一致。新表格出现 `unmapped`（未映射公司）时，先补全映射再重跑。
+- **定时自动化模式**：名单来自任务所有者经核实的个人观察名单（`Core` 核心 / `Watch` 观察 / `Radar` 雷达三档），预检阶段写入本次运行专用隔离输入文件 `state/watchlist_input/<运行标识>.yaml`（具体路径见本轮唤醒说明 `<watchlist_input>` 的 `coverage_file`，通过 `--coverage-file <路径>` 传入）。脚本仅读取该隔离输入文件（传入 `--coverage-file` 时优先使用，忽略旧的 `state/richard-coverage-weekly/universe.csv`），数据范围限于本轮输入文件。若本轮收到 `<watchlist_owner_notice>`（所有者未绑定、已停用、状态无法确认，或输入文件渲染/写入失败），跳过个人观察名单部分，原样沿用通知中的原因提交说明。
+- **按需对话模式**：用户上传新的 Weekly Risk Reward（周度风险回报）CSV 表格时可传入 `--sheet <CSV路径>`（未传 `--coverage-file` 时由 `screen_movers.py` 按 `--sheet` 规则加载）。
+- **外部同组对比股**：219 家外部行业对比股独立保存于 `references/peer_benchmarks.json`（只作同组基准，无覆盖分档）；ETF（交易型开放式指数基金）和额外对比公司定义在 `EXTRA_PEERS`。
+- **Live Position（当前实盘持仓，下称「持仓」）规则**：`sheet_section == "Live Position"` 的持仓公司仍按各自所属分档处理；持仓 Watch 公司即使未触发异动阈值，也必须进入 `targets.json`，并在飞书文档 Watch 行情对比表最前面单独列出涨跌与同组对比。
 - 已知改名公司：EchoStar 代码 `ECHO`（原 SATS）；Marsh 代码 `MRSH`；Fiserv 代码 `FISV`；Block 代码 `XYZ`；BNY 代码 `BNY`（原 BK）；智谱 `2513.HK`，Minimax `0100.HK`，希音 `0625.HK`。
 
-常用辅助命令（工作区路径用 `--workspace-dir <workspace>` 传入）：
+常用辅助命令（工作区路径用 `--workspace-dir <workspace>` 传入，本轮隔离名单通过 `--coverage-file <本轮输入文件路径>` 指定）：
 
 ```bash
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py self-test
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list --core
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list --watch
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py --json list
-python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py estimate --json
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py self-test --workspace-dir <workspace>
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list --workspace-dir <workspace> --coverage-file <本轮输入文件路径>
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list --core --workspace-dir <workspace> --coverage-file <本轮输入文件路径>
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py list --watch --workspace-dir <workspace> --coverage-file <本轮输入文件路径>
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py --json list --workspace-dir <workspace> --coverage-file <本轮输入文件路径>
+python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py estimate --json --workspace-dir <workspace> --coverage-file <本轮输入文件路径>
 ```
 
 ---
@@ -58,7 +58,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 - **假期与休市规则**：港股、A 股或美股在窗口内遇长假或休市时，在飞书文档开头写明实际开盘天数；零交易日（整周休市）的市场涨跌单列标注，不直接与正常交易市场横向混比。
 - **单期状态与产物目录**：`state/richard-coverage-weekly/runs/<end>/`
   - `screen.json`（全量行情筛选结果）
-  - `targets.json`（待深查名单：Core 27 家 + 命中 Watch + 持仓 Watch）
+  - `targets.json`（待深查名单：全部 Core + 命中 Watch + 持仓 Watch）
   - `notes.json`（内部库扫描结果）
   - `ae/`、`x/`、`xq/`（各来源逐家原始取数缓存；雪球摘要另存为 `xq/<code>.summary.json`）
   - `draft.md`（飞书发布前成稿）
@@ -69,13 +69,13 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
 ---
 
-## 第一步：行情筛选（Core 与 Watch 全部 105 家）
+## 第一步：行情筛选（本轮输入名单中的全部 Core 与 Watch）
 
 ```bash
 python3 .agents/skills/dalton-richard-coverage-weekly/scripts/screen_movers.py --json \
   --workspace-dir <workspace> \
+  --coverage-file <本轮输入文件路径> \
   --base <base> --end <end> \
-  [--sheet <csv>] \
   --out state/richard-coverage-weekly/runs/<end>/screen.json
 ```
 
@@ -89,7 +89,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/screen_movers.py -
   - **定时自动化模式**：可立即重跑 `screen_movers.py` 确认 1 次；若仍返回 `ok: false`，立刻停止后续检索与建档，改用 `window` 返回的 `failure_report_run_id` 提交**失败说明**后结束。
 - 仅命中「量比」且价格走势平稳、或明显由同一行业或宏观事件带动的 Watch 异动公司，写作时按同一事件合并成一段，免于逐家单列。
 
-生成待深查名单（Core 27 + 命中 Watch + 持仓 Watch）：
+生成待深查名单（全部 Core + 命中 Watch + 持仓 Watch）：
 
 ```bash
 python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_weekly_cli.py \
@@ -100,7 +100,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
 ---
 
-## 第二步：Core 逐家检索（27 家，五类来源各自独立查询、缺一如实标缺口）
+## 第二步：Core 逐家检索（五类来源各自独立查询、缺一如实标缺口）
 
 每家公司单独查询，保持五类来源完整，严禁把多家公司合并到同一次查询中：
 
@@ -271,7 +271,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
 ## 第三步：Watch 先看相对表现，再视情况检索
 
-- 仅深入检索第一步命中异动阈值的 Watch 公司（简称「命中 Watch」）；未命中公司仅做行情汇总，免于逐家检索（但持仓 Watch 中的 EchoStar、D.R. Horton、唯品会固定单列于 Watch 行情对比表最前面）。
+- 仅深入检索第一步命中异动阈值的 Watch 公司（简称「命中 Watch」）；未命中公司仅做行情汇总，免于逐家检索（但持仓 Watch，即 `sheet_section == "Live Position"` 的 Watch 公司，固定单列于 Watch 行情对比表最前面）。
 - 对命中 Watch，先读取第二步内部库脚本输出的 `notes.json` 结果（零额外外部调用成本），再为每个异动交易日补充 1 条 `WebSearch`，必要时按第二步相同规则调用 `x-timeline` / `xueqiu`。
 - 对命中 Watch，按以下 3 项条件逐家筛选出真正需要研报补充的公司，再用 `--only <ticker列表>` 定向执行 `ae`（仅研报/纪要类，主名称，每家最多 1 次，排在 Core 之后串行运行；遇到额度上限同样立刻停止后续公司的 AlphaEngine 检索并写入飞书文档「口径与缺口」）：
   - 前几步检索仍未解释清异动原因；
@@ -300,9 +300,9 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 - **文档结构（严格按以下顺序）**：
   1. 窗口范围、名单范围、假期与休市说明、基准指数涨跌（SPY / QQQ / KWEB / XLF / XLY / IWM / IGV / 恒生等）。
   2. **本周判断**：3 至 6 条，先给核心结论再给事实支撑。
-  3. **Core 逐家（27 家）**：持仓公司排在最前并标注「持仓」；每家统一按「表现 / 发生了什么 / 卖方观点 / 社区 / 判断」展开，回答第二步全部 6 个问题。
+  3. **Core 逐家**：持仓公司排在最前并标注「持仓」；每家统一按「表现 / 发生了什么 / 卖方观点 / 社区 / 判断」展开，回答第二步全部 6 个问题。
   4. **Watch 异动汇总**：按事件归类成段；由同一事件带动的多只公司合并说明。
-  5. **其余 Watch 公司行情对比表**：持仓 Watch（EchoStar、D.R. Horton、唯品会）置顶，列区间涨跌、同组中位数、超额并注明「未检索」。
+  5. **其余 Watch 公司行情对比表**：持仓 Watch（`sheet_section == "Live Position"` 的 Watch 公司）置顶，列区间涨跌、同组中位数、超额并注明「未检索」。
   6. **口径与缺口**：列出 AlphaEngine 额度截断、内部子库失败或截断（`limit_hit`）、`x_search` 核对异常、雪球近期帖子抽样（最近 N 页，可能遗漏较早热帖）、搜索失败公司、休市情况及待核查事项。
 - **格式硬规则**：
   - 层级用**粗体行**划分，少用或避免多层 Markdown（轻量标记语言）标题混杂、避免公式（方程）元素；

@@ -2,9 +2,12 @@
 """
 CLI and workflow state helpers for dalton-richard-coverage-weekly.
 
-Consolidates Richard's 106-company coverage metadata (28 Core + 78 Watch),
-Friday-to-Friday window computation, target building, batch source sweeps
-via Dalton tools.researchdata (AlphaEngine / x-timeline / xueqiu), and
+Reads the task owner's personal watchlist (Core / Watch / Radar) from the
+per-run isolated input file passed via ``--coverage-file <path>`` (provided
+by the turn wake note) together with the static 219-company external peer
+benchmark table (``references/peer_benchmarks.json``).
+Handles Friday-to-Friday window computation, target building, batch source
+sweeps via Dalton research connectors (AlphaEngine / x-timeline / xueqiu), and
 idempotent Feishu doc receipt tracking under
 state/richard-coverage-weekly/runs/<end>/.
 """
@@ -87,39 +90,8 @@ APPEND_PROGRESS_FILE = "doc.progress.json"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 ET_TZ = ZoneInfo("America/New_York")
 
-# Core 28 search names; must stay in sync with screen_movers.TICKERS where tier == "Core".
-CORE: list[dict[str, Any]] = [
-    {"name": "Google", "search_names": ["Alphabet", "Google", "谷歌", "GOOGL"]},
-    {"name": "Amazon", "search_names": ["Amazon", "亚马逊", "AMZN"]},
-    {"name": "DoorDash", "search_names": ["DoorDash", "DASH"]},
-    {"name": "Affirm", "search_names": ["Affirm Holdings", "Affirm", "AFRM"]},
-    {"name": "亚朵", "search_names": ["亚朵", "Atour", "ATAT"]},
-    {"name": "Boss直聘", "search_names": ["BOSS直聘", "Kanzhun", "BZ"]},
-    {"name": "Microsoft", "search_names": ["Microsoft", "微软", "MSFT"]},
-    {"name": "SpaceX", "search_names": ["SpaceX", "SPCX"]},
-    {"name": "Meta", "search_names": ["Meta Platforms", "Meta", "META"]},
-    {"name": "Anthropic", "search_names": ["Anthropic", "Claude", "ANT"]},
-    {"name": "智谱", "search_names": ["智谱", "Zhipu", "Z.ai", "2513.HK"]},
-    {"name": "Uber", "search_names": ["Uber", "UBER"]},
-    {"name": "Visa", "search_names": ["Visa", "V"]},
-    {"name": "Mastercard", "search_names": ["Mastercard", "万事达", "MA"]},
-    {"name": "Robinhood", "search_names": ["Robinhood", "HOOD"]},
-    {"name": "Interactive Brokers", "search_names": ["Interactive Brokers", "盈透", "IBKR"]},
-    {"name": "S&P Global", "search_names": ["S&P Global", "标普全球", "SPGI"]},
-    {"name": "Moody's", "search_names": ["Moody's", "穆迪", "MCO"]},
-    {"name": "Nasdaq", "search_names": ["Nasdaq Inc", "纳斯达克", "NDAQ"]},
-    {"name": "腾讯", "search_names": ["腾讯", "Tencent", "0700.HK"]},
-    {"name": "阿里巴巴", "search_names": ["阿里巴巴", "Alibaba", "BABA"]},
-    {"name": "拼多多", "search_names": ["拼多多", "PDD Holdings", "PDD"]},
-    {"name": "网易", "search_names": ["网易", "NetEase", "NTES"]},
-    {"name": "美团", "search_names": ["美团", "Meituan", "3690.HK"]},
-    {"name": "携程", "search_names": ["携程", "Trip.com", "TCOM"]},
-    {"name": "贝壳", "search_names": ["贝壳", "KE Holdings", "BEKE"]},
-    {"name": "富途", "search_names": ["富途", "Futu", "FUTU"]},
-    {"name": "华住", "search_names": ["华住", "H World", "HTHT"]},
-]
-
-# AlphaEngine primary / secondary (alternate language) query per Core ticker.
+# Optional per-ticker AlphaEngine primary / secondary (alternate language) query hints.
+# Companies not listed here fall back to their name / aliases from the per-run coverage file.
 AE_QUERY: dict[str, tuple[str, str | None]] = {
     "GOOGL": ("Alphabet", "谷歌"),
     "AMZN": ("Amazon", "亚马逊"),
@@ -346,38 +318,63 @@ def compute_window(
     }
 
 
-def core_list(tickers: dict[str, tuple[str, str, str, str]] | None = None) -> list[dict[str, Any]]:
-    src = tickers or screen_movers.TICKERS
+def core_list(
+    tickers: dict[str, tuple[str, str, str, str]],
+    *,
+    search_names_by_ticker: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    sn_map = search_names_by_ticker or {}
     out: list[dict[str, Any]] = []
-    for item in CORE:
-        ticker, group, sec, _ = src[item["name"]]
-        out.append({**item, "ticker": ticker, "group": group, "section": sec, "tier": "Core"})
+    for name, (ticker, group, sec, tier) in tickers.items():
+        if tier != "Core":
+            continue
+        sn = list(sn_map.get(ticker) or ([name, ticker] if name != ticker else [ticker]))
+        out.append(
+            {
+                "name": name,
+                "search_names": sn,
+                "ticker": ticker,
+                "group": group,
+                "section": sec,
+                "tier": "Core",
+            }
+        )
     return out
 
 
-def watch_list(tickers: dict[str, tuple[str, str, str, str]] | None = None) -> list[dict[str, Any]]:
-    src = tickers or screen_movers.TICKERS
+def watch_list(tickers: dict[str, tuple[str, str, str, str]]) -> list[dict[str, Any]]:
     return [
         {"name": name, "ticker": ticker, "group": group, "section": sec, "tier": tier}
-        for name, (ticker, group, sec, tier) in src.items()
+        for name, (ticker, group, sec, tier) in tickers.items()
         if tier == "Watch"
     ]
 
 
+def radar_list(tickers: dict[str, tuple[str, str, str, str]]) -> list[dict[str, Any]]:
+    return [
+        {"name": name, "ticker": ticker, "group": group, "section": sec, "tier": tier}
+        for name, (ticker, group, sec, tier) in tickers.items()
+        if tier == "Radar"
+    ]
+
+
 def build_targets_from_screen(screen_data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build search targets for Core 27 + flagged Watch + unflagged Live Position Watch."""
+    """Build search targets for Core + flagged Watch + unflagged Live Position Watch."""
     if not screen_data.get("ok"):
         raise ValueError(f"screen.json ok=false: {screen_data.get('warning')}")
-    core_kw = {c["name"]: c["search_names"] for c in CORE}
     targets: list[dict[str, Any]] = []
     for row in screen_data.get("rows", []):
         tk = row["ticker"]
+        row_sn = [str(s).strip() for s in (row.get("search_names") or []) if str(s).strip()]
         if row.get("tier") == "Core":
-            kw = list(core_kw.get(row["name"], [row["name"], tk]))
+            kw = list(row_sn) if row_sn else [row["name"], tk]
         elif row.get("tier") == "Watch" and (row.get("flags") or row.get("section") == "Live Position"):
-            kw = list(WATCH_ALT.get(tk, [row["name"]])) + ([tk] if len(tk) > 2 and "." not in tk else [])
-            if tk not in WATCH_ALT and row["name"] not in kw:
-                kw.insert(0, row["name"])
+            if row_sn:
+                kw = list(row_sn)
+            else:
+                kw = list(WATCH_ALT.get(tk, [row["name"]])) + ([tk] if len(tk) > 2 and "." not in tk else [])
+                if tk not in WATCH_ALT and row["name"] not in kw:
+                    kw.insert(0, row["name"])
         else:
             continue
         targets.append(
@@ -1159,12 +1156,44 @@ def cmd_window(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _load_cli_universe(
+    *,
+    sheet: str | None = None,
+    coverage_file: str | None = None,
+    workspace_dir: str | None = None,
+) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, list[str]]]:
+    sheet_path = _resolve_ws_path(sheet, workspace_dir) if sheet else None
+    cov_path = screen_movers._resolve_coverage_file_path(coverage_file, workspace_dir)
+    search_names_map: dict[str, list[str]] = {}
+    if cov_path is not None:
+        _, search_names_map, _ = screen_movers.load_coverage_input(cov_path)
+    tickers, _ = screen_movers.build_universe(
+        str(sheet_path) if sheet_path else None,
+        coverage_file=str(cov_path) if cov_path else None,
+    )
+    return tickers, search_names_map
+
+
 def cmd_list(args: argparse.Namespace) -> None:
-    sheet_path = _resolve_ws_path(args.sheet, args.workspace_dir) if args.sheet else None
-    tickers, _ = screen_movers.build_universe(str(sheet_path) if sheet_path else None)
-    show_core = args.core or not args.watch
-    show_watch = args.watch or not args.core
-    core, watch = core_list(tickers), watch_list(tickers)
+    try:
+        tickers, search_names_map = _load_cli_universe(
+            sheet=args.sheet,
+            coverage_file=getattr(args, "coverage_file", None),
+            workspace_dir=args.workspace_dir,
+        )
+    except screen_movers.WatchlistOwnerSkippedError as exc:
+        _emit({"ok": False, "skipped": True, "status": exc.status, "reason": exc.reason, "error": str(exc)})
+        sys.exit(2)
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": str(exc)})
+        sys.exit(1)
+
+    show_core = args.core or (not args.watch and not getattr(args, "radar", False))
+    show_watch = args.watch or (not args.core and not getattr(args, "radar", False))
+    show_radar = getattr(args, "radar", False) or (not args.core and not args.watch)
+    core = core_list(tickers, search_names_by_ticker=search_names_map)
+    watch = watch_list(tickers)
+    radar = radar_list(tickers)
     if args.json:
         payload: dict[str, Any] = {
             "ok": True,
@@ -1174,7 +1203,13 @@ def cmd_list(args: argparse.Namespace) -> None:
             payload["core"] = core
         if show_watch:
             payload["watch"] = watch
-        payload["total"] = (len(core) if show_core else 0) + (len(watch) if show_watch else 0)
+        if show_radar:
+            payload["radar"] = radar
+        payload["total"] = (
+            (len(core) if show_core else 0)
+            + (len(watch) if show_watch else 0)
+            + (len(radar) if show_radar else 0)
+        )
         _emit(payload)
         return
     if show_core:
@@ -1189,18 +1224,40 @@ def cmd_list(args: argparse.Namespace) -> None:
             by_sec.setdefault(item["section"], []).append(f"{item['name']} {item['ticker']}")
         for sec, names in by_sec.items():
             print(f"  {sec}: {', '.join(names)}")
-    total = (len(core) if show_core else 0) + (len(watch) if show_watch else 0)
+    if show_radar and radar:
+        print(f"\n=== Radar ({len(radar)}) ===")
+        print("  " + ", ".join(f"{item['name']} {item['ticker']}" for item in radar))
+    total = (
+        (len(core) if show_core else 0)
+        + (len(watch) if show_watch else 0)
+        + (len(radar) if show_radar else 0)
+    )
     print(f"\nTotal: {total} companies")
 
 
 def cmd_estimate(args: argparse.Namespace) -> None:
-    n_core, n_watch = len(CORE), len(watch_list(screen_movers.TICKERS))
-    flagged_assumed = 15
+    try:
+        tickers, search_names_map = _load_cli_universe(
+            coverage_file=getattr(args, "coverage_file", None),
+            workspace_dir=getattr(args, "workspace_dir", None),
+        )
+    except screen_movers.WatchlistOwnerSkippedError as exc:
+        _emit({"ok": False, "skipped": True, "status": exc.status, "reason": exc.reason, "error": str(exc)})
+        sys.exit(2)
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": str(exc)})
+        sys.exit(1)
+
+    n_core = len(core_list(tickers, search_names_by_ticker=search_names_map))
+    n_watch = len(watch_list(tickers))
+    n_radar = len(radar_list(tickers))
+    flagged_assumed = min(15, n_watch) if n_watch else 0
     ae_core = n_core * 2
     payload = {
         "ok": True,
         "core_count": n_core,
         "watch_count": n_watch,
+        "radar_count": n_radar,
         "watch_flagged_assumed": flagged_assumed,
         "alphaengine_search_calls": {
             "core": ae_core,
@@ -1219,27 +1276,28 @@ def cmd_estimate(args: argparse.Namespace) -> None:
     print("Estimated calls per run:")
     print(f"  Core: {n_core} companies, searched one by one")
     print(f"  Watch: {n_watch} screened by price/volume; ~{flagged_assumed} flagged for targeted search")
+    if n_radar:
+        print(f"  Radar: {n_radar} companies")
     print(f"  AlphaEngine search_library: core ~{ae_core} (max {n_core * 3}) + watch <= {flagged_assumed} (sequential)")
     print(f"  WebSearch: ~{n_core + flagged_assumed}; x-timeline / xueqiu: ~{n_core + flagged_assumed}")
     print("  AlphaEngine get_document: keep <= 8 per run")
 
 
-def cmd_self_test(_args: argparse.Namespace) -> None:
+def cmd_self_test(args: argparse.Namespace) -> None:
     checks: list[dict[str, Any]] = []
-    tickers = screen_movers.TICKERS
-    core_tagged = {name for name, val in tickers.items() if val[3] == "Core"}
-    core_named = {c["name"] for c in CORE}
-    in_sync = core_tagged == core_named
+    peers = screen_movers.load_peer_benchmarks()
+    peer_tickers = [val[0] for val in peers.values()]
+    peers_ok = (
+        len(peers) == 219
+        and len(set(peer_tickers)) == len(peer_tickers)
+        and all(val[3] == "" for val in peers.values())
+    )
     checks.append(
         {
-            "name": "Core list in sync with screen_movers.TICKERS",
-            "ok": in_sync,
-            "info": f"core {len(core_named)}, watch {len(watch_list(tickers))}, covered {len(screen_movers.covered(tickers))}",
-            "error": (
-                ""
-                if in_sync
-                else f"only in TICKERS: {sorted(core_tagged - core_named)}; only in CORE: {sorted(core_named - core_tagged)}"
-            ),
+            "name": "External peer benchmarks (references/peer_benchmarks.json)",
+            "ok": peers_ok,
+            "info": f"peers {len(peers)}",
+            "error": "" if peers_ok else f"expected 219 unique peer benchmarks, got {len(peers)}",
         }
     )
     try:
@@ -1250,6 +1308,27 @@ def cmd_self_test(_args: argparse.Namespace) -> None:
         checks.append({"name": "market dependencies (yfinance/pandas/numpy)", "ok": True})
     except Exception as exc:  # noqa: BLE001
         checks.append({"name": "market dependencies (yfinance/pandas/numpy)", "ok": False, "error": str(exc)})
+
+    cov_path = screen_movers._resolve_coverage_file_path(
+        getattr(args, "coverage_file", None),
+        getattr(args, "workspace_dir", None),
+    )
+    if cov_path is not None:
+        try:
+            cov_entries, sn_map, _ = screen_movers.load_coverage_input(cov_path)
+            checks.append(
+                {
+                    "name": "Isolated owner watchlist input",
+                    "ok": len(cov_entries) > 0,
+                    "info": (
+                        f"core {len(core_list(cov_entries, search_names_by_ticker=sn_map))}, "
+                        f"watch {len(watch_list(cov_entries))}, "
+                        f"radar {len(radar_list(cov_entries))}"
+                    ),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            checks.append({"name": "Isolated owner watchlist input", "ok": False, "error": str(exc)})
 
     try:
         kind, _ = resolve_researchdata_transport()
@@ -1264,7 +1343,8 @@ def cmd_self_test(_args: argparse.Namespace) -> None:
             }
         )
 
-    ok = all(c["ok"] for c in checks[:2])
+    required_checks = [c for c in checks if c["name"] != "dalton connector sandbox transport"]
+    ok = all(c["ok"] for c in required_checks)
     _emit({"ok": ok, "checks": checks})
     sys.exit(0 if ok else 1)
 
@@ -1721,14 +1801,20 @@ def main() -> None:
     p = sp.add_parser("list")
     p.add_argument("--core", action="store_true")
     p.add_argument("--watch", action="store_true")
+    p.add_argument("--radar", action="store_true")
     p.add_argument("--json", action="store_true")
     p.add_argument("--sheet", default=None)
+    p.add_argument("--coverage-file", default=None)
     p.add_argument("--workspace-dir", default=None)
 
     p = sp.add_parser("estimate")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--coverage-file", default=None)
+    p.add_argument("--workspace-dir", default=None)
 
-    sp.add_parser("self-test")
+    p = sp.add_parser("self-test")
+    p.add_argument("--coverage-file", default=None)
+    p.add_argument("--workspace-dir", default=None)
 
     p = sp.add_parser("targets")
     p.add_argument("--screen", required=True)

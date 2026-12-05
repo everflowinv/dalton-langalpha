@@ -2039,6 +2039,7 @@
         "watch": "盘中盯盘",
         "delta": "论点增量",
         "move": "涨跌异动快评",
+        "earningsCalendar": "加入财报日历",
         "earnings": "财报自动写稿"
       },
       "summary": {
@@ -2058,6 +2059,7 @@
       "affectedCompanies": "受影响公司（{{count}}）",
       "affectedWorkspaces": "受影响研究工作区与任务（{{count}}）",
       "policyDiffTitle": "策略变更前后对比",
+      "policyOn": "开启",
       "policyOff": "关闭",
       "confirm": "确认执行",
       "submitting": "执行中…",

@@ -1199,7 +1199,7 @@
       "kindWeixinDm": "微信私信"
     },
     "tierPoliciesLabel": "各档监控策略",
-    "tierPoliciesDesc": "独立配置核心、跟踪与雷达三档默认运行的盘中盯盘、论点增量、涨跌异动快评与财报写稿任务及频率。",
+    "tierPoliciesDesc": "独立配置核心、跟踪与雷达三档默认运行的盘中盯盘、论点增量、涨跌异动快评、加入财报日历与财报写稿任务及频率。",
     "tierPolicies": {
       "tiers": {
         "core": "核心 (Core)",
@@ -1207,7 +1207,7 @@
         "radar": "雷达 (Radar)"
       },
       "unsavedBadge": "未保存更改",
-      "effectiveScopeHint": "仅对本人已有研究工作区的公司生效；财报日历对三档全部上市股票生效。",
+      "effectiveScopeHint": "监控与写稿对已有研究工作区的公司生效；财报日历按各档开关生效。",
       "customCronOption": "自定义（高级 Cron）",
       "advancedCron": "高级 Cron",
       "saveChanges": "保存更改",
@@ -1238,6 +1238,10 @@
         "title": "涨跌异动快评",
         "desc": "当日涨跌幅达到设定阈值时自动生成异动归因快评（24 小时冷却）。",
         "thresholdAria": "异动涨跌幅阈值（百分比）"
+      },
+      "earningsCalendar": {
+        "title": "加入财报日历",
+        "desc": "开启后这一档的股票会进入你的财报日历，提前提醒发布日期"
       },
       "earnings": {
         "title": "财报自动写稿",

@@ -379,7 +379,7 @@ export const SETTINGS = {
   connectedApps: { section: 'integrations', anchor: 'connected-apps', labelKey: 'settings:integrations.connectedApps', descKey: 'settings:integrations.connectedAppsDesc', visibleWhen: () => isPlatformMode },
 
   // DALTON-HOOK(watchlist): Personal watchlist tier policies (#dalton-tier-policies) & colleague_sharing-gated team coverage units
-  daltonTierPolicies: { section: 'coverage', anchor: 'dalton-tier-policies', labelKey: 'settings:dalton.tierPoliciesLabel', descKey: 'settings:dalton.tierPoliciesDesc', keywords: '各档监控策略 关注列表 核心 跟踪 雷达 盘中盯盘 论点增量 涨跌异动 财报写稿 tier policy watchlist core watch radar cron' },
+  daltonTierPolicies: { section: 'coverage', anchor: 'dalton-tier-policies', labelKey: 'settings:dalton.tierPoliciesLabel', descKey: 'settings:dalton.tierPoliciesDesc', keywords: '各档监控策略 关注列表 核心 跟踪 雷达 盘中盯盘 论点增量 涨跌异动 加入财报日历 财报日历 财报写稿 tier policy watchlist core watch radar earnings calendar cron' },
   daltonCoverage: { section: 'coverage', anchor: 'dalton-coverage', labelKey: 'settings:dalton.coverageLabel', descKey: 'settings:dalton.coverageDesc', keywords: '覆盖结构 行业 独立公司 绑定工作区 未归类工作区 coverage sector company', capability: 'colleague_sharing', visibleWhen: (ctx) => ctx?.coverageUnitsEnabled === true },
 
   // DALTON-HOOK(team-model-catalog): register team model catalog card in Team Management -> Models & Providers
