@@ -1286,6 +1286,7 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
     sandbox_stub._deployment_env_vars.side_effect = (
         lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
     )
+    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     # Upstream's env-var build now consults self.config for platform-secret
     # withholding; a Docker provider never withholds, which keeps this test on
     # the plain Dalton (oss) path.
@@ -1383,6 +1384,7 @@ def test_sandbox_env_vars_never_resolve_admin_token_placeholders(
     sandbox_stub._deployment_env_vars.side_effect = (
         lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
     )
+    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
     sandbox_stub._builtin_servers.return_value = servers
@@ -1493,6 +1495,7 @@ def test_sandbox_env_and_mcp_config_exclude_internal_service_token(
     sandbox_stub._deployment_env_vars.side_effect = (
         lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
     )
+    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
 
     env_vars = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
     gen = ToolFunctionGenerator()
