@@ -41,6 +41,7 @@ MESSAGE = (
 
 def _gated() -> set:
     from src.dalton import share_media  # DALTON-HOOK(share-redaction)
+    from src.dalton.app import router as dalton_router  # DALTON-HOOK(invite-signup)
     from src.dalton.app import transcriptions  # DALTON-HOOK(dalton-auth)
     from src.dalton.deployment_credentials import auth as deployment_auth  # DALTON-HOOK(deployment-credentials)
     from src.server.app import drive_mount, livefs
@@ -60,6 +61,8 @@ def _gated() -> set:
         share_media._owner_media_caller_gate,
         # DALTON-HOOK(deployment-credentials): the admin session resolver calls admit_caller.
         deployment_auth.require_deployment_admin_session,
+        # DALTON-HOOK(invite-signup): delegates strictly to require_deployment_admin_session or get_current_user_id.
+        dalton_router._resolve_invite_creator_user_id,
     }
 
 

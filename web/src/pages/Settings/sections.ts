@@ -37,6 +37,7 @@ import {
 } from './panels/dalton/DaltonCosSharingCard';
 import { canShowDaltonHomeTeamMemoryCard } from './panels/dalton/DaltonHomeTeamMemoryCard';
 import { canShowDaltonInviteAdminCard } from './panels/dalton/DaltonInvitesCard';
+import { canShowDaltonMembersCard } from './panels/dalton/DaltonMembersCard'; // DALTON-HOOK(settings-section)
 import { canShowDaltonFeishuScopesCard } from './panels/dalton/FeishuReadScopesCard';
 import { canShowDaltonWeixinBindCard } from './panels/dalton/weixinVisibility'; // DALTON-HOOK(weixin-multi-account)
 import { buildDeploymentCredentialsSearchKeywords } from './panels/dalton/deploymentCredentialsVisibility'; // DALTON-HOOK(deployment-credentials)
@@ -74,6 +75,7 @@ export {
   canShowDaltonCosSharingCard,
   canShowDaltonHomeTeamMemoryCard,
   canShowDaltonInviteAdminCard,
+  canShowDaltonMembersCard, // DALTON-HOOK(settings-section)
   canShowDaltonFeishuScopesCard,
   canShowDaltonWeixinBindCard, // DALTON-HOOK(weixin-multi-account)
   type DaltonSettingVisibilityContext,
@@ -387,6 +389,8 @@ export const SETTINGS = {
   daltonProviders: { section: 'teamModels', anchor: 'dalton-providers', labelKey: 'settings:dalton.providersLabel', descKey: 'settings:dalton.providersDesc', keywords: '团队凭据 模型与数据源状态 团队共享凭据 供应商 team credentials provider status' },
   daltonNativeModels: { section: 'teamModels', anchor: 'dalton-native-models', labelKey: 'dalton.nativeModels.title', descKey: 'dalton.nativeModels.footnote', keywords: '模型目录同步 同步模型 退役模型 model catalog sync', capability: 'native_oauth_sync' },
 
+  // DALTON-HOOK(settings-section): admin-only team member tier management card
+  daltonMembers: { section: 'teamMembers', anchor: 'dalton-members', labelKey: 'settings:dalton.membersLabel', descKey: 'settings:dalton.membersDesc', keywords: '成员管理 成员列表 权限档位 管理员 内部成员 外部成员 改档 members tier role admin internal external', visibleWhen: canShowDaltonMembersCard },
   daltonInvites: { section: 'teamMembers', anchor: 'dalton-invites', labelKey: 'settings:dalton.invitesLabel', descKey: 'settings:dalton.invitesDesc', keywords: '团队邀请 成员权限 邀请链接 team invites allowlist', visibleWhen: canShowDaltonInviteAdminCard },
   daltonFeishuScopes: { section: 'teamMembers', anchor: 'dalton-feishu-scopes', labelKey: 'settings:dalton.feishuScopesLabel', descKey: 'settings:dalton.feishuScopesDesc', keywords: '飞书读取权限 飞书授权 文档 知识库 多维表格 feishu read scopes', capability: 'feishu_docs', visibleWhen: canShowDaltonFeishuScopesCard },
 

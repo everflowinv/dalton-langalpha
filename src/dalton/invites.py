@@ -346,8 +346,7 @@ def _format_invite_summary(
         "used_by_username": used_by_username,
         "username": used_by_username,
     }
-    if is_dalton_local_auth_enabled():
-        summary["tier"] = str(row.get("tier") or "external").strip().lower() or "external"
+    summary["tier"] = str(row.get("tier") or "external").strip().lower() or "external"
     return summary
 
 
@@ -489,29 +488,27 @@ async def create_invite_for_pm(
 ) -> dict[str, Any]:
     """Create a 7-day single-use invite token for internal members (`admin` or `internal`).
 
-    In ``local`` auth mode, administrators may specify ``tier`` in
-    ``('external', 'internal', 'admin')`` (default ``'external'``); internal members may
-    only issue ``'external'`` invites (capped at 20 active invites under an advisory lock).
-    In ``supabase`` mode (Everflow), preserves existing behavior and requires Supabase Admin config.
+    Administrators may specify ``tier`` in ``('external', 'internal', 'admin')``
+    (default ``'external'``) in both ``local`` and ``supabase`` auth modes; internal
+    members may only issue ``'external'`` invites (capped at 20 active invites under
+    an advisory lock). In ``supabase`` mode, requires Supabase Admin config.
     Link uses URL fragment (`{DALTON_FRONTEND_URL}/invite#{token}`) so the token
     is never sent in HTTP request paths or server access logs.
     """
     uid, caller_tier = await require_pm_for_invites(user_id)
     local_mode = is_dalton_local_auth_enabled()
-    if local_mode:
-        target_tier = str(tier if tier is not None else "external").strip().lower() or "external"
-        if target_tier not in VALID_INVITE_TIERS:
-            raise HTTPException(
-                status_code=400,
-                detail="邀请等级仅支持 external、internal 或 admin",
-            )
-        if target_tier != "external" and caller_tier != "admin":
-            from src.dalton.auth_guards import raise_admin_required
+    target_tier = str(tier if tier is not None else "external").strip().lower() or "external"
+    if target_tier not in VALID_INVITE_TIERS:
+        raise HTTPException(
+            status_code=400,
+            detail="邀请等级仅支持 external、internal 或 admin",
+        )
+    if target_tier != "external" and caller_tier != "admin":
+        from src.dalton.auth_guards import raise_admin_required
 
-            raise_admin_required("仅管理员可创建内部成员或管理员邀请链接")
-    else:
+        raise_admin_required("仅管理员可创建内部成员或管理员邀请链接")
+    if not local_mode:
         _require_invite_supabase_config()
-        target_tier = "external"
 
     token = secrets.token_urlsafe(32)
     token_sha256 = hash_invite_token(token)
@@ -522,9 +519,8 @@ async def create_invite_for_pm(
         "token_sha256": token_sha256,
         "created_by_user_id": uid,
         "expires_at": expires_at,
+        "tier": target_tier,
     }
-    if local_mode:
-        insert_kwargs["tier"] = target_tier
 
     if caller_tier == "admin":
         row = await members_db.insert_invite(**insert_kwargs)
@@ -1125,9 +1121,9 @@ async def redeem_invite_token(
             )
             if marked is None:
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+            raw_tier = str(locked_invite.get("tier") or "external").strip().lower()
+            invite_tier = raw_tier if raw_tier in VALID_INVITE_TIERS else "external"
             if supabase_user_id:
-                raw_tier = str(locked_invite.get("tier") or "external").strip().lower()
-                invite_tier = raw_tier if raw_tier in VALID_INVITE_TIERS else "external"
                 from src.dalton.auth.roles import record_pending_invite_role
 
                 await record_pending_invite_role(

@@ -3675,8 +3675,8 @@ async def test_p2_r2_single_company_search_rule_in_docs_plugin_and_catalog(
     plugin_json = json.loads((repo_root / "plugins/dalton_data/plugin.json").read_text(encoding="utf-8"))
     srv_inst = plugin_json["extensions"]["ai.langalpha"]["servers"]["researchdata"]["instruction"]
     assert srv_inst == rb.build_researchdata_plugin_instruction()
-    assert rb.ALPHAENGINE_SINGLE_COMPANY_SEARCH_RULE in srv_inst
-    assert rb.TRANSCRIPT_DATE_WINDOW_RULE in srv_inst
+    assert "先设 limit（条数上限）20 以内" in srv_inst
+    assert "将 start/end（起止日期）收窄到业绩会前后几天" in srv_inst
 
     # Verify catalog() response against REAL registry routes carries each rule exactly once
     bridge = _make_bridge(tmp_path, monkeypatch)
