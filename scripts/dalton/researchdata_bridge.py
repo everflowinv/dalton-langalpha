@@ -1799,30 +1799,7 @@ _LOCAL_LIBRARY_SOURCE_IDS: frozenset[str] = frozenset(
 )
 
 
-def _normalize_research_host_url(raw_url: str) -> str:
-    """Normalize a ``DALTON_RESEARCH_HOST_URL`` for direct host-side HTTP forwarding.
-
-    When the bridge runs on the Mac host (outside Docker), ``host.docker.internal``
-    in shared repo ``.env`` is mapped to loopback ``127.0.0.1`` so it reaches
-    ``com.dalton.research-host`` directly.
-    """
-    cleaned = str(raw_url or "").strip().rstrip("/")
-    if not cleaned or (cleaned.startswith("${") and cleaned.endswith("}")):
-        return ""
-    in_docker = os.path.exists("/.dockerenv")
-    if "{HOST_IP}" in cleaned:
-        cleaned = cleaned.replace("{HOST_IP}", "host.docker.internal" if in_docker else "127.0.0.1")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if (
-        parsed.scheme
-        and (parsed.hostname or "").lower() == "host.docker.internal"
-        and not in_docker
-    ):
-        netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
-        return urllib.parse.urlunsplit(
-            (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-        ).rstrip("/")
-    return cleaned
+_normalize_research_host_url = _legacy_shared.normalize_research_host_url
 # Routes whose gateway (data_gateway.py) accepts query/start/end only (the
 # library ones add `document`) and refuses `--ticker`; the bridge folds a
 # ticker into the query instead of letting the call die upstream.
