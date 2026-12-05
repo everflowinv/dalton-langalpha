@@ -12,7 +12,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 目标与硬约束
 
-每周六 09:00（Asia/Shanghai，即美东周五收盘后）或按需对 `Home/dalton/coverage.yaml` 覆盖名单逐家核查下一次财报的**公司官方**披露日期，维护 `pending / confirmed / reported` 三态台账（`Home/dalton/earnings-calendar.json`）。
+每周六 09:00（北京时间，即美东周五收盘后）或按需对 `Home/dalton/coverage.yaml` 覆盖名单逐家核查下一次财报的**公司官方**披露日期，维护 `pending / confirmed / reported` 三态台账（`Home/dalton/earnings-calendar.json`）。
 
 <!-- DALTON_CAP:batch4_connectors -->- **只认公司官方来源**：仅公司 IR 新闻稿、IR Events 页面、美股 SEC 8-K/6-K 或港股/A 股交易所法定排期公告（通过 <!-- DALTON_CAP:cn_hk -->`dalton_cnhk.filings(...)` 或披露易 HKEXnews <!-- DALTON_CAP_ELSE -->披露易 HKEXnews 或巨潮资讯 <!-- /DALTON_CAP -->原文核实的董事会会议召期通告、定期报告预约披露时间表）明确披露未来发布日期时，才标为 `confirmed`（`date_status: confirmed`）并创建财报链自动任务。
 <!-- DALTON_CAP_ELSE -->- **只认公司官方来源**：仅公司 IR 新闻稿、IR Events 页面、美股 SEC 8-K/6-K 或港股/A 股交易所法定排期公告（通过 <!-- DALTON_CAP:researchdata_bridge -->`researchdata.finance(route="cn-hk", operation="filings", ...)` 或披露易 HKEXnews <!-- DALTON_CAP_ELSE -->披露易 HKEXnews 或巨潮资讯 <!-- /DALTON_CAP -->原文核实的董事会会议召期通告、定期报告预约披露时间表）明确披露未来发布日期时，才标为 `confirmed`（`date_status: confirmed`）并创建财报链自动任务。
@@ -197,7 +197,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
    - 确认返回 `ok=true`（含 `entries_count`、`published_at`、`ledger_sha256`）才算发布成功；
    - `ok=false` 时按返回的 `error` 与 `message` 修复后重试一次：`ledger_not_found`＝台账尚未写出（回到 Step 5），`invalid_json` / `invalid_ledger`＝按 message 修文件再发；仍失败就在总结里如实写明“**台账镜像未发布**”及原因，**不得说已发布**；
    - 发布之后再改台账（任何 `mark` / `roll`），必须重新调用本工具，否则完成契约会记为“镜像与当前台账不一致”。
-2. **关闭日历唤醒信号（`dalton_resolve_signals`）**：**不论本次刷新是否由 `<dalton_wake>` 信号唤醒，都调用一次**。先算当周 ISO 周（按 Asia/Shanghai——自动任务时区，与 `dalton_check_done` 的判定口径一致——形如 `2026-W44`），然后调用 `dalton_resolve_signals(signal_keys=["weekly:<当周 ISO 周>"], probe="calendar", note="完成本周财报日历核查与议程同步")`；若本轮 `<dalton_wake>` 里还带了其他 `probe="calendar"` 的信号（如 `group_refresh:<日期>`），把这些 signal_key 一并加进同一次调用。
+2. **关闭日历唤醒信号（`dalton_resolve_signals`）**：**不论本次刷新是否由 `<dalton_wake>` 信号唤醒，都调用一次**。先算当周 ISO 周（按部署设置的自动任务时区，与 `dalton_check_done` 的判定口径一致，形如 `2026-W44`），然后调用 `dalton_resolve_signals(signal_keys=["weekly:<当周 ISO 周>"], probe="calendar", note="完成本周财报日历核查与议程同步")`；若本轮 `<dalton_wake>` 里还带了其他 `probe="calendar"` 的信号（如 `group_refresh:<日期>`），把这些 signal_key 一并加进同一次调用。
    - 这个调用可以重复：本周没有待关闭的信号时返回 `ok=false`、`resolved_count=0` 且没有 `error` 字段，这是正常结果，在总结里照实写“当周日历信号已关闭或本就不存在”即可，**不要当作失败，也不要原样反复重试**；
    - 返回里带 `error` 时才是调用出了问题：`error` 是 `empty_signal_keys` / `missing_probe`，说明参数写错了，改正后重试一次；其他 `error` 在总结里如实写明“未能关闭信号”及原因，不得说已关闭。
 
@@ -213,7 +213,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
 - **推送稿两轮语言审查与原样回复**：按 `.agents/skills/dalton-conventions/SKILL.md` §8 将总结推送正文写入 Home 工作区下的 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 并完成两轮 `check_language`，最后回复与该推送稿逐字相同。个人推送卡片按该节要求写作：`## 结论` 一两句话说清「近期有哪些重点公司发布财报、有哪些日期新确认或改期」（不新增原文没有的操作建议），状态按对照表写全，其余代号替换与数字精简一并遵循，公司明细放 `## 要点`，未落库或扫描失败在 `## 来源` 简要交代。
-- 向 PM 汇报“完成”前，必须在 Home 调用 `dalton_check_done(workflow="dalton-earnings-calendar", params={"as_of": "<YYYY-MM-DD>"})`。完成前会检查：
+- 向投资经理汇报“完成”前，必须在 Home 调用 `dalton_check_done(workflow="dalton-earnings-calendar", params={"as_of": "<YYYY-MM-DD>"})`。完成前会检查：
   1. 本轮扫描文件 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl` 必须已写入且非空，且每条带日期的记录要么已官方确认（`status` 为 `"confirmed"`），要么标为“待确认”（`status` 为 `"pending"`，且 `confidence` 为 `"estimated"` 或 `notes` 含“待确认”），或属于本期已发布、下季未公布（`status` 为 `"already_reported"`）；
   2. 台账 `dalton/earnings-calendar.json` 中每个带日期的条目要么已官方确认（`status` 为 `"confirmed"` 且 `date_status="confirmed"`），要么标为“待确认”（`status` 为 `"pending"` 且 `date_status="estimated"`），且本轮已调用 `dalton_publish_earnings_calendar` 发布服务端镜像、调用 `dalton_resolve_signals` 关闭本周日历唤醒信号；
   3. 推送稿 `research/push/<YYYY-MM-DD>-earnings-calendar.md` 已完成两轮 `check_language`。
