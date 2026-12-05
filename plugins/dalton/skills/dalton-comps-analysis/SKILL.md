@@ -78,7 +78,7 @@ State the method and the window on the table. A peer whose quarterly detail does
 
 ## Step 4: Pull the data, with an as-of on every row
 
-- fundamentals MCP: `get_financial_statements(symbol, 'all', 'annual', 5)` for the statements, `get_financial_ratios(symbol)` for ratios, `get_growth_metrics(symbol)` for growth, `get_historical_valuation(symbol)` for the enterprise-value history behind the EV multiples (the multiples themselves come from `get_financial_ratios`)
+- fundamentals MCP: `get_financial_statements(symbol, 'all', 'annual', 5)` for the statements, `get_financial_ratios(symbol)` for ratios and the enterprise-value history (`enterpriseValue`, `marketCap`, and the EV multiples `evToEBITDA`, `evToSales` in `key_metrics`), `get_growth_metrics(symbol)` for growth. A CN A share's `get_financial_ratios` rows (`source` `"tushare"`) carry no price-based field: its EV is `model-derived` from the `get_company_overview` market cap, plus debt (`debtToEquityRatio` in `ratios` times the same period's `totalStockholdersEquity`), minus `cashAndCashEquivalents`; its EV multiples divide that EV by the statements' lines, and its EV history is an evidence gap. For a bank, insurer or broker, record EV and the EV multiples as not applicable: its deposits and other funding are operating liabilities, not debt
 - `get_company_overview` for market cap, consensus, price targets and rating distribution
 - `get_sec_filing` where the tool figure and the filing disagree, and the filing settles it
 
@@ -114,9 +114,9 @@ Market cap  = price x diluted shares
 Enterprise value = market cap + total debt + preferred + minority interest - cash and equivalents
 ```
 
-Compare the computed market cap and enterprise value against the reference figures from `get_company_overview`. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
+Compare the computed market cap against the reference figure from `get_company_overview`, and compare the computed enterprise value against the same-date `key_metrics.enterpriseValue` from `get_financial_ratios`. When no reference enterprise value is available (for example, when `get_financial_ratios` carries no price-based field or no same-date `key_metrics.enterpriseValue`), record the EV reconciliation as an evidence gap. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
 
-**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent or carry a stated cause.
+**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent, carry a stated cause, are recorded as an evidence gap when no reference EV is available, or are recorded as not applicable for a peer without an EV.
 
 ## Step 6: Choose the metrics
 
@@ -264,7 +264,7 @@ Every comps workbook carries a `Checks` sheet. The four-column layout, the verdi
 | Every peer has an as-of | `=COUNTA(<ticker block>)-COUNT(<as-of block>)`; column C tests `=0` | FAIL |
 | No tier 1 row is stale | `=MAX(<today> - <tier 1 as-of block>)`; column C tests against the four-quarter bound | WARN |
 | Market cap reconciles | For each peer, the largest absolute percentage gap between the computed market cap and the reference market cap; column C tests `<0.02` | WARN |
-| Enterprise value reconciles | Same, for enterprise value against its reference; column C tests `<0.02` | WARN |
+| Enterprise value reconciles | Same, for enterprise value against its same-day `key_metrics.enterpriseValue` reference, over the peers that have both an EV and a reference (a peer with no reference is listed as an evidence gap and left out of the gap); column C tests `<0.02` | WARN |
 | Diluted share count exceeds basic | `=MIN(<diluted block> - <basic block>)`; column C tests `>=0` | FAIL |
 | Multiples equal EV or price over the denominator | For each multiple column, the largest absolute difference across the peer block between the multiple cell and enterprise value (or price) divided by its metric | FAIL |
 | Median and mean rows are formulas over the tier 1 block | Median cell minus `=MEDIAN(<tier 1 block>)`, and mean cell minus `=AVERAGE(<tier 1 block>)`, one row each (mark `N/A` when fewer than three tier 1 peers survive and tier 1 summary stats are not computed) | FAIL / N/A |

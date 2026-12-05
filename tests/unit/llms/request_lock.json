@@ -6185,169 +6185,6 @@
    "url": "https://api.kimi.ai/coding/v1/responses"
   }
  },
- "minimax-m3": {
-  "client": "ChatAnthropic",
-  "graph_build": {
-   "middleware": [
-    "FrozenPromptMiddleware",
-    "TimeUpToolStopMiddleware",
-    "LargeResultEvictionMiddleware",
-    "SubAgentMiddleware",
-    "WakeupQuietGuardMiddleware",
-    "PlanCloseOutMiddleware",
-    "CreditGateMiddleware",
-    "RepeatCallGuardMiddleware",
-    "ToolArgumentParsingMiddleware",
-    "ComputerArgumentGuardMiddleware",
-    "ProtectedPathMiddleware",
-    "CodeValidationMiddleware",
-    "ToolErrorHandlingMiddleware",
-    "LeakDetectionMiddleware",
-    "ToolResultNormalizationMiddleware",
-    "AssetGateMiddleware",
-    "FileOperationMiddleware",
-    "ProvenanceMiddleware",
-    "SkillsMiddleware",
-    "SteeringMiddleware",
-    "CommentGuidanceMiddleware",
-    "BackgroundSubagentMiddleware",
-    "AskUserMiddleware",
-    "PlanStateMiddleware",
-    "ReportDeliveryHitlCleanupMiddleware",
-    "StreamHeartbeatMiddleware",
-    "CompactionMiddleware",
-    "ModelResilienceMiddleware",
-    "MultimodalStripMiddleware",
-    "MultimodalMiddleware",
-    "AnthropicPromptCachingMiddleware",
-    "SystemPromptCacheMiddleware",
-    "ToolSurfaceMiddleware",
-    "EmptyToolCallRetryMiddleware",
-    "DaltonPatchToolCallsMiddleware",
-    "TurnContextMiddleware",
-    "DaltonReconcileMiddleware",
-    "BaselineContextMiddleware",
-    "FileMountNoticeMiddleware",
-    "NotesDueMiddleware",
-    "RowCarrierMiddleware",
-    "SystemPinMiddleware",
-    "ReasoningCompatibilityMiddleware"
-   ],
-   "model_is_the_client": true,
-   "state_schema": "MainAgentState",
-   "system_prompt_sha256": "932cacef17457bf42b652229c41397785c4cce20b5abb78784b6f42db88a98be",
-   "tools": [
-    "AskUserQuestion",
-    "Bash",
-    "Edit",
-    "ExecuteCode",
-    "GetPreviewUrl",
-    "Glob",
-    "Grep",
-    "Read",
-    "RunWorkflow",
-    "ShowWidget",
-    "TaskOutput",
-    "ThreadStatus",
-    "UpdatePlan",
-    "WebFetch",
-    "WebSearch",
-    "Write",
-    "check_draft",
-    "check_language",
-    "check_model_numbers",
-    "colleague_workspace",
-    "conversation_search",
-    "dalton_calendar",
-    "dalton_check_done",
-    "dalton_coverage_tracking",
-    "dalton_mail",
-    "dalton_notify_settings",
-    "dalton_report_delivery",
-    "dalton_schedule_automation",
-    "dalton_system_jobs",
-    "feishu_append",
-    "feishu_create_doc",
-    "feishu_grant_access",
-    "feishu_list_wiki",
-    "feishu_read",
-    "get_company_overview",
-    "get_daily_prices",
-    "get_market_overview",
-    "get_options_chain",
-    "get_quote",
-    "get_sec_filing",
-    "ingest_company_wiki",
-    "ingest_research",
-    "ingest_sales_note",
-    "knowledge_append_verdict",
-    "knowledge_read",
-    "knowledge_update",
-    "manage_chart_layers",
-    "podcast_weekly_read",
-    "podcast_weekly_write",
-    "publish_report",
-    "report_issue",
-    "schedule_wakeup",
-    "screen_stocks",
-    "switch_thread_model",
-    "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
-    "watchlist_query_metrics"
-   ]
-  },
-  "metadata": {
-   "billing_type": "byok",
-   "manifest_model": "minimax-m3",
-   "pricing_model_id": "MiniMax-M3",
-   "pricing_provider": "minimax",
-   "provider_route": "minimax",
-   "reasoning_effort": "high"
-  },
-  "request": {
-   "body": {
-    "max_tokens": 128000,
-    "messages": [
-     {
-      "content": "Look up AAPL.",
-      "role": "user"
-     }
-    ],
-    "model": "MiniMax-M3",
-    "stream": true,
-    "system": "You are a lock probe.",
-    "thinking": {
-     "type": "adaptive"
-    },
-    "tools": [
-     {
-      "description": "Look up a symbol.",
-      "input_schema": {
-       "properties": {
-        "symbol": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "symbol"
-       ],
-       "type": "object"
-      },
-      "name": "lock_probe"
-     }
-    ]
-   },
-   "headers": {
-    "accept": "application/json",
-    "anthropic-version": "2023-06-01",
-    "connection": "keep-alive",
-    "content-type": "application/json",
-    "host": "api.minimax.io"
-   },
-   "method": "POST",
-   "url": "https://api.minimax.io/anthropic/v1/messages"
-  }
- },
  "minimax-m3.1-flash": {
   "client": "ChatAnthropic",
   "graph_build": {
@@ -6477,6 +6314,169 @@
      }
     ],
     "model": "MiniMax-M3.1-Flash",
+    "output_config": {
+     "effort": "high"
+    },
+    "stream": true,
+    "system": "You are a lock probe.",
+    "tools": [
+     {
+      "description": "Look up a symbol.",
+      "input_schema": {
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ],
+       "type": "object"
+      },
+      "name": "lock_probe"
+     }
+    ]
+   },
+   "headers": {
+    "accept": "application/json",
+    "anthropic-version": "2023-06-01",
+    "connection": "keep-alive",
+    "content-type": "application/json",
+    "host": "api.minimax.io"
+   },
+   "method": "POST",
+   "url": "https://api.minimax.io/anthropic/v1/messages"
+  }
+ },
+ "minimax-m4": {
+  "client": "ChatAnthropic",
+  "graph_build": {
+   "middleware": [
+    "FrozenPromptMiddleware",
+    "TimeUpToolStopMiddleware",
+    "LargeResultEvictionMiddleware",
+    "SubAgentMiddleware",
+    "WakeupQuietGuardMiddleware",
+    "PlanCloseOutMiddleware",
+    "CreditGateMiddleware",
+    "RepeatCallGuardMiddleware",
+    "ToolArgumentParsingMiddleware",
+    "ComputerArgumentGuardMiddleware",
+    "ProtectedPathMiddleware",
+    "CodeValidationMiddleware",
+    "ToolErrorHandlingMiddleware",
+    "LeakDetectionMiddleware",
+    "ToolResultNormalizationMiddleware",
+    "AssetGateMiddleware",
+    "FileOperationMiddleware",
+    "ProvenanceMiddleware",
+    "SkillsMiddleware",
+    "SteeringMiddleware",
+    "CommentGuidanceMiddleware",
+    "BackgroundSubagentMiddleware",
+    "AskUserMiddleware",
+    "PlanStateMiddleware",
+    "ReportDeliveryHitlCleanupMiddleware",
+    "StreamHeartbeatMiddleware",
+    "CompactionMiddleware",
+    "ModelResilienceMiddleware",
+    "MultimodalStripMiddleware",
+    "MultimodalMiddleware",
+    "AnthropicPromptCachingMiddleware",
+    "SystemPromptCacheMiddleware",
+    "ToolSurfaceMiddleware",
+    "EmptyToolCallRetryMiddleware",
+    "DaltonPatchToolCallsMiddleware",
+    "TurnContextMiddleware",
+    "DaltonReconcileMiddleware",
+    "BaselineContextMiddleware",
+    "FileMountNoticeMiddleware",
+    "NotesDueMiddleware",
+    "RowCarrierMiddleware",
+    "SystemPinMiddleware",
+    "ReasoningCompatibilityMiddleware"
+   ],
+   "model_is_the_client": true,
+   "state_schema": "MainAgentState",
+   "system_prompt_sha256": "932cacef17457bf42b652229c41397785c4cce20b5abb78784b6f42db88a98be",
+   "tools": [
+    "AskUserQuestion",
+    "Bash",
+    "Edit",
+    "ExecuteCode",
+    "GetPreviewUrl",
+    "Glob",
+    "Grep",
+    "Read",
+    "RunWorkflow",
+    "ShowWidget",
+    "TaskOutput",
+    "ThreadStatus",
+    "UpdatePlan",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+    "check_draft",
+    "check_language",
+    "check_model_numbers",
+    "colleague_workspace",
+    "conversation_search",
+    "dalton_calendar",
+    "dalton_check_done",
+    "dalton_coverage_tracking",
+    "dalton_mail",
+    "dalton_notify_settings",
+    "dalton_report_delivery",
+    "dalton_schedule_automation",
+    "dalton_system_jobs",
+    "feishu_append",
+    "feishu_create_doc",
+    "feishu_grant_access",
+    "feishu_list_wiki",
+    "feishu_read",
+    "get_company_overview",
+    "get_daily_prices",
+    "get_market_overview",
+    "get_options_chain",
+    "get_quote",
+    "get_sec_filing",
+    "ingest_company_wiki",
+    "ingest_research",
+    "ingest_sales_note",
+    "knowledge_append_verdict",
+    "knowledge_read",
+    "knowledge_update",
+    "manage_chart_layers",
+    "podcast_weekly_read",
+    "podcast_weekly_write",
+    "publish_report",
+    "report_issue",
+    "schedule_wakeup",
+    "screen_stocks",
+    "switch_thread_model",
+    "watchlist_apply_table_state",
+    "watchlist_create_custom_column",
+    "watchlist_query_metrics"
+   ]
+  },
+  "metadata": {
+   "billing_type": "byok",
+   "manifest_model": "minimax-m4",
+   "pricing_model_id": "MiniMax-M4",
+   "pricing_provider": "minimax",
+   "provider_route": "minimax",
+   "reasoning_effort": "high"
+  },
+  "request": {
+   "body": {
+    "max_tokens": 128000,
+    "messages": [
+     {
+      "content": "Look up AAPL.",
+      "role": "user"
+     }
+    ],
+    "model": "MiniMax-M4",
     "output_config": {
      "effort": "high"
     },

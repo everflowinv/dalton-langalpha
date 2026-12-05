@@ -3684,7 +3684,7 @@ def test_b4b_skill_prompts_field_paths_and_enums_match_schemas() -> None:
     non_schema_dotted_prefixes = (
         "coverage_units.enabled",
         "workflow.enabled",
-        "fundamentals.get_historical_valuation",
+        "fundamentals.get_financial_ratios",
         "dalton_sec.list_filings",
         "dalton_alphaengine",
         "dalton_cnhk",

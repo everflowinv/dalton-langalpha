@@ -421,6 +421,12 @@ settings:
     cos: missing
     profiles: [everflow, core]
 
+  - key: user_preferences.other_preference.reply_scroll
+    stored_in: user_preferences.other_preference.reply_scroll
+    web_entry: 设置 → 对话与助手 → 回复生成时
+    cos: missing
+    profiles: [everflow, core]
+
   - key: user_preferences.other_preference.search_provider
     stored_in: user_preferences.other_preference.search_provider
     web_entry: 设置 → 对话与助手 → 网络搜索引擎

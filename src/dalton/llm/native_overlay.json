@@ -1465,7 +1465,7 @@
       "awaiting_release": true,
       "comment": "官方价格未公布，按 GLM-5.3 的 2/3 估算（input $0.9333 / cached_input $0.1733 / output $2.9333 per 1M tokens）。按量 API 开放后去掉 awaiting_release 并设 visible。"
     },
-    "minimax-m3": {
+    "minimax-m4": {
       "family": "minimax",
       "billing": "cash",
       "tool_calling": true

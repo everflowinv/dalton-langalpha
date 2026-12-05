@@ -28,7 +28,7 @@ from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
 from src.dalton import sec_identity
 from src.dalton.deployment_credentials import hooks as dc_hooks
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
-from src.data_client.edgar_access import DEFAULT_IDENTITY, edgar_identity
+from src.data_client.edgar_access import edgar_identity
 from src.server.app import setup as server_setup
 from src.server.app.artifacts import comments as comments_router
 from src.server.app.artifacts.models import EditCommentMessageRequest
@@ -54,49 +54,55 @@ class TestEdgarIdentityCompat:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("SEC_USER_AGENT", "${SEC_USER_AGENT}")
-        monkeypatch.setenv("EDGAR_IDENTITY", "Core Ops ops@core.example")
+        monkeypatch.setenv("EDGAR_IDENTITY", "Core Ops ops@core-research.dev")
 
-        assert edgar_identity() == "Core Ops ops@core.example"
+        assert edgar_identity() == "Core Ops ops@core-research.dev"
 
-    def test_both_unexpanded_uses_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_both_unexpanded_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SEC_USER_AGENT", "${SEC_USER_AGENT}")
         monkeypatch.setenv("EDGAR_IDENTITY", "${EDGAR_IDENTITY}")
 
-        assert edgar_identity() == DEFAULT_IDENTITY
+        assert edgar_identity() is None
+        assert "EDGAR_IDENTITY" not in os.environ
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("dalton_enabled", "sec_ua", "raw_edgar", "expected"),
+        ("dalton_enabled", "sec_ua", "raw_edgar", "expected_edgar", "expected_sec"),
         [
             (
                 "1",
                 "Everflow Research research@everflow.ai",
                 "Legacy old@example.com",
                 "Everflow Research research@everflow.ai",
+                "Everflow Research research@everflow.ai",
             ),
             (
                 "1",
                 "Everflow Research research@everflow.ai",
                 "${EDGAR_IDENTITY}",
+                "Everflow Research research@everflow.ai",
                 "Everflow Research research@everflow.ai",
             ),
             (
                 "1",
                 None,
                 "   ",
+                None,
                 sec_identity.DEFAULT_SEC_USER_AGENT,
             ),
             (
                 "1",
                 "${SEC_USER_AGENT}",
                 "${EDGAR_IDENTITY}",
+                None,
                 sec_identity.DEFAULT_SEC_USER_AGENT,
             ),
             (
                 "0",
                 "${SEC_USER_AGENT}",
                 "${EDGAR_IDENTITY}",
-                DEFAULT_IDENTITY,
+                None,
+                None,
             ),
         ],
     )
@@ -106,7 +112,8 @@ class TestEdgarIdentityCompat:
         dalton_enabled: str,
         sec_ua: str | None,
         raw_edgar: str,
-        expected: str,
+        expected_edgar: str | None,
+        expected_sec: str | None,
     ) -> None:
         orig_sec_env = {k: os.environ.get(k) for k in sec_identity.SEC_IDENTITY_ENV_KEYS}
         for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
@@ -134,17 +141,17 @@ class TestEdgarIdentityCompat:
         try:
             await server_setup._boot_credentials_and_normalize_sec_identity()
 
-            assert os.environ["EDGAR_IDENTITY"] == expected
-            if dalton_enabled == "1" or sec_ua is not None:
-                assert os.environ["SEC_USER_AGENT"] == expected
+            assert os.environ.get("EDGAR_IDENTITY") == expected_edgar
+            assert os.environ.get("SEC_USER_AGENT") == expected_sec
             clear_cache_mock.assert_called_once_with()
 
             # Subsequent in-process EDGAR sync and Dalton env sync must never restore placeholders.
             if dalton_enabled == "1":
-                assert sec_identity.ensure_edgar_identity_env() == expected
+                expected_sync = expected_sec or sec_identity.DEFAULT_SEC_USER_AGENT
+                assert sec_identity.ensure_edgar_identity_env() == expected_sync
                 dc_hooks.sync_sec_identity_env()
-                assert os.environ["SEC_USER_AGENT"] == expected
-                assert os.environ["EDGAR_IDENTITY"] == expected
+                assert os.environ["SEC_USER_AGENT"] == expected_sync
+                assert os.environ["EDGAR_IDENTITY"] == expected_sync
         finally:
             dc_snapshot.reset_active_snapshot_for_test()
             for key, prev in orig_sec_env.items():
@@ -468,7 +475,9 @@ class TestEditCommentMessageGuards:
 class TestMigrationHeads:
     def test_upstream_and_dalton_chains_have_single_expected_heads(self) -> None:
         upstream_dir = ScriptDirectory(str(REPO_ROOT / "migrations"))
-        assert upstream_dir.get_heads() == ["156"]
+        assert upstream_dir.get_heads() == ["157"]
+        rev_157 = upstream_dir.get_revision("157")
+        assert rev_157 is not None and rev_157.down_revision == "156"
         rev_156 = upstream_dir.get_revision("156")
         assert rev_156 is not None and rev_156.down_revision == "155"
         rev_155 = upstream_dir.get_revision("155")

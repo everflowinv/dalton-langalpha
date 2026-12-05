@@ -9,7 +9,7 @@
 - **时间跨度**：覆盖过去 3 个完整年度至今（上市不足 3 年则取上市以来全部历史）。
 - **核心序列**：
   - **收益率与相对表现**：使用复权股价序列（默认 `yfinance` 的 `yf_price.get_stock_history`，统一基准日）；
-  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时不含分红复权的股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**（单点取当时拆股口径，§2 跨期分解起止两端统一换到同一拆股基准），严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_historical_valuation` 与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，不直接返回历史 NTM 远期倍数序列，NTM 远期序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
+  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时不含分红复权的股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**（单点取当时拆股口径，§2 跨期分解起止两端统一换到同一拆股基准），严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_financial_ratios`（`key_metrics` 中的 `enterpriseValue`、`marketCap`、`evToEBITDA`、`evToSales`；A 股 `source` 为 `"tushare"` 时缺历史 EV 序列，当期 EV 由概览市值 + 负债〔`debtToEquityRatio` × 同期 `totalStockholdersEquity`〕− `cashAndCashEquivalents` 推算并标 `model-derived`，银行、保险、券商记为不适用）与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，历史 NTM 远期倍数序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
   - 远期 12 个月（NTM）EPS（或核心盈利指标）一致预期路径。
 - **历史一致预期缺失时的近似规则**：
   - 首先检查工作区 `data/consensus/` 是否有历史一致预期快照；

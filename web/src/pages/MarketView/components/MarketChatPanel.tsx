@@ -25,7 +25,7 @@ import { useAllModels } from '@/hooks/useAllModels';
 import { inspectSavedAntigravityModel } from '@/lib/antigravitySeries';
 import { useLocale } from '@/hooks/useLocale';
 import { compactNumber } from '@/lib/format';
-import { readTurnEndScroll } from '@/lib/turnEndScroll';
+import { readReplyScroll } from '@/lib/replyScroll';
 import { LiveMessageList } from '../../ChatAgent/components/MessageList';
 import { MessageActionsProvider } from '../../ChatAgent/components/messageList/MessageActionsContext';
 import { useMessageActionBundles } from '../../ChatAgent/components/chatView/useMessageActionBundles';
@@ -513,7 +513,7 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
     { ...chat, ...summarized },
     follow,
     () => messagesContainer,
-    readTurnEndScroll(preferences),
+    readReplyScroll(preferences),
   );
 
   // DALTON-HOOK(composer-drafts): the screenshot as it is now, for a send settled later.

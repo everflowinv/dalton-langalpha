@@ -32,6 +32,7 @@ from edgar_engine.filings import FilingRef, base_form, companyfacts_labels, refs
 from edgar_engine.statements import Financials
 from edgar_engine.submission import TruncatedSubmission
 
+from src.data_client.edgar_access import apply_edgar_identity
 from src.data_client.ginlix_data.sec_filings import FilingCalendar, sec_filings_client
 # DALTON-HOOK(standalone-core): unify SEC_USER_AGENT / EDGAR_IDENTITY resolution with Dalton settings
 # DALTON-HOOK(deployment-credentials): defer EDGAR_IDENTITY env sync until call time (no import-time mutation)
@@ -43,8 +44,8 @@ from .types import EIGHT_K_FORMS, PERIODIC_FORMS
 
 logger = logging.getLogger(__name__)
 
-# DALTON-HOOK(deployment-credentials): skip upstream's import-time edgar_identity() call;
-# run() and _shared() synchronize EDGAR_IDENTITY via ensure_edgar_identity_env() at call time.
+# DALTON-HOOK(deployment-credentials): skip upstream's import-time apply_edgar_identity() call;
+# run() and _shared() synchronize EDGAR_IDENTITY via ensure_edgar_identity_env() + apply_edgar_identity() at call time.
 #: EDGAR's recent page holds at least the last year or this many filings, so a page this long that starts within
 #: the 8-K window may not reach back to its start.
 RECENT_PAGE_MIN = 1000
@@ -142,6 +143,7 @@ async def run(fn: Callable[..., T], *args: Any) -> T:
     """fn on the SEC pool, carrying the call's context (and so its meter) with it."""
     # DALTON-HOOK(deployment-credentials): keep EDGAR_IDENTITY aligned with active SEC identity snapshot
     ensure_edgar_identity_env(logger)
+    apply_edgar_identity()
     ctx = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(_pool, partial(ctx.run, fn, *args))
 
@@ -155,6 +157,7 @@ def _shared(key: Callable[..., str]) -> Callable[[Callable[..., T]], Callable[..
         async def shared(*args: Any) -> T:
             # DALTON-HOOK(deployment-credentials): keep EDGAR_IDENTITY aligned with active SEC identity snapshot
             ensure_edgar_identity_env(logger)
+            apply_edgar_identity()
             k = key(*args) + (":without-ginlix" if indexed.cut_off() else "")
             with _inflight_lock:
                 fut = _inflight.get(k)

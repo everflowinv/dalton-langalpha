@@ -4422,6 +4422,11 @@ async def test_r6_executor_uses_execution_snapshot_after_wait_and_stale_price_ca
         create_autospec(exec_mod._verify_thread_matches_automation, return_value=None),
     )
     monkeypatch.setattr(
+        exec_mod,
+        "_handed_thread_holds",
+        create_autospec(exec_mod._handed_thread_holds, return_value=True),
+    )
+    monkeypatch.setattr(
         exec_mod.TurnIdentity,
         "of",
         create_autospec(TurnIdentity.of, return_value=TurnIdentity(sender=OWNER, owner=OWNER, recorded_as=OWNER)),
@@ -5718,6 +5723,7 @@ async def test_r8_rolling_upgrade_snapshot_taken_false_lazily_backfills_on_first
     monkeypatch.setattr(exec_mod, "_credentials", create_autospec(exec_mod._credentials, return_value=(False, False)))
     monkeypatch.setattr(exec_mod, "enforce_credit_limit", create_autospec(exec_mod.enforce_credit_limit, return_value=None))
     monkeypatch.setattr(exec_mod, "_verify_thread_matches_automation", create_autospec(exec_mod._verify_thread_matches_automation, return_value=None))
+    monkeypatch.setattr(exec_mod, "_handed_thread_holds", create_autospec(exec_mod._handed_thread_holds, return_value=True))
     monkeypatch.setattr(
         exec_mod.TurnIdentity,
         "of",

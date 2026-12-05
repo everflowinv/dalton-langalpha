@@ -221,6 +221,7 @@ def _make_ptc_sandbox_stub(servers: list[Any]) -> Any:
     sandbox_stub._deployment_env_vars.side_effect = (
         lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
     )
+    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
     sandbox_stub._builtin_servers.return_value = servers

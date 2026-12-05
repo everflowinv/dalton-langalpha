@@ -10984,9 +10984,9 @@ Asking after the research is doing the research twice.
 | Profile, sector, market cap, consensus estimates, price targets, earnings history | `get_company_overview` |
 | Revenue, EBITDA, margins, EPS, FCF across three years | `get_financial_statements` and `get_growth_metrics` from the fundamentals MCP server |
 | Forward-year revenue and EPS | `yf_analysis` MCP `get_revenue_estimates` and `get_earnings_estimates`, the `+1y` record's `avg`, labelled `E` with `numberofanalysts`; forward EBITDA, margins and FCF have no consensus feed, so those cells carry an evidence gap rather than a derived figure |
-| EV | `get_historical_valuation` (`enterpriseValue`, alongside the DCF fair value) |
-| EV/EBITDA, P/E | `get_financial_ratios` (`evToEBITDA` from `key_metrics`, `priceToEarningsRatio` from `ratios`) |
-| EV/Revenue | computed from `enterpriseValue` and the revenue line, since no tool returns the ratio |
+| EV, EV/EBITDA, P/E | `get_financial_ratios` (`enterpriseValue`, `marketCap`, and `evToEBITDA` from `key_metrics`, `priceToEarningsRatio` from `ratios`) |
+| EV/Revenue | `get_financial_ratios` (`evToSales` from `key_metrics`) |
+| EV and the multiples for a CN A share | `get_financial_ratios` rows with `source` `"tushare"` carry no price-based field, so EV is `model-derived`: the `get_company_overview` market cap, plus debt (`debtToEquityRatio` in `ratios` times the same period's `totalStockholdersEquity` from `get_financial_statements`), minus that balance sheet's `cashAndCashEquivalents`; EV/EBITDA and EV/Revenue divide it by the statements' `ebitda` and `revenue`, and P/E comes from `get_company_overview`. For a bank, insurer or broker, record EV and the EV multiples as not applicable: its deposits and other funding are operating liabilities, not debt |
 | Share count and float | `get_shares_float` (`outstandingShares`, `floatShares`, `freeFloat`) |
 | Insider buying and selling | `get_insider_trades` (transactions plus the buy/sell statistics) |
 | Institutional holdings | `yf_analysis` MCP `get_institutional_holders` (`holder`, `shares`, `value`, `pctheld`), labelled with the record's `date_reported`, which is the filing quarter and not today; empty data reads `not obtained / none returned` unless filing coverage confirms no institutional filings exist |
@@ -11752,7 +11752,7 @@ State the method and the window on the table. A peer whose quarterly detail does
 
 ## Step 4: Pull the data, with an as-of on every row
 
-- fundamentals MCP: `get_financial_statements(symbol, 'all', 'annual', 5)` for the statements, `get_financial_ratios(symbol)` for ratios, `get_growth_metrics(symbol)` for growth, `get_historical_valuation(symbol)` for the enterprise-value history behind the EV multiples (the multiples themselves come from `get_financial_ratios`)
+- fundamentals MCP: `get_financial_statements(symbol, 'all', 'annual', 5)` for the statements, `get_financial_ratios(symbol)` for ratios and the enterprise-value history (`enterpriseValue`, `marketCap`, and the EV multiples `evToEBITDA`, `evToSales` in `key_metrics`), `get_growth_metrics(symbol)` for growth. A CN A share's `get_financial_ratios` rows (`source` `"tushare"`) carry no price-based field: its EV is `model-derived` from the `get_company_overview` market cap, plus debt (`debtToEquityRatio` in `ratios` times the same period's `totalStockholdersEquity`), minus `cashAndCashEquivalents`; its EV multiples divide that EV by the statements' lines, and its EV history is an evidence gap. For a bank, insurer or broker, record EV and the EV multiples as not applicable: its deposits and other funding are operating liabilities, not debt
 - `get_company_overview` for market cap, consensus, price targets and rating distribution
 - `get_sec_filing` where the tool figure and the filing disagree, and the filing settles it
 
@@ -11788,9 +11788,9 @@ Market cap  = price x diluted shares
 Enterprise value = market cap + total debt + preferred + minority interest - cash and equivalents
 ```
 
-Compare the computed market cap and enterprise value against the reference figures from `get_company_overview`. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
+Compare the computed market cap against the reference figure from `get_company_overview`, and compare the computed enterprise value against the same-date `key_metrics.enterpriseValue` from `get_financial_ratios`. When no reference enterprise value is available (for example, when `get_financial_ratios` carries no price-based field or no same-date `key_metrics.enterpriseValue`), record the EV reconciliation as an evidence gap. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
 
-**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent or carry a stated cause.
+**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent, carry a stated cause, are recorded as an evidence gap when no reference EV is available, or are recorded as not applicable for a peer without an EV.
 
 ## Step 6: Choose the metrics
 
@@ -11938,7 +11938,7 @@ Every comps workbook carries a `Checks` sheet. The four-column layout, the verdi
 | Every peer has an as-of | `=COUNTA(<ticker block>)-COUNT(<as-of block>)`; column C tests `=0` | FAIL |
 | No tier 1 row is stale | `=MAX(<today> - <tier 1 as-of block>)`; column C tests against the four-quarter bound | WARN |
 | Market cap reconciles | For each peer, the largest absolute percentage gap between the computed market cap and the reference market cap; column C tests `<0.02` | WARN |
-| Enterprise value reconciles | Same, for enterprise value against its reference; column C tests `<0.02` | WARN |
+| Enterprise value reconciles | Same, for enterprise value against its same-day `key_metrics.enterpriseValue` reference, over the peers that have both an EV and a reference (a peer with no reference is listed as an evidence gap and left out of the gap); column C tests `<0.02` | WARN |
 | Diluted share count exceeds basic | `=MIN(<diluted block> - <basic block>)`; column C tests `>=0` | FAIL |
 | Multiples equal EV or price over the denominator | For each multiple column, the largest absolute difference across the peer block between the multiple cell and enterprise value (or price) divided by its metric | FAIL |
 | Median and mean rows are formulas over the tier 1 block | Median cell minus `=MEDIAN(<tier 1 block>)`, and mean cell minus `=AVERAGE(<tier 1 block>)`, one row each (mark `N/A` when fewer than three tier 1 peers survive and tier 1 summary stats are not computed) | FAIL / N/A |
@@ -12055,7 +12055,7 @@ description: "Dalton 投研方法论总纲：规定覆盖阶段问题、六级�
 - **其余研究与另类数据（`researchdata`）**：`alphaengine`、`transcript`、`tmeet`、`gcal`、`discord-history` 通过 `researchdata.research` 调用；`finance` 支持 `sec`、`estimates`、`cn-hk`，`macro` 支持 `fred`、`treasury`、`market-regime`，`community` 支持 `xueqiu`、`employee`、`last30days`、`x-timeline`。**第一次调用某个 operation（操作）前先查 `catalog(route=...)`，按返回的参数说明填写**；每次返回均带 `normalized_params` 展示实际生效的标准参数；遇到 `ok: false` 必须按 `hint` 处理或如实报告数据源取数失败，与“没有数据”明确区分。
 - **一手 SEC 财报与核验（`dalton_sec`）**：美股使用 `get_company_facts`（提取规范期间与衍生单季值）、`list_filings`（按 accession〔SEC 申报受理号〕列举申报文件并配合脚本核验）。
 - **港股与 A 股公告及数据（`cn-hk`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=..., start=..., end=..., limit=...)` 获取巨潮资讯（cninfo）A 股/港股公告与 PDF 链接（港股传 5 位纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`）；调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=...)` 查询行情、资金流、两融、龙虎榜、股东、分红回购、AH 溢价及财务表初值（平台财务表属二手初值，核心财务数字必须回公告原文核实；回报与估值须核对复权、分红、拆股与交易/报表币种）。
-- **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（统一基准日规则见 `references/model-standards.md` §8）；历史估值倍数使用 `fundamentals.get_historical_valuation` 或 `yf_fundamentals`。
+- **行情与历史估值（默认 `yfinance`）**：股价、复权收益率与相对表现默认使用 `yf_price`（统一基准日规则见 `references/model-standards.md` §8）；历史估值与 EV 倍数使用 `fundamentals.get_financial_ratios`（`key_metrics` 中的 `enterpriseValue`、`marketCap`、`evToEBITDA`、`evToSales`）或 `yf_fundamentals`。A 股（`source` 为 `"tushare"`）缺少价格派生字段，EV 按 `get_company_overview` 市值 + 负债（`ratios` 中的 `debtToEquityRatio` × 同期 `totalStockholdersEquity`）− `cashAndCashEquivalents` 推算并标注 `model-derived`，EV/EBITDA 与 EV/Revenue 以该 EV 分别除以报表 `ebitda` 和 `revenue`，P/E 取 `get_company_overview`；银行、保险、券商的存款与拆借资金属于经营负债，EV 及 EV 倍数记为不适用。
 - **卖方一致预期（`estimates`）**：调用 `researchdata.finance(route="estimates", ticker=T)`，一律标为 `street_estimate`（按实际调用的接口与返回来源写明数据源，例如 `"Yahoo Finance via yfinance"` 或 `"FMP"`，并附 `fetched_at`、期间键与分析师人数）。公开一致预期接口通常不提供历史 as-of，每次取数必须保存快照到工作区 `data/consensus/<YYYY-MM-DD_HHMM>.json`（附 `_meta{route, fetched_at, source}`）；其中的 `implied_model` 是模型推导（税率默认取最近一季），必须标为 `model-derived`。
 - **用户上传的 Excel 打不开**：`openpyxl` 加载报错（例如 definedNames 损坏）时，先运行 `python .agents/skills/dalton-conventions/scripts/xlsx_repair.py <文件.xlsx>`。它只删除导致 openpyxl 无法加载的名字，另存为 `<文件名>.repaired.xlsx`，原文件不动；之后改读修复后的文件。
 - **飞书文档读写（`feishu_*`）**：读——用户给了飞书/Lark 链接或要求读取时用 `feishu_read`。写——**只有用户在本次对话里明确要求写到飞书时**才用 `feishu_create_doc` / `feishu_append`；交付物默认留在工作区（`published/` 等），不要主动写飞书，也不要因为"可能有用"就顺手同步。Chief of Staff 把任务交给分析师时，如果用户要求写到飞书，要在委派说明里写明，分析师照做。工具：`feishu_read` 读文档（docx/wiki 链接或 token，超长会截断并标注），`feishu_list_wiki` 找知识空间或节点，`feishu_create_doc` 用 markdown 新建文档，`feishu_append` 在文末追加。**身份限制**：管理员和内部成员可读可写；外部成员只能读，且仅限管理员在设置里开放的知识空间（工具会按调用者身份自动放行或拒绝——返回"外部成员只能读取飞书文档"或"知识空间未开放"时，向用户如实转述，不要尝试绕过）。新建文档只做新建与追加，不覆盖、不删除、不改权限。
@@ -20847,7 +20847,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - **时间跨度**：覆盖过去 3 个完整年度至今（上市不足 3 年则取上市以来全部历史）。
 - **核心序列**：
   - **收益率与相对表现**：使用复权股价序列（默认 `yfinance` 的 `yf_price.get_stock_history`，统一基准日）；
-  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时不含分红复权的股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**（单点取当时拆股口径，§2 跨期分解起止两端统一换到同一拆股基准），严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_historical_valuation` 与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，不直接返回历史 NTM 远期倍数序列，NTM 远期序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
+  - **历史时点远期估值倍数序列**：按行业特性选主倍数（盈利稳定/成长股用 **NTM P/E**，高增长未稳态盈利股用 **NTM EV/Sales**，重资产/周期股用 **NTM EV/EBITDA**）；历史时点 P/E 必须用**当时不含分红复权的股价**除以**同口径（同拆股基准）的当时远期 12 个月（NTM）一致预期**（单点取当时拆股口径，§2 跨期分解起止两端统一换到同一拆股基准），严禁拿含分红复权的股价直接除以历史 EPS。`fundamentals.get_financial_ratios`（`key_metrics` 中的 `enterpriseValue`、`marketCap`、`evToEBITDA`、`evToSales`；A 股 `source` 为 `"tushare"` 时缺历史 EV 序列，当期 EV 由概览市值 + 负债〔`debtToEquityRatio` × 同期 `totalStockholdersEquity`〕− `cashAndCashEquivalents` 推算并标 `model-derived`，银行、保险、券商记为不适用）与 `yf_fundamentals.compare_valuations` 仅提供历史报告期/当前估值参考，历史 NTM 远期倍数序列须用各历史时点股价与下方取得的历史 NTM 一致预期自行计算；
   - 远期 12 个月（NTM）EPS（或核心盈利指标）一致预期路径。
 - **历史一致预期缺失时的近似规则**：
   - 首先检查工作区 `data/consensus/` 是否有历史一致预期快照；
