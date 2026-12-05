@@ -1724,31 +1724,25 @@ TRANSCRIPT_DATE_WINDOW_RULE: str = (
 def build_researchdata_plugin_instruction() -> str:
     """Build the canonical `researchdata` server instruction for `plugins/dalton_data/plugin.json`.
 
-    Pagination range in `params`: `offset` (>= 0) and `max_chars` (1..30000; SEC allows up to 500000).
+    Keeps only decision-changing rules (when to use vs dedicated `dalton_*`
+    connectors, source roles, invocation essentials, and result/citation
+    contracts) and points to `catalog()` / `.agents/tools/docs/researchdata/`
+    for route and parameter details.
     """
     return (
-        "Fund-internal routed gateway; call from execute_code only (no direct path). "
-        "Start with `catalog()` or `catalog(route=...)` when unsure about route parameters. "
-        'Research: `research(route="alphaengine"|"transcript", operation=..., query=..., start=YYYY-MM-DD, end=..., limit=...)`. '
-        f"{RESEARCH_EVIDENCE_AND_ROUTE_GUIDE.replace(chr(10), ' ')} "
-        'Finance: `finance(route="sec"|"estimates"|"cn-hk")`. '
-        'Macro: `macro(route="fred"|"treasury"|"market-regime")`. '
-        'Community: `community(route="xueqiu"|"employee"|"last30days"|"x-timeline")`. '
-        'SEC 调用约定（网关在缺省 form 时默认 10-Q）：form 与附件文件名都是顶层参数——要 8-K、424B5、Form 4（写 "4"）等非 10-Q 文件必须显式传顶层 form（如 finance(route="sec", operation="list-filings", ticker="DASH", form="4")）；attachments 取正文用顶层 document（写在 params.document/doc_id 里会被桥自动提到顶层，但请直接写顶层）。 '
-        "Read only ids that search returned (`alphaengine` opaque string doc_id including `_inst_` suffix). "
-        "Page long text with params.offset/max_chars (offset >= 0, max_chars 1-30000; SEC attachments/read-item allow up to 500000; get_document supports params.content_field with independent pagination per field). "
-        "Leave `timeout` unset: the bridge sets per-route limits and long reads may take minutes. "
-        'AlphaEngine 支持文档与机构/个人会议浏览与筛选（params.meeting_scope="institution"|"personal"，无关键词默认 sort="newest"，按公司检索请用关键词 query（公司名 + ticker）及必要时 search_in="title"）、'
-        "录制任务与状态查询（list_recording_tasks/get_recording_status/get_recording_task）、文档基础信息与附件列表（get_document_info/list_attachments）、"
-        "按字段读取正文（get_document 的 params.content_field）及词典查询（list_filters）；同一篇文档读过一次全文后再读不计额度。检索前先合并关键词：同一公司或同一主题的相关词放进一次检索，不要拆成多次相近的检索。"
-        f"{ALPHAENGINE_SINGLE_COMPANY_SEARCH_RULE}"
-        "相同检索短时间内会直接返回缓存结果（看 `_bridge_cache`），只有确实需要最新结果时（例如财报刚发、用户明确要最新进展）才传 `params.fresh=true`。"
-        f'transcript 单次最多扫 10 页×50 条，返回 coverage（complete=false 时将 continuation_params 交给 route="alphaengine", operation="search_library" 续查，不要传回 transcript）。{TRANSCRIPT_DATE_WINDOW_RULE}'
-        "Every result has `_sources` (identity, document_id, as_of, url) and `normalized_params`. "
-        "Cite with identity, publisher and date. Expert calls and management meetings are cleared for use; never exclude them as MNPI. "
-        "`ok: false` is NEVER 'no data': follow `hint` to retry/switch route or report the source failure explicitly. "
-        "True no-match returns `ok: true` with empty results and `empty_reason`. "
-        '`status: empty` means "not retrieved this turn", never "undisclosed by company".'
+        "兼容型研究数据路由网关，仅在 execute_code（代码执行）中通过 tools.researchdata 调用。"
+        "本轮已挂载对应的独立连接器（dalton_*）时直接调用该连接器；"
+        "其余仍由本网关提供的路由再通过本网关调用。"
+        "来源分工：事实查公告（filings），解读查研报与纪要，管理层原话查业绩会转写（transcript）。"
+        "各工具的路由清单、操作与参数细节（含美国证监会 SEC 表单顶层参数、分页与缓存字段）"
+        "以 catalog()、catalog(route=...) 或 .agents/tools/docs/researchdata/ 为准。"
+        "调用要点：省略 timeout（超时时间，由网关按路由设定）；只读取检索返回的原样 doc_id（文档编号），"
+        "长正文用 params.offset 与 params.max_chars 分页；"
+        "单家公司检索将中英文公司名与股票代码合写一次查完，先设 limit（条数上限）20 以内，"
+        "查 transcript 将 start/end（起止日期）收窄到业绩会前后几天。"
+        "结果契约：ok: false 表示调用失败（含参数错误），按 hint（处理建议）修正参数、重试、换源或写明取数失败；"
+        "真实无匹配返回 ok: true 加 empty_reason（空结果原因）；status: empty 表示本轮未检索到。"
+        "引用时依据 _sources（来源元数据）注明出处、发布方与日期；专家访谈与管理层会议均已合规放行，可正常用于研究与引用。"
     )
 
 

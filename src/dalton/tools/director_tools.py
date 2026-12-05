@@ -384,8 +384,22 @@ def _build_system_jobs_description(
     *,
     data_jobs_enabled: bool,
     ops_jobs_enabled: bool,
+    channel_gateway_enabled: bool = True,
+    role: str = "chief_of_staff",
 ) -> str:
-    """Build capability-gated docstring for ``dalton_system_jobs``."""
+    """Build role- and capability-gated docstring for ``dalton_system_jobs``."""
+    if role != "chief_of_staff":
+        return (
+            "Inspect, toggle, or immediately trigger tracking jobs for the current workspace.\n\n"
+            'When `action="run_now"` succeeds, always inform the user that the job runs asynchronously '
+            "in the background and state where to check the result (`where_to_check`).\n\n"
+            "Args:\n"
+            '    action: `"list"` / `"status"`, `"enable"`, `"disable"`, or `"run_now"`.\n'
+            '    key: Optional workspace job key (e.g. `"company:NVDA"`); defaults to the current workspace.\n\n'
+            "Returns:\n"
+            "    JSON object with job status (`on` | `off` | `partial` | `unknown`) or async `run_now` dispatch details (`async`, `where_to_check`, `message`)."
+        )
+
     scope_parts = ["company", "Home"]
     if data_jobs_enabled:
         scope_parts.append("data")
@@ -401,14 +415,20 @@ def _build_system_jobs_description(
         if data_jobs_enabled
         else "Inspect, toggle, or immediately trigger"
     )
+    home_tasks_str = (
+        "`dalton-earnings-calendar`, `dalton-director-daily`, "
+        "`dalton-director-weekly`, `dalton-data-health`"
+    )
+
     data_use_line = (
         "\nmanage company-wide data tasks (`data:<job_key>`),"
         if data_jobs_enabled
         else ""
     )
+    notify_clause = " and `notify_routes`" if channel_gateway_enabled else ""
     data_detail_block = (
         "\nFor `data:<job_key>` (Chief of Staff + internal/admin only),\n"
-        "`update`/`enable`/`disable` also support modifying schedule (`cron_expr`, `timezone`) and `notify_routes`, and `rollback` restores the previous version."
+        f"`update`/`enable`/`disable` also support modifying schedule (`cron_expr`, `timezone`){notify_clause}, and `rollback` restores the previous version."
         if data_jobs_enabled
         else ""
     )
@@ -424,19 +444,25 @@ def _build_system_jobs_description(
     if ops_jobs_enabled:
         key_examples.append('`"ops-db-backup"`')
     key_examples_str = ", ".join(key_examples)
-    data_args_block = (
-        "\n    cron_expr: Optional 5-field cron expression when updating a `data:<job_key>` task."
-        "\n    timezone: Optional IANA timezone name (e.g. `\"Asia/Shanghai\"`, `\"America/New_York\"`) when updating a `data:<job_key>` task."
-        "\n    notify_routes: Optional list of notification target strings when updating a `data:<job_key>` task."
-        if data_jobs_enabled
-        else ""
-    )
+    data_args_lines: list[str] = []
+    if data_jobs_enabled:
+        data_args_lines.extend(
+            [
+                "\n    cron_expr: Optional 5-field cron expression when updating a `data:<job_key>` task.",
+                '\n    timezone: Optional IANA timezone name (e.g. `"America/New_York"`, `"UTC"`) when updating a `data:<job_key>` task.',
+            ]
+        )
+        if channel_gateway_enabled:
+            data_args_lines.append(
+                "\n    notify_routes: Optional list of notification target strings when updating a `data:<job_key>` task."
+            )
+    data_args_block = "".join(data_args_lines)
     version_clause = " config version details," if data_jobs_enabled else ""
 
     return (
         f"{verbs} Dalton system jobs across {scopes_str}.\n\n"
         "Use when the user asks to view all scheduled jobs, enable/disable global Home tasks\n"
-        "(`dalton-earnings-calendar`, `dalton-director-daily`, `dalton-director-weekly`, `dalton-data-health`),\n"
+        f"({home_tasks_str}),\n"
         f"manage company auto-tracking (`company:<TICKER>`),{data_use_line}\n"
         'or read/update the unattended cash fallback daily cap (`action="get_cash_fallback_cap"` / `action="set_cash_fallback_cap"`,\n'
         f'`scope="personal" | "company"`, `cap_usd >= 0`, Chief of Staff only; company scope requires admin).{data_detail_block}\n'
@@ -2686,6 +2712,8 @@ def build_director_tools(
     _dalton_system_jobs_impl.__doc__ = _build_system_jobs_description(
         data_jobs_enabled=has_capability(CapabilityId.DATA_JOBS),
         ops_jobs_enabled=is_ops_jobs_enabled(),
+        channel_gateway_enabled=has_capability(CapabilityId.CHANNEL_GATEWAY),
+        role=role,
     )
     dalton_system_jobs = tool("dalton_system_jobs")(_dalton_system_jobs_impl)
 
