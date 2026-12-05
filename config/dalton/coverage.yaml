@@ -359,7 +359,7 @@ companies:
     name: SPCX
     status: planned
   coverage_stage: none
-  note: 非上市或特殊标的，数据可得性有限；没有 filing 和行情时按'本轮未取得'处理
+  note: SpaceX，已上市（代码 SPCX）。
 - ticker: META
   name: Meta Platforms
   tier: core
