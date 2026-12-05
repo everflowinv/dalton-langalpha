@@ -877,13 +877,13 @@ async def test_egress_saved_team_class_overrides_operator_allowlist_and_reuses_p
 
 
 @pytest.mark.asyncio
-async def test_supabase_invite_summary_omits_tier_while_local_includes_tier(monkeypatch):
-    """Item 11: Everflow Supabase invite summaries preserve exact response shape without `tier`."""
+async def test_supabase_and_local_invite_summaries_both_include_tier(monkeypatch):
+    """Lane 198 Step 3: Both Supabase and local invite summaries include `tier`."""
     from src.dalton import invites as invites_mod
 
     row = {
         "invite_id": "inv-1",
-        "tier": "external",
+        "tier": "internal",
         "created_at": datetime.now(timezone.utc),
         "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
         "used_at": None,
@@ -894,11 +894,11 @@ async def test_supabase_invite_summary_omits_tier_while_local_includes_tier(monk
     monkeypatch.setenv("HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     supa_summary = invites_mod._format_invite_summary(row)
-    assert "tier" not in supa_summary
+    assert supa_summary["tier"] == "internal"
 
     monkeypatch.setenv("DALTON_AUTH_MODE", "local")
     local_summary = invites_mod._format_invite_summary(row)
-    assert local_summary["tier"] == "external"
+    assert local_summary["tier"] == "internal"
 
 
 @pytest.mark.asyncio

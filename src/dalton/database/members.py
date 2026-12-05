@@ -21,6 +21,126 @@ def _normalize_row(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def _iso_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _format_member_role_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    uid = str(row.get("user_id") or "").strip()
+    raw_name = row.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    raw_email = row.get("email")
+    email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+    raw_tier = str(row.get("tier") or "external").strip().lower()
+    tier = raw_tier if raw_tier in ("admin", "internal", "external") else "external"
+    raw_granted_by = row.get("granted_by")
+    granted_by = (
+        raw_granted_by.strip()
+        if isinstance(raw_granted_by, str) and raw_granted_by.strip()
+        else None
+    )
+    return {
+        "user_id": uid,
+        "name": name,
+        "email": email,
+        "display_name": name or email or uid,
+        "tier": tier,
+        "granted_by": granted_by,
+        "updated_at": _iso_or_none(row.get("updated_at")),
+        "is_credential_holder": bool(row.get("is_credential_holder")),
+    }
+
+
+async def list_members_with_roles(*, conn: Any = None) -> list[dict[str, Any]]:
+    """Return all team members in ``dalton_user_roles`` joined with ``users`` and credential holder status."""
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+
+    sql = """
+        SELECT
+            r.user_id,
+            u.name,
+            u.email,
+            r.tier,
+            r.granted_by,
+            r.updated_at,
+            (h.holder_user_id IS NOT NULL AND h.holder_user_id = r.user_id) AS is_credential_holder
+        FROM dalton_user_roles r
+        JOIN users u ON u.user_id = r.user_id
+        LEFT JOIN dalton_credential_holder h ON h.singleton_id = 1
+        WHERE r.user_id <> %s
+        ORDER BY
+            CASE r.tier
+                WHEN 'admin' THEN 0
+                WHEN 'internal' THEN 1
+                ELSE 2
+            END ASC,
+            LOWER(COALESCE(NULLIF(BTRIM(u.name), ''), NULLIF(BTRIM(u.email), ''), r.user_id)) ASC,
+            r.user_id ASC
+    """
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql, (COMPANY_SYSTEM_USER_ID,))
+            rows = await cur.fetchall()
+            return [_format_member_role_row(r) for r in rows if isinstance(r, Mapping)]
+
+
+async def get_member_with_role(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Return one member row from ``dalton_user_roles`` joined with ``users`` and holder status."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return None
+    sql = """
+        SELECT
+            r.user_id,
+            u.name,
+            u.email,
+            r.tier,
+            r.granted_by,
+            r.updated_at,
+            (h.holder_user_id IS NOT NULL AND h.holder_user_id = r.user_id) AS is_credential_holder
+        FROM dalton_user_roles r
+        JOIN users u ON u.user_id = r.user_id
+        LEFT JOIN dalton_credential_holder h ON h.singleton_id = 1
+        WHERE r.user_id = %s
+        LIMIT 1
+    """
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql, (uid,))
+            row = await cur.fetchone()
+            return _format_member_role_row(row) if isinstance(row, Mapping) else None
+
+
+async def disable_user_cos_sharing(
+    user_id: str,
+    *,
+    conn: Any,
+) -> None:
+    """Set ``dalton_user_sharing.cos_rw_enabled = FALSE`` inside an existing transaction."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            INSERT INTO dalton_user_sharing (user_id, cos_rw_enabled, updated_at)
+            VALUES (%s, FALSE, NOW())
+            ON CONFLICT (user_id) DO UPDATE
+            SET cos_rw_enabled = FALSE,
+                updated_at = NOW()
+            """,
+            (uid,),
+        )
+
+
 async def list_member_emails(*, conn: Any = None) -> set[str]:
     """Return all lowercase member emails stored in ``dalton_members``."""
     async with get_db_connection(conn) as c:

@@ -161,6 +161,7 @@ async def test_invite_create_list_revoke_fragment_url_and_no_token_in_route_path
         token_sha256: str,
         created_by_user_id: str,
         expires_at: datetime,
+        tier: str | None = None,
         conn: Any = None,
     ) -> dict[str, Any]:
         row = {
@@ -169,6 +170,7 @@ async def test_invite_create_list_revoke_fragment_url_and_no_token_in_route_path
             "created_by_user_id": created_by_user_id,
             "created_at": now,
             "expires_at": expires_at,
+            "tier": tier or "external",
             "redeeming_username": None,
             "redeeming_at": None,
             "used_at": None,
@@ -1921,13 +1923,18 @@ async def test_p2_internal_employee_active_invite_cap_20_locking_and_concurrency
                 last_result = {"active_count": active}
             elif normalized.startswith("INSERT INTO dalton_invites"):
                 call_sequence.append("insert")
-                inv_id, tok_hash, uid, exp = params
+                if len(params) == 5:
+                    inv_id, tok_hash, uid, exp, inv_tier = params
+                else:
+                    inv_id, tok_hash, uid, exp = params
+                    inv_tier = "external"
                 new_row = {
                     "invite_id": inv_id,
                     "token_sha256": tok_hash,
                     "created_by_user_id": uid,
                     "created_at": now,
                     "expires_at": exp,
+                    "tier": inv_tier,
                     "redeeming_username": None,
                     "redeeming_at": None,
                     "used_at": None,

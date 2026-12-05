@@ -430,10 +430,11 @@ def test_dalton_data_plugin_json_excludes_migrated_6_routes() -> None:
     instruction = str(rd.get("instruction") or "")
     description = str(rd.get("description") or "")
 
-    # Must keep unmigrated routes
-    assert "alphaengine" in instruction
+    # Directs callers to dedicated `dalton_*` connectors when mounted and defers
+    # route lists to `catalog()` rather than hardcoding routes already split in Batch 4.
+    assert "dalton_*" in instruction
+    assert "catalog()" in instruction
     assert "transcript" in instruction
-    assert "cn-hk" in instruction
 
     # Must NOT direct the model to call any of the 6 migrated routes via researchdata
     forbidden_patterns = (

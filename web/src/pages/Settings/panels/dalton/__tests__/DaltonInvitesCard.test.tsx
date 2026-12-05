@@ -16,7 +16,7 @@ const h = vi.hoisted(() => ({
   isConfirming: false,
   revalidate: vi.fn(async () => undefined),
   fetchInvites: vi.fn<() => Promise<DaltonInviteListResponse>>(),
-  createInvite: vi.fn<() => Promise<DaltonInviteCreateResponse>>(),
+  createInvite: vi.fn<(tier?: string) => Promise<DaltonInviteCreateResponse>>(),
   revokeInvite: vi.fn<(inviteId: string) => Promise<DaltonInviteItem>>(),
   copyText: vi.fn<(text: string) => Promise<void>>(),
 }));
@@ -93,7 +93,7 @@ vi.mock('@/lib/clipboard', () => ({
 
 vi.mock('@/pages/Settings/utils/daltonApi', () => ({
   fetchDaltonInvites: () => h.fetchInvites(),
-  createDaltonInvite: () => h.createInvite(),
+  createDaltonInvite: (tier?: string) => h.createInvite(tier),
   revokeDaltonInvite: (id: string) => h.revokeInvite(id),
 }));
 
@@ -299,5 +299,35 @@ describe('DaltonInvitesCard', () => {
     fireEvent.click(generateBtn);
     expect(await screen.findByText('外部成员无权生成邀请')).toBeInTheDocument();
     expect(h.revalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows three-tier selector to admins in supabase mode and hides it for internal members', async () => {
+    h.fetchInvites.mockResolvedValue({ invites: [], active_count: 0, max_active: 20 });
+    h.createInvite.mockResolvedValueOnce({
+      invite_id: 'inv-int',
+      status: 'pending',
+      tier: 'internal',
+      created_at: '2026-12-05T00:00:00Z',
+      expires_at: '2026-12-12T00:00:00Z',
+      token: 'tok-int',
+      url: 'https://dalton.test/invite#tok-int',
+    });
+
+    const { unmount } = renderCard();
+    const tierSelect = (await screen.findByTestId(
+      'dalton-invites-tier-select',
+    )) as HTMLSelectElement;
+    fireEvent.change(tierSelect, { target: { value: 'internal' } });
+    fireEvent.click(screen.getByTestId('dalton-invites-generate'));
+
+    await waitFor(() => {
+      expect(h.createInvite).toHaveBeenCalledWith('internal');
+    });
+    unmount();
+
+    h.callerTier = 'internal';
+    renderCard();
+    await screen.findByTestId('dalton-invites-generate');
+    expect(screen.queryByTestId('dalton-invites-tier-select')).not.toBeInTheDocument();
   });
 });

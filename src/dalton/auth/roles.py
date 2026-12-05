@@ -273,6 +273,7 @@ async def set_user_role(
 
     async def _run(db_conn: Any) -> dict[str, Any]:
         async with db_conn.cursor(row_factory=dict_row) as cur:
+            previous_tier: RoleTier | None = None
             if norm_tier != "admin":
                 # Lock all current admin rows and target row in deterministic C-collation
                 # ascending order to remain deadlock-free with monitor FOR SHARE locks.
@@ -287,6 +288,12 @@ async def set_user_role(
                     for r in admin_rows
                     if str(r.get("tier") or "").strip().lower() == "admin"
                 }
+                for r in admin_rows:
+                    if str(r.get("user_id") or "").strip() == uid:
+                        raw_prev = str(r.get("tier") or "").strip().lower()
+                        if raw_prev in VALID_ROLE_TIERS:
+                            previous_tier = raw_prev  # type: ignore[assignment]
+                        break
                 if uid in admin_ids and len(admin_ids) <= 1:
                     raise LastAdminProtectedError()
                 await cur.execute(
@@ -296,6 +303,16 @@ async def set_user_role(
                 holder_row = await cur.fetchone()
                 if holder_row and str(holder_row.get("holder_user_id") or "").strip() == uid:
                     raise CredentialHolderProtectedError()
+            else:
+                await cur.execute(
+                    "SELECT tier FROM dalton_user_roles WHERE user_id = %s FOR UPDATE",
+                    (uid,),
+                )
+                prev_row = await cur.fetchone()
+                if isinstance(prev_row, Mapping):
+                    raw_prev = str(prev_row.get("tier") or "").strip().lower()
+                    if raw_prev in VALID_ROLE_TIERS:
+                        previous_tier = raw_prev  # type: ignore[assignment]
 
             await cur.execute(
                 """
@@ -310,7 +327,13 @@ async def set_user_role(
                 (uid, norm_tier, granted_by),
             )
             row = await cur.fetchone()
-            return dict(row) if row else {"user_id": uid, "tier": norm_tier, "granted_by": granted_by}
+            result_row = (
+                dict(row)
+                if row
+                else {"user_id": uid, "tier": norm_tier, "granted_by": granted_by}
+            )
+            result_row["previous_tier"] = previous_tier
+            return result_row
 
     if conn is not None:
         result = await _run(conn)

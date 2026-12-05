@@ -3674,11 +3674,49 @@ async def test_legacy_rollback_uses_live_pm_routes_not_historical_snapshot_for_w
     ] == ["feishu:user:ou_admin1", old_pm_wx]
 
 
+def test_director_system_jobs_description_capability_and_role_gating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`dalton_system_jobs` description gates data/ops/notify_routes on capabilities and scopes analyst wording."""
+    from src.dalton.tools.director_tools import build_director_tools
 
+    # 1. Everflow defaults (DATA_JOBS + CHANNEL_GATEWAY on): CoS sees data/ops/notify_routes/data-health
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("DALTON_CAP_DATA_JOBS", raising=False)
+    monkeypatch.delenv("DALTON_CAP_CHANNEL_GATEWAY", raising=False)
+    cos_ef = {t.name: t for t in build_director_tools(role="chief_of_staff")}["dalton_system_jobs"].description or ""
+    assert "data:<job_key>" in cos_ef
+    assert "ops-*" in cos_ef
+    assert "notify_routes" in cos_ef
+    assert "dalton-data-health" in cos_ef
+    assert "Asia/Shanghai" not in cos_ef
 
+    # 2. DATA_JOBS on + CHANNEL_GATEWAY off: data tasks stay, notify_routes omitted
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "false")
+    cos_no_ch = {t.name: t for t in build_director_tools(role="chief_of_staff")}["dalton_system_jobs"].description or ""
+    assert "data:<job_key>" in cos_no_ch
+    assert "notify_routes" not in cos_no_ch
 
+    # 3. Core defaults (DATA_JOBS + CHANNEL_GATEWAY off): data/ops/notify_routes omitted; dalton-data-health remains a Home job
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.delenv("DALTON_CAP_DATA_JOBS", raising=False)
+    monkeypatch.delenv("DALTON_CAP_CHANNEL_GATEWAY", raising=False)
+    cos_core = {t.name: t for t in build_director_tools(role="chief_of_staff")}["dalton_system_jobs"].description or ""
+    assert "data:<job_key>" not in cos_core
+    assert "ops-*" not in cos_core
+    assert "ops-db-backup" not in cos_core
+    assert "notify_routes" not in cos_core
+    assert "dalton-data-health" in cos_core
+    assert "dalton-earnings-calendar" in cos_core
 
-
-
-
+    # 4. Analyst role (even in Everflow) never receives Home/data/ops/cash-fallback descriptions
+    monkeypatch.setenv("APP_ENV", "dalton")
+    analyst_desc = {t.name: t for t in build_director_tools(role="analyst")}["dalton_system_jobs"].description or ""
+    assert "company:NVDA" in analyst_desc
+    assert "data:<job_key>" not in analyst_desc
+    assert "ops-*" not in analyst_desc
+    assert "notify_routes" not in analyst_desc
+    assert "dalton-data-health" not in analyst_desc
+    assert "get_cash_fallback_cap" not in analyst_desc
 

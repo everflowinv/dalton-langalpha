@@ -6,7 +6,7 @@ import { apiErrorDetail, formatApiErrorDetail, isForbiddenError } from '@/api/er
 import { Button } from '@/components/ui/button';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useLocale } from '@/hooks/useLocale';
-import { isDaltonAuth, isDaltonLocalAuth } from '@/config/daltonAuth';
+import { isDaltonAuth } from '@/config/daltonAuth';
 import { copyText } from '@/lib/clipboard';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
@@ -63,7 +63,7 @@ export function DaltonInvitesCard({
   const identity = useCallerIdentity();
   const queryClient = useQueryClient();
   const effectiveTier = ctx?.callerTier ?? (identity.status === 'ready' ? identity.tier : null);
-  const canPickTier = isDaltonLocalAuth && effectiveTier === 'admin';
+  const canPickTier = effectiveTier === 'admin';
   const [selectedTier, setSelectedTier] = useState<DaltonInviteTier>('external');
 
   const [createdUrl, setCreatedUrl] = useState<{ url: string; expiresAt: string | null } | null>(
@@ -307,7 +307,7 @@ export function DaltonInvitesCard({
                 title={
                   <span className="inline-flex flex-wrap items-center gap-2 min-w-0">
                     <span className="font-mono text-xs max-md:break-all">{item.invite_id.slice(0, 12)}</span>
-                    {isDaltonLocalAuth && tierLabel(item.tier) && (
+                    {tierLabel(item.tier) && (
                       <DaltonStatusBadge tone="neutral" label={tierLabel(item.tier)!} />
                     )}
                   </span>
