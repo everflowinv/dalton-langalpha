@@ -127,13 +127,13 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {})
     dc_snapshot.set_active_snapshot(
-        dc_snapshot.build_snapshot(4, {"SEC_USER_AGENT": "UnifiedCo sec@unified.example"})
+        dc_snapshot.build_snapshot(4, {"SEC_USER_AGENT": "UnifiedCo sec@unified-research.dev"})
     )
 
     assert "EDGAR_IDENTITY" not in sec_identity.os.environ
     synced = sec_identity.ensure_edgar_identity_env()
-    assert synced == "UnifiedCo sec@unified.example"
-    assert sec_identity.os.environ["EDGAR_IDENTITY"] == "UnifiedCo sec@unified.example"
+    assert synced == "UnifiedCo sec@unified-research.dev"
+    assert sec_identity.os.environ["EDGAR_IDENTITY"] == "UnifiedCo sec@unified-research.dev"
 
     # sec_proxy sends unified SEC User-Agent header on outbound SEC requests
     import asyncio
@@ -167,12 +167,12 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
             url="https://www.sec.gov/Archives/edgar/data/320193/index.htm",
         )
     )
-    assert proxy_headers == ["UnifiedCo sec@unified.example"]
+    assert proxy_headers == ["UnifiedCo sec@unified-research.dev"]
 
     # task_config unifies all 4 container SEC env vars
     forwarded = task_config.collect_container_data_task_env()
     for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
-        assert forwarded[key] == "UnifiedCo sec@unified.example"
+        assert forwarded[key] == "UnifiedCo sec@unified-research.dev"
 
     # sec_probe reads unified identity when building SEC HTTP request headers
     captured: list[str] = []
@@ -210,7 +210,7 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     sec_probe._SEC_TICKERS_CACHE.pop("ZZTEST", None)
     cik = asyncio.run(sec_probe.resolve_company_cik("ZZTEST"))
     assert cik == "0000320193"
-    assert captured == ["UnifiedCo sec@unified.example"]
+    assert captured == ["UnifiedCo sec@unified-research.dev"]
 
 
 def test_dalton_sec_mcp_json_passes_both_sec_user_agent_and_edgar_identity() -> None:

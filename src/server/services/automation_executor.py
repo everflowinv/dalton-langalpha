@@ -632,8 +632,13 @@ class AutomationExecutor:
         self, automation: Dict[str, Any], place: _Place, workspace_id: str
     ) -> str:
         """The pinned thread ``place`` continues, else a new titled one, which
-<<<<<<< HEAD
-        'continue' pins in place of any pin the run left behind."""
+        'continue' pins in place of the pin ``place`` read. A firing that
+        overlaps another doing the same takes the thread the other pinned, so
+        the two never run side by side on threads of their own; one that finds
+        the automation moved since it resolved ``place`` pins nothing and runs
+        on its own thread there. A pin published before its row is made reads
+        to the next firing as a thread whose first turn has not run, which it
+        continues."""
         # DALTON-HOOK(coverage-units): verify web write access or ownership before pre-creating thread
         if workspace_id and str((place.workspace or {}).get("workspace_id") or "") != str(workspace_id):
             raise ValueError(
@@ -644,31 +649,10 @@ class AutomationExecutor:
             automation,
             str(workspace_id or (place.workspace or {}).get("workspace_id") or ""),
         )
-=======
-        'continue' pins in place of the pin ``place`` read. A firing that
-        overlaps another doing the same takes the thread the other pinned, so
-        the two never run side by side on threads of their own; one that finds
-        the automation moved since it resolved ``place`` pins nothing and runs
-        on its own thread there. A pin published before its row is made reads
-        to the next firing as a thread whose first turn has not run, which it
-        continues."""
->>>>>>> upstream/main
         if place.thread_id is not None:
             return place.thread_id
         thread_id = str(uuid4())
         if automation.get("thread_strategy") == "continue":
-<<<<<<< HEAD
-            # DALTON-HOOK(company-automations): runtime thread write-back does not bump config_version or append history
-            from src.dalton.services.company_automations import (
-                automation_history_context,
-            )
-
-            with automation_history_context(record_history=False):
-                await auto_db.update_automation(
-                    str(automation["automation_id"]), automation["user_id"],
-                    conversation_thread_id=thread_id,
-                )
-=======
             pinned = await auto_db.replace_automation_thread(
                 str(automation["automation_id"]), automation["user_id"],
                 workspace_id=str(place.workspace["workspace_id"]),
@@ -676,7 +660,6 @@ class AutomationExecutor:
             )
             if pinned is not None and pinned != thread_id:
                 return pinned
->>>>>>> upstream/main
         await self._precreate_titled_thread(automation, thread_id, workspace_id)
         return thread_id
 
@@ -1532,22 +1515,8 @@ class AutomationExecutor:
             # ─── Resolve workspace + thread ───────────────────────
             route = await route.bind(user_id, place.workspace)
             firing.route = route
-<<<<<<< HEAD
             firing.workspace_owner_id = (
                 str((place.workspace or {}).get("user_id") or "").strip() or None
-=======
-            if handed_thread and not await _handed_thread_holds(
-                firing.automation, str(handed_thread), place
-            ):
-                handed_thread = None
-                # The placement may name the same thread, read before it
-                # was deleted.
-                place = await _turn_place(firing.automation)
-            firing.thread_id = (
-                str(handed_thread)
-                if handed_thread
-                else await self._resolve_thread(firing.automation, place, firing.workspace_id)
->>>>>>> upstream/main
             )
             if handed_thread:
                 # DALTON-HOOK(coverage-units): re-verify handed thread matches automation workspace and owner
@@ -1556,11 +1525,21 @@ class AutomationExecutor:
                     firing.automation,
                     expected_workspace_id=firing.workspace_id,
                 )
-                firing.thread_id = str(handed_thread)
-            else:
-                firing.thread_id = await self._resolve_thread(
-                    firing.automation, place, firing.workspace_id
-                )
+                if not await _handed_thread_holds(
+                    firing.automation, str(handed_thread), place
+                ):
+                    handed_thread = None
+                    # The placement may name the same thread, read before it
+                    # was deleted.
+                    place = await _turn_place(firing.automation)
+                    firing.workspace_owner_id = (
+                        str((place.workspace or {}).get("user_id") or "").strip() or None
+                    )
+            firing.thread_id = (
+                str(handed_thread)
+                if handed_thread
+                else await self._resolve_thread(firing.automation, place, firing.workspace_id)
+            )
             # The thread exists from here on, so record it on the run now: a
             # live run can then be opened and watched while it streams, not
             # only once it settles.

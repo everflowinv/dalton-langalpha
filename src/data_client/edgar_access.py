@@ -19,31 +19,6 @@ _EMAIL_DOMAIN = re.compile(r"@([A-Za-z0-9.-]+)")
 _warned = False
 
 
-<<<<<<< HEAD
-def _clean_env_identity(value: str | None) -> str:
-    # DALTON-HOOK(standalone-core): pure-stdlib helper so sandbox MCP servers never import src.dalton
-    # and treat unexpanded "${...}" placeholders from mcp.json as unset.
-    cleaned = (value or "").strip()
-    if not cleaned or (cleaned.startswith("${") and cleaned.endswith("}")):
-        return ""
-    return cleaned
-
-
-def edgar_identity() -> str:
-    """EDGAR_IDENTITY, the name and email SEC asks every client to send. Unset or empty, it is set to the
-    open-source default with a warning, so edgartools and every direct request send the same one."""
-    # DALTON-HOOK(standalone-core): honor SEC_USER_AGENT before EDGAR_IDENTITY (pure stdlib)
-    identity = _clean_env_identity(os.environ.get("SEC_USER_AGENT")) or _clean_env_identity(
-        os.environ.get("EDGAR_IDENTITY")
-    )
-    if not identity:
-        logger.warning("EDGAR_IDENTITY is not set: SEC asks every client to name itself with a name and an email "
-                       "(\"Jane Doe jane@example.com\"), and may block requests without one")
-        identity = os.environ["EDGAR_IDENTITY"] = DEFAULT_IDENTITY
-    elif os.environ.get("EDGAR_IDENTITY") != identity:
-        os.environ["EDGAR_IDENTITY"] = identity
-    return identity
-=======
 def _placeholder(identity: str) -> bool:
     """Whether an email in *identity* is at a reserved domain: a reserved top-level domain, or an example domain or
     a subdomain of one."""
@@ -60,6 +35,9 @@ def usable_edgar_identity(value: str | None) -> str | None:
     """*value* stripped when it can name a client to EDGAR: set, ASCII and printable (an HTTP header carries it),
     with no email at a reserved domain; None otherwise."""
     identity = (value or "").strip()
+    # DALTON-HOOK(standalone-core): treat unexpanded "${...}" placeholders from mcp.json as unset
+    if identity.startswith("${") and identity.endswith("}"):
+        return None
     if identity and identity.isascii() and identity.isprintable() and not _placeholder(identity):
         return identity
     return None
@@ -75,7 +53,10 @@ def edgar_identity() -> str | None:
     a reserved domain. Then the variable is removed, so edgartools refuses with its own IdentityNotSetError instead
     of sending it: no request goes out under a placeholder. The first miss logs a warning."""
     global _warned
-    identity = usable_edgar_identity(os.environ.get("EDGAR_IDENTITY"))
+    # DALTON-HOOK(standalone-core): honor SEC_USER_AGENT before EDGAR_IDENTITY (pure stdlib)
+    identity = usable_edgar_identity(os.environ.get("SEC_USER_AGENT")) or usable_edgar_identity(
+        os.environ.get("EDGAR_IDENTITY")
+    )
     if identity:
         os.environ["EDGAR_IDENTITY"] = identity
         return identity
@@ -99,7 +80,6 @@ def edgar_headers() -> dict[str, str]:
     if identity is None:
         raise EdgarIdentityMissing(_MISSING)
     return {"User-Agent": identity}
->>>>>>> upstream/main
 
 
 def engine_available() -> bool:

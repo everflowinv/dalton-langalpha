@@ -252,10 +252,36 @@ async def test_a_firing_that_finds_its_automation_moved_runs_its_own_thread():
         thread_id = await executor._resolve_thread(automation, _Place(_PROJECT, None), _WS)
 
     assert thread_id != _THREAD
-<<<<<<< HEAD
-    auto_db.update_automation.assert_awaited_once_with(
-        "auto-1", _USER, conversation_thread_id=thread_id
-    )
+    precreate.assert_awaited_once_with(automation, thread_id, _WS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thread_meta, held, holds",
+    [
+        ({"user_id": _USER, "workspace_id": _WS}, None, True),
+        ({"user_id": _USER, "workspace_id": _OTHER_WS}, None, False),
+        ({"user_id": "someone-else", "workspace_id": _WS}, None, False),
+        (None, _THREAD, True),
+        (None, None, False),
+    ],
+    ids=["row-exists", "another-workspace", "another-account", "first-turn-not-run", "deleted-while-waiting"],
+)
+async def test_a_handed_firing_keeps_its_thread_unless_it_was_deleted(thread_meta, held, holds):
+    """A thread deleted while the firing waited is never made again under its id."""
+    with (
+        patch(
+            "src.server.database.conversation.get_thread_auth_meta",
+            new=AsyncMock(return_value=thread_meta),
+        ),
+        patch(
+            "src.server.services.automation_executor.auto_db.read_thread_pin",
+            new=AsyncMock(return_value=held),
+        ),
+    ):
+        assert await _handed_thread_holds(
+            _automation(workspace_id=_WS), _THREAD, _Place(_PROJECT, _THREAD, _THREAD)
+        ) is holds
 
 
 @pytest.mark.asyncio
@@ -679,35 +705,3 @@ async def test_post_wait_thread_strategy_changed_from_continue_to_new_settles_sk
 
 async def _async_val(val):
     return val
-=======
-    precreate.assert_awaited_once_with(automation, thread_id, _WS)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "thread_meta, held, holds",
-    [
-        ({"user_id": _USER, "workspace_id": _WS}, None, True),
-        ({"user_id": _USER, "workspace_id": _OTHER_WS}, None, False),
-        ({"user_id": "someone-else", "workspace_id": _WS}, None, False),
-        (None, _THREAD, True),
-        (None, None, False),
-    ],
-    ids=["row-exists", "another-workspace", "another-account", "first-turn-not-run", "deleted-while-waiting"],
-)
-async def test_a_handed_firing_keeps_its_thread_unless_it_was_deleted(thread_meta, held, holds):
-    """A thread deleted while the firing waited is never made again under its id."""
-    with (
-        patch(
-            "src.server.database.conversation.get_thread_auth_meta",
-            new=AsyncMock(return_value=thread_meta),
-        ),
-        patch(
-            "src.server.services.automation_executor.auto_db.read_thread_pin",
-            new=AsyncMock(return_value=held),
-        ),
-    ):
-        assert await _handed_thread_holds(
-            _automation(workspace_id=_WS), _THREAD, _Place(_PROJECT, _THREAD, _THREAD)
-        ) is holds
->>>>>>> upstream/main

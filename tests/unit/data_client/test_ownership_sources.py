@@ -173,12 +173,8 @@ def test_the_full_index_lists_every_name_a_13f_hr_filer_used_latest_first(monkey
 
     real = httpx.Client
     monkeypatch.setattr(edgar_13f_filers.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-<<<<<<< HEAD
     monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
-    monkeypatch.setenv("EDGAR_IDENTITY", "Jane Doe jane@example.com")
-=======
     monkeypatch.setenv("EDGAR_IDENTITY", "Jane Doe jane@doe-research.dev")
->>>>>>> upstream/main
     assert edgar_13f_filers._fetch_filers(2026, 3, current=False) == [  # a name changed within the quarter keeps both
         ["1067983", "BERKSHIRE HATHAWAY INC."], ["1067983", "BERKSHIRE HATHAWAY INC"], ["42", "BERKSHIRE HATHAWAY HOMESTATE"]]
     assert asked[-1] == ("https://www.sec.gov/Archives/edgar/full-index/2026/QTR3/form.gz", "Jane Doe jane@doe-research.dev")
@@ -583,18 +579,10 @@ def test_a_ttl_cache_is_bounded_expires_and_refuses_none():
         cache.put("e", None)
 
 
-<<<<<<< HEAD
-def test_the_edgar_identity_defaults_once_with_a_warning(monkeypatch, caplog):
-    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
-    monkeypatch.setenv("EDGAR_IDENTITY", "")
-    assert edgar_identity() == DEFAULT_IDENTITY
-    assert "EDGAR_IDENTITY is not set" in caplog.text
-    monkeypatch.setenv("EDGAR_IDENTITY", "Jane Doe jane@example.com")
-    assert edgar_identity() == "Jane Doe jane@example.com"
-=======
 def test_an_unset_edgar_identity_sends_nothing_and_warns_once(monkeypatch, caplog):
     import os
 
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.setattr(edgar_access, "_warned", False)
     monkeypatch.setenv("EDGAR_IDENTITY", "  ")
     assert edgar_identity() is None
@@ -608,6 +596,7 @@ def test_an_unset_edgar_identity_sends_nothing_and_warns_once(monkeypatch, caplo
 
 
 def test_an_address_that_only_starts_like_an_example_domain_is_sent(monkeypatch):
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.setenv("EDGAR_IDENTITY", "Jane Doe jane@example.com.doe-research.dev")
     assert edgar_identity() == "Jane Doe jane@example.com.doe-research.dev"
 
@@ -617,6 +606,7 @@ def test_an_address_that_only_starts_like_an_example_domain_is_sent(monkeypatch)
     "Jane Doe jane@example", "Jane Doe jane@localhost", "José Doe jose@doe-research.dev",
 ])
 def test_a_placeholder_or_non_ascii_edgar_identity_is_not_sent(monkeypatch, value):
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.setenv("EDGAR_IDENTITY", value)
     assert edgar_identity() is None
 
@@ -624,12 +614,14 @@ def test_a_placeholder_or_non_ascii_edgar_identity_is_not_sent(monkeypatch, valu
 def test_a_padded_edgar_identity_is_stripped_for_edgartools_too(monkeypatch):
     import os
 
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.setenv("EDGAR_IDENTITY", " Jane Doe jane@doe-research.dev\r")
     assert edgar_identity() == "Jane Doe jane@doe-research.dev"
     assert os.environ["EDGAR_IDENTITY"] == "Jane Doe jane@doe-research.dev"
 
 
 def test_the_sec_ticker_map_is_not_read_without_an_edgar_identity(monkeypatch):
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.delenv("EDGAR_IDENTITY", raising=False)
     monkeypatch.setattr(ownership, "_classes", None)
     opened = []
@@ -639,6 +631,7 @@ def test_the_sec_ticker_map_is_not_read_without_an_edgar_identity(monkeypatch):
 
 
 def test_the_13f_filer_index_is_not_fetched_without_an_edgar_identity(monkeypatch):
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)  # DALTON-HOOK(standalone-core): edgar_identity honors SEC_USER_AGENT first
     monkeypatch.delenv("EDGAR_IDENTITY", raising=False)
 
     def refuse(*args, **kwargs):
@@ -647,7 +640,6 @@ def test_the_13f_filer_index_is_not_fetched_without_an_edgar_identity(monkeypatc
     monkeypatch.setattr(edgar_13f_filers.httpx, "Client", refuse)
     with pytest.raises(EdgarIdentityMissing):
         edgar_13f_filers._fetch_filers(2026, 3, current=False)
->>>>>>> upstream/main
 
 
 def test_an_unreadable_report_of_the_quarter_asked_leaves_the_readable_ones_served_without_change(monkeypatch):

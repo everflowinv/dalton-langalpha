@@ -77,10 +77,6 @@ async def proxy_sec_document(
             detail="Only SEC EDGAR URLs (sec.gov) are allowed",
         )
 
-    # DALTON-HOOK(deployment-credentials): resolve SEC User-Agent dynamically from unified SEC identity
-    from src.dalton.sec_identity import resolve_sec_user_agent
-
-    sec_ua = resolve_sec_user_agent()[0]
     try:
         headers = edgar_headers()
     except EdgarIdentityMissing:
@@ -93,11 +89,7 @@ async def proxy_sec_document(
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
                 url,
-<<<<<<< HEAD
-                headers={"User-Agent": sec_ua},
-=======
                 headers=headers,
->>>>>>> upstream/main
                 follow_redirects=True,
             )
             resp.raise_for_status()

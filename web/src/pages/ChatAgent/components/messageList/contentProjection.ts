@@ -7,13 +7,9 @@ import { preparingCallsOf, samePreparing } from './pendingToolCalls';
 import { retainsNotice } from './notices';
 import { isContextNotice } from './messagePredicates';
 import { ANSWER_SCORE_HELD, ANSWER_SCORE_SHOWN, answerScore } from './answerText';
-<<<<<<< HEAD
 // DALTON-HOOK(deliverable-text): shared phase/tool-boundary/continuation deliverable selector
 import { readDeliverableTextFollows, selectCollapsedAnswerTextKeys } from '@/lib/dalton/deliverableProjection';
-import type { ActivityItem, PreparingToolCallData } from './activityTypes';
-=======
 import { isRunning, type ActivityItem, type PreparingToolCallData } from './activityTypes';
->>>>>>> upstream/main
 import { EMPTY_OBJ, type ContentSegmentRecord, type FoldState, type MessageRecord, type ToolCallProcessRecord } from './types';
 import type { ProjectedMessage } from './turnProjection';
 

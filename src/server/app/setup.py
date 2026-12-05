@@ -283,7 +283,10 @@ async def _boot_credentials_and_normalize_sec_identity():
     identity = edgar_identity()
     raw_sec = (os.environ.get("SEC_USER_AGENT") or "").strip()
     if raw_sec.startswith("${") and raw_sec.endswith("}"):
-        os.environ["SEC_USER_AGENT"] = identity
+        if identity:
+            os.environ["SEC_USER_AGENT"] = identity
+        else:
+            os.environ.pop("SEC_USER_AGENT", None)
     if before != (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY")):
         from ptc_agent.config.file_utils import clear_config_cache
 

@@ -522,17 +522,12 @@ class PTCSandbox:
                 continue
             if hasattr(server, "env") and server.env:
                 for key, value in server.env.items():
-<<<<<<< HEAD
                     # DALTON-HOOK(bridge-admin-token)
                     # DALTON-HOOK(deployment-credentials): block server-only credential target keys
                     if is_server_only_credential_env_name(key):
                         continue  # Never inject server-only credential into sandbox
-=======
-                    if key == "INTERNAL_SERVICE_TOKEN":
-                        continue  # Never inject platform token into sandbox
                     if key == "EDGAR_IDENTITY":
                         continue  # Set below, only when it is usable
->>>>>>> upstream/main
                     if key in platform_secret_bindings:
                         # The provider puts an opaque placeholder there for a
                         # managed platform Secret. Never put the real host

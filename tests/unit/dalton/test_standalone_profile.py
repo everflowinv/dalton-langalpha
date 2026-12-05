@@ -395,7 +395,7 @@ class TestSecUserAgentSettings:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONPATH": f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'src'}",
-            "SEC_USER_AGENT": "SubprocessOrg edgar@sub.test",
+            "SEC_USER_AGENT": "SubprocessOrg edgar@sub-research.dev",
         }
         proc = subprocess.run(
             [
@@ -415,7 +415,7 @@ class TestSecUserAgentSettings:
             check=False,
         )
         assert proc.returncode == 0, f"stderr: {proc.stderr}"
-        assert proc.stdout.strip().splitlines()[-1] == "SubprocessOrg edgar@sub.test"
+        assert proc.stdout.strip().splitlines()[-1] == "SubprocessOrg edgar@sub-research.dev"
 
     def test_edgar_module_warns_and_uses_neutral_placeholder_when_both_unset(
         self,
