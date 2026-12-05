@@ -928,7 +928,7 @@ class AutomationResponse(BaseModel):
     updated_at: datetime
 
     last_execution: Optional[AutomationExecutionResponse] = None
-    # DALTON-HOOK(company-automations): expose AU1 scope, engine_kind, version, actor, and notify storage mode
+    # DALTON-HOOK(company-automations): expose AU1 scope, engine_kind, version, actor, notify storage mode, and rollback_warning
     scope: str = "personal"
     engine_kind: Literal["agent"] = "agent"
     notify_storage_mode: str = "legacy"
@@ -940,6 +940,7 @@ class AutomationResponse(BaseModel):
     updated_by: Optional[str] = None
     deleted_at: Optional[datetime] = None
     deleted_by: Optional[str] = None
+    rollback_warning: Optional[str] = Field(default=None, exclude_if=lambda v: v is None)
     # DALTON-HOOK(dalton-notify): expose pushable category, effective toggle state, source, and custom route targets
     dalton_notify_category: Optional[str] = None
     dalton_notify_effective: Optional[bool] = None

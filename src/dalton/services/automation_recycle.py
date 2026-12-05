@@ -1034,6 +1034,36 @@ async def _write_legacy_rollback_notify(
     return updated, user_id.strip() or None
 
 
+async def _resolve_rollback_pinned_thread(
+    candidate_thread_id: UUID | None,
+    *,
+    workspace_id: UUID | None,
+    owner_user_id: str,
+    conn: Any,
+) -> tuple[UUID | None, str | None]:
+    """Keep a snapshot's pinned thread only when it still exists in the same workspace and account."""
+    if candidate_thread_id is None:
+        return None, None
+    from src.server.database.conversation import get_thread_auth_meta
+
+    meta = await get_thread_auth_meta(str(candidate_thread_id), conn=conn)
+    if meta is None:
+        return (
+            None,
+            "历史快照中的固定线程已删除，本次回退已清空固定线程，后续运行将按线程策略解析新线程。",
+        )
+    meta_ws = str(meta.get("workspace_id") or "").strip().lower()
+    target_ws = str(workspace_id).lower() if workspace_id is not None else ""
+    meta_owner = str(meta.get("user_id") or "").strip()
+    target_owner = owner_user_id.strip()
+    if not target_ws or meta_ws != target_ws or not target_owner or meta_owner != target_owner:
+        return (
+            None,
+            "历史快照中的固定线程已变更工作区或归属用户，本次回退已清空固定线程，后续运行将按线程策略解析新线程。",
+        )
+    return candidate_thread_id, None
+
+
 async def rollback_automation(
     automation_id: str,
     *,
@@ -1158,6 +1188,22 @@ async def rollback_automation(
                 )
             if str(row.get("scope") or "") == "company":
                 snapshot["delivery_config"] = {}
+            target_workspace_id = _uuid_or_none(
+                snapshot.get("workspace_id"),
+                "workspace_id",
+            )
+            candidate_thread_id = _uuid_or_none(
+                snapshot.get("conversation_thread_id"),
+                "conversation_thread_id",
+            )
+            resolved_thread_id, rollback_warning = await _resolve_rollback_pinned_thread(
+                candidate_thread_id,
+                workspace_id=target_workspace_id,
+                owner_user_id=str(row.get("user_id") or ""),
+                conn=db,
+            )
+            if rollback_warning is not None:
+                snapshot["conversation_thread_id"] = None
             trigger = str(snapshot["trigger_type"])
             once_iso = (
                 snapshot.get("once_run_at") if trigger == "once" else None
@@ -1307,10 +1353,7 @@ async def rollback_automation(
                     "cron_expression": snapshot.get("cron_expression"),
                     "timezone": str(snapshot.get("timezone") or "UTC"),
                     "instruction": str(snapshot.get("instruction") or ""),
-                    "workspace_id": _uuid_or_none(
-                        snapshot.get("workspace_id"),
-                        "workspace_id",
-                    ),
+                    "workspace_id": target_workspace_id,
                     "llm_model": snapshot.get("llm_model"),
                     "reasoning_effort": snapshot.get("reasoning_effort"),
                     "additional_context": (
@@ -1319,10 +1362,7 @@ async def rollback_automation(
                         else None
                     ),
                     "thread_strategy": str(snapshot.get("thread_strategy") or "new"),
-                    "conversation_thread_id": _uuid_or_none(
-                        snapshot.get("conversation_thread_id"),
-                        "conversation_thread_id",
-                    ),
+                    "conversation_thread_id": resolved_thread_id,
                     "max_failures": int(snapshot.get("max_failures") or 3),
                     "trigger_config": dict(snapshot.get("trigger_config") or {}),
                     "delivery_config": dict(snapshot.get("delivery_config") or {}),
@@ -1354,6 +1394,8 @@ async def rollback_automation(
                 principal=principal,
                 pref_row=finish_prefs,
             )
+            if rollback_warning is not None and isinstance(response, AutomationResponse):
+                response.rollback_warning = rollback_warning
         # The transaction has committed. A caller-owned connection has not,
         # and clearing the cache before that commit reloads the old row.
         if cache_user_id and conn is None:

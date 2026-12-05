@@ -114,9 +114,9 @@ Market cap  = price x diluted shares
 Enterprise value = market cap + total debt + preferred + minority interest - cash and equivalents
 ```
 
-Compare the computed market cap and enterprise value against the reference figures from `get_company_overview`. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
+Compare the computed market cap against the reference figure from `get_company_overview`, and compare the computed enterprise value against the same-date `key_metrics.enterpriseValue` from `get_financial_ratios`. When no reference enterprise value is available (for example, when `get_financial_ratios` carries no price-based field or no same-date `key_metrics.enterpriseValue`), record the EV reconciliation as an evidence gap. **A gap beyond 2 percent is a finding, not a rounding difference**: it usually means a different share count, a stale price, or a claim (leases, pensions, non-controlling interests) that one side counts and the other does not. Resolve it, or disclose the difference and its cause on the table. Both comparisons are rows on the `Checks` sheet.
 
-**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent, carry a stated cause, or are recorded as not applicable for a peer without an EV.
+**Done when** every peer's share count names its method, and the market cap and EV reconciliations are within 2 percent, carry a stated cause, are recorded as an evidence gap when no reference EV is available, or are recorded as not applicable for a peer without an EV.
 
 ## Step 6: Choose the metrics
 

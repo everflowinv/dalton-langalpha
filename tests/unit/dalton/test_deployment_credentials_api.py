@@ -1945,7 +1945,7 @@ class TestBatch2DeploymentCredentials:
             json={
                 "expected_revision": 1,
                 "values": {
-                    "SEC_USER_AGENT": "Acme Research research@acme.example",
+                    "SEC_USER_AGENT": "Acme Research research@acme-research.dev",
                     "BRAND_NAME": "Acme Research",
                     "DALTON_TIMEZONE": "America/New_York",
                     "DALTON_INVITE_EMAIL_DOMAIN": "acme.example",
@@ -2766,12 +2766,23 @@ class TestBatch2DeploymentCredentials:
             assert r.status_code == 422, repr(bad_nbsp)
             assert _err_map(r)["SEC_USER_AGENT"] == "non_ascii_header", repr(bad_nbsp)
 
+        # Reserved placeholder domain is rejected identically to usable_edgar_identity
+        r_reserved = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"SEC_USER_AGENT": "Desk contact@example.com"},
+            },
+        )
+        assert r_reserved.status_code == 422
+        assert _err_map(r_reserved)["SEC_USER_AGENT"] == "invalid_sec_user_agent"
+
         # Plain ASCII leading/trailing spaces are normalized and saved cleanly
         r_ok = client.put(
             ENDPOINT,
             json={
                 "expected_revision": 1,
-                "values": {"SEC_USER_AGENT": "  AcmeResearch contact@example.com  "},
+                "values": {"SEC_USER_AGENT": "  AcmeResearch contact@acme-research.dev  "},
             },
         )
         assert r_ok.status_code == 200

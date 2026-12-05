@@ -61,7 +61,7 @@ def validate_sec_user_agent_header(raw: str | None) -> tuple[str | None, str | N
 
 
 def validate_sec_user_agent_value(raw: str | None) -> tuple[str | None, str | None]:
-    """Validate a saved ``SEC_USER_AGENT`` value (HTTP header safety + org & email format)."""
+    """Validate a saved ``SEC_USER_AGENT`` value (HTTP header safety + EDGAR usability + org & email)."""
     cleaned, header_err = validate_sec_user_agent_header(raw)
     if header_err is not None:
         return None, header_err
@@ -69,15 +69,20 @@ def validate_sec_user_agent_value(raw: str | None) -> tuple[str | None, str | No
         if isinstance(raw, str) and _is_unexpanded_placeholder(raw.strip(" ")):
             return None, "invalid_sec_user_agent"
         return None, None
-    email_match = _EMAIL_TOKEN_RE.search(cleaned)
+    from src.data_client.edgar_access import usable_edgar_identity
+
+    usable = usable_edgar_identity(cleaned)
+    if usable is None:
+        return None, "invalid_sec_user_agent"
+    email_match = _EMAIL_TOKEN_RE.search(usable)
     remainder = (
-        cleaned[: email_match.start()] + " " + cleaned[email_match.end() :]
+        usable[: email_match.start()] + " " + usable[email_match.end() :]
         if email_match
         else ""
     ).strip()
     if email_match is None or not remainder:
         return None, "invalid_sec_user_agent"
-    return cleaned, None
+    return usable, None
 
 
 def resolve_sec_user_agent() -> tuple[str, bool]:

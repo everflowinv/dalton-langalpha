@@ -879,3 +879,231 @@ async def test_legacy_rollback_inherent_category_override_matches_dispatch_for_e
             assert (ok, skip_reason, effective) == (True, None, [_NEW])
         else:
             assert (ok, skip_reason, effective) == (False, "toggle_off", [])
+
+
+_PIN_WS_ID = "11111111-1111-4111-8111-111111111111"
+_OTHER_WS_ID = "22222222-2222-4222-8222-222222222222"
+_PIN_THREAD_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def _pinned_history_row(*, pinned_thread_id: str | None) -> dict:
+    row = _history_row(mode="task_row", trigger_type="cron")
+    row["workspace_id"] = _PIN_WS_ID
+    row["thread_strategy"] = "continue"
+    row["conversation_thread_id"] = None
+    row["audit_history"][0]["snapshot"]["workspace_id"] = _PIN_WS_ID
+    row["audit_history"][0]["snapshot"]["thread_strategy"] = "continue"
+    row["audit_history"][0]["snapshot"]["conversation_thread_id"] = pinned_thread_id
+    row["audit_history"][1]["snapshot"]["workspace_id"] = _PIN_WS_ID
+    row["audit_history"][1]["snapshot"]["thread_strategy"] = "continue"
+    row["audit_history"][1]["snapshot"]["conversation_thread_id"] = None
+    return row
+
+
+def _install_autospec_rollback_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    row: dict,
+    *,
+    thread_meta: dict | None,
+):
+    from src.dalton.database import company_automations as company_auto_db
+    from src.server.database import conversation as conv_db
+    from src.server.database import user as user_db
+
+    captured: dict = {}
+
+    async def _update_side_effect(automation_id, *, expected_config_version, fields, conn):
+        captured["fields"] = fields
+        return True
+
+    async def _fetch_side_effect(automation_id, *, conn):
+        fields = captured["fields"]
+        return {
+            "automation_id": AUTO_ID,
+            "user_id": OWNER,
+            "name": fields["name"],
+            "description": fields["description"],
+            "trigger_type": fields["trigger_type"],
+            "cron_expression": fields["cron_expression"],
+            "timezone": fields["timezone"] or "UTC",
+            "trigger_config": fields["trigger_config"],
+            "next_run_at": fields["next_run_at"],
+            "last_run_at": None,
+            "instruction": fields["instruction"],
+            "workspace_id": fields["workspace_id"],
+            "llm_model": fields["llm_model"],
+            "additional_context": fields["additional_context"],
+            "thread_strategy": fields["thread_strategy"],
+            "conversation_thread_id": fields["conversation_thread_id"],
+            "status": fields["status"],
+            "max_failures": fields["max_failures"],
+            "failure_count": 0,
+            "disable_reason": None,
+            "delivery_config": fields["delivery_config"],
+            "metadata": {},
+            "created_at": NOW,
+            "updated_at": NOW,
+            "scope": "personal",
+            "notify_storage_mode": row["notify_storage_mode"],
+            "notify_enabled": fields["notify_enabled"],
+            "notify_routes": fields["notify_routes"],
+            "config_version": fields["config_version"],
+            "active_version": fields["active_version"],
+        }
+
+    get_meta_mock = create_autospec(
+        conv_db.get_thread_auth_meta,
+        return_value=thread_meta,
+    )
+    monkeypatch.setattr(
+        recycle,
+        "get_db_connection",
+        create_autospec(recycle.get_db_connection, side_effect=_db),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "lock_automation_for_recycle",
+        create_autospec(recycle_db.lock_automation_for_recycle, return_value=row),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "update_automation_recycle",
+        create_autospec(recycle_db.update_automation_recycle, side_effect=_update_side_effect),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "fetch_automation_read_row",
+        create_autospec(recycle_db.fetch_automation_read_row, side_effect=_fetch_side_effect),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "once_schedule_completed",
+        create_autospec(recycle_db.once_schedule_completed, return_value=False),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "lock_unfinished_executions",
+        create_autospec(recycle_db.lock_unfinished_executions, return_value=[]),
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "skip_unstarted_executions",
+        create_autospec(recycle_db.skip_unstarted_executions, return_value=0),
+    )
+    monkeypatch.setattr(
+        company_auto_db,
+        "resolve_owner_tier_for_snapshot",
+        create_autospec(company_auto_db.resolve_owner_tier_for_snapshot, return_value="external"),
+    )
+    monkeypatch.setattr(
+        user_db,
+        "upsert_user_preferences",
+        create_autospec(user_db.upsert_user_preferences, return_value={}),
+    )
+    monkeypatch.setattr(
+        user_db,
+        "invalidate_user_prefs_cache",
+        create_autospec(user_db.invalidate_user_prefs_cache, return_value=None),
+    )
+    monkeypatch.setattr(conv_db, "get_thread_auth_meta", get_meta_mock)
+    return captured, get_meta_mock
+
+
+@pytest.mark.asyncio
+async def test_rollback_clears_deleted_pinned_thread_and_explains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _pinned_history_row(pinned_thread_id=_PIN_THREAD_ID)
+    captured, get_meta_mock = _install_autospec_rollback_fakes(
+        monkeypatch, row, thread_meta=None
+    )
+
+    result = await recycle.rollback_automation(
+        AUTO_ID,
+        actor_user_id=OWNER,
+        expected_config_version=2,
+        target_version=1,
+        owner_user_id=OWNER,
+        company=False,
+        prelocked_pref_row=_old_prefs(),
+    )
+
+    fields = captured["fields"]
+    assert fields["conversation_thread_id"] is None
+    assert fields["thread_strategy"] == "continue"
+    assert fields["audit_history"][-1]["snapshot"]["conversation_thread_id"] is None
+    assert result is not None
+    assert result.conversation_thread_id is None
+    assert result.thread_strategy == "continue"
+    assert result.rollback_warning
+    assert "固定线程" in result.rollback_warning
+    assert "rollback_warning" in result.model_dump()
+    assert get_meta_mock.await_count == 1
+    assert get_meta_mock.await_args.args == (_PIN_THREAD_ID,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        {"workspace_id": _OTHER_WS_ID, "user_id": OWNER},
+        {"workspace_id": _PIN_WS_ID, "user_id": "other-user"},
+    ],
+)
+async def test_rollback_clears_pinned_thread_when_workspace_or_owner_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_meta: dict,
+) -> None:
+    row = _pinned_history_row(pinned_thread_id=_PIN_THREAD_ID)
+    captured, _ = _install_autospec_rollback_fakes(
+        monkeypatch, row, thread_meta=bad_meta
+    )
+
+    result = await recycle.rollback_automation(
+        AUTO_ID,
+        actor_user_id=OWNER,
+        expected_config_version=2,
+        target_version=1,
+        owner_user_id=OWNER,
+        company=False,
+        prelocked_pref_row=_old_prefs(),
+    )
+
+    assert captured["fields"]["conversation_thread_id"] is None
+    assert result is not None
+    assert result.conversation_thread_id is None
+    assert result.rollback_warning
+
+
+@pytest.mark.asyncio
+async def test_rollback_keeps_live_pinned_thread_with_matching_workspace_and_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import UUID
+
+    row = _pinned_history_row(pinned_thread_id=_PIN_THREAD_ID)
+    captured, get_meta_mock = _install_autospec_rollback_fakes(
+        monkeypatch,
+        row,
+        thread_meta={"workspace_id": _PIN_WS_ID, "user_id": OWNER},
+    )
+
+    result = await recycle.rollback_automation(
+        AUTO_ID,
+        actor_user_id=OWNER,
+        expected_config_version=2,
+        target_version=1,
+        owner_user_id=OWNER,
+        company=False,
+        prelocked_pref_row=_old_prefs(),
+    )
+
+    fields = captured["fields"]
+    assert fields["conversation_thread_id"] == UUID(_PIN_THREAD_ID)
+    assert fields["audit_history"][-1]["snapshot"]["conversation_thread_id"] == _PIN_THREAD_ID
+    assert result is not None
+    assert result.conversation_thread_id == UUID(_PIN_THREAD_ID)
+    assert result.rollback_warning is None
+    assert "rollback_warning" not in result.model_dump()
+    assert get_meta_mock.await_count == 1
+    assert get_meta_mock.await_args.args == (_PIN_THREAD_ID,)

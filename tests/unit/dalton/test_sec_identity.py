@@ -240,8 +240,8 @@ def test_sec_identity_shared_header_validation_rejects_control_and_non_ascii_in_
         None,
         "non_printable",
     )
-    assert sec_identity.validate_sec_user_agent_value("AcmeResearch contact@example.com") == (
-        "AcmeResearch contact@example.com",
+    assert sec_identity.validate_sec_user_agent_value("AcmeResearch contact@acme-research.dev") == (
+        "AcmeResearch contact@acme-research.dev",
         None,
     )
 
@@ -303,9 +303,14 @@ def test_sec_identity_rejects_leading_trailing_control_nbsp_and_control_only_inp
     # Plain ASCII spaces are normalized normally, and plain-space-only counts as blank
     assert sec_identity.validate_sec_user_agent_header("   ") == (None, None)
     assert sec_identity.validate_sec_user_agent_value("   ") == (None, None)
-    assert sec_identity.validate_sec_user_agent_value("  Acme contact@example.com  ") == (
-        "Acme contact@example.com",
+    assert sec_identity.validate_sec_user_agent_value("  Acme contact@acme-research.dev  ") == (
+        "Acme contact@acme-research.dev",
         None,
+    )
+    # Reserved placeholder domains (RFC 2606 / RFC 6761) are rejected on save via usable_edgar_identity
+    assert sec_identity.validate_sec_user_agent_value("Desk contact@example.com") == (
+        None,
+        "invalid_sec_user_agent",
     )
 
     # Runtime backend resolution also rejects trailing newline / control-only env values
