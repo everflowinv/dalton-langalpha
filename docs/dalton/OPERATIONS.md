@@ -591,7 +591,7 @@ python3 scripts/dalton/alphaengine_usage_report.py
    - 若任一步结果不确定或清理未确认彻底消失，命令以非零退出码终止并输出脱敏 `recovery_info`（仅含 `marker`、`event_ids` 与 `calendar_hint`）；按提示手工核对清理后再重试。
 4. **阶段 B3（切流前隔离测试栈官方通道技能自检与受控干跑）**：
    - 切流前生产后端与研究桥仍运行 `DALTON_GCAL_BACKEND=legacy_gws`；先在**隔离测试栈**（后端与测试研究桥均配置为 `DALTON_GCAL_BACKEND=official_mcp`，绑定专用测试属主与测试子日历）验证沙箱技能全链路走通 `official_mcp`：
-   - 在隔离测试栈的财报周扫测试工作区运行只读自检 `self-test`（验证沙箱→研究桥→后端门控→`official_mcp`→`_gcal_finish` 的 `health_check` 链路，`calendar_ok: true`、`universe_ok: true`、`backend: "official_mcp"`、`backend_matched: true`）：
+   - 在隔离测试栈的财报周扫测试工作区运行只读自检 `self-test`（验证沙箱→研究桥→后端门控→`official_mcp`→`_gcal_finish` 的 `health_check` 链路；不传名单路径时只核日历通道，输出 `calendar_only: true`、`calendar_ok: true`、`backend: "official_mcp"`、`backend_matched: true`）：
 
    ```bash
    python3 .agents/skills/dalton-richard-earnings/scripts/richard_earnings.py \
@@ -602,7 +602,7 @@ python3 scripts/dalton/alphaengine_usage_report.py
 
    ```bash
    python3 .agents/skills/dalton-richard-earnings/scripts/richard_earnings.py \
-     --workspace-dir <隔离测试栈工作区根目录> --json dry-run
+     --workspace-dir <隔离测试栈工作区根目录> --coverage-file <本轮名单路径（运行唤醒说明中给出）> --json dry-run
    ```
 
    - 核对输出满足 `ok: true`、`calendar_ok: true`、`list_events_ok: true`、`declared_sources_present: true`、`universe_ok: true` 且 `backend: "official_mcp"`。
@@ -683,11 +683,11 @@ python3 scripts/dalton/alphaengine_usage_report.py
        --workspace-dir <工作区根目录> --json self-test --expect-backend official_mcp
      ```
 
-   - 核对两条命令均满足 `ok: true`，且 `self-test` 输出 `calendar_ok: true`、`universe_ok: true`、`backend: "official_mcp"`、`backend_matched: true`。如任一项未通过，保持自动化暂停并立即按第 8.5 节回退。
+   - 核对两条命令均满足 `ok: true`，且 `self-test`（不传名单路径，只核日历通道，输出 `calendar_only: true`）输出 `calendar_ok: true`、`backend: "official_mcp"`、`backend_matched: true`。如任一项未通过，保持自动化暂停并立即按第 8.5 节回退。
 5. **第 5 步——恢复财报周扫自动化并完成生产 B3 受控运行上下文干跑**：
    - **推荐方式（网页操作）**：在「自动化」面板点击 `richard-earnings` 的 **「恢复」**，确认状态变为 `active`。
    - **备选方式（无回显读取 + `mktemp` 私有配置文件）**：按第 1 步相同方式创建带 `trap` 清理的私有配置文件，重新读取最新 `config_version` 后携带 `expected_config_version` 调用 `/resume` 并确认状态为 `active`。
-   - 恢复后在首个周六实跑前发起一次受控的 `richard-earnings` 自动化运行，在处于 `running` 状态的活跃运行上下文中执行生产 B3 只读干跑 `richard_earnings.py --workspace-dir <工作区根目录> --json dry-run`，核对 `ok: true`、`calendar_ok: true`、`list_events_ok: true`、`declared_sources_present: true`、`universe_ok: true` 且 `backend: "official_mcp"`。
+   - 恢复后在首个周六实跑前发起一次受控的 `richard-earnings` 自动化运行，在处于 `running` 状态的活跃运行上下文中执行生产 B3 只读干跑 `richard_earnings.py --workspace-dir <工作区根目录> --coverage-file <本轮名单路径（运行唤醒说明中给出）> --json dry-run`，核对 `ok: true`、`calendar_ok: true`、`list_events_ok: true`、`declared_sources_present: true`、`universe_ok: true` 且 `backend: "official_mcp"`。
 
 ### 8.4 14 天观察期核查项
 
@@ -723,7 +723,7 @@ python3 scripts/dalton/alphaengine_usage_report.py
      --workspace-dir <工作区根目录> --json self-test --expect-backend legacy_gws
    ```
 
-   - 核对两条命令均以退出码 `0` 返回且满足 `ok: true`、`bridge_gcal_backend: "legacy_gws"`、`calendar_ok: true`、`universe_ok: true`、`backend: "legacy_gws"`、`backend_matched: true`。
+   - 核对两条命令均以退出码 `0` 返回且满足 `ok: true`、`bridge_gcal_backend: "legacy_gws"`、`calendar_ok: true`、`calendar_only: true`、`backend: "legacy_gws"`、`backend_matched: true`。
 5. **恢复自动化**：优先在网页「自动化」面板恢复 `richard-earnings`，或按第 8.3 节第 1 步方式读取最新 `config_version` 后调用 `/resume`，确认状态恢复为 `active`。
 
 ### 8.6 财报属主断开后的人工清理

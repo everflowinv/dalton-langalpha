@@ -62,6 +62,7 @@ TIER_POLICY_MUTABLE_FIELDS: tuple[str, ...] = (
     "delta_timezone",
     "move_enabled",
     "move_threshold_pct",
+    "earnings_calendar",
     "earnings_stages",
 )
 
@@ -76,6 +77,7 @@ class TierPolicyPatch(TypedDict, total=False):
     delta_timezone: str
     move_enabled: bool
     move_threshold_pct: float
+    earnings_calendar: bool
     earnings_stages: list[str]
 
 
@@ -90,6 +92,7 @@ class TierPolicySnapshot(TypedDict):
     delta_timezone: str
     move_enabled: bool
     move_threshold_pct: float
+    earnings_calendar: bool
     earnings_stages: list[str]
     policy_version: int
 
@@ -107,6 +110,7 @@ class TierPolicy:
     move_enabled: bool
     move_threshold_pct: float
     earnings_stages: tuple[str, ...]
+    earnings_calendar: bool = True
     policy_version: int = 1
 
     def to_dict(self) -> TierPolicySnapshot:
@@ -142,6 +146,7 @@ DEFAULT_TIER_POLICIES: dict[str, TierPolicy] = {
         delta_timezone=DELTA_TIMEZONE_DEFAULT,
         move_enabled=True,
         move_threshold_pct=4.0,
+        earnings_calendar=True,
         earnings_stages=("tm3", "t0", "tp1"),
         policy_version=1,
     ),
@@ -154,6 +159,7 @@ DEFAULT_TIER_POLICIES: dict[str, TierPolicy] = {
         delta_timezone=DELTA_TIMEZONE_DEFAULT,
         move_enabled=True,
         move_threshold_pct=4.0,
+        earnings_calendar=True,
         earnings_stages=("t0",),
         policy_version=1,
     ),
@@ -166,6 +172,7 @@ DEFAULT_TIER_POLICIES: dict[str, TierPolicy] = {
         delta_timezone=DELTA_TIMEZONE_DEFAULT,
         move_enabled=False,
         move_threshold_pct=6.0,
+        earnings_calendar=False,
         earnings_stages=(),
         policy_version=1,
     ),
@@ -180,6 +187,7 @@ _UNKNOWN_TIER_DISABLED_POLICY = TierPolicy(
     delta_timezone=DELTA_TIMEZONE_DEFAULT,
     move_enabled=False,
     move_threshold_pct=6.0,
+    earnings_calendar=False,
     earnings_stages=(),
     policy_version=1,
 )
@@ -221,6 +229,11 @@ def policy_from_mapping(tier: str, data: Mapping[str, Any] | None) -> TierPolicy
             if data.get("move_threshold_pct") is not None
             else base.move_threshold_pct
         ),
+        earnings_calendar=(
+            base.earnings_calendar
+            if data.get("earnings_calendar") is None
+            else bool(data["earnings_calendar"])
+        ),
         earnings_stages=stages,
         policy_version=int(data.get("policy_version") or base.policy_version),
     )
@@ -243,6 +256,9 @@ def resolve_effective_company_policy(
         delta_timezone=tier_policy.delta_timezone,
         move_enabled=bool(norm_ov.get("move_enabled", tier_policy.move_enabled)),
         move_threshold_pct=tier_policy.move_threshold_pct,
+        earnings_calendar=bool(
+            norm_ov.get("earnings_calendar", tier_policy.earnings_calendar)
+        ),
         earnings_stages=tuple(
             norm_ov["earnings_stages"]
             if "earnings_stages" in norm_ov
@@ -419,6 +435,7 @@ def validate_tier_policy_update(
     watch_enabled = _bool_field("watch_enabled", current.watch_enabled)
     delta_enabled = _bool_field("delta_enabled", current.delta_enabled)
     move_enabled = _bool_field("move_enabled", current.move_enabled)
+    earnings_calendar = _bool_field("earnings_calendar", current.earnings_calendar)
 
     raw_watch_cron = patch.get("watch_cron") if patch.get("watch_cron") is not None else current.watch_cron
     watch_cron = validate_watch_cron(str(raw_watch_cron))
@@ -454,6 +471,7 @@ def validate_tier_policy_update(
         delta_timezone=delta_timezone,
         move_enabled=move_enabled,
         move_threshold_pct=move_threshold_pct,
+        earnings_calendar=earnings_calendar,
         earnings_stages=earnings_stages,
         policy_version=current.policy_version,
     )
@@ -497,6 +515,7 @@ def default_tier_policies_yaml_dict() -> dict[str, dict[str, Any]]:
             "delta_timezone": p.delta_timezone,
             "move_enabled": p.move_enabled,
             "move_threshold_pct": p.move_threshold_pct,
+            "earnings_calendar": p.earnings_calendar,
             "earnings_stages": list(p.earnings_stages),
             "policy_version": p.policy_version,
         }
@@ -543,7 +562,8 @@ async def get_user_tier_policies(
                     SELECT
                         user_id, tier, watch_enabled, watch_cron,
                         delta_enabled, delta_cron, delta_timezone,
-                        move_enabled, move_threshold_pct, earnings_stages,
+                        move_enabled, move_threshold_pct,
+                        earnings_calendar, earnings_stages,
                         policy_version, updated_at
                     FROM dalton_watchlist_tier_policies
                     WHERE user_id = %s
@@ -624,10 +644,11 @@ async def upsert_tier_policy(
                 INSERT INTO dalton_watchlist_tier_policies (
                     user_id, tier, watch_enabled, watch_cron,
                     delta_enabled, delta_cron, delta_timezone,
-                    move_enabled, move_threshold_pct, earnings_stages,
+                    move_enabled, move_threshold_pct,
+                    earnings_calendar, earnings_stages,
                     policy_version, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, 2, NOW())
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, 2, NOW())
                 ON CONFLICT (user_id, tier) DO UPDATE
                 SET watch_enabled = EXCLUDED.watch_enabled,
                     watch_cron = EXCLUDED.watch_cron,
@@ -636,13 +657,15 @@ async def upsert_tier_policy(
                     delta_timezone = EXCLUDED.delta_timezone,
                     move_enabled = EXCLUDED.move_enabled,
                     move_threshold_pct = EXCLUDED.move_threshold_pct,
+                    earnings_calendar = EXCLUDED.earnings_calendar,
                     earnings_stages = EXCLUDED.earnings_stages,
                     policy_version = dalton_watchlist_tier_policies.policy_version + 1,
                     updated_at = NOW()
                 RETURNING
                     user_id, tier, watch_enabled, watch_cron,
                     delta_enabled, delta_cron, delta_timezone,
-                    move_enabled, move_threshold_pct, earnings_stages,
+                    move_enabled, move_threshold_pct,
+                    earnings_calendar, earnings_stages,
                     policy_version, updated_at
                 """,
                 (
@@ -655,6 +678,7 @@ async def upsert_tier_policy(
                     validated.delta_timezone,
                     bool(validated.move_enabled),
                     float(validated.move_threshold_pct),
+                    bool(validated.earnings_calendar),
                     stages_json,
                 ),
             )

@@ -16,6 +16,8 @@ import { DEFAULT_CRON } from './cron';
 import { rezone } from './moments';
 import { runsInHome } from './place';
 import { MIN_COOLDOWN_MINUTES, isIndexSymbol, isPctCondition, isValidSymbol, normalizeSymbol } from './price';
+// DALTON-HOOK(watchlist): detect Richard owner-watchlist company automations for metadata.watchlist_owner_user_id editing
+import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
 
 // ── Form State ─────────────────────────────────────────────
 
@@ -56,6 +58,8 @@ export interface FormState {
   price_cooldown_minutes: string;
   // DALTON-HOOK(report-delivery): optional metadata.report_profile edited in the form
   report_profile?: ReportProfileConfig | null;
+  // DALTON-HOOK(watchlist): optional metadata.watchlist_owner_user_id for company automations
+  watchlist_owner_user_id?: string;
 }
 
 export type FormPatch = <K extends keyof FormState>(key: K, value: FormState[K]) => void;
@@ -120,6 +124,15 @@ export function automationToFormState(automation: Automation, timezone = deviceT
     price_cooldown_minutes: cooldown ? String(Math.round(cooldown / 60)) : '',
     // DALTON-HOOK(report-delivery): backfill saved metadata.report_profile when present
     ...(extractReportProfile(automation.metadata) ? { report_profile: extractReportProfile(automation.metadata) } : {}),
+    // DALTON-HOOK(watchlist): backfill saved metadata.watchlist_owner_user_id only for Richard owner-watchlist company automations
+    ...(isOwnerWatchlistCompanyTask(automation)
+      ? {
+          watchlist_owner_user_id:
+            typeof automation.metadata?.watchlist_owner_user_id === 'string'
+              ? automation.metadata.watchlist_owner_user_id.trim()
+              : '',
+        }
+      : {}),
   };
 }
 
@@ -136,8 +149,10 @@ export function withZone(form: FormState, timezone: string): FormState {
 export function isFormChanged(initial: FormState, form: FormState): boolean {
   // DALTON-HOOK(report-delivery): compare optional report_profile canonically
   if (!reportProfilesEqual(initial.report_profile ?? null, form.report_profile ?? null)) return true;
+  // DALTON-HOOK(watchlist): compare optional company watchlist_owner_user_id trimmed
+  if ((initial.watchlist_owner_user_id ?? '').trim() !== (form.watchlist_owner_user_id ?? '').trim()) return true;
   return (Object.keys(initial) as (keyof FormState)[]).some((key) => {
-    if (key === 'report_profile') return false;
+    if (key === 'report_profile' || key === 'watchlist_owner_user_id') return false;
     const a = initial[key];
     const b = form[key];
     if (Array.isArray(a) && Array.isArray(b)) return a.length !== b.length || a.some((v, i) => v !== b[i]);
@@ -344,6 +359,29 @@ export function formStateToUpdatePayload(
   original: Automation,
   workspaceId: string,
 ): AutomationUpdatePayload {
+  // DALTON-HOOK(watchlist): merge optional report_profile and watchlist_owner_user_id metadata updates cleanly
+  const reportProfileChanged = !reportProfilesEqual(initial.report_profile ?? null, form.report_profile ?? null);
+  const nextWatchlistOwner = (form.watchlist_owner_user_id ?? '').trim();
+  const prevWatchlistOwner = (initial.watchlist_owner_user_id ?? '').trim();
+  const watchlistOwnerChanged = nextWatchlistOwner !== prevWatchlistOwner;
+  const nextMetadata: Record<string, unknown> | undefined =
+    reportProfileChanged || watchlistOwnerChanged
+      ? {
+          ...(original.metadata && typeof original.metadata === 'object' ? original.metadata : {}),
+          ...(reportProfileChanged
+            ? {
+                report_profile:
+                  form.report_profile && form.report_profile.profile.trim()
+                    ? serializeReportProfileForPayload(form.report_profile)
+                    : null,
+              }
+            : {}),
+          ...(watchlistOwnerChanged
+            ? { watchlist_owner_user_id: nextWatchlistOwner || null }
+            : {}),
+        }
+      : undefined;
+
   const payload: AutomationUpdatePayload = {
     ...settingsPayload(form, workspaceId),
     description: form.description,
@@ -352,17 +390,7 @@ export function formStateToUpdatePayload(
     // DALTON-HOOK(automation-effort): send reasoning_effort only when changed (null clears override)
     ...(form.reasoning_effort !== initial.reasoning_effort ? { reasoning_effort: form.reasoning_effort } : {}),
     // DALTON-HOOK(report-delivery): send updated metadata.report_profile only when changed
-    ...(!reportProfilesEqual(initial.report_profile ?? null, form.report_profile ?? null)
-      ? {
-          metadata: {
-            ...(original.metadata && typeof original.metadata === 'object' ? original.metadata : {}),
-            report_profile:
-              form.report_profile && form.report_profile.profile.trim()
-                ? serializeReportProfileForPayload(form.report_profile)
-                : null,
-          },
-        }
-      : {}),
+    ...(nextMetadata ? { metadata: nextMetadata } : {}),
   };
   if (!TRIGGER_FIELDS[form.trigger_type].some((k) => form[k] !== initial[k])) return payload;
   const trigger = triggerPayload(form);

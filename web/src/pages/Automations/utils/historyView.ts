@@ -27,6 +27,8 @@ const FIELD_KEYS: Record<string, string> = {
   paused_by_user: 'automation:fieldPaused',
   notify_storage_mode: 'automation:fieldNotifyStorage',
   status: 'automation:fieldStatus',
+  // DALTON-HOOK(watchlist): history label for company task watchlist_owner_user_id binding
+  watchlist_owner_user_id: 'automation:fieldWatchlistOwner',
 };
 
 const SUMMARY_FIELDS = [
@@ -81,6 +83,9 @@ export function historyActionKey(action: string): string | null {
     // DALTON-HOOK(automation-effort): label for Opus medium backfill audit action
     case 'backfill_opus_medium':
       return 'automation:actionBackfillOpusMedium';
+    // DALTON-HOOK(watchlist): label for watchlist owner binding audit action
+    case 'bind_watchlist_owner':
+      return 'automation:actionBindWatchlistOwner';
     case 'seed':
       return 'automation:actionSeed';
     default:

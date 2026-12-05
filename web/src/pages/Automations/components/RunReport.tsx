@@ -13,6 +13,8 @@ import {
   matchAttemptForTarget,
   stripSyncedDeliveryExcerptSuffix,
 } from '../utils/delivery';
+// DALTON-HOOK(watchlist): one-click Radar quick-add strip for vertical industry weekly run excerpts
+import { IndustryRadarQuickAdd } from '@/components/dalton/IndustryRadarQuickAdd';
 import type { RunView } from '../utils/status';
 import { StatusGlyph } from './StatusMark';
 import './RunReport.css';
@@ -41,6 +43,8 @@ interface RunReportProps {
   links?: PageLinkSpec[];
   // DALTON-HOOK(execution-delivery-status): known chat names for per-target delivery details
   deliveryNames?: DeliveryNames;
+  // DALTON-HOOK(watchlist): highlighted tickers extracted from vertical industry weekly runs for one-click Radar add
+  radarTickers?: string[];
 }
 
 // DALTON-HOOK(company-automations): skip is optional, so a company run report has no skip action.
@@ -58,6 +62,8 @@ export function RunReport({
   onResume,
   links = [],
   deliveryNames,
+  // DALTON-HOOK(watchlist): highlighted tickers for vertical industry weekly Radar quick-add
+  radarTickers,
 }: RunReportProps) {
   const { t } = useTranslation();
   const classes = LAYOUT[layout];
@@ -113,6 +119,10 @@ export function RunReport({
         <span>{meta.join(' · ')}</span>
       </div>
       {displayExcerpt && <p className={classes.excerpt}>{displayExcerpt}</p>}
+      {/* DALTON-HOOK(watchlist): one-click Radar add for vertical industry weekly highlighted companies */}
+      {run.status === 'completed' && radarTickers && radarTickers.length > 0 && (
+        <IndustryRadarQuickAdd tickers={radarTickers} />
+      )}
       {view.ui.danger && run.error_message && <p className="automation-mono automation-run-error">{run.error_message}</p>}
       {/* DALTON-HOOK(execution-delivery-status): render delivery failure summary, per-target states/reasons, or retrying note */}
       {deliveryErrorLine && <p className="automation-mono automation-run-error">{deliveryErrorLine}</p>}

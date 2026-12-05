@@ -36,6 +36,8 @@ import { useWorkspaceOptions, workspaceNameOf } from '../hooks/useWorkspaceOptio
 import { type DeliveryProblem, deliveryEntryName, deliveryMethodName, deliveryNames } from '../utils/delivery';
 import { ALL_WORKSPACES, type FormPatch, type FormState } from '../utils/form';
 import { MIN_COOLDOWN_MINUTES, RETRIGGER_MODES } from '../utils/price';
+// DALTON-HOOK(watchlist): gate metadata.watchlist_owner_user_id binding input strictly on Richard owner-watchlist tasks
+import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
 import CountInput from './CountInput';
 import DeliveryPicker, { DeliveryProblems } from './DeliveryPicker';
 import FormRow from './FormRow';
@@ -101,6 +103,8 @@ export default function MoreOptions({
     cooldown: `${uid}-cooldown`,
     failures: `${uid}-failures`,
     description: `${uid}-description`,
+    // DALTON-HOOK(watchlist): company automation watchlist_owner_user_id input id
+    watchlistOwner: `${uid}-watchlist-owner`,
     panel: `${uid}-panel`,
   };
 
@@ -474,6 +478,31 @@ export default function MoreOptions({
             className="w-20 font-mono tabular-nums"
           />
         </FormRow>
+
+        {/* DALTON-HOOK(watchlist): admin binding for Richard company automation metadata.watchlist_owner_user_id */}
+        {omitDelivery && isOwnerWatchlistCompanyTask(automation) && (
+          <FormRow
+            label={t('automation:watchlistOwnerLabel', '观察名单负责人')}
+            htmlFor={ids.watchlistOwner}
+          >
+            <Input
+              id={ids.watchlistOwner}
+              value={form.watchlist_owner_user_id ?? ''}
+              onChange={(e) => patch('watchlist_owner_user_id', e.target.value)}
+              placeholder={t(
+                'automation:watchlistOwnerPlaceholder',
+                '输入活跃内部成员或管理员 user_id（留空为未绑定）',
+              )}
+              className="font-mono"
+            />
+            <p className="automation-form-readout">
+              {t(
+                'automation:watchlistOwnerHint',
+                '仅管理员可绑定或修改；保存后记入修改历史，下次运行使用该负责人的个人关注列表隔离输入文件。',
+              )}
+            </p>
+          </FormRow>
+        )}
 
         <FormRow label={t('common.description')} htmlFor={ids.description}>
           <Input

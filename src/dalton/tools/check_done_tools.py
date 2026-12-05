@@ -654,6 +654,24 @@ def _check_scan_dates_status_in_jsonl(path: str, text: str | None) -> list[str]:
         return [
             f"日历扫描文件为空（{path}）；下一步：逐家扫描并将结果写入 {path}。"
         ]
+    if len(lines) == 1:
+        try:
+            only_row = json.loads(lines[0])
+        except ValueError:
+            only_row = None
+        if (
+            isinstance(only_row, dict)
+            and str(only_row.get("status") or "").strip().lower() == "empty_scan"
+            and only_row.get("eligible_count") in (None, 0)
+            and not str(only_row.get("ticker") or "").strip()
+            and not str(
+                only_row.get("earnings_date")
+                or only_row.get("date")
+                or only_row.get("tentative_date")
+                or ""
+            ).strip()
+        ):
+            return []
     gaps: list[str] = []
     for idx, raw_line in enumerate(lines, start=1):
         try:

@@ -1044,6 +1044,10 @@ async def prepare_update_history_columns(
     report_meta_changed = (pre_meta != post_meta) and (
         "report_profile" in pre_meta or "report_profile" in post_meta
     )
+    pre_wl_owner = str(pre_meta.get("watchlist_owner_user_id") or "").strip() or None
+    post_wl_owner = str(post_meta.get("watchlist_owner_user_id") or "").strip() or None
+    if pre_wl_owner != post_wl_owner:
+        changes["watchlist_owner_user_id"] = {"old": pre_wl_owner, "new": post_wl_owner}
     if skip_if_unchanged and not changes and not has_report_audit and not report_meta_changed:
         return {}, True
 

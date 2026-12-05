@@ -40,6 +40,7 @@ FORBIDDEN_PAX_KEYS: frozenset[str] = frozenset(
 FORBIDDEN_RELEASE_SUBPATHS: tuple[tuple[str, ...], ...] = (
     ("plugins", "dalton_data"),
     ("plugins", "dalton", "skills", "dalton-richard-coverage-weekly"),
+    ("plugins", "dalton", "skills", "dalton-richard-earnings"),
     ("plugins", "dalton", "skills", "dalton-ai-app-weekly-monitor"),
     ("src", "dalton", "data_jobs", "everflow_defaults.yaml"),
     ("web", ".env.dalton"),

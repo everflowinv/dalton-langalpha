@@ -297,6 +297,8 @@ ALLOWED_AUTOMATION_SNAPSHOT_FIELD_SET: frozenset[str] = frozenset(
     ALLOWED_AUTOMATION_SNAPSHOT_FIELDS
 )
 
+AUDITED_METADATA_CHANGE_FIELDS: tuple[str, ...] = ("watchlist_owner_user_id",)
+
 _SENSITIVE_NESTED_KEYS: frozenset[str] = frozenset(
     {
         "metadata",
@@ -409,11 +411,11 @@ def sanitize_automation_snapshot(raw_snapshot: Any) -> dict[str, Any]:
 def sanitize_automation_changes(
     raw_changes: Any,
 ) -> dict[str, AutomationFieldChangeResponse]:
-    """Keep only §2.1.3 allowed configuration fields in ``changes``."""
+    """Keep §2.1.3 allowed configuration fields and audited metadata bindings in ``changes``."""
     if not isinstance(raw_changes, Mapping):
         return {}
     sanitized: dict[str, AutomationFieldChangeResponse] = {}
-    for field_name in ALLOWED_AUTOMATION_SNAPSHOT_FIELDS:
+    for field_name in (*ALLOWED_AUTOMATION_SNAPSHOT_FIELDS, *AUDITED_METADATA_CHANGE_FIELDS):
         if field_name not in raw_changes:
             continue
         entry = raw_changes[field_name]

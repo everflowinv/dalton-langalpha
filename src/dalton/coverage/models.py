@@ -71,7 +71,7 @@ CANONICAL_COMPANY_KEY_ORDER: tuple[str, ...] = (
 DEFAULT_TIER_MEANINGS: dict[str, str] = {
     "core": "每周五源复盘、每日跟踪、财报前瞻和点评全链",
     "watch": "只看异动；财报只做快讯",
-    "radar": "仅观察与财报日历，默认不跑后台盯盘与写稿任务",
+    "radar": "观察清单，按需开启财报日历与后台监控",
 }
 
 VALID_EARNINGS_STAGES: tuple[str, ...] = ("tm3", "t0", "tp1")
@@ -79,6 +79,7 @@ _TASK_OVERRIDE_BOOL_KEYS: tuple[str, ...] = (
     "watch_enabled",
     "delta_enabled",
     "move_enabled",
+    "earnings_calendar",
 )
 PRIVATE_TICKERS: frozenset[str] = frozenset({"OPENAI"})
 

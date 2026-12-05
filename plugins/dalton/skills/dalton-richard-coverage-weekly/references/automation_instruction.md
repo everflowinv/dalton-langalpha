@@ -16,11 +16,11 @@
    - **若返回 `ok: true`**：记下**周报正文**的标识 `report_run_id="richard-coverage-weekly-<end>"`、**失败说明**的标识 `failure_report_run_id`，以及运行目录 `state/richard-coverage-weekly/runs/<end>/`。
 
 2. **全量行情筛选（`screen_movers.py`）**
-   - 对全部 105 家公司（Core 核心覆盖 27 家 + Watch 观察名单 78 家）运行 `screen_movers.py`。
+   - 运行 `screen_movers.py` 时通过 `--coverage-file` 传入本轮唤醒说明 `<watchlist_input>` 给出的隔离输入文件路径（脚本自动合并外部对比基准 `references/peer_benchmarks.json`，并优先于旧 `universe.csv`）。若收到 `<watchlist_owner_notice>` 或脚本返回跳过，停止个人观察名单流程并按通知原文提交说明。
    - **若返回 `ok: false`（停止分支）**：可重跑 `screen_movers.py` 确认 1 次；若仍未补全美股完整收盘 K 线（返回 `ok: false`），立刻停止后续检索与建档，改用 `window` 返回的 `failure_report_run_id`，传 `material="yes"` 与 `failure_text` 提交**失败说明**后结束。
 
 3. **名单筛选与多源检索**
-   - 运行 `targets` 与 `sales_notes_search.py`，完成 27 家 Core、触发异动阈值的 Watch（命中 Watch）及持仓 Watch（Live Position 当前实盘持仓中的 EchoStar、D.R. Horton、唯品会）的内部库检索。
+   - 运行 `targets` 与 `sales_notes_search.py`，完成全部 Core、触发异动阈值的 Watch（命中 Watch）及持仓 Watch（`sheet_section == "Live Position"` 的实盘持仓 Watch 公司）的内部库检索。
    - 按技能要求顺序依次调用 AlphaEngine（外部研报与新闻数据库）、`WebSearch`（网页搜索）、`community`（社交平台接口：`x-timeline` X 平台检索与 `xueqiu` 雪球）获取数据。
    - 若 AlphaEngine 达到日内额度上限（退出码 `3`），立即停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine），保留已完成公司的缓存，继续完成其余来源与成稿，并将未查公司完整记入飞书文档「口径与缺口」（雪球须写明近期帖子抽样范围，调用失败或无返回严禁写成「无讨论」）。
 

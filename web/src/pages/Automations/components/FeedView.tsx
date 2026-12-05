@@ -13,6 +13,8 @@ import { useRecentRuns } from '../hooks/useRecentRuns';
 import type { TemplateId } from '../utils/templates';
 // DALTON-HOOK(execution-delivery-status): align feed per-target labels with delivery_summary
 import { deliveryAttemptLabel, deliveryTargetName, matchAttemptForTarget } from '../utils/delivery';
+// DALTON-HOOK(watchlist): extract highlighted tickers from vertical industry weekly runs for one-click Radar add
+import { extractIndustryReportTickers, isIndustryWeeklyAutomation } from '@/lib/dalton/industryReportRadar';
 import { groupRunsByDay, nearDayKeys, runTime } from '../utils/feed';
 import { automationActions, describeRun, isRunFailed } from '../utils/status'; // DALTON-HOOK(execution-delivery-status)
 import { formatClock, formatDayHeading, formatDuration } from '../utils/time';
@@ -255,6 +257,8 @@ function RunEntry({
           onOpenThread={() => openThread(run.conversation_thread_id, run.workspace_id)}
           onRetry={remedy === 'retry' ? () => mutations.trigger.mutate(run.automation_id) : undefined}
           onResume={remedy === 'resume' ? () => mutations.resume.mutate(run.automation_id) : undefined}
+          // DALTON-HOOK(watchlist): offer one-click Radar add for vertical industry weekly run excerpts
+          radarTickers={isIndustryWeeklyAutomation(automation) ? extractIndustryReportTickers(run.excerpt) : undefined}
         />
       </div>
     </article>

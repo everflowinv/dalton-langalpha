@@ -1108,7 +1108,7 @@
       "kindWeixinDm": "WeChat DM"
     },
     "tierPoliciesLabel": "Tier monitoring policies",
-    "tierPoliciesDesc": "Configure which background tasks (Intraday Watch, Thesis Delta, Price Move Alert, Earnings Brief) and schedules run for Core, Watch, and Radar tiers.",
+    "tierPoliciesDesc": "Configure which background tasks (Intraday Watch, Thesis Delta, Price Move Alert, Earnings Calendar, Earnings Brief) and schedules run for Core, Watch, and Radar tiers.",
     "tierPolicies": {
       "tiers": {
         "core": "Core",
@@ -1116,7 +1116,7 @@
         "radar": "Radar"
       },
       "unsavedBadge": "Unsaved changes",
-      "effectiveScopeHint": "Applies to your companies with existing research workspaces; earnings calendar applies to all listed symbols immediately.",
+      "effectiveScopeHint": "Applies to your companies with existing research workspaces; earnings calendar follows each tier's toggle.",
       "customCronOption": "Custom (Advanced Cron)",
       "advancedCron": "Advanced Cron",
       "saveChanges": "Save changes",
@@ -1147,6 +1147,10 @@
         "title": "Price Move Alert",
         "desc": "Trigger rapid attribution commentary when intraday move reaches the threshold (24 h cooldown).",
         "thresholdAria": "Price move threshold percentage"
+      },
+      "earningsCalendar": {
+        "title": "Include in Earnings Calendar",
+        "desc": "Include stocks in this tier in your earnings calendar for advance release date reminders."
       },
       "earnings": {
         "title": "Earnings Auto-Write",

@@ -301,6 +301,7 @@ DENY_PATHS=(
   "plugins/dalton_data"
   "plugins/dalton_discord_history"
   "plugins/dalton/skills/dalton-richard-coverage-weekly"
+  "plugins/dalton/skills/dalton-richard-earnings"
   "plugins/dalton/skills/dalton-ai-app-weekly-monitor"
   "scripts/dalton/researchdata_bridge.py"
   "scripts/dalton/research_runtime"

@@ -86,6 +86,7 @@ const DEFAULT_API_POLICIES: WatchlistTierPoliciesResponse = {
       delta_timezone: 'Asia/Shanghai',
       move_enabled: true,
       move_threshold_pct: 4,
+      earnings_calendar: true,
       earnings_stages: ['tm3', 't0', 'tp1'],
     },
     watch: {
@@ -98,6 +99,7 @@ const DEFAULT_API_POLICIES: WatchlistTierPoliciesResponse = {
       delta_timezone: 'Asia/Shanghai',
       move_enabled: true,
       move_threshold_pct: 4,
+      earnings_calendar: true,
       earnings_stages: ['t0'],
     },
     radar: {
@@ -110,6 +112,7 @@ const DEFAULT_API_POLICIES: WatchlistTierPoliciesResponse = {
       delta_timezone: 'Asia/Shanghai',
       move_enabled: false,
       move_threshold_pct: 6,
+      earnings_calendar: false,
       earnings_stages: [],
     },
   },
@@ -244,6 +247,69 @@ describe('DaltonCoveragePanel & DaltonTierPolicyCard', () => {
         snapshot_id: 'snap-reset-1',
         expected_policy_version: 1,
         expected_roster_hash: 'hash-r',
+        override_user_pause: false,
+      });
+    });
+  });
+
+  it('displays per-tier earnings_calendar default states and submits toggle changes', async () => {
+    mockPreviewPolicy.mockResolvedValueOnce({
+      ok: true,
+      action: 'watchlist_tier_policy',
+      raw_action: 'set_tier_policy',
+      snapshot_id: 'snap-radar-ec',
+      requires_confirmation: true,
+      expected_policy_version: 1,
+      expected_roster_hash: 'hash-radar',
+      target_tickers: ['NET'],
+      affected_tickers: [{ ticker: 'NET' }],
+      affected_workspaces: [],
+      task_summary: {},
+      card_title: 'Confirm Radar Policy',
+    });
+    mockUpdatePolicy.mockResolvedValueOnce({
+      ok: true,
+      action: 'set_tier_policy',
+      tier: 'radar',
+      policy: { ...DEFAULT_API_POLICIES.policies.radar, policy_version: 2, earnings_calendar: true },
+      reconcile_status: 'completed',
+    });
+
+    renderWithProviders(<DaltonTierPolicyCard />);
+    const coreToggle = await screen.findByTestId('tier-policy-earnings-calendar-toggle');
+    expect(coreToggle).toHaveAttribute('aria-checked', 'true');
+
+    // Switch to Watch -> default ON
+    fireEvent.click(screen.getByTestId('tier-policy-tab-watch'));
+    expect(screen.getByTestId('tier-policy-earnings-calendar-toggle')).toHaveAttribute('aria-checked', 'true');
+
+    // Switch to Radar -> default OFF
+    fireEvent.click(screen.getByTestId('tier-policy-tab-radar'));
+    const radarToggle = screen.getByTestId('tier-policy-earnings-calendar-toggle');
+    expect(radarToggle).toHaveAttribute('aria-checked', 'false');
+
+    // Toggle Radar earnings_calendar ON -> marks dirty and sends earnings_calendar: true
+    fireEvent.click(radarToggle);
+    expect(radarToggle).toHaveAttribute('aria-checked', 'true');
+    const saveBtn = screen.getByTestId('tier-policy-save-btn');
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+
+    expect(await screen.findByTestId('tier-policy-confirm-modal')).toBeInTheDocument();
+    expect(mockPreviewPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tier: 'radar',
+        action: 'set_tier_policy',
+        earnings_calendar: true,
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId('tier-policy-confirm-btn'));
+    await waitFor(() => {
+      expect(mockUpdatePolicy).toHaveBeenCalledWith('radar', {
+        snapshot_id: 'snap-radar-ec',
+        expected_policy_version: 1,
+        expected_roster_hash: 'hash-radar',
         override_user_pause: false,
       });
     });

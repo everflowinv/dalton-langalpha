@@ -481,6 +481,7 @@ describe('WatchlistConfirmCard & interrupt bucket 4-state lifecycle', () => {
               delta_timezone: 'Asia/Shanghai',
               move_enabled: true,
               move_threshold_pct: 4,
+              earnings_calendar: true,
               earnings_stages: ['tm3', 't0', 'tp1'],
             },
             after: {
@@ -491,9 +492,10 @@ describe('WatchlistConfirmCard & interrupt bucket 4-state lifecycle', () => {
               delta_timezone: 'Asia/Shanghai',
               move_enabled: true,
               move_threshold_pct: 6,
+              earnings_calendar: false,
               earnings_stages: ['tm3', 't0'],
             },
-            changed_fields: ['watch_cron', 'move_threshold_pct', 'earnings_stages'],
+            changed_fields: ['watch_cron', 'move_threshold_pct', 'earnings_calendar', 'earnings_stages'],
           },
           affected_workspaces: [
             { ticker: 'NVDA', workspace_id: 'ws-nvda', task_changes: [{ name: 'dalton-nvda-watch', change: 'update' }] },
@@ -505,6 +507,7 @@ describe('WatchlistConfirmCard & interrupt bucket 4-state lifecycle', () => {
 
     expect(screen.getByText(/\*\/30 6-20 \* \* 1-5 → 0 6-20 \* \* 1-5/)).toBeTruthy();
     expect(screen.getByText(/±4% → ±6%/)).toBeTruthy();
+    expect(screen.getByText(/On → Off/)).toBeTruthy();
     expect(screen.getByText(/tm3, t0, tp1 → tm3, t0/)).toBeTruthy();
   });
 

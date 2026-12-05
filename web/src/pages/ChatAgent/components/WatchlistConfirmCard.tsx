@@ -186,6 +186,20 @@ export function WatchlistConfirmCard({
                 policy_diff.before.move_enabled ? `±${policy_diff.before.move_threshold_pct ?? 4}%` : t('chat.watchlistConfirm.policyOff'),
                 policy_diff.after.move_enabled ? `±${policy_diff.after.move_threshold_pct ?? 4}%` : t('chat.watchlistConfirm.policyOff'),
               ],
+              ...(policy_diff.before.earnings_calendar !== undefined ||
+              policy_diff.after.earnings_calendar !== undefined
+                ? [
+                    [
+                      t('chat.watchlistConfirm.tasks.earningsCalendar'),
+                      policy_diff.before.earnings_calendar
+                        ? t('chat.watchlistConfirm.policyOn')
+                        : t('chat.watchlistConfirm.policyOff'),
+                      policy_diff.after.earnings_calendar
+                        ? t('chat.watchlistConfirm.policyOn')
+                        : t('chat.watchlistConfirm.policyOff'),
+                    ] as const,
+                  ]
+                : []),
               [
                 t('chat.watchlistConfirm.tasks.earnings'),
                 (policy_diff.before.earnings_stages || []).length > 0
