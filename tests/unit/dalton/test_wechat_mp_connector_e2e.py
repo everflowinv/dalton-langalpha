@@ -988,3 +988,178 @@ def test_run_wechat_mp_sync_env_file_precedence(
     assert observed["DALTON_RESEARCH_CODE"] == str(custom_code)
     assert observed["DALTON_EXTRA_PLUGINS_DIR"] == str(custom_plugins)
 
+
+def test_content_assembly_wechat_mp_runtime_switch_enabled_and_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`<!-- DALTON_CAP:wechat_mp -->` follows `is_research_source_enabled('wechat-mp')` across skill texts."""
+    from src.dalton.capabilities import CapabilityId
+    from src.dalton.content_assembly import assemble_markdown_text
+
+    sample = (
+        "head<!-- DALTON_CAP:wechat_mp -->+wxmp<!-- DALTON_CAP_ELSE -->-off<!-- /DALTON_CAP -->tail"
+    )
+    evidence_path = (
+        REPO_ROOT / "plugins/dalton/skills/dalton-conventions/references/evidence-and-sources.md"
+    )
+    richard_skill_path = (
+        REPO_ROOT / "plugins/dalton/skills/dalton-richard-coverage-weekly/SKILL.md"
+    )
+    richard_auto_path = (
+        REPO_ROOT
+        / "plugins/dalton/skills/dalton-richard-coverage-weekly/references/automation_instruction.md"
+    )
+    everflow_caps = frozenset(CapabilityId) - {CapabilityId.TRANSCRIPTION}
+
+    # 1. Enabled in Everflow with research host active
+    _reset_env(monkeypatch)
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8788")
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "true")
+
+    assert assemble_markdown_text(sample, capabilities=everflow_caps) == "head+wxmptail"
+    for b4 in (True, False):
+        rendered_ev = assemble_markdown_text(
+            evidence_path.read_text(encoding="utf-8"),
+            path=evidence_path,
+            capabilities=everflow_caps,
+            runtime_flags={"batch4_connectors": b4},
+        )
+        assert "`dalton_wechat_mp`" in rendered_ev
+        assert "`wxmp:<id>`" in rendered_ev
+    rendered_skill = assemble_markdown_text(
+        richard_skill_path.read_text(encoding="utf-8"),
+        path=richard_skill_path,
+        capabilities=everflow_caps,
+    )
+    assert "`dalton_wechat_mp` 公众号文章库" in rendered_skill
+    assert "`wxmp:<id>`" in rendered_skill
+    rendered_auto = assemble_markdown_text(
+        richard_auto_path.read_text(encoding="utf-8"),
+        path=richard_auto_path,
+        capabilities=everflow_caps,
+    )
+    assert "`dalton_wechat_mp` 公众号文章库" in rendered_auto
+
+    # 2. Explicitly disabled in Everflow
+    monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "false")
+    assert assemble_markdown_text(sample, capabilities=everflow_caps) == "head-offtail"
+    for b4 in (True, False):
+        rendered_ev_off = assemble_markdown_text(
+            evidence_path.read_text(encoding="utf-8"),
+            path=evidence_path,
+            capabilities=everflow_caps,
+            runtime_flags={"batch4_connectors": b4},
+        )
+        assert "dalton_wechat_mp" not in rendered_ev_off
+        assert "wxmp:<id>" not in rendered_ev_off
+    rendered_skill_off = assemble_markdown_text(
+        richard_skill_path.read_text(encoding="utf-8"),
+        path=richard_skill_path,
+        capabilities=everflow_caps,
+    )
+    assert "dalton_wechat_mp" not in rendered_skill_off
+    assert "wxmp:<id>" not in rendered_skill_off
+    rendered_auto_off = assemble_markdown_text(
+        richard_auto_path.read_text(encoding="utf-8"),
+        path=richard_auto_path,
+        capabilities=everflow_caps,
+    )
+    assert "dalton_wechat_mp" not in rendered_auto_off
+
+    # 3. Core profile default (off)
+    _reset_env(monkeypatch)
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    core_caps = frozenset({CapabilityId.COMPANY_WIKI})
+    assert assemble_markdown_text(sample, capabilities=core_caps) == "head-offtail"
+    rendered_core_ev = assemble_markdown_text(
+        evidence_path.read_text(encoding="utf-8"),
+        path=evidence_path,
+        capabilities=core_caps,
+    )
+    assert "dalton_wechat_mp" not in rendered_core_ev
+
+
+def test_connector_transport_wechat_mp_route_and_nested_params(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`connector_transport` routes `wechat-mp` -> `dalton_wechat_mp` and preserves nested `params`."""
+    from unittest.mock import create_autospec
+
+    ct_path = (
+        REPO_ROOT / "plugins/dalton/skills/dalton-conventions/scripts/connector_transport.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_ct_wechat_mp_mod", ct_path)
+    assert spec is not None and spec.loader is not None
+    ct = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ct)
+
+    assert ct.ROUTE_TO_DEDICATED_SERVER["wechat-mp"] == "dalton_wechat_mp"
+    assert "dalton_wechat_mp" in ct._NESTED_PARAMS_SERVERS
+
+    srv, tool, call_args = ct._prepare_research_dedicated_args(
+        "wechat-mp",
+        "search",
+        {
+            "query": "液冷",
+            "start": "2026-12-01",
+            "end": "2026-12-05",
+            "limit": 20,
+            "params": {"sender": "本分阿卓", "search_mode": "keyword"},
+        },
+    )
+    assert (srv, tool) == ("dalton_wechat_mp", "search")
+    assert call_args == {
+        "query": "液冷",
+        "start": "2026-12-01",
+        "end": "2026-12-05",
+        "limit": 20,
+        "params": {"sender": "本分阿卓", "search_mode": "keyword"},
+    }
+    assert "sender" not in call_args
+
+    # Top-level non-standard filter keys also nest under `params` instead of staying flat
+    _, _, nested_from_top = ct._prepare_research_dedicated_args(
+        "wechat-mp",
+        "search",
+        {"query": "液冷", "sender": "本分阿卓"},
+    )
+    assert nested_from_top == {"query": "液冷", "params": {"sender": "本分阿卓"}}
+
+    cfg_path = tmp_path / "mcp_client_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_wechat_mp": {
+                        "enabled": True,
+                        "tools": ["search", "read", "list"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _mcp_call_sig(server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        return False, {}
+
+    mcp_stub = create_autospec(_mcp_call_sig, spec_set=True)
+    mcp_stub.return_value = (False, {"ok": True, "results": [{"document_id": "wxmp:90001001"}]})
+    monkeypatch.setattr(ct, "_resolve_mcp_callable", lambda _srv: (mcp_stub, ""))
+
+    res = ct.call_research_route(
+        "wechat-mp",
+        "search",
+        {"query": "液冷", "params": {"sender": "本分阿卓"}},
+        config_path=str(cfg_path),
+    )
+    assert res["ok"] is True
+    mcp_stub.assert_called_once_with(
+        "dalton_wechat_mp",
+        "search",
+        {"query": "液冷", "params": {"sender": "本分阿卓"}},
+    )

@@ -20,7 +20,7 @@
    - **若返回 `ok: false`（停止分支）**：可重跑 `screen_movers.py` 确认 1 次；若仍未补全美股完整收盘 K 线（返回 `ok: false`），立刻停止后续检索与建档，改用 `window` 返回的 `failure_report_run_id`，传 `material="yes"` 与 `failure_text` 提交**失败说明**后结束。
 
 3. **名单筛选与多源检索**
-   - 运行 `targets` 与 `sales_notes_search.py`，完成全部 Core、触发异动阈值的 Watch（命中 Watch）及持仓 Watch（`sheet_section == "Live Position"` 的实盘持仓 Watch 公司）的内部库检索。
+   - 运行 `targets` 与 `sales_notes_search.py`，完成全部 Core、触发异动阈值的 Watch（命中 Watch）及持仓 Watch（`sheet_section == "Live Position"` 的实盘持仓 Watch 公司）的内部库检索<!-- DALTON_CAP:wechat_mp -->（含 `dalton_wechat_mp` 公众号文章库）<!-- /DALTON_CAP -->。
    - 按技能要求顺序依次调用 AlphaEngine（外部研报与新闻数据库）、`WebSearch`（网页搜索）、`community`（社交平台接口：`x-timeline` X 平台检索与 `xueqiu` 雪球）获取数据。
    - 若 AlphaEngine 达到日内额度上限（退出码 `3`），立即停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine），保留已完成公司的缓存，继续完成其余来源与成稿，并将未查公司完整记入飞书文档「口径与缺口」（雪球须写明近期帖子抽样范围，调用失败或无返回严禁写成「无讨论」）。
 
