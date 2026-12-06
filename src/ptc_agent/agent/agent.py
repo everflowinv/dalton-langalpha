@@ -1873,6 +1873,9 @@ class PTCAgent:
         # tools from external members here, at mount time.
         # DALTON-HOOK(team-memory-toggle): reuse dalton_tools built above for prompt/tool parity
         tools = [*tools, *dalton_tools]
+        # DALTON-HOOK(company-tasks-cos): dalton_company_tasks only accesses server Postgres and skips computer asset gate
+        if any(tool.name == "dalton_company_tasks" for tool in dalton_tools):
+            asset_gate.free_of_computer(["dalton_company_tasks"])
         if direct_tools:
             tools = [*tools, *direct_tools]
             # Dialed from the server through the relay, never from the computer.

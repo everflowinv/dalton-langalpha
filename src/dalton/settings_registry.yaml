@@ -1315,9 +1315,10 @@ settings:
   - key: automations.company_notify
     stored_in: dalton_company_automations / dalton_data_task_defs（notify_enabled / notify_routes；legacy 脚本存首位管理员偏好）
     web_entry: 自动化 → 任务详情 → 消息推送（公司任务，管理员可改）
-    cos: excluded:公司任务推送目标由管理员在自动化详情页管理
+    cos: tool:dalton_company_tasks
     profiles: [everflow]
     capability: channel_gateway
+    note: 仅内部成员与管理员挂载（min_tier=non_external）；内部成员与管理员可读取公司 Agent 任务，仅管理员经网页确认卡片可修改公司任务推送开关与目标
     routes:
       - PATCH /api/v1/dalton/company-automations/{automation_id}/notify
     route_fields:

@@ -1220,7 +1220,22 @@ async def create_company_agent_for_admin(
                 model_changed=bool(clean_model),
             )
         except lifecycle.AutomationRefusal as exc:
+            if exc.field == "reasoning_effort":
+                _raise_coded_error(
+                    422,
+                    "reasoning_effort_unavailable",
+                    str(exc),
+                )
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        if final_effort != clean_effort:
+            _raise_coded_error(
+                422,
+                "reasoning_effort_unavailable",
+                (
+                    f"reasoning_effort {clean_effort!r} normalized to {final_effort!r} "
+                    f"under current catalog for model {clean_model!r}"
+                ),
+            )
 
         metadata: dict[str, Any] = {}
         if clean_watchlist_owner is not None:
@@ -1671,7 +1686,22 @@ async def update_company_agent_for_admin(
                         )
                     )
                 except lifecycle.AutomationRefusal as exc:
+                    if exc.field == "reasoning_effort":
+                        _raise_coded_error(
+                            422,
+                            "reasoning_effort_unavailable",
+                            str(exc),
+                        )
                     raise HTTPException(status_code=422, detail=str(exc)) from None
+                if effort_touched and normalized_effort != clean_effort:
+                    _raise_coded_error(
+                        422,
+                        "reasoning_effort_unavailable",
+                        (
+                            f"reasoning_effort {clean_effort!r} normalized to {normalized_effort!r} "
+                            f"under current catalog for model {target_model!r}"
+                        ),
+                    )
                 if should_write_effort:
                     update_fields["reasoning_effort"] = normalized_effort
 
