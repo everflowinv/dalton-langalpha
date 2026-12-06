@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router';
+import { resetDaltonPublicConfig } from '@/config/publicConfig'; // DALTON-HOOK(dalton-nav)
 import { renderWithProviders } from '@/test/utils';
 import Main, { LegacyConnectorsRedirect } from '../Main';
 
@@ -48,6 +49,7 @@ function renderAt(entry: string) {
 describe('LegacyConnectorsRedirect', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    resetDaltonPublicConfig(); // DALTON-HOOK(dalton-nav)
   });
 
   it('redirects /connectors to /plugins preserving search and hash', () => {
@@ -75,8 +77,10 @@ describe('LegacyConnectorsRedirect', () => {
     expect(screen.queryByTestId('orders-page')).not.toBeInTheDocument();
   });
 
-  it('redirects /orders to /chat when VITE_DALTON_MODE=1', async () => {
-    vi.stubEnv('VITE_DALTON_MODE', '1');
+  // DALTON-HOOK(dalton-nav): Dalton builds redirect /orders to /chat via isDaltonBuild
+  it('redirects /orders to /chat when isDaltonBuild is enabled', async () => {
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    resetDaltonPublicConfig();
     renderWithProviders(
       <>
         <Main />

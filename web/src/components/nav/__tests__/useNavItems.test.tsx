@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
+import { resetDaltonPublicConfig } from '@/config/publicConfig'; // DALTON-HOOK(dalton-nav)
 import { queryKeys } from '@/lib/queryKeys';
 import { httpCatalogServer } from '@/test/factories';
 import type { CatalogServer } from '@/pages/ChatAgent/utils/api';
@@ -69,7 +70,7 @@ beforeEach(() => {
 });
 
 describe('the primary nav', () => {
-  it('draws every non-orders item by default when VITE_DALTON_MODE is unset', () => {
+  it('draws every non-orders item by default when isDaltonBuild is false', () => {
     const defaultItems = NAV_ITEMS.filter(
       (item) => item.requires !== 'orders' && item.requires !== 'org_library' && item.requires !== 'drive',
     ).map((item) => item.key);
@@ -78,15 +79,17 @@ describe('the primary nav', () => {
     expect(keys()).toEqual(expect.arrayContaining(defaultItems));
   });
 
-  it('hides /market and /dashboard when VITE_DALTON_MODE is enabled', () => {
-    vi.stubEnv('VITE_DALTON_MODE', '1');
+  it('hides /market and /dashboard when isDaltonBuild is enabled', () => {
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    resetDaltonPublicConfig();
     try {
       expect(keys()).not.toContain('/market');
       expect(keys()).not.toContain('/dashboard');
-      // DALTON-HOOK(monitors): include top-level /monitors route in DALTON_MODE nav list
+      // DALTON-HOOK(monitors): include top-level /monitors route in Dalton build nav list
       expect(keys()).toEqual(['/chat', '/automations', '/monitors', '/plugins']);
     } finally {
       vi.unstubAllEnvs();
+      resetDaltonPublicConfig();
     }
   });
 

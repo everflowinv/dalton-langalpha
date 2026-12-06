@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { ApiError } from '@/api/client';
+import { getPrivacyUrl } from '@/config/supportLinks';
 import { Button } from '@/components/ui/button';
 import {
   DaltonInlineNotice,
@@ -300,8 +301,7 @@ function resolvePrivacyPolicyUrl(profile: string): string | null {
   if (profile === 'everflow') {
     return '/help/everflow/privacy/';
   }
-  const custom = import.meta.env.VITE_PRIVACY_URL?.trim();
-  return custom || null;
+  return getPrivacyUrl();
 }
 
 /**

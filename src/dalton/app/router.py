@@ -276,6 +276,9 @@ async def get_public_config_endpoint(
         get_brand_name,
         get_dalton_auth_mode,
         get_dalton_invite_email_domain,
+        get_public_contact_emails,
+        get_public_cookie_domain,
+        get_public_privacy_url,
         get_supabase_publishable_key,
         get_supabase_url,
     )
@@ -293,6 +296,9 @@ async def get_public_config_endpoint(
         "brand_name": get_brand_name(),
         "brand_mark": brand_mark,
         "invite_email_domain": get_dalton_invite_email_domain(),
+        "cookie_domain": get_public_cookie_domain(),
+        "contact_emails": get_public_contact_emails(),
+        "privacy_url": get_public_privacy_url(),
     }
     if auth_mode == "supabase":
         # Publish the pair only when both halves are usable, so the browser

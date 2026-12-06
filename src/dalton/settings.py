@@ -2472,6 +2472,55 @@ def get_supabase_url() -> str:
     return (getattr(app_settings, "SUPABASE_URL", None) or "").strip().rstrip("/")
 
 
+def get_public_cookie_domain() -> str:
+    """Return configured public cookie parent domain from ``VITE_COOKIE_DOMAIN`` (empty = host-only)."""
+    raw = os.getenv("VITE_COOKIE_DOMAIN", "").strip()
+    if not raw or any(ch.isspace() or ch in ";," or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    return raw
+
+
+def get_public_contact_emails() -> list[str]:
+    """Return configured public support contact email addresses from ``VITE_CONTACT_EMAILS``."""
+    raw = os.getenv("VITE_CONTACT_EMAILS", "")
+    if not raw.strip():
+        return []
+    emails: list[str] = []
+    for item in raw.split(","):
+        trimmed = item.strip()
+        if trimmed and not any(ch in "\r\n\t" or ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+            emails.append(trimmed)
+    return emails
+
+
+def get_public_privacy_url() -> str:
+    """Return configured public privacy policy URL from ``VITE_PRIVACY_URL``."""
+    from urllib.parse import urlsplit
+
+    raw = os.getenv("VITE_PRIVACY_URL", "").strip()
+    if not raw or any(ch in "\r\n\t" or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    if raw.startswith("/"):
+        # "//host" and "/\\host" both leave the site in a browser.
+        return "" if raw[1:2] in ("/", "\\") else raw
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        _ = parsed.port
+    except Exception:
+        return ""
+    if (
+        scheme not in ("http", "https")
+        or not hostname
+        or any(ch.isspace() for ch in hostname)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return raw
+
+
 DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
 
 

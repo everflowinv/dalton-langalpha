@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(dalton-nav)
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
 import { NAV_ITEMS, NEW_CHAT_ITEM, type NavItem } from './navItems';
 
@@ -11,7 +12,7 @@ import { NAV_ITEMS, NEW_CHAT_ITEM, type NavItem } from './navItems';
  */
 export function useNavItems(): NavItem[] {
   // DALTON-HOOK(hide-trading): do not call useOrdersVisible() and never show 'orders' nav item
-  const daltonMode = Boolean(import.meta.env.VITE_DALTON_MODE); // DALTON-HOOK(dalton-nav)
+  const daltonMode = isDaltonBuild; // DALTON-HOOK(dalton-nav)
   const { data: features } = useFeatures();
   return useMemo(
     () =>

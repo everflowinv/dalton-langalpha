@@ -1,4 +1,4 @@
-"""Unit tests for unauthenticated ``GET /api/v1/dalton/public-config`` (Batch 4 Step 4e)."""
+"""Unit tests for unauthenticated ``GET /api/v1/dalton/public-config`` (Batch 4 Steps 4e & 4f)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,9 @@ _CLEAR_ENV_VARS: tuple[str, ...] = (
     "SUPABASE_URL",
     "SUPABASE_PUBLISHABLE_KEY",
     "AUTH_USER_ID",
+    "VITE_COOKIE_DOMAIN",
+    "VITE_CONTACT_EMAILS",
+    "VITE_PRIVACY_URL",
     *_SECRET_ENV_VALUES.keys(),
 )
 
@@ -83,6 +86,9 @@ class TestPublicConfigEndpoint:
             "brand_name": "Acme Research",
             "brand_mark": "langalpha",
             "invite_email_domain": "acme.internal",
+            "cookie_domain": "",
+            "contact_emails": [],
+            "privacy_url": "",
         }
         assert "supabase_url" not in body
         assert "supabase_publishable_key" not in body
@@ -109,6 +115,9 @@ class TestPublicConfigEndpoint:
             "brand_name": "Everflow",
             "brand_mark": "everflow",
             "invite_email_domain": "team.dalton.local",
+            "cookie_domain": "",
+            "contact_emails": [],
+            "privacy_url": "",
             "supabase_url": "https://everflow.supabase.co",
             "supabase_publishable_key": "sb_publishable_everflow_key",
         }
@@ -136,6 +145,9 @@ class TestPublicConfigEndpoint:
             "brand_name": "Dalton",
             "brand_mark": "langalpha",
             "invite_email_domain": "team.dalton.local",
+            "cookie_domain": "",
+            "contact_emails": [],
+            "privacy_url": "",
             "auth_user_id": "custom-oss-user",
         }
         assert "supabase_url" not in body
@@ -374,6 +386,60 @@ class TestPublicConfigEndpoint:
             "brand_name": "Everflow",
             "brand_mark": "everflow",
             "invite_email_domain": "team.dalton.local",
+            "cookie_domain": "",
+            "contact_emails": [],
+            "privacy_url": "",
         }
         assert "supabase_url" not in body
         assert "supabase_publishable_key" not in body
+
+    def test_exposes_cookie_domain_contact_emails_and_privacy_url_when_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _reset_env(monkeypatch)
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("VITE_COOKIE_DOMAIN", " .acme.example.com ")
+        monkeypatch.setenv("VITE_CONTACT_EMAILS", " support@acme.com , , ops@acme.com ")
+        monkeypatch.setenv("VITE_PRIVACY_URL", " https://acme.example.com/legal/privacy?v=2 ")
+
+        client = _make_unauthenticated_client()
+        resp = client.get("/api/v1/dalton/public-config")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["cookie_domain"] == ".acme.example.com"
+        assert body["contact_emails"] == ["support@acme.com", "ops@acme.com"]
+        assert body["privacy_url"] == "https://acme.example.com/legal/privacy?v=2"
+
+    def test_allows_relative_privacy_url_and_drops_unsafe_values(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _reset_env(monkeypatch)
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("VITE_PRIVACY_URL", "/help/everflow/privacy/")
+
+        client = _make_unauthenticated_client()
+        resp = client.get("/api/v1/dalton/public-config")
+        assert resp.status_code == 200
+        assert resp.json()["privacy_url"] == "/help/everflow/privacy/"
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "//evil.example.com/privacy",
+            "https://user:secret@acme.example.com/privacy",
+            "ftp://acme.example.com/privacy",
+            "https://acme.example.com:99999/privacy",
+        ):
+            monkeypatch.setenv("VITE_PRIVACY_URL", bad_url)
+            resp = client.get("/api/v1/dalton/public-config")
+            assert resp.status_code == 200
+            assert resp.json()["privacy_url"] == ""
+            assert "secret" not in json.dumps(resp.json())
+
+        for bad_domain in (".acme.com; secure", "bad domain.com", ".acme.com\r\nfoo"):
+            monkeypatch.setenv("VITE_COOKIE_DOMAIN", bad_domain)
+            resp = client.get("/api/v1/dalton/public-config")
+            assert resp.status_code == 200
+            assert resp.json()["cookie_domain"] == ""

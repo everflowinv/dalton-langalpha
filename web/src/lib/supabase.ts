@@ -8,14 +8,7 @@ import { createStorageFromOptions } from '@supabase/ssr/dist/module/cookies.js';
 import { VERSION as SSR_VERSION } from '@supabase/ssr/dist/module/version.js';
 import { authFetch } from './authFetch';
 // DALTON-HOOK(deployment-credentials): read runtime public-config with build-time VITE_* fallback
-import { readSupabaseCreds } from '../config/publicConfig';
-
-/**
- * Parent domain for first-party cookies, via the shared VITE_COOKIE_DOMAIN knob
- * (also scopes the locale cookie). Unset → host-only (the default). Set to a
- * parent domain so every subdomain shares one session — SSO.
- */
-const cookieDomain = import.meta.env.VITE_COOKIE_DOMAIN as string | undefined;
+import { readCookieDomain, readSupabaseCreds } from '../config/publicConfig';
 
 const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined';
 const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -43,13 +36,17 @@ function writeCookie(name: string, value: string, options: CookieOptions = {}) {
 }
 
 /** Also the auth storage key, which is how createBrowserClient derives it. */
-const cookieOptions: CookieOptionsWithName = {
-  name: 'langalpha-auth',
-  path: '/',
-  sameSite: 'lax',
-  secure: isHttps,
-  ...(cookieDomain ? { domain: cookieDomain } : {}),
-};
+// DALTON-HOOK(deployment-credentials): resolve cookie_domain at client creation so runtime public-config applies
+function buildCookieOptions(): CookieOptionsWithName {
+  const cookieDomain = readCookieDomain();
+  return {
+    name: 'langalpha-auth',
+    path: '/',
+    sameSite: 'lax',
+    secure: isHttps,
+    ...(cookieDomain ? { domain: cookieDomain } : {}),
+  };
+}
 
 /**
  * Everything the app reaches through Supabase. Only auth, so nothing can
@@ -70,6 +67,8 @@ export interface SupabaseAuth {
  * keep auth-js on its lockless defaults in both.
  */
 function createAuthClient(url: string, key: string): SupabaseAuth {
+  // DALTON-HOOK(deployment-credentials): build cookie options with runtime cookie_domain
+  const cookieOptions = buildCookieOptions();
   const { storage } = createStorageFromOptions(
     {
       cookieEncoding: 'base64url',
