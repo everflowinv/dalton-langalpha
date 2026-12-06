@@ -740,7 +740,17 @@ class StandingApprovalMiddleware(AgentMiddleware):
             in _WATCHLIST_CONFIRMABLE_ACTIONS
             and call.get("id")
         }
-        if not wanted and not archive_calls and not watchlist_calls:
+        # DALTON-HOOK(company-tasks-cos): collect confirmable dalton_company_tasks write calls for snapshot freezing
+        company_task_calls = {
+            call["id"]: call
+            for call in calls
+            if call.get("name") == "dalton_company_tasks"
+            and isinstance(call.get("args"), dict)
+            and str(call["args"].get("action") or "").strip().lower()
+            in {"create", "update", "pause", "resume", "delete"}
+            and call.get("id")
+        }
+        if not wanted and not archive_calls and not watchlist_calls and not company_task_calls:
             return None
         granted = await _granted(self._user_id) if wanted else set()
         # DALTON-HOOK(workspace-duplicate-guard): the duplicate check reads the proposed call
@@ -787,6 +797,23 @@ class StandingApprovalMiddleware(AgentMiddleware):
             )
             if snapshot is not None:
                 approval_snapshots[call_id] = snapshot
+        # DALTON-HOOK(company-tasks-cos): freeze confirmation snapshots for company agent task writes
+        if company_task_calls:
+            from src.dalton.services.company_task_approval import (
+                build_company_task_confirmation_snapshot,
+            )
+
+            for call_id, call in company_task_calls.items():
+                prev_snap = existing_snapshots.get(call_id)
+                snapshot = (
+                    dict(prev_snap)
+                    if isinstance(prev_snap, dict)
+                    else await build_company_task_confirmation_snapshot(
+                        self._user_id, call
+                    )
+                )
+                if snapshot is not None:
+                    approval_snapshots[call_id] = snapshot
         update: dict[str, Any] = {}
         if wanted or archive_calls:
             update["preapproved_calls"] = preapproved_calls

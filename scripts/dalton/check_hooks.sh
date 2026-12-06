@@ -699,8 +699,10 @@ ALLOWED_HOOKS=(
   # (admit_caller before teams_door_open early return, get_user_id_any_state
   # service-token branch, and subsequent Step 1b/2/4 hooks).
   "member-removal"
-  # Lane 249: admin-only company agent task management via Chief of Staff
-  # (workspace.py same-connection _name_taken reuse after savepoint rollback).
+  # Lane 249 / 252: admin-only company agent task management via Chief of Staff
+  # (workspace.py same-connection _name_taken reuse, _commands.py _CARDS,
+  # approvals.py snapshot freezing, checkpoint_handler.py explicit resume check,
+  # toolApprovalCard.ts DALTON_NOTIFY_APPROVAL_TYPES).
   "company-tasks-cos"
 )
 

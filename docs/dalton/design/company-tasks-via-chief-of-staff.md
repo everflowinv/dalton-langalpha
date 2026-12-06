@@ -325,6 +325,8 @@ Returns:
 4. **软删除任务关联的公司专属工作区生命周期**：任务移入回收站时保留其归属 `COMPANY_SYSTEM_USER_ID` 的停止态独立工作区，保障网页端从回收站恢复任务后历史文件与线程上下文完好可用。
 5. **价格触发器与迁移冻结期任务**：研究总监工具聚焦时间调度（`cron` 与 `once`），价格异动提醒继续由个人工作区任务承担；历史迁移处于 `_MIGRATION_FREEZE_STAGES`（`{"frozen", "rollback_frozen", "switching"}`，`company_agent_writes.py:39`）的行由 `assert_locked_company_agent`（`company_agent_writes.py:109-124`）统一返回 409 保护。
 6. **显式启用电脑令牌部署下的内部成员只读访问**：Dalton 默认关闭电脑令牌（`computer_cli_tokens.enabled: false`，`dalton.yaml:16-17`）；在显式启用电脑令牌的部署里，内部成员经电脑令牌发起并获批的研究总监回合可调用 `list` / `get` 只读列出公司任务（内部成员在网页端本就具备同等读权限，且所有写操作仍需网页登录会话确认卡片批准）。
+7. **不含 `order_decisions` 的跨轮旧批准重放**：网页端提交始终携带 `order_decisions["dalton_company_task_write"]`，无挂起中断时由恢复入口直接返回 `409 scope_changed`；若构造不含 `order_decisions` 的请求在后续审批覆盖快照且无挂起中断后重放，第 3 步工具与第 1 步服务的稳定主键（`planned_automation_id`）及 `expected_config_version` 乐观锁仍保证不会重复写入。
+8. **已执行单次任务的无差异时间回传**：已执行的 `once` 任务在 `update` 中原样回传过期计划时间时，预检先执行未来时间校验并返回空，不单独归入「已是目标状态」，属罕见场景。
 
 ---
 

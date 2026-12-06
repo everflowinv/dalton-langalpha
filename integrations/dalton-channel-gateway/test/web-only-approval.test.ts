@@ -27,6 +27,18 @@ describe("web-only approval prompt", () => {
     expect(webOnlyApprovalText("delete_workspace", "https://x/chat/t/1")).toBe(
       "「删除工作区」需要在网页上确认，请打开：https://x/chat/t/1",
     );
+    expect(
+      webOnlyApprovalText("dalton_company_task_write", "https://x/chat/t/1"),
+    ).toBe("「管理公司公共任务」需要在网页上确认，请打开：https://x/chat/t/1");
+    expect(
+      webOnlyApprovalText(undefined, "https://x/chat/t/1", [
+        {
+          type: "dalton_company_task_write",
+          name: "新建公司公共任务",
+          action: "create",
+        },
+      ]),
+    ).toBe("「管理公司公共任务」需要在网页上确认，请打开：https://x/chat/t/1");
   });
 
   it("maps order and trading actions to Chinese labels", () => {
@@ -176,6 +188,26 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
           ],
         },
         expectedPrefix: "「撤单」需要在网页上确认，请打开：",
+      },
+      {
+        messageId: "m_company_task_write",
+        interruptId: "int_company_task_write",
+        payload: {
+          thread_id: THREAD_ID,
+          run_id: "run_company_task_write",
+          interrupt_id: "int_company_task_write",
+          action_requests: [
+            {
+              type: "dalton_company_task_write",
+              name: "新建公司公共任务",
+              action: "create",
+              tool_call_id: "tc_company_task_1",
+              confirm_token: "tok-company-task-1",
+              args: { 任务名称: "每日财报追踪" },
+            },
+          ],
+        },
+        expectedPrefix: "「管理公司公共任务」需要在网页上确认，请打开：",
       },
       {
         messageId: "m_ord_unknown",
