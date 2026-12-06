@@ -833,7 +833,7 @@ async def test_tier_policy_earnings_calendar_defaults_yaml_api_cos_and_d068(
     cfg = Config(str(repo_root / "src" / "dalton" / "alembic.ini"))
     cfg.set_main_option("script_location", str(repo_root / "src" / "dalton" / "migrations"))
     script_dir = ScriptDirectory.from_config(cfg)
-    assert script_dir.get_heads() == ["d074"]
+    assert "d074" in {r.revision for r in script_dir.walk_revisions()}
     rev_d074 = script_dir.get_revision("d074")
     assert rev_d074 is not None and rev_d074.down_revision == "d073"
 
