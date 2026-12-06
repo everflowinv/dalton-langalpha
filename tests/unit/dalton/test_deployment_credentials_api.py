@@ -6,6 +6,7 @@ Uses synthetic fixtures and ``unittest.mock.create_autospec`` exclusively.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -499,12 +500,12 @@ class TestReadWriteValidationAndConflicts:
             assert data0["feishu_events_url"] == f"https://research.example.com{FEISHU_INTEGRATION_EVENTS_PATH}"
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
-            assert len([f for f in data0["fields"] if f["batch"] == 1]) == 6
+            assert len([f for f in data0["fields"] if f["batch"] == 1]) == 10
             # Everflow with DEFAULT_MAX_BATCH == 4:
-            # 6 B1 + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
+            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
-            # + 1 transcription cap = 71
-            assert len(data0["fields"]) == 71
+            # + 1 transcription cap = 75
+            assert len(data0["fields"]) == 75
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -752,6 +753,217 @@ class TestReadWriteValidationAndConflicts:
         assert r3.status_code == 200
         assert "DALTON_CAP_TEMP_TEST_FLAG" not in fake_db.rows
         assert [row[3] for row in fake_db.audit_rows] == ["set", "rotate", "clear"]
+
+    def test_personal_connector_capability_switches_get_put_and_restore_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """All 4 personal connector switches appear in GET and support tri-state PUT + restore default across Core and Everflow."""
+        from src.dalton.capabilities import CapabilityId, has_capability
+
+        connector_caps = (
+            ("DALTON_CAP_GOOGLE_CALENDAR", CapabilityId.GOOGLE_CALENDAR),
+            ("DALTON_CAP_GOOGLE_GMAIL", CapabilityId.GOOGLE_GMAIL),
+            ("DALTON_CAP_FEISHU_CALENDAR", CapabilityId.FEISHU_CALENDAR),
+            ("DALTON_CAP_FEISHU_MAIL", CapabilityId.FEISHU_MAIL),
+        )
+        fake_db = _FakeEncryptedStore()
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+
+        async def _apply_export() -> set[str]:
+            return setup_env.export(fake_db.rows)
+
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, side_effect=_apply_export),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. Core profile: all 4 switches present, default OFF, owner=platform;
+        # Google OAuth & Feishu event credentials remain visible, writable, and probable even while switches are OFF.
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core.status_code == 200
+        core_by_name = {f["name"]: f for f in g_core.json()["fields"]}
+        for env_key, cap_id in connector_caps:
+            assert env_key in core_by_name
+            field = core_by_name[env_key]
+            assert field["input_kind"] == "boolean"
+            assert field["secret"] is False
+            assert field["owner"] == {"kind": "platform"}
+            assert field["source"] == "unset"
+            assert field["effective_value"] is False
+            assert has_capability(cap_id) is False
+        for cred_key in (
+            "DALTON_GOOGLE_OAUTH_CLIENT_ID",
+            "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
+            "DALTON_FEISHU_ENCRYPT_KEY",
+            "DALTON_FEISHU_VERIFICATION_TOKEN",
+        ):
+            assert cred_key in core_by_name
+            assert core_by_name[cred_key]["owner_enabled"] is True
+
+        # Writing Google OAuth and Feishu event credentials succeeds with all 4 switches OFF (no 422 owner_disabled)
+        r_save_creds_off = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_GOOGLE_OAUTH_CLIENT_ID": "12345.apps.googleusercontent.com",
+                    "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "GOCSPX-core-off-secret-0001",
+                    "DALTON_FEISHU_ENCRYPT_KEY": "feishu-enc-off-0001",
+                    "DALTON_FEISHU_VERIFICATION_TOKEN": "feishu-ver-off-0001",
+                },
+            },
+        )
+        assert r_save_creds_off.status_code == 200
+        assert fake_db.rows["DALTON_GOOGLE_OAUTH_CLIENT_ID"] == "12345.apps.googleusercontent.com"
+        assert fake_db.rows["DALTON_FEISHU_ENCRYPT_KEY"] == "feishu-enc-off-0001"
+        assert os.environ.get("DALTON_GOOGLE_OAUTH_CLIENT_ID") == "12345.apps.googleusercontent.com"
+        assert os.environ.get("DALTON_FEISHU_ENCRYPT_KEY") == "feishu-enc-off-0001"
+
+        # Probing google_oauth succeeds with all 4 switches OFF and no capability_drafts
+        google_probe_spy = create_autospec(
+            dc_probes.probe_google_oauth,
+            return_value=dc_probes.ProbeResult(
+                ok=True,
+                network_reachable=True,
+                credentials_valid=True,
+                verdict="valid",
+                detail_code="google_oauth_verified",
+            ),
+        )
+        monkeypatch.setattr(dc_probes, "probe_google_oauth", google_probe_spy)
+        r_probe_off = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "target": "google_oauth",
+                "values": {
+                    "DALTON_GOOGLE_OAUTH_CLIENT_ID": "12345.apps.googleusercontent.com",
+                    "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "GOCSPX-core-off-secret-0001",
+                },
+            },
+        )
+        assert r_probe_off.status_code == 200
+        assert r_probe_off.json()["ok"] is True
+
+        # Enable DALTON_CAP_GOOGLE_CALENDAR on Core -> saved="true", effective_value=True
+        r_enable = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_GOOGLE_CALENDAR": "true"},
+            },
+        )
+        assert r_enable.status_code == 200
+        assert fake_db.rows["DALTON_CAP_GOOGLE_CALENDAR"] == "true"
+        g_core_on = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core_on.status_code == 200
+        core_on_by_name = {f["name"]: f for f in g_core_on.json()["fields"]}
+        assert core_on_by_name["DALTON_CAP_GOOGLE_CALENDAR"]["source"] == "saved"
+        assert core_on_by_name["DALTON_CAP_GOOGLE_CALENDAR"]["effective_value"] is True
+        assert has_capability(CapabilityId.GOOGLE_CALENDAR) is True
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in core_on_by_name
+
+        # Restore default (None -> DELETE row) -> returns to Core default False while Google OAuth stays visible & exported
+        r_reset_core = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 2,
+                "values": {"DALTON_CAP_GOOGLE_CALENDAR": None},
+            },
+        )
+        assert r_reset_core.status_code == 200
+        assert "DALTON_CAP_GOOGLE_CALENDAR" not in fake_db.rows
+        g_core_reset = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_core_reset.status_code == 200
+        core_reset_by_name = {f["name"]: f for f in g_core_reset.json()["fields"]}
+        assert core_reset_by_name["DALTON_CAP_GOOGLE_CALENDAR"]["source"] == "unset"
+        assert core_reset_by_name["DALTON_CAP_GOOGLE_CALENDAR"]["effective_value"] is False
+        assert has_capability(CapabilityId.GOOGLE_CALENDAR) is False
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in core_reset_by_name
+        assert os.environ.get("DALTON_GOOGLE_OAUTH_CLIENT_ID") == "12345.apps.googleusercontent.com"
+
+        # 2. Everflow profile: all 4 switches default ON; explicit "false" persists while feishu_event stays visible & writable; restore returns True
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_ef.status_code == 200
+        ef_by_name = {f["name"]: f for f in g_ef.json()["fields"]}
+        for env_key, cap_id in connector_caps:
+            assert ef_by_name[env_key]["source"] == "unset"
+            assert ef_by_name[env_key]["effective_value"] is True
+            assert has_capability(cap_id) is True
+        assert "DALTON_FEISHU_ENCRYPT_KEY" in ef_by_name
+
+        r_disable_feishu = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 3,
+                "values": {
+                    "DALTON_CAP_FEISHU_CALENDAR": "false",
+                    "DALTON_CAP_FEISHU_MAIL": "false",
+                },
+            },
+        )
+        assert r_disable_feishu.status_code == 200
+        assert fake_db.rows["DALTON_CAP_FEISHU_CALENDAR"] == "false"
+        assert fake_db.rows["DALTON_CAP_FEISHU_MAIL"] == "false"
+        g_ef_off = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        ef_off_by_name = {f["name"]: f for f in g_ef_off.json()["fields"]}
+        assert ef_off_by_name["DALTON_CAP_FEISHU_CALENDAR"]["source"] == "saved"
+        assert ef_off_by_name["DALTON_CAP_FEISHU_CALENDAR"]["effective_value"] is False
+        assert ef_off_by_name["DALTON_CAP_FEISHU_MAIL"]["effective_value"] is False
+        assert "DALTON_FEISHU_ENCRYPT_KEY" in ef_off_by_name
+        assert "DALTON_FEISHU_VERIFICATION_TOKEN" in ef_off_by_name
+
+        # Rotating Feishu event credentials while both Feishu personal switches are OFF still succeeds
+        r_rotate_event_off = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 4,
+                "values": {
+                    "DALTON_FEISHU_ENCRYPT_KEY": "feishu-enc-off-0002",
+                    "DALTON_FEISHU_VERIFICATION_TOKEN": "feishu-ver-off-0002",
+                },
+            },
+        )
+        assert r_rotate_event_off.status_code == 200
+        assert fake_db.rows["DALTON_FEISHU_ENCRYPT_KEY"] == "feishu-enc-off-0002"
+
+        r_reset_ef = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 5,
+                "values": {
+                    "DALTON_CAP_FEISHU_CALENDAR": None,
+                    "DALTON_CAP_FEISHU_MAIL": None,
+                },
+            },
+        )
+        assert r_reset_ef.status_code == 200
+        assert "DALTON_CAP_FEISHU_CALENDAR" not in fake_db.rows
+        assert "DALTON_CAP_FEISHU_MAIL" not in fake_db.rows
+        g_ef_reset = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        ef_reset_by_name = {f["name"]: f for f in g_ef_reset.json()["fields"]}
+        assert ef_reset_by_name["DALTON_CAP_FEISHU_CALENDAR"]["source"] == "unset"
+        assert ef_reset_by_name["DALTON_CAP_FEISHU_CALENDAR"]["effective_value"] is True
+        assert ef_reset_by_name["DALTON_CAP_FEISHU_MAIL"]["effective_value"] is True
+        assert "DALTON_FEISHU_ENCRYPT_KEY" in ef_reset_by_name
 
     def test_revision_conflict_env_locked_and_vault_readonly_or_error_vs_feishu_event(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1773,11 +1985,15 @@ class TestBatch2DeploymentCredentials:
         field_names = {f["name"] for f in body["fields"]}
 
         if max_batch == 1:
-            # Personal connector caps have no switch on this page, so Batch 1 Google/Feishu
-            # fields retain Batch 3 visibility on Core.
-            assert len(field_names) == 6
+            # Core profile: all 10 B1 fields stay visible (6 credentials + 4 personal connector switches).
+            assert len(field_names) == 10
+            assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
+            assert "DALTON_CAP_GOOGLE_GMAIL" in field_names
+            assert "DALTON_CAP_FEISHU_CALENDAR" in field_names
+            assert "DALTON_CAP_FEISHU_MAIL" in field_names
             assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
             assert "DALTON_FEISHU_APP_ID" in field_names
+            assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
             assert "FMP_API_KEY" not in field_names
             assert "BRAND_NAME" not in field_names
             # Writing a Batch 2 field is rejected when DEFAULT_MAX_BATCH == 1
@@ -1793,16 +2009,18 @@ class TestBatch2DeploymentCredentials:
             )
             assert probe_res.status_code == 422
         else:
-            # Core profile: 6 B1 (personal connectors stay visible) + 25 B2 (includes
-            # DALTON_INVITE_EMAIL_DOMAIN, omits DALTON_COLLEAGUE_DISPATCH_ENABLED while
-            # COLLEAGUE_SHARING is off since DALTON_CAP_COLLEAGUE_SHARING is on this page) = 31
-            assert len(field_names) == 31
+            # Core profile: 10 B1 (6 credentials + 4 personal connector switches) + 25 B2
+            # (includes DALTON_INVITE_EMAIL_DOMAIN, omits DALTON_COLLEAGUE_DISPATCH_ENABLED while
+            # COLLEAGUE_SHARING is off since DALTON_CAP_COLLEAGUE_SHARING is on this page) = 35
+            assert len(field_names) == 35
+            assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
             assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
+            assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
             assert "FMP_API_KEY" in field_names
             assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
             assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
 
-            # Everflow profile hides Core-only DALTON_INVITE_EMAIL_DOMAIN (6 B1 + 25 B2 = 31 fields)
+            # Everflow profile hides Core-only DALTON_INVITE_EMAIL_DOMAIN (10 B1 + 25 B2 = 35 fields)
             monkeypatch.setenv("DALTON_PROFILE", "everflow")
             monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
             monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
@@ -1832,7 +2050,8 @@ class TestBatch2DeploymentCredentials:
             ef_names = {f["name"] for f in res_ef.json()["fields"]}
             assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
             assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
-            assert len(ef_names) == 31
+            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
+            assert len(ef_names) == 35
 
             # Rollback 2 -> 1 silences persisted Batch 2 rows in read_settings_snapshot() too
             monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
@@ -6979,6 +7198,8 @@ class TestStep4cPrimeOwnerGating:
             assert "OPENAI_API_KEY" not in cold_names
             assert "FMP_API_KEY" in cold_names
             assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in cold_names
+            assert "DALTON_CAP_GOOGLE_CALENDAR" in cold_names
+            assert "DALTON_FEISHU_APP_ID" in cold_names
 
             # Non-LLM PUT succeeds with 200; LLM PUT returns 503 team_model_catalog_unavailable.
             r_put_fmp = client.put(

@@ -233,6 +233,91 @@ function makeBaseFields(
   return defaults.map((f) => (overrides[f.name] ? { ...f, ...overrides[f.name] } : f));
 }
 
+function makePersonalConnectorSwitchFields(
+  overrides: Partial<Record<string, Partial<DeploymentSettingField>>> = {},
+): DeploymentSettingField[] {
+  const defaults: DeploymentSettingField[] = [
+    {
+      name: 'DALTON_CAP_GOOGLE_CALENDAR',
+      section: 'calendar_mail',
+      label_zh: 'Google 个人日历连接能力',
+      label_en: 'Google Personal Calendar',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 1,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'DALTON_CAP_GOOGLE_GMAIL',
+      section: 'calendar_mail',
+      label_zh: 'Gmail 个人邮箱连接能力',
+      label_en: 'Gmail Personal Mail',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 1,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'DALTON_CAP_FEISHU_CALENDAR',
+      section: 'feishu_app',
+      label_zh: '飞书个人日历连接能力',
+      label_en: 'Feishu Personal Calendar',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 1,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+    {
+      name: 'DALTON_CAP_FEISHU_MAIL',
+      section: 'feishu_app',
+      label_zh: '飞书个人邮箱连接能力',
+      label_en: 'Feishu Personal Mail',
+      secret: false,
+      credential_group: null,
+      pair_with: null,
+      input_kind: 'boolean',
+      requires_restart: 'none',
+      test_kind: null,
+      batch: 1,
+      configured: false,
+      source: 'unset',
+      readonly: false,
+      updated_at: null,
+      value: null,
+      effective_value: false,
+    },
+  ];
+
+  return defaults.map((f) => (overrides[f.name] ? { ...f, ...overrides[f.name] } : f));
+}
+
 function makeResponse(partial: Partial<DeploymentSettingsResponse> = {}): DeploymentSettingsResponse {
   return {
     profile: 'core',
@@ -312,31 +397,13 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       configurable: true,
     });
 
-    const fieldsWithGoogleToggle: DeploymentSettingField[] = [
+    const fieldsWithConnectorToggles: DeploymentSettingField[] = [
       ...makeBaseFields(),
-      {
-        name: 'DALTON_CAP_GOOGLE_WORKSPACE',
-        section: 'calendar_mail',
-        label_zh: 'Google 个人连接器',
-        label_en: 'Google Personal Connector',
-        secret: false,
-        credential_group: null,
-        pair_with: null,
-        input_kind: 'boolean',
-        requires_restart: 'none',
-        test_kind: null,
-        batch: 1,
-        configured: false,
-        source: 'unset',
-        readonly: false,
-        updated_at: null,
-        value: 'false',
-        effective_value: false,
-      },
+      ...makePersonalConnectorSwitchFields(),
     ];
     mocks.fetchMock.mockResolvedValueOnce(
       makeResponse({
-        fields: fieldsWithGoogleToggle,
+        fields: fieldsWithConnectorToggles,
         redirect_uris: {
           google: 'https://192.168.1.10/api/v1/dalton/integrations/google/callback',
           feishu: 'https://192.168.1.10/api/v1/dalton/integrations/feishu/callback',
@@ -363,33 +430,161 @@ describe('DaltonDeploymentCredentialsPanel', () => {
       );
     });
 
-    // Google switch is disabled when redirect URI is ineligible
-    const switchRow = screen.getByTestId('switch-row-DALTON_CAP_GOOGLE_WORKSPACE');
-    const toggleBtn = switchRow.querySelector('button[role="switch"]');
-    expect(toggleBtn).toBeDisabled();
+    // Both Google switches are disabled with guidance when redirect URI is ineligible; Feishu switches stay enabled
+    for (const key of ['DALTON_CAP_GOOGLE_CALENDAR', 'DALTON_CAP_GOOGLE_GMAIL']) {
+      const switchRow = screen.getByTestId(`switch-row-${key}`);
+      expect(switchRow.querySelector('button[role="switch"]')).toBeDisabled();
+      expect(switchRow.textContent).toContain('请先配置满足 Google OAuth 要求的 HTTPS 域名后再开启');
+    }
+    for (const key of ['DALTON_CAP_FEISHU_CALENDAR', 'DALTON_CAP_FEISHU_MAIL']) {
+      const switchRow = screen.getByTestId(`switch-row-${key}`);
+      expect(switchRow.querySelector('button[role="switch"]')).not.toBeDisabled();
+    }
 
     // Core UI must not contain proprietary Everflow branding
     expect(document.body.textContent?.toLowerCase()).not.toContain('everflow');
   });
 
-  it('shows coming-soon status for personal calendar switches and callback guidance when no boolean switches are registered', async () => {
+  it('allows turning off and restoring default on already-enabled Google switches when google_redirect_uri_eligible is false while blocking turning on', async () => {
     await i18n.changeLanguage('zh-CN');
-    mocks.fetchMock.mockResolvedValueOnce(makeResponse());
+    const resp = makeResponse({
+      revision: 6,
+      fields: [
+        ...makeBaseFields(),
+        ...makePersonalConnectorSwitchFields({
+          DALTON_CAP_GOOGLE_CALENDAR: {
+            source: 'saved',
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+          DALTON_CAP_GOOGLE_GMAIL: {
+            source: 'unset',
+            configured: false,
+            value: null,
+            effective_value: false,
+          },
+        }),
+      ],
+      redirect_uris: {
+        google: 'https://192.168.1.10/api/v1/dalton/integrations/google/callback',
+        feishu: 'https://192.168.1.10/api/v1/dalton/integrations/feishu/callback',
+      },
+      google_redirect_uri_eligible: false,
+      google_redirect_uri_reason: 'raw_ip_not_allowed',
+    });
+    mocks.fetchMock.mockResolvedValue(resp);
+    mocks.updateMock.mockResolvedValue({
+      revision: 7,
+      changed: ['DALTON_CAP_GOOGLE_CALENDAR'],
+      pending_apply: false,
+      warnings: [],
+    });
 
     renderPanel();
 
-    expect(await screen.findByTestId('google-connector-availability-badge')).toHaveTextContent(
-      '个人连接器即将推出',
-    );
-    expect(screen.getByTestId('feishu-connector-availability-badge')).toHaveTextContent(
-      '个人连接器即将推出',
-    );
-    const googleRow = screen.getByTestId('switch-row-coming-soon-google');
-    const feishuRow = screen.getByTestId('switch-row-coming-soon-feishu');
-    expect(googleRow).toHaveTextContent('即将推出');
-    expect(feishuRow).toHaveTextContent('即将推出');
-    expect(googleRow.querySelector('button[role="switch"]')).toBeDisabled();
-    expect(feishuRow.querySelector('button[role="switch"]')).toBeDisabled();
+    const gcalRow = await screen.findByTestId('switch-row-DALTON_CAP_GOOGLE_CALENDAR');
+    const gmailRow = screen.getByTestId('switch-row-DALTON_CAP_GOOGLE_GMAIL');
+
+    // Hint text stays visible on both Google rows
+    expect(gcalRow.textContent).toContain('请先配置满足 Google OAuth 要求的 HTTPS 域名后再开启');
+    expect(gmailRow.textContent).toContain('请先配置满足 Google OAuth 要求的 HTTPS 域名后再开启');
+
+    // OFF Google switch stays disabled (cannot turn on)
+    expect(gmailRow.querySelector('button[role="switch"]')).toBeDisabled();
+
+    // ON Google switch stays interactive (can turn off & restore default)
+    const gcalSwitch = gcalRow.querySelector('button[role="switch"]') as HTMLElement;
+    expect(gcalSwitch).not.toBeDisabled();
+    expect(gcalSwitch).toHaveAttribute('aria-checked', 'true');
+    const gcalResetBtn = screen.getByTestId('reset-switch-DALTON_CAP_GOOGLE_CALENDAR');
+    expect(gcalResetBtn).not.toBeDisabled();
+
+    fireEvent.click(gcalSwitch);
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 6,
+        values: { DALTON_CAP_GOOGLE_CALENDAR: 'false' },
+      });
+    });
+
+    fireEvent.click(gcalResetBtn);
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 6,
+        values: { DALTON_CAP_GOOGLE_CALENDAR: null },
+      });
+    });
+  });
+
+  it('renders 4 real personal connector capability switches without coming-soon placeholders and supports toggle/reset', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const resp = makeResponse({
+      revision: 4,
+      fields: [
+        ...makeBaseFields(),
+        ...makePersonalConnectorSwitchFields({
+          DALTON_CAP_GOOGLE_CALENDAR: {
+            source: 'saved',
+            configured: true,
+            value: 'true',
+            effective_value: true,
+          },
+        }),
+      ],
+    });
+    mocks.fetchMock.mockResolvedValue(resp);
+    mocks.updateMock.mockResolvedValue({
+      revision: 5,
+      changed: ['DALTON_CAP_FEISHU_CALENDAR'],
+      pending_apply: false,
+      warnings: [],
+    });
+
+    renderPanel();
+
+    const switchesCard = await screen.findByTestId('deployment-switches-card');
+    expect(switchesCard).toBeInTheDocument();
+
+    // All 4 personal connector switches render as live switches
+    const gcalRow = screen.getByTestId('switch-row-DALTON_CAP_GOOGLE_CALENDAR');
+    const gmailRow = screen.getByTestId('switch-row-DALTON_CAP_GOOGLE_GMAIL');
+    const fcalRow = screen.getByTestId('switch-row-DALTON_CAP_FEISHU_CALENDAR');
+    const fmailRow = screen.getByTestId('switch-row-DALTON_CAP_FEISHU_MAIL');
+
+    expect(gcalRow.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'true');
+    expect(gmailRow.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'false');
+    expect(fcalRow.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'false');
+    expect(fmailRow.querySelector('button[role="switch"]')).toHaveAttribute('aria-checked', 'false');
+    expect(gcalRow).toHaveTextContent('Google 个人日历连接能力');
+    expect(gmailRow).toHaveTextContent('Gmail 个人邮箱连接能力');
+    expect(fcalRow).toHaveTextContent('飞书个人日历连接能力');
+    expect(fmailRow).toHaveTextContent('飞书个人邮箱连接能力');
+
+    // Zero coming-soon placeholders or badges anywhere in the panel
+    expect(screen.queryByTestId('switch-row-coming-soon-google')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('switch-row-coming-soon-feishu')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('google-connector-availability-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('feishu-connector-availability-badge')).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('即将推出');
+
+    // Toggling Feishu Calendar sends PUT with "true"
+    fireEvent.click(fcalRow.querySelector('button[role="switch"]') as HTMLElement);
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 4,
+        values: { DALTON_CAP_FEISHU_CALENDAR: 'true' },
+      });
+    });
+
+    // Clicking Restore Default on saved Google Calendar switch sends PUT with null
+    fireEvent.click(screen.getByTestId('reset-switch-DALTON_CAP_GOOGLE_CALENDAR'));
+    await waitFor(() => {
+      expect(mocks.updateMock).toHaveBeenCalledWith({
+        expected_revision: 4,
+        values: { DALTON_CAP_GOOGLE_CALENDAR: null },
+      });
+    });
   });
 
   it('hides plaintext IDs behind per-field configured/source badges, locks env-provided feishu_app while keeping feishu_event editable', async () => {
@@ -779,15 +974,6 @@ describe('DaltonDeploymentCredentialsPanel', () => {
 
     renderPanel();
     await screen.findByTestId('feishu-credentials-card');
-
-    // Bilingual guidance tells admins to register the Events URL only after event subscriptions launch
-    const zhHint = screen.getByTestId('feishu-callback-availability-hint');
-    expect(zhHint.textContent).toContain('事件订阅上线后');
-    expect(zhHint.textContent).toContain('保存事件验签凭据');
-
-    await i18n.changeLanguage('en-US');
-    const enHint = await screen.findByTestId('feishu-callback-availability-hint');
-    expect(enHint.textContent).toContain('after event subscriptions go live');
 
     await i18n.changeLanguage('zh-CN');
     fireEvent.click(screen.getByTestId('test-feishu-app-btn'));

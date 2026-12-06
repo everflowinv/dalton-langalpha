@@ -1630,6 +1630,30 @@ settings:
     cos: excluded:admin_session_only
     profiles: [everflow, core]
 
+  - key: deployment_settings.DALTON_CAP_GOOGLE_CALENDAR
+    stored_in: deployment_settings（name = 'DALTON_CAP_GOOGLE_CALENDAR'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Google 个人日历连接能力
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_GOOGLE_GMAIL
+    stored_in: deployment_settings（name = 'DALTON_CAP_GOOGLE_GMAIL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ Gmail 个人邮箱连接能力
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_FEISHU_CALENDAR
+    stored_in: deployment_settings（name = 'DALTON_CAP_FEISHU_CALENDAR'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书个人日历连接能力
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
+  - key: deployment_settings.DALTON_CAP_FEISHU_MAIL
+    stored_in: deployment_settings（name = 'DALTON_CAP_FEISHU_MAIL'，pgcrypto 加密）
+    web_entry: 设置 → 团队管理 → 集成凭据（/settings?tab=deploymentCredentials）→ 飞书个人邮箱连接能力
+    cos: excluded:admin_session_only
+    profiles: [everflow, core]
+
   - key: deployment_env.DALTON_MAIL_INGEST_BACKEND
     stored_in: 环境变量 DALTON_MAIL_INGEST_BACKEND（默认 legacy_gws；可选 legacy_gws / shadow_compare / shadow_compare_user_only / feishu_user_only / feishu_user_prod_plus_public_shadow / feishu_mail / legacy_gws_plus_feishu_public；修改 .env 后重建 backend 容器生效）
     web_entry: 仅部署环境变量维护（不在网页端修改）

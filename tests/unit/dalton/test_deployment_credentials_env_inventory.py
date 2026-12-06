@@ -382,7 +382,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
             assert overlap == set(), f"Categories {left} and {right} overlap: {sorted(overlap)}"
 
     baseline_total = sum(len(inv[c]) for c in categories)
-    assert baseline_total == 459, f"Expected 459 baseline env keys across A/B/C/D, got {baseline_total}"
+    assert baseline_total == 463, f"Expected 463 baseline env keys across A/B/C/D, got {baseline_total}"
 
     # §1.7 incremental ledger: 29 standalone A6 + 173 ops C3 (+3 incremental-backup deploy keys, lane 174) + 57 src/gateway/plugin additions (+6 MCP gateway lane 187, +3 Whisper tuning & +4 alias-scan fallback keys lane 236) = 259
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
@@ -395,10 +395,10 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 718
+    assert len(baseline_all | inv["1_7"]) == 722
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
-    assert len(b1_catalog_names) == 6
+    assert len(b1_catalog_names) == 10
     assert b1_catalog_names == inv["B1"], (
         f"B1 catalog keys {sorted(b1_catalog_names)} differ from design §1.3 B1 {sorted(inv['B1'])}"
     )

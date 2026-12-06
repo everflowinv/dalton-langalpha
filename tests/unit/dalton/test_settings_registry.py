@@ -3030,7 +3030,7 @@ def test_deployment_credentials_catalog_matches_settings_registry():
         *BATCH4_FIELD_SPECS,
         *llm_specs,
     )
-    assert len(BATCH1_FIELD_SPECS) == 6
+    assert len(BATCH1_FIELD_SPECS) == 10
     assert len(BATCH2_FIELD_SPECS) == 26
     assert len(BATCH3_FIELD_SPECS) == 17
     assert len(BATCH4_FIELD_SPECS) == 14
