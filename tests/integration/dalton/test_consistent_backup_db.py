@@ -49,6 +49,7 @@ async def test_snapshot_advisory_locks_and_full_consumer_enumeration_db(
     att_ready_id = str(uuid4())
     att_inline_id = str(uuid4())
     att_uploading_id = str(uuid4())
+    prov_sha = f"prov-{uuid4().hex[:12]}"
 
     conn = await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True)
     try:
@@ -107,7 +108,7 @@ async def test_snapshot_advisory_locks_and_full_consumer_enumeration_db(
                     (result_sha256, body_inline, object_key, byte_len)
                 VALUES (%s, '', %s, 100)
                 """,
-                (f"prov-{uuid4().hex[:12]}", f"provenance/prov-{user_id}"),
+                (prov_sha, f"provenance/prov-{user_id}"),
             )
             # Seed chat_attachments: ready with key, pre-upgrade inline (object_key IS NULL), uploading
             await cur.execute(
@@ -189,6 +190,40 @@ async def test_snapshot_advisory_locks_and_full_consumer_enumeration_db(
         assert not [r for r in inv.references if r.consumer == "workspace_files_pack_member" and r.check_mode == "invalid"]
         assert storage_user_id(COMPANY_SYSTEM_USER_ID) == "sys_dalton-company"
     finally:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM provenance_result_bodies WHERE result_sha256 = %s",
+                (prov_sha,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_transcription_jobs WHERE created_by_user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_chat_file_uploads WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM chat_attachments WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM user_skills WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM workspace_files WHERE workspace_id = %s::uuid",
+                (ws_id,),
+            )
+            await cur.execute(
+                "DELETE FROM workspace_file_blobs WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM workspaces WHERE workspace_id = %s::uuid",
+                (ws_id,),
+            )
+            await cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
         await conn.close()
 
 
@@ -370,4 +405,26 @@ async def test_reconcile_restored_inflight_states_real_db(
             )
             assert await cur.fetchone() == ("succeeded",)
     finally:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM dalton_transcription_jobs WHERE created_by_user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_chat_file_uploads WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM chat_attachments WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM drive_uploads WHERE user_id = %s",
+                (user_id,),
+            )
+            await cur.execute(
+                "DELETE FROM drive_spaces WHERE space_id = %s::uuid",
+                (space_id,),
+            )
+            await cur.execute("DELETE FROM users WHERE user_id = %s", (user_id,))
         await conn.close()

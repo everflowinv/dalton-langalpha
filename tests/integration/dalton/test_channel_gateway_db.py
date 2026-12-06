@@ -4810,6 +4810,11 @@ async def test_ch1_real_http_gateway_orchestrator_to_fastapi_and_postgres(
         / "dalton-channel-gateway"
     )
     vitest_bin = gateway_dir / "node_modules" / ".bin" / "vitest"
+    if not vitest_bin.is_file():
+        pytest.skip(
+            f"dalton-channel-gateway vitest binary not found ({vitest_bin}); "
+            "install gateway node_modules to run this test"
+        )
 
     async with _run_ephemeral_fastapi_server(app) as base_url:
         child_env = {
@@ -4979,6 +4984,7 @@ async def test_d032_weixin_login_sessions_context_tokens_and_group_rejection_rea
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
 
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     await _seed_user_roles(pool, {user_a: "admin", user_b: "internal"})
 
     bot_1 = f"{prefix}_wx_bot_1@im.wechat"

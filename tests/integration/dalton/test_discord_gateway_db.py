@@ -567,9 +567,9 @@ async def test_discord_thread_delivery_claim_recovery_and_real_permissions(
     turn_tid = str(uuid4())
     watch_tid = str(uuid4())
     db_env["cleanup_thread_ids"].extend([turn_tid, watch_tid])
-    turn_rid = f"run-pg-in-{uuid4().hex[:8]}"
-    bg_rid = f"run-pg-bg-{uuid4().hex[:8]}"
-    watch_rid = f"run-pg-watch-{uuid4().hex[:8]}"
+    turn_rid = str(uuid4())
+    bg_rid = str(uuid4())
+    watch_rid = str(uuid4())
     inbound_mid = f"{prefix}_msg_in_thread"
 
     app = FastAPI()
@@ -2092,6 +2092,11 @@ async def test_real_http_discord_gateway_orchestrator_to_fastapi_and_postgres(
         / "dalton-channel-gateway"
     )
     vitest_bin = gateway_dir / "node_modules" / ".bin" / "vitest"
+    if not vitest_bin.is_file():
+        pytest.skip(
+            f"dalton-channel-gateway vitest binary not found ({vitest_bin}); "
+            "install gateway node_modules to run this test"
+        )
 
     async with _run_ephemeral_fastapi_server(app) as base_url:
         child_env = {

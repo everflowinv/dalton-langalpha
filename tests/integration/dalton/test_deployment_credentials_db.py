@@ -71,14 +71,6 @@ def _test_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(setup_env, "_at_start", None)
     dc_snapshot.reset_active_snapshot_for_test()
     monkeypatch.setattr(
-        dc_store,
-        "query_feishu_vault_pair_strict",
-        create_autospec(
-            dc_snapshot.query_feishu_vault_pair_strict,
-            return_value=(None, False, None),
-        ),
-    )
-    monkeypatch.setattr(
         setup_apply,
         "refresh",
         create_autospec(setup_apply.refresh, return_value={}),
@@ -255,26 +247,28 @@ async def test_concurrent_writers_same_expected_revision_exactly_one_wins(
 ) -> None:
     """Two concurrent writers targeting expected_revision=0 serialize: one commits, one gets 409."""
     await _reset_deployment_tables(test_db_uri)
+    try:
+        async def _attempt(tag: str):
+            return await write_settings(
+                {
+                    "DALTON_GOOGLE_OAUTH_CLIENT_ID": f"cid-{tag}",
+                    "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": f"test-secret-not-real-race-{tag}",
+                },
+                expected_revision=0,
+                actor_user_id=f"admin-{tag}",
+            )
 
-    async def _attempt(tag: str):
-        return await write_settings(
-            {
-                "DALTON_GOOGLE_OAUTH_CLIENT_ID": f"cid-{tag}",
-                "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": f"test-secret-not-real-race-{tag}",
-            },
-            expected_revision=0,
-            actor_user_id=f"admin-{tag}",
-        )
+        outcomes = await asyncio.gather(_attempt("A"), _attempt("B"), return_exceptions=True)
+        successes = [o for o in outcomes if not isinstance(o, BaseException)]
+        conflicts = [o for o in outcomes if isinstance(o, DeploymentSettingConflictError)]
 
-    outcomes = await asyncio.gather(_attempt("A"), _attempt("B"), return_exceptions=True)
-    successes = [o for o in outcomes if not isinstance(o, BaseException)]
-    conflicts = [o for o in outcomes if isinstance(o, DeploymentSettingConflictError)]
-
-    assert len(successes) == 1
-    assert len(conflicts) == 1
-    assert successes[0].revision == 1
-    assert conflicts[0].code == "revision_conflict"
-    assert conflicts[0].current_revision == 1
+        assert len(successes) == 1
+        assert len(conflicts) == 1
+        assert successes[0].revision == 1
+        assert conflicts[0].code == "revision_conflict"
+        assert conflicts[0].current_revision == 1
+    finally:
+        await _reset_deployment_tables(test_db_uri)
 
 
 async def test_concurrent_rotation_repeatable_read_snapshot_never_tears_group(
@@ -284,49 +278,52 @@ async def test_concurrent_rotation_repeatable_read_snapshot_never_tears_group(
 ) -> None:
     """Concurrent readers during pair rotations always observe consistent (id, secret) pairs."""
     await _reset_deployment_tables(test_db_uri)
-    await write_settings(
-        {
-            "DALTON_GOOGLE_OAUTH_CLIENT_ID": "cid-v1",
-            "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "test-secret-not-real-v1",
-        },
-        expected_revision=0,
-        actor_user_id="rotator",
-    )
+    try:
+        await write_settings(
+            {
+                "DALTON_GOOGLE_OAUTH_CLIENT_ID": "cid-v1",
+                "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "test-secret-not-real-v1",
+            },
+            expected_revision=0,
+            actor_user_id="rotator",
+        )
 
-    stop_reading = asyncio.Event()
-    observed: list[tuple[int, str | None, str | None]] = []
+        stop_reading = asyncio.Event()
+        observed: list[tuple[int, str | None, str | None]] = []
 
-    async def _writer() -> None:
-        for rev in range(1, 10):
-            next_v = rev + 1
-            await write_settings(
-                {
-                    "DALTON_GOOGLE_OAUTH_CLIENT_ID": f"cid-v{next_v}",
-                    "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": f"test-secret-not-real-v{next_v}",
-                },
-                expected_revision=rev,
-                actor_user_id="rotator",
-            )
-            await asyncio.sleep(0.005)
-        stop_reading.set()
-
-    async def _reader() -> None:
-        while not stop_reading.is_set():
-            rev, vals = await read_settings_snapshot()
-            observed.append(
-                (
-                    rev,
-                    vals.get("DALTON_GOOGLE_OAUTH_CLIENT_ID"),
-                    vals.get("DALTON_GOOGLE_OAUTH_CLIENT_SECRET"),
+        async def _writer() -> None:
+            for rev in range(1, 10):
+                next_v = rev + 1
+                await write_settings(
+                    {
+                        "DALTON_GOOGLE_OAUTH_CLIENT_ID": f"cid-v{next_v}",
+                        "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": f"test-secret-not-real-v{next_v}",
+                    },
+                    expected_revision=rev,
+                    actor_user_id="rotator",
                 )
-            )
-            await asyncio.sleep(0.001)
+                await asyncio.sleep(0.005)
+            stop_reading.set()
 
-    await asyncio.gather(_writer(), _reader(), _reader())
-    assert observed
-    for rev, cid, secret in observed:
-        assert cid == f"cid-v{rev}"
-        assert secret == f"test-secret-not-real-v{rev}"
+        async def _reader() -> None:
+            while not stop_reading.is_set():
+                rev, vals = await read_settings_snapshot()
+                observed.append(
+                    (
+                        rev,
+                        vals.get("DALTON_GOOGLE_OAUTH_CLIENT_ID"),
+                        vals.get("DALTON_GOOGLE_OAUTH_CLIENT_SECRET"),
+                    )
+                )
+                await asyncio.sleep(0.001)
+
+        await asyncio.gather(_writer(), _reader(), _reader())
+        assert observed
+        for rev, cid, secret in observed:
+            assert cid == f"cid-v{rev}"
+            assert secret == f"test-secret-not-real-v{rev}"
+    finally:
+        await _reset_deployment_tables(test_db_uri)
 
 
 async def test_corrupt_ciphertext_savepoint_isolation_and_incomplete_pair_drop(
@@ -336,34 +333,37 @@ async def test_corrupt_ciphertext_savepoint_isolation_and_incomplete_pair_drop(
 ) -> None:
     """Corrupt ciphertext row rolls back only its SAVEPOINT and drops its pair_required group only."""
     await _reset_deployment_tables(test_db_uri)
-    await write_settings(
-        {
-            "DALTON_GOOGLE_OAUTH_CLIENT_ID": "g-good-id",
-            "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "test-secret-not-real-good-g",
-            "DALTON_FEISHU_APP_ID": "f-good-id",
-            "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-good-f",
-            "DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-good-vt",
-        },
-        expected_revision=0,
-        actor_user_id="admin-corrupt-test",
-    )
-
-    # Corrupt DALTON_GOOGLE_OAUTH_CLIENT_SECRET bytes directly in Postgres.
-    async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True) as conn:
-        await conn.execute(
-            "UPDATE deployment_settings SET value = %s WHERE name = %s",
-            (b"not-valid-pgp-ciphertext", "DALTON_GOOGLE_OAUTH_CLIENT_SECRET"),
+    try:
+        await write_settings(
+            {
+                "DALTON_GOOGLE_OAUTH_CLIENT_ID": "g-good-id",
+                "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "test-secret-not-real-good-g",
+                "DALTON_FEISHU_APP_ID": "f-good-id",
+                "DALTON_FEISHU_APP_SECRET": "test-secret-not-real-good-f",
+                "DALTON_FEISHU_VERIFICATION_TOKEN": "test-secret-not-real-good-vt",
+            },
+            expected_revision=0,
+            actor_user_id="admin-corrupt-test",
         )
 
-    rev, rows = await read_settings_snapshot()
-    assert rev == 1
-    # Corrupt pair_required=True group (google_oauth) is dropped as a whole.
-    assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" not in rows
-    assert "DALTON_GOOGLE_OAUTH_CLIENT_SECRET" not in rows
-    # Unrelated intact groups remain readable from the same snapshot.
-    assert rows["DALTON_FEISHU_APP_ID"] == "f-good-id"
-    assert rows["DALTON_FEISHU_APP_SECRET"] == "test-secret-not-real-good-f"
-    assert rows["DALTON_FEISHU_VERIFICATION_TOKEN"] == "test-secret-not-real-good-vt"
+        # Corrupt DALTON_GOOGLE_OAUTH_CLIENT_SECRET bytes directly in Postgres.
+        async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True) as conn:
+            await conn.execute(
+                "UPDATE deployment_settings SET value = %s WHERE name = %s",
+                (b"not-valid-pgp-ciphertext", "DALTON_GOOGLE_OAUTH_CLIENT_SECRET"),
+            )
+
+        rev, rows = await read_settings_snapshot()
+        assert rev == 1
+        # Corrupt pair_required=True group (google_oauth) is dropped as a whole.
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" not in rows
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_SECRET" not in rows
+        # Unrelated intact groups remain readable from the same snapshot.
+        assert rows["DALTON_FEISHU_APP_ID"] == "f-good-id"
+        assert rows["DALTON_FEISHU_APP_SECRET"] == "test-secret-not-real-good-f"
+        assert rows["DALTON_FEISHU_VERIFICATION_TOKEN"] == "test-secret-not-real-good-vt"
+    finally:
+        await _reset_deployment_tables(test_db_uri)
 
 
 async def test_sandbox_feishu_vault_scrub_store_transitions_concurrency_and_ref_change(

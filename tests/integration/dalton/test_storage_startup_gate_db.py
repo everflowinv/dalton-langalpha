@@ -41,6 +41,31 @@ async def _assert_connected_to_test_db(conn: psycopg.AsyncConnection) -> None:
     )
 
 
+async def _clean_strict_scan_baseline(conn: psycopg.AsyncConnection) -> None:
+    """Clear leftover main-bucket reference rows from prior tests before asserting EXIT_CLEAN."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "DELETE FROM workspace_files WHERE blob_sha256 IS NOT NULL OR pack_sha256 IS NOT NULL"
+        )
+        await cur.execute("DELETE FROM workspace_file_blobs")
+        await cur.execute("DELETE FROM chat_attachments WHERE object_key IS NOT NULL")
+        await cur.execute(
+            "DELETE FROM provenance_result_bodies WHERE object_key IS NOT NULL"
+        )
+        await cur.execute("DELETE FROM user_skills WHERE archive_key IS NOT NULL")
+        await cur.execute("DELETE FROM org_library_items WHERE archive_key IS NOT NULL")
+        await cur.execute("DELETE FROM drive_contents WHERE blob_user_id IS NOT NULL")
+        await cur.execute("DELETE FROM thread_transcript_files WHERE content IS NULL")
+        await cur.execute("DELETE FROM artifact_version_files WHERE content IS NULL")
+        await cur.execute("UPDATE users SET avatar_url = NULL WHERE avatar_url IS NOT NULL")
+        for tbl in ("checkpoint_writes", "checkpoint_blobs", "turn_slices"):
+            await cur.execute("SELECT to_regclass(%s) AS reg", (f"public.{tbl}",))
+            row = await cur.fetchone()
+            reg = row["reg"] if isinstance(row, dict) else (row[0] if row else None)
+            if reg is not None:
+                await cur.execute(f"DELETE FROM {tbl}")
+
+
 async def _seed_user_and_workspace(
     conn: psycopg.AsyncConnection,
 ) -> tuple[str, str]:
@@ -136,14 +161,7 @@ async def test_startup_warning_and_strict_check_real_pg(
                 patch.object(storage_refs, "is_storage_enabled", return_value=False),
             ):
                 # Clean leftover rows from prior runs before asserting clean baseline.
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "DELETE FROM workspace_files WHERE blob_sha256 IS NOT NULL OR pack_sha256 IS NOT NULL"
-                    )
-                    await cur.execute("DELETE FROM workspace_file_blobs")
-                    await cur.execute(
-                        "DELETE FROM chat_attachments WHERE object_key IS NOT NULL"
-                    )
+                await _clean_strict_scan_baseline(conn)
 
                 # 1. Startup advisory probes execute with zero SQL errors and all tables present.
                 outcomes, total_ms = await storage_refs.probe_main_bucket_references()
@@ -430,11 +448,7 @@ async def test_r4_startup_union_captured_images_and_malformed_avatar_real_pg(
                 patch.object(db_pool_mod, "get_or_create_pool", return_value=test_db_pool),
                 patch.object(storage_refs, "is_storage_enabled", return_value=False),
             ):
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "DELETE FROM workspace_files WHERE blob_sha256 IS NOT NULL OR pack_sha256 IS NOT NULL"
-                    )
-                    await cur.execute("DELETE FROM workspace_file_blobs")
+                await _clean_strict_scan_baseline(conn)
 
                 # 1. Startup UNION probe on real PG with two valid mutually-exclusive pointer rows
                 d1 = hashlib.sha256(b"blob-only").hexdigest()

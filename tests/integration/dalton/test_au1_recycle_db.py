@@ -35,7 +35,10 @@ _POOL_HOLDERS = (
     user_db,
 )
 
-pytestmark = pytest.mark.integration
+# Must share the session event loop with ``test_db_pool`` (``scope="session"``);
+# otherwise ``psycopg_pool``'s background workers live on the paused session loop and
+# cannot grow the pool beyond ``min_size=1`` when nested or concurrent checkouts occur.
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
 
 JOB_KEY = "bbg-data-pull-asia"
 
@@ -89,7 +92,6 @@ async def _insert_execution(automation_id: str, status: str) -> str:
     return execution_id
 
 
-@pytest.mark.asyncio
 async def test_soft_delete_skips_unstarted_runs_and_keeps_running(
     seed_user, patched_get_db_connection
 ):
@@ -122,7 +124,6 @@ async def test_soft_delete_skips_unstarted_runs_and_keeps_running(
     assert exc.value.status_code == 404
 
 
-@pytest.mark.asyncio
 async def test_research_delete_restore_and_include_deleted(
     seed_user, patched_get_db_connection
 ):
@@ -174,7 +175,6 @@ async def test_research_delete_restore_and_include_deleted(
     assert restored.status == "active"
 
 
-@pytest.mark.asyncio
 async def test_restore_renames_a_taken_file_and_pauses_an_expired_once(
     seed_user, patched_get_db_connection
 ):
@@ -226,7 +226,6 @@ async def test_restore_renames_a_taken_file_and_pauses_an_expired_once(
     assert paused.next_run_at is None
 
 
-@pytest.mark.asyncio
 async def test_rollback_one_step_and_rejects_other_targets(
     seed_user, patched_get_db_connection
 ):
@@ -271,7 +270,6 @@ async def test_rollback_one_step_and_rejects_other_targets(
     assert rolled.config_version == version + 1
 
 
-@pytest.mark.asyncio
 async def test_company_human_can_delete_and_external_cannot(
     seed_user, patched_get_db_connection, monkeypatch
 ):
@@ -322,7 +320,6 @@ async def test_company_human_can_delete_and_external_cannot(
     assert external.value.status_code == 403
 
 
-@pytest.mark.asyncio
 async def test_data_task_delete_restore_and_purge_leaves_it(
     seed_user, patched_get_db_connection, monkeypatch
 ):
@@ -452,7 +449,6 @@ async def test_data_task_delete_restore_and_purge_leaves_it(
     await _execute("DELETE FROM dalton_data_task_defs WHERE job_key = %s", (JOB_KEY,))
 
 
-@pytest.mark.asyncio
 async def test_purge_deletes_only_old_rows_and_one_session_holds_the_lock(
     seed_user, patched_get_db_connection, test_db_pool
 ):

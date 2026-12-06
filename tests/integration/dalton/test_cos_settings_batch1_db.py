@@ -156,14 +156,14 @@ def _stub_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_configured_llm_models",
         create_autospec(
             lifecycle_mod.get_configured_llm_models,
-            return_value={"anthropic": ["claude-sonnet-4-6"]},
+            return_value={"anthropic": ["claude-sonnet-5-5"]},
         ),
     )
 
     async def _classify(
         uid: str, model_name: str, _pref_cache=None, ignore_custom_models: bool = False
     ):
-        if model_name == "claude-sonnet-4-6":
+        if model_name == "claude-sonnet-5-5":
             return user_models.ModelSource.SYSTEM, {
                 "provider": "anthropic",
                 "reasoning": {"efforts": ["low", "medium", "high"], "default": "medium"},
@@ -229,7 +229,7 @@ async def test_automation_tx_for_share_blocks_concurrent_commit_workspace_move_u
                 "trigger_type": "cron",
                 "cron_expression": "0 9 * * 1-5",
                 "instruction": "Monitor NVDA.",
-                "llm_model": "claude-sonnet-4-6",
+                "llm_model": "claude-sonnet-5-5",
                 "reasoning_effort": "high",
             },
             user_id=user_id,
@@ -326,7 +326,7 @@ async def test_concurrent_workspace_move_before_lock_refuses_automation_save_wit
                 "trigger_type": "cron",
                 "cron_expression": "0 9 * * 1-5",
                 "instruction": "Monitor NVDA.",
-                "llm_model": "claude-sonnet-4-6",
+                "llm_model": "claude-sonnet-5-5",
             },
             user_id=user_id,
             workspace_id=ws_id,
@@ -411,7 +411,7 @@ async def test_waiting_automation_tx_observes_just_committed_workspace_move_afte
                     "trigger_type": "cron",
                     "cron_expression": "0 9 * * 1-5",
                     "instruction": "Monitor NVDA.",
-                    "llm_model": "claude-sonnet-4-6",
+                    "llm_model": "claude-sonnet-5-5",
                 },
                 user_id=user_id,
                 workspace_id=ws_id,
@@ -476,7 +476,7 @@ async def test_home_earnings_calendar_owner_vs_other_home_job_on_real_db(
             "trigger_type": "cron",
             "cron_expression": "0 9 * * 6",
             "instruction": "Refresh earnings calendar.",
-            "llm_model": "claude-sonnet-4-6",
+            "llm_model": "claude-sonnet-5-5",
         },
         user_id=user_id,
         workspace_id="home",
@@ -490,7 +490,7 @@ async def test_home_earnings_calendar_owner_vs_other_home_job_on_real_db(
             "trigger_type": "cron",
             "cron_expression": "30 7 * * 1-5",
             "instruction": "Daily brief.",
-            "llm_model": "claude-sonnet-4-6",
+            "llm_model": "claude-sonnet-5-5",
         },
         user_id=user_id,
         workspace_id="home",
@@ -522,7 +522,7 @@ async def test_execution_creation_stamps_system_only_atomically_and_later_config
         timezone="Asia/Shanghai",
         instruction="Check NVDA.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         next_run_at=now - timedelta(minutes=1),
         metadata={"dalton_managed": True, "llm_model_system_only": True},
     )
@@ -536,7 +536,7 @@ async def test_execution_creation_stamps_system_only_atomically_and_later_config
         timezone="Asia/Shanghai",
         instruction="Price alert.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         metadata={"dalton_managed": True, "llm_model_system_only": True},
     )
     price_auto_id = str(price_auto["automation_id"])
@@ -579,17 +579,17 @@ async def test_execution_creation_stamps_system_only_atomically_and_later_config
                 )
 
     for eid in (exec_claimed_id, exec_live_id, exec_direct_id, exec_price_id):
-        assert await _read_snapshot(eid) == ("claude-sonnet-4-6", None, True)
+        assert await _read_snapshot(eid) == ("claude-sonnet-5-5", None, True)
         fetched = await atm_mod._get_execution_by_id(eid)
         assert fetched is not None
-        assert fetched["llm_model"] == "claude-sonnet-4-6"
+        assert fetched["llm_model"] == "claude-sonnet-5-5"
         assert fetched["reasoning_effort"] is None
         assert fetched["llm_model_system_only"] is True
 
     # begin_execution_if_not_deleted returns full snapshot from the execution row
     started = await exec_db.begin_execution_if_not_deleted(exec_live_id, started_at=now)
     assert started is not None
-    assert started["llm_model"] == "claude-sonnet-4-6"
+    assert started["llm_model"] == "claude-sonnet-5-5"
     assert started["reasoning_effort"] is None
     assert started["llm_model_system_only"] is True
 
@@ -609,10 +609,10 @@ async def test_execution_creation_stamps_system_only_atomically_and_later_config
 
     # All previously created executions keep their frozen snapshot (immutable!)
     for eid in (exec_claimed_id, exec_live_id, exec_direct_id, exec_price_id):
-        assert await _read_snapshot(eid) == ("claude-sonnet-4-6", None, True)
+        assert await _read_snapshot(eid) == ("claude-sonnet-5-5", None, True)
         fetched = await atm_mod._get_execution_by_id(eid)
         assert fetched is not None
-        assert fetched["llm_model"] == "claude-sonnet-4-6"
+        assert fetched["llm_model"] == "claude-sonnet-5-5"
         assert fetched["llm_model_system_only"] is True
 
     # New executions created AFTER the config edit pick up the new snapshot
@@ -648,7 +648,7 @@ async def test_concurrent_automation_config_edit_preserves_existing_execution_an
         timezone="Asia/Shanghai",
         instruction="Check AAPL.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         metadata={"dalton_managed": True, "llm_model_system_only": True},
     )
     auto_id = str(auto["automation_id"])
@@ -755,7 +755,7 @@ async def test_execution_post_wait_dispatch_uses_frozen_snapshot_after_automatio
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 6 real DB test:
-    Create an execution with (llm_model='claude-sonnet-4-6', reasoning_effort='low',
+    Create an execution with (llm_model='claude-sonnet-5-5', reasoning_effort='low',
     llm_model_system_only=False). While AutomationExecutor.execute waits for a busy pinned
     thread, update the automation in PostgreSQL to (llm_model='gpt-6.2-sol',
     reasoning_effort='high', metadata.llm_model_system_only=True). Once the wait finishes
@@ -788,7 +788,7 @@ async def test_execution_post_wait_dispatch_uses_frozen_snapshot_after_automatio
         timezone="Asia/Shanghai",
         instruction="Check NVDA.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         reasoning_effort="low",
         thread_strategy="continue",
         conversation_thread_id=thread_id,
@@ -796,7 +796,7 @@ async def test_execution_post_wait_dispatch_uses_frozen_snapshot_after_automatio
     )
     auto_id = str(auto["automation_id"])
 
-    # Create execution row in real PostgreSQL: freezes ('claude-sonnet-4-6', 'low', False)
+    # Create execution row in real PostgreSQL: freezes ('claude-sonnet-5-5', 'low', False)
     exec_id, _ = await exec_db.create_execution_for_live_parent(auto_id, user_id, now, "srv-r6")
 
     waiting_for_thread = asyncio.Event()
@@ -895,7 +895,7 @@ async def test_execution_post_wait_dispatch_uses_frozen_snapshot_after_automatio
 
         assert len(captured_requests) == 1
         dispatched_req = captured_requests[0]
-        assert dispatched_req.llm_model == "claude-sonnet-4-6"
+        assert dispatched_req.llm_model == "claude-sonnet-5-5"
         assert dispatched_req.reasoning_effort == "low"
         assert dispatched_req.llm_model_system_only is False
     finally:
@@ -988,7 +988,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
         timezone="Asia/Shanghai",
         instruction="Check GOOG.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         reasoning_effort=None,
         metadata={"dalton_managed": True},
     )
@@ -1115,7 +1115,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
                         Json(
                             {
                                 "automation_execution_id": exec_sys_ran_id,
-                                "llm_model": "claude-sonnet-4-6",
+                                "llm_model": "claude-sonnet-5-5",
                                 "llm_model_system_only": True,
                                 "automation_reasoning_effort_configured": True,
                                 "automation_reasoning_effort": "high",
@@ -1164,7 +1164,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
                         Json(
                             {
                                 "automation_source_execution_id": exec_src_only_id,
-                                "llm_model": "claude-sonnet-4-6",
+                                "llm_model": "claude-sonnet-5-5",
                                 "llm_model_system_only": True,
                                 "automation_reasoning_effort_configured": True,
                                 "automation_reasoning_effort": "high",
@@ -1258,7 +1258,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
             assert rows[eid]["snapshot_taken"] is True
 
         # System-only execution with runs: took earliest run metadata (NOT later run / mutated automation).
-        assert rows[exec_sys_ran_id]["llm_model"] == "claude-sonnet-4-6"
+        assert rows[exec_sys_ran_id]["llm_model"] == "claude-sonnet-5-5"
         assert rows[exec_sys_ran_id]["reasoning_effort"] == "high"
         assert rows[exec_sys_ran_id]["llm_model_system_only"] is True
 
@@ -1273,12 +1273,12 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
         assert rows[exec_sys_pending_id]["llm_model_system_only"] is True
 
         # Pending normal execution (no runs yet): took current automations config.
-        assert rows[exec_norm_pending_id]["llm_model"] == "claude-sonnet-4-6"
+        assert rows[exec_norm_pending_id]["llm_model"] == "claude-sonnet-5-5"
         assert rows[exec_norm_pending_id]["reasoning_effort"] is None
         assert rows[exec_norm_pending_id]["llm_model_system_only"] is False
 
         # Linked only via automation_source_execution_id beat later conversation_response_id pointer!
-        assert rows[exec_src_only_id]["llm_model"] == "claude-sonnet-4-6"
+        assert rows[exec_src_only_id]["llm_model"] == "claude-sonnet-5-5"
         assert rows[exec_src_only_id]["reasoning_effort"] == "high"
         assert rows[exec_src_only_id]["llm_model_system_only"] is True
 
@@ -1332,7 +1332,7 @@ async def test_rolling_upgrade_snapshot_taken_false_lazily_backfills_once_under_
         timezone="Asia/Shanghai",
         instruction="Check NVDA.",
         workspace_id=ws_id,
-        llm_model="claude-sonnet-4-6",
+        llm_model="claude-sonnet-5-5",
         reasoning_effort="high",
         metadata={"dalton_managed": True, "llm_model_system_only": True},
     )
@@ -1361,7 +1361,7 @@ async def test_rolling_upgrade_snapshot_taken_false_lazily_backfills_once_under_
     # (a) begin_execution_if_not_deleted backfills pending row and sets snapshot_taken=TRUE
     started = await exec_db.begin_execution_if_not_deleted(exec_pending_id, started_at=now)
     assert started is not None
-    assert started["llm_model"] == "claude-sonnet-4-6"
+    assert started["llm_model"] == "claude-sonnet-5-5"
     assert started["reasoning_effort"] == "high"
     assert started["llm_model_system_only"] is True
     assert started["snapshot_taken"] is True
@@ -1369,7 +1369,7 @@ async def test_rolling_upgrade_snapshot_taken_false_lazily_backfills_once_under_
     # (b) ensure_execution_snapshot backfills running row under row lock and sets snapshot_taken=TRUE
     snap1 = await exec_db.ensure_execution_snapshot(exec_running_id)
     assert snap1 == {
-        "llm_model": "claude-sonnet-4-6",
+        "llm_model": "claude-sonnet-5-5",
         "reasoning_effort": "high",
         "llm_model_system_only": True,
         "snapshot_taken": True,
