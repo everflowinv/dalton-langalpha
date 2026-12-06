@@ -10989,6 +10989,14 @@ class ResearchDataBridge(HostRunnerMixin):
                     props.setdefault(alias_k, dict(alias_schema))
             filtered.append(tool_copy)
 
+        # After the Batch 4 cutover every `research` route except `discord-history` lives on the
+        # research host, so `researchdata_mcp.py` no longer publishes a `research` tool at all.
+        # `discord-history` is still served here (`_handle_discord_history_call`), so keep the
+        # same static tool `discord_only` mode publishes; otherwise `dalton_discord_history`
+        # callers cannot see `research` and the Discord wiki ingest stops reading messages.
+        if not any(str(t.get("name") or "") == "research" for t in filtered):
+            filtered.append(copy.deepcopy(_DISCORD_ONLY_STATIC_TOOL))
+
         self._cached_tools = filtered
         self._cached_tools_rh_forward = rh_forward_active
         if is_internal_caller:
