@@ -1,9 +1,9 @@
 # P0J 开发任务书（第四轮审查后的修正）
 
-**项目绝对路径：`/Users/everflow/Projects/dalton-langalpha`**
+**项目绝对路径：`/Users/<宿主用户>/Projects/dalton-langalpha`**
 
 - **仓库：** `github.com/everflowinv/dalton-langalpha`（私有），主分支 `dalton/main`。开工时先 `git pull`，以最新的 `dalton/main` 为起点。
-- **完整指南：** `/Users/everflow/Projects/dalton-langalpha/docs/dalton/dev-guide/P0J-round4-fixes.md`。本任务书和完整指南冲突时，以完整指南为准。
+- **完整指南：** `/Users/<宿主用户>/Projects/dalton-langalpha/docs/dalton/dev-guide/P0J-round4-fixes.md`。本任务书和完整指南冲突时，以完整指南为准。
 - **已经完成、不用再做的：**
   - J2a 金标准修订：PR #13；
   - 证据环境的 `.env`：已设置 `INTERNAL_SERVICE_TOKEN` 和 `DALTON_PM_USER_IDS`，后端需要重启才生效。

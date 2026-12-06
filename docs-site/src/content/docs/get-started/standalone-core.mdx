@@ -1,0 +1,113 @@
+---
+title: 独立核心安装与部署
+description: 这页介绍独立核心安装形态（Core）的架构、初始化与启动步骤、HTTPS 接入、本地账号自举、模型配置、数据存储，以及在线备份、恢复与平滑升级方法。
+lastUpdated: 2026-12-07
+---
+
+这页面向在自有 Linux（开源类 Unix 操作系统）服务器上独立部署与维护系统的管理员，介绍**独立核心安装（Standalone Core）**的能力边界、从零初始化与启动步骤、安全访问与日常运维方法。
+
+同一套代码支持两种部署形态，由服务器环境中的部署形态配置（`DALTON_PROFILE` / `APP_ENV`）与能力开关共同决定：
+
+{/* DALTON_DOC:everflow */}| 部署形态 | 典型用途 | 默认开启的核心能力 |
+| :--- | :--- | :--- |
+| **Everflow 部署（`everflow`）** | Everflow 团队生产环境 | 全套中文投研技能与工作流、商业研究连接器、渠道网关（飞书 / Discord / 微信）、团队公共数据任务与监控看板、同事工作区协同、远程 MCP 网关与语音转写 |
+| **独立核心安装（`core`）** | 客户在自有 Linux 主机上自托管部署 | 本地账号登录、主机 Docker 代码沙箱、公开美股 SEC 申报（`dalton_sec`）、官方宏观数据（`dalton_macro`）、开源团队资料库（Wiki）、工作区内置对象存储、监控面板发布与单模型研报审校发布 |
+
+在独立核心安装下，Everflow 专属商业数据源、渠道网关、宿主机定时采集脚本、同事共享、对话归档、个人日历与邮箱、远程 MCP 网关和语音转写均默认关闭，并在界面、设置项、技能正文和帮助文档中自动隐去，可在一台 Linux 主机上自托管运行。{/* DALTON_DOC_ELSE */}在 **独立核心安装（`core`）** 形态下，系统可在一台 Linux 主机上自托管运行，开箱提供本地多用户登录、隔离代码沙箱、公开美股 **SEC（美国证券交易委员会）** 申报解析（`dalton_sec`）、官方宏观经济数据（`dalton_macro`）、开源团队资料库（Wiki）、工作区内置对象存储、交互式监控面板发布，以及兼容任意支持工具调用（Tool Calling）模型的研报审校与发布链路。{/* /DALTON_DOC */}
+
+## 一、运行架构与系统要求
+
+独立核心版通过 **Docker Compose（多容器编排工具）** 在专用 Linux 主机（推荐 Ubuntu 22.04 / 24.04 LTS 或 Debian 12，4 核 CPU / 8 GiB 以上内存、30 GiB 以上磁盘，Docker Engine ≥ 28.0，Docker Compose ≥ v2.24.4）上运行以下服务：
+
+- **边缘代理（`edge`，基于 Caddy 反向代理服务器）**：托管前端网页与 `/help` 帮助站，负责 **HTTPS（加密超文本传输协议）** 证书管理、剥离内部请求头，并统一转发 `/api/*`、`/ws/*`、`/mcp` 与沙箱网页预览请求；
+- **后端服务（`backend`）与一次性迁移服务（`migrate`）**：数据迁移由带数据库咨询锁的一次性容器串行执行，完成后再启动多进程后端；
+- **数据与对象存储层（`postgres`、`redis`、`minio`）**：仅运行在内部隔离网络中，对外保持不可直连；工作区文件默认持久存储在内置 **MinIO（兼容 S3 协议的开源对象存储服务）** 主桶中；
+- **代码分析沙箱与网页抓取服务（`crawler`）**：默认在部署主机上以 Docker 容器运行隔离沙箱（接入独立网络 `sandbox-net`，仅与后端通信）；如需改用云端沙箱（Daytona / E2B），可由管理员在「设置 → 团队管理 → 集成凭据」按需配置。
+
+## 二、初始化、HTTPS 模式与启动步骤
+
+### 1. 选择接入模式并运行初始化脚本
+
+解压发行包后，使用 `scripts/standalone/init.sh` 生成密钥、`.env`（权限 `0600`）与沙箱镜像。全新的核心版安装（包括 `--domain localhost`）默认均启用本地账号登录（`DALTON_AUTH_MODE=local`），`DALTON_TLS_MODE` 决定边缘代理的监听与证书方式：
+
+| 模式 | 适用场景 | 监听与证书说明 |
+| :--- | :--- | :--- |
+| **`loopback`（默认）** | 本机回环试用 | 仅监听 `127.0.0.1:8088`（HTTP），用于本机访问 |
+| **`auto`** | 公网域名部署 | 自动通过 **ACME（自动化证书管理协议）** 签发 HTTPS 证书，监听 80 / 443 |
+| **`internal`** | 企业内网域名 | 使用 Caddy 内部 **CA（证书颁发机构）** 签发 HTTPS 证书；访问该站点的客户端需信任 Caddy 根证书 |
+| **`custom`** | 自有证书部署 | 通过 `--tls-cert-dir` 挂载企业自有 **TLS（传输层安全协议）** 证书，监听 80 / 443 |
+
+```bash
+# 公网域名部署（自动 HTTPS + 本地账号登录）
+bash scripts/standalone/init.sh --domain research.example.com
+
+# 企业内网部署（内部 CA HTTPS + 本地账号登录，客户端需信任 Caddy 根证书）
+bash scripts/standalone/init.sh --domain research.internal --tls-mode internal
+
+# 本机回环试用（监听 127.0.0.1:8088 + 本地账号登录）
+bash scripts/standalone/init.sh --domain localhost
+```
+
+### 2. 构建镜像并启动服务
+
+初始化完成后，按 `init.sh` 末尾打印的命令执行 **Compose `build` 与 `up -d`** 启动整套服务（HTTPS 模式附加对应的 TLS 叠加文件 `deploy/standalone/docker-compose.tls.yml`，IPv6 环境使用 `deploy/standalone/docker-compose.tls.ipv6.yml`）：
+
+```bash
+# 本机回环 HTTP 模式（<项目名> 见 .env 中的 COMPOSE_PROJECT_NAME）
+env -u VITE_DALTON_AUTH docker compose -p <项目名> -f docker-compose.yml -f docker-compose.core.yml --env-file .env build
+docker compose -p <项目名> -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d
+
+# HTTPS 模式（auto / internal / custom）额外附加 TLS 叠加文件
+env -u VITE_DALTON_AUTH docker compose -p <项目名> -f docker-compose.yml -f docker-compose.core.yml -f deploy/standalone/docker-compose.tls.yml --env-file .env build
+docker compose -p <项目名> -f docker-compose.yml -f docker-compose.core.yml -f deploy/standalone/docker-compose.tls.yml --env-file .env up -d
+```
+
+服务就绪后，按顺序完成以下两步初始化：
+
+1. **创建首位管理员（`/setup/admin`）**：打开站点进入 `/setup/admin`，输入 `.env` 中的一次性自举口令 `BOOTSTRAP_SETUP_TOKEN`（自服务启动写入数据库起 24 小时内有效），设置首位管理员的账号密码。创建成功后自举入口永久关闭。
+2. **接入首个模型（`/setup/model`）**：登录管理员账号后进入 `/setup/model`，配置至少一把模型 **API 密钥（应用程序编程接口密钥）** 或自定义网关即可开始使用。
+
+## 三、本地账号、成员管理与密码重置
+
+独立核心版默认采用内置本地账号体系（`DALTON_AUTH_MODE=local`），全套认证与角色权限保存在本地数据库中：
+
+1. **三档成员与一次性邀请**：管理员在 **「设置 → 团队管理 → 成员与权限」** 可以查看成员列表、调整权限档位（管理员 / 内部成员 / 外部成员），并生成有效期 **7 天**、限用 **1 次**的三档注册邀请链接。受邀人打开链接设定密码后即完成建号并赋予对应权限。
+2. **修改密码与运维重置**：已登录成员可在个人设置中修改密码；本地账号登录页不提供邮件找回密码，忘记密码时由管理员在服务器执行运维命令重置（同时撤销旧会话）：
+   ```bash
+   docker compose -p <项目名> -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec backend \
+     uv run --no-sync python -m src.dalton.auth.cli reset-password --email <账号邮箱>
+   ```
+
+## 四、模型接入、动态默认模型与网页凭据管理
+
+独立核心版支持任意兼容主流接口的 API 密钥或自定义模型网关：
+
+- **工具调用自动探测**：配置模型密钥并勾选模型时，系统会自动对所选模型发起工具调用（Tool Calling）能力探测，并在首次引导页展示全部已接通且支持工具调用的模型；当某个网关仅支持 Responses 接口而保存为 Chat Completions 格式时，会提示切换格式。
+- **动态默认模型**：独立核心版的默认对话模型与后台模型留空时，系统按目录顺序自动选用第一个已配置有效凭据的按量付费 API 模型；后台模型无单独推荐时自动「跟随主模型」。
+- **单模型与自定义网关完成正式发布**：草稿数字核验、文字审校与正式研报审稿共用同一套有效模型解析规则；即使部署仅配置单一模型家族或自定义网关，也能完成审校并发布正式报告（发布记录会注明单家族审稿模式）。
+- **网页配置部署级凭据与能力开关**：完成管理员初始化后，可前往 **「设置 → 团队管理 → 集成凭据」** 网页填写行情（FMP）、SEC 合规身份、五家搜索引擎、Firecrawl 密钥池、云端沙箱、个人日历与邮箱 OAuth 客户端凭据、向量嵌入与语音转写参数，并按需开启同事共享、对话语义归档或个人连接器开关。详细步骤见 [集成凭据配置](/help/get-started/admin-integrations/)。
+- **运行期公开配置生效**：系统显示品牌名称（`BRAND_NAME`）与登录前公开配置在运行期从后端直接读取，更新后无需重新构建前端镜像。
+
+## 五、开源研究数据与可选扩展
+
+独立核心版默认开箱提供以下研究能力，并支持管理员按需扩展：
+
+- **美股 SEC 申报与 XBRL 数据（`dalton_sec`）**：独立开源插件，支持拉取美股法定申报列表、章节原文与标准化财务事实序列。
+- **官方宏观经济数据（`dalton_macro`）**：独立开源插件，提供美联储经济数据（FRED）与美国财政部（Treasury）公开指标。
+- **开源团队资料库（Wiki）与联合检索**：通过内置研究宿主提供团队知识库检索与入库能力，核心版默认开启。
+- **远程 MCP 网关与个人访问令牌（默认关闭）**：启用前需先提供客户端可访问的 HTTPS 站点根地址（以 `DALTON_PUBLIC_URL` 或站点公开地址作为 OAuth 根地址，默认本机回环 HTTP 无法完成 OAuth），在 `.env` 设置 `DALTON_CAP_MCP_GATEWAY=true`，再沿用当前 Compose 参数执行 `docker compose ... up -d backend` 重建容器生效（`restart` 不会载入修改后的容器环境）。成员可通过 **OAuth 2.1（开放授权协议）** 或 `dmcp_` 个人访问令牌接入外部 AI 客户端；在网页「设置 → 个人设置 → 消息与渠道」管理授权与个人访问令牌时，还需同时启用任一项个人连接器或渠道能力以显示该设置分区，详见 [用 ChatGPT、Claude 等 AI 客户端连接](/help/get-started/connect-ai-clients/)。
+- **通用扩展插件接入点**：部署者可将自研研究连接器放入 `DALTON_EXTRA_PLUGINS_DIR` 目录，通过插件自身的 `plugin.json` 声明接入数据地图、跨库检索与健康检查，并在「设置 → 团队管理 → 数据源访问」管理外部成员可读范围。
+
+## 六、在线备份、异地恢复与平滑升级
+
+独立核心版内置运维脚本（位于 `scripts/standalone/`），支持在线备份与可控升级：
+
+1. **在线一致性备份（`backup.sh`）**：服务运行期间即可执行，打包 PostgreSQL 自定义格式转储（并校验可读性）、MinIO 对象归档与清单以及 `SHA256SUMS` 校验清单，支持 `--retain` 自动清理旧备份。只有传入 `--env-passphrase-file` 备份口令文件时，才会一并生成加密配置备份 `env.enc`。使用 `custom` 自有 TLS 证书模式时，证书与私钥需另行单独备份。
+2. **空机恢复（`restore.sh`）**：在新主机解压同版本发行包后，使用备份目录恢复数据库与对象存储；恢复到空机时须保有原 `.env` 文件，或同时持有 `env.enc` 与对应口令文件（若使用自有证书则同时还原证书与私钥），恢复完成后执行引用完整性校验。
+3. **原地平滑升级（`upgrade.sh`）**：先对现有实例做升级前备份，排空非空闲数据库连接后依次执行数据库迁移、镜像更新与健康检查；支持 `--unlock-web-settings` 将历史版本写入 `.env` 的通用项平稳交回网页「集成凭据」管理。
+
+## 下一步
+
+- 管理员配置外部连接器、行情与搜索密钥：阅读 [集成凭据配置](/help/get-started/admin-integrations/)
+- 成员登录与上手第一步：阅读 [第一次使用](/help/get-started/first-use/)
+- 接入外部 AI 客户端：阅读 [用 ChatGPT、Claude 等 AI 客户端连接](/help/get-started/connect-ai-clients/)

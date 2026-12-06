@@ -1,7 +1,7 @@
 ---
 title: 集成凭据配置
 description: 管理员在「设置 → 团队管理 → 集成凭据」配置外部连接器、金融行情与搜索密钥、代码沙箱、团队策略、兜底模型、向量嵌入与语音转写的完整指南。
-lastUpdated: 2026-12-04
+lastUpdated: 2026-12-07
 ---
 
 管理员登录系统后，可在 **「设置 → 团队管理 → 集成凭据」**（直达路径 `/settings?tab=deploymentCredentials`）统一录入、校验并管理部署级第三方集成凭据与团队全局配置。如需在 ChatGPT、Claude、Claude Code、Codex、Cursor 或自研程序中使用个人账号通过 MCP（模型上下文协议）连接本系统，请参见 [用 ChatGPT、Claude 等 AI 客户端连接](/help/get-started/connect-ai-clients/)。
@@ -16,54 +16,55 @@ lastUpdated: 2026-12-04
 | **部署级第三方集成凭据与团队策略** | 网页「设置 → 团队管理 → 集成凭据」 | Google OAuth 2.0（开放授权协议）客户端凭据、飞书开放平台企业自建应用与事件验签凭据、SEC 合规身份、FMP 行情密钥、网页搜索与 Firecrawl 密钥池、代码沙箱提供商与云密钥、品牌与时区、插件市场与 APNs 移动推送、兜底 LLM（大语言模型）密钥、Embedding（向量嵌入）与 Whisper（语音识别）参数 | 按所属能力开关与模型目录动态展开；单事务加密落库并自动同步至全部后端工作进程，各卡片清晰标注生效时机 |
 
 :::note[管理员登录模式要求]
-部署级集成凭据管理面板面向已启用管理员登录模式的实例开放（`DALTON_AUTH_MODE=local` 或 `supabase`）。本机回环试用模式（`DALTON_AUTH_MODE=oss`）打开「集成凭据」时会展示启用登录模式的引导提示；在服务器执行 `bash scripts/standalone/init.sh --domain <你的域名>` 并完成管理员自举后即可进入完整配置界面。
+部署级集成凭据管理面板面向已启用管理员登录模式的实例开放（`DALTON_AUTH_MODE=local` 或 `supabase`；全新独立核心安装默认已启用本地登录）。当实例显式运行在单用户免密试用模式（`DALTON_AUTH_MODE=oss`）时，打开「集成凭据」会展示启用登录模式的引导提示；在服务器执行 `bash scripts/standalone/init.sh --domain <你的域名>`、启动服务并在 `/setup/admin` 完成首位管理员自举后即可进入完整配置界面。
 :::
 
 ## 二、配置 Google OAuth 2.0 客户端凭据
 
-管理员在本页登记授权回调地址并完成客户端凭据校验与保存后，成员即可在 **「设置 → 消息与渠道 → 个人日历与邮箱连接」**（`/settings?tab=integrations`）中完成个人 Google 日历授权。
+管理员在本页登记授权回调地址、完成客户端凭据校验与保存，并在下方开启对应的连接器能力开关后，成员即可在 **「设置 → 个人设置 → 消息与渠道 → 个人日历与邮箱连接」**（`/settings?tab=integrations`）授权连接个人 Google 日历与 Gmail（当前均为只读能力）。
 
-### 前置条件：站点域名要求
+### 前置条件：站点域名与权限范围
 
-Google OAuth 2.0 Web 客户端要求由 `PUBLIC_APP_URL` 拼接生成的 Redirect URI（授权回调地址）满足以下任一条件：
-
-1. **公网可达的公共顶级域名后缀 HTTPS 地址**：具备 Public Suffix（公共顶级域名后缀，如 `.com`、`.org`、`.cn`）的 `https://` 域名（包括企业公网主域名下配置内网 DNS 解析的子域名，例如 `https://dalton.corp.example.com` 搭配 `--tls-mode internal` 或 `--tls-mode custom`），且成员浏览器可访问该回调地址、后端容器可出站访问 `oauth2.googleapis.com`。
-2. **本机回环地址**：单机开启本地登录调试时，可使用 Google 允许的 `http://localhost` 或 `http://127.0.0.1`。
-
-当部署使用裸局域网 IP 或 `.internal` / `.local` 等私有后缀时，页面顶部会展示具体原因横幅，指引管理员改用合规域名重跑 `init.sh` 更新 `PUBLIC_APP_URL`，同时置灰对应的 Google 连接器开关；模型对话与飞书自建应用连接器均可照常配置使用。
+1. **站点域名要求**：Google OAuth 2.0 Web 客户端要求由站点公开地址拼接生成的 Redirect URI（授权回调地址）满足以下任一条件：
+   - **具备 Public Suffix（公共顶级域名后缀）的 HTTPS 地址**：如 `.com`、`.org`、`.cn`（含企业公网主域名下内网 DNS 解析的子域名，例如 `https://dalton.corp.example.com` 搭配 `--tls-mode internal` 或 `--tls-mode custom`），且成员浏览器可访问该回调地址、后端容器可出站访问 `oauth2.googleapis.com`。
+   - **本机回环地址**：单机本地登录调试时，可使用 Google 允许的 `http://localhost` 或 `http://127.0.0.1`。
+   - 使用裸局域网 IP 或 `.internal` / `.local` 等私有后缀时，页面顶部会展示具体原因横幅，指引管理员改用合规域名重跑 `init.sh`，同时限制开启 Google 连接器开关；模型对话与飞书自建应用连接器照常可用。
+2. **开通只读权限范围**：在 Google Cloud Console 的 OAuth 同意屏幕中启用 Google Calendar API / Gmail API，并开通对应的只读权限范围（日历列表与日程只读、Gmail 只读）。页面上的「测试连通性」仅核验客户端 ID 与密钥本身有效，实际授权仍依赖已开通的 API 与权限范围。
 
 ### 操作步骤
 
 1. 打开 **「设置 → 团队管理 → 集成凭据」**，在 **Google OAuth 2.0 客户端凭据** 卡片中点击 **「复制」**，获取页面动态生成的 **Google 授权回调地址（Redirect URI）**。
 2. 登录 [Google Cloud Console](https://console.cloud.google.com/)，进入 **APIs & Services → Credentials**，创建类型为 **Web application** 的 OAuth 2.0 Client ID，并将上一步复制的回调地址添加到 **Authorized redirect URIs**。
-3. 回到「集成凭据」页面，成对填入 `DALTON_GOOGLE_OAUTH_CLIENT_ID`（客户端 ID）与 `DALTON_GOOGLE_OAUTH_CLIENT_SECRET`（客户端密钥）。页面逐字段展示「已设置 / 未设置」及生效来源，输入框保持空白以供新值录入。
-4. 点击 **「测试连通性」**：后端会向 Google 官方令牌端点 `https://oauth2.googleapis.com/token` 发起带总时限保护的受控探测，并区分「网络连通性」、「探测超时」与「客户端凭据有效性」。确认通过后点击 **「保存该组凭据」**，凭据将经数据库加密保存并立即同步生效。
+3. 回到「集成凭据」页面，成对填入客户端 ID 与客户端密钥（对应环境变量见文末参考）。页面逐字段展示「已设置 / 未设置」及生效来源，密钥输入框保持空白以供新值录入。
+4. 点击 **「测试连通性」**：后端会向 Google 官方令牌端点 `https://oauth2.googleapis.com/token` 发起带总时限保护的探测，并区分「网络连通性」、「探测超时」与「客户端凭据有效性」。确认通过后点击 **「保存该组凭据」**，凭据将经数据库加密保存并立即同步生效。
 
 ## 三、配置飞书开放平台应用与事件验签凭据
 
-### 1. 查看与复制页面回调地址
+### 1. 查看与复制页面回调地址并开通应用权限
 
-在 **飞书开放平台应用与事件验签凭据** 卡片中，页面会动态展示两条标准地址；当前阶段可先完成授权回调地址预登记、应用双键连通性测试与事件验签凭据保存：
+在 **飞书开放平台应用与事件验签凭据** 卡片中，页面会动态展示两条标准地址：
 
-- **飞书授权回调地址（Redirect URI）**：点击 **「复制」** 并登记到飞书开放平台后台「安全设置 → 重定向 URL」，完成应用配置后成员即可在「设置 → 消息与渠道」连接个人飞书日历与飞书邮箱（当前为只读授权）。
+- **飞书授权回调地址（Redirect URI）**：点击 **「复制」** 并登记到飞书开放平台后台「安全设置 → 重定向 URL」。
 - **飞书事件订阅请求地址（Events URL）**：事件订阅上线后再登记请求地址到飞书开放平台后台「事件与回调 → 请求地址配置」，用于接收用户撤权事件 `auth.user_access_token.revoked_v4`；登记前先在下方保存事件订阅验签凭据。
+
+在飞书开放平台后台的「权限管理」中，请为自建应用开通对应的只读权限（飞书日历只读权限、飞书用户邮箱文件夹与邮件只读权限）并发布应用版本。页面上的「测试连通性」仅核验应用凭据有效，成员能否成功授权与查询还取决于上述权限是否已发布生效。
 
 ### 2. 配置应用凭据（App ID / App Secret）
 
 1. 登录飞书开放平台，创建企业自建应用并在「凭证与基础信息」页面获取 **App ID** 与 **App Secret**。
-2. 在「集成凭据」页面成对填入 `DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU_APP_SECRET`。
-3. 点击 **「测试连通性」**：后端调用官方接口 `tenant_access_token/internal` 核验应用凭据（验证通过后立即丢弃返回的临时令牌，仅保留校验结果；同时细分 `10003` 参数错误、`10014` 应用不可用与密钥错误）。
+2. 在「集成凭据」页面成对填入应用 ID 与应用密钥。
+3. 点击 **「测试连通性」**：后端调用官方接口 `tenant_access_token/internal` 核验应用凭据（验证通过后立即丢弃临时令牌，仅保留校验结果，并细分 `10003` 参数错误、`10014` 应用不可用与密钥错误）。
 4. 确认通过后点击 **「保存该组凭据」** 立即生效。
 
 {/* DALTON_DOC:everflow */}
 :::tip[Everflow 飞书应用凭据与渠道网关生效说明]
-Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU_APP_SECRET`）已由主管理员 Vault 迁入部署凭据表，管理员可直接在当前页面录入、测试与轮换。保存后后端接口与个人连接器立即同步生效；渠道网关使用新版启动配置（凭据来源 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）时，在宿主机执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启即可加载最新凭据。若宿主机当前仍使用旧版启动配置，网页修改会先完整保存于数据库，切换到新版启动配置后即读取生效；修改已保存的 `DALTON_FEISHU_APP_ID` 时，页面会弹出确认窗口提醒重启网关并由成员使用新应用重新完成飞书授权与绑定。
+Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU_APP_SECRET`）已由主管理员 Vault 迁入部署凭据表，管理员可直接在当前页面录入、测试与轮换。保存后后端接口与个人连接器立即同步生效；渠道网关使用新版启动配置（凭据来源 `DALTON_FEISHU_CREDENTIAL_SOURCE=deployment`）时，在宿主机执行 `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` 重启即可加载最新凭据。修改已保存的应用 ID 时，页面会弹出确认窗口提醒重启网关并由成员使用新应用重新完成飞书授权与绑定。
 :::
 {/* /DALTON_DOC */}
 
 ### 3. 配置事件订阅验签凭据（Encrypt Key / Verification Token）
 
-在卡片下方的 **事件订阅验签凭据** 区域，可按飞书开放平台「事件与回调 → 加密策略」中的配置，单独填写 `DALTON_FEISHU_VERIFICATION_TOKEN`（验证令牌），或与 `DALTON_FEISHU_ENCRYPT_KEY`（加密密钥）一同填写并点击 **「保存事件验签凭据」**。这两项密钥采用加密存储，与上方应用凭据独立管理。
+在卡片下方的 **事件订阅验签凭据** 区域，按飞书开放平台「事件与回调 → 加密策略」中的配置，单独填写验证令牌，或与加密密钥一同填写并点击 **「保存事件验签凭据」**。这两项密钥采用加密存储，与上方应用凭据独立管理。
 
 ## 四、公开金融市场、网页搜索、沙箱与团队扩展配置
 
@@ -71,7 +72,7 @@ Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU
 
 ### 1. 公开金融市场与 SEC 合规身份
 
-- **`SEC_USER_AGENT`（SEC EDGAR 合规身份）**：填入机构名称与有效联系邮箱（例如 `AcmeResearch research@example.com`），保存后在后端与数据任务立即生效，并同步派生 `EDGAR_IDENTITY`。当服务器 `.env` 通过 `EDGAR_IDENTITY`、`DALTON_SEC_USER_AGENT` 等兼容变量锁定时，徽标会直接标明命中的环境变量名。
+- **`SEC_USER_AGENT`（SEC EDGAR 合规身份）**：填入机构名称与有效联系邮箱（例如 `AcmeResearch research@example.com`），保存时遵循与直连 `sec.gov` 一致的合规身份校验（保留示例域名或非 ASCII 字符视为未设置），保存后在后端与数据任务立即生效，并同步派生 `EDGAR_IDENTITY`（沙箱可按需使用独立的 `EDGAR_SANDBOX_IDENTITY`）。当服务器 `.env` 通过 `EDGAR_IDENTITY`、`DALTON_SEC_USER_AGENT` 等兼容变量锁定时，徽标会直接标明命中的环境变量名。
 - **`FMP_API_KEY`（FMP 金融行情与财务密钥）**：支持点击 **「测试连通性」** 直连官方行情端点核验；保存或换钥后后端立即启用独立缓存与配额桶。
 - **工作区电脑生效方式与「管理计算机」入口**：保存后在后端立即生效；新建或重新创建的工作区电脑会使用新密钥。存量 Docker 与云端电脑保留创建时的环境配置，普通停止再启动仍沿用原实例——如需让存量工作区切换至新密钥，可直接点击卡片内的 **「管理计算机」** 按钮新建计算机，或选择目标电脑执行 **「更改规格（备份并更改规格）」** 重新创建电脑；本机与受信任 SSH 电脑会在下一次重连或启动时自动同步更新。
 
@@ -87,13 +88,13 @@ Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU
 
 ### 4. 部署品牌、团队策略与协作开关
 
-- **`BRAND_NAME`（系统显示品牌名称）**：保存后后端能力接口与服务端分享载荷立即更新；主界面标题、登录页、侧栏字标、多语言文案与帮助站的运行期动态切换将于后续批次通过运行期公开配置统一开放，当前如需更新静态界面品牌，可在构建 `edge` 镜像时传入 `--build-arg VITE_BRAND_NAME=<品牌>`。
+- **`BRAND_NAME`（系统显示品牌名称）**：保存后即时生效，主界面标题、登录页、侧栏品牌、多语言文案与服务端分享载荷在运行期直接从后端公开配置同步更新，无需重建前端镜像。登录前公开配置同时支持在服务器 `.env` 中设置认证模式、Cookie 域、技术支持邮箱与隐私政策链接并即时生效。
 - **`DALTON_TIMEZONE`（部署默认时区）**：填写有效 IANA 时区名（如 `Asia/Shanghai`、`UTC`）。保存后下一轮对话采用新时区；自治巡检及采用部署默认时区的预算日切立即按新时区计算，已单独保存预算配置时区的账户继续沿用其已存时区。
 - **团队策略与协作开关**：支持维护 `DALTON_DISABLED_PROVIDERS`（全局熔断禁用模型供应商列表）、`DALTON_ASSIST_FALLBACK_MODEL`（辅助任务兜底模型列表）、`DALTON_BUDGET_GATE`（团队每日费用硬门禁）、`DALTON_ARTIFACT_PUBLISHING_ENABLED`（产物发布与划词评论总开关）、`DALTON_CAP_COLLEAGUE_SHARING`（同事工作区共享）与 `DALTON_COLLEAGUE_DISPATCH_ENABLED`（研究总监向同事工作区派活，需先开启同事工作区共享）{/* DALTON_DOC:core */}；独立核心安装同时支持在此维护 `DALTON_INVITE_EMAIL_DOMAIN`（本地账号默认内部邮箱域名后缀）{/* /DALTON_DOC */}。
 
 ### 5. 外部插件市场与移动推送（折叠分组）
 
-- **外部插件市场（`PLUGIN_MARKETPLACE_URL` / `PLUGIN_MARKETPLACE_TOKEN`）**：请填写纯净的 `https://` 仓库或归档地址（仅含协议、域名与路径）；私有 GitHub 仓库可在下方单独填写只读令牌并点击 **「测试连通性」**。当已保存私有令牌且修改目录地址时，系统会要求重新输入令牌（或勾选清除原有令牌）并弹出二次确认对话框，确保令牌仅发往经确认的目标仓库。
+- **外部插件市场（`PLUGIN_MARKETPLACE_URL` / `PLUGIN_MARKETPLACE_TOKEN`）**：请填写纯净的 `https://` 仓库或归档地址（仅含协议、域名与路径）；私有 GitHub 仓库可在下方单独填写只读令牌并点击 **「测试连通性」**。当已保存私有令牌且修改目录地址时，系统会要求重新输入令牌（或勾选清除原有令牌）并弹出二次确认对话框，让令牌仅发往经确认的目标仓库。
 - **Apple 移动推送 APNs（默认折叠）**：展开后整组维护 `APNS_KEY_ID`、`APNS_TEAM_ID`、`APNS_PRIVATE_KEY`（多行 `.p8` PEM 私钥）与 `APNS_BUNDLE_IDS`。若服务器 `.env` 已配置 `APNS_PRIVATE_KEY_PATH`，整组自动进入环境变量只读锁定并继续沿用服务器本地密钥文件。
 
 ### 6. 兜底模型、向量嵌入与语音转写（按能力与模型目录动态展开）
@@ -101,8 +102,10 @@ Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU
 页面底部的 **兜底模型、向量嵌入与语音转写** 卡片包含三个折叠子区，均按声明式归属随当前启用的模型目录与能力开关动态展开或折叠：
 
 - **部署级兜底模型密钥**：由合并后的模型目录自动推导当前启用的按量 API 与 Coding Plan（编程套餐）厂商密钥行（页面始终仅展示当前处于活跃状态的厂商，在团队模型目录启用新厂商模型后对应密钥行自动出现；移出活跃列表的厂商行会自动收起，仅向运行期导出活跃厂商密钥，原密文继续加密保留在数据库中以供后续重新启用时直接复用；其中同时被向量嵌入复用的厂商密钥，如 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 与 `OPENAI_API_KEY`，在对话语义归档保持启用并使用该厂商期间继续保留运行期导出）。日常团队对话推荐在「模型与供应商」配置共享密钥，本区为后台任务与全局默认兜底提供支持；连通性测试直连模型目录官方地址（Gemini 同步识别 `.env` 兼容别名 `GOOGLE_API_KEY`）。
-- **对话语义归档与向量嵌入**：顶层常驻三态开关 `DALTON_CAP_CONVERSATION_ARCHIVE`（历史对话语义归档与检索能力开关）。草稿打开开关后即时展开 8 项参数（`DALTON_EMBEDDING_PROVIDER`、`DALTON_EMBEDDING_MODEL`、`DALTON_EMBEDDING_API_MODEL`、`DALTON_EMBEDDING_DIMENSIONS`、`DALTON_EMBEDDING_API_KEY`、`DALTON_EMBEDDING_TASK_TYPE_DOC`、`DALTON_EMBEDDING_TASK_TYPE_QUERY`、`DALTON_EMBED_MAX_CONCURRENCY`），可在同一事务中一起保存并测试连通性。请确保提供商、模型与向量维度（`1–4000`）与数据库既有向量索引保持一致；修改提供商导致有效端点变化且已有密钥时，在同一次提交中填写新密钥或清除旧密钥。自定义向量根地址 `DALTON_EMBEDDING_BASE_URL` 统一留在服务器 `.env` 维护。
-- **语音转写（ASR，自动语音识别）**：顶层常驻总开关 `DALTON_CAP_TRANSCRIPTION`（兼容 `.env` 锁别名 `DALTON_TRANSCRIPTION_ENABLED`；开启前先在服务器 `.env` 准备转写对象存储与 `DALTON_TRANSCRIPTION_TOKEN`）。采用 Whisper 工作器时，打开开关即展开 4 项参数（`DALTON_WHISPER_API_KEY`、`DALTON_WHISPER_MODEL`、`DALTON_WHISPER_RESPONSE_FORMAT`、`DALTON_WHISPER_ALLOW_NO_AUTH`）并支持连通性测试；自定义端点 `DALTON_WHISPER_API_BASE_URL` 留在服务器 `.env` 维护（官方 `api.openai.com` 留空专用密钥时复用 `OPENAI_API_KEY`，自定义鉴权端点请填写专用 `DALTON_WHISPER_API_KEY`，授信自建免鉴权端点需先在 `.env` 配置自定义根地址）。在转写容器自动拉取能力上线前，网页保存的 Whisper 参数仅由后端使用，独立语音转写容器的实际 Whisper 凭据与参数仍写在转写容器的 `.env` 中，修改 `.env` 并排空在途任务后执行 `docker compose --profile transcription up -d --no-deps transcription` 重建转写容器即可生效（`restart` 会沿用旧的环境变量）。
+- **对话语义归档与向量嵌入**：开启历史对话语义归档开关后即时展开 8 项向量嵌入参数（提供商、逻辑模型、API 模型、维度、密钥、文档与查询任务类型、并发数，具体变量名见文末参考），可在同一事务中保存并测试连通性。提供商、模型与向量维度（`1–4000`）需与数据库既有向量索引保持一致；修改提供商导致有效端点变化且已有密钥时，在同一次提交中填写新密钥或清除旧密钥。自定义向量根地址统一留在服务器 `.env` 维护。
+- **语音转写（ASR，自动语音识别）**：{/* DALTON_DOC:everflow */}Everflow 生产已开启语音转写，采用宿主机 Seed-ASR，网页自动隐藏 Whisper 参数；采用 Whisper 工作器的部署开启总开关后会自动展开 4 项参数并支持连通性测试。{/* DALTON_DOC_ELSE */}独立核心安装默认关闭语音转写。首次启用需先在服务器 `.env` 准备转写专用对象存储、服务令牌（`DALTON_TRANSCRIPTION_TOKEN`）和本地登录所需的票据签名密钥（`DALTON_TRANSCRIPTION_TICKET_SECRET`），初始化私有存储桶，重建 `backend` 并确认健康，再在本页打开语音转写开关并保存 Whisper 参数（打开后自动展开 4 项并支持连通性测试），最后用 `docker compose ... --profile transcription up -d` 启动转写服务及所需的存储代理（`minio-s3`）；{/* /DALTON_DOC */}自定义端点地址留在服务器 `.env` 维护。Whisper 独立转写容器启动时会自动向后端拉取这 4 项网页保存的参数（若容器 `.env` 已显式配置同名变量，则以容器环境为准）；`OPENAI_API_KEY` 仅在目标地址为官方 `https://api.openai.com` 时作为容器侧回退密钥，自定义鉴权端点请填写专用密钥，授信自建免鉴权端点需先在 `.env` 配置自定义根地址。未配置有效转写密钥时，转写服务进入只读模式（保留历史任务查询，配置密钥并重启后可提交新任务）。对已运行的 Whisper 容器，排空在途任务后按修改位置选择对应的生效命令（沿用当前实例的 Compose 项目与编排文件）：
+  - **修改网页保存的 Whisper 参数**：执行 `docker compose --profile transcription restart transcription`，让已有转写容器在启动时重新拉取新值；
+  - **修改服务器 `.env`（如自定义端点或回退密钥）**：执行 `docker compose --profile transcription up -d --no-deps transcription`，重建容器以注入新环境。
 
 {/* DALTON_DOC:everflow */}
 ### 7. 消息渠道机器人与通知投递（Everflow）
@@ -127,11 +130,18 @@ Everflow 部署在同一页面提供 **消息渠道机器人与通知投递** �
 | **已在网页配置** | 配置已加密保存于数据库；敏感密钥输入框保持空白以实现零字符回显，输入新值保存即可覆盖轮换，也可点击「清除 / 恢复默认」删行清空。 |
 | **默认 / 未配置** | 当前采用默认值或处于待配置状态，可在网页直接录入并保存。 |
 
-### 三态能力开关、按归属展开与「即将推出」状态
+### 三态能力开关、按归属展开与连接器能力开关
 
 部署级凭据按本页对应的能力开关与活跃模型厂商动态展示：仅在对应能力或模型厂商处于启用状态时展开从属凭据区并导出至运行期环境，此前保存的密文始终安全留存在数据库中；草稿切换顶层 `DALTON_CAP_*` 开关后，从属凭据区即时展开或折叠，管理员填写凭据后点击保存即可在同一事务中一并生效。
 
-个人日历与邮箱连接器模块上线前，连接器开关区以 **「即将推出」** 展示待开放的连接器条目，供管理员预先完成上方凭据保存与连通性测试。已上线的部署级布尔开关均提供三种明确状态：
+**连接器能力开关**区现已提供四项独立的部署级三态开关，分别控制成员个人连接与对话工具的开放范围（上方的 Google OAuth 与飞书应用凭据始终保持可保存、可探测，开关仅控制成员授权与工具可用性）：
+
+- **`DALTON_CAP_GOOGLE_CALENDAR`**（Google 个人日历连接能力）：开启后，成员可连接个人 Google 日历，在私密对话中查询日程与空闲时间；
+- **`DALTON_CAP_GOOGLE_GMAIL`**（Gmail 个人邮箱连接能力）：开启后，成员可连接个人 Gmail，在私密对话或本人自动任务中检索与阅读邮件；
+- **`DALTON_CAP_FEISHU_CALENDAR`**（飞书个人日历连接能力）：开启后，成员可连接个人飞书日历，在私密对话中查询日程与空闲时间；
+- **`DALTON_CAP_FEISHU_MAIL`**（飞书个人邮箱连接能力）：开启后，成员可连接个人飞书邮箱，在私密对话或本人自动任务中检索与阅读邮件。
+
+{/* DALTON_DOC:everflow */}在 Everflow 部署中，以上四项默认开启；在独立核心安装中默认关闭，由管理员按需开启。{/* DALTON_DOC_ELSE */}在独立核心安装中，以上四项默认关闭，配置好对应凭据后即可按需开启。{/* /DALTON_DOC */}当站点地址尚不满足 Google OAuth 回调条件时，两项 Google 开关会暂禁止开启（已开启时允许关闭）。所有已上线的部署级布尔开关均提供三种明确状态：
 
 - **开启**：向数据库写入显式开启值，按所配置凭据启用该能力；
 - **关闭**：向数据库写入显式关闭值，优先级高于部署形态默认值；
@@ -145,12 +155,12 @@ Everflow 部署在同一页面提供 **消息渠道机器人与通知投递** �
 
 ### 1. 安装器默认项标记
 
-全新运行 `scripts/standalone/init.sh` 时，部分由安装器写入 `.env` 的默认项会在行尾标注 `# generated-by: dalton-init-default`；`SANDBOX_PROVIDER`、`BRAND_NAME`、`DALTON_TIMEZONE`{/* DALTON_DOC:core */} 与本机回环默认的 `DALTON_INVITE_EMAIL_DOMAIN`{/* /DALTON_DOC */} 由后端默认值承接，初始化完成后可直接在网页「集成凭据」修改。在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像。
+全新运行 `scripts/standalone/init.sh` 时，部分由安装器写入 `.env` 的默认项会在行尾标注 `# generated-by: dalton-init-default`；`SANDBOX_PROVIDER`、`BRAND_NAME`、`DALTON_TIMEZONE`{/* DALTON_DOC:core */} 与本机回环默认的 `DALTON_INVITE_EMAIL_DOMAIN`{/* /DALTON_DOC */} 由后端默认值承接，初始化完成后可直接在网页「集成凭据」修改并生效（`BRAND_NAME` 通过运行期公开配置即时更新前后端品牌）。
 
 ### 2. 升级自动释放与 `--unlock-web-settings`
 
 - **默认升级**：执行 `scripts/standalone/upgrade.sh` 时，升级只自动释放带有 `# generated-by: dalton-init-default` 标记的这 4 项（`SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME`、`DALTON_TIMEZONE`），其他默认项、无标记的运维手工配置{/* DALTON_DOC:core */}以及全部既有 `DALTON_INVITE_EMAIL_DOMAIN` 条目{/* /DALTON_DOC */}均保持原样。若 `.env` 含有复杂语法，脚本会保持原文件并打印提示，供运维按需手工调整。
-- **显式解锁历史 `.env` 项**：希望解除历史版本写入 `.env` 的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME` 与 `DALTON_TIMEZONE` 锁定时（在集成凭据里保存 `BRAND_NAME` 可更新后端品牌；更新静态前端品牌时，用 `VITE_BRAND_NAME` 重建 `edge` 镜像），在升级命令中附加 `--unlock-web-settings`：
+- **显式解锁历史 `.env` 项**：希望解除历史版本写入 `.env` 的 `SANDBOX_PROVIDER`、`BRAND_NAME`、`VITE_BRAND_NAME` 与 `DALTON_TIMEZONE` 锁定时，在升级命令中附加 `--unlock-web-settings`：
 
 ```bash
 bash scripts/standalone/upgrade.sh \
@@ -176,3 +186,21 @@ docker compose up -d backend
 # 若同时补回了 VITE_BRAND_NAME，需重建 edge 镜像后再启动
 docker compose build edge && docker compose up -d edge
 ```
+
+## 七、环境变量对照参考
+
+网页表单中各分区对应的服务器环境变量名如下（若在服务器 `.env` 中显式赋值，该项在网页中保持只读锁定）：
+
+| 分区 | 对应环境变量名 |
+| :--- | :--- |
+| **Google OAuth 2.0** | `DALTON_GOOGLE_OAUTH_CLIENT_ID`、`DALTON_GOOGLE_OAUTH_CLIENT_SECRET` |
+| **飞书应用与事件验签** | `DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`、`DALTON_FEISHU_ENCRYPT_KEY`、`DALTON_FEISHU_VERIFICATION_TOKEN` |
+| **连接器能力开关** | `DALTON_CAP_GOOGLE_CALENDAR`、`DALTON_CAP_GOOGLE_GMAIL`、`DALTON_CAP_FEISHU_CALENDAR`、`DALTON_CAP_FEISHU_MAIL` |
+| **金融市场与 SEC 身份** | `SEC_USER_AGENT`（派生 `EDGAR_IDENTITY`，沙箱可用 `EDGAR_SANDBOX_IDENTITY`）、`FMP_API_KEY` |
+| **网页搜索与抓取** | `TAVILY_API_KEY`、`SERPER_API_KEY`、`EXA_API_KEY`、`BOCHA_API_KEY`、`PARALLEL_API_KEY`、`FIRECRAWL_API_KEY`（及 `_2` 至 `_16`）、`FIRECRAWL_BASE_URL`（仅 `.env`） |
+| **沙箱与云密钥** | `SANDBOX_PROVIDER`、`DAYTONA_API_KEY`、`E2B_API_KEY` |
+| **品牌、时区与协作策略** | `BRAND_NAME`、`DALTON_TIMEZONE`、`DALTON_DISABLED_PROVIDERS`、`DALTON_ASSIST_FALLBACK_MODEL`、`DALTON_BUDGET_GATE`、`DALTON_ARTIFACT_PUBLISHING_ENABLED`、`DALTON_CAP_COLLEAGUE_SHARING`、`DALTON_COLLEAGUE_DISPATCH_ENABLED`{/* DALTON_DOC:core */}、`DALTON_INVITE_EMAIL_DOMAIN`{/* /DALTON_DOC */} |
+| **插件市场与 APNs** | `PLUGIN_MARKETPLACE_URL`、`PLUGIN_MARKETPLACE_TOKEN`、`APNS_KEY_ID`、`APNS_TEAM_ID`、`APNS_PRIVATE_KEY`、`APNS_BUNDLE_IDS` |
+| **语义归档与向量嵌入** | `DALTON_CAP_CONVERSATION_ARCHIVE`、`DALTON_EMBEDDING_PROVIDER`、`DALTON_EMBEDDING_MODEL`、`DALTON_EMBEDDING_API_MODEL`、`DALTON_EMBEDDING_DIMENSIONS`、`DALTON_EMBEDDING_API_KEY`、`DALTON_EMBEDDING_TASK_TYPE_DOC`、`DALTON_EMBEDDING_TASK_TYPE_QUERY`、`DALTON_EMBED_MAX_CONCURRENCY`、`DALTON_EMBEDDING_BASE_URL`（仅 `.env`） |
+| **语音转写（Whisper）** | `DALTON_CAP_TRANSCRIPTION`（兼容 `DALTON_TRANSCRIPTION_ENABLED`）、`DALTON_TRANSCRIPTION_TOKEN`（仅 `.env`）、`DALTON_WHISPER_API_KEY`、`DALTON_WHISPER_MODEL`、`DALTON_WHISPER_RESPONSE_FORMAT`、`DALTON_WHISPER_ALLOW_NO_AUTH`、`DALTON_WHISPER_API_BASE_URL`（仅 `.env`） |
+{/* DALTON_DOC:everflow */}| **消息渠道与通知（Everflow）** | `DALTON_CAP_CHANNEL_GATEWAY`、`DALTON_CAP_CHANNEL_FEISHU`、`DALTON_CAP_CHANNEL_DISCORD`、`DALTON_CAP_CHANNEL_WEIXIN`、`DALTON_NOTIFY_VIA_GATEWAY`、`FEISHU_SEND_CARD_TIMEOUT_S`、`DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS`、`DALTON_DISCORD_BOT_TOKEN`、`DALTON_DISCORD_APPLICATION_ID`、`WEB_BASE_URL`、`DALTON_FEISHU_ENABLED`、`DALTON_DISCORD_ENABLED`、`DALTON_WEIXIN_ENABLED`、`DALTON_STATUS_FEEDBACK_ENABLED` |{/* /DALTON_DOC */}

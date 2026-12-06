@@ -4,12 +4,12 @@
 
 ## 1. 核心数据模型与目录分类
 
-面板平台的持久化表结构在迁移 `d038_monitors` 和 `d039_monitor_publish_runs`，代码模块在 `src/dalton/monitors/`：
+面板平台的持久化表结构在迁移 `d038_monitors`、`d039_monitor_publish_runs` 与 `d061_monitor_publish_verify`（另 `d060_shared_documents` 支撑分享文档与监控页底部「我分享的 / 分享给我的」视图），代码模块在 `src/dalton/monitors/`：
 
 - **`dalton_monitors`**：面板主表，存着 `slug`、`category`、`visibility`、`source_kind`（工作区网页或 `data_job`）、`acl_revision` 和 `published_seq`（注：`approved_by_admin_user_id` 定义在代码绑定对象 `MonitorDataJobBinding` 里，作为代码属性存在，表 `dalton_monitors` 里没有这一列）。
 - **`dalton_monitor_members`**：指定成员清单，用于 `members` 档权限控制。
 - **`dalton_monitor_data`**：实时键值数据表，按 `(monitor_id, data_key)` 存动态 JSON 快照，比如 A 股盘中快照 `snapshot`、港股动量 `intraday`。
-- **`dalton_monitor_versions` & `dalton_monitor_publish_runs`**：保存每次发布的不可变版本快照（上限 `MAX_MONITOR_VERSIONS = 100`）和发布运行审计日志。
+- **`dalton_monitor_versions` & `dalton_monitor_publish_runs`**：保存每次发布的不可变版本快照（上限 `MAX_MONITOR_VERSIONS = 100`）和发布运行审计日志。迁移 `d061` 引入发布前候选版本核验指针与状态机（`MONITOR_PUBLISH_STATUSES`）：发布前对候选版本的静态与压缩导入资源做递归完整性校验并拒绝编码越界路径，核验通过后再切换访客可见版本；多面板数据任务逐面板独立发布，互不阻塞。
 - **分类枚举（`src/dalton/monitors/models.py:MONITOR_CATEGORIES`）**：`overview`、`us`、`cn`、`hk`、`asia`、`stocks`、`portfolio`、`other`。
 
 ## 2. 权限四档控制与实时校验

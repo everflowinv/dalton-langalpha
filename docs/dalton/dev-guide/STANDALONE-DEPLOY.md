@@ -68,8 +68,8 @@ cd /opt/dalton
 
 独立核心版提供两条清晰的安装路径：
 
-- **路径 A：标准登录部署（推荐，公网 HTTPS 或企业内网 TLS，`DALTON_AUTH_MODE=local`）**：传入公网域名或企业内网域名时，`init.sh` 自动写入 `DALTON_AUTH_MODE=local` 与 `VITE_DALTON_AUTH=local`，生成全套随机密钥与一次性 `BOOTSTRAP_SETUP_TOKEN` 写入 `.env`（权限 `0600`），并构建代码沙箱镜像 `langalpha-sandbox:latest`。启动后依次在网页完成 `/setup/admin` 管理员自举、`/setup/model` 首个模型配置，即可直接前往 **「设置 → 团队管理 → 集成凭据」** 网页管理第三方连接器凭据，全程无需手工修改 `.env`。
-- **路径 B：本机回环试用（`--domain localhost --tls-mode loopback`，`DALTON_AUTH_MODE=oss`）**：仅发布 `http://127.0.0.1:8088` 供单机快速体验对话；点击侧栏「集成凭据」或访问 `?tab=deploymentCredentials` 时显示切换至管理员登录模式的引导页，按 §4.1 切换为 `DALTON_AUTH_MODE=local` 后即可使用网页凭据管理。
+- **路径 A：标准登录部署（推荐，公网 HTTPS、企业内网 TLS 或全新本机回环安装，均默认 `DALTON_AUTH_MODE=local`）**：运行 `init.sh` 进行全新安装时（包括 `--domain localhost`），脚本默认写入 `DALTON_AUTH_MODE=local` 与 `VITE_DALTON_AUTH=local`（确保经 Caddy 反向代理的请求通过认证），生成全套随机密钥与一次性 `BOOTSTRAP_SETUP_TOKEN` 写入 `.env`（权限 `0600`），并按需构建代码沙箱镜像 `langalpha-sandbox:latest`。启动后依次在网页完成 `/setup/admin` 管理员自举、`/setup/model` 首个模型配置，即可直接前往 **「设置 → 团队管理 → 集成凭据」** 网页管理第三方连接器凭据，全程无需手工修改 `.env`。
+- **路径 B：遗留 `oss` 配置迁移（已有 `.env` 显式设为无所有者密钥的 `DALTON_AUTH_MODE=oss`）**：该遗留配置经 Compose Caddy `edge` 转发时，所有者 API 与 WebSocket 鉴权会返回 `HTTP 401`（`init.sh` 亦会告警提示）；请按 §4.1 在 `.env` 中切换为 `DALTON_AUTH_MODE=local` 与 `VITE_DALTON_AUTH=local`、移除 `DALTON_ALLOW_DEV_OSS_AUTH`，重新构建 `backend` 与 `edge` 并启动，随后打开 `/setup/admin` 创建管理员账号。
 
 执行 `scripts/standalone/init.sh`：
 
@@ -87,7 +87,7 @@ bash scripts/standalone/init.sh --domain localhost
 bash scripts/standalone/init.sh --domain localhost --tls-mode internal
 ```
 
-需要在本机回环 HTTP 模式下试用多用户登录与管理员创建时，先按 §4.1 修改 `.env`，再执行第 4 步构建与启动，一次完成前端镜像编译。
+全新回环安装默认已写入 `DALTON_AUTH_MODE=local` 与 `VITE_DALTON_AUTH=local`，直接执行第 4 步构建与启动后，打开 `http://127.0.0.1:8088/setup/admin` 创建首位管理员即可（仅遗留 `oss` 配置文件需要按 §4.1 切换后重建）。
 
 首次构建代码沙箱镜像通常需要 20–40 分钟。若希望先完成配置再另行构建沙箱镜像，可附加 `--skip-sandbox-build`，随后手动执行：
 

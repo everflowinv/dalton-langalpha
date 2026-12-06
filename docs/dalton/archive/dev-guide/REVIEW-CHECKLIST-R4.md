@@ -53,7 +53,7 @@
 ## 1. 先跑的命令
 
 ```bash
-cd /Users/everflow/Projects/dalton-langalpha && git checkout 8a85b106
+cd /Users/<宿主用户>/Projects/dalton-langalpha && git checkout 8a85b106
 
 # 四条基线。后端单测按 P0I 跑四个目录（开发报告声称 1,698 项），不只跑 tests/unit/dalton
 ./scripts/dalton/check_hooks.sh --strict --audit

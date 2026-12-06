@@ -2,13 +2,13 @@
 title: Everflow 文档
 description: 这本指南帮你快速上手 Everflow 投研平台和研究助手 Dalton。
 template: splash
-lastUpdated: 2026-11-22
+lastUpdated: 2026-12-07
 hero:
   title: |
     研究市场。
     沉淀判断。
     让 Dalton 替你盯盘。
-  tagline: 投研团队的 AI 研究工作台。在工作区里跑 Python 沙箱，接通内部研报、专家纪要、SEC 财报和实时行情，直接交出研究结论、监控面板和定时报告。
+  tagline: 投研团队的 AI 研究工作台。在工作区里跑 Python 沙箱，接通研究数据源、SEC 财报和公开行情，直接交出研究结论、监控面板和定时报告。
   actions:
     - text: 快速入门
       link: /help/get-started/what-is-everflow/
@@ -43,12 +43,22 @@ import HeroImageSlot from '../../components/HeroImageSlot.astro';
   />
   <LinkCard
     title="界面导览"
-    description="认全左侧导航、工作区列表、右侧文件预览区，以及全局搜索快捷键。"
+    description="认全左侧导航、工作区列表、右侧文件预览区、手机端底栏与全局搜索快捷键。"
     href="/help/get-started/interface-tour/"
   />
   <LinkCard
+    title="用 ChatGPT、Claude 等 AI 客户端连接"
+    description="通过 MCP 协议与个人访问令牌，在外部 AI 客户端和编辑器里调用投研工具与后台建模（独立核心版由管理员开启后可用）。"
+    href="/help/get-started/connect-ai-clients/"
+  />
+  <LinkCard
+    title="独立核心安装与部署"
+    description="在自有 Linux 主机上从零安装核心版，配置 HTTPS、本地账号、模型与备份升级。"
+    href="/help/get-started/standalone-core/"
+  />
+  <LinkCard
     title="常见问题"
-    description="遇到预算触顶、面板打不开、报告漏收或「数据未更新」时，按步骤快速排查。"
+    description="遇到预算触顶、面板打不开、报告漏收、连接器授权或「数据未更新」时，按步骤快速排查。"
     href="/help/faq/"
   />
 </CardGrid>
@@ -63,17 +73,17 @@ import HeroImageSlot from '../../components/HeroImageSlot.astro';
   />
   <LinkCard
     title="研究数据源"
-    description="AlphaEngine 的额度与缓存规则、Guidepoint 摘录规范，以及各内部库怎么选。"
+    description="独立研究宿主连接器、BBG 彭博导出与公众号库、AlphaEngine 额度缓存及数据源权限。"
     href="/help/everflow/research-data-sources/"
   />
   <LinkCard
     title="定时报告与投递"
-    description="绑定个人飞书、Discord 和微信，配好定时推送路线和投递失败告警。"
+    description="扫码连接个人微信、绑定飞书与 Discord、配置详情页推送路线与全局运维告警。"
     href="/help/everflow/scheduled-reports-and-delivery/"
   />
   <LinkCard
     title="设置页逐组说明"
-    description="逐栏对照「个人设置」和「团队管理」的用途与权限门槛。"
+    description="逐栏对照「个人设置」和「团队管理」（含成员档位、团队模型目录与集成凭据）。"
     href="/help/everflow/settings-guide/"
   />
 </CardGrid>{/* DALTON_DOC_ELSE */}## <Icon name="star" size="1.1rem" class="ef-group-icon" />核心能力与工作流

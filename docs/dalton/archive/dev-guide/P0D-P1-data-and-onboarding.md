@@ -31,7 +31,7 @@
 | 【owner】 | 需要 owner 本人在本机操作，例如往 `.env` 或 `/etc/hosts` 写值。需要拍板的事项都已决定，见附录 C |
 
 路径写法：
-- `<repo>` 指 `/Users/everflow/Projects/dalton-langalpha`。
+- `<repo>` 指 `/Users/<宿主用户>/Projects/dalton-langalpha`。
 - `~/.openclaw/workspace` 简写为 `$OCW`。
 - 旧 Dalton 的 Mega Tech 库简写为 `$CORE_DB`，即 `/Volumes/EveSSD/Dalton/workspaces/ws-7d894366d1132e2930475a60/state/dalton-core/core.sqlite`。
 

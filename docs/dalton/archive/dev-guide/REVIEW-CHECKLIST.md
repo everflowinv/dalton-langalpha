@@ -41,7 +41,7 @@
 ## 1. 先跑的命令
 
 ```bash
-cd /Users/everflow/Projects/dalton-langalpha
+cd /Users/<宿主用户>/Projects/dalton-langalpha
 ./scripts/dalton/check_hooks.sh --strict                       # 已知不通过（P0F.2）
 .venv/bin/python -m pytest tests/unit/dalton -q                 # 72 项
 .venv/bin/python -m pytest tests/unit/llms tests/unit/mcp_servers tests/unit/middleware/skills -q

@@ -1,14 +1,14 @@
 # 外部新用户注册引导全链路盘点与 Dalton 适配方案
 
-本文档记录 Dalton（产品名 **Everflow**，智能助手 **Dalton**）中**外部新成员**（External Member，`tier = "external"`，通过邀请链接注册）与**内部新成员**（Internal Member，`tier = "internal"` / `"admin"`）首次登录到正常提问的完整引导链路与实现规则。
+本文档记录 Dalton（Everflow 生产形态与独立核心安装形态）中**外部新成员**（External Member，`tier = "external"`，通过邀请链接注册）与**内部新成员**（Internal Member，`tier = "internal"` / `"admin"`）首次登录到正常提问的完整引导链路与实现规则。
 
-> **状态说明**：已完成品牌替换（`{{brand}}` 插值与 `BrandMark`）、团队共享凭据首登路由裁剪、默认推荐模型预选、旧进度恢复兼容、以及向导中 Claude Code / Mac 配对 / 积分（credits）文案与分支的过滤。
+> **状态说明**：已完成双形态品牌与运行期公开配置、团队共享凭据首登路由裁剪、Everflow 5 档精选模型与独立核心版通用工具调用探测（BYOK）、本地账号首个管理员自举（`AdminBootstrapStep`）与三档邀请兑换，以及向导中 Claude Code / Mac 配对 / 积分（credits）文案与分支的过滤。
 
 ---
 
 ## 一、外部新用户注册到可用全链路流程
 
-在当前 Dalton 部署形态下（`VITE_HOST_MODE=oss`、Dalton Supabase 登录 `VITE_DALTON_AUTH=supabase`、品牌构建 `VITE_BRAND_NAME=Everflow` / `VITE_BRAND_MARK=everflow`），外部成员与普通内部成员均可使用团队共享凭据。首次登录的完整代码走向如下：
+在 **Everflow 生产形态**（`DALTON_PROFILE=everflow`、`DALTON_AUTH_MODE=supabase`）下，外部成员与内部成员均可使用团队共享凭据；在 **独立核心安装形态**（`DALTON_PROFILE=core`、`DALTON_AUTH_MODE=local`）下，未认证访客在系统未初始化时进入 `/setup/admin`（`web/src/pages/Setup/AdminBootstrapStep.tsx`）凭自举令牌创建首位管理员，后续管理员可签发 `admin` / `internal` / `external` 三档一次性邀请链接并在单事务内完成本地建号与赋权；模型配置环节通过 `src/dalton/llm/tool_probe.py` 对所选模型做工具调用探测，支持任意已接通且支持工具调用的 BYOK 模型或自定义网关完成引导（后台模型无推荐时默认跟随主模型），也可由部署方通过环境变量/网页凭据配置全局默认模型实现开箱即用。Everflow 生产形态首次登录的完整代码走向如下：
 
 ```
 /invite#<token> (InviteRedeemPage)
@@ -45,10 +45,10 @@
 
 | 对比维度 | 外部新成员（`external`） | 内部新成员（`internal` / `admin`） | 相关位置 |
 |---|---|---|---|
-| **1. 注册与登录入口** | 通过内部成员或管理员发送的一次性邀请链接 `/invite#<token>` 注册后自动登录。 | 在 `/login` 通过内部邮箱名单登录。 | `web/src/lib/dalton/InviteRedeemPage.tsx`<br>`src/dalton/auth.py` |
+| **1. 注册与登录入口** | 通过内部成员或管理员发送的一次性邀请链接 `/invite#<token>` 注册后自动登录（`local` 模式下在单事务内创建本地账号与角色）。 | 在 `/login` 通过数据库成员名册（Supabase 或本地账号）登录；成员档位与邀请统一在 **设置 → 团队管理 → 成员与权限** 管理。 | `web/src/lib/dalton/InviteRedeemPage.tsx`<br>`src/dalton/auth/` |
 | **2. 团队共享凭据使用** | 团队共享开启且已配好可用模型时，**可直接共享使用团队凭据**并跳过连接账户步骤，直接进入默认模型选择；无可用模型时阻止完成设置并提示联系管理员。 | 同样直接使用团队共享凭据（若 `admin` 已配置可用模型则跳过连接；若未配置可由 `admin` 前往 **设置 → 团队管理 → 模型与供应商** 配置）。 | `web/src/pages/Setup/answers/useTeamModels.ts`<br>`web/src/pages/Setup/steps/UseStep.tsx` |
-| **3. 推荐默认模型** | 默认主模型 `gemini-4-neon-high-oauth`，后台模型 `gemini-4-hydrogen-low-oauth`；隐藏所有 `credits` 与 `claude-code` 模型。 | 同左。 | `web/src/config/daltonSetup.ts`<br>`web/src/pages/Setup/answers/defaultChoices.ts` |
-| **4. 设置页可见 Tab** | 仅可见**个人设置**，隐藏团队管理模块。 | 可见**团队管理**标签页；仅 `admin` 可见并管理团队模型凭据（`teamModels`）。 | `web/src/pages/Settings/sections.ts`<br>[settings.md](./settings.md) |
+| **3. 推荐默认模型** | Everflow 形态默认主模型 `gemini-4-neon-high-oauth`，后台模型 `gemini-4-hydrogen-low-oauth`；独立核心形态（`resolveDaltonSetupModels`）在精选候选中至少有一项已确认支持工具调用（`tool_calling === true`）时展示精选列表，否则展示所有已接通且未被判定不支持的模型（已确认项排前、未验证项排后，自动推荐仅从已确认项选取）；均隐藏 `credits` 与 `claude-code` 模型。 | 同左。 | `web/src/config/daltonSetup.ts`<br>`web/src/pages/Setup/answers/defaultChoices.ts` |
+| **4. 设置页可见 Tab** | 仅可见**个人设置**，隐藏团队管理模块。 | 可见**团队管理**标签页；仅 `admin` 可见并管理团队模型凭据（`teamModels`）、成员档位（`DaltonMembersCard`）、数据源访问（`dataSourceAccess`）与集成凭据（`deploymentCredentials`）。 | `web/src/pages/Settings/sections.ts`<br>[settings.md](./settings.md) |
 
 ---
 

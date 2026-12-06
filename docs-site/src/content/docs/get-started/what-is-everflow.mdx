@@ -1,14 +1,14 @@
 ---
 title: Everflow 是什么
 description: 这页讲清 Everflow 的核心架构、研究总监与分析师的分工，以及沙箱怎么跑代码。
-lastUpdated: 2026-11-22
+lastUpdated: 2026-12-07
 ---
 
 这页讲清 {/* DALTON_DOC:everflow */}Everflow{/* DALTON_DOC_ELSE */}Dalton{/* /DALTON_DOC */} 的架构、两个核心角色的分工，以及沙箱如何支撑深度投研。
 
 {/* DALTON_DOC:everflow */}Everflow 是公司的投研工作台，里面的研究助手叫 **Dalton**。{/* DALTON_DOC_ELSE */}**Dalton** 是面向投研团队的 AI 研究工作台。{/* /DALTON_DOC */}每个研究对象对应一个工作区，资料、笔记、模型和报告都留在里面，下次接着用。
 
-Dalton 在平台托管的独立沙箱（Linux 容器）里写并跑 Python 代码。它自己拉{/* DALTON_DOC:everflow */}行情、财报、研报库和专家摘录{/* DALTON_DOC_ELSE */}行情、财报、业绩电话会与公开市场数据{/* /DALTON_DOC */}，算完指标后画图或生成 Excel、HTML 文件，再把核对过的结论交给你。默认情况下，同一位用户的多个工作区共用一台主计算机沙箱，各自保留独立目录；需要容器级隔离时，可以把工作区建在另一台计算机上。
+Dalton 在独立沙箱（Linux 容器）里写并跑 Python 代码。{/* DALTON_DOC:everflow */}它自己拉行情、财报、研报库和专家摘录{/* DALTON_DOC_ELSE */}独立核心安装默认在部署主机上以 Docker 容器运行沙箱，自己拉公开行情、美股 SEC 财报、官方宏观数据与团队资料库（Wiki），也可直接分析你上传的财报或纪要{/* /DALTON_DOC */}，算完指标后画图或生成 Excel、HTML 文件，再把核对过的结论交给你。默认情况下，同一位用户的多个工作区共用一台主计算机沙箱，各自保留独立目录；需要容器级隔离时，可以把工作区建在另一台计算机上。
 
 ## 两个核心角色：研究总监与分析师
 
@@ -16,8 +16,8 @@ Dalton 在平台托管的独立沙箱（Linux 容器）里写并跑 Python 代�
 
 | 角色 | 所在位置 | 适合解决什么问题 | 能看哪些文件与上下文 |
 | :--- | :--- | :--- | :--- |
-| **研究总监（Chief of Staff）** | 左侧「研究总监（Home）」入口 | 跨公司对比、日常快问、建新工作区、派活给多个分析师并汇总结果 | 拥有自己的 `Home` 目录，也能读你名下工作区和同事已授权共享的工作区 |
-| **工作区分析师（Analyst）** | 具体的公司或专题工作区 | 深度覆盖、财报拆解、估值建模、改工作区笔记与档案、跑长流程技能 | 读写当前工作区目录，以及这只标的的长期记忆、资料（Memo）和本地文件 |
+| **研究总监（Chief of Staff）** | 左侧「研究总监（Home）」入口 | 跨公司对比、日常快问、建新工作区、派活给多个分析师并汇总结果 | 拥有自己的 `Home` 目录，也能读你名下工作区{/* DALTON_DOC:everflow */}和同事已授权共享的工作区{/* DALTON_DOC_ELSE */}（管理员在集成凭据中开启同事共享后，也可读同事已授权共享的工作区）{/* /DALTON_DOC */} |
+| **工作区分析师（Analyst）** | 具体的公司或专题工作区 | 深度覆盖、财报拆解、估值建模、改工作区笔记与档案、跑长流程技能 | 读写当前工作区目录，以及这只标的的长期记忆、资料（Memo）和本地文件{/* DALTON_DOC:everflow */}；开启同事共享时也可按权限查阅同事工作区资料{/* /DALTON_DOC */} |
 
 :::tip[第一次用怎么选]
 还没定好放进哪个工作区、想一次比几家公司，或者只是问个快问题，直接找**研究总监**。要长期沉淀某只股票的知识档案、搭估值模型或写深度研报，就进对应的**公司工作区**找分析师。详细对比见 [研究总监还是分析师？](/help/compare/chief-of-staff-or-analyst/)。
@@ -26,10 +26,10 @@ Dalton 在平台托管的独立沙箱（Linux 容器）里写并跑 Python 代�
 ## 核心能力全景
 
 - **程序化工具调用（PTC）**：遇到复杂数据时，Dalton 把拉数、清洗、统计和画图写进同一个沙箱脚本一次算清。这样口径统一，过程也能复查。
-- {/* DALTON_DOC:everflow */}**内部与公开研究数据源**：在一个地方接通内部研报库（AlphaEngine）、专家访谈（Guidepoint）、业绩会转写（Transcript）、公司 Wiki、销售纪要、美股 SEC XBRL 原始财报、一致预期、港 A 股财务与公告，以及全网和社交媒体实时检索。详情见 [研究数据源](/help/everflow/research-data-sources/)。
-- **沉淀成团队资产**：工作区里做的图表和 HTML 网页，可以一键发布成团队可见的 [监控面板](/help/everflow/monitors/)。研究结论和一手纪要也能归档进公司 Wiki 或销售纪要。[自动化任务](/help/concepts/automations-wakeups-commands/) 还能按计划或股价异动自动跑完，把报告发到你的飞书或 Discord（绑定个人微信还能直接私聊提问）。{/* DALTON_DOC_ELSE */}**多源金融与公开研究数据**：在一个地方接通美股 SEC XBRL 原始财报、业绩电话会转写、市场一致预期、港 A 股财务与公告，以及全网和社交媒体实时检索，并支持按需扩展插件。详情见 [技能与插件](/help/concepts/skills-and-plugins/)。
-- **沉淀为团队研究成果**：工作区里做的图表和 HTML 网页，可以一键发布成团队可见的 [监控面板](/help/explore/dashboards-and-charts/)。研究结论与重要假设会持续沉淀在工作区档案和长期记忆中。[自动化任务](/help/concepts/automations-wakeups-commands/) 还能按计划或股价异动自动运行并输出定时报告。{/* /DALTON_DOC */}
-- **团队协同与权限隔离**：平台分管理员、内部成员和外部协作成员三级身份。内部成员之间可以按账户开关或工作区三档权限协同，外部成员的工作区默认对他人隐藏，本人可按需向内部成员和管理员开启网页共享（研究总监通道保持隔离）。详情见 [分享与权限边界](/help/concepts/sharing/)。
+- {/* DALTON_DOC:everflow */}**内部与公开研究数据源**：通过独立研究宿主与内置插件，在一个地方接通内部研报库（AlphaEngine）、专家访谈（Guidepoint）、业绩会转写（Transcript）、公司 Wiki、销售纪要、TMT 总结、FUNDA AI、彭博导出只读接口（BBG）、公众号文章库、美股 SEC XBRL 原始财报、官方宏观数据、一致预期、港 A 股财务与公告，以及全网和社交媒体实时检索；并支持在外部 AI 客户端通过 **MCP（模型上下文协议）** 直连。详情见 [研究数据源](/help/everflow/research-data-sources/) 与 [用 ChatGPT、Claude 等 AI 客户端连接](/help/get-started/connect-ai-clients/)。
+- **沉淀成团队资产**：工作区里做的图表、Markdown 文档和 HTML 网页，可以一键发布成团队可见的 [监控面板](/help/everflow/monitors/) 或分享文档。研究结论和一手纪要也能归档进公司 Wiki 或销售纪要。[自动化任务](/help/concepts/automations-wakeups-commands/) 还能按计划或股价异动自动跑完，把报告发到你的飞书、Discord 或个人微信，也能在私密对话里连接个人日历与邮箱。{/* DALTON_DOC_ELSE */}**开源金融与公开研究数据**：默认接通美股 SEC（美国证券交易委员会）XBRL（可扩展商业报告语言）原始财报（`dalton_sec`）、官方宏观经济数据（`dalton_macro`）、开源团队资料库（Wiki）与公开行情（Yahoo Finance，管理员配好密钥后启用 FMP 与网络搜索），并支持通过扩展插件接入自定义数据源；管理员开启远程 MCP 网关后，也支持外部 AI 客户端接入。详情见 [技能与插件](/help/concepts/skills-and-plugins/) 与 [独立核心安装与部署](/help/get-started/standalone-core/)。
+- **沉淀为团队研究成果**：工作区里做的图表、Markdown 文档和 HTML 网页，可以一键发布成团队可见的 [监控面板](/help/explore/dashboards-and-charts/) 或分享文档。研究结论与重要假设会持续沉淀在工作区档案和长期记忆中。[自动化任务](/help/concepts/automations-wakeups-commands/) 还能按计划或股价异动自动运行并输出定时报告。{/* /DALTON_DOC */}
+- **团队协同与权限隔离**：平台分管理员、内部成员和外部成员三级身份，由管理员在「设置 → 团队管理 → 成员与权限」统一管理。{/* DALTON_DOC:everflow */}内部成员之间可以按账户开关或工作区三档权限协同，外部成员的工作区默认仅自己可见，本人可按需向内部成员和管理员开启网页共享，研究数据源读取范围由管理员在线配置。{/* DALTON_DOC_ELSE */}每个成员的工作区与 `Home` 保持独立，管理员在「设置 → 团队管理 → 集成凭据」开启同事共享后，内部成员之间即可启用工作区共享与协同。{/* /DALTON_DOC */}详情见 [分享与权限边界](/help/concepts/sharing/)。
 
 ## 和常见通用聊天助手有什么不同
 
@@ -41,3 +41,4 @@ Dalton 在平台托管的独立沙箱（Linux 容器）里写并跑 Python 代�
 
 - 准备亲自上手：阅读 [第一次使用](/help/get-started/first-use/)
 - 先认全界面按钮：阅读 [界面导览](/help/get-started/interface-tour/)
+- 自托管与独立核心部署：阅读 [独立核心安装与部署](/help/get-started/standalone-core/)

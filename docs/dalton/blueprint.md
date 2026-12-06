@@ -346,11 +346,11 @@ LangAlpha 目前所有数据按用户隔离，没有机构、团队、PM 和研�
 
 ## 附录：主要路径
 
-- 新项目：`/Users/everflow/Projects/dalton-langalpha`（分支 `dalton/main`）
+- 新项目：`/Users/<宿主用户>/Projects/dalton-langalpha`（分支 `dalton/main`）
 - LangAlpha 关键文件：`AGENTS.md`、`agent_config.yaml`、`plugins/README.md`、`mcp_servers/AGENT_CONTRACT.md`、`src/ptc_agent/agent/middleware/skills/registry.py`、`src/server/models/automation.py`、`src/server/services/credit_gate_port.py`、`src/llms/manifest/`
 - LangAlpha 自带研究 skill：`plugins/langalpha_research/skills/`
 - OpenClaw skill：`~/.openclaw/workspace/skills/`、`~/.openclaw/agents/main/agent/workshop-skills/`
 - OpenClaw 数据入口：`~/.openclaw/workspace/scripts/{data_gateway.py,research_library.py,researchdata_mcp.py,consensus_estimates.py,stock_tracker.py}`
 - 基金 wiki：`~/.openclaw/workspace/wiki/`
-- 旧 Dalton：`/Users/everflow/Projects/dalton-research-agent-os`（main）、`/Users/everflow/Projects/dalton-batch-cnhk`（最新开发线）
+- 旧 Dalton：`/Users/<宿主用户>/Projects/dalton-research-agent-os`（main）、`/Users/<宿主用户>/Projects/dalton-batch-cnhk`（最新开发线）
 - 旧 Dalton 模型 broker：`dalton-batch-cnhk/integrations/openclaw-model-broker/`、`src/dalton_core/openclaw_model_adapter.py`、`model_router.py`
