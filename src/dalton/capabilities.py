@@ -2760,6 +2760,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
             CapabilityId.DATA_JOBS,
         ),
         # --- transcriptions.py ---
+        ("transcriptions.py", "internal_transcription_runtime_credentials_endpoint"): CapabilityId.TRANSCRIPTION,
         ("transcriptions.py", "create_or_submit_transcription_endpoint"): CapabilityId.TRANSCRIPTION,
         ("transcriptions.py", "get_transcription_usage_endpoint"): CapabilityId.TRANSCRIPTION,
         ("transcriptions.py", "start_transcription_upload_endpoint"): CapabilityId.TRANSCRIPTION,

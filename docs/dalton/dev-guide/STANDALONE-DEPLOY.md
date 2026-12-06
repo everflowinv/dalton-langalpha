@@ -354,14 +354,16 @@ DALTON_ASR_STORAGE_REGION=us-east-1
 DALTON_ASR_STORAGE_ADDRESSING_STYLE=path
 
 # OpenAI 兼容 Whisper 接口（可指向 OpenAI、自建 faster-whisper-server 或企业网关）
-# 在步骤 4b（转写容器启动拉取能力）上线前，转写容器实际使用的 Whisper 端点与凭据均写在
-# 转写容器的 .env 中，修改后排空在途任务并重启转写容器生效（详见 §5.5）。
+# 端点地址 DALTON_WHISPER_API_BASE_URL 写在服务器 .env；
+# 其余 Whisper 参数（API Key、模型名、返回格式、免鉴权开关）可在网页「设置 → 团队管理 → 集成凭据 → 语音转写」保存，
+# 由转写容器在启动时拉取；容器 .env 里写了的值优先（详见 §5.5）。
 DALTON_WHISPER_API_BASE_URL=https://api.openai.com/v1
-DALTON_WHISPER_API_KEY=<Whisper API Key，官方 api.openai.com 留空时回退 OPENAI_API_KEY>
-DALTON_WHISPER_MODEL=whisper-1
+# 如需在服务器 .env 中固定密钥或模型，可取消下方注释并填写（优先于网页保存的值；官方 api.openai.com 留空时回退服务器 .env 的 OPENAI_API_KEY）
+# DALTON_WHISPER_API_KEY=<Whisper API Key>
+# DALTON_WHISPER_MODEL=whisper-1
 ```
 
-> **当前生效边界（步骤 4b 上线前）**：独立 `transcription` 容器目前仅从容器 `.env` 读取 Whisper 端点与凭据，尚未实现启动时自动拉取网页保存的值；网页「设置 → 团队管理 → 集成凭据 → 语音转写」中保存的 Whisper 参数目前只供后端使用（用于能力开关管理与连通性测试）。修改 `.env` 中的 Whisper 凭据后，请按 §5.5 末尾步骤排空在途任务并重启 `transcription` 容器。
+> **Whisper 参数生效方式**：网页 **「设置 → 团队管理 → 集成凭据 → 语音转写」** 保存的 Whisper 参数，由 `transcription` 容器在启动时拉取；容器 `.env` 里写了的值优先。改完网页值后，按页面提示排空在途任务并重启 `transcription` 容器生效（详见 §5.5 末尾步骤）。OpenAI 回退密钥（`OPENAI_API_KEY`）及自定义端点 `DALTON_WHISPER_API_BASE_URL` 由转写容器从服务器 `.env` 读取，改动后执行 `docker compose ... up -d` 重建对应容器生效。
 
 > **内置 MinIO 沙箱上传与安全边界**：核心版默认将 `minio` 隔离在 `core_internal` 内。启用 `--profile transcription` 复用内置 MinIO 时，可同时启动同属 `transcription` profile 的 `minio-s3` 代理容器（复用 `dalton-core-edge` 镜像中的 Caddy，按 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://minio-s3:9000` 生成预签名上传地址）：
 > - 仅向 `sandbox-net` 暴露 MinIO 的 S3 API 端口（`9000`），并原样透传请求 `Host` 头以匹配 S3v4 签名；
@@ -370,16 +372,20 @@ DALTON_WHISPER_MODEL=whisper-1
 
 #### 第 2 步：初始化私有转写存储桶并启动服务
 
-运行一次 `minio-init` 幂等创建私有桶 `transcriptions` 并清空匿名策略，随后携带 `--profile transcription` 启动 `transcription` 与 `minio-s3` 服务并重建 `backend` 使新 `.env` 生效：
+运行一次 `minio-init` 幂等创建私有桶 `transcriptions` 并清空匿名策略，先重建 `backend` 并确认就绪（使新 `.env` 中的转写开关与凭据端点生效），随后携带 `--profile transcription` 启动 `transcription` 与 `minio-s3` 服务：
 
 ```bash
 cd /opt/dalton
 # 1. 初始化私有转写存储桶
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env run --rm minio-init
 
-# 2. 启动 transcription 与 minio-s3 服务并重建 backend
-docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d transcription minio-s3
+# 2. 先重建 backend（确保转写能力与内部凭据端点生效）
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env up -d --no-deps backend
+
+# 3. 确认 backend 健康检查成功后，再启动 transcription 与 minio-s3 服务
+docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env exec -T backend \
+  curl -fsS http://127.0.0.1:8000/health \
+  && docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d transcription minio-s3
 ```
 
 #### 第 3 步：核验服务健康与能力状态
@@ -409,15 +415,15 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 - **兜底模型、向量嵌入与语音转写（按开关与模型目录动态展开）**：
   - **部署级兜底 LLM（大语言模型）密钥**：按当前启用的模型目录自动列出活跃厂商密钥行，保存后立即热生效并支持官方端点连通性测试；日常团队对话推荐在「模型与供应商」配置共享密钥。
   - **对话语义归档与向量嵌入**：开启 `DALTON_CAP_CONVERSATION_ARCHIVE` 后即时展开 `DALTON_EMBEDDING_PROVIDER`、`DALTON_EMBEDDING_MODEL`、`DALTON_EMBEDDING_API_MODEL`、`DALTON_EMBEDDING_DIMENSIONS`、`DALTON_EMBEDDING_API_KEY`、`DALTON_EMBEDDING_TASK_TYPE_DOC`、`DALTON_EMBEDDING_TASK_TYPE_QUERY` 与 `DALTON_EMBED_MAX_CONCURRENCY`，支持同一事务提交保存；请保持提供商、模型与向量维度与既有向量索引一致，自定义根地址 `DALTON_EMBEDDING_BASE_URL` 保留在服务器 `.env`。
-  - **语音转写（Whisper）**：在 `.env` 配妥转写对象存储与 `DALTON_TRANSCRIPTION_TOKEN` 后，可在网页维护 `DALTON_CAP_TRANSCRIPTION` 开关并测试 Whisper 参数；在步骤 4b 上线前，网页保存的 Whisper 参数只供后端使用，转写容器实际生效的 Whisper 凭据请写在转写容器的 `.env` 中并按下方步骤重启容器。
+  - **语音转写（Whisper）**：在 `.env` 配妥转写对象存储与 `DALTON_TRANSCRIPTION_TOKEN` 后，可在网页 **「设置 → 团队管理 → 集成凭据 → 语音转写」** 维护 `DALTON_CAP_TRANSCRIPTION` 开关并保存、测试 Whisper 参数；转写容器在启动时拉取网页保存的值，容器 `.env` 里写了的值优先。改完网页值后按页面提示排空并重启 `transcription` 容器生效；端点 `DALTON_WHISPER_API_BASE_URL` 与 OpenAI 回退密钥 `OPENAI_API_KEY` 由转写容器从服务器 `.env` 读取，改动后重建容器生效（详见下方步骤）。
 
 所有在网页保存的凭据与审计记录均保存在 PostgreSQL 主库（`deployment_settings`、`dalton_deployment_settings_meta` 与 `dalton_deployment_settings_audit`），随 `scripts/standalone/backup.sh` 与 `restore.sh` 一并备份与恢复（解密依赖原 `.env` 中的 `BYOK_ENCRYPTION_KEY`）。
 
-#### 语音转写（Whisper）配置与更新生效路径（步骤 4b 上线前）
+#### 语音转写（Whisper）配置与更新生效路径
 
-1. **在转写容器的 `.env` 中维护 Whisper 凭据与参数**：将 `DALTON_WHISPER_API_BASE_URL`、`DALTON_WHISPER_API_KEY`、`DALTON_WHISPER_MODEL` 等参数写入服务器 `.env`（网页「设置 → 团队管理 → 集成凭据 → 语音转写」中保存的值当前只供后端使用，独立转写容器尚未在启动时自动拉取）。
-2. **排空在途任务**：修改 `.env` 后，在 `transcription` 容器内携带容器环境变量 `DALTON_TRANSCRIPTION_TOKEN` 发起停止接单，并轮询确认 `ready_for_handoff` 为 `true` 且 `active_jobs` 归零。
-3. **重启转写容器**：使用当前部署的 Compose 参数重启（或重建）`transcription` 容器，使新的 `.env` 凭据生效。
+1. **维护 Whisper 参数**：在网页 **「设置 → 团队管理 → 集成凭据 → 语音转写」** 保存 `DALTON_WHISPER_API_KEY`、`DALTON_WHISPER_MODEL`、`DALTON_WHISPER_RESPONSE_FORMAT` 与 `DALTON_WHISPER_ALLOW_NO_AUTH`，由转写容器在启动时拉取；容器 `.env` 里写了的值优先。自定义端点 `DALTON_WHISPER_API_BASE_URL` 与官方 `api.openai.com` 回退密钥 `OPENAI_API_KEY` 由转写容器从服务器 `.env` 读取。
+2. **排空在途任务**：修改网页值或服务器 `.env` 后，在 `transcription` 容器内携带容器环境变量 `DALTON_TRANSCRIPTION_TOKEN` 发起停止接单，并轮询确认 `ready_for_handoff` 为 `true` 且 `active_jobs` 归零。
+3. **重启或重建转写容器**：改完网页保存的值后，按页面提示执行 `restart` 重启 `transcription` 容器拉取新值；修改服务器 `.env`（含 `DALTON_WHISPER_API_BASE_URL` 或 `OPENAI_API_KEY`）后，执行 `up -d --no-deps transcription` 重建容器注入新环境。
 
 ```bash
 # 第 2 步（a）：在 transcription 容器内发起停止接单（携带 DALTON_TRANSCRIPTION_TOKEN）
@@ -428,7 +434,10 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription exec -T transcription \
   sh -c 'curl -sf -H "Authorization: Bearer ${DALTON_TRANSCRIPTION_TOKEN}" http://127.0.0.1:8965/transcriptions/drain'
 
-# 第 3 步：任务排空后，用当前部署的 Compose 参数重启（或 up -d 重建以加载新 .env）transcription 容器
+# 第 3 步（a）：修改网页保存的 Whisper 参数后，重启 transcription 容器以在启动时拉取新值
+docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription restart transcription
+
+# 第 3 步（b）：修改服务器 .env（如 DALTON_WHISPER_API_BASE_URL 或 OPENAI_API_KEY）后，重建 transcription 容器以注入新环境
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription up -d --no-deps transcription
 ```
 

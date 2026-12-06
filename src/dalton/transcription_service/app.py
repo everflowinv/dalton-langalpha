@@ -33,12 +33,14 @@ import hmac
 import logging
 import os
 import signal
-from collections.abc import AsyncIterator, Mapping
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -50,14 +52,170 @@ from .owner_lock import (
     resolve_owner_lock_timeout_s,
 )
 from .worker_base import AsrWorkerProtocol, is_binary_available
-from .worker_registry import resolve_worker, validate_worker_startup_config
+from .worker_registry import (
+    UnconfiguredAsrWorker,
+    is_valid_http_url,
+    resolve_worker,
+    validate_worker_startup_config,
+)
 
 logger = logging.getLogger("dalton-transcription")
 
 DEFAULT_TRANSCRIPTION_HOST: str = "127.0.0.1"
 DEFAULT_TRANSCRIPTION_PORT: int = 8965
 DEFAULT_SHUTDOWN_GRACE_S: float = 10.0
+DEFAULT_STARTUP_CREDENTIALS_TIMEOUT_S: float = 5.0
+DEFAULT_STARTUP_CREDENTIALS_RETRY_INTERVAL_S: float = 5.0
+DEFAULT_STARTUP_CREDENTIALS_MAX_WAIT_S: float = 120.0
+STARTUP_RUNTIME_CREDENTIAL_KEYS: frozenset[str] = frozenset(
+    {
+        "DALTON_WHISPER_API_KEY",
+        "DALTON_WHISPER_MODEL",
+        "DALTON_WHISPER_RESPONSE_FORMAT",
+        "DALTON_WHISPER_ALLOW_NO_AUTH",
+    }
+)
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def fetch_and_apply_startup_runtime_credentials(
+    target_env: MutableMapping[str, str],
+    *,
+    backend_url: str | None = None,
+    token: str | None = None,
+    http_client: httpx.Client | None = None,
+    timeout_s: float = DEFAULT_STARTUP_CREDENTIALS_TIMEOUT_S,
+    retry_interval_s: float = DEFAULT_STARTUP_CREDENTIALS_RETRY_INTERVAL_S,
+    max_wait_s: float = DEFAULT_STARTUP_CREDENTIALS_MAX_WAIT_S,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[str, ...]:
+    """Fetch transcription deployment credentials once at startup and fill unset env keys.
+
+    Retries connection failures, HTTP 404 (backend not yet rebuilt/ready), and HTTP 5xx
+    responses at ``retry_interval_s`` (default 5s) up to ``max_wait_s`` (default 120s) for
+    cold-start coordination; other 4xx rejections (such as 401) fail immediately without
+    retry. Existing non-empty keys in ``target_env`` take precedence over fetched values.
+    Never logs tokens or secret values; failures log one warning and fall back to the
+    existing process environment.
+    """
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    raw_backend_url = str(
+        backend_url if backend_url is not None else target_env.get("DALTON_BACKEND_URL") or ""
+    ).strip().rstrip("/")
+    raw_token = str(
+        token if token is not None else target_env.get("DALTON_TRANSCRIPTION_TOKEN") or ""
+    ).strip()
+    if not raw_backend_url or not raw_token:
+        return ()
+    if not is_valid_http_url(raw_backend_url):
+        logger.warning(
+            "dalton-transcription skipped startup runtime credentials fetch: "
+            "invalid DALTON_BACKEND_URL; continuing with process environment"
+        )
+        return ()
+
+    endpoint = f"{raw_backend_url}/api/v1/dalton/transcriptions/internal/runtime-credentials"
+    headers = {
+        "Authorization": f"Bearer {raw_token}",
+        "Accept": "application/json",
+    }
+    eff_timeout = max(0.5, float(timeout_s))
+    eff_interval = max(0.0, float(retry_interval_s))
+    eff_max_wait = max(0.0, float(max_wait_s))
+    max_retries = int(eff_max_wait // eff_interval) if eff_interval > 0 else 0
+    max_attempts = max(1, max_retries + 1)
+    deadline = time.monotonic() + eff_max_wait
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(
+        timeout=eff_timeout,
+        trust_env=False,
+        follow_redirects=False,
+    )
+    resp: httpx.Response | None = None
+    last_exc_name: str | None = None
+    try:
+        for attempt in range(max_attempts):
+            last_exc_name = None
+            try:
+                resp = client.post(endpoint, headers=headers, timeout=eff_timeout)
+            except (httpx.TransportError, OSError) as exc:
+                resp = None
+                last_exc_name = type(exc).__name__
+            except Exception as exc:
+                logger.warning(
+                    "dalton-transcription startup runtime credentials fetch failed (%s); "
+                    "continuing with process environment",
+                    type(exc).__name__,
+                )
+                return ()
+
+            if resp is not None and resp.status_code != 404 and not (500 <= resp.status_code < 600):
+                break
+            if attempt + 1 >= max_attempts:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleeper(min(eff_interval, remaining))
+    finally:
+        if owns_client:
+            client.close()
+
+    if resp is None:
+        logger.warning(
+            "dalton-transcription startup runtime credentials fetch failed (%s); "
+            "continuing with process environment",
+            last_exc_name or "TransportError",
+        )
+        return ()
+
+    if resp.status_code != 200:
+        logger.warning(
+            "dalton-transcription startup runtime credentials fetch failed (HTTP %s); "
+            "continuing with process environment",
+            resp.status_code,
+        )
+        return ()
+
+    try:
+        payload = resp.json()
+    except Exception:
+        logger.warning(
+            "dalton-transcription startup runtime credentials payload invalid; "
+            "continuing with process environment"
+        )
+        return ()
+
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("credentials"), Mapping):
+        logger.warning(
+            "dalton-transcription startup runtime credentials payload invalid; "
+            "continuing with process environment"
+        )
+        return ()
+
+    creds = payload["credentials"]
+    applied: list[str] = []
+    for key in sorted(STARTUP_RUNTIME_CREDENTIAL_KEYS):
+        raw_val = creds.get(key)
+        if not isinstance(raw_val, str):
+            continue
+        cleaned = raw_val.strip()
+        if not cleaned:
+            continue
+        if str(target_env.get(key) or "").strip():
+            continue
+        target_env[key] = cleaned
+        applied.append(key)
+
+    logger.info(
+        "dalton-transcription loaded startup runtime credentials (revision=%s, applied_keys=%s)",
+        payload.get("revision"),
+        ",".join(applied) if applied else "none",
+    )
+    return tuple(applied)
 
 
 def default_asr_jobs_dir() -> Path:
@@ -155,10 +313,12 @@ class TranscriptionRuntime:
         *,
         worker: AsrWorkerProtocol | None = None,
         environ: Mapping[str, str] | None = None,
+        startup_http_client: httpx.Client | None = None,
     ) -> None:
         self.config = config
         self._custom_worker = worker
         self._environ = dict(environ) if environ is not None else None
+        self._startup_http_client = startup_http_client
         self._owner_lock: AsrOwnerLock | None = None
         self._manager: AsrJobManager | None = None
         self._draining: bool = False
@@ -288,12 +448,31 @@ class TranscriptionRuntime:
             self._started = True
             return []
 
+        if self._custom_worker is None and self.config.worker_mode != "fake":
+            target_env: MutableMapping[str, str] = (
+                self._environ if self._environ is not None else os.environ
+            )
+            effective_token = (
+                self.config.token
+                or str(target_env.get("DALTON_TRANSCRIPTION_TOKEN") or "").strip()
+            )
+            fetch_and_apply_startup_runtime_credentials(
+                target_env,
+                token=effective_token,
+                http_client=self._startup_http_client,
+            )
+
         validation = validate_worker_startup_config(
             mode=self.config.worker_mode,
             custom_worker=self._custom_worker,
             environ=self._environ,
         )
-        if not validation.ok:
+        only_missing_whisper_key = (
+            not validation.ok
+            and validation.adapter == "whisper"
+            and validation.missing_config == ("DALTON_WHISPER_API_KEY",)
+        )
+        if not validation.ok and not only_missing_whisper_key:
             self._misconfigured = True
             self._missing_config = list(validation.missing_config)
             self._expected_adapter = validation.adapter
@@ -301,6 +480,44 @@ class TranscriptionRuntime:
             logger.error(
                 "dalton-transcription startup blocked (status=misconfigured, adapter=%s): "
                 "missing required configuration: %s; skipping .owner.lock and job recovery",
+                validation.adapter,
+                ", ".join(self._missing_config),
+            )
+            return []
+
+        if only_missing_whisper_key:
+            self._misconfigured = True
+            self._missing_config = list(validation.missing_config)
+            self._expected_adapter = validation.adapter
+            lock = AsrOwnerLock(
+                self.config.jobs_dir,
+                service_name="dalton-transcription",
+            )
+            lock.acquire(timeout_s=self.config.lock_timeout_s)
+            try:
+                worker = UnconfiguredAsrWorker(
+                    "Whisper API key is not configured (DALTON_WHISPER_API_KEY)."
+                )
+                mgr = AsrJobManager(
+                    self.config.jobs_dir,
+                    worker=worker,
+                    usage_ledger_path=self.config.usage_ledger_path,
+                    owner_lock=lock,
+                    auto_recover=False,
+                    read_only=True,
+                )
+            except BaseException:
+                lock.release()
+                raise
+
+            self._owner_lock = lock
+            self._manager = mgr
+            self._started = True
+            self._install_drain_signal_handler()
+            logger.warning(
+                "dalton-transcription started in read-only mode (status=misconfigured, "
+                "adapter=%s, missing_config=%s): existing disk jobs remain queryable while "
+                "new submissions are refused",
                 validation.adapter,
                 ", ".join(self._missing_config),
             )
@@ -387,10 +604,16 @@ def create_app(
     worker: AsrWorkerProtocol | None = None,
     environ: Mapping[str, str] | None = None,
     runtime: TranscriptionRuntime | None = None,
+    startup_http_client: httpx.Client | None = None,
 ) -> FastAPI:
     """Create the FastAPI app for ``dalton-transcription``."""
     cfg = config or TranscriptionServiceConfig.from_env(environ)
-    rt = runtime or TranscriptionRuntime(cfg, worker=worker, environ=environ)
+    rt = runtime or TranscriptionRuntime(
+        cfg,
+        worker=worker,
+        environ=environ,
+        startup_http_client=startup_http_client,
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -442,7 +665,7 @@ def create_app(
                     "error": "Transcription service is disabled (DALTON_TRANSCRIPTION_DISABLED=true)",
                 },
             )
-        if rt.misconfigured:
+        if rt.misconfigured and (intake or rt.manager is None):
             missing = list(rt.missing_config)
             raise HTTPException(
                 status_code=503,
@@ -623,11 +846,14 @@ def create_app(
 
 __all__ = [
     "DEFAULT_SHUTDOWN_GRACE_S",
+    "DEFAULT_STARTUP_CREDENTIALS_TIMEOUT_S",
     "DEFAULT_TRANSCRIPTION_HOST",
     "DEFAULT_TRANSCRIPTION_PORT",
     "OwnerLockBusyError",
+    "STARTUP_RUNTIME_CREDENTIAL_KEYS",
     "TranscriptionRuntime",
     "TranscriptionServiceConfig",
     "create_app",
     "default_asr_jobs_dir",
+    "fetch_and_apply_startup_runtime_credentials",
 ]

@@ -6,13 +6,14 @@ all SQL lives in `src/dalton/database/transcriptions.py`.
 
 from __future__ import annotations
 
+import hmac
 import inspect
 import logging
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,7 +35,7 @@ from src.dalton.services.transcriptions import (
     submit_transcription_job,
     verify_transcription_ticket,
 )
-from src.dalton.settings import get_dalton_settings
+from src.dalton.settings import get_dalton_settings, get_dalton_transcription_token
 from src.server.utils.api import admit_caller, get_current_user_id, handle_api_exceptions
 
 logger = logging.getLogger(__name__)
@@ -114,9 +115,105 @@ async def _transcription_caller_gate(
     reject_company_system_auth(user_id)
 
 
+_RUNTIME_CREDENTIALS_NO_STORE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_WHISPER_RUNTIME_CREDENTIAL_KEYS: tuple[str, ...] = (
+    "DALTON_WHISPER_API_KEY",
+    "DALTON_WHISPER_MODEL",
+    "DALTON_WHISPER_RESPONSE_FORMAT",
+    "DALTON_WHISPER_ALLOW_NO_AUTH",
+)
+
+
+def _extract_internal_transcription_token(request: Request) -> str:
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def _require_internal_transcription_token(request: Request) -> None:
+    configured = get_dalton_transcription_token()
+    supplied = _extract_internal_transcription_token(request)
+    if (
+        not configured
+        or not supplied
+        or not hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8"))
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+        )
+
+
+def _build_transcription_runtime_credentials_payload() -> dict[str, Any]:
+    """Assemble startup Whisper runtime credentials via ``get_credential_group()``."""
+    from src.dalton.deployment_credentials import get_credential_group
+    from src.dalton.deployment_credentials.snapshot import get_active_snapshot
+
+    try:
+        whisper_group = get_credential_group("whisper_asr")
+    except Exception as exc:
+        logger.warning(
+            "Failed to read whisper_asr credential group (%s); returning empty startup credentials",
+            type(exc).__name__,
+        )
+        try:
+            revision = get_active_snapshot().revision
+        except Exception:
+            revision = 0
+        return {
+            "revision": revision,
+            "credentials": {},
+        }
+
+    credentials: dict[str, str] = {}
+    for key in _WHISPER_RUNTIME_CREDENTIAL_KEYS:
+        val = str(whisper_group.values.get(key) or "").strip()
+        if val:
+            credentials[key] = val
+
+    allow_no_auth = (
+        credentials.get("DALTON_WHISPER_ALLOW_NO_AUTH", "").strip().lower()
+        in _TRUTHY_VALUES
+    )
+    if allow_no_auth:
+        credentials.pop("DALTON_WHISPER_API_KEY", None)
+
+    return {
+        "revision": whisper_group.revision,
+        "credentials": credentials,
+    }
+
+
+_internal_router = APIRouter(
+    prefix="/api/v1/dalton/transcriptions",
+    tags=["Dalton Transcriptions"],
+    dependencies=[Depends(_require_dalton_enabled)],
+)
+
+
+@_internal_router.post(
+    "/internal/runtime-credentials",
+    dependencies=[Depends(_require_internal_transcription_token)],
+)
+async def internal_transcription_runtime_credentials_endpoint() -> JSONResponse:
+    """Return transcription-only deployment credentials for ``dalton-transcription`` startup."""
+    payload = _build_transcription_runtime_credentials_payload()
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
+    )
+
+
 # A router dependency runs before FastAPI validates query and body parameters,
 # so a switched-off deployment answers 404 even to a malformed request.
-router = APIRouter(
+_user_router = APIRouter(
     prefix="/api/v1/dalton/transcriptions",
     tags=["Dalton Transcriptions"],
     dependencies=[Depends(_require_dalton_enabled), Depends(_transcription_caller_gate)],
@@ -204,7 +301,7 @@ async def _resolve_caller_and_ticket(
     return user_id, None
 
 
-@router.post("")
+@_user_router.post("")
 @handle_api_exceptions("create or submit transcription job", logger)
 async def create_or_submit_transcription_endpoint(
     body: CreateOrSubmitTranscriptionRequest,
@@ -262,7 +359,7 @@ async def create_or_submit_transcription_endpoint(
     return {"ok": True, "job": job}
 
 
-@router.get("/usage")
+@_user_router.get("/usage")
 @handle_api_exceptions("get transcription usage report", logger)
 async def get_transcription_usage_endpoint(
     request: Request,
@@ -335,7 +432,7 @@ async def _require_upload_ticket(
     return caller_user_id, ticket_claims
 
 
-@router.post("/{job_id}/upload/start")
+@_user_router.post("/{job_id}/upload/start")
 @handle_api_exceptions("start transcription multipart upload", logger)
 async def start_transcription_upload_endpoint(
     job_id: str,
@@ -352,7 +449,7 @@ async def start_transcription_upload_endpoint(
     )
 
 
-@router.post("/{job_id}/upload/part")
+@_user_router.post("/{job_id}/upload/part")
 @handle_api_exceptions("sign transcription multipart upload part", logger)
 async def sign_transcription_upload_part_endpoint(
     job_id: str,
@@ -373,7 +470,7 @@ async def sign_transcription_upload_part_endpoint(
     )
 
 
-@router.post("/{job_id}/upload/complete")
+@_user_router.post("/{job_id}/upload/complete")
 @handle_api_exceptions("complete transcription multipart upload", logger)
 async def complete_transcription_upload_endpoint(
     job_id: str,
@@ -400,7 +497,7 @@ async def complete_transcription_upload_endpoint(
     )
 
 
-@router.post("/{job_id}/upload/abort")
+@_user_router.post("/{job_id}/upload/abort")
 @handle_api_exceptions("abort transcription multipart upload", logger)
 async def abort_transcription_upload_endpoint(
     job_id: str,
@@ -419,7 +516,7 @@ async def abort_transcription_upload_endpoint(
     )
 
 
-@router.get("/{job_id}")
+@_user_router.get("/{job_id}")
 @handle_api_exceptions("get transcription job status", logger)
 async def get_transcription_status_endpoint(
     job_id: str,
@@ -438,7 +535,7 @@ async def get_transcription_status_endpoint(
     )
 
 
-@router.get("/{job_id}/result")
+@_user_router.get("/{job_id}/result")
 @handle_api_exceptions("get transcription job result", logger)
 async def get_transcription_result_endpoint(
     job_id: str,
@@ -457,7 +554,7 @@ async def get_transcription_result_endpoint(
     )
 
 
-@router.get("/{job_id}/result/raw")
+@_user_router.get("/{job_id}/result/raw")
 @handle_api_exceptions("stream transcription job raw result", logger)
 async def get_transcription_raw_result_endpoint(
     job_id: str,
@@ -477,7 +574,7 @@ async def get_transcription_raw_result_endpoint(
     return StreamingResponse(byte_iter, media_type="application/json")
 
 
-@router.post("/{job_id}/retry")
+@_user_router.post("/{job_id}/retry")
 @handle_api_exceptions("retry transcription job", logger)
 async def retry_transcription_endpoint(
     job_id: str,
@@ -496,7 +593,7 @@ async def retry_transcription_endpoint(
     )
 
 
-@router.post("/{job_id}/resubmit")
+@_user_router.post("/{job_id}/resubmit")
 @handle_api_exceptions("resubmit transcription job", logger)
 async def resubmit_transcription_endpoint(
     job_id: str,
@@ -515,7 +612,7 @@ async def resubmit_transcription_endpoint(
     )
 
 
-@router.post("/{job_id}/cancel")
+@_user_router.post("/{job_id}/cancel")
 @handle_api_exceptions("cancel transcription job", logger)
 async def cancel_transcription_endpoint(
     job_id: str,
@@ -533,5 +630,9 @@ async def cancel_transcription_endpoint(
         caller_user_id=caller_user_id,
     )
 
+
+router = APIRouter()
+router.include_router(_internal_router)
+router.include_router(_user_router)
 
 __all__ = ["router"]

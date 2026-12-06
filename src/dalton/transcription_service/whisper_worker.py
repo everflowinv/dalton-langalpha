@@ -65,6 +65,22 @@ def _parse_bool(val: str | None) -> bool:
     return str(val or "").strip().lower() in _TRUTHY
 
 
+def is_official_openai_whisper_base_url(url: str | None) -> bool:
+    """Return True only when ``url`` is empty (default) or targets official ``https://api.openai.com:443``."""
+    from src.dalton.llm.egress_policy import canonicalize_endpoint
+
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return True
+    parsed = canonicalize_endpoint(cleaned)
+    return (
+        parsed is not None
+        and parsed[0] == "https"
+        and parsed[1].lower() == "api.openai.com"
+        and parsed[2] == 443
+    )
+
+
 @dataclass
 class WhisperWorkerConfig:
     """Configuration for :class:`OpenAICompatibleWhisperWorker`."""
@@ -91,15 +107,21 @@ class WhisperWorkerConfig:
             str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip().rstrip("/")
             or DEFAULT_WHISPER_API_BASE_URL
         )
-        raw_key = str(
-            env.get("DALTON_WHISPER_API_KEY") or env.get("OPENAI_API_KEY") or ""
-        ).strip()
+        allow_no_auth = _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
+        explicit_key = str(env.get("DALTON_WHISPER_API_KEY") or "").strip()
+        if allow_no_auth:
+            raw_key = ""
+        elif explicit_key:
+            raw_key = explicit_key
+        elif is_official_openai_whisper_base_url(raw_base):
+            raw_key = str(env.get("OPENAI_API_KEY") or "").strip()
+        else:
+            raw_key = ""
         model = str(env.get("DALTON_WHISPER_MODEL") or DEFAULT_WHISPER_MODEL).strip() or DEFAULT_WHISPER_MODEL
         resp_fmt = (
             str(env.get("DALTON_WHISPER_RESPONSE_FORMAT") or DEFAULT_WHISPER_RESPONSE_FORMAT).strip()
             or DEFAULT_WHISPER_RESPONSE_FORMAT
         )
-        allow_no_auth = _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
 
         def _float_env(key: str, default: float) -> float:
             try:
@@ -131,14 +153,14 @@ class WhisperWorkerConfig:
     @classmethod
     def is_configured(cls, environ: Mapping[str, str] | None = None) -> bool:
         env = os.environ if environ is None else environ
+        raw_base = str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip()
+        if _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH")):
+            return bool(raw_base)
         if str(env.get("DALTON_WHISPER_API_KEY") or "").strip():
             return True
-        if str(env.get("OPENAI_API_KEY") or "").strip():
-            return True
-        if (
-            str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip()
-            and _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
-        ):
+        if is_official_openai_whisper_base_url(raw_base) and str(
+            env.get("OPENAI_API_KEY") or ""
+        ).strip():
             return True
         return False
 
@@ -273,11 +295,11 @@ class OpenAICompatibleWhisperWorker:
         if not self.config.api_key and not self.config.allow_no_auth:
             raise AsrWorkerError(
                 "asr_credentials_missing",
-                "Whisper API key is not configured (set DALTON_WHISPER_API_KEY or OPENAI_API_KEY)",
+                "Whisper API key is not configured",
             )
         endpoint = f"{self.config.api_base_url.rstrip('/')}/audio/transcriptions"
         headers: dict[str, str] = {}
-        if self.config.api_key:
+        if not self.config.allow_no_auth and self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
 
         data_fields: dict[str, str] = {
@@ -297,7 +319,9 @@ class OpenAICompatibleWhisperWorker:
 
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(
-            timeout=max(1.0, float(timeout_s)), trust_env=False
+            timeout=max(1.0, float(timeout_s)),
+            trust_env=False,
+            follow_redirects=False,
         )
         try:
             resp = await client.post(
@@ -336,7 +360,7 @@ class OpenAICompatibleWhisperWorker:
                 "whisper_rate_limited",
                 "Whisper API rate limited (HTTP 429)",
             )
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             snippet = redact_asr_secrets(
                 resp.text[:240], extra_secrets=[self.config.api_key]
             )
@@ -781,5 +805,6 @@ __all__ = [
     "DEFAULT_WHISPER_TIMEOUT_S",
     "OpenAICompatibleWhisperWorker",
     "WhisperWorkerConfig",
+    "is_official_openai_whisper_base_url",
     "whisper_response_to_raw_envelope",
 ]
