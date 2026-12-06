@@ -1,4 +1,4 @@
-"""OC-1 family 2b: China and global consumer weeklies submit plain text."""
+"""OC-1 family 2b: China and global consumer weeklies submit Feishu cards."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ import requests
 import yaml
 import yfinance as yf
 
-from src.dalton.database.automation_reports import REPORT_PROFILES
+from src.dalton.database.automation_reports import (
+    REPORT_PROFILES,
+    prepare_automation_report_content,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS = REPO_ROOT / "plugins" / "dalton" / "skills"
@@ -39,7 +42,41 @@ BANNED = (
 )
 _RECIPIENT_OC_RE = re.compile(r"(?<![A-Za-z])oc_")
 _TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".json", ".txt"}
-CHINA_CARD = """# 中国消费周报
+CHINA_CARD = """# 📈 中国消费周报 — 2026-11-13
+
+## 🎯 本周要点
+
+- 本周无结构性变化
+
+## 口径说明
+
+行情窗口 11-06 至 11-13 ｜ 信源窗口 11-08 至 11-15 ｜ 中位数口径，已剔除市场 beta
+
+## 📊 细分指数
+
+消费池本周中位数持平
+
+## 📈 技术面（走强 0 家 / 走弱 0 家）（折叠）
+
+本周无技术面信号
+
+## 🔍 变化归因
+
+本周无达到门槛的归因
+
+### 变化归因明细（折叠）
+
+本周无达到门槛的归因
+
+## 👀 观察项（折叠）
+
+本周无观察项
+
+## ✅ 待验证（折叠）
+
+下周看经营数据
+"""
+CHINA_REPORT = """# 中国消费周报 — 2026-11-13
 
 ## 本周结论
 本周无结构性变化
@@ -50,6 +87,9 @@ CHINA_CARD = """# 中国消费周报
 ## 技术面
 本周无技术面信号
 
+## 上游成本
+本周大宗成本无显著变动
+
 ## 变化归因
 本周无达到门槛的归因
 
@@ -58,34 +98,57 @@ CHINA_CARD = """# 中国消费周报
 
 ## 待验证
 下周看经营数据
+
+## 信源与数据口径
+腾讯前复权日线
+
+## 口径
+中位数口径
 """
-GLOBAL_CARD = """# 全球消费周报
+GLOBAL_CARD = """# 🌏 全球消费周报 — 2026-11-13
 
-## 本周结论
-本周无跨市场级别的变化
+## 🎯 本周要点
 
-## 跨市场信号
+- 本周无结构性变化
+
+## 口径说明
+
+行情窗口 11-06 至 11-13 ｜ 信源窗口 11-08 至 11-15 ｜ 覆盖美国与日本 209 家，本币相对本地基准中位数
+
+## 🌐 跨市场信号
+
 两地消费股本周读数持平
 
-## 技术面
+## 📈 技术面（走强 0 家 / 走弱 0 家）（折叠）
+
 本周无技术面信号
 
-## 变化归因
+## 🔍 变化归因
+
 本周无达到门槛的归因
 
-## 专家与纪要
+### 变化归因明细（折叠）
+
+本周无达到门槛的归因
+
+## 🎙 专家与纪要（折叠）
+
 本周无相关新增访谈
 
-## 上游成本与汇率
+## 🛢 上游成本与汇率
+
 本周大宗成本无显著变动
 
-## 观察项
+## 👀 观察项（折叠）
+
 本期无降级事项
 
-## 待验证
+## ✅ 待验证（折叠）
+
 下周看经营数据
 """
-CONFIRM = ["--content-kind", "text", "--delivery-confirmed", "--status", "sent"]
+GLOBAL_REPORT = GLOBAL_CARD.replace("## 🎯 本周要点", "## 本周结论") + "\n## 细分指数\n两地读数见全文\n"
+CONFIRM = ["--content-kind", "cards", "--delivery-confirmed", "--status", "sent"]
 
 
 def _load(name: str, path: Path):
@@ -218,8 +281,8 @@ def test_skill_frontmatter_and_registry() -> None:
         assert meta["name"] == name
         assert "触发词" not in meta["description"]
         assert len(meta["description"]) <= 120
-        assert (name, None, ()) in _DALTON_SKILL_SPECS
-        assert DALTON_SKILL_DEFINITIONS[name].requires == ()
+        assert (name, None, ("dalton-bullbear-tracker",)) in _DALTON_SKILL_SPECS
+        assert DALTON_SKILL_DEFINITIONS[name].requires == ("dalton-bullbear-tracker",)
         assert DALTON_SKILL_DEFINITIONS[name].command is None
         assert DALTON_SKILL_DEFINITIONS[name].description == meta["description"].strip()
     assert set(PROFILES) <= set(REPORT_PROFILES)
@@ -266,7 +329,7 @@ def test_documented_commands_run_offline(tmp_path: Path) -> None:
     card = china_ws / "temp" / "china-consumer-weekly" / f"{friday}-card.md"
     card.parent.mkdir(parents=True)
     card.write_text(CHINA_CARD, encoding="utf-8")
-    (card.parent / f"{friday}.md").write_text(CHINA_CARD, encoding="utf-8")
+    (card.parent / f"{friday}.md").write_text(CHINA_REPORT, encoding="utf-8")
     validate_argv = _skill_argv("dalton-china-consumer-weekly", "validate", replacements)
     assert validate_argv[:4] == ["--json", "validate", "--workspace-dir", str(china_ws)]
     code, payload = _run(china, validate_argv)
@@ -297,7 +360,7 @@ def test_documented_commands_run_offline(tmp_path: Path) -> None:
     gcard = global_ws / "temp" / "global-consumer-weekly" / f"{friday}-card.md"
     gcard.parent.mkdir(parents=True)
     gcard.write_text(GLOBAL_CARD, encoding="utf-8")
-    (gcard.parent / f"{friday}.md").write_text(GLOBAL_CARD + "\n## 细分指数\n两地读数见全文\n", encoding="utf-8")
+    (gcard.parent / f"{friday}.md").write_text(GLOBAL_REPORT, encoding="utf-8")
     gvalidate = _skill_argv("dalton-global-consumer-weekly", "validate", greplace)
     assert gvalidate[:4] == ["--json", "validate", "--workspace-dir", str(global_ws)]
     code, payload = _run(global_cli, gvalidate)
@@ -311,10 +374,14 @@ def test_archive_and_snapshot_wait_for_delivery(tmp_path: Path) -> None:
     workspace.mkdir()
     source = workspace / "temp" / "china-consumer-weekly" / f"{friday}.md"
     source.parent.mkdir(parents=True)
-    source.write_text(CHINA_CARD, encoding="utf-8")
+    source.write_text(CHINA_REPORT, encoding="utf-8")
     code, refused = _run(china, ["--json", "archive", "--workspace-dir", str(workspace),
                                  "--file", f"temp/china-consumer-weekly/{friday}.md", "--as-of", friday])
     assert code == 1 and refused["error"] == "未确认发送" and refused["written"] is None
+    code, refused_text = _run(china, ["--json", "archive", "--workspace-dir", str(workspace),
+                                      "--file", f"temp/china-consumer-weekly/{friday}.md", "--as-of", friday,
+                                      "--content-kind", "text", "--delivery-confirmed", "--status", "sent"])
+    assert code == 1 and refused_text["error"] == "未确认发送" and refused_text["written"] is None
     code, refused = _run(china, ["--json", "snapshot", "--workspace-dir", str(workspace),
                                  "--as-of", friday, "--write"])
     assert code == 1 and refused["error"] == "未确认发送"
@@ -337,11 +404,16 @@ def test_archive_and_snapshot_wait_for_delivery(tmp_path: Path) -> None:
     gws.mkdir()
     gsource = gws / "temp" / "global-consumer-weekly" / f"{friday}.md"
     gsource.parent.mkdir(parents=True)
-    gsource.write_text(GLOBAL_CARD + "\n## 细分指数\n两地读数见全文\n", encoding="utf-8")
+    gsource.write_text(GLOBAL_REPORT, encoding="utf-8")
     code, refused = _run(global_cli, ["--json", "archive", "--workspace-dir", str(gws),
                                       "--file", f"temp/global-consumer-weekly/{friday}.md",
                                       "--as-of", friday])
     assert code == 2 and refused["error"] == "未确认发送" and refused["written"] is None
+    code, refused_text = _run(global_cli, ["--json", "archive", "--workspace-dir", str(gws),
+                                           "--file", f"temp/global-consumer-weekly/{friday}.md",
+                                           "--as-of", friday,
+                                           "--content-kind", "text", "--delivery-confirmed", "--status", "sent"])
+    assert code == 2 and refused_text["error"] == "未确认发送" and refused_text["written"] is None
     code, refused = _run(global_cli, ["--json", "snapshot", "--workspace-dir", str(gws),
                                       "--write", "--as-of", friday])
     assert code == 2 and refused["error"] == "未确认发送"
@@ -798,6 +870,172 @@ def test_weekend_jp_disclosures_use_the_calendar_date(
     assert implied["friday"] == "2026-11-13"
     assert urls and all("20261115" in url for url in urls)
     assert all("20261113" not in url for url in urls)
+
+
+def test_china_and_global_render_card_schema_2_shared_builder(tmp_path: Path) -> None:
+    friday = "2026-11-13"
+    shared_renderer = (SKILLS / "dalton-bullbear-tracker" / "scripts" / "render_card.py").resolve()
+    cases = (
+        ("dalton-china-consumer-weekly", "china-consumer-weekly", _china(), CHINA_CARD, "orange", 1),
+        ("dalton-global-consumer-weekly", "global-consumer-weekly", _global(), GLOBAL_CARD, "turquoise", 2),
+    )
+    for skill_name, profile, cli, markdown, expected_color, fail_code in cases:
+        io_mod = cli._card_io()
+        assert io_mod.find_renderer().resolve() == shared_renderer
+        loaded_renderer = io_mod.load_renderer_module()
+        assert Path(loaded_renderer.__file__).resolve() == shared_renderer
+        assert callable(getattr(loaded_renderer, "markdown_to_card_elements", None))
+
+        ws = tmp_path / profile
+        ws.mkdir()
+        card_rel = f"temp/{profile}/{friday}-card.md"
+        out_rel = f"temp/{profile}/{friday}-card.json"
+        card_path = ws / card_rel
+        card_path.parent.mkdir(parents=True)
+        card_path.write_text(markdown, encoding="utf-8")
+
+        render_argv = _skill_argv(
+            skill_name,
+            "render-card",
+            {"<workspace>": str(ws), "<friday>": friday},
+        )
+        assert render_argv[:4] == ["--json", "render-card", "--workspace-dir", str(ws)]
+        code, payload = _run(cli, render_argv)
+        assert code == 0 and payload["ok"] is True, payload
+        assert payload["path"] == out_rel
+        assert (ws / out_rel).is_file()
+
+        card = payload["card"]
+        assert payload["cards"] == [card]
+        assert json.loads((ws / out_rel).read_text(encoding="utf-8")) == payload["cards"]
+        assert card["schema"] == "2.0"
+        assert card["header"]["template"] == expected_color
+        assert friday in card["header"]["title"]["content"]
+        assert card["header"]["text_tag_list"][0]["text"]["content"] == "周度 Tracking"
+
+        elements = card["body"]["elements"]
+        assert elements[0]["tag"] == "markdown"
+        assert "本周要点" in elements[0]["content"]
+        notation = [el for el in elements if el.get("text_size") == "notation"]
+        assert notation and "口径说明" in notation[0]["content"]
+        panels = [el for el in elements if el.get("tag") == "collapsible_panel"]
+        panel_titles = [panel["header"]["title"]["content"] for panel in panels]
+        assert len(panels) >= 3
+        assert any("变化归因明细" in title for title in panel_titles)
+        assert all(panel.get("expanded") is False for panel in panels)
+
+        prepared, err = prepare_automation_report_content(
+            profile=profile,
+            cards=payload["cards"],
+            failure_text=None,
+        )
+        assert err is None and prepared is not None and prepared["content_kind"] == "cards"
+
+        reused_code, reused_payload = _run(cli, render_argv)
+        assert reused_code == 0 and reused_payload["reused"] is True
+
+        regen_code, regen = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws),
+                "--file", card_rel, "--output", out_rel, "--title", "修订后的标题",
+            ],
+        )
+        assert regen_code == 0 and regen["ok"] is True and regen["reused"] is False
+        assert regen["card"]["header"]["title"]["content"] == "修订后的标题"
+        assert json.loads((ws / out_rel).read_text(encoding="utf-8")) == regen["cards"]
+
+        protected_rel = f"research-outputs/{profile}/{friday}.md"
+        protected_path = ws / protected_rel
+        protected_path.parent.mkdir(parents=True, exist_ok=True)
+        protected_path.write_text("# 已有归档正文\n", encoding="utf-8")
+        conflict_code, conflict = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws),
+                "--file", card_rel, "--output", protected_rel,
+            ],
+        )
+        assert conflict_code == fail_code and conflict["error"] == "card_conflict"
+        assert protected_path.read_text(encoding="utf-8") == "# 已有归档正文\n"
+
+        no_caliber_rel = f"temp/{profile}/no-caliber-card.md"
+        no_caliber_out = f"temp/{profile}/no-caliber-card.json"
+        (ws / no_caliber_rel).write_text(
+            markdown.replace("## 口径说明", "## 补充说明\n\n口径说明见归档"),
+            encoding="utf-8",
+        )
+        nc_code, nc_payload = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws), "--validate",
+                "--file", no_caliber_rel, "--output", no_caliber_out,
+            ],
+        )
+        assert nc_code == fail_code and nc_payload["ok"] is False
+        assert not (ws / no_caliber_out).exists()
+
+        bad_rel = f"temp/{profile}/bad-card.md"
+        (ws / bad_rel).write_text("# 缺要点\n\n## 细分指数\n价格 $10$ 元\n", encoding="utf-8")
+        bad_out = f"temp/{profile}/bad-card.json"
+        bad_code, bad_payload = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws), "--validate",
+                "--file", bad_rel, "--output", bad_out,
+            ],
+        )
+        assert bad_code == fail_code and bad_payload["ok"] is False
+        assert not (ws / bad_out).exists()
+
+        tpl_name = "weekly-card.md" if skill_name == "dalton-china-consumer-weekly" else "card.md"
+        tpl_rel = f"temp/{profile}/template-card.md"
+        tpl_out = f"temp/{profile}/template-card.json"
+        (ws / tpl_rel).write_text(
+            (SKILLS / skill_name / "templates" / tpl_name).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        tpl_code, tpl_payload = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws),
+                "--file", tpl_rel, "--output", tpl_out,
+            ],
+        )
+        assert tpl_code == 0 and tpl_payload["ok"] is True, tpl_payload
+        tpl_elements = tpl_payload["card"]["body"]["elements"]
+        assert "本周要点" in tpl_elements[0]["content"]
+        tpl_panels = [el for el in tpl_elements if el.get("tag") == "collapsible_panel"]
+        assert any("变化归因明细" in p["header"]["title"]["content"] for p in tpl_panels)
+
+        chunk_rel = f"temp/{profile}/multi-card.md"
+        chunk_out = f"temp/{profile}/multi-card.json"
+        extra_sections = "\n\n".join(
+            f"### 补充明细{idx}（折叠）\n\n" + ("这是用于验证多张拆卡的消费周报明细记录。" * 120)
+            for idx in range(1, 9)
+        )
+        (ws / chunk_rel).write_text(markdown + "\n\n" + extra_sections + "\n", encoding="utf-8")
+        chunk_code, chunk_payload = _run(
+            cli,
+            [
+                "--json", "render-card", "--workspace-dir", str(ws), "--validate",
+                "--file", chunk_rel, "--output", chunk_out,
+            ],
+        )
+        assert chunk_code == 0 and chunk_payload["ok"] is True, chunk_payload
+        assert chunk_payload["chunk_count"] >= 2
+        assert len(chunk_payload["cards"]) == chunk_payload["chunk_count"]
+        assert "card" not in chunk_payload
+        saved_chunks = json.loads((ws / chunk_out).read_text(encoding="utf-8"))
+        assert isinstance(saved_chunks, list) and saved_chunks == chunk_payload["cards"]
+        prepared_multi, err_multi = prepare_automation_report_content(
+            profile=profile,
+            cards=saved_chunks,
+            failure_text=None,
+        )
+        assert err_multi is None and prepared_multi is not None
+        assert prepared_multi["content_kind"] == "cards"
+        assert prepared_multi["expected_item_count"] == len(saved_chunks)
 
     skill = (SKILLS / "dalton-global-consumer-weekly" / "SKILL.md").read_text(encoding="utf-8")
     assert "--json jp-disclosures --workspace-dir <workspace> --days 7" in skill

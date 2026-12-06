@@ -1,4 +1,4 @@
-"""OC-1 ToB industry weekly: collect facts, then submit plain text."""
+"""OC-1 ToB industry weekly: collect facts, then submit Feishu cards."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from unittest.mock import create_autospec
 import pytest
 import yaml
 
-from src.dalton.database.automation_reports import REPORT_PROFILES
+from src.dalton.database.automation_reports import (
+    REPORT_PROFILES,
+    prepare_automation_report_content,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS = REPO_ROOT / "plugins" / "dalton" / "skills"
@@ -32,20 +35,61 @@ BANNED = (
 _RECIPIENT_OC_RE = re.compile(r"(?<![A-Za-z])oc_")
 _TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".json", ".txt"}
 CARD = """# 💼 China & Global ToB Tracker — 2026-11-13
-## 本周总览
-本周财报淡季，无池内公司发业绩
-## 业绩
-本周无 A股/港股池内公司发业绩
-本周无美股软件池内公司发业绩
-## 管理层
+
+## 🎯 本周要点
+
+- 本周 1 家发业绩，用友网络营收同比增加 12% 符合市场共识
+
+## 口径说明
+
+业绩窗口 11-06 至 11-13 ｜ 信源窗口 11-06 至 11-15 ｜ 事件驱动，覆盖 A/HK/US 120 家
+
+## 🇨🇳 A股/港股业绩
+
+- 本周 1 家发业绩，inline 1 家。
+
+## 🇺🇸 美股软件业绩
+
+- 本周无美股软件池内公司发业绩
+
+## 🏢 信息服务与IT咨询
+
+- 本周无信息服务池内公司发业绩
+
+### 用友网络 · 金融IT ｜ 营收符合市场共识（折叠）
+
+- 业绩：Q3 营收同比增加 12%，符合市场共识
+- 指引：管理层维持全年指引区间
+- 来源：公司三季报，2026-11-13
+
+## 🎙 管理层重点发言（折叠）
+
 本周无新增管理层重点发言
-## 卖方
+
+## 📈 卖方点评与预测修正（折叠）
+
 本周无显著预测修正信号
-## 下周
+
+## 👀 下周预告（折叠）
+
 下周无池内重点公司发业绩
 """
-REPORT = CARD + "\n## 信源\n公司披露\n## 口径\n文本口径\n## 免责\n内部研究参考\n"
-CONFIRM = ["--content-kind", "text", "--delivery-confirmed", "--status", "sent"]
+OFF_SEASON_CARD = """# 💼 China & Global ToB Tracker — 2026-11-13
+
+## 🎯 本周要点
+
+- 本周财报淡季，无池内公司发业绩
+
+## 口径说明
+
+业绩窗口 11-06 至 11-13 ｜ 信源窗口 11-06 至 11-15 ｜ 事件驱动，覆盖 A/HK/US 120 家
+
+## 👀 下周预告（折叠）
+
+下周无池内重点公司发业绩
+"""
+REPORT = CARD.replace("## 🎯 本周要点", "## 本周总览") + "\n## 信源\n公司披露\n## 口径\n文本口径\n## 免责\n内部研究参考\n"
+CONFIRM = ["--content-kind", "cards", "--delivery-confirmed", "--status", "sent"]
 FRIDAY = "2026-11-13"
 
 
@@ -163,8 +207,8 @@ def test_skill_frontmatter_and_registry() -> None:
     assert meta["name"] == SKILL_NAME
     assert "触发词" not in meta["description"]
     assert len(meta["description"]) <= 120
-    assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
-    assert DALTON_SKILL_DEFINITIONS[SKILL_NAME].requires == ()
+    assert (SKILL_NAME, None, ("dalton-bullbear-tracker",)) in _DALTON_SKILL_SPECS
+    assert DALTON_SKILL_DEFINITIONS[SKILL_NAME].requires == ("dalton-bullbear-tracker",)
     assert DALTON_SKILL_DEFINITIONS[SKILL_NAME].command is None
     assert DALTON_SKILL_DEFINITIONS[SKILL_NAME].description == meta["description"].strip()
     assert PROFILE in REPORT_PROFILES
@@ -226,12 +270,14 @@ def test_documented_commands_run_offline(tmp_path: Path) -> None:
     card.write_text(CARD, encoding="utf-8")
     (card.parent / f"{FRIDAY}.md").write_text(REPORT, encoding="utf-8")
     validates = _documented("validate", replacements)
+    assert len(validates) == 1
     assert validates[0][1][:4] == ["--json", "validate", "--workspace-dir", str(workspace)]
-    assert validates[0][1][validates[0][1].index("--profile") + 1] == "card"
-    assert validates[1][1][validates[1][1].index("--profile") + 1] == "report"
+    assert validates[0][1][validates[0][1].index("--profile") + 1] == "report"
     code, payload = _run(cli, validates[0][1])
     assert code == 0 and payload["ok"] is True, payload
-    code, payload = _run(cli, validates[1][1])
+    render_argv = _documented("render-card", replacements)[0][1]
+    assert "--validate" in render_argv
+    code, payload = _run(cli, render_argv)
     assert code == 0 and payload["ok"] is True, payload
 
     started_argv = _documented("start-collection", replacements)[0][1]
@@ -264,6 +310,15 @@ def test_archive_and_snapshot_wait_for_delivery(tmp_path: Path) -> None:
         ],
     )
     assert code == 1 and refused["error"] == "未确认发送" and refused["written"] is None
+    code, refused_text = _run(
+        cli,
+        [
+            "--json", "archive", "--workspace-dir", str(workspace),
+            "--file", f"temp/{PROFILE}/{FRIDAY}.md", "--as-of", FRIDAY,
+            "--content-kind", "text", "--delivery-confirmed", "--status", "sent",
+        ],
+    )
+    assert code == 1 and refused_text["error"] == "未确认发送" and refused_text["written"] is None
     code, refused = _run(
         cli,
         ["--json", "snapshot", "--workspace-dir", str(workspace), "--as-of", FRIDAY, "--write"],
@@ -702,3 +757,221 @@ def test_call_rows_read_the_probe_envelopes() -> None:
         assert cninfo._call_failure(call) is None, call
     assert cninfo._call_failure({"ok": True, "data": {"ok": False, "error": "upstream down"}}) == "upstream down"
     assert cninfo._call_failure({"ok": True, "data": {"isError": True}}) == "data.ok 是 false"
+
+
+def test_tob_render_card_schema_2_shared_builder(tmp_path: Path) -> None:
+    cli = _cli()
+    shared_renderer = (SKILLS / "dalton-bullbear-tracker" / "scripts" / "render_card.py").resolve()
+    io_mod = cli._card_io()
+    assert io_mod.find_renderer().resolve() == shared_renderer
+    loaded_renderer = io_mod.load_renderer_module()
+    assert Path(loaded_renderer.__file__).resolve() == shared_renderer
+    assert callable(getattr(loaded_renderer, "markdown_to_card_elements", None))
+
+    workspace = tmp_path / "tob"
+    workspace.mkdir()
+    card_rel = f"temp/{PROFILE}/{FRIDAY}-card.md"
+    out_rel = f"temp/{PROFILE}/{FRIDAY}-card.json"
+    card_path = workspace / card_rel
+    card_path.parent.mkdir(parents=True)
+    card_path.write_text(CARD, encoding="utf-8")
+
+    render_argv = _documented(
+        "render-card",
+        {"<workspace>": str(workspace), "<friday>": FRIDAY},
+    )[0][1]
+    assert render_argv[:4] == ["--json", "render-card", "--workspace-dir", str(workspace)]
+    code, payload = _run(cli, render_argv)
+    assert code == 0 and payload["ok"] is True, payload
+    assert payload["path"] == out_rel
+    assert (workspace / out_rel).is_file()
+
+    card = payload["card"]
+    assert payload["cards"] == [card]
+    assert json.loads((workspace / out_rel).read_text(encoding="utf-8")) == payload["cards"]
+    assert card["schema"] == "2.0"
+    assert card["header"]["template"] == "blue"
+    assert FRIDAY in card["header"]["title"]["content"]
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "周度 Tracking"
+
+    elements = card["body"]["elements"]
+    assert elements[0]["tag"] == "markdown"
+    assert "本周要点" in elements[0]["content"]
+    notation = [el for el in elements if el.get("text_size") == "notation"]
+    assert notation and "口径说明" in notation[0]["content"]
+    panels = [el for el in elements if el.get("tag") == "collapsible_panel"]
+    panel_titles = [panel["header"]["title"]["content"] for panel in panels]
+    assert len(panels) >= 4
+    assert any("用友网络" in title for title in panel_titles)
+    assert all(panel.get("expanded") is False for panel in panels)
+
+    prepared, err = prepare_automation_report_content(
+        profile=PROFILE,
+        cards=payload["cards"],
+        failure_text=None,
+    )
+    assert err is None and prepared is not None and prepared["content_kind"] == "cards"
+
+    reused_code, reused_payload = _run(cli, render_argv)
+    assert reused_code == 0 and reused_payload["reused"] is True
+
+    regen_code, regen = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace),
+            "--file", card_rel, "--output", out_rel, "--title", "修订后的标题",
+        ],
+    )
+    assert regen_code == 0 and regen["ok"] is True and regen["reused"] is False
+    assert regen["card"]["header"]["title"]["content"] == "修订后的标题"
+    assert json.loads((workspace / out_rel).read_text(encoding="utf-8")) == regen["cards"]
+
+    protected_rel = f"research-outputs/tob-industry-tracker/{FRIDAY}.md"
+    protected_path = workspace / protected_rel
+    protected_path.parent.mkdir(parents=True, exist_ok=True)
+    protected_path.write_text("# 已有归档正文\n", encoding="utf-8")
+    conflict_code, conflict = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace),
+            "--file", card_rel, "--output", protected_rel,
+        ],
+    )
+    assert conflict_code == 1 and conflict["error"] == "card_conflict"
+    assert protected_path.read_text(encoding="utf-8") == "# 已有归档正文\n"
+
+    off_rel = f"temp/{PROFILE}/off-season-card.md"
+    off_out = f"temp/{PROFILE}/off-season-card.json"
+    (workspace / off_rel).write_text(OFF_SEASON_CARD, encoding="utf-8")
+    off_code, off_payload = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", off_rel, "--output", off_out,
+        ],
+    )
+    assert off_code == 0 and off_payload["ok"] is True, off_payload
+    assert json.loads((workspace / off_out).read_text(encoding="utf-8")) == off_payload["cards"]
+
+    missing_rel = f"temp/{PROFILE}/missing-caliber-card.md"
+    missing_out = f"temp/{PROFILE}/missing-caliber-card.json"
+    (workspace / missing_rel).write_text(
+        CARD.replace("## 口径说明", "## 补充说明\n\n口径说明见归档"),
+        encoding="utf-8",
+    )
+    nc_code, nc_payload = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", missing_rel, "--output", missing_out,
+        ],
+    )
+    assert nc_code == 1 and nc_payload["ok"] is False
+    assert any(
+        item["type"] == "missing_section" and "口径说明" in item["detail"]
+        for item in nc_payload["problems"]
+    )
+    assert not (workspace / missing_out).exists()
+
+    latex_rel = f"temp/{PROFILE}/latex-card.md"
+    latex_out = f"temp/{PROFILE}/latex-card.json"
+    (workspace / latex_rel).write_text(CARD + "\n营收 $100$ 亿美元\n", encoding="utf-8")
+    code, bad = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", latex_rel, "--output", latex_out,
+        ],
+    )
+    assert code == 1 and bad["ok"] is False
+    assert any(item["type"] == "feishu_latex_risk" for item in bad["problems"])
+    assert not (workspace / latex_out).exists()
+
+    long_rel = f"temp/{PROFILE}/long-render-card.md"
+    long_out = f"temp/{PROFILE}/long-render-card.json"
+    (workspace / long_rel).write_text(CARD + ("甲" * 10001), encoding="utf-8")
+    code, too_long = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", long_rel, "--output", long_out,
+        ],
+    )
+    assert code == 1 and too_long["ok"] is False
+    assert any(item["type"] == "card_too_long" for item in too_long["problems"])
+    assert not (workspace / long_out).exists()
+
+    active_missing_rel = f"temp/{PROFILE}/active-missing-mgmt.md"
+    active_missing_out = f"temp/{PROFILE}/active-missing-mgmt.json"
+    (workspace / active_missing_rel).write_text(
+        OFF_SEASON_CARD.replace("本周财报淡季，无池内公司发业绩", "本周 1 家发业绩，营收符合市场共识"),
+        encoding="utf-8",
+    )
+    am_code, am_payload = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", active_missing_rel, "--output", active_missing_out,
+        ],
+    )
+    assert am_code == 1 and am_payload["ok"] is False
+    assert any(
+        item["type"] == "missing_section" and "管理层" in item["detail"]
+        for item in am_payload["problems"]
+    )
+    assert not (workspace / active_missing_out).exists()
+
+    chunk_rel = f"temp/{PROFILE}/multi-card.md"
+    chunk_out = f"temp/{PROFILE}/multi-card.json"
+    # Stay under CARD_MAX_CHARS (10,000 chars) while exceeding 30KB UTF-8 so render_card chunks into >=2 cards.
+    company_blocks = "\n\n".join(
+        f"### 公司{idx} · 企业软件 ｜ 营收符合市场共识（折叠）\n\n"
+        + ("- 业绩：季度营收符合市场共识，管理层维持全年指引区间，详情见财报原文。\n" * 27)
+        for idx in range(1, 10)
+    )
+    multi_md = CARD + "\n\n" + company_blocks + "\n"
+    assert len(multi_md) <= cli.CARD_MAX_CHARS
+    (workspace / chunk_rel).write_text(multi_md, encoding="utf-8")
+    chunk_code, chunk_payload = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace), "--validate",
+            "--file", chunk_rel, "--output", chunk_out,
+        ],
+    )
+    assert chunk_code == 0 and chunk_payload["ok"] is True, chunk_payload
+    assert chunk_payload["chunk_count"] >= 2
+    assert len(chunk_payload["cards"]) == chunk_payload["chunk_count"]
+    assert "card" not in chunk_payload
+    saved_chunks = json.loads((workspace / chunk_out).read_text(encoding="utf-8"))
+    assert isinstance(saved_chunks, list) and saved_chunks == chunk_payload["cards"]
+    first_card_json = json.dumps(saved_chunks[0], ensure_ascii=False)
+    for heading in ("A股/港股业绩", "美股软件业绩", "信息服务与IT咨询"):
+        assert heading in first_card_json
+    prepared_multi, err_multi = prepare_automation_report_content(
+        profile=PROFILE,
+        cards=saved_chunks,
+        failure_text=None,
+    )
+    assert err_multi is None and prepared_multi is not None
+    assert prepared_multi["content_kind"] == "cards"
+    assert prepared_multi["expected_item_count"] == len(saved_chunks)
+
+    tpl_rel = f"temp/{PROFILE}/template-card.md"
+    tpl_out = f"temp/{PROFILE}/template-card.json"
+    (workspace / tpl_rel).write_text(
+        (SKILLS / SKILL_NAME / "templates" / "card.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    tpl_code, tpl_payload = _run(
+        cli,
+        [
+            "--json", "render-card", "--workspace-dir", str(workspace),
+            "--file", tpl_rel, "--output", tpl_out,
+        ],
+    )
+    assert tpl_code == 0 and tpl_payload["ok"] is True, tpl_payload
+    tpl_elements = tpl_payload["card"]["body"]["elements"]
+    assert "本周要点" in tpl_elements[0]["content"]
+    tpl_panels = [el for el in tpl_elements if el.get("tag") == "collapsible_panel"]
+    assert any("用友网络" in p["header"]["title"]["content"] for p in tpl_panels)

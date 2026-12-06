@@ -30,6 +30,7 @@ NOTES_REL = DB_REL + "/notes.jsonl"
 SNAP_REL = DB_REL + "/snapshots"
 CHECK_REL = DB_REL + "/checkpoints.jsonl"
 ARCHIVE_REL = "research-outputs/global-consumer-weekly"
+CARD_HEADER_TEMPLATE = "turquoise"
 HK = ZoneInfo("Asia/Hong_Kong")
 WORKSPACE: Path | None = None
 
@@ -102,7 +103,7 @@ CALIBER_GROUPS = [
 REQUIRED = {
     "full": ["本周结论", "跨市场信号", "细分指数", "技术面", "变化归因", "观察项",
              "上游成本与汇率", "专家与纪要", "待验证"],
-    "card": ["本周结论", "跨市场信号", "技术面", "变化归因", "专家与纪要",
+    "card": ["本周要点", "跨市场信号", "技术面", "变化归因", "专家与纪要",
              "上游成本与汇率", "观察项", "待验证"],
 }
 ENG_SUFFIX = re.compile(
@@ -216,7 +217,7 @@ def dir_names(relative_dir: str, suffix: str) -> list[str]:
 
 
 def delivery_ok(args) -> bool:
-    return (getattr(args, "content_kind", None) == "text"
+    return (getattr(args, "content_kind", None) == "cards"
             and bool(getattr(args, "delivery_confirmed", False))
             and getattr(args, "status", None) == "sent")
 
@@ -225,7 +226,7 @@ def require_delivery(args, action: str) -> None:
     if delivery_ok(args):
         return
     fail("未确认发送",
-         f"{action} 需要 --content-kind text --delivery-confirmed --status sent",
+         f"{action} 需要 --content-kind cards --delivery-confirmed --status sent",
          {"written": None})
 
 
@@ -1199,19 +1200,15 @@ def cmd_plan(args):
           ]})
 
 
-def cmd_validate(args):
-    try:
-        path = rel_file(args.file)
-    except ValueError as exc:
-        fail(str(exc), "报告路径必须是工作区内的相对路径")
-    if not path.is_file():
-        fail(f"文件不存在: {args.file}", "确认路径，或先生成稿件")
+def _validate_file(path: Path, profile: str, file_arg: str) -> dict:
     text = path.read_text(encoding="utf-8")
     lines = text.split("\n")
     blocking, advisory = [], []
-    for sec in REQUIRED[args.profile]:
+    for sec in REQUIRED[profile]:
         if sec not in text:
             blocking.append({"rule": "missing_section", "detail": sec})
+    if profile == "card" and not re.search(r"^##[ \t]+口径说明[ \t]*$", text, re.MULTILINE):
+        blocking.append({"rule": "missing_section", "detail": "## 口径说明"})
     for phrase in VAGUE:
         for index, line in enumerate(lines, 1):
             if phrase in line and not re.search(r"\d", line):
@@ -1253,7 +1250,7 @@ def cmd_validate(args):
         advisory.append({"rule": "checkpoint_without_due", "line": index,
                          "detail": "待验证条目缺到期日或披露节点，下期无法回收",
                          "text": stripped[:70]})
-    if args.profile == "card":
+    if profile == "card":
         for index, line in enumerate(lines, 1):
             stripped = line.strip()
             if len(stripped) <= 160:
@@ -1265,10 +1262,53 @@ def cmd_validate(args):
             advisory.append({"rule": "card_long_paragraph", "line": index,
                              "detail": f"{len(stripped)} 字，拆成列表或分句",
                              "text": stripped[:70]})
-    emit({"ok": not blocking, "profile": args.profile, "file": args.file,
-          "blocking_count": len(blocking), "advisory_count": len(advisory),
-          "blocking": blocking, "advisory": advisory,
-          "hint": "blocking 非空不得投递；逐条改写后重跑" if blocking else None})
+    return {"ok": not blocking, "profile": profile, "file": file_arg,
+            "blocking_count": len(blocking), "advisory_count": len(advisory),
+            "blocking": blocking, "advisory": advisory,
+            "hint": "blocking 非空不得投递；逐条改写后重跑" if blocking else None}
+
+
+def _title_from(path: Path, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("# ") and not line.startswith("## "):
+            return line[2:].strip()
+    return ""
+
+
+def cmd_validate(args):
+    try:
+        path = rel_file(args.file)
+    except ValueError as exc:
+        fail(str(exc), "报告路径必须是工作区内的相对路径")
+    if not path.is_file():
+        fail(f"文件不存在: {args.file}", "确认路径，或先生成稿件")
+    emit(_validate_file(path, args.profile, args.file))
+
+
+def cmd_render_card(args):
+    try:
+        source = rel_file(args.file)
+    except ValueError as exc:
+        fail(str(exc), "卡片路径必须是工作区内的相对路径")
+    if not source.is_file():
+        fail(f"文件不存在: {args.file}", "确认路径，或先生成卡片稿件")
+    if args.validate:
+        checked = _validate_file(source, "card", args.file)
+        if not checked.get("ok"):
+            emit(checked)
+            raise CliExit(2)
+    result = _card_io().render_markdown(
+        workspace=WORKSPACE,
+        markdown_rel=args.file,
+        output_rel=args.output,
+        title=_title_from(source, args.title),
+        header_template=args.header_template or CARD_HEADER_TEMPLATE,
+    )
+    emit(result)
+    if not result.get("ok"):
+        raise CliExit(2)
 
 
 def cmd_universe(args):
@@ -1350,6 +1390,11 @@ def cmd_self_test(args):
         add("db_writable", os.access(probe.parent, os.W_OK), DB_REL)
     except (OSError, ValueError) as exc:
         add("db_writable", False, str(exc))
+    try:
+        _card_io().find_renderer()
+        add("card_renderer", True, "共享卡片构造器可用")
+    except (OSError, FileNotFoundError) as exc:
+        add("card_renderer", False, str(exc))
     anchor = anchor_friday(None)
     add("anchor_is_friday", anchor.weekday() == 4, f"锚定 {anchor}（周五）")
     if args.network:
@@ -1640,6 +1685,14 @@ def build_parser():
     item.add_argument("--file", required=True)
     item.add_argument("--profile", choices=["full", "card"], default="full")
     item.set_defaults(func=cmd_validate)
+
+    item = sub.add_parser("render-card", parents=[shared])
+    item.add_argument("--file", required=True)
+    item.add_argument("--output", required=True)
+    item.add_argument("--title")
+    item.add_argument("--header-template", default=CARD_HEADER_TEMPLATE)
+    item.add_argument("--validate", action="store_true")
+    item.set_defaults(func=cmd_render_card)
 
     item = sub.add_parser("archive", parents=[shared, delivery])
     item.add_argument("--file", required=True)
