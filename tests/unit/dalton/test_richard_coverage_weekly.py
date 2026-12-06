@@ -1799,3 +1799,474 @@ async def test_verify_append_without_markdown_it_matches_server_list_fence_and_h
     assert iso_out["action"] == "marked_completed"
     assert iso_out["completed_parts"] == [1, 2]
     assert iso_out["pending_parts"] == [3]
+
+
+def test_sales_notes_search_wechat_mp_available_and_unavailable_silent_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`wechat-mp` is searched only when `dalton_wechat_mp` is usable via default MCP config; unavailable skips silently."""
+    assert sns.CORE_MAIL_SOURCES == ("sales-notes", "tmtb", "funda-ai")
+    assert "wechat-mp" in sns.MAIL_SOURCES
+    assert sns.MAIL_SOURCE_SERVERS["wechat-mp"] == "dalton_wechat_mp"
+    assert sns.SOURCE_TIER["sales-notes"] < sns.SOURCE_TIER["wechat-mp"] < sns.SOURCE_TIER["company-wiki"]
+
+    targets = [{"name": "DoorDash", "ticker": "DASH", "kw": ["DoorDash", "DASH"]}]
+
+    # 1. Unavailable configurations: absent / disabled / missing `search` tool / missing required params
+    unavailable_configs = [
+        {"servers": {"dalton_sales_notes": {"enabled": True, "tools": ["search"]}}},
+        {
+            "servers": {
+                "dalton_wechat_mp": {"enabled": False, "tools": ["search", "read", "list"]},
+            }
+        },
+        {
+            "servers": {
+                "dalton_wechat_mp": {"enabled": True, "tools": ["list", "read"]},
+            }
+        },
+        {
+            "servers": {
+                "dalton_wechat_mp": {
+                    "enabled": True,
+                    "tools": {"search": {"inputSchema": {"properties": {"query": {"type": "string"}}}}},
+                },
+            }
+        },
+    ]
+    for idx, cfg_obj in enumerate(unavailable_configs):
+        cfg_file = tmp_path / f"mcp_unavail_{idx}.json"
+        cfg_file.write_text(json.dumps(cfg_obj), encoding="utf-8")
+        monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_file))
+        assert sns.resolve_active_mail_sources() == (
+            "sales-notes",
+            "tmtb",
+            "funda-ai",
+        )
+
+        caller = create_autospec(_caller_sig, spec_set=True)
+        called_servers: list[str] = []
+
+        def _fake_unavail(arguments: dict, _seen: list[str] = called_servers) -> dict:
+            srv = str(arguments.get("server") or "")
+            _seen.append(srv)
+            assert srv != "dalton_wechat_mp", "unavailable dalton_wechat_mp must not be called"
+            return {"ok": True, "results": []}
+
+        caller.side_effect = _fake_unavail
+        out, _, warnings = sns.unified_scan(
+            targets,
+            "2026-10-08",
+            "2026-10-17",
+            caller=caller,
+        )
+        assert warnings == []
+        assert "dalton_wechat_mp" not in called_servers
+        assert out[0]["matched_docs"] == 0
+
+    # When unavailable and all 3 core mail sources fail, unified_scan still fails loudly
+    cfg_no_wx = tmp_path / "mcp_no_wx.json"
+    cfg_no_wx.write_text(json.dumps({"servers": {}}), encoding="utf-8")
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_no_wx))
+    all_fail_caller = create_autospec(_caller_sig, spec_set=True)
+    all_fail_caller.side_effect = lambda args: (
+        {"ok": True, "results": []}
+        if args.get("server") == "dalton_company_wiki"
+        else {"ok": False, "error": "down"}
+    )
+    with pytest.raises(RuntimeError, match="all mail sources failed"):
+        sns.unified_scan(
+            targets,
+            "2026-10-08",
+            "2026-10-17",
+            caller=all_fail_caller,
+        )
+
+    # 2. Available: dalton_wechat_mp is searched, ranked by SOURCE_TIER, and shares `per_company` cap
+    cfg_avail = tmp_path / "mcp_avail.json"
+    cfg_avail.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_wechat_mp": {
+                        "enabled": True,
+                        "tools": ["search", "read", "list"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_avail))
+    assert sns.resolve_active_mail_sources() == (
+        "sales-notes",
+        "tmtb",
+        "funda-ai",
+        "wechat-mp",
+    )
+
+    docs_map = {
+        "mail:sn1": {
+            "title": "GS DoorDash Note",
+            "date": "2026-10-14",
+            "original_source": "gs@example.com",
+            "content": "DoorDash order growth accelerated.",
+        },
+        "tmtb:t1": {
+            "title": "TMTB Delivery",
+            "date": "2026-10-13",
+            "original_source": "tmtb",
+            "content": "DASH delivery take rate expanded.",
+        },
+        "wxmp:w1": {
+            "title": "外卖拆解：DoorDash 单量跟踪",
+            "date": "2026-10-15",
+            "original_source": "本分阿卓",
+            "content": "DoorDash DoorDash DASH 履约效率持续提升。",
+        },
+        "funda:f1": {
+            "title": "FUNDA DoorDash brief",
+            "date": "2026-10-12",
+            "original_source": "funda-ai",
+            "content": "DoorDash summary.",
+        },
+        "wiki:wk1": {
+            "title": "DoorDash wiki note",
+            "date": "2026-10-16",
+            "original_source": "company-wiki",
+            "content": "DoorDash DoorDash DoorDash DoorDash wiki archive.",
+        },
+    }
+
+    avail_caller = create_autospec(_caller_sig, spec_set=True)
+    wx_call_args: list[dict] = []
+
+    def _fake_avail(arguments: dict) -> dict:
+        srv = arguments.get("server")
+        tool = arguments.get("tool")
+        call_args = arguments.get("arguments") or {}
+        if srv == "dalton_company_wiki" and tool == "list":
+            return {
+                "ok": True,
+                "results": [
+                    {"document_id": "wiki:wk1", "company": "DASH", "date": "2026-10-16", "title": "DoorDash wiki note"},
+                ],
+            }
+        if srv == "dalton_sales_notes" and tool == "search":
+            return {"ok": True, "results": [{"document_id": "mail:sn1", "date": "2026-10-14", "title": "GS DoorDash Note"}]}
+        if srv == "dalton_tmtb" and tool == "search":
+            return {"ok": True, "results": [{"document_id": "tmtb:t1", "date": "2026-10-13", "title": "TMTB Delivery"}]}
+        if srv == "dalton_funda_ai" and tool == "search":
+            return {"ok": True, "results": [{"document_id": "funda:f1", "date": "2026-10-12", "title": "FUNDA DoorDash brief"}]}
+        if srv == "dalton_wechat_mp" and tool == "search":
+            wx_call_args.append(call_args)
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "document_id": "wxmp:w1",
+                        "date": "2026-10-15",
+                        "original_source": "本分阿卓",
+                        "title": "外卖拆解：DoorDash 单量跟踪",
+                    }
+                ],
+            }
+        if srv == "dalton_research_all" and tool == "read":
+            return {"ok": True, "document": docs_map[call_args["document"]]}
+        return {"ok": False, "error": f"unexpected {srv}.{tool}"}
+
+    avail_caller.side_effect = _fake_avail
+    results, _, warnings = sns.unified_scan(
+        targets,
+        "2026-10-08",
+        "2026-10-17",
+        per_company=3,
+        caller=avail_caller,
+    )
+    assert warnings == []
+    assert len(wx_call_args) == 1
+    assert wx_call_args[0]["params"]["search_mode"] == "keyword"
+    dash = results[0]
+    assert dash["by_source"]["wechat-mp"] == 1
+    # Cap=3 stays fixed: tier-0 (mail:sn1, tmtb:t1) + top tier-1 (wxmp:w1, 3 hits > funda:f1 1 hit)
+    assert [p["document_id"] for p in dash["picks"]] == ["mail:sn1", "tmtb:t1", "wxmp:w1"]
+    assert [o["document_id"] for o in dash["omitted_list"]] == ["funda:f1", "wiki:wk1"]
+
+    # 3. Mounted wechat-mp search failure (error/exception/timeout) goes to warnings when core sources succeed
+    for fail_payload in (
+        {"ok": False, "status": "error", "error": "sqlite busy"},
+        {"ok": False, "status": "exception", "error": "connection reset"},
+        {"ok": False, "status": "timeout"},
+    ):
+        err_caller = create_autospec(_caller_sig, spec_set=True)
+        err_caller.side_effect = lambda args, _fp=fail_payload: (
+            _fp if args.get("server") == "dalton_wechat_mp" else {"ok": True, "results": []}
+        )
+        _, _, err_warnings = sns.unified_scan(
+            targets,
+            "2026-10-08",
+            "2026-10-17",
+            caller=err_caller,
+        )
+        assert any("部分来源失败" in w and "wechat-mp" in w for w in err_warnings)
+
+
+def test_sales_notes_search_core_all_fail_ignores_wechat_mp_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 3 core mail sources failing still raises `all mail sources failed` even when wechat-mp succeeds."""
+    cfg_avail = tmp_path / "mcp_avail.json"
+    cfg_avail.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_wechat_mp": {
+                        "enabled": True,
+                        "tools": ["search", "read", "list"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_avail))
+
+    caller = create_autospec(_caller_sig, spec_set=True)
+
+    def _fake_core_down_wx_ok(arguments: dict) -> dict:
+        srv = arguments.get("server")
+        tool = arguments.get("tool")
+        if srv == "dalton_company_wiki" and tool == "list":
+            return {"ok": True, "results": []}
+        if srv == "dalton_wechat_mp" and tool == "search":
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "document_id": "wxmp:w1",
+                        "date": "2026-10-15",
+                        "original_source": "本分阿卓",
+                        "title": "DoorDash 跟踪",
+                    }
+                ],
+            }
+        if srv == "dalton_research_all" and tool == "read":
+            return {
+                "ok": True,
+                "document": {
+                    "title": "DoorDash 跟踪",
+                    "date": "2026-10-15",
+                    "original_source": "本分阿卓",
+                    "content": "DoorDash 订单持续增长。",
+                },
+            }
+        return {"ok": False, "error": f"{srv} down"}
+
+    caller.side_effect = _fake_core_down_wx_ok
+    targets = [{"name": "DoorDash", "ticker": "DASH", "kw": ["DoorDash", "DASH"]}]
+
+    with pytest.raises(RuntimeError, match="all mail sources failed") as exc_info:
+        sns.unified_scan(targets, "2026-10-08", "2026-10-17", caller=caller)
+    err_text = str(exc_info.value)
+    assert "sales-notes" in err_text and "tmtb" in err_text and "funda-ai" in err_text
+    assert "wechat-mp" not in err_text
+
+
+def test_sales_notes_search_wechat_mp_single_unconfigured_does_not_skip_next_company(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single company returning `unconfigured` from wechat-mp records the error and still searches later companies."""
+    cfg_avail = tmp_path / "mcp_avail.json"
+    cfg_avail.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_wechat_mp": {
+                        "enabled": True,
+                        "tools": ["search", "read", "list"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_avail))
+
+    caller = create_autospec(_caller_sig, spec_set=True)
+    wx_queries: list[str] = []
+
+    def _fake_single_unconfigured(arguments: dict) -> dict:
+        srv = arguments.get("server")
+        tool = arguments.get("tool")
+        call_args = arguments.get("arguments") or {}
+        if srv == "dalton_wechat_mp" and tool == "search":
+            q = str(call_args.get("query") or "")
+            wx_queries.append(q)
+            if len(wx_queries) == 1:
+                return {"ok": False, "status": "unconfigured", "error": "transient unconfigured"}
+            return {
+                "ok": True,
+                "results": [
+                    {
+                        "document_id": "wxmp:echo1",
+                        "date": "2026-10-15",
+                        "original_source": "卫星观察",
+                        "title": "EchoStar 频谱进展",
+                    }
+                ],
+            }
+        if srv == "dalton_research_all" and tool == "read":
+            return {
+                "ok": True,
+                "document": {
+                    "title": "EchoStar 频谱进展",
+                    "date": "2026-10-15",
+                    "original_source": "卫星观察",
+                    "content": "EchoStar ECHO 频谱变现预期升温。",
+                },
+            }
+        return {"ok": True, "results": []}
+
+    caller.side_effect = _fake_single_unconfigured
+    targets = [
+        {"name": "DoorDash", "ticker": "DASH", "kw": ["DoorDash", "DASH"]},
+        {"name": "EchoStar", "ticker": "ECHO", "kw": ["EchoStar", "ECHO"]},
+    ]
+    results, _, warnings = sns.unified_scan(targets, "2026-10-08", "2026-10-17", caller=caller)
+
+    assert len(wx_queries) == 2
+    by_name = {item["name"]: item for item in results}
+    assert by_name["DoorDash"]["matched_docs"] == 0
+    assert by_name["EchoStar"]["by_source"] == {"wechat-mp": 1}
+    assert [p["document_id"] for p in by_name["EchoStar"]["picks"]] == ["wxmp:echo1"]
+    assert any("部分来源失败" in w and "wechat-mp" in w for w in warnings)
+
+
+def test_sales_notes_search_readback_failure_and_timeout_recorded_in_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readback failure or timeout on wechat-mp (and other libraries) appends a warning instead of dropping silently."""
+    cfg_avail = tmp_path / "mcp_avail.json"
+    cfg_avail.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_wechat_mp": {
+                        "enabled": True,
+                        "tools": ["search", "read", "list"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_avail))
+
+    caller = create_autospec(_caller_sig, spec_set=True)
+
+    def _fake_read_fail(arguments: dict) -> dict:
+        srv = arguments.get("server")
+        tool = arguments.get("tool")
+        call_args = arguments.get("arguments") or {}
+        if srv == "dalton_sales_notes" and tool == "search":
+            return {"ok": True, "results": [{"document_id": "mail:err1", "date": "2026-10-14", "title": "GS Note"}]}
+        if srv == "dalton_wechat_mp" and tool == "search":
+            return {
+                "ok": True,
+                "results": [
+                    {"document_id": "wxmp:timeout1", "date": "2026-10-15", "original_source": "本分阿卓", "title": "超时篇"},
+                    {"document_id": "wxmp:exc1", "date": "2026-10-15", "original_source": "本分阿卓", "title": "异常篇"},
+                    {"document_id": "wxmp:ok1", "date": "2026-10-15", "original_source": "本分阿卓", "title": "正常篇"},
+                ],
+            }
+        if srv == "dalton_research_all" and tool == "read":
+            did = call_args["document"]
+            if did == "wxmp:timeout1":
+                return {"ok": False, "status": "timeout", "error": "read timeout"}
+            if did == "wxmp:exc1":
+                raise TimeoutError("socket timed out")
+            if did == "mail:err1":
+                return {"ok": False, "status": "error", "error": "read 502"}
+            if did == "wxmp:ok1":
+                return {
+                    "ok": True,
+                    "document": {
+                        "title": "正常篇",
+                        "date": "2026-10-15",
+                        "original_source": "本分阿卓",
+                        "content": "DoorDash 订单强劲。",
+                    },
+                }
+        return {"ok": True, "results": []}
+
+    caller.side_effect = _fake_read_fail
+    targets = [{"name": "DoorDash", "ticker": "DASH", "kw": ["DoorDash", "DASH"]}]
+    results, _, warnings = sns.unified_scan(targets, "2026-10-08", "2026-10-17", caller=caller)
+
+    assert [p["document_id"] for p in results[0]["picks"]] == ["wxmp:ok1"]
+    assert any("wechat-mp / wxmp:timeout1" in w and "read timeout" in w for w in warnings)
+    assert any("wechat-mp / wxmp:exc1" in w and "socket timed out" in w for w in warnings)
+    assert any("sales-notes / mail:err1" in w and "read 502" in w for w in warnings)
+
+
+def test_sales_notes_search_cli_help_and_failure_hint_omit_wechat_mp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--help` and failure `hint` use generic connector wording without naming `dalton_wechat_mp`."""
+    import subprocess
+
+    help_proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "sales_notes_search.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    help_lower = help_proc.stdout.lower()
+    assert "dalton_wechat_mp" not in help_lower
+    assert "wechat" not in help_lower
+    assert "公众号" not in help_proc.stdout
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    targets_path = ws / "targets.json"
+    targets_path.write_text(
+        json.dumps([{"name": "DoorDash", "ticker": "DASH", "kw": ["DoorDash"]}]),
+        encoding="utf-8",
+    )
+
+    failing_scan = create_autospec(sns.unified_scan, spec_set=True)
+    failing_scan.side_effect = RuntimeError('all mail sources failed: {"sales-notes": "down"}')
+    monkeypatch.setattr(sns, "unified_scan", failing_scan)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "sales_notes_search.py",
+            "--targets",
+            "targets.json",
+            "--date-from",
+            "2026-10-08",
+            "--date-to",
+            "2026-10-17",
+            "--out",
+            "out.json",
+            "--workspace-dir",
+            str(ws),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        sns.main()
+    assert exit_info.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["hint"] == "检查沙箱内研究连接器与内部库服务可用性"
+    assert "dalton_wechat_mp" not in payload["hint"]
+    assert "公众号" not in payload["hint"]

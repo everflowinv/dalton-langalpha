@@ -3,7 +3,8 @@
 sales_notes_search.py — per-company sweep of Dalton internal libraries for richard-coverage-weekly.
 
 Calls Dalton's dedicated split research connectors directly:
-  - dalton_sales_notes / dalton_tmtb / dalton_funda_ai (.search): keyword search per company inside [date-from, date-to];
+  - dalton_sales_notes / dalton_tmtb / dalton_funda_ai (.search) and any mounted optional research connectors:
+    keyword search per company inside [date-from, date-to];
   - dalton_company_wiki (.list): documents *indexed* since --date-from, kept when filed under the company
     or mentioning it at least twice;
   - dalton_research_all (.read): full document readback across libraries.
@@ -47,12 +48,16 @@ extract_nested_value = _transport.extract_nested_value
 extract_route_items = _transport.extract_route_items
 unwrap_bridge_response = _transport.unwrap_bridge_response
 
-MAIL_SOURCES = ("sales-notes", "tmtb", "funda-ai")
+CORE_MAIL_SOURCES: tuple[str, ...] = ("sales-notes", "tmtb", "funda-ai")
+MAIL_SOURCES: tuple[str, ...] = (*CORE_MAIL_SOURCES, "wechat-mp")
 MAIL_SOURCE_SERVERS: dict[str, str] = {
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
+    "wechat-mp": "dalton_wechat_mp",
 }
+OPTIONAL_MAIL_SOURCES: frozenset[str] = frozenset({"wechat-mp"})
+SEARCH_TOOL_PARAMS: tuple[str, ...] = ("query", "start", "end", "limit", "params")
 # Recall stage is case-insensitive "any term"; these words only add noise to ranking.
 STOP = {
     "of",
@@ -78,8 +83,8 @@ STOP = {
 HEADER = re.compile(r"^(From|Subject|Date|AlphaEngine doc_id):.*$", re.M)
 SEARCH_LIMIT = 100
 EXCERPT_PER_DOC = 1500
-# picks 名额按来源分层排：销售邮件和 TMTB 先排满，其次 FUNDA AI，wiki 最后；同层内按命中次数、日期。
-SOURCE_TIER = {"sales-notes": 0, "tmtb": 0, "funda-ai": 1, "company-wiki": 2}
+# picks 名额按来源分层排：销售邮件和 TMTB 先排满，其次 FUNDA AI 与公众号文章库，wiki 最后；同层内按命中次数、日期。
+SOURCE_TIER = {"sales-notes": 0, "tmtb": 0, "funda-ai": 1, "wechat-mp": 1, "company-wiki": 2}
 
 ResearchCaller = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -185,6 +190,28 @@ def _own_company_tokens(target: dict[str, Any], kws: list[str], aliases: dict[st
     return own - {""}
 
 
+def resolve_active_mail_sources() -> tuple[str, ...]:
+    """Return mail/library sources active for this scan; optional sources are included only when usable."""
+    ct_loader = getattr(_transport, "_load_connector_transport", None)
+    ct = ct_loader() if callable(ct_loader) else None
+    servers_cfg: dict[str, Any] | None = None
+    if ct is not None and hasattr(ct, "load_mcp_servers_config"):
+        servers_cfg, _ = ct.load_mcp_servers_config()
+    can_check = ct is not None and hasattr(ct, "server_supports_tool") and servers_cfg is not None
+    active: list[str] = []
+    for src in MAIL_SOURCES:
+        if src in OPTIONAL_MAIL_SOURCES:
+            if not can_check or not ct.server_supports_tool(
+                MAIL_SOURCE_SERVERS[src],
+                "search",
+                required_params=SEARCH_TOOL_PARAMS,
+                servers_cfg=servers_cfg,
+            ):
+                continue
+        active.append(src)
+    return tuple(active)
+
+
 def unified_scan(
     targets: list[dict[str, Any]],
     date_from: str,
@@ -194,21 +221,23 @@ def unified_scan(
     caller: ResearchCaller | None = None,
     aliases: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
-    """Sweep sales-notes/tmtb/funda-ai/company-wiki for all targets via Dalton research bridge."""
+    """Sweep mounted Dalton internal research libraries and company-wiki for all targets."""
     invoke = caller or _default_research_caller
     alias_map = {k.lower(): v.upper() for k, v in (aliases or {}).items()}
+    active_mail_sources = resolve_active_mail_sources()
     warnings: list[str] = []
     cache: dict[str, tuple[str, dict[str, Any]]] = {}
 
-    def read_full(did: str) -> tuple[str, dict[str, Any]]:
+    def read_full(did: str, source: str = "") -> tuple[str, dict[str, Any]]:
         if did in cache:
             return cache[did]
         parts: list[str] = []
         offset = 0
         meta: dict[str, Any] = {}
+        label = f"{source} / {did}" if source else did
         for _ in range(30):
-            resp = unwrap_bridge_response(
-                invoke(
+            try:
+                raw_resp = invoke(
                     {
                         "server": "dalton_research_all",
                         "tool": "read",
@@ -218,9 +247,18 @@ def unified_scan(
                         },
                     }
                 )
-            )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"文档读回失败（{label}）：{type(exc).__name__}: {exc}")
+                break
+            resp = unwrap_bridge_response(raw_resp)
             doc = extract_nested_value(resp, "document") or {}
-            if not resp.get("ok") or not isinstance(doc, dict) or not doc:
+            if not resp.get("ok"):
+                warnings.append(
+                    f"文档读回失败（{label}）：{resp.get('error') or resp.get('status') or 'unknown'}"
+                )
+                break
+            if not isinstance(doc, dict) or not doc:
+                warnings.append(f"文档读回失败（{label}）：empty_document")
                 break
             if not meta:
                 meta = {k: doc.get(k) for k in ("title", "date", "original_source", "location", "source")}
@@ -260,7 +298,7 @@ def unified_scan(
         found: dict[str, dict[str, Any]] = {}
         limit_hit: list[str] = []
 
-        for src in MAIL_SOURCES:
+        for src in active_mail_sources:
             server_name = MAIL_SOURCE_SERVERS[src]
             resp = unwrap_bridge_response(
                 invoke(
@@ -341,7 +379,7 @@ def unified_scan(
 
         picks: list[dict[str, Any]] = []
         for did, info in found.items():
-            text, _ = read_full(did)
+            text, _ = read_full(did, info["source"])
             hits = len(pat.findall(text)) if text else 0
             # 行业稿顺带提一句的 wiki 不要；归在本公司目录下的 wiki 一律要
             if info["source"] == "company-wiki" and not info.get("own") and hits < 2:
@@ -384,7 +422,7 @@ def unified_scan(
         )
 
     if source_errors:
-        if len(source_errors) == len(MAIL_SOURCES):
+        if all(src in source_errors for src in CORE_MAIL_SOURCES):
             raise RuntimeError("all mail sources failed: " + json.dumps(source_errors, ensure_ascii=False))
         warnings.append("部分来源失败：" + json.dumps(source_errors, ensure_ascii=False))
     return out, {"docs_read": len(cache), "wiki_indexed_in_window": len(wiki_docs)}, warnings
@@ -395,7 +433,9 @@ def _read_path(path_arg: str, workspace_dir: str | None) -> Path:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Sales notes / TMTB / FUNDA AI / wiki search per company")
+    ap = argparse.ArgumentParser(
+        description="Search mounted Dalton internal research libraries and company wiki per company"
+    )
     ap.add_argument("--targets", required=True)
     ap.add_argument("--date-from", required=True)
     ap.add_argument("--date-to", required=True)
@@ -424,7 +464,7 @@ def main() -> None:
                     "ok": False,
                     "engine": "dalton_researchdata",
                     "error": f"{type(exc).__name__}: {exc}"[:500],
-                    "hint": "检查沙箱内专用研究连接器（dalton_sales_notes / dalton_tmtb / dalton_funda_ai / dalton_research_all）与内部库服务可用性",
+                    "hint": "检查沙箱内研究连接器与内部库服务可用性",
                 },
                 ensure_ascii=False,
             )

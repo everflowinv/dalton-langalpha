@@ -89,6 +89,7 @@ def _is_artifact_comments_enabled() -> bool:
 
 _RUNTIME_SWITCH_EVALUATORS: dict[str, Any] = {
     "artifact_comments": _is_artifact_comments_enabled,
+    "wechat_mp": lambda: is_research_source_enabled("wechat-mp"),
 }
 
 _ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all", "batch4_connectors"})

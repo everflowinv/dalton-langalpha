@@ -30,6 +30,7 @@ ROUTE_TO_DEDICATED_SERVER: dict[str, str] = {
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
+    "wechat-mp": "dalton_wechat_mp",
     "all": "dalton_research_all",
     "sales-mail": "dalton_research_all",
     # Batch 4 dedicated connectors
@@ -108,6 +109,7 @@ _NESTED_PARAMS_SERVERS: frozenset[str] = frozenset(
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
+        "dalton_wechat_mp",
         "dalton_research_all",
         "dalton_alphaengine",
     }
@@ -123,6 +125,7 @@ MIGRATED_RESEARCH_CONNECTORS: dict[str, str] = {
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
+    "wechat-mp": "dalton_wechat_mp",
     "all": "dalton_research_all",
     "alphaengine": "dalton_alphaengine",
     "transcript": "dalton_alphaengine",
