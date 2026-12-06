@@ -14,7 +14,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 // Typed to the real call shape so the options are inspectable below; an untyped
 // `vi.fn` infers no parameters and `calls[0][0]` comes out as `never`. A
 // `function`, not an arrow, because the client is built with `new`.
-const AuthClient = vi.fn(function AuthClient(_options?: { fetch?: typeof fetch }) {});
+// DALTON-HOOK(deployment-credentials): also capture url/headers to verify runtime public-config selection
+const AuthClient = vi.fn(function AuthClient(
+  _options?: { fetch?: typeof fetch; url?: string; headers?: Record<string, string> },
+) {});
 vi.mock('@supabase/supabase-js', () => ({ AuthClient }));
 
 afterEach(() => {
@@ -29,8 +32,12 @@ describe('the Supabase client the app actually uses', () => {
     vi.resetModules();
 
     const { authFetch } = await import('../authFetch');
-    await import('../supabase');
+    // DALTON-HOOK(deployment-credentials): client is constructed lazily on first getSupabaseClient()
+    const { getSupabaseClient } = await import('../supabase');
+    expect(AuthClient).not.toHaveBeenCalled();
 
+    const client = getSupabaseClient();
+    expect(client).not.toBeNull();
     expect(AuthClient).toHaveBeenCalledTimes(1);
     // Identity, not shape: a wrapper around it would still be a different fetch.
     expect(AuthClient.mock.calls[0][0]?.fetch).toBe(authFetch);
@@ -41,9 +48,50 @@ describe('the Supabase client the app actually uses', () => {
     vi.stubEnv('VITE_SUPABASE_PUBLISHABLE_KEY', '');
     vi.resetModules();
 
-    const { supabase } = await import('../supabase');
+    // DALTON-HOOK(deployment-credentials): lazy accessor returns null when unconfigured
+    const { supabase, getSupabaseClient } = await import('../supabase');
 
+    expect(getSupabaseClient()).toBeNull();
     expect(AuthClient).not.toHaveBeenCalled();
     expect(supabase).toBeNull();
+  });
+
+  // DALTON-HOOK(deployment-credentials): single client construction across entire page lifecycle
+  it('constructs AuthClient only once when runtime public-config differs from build-time env', async () => {
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://build.supabase.co');
+    vi.stubEnv('VITE_SUPABASE_PUBLISHABLE_KEY', 'sb_publishable_build');
+    vi.resetModules();
+
+    const publicConfig = await import('../../config/publicConfig');
+    const supa = await import('../supabase');
+
+    // Module import must not eagerly construct a client from build-time env.
+    expect(AuthClient).toHaveBeenCalledTimes(0);
+    expect(supa.supabase).toBeNull();
+
+    // Runtime public-config loads before first getSupabaseClient() call with different credentials.
+    publicConfig.applyDaltonPublicConfig({
+      auth_mode: 'supabase',
+      supabase_url: 'https://runtime.supabase.co',
+      supabase_publishable_key: 'sb_publishable_runtime',
+    });
+    expect(AuthClient).toHaveBeenCalledTimes(0);
+
+    const first = supa.getSupabaseClient();
+    expect(first).not.toBeNull();
+    expect(AuthClient).toHaveBeenCalledTimes(1);
+    expect(AuthClient.mock.calls[0][0]?.url).toBe('https://runtime.supabase.co/auth/v1');
+    expect(AuthClient.mock.calls[0][0]?.headers?.apikey).toBe('sb_publishable_runtime');
+
+    // Subsequent calls and later public-config mutations reuse the exact same singleton instance.
+    publicConfig.applyDaltonPublicConfig({
+      auth_mode: 'supabase',
+      supabase_url: 'https://other.supabase.co',
+      supabase_publishable_key: 'sb_publishable_other',
+    });
+    expect(supa.getSupabaseClient()).toBe(first);
+    publicConfig.resetDaltonPublicConfig();
+    expect(supa.getSupabaseClient()).toBe(first);
+    expect(AuthClient).toHaveBeenCalledTimes(1);
   });
 });

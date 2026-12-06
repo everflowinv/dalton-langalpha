@@ -10,14 +10,19 @@ vi.mock('../../config/hostMode', () => ({
   get isPlatformMode() { return platformMode; },
 }));
 
-vi.mock('../supabase', () => ({
-  supabase: {
+// DALTON-HOOK(deployment-credentials): provide getSupabaseClient alongside supabase in mock (node env cannot import real @supabase/supabase-js)
+vi.mock('../supabase', () => {
+  const mockSupabase = {
     auth: {
       getSession: (...args: unknown[]) => getSession(...args),
       refreshSession: (...args: unknown[]) => refreshSession(...args),
     },
-  },
-}));
+  };
+  return {
+    supabase: mockSupabase,
+    getSupabaseClient: () => mockSupabase,
+  };
+});
 
 vi.mock('../authCooldown', () => ({
   tokenEndpointCooldownRemainingMs: () => cooldownMs,
@@ -596,11 +601,13 @@ describe('storm bounds', () => {
 describe('OSS mode', () => {
   it('resolves null when no Supabase client exists', async () => {
     vi.resetModules();
-    vi.doMock('../supabase', () => ({ supabase: null }));
+    const getSupabaseClient = vi.fn(() => null);
+    vi.doMock('../supabase', () => ({ supabase: null, getSupabaseClient }));
 
     const { getAccessToken } = await import('../authToken');
 
     expect(await getAccessToken()).toBeNull();
+    expect(getSupabaseClient).toHaveBeenCalled();
     vi.doUnmock('../supabase');
   });
 });

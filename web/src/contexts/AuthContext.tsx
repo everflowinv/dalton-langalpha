@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { supabase } from '../lib/supabase';
+// DALTON-HOOK(deployment-credentials): lazily acquire singleton Supabase client on first use
+import { getSupabaseClient, type SupabaseAuth } from '../lib/supabase';
 import { publishSession, sessionAdopter, clearAuthToken, authGeneration, getAccessToken } from '../lib/authToken';
 import { setSentryUser } from '../lib/sentry';
 import { trackRequest } from '../lib/reloadHolds';
@@ -71,7 +72,12 @@ const SESSION_REFUSED = new Set(['session_not_found', 'user_not_found', 'user_ba
 
 import { isPlatformMode } from '@/config/hostMode';
 import { isDaltonAuth, isDaltonLocalAuth, isDaltonSupabaseAuth } from '@/config/daltonAuth'; // DALTON-HOOK(dalton-auth) DALTON-HOOK(standalone-core): enable Supabase or local auth in OSS mode
-import { LocalAuthProvider } from '@/lib/dalton/LocalAuthProvider';
+// DALTON-HOOK(deployment-credentials): lazy-load LocalAuthProvider behind StaleBuildBoundary + PageLoading
+import { StaleBuildBoundary } from '@/components/StaleBuildBoundary';
+import PageLoading from '@/components/PageLoading/PageLoading';
+const LocalAuthProvider = React.lazy(() =>
+  import('@/lib/dalton/LocalAuthProvider').then((m) => ({ default: m.LocalAuthProvider })),
+);
 import { LOCAL_USER_ID } from '@/config/localUser';
 import { withShellReturn } from '../lib/desktopAuthHandoff';
 
@@ -82,7 +88,10 @@ const baseURL = (import.meta.env.VITE_API_BASE_URL as string) ?? '';
  * Presents the app as permanently logged-in with a local-dev identity.
  */
 export const _localDevValue: AuthContextValue = {
-  userId: LOCAL_USER_ID,
+  // DALTON-HOOK(deployment-credentials): read live LOCAL_USER_ID after loadDaltonPublicConfig()
+  get userId() {
+    return LOCAL_USER_ID;
+  },
   isInitialized: true,
   isLoggedIn: true,
   loginWithEmail: () => Promise.resolve(),
@@ -110,19 +119,29 @@ const passwordResetUrl = () => withShellReturn(window.location.origin + '/reset-
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   // DALTON-HOOK(standalone-core): standalone core local accounts use LocalAuthProvider
+  // DALTON-HOOK(deployment-credentials): guard lazy LocalAuthProvider with StaleBuildBoundary and PageLoading fallback
   if (isDaltonLocalAuth) {
-    return <LocalAuthProvider>{children}</LocalAuthProvider>;
+    return (
+      <StaleBuildBoundary>
+        <React.Suspense fallback={<PageLoading />}>
+          <LocalAuthProvider>{children}</LocalAuthProvider>
+        </React.Suspense>
+      </StaleBuildBoundary>
+    );
   }
   // Skip all Supabase logic in OSS mode. `supabase` is checked separately
   // because it keys on the two Supabase env vars, not on the host mode: a
   // platform build with those unset still has no client to talk to.
   // DALTON-HOOK(dalton-auth): use SupabaseAuthProvider when Dalton Supabase auth is enabled
-  if (!(isPlatformMode || isDaltonSupabaseAuth) || !supabase) {
+  // DALTON-HOOK(deployment-credentials): lazily construct the Supabase client only when Supabase auth is active
+  const supabaseAuthEnabled = isPlatformMode || isDaltonSupabaseAuth;
+  const sb = supabaseAuthEnabled ? getSupabaseClient() : null;
+  if (!supabaseAuthEnabled || !sb) {
     // Say so loudly in that second case. The fallback renders a signed-in
     // local-dev UI, which for a platform build is a misconfiguration wearing a
     // working app's face: requests go out unauthenticated and the backend
     // rejects them, with nothing on screen to explain why.
-    if (isPlatformMode || isDaltonSupabaseAuth) {
+    if (supabaseAuthEnabled) {
       console.error(
         '[auth] VITE_HOST_MODE=platform but VITE_SUPABASE_URL/_KEY are unset, '
         + 'so there is no auth client. Falling back to the local-dev context; '
@@ -132,7 +151,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return <AuthContext value={_localDevValue}>{children}</AuthContext>;
   }
 
-  return <SupabaseAuthProvider>{children}</SupabaseAuthProvider>;
+  return <SupabaseAuthProvider sb={sb}>{children}</SupabaseAuthProvider>;
 }
 
 // Module-level — deduplicates concurrent syncUser calls within the same tab
@@ -141,10 +160,13 @@ let _syncPromise: Promise<void> | null = null;
 const _syncPromises = new Map<string, Promise<void>>();
 
 /** Inner provider that uses hooks — only rendered when Supabase auth is enabled. */
-function SupabaseAuthProvider({ children }: { children: React.ReactNode }) {
-  // supabase is guaranteed non-null here: AuthProvider checks it before
-  // rendering this component.
-  const sb = supabase!;
+function SupabaseAuthProvider({
+  children,
+  sb,
+}: {
+  children: React.ReactNode;
+  sb: SupabaseAuth;
+}) {
   const [session, setSession] = useState<Session | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
   // Tracks the signed-in user across auth events so an account switch (e.g.

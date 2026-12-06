@@ -6,10 +6,13 @@ all SQL lives in `src/dalton/database/`.
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -215,6 +218,104 @@ async def _verify_workspace_access(workspace_id: str, user_id: str) -> dict[str,
 # preflight reads git_sha / is_pm / deployment from it. Broker model sync
 # was removed with the ocb-* catalog (OC-5).
 # ---------------------------------------------------------------------------
+
+
+def _is_privileged_supabase_key(key: str) -> bool:
+    """Return True if ``key`` is a Supabase secret key or a ``service_role`` JWT."""
+    trimmed = key.strip()
+    if not trimmed:
+        return False
+    if trimmed.lower().startswith("sb_secret_"):
+        return True
+    parts = trimmed.split(".")
+    if len(parts) != 3:
+        return False
+    payload_seg = parts[1]
+    padded = payload_seg + "=" * (-len(payload_seg) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        return False
+    if isinstance(claims, dict):
+        role = claims.get("role")
+        if isinstance(role, str) and role.strip().lower() == "service_role":
+            return True
+    return False
+
+
+def _sanitize_public_supabase_url(raw_url: str) -> str:
+    """Return only ``scheme://host[:port]``, stripping userinfo, path, query, and fragment."""
+    trimmed = raw_url.strip()
+    if not trimmed or any(ch in "\r\n\t" for ch in trimmed):
+        return ""
+    try:
+        parsed = urlsplit(trimmed)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+    except Exception:
+        return ""
+    if scheme not in ("http", "https") or not hostname or any(ch.isspace() for ch in hostname):
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+@router.get("/public-config")
+@handle_api_exceptions("get dalton public config", logger)
+async def get_public_config_endpoint(
+    response: Response,
+) -> dict[str, Any]:
+    """Unauthenticated pre-login public configuration for the frontend SPA."""
+    from src.config import settings as app_settings
+    from src.dalton.profile import DeploymentProfile, resolve_profile
+    from src.dalton.settings import (
+        get_brand_name,
+        get_dalton_auth_mode,
+        get_dalton_invite_email_domain,
+        get_supabase_publishable_key,
+        get_supabase_url,
+    )
+
+    if not is_dalton_enabled():
+        raise HTTPException(status_code=404, detail="Dalton mode disabled")
+    response.headers["Cache-Control"] = "no-store"
+
+    profile = resolve_profile()
+    auth_mode = get_dalton_auth_mode()
+    brand_mark = "everflow" if profile is DeploymentProfile.EVERFLOW else "langalpha"
+    payload: dict[str, Any] = {
+        "auth_mode": auth_mode,
+        "profile": profile.value,
+        "brand_name": get_brand_name(),
+        "brand_mark": brand_mark,
+        "invite_email_domain": get_dalton_invite_email_domain(),
+    }
+    if auth_mode == "supabase":
+        # Publish the pair only when both halves are usable, so the browser
+        # never mixes a runtime URL with a build-time key (or the reverse).
+        sanitized_url = _sanitize_public_supabase_url(get_supabase_url())
+        pub_key = get_supabase_publishable_key().strip()
+        if _is_privileged_supabase_key(pub_key):
+            logger.warning(
+                "Refusing to expose privileged SUPABASE_PUBLISHABLE_KEY in /api/v1/dalton/public-config"
+            )
+        elif sanitized_url and pub_key:
+            payload["supabase_url"] = sanitized_url
+            payload["supabase_publishable_key"] = pub_key
+    elif auth_mode == "oss":
+        raw_auth_user = os.getenv("AUTH_USER_ID")
+        if raw_auth_user is not None:
+            auth_user_id = raw_auth_user.strip() or "local-dev-user"
+        else:
+            auth_user_id = (
+                getattr(app_settings, "LOCAL_DEV_USER_ID", None) or ""
+            ).strip() or "local-dev-user"
+        payload["auth_user_id"] = auth_user_id
+    return payload
 
 
 @router.get("/capabilities")

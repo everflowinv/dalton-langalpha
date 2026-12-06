@@ -61,8 +61,9 @@ async function previousBuildAuth(): Promise<GoTrueClient> {
 }
 
 async function currentBuildAuth(): Promise<GoTrueClient> {
-  const { supabase } = await import('../supabase');
-  return supabase!.auth;
+  // DALTON-HOOK(deployment-credentials): lazily acquire the singleton auth client
+  const { getSupabaseClient } = await import('../supabase');
+  return getSupabaseClient()!.auth;
 }
 
 // ---------------------------------------------------------------------------

@@ -22,8 +22,12 @@ import { useSidebarAgents } from '@/pages/ChatAgent/components/sidebarAgentsBrid
 import { useWorkspaceLabel } from '@/hooks/useWorkspaceLabel';
 import { GettingStartedGate } from '@/pages/Onboarding';
 import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from './sidebarWidth';
-// DALTON-HOOK(team-sharing): collapsible Team workspaces section
-import { TeamWorkspacesSection } from '@/pages/ChatAgent/components/dalton/TeamSharing';
+// DALTON-HOOK(team-sharing): lazy-load collapsible Team workspaces section off the first-load bundle
+const TeamWorkspacesSection = lazy(() =>
+  import('@/pages/ChatAgent/components/dalton/TeamSharing').then((m) => ({
+    default: m.TeamWorkspacesSection,
+  })),
+);
 // DALTON-HOOK(coverage-tree): sidebar coverage-structure tree (sectors → members)
 import { CoverageTreeSection } from '@/pages/ChatAgent/components/dalton/CoverageTreeSection';
 import { isDaltonAuth } from '@/config/daltonAuth';
@@ -235,7 +239,11 @@ function AppSidebar({ hidden, width, onWidthChange, peek, panelRef }: AppSidebar
         {/* DALTON-HOOK(coverage-tree): coverage structure tree below My Workspaces */}
         <CoverageTreeSection currentWorkspaceId={currentWorkspaceId} />
         {/* DALTON-HOOK(team-sharing): Team workspaces section below My Workspaces */}
-        {isDaltonAuth && <TeamWorkspacesSection currentWorkspaceId={currentWorkspaceId} />}
+        {isDaltonAuth && (
+          <React.Suspense fallback={null}>
+            <TeamWorkspacesSection currentWorkspaceId={currentWorkspaceId} />
+          </React.Suspense>
+        )}
       </div>
 
       <GettingStartedGate />

@@ -127,7 +127,13 @@
             document.addEventListener('DOMContentLoaded', showDeadEnd);
             return;
           }
-          if (!root || root.firstChild) return;
+          // DALTON-HOOK(deployment-credentials): ignore pre-mount boot placeholder when checking whether #root already mounted
+          if (!root) return;
+          for (var child = root.firstChild; child; child = child.nextSibling) {
+            if (!(child.nodeType === 1 && child.hasAttribute && child.hasAttribute('data-boot-placeholder'))) {
+              return;
+            }
+          }
           var zh = (navigator.language || '').indexOf('zh') === 0;
           root.innerHTML =
             '<div role="alert" style="display:flex;flex-direction:column;align-items:center;' +

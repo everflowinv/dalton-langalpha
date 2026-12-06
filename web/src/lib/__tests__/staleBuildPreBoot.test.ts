@@ -342,4 +342,33 @@ describe('before boot it reloads, but a bounded number of times', () => {
     expect(root.querySelector('[role=alert]')).toBeTruthy();
     expect(root.querySelector('button')).toBeTruthy();
   });
+
+  // DALTON-HOOK(deployment-credentials): boot placeholder in #root must not block showDeadEnd()
+  it('replaces a pre-mount boot placeholder in #root with the dead-end notice, while leaving mounted content alone', () => {
+    const { win, reloadsScheduled } = boot({ stamp: { n: 2 } });
+    const root = win.document.getElementById('root')!;
+    const placeholder = win.document.createElement('div');
+    placeholder.setAttribute('data-boot-placeholder', '');
+    placeholder.textContent = 'Loading…';
+    root.appendChild(placeholder);
+
+    firePreloadError(win, deadChunk);
+
+    expect(reloadsScheduled()).toBe(0);
+    expect(root.querySelector('[data-boot-placeholder]')).toBeNull();
+    expect(root.querySelector('[role=alert]')).toBeTruthy();
+    expect(root.querySelector('button')).toBeTruthy();
+
+    // Real mounted content without data-boot-placeholder is still preserved.
+    const mounted = boot({ stamp: { n: 2 } });
+    const mountedRoot = mounted.win.document.getElementById('root')!;
+    const appNode = mounted.win.document.createElement('div');
+    appNode.textContent = 'App mounted';
+    mountedRoot.appendChild(appNode);
+
+    firePreloadError(mounted.win, deadChunk);
+
+    expect(mountedRoot.textContent).toBe('App mounted');
+    expect(mountedRoot.querySelector('[role=alert]')).toBeNull();
+  });
 });
