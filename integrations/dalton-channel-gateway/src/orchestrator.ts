@@ -245,6 +245,7 @@ const WEB_ONLY_ACTION_LABELS: Record<string, string> = {
   dalton_notify_set_route: "设置通知去向",
   dalton_notify_add_personal_target: "添加个人通知目标",
   dalton_notify_test: "发送测试通知",
+  dalton_company_task_write: "管理公司公共任务",
   // Order governance & brokerage trading tools (`order_governance.py`, `brokerage_capabilities.py`)
   order_approval: "订单操作",
   place_order: "下单",
@@ -305,12 +306,14 @@ function lookupWebOnlyActionLabel(rawAction: string | undefined): string | null 
 
 function extractActionNameFromRequest(req: InterruptActionRequest | undefined): string | undefined {
   if (!req || typeof req !== "object") return undefined;
+  const candidates: string[] = [];
   for (const candidate of [req.name, req.tool, req.action, req.type]) {
     if (typeof candidate === "string" && candidate.trim().length > 0) {
-      return candidate.trim();
+      candidates.push(candidate.trim());
     }
   }
-  return undefined;
+  const known = candidates.find((c) => lookupWebOnlyActionLabel(c) !== null);
+  return known ?? candidates[0];
 }
 
 function resolveWebOnlyApprovalActionType(params: {

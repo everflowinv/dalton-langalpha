@@ -655,4 +655,187 @@ describe('toolApprovalCard Dalton notify whitelist', () => {
       });
     }
   });
+
+  // DALTON-HOOK(company-tasks-cos): verify dalton_company_task_write cards across all 5 actions & confirm_token echo
+  it('renders dalton_company_task_write cards across create/update/pause/resume/delete and echoes confirm_token', () => {
+    const cases = [
+      {
+        action: 'create',
+        name: '新建公司公共任务',
+        args: {
+          任务名称: '每日财报追踪',
+          执行工作区: '每日财报追踪（新建公司专属工作区）',
+          调度规则: 'Cron: 0 9 * * 1-5（Asia/Shanghai）',
+          推送开关: '开启',
+          推送目标: 'feishu:chat:oc_team_1',
+          执行指令: '总结当日重点财报',
+        },
+        confirm_token: 'sha256-company-task-create',
+      },
+      {
+        action: 'update',
+        name: '修改公司公共任务',
+        args: {
+          任务名称: '每日财报追踪',
+          基准版本: 'v3',
+          'Cron 表达式': '0 9 * * 1-5 → 30 8 * * 1-5',
+          推送开关: '开启 → 关闭',
+        },
+        confirm_token: 'sha256-company-task-update',
+      },
+      {
+        action: 'pause',
+        name: '暂停公司公共任务',
+        args: { 任务名称: '每日财报追踪', 当前调度: 'Cron: 0 9 * * 1-5（Asia/Shanghai）', 基准版本: 'v3' },
+        confirm_token: 'sha256-company-task-pause',
+      },
+      {
+        action: 'resume',
+        name: '恢复公司公共任务',
+        args: { 任务名称: '每日财报追踪', 当前调度: 'Cron: 0 9 * * 1-5（Asia/Shanghai）', 基准版本: 'v4' },
+        confirm_token: 'sha256-company-task-resume',
+      },
+      {
+        action: 'delete',
+        name: '删除公司公共任务（移入回收站）',
+        args: { 任务名称: '每日财报追踪', 推送概览: '开启（feishu:chat:oc_team_1）', 基准版本: 'v5' },
+        confirm_token: 'sha256-company-task-delete',
+      },
+    ];
+
+    for (const item of cases) {
+      const intId = `int-company-task-${item.action}`;
+      const req = {
+        type: 'dalton_company_task_write',
+        name: item.name,
+        action: item.action,
+        tool_call_id: `call-${item.action}`,
+        args: item.args,
+        confirm_token: item.confirm_token,
+      };
+      expect(isToolApprovalRequest(req)).toBe(true);
+
+      // Live projection
+      let liveMessages: ChatMessage[] = [bubble('a-1')];
+      const setLiveMessages = ((updater: (prev: ChatMessage[]) => ChatMessage[]) => {
+        liveMessages = updater(liveMessages);
+      }) as StreamRuntime['setMessages'];
+      const liveIds = ref(new Set<string>());
+      const liveBoard = createAnswerBoard({
+        pendingIds: liveIds,
+        sessionEpoch: ref(0),
+        setMessages: setLiveMessages,
+      });
+      const liveRt = {
+        setMessages: setLiveMessages,
+        pause: createPauseSlot(vi.fn(), liveBoard),
+        currentRunIdRef: ref<string | null>('run-company-1'),
+        renderedInterruptIdsRef: ref(new Set<string>()),
+      } as unknown as StreamRuntime;
+      const liveRefs = { contentOrderCounterRef: ref(0) } as unknown as StreamProcessorRefs;
+
+      projectLiveInterrupt(
+        liveRt,
+        {
+          type: 'interrupt',
+          thread_id: 't-company-1',
+          interrupt_id: intId,
+          action_requests: [req],
+          role: 'assistant',
+          finish_reason: 'interrupt',
+        } as unknown as SSEEvent,
+        'a-1',
+        liveRefs,
+      );
+
+      const liveCard = (liveMessages[0] as AssistantMessage).toolApprovals?.[intId];
+      expect(liveCard).toMatchObject({
+        status: 'pending',
+        toolName: item.name,
+        tool: item.name,
+        args: item.args,
+        confirmToken: item.confirm_token,
+      });
+      expect(liveIds.current.has(intId)).toBe(true);
+
+      const approveEntry = liveBoard.decideToolCall(
+        intId,
+        intId,
+        { index: 0, count: 1 },
+        { approved: true },
+        'dalton_company_task_write',
+      );
+      expect(approveEntry).toEqual({
+        decisions: [{ type: 'approve', confirm_token: item.confirm_token }],
+        order_decisions: {
+          dalton_company_task_write: { type: 'approve', confirm_token: item.confirm_token },
+        },
+      });
+
+      // History replay projection preserves confirm_token and echoes it on approve, omits on reject
+      let histMessages: ChatMessage[] = [bubble('a-hist')];
+      const setHistMessages = ((updater: (prev: ChatMessage[]) => ChatMessage[]) => {
+        histMessages = updater(histMessages);
+      }) as HistoryRuntime['setMessages'];
+      const histRt = {
+        setMessages: setHistMessages,
+        renderedInterruptIdsRef: ref(new Set<string>()),
+      } as unknown as HistoryRuntime;
+      const histCtx: HistoryInterruptContext = {
+        currentActivePairIndex: 0,
+        assistantMessagesByPair: new Map([[0, 'a-hist']]),
+        pairStateByPair: new Map([
+          [0, { contentOrderCounter: 0, reasoningId: null, toolCallId: null, steeringBatches: 0 }],
+        ]),
+        pendingHistoryInterrupts: [],
+        evidence: createApprovalEvidence(),
+      };
+      const histIntId = `hist-${intId}`;
+      projectHistoryInterrupt(
+        histRt,
+        {
+          type: 'interrupt',
+          turn_index: 0,
+          interrupt_id: histIntId,
+          action_requests: [req],
+        } as unknown as SSEEvent,
+        histCtx,
+      );
+      expect((histMessages[0] as AssistantMessage).toolApprovals?.[histIntId]).toMatchObject({
+        status: 'pending',
+        tool: item.name,
+        args: item.args,
+        confirmToken: item.confirm_token,
+      });
+      expect(histCtx.pendingHistoryInterrupts[0]).toMatchObject({
+        type: 'tool_approval',
+        interruptId: histIntId,
+        target: {
+          kind: 'attempt',
+          attemptId: 'dalton_company_task_write',
+          index: 0,
+          confirmToken: item.confirm_token,
+        },
+      });
+
+      const histBoard = createAnswerBoard({
+        pendingIds: ref(new Set([histIntId])),
+        sessionEpoch: ref(0),
+        setMessages: setHistMessages,
+      });
+      const histRejectEntry = histBoard.decideToolCall(
+        histIntId,
+        histIntId,
+        { index: 0, count: 1 },
+        { approved: false, message: '暂不修改' },
+        'dalton_company_task_write',
+      );
+      expect(histRejectEntry).toEqual({
+        decisions: [{ type: 'reject', message: '暂不修改' }],
+        order_decisions: {
+          dalton_company_task_write: { type: 'reject', message: '暂不修改' },
+        },
+      });
+    }
+  });
 });

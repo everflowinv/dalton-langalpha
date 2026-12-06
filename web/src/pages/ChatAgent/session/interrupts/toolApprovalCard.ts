@@ -10,11 +10,13 @@ import { isDirectToolName, parseDirectToolName } from '../../utils/directTools';
 
 // DALTON-HOOK(notify-routes): conversational Feishu notify actions reuse the tool approval card.
 // DALTON-HOOK(report-delivery): report_profile confirmation card reuses the same approval card & confirm_token flow.
+// DALTON-HOOK(company-tasks-cos): company agent task write confirmation card reuses tool approval & confirm_token flow.
 export const DALTON_NOTIFY_APPROVAL_TYPES = new Set([
   'dalton_notify_set_route',
   'dalton_notify_add_personal_target',
   'dalton_notify_test',
   'dalton_report_delivery_set',
+  'dalton_company_task_write',
 ]);
 
 // DALTON-HOOK(personal-integrations): personal calendar/mail writes & Google MCP form elicitation cards.

@@ -1,0 +1,1006 @@
+"""Confirmation snapshot builder and resume verification for Chief of Staff company agent task writes.
+
+Implements §6 of ``docs/dalton/design/company-tasks-via-chief-of-staff.md``:
+- ``is_unattended_automation_turn``: shared detector across middleware and tool execution.
+- ``compute_company_task_confirm_token``: canonical SHA-256 over the normalized ``frozen_plan``.
+- ``build_company_task_confirmation_snapshot``: read-only preflight that blocks passwordless
+  ``oss`` mode, unattended automation turns, and non-admins, pre-allocates a stable UUID for
+  ``create``, computes ``planned_workspace_name``, builds ``card_payload`` carrying
+  ``tool_call_id`` and ``confirm_token``, and returns the snapshot persisted under
+  ``approval_snapshots[tool_call_id]``.
+- ``verify_company_task_interrupt_resume``: explicit ``checkpoint_handler`` verification branch
+  for ``dalton_company_task_write`` approvals (web login session, snapshot consistency, and
+  ``decisions[0].confirm_token`` recomputation).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
+from src.dalton.database import company_data_tasks as company_data_db
+from src.dalton.services import company_agent_writes as writes
+from src.dalton.services.report_delivery import check_verifiable_web_login_session
+from src.dalton.settings import get_dalton_auth_mode, get_dalton_settings
+from src.dalton.watchlist.task_owner import (
+    automation_uses_owner_watchlist,
+    extract_watchlist_owner_user_id,
+    validate_watchlist_owner_candidate,
+)
+from src.server.database.home_workspace import get_home_workspace_id, is_reserved_row
+from src.server.services.automation_scheduler import AutomationScheduler
+from src.server.services.automations import lifecycle
+
+logger = logging.getLogger(__name__)
+
+COMPANY_TASK_TOOL_NAME = "dalton_company_tasks"
+COMPANY_TASK_WRITE_ACTION_TYPE = "dalton_company_task_write"
+COMPANY_TASK_WRITE_ACTIONS: frozenset[str] = frozenset(
+    {"create", "update", "pause", "resume", "delete"}
+)
+
+_ACTION_TITLES: dict[str, str] = {
+    "create": "新建公司公共任务",
+    "update": "修改公司公共任务",
+    "pause": "暂停公司公共任务",
+    "resume": "恢复公司公共任务",
+    "delete": "删除公司公共任务（移入回收站）",
+}
+
+_ACTION_VERBS: dict[str, str] = {
+    "pause": "暂停",
+    "resume": "恢复",
+    "delete": "删除",
+}
+
+_UPDATE_FIELD_LABELS: dict[str, str] = {
+    "name": "任务名称（变更）",
+    "description": "任务说明",
+    "instruction": "执行指令",
+    "cron_expression": "Cron 表达式",
+    "next_run_at": "单次运行时间",
+    "timezone": "时区",
+    "llm_model": "模型",
+    "reasoning_effort": "推理强度",
+    "notify_enabled": "推送开关",
+    "notify_routes": "推送目标",
+    "watchlist_owner_user_id": "观察名单负责人",
+}
+
+
+def is_unattended_automation_turn(config: Mapping[str, Any] | None) -> bool:
+    """True when invoked inside an unattended automation turn (including continuations/retries)."""
+    if not isinstance(config, Mapping):
+        return False
+    cfg = config.get("configurable")
+    if not isinstance(cfg, Mapping):
+        return False
+    if str(cfg.get("automation_execution_id") or "").strip():
+        return True
+    if str(cfg.get("turn_origin_automation_id") or "").strip():
+        return True
+    if str(cfg.get("platform") or "").strip().lower() == "automation":
+        return True
+    surface = cfg.get("surface")
+    if (
+        isinstance(surface, Mapping)
+        and str(surface.get("platform") or "").strip().lower() == "automation"
+    ):
+        return True
+    return False
+
+
+def _current_langgraph_config(
+    config: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any] | None:
+    if config is not None:
+        return config
+    try:
+        from langgraph.config import get_config
+
+        cfg = get_config()
+        return cfg if isinstance(cfg, Mapping) else None
+    except Exception:
+        return None
+
+
+def compute_company_task_confirm_token(frozen_plan: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hex digest bound to ``frozen_plan``."""
+    canonical = {
+        "type": COMPANY_TASK_WRITE_ACTION_TYPE,
+        "frozen_plan": dict(frozen_plan),
+    }
+    encoded = json.dumps(
+        canonical,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+_ASCII_WHITESPACE = " \t\r\n\v\f"
+
+
+def _strip_ascii_whitespace(value: str) -> str:
+    """Strip only ASCII whitespace so non-ASCII whitespace (e.g. U+00A0) stays visible as a mismatch."""
+    return value.strip(_ASCII_WHITESPACE)
+
+
+def extract_decision_confirm_token(answer: Any) -> str | None:
+    """Extract non-empty ``confirm_token`` from ``answer.decisions[0]`` (dict or Pydantic model)."""
+    decisions = (
+        answer.get("decisions")
+        if isinstance(answer, Mapping)
+        else getattr(answer, "decisions", None)
+    )
+    if (
+        not isinstance(decisions, Sequence)
+        or isinstance(decisions, (str, bytes))
+        or not decisions
+    ):
+        return None
+    first = decisions[0]
+    raw = (
+        first.get("confirm_token")
+        if isinstance(first, Mapping)
+        else getattr(first, "confirm_token", None)
+    )
+    if isinstance(raw, str):
+        cleaned = _strip_ascii_whitespace(raw)
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _format_routes_display(routes: Sequence[str] | None) -> str:
+    cleaned = [str(r).strip() for r in (routes or []) if str(r).strip()]
+    return "、".join(cleaned) if cleaned else "无"
+
+
+def _format_notify_overview(row: Mapping[str, Any]) -> str:
+    enabled = bool(row.get("notify_enabled"))
+    routes = row.get("notify_routes")
+    route_list = list(routes) if isinstance(routes, list) else []
+    if not enabled:
+        return "关闭"
+    if not route_list:
+        return "开启（无推送目标）"
+    return f"开启（{'、'.join(str(r) for r in route_list)}）"
+
+
+def _tokens_equal(left: Any, right: Any) -> bool:
+    """Constant-time token comparison safe for arbitrary UTF-8 (including non-ASCII) strings."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def _is_company_task_snapshot(snap: Any) -> bool:
+    if not isinstance(snap, Mapping):
+        return False
+    if snap.get("action_type") == COMPANY_TASK_WRITE_ACTION_TYPE:
+        return True
+    return isinstance(snap.get("frozen_plan"), Mapping) and isinstance(
+        snap.get("card_payload"), Mapping
+    )
+
+
+def _has_company_task_order_decision(answer: Any) -> bool:
+    order_decisions = (
+        answer.get("order_decisions")
+        if isinstance(answer, Mapping)
+        else getattr(answer, "order_decisions", None)
+    )
+    return (
+        isinstance(order_decisions, Mapping)
+        and COMPANY_TASK_WRITE_ACTION_TYPE in order_decisions
+    )
+
+
+def mark_company_task_snapshot_consumed(
+    snapshot: Mapping[str, Any],
+    *,
+    interrupt_id: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of ``snapshot`` stamped as consumed after its first verified resume."""
+    updated = dict(snapshot)
+    updated["consumed"] = True
+    updated["consumed_at"] = datetime.now(UTC).isoformat()
+    if interrupt_id is not None and str(interrupt_id).strip():
+        updated["consumed_interrupt_id"] = str(interrupt_id).strip()
+    return updated
+
+
+def is_company_task_resume_request(
+    answers: Mapping[str, Any] | None,
+    newest: Any,
+) -> bool:
+    """True when ``answers`` targets a ``dalton_company_task_write`` card (including already-consumed cards)."""
+    if not isinstance(answers, Mapping) or not answers:
+        return False
+    for answer in answers.values():
+        if _has_company_task_order_decision(answer):
+            return True
+
+    checkpoint_data = (newest.checkpoint or {}) if newest is not None else {}
+    channel_values = (
+        checkpoint_data.get("channel_values")
+        if isinstance(checkpoint_data, Mapping)
+        else None
+    )
+    snapshots = (
+        channel_values.get("approval_snapshots")
+        if isinstance(channel_values, Mapping)
+        else None
+    )
+    if not isinstance(snapshots, Mapping):
+        return False
+
+    answer_ids = {str(iid) for iid in answers}
+    answer_tokens = [
+        tok
+        for ans in answers.values()
+        if (tok := extract_decision_confirm_token(ans)) is not None
+    ]
+    for snap in snapshots.values():
+        if not _is_company_task_snapshot(snap):
+            continue
+        consumed_iid = snap.get("consumed_interrupt_id")
+        if isinstance(consumed_iid, str) and consumed_iid in answer_ids:
+            return True
+        raw_snap_token = snap.get("confirm_token")
+        snap_token = (
+            _strip_ascii_whitespace(raw_snap_token)
+            if isinstance(raw_snap_token, str)
+            else ""
+        )
+        if snap_token and any(_tokens_equal(tok, snap_token) for tok in answer_tokens):
+            return True
+    return False
+
+
+def _format_once_iso(value: Any, tz_name: str) -> str:
+    if value is None:
+        return "未设置"
+    if isinstance(value, datetime):
+        dt = value
+        try:
+            dt = dt.astimezone(ZoneInfo(tz_name)) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo(tz_name))
+        except Exception:
+            pass
+        return dt.isoformat()
+    text = str(value).strip()
+    return text or "未设置"
+
+
+def _parse_stored_once_utc(value: Any, tz_name: str) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return writes._parse_once_run_at(value, tz_name, require_future=False)
+    except Exception:
+        return None
+
+
+def _format_current_schedule(row: Mapping[str, Any]) -> str:
+    trigger_type = str(row.get("trigger_type") or "cron").strip().lower()
+    tz = str(row.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    if trigger_type == "cron":
+        cron_expr = str(row.get("cron_expression") or "").strip() or "未设置"
+        return f"Cron: {cron_expr}（{tz}）"
+    if trigger_type == "once":
+        meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        raw_once = row.get("next_run_at") or meta.get("once_schedule_at")
+        return f"单次运行: {_format_once_iso(raw_once, tz)}（{tz}）"
+    return f"{trigger_type}（{tz}）"
+
+
+async def _preflight_validate_company_model(
+    model_name: str,
+) -> tuple[str, dict[str, Any]]:
+    """Read-only preflight check that ``model_name`` is active in the system/team catalog."""
+    from src.dalton.database.team_model_catalog import is_conversation_db_pool_open
+    from src.server.database.pool import get_db_connection
+
+    if is_conversation_db_pool_open():
+        async with get_db_connection() as db_conn:
+            return await writes._validate_company_model_under_lock(db_conn, model_name)
+    return await writes._validate_company_model_under_lock(None, model_name)
+
+
+async def _load_explicit_company_workspace(workspace_id: str) -> dict[str, Any] | None:
+    """Validate that an explicit ``workspace_id`` exists, belongs to company identity, and is not Home."""
+    from src.server.database.workspace import get_workspace
+
+    try:
+        clean_ws_id = str(UUID(str(workspace_id).strip()))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if clean_ws_id == get_home_workspace_id(COMPANY_SYSTEM_USER_ID):
+        return None
+    ws_row = await get_workspace(clean_ws_id)
+    if not isinstance(ws_row, Mapping):
+        return None
+    if str(ws_row.get("status") or "") == "deleted":
+        return None
+    if str(ws_row.get("user_id") or "") != COMPANY_SYSTEM_USER_ID:
+        return None
+    if is_reserved_row(ws_row):
+        return None
+    return dict(ws_row)
+
+
+async def _build_create_snapshot(
+    caller_user_id: str,
+    tool_call_id: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    clean_name = str(args.get("name") or "").strip()
+    if not clean_name or len(clean_name) > 255:
+        return None
+    clean_instruction = str(args.get("instruction") or "").strip()
+    if not clean_instruction:
+        return None
+    raw_desc = args.get("description")
+    clean_description = (
+        str(raw_desc).strip() if isinstance(raw_desc, str) else None
+    ) or None
+
+    clean_trigger = str(args.get("trigger_type") or "cron").strip().lower()
+    if clean_trigger not in writes._VALID_CREATE_TRIGGER_TYPES:
+        return None
+
+    default_tz = (
+        str(getattr(get_dalton_settings().autonomy, "timezone", "") or "").strip()
+        or "Asia/Shanghai"
+    )
+    tz = writes._parse_and_validate_timezone(args.get("timezone"), default_tz=default_tz)
+
+    clean_cron: str | None = None
+    frozen_once_iso: str | None = None
+    raw_cron = args.get("cron_expression")
+    raw_next_run = args.get("next_run_at")
+    if clean_trigger == "cron":
+        if raw_next_run is not None:
+            return None
+        clean_cron = writes._validate_cron_expression(raw_cron)
+        AutomationScheduler.calculate_first_run(clean_cron, tz)
+    else:
+        if raw_cron is not None or raw_next_run is None:
+            return None
+        resolved_utc = writes._parse_once_run_at(raw_next_run, tz, require_future=True)
+        frozen_once_iso = resolved_utc.astimezone(ZoneInfo(tz)).isoformat()
+
+    raw_model = args.get("llm_model")
+    clean_model = writes._normalize_optional_model(raw_model)
+    raw_effort = args.get("reasoning_effort")
+    effort_set = raw_effort is not None
+    clean_effort = writes._normalize_optional_effort(raw_effort)
+
+    classified: tuple[str, dict[str, Any]] | None = None
+    if clean_model is not None:
+        classified = await _preflight_validate_company_model(clean_model)
+    _, final_effort = await lifecycle._reconcile_reasoning_effort(
+        COMPANY_SYSTEM_USER_ID,
+        target_model=clean_model,
+        effort_set=effort_set,
+        raw_effort=clean_effort,
+        stored_effort=None,
+        is_create=True,
+        model_pref={},
+        classified=classified,
+        model_changed=bool(clean_model),
+    )
+
+    raw_notify_enabled = args.get("notify_enabled")
+    if raw_notify_enabled is None:
+        clean_notify_enabled = True
+    elif isinstance(raw_notify_enabled, bool):
+        clean_notify_enabled = raw_notify_enabled
+    else:
+        return None
+
+    clean_routes = writes.normalize_company_notify_routes(args.get("notify_routes"))
+
+    raw_wl_owner = args.get("watchlist_owner_user_id")
+    clean_watchlist_owner = (
+        str(raw_wl_owner).strip() if raw_wl_owner is not None else ""
+    ) or None
+    if clean_watchlist_owner is not None:
+        resolution = await validate_watchlist_owner_candidate(clean_watchlist_owner)
+        if not resolution.is_valid:
+            return None
+
+    raw_workspace_id = args.get("workspace_id")
+    explicit_ws_id: str | None = None
+    explicit_ws_name: str | None = None
+    planned_workspace_name: str | None = None
+    if raw_workspace_id is not None and str(raw_workspace_id).strip():
+        ws_row = await _load_explicit_company_workspace(str(raw_workspace_id))
+        if ws_row is None:
+            return None
+        explicit_ws_id = str(ws_row["workspace_id"])
+        explicit_ws_name = str(ws_row.get("name") or explicit_ws_id)
+    else:
+        planned_workspace_name = await writes.plan_company_workspace_name(clean_name)
+
+    planned_automation_id = str(uuid4())
+    frozen_plan: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "caller_user_id": caller_user_id,
+        "action": "create",
+        "automation_id": planned_automation_id,
+        "expected_config_version": None,
+        "name": clean_name,
+        "description": clean_description,
+        "instruction": clean_instruction,
+        "trigger_type": clean_trigger,
+        "cron_expression": clean_cron,
+        "next_run_at": frozen_once_iso,
+        "timezone": tz,
+        "llm_model": clean_model,
+        "reasoning_effort": final_effort,
+        "notify_enabled": clean_notify_enabled,
+        "notify_routes": clean_routes,
+        "watchlist_owner_user_id": clean_watchlist_owner,
+        "workspace_id": explicit_ws_id,
+        "planned_workspace_name": planned_workspace_name,
+    }
+    confirm_token = compute_company_task_confirm_token(frozen_plan)
+
+    uses_owner_watchlist = automation_uses_owner_watchlist(
+        {
+            "scope": "company",
+            "user_id": COMPANY_SYSTEM_USER_ID,
+            "instruction": clean_instruction,
+            "metadata": {},
+        }
+    )
+    schedule_display = (
+        f"Cron: {clean_cron}（{tz}）"
+        if clean_trigger == "cron"
+        else f"单次运行: {frozen_once_iso}（{tz}）"
+    )
+    workspace_display = (
+        explicit_ws_name
+        if explicit_ws_name is not None
+        else f"{planned_workspace_name}（新建公司专属工作区）"
+    )
+
+    card_args: dict[str, Any] = {
+        "任务名称": clean_name,
+    }
+    if clean_description is not None:
+        card_args["任务说明"] = clean_description
+    card_args["执行工作区"] = workspace_display
+    card_args["调度规则"] = schedule_display
+    card_args["模型"] = clean_model or "系统默认"
+    card_args["推理强度"] = final_effort or "默认"
+    card_args["推送开关"] = "开启" if clean_notify_enabled else "关闭"
+    card_args["推送目标"] = _format_routes_display(clean_routes)
+    if clean_watchlist_owner is not None:
+        card_args["观察名单负责人"] = clean_watchlist_owner
+    elif uses_owner_watchlist:
+        card_args["观察名单负责人"] = "未绑定（运行时将跳过个人观察名单）"
+    card_args["执行指令"] = clean_instruction
+
+    card_payload: dict[str, Any] = {
+        "name": _ACTION_TITLES["create"],
+        "action": "create",
+        "automation_id": planned_automation_id,
+        "automation_name": clean_name,
+        "planned_workspace_name": planned_workspace_name,
+        "args": card_args,
+        "description": f"确认新建公司公共任务「{clean_name}」。",
+        "tool_call_id": tool_call_id,
+        "confirm_token": confirm_token,
+    }
+    return {
+        "action_type": COMPANY_TASK_WRITE_ACTION_TYPE,
+        "tool_call_id": tool_call_id,
+        "requires_confirmation": True,
+        "no_op": False,
+        "consumed": False,
+        "confirm_token": confirm_token,
+        "frozen_plan": frozen_plan,
+        "card_payload": card_payload,
+    }
+
+
+async def _build_update_snapshot(
+    caller_user_id: str,
+    tool_call_id: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    clean_id = writes._parse_company_agent_uuid(args.get("automation_id"))
+    current = await company_data_db.get_company_agent_detail(clean_id)
+    if current is None:
+        return None
+    writes.assert_locked_company_agent(current)
+
+    stored_name = str(current.get("name") or clean_id)
+    expected_cv = int(current.get("config_version") or 1)
+    stored_trigger = str(current.get("trigger_type") or "cron").strip().lower()
+    stored_tz = str(current.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    stored_cron = str(current.get("cron_expression") or "").strip() or None
+    stored_meta = (
+        current.get("metadata") if isinstance(current.get("metadata"), Mapping) else {}
+    )
+    stored_once_raw = current.get("next_run_at") or stored_meta.get("once_schedule_at")
+    stored_model = current.get("llm_model")
+    stored_effort = current.get("reasoning_effort")
+    stored_notify_enabled = bool(current.get("notify_enabled"))
+    stored_notify_routes = (
+        [str(r) for r in current.get("notify_routes") or []]
+        if isinstance(current.get("notify_routes"), list)
+        else []
+    )
+    stored_watchlist_owner = extract_watchlist_owner_user_id(stored_meta)
+
+    if args.get("trigger_type") is not None:
+        req_trigger = str(args.get("trigger_type")).strip().lower()
+        if req_trigger != stored_trigger:
+            return None
+
+    provided_any_field = False
+    frozen_updates: dict[str, Any] = {}
+    diff_rows: dict[str, str] = {}
+
+    if args.get("name") is not None:
+        provided_any_field = True
+        new_name = str(args.get("name") or "").strip()
+        if not new_name or len(new_name) > 255:
+            return None
+        if new_name != stored_name:
+            frozen_updates["name"] = new_name
+            diff_rows[_UPDATE_FIELD_LABELS["name"]] = f"{stored_name} → {new_name}"
+
+    if args.get("description") is not None:
+        provided_any_field = True
+        raw_desc = args.get("description")
+        if not isinstance(raw_desc, str):
+            return None
+        new_desc = raw_desc.strip() or None
+        old_desc = (
+            str(current.get("description")).strip()
+            if isinstance(current.get("description"), str)
+            else None
+        ) or None
+        if new_desc != old_desc:
+            frozen_updates["description"] = new_desc
+            diff_rows[_UPDATE_FIELD_LABELS["description"]] = (
+                f"{old_desc or '无'} → {new_desc or '无'}"
+            )
+
+    if args.get("instruction") is not None:
+        provided_any_field = True
+        new_inst = str(args.get("instruction") or "").strip()
+        if not new_inst:
+            return None
+        old_inst = str(current.get("instruction") or "").strip()
+        if new_inst != old_inst:
+            frozen_updates["instruction"] = new_inst
+            diff_rows[_UPDATE_FIELD_LABELS["instruction"]] = f"{old_inst} → {new_inst}"
+
+    eff_tz = stored_tz
+    if args.get("timezone") is not None:
+        provided_any_field = True
+        raw_tz = str(args.get("timezone") or "").strip()
+        if not raw_tz:
+            return None
+        new_tz = writes._parse_and_validate_timezone(raw_tz, default_tz=raw_tz)
+        eff_tz = new_tz
+        if new_tz != stored_tz:
+            frozen_updates["timezone"] = new_tz
+            diff_rows[_UPDATE_FIELD_LABELS["timezone"]] = f"{stored_tz} → {new_tz}"
+
+    cron_provided = args.get("cron_expression") is not None
+    once_provided = args.get("next_run_at") is not None
+    if cron_provided or once_provided:
+        provided_any_field = True
+    if stored_trigger == "cron":
+        if once_provided:
+            return None
+        if cron_provided:
+            new_cron = writes._validate_cron_expression(args.get("cron_expression"))
+            AutomationScheduler.calculate_first_run(new_cron, eff_tz)
+            if new_cron != stored_cron:
+                frozen_updates["cron_expression"] = new_cron
+                diff_rows[_UPDATE_FIELD_LABELS["cron_expression"]] = (
+                    f"{stored_cron or '无'} → {new_cron}"
+                )
+        elif "timezone" in frozen_updates and stored_cron:
+            AutomationScheduler.calculate_first_run(stored_cron, eff_tz)
+    elif stored_trigger == "once":
+        if cron_provided:
+            return None
+        if once_provided:
+            resolved_once_utc = writes._parse_once_run_at(
+                args.get("next_run_at"), eff_tz, require_future=True
+            )
+            new_once_iso = resolved_once_utc.astimezone(ZoneInfo(eff_tz)).isoformat()
+            old_once_display = _format_once_iso(stored_once_raw, stored_tz)
+            old_once_utc = _parse_stored_once_utc(stored_once_raw, stored_tz)
+            once_changed = (
+                old_once_utc != resolved_once_utc
+                if old_once_utc is not None
+                else new_once_iso != old_once_display
+            )
+            if once_changed:
+                frozen_updates["next_run_at"] = new_once_iso
+                diff_rows[_UPDATE_FIELD_LABELS["next_run_at"]] = (
+                    f"{old_once_display} → {new_once_iso}"
+                )
+    else:
+        if cron_provided or once_provided:
+            return None
+
+    model_provided = args.get("llm_model") is not None
+    effort_provided = args.get("reasoning_effort") is not None
+    if model_provided or effort_provided:
+        provided_any_field = True
+    new_model = (
+        writes._normalize_optional_model(args.get("llm_model"))
+        if model_provided
+        else stored_model
+    )
+    new_effort_input = (
+        writes._normalize_optional_effort(args.get("reasoning_effort"))
+        if effort_provided
+        else None
+    )
+    model_changed = model_provided and (new_model != stored_model)
+    classified: tuple[str, dict[str, Any]] | None = None
+    if model_provided and new_model is not None:
+        classified = await _preflight_validate_company_model(new_model)
+    if model_changed:
+        frozen_updates["llm_model"] = new_model
+        diff_rows[_UPDATE_FIELD_LABELS["llm_model"]] = (
+            f"{stored_model or '系统默认'} → {new_model or '系统默认'}"
+        )
+    if model_changed or effort_provided or stored_effort is not None:
+        should_write_effort, normalized_effort = (
+            await lifecycle._reconcile_reasoning_effort(
+                COMPANY_SYSTEM_USER_ID,
+                target_model=new_model,
+                effort_set=effort_provided,
+                raw_effort=new_effort_input if effort_provided else None,
+                stored_effort=stored_effort,
+                is_create=False,
+                model_pref={},
+                classified=classified,
+                model_changed=model_changed,
+            )
+        )
+        if should_write_effort and normalized_effort != stored_effort:
+            frozen_updates["reasoning_effort"] = normalized_effort
+            old_effort_label = stored_effort or "默认"
+            new_effort_label = (
+                normalized_effort if normalized_effort is not None else "清空"
+            )
+            diff_rows[_UPDATE_FIELD_LABELS["reasoning_effort"]] = (
+                f"{old_effort_label} → {new_effort_label}"
+            )
+
+    if args.get("notify_enabled") is not None:
+        provided_any_field = True
+        raw_ne = args.get("notify_enabled")
+        if not isinstance(raw_ne, bool):
+            return None
+        if raw_ne != stored_notify_enabled:
+            frozen_updates["notify_enabled"] = raw_ne
+            diff_rows[_UPDATE_FIELD_LABELS["notify_enabled"]] = (
+                f"{'开启' if stored_notify_enabled else '关闭'} → {'开启' if raw_ne else '关闭'}"
+            )
+
+    if args.get("notify_routes") is not None:
+        provided_any_field = True
+        new_routes = writes.normalize_company_notify_routes(args.get("notify_routes"))
+        if new_routes != stored_notify_routes:
+            frozen_updates["notify_routes"] = new_routes
+            diff_rows[_UPDATE_FIELD_LABELS["notify_routes"]] = (
+                f"{_format_routes_display(stored_notify_routes)} → {_format_routes_display(new_routes)}"
+            )
+
+    if args.get("watchlist_owner_user_id") is not None:
+        provided_any_field = True
+        new_owner = str(args.get("watchlist_owner_user_id") or "").strip() or None
+        if new_owner is not None:
+            resolution = await validate_watchlist_owner_candidate(new_owner)
+            if not resolution.is_valid:
+                return None
+        if new_owner != stored_watchlist_owner:
+            frozen_updates["watchlist_owner_user_id"] = new_owner
+            diff_rows[_UPDATE_FIELD_LABELS["watchlist_owner_user_id"]] = (
+                f"{stored_watchlist_owner or '未绑定'} → {new_owner or '未绑定'}"
+            )
+
+    if not provided_any_field:
+        return None
+
+    if not frozen_updates or not diff_rows:
+        return {
+            "action_type": COMPANY_TASK_WRITE_ACTION_TYPE,
+            "tool_call_id": tool_call_id,
+            "action": "update",
+            "automation_id": clean_id,
+            "automation_name": stored_name,
+            "config_version": expected_cv,
+            "no_op": True,
+            "status": "already_at_target_state",
+            "requires_confirmation": False,
+            "message": f"公司公共任务「{stored_name}」已是目标状态，无需修改（当前版本 v{expected_cv}）。",
+            "confirm_token": None,
+            "frozen_plan": None,
+            "card_payload": None,
+        }
+
+    frozen_plan: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "caller_user_id": caller_user_id,
+        "action": "update",
+        "automation_id": clean_id,
+        "expected_config_version": expected_cv,
+        "updates": frozen_updates,
+        "planned_workspace_name": None,
+    }
+    confirm_token = compute_company_task_confirm_token(frozen_plan)
+
+    card_args: dict[str, Any] = {
+        "任务名称": stored_name,
+        "基准版本": f"v{expected_cv}",
+        **diff_rows,
+    }
+    card_payload: dict[str, Any] = {
+        "name": _ACTION_TITLES["update"],
+        "action": "update",
+        "automation_id": clean_id,
+        "automation_name": stored_name,
+        "expected_config_version": expected_cv,
+        "args": card_args,
+        "description": f"确认修改公司公共任务「{stored_name}」（基准版本 v{expected_cv}）。",
+        "tool_call_id": tool_call_id,
+        "confirm_token": confirm_token,
+    }
+    return {
+        "action_type": COMPANY_TASK_WRITE_ACTION_TYPE,
+        "tool_call_id": tool_call_id,
+        "requires_confirmation": True,
+        "no_op": False,
+        "consumed": False,
+        "confirm_token": confirm_token,
+        "frozen_plan": frozen_plan,
+        "card_payload": card_payload,
+    }
+
+
+async def _build_state_change_snapshot(
+    action: str,
+    caller_user_id: str,
+    tool_call_id: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    clean_id = writes._parse_company_agent_uuid(args.get("automation_id"))
+    current = await company_data_db.get_company_agent_detail(clean_id)
+    if current is None:
+        return None
+    writes.assert_locked_company_agent(current)
+
+    if action == "pause":
+        lifecycle.pause_update_fields(current)
+    elif action == "resume":
+        lifecycle.resume_update_fields(current)
+
+    stored_name = str(current.get("name") or clean_id)
+    expected_cv = int(current.get("config_version") or 1)
+    frozen_plan: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "caller_user_id": caller_user_id,
+        "action": action,
+        "automation_id": clean_id,
+        "expected_config_version": expected_cv,
+        "planned_workspace_name": None,
+    }
+    confirm_token = compute_company_task_confirm_token(frozen_plan)
+
+    card_args: dict[str, Any] = {
+        "任务名称": stored_name,
+        "当前调度": _format_current_schedule(current),
+        "推送概览": _format_notify_overview(current),
+        "基准版本": f"v{expected_cv}",
+    }
+    verb = _ACTION_VERBS[action]
+    card_payload: dict[str, Any] = {
+        "name": _ACTION_TITLES[action],
+        "action": action,
+        "automation_id": clean_id,
+        "automation_name": stored_name,
+        "expected_config_version": expected_cv,
+        "args": card_args,
+        "description": f"确认{verb}公司公共任务「{stored_name}」（基准版本 v{expected_cv}）。",
+        "tool_call_id": tool_call_id,
+        "confirm_token": confirm_token,
+    }
+    return {
+        "action_type": COMPANY_TASK_WRITE_ACTION_TYPE,
+        "tool_call_id": tool_call_id,
+        "requires_confirmation": True,
+        "no_op": False,
+        "consumed": False,
+        "confirm_token": confirm_token,
+        "frozen_plan": frozen_plan,
+        "card_payload": card_payload,
+    }
+
+
+async def build_company_task_confirmation_snapshot(
+    user_id: str,
+    call: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Preflight and freeze a confirmation snapshot for ``dalton_company_tasks`` writes.
+
+    Returns ``None`` (suppressing confirmation card creation so the tool returns a
+    structured error ``ToolMessage``) when:
+    - auth mode is passwordless ``oss``;
+    - the current turn is an unattended automation turn;
+    - the caller is not an ``admin``;
+    - parameters or target state fail validation.
+    """
+    from src.dalton.access_tiers import get_user_tier
+
+    args = call.get("args")
+    if not isinstance(args, Mapping):
+        return None
+    action = str(args.get("action") or "").strip().lower()
+    if action not in COMPANY_TASK_WRITE_ACTIONS:
+        return None
+    tool_call_id = str(call.get("id") or "").strip()
+    if not tool_call_id:
+        return None
+    caller_uid = str(user_id or "").strip()
+    if not caller_uid or is_company_system_user(caller_uid):
+        return None
+
+    if get_dalton_auth_mode() == "oss":
+        return None
+
+    run_cfg = _current_langgraph_config(config)
+    if is_unattended_automation_turn(run_cfg):
+        return None
+
+    try:
+        tier = await get_user_tier(caller_uid)
+    except Exception as exc:
+        logger.warning(
+            "company_task_snapshot_tier_lookup_failed exc_type=%s",
+            type(exc).__name__,
+        )
+        return None
+    if tier != "admin":
+        return None
+
+    try:
+        if action == "create":
+            return await _build_create_snapshot(caller_uid, tool_call_id, args)
+        if action == "update":
+            return await _build_update_snapshot(caller_uid, tool_call_id, args)
+        return await _build_state_change_snapshot(action, caller_uid, tool_call_id, args)
+    except (HTTPException, lifecycle.AutomationRefusal, ValueError):
+        return None
+    except Exception as exc:
+        logger.warning(
+            "company_task_snapshot_precheck_failed action=%s exc_type=%s",
+            action,
+            type(exc).__name__,
+        )
+        return None
+
+
+def verify_company_task_interrupt_resume(
+    action_req: Mapping[str, Any],
+    answer: Any,
+    *,
+    snapshot: Mapping[str, Any] | None,
+    principal: Any,
+    raw_request: Any,
+) -> bool:
+    """Verify a ``dalton_company_task_write`` approval resume in ``checkpoint_handler``.
+
+    Returns:
+        ``True`` when the verifiable web login session, checkpoint snapshot, and
+        ``decisions[0].confirm_token`` all match; keep the original approval answer.
+        ``False`` when the checkpoint snapshot is missing or disagrees with
+        ``action_req`` (caller rewrites the answer to ``scope_changed=True`` so
+        stale cards settle cleanly instead of stranding the interrupt).
+
+    Raises:
+        HTTPException(403, web_session_required): non-verifiable web session or passwordless OSS.
+        HTTPException(403, oss_auth_mode_unsupported): ``DALTON_AUTH_MODE == "oss"``.
+        HTTPException(403, confirm_token_mismatch): missing/mismatched/tampered ``confirm_token``.
+    """
+    ok_session, reason = check_verifiable_web_login_session(principal, raw_request)
+    if not ok_session:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "web_session_required",
+                "message": reason or "仅允许可验证的网页登录会话批准公司公共任务写操作。",
+            },
+        )
+    if get_dalton_auth_mode() == "oss":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "oss_auth_mode_unsupported",
+                "message": "无密码 OSS 模式不支持通过研究总监创建或修改公司公共任务",
+            },
+        )
+
+    if isinstance(snapshot, Mapping) and snapshot.get("consumed") is True:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
+        )
+
+    req_call_id = str(action_req.get("tool_call_id") or "").strip()
+    raw_req_token = action_req.get("confirm_token")
+    req_token = (
+        _strip_ascii_whitespace(raw_req_token)
+        if isinstance(raw_req_token, str)
+        else ""
+    )
+    if not isinstance(snapshot, Mapping) or not req_call_id or not req_token:
+        return False
+    snap_call_id = str(snapshot.get("tool_call_id") or "").strip()
+    raw_snap_token = snapshot.get("confirm_token")
+    snap_token = (
+        _strip_ascii_whitespace(raw_snap_token)
+        if isinstance(raw_snap_token, str)
+        else ""
+    )
+    frozen_plan = snapshot.get("frozen_plan")
+    if (
+        not snap_call_id
+        or not snap_token
+        or not isinstance(frozen_plan, Mapping)
+        or snap_call_id != req_call_id
+        or not _tokens_equal(snap_token, req_token)
+    ):
+        return False
+
+    caller_user_id = str(getattr(principal, "user_id", "") or "").strip()
+    returned_token = extract_decision_confirm_token(answer)
+    recomputed = compute_company_task_confirm_token(frozen_plan)
+    plan_caller = str(frozen_plan.get("caller_user_id") or "").strip()
+    plan_call_id = str(frozen_plan.get("tool_call_id") or "").strip()
+
+    if (
+        not caller_user_id
+        or not returned_token
+        or plan_caller != caller_user_id
+        or plan_call_id != snap_call_id
+        or not _tokens_equal(returned_token, snap_token)
+        or not _tokens_equal(snap_token, recomputed)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "confirm_token_mismatch",
+                "message": "确认凭据无效或与待确认的公司公共任务变更不一致，请重新确认。",
+            },
+        )
+    return True

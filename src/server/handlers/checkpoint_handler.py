@@ -319,6 +319,8 @@ WEB_CONFIRM_ACTION_TYPES: frozenset[str] = frozenset(
         "dalton_calendar_delete_event",
         "dalton_mail_create_draft",
         "dalton_mail_send",
+        # DALTON-HOOK(company-tasks-cos): company agent task writes via Chief of Staff require web-session confirmation
+        "dalton_company_task_write",
     }
 )
 
@@ -563,6 +565,8 @@ async def _verify_web_confirm_resume(
     channel_values = checkpoint_data.get("channel_values") or {}
     snapshots = channel_values.get("approval_snapshots")
     rewritten: dict[str, Any] | None = None
+    # DALTON-HOOK(company-tasks-cos): track company task snapshots to mark consumed after full verification succeeds
+    consumed_company_snaps: list[tuple[str, dict[str, Any], str]] = []
     for iid in answers:
         if iid not in guarded_by_id:
             continue
@@ -599,6 +603,24 @@ async def _verify_web_confirm_resume(
                 )
             continue
         if _is_reject_answer(answers[iid]):
+            # DALTON-HOOK(company-tasks-cos): refuse replay of an already-consumed company task card and mark consumed on first reject
+            if action_req.get("type") == "dalton_company_task_write":
+                tc_id = action_req.get("tool_call_id")
+                snap = (
+                    snapshots.get(tc_id)
+                    if isinstance(snapshots, dict) and isinstance(tc_id, str)
+                    else None
+                )
+                if isinstance(snap, dict):
+                    if snap.get("consumed") is True:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "scope_changed",
+                                "message": "情况已变化，请重新发起",
+                            },
+                        )
+                    consumed_company_snaps.append((tc_id, snap, iid))
             continue
         if action_req.get("type") == "dalton_report_delivery_set":
             # DALTON-HOOK(report-delivery): delegate AD5 session & confirm_token verification to src.dalton
@@ -613,6 +635,35 @@ async def _verify_web_confirm_resume(
                 raw_request=raw_request,
             )
             continue
+        if action_req.get("type") == "dalton_company_task_write":
+            # DALTON-HOOK(company-tasks-cos): verify web login session, frozen snapshot & decisions[0].confirm_token
+            from src.dalton.services.company_task_approval import (
+                verify_company_task_interrupt_resume,
+            )
+
+            tool_call_id = action_req.get("tool_call_id")
+            snap = (
+                snapshots.get(tool_call_id)
+                if isinstance(snapshots, dict) and isinstance(tool_call_id, str)
+                else None
+            )
+            ok = verify_company_task_interrupt_resume(
+                action_req,
+                answers[iid],
+                snapshot=snap,
+                principal=principal,
+                raw_request=raw_request,
+            )
+            if not ok:
+                if rewritten is None:
+                    rewritten = dict(answers)
+                rewritten[iid] = HITLResponse(
+                    decisions=[HITLDecision(type="approve")],
+                    scope_changed=True,
+                )
+            elif isinstance(snap, dict) and isinstance(tool_call_id, str):
+                consumed_company_snaps.append((tool_call_id, snap, iid))
+            continue
         tool_call_id = action_req.get("tool_call_id")
         snap = (
             snapshots.get(tool_call_id)
@@ -625,6 +676,16 @@ async def _verify_web_confirm_resume(
             rewritten[iid] = HITLResponse(
                 decisions=[HITLDecision(type="approve")],
                 scope_changed=True,
+            )
+    # DALTON-HOOK(company-tasks-cos): stamp verified company task snapshots as consumed on first successful resume
+    if consumed_company_snaps and isinstance(snapshots, dict):
+        from src.dalton.services.company_task_approval import (
+            mark_company_task_snapshot_consumed,
+        )
+
+        for tc_id, snap, consumed_iid in consumed_company_snaps:
+            snapshots[tc_id] = mark_company_task_snapshot_consumed(
+                snap, interrupt_id=consumed_iid
             )
     return rewritten
 # --- DALTON-HOOK(cos-settings-tools): end ---
@@ -676,47 +737,72 @@ async def settle_resume_request(
     # --- DALTON-HOOK(cos-settings-tools): begin ---
     # DALTON-HOOK(cos-verbatim-forward): reuse newest checkpoint read here to carry approval-bound ptc_agent payloads into ptc_run
     approved_dispatch_payloads: dict[str, dict[str, Any]] | None = None
-    if request.hitl_response and newest is not None:
-        from src.dalton.cos_verbatim import extract_approved_dispatch_payloads_from_checkpoint
-
-        pending_records = interrupt_records(getattr(newest, "pending_writes", None))
-        pending_by_id = {
-            str(rec["id"]): rec
-            for rec in pending_records
-            if rec.get("id") is not None
-        }
-        guarded_by_id = {
-            iid: rec
-            for iid, rec in pending_by_id.items()
-            if _is_web_confirm_interrupt(rec)
-        }
-        rewritten_hitl = None
-        if guarded_by_id and (
-            any(iid in guarded_by_id for iid in request.hitl_response)
-            or not set(request.hitl_response).issubset(set(pending_by_id))
-        ):
-            rewritten_hitl = await _verify_web_confirm_resume(
-                thread_id=thread_id,
-                request=request,
-                newest=newest,
-                pending_by_id=pending_by_id,
-                guarded_by_id=guarded_by_id,
-                principal=principal,
-                raw_request=raw_request,
-                thread_meta=thread_meta,
-            )
-        approved_dispatch_payloads = extract_approved_dispatch_payloads_from_checkpoint(
-            newest,
-            hitl_response=rewritten_hitl if rewritten_hitl is not None else request.hitl_response,
+    if request.hitl_response:
+        # DALTON-HOOK(company-tasks-cos): always verify company task resumes even when no guarded interrupt is pending
+        from src.dalton.services.company_task_approval import (
+            is_company_task_resume_request,
         )
-        if rewritten_hitl is not None:
-            return request.model_copy(
-                update={
-                    "resume_run_horizon": branch.run_horizon,
-                    "hitl_response": rewritten_hitl,
-                    "approved_dispatch_payloads": approved_dispatch_payloads,
-                }
+
+        is_company_task_resume = is_company_task_resume_request(
+            request.hitl_response, newest
+        )
+        if newest is not None or is_company_task_resume:
+            from src.dalton.cos_verbatim import (
+                extract_approved_dispatch_payloads_from_checkpoint,
             )
+
+            pending_records = (
+                interrupt_records(getattr(newest, "pending_writes", None))
+                if newest is not None
+                else []
+            )
+            pending_by_id = {
+                str(rec["id"]): rec
+                for rec in pending_records
+                if rec.get("id") is not None
+            }
+            guarded_by_id = {
+                iid: rec
+                for iid, rec in pending_by_id.items()
+                if _is_web_confirm_interrupt(rec)
+            }
+            rewritten_hitl = None
+            if (
+                guarded_by_id
+                and (
+                    any(iid in guarded_by_id for iid in request.hitl_response)
+                    or not set(request.hitl_response).issubset(set(pending_by_id))
+                )
+            ) or is_company_task_resume:
+                rewritten_hitl = await _verify_web_confirm_resume(
+                    thread_id=thread_id,
+                    request=request,
+                    newest=newest,
+                    pending_by_id=pending_by_id,
+                    guarded_by_id=guarded_by_id,
+                    principal=principal,
+                    raw_request=raw_request,
+                    thread_meta=thread_meta,
+                )
+            if newest is not None:
+                approved_dispatch_payloads = (
+                    extract_approved_dispatch_payloads_from_checkpoint(
+                        newest,
+                        hitl_response=(
+                            rewritten_hitl
+                            if rewritten_hitl is not None
+                            else request.hitl_response
+                        ),
+                    )
+                )
+            if rewritten_hitl is not None:
+                return request.model_copy(
+                    update={
+                        "resume_run_horizon": branch.run_horizon,
+                        "hitl_response": rewritten_hitl,
+                        "approved_dispatch_payloads": approved_dispatch_payloads,
+                    }
+                )
     # --- DALTON-HOOK(cos-settings-tools): end ---
     return request.model_copy(
         update={
