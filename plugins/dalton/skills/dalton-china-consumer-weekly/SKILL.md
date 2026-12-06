@@ -1,6 +1,6 @@
 ---
 name: dalton-china-consumer-weekly
-description: "无人值守的中国消费周报：按超额中位数与证据门槛采集事实并成稿，并用 automation_report 提交纯文本。"
+description: "无人值守的中国消费周报：按超额中位数与证据门槛采集事实并成稿，并用 automation_report 提交卡片。"
 ---
 
 # 中国消费周报
@@ -11,7 +11,7 @@ description: "无人值守的中国消费周报：按超额中位数与证据门
 
 状态目录是 `state/china-consumer-db/`，下面有 `prices/`、`snapshots/`、`notes.jsonl`、`commodities/`、`collection-runs/`。归档是 `research-outputs/china-consumer-weekly/YYYY-MM-DD.md`。`YYYY-MM-DD` 用当周周五（Asia/Hong_Kong），公式是运行日减去 `(weekday - 4) % 7`。周日跑、文件名用周五。导入历史状态只由主助手执行一次，本轮不要运行导入脚本。
 
-两种模式由自动化指令写明。采集只入库，不成稿、不提交、不写快照。成稿提交卡片全文，确认发送后再归档，然后写快照。
+两种模式由自动化指令写明。采集只入库，不成稿、不提交、不写快照。成稿渲染并提交飞书卡片，确认发送后再归档全文，然后写快照。
 
 正文先给判断。报告正文不用这些防御性否定：不代表、并非、而不是、不能、不构成、不应。栏目和证据等级字段保持原样。
 
@@ -141,45 +141,50 @@ python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekl
 <!-- DALTON_CAP:batch4_connectors -->成稿补扫周日 08:00 采集之后的公告：`dalton_cnhk.filings(ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
 <!-- DALTON_CAP_ELSE -->成稿补扫周日 08:00 采集之后的公告：`finance(route="cn-hk", operation="filings", ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
 <!-- /DALTON_CAP -->
-卡片按 `templates/weekly-card.md` 写到 `temp/china-consumer-weekly/<friday>-card.md`。全文按 `templates/weekly-report.md` 写到 `temp/china-consumer-weekly/<friday>.md`。卡片最后一节是待验证。不用 Markdown 表格，正文不出现 `$`。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
+卡片按 `templates/weekly-card.md` 写到 `temp/china-consumer-weekly/<friday>-card.md`。第一节固定为「本周要点」（三条以内，带关键数字与方向；无变化写「本周无结构性变化」），第二节固定为「口径说明」（一行行情窗口、信源窗口与口径）。主读数（细分指数、对比上期、上游成本及变化归因的一句话读数）保持展开；明细栏目（技术面、变化归因明细、观察项、专家与纪要、待验证）在标题末尾加 `（折叠）` 收起，最后一节固定为「待验证（折叠）」。全文按 `templates/weekly-report.md` 写到 `temp/china-consumer-weekly/<friday>.md`。不用 Markdown 表格，正文不出现 `$`。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
 
 ```bash
 python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekly.py \
   --json validate --workspace-dir <workspace> \
-  --file temp/china-consumer-weekly/<friday>-card.md --profile card
+  --file temp/china-consumer-weekly/<friday>.md --profile report
 
 python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekly.py \
-  --json validate --workspace-dir <workspace> \
-  --file temp/china-consumer-weekly/<friday>.md --profile report
+  --json render-card --workspace-dir <workspace> --validate \
+  --file temp/china-consumer-weekly/<friday>-card.md \
+  --output temp/china-consumer-weekly/<friday>-card.json
 ```
 
-`vague_phrase`、`missing_section`、`dollar_sign`、`caliber_label` 清零才提交。`number_without_period` 是提醒。
+`vague_phrase`、`missing_section`、`dollar_sign`、`caliber_label` 清零才渲染与提交。`number_without_period` 是提醒。卡片修订后可直接重跑 `render-card --validate` 重新生成临时 JSON。
 
 ## 5. 提交
 
-提交物是卡片。在第一行标题之后插入一行 `-# 行情窗口 MM-DD 至 MM-DD ｜ 信源窗口 MM-DD 至 MM-DD ｜ 中位数口径，已剔除市场 beta`，其余不动，然后把这份卡片放进 `text`。`report_run_id` 用 `china-consumer-weekly-<friday>`。
+提交物是 `render-card` 输出的 `cards` 列表（已写入 `temp/china-consumer-weekly/<friday>-card.json`；无论单张还是多张，均直接传入 `cards=CARDS`）。`report_run_id` 用 `china-consumer-weekly-<friday>`。
 
 ```python
-automation_report(action="submit", report_run_id=RUN_ID, material="yes", text=CARD_MARKDOWN)
-automation_report(action="status", report_run_id=RUN_ID)
+import json
+
+result = json.loads(automation_report(action="submit", report_run_id=RUN_ID, material="yes", cards=CARDS))
+if result.get("code") not in ("content_conflict", "not_automation_run"):
+    status = automation_report(action="status", report_run_id=RUN_ID)
+# 两种 code 时到此为止：不查 status、不归档、不写快照
 ```
 
-只有返回的 `report_run_id` 一致、`content_kind` 为 `text`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，才归档全文，再写快照。两条命令用同一组确认参数。未确认时两条都不写。
+只有返回的 `report_run_id` 一致、`content_kind` 为 `cards`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，才归档全文，再写快照。两条命令用同一组确认参数。未确认时两条都跳过。
 
 ```bash
 python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekly.py \
   --json archive --workspace-dir <workspace> \
   --file temp/china-consumer-weekly/<friday>.md --as-of <friday> \
-  --content-kind text --delivery-confirmed --status sent
+  --content-kind cards --delivery-confirmed --status sent
 
 python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekly.py \
   --json snapshot --workspace-dir <workspace> --as-of <friday> --write \
-  --content-kind text --delivery-confirmed --status sent
+  --content-kind cards --delivery-confirmed --status sent
 ```
 
-同一 `report_run_id` 已有不同正文时返回 `content_conflict`，不改正文，也不换第二个标识。`not_automation_run` 时停止，不归档。确认发送后，最终回复只写 `NO_REPLY`。
+`submit` 返回 `content_conflict`（同一 `report_run_id` 已有不同卡片）或 `not_automation_run`（非自动化运行）时立即停止，不查 `status`、不归档、不写快照，保留原卡片与原标识。确认发送后，最终回复只写 `NO_REPLY`。
 
-正文还没保存时，省略 `text`，提交一行说明哪一步、什么错：
+卡片还没保存时，省略 `cards`，提交一行说明哪一步、什么错：
 
 ```python
 automation_report(
@@ -190,4 +195,4 @@ automation_report(
 )
 ```
 
-正文已经保存、投递确定失败时，不再提交 `failure_text`。同一 `report_run_id` 会得到 `content_conflict`。失败通知由平台发给 profile 的 `failure_targets`：确定失败才发，只发一次，已经发送的条目不触发。
+卡片已经保存、投递确定失败时，跳过 `failure_text` 提交（同一 `report_run_id` 会返回 `content_conflict`）。失败通知由平台按告警目标发送：报告配置（`report_profile`）显式设置 `failure_targets` 时以它为准，省略时读取全局运维告警目标，均未配置时回退到主管理员私信。告警仅在确定失败时发一次，已经发送的条目跳过。

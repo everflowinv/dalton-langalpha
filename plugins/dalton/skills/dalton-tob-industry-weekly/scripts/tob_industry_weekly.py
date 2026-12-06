@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""China and global ToB industry weekly: collect facts, then submit text."""
+"""China and global ToB industry weekly: collect facts, then submit cards."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ SNAP_REL = f"{STATE_REL}/snapshots"
 RUNS_REL = f"{STATE_REL}/collection-runs"
 SESSIONS_REL = f"{STATE_REL}/sessions.json"
 ARCHIVE_REL = "research-outputs/tob-industry-tracker"
+CARD_HEADER_TEMPLATE = "blue"
 MARKETS = ("A", "HK", "US")
 
 BANNED_PHRASES = [
@@ -189,7 +190,7 @@ def dir_names(relative_dir: str, suffix: str) -> list[str]:
 
 def delivery_ok(args) -> bool:
     return (
-        getattr(args, "content_kind", None) == "text"
+        getattr(args, "content_kind", None) == "cards"
         and bool(getattr(args, "delivery_confirmed", False))
         and getattr(args, "status", None) == "sent"
     )
@@ -200,7 +201,7 @@ def require_delivery(args, action: str) -> None:
         return
     fail(
         "未确认发送",
-        f"{action} 需要 --content-kind text --delivery-confirmed --status sent",
+        f"{action} 需要 --content-kind cards --delivery-confirmed --status sent",
         {"written": None},
     )
 
@@ -431,6 +432,11 @@ def cmd_self_test(args) -> None:
     except OSError as exc:
         add("db_writable", False, str(exc), "确认 state/ 在工作区内且可写")
     try:
+        _card_io().find_renderer()
+        add("card_renderer", True, "共享卡片构造器可用")
+    except (OSError, FileNotFoundError) as exc:
+        add("card_renderer", False, str(exc), "确认共享卡片构造器可用")
+    try:
         for item in _cninfo().offline_checks():
             add(item["check"], item["ok"], item.get("detail", ""), item.get("hint", ""))
     except Exception as exc:  # noqa: BLE001  # 自检要把筛公告的任意错误收成检查项
@@ -654,10 +660,7 @@ def cmd_notes(args) -> None:
     emit({"ok": True, "count": len(rows), "notes": rows})
 
 
-def cmd_validate(args) -> None:
-    path = rel_file(args.file)
-    if not path.is_file():
-        fail("报告文件不存在", f"确认路径：{args.file}")
+def _validate_file(path: Path, profile: str, file_arg: str) -> dict:
     text = path.read_text(encoding="utf-8")
     problems = []
     for phrase in BANNED_PHRASES:
@@ -667,9 +670,18 @@ def cmd_validate(args) -> None:
                 "detail": phrase,
                 "fix": "换成带口径的数字，或直接删掉",
             })
-    if args.profile == "card":
-        required = [["本周总览"], ["业绩"], ["管理层"], ["卖方"], ["下周"]]
+    if profile == "card":
+        if "本周财报淡季，无池内公司发业绩" in text:
+            required = [["本周要点"], ["下周"]]
+        else:
+            required = [["本周要点"], ["业绩"], ["管理层"], ["卖方"], ["下周"]]
         template = "templates/card.md"
+        if not re.search(r"^##[ \t]+口径说明[ \t]*$", text, re.MULTILINE):
+            problems.append({
+                "type": "missing_section",
+                "detail": "## 口径说明",
+                "fix": f"按 {template} 补齐「## 口径说明」节标题",
+            })
         if len(text) > CARD_MAX_CHARS:
             problems.append({
                 "type": "card_too_long",
@@ -736,16 +748,53 @@ def cmd_validate(args) -> None:
             "fix": "百分比要带时间窗或口径，或在本段小标题里写清窗口",
         })
     blocking = [item for item in problems if item["type"] != "number_without_period"]
-    emit({
+    return {
         "ok": not blocking,
-        "file": args.file,
+        "file": file_arg,
         "problem_count": len(problems),
         "problems": problems,
         "hint": (
             "number_without_period 是提醒项；vague_phrase / missing_section / "
             "feishu_latex_risk / caliber_label / card_too_long 必须清零才能提交"
         ),
-    })
+    }
+
+
+def _title_from(path: Path, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("# ") and not line.startswith("## "):
+            return line[2:].strip()
+    return ""
+
+
+def cmd_validate(args) -> None:
+    path = rel_file(args.file)
+    if not path.is_file():
+        fail("报告文件不存在", f"确认路径：{args.file}")
+    emit(_validate_file(path, args.profile, args.file))
+
+
+def cmd_render_card(args) -> None:
+    source = rel_file(args.file)
+    if not source.is_file():
+        fail("卡片文件不存在", f"确认路径：{args.file}")
+    if args.validate:
+        checked = _validate_file(source, "card", args.file)
+        if not checked.get("ok"):
+            emit(checked)
+            raise CliExit(1)
+    result = _card_io().render_markdown(
+        workspace=WORKSPACE,
+        markdown_rel=args.file,
+        output_rel=args.output,
+        title=_title_from(source, args.title),
+        header_template=args.header_template or CARD_HEADER_TEMPLATE,
+    )
+    emit(result)
+    if not result.get("ok"):
+        raise CliExit(1)
 
 
 def _collection_run_rel(friday: str) -> str:
@@ -934,6 +983,14 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--file", required=True)
     validate.add_argument("--profile", choices=["card", "report"], default="report")
     validate.set_defaults(func=cmd_validate)
+
+    render = sub.add_parser("render-card", parents=[shared])
+    render.add_argument("--file", required=True)
+    render.add_argument("--output", required=True)
+    render.add_argument("--title")
+    render.add_argument("--header-template", default=CARD_HEADER_TEMPLATE)
+    render.add_argument("--validate", action="store_true")
+    render.set_defaults(func=cmd_render_card)
 
     started = sub.add_parser("start-collection", parents=[shared])
     started.add_argument("--as-of")
