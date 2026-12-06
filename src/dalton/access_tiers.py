@@ -221,6 +221,14 @@ def handle_user_roles_changed_message(payload: Any) -> None:
         invalidate_local_credential_cache()
     except Exception:
         pass
+    try:
+        from src.dalton.services.member_removal_state import (
+            handle_member_removal_changed_message,
+        )
+
+        handle_member_removal_changed_message(payload)
+    except Exception:
+        pass
 
 
 async def _refresh_lkg_after_broadcast() -> None:

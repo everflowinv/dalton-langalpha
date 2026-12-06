@@ -130,3 +130,32 @@ def _default_model_runs(monkeypatch):
     monkeypatch.setattr(
         "src.server.services.llm.config.require_runnable_default", AsyncMock(return_value=None)
     )
+
+
+# DALTON-HOOK(member-removal): stub dalton_member_removals active-phase lookup to None for pool-less server unit tests
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "real_member_removal_ledger: keep the real dalton_member_removals DB query (no empty-ledger autouse stub)",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _empty_dalton_member_removal_ledger(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import create_autospec
+
+    from src.dalton.database import member_removals as member_removals_db
+    from src.dalton.services import member_removal_state as removal_state
+
+    removal_state.reset_member_removal_cache_for_test()
+    if not request.node.get_closest_marker("real_member_removal_ledger"):
+        monkeypatch.setattr(
+            member_removals_db,
+            "get_active_removal_phase",
+            create_autospec(member_removals_db.get_active_removal_phase, return_value=None),
+        )
+    yield
+    removal_state.reset_member_removal_cache_for_test()

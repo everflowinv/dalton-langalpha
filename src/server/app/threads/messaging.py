@@ -1593,8 +1593,7 @@ async def reconnect_to_stream(
     latest run on the thread (matches the single-turn happy path).
     """
     watch = ThreadWatch.of(thread_id, x_user_id, await thread_access(thread_id, x_user_id))
-    from src.dalton.auth.dispatch import create_local_sse_session_watch  # DALTON-HOOK(standalone-core): recheck local session on established SSE stream
-    local_sse_watch = create_local_sse_session_watch(request, x_user_id)  # DALTON-HOOK(standalone-core): bind local session watch to reconnect stream
+    from src.dalton.auth.dispatch import wrap_local_sse_stream  # DALTON-HOOK(member-removal): broadcast-woken revocation wrapper for reconnect SSE
     from src.server.handlers.chat import reconnect_to_workflow_stream
     from src.server.handlers.chat.reconnect_admission import classify_reconnect
 
@@ -1620,8 +1619,6 @@ async def reconnect_to_stream(
                 # reconnect then meets the route's refusal.
                 if watch and not await watch.ok():
                     return
-                if local_sse_watch and not await local_sse_watch.ok():  # DALTON-HOOK(standalone-core): stop reconnect stream on local session revocation
-                    return
                 yield event
         except Exception as e:
             logger.error(f"[PTC_RECONNECT] Error: {e}", exc_info=True)
@@ -1630,7 +1627,10 @@ async def reconnect_to_stream(
     # DALTON-HOOK(storage-private-bucket-urls): rewrite reconnect run_end private media refs to AU1 controlled media URLs
     from src.dalton.share_media import wrap_owner_live_sse_media
     wrapped_reconnect, _reconnect_media_cookies = wrap_owner_live_sse_media(
-        stream_reconnection(), request, thread_id=thread_id, viewer_id=x_user_id
+        wrap_local_sse_stream(stream_reconnection(), request, x_user_id),  # DALTON-HOOK(member-removal): close idle reconnect stream immediately on removal broadcast
+        request,
+        thread_id=thread_id,
+        viewer_id=x_user_id,
     )
     resp = StreamingResponse(
         wrapped_reconnect,
@@ -1659,8 +1659,7 @@ async def watch_thread(thread_id: str, x_user_id: ReadUserId, request: Request =
     to prevent leaked connections from abandoned browser tabs.
     """
     access_watch = ThreadWatch.of(thread_id, x_user_id, await thread_access(thread_id, x_user_id))
-    from src.dalton.auth.dispatch import create_local_sse_session_watch  # DALTON-HOOK(standalone-core): recheck local session on established thread watch SSE
-    local_sse_watch = create_local_sse_session_watch(request, x_user_id)  # DALTON-HOOK(standalone-core): bind local session watch to thread watch
+    from src.dalton.auth.dispatch import wrap_local_sse_stream  # DALTON-HOOK(member-removal): broadcast-woken revocation wrapper for thread watch SSE
 
     from src.utils.cache.redis_cache import get_cache_client
     from src.server.services.report_back.handoff.core import watch_wakes
@@ -1678,15 +1677,17 @@ async def watch_thread(thread_id: str, x_user_id: ReadUserId, request: Request =
                 ):
                     yield "event: timeout\ndata: {}\n\n"
                     return
-                if local_sse_watch and not await local_sse_watch.ok(force=not frame.startswith(": ping")):  # DALTON-HOOK(standalone-core): stop watch stream on local session revocation
-                    yield "event: timeout\ndata: {}\n\n"
-                    return
                 yield frame
         finally:
             await gen.aclose()
 
     return StreamingResponse(
-        watch_generator(),
+        wrap_local_sse_stream(  # DALTON-HOOK(member-removal): close idle watch stream immediately on removal broadcast
+            watch_generator(),
+            request,
+            x_user_id,
+            timeout_frame="event: timeout\ndata: {}\n\n",
+        ),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

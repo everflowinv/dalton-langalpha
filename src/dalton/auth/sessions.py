@@ -48,6 +48,12 @@ from src.dalton.company_identity import (
     COMPANY_SYSTEM_EMAIL,
     reject_company_system_auth,
 )
+from src.dalton.services.member_removal_state import (
+    MEMBER_REMOVAL_FORBIDDEN_DETAIL,
+    invalidate_member_removal_cache,
+    publish_member_removal_changed,
+    require_member_access_not_revoked,
+)
 from src.dalton.settings import (
     get_dalton_trusted_proxies,
     get_dalton_trusted_proxy_hops,
@@ -450,7 +456,13 @@ async def verify_local_session_active(
                     SELECT s.session_id, s.user_id, s.revoked_at, s.expires_at,
                            s.password_changed_at,
                            c.password_changed_at AS current_password_changed_at,
-                           clock_timestamp() AS db_now
+                           clock_timestamp() AS db_now,
+                           EXISTS (
+                               SELECT 1
+                               FROM dalton_member_removals mr
+                               WHERE mr.target_user_id = s.user_id
+                                 AND mr.phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                           ) AS member_access_revoked
                     FROM dalton_local_sessions s
                     JOIN dalton_local_credentials c ON c.user_id = s.user_id
                     WHERE s.session_id = %s AND s.user_id = %s
@@ -472,6 +484,8 @@ async def verify_local_session_active(
 
     if row is None:
         raise HTTPException(status_code=401, detail="Session not found")
+    if row.get("member_access_revoked"):
+        raise HTTPException(status_code=403, detail=MEMBER_REMOVAL_FORBIDDEN_DETAIL)
     ts = _as_utc(now) if now is not None else (_as_utc(row.get("db_now")) or _utcnow())
     if row.get("revoked_at") is not None:
         raise HTTPException(status_code=401, detail="Session has been revoked")
@@ -645,6 +659,8 @@ async def authenticate_local_login(
                         detail="Credentials changed during login; please sign in again",
                     )
 
+                await require_member_access_not_revoked(user_id, conn=conn)
+
                 await cur.execute(
                     """
                     UPDATE dalton_local_credentials
@@ -747,6 +763,7 @@ async def refresh_local_session(
                     "SELECT pg_advisory_xact_lock(%s)",
                     (account_advisory_lock_key(user_id),),
                 )
+                await require_member_access_not_revoked(user_id, conn=conn)
                 ts = await _read_post_lock_clock(cur, override_now=now)
                 await cur.execute(
                     """
@@ -972,6 +989,7 @@ async def revoke_session_for_logout(
     exp_uid = str(expected_user_id or "").strip() or None
     exp_sid = str(expected_session_id or "").strip() or None
     token_hash = hash_refresh_token(token)
+    revoked_user_id: str | None = None
     async with get_db_connection() as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -1039,7 +1057,13 @@ async def revoke_session_for_logout(
                     (ts, reason, session_id, user_id),
                 )
                 updated = await cur.fetchone()
-                return "revoked" if updated is not None else "not_found"
+                if updated is None:
+                    return "not_found"
+                revoked_user_id = user_id
+
+    invalidate_member_removal_cache(revoked_user_id)
+    await publish_member_removal_changed(revoked_user_id)
+    return "revoked"
 
 
 async def revoke_session_by_refresh_token(

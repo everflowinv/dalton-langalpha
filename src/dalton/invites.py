@@ -9,7 +9,9 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -63,25 +65,79 @@ _STATUS_LABELS: dict[str, str] = {
 # Negative results are NEVER cached, so when a user redeems an invite on Worker A
 # and immediately logs in against Worker B, Worker B misses its positive cache and
 # queries Postgres directly, seeing the new member immediately.
+# A monotonic timestamp fence prevents an in-flight DB read started before an
+# invalidation from backfilling stale positive entries after the invalidation.
+_member_cache_lock = threading.RLock()
 _positive_member_cache: dict[str, float] = {}
+_member_cache_invalidated_at: float = 0.0
 
 
-def invalidate_team_members_cache() -> None:
-    """Clear the per-worker positive member email cache."""
-    _positive_member_cache.clear()
+def invalidate_team_members_cache(
+    *,
+    now: float | None = None,
+) -> None:
+    """Clear the per-worker positive member email cache and advance its monotonic fence."""
+    global _member_cache_invalidated_at
+    ts = time.monotonic() if now is None else float(now)
+    with _member_cache_lock:
+        _positive_member_cache.clear()
+        _member_cache_invalidated_at = max(_member_cache_invalidated_at, ts)
+
+
+def reset_team_members_cache_for_test() -> None:
+    """Reset the positive member email cache and monotonic fence (tests only)."""
+    global _member_cache_invalidated_at
+    with _member_cache_lock:
+        _positive_member_cache.clear()
+        _member_cache_invalidated_at = 0.0
+
+
+def _store_positive_member_emails(
+    emails: Iterable[str],
+    *,
+    read_started_at: float,
+    cache: dict[str, float] | None = None,
+    respect_fence: bool = True,
+) -> bool:
+    exp = read_started_at + MEMBER_CACHE_TTL_S
+    if cache is not None and cache is not _positive_member_cache:
+        for em in emails:
+            if em:
+                cache[em] = exp
+        return True
+    with _member_cache_lock:
+        if respect_fence and read_started_at <= _member_cache_invalidated_at:
+            return False
+        for em in emails:
+            if em:
+                _positive_member_cache[em] = exp
+        return True
 
 
 def record_team_member_cached(
     email: str,
     *,
     cache: dict[str, float] | None = None,
+    read_started_at: float | None = None,
 ) -> None:
     """Record a positive member email in the per-worker cache for `MEMBER_CACHE_TTL_S`."""
     normalized = str(email or "").strip().lower()
     if not normalized:
         return
-    target = _positive_member_cache if cache is None else cache
-    target[normalized] = time.monotonic() + MEMBER_CACHE_TTL_S
+    if read_started_at is not None:
+        _store_positive_member_emails(
+            (normalized,),
+            read_started_at=float(read_started_at),
+            cache=cache,
+            respect_fence=True,
+        )
+        return
+    _store_positive_member_emails(
+        (normalized,),
+        read_started_at=time.monotonic(),
+        cache=cache,
+        respect_fence=False,
+    )
 
 
 TEAM_ROSTER_UNAVAILABLE_DETAIL = "Team roster verification unavailable"
@@ -96,6 +152,7 @@ async def _fetch_db_member_emails_live(
 
     Raises HTTP 503 on database errors without populating cache.
     """
+    read_started_at = time.monotonic()
     try:
         emails = (
             await members_db.list_member_emails(conn=conn)
@@ -110,14 +167,17 @@ async def _fetch_db_member_emails_live(
             status_code=503, detail=TEAM_ROSTER_UNAVAILABLE_DETAIL
         ) from exc
 
-    target = _positive_member_cache if cache is None else cache
-    exp = time.monotonic() + MEMBER_CACHE_TTL_S
     normalized_set: set[str] = set()
     for raw in emails:
         cleaned = str(raw or "").strip().lower()
         if cleaned:
             normalized_set.add(cleaned)
-            target[cleaned] = exp
+    if normalized_set and (conn is None or cache is not None):
+        _store_positive_member_emails(
+            normalized_set,
+            read_started_at=read_started_at,
+            cache=cache,
+        )
     return normalized_set
 
 
@@ -131,6 +191,7 @@ async def _fetch_db_roster_emails_live(
     If any roster query fails, raises HTTP 503 without updating cache or classifying
     callers as non-members.
     """
+    read_started_at = time.monotonic()
     try:
         raw_role_emails = (
             await members_db.list_local_role_member_emails(conn=conn)
@@ -165,11 +226,12 @@ async def _fetch_db_roster_emails_live(
         cleaned = str(raw or "").strip().lower()
         if cleaned:
             combined.add(cleaned)
-    if combined and not is_dalton_local_auth_enabled():
-        target = _positive_member_cache if cache is None else cache
-        exp = time.monotonic() + MEMBER_CACHE_TTL_S
-        for em in combined:
-            target[em] = exp
+    if combined and not is_dalton_local_auth_enabled() and (conn is None or cache is not None):
+        _store_positive_member_emails(
+            combined,
+            read_started_at=read_started_at,
+            cache=cache,
+        )
     return combined
 
 
@@ -210,11 +272,19 @@ async def is_team_member(
     target_cache = _positive_member_cache if cache is None else cache
     now = time.monotonic()
     if not bypass_cache and conn is None:
-        expires_at = target_cache.get(normalized)
-        if expires_at is not None:
-            if now < expires_at:
-                return True
-            target_cache.pop(normalized, None)
+        if target_cache is _positive_member_cache:
+            with _member_cache_lock:
+                expires_at = _positive_member_cache.get(normalized)
+                if expires_at is not None:
+                    if now < expires_at:
+                        return True
+                    _positive_member_cache.pop(normalized, None)
+        else:
+            expires_at = target_cache.get(normalized)
+            if expires_at is not None:
+                if now < expires_at:
+                    return True
+                target_cache.pop(normalized, None)
 
     if uid:
         try:

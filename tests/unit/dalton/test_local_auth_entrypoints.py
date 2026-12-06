@@ -1004,10 +1004,12 @@ class TestConditionalLocalRouterRegistration:
         assert "first" in task_out
         assert "leaked_task" not in task_out
 
-        # 4. Supabase mode: wrap_local_sse_stream returns the exact original stream untouched
+        # 4. Supabase mode: the stream is still watched so a member removal closes it
+        # (docs/dalton/design/member-removal.md, connected streams).
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         raw_gen = _silent_chat_gen()
-        assert dispatch_mod.wrap_local_sse_stream(raw_gen, req, uid) is raw_gen
+        wrapped = dispatch_mod.wrap_local_sse_stream(raw_gen, req, uid)
+        assert wrapped is not None
         await raw_gen.aclose()
 
     @pytest.mark.asyncio
