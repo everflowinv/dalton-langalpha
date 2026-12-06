@@ -565,3 +565,97 @@ def test_round7_item12_remove_unrequested_ddog_alias() -> None:
     from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
 
     assert "DDOG" not in SUPPLEMENTAL_TICKER_ALIASES
+
+
+@pytest.mark.asyncio
+async def test_render_resolve_workspace_map_identifies_renamed_home_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_resolve_workspace_map detects Home via home_workspace helpers even when renamed."""
+    from contextlib import asynccontextmanager
+
+    from src.server.database.home_workspace import (
+        HOME_STAND_IN_KEY,
+        get_home_stand_in_id,
+        get_home_workspace_id,
+    )
+
+    user_id = "user-alice"
+    home_id = get_home_workspace_id(user_id)
+    stand_in_id = get_home_stand_in_id(user_id)
+    rows = [
+        {
+            "workspace_id": home_id,
+            "user_id": user_id,
+            "name": "我的研究主页",
+            "status": "running",
+            "config": {},
+        },
+        {
+            "workspace_id": stand_in_id,
+            "user_id": user_id,
+            "name": "Home",
+            "status": "running",
+            "config": {HOME_STAND_IN_KEY: True},
+        },
+        {
+            "workspace_id": "ws-nvda",
+            "user_id": user_id,
+            "name": "NVDA",
+            "status": "running",
+            "config": {},
+        },
+        {
+            "workspace_id": "ws-literal-home",
+            "user_id": user_id,
+            "name": "Home",
+            "status": "running",
+            "config": {},
+        },
+        {
+            # An earlier Home left unbound by an account merge sorts after the current one and a workspace named Home.
+            "workspace_id": "ws-former-home",
+            "user_id": user_id,
+            "name": "Home",
+            "status": "unbound",
+            "config": {},
+        },
+    ]
+
+    class _FakeCursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def execute(self, sql, params=None):
+            _ = (sql, params)
+
+        async def fetchall(self):
+            return list(rows)
+
+    class _FakeConn:
+        def cursor(self, **kwargs):
+            _ = kwargs
+            return _FakeCursor()
+
+    @asynccontextmanager
+    async def _fake_get_db_connection(conn=None):
+        _ = conn
+        yield _FakeConn()
+
+    monkeypatch.setattr(
+        render_mod,
+        "get_db_connection",
+        create_autospec(render_mod.get_db_connection, side_effect=_fake_get_db_connection),
+    )
+
+    ticker_map, resolved_home_id = await render_mod._resolve_workspace_map(
+        user_id=user_id
+    )
+
+    assert resolved_home_id == home_id
+    assert "我的研究主页" not in ticker_map
+    assert ticker_map["NVDA"] == "ws-nvda"
+    assert ticker_map["HOME"] == "ws-literal-home"

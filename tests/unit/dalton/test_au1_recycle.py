@@ -1107,3 +1107,131 @@ async def test_rollback_keeps_live_pinned_thread_with_matching_workspace_and_own
     assert "rollback_warning" not in result.model_dump()
     assert get_meta_mock.await_count == 1
     assert get_meta_mock.await_args.args == (_PIN_THREAD_ID,)
+
+
+@pytest.mark.asyncio
+async def test_recycle_soft_delete_and_restore_pass_locked_prefs_and_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """soft_delete_automation and restore_automation reuse the tx connection and locked pref_row."""
+    import src.dalton.notify.delivery_mutex as delivery_mutex
+    import src.dalton.settings as dalton_settings
+
+    db_conn = _Conn()
+    locked_prefs = {
+        "model_preference": {
+            "dalton_notify_overrides": {},
+            "dalton_notify_routes": {},
+        }
+    }
+
+    @asynccontextmanager
+    async def _same_db(conn=None):
+        _ = conn
+        yield db_conn
+
+    prepare_prefs_mock = create_autospec(
+        recycle._prepare_prefs,
+        return_value=locked_prefs,
+    )
+    finish_agent_mock = create_autospec(
+        recycle._finish_agent,
+        return_value=None,
+    )
+    append_history_mock = create_autospec(
+        recycle._append_agent_history,
+        return_value=([], 2),
+    )
+    resolve_once_mock = create_autospec(
+        recycle._resolve_effective_once_run_at,
+        return_value=None,
+    )
+    effective_mock = create_autospec(
+        recycle._effective_for_row,
+        return_value=("paused", None),
+    )
+    free_name_mock = create_autospec(
+        recycle._free_restored_name,
+        return_value="job.json",
+    )
+    lock_unfinished_mock = create_autospec(
+        recycle_db.lock_unfinished_executions,
+        return_value=[],
+    )
+    skip_unstarted_mock = create_autospec(
+        recycle_db.skip_unstarted_executions,
+        return_value=0,
+    )
+    update_recycle_mock = create_autospec(
+        recycle_db.update_automation_recycle,
+        return_value=True,
+    )
+    mutex_mock = create_autospec(
+        delivery_mutex.assert_no_automation_delivery_notify_conflict,
+        return_value=None,
+    )
+    units_disabled_mock = create_autospec(
+        dalton_settings.is_coverage_units_enabled,
+        return_value=False,
+    )
+
+    monkeypatch.setattr(recycle, "get_db_connection", _same_db)
+    monkeypatch.setattr(recycle, "_prepare_prefs", prepare_prefs_mock)
+    monkeypatch.setattr(recycle, "_finish_agent", finish_agent_mock)
+    monkeypatch.setattr(recycle, "_append_agent_history", append_history_mock)
+    monkeypatch.setattr(recycle, "_resolve_effective_once_run_at", resolve_once_mock)
+    monkeypatch.setattr(recycle, "_effective_for_row", effective_mock)
+    monkeypatch.setattr(recycle, "_free_restored_name", free_name_mock)
+    monkeypatch.setattr(recycle_db, "lock_unfinished_executions", lock_unfinished_mock)
+    monkeypatch.setattr(recycle_db, "skip_unstarted_executions", skip_unstarted_mock)
+    monkeypatch.setattr(recycle_db, "update_automation_recycle", update_recycle_mock)
+    monkeypatch.setattr(
+        delivery_mutex,
+        "assert_no_automation_delivery_notify_conflict",
+        mutex_mock,
+    )
+    monkeypatch.setattr(dalton_settings, "is_coverage_units_enabled", units_disabled_mock)
+
+    live_row = _row(deleted_at=None, config_version=1, active_version=1)
+    deleted_row = _row(
+        deleted_at=NOW,
+        config_version=2,
+        active_version=2,
+        pre_delete_desired_status="paused",
+        delivery_config={"methods": ["feishu"]},
+        file_name="job.json",
+    )
+    monkeypatch.setattr(
+        recycle_db,
+        "lock_automation_for_recycle",
+        create_autospec(
+            recycle_db.lock_automation_for_recycle,
+            side_effect=[live_row, deleted_row],
+        ),
+    )
+
+    await recycle.soft_delete_automation(
+        AUTO_ID,
+        actor_user_id=OWNER,
+        expected_config_version=1,
+        owner_user_id=OWNER,
+        company=False,
+        principal=_principal(OWNER),
+    )
+    assert finish_agent_mock.await_count == 1
+    assert finish_agent_mock.await_args.kwargs["conn"] is db_conn
+    assert finish_agent_mock.await_args.kwargs["pref_row"] is locked_prefs
+
+    await recycle.restore_automation(
+        AUTO_ID,
+        actor_user_id=OWNER,
+        expected_config_version=2,
+        owner_user_id=OWNER,
+        company=False,
+        principal=_principal(OWNER),
+    )
+    assert mutex_mock.await_count == 1
+    assert mutex_mock.await_args.kwargs["conn"] is db_conn
+    assert finish_agent_mock.await_count == 2
+    assert finish_agent_mock.await_args.kwargs["conn"] is db_conn
+    assert finish_agent_mock.await_args.kwargs["pref_row"] is locked_prefs
