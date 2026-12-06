@@ -342,7 +342,8 @@ async def _history_bytes(
 async def _seed_identity(pool: AsyncConnectionPool) -> Seed:
     entries = load_manifest_entries()
     keys = [entry.job_key for entry in entries]
-    assert len(keys) == 36
+    assert len(keys) == len(entries) >= 36
+    assert len(set(keys)) == len(keys)
     for required in (BBG, AH_AM, AH_PM, CN, JP, TSMC):
         assert required in keys
     comp_a = "11111111-1111-4111-8111-111111111111"
@@ -745,6 +746,7 @@ async def _configure_scripts(pool: AsyncConnectionPool) -> None:
 
 
 def _patch_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     access_tiers.reset_access_tier_caches_for_test()
     monkeypatch.setattr(
         access_tiers,
@@ -1155,7 +1157,13 @@ async def test_unified_read_api_real_db(
         computer_list = await _expect(
             await client.get("/api/v1/automations?limit=100"), 200
         )
-        assert _ids(computer_list) == [SAME_ID, CATCHUP_ID, ALPHA_ID]
+        assert _ids(computer_list) == [
+            EARNINGS_ID,
+            SAME_ID,
+            HEALTH_ID,
+            CATCHUP_ID,
+            ALPHA_ID,
+        ]
         computer_feed = await _expect(
             await client.get("/api/v1/automations/executions"), 200
         )

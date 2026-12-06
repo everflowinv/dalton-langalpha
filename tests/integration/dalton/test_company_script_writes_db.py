@@ -22,6 +22,7 @@ from psycopg_pool import AsyncConnectionPool
 import pytest
 import pytest_asyncio
 
+from src.dalton import access_tiers
 from src.dalton.autonomy.system_jobs import toggle_system_job
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.data_jobs.manifest import sync_manifest_to_db
@@ -740,8 +741,10 @@ async def test_two_actors_one_version_and_old_settings_conflict(
     async def _tier(_user_id: str) -> str:
         return "internal"
 
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     async with pool.connection() as conn:
         await _insert_user_role(conn, INTERNAL, "admin")
+    access_tiers.reset_access_tier_caches_for_test()
     monkeypatch.setattr("src.dalton.autonomy.system_jobs.get_user_tier", _tier)
     await toggle_system_job(INTERNAL, f"data:{JOB}", cron_expr="30 18 * * 1-5")
     after_toggle = await _read_def(pool)

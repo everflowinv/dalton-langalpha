@@ -68,7 +68,43 @@ async def _seed_admin_role(cur: Any, user_id: str) -> None:
         """,
         (user_id,),
     )
+    await cur.execute(
+        """
+        INSERT INTO dalton_credential_holder (singleton_id, holder_user_id, updated_by, updated_at)
+        VALUES (1, %s, 'test', NOW())
+        ON CONFLICT (singleton_id) DO UPDATE
+        SET holder_user_id = EXCLUDED.holder_user_id, updated_by = 'test', updated_at = NOW()
+        """,
+        (user_id,),
+    )
     access_tiers_mod.reset_access_tier_caches_for_test()
+
+
+async def _wait_event_or_task_fail(
+    event: asyncio.Event,
+    task: asyncio.Task[Any],
+    label: str,
+    timeout: float = 15.0,
+) -> None:
+    """Await ``event`` while surfacing any early ``task`` failure instead of hanging."""
+    waiter = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {waiter, task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise AssertionError(f"Timed out after {timeout}s waiting for {label}")
+        if task in done and not event.is_set():
+            exc = task.exception() if not task.cancelled() else asyncio.CancelledError()
+            if exc is not None:
+                raise AssertionError(f"Background task failed before {label}: {exc!r}") from exc
+            raise AssertionError(f"Background task finished before {label} was signaled")
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 _DSN_ENV_VARS = (
     "DALTON_CHANNEL_GATEWAY_TEST_DSN",
@@ -85,6 +121,58 @@ def dalton_schema():
 @pytest.fixture(autouse=True)
 def cleanup_dalton_tables():
     yield
+
+
+@pytest.fixture(autouse=True)
+def _enable_multiuser_auth_mode(monkeypatch: pytest.MonkeyPatch):
+    """Data-task owner resolution (`get_primary_admin_user_id`) requires multi-user auth mode."""
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    yield
+    access_tiers_mod.reset_access_tier_caches_for_test()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _preserve_credential_holder(migrated_dsn: str):
+    """Snapshot the singleton `dalton_credential_holder` row before each test and restore it on teardown."""
+    async with await psycopg.AsyncConnection.connect(migrated_dsn, autocommit=True) as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT holder_user_id, updated_by, updated_at
+                FROM dalton_credential_holder
+                WHERE singleton_id = 1
+                """
+            )
+            original_holder = await cur.fetchone()
+    try:
+        yield
+    finally:
+        async with await psycopg.AsyncConnection.connect(migrated_dsn, autocommit=True) as conn:
+            async with conn.cursor() as cur:
+                if original_holder is None:
+                    await cur.execute(
+                        "DELETE FROM dalton_credential_holder WHERE singleton_id = 1"
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_credential_holder (
+                            singleton_id, holder_user_id, updated_by, updated_at
+                        )
+                        VALUES (1, %s, %s, %s)
+                        ON CONFLICT (singleton_id) DO UPDATE
+                        SET holder_user_id = EXCLUDED.holder_user_id,
+                            updated_by = EXCLUDED.updated_by,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (
+                            original_holder["holder_user_id"],
+                            original_holder["updated_by"],
+                            original_holder["updated_at"],
+                        ),
+                    )
+        access_tiers_mod.reset_access_tier_caches_for_test()
 
 
 from tests.integration.dalton._db_guard import extract_effective_test_db_name
@@ -606,6 +694,10 @@ async def test_authorization_gates_foreign_openid_protection_and_bounded_artifac
                 (pm_uid, colleague_uid),
             )
             await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
                 "DELETE FROM users WHERE user_id IN (%s, %s)",
                 (pm_uid, colleague_uid),
             )
@@ -983,6 +1075,10 @@ async def test_concurrent_claim_multi_item_resume_and_uncertain_ledger_protectio
                 (pm_uid,),
             )
             await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
                 "DELETE FROM users WHERE user_id = %s",
                 (pm_uid,),
             )
@@ -1301,7 +1397,24 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                 )
                 assert (await cur.fetchone())[0] == 0
 
-            # 5. Real PostgreSQL `user_vault_secrets` (`pgp_sym_encrypt` / `pgp_sym_decrypt`) startup fetch & rotation
+            # 5. Post-d068 Feishu startup credentials: `/feishu-credentials` reads from `deployment_settings`
+            #    via the active deployment credential snapshot (`pgp_sym_encrypt` / `pgp_sym_decrypt`), NOT `user_vault_secrets`
+            from src.dalton.deployment_credentials.snapshot import (
+                build_snapshot,
+                reset_active_snapshot_for_test,
+                set_active_snapshot,
+            )
+            from src.dalton.deployment_credentials.store import read_settings_snapshot
+            from src.server.database.encryption import get_encryption_key
+            from src.server.services.setup_settings import environment as setup_env
+            from src.server.services.setup_settings.catalog import key_specs
+
+            monkeypatch.delenv("DALTON_FEISHU_APP_ID", raising=False)
+            monkeypatch.delenv("DALTON_FEISHU_APP_SECRET", raising=False)
+            monkeypatch.setattr(setup_env, "_at_start", None)
+            key_specs.cache_clear()
+            reset_active_snapshot_for_test()
+
             vault_ep = "/api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials"
             r_vault_empty = await client.post(vault_ep, headers=headers, json={})
             assert r_vault_empty.status_code == 503
@@ -1312,10 +1425,32 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                 "DALTON_FEISHU_APP_SECRET",
             ]
 
+            # Vault-only entries are no longer served by `/feishu-credentials` after d068.
             await vault_db.create_user_secret(pm_uid, "DALTON_FEISHU_APP_ID", synth_app_id)
             await vault_db.create_user_secret(pm_uid, "DALTON_FEISHU_APP_SECRET", synth_secret_v1)
             await vault_db.create_user_secret(pm_uid, "UNRELATED_VAULT_TOKEN", "unrelated_secret_val")
             await vault_db.create_user_secret(other_uid, "DALTON_FEISHU_APP_SECRET", "other_user_secret")
+            r_vault_only = await client.post(vault_ep, headers=headers, json={})
+            assert r_vault_only.status_code == 503
+            assert r_vault_only.json()["code"] == "vault_credentials_missing"
+
+            enc_key = get_encryption_key()
+            async with admin_conn.cursor() as cur:
+                for key_name, plaintext in (
+                    ("DALTON_FEISHU_APP_ID", synth_app_id),
+                    ("DALTON_FEISHU_APP_SECRET", synth_secret_v1),
+                ):
+                    await cur.execute(
+                        """
+                        INSERT INTO deployment_settings (name, value, updated_at)
+                        VALUES (%s, pgp_sym_encrypt(%s, %s), NOW())
+                        ON CONFLICT (name) DO UPDATE
+                        SET value = EXCLUDED.value, updated_at = NOW()
+                        """,
+                        (key_name, plaintext, enc_key),
+                    )
+            rev_v1, vals_v1 = await read_settings_snapshot(conn=admin_conn)
+            set_active_snapshot(build_snapshot(rev_v1, vals_v1))
 
             r_vault_v1 = await client.post(vault_ep, headers=headers, json={})
             assert r_vault_v1.status_code == 200
@@ -1327,16 +1462,29 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                 }
             }
 
-            await vault_db.update_user_secret(
-                pm_uid,
-                "DALTON_FEISHU_APP_SECRET",
-                value=synth_secret_v2,
-            )
+            async with admin_conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE deployment_settings
+                    SET value = pgp_sym_encrypt(%s, %s), updated_at = NOW()
+                    WHERE name = 'DALTON_FEISHU_APP_SECRET'
+                    """,
+                    (synth_secret_v2, enc_key),
+                )
+            rev_v2, vals_v2 = await read_settings_snapshot(conn=admin_conn)
+            set_active_snapshot(build_snapshot(rev_v2 + 1, vals_v2))
+
             r_vault_v2 = await client.post(vault_ep, headers=headers, json={})
             assert r_vault_v2.status_code == 200
             assert r_vault_v2.json()["credentials"]["DALTON_FEISHU_APP_SECRET"] == synth_secret_v2
     finally:
+        from src.dalton.deployment_credentials.snapshot import reset_active_snapshot_for_test
+
+        reset_active_snapshot_for_test()
         async with admin_conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM deployment_settings WHERE name IN ('DALTON_FEISHU_APP_ID', 'DALTON_FEISHU_APP_SECRET')"
+            )
             await cur.execute(
                 "DELETE FROM user_vault_secrets WHERE user_id IN (%s, %s)",
                 (pm_uid, other_uid),
@@ -1370,6 +1518,10 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id IN (%s, %s)",
                 (pm_uid, other_uid),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
             )
             await cur.execute(
                 "DELETE FROM users WHERE user_id IN (%s, %s)",
@@ -1957,6 +2109,9 @@ async def test_read_only_reconciliation_exhausted_uncertain_fairness_and_multi_i
                         age_mins,
                     ),
                 )
+                # Seed idx=0 as `in_flight` (so late durable `sent` via I-7 progress is permitted
+                # under ALLOWED_DELIVERY_STATUS_TRANSITIONS) and idx>0 as terminal `unknown`.
+                item_status = "in_flight" if idx == 0 else "unknown"
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_deliveries (
@@ -1964,9 +2119,9 @@ async def test_read_only_reconciliation_exhausted_uncertain_fairness_and_multi_i
                         is_current, has_non_empty_text, platform, target_address,
                         status, total_chunks, sent_chunks, created_at, updated_at
                     )
-                    VALUES (%s, 'data_task', %s, %s, %s::uuid, FALSE, TRUE, 'feishu', 'feishu:@me', 'unknown', 1, 0, NOW(), NOW())
+                    VALUES (%s, 'data_task', %s, %s, %s::uuid, FALSE, TRUE, 'feishu', 'feishu:@me', %s, 1, 0, NOW(), NOW())
                     """,
-                    (ukey, pm_uid, urid, urid),
+                    (ukey, pm_uid, urid, urid, item_status),
                 )
 
             # Newer retryable `data:` `failed` row (`attempt_count = 1`) placed AFTER all 6 old uncertain rows
@@ -2174,6 +2329,10 @@ async def test_read_only_reconciliation_exhausted_uncertain_fairness_and_multi_i
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id IN (%s, %s)",
                 (pm_uid, other_uid),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
             )
             await cur.execute(
                 "DELETE FROM users WHERE user_id IN (%s, %s)",
@@ -2653,6 +2812,10 @@ async def test_persisted_image_metadata_finalization_and_tamper_rejection_db(
             )
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
                 (pm_uid,),
             )
             await cur.execute(
@@ -3240,6 +3403,10 @@ async def test_outer_delivery_identity_freeze_conflict_rejection_and_late_reconc
                 (pm_uid,),
             )
             await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
                 "DELETE FROM users WHERE user_id = %s",
                 (pm_uid,),
             )
@@ -3564,7 +3731,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                     is_admin_fn=create_autospec(_is_admin, return_value=True),
                 )
             )
-            await retry_in_flight.wait()
+            await _wait_event_or_task_fail(retry_in_flight, retry_task, "retry_in_flight")
             retry_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await retry_task
@@ -3698,7 +3865,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                     post_notify_fn=sched_mod.post_data_task_gateway_notify,
                 )
             )
-            await sched_in_flight.wait()
+            await _wait_event_or_task_fail(sched_in_flight, sched_task, "sched_in_flight")
             sched_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await sched_task
@@ -3787,24 +3954,38 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
 
             async def _interleaved_eval(
                 user_id: str | None,
-                automation: Mapping[str, Any],
+                automation: Mapping[str, Any] | None,
                 *,
                 target: str | None = None,
+                include_chat_targets: bool | None = None,
+                allow_personal_dm_redirect: bool = False,
+                execution_delivery: Any = None,
+                execution_delivery_result: Any = None,
+                conn: Any = None,
+                cached: bool = True,
                 resolve_enabled_fn: Any = None,
                 resolve_overrides_fn: Any = None,
                 resolve_targets_fn: Any = None,
                 resolve_routes_fn: Any = None,
                 is_admin_fn: Any = None,
+                resolve_active_weixin_targets_fn: Any = None,
             ) -> tuple[bool, str | None, list[str]]:
                 _ = (
                     user_id,
                     automation,
                     target,
+                    include_chat_targets,
+                    allow_personal_dm_redirect,
+                    execution_delivery,
+                    execution_delivery_result,
+                    conn,
+                    cached,
                     resolve_enabled_fn,
                     resolve_overrides_fn,
                     resolve_targets_fn,
                     resolve_routes_fn,
                     is_admin_fn,
+                    resolve_active_weixin_targets_fn,
                 )
                 scanner_at_eval.set()
                 await release_scanner.wait()
@@ -3836,7 +4017,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                     is_admin_fn=create_autospec(_is_admin, return_value=True),
                 )
             )
-            await scanner_at_eval.wait()
+            await _wait_event_or_task_fail(scanner_at_eval, stale_scanner_task, "scanner_at_eval")
 
             # Worker A claims `run_stale_skip` (attempt 3), claims item 0 via `/authorize-and-claim`,
             # and saves `status='pending', error_code='delivery_uncertain'`
@@ -4071,7 +4252,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                             "sent_chunks": 1 if _mode == "sent" else 0,
                             "total_chunks": 1,
                             "platform_message_ids": ["om_retry_operr"] if _mode == "sent" else [],
-                            "status": "sent" if _mode == "sent" else "unknown",
+                            "status": "sent" if _mode == "sent" else "in_flight",
                             "error_code": None if _mode == "sent" else "delivery_uncertain",
                         },
                     )
@@ -4235,7 +4416,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                             "sent_chunks": 1 if _mode == "sent" else 0,
                             "total_chunks": 1,
                             "platform_message_ids": ["om_sched_operr"] if _mode == "sent" else [],
-                            "status": "sent" if _mode == "sent" else "unknown",
+                            "status": "sent" if _mode == "sent" else "in_flight",
                             "error_code": None if _mode == "sent" else "delivery_uncertain",
                         },
                     )
@@ -4421,7 +4602,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                     ),
                 )
             )
-            await mark_write_entered.wait()
+            await _wait_event_or_task_fail(mark_write_entered, tc_sched_task, "mark_write_entered")
             tc_sched_task.cancel()
             await asyncio.sleep(0)
             release_mark_write.set()
@@ -4503,6 +4684,10 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
             )
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
                 (pm_uid,),
             )
             await cur.execute(
@@ -4920,6 +5105,10 @@ async def test_recover_completed_items_without_uncertainty_marker_and_after_atte
             )
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
                 (pm_uid,),
             )
             await cur.execute(
@@ -5409,6 +5598,10 @@ async def test_scheduler_cancel_with_concurrent_retry_attempt_protection_db(
                 (pm_uid,),
             )
             await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
                 "DELETE FROM users WHERE user_id = %s",
                 (pm_uid,),
             )
@@ -5651,7 +5844,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
         )
 
         async def _routes_exhausting_budget(_uid: str | None) -> dict[str, list[str]]:
-            clock["elapsed"] = 29.95
+            clock["elapsed"] = 249.95
             return {"data:softbank-nav-monitor": [target]}
 
         sent_1 = await notify_dispatch_mod.retry_failed_notify_deliveries(
@@ -5676,7 +5869,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
                 notify_dispatch_mod.resolve_dalton_notify_enabled,
                 return_value=True,
             ),
-            max_duration_s=30.0,
+            max_duration_s=250.0,
         )
         assert sent_1 == 0
         assert connect_record["started"] is False
@@ -5765,12 +5958,16 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
 
         clock["elapsed"] = 0.0
         with monkeypatch.context() as cancel_patch:
+            # Gateway retry checks _remaining_retry_wall_budget_s against
+            # RETRY_GATEWAY_MIN_REMAINING_BUDGET_S (244.0s): 3 pre-claim reads
+            # (request_budget + outer wall check + inner wall check) pass, then
+            # post-claim reads drop below floor and trigger _release_unstarted_retry_claim.
             cancel_patch.setattr(
                 notify_dispatch_mod,
-                "_remaining_retry_request_budget_s",
+                "_remaining_retry_wall_budget_s",
                 create_autospec(
-                    notify_dispatch_mod._remaining_retry_request_budget_s,
-                    side_effect=[26.5, 26.5, 0.1],
+                    notify_dispatch_mod._remaining_retry_wall_budget_s,
+                    side_effect=[250.0, 250.0, 250.0, 0.1, 0.1],
                 ),
             )
             cancel_patch.setattr(
@@ -5785,7 +5982,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
                     resolve_targets_fn=create_autospec(notify_dispatch_mod.resolve_dalton_notify_targets, return_value=[target]),
                     resolve_routes_fn=create_autospec(notify_dispatch_mod.resolve_dalton_notify_routes, return_value={"data:softbank-nav-monitor": [target]}),
                     is_admin_fn=create_autospec(notify_dispatch_mod.resolve_dalton_notify_enabled, return_value=True),
-                    max_duration_s=30.0,
+                    max_duration_s=250.0,
                 )
             )
             release_wait = asyncio.create_task(released_evt.wait())
@@ -5836,13 +6033,15 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
 
         # ---------------------------------------------------------------------
         # 3. Real `post_data_task_gateway_notify` + synthetic `ConnectTimeout`:
-        #    When 24.0s elapsed out of 30.0s, `request_timeout_s = 2.5s` is passed to client,
-        #    `ConnectTimeout` is classified without cancellation, and outer row stays `failed/ConnectTimeout`.
+        #    When 5.0s elapsed out of 250.0s (245.0s remaining >= 244.0s gateway floor),
+        #    read/write/pool timeout is 241.5s (>= GATEWAY_DELIVERY_READ_TIMEOUT_S = 240s)
+        #    with connect=5.0s, `ConnectTimeout` is classified without cancellation, and
+        #    outer row stays `failed/ConnectTimeout`.
         # ---------------------------------------------------------------------
         clock["elapsed"] = 0.0
 
-        async def _routes_leaving_2_5s(_uid: str | None) -> dict[str, list[str]]:
-            clock["elapsed"] = 24.0
+        async def _routes_leaving_245s(_uid: str | None) -> dict[str, list[str]]:
+            clock["elapsed"] = 5.0
             return {"data:softbank-nav-monitor": [target]}
 
         sent_3 = await notify_dispatch_mod.retry_failed_notify_deliveries(
@@ -5861,23 +6060,24 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
             ),
             resolve_routes_fn=create_autospec(
                 notify_dispatch_mod.resolve_dalton_notify_routes,
-                side_effect=_routes_leaving_2_5s,
+                side_effect=_routes_leaving_245s,
             ),
             is_admin_fn=create_autospec(
                 notify_dispatch_mod.resolve_dalton_notify_enabled,
                 return_value=True,
             ),
-            max_duration_s=30.0,
+            max_duration_s=250.0,
         )
         assert sent_3 == 0
         assert connect_record["started"] is True
         assert connect_record["cancelled"] is False
         assert connect_record["timeout"] == {
-            "connect": pytest.approx(2.5),
-            "read": pytest.approx(2.5),
-            "write": pytest.approx(2.5),
-            "pool": pytest.approx(2.5),
+            "connect": pytest.approx(5.0),
+            "read": pytest.approx(241.5),
+            "write": pytest.approx(241.5),
+            "pool": pytest.approx(241.5),
         }
+        assert connect_record["timeout"]["read"] >= ct_mod.GATEWAY_DELIVERY_READ_TIMEOUT_S
         assert await _read_outer() == {
             "outer": {
                 "status": "failed",
@@ -5935,7 +6135,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
                 notify_dispatch_mod.resolve_dalton_notify_enabled,
                 return_value=True,
             ),
-            max_duration_s=30.0,
+            max_duration_s=250.0,
         )
         assert sent_4 == 0
         assert read_timeout_calls["count"] == 1
@@ -5971,7 +6171,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
                 notify_dispatch_mod.resolve_dalton_notify_enabled,
                 return_value=True,
             ),
-            max_duration_s=30.0,
+            max_duration_s=250.0,
         )
         assert sent_4_again == 0
         assert read_timeout_calls["count"] == 1
@@ -5998,6 +6198,10 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
             )
             await cur.execute(
                 "DELETE FROM user_preferences WHERE user_id = %s",
+                (pm_uid,),
+            )
+            await cur.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
                 (pm_uid,),
             )
             await cur.execute(

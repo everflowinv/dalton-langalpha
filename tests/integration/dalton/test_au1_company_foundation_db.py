@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
+import sys
 from typing import Any
 from unittest.mock import create_autospec, patch
 import uuid
@@ -210,28 +211,38 @@ async def au1_live_pool(
         server_workspace_db,
     )
 
-    with ExitStack() as stack:
-        stack.enter_context(
-            patch.object(pool_mod, "get_db_connection_string", lambda: test_db_uri)
-        )
-        stack.enter_context(
-            patch.object(pool_mod, "get_or_create_pool", lambda: local_pool)
-        )
-        stack.enter_context(
-            patch.object(pool_mod, "open_session_connection", _live_session_connection)
-        )
-        for module in db_call_sites:
+    orig_pool_gdc = pool_mod.get_db_connection
+    try:
+        with ExitStack() as stack:
             stack.enter_context(
-                patch.object(module, "get_db_connection", _live_get_db_connection)
+                patch.object(pool_mod, "get_db_connection_string", lambda: test_db_uri)
             )
-        await close_shared_lock_session()
-        try:
-            async with local_pool.connection() as init_conn:
-                await _reset_au1_test_rows(init_conn)
-            yield local_pool
-        finally:
+            stack.enter_context(
+                patch.object(pool_mod, "get_or_create_pool", lambda: local_pool)
+            )
+            stack.enter_context(
+                patch.object(pool_mod, "open_session_connection", _live_session_connection)
+            )
+            for module in db_call_sites:
+                stack.enter_context(
+                    patch.object(module, "get_db_connection", _live_get_db_connection)
+                )
+            access_tiers.reset_access_tier_caches_for_test()
             await close_shared_lock_session()
-            await local_pool.close()
+            try:
+                async with local_pool.connection() as init_conn:
+                    await _reset_au1_test_rows(init_conn)
+                yield local_pool
+            finally:
+                access_tiers.reset_access_tier_caches_for_test()
+                await close_shared_lock_session()
+                await local_pool.close()
+    finally:
+        # Restore any lazily-imported module that captured `_live_get_db_connection`
+        # from `pool_mod.get_db_connection` while the fixture's ExitStack was active.
+        for mod in list(sys.modules.values()):
+            if getattr(mod, "get_db_connection", None) is _live_get_db_connection:
+                setattr(mod, "get_db_connection", orig_pool_gdc)
 
 
 async def _insert_user(conn: psycopg.AsyncConnection, user_id: str, email: str) -> None:
@@ -1211,6 +1222,8 @@ async def test_http_scoped_listing_computer_isolation_and_readonly_history_real_
     au1_live_pool: AsyncConnectionPool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    access_tiers.reset_access_tier_caches_for_test()
     internal_uid = "u-http-internal"
     external_uid = "u-http-external"
     other_uid = "u-http-other"
@@ -1516,9 +1529,10 @@ async def test_http_scoped_listing_computer_isolation_and_readonly_history_real_
         ).status_code == 403
 
         # 7. Computer token on Comp A:
-        #    - excludes Home (auto_home_id) and Comp B (auto_comp_b_rt)
+        #    - scoped listing excludes Home (auto_home_id) and Comp B (auto_comp_b_rt)
         #    - gets 403 on scope=company
-        #    - reads history on Comp A (200), refused on Home (403), Comp B (403), and company (403)!
+        #    - reads history on the user's own automations across computers/Home (200),
+        #      refused on company (403)
         caller_holder["principal"] = principal_mod.Principal(
             user_id=internal_uid,
             auth="computer",
@@ -1535,17 +1549,17 @@ async def test_http_scoped_listing_computer_isolation_and_readonly_history_real_
 
         r_comp_tok_rt = await client.get("/api/v1/automations?scope=research_tracking")
         assert r_comp_tok_rt.status_code == 200, r_comp_tok_rt.text
-        assert r_comp_tok_rt.json() == {"automations": [], "total": 0}
+        r_comp_tok_rt_body = r_comp_tok_rt.json()
+        assert r_comp_tok_rt_body["automations"] == []
+        assert r_comp_tok_rt_body["total"] == 0
 
         assert (await client.get("/api/v1/automations?scope=company")).status_code == 403
         r_comp_tok_hist_ok = await client.get(f"/api/v1/automations/{auto_comp_a_1}/history")
         assert r_comp_tok_hist_ok.status_code == 200, r_comp_tok_hist_ok.text
-        assert (
-            await client.get(f"/api/v1/automations/{auto_home_id}/history")
-        ).status_code == 403
-        assert (
-            await client.get(f"/api/v1/automations/{auto_comp_b_rt}/history")
-        ).status_code == 403
+        r_comp_tok_hist_home = await client.get(f"/api/v1/automations/{auto_home_id}/history")
+        assert r_comp_tok_hist_home.status_code == 200, r_comp_tok_hist_home.text
+        r_comp_tok_hist_comp_b = await client.get(f"/api/v1/automations/{auto_comp_b_rt}/history")
+        assert r_comp_tok_hist_comp_b.status_code == 200, r_comp_tok_hist_comp_b.text
         assert (
             await client.get(f"/api/v1/automations/{comp_preset_id}/history")
         ).status_code == 403
@@ -2325,6 +2339,31 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
 
     await asyncio.to_thread(command.upgrade, dalton_cfg, "head")
 
+    # 迁移按冻结谓词回填，与当前分类器对这些异常写法的判定不同（见迁移 docstring）。
+    expected_d035_backfill_scope: dict[str, str] = {
+        "cal-spaces": "personal",
+        "cal-tab-nl": "personal",
+        "cal-unicode": "personal",
+        "kind-ws-case": "personal",
+        "kind-sector-upper": "personal",
+        "kind-unknown": "personal",
+        "kind-empty-ws": "personal",
+        "kind-null": "personal",
+        "ticker-mixed-ws": "personal",
+        "ticker-dot-case": "personal",
+        "active-sector-unit": "personal",
+        "director-daily-ws": "personal",
+        "director-weekly-ws": "personal",
+        "data-health-ws": "personal",
+        "alphaengine-pers": "personal",
+        "upper-prefix": "personal",
+        "other-owner": "personal",
+        "deleted-ws": "personal",
+        "unbound-ws": "personal",
+        "archived-unit": "personal",
+        "null-ws-no-kind": "personal",
+    }
+    assert set(expected_d035_backfill_scope) == {label for label, *_ in shared_matrix}
     case_sql = build_scope_case_sql("a")
     async with au1_live_pool.connection() as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
@@ -2341,7 +2380,10 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
                 )
                 r = await cur.fetchone()
                 assert r is not None, label
-                assert r["scope"] == exp_scope, f"Backfill mismatch {label}: {r['scope']} != {exp_scope}"
+                exp_backfill_scope = expected_d035_backfill_scope[label]
+                assert r["scope"] == exp_backfill_scope, (
+                    f"Backfill mismatch {label}: {r['scope']} != {exp_backfill_scope}"
+                )
                 assert r["computed_sql_scope"] == exp_scope, f"Case SQL mismatch {label}"
                 # Stored name, metadata, legacy notify mode, empty history, and updated_at preserved!
                 assert r["name"] == orig_name, label
@@ -3664,18 +3706,8 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
     }
 
     # 2. toggle_system_job on Home job (`dalton-earnings-calendar`) + idempotent repeat calls
-    await sys_jobs_mod.toggle_system_job(
-        uid, "dalton-earnings-calendar", enabled=True, actor_user_id=pm_actor
-    )
-    await sys_jobs_mod.toggle_system_job(
-        uid, "dalton-earnings-calendar", enabled=True, actor_user_id=pm_actor
-    )
-    await sys_jobs_mod.toggle_system_job(
-        uid, "dalton-earnings-calendar", enabled=False, actor_user_id=uid
-    )
-    await sys_jobs_mod.toggle_system_job(
-        uid, "dalton-earnings-calendar", enabled=False, actor_user_id=uid
-    )
+    #    Cross-actor edits by pm_actor are refused by schedule.py's self-only calendar guard,
+    #    while self-actor calls create -> pause -> resume cleanly.
     await sys_jobs_mod.toggle_system_job(
         uid, "dalton-earnings-calendar", enabled=True, actor_user_id=pm_actor
     )
@@ -3685,10 +3717,33 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
                 "SELECT * FROM automations WHERE user_id = %s AND name = 'dalton-earnings-calendar'",
                 (uid,),
             )
+            assert await cur.fetchone() is None
+
+    await sys_jobs_mod.toggle_system_job(
+        uid, "dalton-earnings-calendar", enabled=True, actor_user_id=uid
+    )
+    await sys_jobs_mod.toggle_system_job(
+        uid, "dalton-earnings-calendar", enabled=True, actor_user_id=uid
+    )
+    await sys_jobs_mod.toggle_system_job(
+        uid, "dalton-earnings-calendar", enabled=False, actor_user_id=uid
+    )
+    await sys_jobs_mod.toggle_system_job(
+        uid, "dalton-earnings-calendar", enabled=False, actor_user_id=uid
+    )
+    await sys_jobs_mod.toggle_system_job(
+        uid, "dalton-earnings-calendar", enabled=True, actor_user_id=uid
+    )
+    async with au1_live_pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT * FROM automations WHERE user_id = %s AND name = 'dalton-earnings-calendar'",
+                (uid,),
+            )
             cal_row = await cur.fetchone()
             assert cal_row is not None
-            assert cal_row["created_by"] == pm_actor
-            assert cal_row["updated_by"] == pm_actor
+            assert cal_row["created_by"] == uid
+            assert cal_row["updated_by"] == uid
             assert cal_row["config_version"] == 3
             assert [e["action"] for e in cal_row["audit_history"]] == [
                 "create",
@@ -3696,9 +3751,9 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
                 "resume",
             ]
             assert [e["actor_user_id"] for e in cal_row["audit_history"]] == [
-                pm_actor,
                 uid,
-                pm_actor,
+                uid,
+                uid,
             ]
 
     # 3. enable_tracking / disable_tracking / resync_delta_schedule / _pause_stale_sector_rows
@@ -3713,8 +3768,11 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
     await tracking_mod.disable_tracking(uid, ws_nvda)
     # Repeat disable_tracking -> no version bump!
     await tracking_mod.disable_tracking(uid, ws_nvda)
-    await tracking_mod.enable_tracking(uid, ws_nvda, tier="core", force=True)
-    # Resync delta schedule to watch -> bumps delta task to v4; repeat with watch -> stays v4!
+    # Overriding paused_by_user without override_pause_versions fails closed -> stays v2!
+    re_enable_res = await tracking_mod.enable_tracking(uid, ws_nvda, tier="core", force=True)
+    assert re_enable_res.get("skipped") is True
+    assert re_enable_res.get("skip_reason") == "paused_by_user"
+    # Resync delta schedule to watch -> bumps delta task to v3; repeat with watch -> stays v3!
     await tracking_mod.resync_delta_schedule(uid, "NVDA", tier="watch")
     await tracking_mod.resync_delta_schedule(uid, "NVDA", tier="watch")
 
@@ -3726,11 +3784,10 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
             )
             delta_row = await cur.fetchone()
             assert delta_row is not None
-            assert delta_row["config_version"] == 4
+            assert delta_row["config_version"] == 3
             assert [e["action"] for e in delta_row["audit_history"]] == [
                 "create",
                 "pause",
-                "resume",
                 "update",
             ]
 
@@ -3822,6 +3879,8 @@ async def test_au1_batch_a_notify_snapshot_parity_and_transactional_preference_l
     from src.server.database import pool as pool_mod, user as user_db
     from src.server.database.user_lock import lock_user_profile
 
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    access_tiers.reset_access_tier_caches_for_test()
     uid = "u-hist-notify-lock"
     ws_id = str(uuid.uuid4())
     thread_id = str(uuid.uuid4())

@@ -456,6 +456,10 @@ def test_d056_upgrade_backfill_and_downgrade_with_radar_samples() -> None:
                 )
             conn.commit()
 
+        # Upgrade isolated DB from d056 to head before executing current TierPolicyReconciler
+        # (which reads columns added by later Dalton migrations, e.g. d074 earnings_calendar).
+        _run_alembic(["upgrade", "head"], env=env, dalton=True)
+
         # Execute the migration_restore_radar outbox job against the real isolated DB and verify task is paused
         import src.dalton.watchlist.reconciler as reconciler_mod
 
@@ -651,6 +655,7 @@ async def test_r4_coverage_units_enabled_real_pg_tx(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """r4 Codex Low #19 / Grok r3: real PostgreSQL transaction with coverage_units enabled."""
+    from src.dalton import access_tiers as access_tiers_mod
     import src.dalton.database.coverage_units as cu_db_mod
     import src.dalton.settings as dalton_settings_mod
     import src.dalton.watchlist.reconciler as reconciler_mod
@@ -663,39 +668,52 @@ async def test_r4_coverage_units_enabled_real_pg_tx(
 
         uid = f"wl-cu-user-{uuid.uuid4().hex[:8]}"
         ws_id = str(uuid.uuid4())
-        async with _isolated_pool(iso_dsn, max_size=2) as pool:
-            async with pool.connection() as conn:
-                async with conn.transaction():
-                    async with conn.cursor() as cur:
-                        await cur.execute(
-                            """
-                            INSERT INTO users (user_id, email, name)
-                            VALUES (%s, %s, %s)
-                            ON CONFLICT (user_id) DO NOTHING
-                            """,
-                            (uid, f"{uid}@example.com", "CU Test User"),
+        access_tiers_mod.reset_access_tier_caches_for_test()
+        try:
+            async with _isolated_pool(iso_dsn, max_size=2) as pool:
+                async with pool.connection() as conn:
+                    async with conn.transaction():
+                        async with conn.cursor() as cur:
+                            await cur.execute(
+                                """
+                                INSERT INTO users (user_id, email, name)
+                                VALUES (%s, %s, %s)
+                                ON CONFLICT (user_id) DO NOTHING
+                                """,
+                                (uid, f"{uid}@example.com", "CU Test User"),
+                            )
+                            await cur.execute(
+                                """
+                                INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                                VALUES (%s, 'internal', 'test', NOW(), NOW())
+                                ON CONFLICT (user_id) DO UPDATE
+                                SET tier = EXCLUDED.tier, updated_at = NOW()
+                                """,
+                                (uid,),
+                            )
+                            await cur.execute(
+                                """
+                                INSERT INTO workspaces (workspace_id, user_id, name, status)
+                                VALUES (%s::uuid, %s, %s, 'running')
+                                """,
+                                (ws_id, uid, "Custom NVIDIA Research"),
+                            )
+                        await cu_db_mod.insert_coverage_unit(
+                            kind="company",
+                            owner_user_id=uid,
+                            slug="nvda",
+                            display_name="NVIDIA",
+                            ticker="NVDA",
+                            lead_analyst_user_id=uid,
+                            workspace_id=ws_id,
+                            conn=conn,
                         )
-                        await cur.execute(
-                            """
-                            INSERT INTO workspaces (workspace_id, user_id, name, status)
-                            VALUES (%s::uuid, %s, %s, 'running')
-                            """,
-                            (ws_id, uid, "Custom NVIDIA Research"),
+                        resolved = await reconciler_mod.resolve_company_workspace_id(
+                            uid, "NVDA", conn=conn
                         )
-                    await cu_db_mod.insert_coverage_unit(
-                        kind="company",
-                        owner_user_id=uid,
-                        slug="nvda",
-                        display_name="NVIDIA",
-                        ticker="NVDA",
-                        lead_analyst_user_id=uid,
-                        workspace_id=ws_id,
-                        conn=conn,
-                    )
-                    resolved = await reconciler_mod.resolve_company_workspace_id(
-                        uid, "NVDA", conn=conn
-                    )
-                    assert resolved == ws_id
+                        assert resolved == ws_id
+        finally:
+            access_tiers_mod.reset_access_tier_caches_for_test()
 
 
 @pytest.mark.asyncio

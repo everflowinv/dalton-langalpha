@@ -151,6 +151,9 @@ class WeixinLiveBackendHarness:
             }.items():
                 self._orig_env[key] = os.environ.get(key)
                 os.environ[key] = val
+            self._orig_env.setdefault(
+                "CHANNEL_GATEWAY_URL", os.environ.get("CHANNEL_GATEWAY_URL")
+            )
 
             await _ensure_alembic_upgraded_to_head(self.dsn)
 
@@ -322,6 +325,9 @@ class WeixinLiveBackendHarness:
                 "db_pool": db_pool,
                 "cg_db": cg_db,
                 "dalton_sharing": dalton_sharing,
+                "dalton_invites": dalton_invites,
+                "dalton_members": dalton_members,
+                "dalton_roles": dalton_roles,
                 "user_db": user_db,
                 "workspace_db": workspace_db,
             }[mod_name]
@@ -334,6 +340,8 @@ class WeixinLiveBackendHarness:
             else:
                 os.environ[key] = orig_val
         self._orig_env.clear()
+        dalton_access_tiers.reset_access_tier_caches_for_test()
+        dalton_invites.invalidate_team_members_cache()
 
     def _build_fastapi_app(self) -> FastAPI:
         app = FastAPI()

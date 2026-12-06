@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
@@ -28,11 +29,13 @@ import pytest
 import pytest_asyncio
 
 from src.dalton import access_tiers
+from src.dalton.database import automation_recycle as automation_recycle_db
 from src.dalton.database import automation_reports as reports
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import data_task_notifications as dtn
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.notify.channel_transport import post_data_task_gateway_notify
+from src.dalton.services import report_delivery as report_delivery_svc
 from src.server.database import automation_executions as execution_db
 from src.server.database import pool as db_pool
 from src.server.database import user as user_db
@@ -468,8 +471,25 @@ async def world(report_db_pool: AsyncConnectionPool, monkeypatch: pytest.MonkeyP
         async with report_db_pool.connection() as borrowed:
             yield borrowed
 
-    monkeypatch.setattr(db_pool, "get_db_connection", get_db_connection)
-    monkeypatch.setattr(reports, "get_db_connection", get_db_connection)
+    orig_pool_gdc = db_pool.get_db_connection
+    mock_gdc = create_autospec(orig_pool_gdc, side_effect=get_db_connection)
+    holders = {
+        module
+        for name, module in list(sys.modules.items())
+        if name.startswith(("src.", "ptc_agent."))
+        and getattr(module, "get_db_connection", None) is orig_pool_gdc
+    }
+    holders.update(
+        {
+            db_pool,
+            reports,
+            report_delivery_svc,
+            user_db,
+            automation_recycle_db,
+        }
+    )
+    for mod in holders:
+        monkeypatch.setattr(mod, "get_db_connection", mock_gdc)
     monkeypatch.setattr(
         cg_db,
         "get_user_tier",
@@ -789,7 +809,10 @@ async def test_missing_binding_or_partial_route_stores_no_rows(world: World) -> 
 
 
 @pytest.mark.asyncio
-async def test_quiet_held_and_failure_text_follow_the_profile_route(world: World) -> None:
+async def test_quiet_held_and_failure_text_follow_the_profile_route(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
     quiet = await _submit(world, material="no", cards=None)
     assert quiet == {
         "ok": True,
@@ -829,7 +852,22 @@ async def test_quiet_held_and_failure_text_follow_the_profile_route(world: World
         failure_text="Tracker failed. Source https://example.com/msft",
     )
     assert failure_without_report_route["code"] == "profile_invalid"
-    assert await _rows(world) == []
+    # Invalid report_profile stores no automation_report rows, but intentionally records
+    # a missing-profile DM notice to the owner's bound Discord identity (which fails fast
+    # with service_token_unconfigured in this DB-only test).
+    rows_after_invalid = await _rows(world)
+    assert _sourced(rows_after_invalid, world.execution_id, reports.REPORT_SOURCE) == []
+    notice_id = f"report-profile-missing:{world.automation_id}"
+    missing_notices = _sourced(
+        rows_after_invalid, notice_id, "report_delivery_missing_profile_notice"
+    )
+    assert len(rows_after_invalid) == 1
+    assert len(missing_notices) == 1
+    assert missing_notices[0]["channel"] == "discord"
+    assert missing_notices[0]["target"] == world.discord_target
+    assert missing_notices[0]["status"] == "failed"
+    assert missing_notices[0]["attempt_count"] == 2
+    assert missing_notices[0]["error_code"] == "service_token_unconfigured"
     await _set_metadata(
         world,
         _profile(
@@ -855,7 +893,7 @@ async def test_quiet_held_and_failure_text_follow_the_profile_route(world: World
         failure_text="Tracker failed. Source https://example.com/msft",
     )
     assert mismatched["code"] == "target_revoked"
-    assert await _rows(world) == []
+    assert _sourced(await _rows(world), world.execution_id, reports.REPORT_SOURCE) == []
     async with world.pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -875,7 +913,7 @@ async def test_quiet_held_and_failure_text_follow_the_profile_route(world: World
     assert failure["delivery_confirmed"] is False
     assert failure["content_kind"] == "failure_text"
     assert failure["targets"] == [world.discord_target]
-    rows = await _rows(world)
+    rows = _sourced(await _rows(world), world.execution_id, reports.REPORT_SOURCE)
     assert len(rows) == 1
     assert rows[0]["channel"] == "discord"
     assert rows[0]["attempt_count"] == 0
@@ -2067,7 +2105,7 @@ async def test_terminal_card_failure_creates_one_discord_failure_alert(world: Wo
     assert sorted([created["created"], repeated["created"]]) == [False, True]
     alerts = _sourced(await _rows(world), world.execution_id, reports.FAILURE_ALERT_SOURCE)
     assert len(alerts) == 1
-    assert alerts[0]["channel"] == "discord"
+    assert alerts[0]["channel"] == "discord:failure_alert"
     assert alerts[0]["target"] == world.discord_target
     assert alerts[0]["status"] == "pending"
     assert alerts[0]["attempt_count"] == 0
@@ -2187,7 +2225,7 @@ async def test_terminal_text_failure_alerts_once_and_sent_text_does_not(world: W
     assert again["created"] is False
     alerts = _sourced(await _rows(world), world.execution_id, reports.FAILURE_ALERT_SOURCE)
     assert len(alerts) == 1
-    assert alerts[0]["channel"] == "discord"
+    assert alerts[0]["channel"] == "discord:failure_alert"
     assert alerts[0]["target"] == world.discord_target
     assert alerts[0]["status"] == "pending"
     original = _sourced(await _rows(world), world.execution_id, "automation_report")
@@ -2263,19 +2301,23 @@ async def test_failure_notice_skips_body_targets_and_sends_other_targets_once(
         attempt=3,
         error_code="http_500",
     )
-    skipped = await reports.ensure_report_failure_alert(world.execution_id)
-    assert skipped == {
+    created_overlap = await reports.ensure_report_failure_alert(world.execution_id)
+    assert created_overlap == {
         "ok": True,
-        "code": "failure_target_is_delivery_target",
-        "created": False,
+        "code": "created",
+        "created": True,
         "targets": [world.discord_target],
     }
     repeated = await reports.ensure_report_failure_alert(world.execution_id)
     assert repeated["ok"] is True
-    assert repeated["code"] == "failure_target_is_delivery_target"
+    assert repeated["code"] == "exists"
     assert repeated["created"] is False
-    assert _sourced(await _rows(world), world.execution_id, reports.FAILURE_ALERT_SOURCE) == []
-    assert "failure_target_is_delivery_target" in caplog.text
+    overlap_alerts = _sourced(await _rows(world), world.execution_id, reports.FAILURE_ALERT_SOURCE)
+    assert len(overlap_alerts) == 1
+    assert overlap_alerts[0]["channel"] == "discord:failure_alert"
+    assert overlap_alerts[0]["target"] == world.discord_target
+    assert overlap_alerts[0]["status"] == "pending"
+    assert len(_sourced(await _rows(world), world.execution_id, "automation_report")) == 1
 
     extra = "discord:user:123456789012345678"
     partial_id, partial_thread, partial_run = await _add_execution(world)
@@ -2314,13 +2356,14 @@ async def test_failure_notice_skips_body_targets_and_sends_other_targets_once(
     assert partial["ok"] is True
     assert partial["code"] == "created"
     assert partial["created"] is True
-    assert partial["targets"] == [extra]
+    assert partial["targets"] == [world.discord_target, extra]
     assert partial_again["code"] == "exists"
     assert partial_again["created"] is False
     partial_alerts = _sourced(await _rows(world), partial_id, reports.FAILURE_ALERT_SOURCE)
-    assert len(partial_alerts) == 1
-    assert partial_alerts[0]["target"] == extra
-    assert partial_alerts[0]["status"] == "pending"
+    assert len(partial_alerts) == 2
+    assert {row["target"] for row in partial_alerts} == {world.discord_target, extra}
+    assert all(row["channel"] == "discord:failure_alert" for row in partial_alerts)
+    assert all(row["status"] == "pending" for row in partial_alerts)
 
     caplog.clear()
     await _set_metadata(
@@ -2409,7 +2452,7 @@ async def test_failure_alert_skips_recovered_cards_and_catchup_sends_once(
     assert "card" not in alert_item
     assert "artifact" not in alert_item
     assert alert_item["delivery_key"] == (
-        f"data_task:{world.execution_id}:discord:{world.discord_id}:item:0"
+        f"data_task:{world.execution_id}:discord:{world.discord_id}:failure_alert:item:0"
     )
     card_plan = await dtn.authorize_data_task_notification_plan(
         run_id=world.execution_id,

@@ -32,6 +32,7 @@ import uuid
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -526,14 +527,18 @@ async def _seed_real_turn_checkpoints(
 
 def test_d064_migration_upgrade_head_and_downgrade_roundtrip(dalton_schema, test_db_uri: str):
     cfg = _dalton_alembic_cfg(test_db_uri)
+    expected_head = ScriptDirectory.from_config(cfg).get_current_head()
+    assert expected_head is not None
     command.downgrade(cfg, "d063")
-    with psycopg.connect(test_db_uri) as conn:
-        row = conn.execute("SELECT to_regclass('public.dalton_user_integrations')").fetchone()
-        assert row is not None and row[0] is None
-    command.upgrade(cfg, "head")
+    try:
+        with psycopg.connect(test_db_uri) as conn:
+            row = conn.execute("SELECT to_regclass('public.dalton_user_integrations')").fetchone()
+            assert row is not None and row[0] is None
+    finally:
+        command.upgrade(cfg, "head")
     with psycopg.connect(test_db_uri) as conn:
         ver = conn.execute("SELECT version_num FROM alembic_version_dalton").fetchone()
-        assert ver is not None and ver[0] == "d067"
+        assert ver is not None and ver[0] == expected_head
         for tbl in (
             "dalton_user_integrations",
             "dalton_user_integration_oauth_states",
@@ -2443,16 +2448,19 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
     tid_keep = str(uuid.uuid4())
     async with gws_live_pool.connection() as conn:
         await conn.execute(
-            "UPDATE workspaces SET name = 'Home', layout_origin = 'home' WHERE workspace_id = %s::uuid",
+            "UPDATE workspaces SET name = 'Home' WHERE workspace_id = %s::uuid",
             (wid_home,),
         )
-        for tid_extra in (tid_b, tid_keep):
+        for idx, tid_extra in enumerate((tid_b, tid_keep), start=1):
             await conn.execute(
                 """
-                INSERT INTO conversation_threads (conversation_thread_id, workspace_id, thread_index)
-                VALUES (%s::uuid, %s::uuid, 1)
+                INSERT INTO conversation_threads (
+                    conversation_thread_id, workspace_id, user_id, current_status,
+                    msg_type, thread_index, title, created_at, updated_at
+                )
+                VALUES (%s::uuid, %s::uuid, %s, 'completed', 'ptc', %s, 'test', NOW(), NOW())
                 """,
-                (tid_extra, wid_home),
+                (tid_extra, wid_home, uid, idx),
             )
         today_row = await (await conn.execute("SELECT CURRENT_DATE::text")).fetchone()
         today_str = str(today_row[0])
@@ -2527,6 +2535,7 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
     class _LocalPosixBackend:
         def __init__(self, root: Path) -> None:
             self.root = root
+            root.mkdir(parents=True, exist_ok=True)
 
         def normalize_path(self, rel_path: str) -> str:
             return str(self.root / rel_path)

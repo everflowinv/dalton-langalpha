@@ -21,11 +21,14 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
+from pathlib import Path
 import sys
 from typing import Any
 from unittest.mock import create_autospec
 from uuid import uuid4
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 import httpx
 from fastapi import FastAPI, HTTPException
 from psycopg.rows import dict_row
@@ -33,10 +36,15 @@ from psycopg_pool import AsyncConnectionPool
 import pytest
 import pytest_asyncio
 
+from src.config import settings as app_settings
+from src.dalton import access_tiers as dalton_access_tiers
 from src.dalton import invites as dalton_invites
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app.channels_router import channels_router
+from src.dalton.auth import roles as dalton_roles
 from src.dalton.database import channel_gateway as cg_db
+from src.dalton.database import members as dalton_members
+from src.dalton.database import weixin_multi_account as wx_db
 from src.server.database import pool as db_pool
 from src.server.database import user as user_db
 from src.server.database import workspace as workspace_db
@@ -44,6 +52,7 @@ from tests.integration.dalton.test_discord_gateway_db import (
     _cleanup_test_rows,
     _ensure_alembic_upgraded_to_d036,
     _get_test_dsn,
+    _revision_is_target_or_descendant,
     _run_ephemeral_fastapi_server,
     _seed_real_http_discord_fixture,
     serve_discord_http_harness,
@@ -68,18 +77,19 @@ def cleanup_dalton_tables():
 
 
 @pytest_asyncio.fixture(scope="function", loop_scope="function")
-async def thread_persistence_pool():
-    """Upgrade the isolated test database to at least d036 and yield a pool.
+async def thread_persistence_pool(monkeypatch: pytest.MonkeyPatch):
+    """Upgrade the isolated test database to head (>= d036 + d047 roles) and yield a pool.
 
     The pool is opened on this test's loop. A session-scoped pool leaves its
     workers on the session loop, and a later checkout from the function loop
     waits until that frozen loop grows the pool.
     """
     dsn = _get_test_dsn()
-    os.environ.setdefault(
-        "BYOK_ENCRYPTION_KEY", "test-channel-gateway-encryption-key-32b"
-    )
-    await _ensure_alembic_upgraded_to_d036(dsn, minimum="d036")
+    if not os.environ.get("BYOK_ENCRYPTION_KEY"):
+        monkeypatch.setenv(
+            "BYOK_ENCRYPTION_KEY", "test-channel-gateway-encryption-key-32b"
+        )
+    await _ensure_alembic_upgraded_to_d036(dsn)
     pool = AsyncConnectionPool(
         conninfo=dsn,
         min_size=2,
@@ -118,10 +128,23 @@ async def seeded_env(
     )
     monkeypatch.setattr(db_pool, "get_db_connection", mock_gdc)
     monkeypatch.setattr(cg_db, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(wx_db, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_sharing, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_invites, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(dalton_members, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(dalton_roles, "get_db_connection", mock_gdc)
     monkeypatch.setattr(user_db, "get_db_connection", mock_gdc)
     monkeypatch.setattr(workspace_db, "get_db_connection", mock_gdc)
+
+    # Guard env vars & HOST_MODE mutated by _seed_real_http_discord_fixture so they
+    # never leak into subsequent tests in the same pytest session.
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
+    monkeypatch.setenv(
+        "INTERNAL_SERVICE_TOKEN",
+        os.environ.get("INTERNAL_SERVICE_TOKEN", ""),
+    )
 
     prefix = f"thr036_{uuid4().hex[:8]}"
     user_a = f"{prefix}_user_a"
@@ -132,61 +155,61 @@ async def seeded_env(
     cleanup_user_ids = [user_a, user_b]
     cleanup_workspace_ids = [ws_a1, ws_b_shared_rw, ws_b_private]
 
-    async with thread_persistence_pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                INSERT INTO users (user_id, email, name, created_at, updated_at)
-                VALUES (%s, %s, 'User A', NOW(), NOW()),
-                       (%s, %s, 'User B', NOW(), NOW())
-                """,
-                (
-                    user_a,
-                    f"{user_a}@example.com",
-                    user_b,
-                    f"{user_b}@example.com",
-                ),
-            )
-            await cur.execute(
-                """
-                INSERT INTO workspaces (workspace_id, user_id, name, status, created_at, updated_at)
-                VALUES (%s, %s, %s, 'running', NOW(), NOW()),
-                       (%s, %s, %s, 'running', NOW(), NOW()),
-                       (%s, %s, %s, 'running', NOW(), NOW())
-                """,
-                (
-                    ws_a1,
-                    user_a,
-                    f"{prefix}_WS_A1",
-                    ws_b_shared_rw,
-                    user_b,
-                    f"{prefix}_WS_B_Shared_RW",
-                    ws_b_private,
-                    user_b,
-                    f"{prefix}_WS_B_Private",
-                ),
-            )
-            await cur.execute(
-                """
-                INSERT INTO dalton_workspace_sharing (
-                    workspace_id, cos_access, web_access, updated_by, updated_at
-                )
-                VALUES (%s, 'rw', 'rw', %s, NOW()),
-                       (%s, 'hidden', 'hidden', %s, NOW())
-                """,
-                (ws_b_shared_rw, user_b, ws_b_private, user_b),
-            )
-
-    bootstrap = await _seed_real_http_discord_fixture(
-        thread_persistence_pool,
-        prefix=prefix,
-        user_a=user_a,
-        user_b=user_b,
-        ws_a1=ws_a1,
-        ws_b_shared_rw=ws_b_shared_rw,
-        ws_b_private=ws_b_private,
-    )
     try:
+        async with thread_persistence_pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO users (user_id, email, name, created_at, updated_at)
+                    VALUES (%s, %s, 'User A', NOW(), NOW()),
+                           (%s, %s, 'User B', NOW(), NOW())
+                    """,
+                    (
+                        user_a,
+                        f"{user_a}@example.com",
+                        user_b,
+                        f"{user_b}@example.com",
+                    ),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO workspaces (workspace_id, user_id, name, status, created_at, updated_at)
+                    VALUES (%s, %s, %s, 'running', NOW(), NOW()),
+                           (%s, %s, %s, 'running', NOW(), NOW()),
+                           (%s, %s, %s, 'running', NOW(), NOW())
+                    """,
+                    (
+                        ws_a1,
+                        user_a,
+                        f"{prefix}_WS_A1",
+                        ws_b_shared_rw,
+                        user_b,
+                        f"{prefix}_WS_B_Shared_RW",
+                        ws_b_private,
+                        user_b,
+                        f"{prefix}_WS_B_Private",
+                    ),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_workspace_sharing (
+                        workspace_id, cos_access, web_access, updated_by, updated_at
+                    )
+                    VALUES (%s, 'rw', 'rw', %s, NOW()),
+                           (%s, 'hidden', 'hidden', %s, NOW())
+                    """,
+                    (ws_b_shared_rw, user_b, ws_b_private, user_b),
+                )
+
+        bootstrap = await _seed_real_http_discord_fixture(
+            thread_persistence_pool,
+            prefix=prefix,
+            user_a=user_a,
+            user_b=user_b,
+            ws_a1=ws_a1,
+            ws_b_shared_rw=ws_b_shared_rw,
+            ws_b_private=ws_b_private,
+        )
         yield {
             "pool": thread_persistence_pool,
             "prefix": prefix,
@@ -201,14 +224,24 @@ async def seeded_env(
             workspace_ids=cleanup_workspace_ids,
             thread_ids=[],
         )
+        dalton_access_tiers.reset_access_tier_caches_for_test()
+        dalton_invites.invalidate_team_members_cache()
 
 
 async def _assert_d036_column(pool: AsyncConnectionPool) -> None:
+    project_root = Path(__file__).resolve().parents[3]
+    dalton_cfg = Config(str(project_root / "src" / "dalton" / "alembic.ini"))
+    dalton_cfg.set_main_option(
+        "script_location", str(project_root / "src" / "dalton" / "migrations")
+    )
+    dalton_script = ScriptDirectory.from_config(dalton_cfg)
     async with pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute("SELECT version_num FROM alembic_version_dalton")
             versions = [str(row["version_num"]) for row in await cur.fetchall()]
-            assert versions == ["d036"]
+            assert len(versions) == 1 and _revision_is_target_or_descendant(
+                dalton_script, versions[0], "d036"
+            ), f"Expected Dalton revision >= d036, got {versions!r}"
             await cur.execute(
                 """
                 SELECT data_type, character_maximum_length, is_nullable
@@ -894,21 +927,31 @@ async def test_feishu_unknown_can_still_be_completed(
     assert unchanged["discord_body_phase"] is None
     assert unchanged["confirmed_thread_address"] is None
 
-    completed = await cg_db.update_delivery_progress(
-        delivery_key=key,
-        status="sent",
-        platform_message_ids=["fs-1"],
-        first_response_json={"status": "sent"},
+    # Under ALLOWED_DELIVERY_STATUS_TRANSITIONS (e14ce9bfa / R10 Codex #5), `unknown`
+    # is terminal for non-recovery updates: `unknown -> sent` is rejected with 409,
+    # while idempotent `unknown -> unknown` updates still succeed without mutating error_code.
+    with pytest.raises(HTTPException) as sent_rejected:
+        await cg_db.update_delivery_progress(
+            delivery_key=key,
+            status="sent",
+            platform_message_ids=["fs-1"],
+            first_response_json={"status": "sent"},
+        )
+    assert sent_rejected.value.status_code == 409
+    assert sent_rejected.value.detail["code"] == "conflict"
+    assert (
+        sent_rejected.value.detail["message"]
+        == "Invalid delivery status transition: 'unknown' -> 'sent'"
     )
-    assert completed["ok"] is True
-    assert completed["status"] == "sent"
+
     repeated = await cg_db.update_delivery_progress(
         delivery_key=key,
-        status="sent",
+        status="unknown",
         platform_message_ids=["fs-1", "fs-2"],
-        first_response_json={"status": "sent"},
+        first_response_json={"status": "unknown"},
     )
     assert repeated["ok"] is True
+    assert repeated["status"] == "unknown"
     with pytest.raises(HTTPException) as stale:
         await cg_db.update_delivery_progress(
             delivery_key=key,
@@ -920,23 +963,27 @@ async def test_feishu_unknown_can_still_be_completed(
     assert stale.value.status_code == 409
     assert stale.value.detail["code"] == "conflict"
     row = await _delivery_row(pool, key)
-    assert row["status"] == "sent"
+    assert row["status"] == "unknown"
     assert row["platform"] == "feishu"
     assert row["delivery_attempt"] == 1
+    assert row["error_code"] == "timeout"
     assert row["platform_message_ids"] == ["fs-1", "fs-2"]
-    assert row["first_response_json"]["status"] == "sent"
+    assert row["first_response_json"]["status"] == "unknown"
     assert row["confirmed_thread_address"] is None
     assert row["discord_body_phase"] is None
 
 
 _UNKNOWN_FROZEN = "Discord delivery status unknown cannot be changed"
+_UNKNOWN_TO_SENT_INVALID = "Invalid delivery status transition: 'unknown' -> 'sent'"
 
 
 @pytest.mark.asyncio(loop_scope="function")
 async def test_discord_data_task_unknown_can_be_completed(
     seeded_env: dict[str, Any],
 ) -> None:
-    """A stored Discord data_task can leave unknown. An agent_send row cannot."""
+    """Under ALLOWED_DELIVERY_STATUS_TRANSITIONS (e14ce9bfa), `unknown` is terminal for both
+    Discord `data_task` (transition-table 409) and `agent_send` (Discord unknown guard 409),
+    while idempotent `unknown -> unknown` on `data_task` remains permitted."""
     pool: AsyncConnectionPool = seeded_env["pool"]
     user_a = seeded_env["user_a"]
     prefix = seeded_env["prefix"]
@@ -976,38 +1023,52 @@ async def test_discord_data_task_unknown_can_be_completed(
         target_address=target,
     )
 
-    omitted = await cg_db.update_delivery_progress(
-        delivery_key=omitted_key,
-        status="sent",
-        platform_message_ids=["dt-omit"],
-        first_response_json={"status": "sent"},
-    )
-    assert omitted["ok"] is True
-    assert omitted["status"] == "sent"
-    assert omitted["delivery_attempt"] == 1
+    with pytest.raises(HTTPException) as omitted_rejected:
+        await cg_db.update_delivery_progress(
+            delivery_key=omitted_key,
+            status="sent",
+            platform_message_ids=["dt-omit"],
+            first_response_json={"status": "sent"},
+        )
+    assert omitted_rejected.value.status_code == 409
+    assert omitted_rejected.value.detail["code"] == "conflict"
+    assert omitted_rejected.value.detail["message"] == _UNKNOWN_TO_SENT_INVALID
     omitted_row = await _delivery_row(pool, omitted_key)
     assert omitted_row["kind"] == "data_task"
     assert omitted_row["platform"] == "discord"
-    assert omitted_row["status"] == "sent"
+    assert omitted_row["status"] == "unknown"
     assert omitted_row["delivery_attempt"] == 1
-    assert omitted_row["platform_message_ids"] == ["dt-omit"]
-    assert omitted_row["first_response_json"]["status"] == "sent"
+    assert omitted_row["platform_message_ids"] == []
+    assert omitted_row["first_response_json"] is None
 
-    matched = await cg_db.update_delivery_progress(
+    with pytest.raises(HTTPException) as matched_rejected:
+        await cg_db.update_delivery_progress(
+            delivery_key=token_key,
+            delivery_attempt=1,
+            status="sent",
+            platform_message_ids=["dt-token"],
+            first_response_json={"status": "sent"},
+        )
+    assert matched_rejected.value.status_code == 409
+    assert matched_rejected.value.detail["code"] == "conflict"
+    assert matched_rejected.value.detail["message"] == _UNKNOWN_TO_SENT_INVALID
+
+    idempotent = await cg_db.update_delivery_progress(
         delivery_key=token_key,
         delivery_attempt=1,
-        status="sent",
+        status="unknown",
         platform_message_ids=["dt-token"],
-        first_response_json={"status": "sent"},
+        first_response_json={"status": "unknown"},
     )
-    assert matched["ok"] is True
-    assert matched["status"] == "sent"
-    assert matched["delivery_attempt"] == 1
+    assert idempotent["ok"] is True
+    assert idempotent["status"] == "unknown"
+    assert idempotent["delivery_attempt"] == 1
     token_row = await _delivery_row(pool, token_key)
     assert token_row["kind"] == "data_task"
-    assert token_row["status"] == "sent"
+    assert token_row["status"] == "unknown"
     assert token_row["delivery_attempt"] == 1
     assert token_row["platform_message_ids"] == ["dt-token"]
+    assert token_row["error_code"] == "gateway_restarted"
 
     with pytest.raises(HTTPException) as stale_data_task:
         await cg_db.update_delivery_progress(
@@ -1023,7 +1084,7 @@ async def test_discord_data_task_unknown_can_be_completed(
         stale_data_task.value.detail["message"]
         == "delivery_attempt is no longer the current attempt"
     )
-    assert (await _delivery_row(pool, token_key))["status"] == "sent"
+    assert (await _delivery_row(pool, token_key))["status"] == "unknown"
     assert (await _delivery_row(pool, token_key))["platform_message_ids"] == ["dt-token"]
 
     with pytest.raises(HTTPException) as sent_rejected:
@@ -1120,11 +1181,9 @@ async def test_discord_data_task_unknown_progress_over_http(
                     "first_response_json": {"status": "sent"},
                 }
             )
-            assert omitted.status_code == 200
-            omitted_body = omitted.json()
-            assert omitted_body["ok"] is True
-            assert omitted_body["status"] == "sent"
-            assert omitted_body["delivery_attempt"] == 1
+            assert omitted.status_code == 409
+            assert omitted.json()["code"] == "conflict"
+            assert omitted.json()["message"] == _UNKNOWN_TO_SENT_INVALID
 
             matched = await post(
                 {
@@ -1135,9 +1194,24 @@ async def test_discord_data_task_unknown_progress_over_http(
                     "first_response_json": {"status": "sent"},
                 }
             )
-            assert matched.status_code == 200
-            assert matched.json()["status"] == "sent"
-            assert matched.json()["delivery_attempt"] == 1
+            assert matched.status_code == 409
+            assert matched.json()["code"] == "conflict"
+            assert matched.json()["message"] == _UNKNOWN_TO_SENT_INVALID
+
+            idempotent = await post(
+                {
+                    "delivery_key": token_key,
+                    "delivery_attempt": 1,
+                    "status": "unknown",
+                    "platform_message_ids": ["dt-http-token"],
+                    "first_response_json": {"status": "unknown"},
+                }
+            )
+            assert idempotent.status_code == 200
+            idempotent_body = idempotent.json()
+            assert idempotent_body["ok"] is True
+            assert idempotent_body["status"] == "unknown"
+            assert idempotent_body["delivery_attempt"] == 1
 
             sent_rejected = await post(
                 {
@@ -1149,8 +1223,8 @@ async def test_discord_data_task_unknown_progress_over_http(
                 }
             )
             assert sent_rejected.status_code == 409
-            assert sent_rejected.json()["detail"]["code"] == "conflict"
-            assert sent_rejected.json()["detail"]["message"] == _UNKNOWN_FROZEN
+            assert sent_rejected.json()["code"] == "conflict"
+            assert sent_rejected.json()["message"] == _UNKNOWN_FROZEN
 
             failed_rejected = await post(
                 {
@@ -1164,19 +1238,21 @@ async def test_discord_data_task_unknown_progress_over_http(
                 }
             )
             assert failed_rejected.status_code == 409
-            assert failed_rejected.json()["detail"]["code"] == "conflict"
-            assert failed_rejected.json()["detail"]["message"] == _UNKNOWN_FROZEN
+            assert failed_rejected.json()["code"] == "conflict"
+            assert failed_rejected.json()["message"] == _UNKNOWN_FROZEN
 
+    # The omitted-attempt "sent" was rejected above (unknown is final), so the row stays unknown.
     omitted_row = await _delivery_row(pool, omitted_key)
     assert omitted_row["kind"] == "data_task"
     assert omitted_row["platform"] == "discord"
-    assert omitted_row["status"] == "sent"
+    assert omitted_row["status"] == "unknown"
     assert omitted_row["delivery_attempt"] == 1
-    assert omitted_row["platform_message_ids"] == ["dt-http-omit"]
+    assert omitted_row["platform_message_ids"] == []
     token_row = await _delivery_row(pool, token_key)
     assert token_row["kind"] == "data_task"
-    assert token_row["status"] == "sent"
+    assert token_row["status"] == "unknown"
     assert token_row["delivery_attempt"] == 1
+    # The idempotent unknown progress above records the message ids it carried.
     assert token_row["platform_message_ids"] == ["dt-http-token"]
     sent_row = await _delivery_row(pool, sent_key)
     assert sent_row["kind"] == "agent_send"
@@ -1407,181 +1483,210 @@ async def test_current_attempt_finishes_after_startup_recovery_over_http(
     app = FastAPI()
     app.include_router(channels_router, prefix="/api/v1/dalton")
 
-    async with _run_ephemeral_fastapi_server(app) as base_url:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            claim_url = (
-                f"{base_url}/api/v1/dalton/channels/internal/deliveries/authorize-and-claim"
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM dalton_channel_gateway_lease WHERE singleton_id = 1"
             )
-            progress_url = (
-                f"{base_url}/api/v1/dalton/channels/internal/deliveries/progress"
-            )
-            recover_url = f"{base_url}/api/v1/dalton/channels/internal/recover"
-            headers = {"X-Service-Token": token}
 
-            async def claim(key: str) -> dict[str, Any]:
-                response = await client.post(
-                    claim_url,
+    try:
+        async with _run_ephemeral_fastapi_server(app) as base_url:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                lease_url = (
+                    f"{base_url}/api/v1/dalton/channels/internal/gateway-lease/acquire"
+                )
+                claim_url = (
+                    f"{base_url}/api/v1/dalton/channels/internal/deliveries/authorize-and-claim"
+                )
+                progress_url = (
+                    f"{base_url}/api/v1/dalton/channels/internal/deliveries/progress"
+                )
+                recover_url = f"{base_url}/api/v1/dalton/channels/internal/recover"
+                headers = {"X-Service-Token": token}
+
+                lease_resp = await client.post(
+                    lease_url,
                     headers=headers,
-                    json={
-                        "delivery_key": key,
-                        "kind": "agent_send",
-                        "user_id": user_a,
-                        "platform": "discord",
-                        "target": parent,
-                        "has_non_empty_text": True,
-                        "total_chunks": 1,
-                    },
+                    json={"instance_id": f"gw-{prefix}", "ttl_seconds": 60},
                 )
-                assert response.status_code == 200, response.text
-                return response.json()
+                assert lease_resp.status_code == 200, lease_resp.text
+                lease_body = lease_resp.json()
+                assert lease_body["granted"] is True, lease_body
+                epoch_headers = {
+                    **headers,
+                    "X-Gateway-Epoch": str(lease_body["epoch"]),
+                }
 
-            async def progress(body: dict[str, Any]) -> httpx.Response:
-                return await client.post(progress_url, headers=headers, json=body)
+                async def claim(key: str) -> dict[str, Any]:
+                    response = await client.post(
+                        claim_url,
+                        headers=headers,
+                        json={
+                            "delivery_key": key,
+                            "kind": "agent_send",
+                            "user_id": user_a,
+                            "platform": "discord",
+                            "target": parent,
+                            "has_non_empty_text": True,
+                            "total_chunks": 1,
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+                    return response.json()
 
-            async def arm(key: str) -> int:
-                claimed = await claim(key)
-                assert claimed["claim_status"] == "claimed"
-                attempt = int(claimed["delivery_attempt"])
-                stored = await progress(
+                async def progress(body: dict[str, Any]) -> httpx.Response:
+                    return await client.post(progress_url, headers=headers, json=body)
+
+                async def arm(key: str) -> int:
+                    claimed = await claim(key)
+                    assert claimed["claim_status"] == "claimed"
+                    attempt = int(claimed["delivery_attempt"])
+                    stored = await progress(
+                        {
+                            "delivery_key": key,
+                            "delivery_attempt": attempt,
+                            "confirmed_thread_address": confirmed,
+                        }
+                    )
+                    assert stored.status_code == 200, stored.text
+                    assert stored.json()["discord_body_phase"] == "before_body"
+                    marked = await progress(
+                        {
+                            "delivery_key": key,
+                            "delivery_attempt": attempt,
+                            "discord_body_phase": "dispatching",
+                        }
+                    )
+                    assert marked.status_code == 200, marked.text
+                    assert marked.json()["discord_body_phase"] == "dispatching"
+                    assert marked.json()["delivery_attempt"] == attempt
+                    return attempt
+
+                sent_attempt = await arm(sent_key)
+                failed_attempt = await arm(failed_key)
+                partial_attempt = await arm(partial_key)
+                assert sent_attempt == failed_attempt == partial_attempt == 1
+                recovered = await client.get(
+                    recover_url, headers=epoch_headers, params={"mode": "startup"}
+                )
+                assert recovered.status_code == 200, recovered.text
+
+                for key in (sent_key, failed_key, partial_key):
+                    _assert_recovered_dispatch(await _delivery_row(pool, key), confirmed, 1)
+                    blocked = await claim(key)
+                    assert blocked["claim_status"] == "in_flight_or_unknown"
+                    assert blocked["code"] == "in_flight"
+                    assert blocked["delivery_attempt"] == 1
+                    assert blocked["confirmed_thread_address"] == confirmed
+                    assert blocked["discord_body_phase"] == "dispatching"
+                    _assert_recovered_dispatch(await _delivery_row(pool, key), confirmed, 1)
+
+                omitted = await progress(
                     {
-                        "delivery_key": key,
-                        "delivery_attempt": attempt,
-                        "confirmed_thread_address": confirmed,
+                        "delivery_key": sent_key,
+                        "status": "sent",
+                        "platform_message_ids": ["omitted-token"],
+                        "first_response_json": {"status": "sent"},
                     }
                 )
-                assert stored.status_code == 200, stored.text
-                assert stored.json()["discord_body_phase"] == "before_body"
-                marked = await progress(
+                assert omitted.status_code == 409
+                assert omitted.json()["message"] == _UNKNOWN_FROZEN
+                stale = await progress(
                     {
-                        "delivery_key": key,
-                        "delivery_attempt": attempt,
-                        "discord_body_phase": "dispatching",
+                        "delivery_key": sent_key,
+                        "delivery_attempt": 0,
+                        "status": "sent",
+                        "platform_message_ids": ["stale-attempt"],
+                        "first_response_json": {"status": "sent"},
                     }
                 )
-                assert marked.status_code == 200, marked.text
-                assert marked.json()["discord_body_phase"] == "dispatching"
-                assert marked.json()["delivery_attempt"] == attempt
-                return attempt
+                assert stale.status_code == 409
+                assert (
+                    stale.json()["message"]
+                    == "delivery_attempt is no longer the current attempt"
+                )
+                reopened = await progress(
+                    {
+                        "delivery_key": sent_key,
+                        "delivery_attempt": 1,
+                        "status": "in_flight",
+                    }
+                )
+                assert reopened.status_code == 409
+                assert reopened.json()["message"] == _UNKNOWN_FROZEN
+                _assert_recovered_dispatch(await _delivery_row(pool, sent_key), confirmed, 1)
 
-            sent_attempt = await arm(sent_key)
-            failed_attempt = await arm(failed_key)
-            partial_attempt = await arm(partial_key)
-            assert sent_attempt == failed_attempt == partial_attempt == 1
-            recovered = await client.get(
-                recover_url, headers=headers, params={"mode": "startup"}
-            )
-            assert recovered.status_code == 200, recovered.text
+                finished = await progress(
+                    {
+                        "delivery_key": sent_key,
+                        "delivery_attempt": 1,
+                        "status": "sent",
+                        "platform_message_ids": ["m-sent"],
+                        "first_response_json": {"status": "sent", "address": confirmed},
+                    }
+                )
+                assert finished.status_code == 200, finished.text
+                assert finished.json()["status"] == "sent"
+                assert finished.json()["delivery_attempt"] == 1
+                assert finished.json()["confirmed_thread_address"] == confirmed
+                assert finished.json()["discord_body_phase"] == "dispatching"
+                sent_done = await claim(sent_key)
+                assert sent_done["claim_status"] == "already_completed"
+                assert sent_done["delivery_attempt"] == 1
 
-            for key in (sent_key, failed_key, partial_key):
-                _assert_recovered_dispatch(await _delivery_row(pool, key), confirmed, 1)
-                blocked = await claim(key)
-                assert blocked["claim_status"] == "in_flight_or_unknown"
-                assert blocked["code"] == "in_flight"
-                assert blocked["delivery_attempt"] == 1
-                assert blocked["confirmed_thread_address"] == confirmed
-                assert blocked["discord_body_phase"] == "dispatching"
-                _assert_recovered_dispatch(await _delivery_row(pool, key), confirmed, 1)
+                failed = await progress(
+                    {
+                        "delivery_key": failed_key,
+                        "delivery_attempt": 1,
+                        "status": "failed",
+                        "error_code": "not_allowed",
+                        "error_message": "Discord message send failed",
+                        "platform_message_ids": ["m-fail"],
+                        "first_response_json": {"status": "failed", "address": confirmed},
+                    }
+                )
+                assert failed.status_code == 200, failed.text
+                assert failed.json()["status"] == "failed"
+                assert failed.json()["delivery_attempt"] == 1
+                reclaimed = await claim(failed_key)
+                assert reclaimed["claim_status"] == "claimed"
+                assert reclaimed["delivery_attempt"] == 2
+                assert reclaimed["confirmed_thread_address"] == confirmed
+                assert reclaimed["discord_body_phase"] == "dispatching"
+                old_attempt = await progress(
+                    {
+                        "delivery_key": failed_key,
+                        "delivery_attempt": 1,
+                        "status": "sent",
+                        "platform_message_ids": ["replaced"],
+                        "first_response_json": {"status": "sent"},
+                    }
+                )
+                assert old_attempt.status_code == 409
+                assert (
+                    old_attempt.json()["message"]
+                    == "delivery_attempt is no longer the current attempt"
+                )
 
-            omitted = await progress(
-                {
-                    "delivery_key": sent_key,
-                    "status": "sent",
-                    "platform_message_ids": ["omitted-token"],
-                    "first_response_json": {"status": "sent"},
-                }
-            )
-            assert omitted.status_code == 409
-            assert omitted.json()["detail"]["message"] == _UNKNOWN_FROZEN
-            stale = await progress(
-                {
-                    "delivery_key": sent_key,
-                    "delivery_attempt": 0,
-                    "status": "sent",
-                    "platform_message_ids": ["stale-attempt"],
-                    "first_response_json": {"status": "sent"},
-                }
-            )
-            assert stale.status_code == 409
-            assert (
-                stale.json()["detail"]["message"]
-                == "delivery_attempt is no longer the current attempt"
-            )
-            reopened = await progress(
-                {
-                    "delivery_key": sent_key,
-                    "delivery_attempt": 1,
-                    "status": "in_flight",
-                }
-            )
-            assert reopened.status_code == 409
-            assert reopened.json()["detail"]["message"] == _UNKNOWN_FROZEN
-            _assert_recovered_dispatch(await _delivery_row(pool, sent_key), confirmed, 1)
-
-            finished = await progress(
-                {
-                    "delivery_key": sent_key,
-                    "delivery_attempt": 1,
-                    "status": "sent",
-                    "platform_message_ids": ["m-sent"],
-                    "first_response_json": {"status": "sent", "address": confirmed},
-                }
-            )
-            assert finished.status_code == 200, finished.text
-            assert finished.json()["status"] == "sent"
-            assert finished.json()["delivery_attempt"] == 1
-            assert finished.json()["confirmed_thread_address"] == confirmed
-            assert finished.json()["discord_body_phase"] == "dispatching"
-            sent_done = await claim(sent_key)
-            assert sent_done["claim_status"] == "already_completed"
-            assert sent_done["delivery_attempt"] == 1
-
-            failed = await progress(
-                {
-                    "delivery_key": failed_key,
-                    "delivery_attempt": 1,
-                    "status": "failed",
-                    "error_code": "not_allowed",
-                    "error_message": "Discord message send failed",
-                    "platform_message_ids": ["m-fail"],
-                    "first_response_json": {"status": "failed", "address": confirmed},
-                }
-            )
-            assert failed.status_code == 200, failed.text
-            assert failed.json()["status"] == "failed"
-            assert failed.json()["delivery_attempt"] == 1
-            reclaimed = await claim(failed_key)
-            assert reclaimed["claim_status"] == "claimed"
-            assert reclaimed["delivery_attempt"] == 2
-            assert reclaimed["confirmed_thread_address"] == confirmed
-            assert reclaimed["discord_body_phase"] == "dispatching"
-            old_attempt = await progress(
-                {
-                    "delivery_key": failed_key,
-                    "delivery_attempt": 1,
-                    "status": "sent",
-                    "platform_message_ids": ["replaced"],
-                    "first_response_json": {"status": "sent"},
-                }
-            )
-            assert old_attempt.status_code == 409
-            assert (
-                old_attempt.json()["detail"]["message"]
-                == "delivery_attempt is no longer the current attempt"
-            )
-
-            partial = await progress(
-                {
-                    "delivery_key": partial_key,
-                    "delivery_attempt": 1,
-                    "status": "partial",
-                    "platform_message_ids": ["m-partial"],
-                    "first_response_json": {"status": "partial", "address": confirmed},
-                }
-            )
-            assert partial.status_code == 200, partial.text
-            assert partial.json()["status"] == "partial"
-            assert partial.json()["delivery_attempt"] == 1
-            assert partial.json()["discord_body_phase"] == "dispatching"
+                partial = await progress(
+                    {
+                        "delivery_key": partial_key,
+                        "delivery_attempt": 1,
+                        "status": "partial",
+                        "platform_message_ids": ["m-partial"],
+                        "first_response_json": {"status": "partial", "address": confirmed},
+                    }
+                )
+                assert partial.status_code == 200, partial.text
+                assert partial.json()["status"] == "partial"
+                assert partial.json()["delivery_attempt"] == 1
+                assert partial.json()["discord_body_phase"] == "dispatching"
+    finally:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM dalton_channel_gateway_lease WHERE singleton_id = 1"
+                )
 
     sent_row = await _delivery_row(pool, sent_key)
     assert sent_row["status"] == "sent"
