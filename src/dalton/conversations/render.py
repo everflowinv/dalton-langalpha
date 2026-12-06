@@ -1559,6 +1559,13 @@ async def _resolve_workspace_map(
     Propagates DB query errors rather than swallowing them so rendering never marks dates
     complete on a broken DB lookup.
     """
+    from src.server.database.home_workspace import (
+        get_home_workspace_id,
+        is_home_id,
+        is_home_stand_in_row,
+        is_unbound,
+    )
+
     ticker_map: dict[str, str] = {}
     home_ws_id: str | None = None
     async with get_db_connection(conn) as db_conn:
@@ -1566,7 +1573,7 @@ async def _resolve_workspace_map(
             if user_id is not None:
                 await cur.execute(
                     """
-                    SELECT workspace_id, name, layout_origin
+                    SELECT workspace_id, user_id, name, status, config
                     FROM workspaces
                     WHERE status <> 'deleted' AND user_id = %s
                     """,
@@ -1575,7 +1582,7 @@ async def _resolve_workspace_map(
             else:
                 await cur.execute(
                     """
-                    SELECT workspace_id, name, layout_origin
+                    SELECT workspace_id, user_id, name, status, config
                     FROM workspaces
                     WHERE status <> 'deleted'
                     """
@@ -1584,14 +1591,17 @@ async def _resolve_workspace_map(
             for r in rows or []:
                 ws_id = str(r["workspace_id"])
                 name = str(r.get("name") or "").strip()
-                if str(r.get("layout_origin") or "") == "home" or name.lower() == "home":
+                if is_home_stand_in_row(r):
+                    continue
+                if is_home_id(r.get("user_id"), ws_id):
                     home_ws_id = ws_id
+                elif is_unbound(r):
+                    # A former Home left by an account merge is no ticker's workspace.
+                    continue
                 elif name:
                     ticker_map[name.upper()] = ws_id
 
     if home_ws_id is None and user_id:
-        from src.server.database.home_workspace import get_home_workspace_id
-
         home_ws_id = str(get_home_workspace_id(user_id))
 
     return ticker_map, home_ws_id

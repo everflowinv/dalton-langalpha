@@ -3723,3 +3723,51 @@ def test_director_system_jobs_description_capability_and_role_gating(
     assert "dalton-data-health" not in analyst_desc
     assert "get_cash_fallback_cap" not in analyst_desc
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_toggle_system_job_propagates_home_schedule_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """Cross-actor refusal from schedule_dalton_automation_helper propagates out of toggle_system_job."""
+    refusal = {
+        "ok": False,
+        "error": "forbidden_pm",
+        "message": "只有任务本人可以修改自己的财报日历任务。",
+    }
+
+    @asynccontextmanager
+    async def _fake_lock(_uid: str):
+        yield None
+
+    list_mock = create_autospec(
+        system_jobs_mod.list_all_user_automations,
+        return_value=[],
+    )
+    schedule_mock = create_autospec(
+        system_jobs_mod.schedule_dalton_automation_helper,
+        return_value=refusal,
+    )
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "user_automations_lock",
+        create_autospec(system_jobs_mod.user_automations_lock, side_effect=_fake_lock),
+    )
+    monkeypatch.setattr(system_jobs_mod, "list_all_user_automations", list_mock)
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "schedule_dalton_automation_helper",
+        schedule_mock,
+    )
+
+    res = await system_jobs_mod.toggle_system_job(
+        "owner-user",
+        "dalton-earnings-calendar",
+        enabled=enabled,
+        actor_user_id="other-pm-user",
+    )
+
+    assert res == refusal
+    assert schedule_mock.await_count == 1
+    assert list_mock.await_count == 1

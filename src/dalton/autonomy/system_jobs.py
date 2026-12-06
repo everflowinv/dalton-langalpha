@@ -2531,11 +2531,11 @@ async def _enable_single_home_job(
     respect_user_pause: bool = False,
     actor_user_id: str | None = None,
     conn: Any = None,
-) -> None:
+) -> dict[str, Any] | None:
     if existing_row and not force and respect_user_pause:
         r_meta = existing_row.get("metadata") if isinstance(existing_row.get("metadata"), dict) else {}
         if bool(r_meta.get("paused_by_user")):
-            return
+            return None
 
     spec_copy = dict(spec)
     spec_meta = dict(spec_copy.get("metadata") or {})
@@ -2563,7 +2563,7 @@ async def _enable_single_home_job(
         action="resume" if was_paused else "update",
         skip_if_unchanged=True,
     ):
-        await schedule_dalton_automation_helper(
+        res = await schedule_dalton_automation_helper(
             str(spec_copy["name"]),
             spec_copy,
             user_id=user_id,
@@ -2572,6 +2572,9 @@ async def _enable_single_home_job(
             action="upsert",
             conn=conn,
         )
+    if isinstance(res, dict) and res.get("ok") is False:
+        return res
+    return None
 
 
 async def _disable_single_home_job(
@@ -2581,7 +2584,7 @@ async def _disable_single_home_job(
     *,
     actor_user_id: str | None = None,
     conn: Any = None,
-) -> None:
+) -> dict[str, Any] | None:
     conn_kw = {"conn": conn} if conn is not None else {}
     outer_ctx = get_current_history_context()
     effective_actor = (
@@ -2611,7 +2614,7 @@ async def _disable_single_home_job(
                 metadata=new_meta,
                 **conn_kw,
             )
-        return
+        return None
 
     # Create directly in paused state with paused_by_user=True so user choice is persisted
     spec_copy = dict(spec)
@@ -2624,7 +2627,7 @@ async def _disable_single_home_job(
         action="create",
         skip_if_unchanged=True,
     ):
-        await schedule_dalton_automation_helper(
+        res = await schedule_dalton_automation_helper(
             str(spec_copy["name"]),
             spec_copy,
             user_id=user_id,
@@ -2633,6 +2636,9 @@ async def _disable_single_home_job(
             action="upsert",
             conn=conn,
         )
+    if isinstance(res, dict) and res.get("ok") is False:
+        return res
+    return None
 
 
 async def _create_paused_home_job_for_run_now(
@@ -3105,7 +3111,7 @@ async def toggle_system_job(
                     skip_if_unchanged=True,
                 ):
                     if enabled:
-                        await _enable_single_home_job(
+                        op_res = await _enable_single_home_job(
                             uid,
                             spec,
                             existing_row,
@@ -3114,12 +3120,14 @@ async def toggle_system_job(
                             conn=conn,
                         )
                     else:
-                        await _disable_single_home_job(
+                        op_res = await _disable_single_home_job(
                             uid,
                             spec,
                             existing_row,
                             conn=conn,
                         )
+                if isinstance(op_res, dict) and op_res.get("ok") is False:
+                    return op_res
                 updated_rows = await list_all_user_automations(
                     uid,
                     name_prefix=target,

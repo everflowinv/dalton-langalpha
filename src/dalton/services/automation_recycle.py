@@ -778,6 +778,7 @@ async def soft_delete_automation(
                 conn=db,
                 company=company,
                 principal=principal,
+                pref_row=prefs,
             )
 
 
@@ -889,6 +890,7 @@ async def restore_automation(
                         automation=row,
                         delivery_config=row.get("delivery_config"),
                         model_pref=restore_pref_bag,
+                        conn=db,
                     )
                 except AutomationRefusal as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -958,6 +960,7 @@ async def restore_automation(
                 conn=db,
                 company=company,
                 principal=principal,
+                pref_row=prefs,
             )
 
 
