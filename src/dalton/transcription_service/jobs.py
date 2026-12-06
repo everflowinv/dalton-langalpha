@@ -454,12 +454,14 @@ class AsrJobManager:
         usage_ledger_path: Path | None = None,
         owner_lock: AsrOwnerLock | None = None,
         auto_recover: bool = True,
+        read_only: bool = False,
     ) -> None:
         if owner_lock is not None and not owner_lock.is_held:
             raise RuntimeError(
                 "AsrOwnerLock must be acquired before constructing AsrJobManager"
             )
         self.owner_lock = owner_lock
+        self.read_only: bool = bool(read_only)
         self.jobs_dir = Path(jobs_dir).expanduser()
         env_usage = os.environ.get("DALTON_ASR_USAGE_FILE", "").strip()
         self.usage_ledger_path = (
@@ -478,7 +480,7 @@ class AsrJobManager:
         self._exec_locks: dict[str, asyncio.Lock] = {}
         self._explicit_cancels: set[str] = set()
         self._recovered_on_startup: bool = False
-        if auto_recover:
+        if auto_recover and not self.read_only:
             try:
                 asyncio.get_running_loop()
                 self.recover_incomplete_jobs()
@@ -512,6 +514,8 @@ class AsrJobManager:
 
     def recover_incomplete_jobs(self) -> list[str]:
         """Scan ``jobs_dir`` and resume any non-terminal jobs interrupted by a prior process exit."""
+        if self.read_only:
+            return []
         self._recovered_on_startup = True
         resumed: list[str] = []
         if not self.jobs_dir.is_dir():
@@ -539,6 +543,8 @@ class AsrJobManager:
         return resumed
 
     def _ensure_recovered(self) -> None:
+        if self.read_only:
+            return
         if not self._recovered_on_startup:
             self.recover_incomplete_jobs()
 
@@ -627,6 +633,8 @@ class AsrJobManager:
         return bool(self._atomic_write(raw_path, raw_bundle, label="asr_raw_response"))
 
     def _ensure_worker_running(self, job_id: str) -> None:
+        if self.read_only:
+            return
         existing = self._tasks.get(job_id)
         if existing is not None and not existing.done():
             return
@@ -969,7 +977,7 @@ class AsrJobManager:
             return 200, {"ok": True, "job": state}
 
     async def get_job(self, job_id: str) -> tuple[int, dict[str, Any]]:
-        """Read job state from disk, resuming if interrupted."""
+        """Read job state from disk, resuming if interrupted (skipped in read-only mode)."""
         self._ensure_recovered()
         state = self.read_state(job_id)
         if state is None:
@@ -978,7 +986,7 @@ class AsrJobManager:
                 "error_code": "not_found",
                 "error": "Transcription job not found",
             }
-        if state.get("status") in ACTIVE_JOB_STATUSES:
+        if not self.read_only and state.get("status") in ACTIVE_JOB_STATUSES:
             self._ensure_worker_running(job_id)
         return 200, {"ok": True, "job": state}
 

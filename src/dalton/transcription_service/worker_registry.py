@@ -29,7 +29,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .jobs import FakeAsrWorker, FakeAsrWorkerConfig, atomic_write_json_locked
-from .whisper_worker import OpenAICompatibleWhisperWorker, WhisperWorkerConfig
+from .whisper_worker import (
+    DEFAULT_WHISPER_API_BASE_URL,
+    OpenAICompatibleWhisperWorker,
+    WhisperWorkerConfig,
+    is_official_openai_whisper_base_url,
+)
 from .worker_base import AsrWorkerProtocol, is_binary_available
 
 logger = logging.getLogger("dalton-transcription")
@@ -164,7 +169,7 @@ class WorkerStartupValidation:
 
 
 def is_valid_http_url(raw: str) -> bool:
-    """Return True iff *raw* is a valid ``http``/``https`` URL with host and optional port (1-65535)."""
+    """Return True iff *raw* is a valid ``http``/``https`` base URL (host, optional port 1-65535, no query/fragment)."""
     cleaned = str(raw or "").strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
         return False
@@ -178,6 +183,8 @@ def is_valid_http_url(raw: str) -> bool:
     if not parsed.hostname:
         return False
     if port is not None and not (1 <= port <= 65535):
+        return False
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         return False
     hostport = parsed.netloc.rsplit("@", 1)[-1]
     if hostport.startswith("["):
@@ -277,15 +284,19 @@ def _missing_whisper_keys(env: Mapping[str, str]) -> list[str]:
     missing: list[str] = []
     allow_no_auth = str(env.get("DALTON_WHISPER_ALLOW_NO_AUTH") or "").strip().lower() in _TRUTHY
     raw_base = str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip()
-    effective_base = raw_base or "https://api.openai.com/v1"
+    effective_base = raw_base or DEFAULT_WHISPER_API_BASE_URL
     if allow_no_auth and not raw_base:
         missing.append("DALTON_WHISPER_API_BASE_URL")
     elif not _is_valid_http_url(effective_base):
         missing.append("DALTON_WHISPER_API_BASE_URL")
 
-    api_key = str(
-        env.get("DALTON_WHISPER_API_KEY") or env.get("OPENAI_API_KEY") or ""
-    ).strip()
+    explicit_key = str(env.get("DALTON_WHISPER_API_KEY") or "").strip()
+    fallback_key = (
+        str(env.get("OPENAI_API_KEY") or "").strip()
+        if is_official_openai_whisper_base_url(effective_base)
+        else ""
+    )
+    api_key = explicit_key or fallback_key
     if not allow_no_auth and not api_key:
         missing.append("DALTON_WHISPER_API_KEY")
     missing.extend(_missing_source_storage_keys(env))

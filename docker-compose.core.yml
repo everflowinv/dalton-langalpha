@@ -271,6 +271,7 @@ services:
       - |
         export DALTON_ASR_STORAGE_ACCESS_KEY_ID="$${DALTON_ASR_STORAGE_ACCESS_KEY_ID:-$${MINIO_ROOT_USER:-}}"
         export DALTON_ASR_STORAGE_SECRET_ACCESS_KEY="$${DALTON_ASR_STORAGE_SECRET_ACCESS_KEY:-$${MINIO_ROOT_PASSWORD:-}}"
+        export DALTON_TRANSCRIPTION_TOKEN="$${DALTON_TRANSCRIPTION_TOKEN:-}"
         exec uv run --no-sync python -m src.dalton.transcription_service
     restart: unless-stopped
     env_file: .env
@@ -279,6 +280,8 @@ services:
       PYTHONPATH: /app/src
       APP_ENV: core
       DALTON_PROFILE: core
+      DALTON_BACKEND_URL: ${DALTON_BACKEND_URL:-http://backend:8000}
+      DALTON_ASR_WORKER_MODE: ${DALTON_ASR_WORKER_MODE:-whisper}
       DALTON_TRANSCRIPTION_HOST: 0.0.0.0
       DALTON_TRANSCRIPTION_PORT: "8965"
       DALTON_ASR_JOBS_DIR: /var/lib/dalton/asr_jobs

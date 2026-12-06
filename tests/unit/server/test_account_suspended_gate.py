@@ -213,6 +213,8 @@ NO_USER_CREDENTIAL = {
     # DALTON-HOOK(personal-integrations): internal bridge token-exchange endpoint for market-digest
     # mail ingest, protected by X-Dalton-Bridge-Token + signed mail_exchange_handle (no user session credential).
     ("POST", "/api/v1/dalton/internal/market-digest/mail-token"),
+    # DALTON-HOOK(deployment-credentials): internal transcription startup-pull route guarded by DALTON_TRANSCRIPTION_TOKEN.
+    ("POST", "/api/v1/dalton/transcriptions/internal/runtime-credentials"),
 }
 
 

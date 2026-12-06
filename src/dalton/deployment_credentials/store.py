@@ -107,6 +107,9 @@ from src.dalton.deployment_credentials.snapshot import (
 from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.sec_identity import validate_sec_user_agent_value
+from src.dalton.transcription_service.whisper_worker import (
+    is_official_openai_whisper_base_url,
+)
 from src.server.database.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.server.services.setup_settings import environment as setup_env
@@ -343,17 +346,6 @@ def validate_endpoint_base_url(raw_url: str) -> tuple[str | None, str | None]:
     if canonicalize_endpoint(stripped) is None:
         return None, "invalid_base_url"
     return stripped.rstrip("/"), None
-
-
-def is_official_openai_whisper_base_url(url: str | None) -> bool:
-    """Return True only when ``url`` is empty (default) or targets official ``https://api.openai.com``."""
-    from src.dalton.llm.egress_policy import canonicalize_endpoint
-
-    cleaned = str(url or "").strip()
-    if not cleaned:
-        return True
-    parsed = canonicalize_endpoint(cleaned)
-    return parsed is not None and parsed[0] == "https" and parsed[1] == "api.openai.com"
 
 
 def canonical_endpoint_for_compare(
