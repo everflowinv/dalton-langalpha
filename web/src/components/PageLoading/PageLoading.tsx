@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
+import { getBrandName } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import './PageLoading.css';
 
 /**
@@ -78,9 +78,6 @@ function buildByteWalk(word: string, dwell: number): string[] {
   return frames;
 }
 
-const BYTE_WALK = buildByteWalk(BRAND_NAME, 6); // DALTON-HOOK(brand-name)
-const BYTE_WALK_STYLE = { '--pl-frames': String(BYTE_WALK.length) } as React.CSSProperties;
-
 interface PageLoadingProps {
   /**
    * `screen` (default) fills the viewport on the page background — for the
@@ -99,6 +96,14 @@ interface PageLoadingProps {
  */
 function PageLoading({ variant = 'screen' }: PageLoadingProps) {
   const { t } = useTranslation();
+  const brandName = getBrandName(); // DALTON-HOOK(brand-name)
+  const { byteWalk, byteWalkStyle } = useMemo(() => {
+    const frames = buildByteWalk(brandName, 6);
+    return {
+      byteWalk: frames,
+      byteWalkStyle: { '--pl-frames': String(frames.length) } as React.CSSProperties,
+    };
+  }, [brandName]);
   return (
     <div
       className={`page-loading${variant === 'pane' ? ' page-loading--pane' : ''}`}
@@ -113,8 +118,8 @@ function PageLoading({ variant = 'screen' }: PageLoadingProps) {
       <div className="page-loading__center">
         <p className="page-loading__label">
           <span className="page-loading__bytes" aria-hidden="true">
-            <span className="page-loading__bytes-strip" style={BYTE_WALK_STYLE}>
-              {BYTE_WALK.map((bits, i) => (
+            <span className="page-loading__bytes-strip" style={byteWalkStyle}>
+              {byteWalk.map((bits, i) => (
                 <span key={i}>{bits}</span>
               ))}
             </span>

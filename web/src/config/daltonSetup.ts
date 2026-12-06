@@ -2,6 +2,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { apiErrorStatus } from '@/api/errors';
 import { testApiKey, type ModelsResponse } from '@/api/model';
 import { isDaltonBuild } from '@/config/brand';
+import { getDaltonPublicConfig } from '@/config/publicConfig';
 import { CLAUDE_CODE, isClaudeCodeModel } from '@/lib/claudeCode';
 import type { Payer } from '@/lib/modelPayer';
 import { modelPrefs } from '@/lib/modelPreferences';
@@ -52,14 +53,16 @@ export type DaltonDeploymentProfile = 'everflow' | 'core';
 
 /**
  * Resolve the active Dalton deployment profile from the backend's runtime
- * `/api/v1/models` `dalton_profile` field, falling back to build-time
- * `VITE_DALTON_PROFILE` (`'everflow'` when neither specifies `'core'`).
+ * `/api/v1/models` `dalton_profile` field or loaded public-config, falling back
+ * to build-time `VITE_DALTON_PROFILE` (`'everflow'` when none specifies `'core'`).
  * Never inferred from brand name or mark.
  */
 export function resolveDaltonProfile(runtimeProfile?: string | null): DaltonDeploymentProfile {
   const runtime = runtimeProfile?.trim().toLowerCase();
   if (runtime === 'core') return 'core';
   if (runtime === 'everflow') return 'everflow';
+  const publicProfile = getDaltonPublicConfig().profile;
+  if (publicProfile === 'core' || publicProfile === 'everflow') return publicProfile;
   const envProfile = (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase();
   return envProfile === 'core' ? 'core' : 'everflow';
 }

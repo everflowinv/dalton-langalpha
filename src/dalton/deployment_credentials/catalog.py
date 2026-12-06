@@ -836,7 +836,7 @@ BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         profiles=ALL_PROFILES,
-        requires_restart="rebuild_edge",
+        requires_restart="none",
         test_kind=None,
         batch=2,
     ),

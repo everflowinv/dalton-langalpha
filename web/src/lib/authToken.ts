@@ -15,9 +15,9 @@
 import type { Session } from '@supabase/supabase-js';
 import { isPlatformMode } from '../config/hostMode';
 import { isDaltonLocalAuth, isDaltonSupabaseAuth } from '../config/daltonAuth'; // DALTON-HOOK(standalone-core): route local auth to in-memory token + cookie refresh
-import { localRefresh, parseJwtSubject } from './dalton/localAuth';
 import { tokenEndpointCooldownRemainingMs } from './authCooldown';
-import { supabase } from './supabase';
+// DALTON-HOOK(deployment-credentials): lazily acquire singleton Supabase client on first use
+import { getSupabaseClient } from './supabase';
 import { setStorageUser } from './userStorage';
 
 /**
@@ -141,7 +141,8 @@ export function publishLocalToken(
 function authClient() {
   // DALTON-HOOK(dalton-auth): read session from Supabase client when Dalton Supabase auth is enabled
   // DALTON-HOOK(standalone-core): local auth mode never reads the Supabase client
-  return isPlatformMode || isDaltonSupabaseAuth ? supabase : null;
+  // DALTON-HOOK(deployment-credentials): lazily acquire singleton Supabase client on first use
+  return (isPlatformMode || isDaltonSupabaseAuth) ? getSupabaseClient() : null;
 }
 
 function currentUserId(): string | null {
@@ -305,6 +306,8 @@ async function renewLocalFromCookie(
   startedFor: string | null,
 ): Promise<string | null> {
   try {
+    // DALTON-HOOK(deployment-credentials): load localAuth on demand so it stays off the first-load bundle
+    const { localRefresh, parseJwtSubject } = await import('./dalton/localAuth');
     const refreshed = await localRefresh();
     if (generation !== startedAt) return null;
     if (!refreshed?.access_token) {

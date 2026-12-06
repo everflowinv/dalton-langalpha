@@ -7,21 +7,15 @@ import type { CookieOptions, CookieOptionsWithName } from '@supabase/ssr';
 import { createStorageFromOptions } from '@supabase/ssr/dist/module/cookies.js';
 import { VERSION as SSR_VERSION } from '@supabase/ssr/dist/module/version.js';
 import { authFetch } from './authFetch';
+// DALTON-HOOK(deployment-credentials): read runtime public-config with build-time VITE_* fallback
+import { readSupabaseCreds } from '../config/publicConfig';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabaseKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 /**
  * Parent domain for first-party cookies, via the shared VITE_COOKIE_DOMAIN knob
  * (also scopes the locale cookie). Unset → host-only (the default). Set to a
  * parent domain so every subdomain shares one session — SSO.
  */
 const cookieDomain = import.meta.env.VITE_COOKIE_DOMAIN as string | undefined;
-
-if (supabaseUrl && !supabaseKey) {
-  console.warn('[supabase] VITE_SUPABASE_URL is set but VITE_SUPABASE_PUBLISHABLE_KEY is missing');
-} else if (!supabaseUrl && supabaseKey) {
-  console.warn('[supabase] VITE_SUPABASE_PUBLISHABLE_KEY is set but VITE_SUPABASE_URL is missing');
-}
 
 const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined';
 const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -115,7 +109,46 @@ function createAuthClient(url: string, key: string): SupabaseAuth {
 // missing, so no code path will call supabase.auth.* in that case. Module
 // scope makes it the one instance per page createBrowserClient would cache, and
 // `hot` keeps it one when a dev edit re-runs this module, as that cache did.
+// DALTON-HOOK(deployment-credentials): construct client lazily once on first getSupabaseClient() call
 const hot: { supabase?: SupabaseAuth | null } | undefined = import.meta.hot?.data;
-export const supabase: SupabaseAuth | null =
-  supabaseUrl && supabaseKey ? (hot?.supabase ?? createAuthClient(supabaseUrl, supabaseKey)) : null;
-if (hot) hot.supabase = supabase;
+let cachedClient: SupabaseAuth | null = null;
+let warnedMissingKey = false;
+let warnedMissingUrl = false;
+
+export let supabase: SupabaseAuth | null = null;
+
+export function getSupabaseClient(): SupabaseAuth | null {
+  if (cachedClient) {
+    return cachedClient;
+  }
+  if (hot?.supabase) {
+    cachedClient = hot.supabase;
+    supabase = cachedClient;
+    return cachedClient;
+  }
+  const { url, key } = readSupabaseCreds();
+  if (url && !key) {
+    if (!warnedMissingKey) {
+      warnedMissingKey = true;
+      console.warn('[supabase] VITE_SUPABASE_URL is set but VITE_SUPABASE_PUBLISHABLE_KEY is missing');
+    }
+    return null;
+  }
+  if (!url && key) {
+    if (!warnedMissingUrl) {
+      warnedMissingUrl = true;
+      console.warn('[supabase] VITE_SUPABASE_PUBLISHABLE_KEY is set but VITE_SUPABASE_URL is missing');
+    }
+    return null;
+  }
+  if (!url || !key) {
+    return null;
+  }
+  const client = createAuthClient(url, key);
+  cachedClient = client;
+  supabase = client;
+  if (hot) {
+    hot.supabase = client;
+  }
+  return client;
+}

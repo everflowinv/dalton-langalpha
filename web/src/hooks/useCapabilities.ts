@@ -1,4 +1,4 @@
-import { useContext, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import {
@@ -7,6 +7,7 @@ import {
   isCoreProfileBuild,
   type DaltonProfile,
 } from '@/config/brand';
+import { setRuntimeBrandName, syncDocumentTitle } from '@/config/publicConfig';
 import { queryKeys } from '@/lib/queryKeys';
 
 /**
@@ -213,13 +214,20 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
   }, [query.data?.capabilities]);
 
   const profile: DaltonProfile = query.data?.profile ?? DALTON_PROFILE;
-  const brandName =
+  const serverBrandName =
     query.data?.brand_name?.trim() ||
     query.data?.brand?.name?.trim() ||
-    BRAND_NAME;
+    '';
+  const brandName = serverBrandName || BRAND_NAME;
 
   const isLoading = isCoreProfileBuild && queryEnabled && query.isPending;
   const isLoaded = query.data !== undefined;
+
+  useEffect(() => {
+    if (!isLoaded || !serverBrandName) return;
+    setRuntimeBrandName(serverBrandName);
+    syncDocumentTitle(serverBrandName);
+  }, [isLoaded, serverBrandName]);
   const tickerLogosEnabled = isLoaded
     ? query.data.ticker_logos === true
     : !isCoreProfileBuild;

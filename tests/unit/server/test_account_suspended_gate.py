@@ -133,6 +133,8 @@ NO_USER_CREDENTIAL = {
     ("GET", "/api/v1/computers/ssh/pairings/{token}/key"),
     ("POST", "/api/v1/computers/ssh/pairings/{token}/report"),
     ("POST", "/api/v1/computers/ssh/pairings/{token}/tunnel"),
+    # DALTON-HOOK(deployment-credentials): unauthenticated pre-login public config (profile, auth mode, brand, public Supabase/OSS params).
+    ("GET", "/api/v1/dalton/public-config"),
     # DALTON-HOOK(invite-signup): pre-auth invite token validation and signup redemption.
     ("POST", "/api/v1/dalton/invites/check"),
     ("POST", "/api/v1/dalton/invites/redeem"),

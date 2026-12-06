@@ -25,8 +25,10 @@ const mockVerifyOtp = vi.fn().mockResolvedValue({ data: { user: null, session: n
 const mockUpdateUser = vi.fn().mockResolvedValue({ data: { user: null }, error: null });
 const mockGetUser = vi.fn();
 
-vi.mock('../../lib/supabase', () => ({
-  supabase: {
+// DALTON-HOOK(deployment-credentials): provide getSupabaseClient alongside supabase in mock
+vi.mock('../../lib/supabase', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/supabase')>();
+  const mockSupabase = {
     auth: {
       getSession: (...args: unknown[]) => mockGetSession(...args),
       onAuthStateChange: (...args: unknown[]) => mockOnAuthStateChange(...args),
@@ -41,8 +43,13 @@ vi.mock('../../lib/supabase', () => ({
       verifyOtp: (...args: unknown[]) => mockVerifyOtp(...args),
       updateUser: (...args: unknown[]) => mockUpdateUser(...args),
     },
-  },
-}));
+  };
+  return {
+    ...actual,
+    supabase: mockSupabase,
+    getSupabaseClient: () => mockSupabase,
+  };
+});
 
 // The shared token cache. AuthContext owns the only onAuthStateChange
 // subscription, so it is the only thing that can keep this current.

@@ -1,6 +1,7 @@
 import i18n, { type BackendModule, type Resource, type ResourceKey } from 'i18next';
 import { initReactI18next } from 'react-i18next';
-import { BRAND_NAME } from './config/brand'; // DALTON-HOOK(brand-name)
+import { BRAND_NAME, getBrandName } from './config/brand'; // DALTON-HOOK(brand-name)
+import { subscribePublicConfig } from './config/publicConfig'; // DALTON-HOOK(deployment-credentials)
 import { detectLocale, isSupported, type Locale } from './lib/locale';
 
 // Locale resolution (cookie → browser language → English) lives in ./lib/locale,
@@ -132,5 +133,23 @@ export async function loadCopy(namespaces: readonly string[]): Promise<void> {
 export function withCopy<T>(load: () => Promise<T>, namespaces: readonly string[]): () => Promise<T> {
   return () => Promise.all([load(), loadCopy(namespaces)]).then(([m]) => m);
 }
+
+// DALTON-HOOK(brand-name): keep i18next {{brand}} interpolation in sync with runtime brand updates
+export function setI18nBrandName(brand: string): void {
+  const next = brand.trim();
+  if (!next) return;
+  const interpolation = i18n.options.interpolation;
+  if (!interpolation) return;
+  const prev = (interpolation.defaultVariables as Record<string, unknown> | undefined)?.brand;
+  if (prev === next) return;
+  interpolation.defaultVariables = { ...interpolation.defaultVariables, brand: next };
+  if (i18n.isInitialized && i18n.language) {
+    i18n.emit('languageChanged', i18n.language);
+  }
+}
+
+subscribePublicConfig(() => {
+  setI18nBrandName(getBrandName());
+});
 
 export default i18n;

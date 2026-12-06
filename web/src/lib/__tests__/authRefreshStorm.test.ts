@@ -115,9 +115,15 @@ function seedStoredSession() {
 }
 
 const held = vi.hoisted(() => ({ client: null as SupabaseClient | null }));
-vi.mock('../supabase', () => ({
-  get supabase() { return held.client; },
-}));
+// DALTON-HOOK(deployment-credentials): provide getSupabaseClient alongside supabase in mock
+vi.mock('../supabase', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../supabase')>();
+  return {
+    ...actual,
+    get supabase() { return held.client; },
+    getSupabaseClient: () => held.client,
+  };
+});
 
 /**
  * The mode is declared here, never inherited.

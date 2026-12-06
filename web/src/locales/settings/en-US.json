@@ -819,7 +819,7 @@
       "cloudRotationConfirmBtn": "Confirm and save",
       "cardDTitle": "Deployment Brand, Team Policies & Collaboration",
       "cardDDesc": "Manage display brand name, default timezone, model fallback policies, and team collaboration toggles.",
-      "brandNameHint": "Updates backend capabilities and server share payloads immediately. Runtime switching for main UI titles, login pages, sidebar mark, i18n copy, and /help arrives in Batch 4 via public-config; until then, pass --build-arg VITE_BRAND_NAME=<Brand> when rebuilding the edge image.",
+      "brandNameHint": "Updates the app title, sign-in page, sidebar brand, localized copy, and server share payloads immediately upon saving.",
       "timezoneHint": "Applied on the next chat turn; autonomous checks and budgets using the deployment default timezone recalculate immediately, while accounts with a saved budget timezone keep their saved timezone.",
       "inviteEmailDomainHint": "Internal email domain suffix appended for username-only invitations in Standalone Core. Applies immediately to new invitations.",
       "disabledProvidersHint": "Comma-separated model provider IDs disabled globally. Takes effect immediately.",
