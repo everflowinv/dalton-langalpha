@@ -3208,13 +3208,13 @@ class TestChatLargeUploadRealInfra:
             name="Shared Workspace Colleague",
         )
 
+        from src.dalton.auth.roles import delete_user_role, set_user_role
+
         monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
-        monkeypatch.setenv(
-            "DALTON_ALLOWED_EMAILS",
-            f"{owner['email']},{colleague['email']}",
-        )
+        await set_user_role(owner["user_id"], "internal", granted_by="test")
+        await set_user_role(colleague["user_id"], "internal", granted_by="test")
         get_dalton_settings.cache_clear()
 
         working_dir = os.environ.get("DOCKER_SANDBOX_WORK_DIR", "/home/workspace")
@@ -3350,7 +3350,7 @@ class TestChatLargeUploadRealInfra:
                 )
             assert denied_claim_exc.value.status_code == 403
 
-            monkeypatch.setenv("DALTON_ALLOWED_EMAILS", owner["email"])
+            await delete_user_role(colleague["user_id"])
             get_dalton_settings.cache_clear()
             denied_offboarded = await chat_upload_infra.client.post(
                 "/api/v1/dalton/chat-uploads",
@@ -4001,12 +4001,13 @@ class TestChatLargeUploadRealInfra:
             email=f"part-col-{uid_tag}@chat-upload-e2e.test",
             name="Part Colleague",
         )
+        from src.dalton.auth.roles import set_user_role
+
         monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
-        monkeypatch.setenv(
-            "DALTON_ALLOWED_EMAILS", f"{owner['email']},{colleague['email']}"
-        )
+        await set_user_role(owner["user_id"], "internal", granted_by="test")
+        await set_user_role(colleague["user_id"], "internal", granted_by="test")
         get_dalton_settings.cache_clear()
 
         ws = await create_workspace(

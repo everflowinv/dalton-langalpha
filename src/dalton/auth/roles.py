@@ -620,70 +620,6 @@ async def get_roster_pending_tier(
     return None
 
 
-async def sync_roster_pending_emails(
-    allowed_emails: Iterable[str],
-    *,
-    conn: Any,
-) -> int:
-    """Idempotently sync ``DALTON_ALLOWED_EMAILS`` into dedicated ``dalton_roster_pending``.
-
-    Never writes to ``dalton_members`` (preserving rollback safety for legacy admission).
-    Handles empty allowlists cleanly without untyped ``ANY(%s)`` parameters, and normalizes
-    keys by updating existing rows matched on ``LOWER(BTRIM(email_norm))`` before inserting
-    missing entries.
-    """
-    normalized_list = sorted(
-        {str(e or "").strip().lower() for e in allowed_emails if str(e or "").strip()}
-    )
-    async with conn.cursor(row_factory=dict_row) as cur:
-        if normalized_list:
-            await cur.execute(
-                """
-                DELETE FROM dalton_roster_pending
-                WHERE NOT (LOWER(BTRIM(email_norm)) = ANY(%s::text[]))
-                """,
-                (normalized_list,),
-            )
-        else:
-            await cur.execute("DELETE FROM dalton_roster_pending")
-        for email_norm in normalized_list:
-            await cur.execute(
-                """
-                DELETE FROM dalton_roster_pending
-                WHERE LOWER(BTRIM(email_norm)) = LOWER(BTRIM(%s))
-                  AND email_norm <> %s
-                  AND EXISTS (
-                      SELECT 1 FROM dalton_roster_pending WHERE email_norm = %s
-                  )
-                """,
-                (email_norm, email_norm, email_norm),
-            )
-            await cur.execute(
-                """
-                UPDATE dalton_roster_pending
-                SET email_norm = %s,
-                    initial_tier = 'internal',
-                    updated_at = NOW()
-                WHERE LOWER(BTRIM(email_norm)) = LOWER(BTRIM(%s))
-                RETURNING email_norm
-                """,
-                (email_norm, email_norm),
-            )
-            updated = await cur.fetchone()
-            if not isinstance(updated, Mapping):
-                await cur.execute(
-                    """
-                    INSERT INTO dalton_roster_pending (email_norm, initial_tier, updated_at)
-                    VALUES (%s, 'internal', NOW())
-                    ON CONFLICT (email_norm) DO UPDATE
-                    SET initial_tier = 'internal',
-                        updated_at = NOW()
-                    """,
-                    (email_norm,),
-                )
-    return len(normalized_list)
-
-
 async def seed_user_role_on_first_login(
     user_id: str,
     email: str | None = None,
@@ -699,15 +635,12 @@ async def seed_user_role_on_first_login(
     ``'admin'`` by email):
 
     1. Reads ``dalton_pending_roles_by_uuid`` by exact UUID and ``dalton_roster_pending``
-       by ``LOWER(BTRIM(email))``; allows allowlist ``'internal'`` to take precedence over
-       an ``'external'`` invite pending entry (matching today's allowlist > invite rule).
+       by ``LOWER(BTRIM(email))``; allows ``'internal'`` pending roster entries to take
+       precedence over an ``'external'`` invite pending entry.
     2. Otherwise falls back to read-only ``dalton_members`` (``LOWER(BTRIM(email))``) -> ``'external'``.
-    3. While unsealed (``roles_sealed = FALSE``), always writes ``granted_by = 'member_seed'``
-       so startup recomputation can cleanly reconcile env/allowlist changes.
-    4. Otherwise, no role row is written.
+    3. Otherwise, no role row is written.
     """
     from src.dalton.company_identity import is_company_system_user
-    from src.dalton.settings import get_configured_pm_user_ids
 
     uid = str(user_id or "").strip()
     if not uid or is_company_system_user(uid):
@@ -787,15 +720,12 @@ async def seed_user_role_on_first_login(
         # Check sealing state with plain read (NO FOR UPDATE, NO advisory lock)
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                "SELECT roles_sealed, holder_sealed FROM dalton_roster_import_state "
+                "SELECT roles_sealed FROM dalton_roster_import_state "
                 "WHERE singleton_id = 1"
             )
             st = await cur.fetchone()
         roles_sealed = bool(st.get("roles_sealed")) if isinstance(st, Mapping) else False
-        holder_sealed = bool(st.get("holder_sealed")) if isinstance(st, Mapping) else False
 
-        # While unsealed (Step 1), ALL first-login role writes use granted_by='member_seed'
-        # so startup recomputation reconciles subsequent allowlist / roster changes.
         if roles_sealed and from_pending_uuid and pending_source == "invite_redeem":
             role_granted_by = "invite_redeem"
             audit_action = "invite_redeem"
@@ -832,30 +762,6 @@ async def seed_user_role_on_first_login(
                     new_tier=chosen_tier,
                     conn=db_conn,
                 )
-            if pending_source == "pending_pm" and chosen_tier == "admin" and not holder_sealed:
-                pm_ids = get_configured_pm_user_ids()
-                if pm_ids and pm_ids[0] == uid:
-                    await cur.execute(
-                        """
-                        INSERT INTO dalton_credential_holder (
-                            singleton_id, holder_user_id, updated_by, updated_at
-                        )
-                        VALUES (1, %s, 'member_seed', NOW())
-                        ON CONFLICT (singleton_id) DO UPDATE
-                        SET holder_user_id = EXCLUDED.holder_user_id,
-                            updated_by = EXCLUDED.updated_by,
-                            updated_at = NOW()
-                        """,
-                        (uid,),
-                    )
-                    if seal_holder or roles_sealed:
-                        await cur.execute(
-                            """
-                            UPDATE dalton_roster_import_state
-                            SET holder_sealed = TRUE
-                            WHERE singleton_id = 1
-                            """
-                        )
         return chosen_tier
 
     if conn is not None:

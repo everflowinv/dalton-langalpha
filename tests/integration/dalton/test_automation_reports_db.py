@@ -16,7 +16,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from alembic import command
@@ -1203,11 +1202,9 @@ async def test_default_authorization_reuses_the_held_connection(
         resolve_routes=fns["resolve_routes_fn"],
         is_admin=fns["is_admin_fn"],
     )
-    allowed = os.environ.get("DALTON_ALLOWED_EMAILS", "")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{allowed},{email}" if allowed else email,
-    )
+    from src.dalton import access_tiers as access_tiers_mod
+    from src.dalton.auth import roles as roles_mod
+
     tier_calls = {"n": 0}
     real_tier = cg_db.get_user_tier
 
@@ -1227,6 +1224,11 @@ async def test_default_authorization_reuses_the_held_connection(
 
     monkeypatch.setattr(reports, "get_db_connection", get_db_connection)
     monkeypatch.setattr(user_db, "get_db_connection", get_db_connection)
+    monkeypatch.setattr(
+        roles_mod,
+        "get_db_connection",
+        create_autospec(roles_mod.get_db_connection, side_effect=get_db_connection),
+    )
     try:
         await _seed(
             pool,
@@ -1241,6 +1243,18 @@ async def test_default_authorization_reuses_the_held_connection(
                     """,
                     (email, owner),
                 )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'internal', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = EXCLUDED.tier, updated_at = NOW()
+                    """,
+                    (owner,),
+                )
+        access_tiers_mod.reset_access_tier_caches_for_test()
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     INSERT INTO user_preferences (user_id, model_preference)

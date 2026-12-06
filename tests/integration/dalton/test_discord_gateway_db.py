@@ -36,11 +36,14 @@ import pytest_asyncio
 import uvicorn
 
 from src.config import settings as app_settings
+from src.dalton import access_tiers as dalton_access_tiers
 from src.dalton import invites as dalton_invites
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app.channels_router import channels_router
 from src.dalton.app.router import router as dalton_router
+from src.dalton.auth import roles as dalton_roles
 from src.dalton.database import channel_gateway as cg_db
+from src.dalton.database import members as dalton_members
 from src.server.database import pool as db_pool
 from src.server.database import user as user_db
 from src.server.database import workspace as workspace_db
@@ -393,6 +396,8 @@ async def db_env(
     monkeypatch.setattr(cg_db, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_sharing, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_invites, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(dalton_members, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(dalton_roles, "get_db_connection", mock_gdc)
     monkeypatch.setattr(user_db, "get_db_connection", mock_gdc)
     monkeypatch.setattr(workspace_db, "get_db_connection", mock_gdc)
 
@@ -416,10 +421,6 @@ async def db_env(
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{user_a}@example.com,{user_b}@example.com",
-    )
 
     async with channel_gateway_db_pool.connection() as conn:
         async with conn.cursor() as cur:
@@ -439,6 +440,21 @@ async def db_env(
                     f"{user_ext}@external.test",
                 ),
             )
+            await cur.execute(
+                """
+                INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                VALUES (%s, 'internal', 'test', NOW(), NOW()),
+                       (%s, 'internal', 'test', NOW(), NOW())
+                ON CONFLICT (user_id) DO UPDATE
+                SET tier = EXCLUDED.tier, updated_at = NOW()
+                """,
+                (user_a, user_b),
+            )
+    dalton_access_tiers.reset_access_tier_caches_for_test()
+    dalton_invites.invalidate_team_members_cache()
+
+    async with channel_gateway_db_pool.connection() as conn:
+        async with conn.cursor() as cur:
             await cur.execute(
                 """
                 INSERT INTO workspaces (workspace_id, user_id, name, status, created_at, updated_at)
@@ -1864,10 +1880,21 @@ async def _seed_real_http_discord_fixture(
     os.environ["INTERNAL_SERVICE_TOKEN"] = service_token
     os.environ["DALTON_AUTH_MODE"] = "supabase"
     os.environ["DALTON_COLLEAGUE_DISPATCH_ENABLED"] = "true"
-    os.environ["DALTON_ALLOWED_EMAILS"] = (
-        f"{user_a}@example.com,{user_b}@example.com"
-    )
     app_settings.HOST_MODE = "oss"
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                VALUES (%s, 'internal', 'test', NOW(), NOW()),
+                       (%s, 'internal', 'test', NOW(), NOW())
+                ON CONFLICT (user_id) DO UPDATE
+                SET tier = EXCLUDED.tier, updated_at = NOW()
+                """,
+                (user_a, user_b),
+            )
+    dalton_access_tiers.reset_access_tier_caches_for_test()
+    dalton_invites.invalidate_team_members_cache()
 
     puid_a = f"{prefix}_dc_http_a"
     puid_b = f"{prefix}_dc_http_b"
@@ -2051,10 +2078,6 @@ async def test_real_http_discord_gateway_orchestrator_to_fastapi_and_postgres(
         ws_b_private=db_env["ws_b_private"],
     )
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", bootstrap["service_token"])
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{bootstrap['user_a']}@example.com,{bootstrap['user_b']}@example.com",
-    )
 
     app = _create_real_http_test_app(
         pool,

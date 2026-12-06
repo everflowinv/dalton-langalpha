@@ -83,7 +83,7 @@
   在展开后的 `config` 输出中确认 `backend`、`frontend`、`edge` 的 `ports` 均只有一条规则且包含 `host_ip: 127.0.0.1`。
 
 ### 2.2 `.env` 必填变量
-除 [`AUTH-DEPLOY.md`](AUTH-DEPLOY.md) §1 所列的前后端认证变量（`DALTON_AUTH_MODE=supabase`、`DALTON_ALLOWED_EMAILS`、`SUPABASE_URL`、`SUPABASE_PUBLISHABLE_KEY`、`INTERNAL_SERVICE_TOKEN`、`DALTON_PM_USER_IDS`、`VITE_DALTON_AUTH=supabase`、`VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`）外，建议在 `.env` 中设置：
+除 [`AUTH-DEPLOY.md`](AUTH-DEPLOY.md) §1 所列的前后端认证变量（`DALTON_AUTH_MODE=supabase`、`SUPABASE_URL`、`SUPABASE_PUBLISHABLE_KEY`、`INTERNAL_SERVICE_TOKEN`、`VITE_DALTON_AUTH=supabase`、`VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`；管理员 / 成员名单在数据库「设置 → 团队管理 → 成员」维护，凭据持有人见 `dalton_credential_holder`）外，建议在 `.env` 中设置：
 
 ```dotenv
 PUBLIC_APP_URL=https://<主机名>.<tailnet>.ts.net:8443

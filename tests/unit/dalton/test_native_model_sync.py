@@ -2526,7 +2526,15 @@ def test_native_models_sync_rejects_empty_and_non_pm(native_client, monkeypatch)
     resp_restore_empty = client.post("/api/v1/dalton/native-models/restore", json={"keys": []})
     assert resp_restore_empty.status_code == 422
 
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "other-pm@example.com")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"other-pm@example.com": "admin"},
+        holder_user_id="other-pm@example.com",
+        patch_members_db=False,
+    )
     resp_forbidden = client.post(
         "/api/v1/dalton/native-models/sync", json={"models": ["claude-bravo-6-0-oauth"]}
     )

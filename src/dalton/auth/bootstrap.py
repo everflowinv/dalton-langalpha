@@ -40,8 +40,6 @@ from src.dalton.auth.sessions import create_local_session
 from src.dalton.company_identity import COMPANY_SYSTEM_EMAIL, COMPANY_SYSTEM_USER_ID
 from src.dalton.profile import DaltonStartupConfigError
 from src.dalton.settings import (
-    get_configured_pm_user_ids,
-    get_dalton_allowed_emails,
     get_dalton_auth_mode,
     is_dalton_local_auth_enabled,
     is_dalton_supabase_auth_enabled,
@@ -235,44 +233,23 @@ async def import_env_roster_to_db(
     conn: Any = None,
     target_logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Idempotently import Everflow env rosters into ``dalton_user_roles`` & dedicated pending tables.
+    """Finalize roster import sealing on startup without reading environment variables.
 
-    Step 1 runs with ``seal=False`` on every startup after the DB pool opens, keeping
-    ``roles_sealed=FALSE`` and ``holder_sealed=FALSE`` so environment variables remain
-    the online source of truth while DB tables stay continuously synchronized.
-
-    Rules (DESIGN.md §4.2, revised per Step 1 review):
-    - Never writes env allowlist entries into ``dalton_members``; writes them exclusively into
-      dedicated ``dalton_roster_pending(email_norm, initial_tier='internal')`` so rolling back
-      to legacy admission is completely unaffected.
-    - While unsealed, recomputes all env-derived roles by deleting
-      ``granted_by IN ('env_import', 'member_seed')`` and re-inserting only users currently in
-      the three rosters (PM UUID -> ``'admin'``, ``DALTON_ALLOWED_EMAILS`` -> ``'internal'``,
-      ``dalton_members`` -> ``'external'``). Users outside all three rosters (including
-      empty-email non-PM rows) receive NO role row. Local/manual roles with other ``granted_by``
-      values are preserved untouched.
-    - Unseen PM UUIDs (no row in ``users`` yet) are synced into ``dalton_pending_roles_by_uuid``
-      with ``source='pending_pm'`` (preserving ``source='invite_redeem'`` rows).
-    - ``dalton_credential_holder`` is written ONLY for ``DALTON_PM_USER_IDS[0]`` if present in
-      ``users`` (never falls back to ``PM[1]``); when ``PM[0]`` is absent while unsealed, any
-      stale env-derived holder row is cleared.
-    - Uses bounded ``SET LOCAL lock_timeout = '5s'`` before acquiring the import advisory lock.
-    - Checks active admin count >= 1 and logs a WARNING only (never blocks startup).
+    - Already-sealed deployments (``roles_sealed=TRUE`` and ``holder_sealed=TRUE``) skip
+      immediately and only log a warning if no active admin exists in ``dalton_user_roles``.
+    - Unsealed fresh deployments process an empty roster (seeding any existing
+      ``dalton_members`` rows as ``'external'``, clearing stale env-derived rows) and seal
+      both ``roles_sealed`` and ``holder_sealed`` when ``seal=True``. The first administrator
+      is assigned via ``python -m src.dalton.auth.cli``.
     """
     from collections.abc import Mapping
 
     from src.dalton.auth.roles import (
         count_active_admins,
         record_role_audit,
-        sync_roster_pending_emails,
     )
 
     log = target_logger or logger
-    pm_ids = list(
-        dict.fromkeys(u.strip() for u in get_configured_pm_user_ids() if str(u or "").strip())
-    )
-    pm_id_set = set(pm_ids)
-    allowed_emails = get_dalton_allowed_emails()
 
     async def _run(db_conn: Any) -> dict[str, Any]:
         async with db_conn.cursor(row_factory=dict_row) as cur:
@@ -337,13 +314,9 @@ async def import_env_roster_to_db(
 
         roles_written = 0
         roles_removed = 0
-        pending_pm_user_ids: list[str] = []
 
         if not roles_sealed:
-            # 1. Sync allowlist into dedicated dalton_roster_pending (NEVER writes dalton_members)
-            await sync_roster_pending_emails(allowed_emails, conn=db_conn)
-
-            # 2. Read existing invited members from dalton_members (read-only)
+            # 1. Read existing invited members from dalton_members (read-only)
             async with db_conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -376,19 +349,14 @@ async def import_env_roster_to_db(
                         "granted_by": rrow.get("granted_by"),
                     }
 
-            # 4. Classify every user strictly against the three rosters
+            # 4. Classify remaining users against dalton_members (no env rosters)
             desired: dict[str, str] = {}
             for uid in sorted(existing_user_ids):
                 norm_email = user_emails_by_id.get(uid, "")
-                if uid in pm_id_set:
-                    desired[uid] = "admin"
-                elif norm_email and norm_email in allowed_emails:
-                    desired[uid] = "internal"
-                elif norm_email and norm_email in member_emails:
+                if norm_email and norm_email in member_emails:
                     desired[uid] = "external"
-                # Users outside all three rosters (or empty-email non-PM) get NO role row.
 
-            # 5. Recompute env-derived roles atomically: delete env_import + member_seed, re-insert
+            # 5. Recompute env-derived roles atomically while preserving manual/local/invite roles
             env_derived_sources = ("env_import", "member_seed")
             async with db_conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
@@ -401,7 +369,6 @@ async def import_env_roster_to_db(
                 for uid, target_tier in desired.items():
                     prev = existing_roles.get(uid)
                     prev_granted_by = prev.get("granted_by") if prev else None
-                    # Preserve non-env-derived roles (e.g., local/manual/invite_redeem) untouched
                     if prev is not None and prev_granted_by not in env_derived_sources:
                         continue
                     prev_tier = prev["tier"] if prev else None
@@ -438,69 +405,26 @@ async def import_env_roster_to_db(
                         )
                         roles_removed += 1
 
-                # 6. Sync unseen PM UUIDs into dedicated dalton_pending_roles_by_uuid
-                pending_pm_user_ids = [uid for uid in pm_ids if uid not in existing_user_ids]
-                if pending_pm_user_ids:
-                    await cur.execute(
-                        """
-                        DELETE FROM dalton_pending_roles_by_uuid
-                        WHERE source = 'pending_pm'
-                          AND NOT (user_id = ANY(%s::text[]))
-                        """,
-                        (pending_pm_user_ids,),
-                    )
-                else:
-                    await cur.execute(
-                        "DELETE FROM dalton_pending_roles_by_uuid WHERE source = 'pending_pm'"
-                    )
-                for puid in pending_pm_user_ids:
-                    await cur.execute(
-                        """
-                        INSERT INTO dalton_pending_roles_by_uuid (
-                            user_id, tier, source, granted_by, created_at, updated_at
-                        )
-                        VALUES (%s, 'admin', 'pending_pm', 'env_import', NOW(), NOW())
-                        ON CONFLICT (user_id) DO UPDATE
-                        SET tier = 'admin',
-                            source = 'pending_pm',
-                            granted_by = 'env_import',
-                            updated_at = NOW()
-                        """,
-                        (puid,),
-                    )
+                # 6. Clear stale env-imported pending_pm rows while preserving CLI-staged rows
+                await cur.execute(
+                    """
+                    DELETE FROM dalton_pending_roles_by_uuid
+                    WHERE source = 'pending_pm' AND granted_by = 'env_import'
+                    """
+                )
 
-        holder_written: str | None = None
-        new_holder_sealed = holder_sealed
         if not holder_sealed:
-            pm_0 = pm_ids[0] if pm_ids else None
             async with db_conn.cursor(row_factory=dict_row) as cur:
-                if pm_0 and pm_0 in existing_user_ids:
-                    await cur.execute(
-                        """
-                        INSERT INTO dalton_credential_holder (
-                            singleton_id, holder_user_id, updated_by, updated_at
-                        )
-                        VALUES (1, %s, 'env_import', NOW())
-                        ON CONFLICT (singleton_id) DO UPDATE
-                        SET holder_user_id = EXCLUDED.holder_user_id,
-                            updated_by = EXCLUDED.updated_by,
-                            updated_at = NOW()
-                        """,
-                        (pm_0,),
-                    )
-                    holder_written = pm_0
-                    new_holder_sealed = bool(seal)
-                else:
-                    await cur.execute(
-                        """
-                        DELETE FROM dalton_credential_holder
-                        WHERE singleton_id = 1
-                          AND updated_by IN ('env_import', 'member_seed')
-                        """
-                    )
-                    new_holder_sealed = False
+                await cur.execute(
+                    """
+                    DELETE FROM dalton_credential_holder
+                    WHERE singleton_id = 1
+                      AND updated_by IN ('env_import', 'member_seed')
+                    """
+                )
 
         new_roles_sealed = True if roles_sealed else bool(seal)
+        new_holder_sealed = True if holder_sealed else bool(seal)
 
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -530,8 +454,8 @@ async def import_env_roster_to_db(
             "holder_sealed": new_holder_sealed,
             "roles_written": roles_written,
             "roles_removed": roles_removed,
-            "pending_pm_user_ids": pending_pm_user_ids,
-            "holder_user_id": holder_written,
+            "pending_pm_user_ids": [],
+            "holder_user_id": None,
             "active_admin_count": active_admins,
         }
 

@@ -319,11 +319,12 @@ def test_d068_fails_when_vault_has_pair_but_encryption_key_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-1")
     monkeypatch.delenv("BYOK_ENCRYPTION_KEY", raising=False)
 
     conn = _FakeMigrationConn(
         revision=3,
+        holder_user_id="pm-1",
+        admin_users=["pm-1"],
         vault_rows={
             ("pm-1", "DALTON_FEISHU_APP_ID"): (FAKE_APP_ID, FAKE_ENC_KEY),
             ("pm-1", "DALTON_FEISHU_APP_SECRET"): (FAKE_APP_SECRET, FAKE_ENC_KEY),

@@ -28,7 +28,6 @@ def _pm_roster(monkeypatch: pytest.MonkeyPatch):
 
     settings_mod.get_dalton_config.cache_clear()
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
     wire_db_roster_doubles(
         monkeypatch,
         roles_by_id={PM_USER_ID: "admin", NON_PM_USER_ID: "internal"},

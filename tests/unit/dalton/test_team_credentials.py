@@ -71,10 +71,8 @@ def _enable_team_sharing(
     monkeypatch.setenv("HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", auth_mode)
     if pm_ids is None:
-        monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
         parsed_pms: list[str] = []
     else:
-        monkeypatch.setenv("DALTON_PM_USER_IDS", pm_ids)
         parsed_pms = [u.strip() for u in pm_ids.split(",") if u.strip()]
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-encryption-key-for-unit-tests")
     settings_mod.get_dalton_config.cache_clear()
@@ -183,7 +181,6 @@ def test_credential_user_id_three_cases(
     # Case 1a: real YAML file load with unquoted `sharing: off` (YAML 1.1 parses `off` as bool False) and quoted `sharing: "off"`
     monkeypatch.setenv("HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{HOLDER_ID},{SECOND_PM_ID}")
     monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
     from tests.unit.dalton.conftest import wire_db_roster_doubles
 
@@ -224,26 +221,22 @@ def test_credential_user_id_three_cases(
     assert cred_mod.is_team_credential_sharing_enabled() is False
     assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID
 
-    # Case 1c: DALTON_PM_USER_IDS unset -> real env parsing falls back to default pm_user_ids but configured_pm_user_ids is [] -> off
+    # Case 1c: no credential holder in DB -> sharing off
     _enable_team_sharing(monkeypatch, sharing="team", auth_mode="supabase", pm_ids=None)
-    assert settings_mod.get_configured_pm_user_ids() == []
     assert cred_mod.is_team_credential_sharing_enabled() is False
     assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID
 
-    # Case 1d: DALTON_PM_USER_IDS="" or whitespace commas -> configured_pm_user_ids is [] -> off
+    # Case 1d: empty admin/holder list -> sharing off
     _enable_team_sharing(monkeypatch, sharing="team", auth_mode="supabase", pm_ids="")
-    assert settings_mod.get_configured_pm_user_ids() == []
     assert cred_mod.is_team_credential_sharing_enabled() is False
     assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID
 
     _enable_team_sharing(monkeypatch, sharing="team", auth_mode="supabase", pm_ids=" ,  ")
-    assert settings_mod.get_configured_pm_user_ids() == []
     assert cred_mod.is_team_credential_sharing_enabled() is False
     assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID
 
-    # Enable team sharing via real env var
+    # Enable team sharing via DB holder & admin roles
     _enable_team_sharing(monkeypatch, sharing="team", auth_mode="supabase")
-    assert settings_mod.get_configured_pm_user_ids() == [HOLDER_ID, SECOND_PM_ID]
     assert cred_mod.is_team_credential_sharing_enabled() is True
     assert cred_mod.get_team_credential_holder_id() == HOLDER_ID
 

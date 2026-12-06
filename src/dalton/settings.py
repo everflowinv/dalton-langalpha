@@ -497,27 +497,6 @@ class DaltonConfig(BaseModel):
     stop_backup_close_timeout_s: float = Field(default=10.0, gt=0)
 
 
-def _parse_env_pm_user_ids() -> list[str] | None:
-    """Parse ``DALTON_PM_USER_IDS`` (comma-separated) when set and non-empty (L39)."""
-    raw = os.getenv("DALTON_PM_USER_IDS")
-    if raw is None:
-        return None
-    parsed = [u.strip() for u in raw.split(",") if u.strip()]
-    return parsed if parsed else None
-
-
-def get_pm_user_ids_source() -> str:
-    """Return the active admin/PM identity source (``dalton_user_roles`` in multi-user auth)."""
-    if is_dalton_auth_enabled():
-        return "dalton_user_roles"
-    return "env" if _parse_env_pm_user_ids() is not None else "default"
-
-
-def get_configured_pm_user_ids() -> list[str]:
-    """Return explicitly configured PM user IDs from ``DALTON_PM_USER_IDS`` (import/rollback only; removed in Step 4)."""
-    return list(_parse_env_pm_user_ids() or [])
-
-
 def _merge_dalton_yaml(
     base: dict[str, Any],
     overlay: dict[str, Any],
@@ -611,11 +590,6 @@ def get_dalton_config() -> DaltonConfig:
     """Return DaltonConfig for the active profile with runtime env overrides applied (L39)."""
     base = _load_base_dalton_config()
     updates: dict[str, Any] = {}
-    if not is_dalton_auth_enabled():
-        env_pm = _parse_env_pm_user_ids()
-        if env_pm is not None:
-            updates["pm_user_ids"] = env_pm
-            updates["configured_pm_user_ids"] = env_pm
     env_tz = os.getenv("DALTON_TIMEZONE", "").strip()
     if env_tz:
         updates["timezone"] = env_tz
@@ -1050,12 +1024,6 @@ def validate_dalton_auth_config() -> str:
                 "or set DALTON_ALLOW_DEV_OSS_AUTH=1 explicitly for local development/CI."
             )
     return mode
-
-
-def get_dalton_allowed_emails() -> frozenset[str]:
-    """Return lowercase email allowlist parsed from ``DALTON_ALLOWED_EMAILS`` (comma-separated)."""
-    raw = os.getenv("DALTON_ALLOWED_EMAILS", "")
-    return frozenset(e.strip().lower() for e in raw.split(",") if e.strip())
 
 
 def is_dalton_local_auth_enabled() -> bool:

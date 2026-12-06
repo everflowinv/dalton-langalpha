@@ -27,7 +27,7 @@ pnpm test        # 运行 Vitest 单元测试
 
 生产环境下飞书专用应用凭据（`DALTON_FEISHU_APP_ID`、`DALTON_FEISHU_APP_SECRET`）不在 LaunchAgent plist、环境变量文件、仓库配置或命令行参数中落盘明文：
 
-1. **后端受控内部接口**：`POST /api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials` 要求 `X-Service-Token` 鉴权，拒绝任何调用方传入的查询参数、`X-User-Id` 请求头或额外 JSON 字段，仅按服务端配置的唯一主管理员账号（`DALTON_PM_USER_IDS[0]`）从 Dalton Vault（`user_vault_secrets`）解密读取固定的两项键名，并设置 `Cache-Control: no-store`。
+1. **后端受控内部接口**：`POST /api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials` 要求 `X-Service-Token` 鉴权，拒绝任何调用方传入的查询参数、`X-User-Id` 请求头或额外 JSON 字段，仅按数据库凭据持有人 / 首位管理员（见 `dalton_credential_holder` 与 `dalton_user_roles`）从 Dalton Vault（`user_vault_secrets`）解密读取固定的两项键名，并设置 `Cache-Control: no-store`。
 2. **启动期内存加载（Fail-Closed）**：当 `DALTON_FEISHU_CREDENTIAL_SOURCE=vault` 时，`prepareGatewayRuntime()` 在构造适配器与监听端口（输出就绪日志）**之前**以有界超时、`redirect: "error"` 与 `cache: "no-store"` 拉取并校验这两项非空凭据，仅存于当前进程内存中的 `FeishuChannelAdapter` 实例。若 Vault 不可达、鉴权失败、重定向、JSON 异常或任一凭据缺失，启动立即失败退出，绝不静默回退到环境变量或 OpenClaw 凭据，且日志与错误消息至多包含凭据键名，绝不输出凭据值或原始响应体。
 3. **服务鉴权令牌文件**：LaunchAgent 模板（`scripts/dalton/launchd/com.dalton.channel-gateway.plist.template`）通过 `DALTON_CHANNEL_GATEWAY_ENV_FILE` 指向权限严格为 `0600` 的普通文件 `~/.config/dalton/channel-gateway.env`（拒绝符号链接或组/其他用户可读权限）提供 `INTERNAL_SERVICE_TOKEN`；在 `vault` 模式下，该文件若出现明文飞书凭据键将被直接拒绝。
 

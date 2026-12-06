@@ -64,15 +64,35 @@ _REAL_IS_LOCAL_AUTH = dedup_mod.dalton_settings_mod.is_dalton_local_auth_enabled
 _REAL_IS_COLLEAGUE_DISPATCH = sharing_mod.is_colleague_dispatch_enabled
 _REAL_SHARING_AUTH_ENABLED = sharing_mod._sharing_auth_enabled
 _REAL_MULTIUSER_AUTH_ENABLED = sharing_mod._multiuser_auth_enabled
-_REAL_ALLOWED_EMAILS = sharing_mod.get_dalton_allowed_emails
-_REAL_IS_INVITE_PM = sharing_mod.is_invite_pm
 _REAL_IS_COMPANY_USER = sharing_mod.is_company_system_user
 _REAL_GET_DALTON_SETTINGS = dalton_settings_mod.get_dalton_settings
 
 
+async def _seed_internal_roles(
+    pool: AsyncConnectionPool,
+    *user_ids: str,
+) -> None:
+    """Seed `internal` roles in `dalton_user_roles` for test users and clear caches."""
+    from src.dalton import invites as invites_mod
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            for uid in user_ids:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'internal', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'internal', updated_at = NOW()
+                    """,
+                    (uid,),
+                )
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    invites_mod.invalidate_team_members_cache()
+
+
 def _enable_everflow_env(
     monkeypatch: pytest.MonkeyPatch,
-    allowed_emails: tuple[str, ...],
 ) -> None:
     import src.config.settings as app_settings
     import src.dalton.settings as dalton_settings_mod
@@ -81,7 +101,6 @@ def _enable_everflow_env(
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", ",".join(allowed_emails))
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(dalton_settings_mod, "HOST_MODE", "oss")
 
@@ -391,7 +410,8 @@ async def test_e2_web_concurrent_create_real_postgres_with_bound_home_creates_on
         "src.server.app.workspaces.WorkspaceManager.get_instance",
         create_autospec(WorkspaceManager.get_instance, return_value=ws_mgr),
     )
-    _enable_everflow_env(monkeypatch, (email, email_col))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid, uid_col)
     monkeypatch.setattr(
         dedup_mod,
         "is_coverage_units_enabled",
@@ -415,16 +435,6 @@ async def test_e2_web_concurrent_create_real_postgres_with_bound_home_creates_on
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email, email_col})),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -537,7 +547,8 @@ async def test_e2_web_concurrent_alias_same_ticker_real_postgres_commits_unit_in
         "src.server.app.workspaces.WorkspaceManager.get_instance",
         create_autospec(WorkspaceManager.get_instance, return_value=ws_mgr),
     )
-    _enable_everflow_env(monkeypatch, (email,))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid)
     monkeypatch.setattr(
         dedup_mod,
         "is_coverage_units_enabled",
@@ -579,16 +590,6 @@ async def test_e2_web_concurrent_alias_same_ticker_real_postgres_commits_unit_in
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email})),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -736,7 +737,8 @@ async def test_e2_web_cross_user_concurrent_alias_same_ticker_real_postgres_crea
         "src.server.app.workspaces.WorkspaceManager.get_instance",
         create_autospec(WorkspaceManager.get_instance, return_value=ws_mgr),
     )
-    _enable_everflow_env(monkeypatch, (email_a, email_b))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid_a, uid_b)
     monkeypatch.setattr(
         dedup_mod,
         "is_coverage_units_enabled",
@@ -778,16 +780,6 @@ async def test_e2_web_cross_user_concurrent_alias_same_ticker_real_postgres_crea
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email_a, email_b})),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -1013,7 +1005,8 @@ async def test_e2_web_and_cos_mixed_concurrent_alias_same_ticker_real_postgres_c
         "_is_resuming_interrupt",
         create_autospec(orig_is_resuming, return_value=True),
     )
-    _enable_everflow_env(monkeypatch, (email_web, email_cos))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid_web, uid_cos)
     monkeypatch.setattr(
         dedup_mod,
         "is_coverage_units_enabled",
@@ -1055,16 +1048,6 @@ async def test_e2_web_and_cos_mixed_concurrent_alias_same_ticker_real_postgres_c
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email_web, email_cos})),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -1259,7 +1242,8 @@ async def test_bd4_locked_recheck_reads_real_postgres_company_knowledge_doc_tick
                 (uid_b, ws_b_id, doc_payload, doc_sha),
             )
 
-    _enable_everflow_env(monkeypatch, (email_a, email_b))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid_a, uid_b)
     monkeypatch.setattr(
         "src.dalton.settings.is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
@@ -1268,16 +1252,6 @@ async def test_bd4_locked_recheck_reads_real_postgres_company_knowledge_doc_tick
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email_a, email_b})),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,
@@ -1385,7 +1359,8 @@ async def test_o1_q1_execution_history_real_postgres_access_rules(
                 (exec_id, auto_id, thread_id, now, now),
             )
 
-    _enable_everflow_env(monkeypatch, (email_a, email_b))
+    _enable_everflow_env(monkeypatch)
+    await _seed_internal_roles(bundle7_live_pool, uid_a, uid_b)
     monkeypatch.setattr(
         sharing_mod,
         "_sharing_auth_enabled",
@@ -1397,11 +1372,6 @@ async def test_o1_q1_execution_history_real_postgres_access_rules(
         create_autospec(_REAL_MULTIUSER_AUTH_ENABLED, return_value=True),
     )
     monkeypatch.setattr(
-        sharing_mod,
-        "get_dalton_allowed_emails",
-        create_autospec(_REAL_ALLOWED_EMAILS, return_value=frozenset({email_a, email_b})),
-    )
-    monkeypatch.setattr(
         "src.dalton.settings.is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
     )
@@ -1409,11 +1379,6 @@ async def test_o1_q1_execution_history_real_postgres_access_rules(
         sharing_mod,
         "is_dalton_local_auth_enabled",
         create_autospec(_REAL_IS_LOCAL_AUTH, return_value=False),
-    )
-    monkeypatch.setattr(
-        sharing_mod,
-        "is_invite_pm",
-        create_autospec(_REAL_IS_INVITE_PM, return_value=False),
     )
     monkeypatch.setattr(
         sharing_mod,

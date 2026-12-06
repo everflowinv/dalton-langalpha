@@ -28,7 +28,6 @@ import src.dalton.access_tiers as access_tiers_mod
 import src.dalton.auth as dalton_auth_mod
 import src.dalton.auth.bootstrap as bootstrap_mod
 import src.dalton.auth.roles as roles_mod
-import src.dalton.auth.tier_shadow as tier_shadow_mod
 import src.dalton.credentials as cred_mod
 import src.dalton.database.members as members_db
 import src.dalton.invites as invites_mod
@@ -211,6 +210,19 @@ class FakeRosterDB:
                     prow = db.pending_uuid_roles.get(str(p[0]))
                     if prow is not None:
                         cur._rows = [dict(prow)]
+                    return cur
+                if (
+                    "DELETE FROM dalton_pending_roles_by_uuid" in sql
+                    and "source = 'pending_pm'" in sql
+                    and "granted_by = 'env_import'" in sql
+                ):
+                    for uid in list(db.pending_uuid_roles.keys()):
+                        row = db.pending_uuid_roles[uid]
+                        if (
+                            row.get("source") == "pending_pm"
+                            and row.get("granted_by") == "env_import"
+                        ):
+                            del db.pending_uuid_roles[uid]
                     return cur
                 if sql == "DELETE FROM dalton_pending_roles_by_uuid WHERE source = 'pending_pm'":
                     for uid in list(db.pending_uuid_roles.keys()):
@@ -570,8 +582,6 @@ def test_d073_migration_schema_and_revision() -> None:
 async def test_online_functions_read_unified_db_tables_in_step2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM1_ID}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com,internal@example.com")
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
@@ -580,8 +590,15 @@ async def test_online_functions_read_unified_db_tables_in_step2(
         INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
         OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
     }
+    db.roles = {
+        PM0_ID: {"user_id": PM0_ID, "tier": "admin", "granted_by": "cli"},
+        INTERNAL_ID: {"user_id": INTERNAL_ID, "tier": "internal", "granted_by": "cli"},
+    }
+    db.holder = {"singleton_id": 1, "holder_user_id": PM0_ID, "updated_by": "cli"}
+    db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": True}
     _wire_fake_db(monkeypatch, db)
-    await bootstrap_mod.import_env_roster_to_db(seal=True)
+    summary = await bootstrap_mod.import_env_roster_to_db(seal=True)
+    assert summary["skipped"] is True
     monkeypatch.setattr(
         cred_mod,
         "_fetch_local_holder_id_sync",
@@ -611,35 +628,21 @@ async def test_online_functions_read_unified_db_tables_in_step2(
 
 
 # ---------------------------------------------------------------------------
-# 3. Roster import parity, isolation from dalton_members, unsealed recomputation,
-#    normalization dedup, and local/manual role preservation
+# 3. Sealed skip & unsealed fresh deployment empty-roster sealing
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_import_matches_today_never_writes_dalton_members_and_normalizes_keys(
+async def test_unsealed_fresh_deployment_seals_with_empty_roster_and_preserves_manual_roles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM1_ID},{PM_PENDING_ID}")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        "pm0@example.com, Internal@Example.com , unseen-internal@example.com, "
-        "upgraded-logged@example.com, upgraded-unseen@example.com",
-    )
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
     db.users = {
-        PM0_ID: {"user_id": PM0_ID, "email": " PM0@EXAMPLE.COM "},
-        PM1_ID: {"user_id": PM1_ID, "email": "pm1-outside-allowlist@example.com"},
-        INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "  INTERNAL@example.com  "},
+        LOCAL_ADMIN_ID: {"user_id": LOCAL_ADMIN_ID, "email": "local-admin@example.com"},
         INVITED_EXT_ID: {"user_id": INVITED_EXT_ID, "email": "ext01@invite.example.local"},
-        INVITED_UPGRADED_ID: {
-            "user_id": INVITED_UPGRADED_ID,
-            "email": "UPGRADED-LOGGED@example.com ",
-        },
         OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
-        EMPTY_EMAIL_ID: {"user_id": EMPTY_EMAIL_ID, "email": "   "},
         COMPANY_SYSTEM_USER_ID: {
             "user_id": COMPANY_SYSTEM_USER_ID,
             "email": COMPANY_SYSTEM_EMAIL,
@@ -650,128 +653,70 @@ async def test_import_matches_today_never_writes_dalton_members_and_normalizes_k
             "email": "ext01@invite.example.local",
             "username": "ext01",
             "source": "invite",
-            "invited_by_user_id": PM0_ID,
+            "invited_by_user_id": LOCAL_ADMIN_ID,
         },
-        "upgraded-logged@example.com": {
-            "email": "upgraded-logged@example.com",
-            "username": "upg1",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
+    }
+    db.roles = {
+        LOCAL_ADMIN_ID: {
+            "user_id": LOCAL_ADMIN_ID,
+            "tier": "admin",
+            "granted_by": "cli",
         },
-        "upgraded-unseen@example.com": {
-            "email": "upgraded-unseen@example.com",
-            "username": "upg2",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
+        OUTSIDER_ID: {
+            "user_id": OUTSIDER_ID,
+            "tier": "internal",
+            "granted_by": "env_import",
+        },
+    }
+    db.holder = {"singleton_id": 1, "holder_user_id": LOCAL_ADMIN_ID, "updated_by": "cli"}
+    db.roster_pending = {
+        "staged-member@example.com": {
+            "email_norm": "staged-member@example.com",
+            "initial_tier": "internal",
+        },
+    }
+    cli_pending_uid = "77777777-7777-4777-8777-777777777777"
+    env_pending_uid = "88888888-8888-4888-8888-888888888888"
+    db.pending_uuid_roles = {
+        cli_pending_uid: {
+            "user_id": cli_pending_uid,
+            "tier": "admin",
+            "source": "pending_pm",
+            "granted_by": "cli",
+        },
+        env_pending_uid: {
+            "user_id": env_pending_uid,
+            "tier": "admin",
+            "source": "pending_pm",
+            "granted_by": "env_import",
         },
     }
     members_before = copy.deepcopy(db.members)
-    # Pre-seed a non-canonical padded/mixed-case pending email row to test key normalization dedup
-    db.roster_pending["  Internal@Example.com  "] = {
-        "email_norm": "  Internal@Example.com  ",
-        "initial_tier": "external",
-    }
     _wire_fake_db(monkeypatch, db)
 
-    summary = await bootstrap_mod.import_env_roster_to_db(seal=False)
+    summary = await bootstrap_mod.import_env_roster_to_db(seal=True)
 
     assert summary["skipped"] is False
-    assert summary["roles_sealed"] is False
-    assert summary["holder_sealed"] is False
+    assert summary["roles_sealed"] is True
+    assert summary["holder_sealed"] is True
     assert db.lock_timeouts  # bounded SET LOCAL lock_timeout executed
-
-    # CRITICAL: dalton_members MUST NOT be modified by import (rollback safety)
     assert db.members == members_before
-
-    # Normalized email key leaves ONLY ONE canonical row per email in dalton_roster_pending
-    internal_keys = [k for k in db.roster_pending if k.strip().lower() == "internal@example.com"]
-    assert internal_keys == ["internal@example.com"]
-    assert db.roster_pending["internal@example.com"]["initial_tier"] == "internal"
-    assert db.roster_pending["unseen-internal@example.com"]["initial_tier"] == "internal"
-    assert db.roster_pending["upgraded-unseen@example.com"]["initial_tier"] == "internal"
-    assert "pm1-outside-allowlist@example.com" not in db.roster_pending
-
-    # Per-category roles match today's rules
-    assert db.roles[PM0_ID]["tier"] == "admin"
-    assert db.roles[PM1_ID]["tier"] == "admin"
-    assert db.roles[INTERNAL_ID]["tier"] == "internal"
-    assert db.roles[INVITED_UPGRADED_ID]["tier"] == "internal"
-    assert db.roles[INVITED_EXT_ID]["tier"] == "external"
-    assert OUTSIDER_ID not in db.roles
-    assert EMPTY_EMAIL_ID not in db.roles
-    assert COMPANY_SYSTEM_USER_ID not in db.roles
-    assert PM_PENDING_ID not in db.roles
-
-    # Unseen PM stored in dalton_pending_roles_by_uuid(source='pending_pm')
-    assert db.pending_uuid_roles[PM_PENDING_ID]["tier"] == "admin"
-    assert db.pending_uuid_roles[PM_PENDING_ID]["source"] == "pending_pm"
-
-    # Holder strictly equals PM[0]
-    assert db.holder is not None
-    assert db.holder["holder_user_id"] == PM0_ID
-
-    # Idempotent second run writes/removes 0 and emits 0 new audit entries
-    audit_count = len(db.audit)
-    second = await bootstrap_mod.import_env_roster_to_db(seal=False)
-    assert second["roles_written"] == 0
-    assert second["roles_removed"] == 0
-    assert len(db.audit) == audit_count
-
-
-@pytest.mark.asyncio
-async def test_unsealed_restart_clears_member_seed_and_env_import_preserves_local_roles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM_PENDING_ID}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com,unseen-internal@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    db = FakeRosterDB()
-    db.users = {
-        PM0_ID: {"user_id": PM0_ID, "email": "pm0@example.com"},
-        LOCAL_ADMIN_ID: {"user_id": LOCAL_ADMIN_ID, "email": "local-admin@example.com"},
-    }
-    # Pre-existing local/manual role (granted_by='bootstrap') must survive env recomputation
-    db.roles[LOCAL_ADMIN_ID] = {
-        "user_id": LOCAL_ADMIN_ID,
-        "tier": "admin",
-        "granted_by": "bootstrap",
-    }
-    _wire_fake_db(monkeypatch, db)
-
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
-
-    # First login for PM_PENDING_ID and unseen-internal -> both written with granted_by='member_seed'
-    await user_db.create_user_from_auth(user_id=PM_PENDING_ID, email="pm-pending@example.com")
-    await user_db.create_user_from_auth(user_id=INTERNAL_ID, email="unseen-internal@example.com")
-    assert db.roles[PM_PENDING_ID]["tier"] == "admin"
-    assert db.roles[PM_PENDING_ID]["granted_by"] == "member_seed"
-    assert db.roles[INTERNAL_ID]["tier"] == "internal"
-    assert db.roles[INTERNAL_ID]["granted_by"] == "member_seed"
-
-    # Remove BOTH from env lists and reorder PM[0] to a brand-new unseen UUID -> restart import
-    new_unseen_pm0 = "cccccccc-6666-4ccc-8ccc-cccccccccccc"
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{new_unseen_pm0},{PM0_ID}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    summary = await bootstrap_mod.import_env_roster_to_db(seal=False)
-
-    # Both member_seed rows removed because neither is in any roster now
-    assert PM_PENDING_ID not in db.roles
-    assert INTERNAL_ID not in db.roles
-    assert "unseen-internal@example.com" not in db.roster_pending
-    assert summary["roles_removed"] == 2
-    # Local/manual bootstrap role is completely untouched
+    assert "staged-member@example.com" in db.roster_pending
+    assert cli_pending_uid in db.pending_uuid_roles
+    assert env_pending_uid not in db.pending_uuid_roles
+    assert not any("DELETE FROM dalton_roster_pending" in s for s in db.sql_log)
     assert db.roles[LOCAL_ADMIN_ID] == {
         "user_id": LOCAL_ADMIN_ID,
         "tier": "admin",
-        "granted_by": "bootstrap",
+        "granted_by": "cli",
     }
-    # PM0_ID still admin, but stale env holder cleared because new PM[0] is not yet in users
-    assert db.roles[PM0_ID]["tier"] == "admin"
-    assert db.holder is None
-    assert summary["holder_user_id"] is None
+    assert db.roles[INVITED_EXT_ID]["tier"] == "external"
+    assert OUTSIDER_ID not in db.roles
+    assert db.holder == {"singleton_id": 1, "holder_user_id": LOCAL_ADMIN_ID, "updated_by": "cli"}
+
+    # Second run skips immediately once sealed
+    second = await bootstrap_mod.import_env_roster_to_db(seal=True)
+    assert second["skipped"] is True
 
 
 @pytest.mark.asyncio
@@ -779,8 +724,6 @@ async def test_startup_zero_active_admins_warns_only_never_blocks(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM_PENDING_ID)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "unseen@example.com")
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
@@ -804,6 +747,9 @@ async def test_startup_zero_active_admins_warns_only_never_blocks(
         res = await bootstrap_mod.run_auth_db_startup_hook("oss")
 
     assert res is True
+    assert db.import_state is not None
+    assert db.import_state["roles_sealed"] is True
+    assert db.import_state["holder_sealed"] is True
     assert "Active administrator count in dalton_user_roles is 0" in caplog.text
 
 
@@ -817,8 +763,6 @@ async def test_startup_zero_active_admins_warns_only_never_blocks(
 async def test_invite_redemption_does_not_create_user_and_first_sync_writes_prefs_and_role(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM0_ID)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com")
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
@@ -878,7 +822,7 @@ async def test_invite_redemption_does_not_create_user_and_first_sync_writes_pref
     assert db.users[NEW_INVITEE_ID]["auth_provider"] == "google"
     assert db.preferences[NEW_INVITEE_ID] == {"auto_approve_handoffs": True}
 
-    # Role seeded by exact UUID match (granted_by='member_seed' while unsealed) and pending entry consumed
+    # Role seeded by exact UUID match and pending entry consumed
     assert db.roles[NEW_INVITEE_ID]["tier"] == "admin"
     assert db.roles[NEW_INVITEE_ID]["granted_by"] == "member_seed"
     assert NEW_INVITEE_ID not in db.pending_uuid_roles
@@ -892,14 +836,17 @@ async def test_invite_redemption_does_not_create_user_and_first_sync_writes_pref
 async def test_first_login_seeding_never_grants_admin_by_email_and_handles_existing_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM_PENDING_ID}")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        "pm0@example.com,invite-upgraded@example.com",
-    )
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
+    db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": True}
+    db.roster_pending = {
+        "pm0@example.com": {"email_norm": "pm0@example.com", "initial_tier": "internal"},
+        "invite-upgraded@example.com": {
+            "email_norm": "invite-upgraded@example.com",
+            "initial_tier": "internal",
+        },
+    }
     db.members = {
         "invite-upgraded@example.com": {
             "email": "invite-upgraded@example.com",
@@ -915,7 +862,6 @@ async def test_first_login_seeding_never_grants_admin_by_email_and_handles_exist
         },
     }
     _wire_fake_db(monkeypatch, db)
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
 
     advisory_after_import = len(db.advisory_locks)
     state_locks_after_import = db.state_for_update_locks
@@ -936,7 +882,7 @@ async def test_first_login_seeding_never_grants_admin_by_email_and_handles_exist
         "dddddddd-1111-4ddd-8ddd-dddddddddddd", "corrupt@example.com"
     ) is None
 
-    # 3. Invited member (not in allowlist) gets 'external' via read-only dalton_members lookup
+    # 3. Invited member gets 'external' via read-only dalton_members lookup
     assert await roles_mod.seed_user_role_on_first_login(
         INVITED_EXT_ID, "invite-ext@example.local"
     ) == "external"
@@ -984,282 +930,3 @@ async def test_first_login_seeding_never_grants_admin_by_email_and_handles_exist
     # No global lock or state FOR UPDATE taken by ANY first-login / sync seeding call
     assert len(db.advisory_locks) == advisory_after_import
     assert db.state_for_update_locks == state_locks_after_import
-
-
-# ---------------------------------------------------------------------------
-# 5. Background batch shadow audit (all 4 rules, allowlist-outside PM, PM[0] absent,
-#    independent read-only connection + statement_timeout, summary log)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_batch_shadow_audit_clean_for_all_categories_including_outside_pm_and_missing_pm0(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # PM0 is NOT in users yet; PM1 is in users with email OUTSIDE allowlist & dalton_members
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM1_ID}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "internal@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    db = FakeRosterDB()
-    db.users = {
-        PM1_ID: {"user_id": PM1_ID, "email": "pm1-outside-allowlist@example.com"},
-        INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
-        INVITED_EXT_ID: {"user_id": INVITED_EXT_ID, "email": "ext01@invite.example.local"},
-        OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
-        EMPTY_EMAIL_ID: {"user_id": EMPTY_EMAIL_ID, "email": ""},
-        COMPANY_SYSTEM_USER_ID: {
-            "user_id": COMPANY_SYSTEM_USER_ID,
-            "email": COMPANY_SYSTEM_EMAIL,
-        },
-    }
-    db.members = {
-        "ext01@invite.example.local": {
-            "email": "ext01@invite.example.local",
-            "username": "ext01",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
-        },
-    }
-    _wire_fake_db(monkeypatch, db)
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
-
-    # Confirm PM[0] is absent -> holder not written, PM1 is admin
-    assert db.holder is None
-    assert db.roles[PM1_ID]["tier"] == "admin"
-
-    get_shadow_conn = db.make_get_db_connection()
-    with caplog.at_level(logging.INFO):
-        result = await tier_shadow_mod.run_tier_shadow_audit_once(
-            conn_factory=get_shadow_conn,
-        )
-
-    assert result["users_checked"] == 5  # excludes system:dalton-company
-    assert result["mismatches"] == 0
-    assert result["holder_skipped"] is True  # PM[0] not yet logged in -> skipped!
-    assert "[TIER_SHADOW_MISMATCH]" not in caplog.text
-    assert "[TIER_SHADOW_SUMMARY]" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_batch_shadow_audit_reports_all_four_mismatch_types_and_readonly_session(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM0_ID)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com,internal@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    db = FakeRosterDB()
-    db.users = {
-        PM0_ID: {"user_id": PM0_ID, "email": "pm0@example.com"},
-        INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
-        OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
-    }
-    # Deliberately introduce mismatches across all 4 checks:
-    # - INTERNAL_ID has 'external' in DB instead of 'internal' -> user_tier + owner_tier mismatch
-    # - OUTSIDER_ID has stale 'external' role in DB -> member_status mismatch (env='removed' vs db='active')
-    # - holder points to PM1_ID instead of PM0_ID -> credential_holder + primary_admin mismatch
-    db.roles = {
-        PM1_ID: {"user_id": PM1_ID, "tier": "admin", "granted_by": "env_import"},
-        INTERNAL_ID: {"user_id": INTERNAL_ID, "tier": "external", "granted_by": "env_import"},
-        OUTSIDER_ID: {"user_id": OUTSIDER_ID, "tier": "external", "granted_by": "env_import"},
-    }
-    db.roster_pending = {
-        "pm0@example.com": {"email_norm": "pm0@example.com", "initial_tier": "internal"},
-        "internal@example.com": {"email_norm": "internal@example.com", "initial_tier": "internal"},
-    }
-    db.holder = {"singleton_id": 1, "holder_user_id": PM1_ID, "updated_by": "env_import"}
-
-    # Verify _open_readonly_shadow_connection sets READ ONLY + statement_timeout + closes conn
-    conn_cm = db.make_get_db_connection()
-    recorded_session_sql: list[str] = []
-    closed_flag = [False]
-
-    async def _fake_connect(*args: Any, **kwargs: Any) -> Any:
-        raw_conn = create_autospec(AsyncConnection, instance=True)
-
-        async def _close() -> None:
-            closed_flag[0] = True
-
-        raw_conn.close.side_effect = _close
-
-        # Proxy cursor calls into FakeRosterDB while recording session SET statements
-        @asynccontextmanager
-        async def _proxy_cursor(*c_args: Any, **c_kwargs: Any):
-            async with conn_cm() as fake_conn:
-                async with fake_conn.cursor(*c_args, **c_kwargs) as real_cur:
-                    orig_exec = real_cur.execute.side_effect
-
-                    async def _wrap_exec(q: Any, params: Any = None, **kw: Any) -> Any:
-                        s = " ".join(str(q).split())
-                        if s.startswith("SET "):
-                            recorded_session_sql.append(s)
-                        return await orig_exec(q, params, **kw)
-
-                    real_cur.execute.side_effect = _wrap_exec
-                    yield real_cur
-
-        raw_conn.cursor.side_effect = _proxy_cursor
-        return raw_conn
-
-    monkeypatch.setattr(
-        tier_shadow_mod.psycopg.AsyncConnection,
-        "connect",
-        create_autospec(tier_shadow_mod.psycopg.AsyncConnection.connect, side_effect=_fake_connect),
-    )
-
-    with caplog.at_level(logging.INFO):
-        result = await tier_shadow_mod.run_tier_shadow_audit_once(statement_timeout_ms=7500)
-
-    assert closed_flag[0] is True
-    assert any("TRANSACTION READ ONLY" in s for s in recorded_session_sql)
-    assert any("statement_timeout = 7500" in s for s in recorded_session_sql)
-
-    assert result["holder_skipped"] is False
-    assert result["user_tier_mismatches"] == 2  # PM0 (admin vs external) + INTERNAL (internal vs external)
-    assert result["owner_tier_mismatches"] == 2  # PM0 + INTERNAL
-    assert result["member_status_mismatches"] == 1  # OUTSIDER (removed vs active)
-    assert result["credential_holder_mismatches"] == 1  # PM0 vs PM1
-    assert result["primary_admin_mismatches"] == 1  # PM0 vs PM1
-    assert result["mismatches"] == 7
-
-    mismatch_msgs = [r.message for r in caplog.records if "[TIER_SHADOW_MISMATCH]" in r.message]
-    summary_msgs = [r.message for r in caplog.records if "[TIER_SHADOW_SUMMARY]" in r.message]
-    assert len(mismatch_msgs) == 7
-    assert len(summary_msgs) == 1
-    assert any(INTERNAL_ID[:8] in m and INTERNAL_ID not in m for m in mismatch_msgs)
-    assert any(OUTSIDER_ID[:8] in m and "'removed'" in m and "'active'" in m for m in mismatch_msgs)
-    assert any("check=credential_holder" in m and PM0_ID[:8] in m for m in mismatch_msgs)
-    assert any("check=primary_admin" in m and PM0_ID[:8] in m for m in mismatch_msgs)
-
-
-# ---------------------------------------------------------------------------
-# 6. Round 3 regressions: invite -> allowlist -> restart becomes internal;
-#    empty pending_pm / empty allowlist completes & cleans departed roles
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_invite_redeem_then_allowlist_and_restart_becomes_internal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Allowlist overrides redeemed external invite both before and after first login."""
-    uid_before_login = "eeeeeeee-1111-4eee-8eee-eeeeeeeeeeee"
-    uid_after_login = "ffffffff-2222-4fff-8fff-ffffffffffff"
-    email_before = "inv-before@example.local"
-    email_after = "inv-after@example.local"
-
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM0_ID)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    db = FakeRosterDB()
-    db.users = {PM0_ID: {"user_id": PM0_ID, "email": "pm0@example.com"}}
-    db.members = {
-        email_before: {
-            "email": email_before,
-            "username": "invbefore",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
-        },
-        email_after: {
-            "email": email_after,
-            "username": "invafter",
-            "source": "invite",
-            "invited_by_user_id": PM0_ID,
-        },
-    }
-    _wire_fake_db(monkeypatch, db)
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
-
-    # Both users redeem external Supabase invites (only pending UUID rows, no users/roles yet)
-    async with roles_mod.get_db_connection() as conn:
-        await roles_mod.record_pending_invite_role(
-            user_id=uid_before_login, tier="external", granted_by=PM0_ID, conn=conn
-        )
-        await roles_mod.record_pending_invite_role(
-            user_id=uid_after_login, tier="external", granted_by=PM0_ID, conn=conn
-        )
-    assert uid_before_login not in db.roles
-    assert uid_after_login not in db.roles
-
-    # Path B: uid_after_login completes first login BEFORE allowlist update -> external (member_seed)
-    await user_db.create_user_from_auth(user_id=uid_after_login, email=email_after)
-    assert db.roles[uid_after_login]["tier"] == "external"
-    assert db.roles[uid_after_login]["granted_by"] == "member_seed"
-
-    # Now add BOTH emails to DALTON_ALLOWED_EMAILS and restart (re-run unsealed import)
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"pm0@example.com,{email_before},{email_after}",
-    )
-    settings_mod.get_dalton_config.cache_clear()
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
-
-    # Path B user is recomputed immediately to 'internal' on restart!
-    assert db.roles[uid_after_login]["tier"] == "internal"
-    assert db.roles[uid_after_login]["granted_by"] == "env_import"
-
-    # Path A user logs in AFTER allowlist update & restart -> allowlist ('internal') wins over external invite
-    await user_db.create_user_from_auth(user_id=uid_before_login, email=email_before)
-    assert db.roles[uid_before_login]["tier"] == "internal"
-    assert db.roles[uid_before_login]["granted_by"] == "member_seed"
-    assert uid_before_login not in db.pending_uuid_roles
-
-    # Next restart preserves 'internal' for both
-    await bootstrap_mod.import_env_roster_to_db(seal=False)
-    assert db.roles[uid_before_login]["tier"] == "internal"
-    assert db.roles[uid_after_login]["tier"] == "internal"
-
-
-@pytest.mark.asyncio
-async def test_import_succeeds_with_empty_pending_pm_and_empty_allowlist_and_deletes_departed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When all PMs already exist in users (empty pending_pm) or allowlist is empty,
-    import must NOT fail on empty PG array parameters and must delete departed users' roles."""
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{PM0_ID},{PM1_ID}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com")
-    settings_mod.get_dalton_config.cache_clear()
-
-    db = FakeRosterDB()
-    # ALL configured PMs already have users rows -> pending_pm_user_ids == []
-    db.users = {
-        PM0_ID: {"user_id": PM0_ID, "email": "pm0@example.com"},
-        PM1_ID: {"user_id": PM1_ID, "email": "pm1@example.com"},
-        OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "departed@example.com"},
-    }
-    # Stale pending_pm row + departed user's env_import & member_seed roles
-    db.pending_uuid_roles[PM_PENDING_ID] = {
-        "user_id": PM_PENDING_ID,
-        "tier": "admin",
-        "source": "pending_pm",
-        "granted_by": "env_import",
-    }
-    db.roles[OUTSIDER_ID] = {
-        "user_id": OUTSIDER_ID,
-        "tier": "internal",
-        "granted_by": "member_seed",
-    }
-    _wire_fake_db(monkeypatch, db)
-
-    # 1. Empty pending_pm_user_ids -> completes without error, clears stale pending_pm and departed role
-    summary = await bootstrap_mod.import_env_roster_to_db(seal=False)
-    assert summary["skipped"] is False
-    assert summary["pending_pm_user_ids"] == []
-    assert summary["roles_removed"] == 1
-    assert PM_PENDING_ID not in db.pending_uuid_roles
-    assert OUTSIDER_ID not in db.roles
-    assert db.roles[PM0_ID]["tier"] == "admin"
-    assert db.roles[PM1_ID]["tier"] == "admin"
-
-    # 2. Empty DALTON_ALLOWED_EMAILS too -> completes without error and clears dalton_roster_pending
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "")
-    settings_mod.get_dalton_config.cache_clear()
-    summary2 = await bootstrap_mod.import_env_roster_to_db(seal=False)
-    assert summary2["skipped"] is False
-    assert db.roster_pending == {}
-    assert db.roles[PM0_ID]["tier"] == "admin"
-    assert db.roles[PM1_ID]["tier"] == "admin"

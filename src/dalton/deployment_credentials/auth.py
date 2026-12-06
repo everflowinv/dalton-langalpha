@@ -10,8 +10,8 @@ Accepts exclusively verifiable web login sessions (``DALTON_AUTH_MODE=local`` or
   ``403 login_mode_required``.
 - ``local`` mode reuses ``dispatch_oss_user_id`` (HS256 JWT + active
   ``dalton_local_sessions`` verification) followed by ``require_catalog_admin_async``.
-- ``supabase`` mode reuses ``verify_dalton_bearer`` and verifies ``user_id`` is in
-  ``DALTON_PM_USER_IDS``.
+- ``supabase`` mode reuses ``verify_dalton_bearer`` and verifies ``user_id`` has
+  ``tier = 'admin'`` in ``dalton_user_roles`` via ``require_catalog_admin_async``.
 """
 
 from __future__ import annotations

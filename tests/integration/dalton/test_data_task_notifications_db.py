@@ -37,6 +37,7 @@ import pytest_asyncio
 from src.dalton import access_tiers as access_tiers_mod
 from src.dalton.app import data_task_notifications_router as dtn_router_mod
 from src.dalton.app.router import router as dalton_router
+from src.dalton.auth import roles as roles_mod
 from src.dalton.data_jobs.container_runner import DataTaskPathMap, build_path_map
 from src.dalton.data_jobs.manifest import load_data_task_manifest, sync_manifest_to_db
 from src.dalton.data_jobs.notification_payloads import prepare_run_outbox_image_metadata
@@ -55,6 +56,19 @@ from src.server.database.user import upsert_user_preferences
 pytestmark = pytest.mark.integration
 
 SERVICE_TOKEN = "s" * 44
+
+
+async def _seed_admin_role(cur: Any, user_id: str) -> None:
+    await cur.execute(
+        """
+        INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+        VALUES (%s, 'admin', 'test', NOW(), NOW())
+        ON CONFLICT (user_id) DO UPDATE
+        SET tier = 'admin', updated_at = NOW()
+        """,
+        (user_id,),
+    )
+    access_tiers_mod.reset_access_tier_caches_for_test()
 
 _DSN_ENV_VARS = (
     "DALTON_CHANNEL_GATEWAY_TEST_DSN",
@@ -274,7 +288,11 @@ async def test_authorization_gates_foreign_openid_protection_and_bounded_artifac
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
+    monkeypatch.setattr(
+        roles_mod,
+        "get_db_connection",
+        create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
+    )
     monkeypatch.setattr(
         dtn_db,
         "get_db_connection",
@@ -328,6 +346,7 @@ async def test_authorization_gates_foreign_openid_protection_and_bounded_artifac
                         """,
                         (uid, f"{uid}@synth.local", uid),
                     )
+                await _seed_admin_role(cur, pm_uid)
                 slot = datetime(2026, 11, 9, 8, 0, tzinfo=timezone.utc)
                 await cur.execute(
                     """
@@ -661,9 +680,8 @@ async def test_concurrent_claim_multi_item_resume_and_uncertain_ledger_protectio
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
     monkeypatch.setattr(dtn_router_mod, "load_authorized_data_task_artifact", dtn_db.load_authorized_data_task_artifact)
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -704,6 +722,7 @@ async def test_concurrent_claim_multi_item_resume_and_uncertain_ledger_protectio
                     """,
                     (pm_uid, f"{pm_uid}@synth.local"),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -1047,9 +1066,8 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "false")
-    for mod in (dtn_db, cg_db, vault_db):
+    for mod in (dtn_db, cg_db, vault_db, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -1098,6 +1116,7 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                         """,
                         (uid, f"{uid}@synth.local", uid),
                     )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO workspaces (workspace_id, user_id, name, status, created_at, updated_at)
@@ -1408,7 +1427,11 @@ async def test_read_only_reconciliation_exhausted_uncertain_fairness_and_multi_i
                 return await cur.fetchone()
 
     connection_factory = dtn_db.get_db_connection
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
+    monkeypatch.setattr(
+        roles_mod,
+        "get_db_connection",
+        create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
+    )
     monkeypatch.setattr(
         dtn_db,
         "get_db_connection",
@@ -1515,6 +1538,7 @@ async def test_read_only_reconciliation_exhausted_uncertain_fairness_and_multi_i
                         """,
                         (uid, f"{uid}@synth.local", uid),
                     )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -2214,11 +2238,15 @@ async def test_persisted_image_metadata_finalization_and_tamper_rejection_db(
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
     monkeypatch.setattr(
         dtn_db,
         "build_path_map",
         create_autospec(dtn_db.build_path_map, return_value=path_map),
+    )
+    monkeypatch.setattr(
+        roles_mod,
+        "get_db_connection",
+        create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
     )
     monkeypatch.setattr(
         dtn_db,
@@ -2285,6 +2313,7 @@ async def test_persisted_image_metadata_finalization_and_tamper_rejection_db(
                     """,
                     (pm_uid, f"{pm_uid}@synth.local", pm_uid),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -2709,8 +2738,7 @@ async def test_outer_delivery_identity_freeze_conflict_rejection_and_late_reconc
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -2754,6 +2782,7 @@ async def test_outer_delivery_identity_freeze_conflict_rejection_and_late_reconc
                     """,
                     (pm_uid, f"{pm_uid}@synth.local", pm_uid),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -3311,8 +3340,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -3337,11 +3365,6 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
         cg_db,
         "get_user_tier",
         create_autospec(cg_db.get_user_tier, return_value="admin"),
-    )
-    monkeypatch.setattr(
-        sched_mod,
-        "get_configured_pm_user_ids",
-        create_autospec(sched_mod.get_configured_pm_user_ids, return_value=[pm_uid]),
     )
 
     real_eval_eligibility = notify_dispatch_mod.evaluate_user_notify_eligibility
@@ -3370,6 +3393,7 @@ async def test_in_flight_native_cancellation_and_stale_scanner_race_preserve_unc
                     """,
                     (pm_uid, f"{pm_uid}@example.com"),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_chat_bindings (platform, chat_address, chat_name, bound_by_user_id)
@@ -4561,8 +4585,7 @@ async def test_recover_completed_items_without_uncertainty_marker_and_after_atte
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -4622,6 +4645,7 @@ async def test_recover_completed_items_without_uncertainty_marker_and_after_atte
                     """,
                     (pm_uid, f"{pm_uid}@synth.local", pm_uid),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -4968,8 +4992,7 @@ async def test_scheduler_cancel_with_concurrent_retry_attempt_protection_db(
                 return await cur.fetchone()
 
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -5030,6 +5053,7 @@ async def test_scheduler_cancel_with_concurrent_retry_attempt_protection_db(
                     """,
                     (pm_uid, f"{pm_uid}@synth.local", pm_uid),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_identities (user_id, platform, platform_user_id)
@@ -5447,13 +5471,12 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
 
     monkeypatch.setenv("CHANNEL_GATEWAY_URL", "http://synthetic.invalid")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
     monkeypatch.setattr(
         dtn_db,
         "build_path_map",
         create_autospec(dtn_db.build_path_map, return_value=path_map),
     )
-    for mod in (dtn_db, cg_db, notify_dispatch_mod):
+    for mod in (dtn_db, cg_db, notify_dispatch_mod, roles_mod):
         monkeypatch.setattr(
             mod,
             "get_db_connection",
@@ -5505,6 +5528,7 @@ async def test_retry_connect_budget_and_unstarted_claim_release_db(
                     """,
                     (pm_uid, f"{pm_uid}@synth.local", pm_uid),
                 )
+                await _seed_admin_role(cur, pm_uid)
                 await cur.execute(
                     """
                     INSERT INTO user_preferences (user_id, model_preference, other_preference, created_at, updated_at)

@@ -1,13 +1,16 @@
-"""Server-side operator CLI for local authentication recovery and bootstrap management.
+"""Server-side operator CLI for authentication recovery, roles, and credential holder management.
 
 Usage::
 
     python -m src.dalton.auth.cli reset-password --email admin@example.com
     python -m src.dalton.auth.cli grant-admin --email member@example.com
+    python -m src.dalton.auth.cli grant-admin --user-id <user-id> [--set-credential-holder]
+    python -m src.dalton.auth.cli set-credential-holder --user-id <user-id>
     python -m src.dalton.auth.cli reissue-bootstrap-token
 
-Opens and closes the shared PostgreSQL async connection pool inside its own event loop
-so every command runs cleanly as a standalone process.
+Works across both ``local`` and ``supabase`` authentication modes. Opens and closes
+the shared PostgreSQL async connection pool inside its own event loop so every command
+runs cleanly as a standalone process.
 """
 
 from __future__ import annotations
@@ -25,7 +28,11 @@ from psycopg.rows import dict_row
 
 from src.dalton.auth.bootstrap import reissue_bootstrap_token
 from src.dalton.auth.passwords import hash_password_async, validate_password_policy
-from src.dalton.auth.roles import set_user_role
+from src.dalton.auth.roles import (
+    get_user_role,
+    set_credential_holder_id,
+    set_user_role,
+)
 from src.dalton.auth.sessions import (
     account_advisory_lock_key,
     account_attempt_key_hash,
@@ -35,6 +42,10 @@ from src.dalton.auth.sessions import (
 from src.dalton.company_identity import (
     COMPANY_SYSTEM_EMAIL,
     is_company_system_user,
+)
+from src.dalton.settings import (
+    is_dalton_local_auth_enabled,
+    is_dalton_supabase_auth_enabled,
 )
 from src.server.database.pool import get_db_connection, get_or_create_pool
 
@@ -179,42 +190,169 @@ async def reset_password_for_email(
     return user_id, revoked
 
 
-async def grant_admin_for_email(email: str) -> str:
-    """Grant ``admin`` role in ``dalton_user_roles`` to the user with ``email``."""
+async def _resolve_target_user_id(
+    cur: object,
+    *,
+    email: str | None = None,
+    user_id: str | None = None,
+) -> str:
+    """Resolve and validate a target user in PostgreSQL by ``user_id`` or ``email``."""
+    if user_id is not None:
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise ValueError("User ID is required")
+        if is_company_system_user(uid):
+            raise ValueError("Cannot grant admin or credential holder to the company system identity")
+        await cur.execute(  # type: ignore[attr-defined]
+            "SELECT user_id FROM users WHERE user_id = %s LIMIT 1",
+            (uid,),
+        )
+        row = await cur.fetchone()  # type: ignore[attr-defined]
+        if row is None or not row.get("user_id"):
+            raise LookupError(f"No user found for user_id {uid!r}")
+        return str(row["user_id"]).strip()
+
     clean_email = str(email or "").strip().lower()
     if not clean_email:
         raise ValueError("Email is required")
     if clean_email == COMPANY_SYSTEM_EMAIL:
-        raise ValueError("Cannot grant admin to the company system identity")
+        raise ValueError("Cannot grant admin or credential holder to the company system identity")
+    await cur.execute(  # type: ignore[attr-defined]
+        "SELECT user_id FROM dalton_local_credentials WHERE email = %s LIMIT 1",
+        (clean_email,),
+    )
+    row = await cur.fetchone()  # type: ignore[attr-defined]
+    if row is None:
+        await cur.execute(  # type: ignore[attr-defined]
+            "SELECT user_id FROM users WHERE LOWER(email) = %s LIMIT 1",
+            (clean_email,),
+        )
+        row = await cur.fetchone()  # type: ignore[attr-defined]
+    if row is None or not row.get("user_id"):
+        raise LookupError(f"No user found for email {clean_email!r}")
+    resolved = str(row["user_id"]).strip()
+    if is_company_system_user(resolved):
+        raise ValueError("Cannot grant admin or credential holder to the company system identity")
+    return resolved
+
+
+async def grant_admin_for_email(
+    email: str,
+    *,
+    set_credential_holder: bool = False,
+) -> str:
+    """Grant ``admin`` role in ``dalton_user_roles`` to the user with ``email``."""
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                user_id = await _resolve_target_user_id(cur, email=email)
+            await set_user_role(user_id, "admin", granted_by="cli", conn=conn)
+            if set_credential_holder:
+                await set_credential_holder_id(user_id, updated_by="cli", conn=conn)
+    return user_id
+
+
+async def _grant_admin_for_user_id_with_state(
+    user_id: str,
+    *,
+    set_credential_holder: bool = False,
+) -> tuple[str, bool]:
+    """Grant ``admin`` role by ``user_id``, staging into ``dalton_pending_roles_by_uuid`` if unseen.
+
+    Returns ``(resolved_user_id, is_pending)``.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        raise ValueError("User ID is required")
+    if is_company_system_user(uid):
+        raise ValueError(
+            "Cannot grant admin or credential holder to the company system identity"
+        )
 
     async with get_db_connection() as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
-                    "SELECT user_id FROM dalton_local_credentials WHERE email = %s LIMIT 1",
-                    (clean_email,),
+                    "SELECT user_id FROM users WHERE user_id = %s LIMIT 1",
+                    (uid,),
                 )
                 row = await cur.fetchone()
-                if row is None:
-                    await cur.execute(
-                        "SELECT user_id FROM users WHERE LOWER(email) = %s LIMIT 1",
-                        (clean_email,),
+            if row is not None and row.get("user_id"):
+                resolved_uid = str(row["user_id"]).strip()
+                await set_user_role(resolved_uid, "admin", granted_by="cli", conn=conn)
+                if set_credential_holder:
+                    await set_credential_holder_id(
+                        resolved_uid, updated_by="cli", conn=conn
                     )
-                    row = await cur.fetchone()
-                if row is None or not row.get("user_id"):
-                    raise LookupError(f"No user found for email {clean_email!r}")
-                user_id = str(row["user_id"]).strip()
-                if is_company_system_user(user_id):
-                    raise ValueError("Cannot grant admin to the company system identity")
+                return resolved_uid, False
 
-            await set_user_role(user_id, "admin", granted_by="cli", conn=conn)
-    return user_id
+            if not is_dalton_supabase_auth_enabled():
+                if is_dalton_local_auth_enabled():
+                    raise LookupError("用户不存在，先创建账号或用 --email")
+                raise LookupError(f"No user found for user_id {uid!r}")
+
+            if set_credential_holder:
+                raise ValueError("用户尚未登录：先不带 --set-credential-holder 运行 grant-admin，登录一次后再运行 set-credential-holder")
+
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_pending_roles_by_uuid (
+                        user_id, tier, source, granted_by, created_at, updated_at
+                    )
+                    VALUES (%s, 'admin', 'pending_pm', 'cli', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'admin',
+                        source = 'pending_pm',
+                        granted_by = 'cli',
+                        updated_at = NOW()
+                    """,
+                    (uid,),
+                )
+            return uid, True
+
+
+async def grant_admin_for_user_id(
+    user_id: str,
+    *,
+    set_credential_holder: bool = False,
+) -> str:
+    """Grant ``admin`` role in ``dalton_user_roles`` (or stage in ``dalton_pending_roles_by_uuid`` if unseen)."""
+    resolved_uid, _pending = await _grant_admin_for_user_id_with_state(
+        user_id,
+        set_credential_holder=set_credential_holder,
+    )
+    return resolved_uid
+
+
+async def set_credential_holder(
+    *,
+    user_id: str | None = None,
+    email: str | None = None,
+) -> str:
+    """Set ``dalton_credential_holder`` to an existing administrator by ``user_id`` or ``email``."""
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                resolved_uid = await _resolve_target_user_id(
+                    cur,
+                    email=email,
+                    user_id=user_id,
+                )
+            tier = await get_user_role(resolved_uid, conn=conn)
+            if tier != "admin":
+                raise ValueError(
+                    f"User {resolved_uid!r} must have admin role before becoming credential holder; "
+                    "run grant-admin first"
+                )
+            await set_credential_holder_id(resolved_uid, updated_by="cli", conn=conn)
+    return resolved_uid
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.dalton.auth.cli",
-        description="Server-side local authentication operator commands.",
+        description="Server-side authentication and role operator commands.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -231,9 +369,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_grant = sub.add_parser(
         "grant-admin",
-        help="Grant the admin role in dalton_user_roles to the user with --email.",
+        help="Grant the admin role in dalton_user_roles by --user-id or --email.",
     )
-    p_grant.add_argument("--email", required=True, help="Account email address")
+    grant_target = p_grant.add_mutually_exclusive_group(required=True)
+    grant_target.add_argument("--email", help="Account email address")
+    grant_target.add_argument("--user-id", help="Account user ID (e.g. Supabase UUID)")
+    p_grant.add_argument(
+        "--set-credential-holder",
+        action="store_true",
+        help="Also set this user as the team credential holder in dalton_credential_holder.",
+    )
+
+    p_holder = sub.add_parser(
+        "set-credential-holder",
+        help="Set the team credential holder in dalton_credential_holder by --user-id or --email.",
+    )
+    holder_target = p_holder.add_mutually_exclusive_group(required=True)
+    holder_target.add_argument("--user-id", help="Administrator user ID (e.g. Supabase UUID)")
+    holder_target.add_argument("--email", help="Administrator email address")
 
     sub.add_parser(
         "reissue-bootstrap-token",
@@ -270,9 +423,42 @@ async def _run_command(
             return 0
 
         if args.command == "grant-admin":
-            user_id = await grant_admin_for_email(args.email)
+            also_holder = bool(getattr(args, "set_credential_holder", False))
+            if getattr(args, "user_id", None):
+                user_id, is_pending = await _grant_admin_for_user_id_with_state(
+                    args.user_id,
+                    set_credential_holder=also_holder,
+                )
+                if is_pending:
+                    print(
+                        f"Staged pending admin role for user_id={user_id}; will activate on first login.",
+                        file=stdout,  # type: ignore[arg-type]
+                    )
+                else:
+                    suffix = " Set as team credential holder." if also_holder else ""
+                    print(
+                        f"Granted admin role to user_id={user_id}.{suffix}",
+                        file=stdout,  # type: ignore[arg-type]
+                    )
+            else:
+                user_id = await grant_admin_for_email(
+                    args.email,
+                    set_credential_holder=also_holder,
+                )
+                suffix = " Set as team credential holder." if also_holder else ""
+                print(
+                    f"Granted admin role to {args.email.strip().lower()} (user_id={user_id}).{suffix}",
+                    file=stdout,  # type: ignore[arg-type]
+                )
+            return 0
+
+        if args.command == "set-credential-holder":
+            user_id = await set_credential_holder(
+                user_id=getattr(args, "user_id", None),
+                email=getattr(args, "email", None),
+            )
             print(
-                f"Granted admin role to {args.email.strip().lower()} (user_id={user_id}).",
+                f"Set team credential holder to user_id={user_id}.",
                 file=stdout,  # type: ignore[arg-type]
             )
             return 0

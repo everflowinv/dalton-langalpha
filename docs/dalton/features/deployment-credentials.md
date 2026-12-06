@@ -8,7 +8,7 @@
 
 ## 一页摘要（结论先行）
 
-1. **核心结论**：将全仓基线 **461 个**配置类环境变量划分为四类治理边界——**A 类（225 项）**基础设施、密码学根密钥、独立进程启动及内部服务连接参数与可选外部对象存储底座保留在环境配置文件（`.env`）及容器编排层，核心必需项由安装脚本 `scripts/standalone/init.sh` 自动生成；**B 类（113 项，含第 1 批 B1 共 6 项已上线；第 2 批 B2–B4 共 49 项开放 26 项、合并别名 2 项、留归环境或个人密钥库 21 项已上线；第 3 批 B5 共 19 项开放 17 项、留归 `.env` 2 项已上线；第 4 批 B6 共 38 项定稿开放 36 项、合并兼容别名 2 项）**第三方集成凭据、通用业务配置与可选能力开关收敛至管理员网页填写；**C 类（96 项）**Everflow 宿主机私有桥接、Supabase（托管身份认证后端服务）准入白名单与托管平台专属配置留在生产环境 `.env` 及宿主机配置文件；**D 类（27 项）**前端 Vite（前端构建工具）构建期变量中 **12 项**保留构建期确定、**12 项**经运行期公开接口或能力接口下发（其中 `VITE_SUPPORT_CONTACT_ENABLED` 在 `oss` 宿主模式下属上游多租户平台空操作）、**3 项**按历史遗留清理与上游平台边界归档。同时在 **§1.7** 完成脚本覆写变量（`scripts/standalone/*.sh`、`scripts/standalone/*.py` 29 项归 A6、`scripts/dalton/ops/**/*.sh`、`export_ops_status.py` 与 `docker_build_backend.sh` 170 项归 C3）与 `src/`、网关及插件增量变量（44 项）共 **243 项**的全量归档对账（全仓累计归档 **704 项**：A 类 277 + B 类 113 + C 类 287 + D 类 27；第 4 批步骤 4b 同步将转写工作器 3 项超时/上传上限参数归入 A6）。
+1. **核心结论**：将全仓基线 **459 个**配置类环境变量划分为四类治理边界——**A 类（225 项）**基础设施、密码学根密钥、独立进程启动及内部服务连接参数与可选外部对象存储底座保留在环境配置文件（`.env`）及容器编排层，核心必需项由安装脚本 `scripts/standalone/init.sh` 自动生成；**B 类（113 项，含第 1 批 B1 共 6 项已上线；第 2 批 B2–B4 共 49 项开放 26 项、合并别名 2 项、留归环境或个人密钥库 21 项已上线；第 3 批 B5 共 19 项开放 17 项、留归 `.env` 2 项已上线；第 4 批 B6 共 38 项定稿开放 36 项、合并兼容别名 2 项）**第三方集成凭据、通用业务配置与可选能力开关收敛至管理员网页填写；**C 类（94 项）**Everflow 宿主机私有桥接、Supabase（托管身份认证后端服务）配置与托管平台专属配置留在生产环境 `.env` 及宿主机配置文件；**D 类（27 项）**前端 Vite（前端构建工具）构建期变量中 **12 项**保留构建期确定、**12 项**经运行期公开接口或能力接口下发（其中 `VITE_SUPPORT_CONTACT_ENABLED` 在 `oss` 宿主模式下属上游多租户平台空操作）、**3 项**按历史遗留清理与上游平台边界归档。同时在 **§1.7** 完成脚本覆写变量（`scripts/standalone/*.sh`、`scripts/standalone/*.py` 29 项归 A6、`scripts/dalton/ops/**/*.sh`、`export_ops_status.py` 与 `docker_build_backend.sh` 170 项归 C3）与 `src/`、网关及插件增量变量（44 项）共 **243 项**的全量归档对账（全仓累计归档 **702 项**：A 类 277 + B 类 113 + C 类 285 + D 类 27；第 4 批步骤 4b 同步将转写工作器 3 项超时/上传上限参数归入 A6）。
 2. **存储、唯一读取契约、独立进程启动拉取与热同步底座**：直接沿用上游迁移 `148_deployment_settings.py` 的 PostgreSQL（关系型数据库）逐键加密配置表 `deployment_settings`（每行一个 `name` 主键与 `BYTEA`〔二进制字节数组〕密文，经 `pgcrypto`〔PostgreSQL 内置密码学扩展〕对称加密并绑定 `BYOK_ENCRYPTION_KEY`）。Dalton 迁移 `d063_deployment_settings_audit.py` 已建立单行修订元数据表 `dalton_deployment_settings_meta`、挂载语句级防删改清空触发器的仅追加写入（Append-Only）审计表 `dalton_deployment_settings_audit` 及存量沙箱飞书密钥清理状态表 `dalton_sandbox_feishu_vault_scrub`；写入按凭据组（`credential_group`）整组校验，与乐观锁版本核对、审计追加在同一数据库连接同一事务内串行提交，提交成功后发出 Redis（内存键值与发布订阅中间件）`setup_settings:changed` 通知并返回已提交 `revision` 与待应用标记。读取在单个 `REPEATABLE READ`（可重复读事务隔离级别）快照内同时读取修订号 `revision` 与全表密文行（逐行配合 `SAVEPOINT`〔事务保存点〕隔离坏密文容错），并在各工作进程内原子切换不可变凭据快照引用；本文 §2.3 唯一定义对外读取接口 `get_credential_group(group_name)` 与异步 `resolve_credential_group(group_name)`（返回 `CredentialGroupResult`，统一按 **`env > saved > unset`** 选定唯一来源，覆盖第 1–3 批已上线凭据组及第 4 批 LLM / Embedding / Whisper 凭据组）。渠道网关（第 3 批 `POST .../channels/internal/runtime-credentials`）与核心版语音转写服务（第 4 批 `POST .../transcriptions/internal/runtime-credentials`）均采用独立进程启动时拉取一次、网页保存后提示重启对应服务的轻量模式。布尔开关统一采用三态存储（网页开启写 `"true"`、网页关闭写显式 `"false"`、点击「恢复默认」执行 `DELETE`〔数据库删行语句〕删行）。在上游 `src/server/services/setup_settings/` 与模型路由放置薄钩子 `DALTON-HOOK(deployment-credentials)`，表单元数据与写入白名单全部自持于 `src/dalton/deployment_credentials/`。
 3. **管理员界面展示、来源徽标与跨设计引用边界**：核心安装与 Everflow 共用同一管理面板 **「设置 → 团队管理 → 集成凭据」**（路由参数 `?tab=deploymentCredentials`，采用 `React.lazy`〔React 组件异步懒加载机制〕按需加载）。已由真实进程环境或 `.env` 提供的变量通过启动快照识别为整组只读锁定；页面展示的 Google 与飞书 Redirect URI（授权回调地址）由后端读取个人连接设计（`docs/dalton/features/google-workspace-official.md`）导出的回调路由代码常量与 `PUBLIC_APP_URL` 动态拼接生成；个人连接器的能力开关名称、各形态默认值、成员「设置 → 外部集成」入口与交付批次统一引用个人连接设计。Google 个人授权要求回调地址具备公网可达的公共顶级域名后缀（Public Suffix）`https://` 地址或采用 Google 允许的本机回环地址（`http://localhost` / `http://127.0.0.1`），前置条件未满足时页面展示原因说明并置灰 Google 开关。第 3 批完成 `d068` 迁移后已开放飞书应用双键网页维护；第 4 批开放 B6 兜底模型、向量嵌入与核心版 Whisper 转写配置卡片，保存 Whisper 配置后展示 `transcription_hint` 重启提示。
 4. **可验证登录会话鉴权、全响应脱敏、沙箱三层隔离与真实凭据探测**：保持上游免用户登录向导 `/api/v1/setup/*` 关闭，专用网页会话管理员依赖守卫 `/api/v1/dalton/deployment-settings` 仅在「可验证的网页登录会话（`local` 或 `supabase`）+ 管理员角色」下开放读写与探测；对服务令牌（`X-Service-Token`）及核心版免密回退身份（`DALTON_AUTH_MODE=oss`）统一返回 `403 Forbidden`（禁止访问），免密模式下前端放行展示纯静态「请先启用管理员登录模式」提示页（与架构决策 AD5 一致）。所有接口响应（含正常返回、请求体校验错误、`/test` 探测响应）与服务端日志统一执行密钥脱敏；服务端专属密钥（含第 4 批全部 22 项 LLM 密钥、`DALTON_EMBEDDING_API_KEY`、`DALTON_WHISPER_API_KEY`）通过目标键名与源变量名双检拒载、高熵值擦除及 Vault 同步剔除与工作区沙箱隔离。成员 OAuth 回调核销、原会话检查、回调查询串脱敏与个人令牌管理统一参见 `docs/dalton/features/google-workspace-official.md`。
@@ -18,7 +18,7 @@
 
 ## 1. 全量环境变量清单审计
 
-**本节结论**：全仓基线审计 `.env.core.example`（89 项）、`.env.example`（112 项）、`web/.env.dalton`（2 项）、`src/`（含 `src/config`、`src/server`、`src/ptc_agent`、`src/tools`、`src/llms`、`src/observability`、`src/utils`、`src/dalton`）、`plugins/`、`scripts/`、渠道网关 `integrations/dalton-channel-gateway`、`docs-site/` 及前端 `web/` 实际读取的 **461 个**核心配置环境变量（见 §1.2–§1.5，四个主分类严格互斥）；内部状态标记、子进程上下文注入与测试专用覆盖项单列于 §1.6；§1.7 将全仓脚本调优覆写变量（199 项）与 `src/`、网关及插件增量变量（44 项）共 **243 项**完整归档，全仓累计对账 **704 项**。
+**本节结论**：全仓基线审计 `.env.core.example`（89 项）、`.env.example`（112 项）、`web/.env.dalton`（2 项）、`src/`（含 `src/config`、`src/server`、`src/ptc_agent`、`src/tools`、`src/llms`、`src/observability`、`src/utils`、`src/dalton`）、`plugins/`、`scripts/`、渠道网关 `integrations/dalton-channel-gateway`、`docs-site/` 及前端 `web/` 实际读取的 **459 个**核心配置环境变量（见 §1.2–§1.5，四个主分类严格互斥）；内部状态标记、子进程上下文注入与测试专用覆盖项单列于 §1.6；§1.7 将全仓脚本调优覆写变量（199 项）与 `src/`、网关及插件增量变量（44 项）共 **243 项**完整归档，全仓累计对账 **702 项**。
 
 ### 1.1 分类统计总表
 
@@ -26,9 +26,9 @@
 |---|---|---|---:|---:|---:|---|
 | **A 类：基础设施、进程启动配置与可选外部存储底座** | 保留在 `.env` 与容器编排层；核心必需项由 `scripts/standalone/init.sh` 自动生成，网关/转写连接与启动参数及可选外部云存储底座按需配置 | A1 网络域名与证书（17）+ A2 认证与密码学根密钥（15）+ A3 PostgreSQL 数据库（16）+ A4 Redis 缓存（8）+ A5 对象存储底座（67）+ A6 沙箱、中继、网关连接与容器编排（103） | **225** | **+52**（独立核心脚本覆写 29 + D6 基础设施/存储/诊断 15 + 插件预留 1 + 研究桥第 4 批 1 + 个人邮箱第 2 批 2 + 渠道聊天自动换模 1 + 无人值守回退 1 + 后端排空目标槽位 1 + 渠道网关待完成队列刷新间隔 1） | **277** | 核心必需子集由 `init.sh` 自动生成；外部云存储/SSH 网关/渠道网关/转写底座按需配置 |
 | **B 类：第三方集成凭据与业务开关** | 收敛至管理员网页「设置 → 团队管理 → 集成凭据」逐键加密存储，成组原子读取，布尔开关显式存 `true`/`false`，支持 `.env` 显式赋值时优先锁定只读（B2–B4 中 21 项与 B5 中 2 项固定协议地址留归 `.env` / 个人密钥库，见 §5.2.2 与 §5 第 3 批） | B1 Google OAuth 与飞书应用及事件验签凭据（6）+ B2 公开金融与 SEC（6）+ B3 搜索与抓取（8，含 `FIRECRAWL_API_KEY_2…N` 动态密钥池）+ B4 通用显示、监控与外部扩展（35）+ B5 多渠道机器人凭据与运行期开关（19）+ B6 兜底 LLM / Embedding / 转写（38） | **112** | **+0**（动态密钥池复用 `FIRECRAWL_API_KEY` 主项归档） | **112** | 网页开放项全部按需选填；标准登录模式新装直接通过网页管理 |
-| **C 类：Everflow 生产与托管平台专属** | 留在 Everflow 生产 `.env` / `~/.config/dalton/*.env` 或上游云平台配置，核心安装默认关闭并隐去 | C1 宿主机研究桥与专有能力开关（37）+ C2 Supabase 团队认证准入与私有连接器（28）+ C3 Mac 宿主机守护与灾备（16）+ C4 上游 Ginlix 托管平台专属（14） | **96** | **+191**（D6 内部数据任务/日历自动化 6 + Everflow 运维发布备份脚本与状态导出覆写 170 + 研究桥第 4 批 14 + 个人邮箱第 2 批 1） | **287** | 否（核心安装默认关闭并隐去） |
+| **C 类：Everflow 生产与托管平台专属** | 留在 Everflow 生产 `.env` / `~/.config/dalton/*.env` 或上游云平台配置，核心安装默认关闭并隐去 | C1 宿主机研究桥与专有能力开关（37）+ C2 Supabase 团队认证与私有连接器（26）+ C3 Mac 宿主机守护与灾备（16）+ C4 上游 Ginlix 托管平台专属（14） | **94** | **+191**（D6 内部数据任务/日历自动化 6 + Everflow 运维发布备份脚本与状态导出覆写 170 + 研究桥第 4 批 14 + 个人邮箱第 2 批 1） | **285** | 否（核心安装默认关闭并隐去） |
 | **D 类：前端构建期变量（`VITE_*` 及构建插件变量）** | 区分构建期静态打包与符号表上传项、以及可收敛至后端运行期读取项 | D1 保留在构建期确定（12）+ D2 改为运行期从后端读取（12）+ D3 历史遗留与上游平台专属（3） | **27** | **+0** | **27** | 核心前端构建由 `Dockerfile.edge` 自动注入默认值 |
-| **合计** | **全仓已归档配置环境变量（四类互斥；§1.2–§1.5 基线 461 项 + §1.7 增量账本 243 项）** | **19 个业务子表 + §1.7 增量归档表** | **461** | **+243** | **704** | — |
+| **合计** | **全仓已归档配置环境变量（四类互斥；§1.2–§1.5 基线 459 项 + §1.7 增量账本 243 项）** | **19 个业务子表 + §1.7 增量归档表** | **459** | **+243** | **702** | — |
 
 ---
 
@@ -451,7 +451,7 @@
 
 ---
 
-### 1.4 C 类：Everflow 生产与托管平台专属（留在生产 `.env` / 宿主机配置，共 96 项）
+### 1.4 C 类：Everflow 生产与托管平台专属（留在生产 `.env` / 宿主机配置，共 94 项）
 
 > **治理准则**：C 类变量绑定在 Everflow 单机宿主机 `researchdata_bridge.py`、私有商业数据授权、Supabase 托管认证准入、宿主机 `launchd`（macOS 系统守护进程管理器）运维脚本或上游 Ginlix 多租户云平台上。核心安装（`DALTON_PROFILE=core`）通过 `src.dalton.profile` 与 `src.dalton.capabilities` 默认关闭并隐去，这些变量继续留在 Everflow 生产 `.env` 与 `~/.config/dalton/*.env`。
 
@@ -497,15 +497,13 @@
 | `DALTON_BRIDGE_ASR_DISABLED` | `scripts/dalton/researchdata_bridge.py` | 禁用宿主机研究桥内嵌旧版语音识别路由开关 | `scripts/dalton/researchdata_bridge.py` | 桥接进程启动一次 | 重启宿主机桥接进程 | 否 |
 | `DALTON_BRIDGE_SUBPROCESS_PROXY` | `scripts/dalton/researchdata_bridge.py` | 宿主机研究桥拉起数据采集子进程时注入的代理地址 | `scripts/dalton/researchdata_bridge.py` | 桥接拉起子进程时读取 | 重启宿主机桥接进程 | 否 |
 
-#### C2. Everflow Supabase 认证准入、内部负责人标识与专有连接器（28 项）
+#### C2. Everflow Supabase 认证、内部负责人标识与专有连接器（26 项）
 
 | 变量名 | 来源 | 用途 | 谁读取 | 读取时机 | 改动后生效方式 | 核心安装是否需要 |
 |---|---|---|---|---|---|---|
 | `SUPABASE_URL` | `src/config/env.py`, `src/dalton/settings.py` | Everflow 团队登录使用的 Supabase 项目根地址 | `src/config/env.py`, `src/dalton/auth/` | 启动一次 | 重建 `backend` 容器 | 否（核心版默认使用 `local` 本地认证） |
 | `SUPABASE_PUBLISHABLE_KEY` | `src/dalton/settings.py` | Supabase 客户端公开匿名密钥 | `src/dalton/settings.py`, `src/dalton/invites.py` | 启动 / 请求读取 | 重建 `backend` 容器 | 否 |
 | `SUPABASE_SECRET_KEY` | `src/dalton/settings.py` | Supabase 服务端管理私钥（创建受邀账号等使用） | `src/dalton/settings.py`, `src/dalton/invites.py` | 每次调用管理接口时读取 | 重建 `backend` 容器 | 否 |
-| `DALTON_ALLOWED_EMAILS` | `src/dalton/settings.py`, `src/dalton/auth/__init__.py:611` | `supabase` 认证模式启动安全门禁与初始登录邮箱白名单（为空时拒绝所有请求，须在首次管理员登录前置于 `.env`；核心版 `local` 模式改用 `BOOTSTRAP_SETUP_TOKEN` 与数据库邀请表） | `src/dalton/auth/`, `src/dalton/access_tiers.py`, `src/dalton/invites.py` | 启动门禁校验 + 每次认证读取 | 修改 `.env` 后重建 `backend` 容器 | 否（核心版由数据库角色与邀请表管理） |
-| `DALTON_PM_USER_IDS` | `src/dalton/settings.py`, `src/dalton/auth/` | `supabase` 认证模式下的管理员与默认团队凭据持有人用户 ID 列表 | `src/dalton/auth/`, `src/dalton/credentials.py` | 每次校验管理员权限时读取 | 重建 `backend` 容器 | 否（核心版使用 `dalton_user_roles` 与 `dalton_credential_holder` 表） |
 | `DALTON_MARKET_DIGEST_OWNER_ID` | `src/dalton/settings.py` | 内部每日市场晨报任务归属用户 ID | `src/dalton/settings.py` | 任务执行时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_AI_FINANCE_OWNER_USER_ID` | `src/dalton/settings.py` | 内部 AI 金融专题跟踪任务归属用户 ID | `src/dalton/settings.py` | 任务执行时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_EVE_TRACKING_CHAT_ID` | `src/dalton/settings.py` | 内部运营追踪卡片默认投递飞书群 ID | `src/dalton/settings.py` | 任务投递时读取 | 重建 `backend` 容器 | 否 |
@@ -963,7 +961,7 @@ flowchart LR
    - **拒绝服务令牌与非网页会话凭据**：凡请求头携带 `X-Service-Token`，或身份来源属于非网页会话（例如内部服务代理调用、计算机 `la` CLI 令牌 `lac1_*`、外部 OAuth 资源令牌、系统内置账号与团队凭据持有人虚拟账号），直接返回 `403 Forbidden`（错误码 `session_auth_required`）；
    - **拒绝核心版免密回退模式（`DALTON_AUTH_MODE=oss`）**：由于普通容器编排未配置 `LANGALPHA_OWNER_SECRET` 时 `owner_requests` 无法从网络层区分宿主机浏览器与共享网络的工作区沙箱，凡 `get_dalton_auth_mode() == "oss"` 的免密回退身份一律直接返回 `403 Forbidden`（错误码 `login_mode_required`），彻底阻断工作区沙箱匿名访问凭据管理接口；
    - **`DALTON_AUTH_MODE=local`（独立核心版标准登录模式）**：校验本地 `HS256`（基于 SHA-256 的对称签名算法）JWT 访问令牌并核验 PostgreSQL `dalton_local_sessions` 会话处于活跃未吊销态，随后调用 `await require_catalog_admin_async(user_id)` 实时查询 `dalton_user_roles` 核验 `tier == 'admin'`（普通成员返回 `403`，数据库异常返回 `503`）；
-   - **`DALTON_AUTH_MODE=supabase`（Everflow 生产登录模式）**：校验已验签 Supabase 会话 JWT 与邮箱白名单，并核验 `user_id` 位于 `DALTON_PM_USER_IDS`（普通成员与外部访客返回 `403`）。
+   - **`DALTON_AUTH_MODE=supabase`（Everflow 生产登录模式）**：校验已验签 Supabase 会话 JWT 与数据库成员名册，并调用 `await require_catalog_admin_async(user_id)` 实时核验 `dalton_user_roles.tier == 'admin'`（普通成员与外部访客返回 `403`）。
 3. **单连接事务锁与乐观并发校验**：
    - `PUT` 在同一数据库连接事务内先获取 `pg_advisory_xact_lock(hashtext('dalton_deployment_settings'))`，再对 `dalton_deployment_settings_meta` 加行锁核对 `expected_revision`，串行完成整组校验、逐键加密写入 / 删行、`revision` 递增与审计追加。
 
@@ -1452,7 +1450,7 @@ sequenceDiagram
 
 ## 8. 一致性自查
 
-1. **定稿状态、全仓 703 项分类统计与全 4 批范围一致**：文首状态已更新为 **第 4 批最终定稿（全 4 批定稿完成 · 第 1–3 批已上线 · 第 4 批可直接开发）**；§1.2–§1.5 基线 461 项配置变量（A 类 225 + B 类 113 + C 类 96 + D 类 27）与 §1.7 脚本覆写及增量账本 243 项（A 类 +52、C 类 +191）严格互斥，全仓累计归档 **704 项**与 §1.1 汇总表及静态单测一致（步骤 4b 同步将转写工作器 3 项参数迁入 §1.7.3 A6）；第 1 批（`d063`）、第 2 批与第 3 批（`d068`，当前链头 `d069`）已上线，第 4 批对 B6（38 项）定稿开放 36 项、合并别名 2 项，零新增数据库迁移，§7 复核项 1–6 已全部闭环。
+1. **定稿状态、全仓分类统计与全 4 批范围一致**：文首状态已更新为 **第 4 批最终定稿（全 4 批定稿完成 · 第 1–3 批已上线 · 第 4 批可直接开发）**；§1.2–§1.5 基线 459 项配置变量（A 类 225 + B 类 113 + C 类 94 + D 类 27）与 §1.7 脚本覆写及增量账本 243 项（A 类 +52、C 类 +191）严格互斥，全仓累计归档 **702 项**与 §1.1 汇总表及静态单测一致（步骤 4b 同步将转写工作器 3 项参数迁入 §1.7.3 A6）；第 1 批（`d063`）、第 2 批与第 3 批（`d068`，当前链头 `d069`）已上线，第 4 批对 B6（38 项）定稿开放 36 项、合并别名 2 项，零新增数据库迁移，§7 复核项 1–6 已全部闭环。
 2. **对外读取唯一契约、五态展示与严格 Vault 异常归类一致**：§2.3 唯一定义 `get_credential_group()` / `resolve_credential_group()`（返回 `CredentialGroupResult(group, source, revision, ready, values)`）及唯一环境变量键名清单，一页摘要、§1.3、§2.1、§2.2、§2.3、§2.4、§2.5、§3.4 与 §6 统一按 `env > saved > vault_readonly / vault_error > unset` 为每组选定唯一来源；个人连接、内部兼容端点、渠道网关及第 2 批后端行情消费者、插件市场（`MarketplaceCredentialSnapshot` 全链路同修订传递，纯净 HTTPS 无查询参数无片段校验且日志仅记主机名）与移动推送组全部经该契约读取凭据；严格主管理员查询将数据库与密文异常归为独立 `vault_error` 状态，且 `"feishu_event"` 组在 `"feishu_app"` 处于 `vault_readonly` 期间保持网页可写。
 3. **兼容端点包络保持与 Vault 换钥立即重启网关一致**：当环境与数据库均无飞书应用凭据时，`POST /api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials` 调用 `resolve_credential_group("feishu_app")` 每次请求实时读取主管理员 `user_vault_secrets` 并原子更新本工作进程快照槽位，配合 `vault_invalidation.py` 在专用飞书密钥变更提交后主动广播刷新，保证现网「Vault 换钥后立即重启网关」拿到最新密钥；HTTP `200` + `{"credentials": {"DALTON_FEISHU_APP_ID", "DALTON_FEISHU_APP_SECRET"}}` 包络、`require_channel_service_token` 鉴权、`CHANNEL_GATEWAY` / `CHANNEL_FEISHU` 依赖与既有错误码原样保持。
 4. **纯服务端凭据脱敏集合与 `FMP_API_KEY` 沙箱现状边界一致**：`DEPLOYMENT_SECRET_ENV_NAMES` 与 `SERVER_ONLY_CREDENTIAL_ENV_NAMES` 统一覆盖纯后端驻留的敏感凭据（同步在 `platform_secrets.py:resolve_platform_secrets` 拦截源变量与目标键），`FMP_API_KEY` 保持在上述集合之外，维持沙箱可见性、按值过滤行为与内置 `price_data`、`fundamentals`、`macro` 服务启用表现同今天 `.env` 配置完全一致（在管理接口与审计表中通过 `secret=True` 实现响应掩码与指纹记录）；沙箱 Vault 文件同步链路前置剔除 `SANDBOX_EXCLUDED_FEISHU_VAULT_KEYS` 并由第 1 批清理器完成存量清理。

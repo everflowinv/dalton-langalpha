@@ -82,16 +82,9 @@ def _resolve_primary_admin_sync(
     pm_user_ids: Sequence[str] | None = None,
     local_auth: bool | None = None,
 ) -> str | None:
-    """Resolve the primary administrator user ID using the same DB-first logic as ``access_tiers``.
-
-    Probes ``to_regclass('public.dalton_roster_import_state')`` before reading it so
-    running ``d068`` ahead of ``d073`` on an empty database skips cleanly when unconfigured.
-    """
+    """Resolve the primary administrator user ID from PostgreSQL using ``access_tiers``."""
     if local_auth is True:
-        return _fetch_local_primary_admin_on_sa_conn(
-            conn,
-            allow_unsealed_env_fallback=False,
-        )
+        return _fetch_local_primary_admin_on_sa_conn(conn)
     if pm_user_ids is not None:
         for raw_uid in pm_user_ids:
             uid = str(raw_uid or "").strip()
@@ -101,10 +94,7 @@ def _resolve_primary_admin_sync(
     if local_auth is None:
         return get_primary_admin_user_id_sync(sa_conn=conn)
 
-    return _fetch_local_primary_admin_on_sa_conn(
-        conn,
-        allow_unsealed_env_fallback=True,
-    )
+    return _fetch_local_primary_admin_on_sa_conn(conn)
 
 
 def _read_vault_feishu_pair_sync(

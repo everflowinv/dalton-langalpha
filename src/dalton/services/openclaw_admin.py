@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from src.config.env import _IN_DOCKER
-from src.dalton.settings import get_pm_user_ids_source
 
 logger = logging.getLogger(__name__)
 
@@ -253,13 +252,11 @@ async def probe_health(user_id: str | None = None) -> dict[str, Any]:
     """Deployment identity for ``GET /openclaw/health``.
 
     Real-run preflight and the G5 evidence script read ``git_sha``,
-    ``git_dirty``, ``user_id``, ``is_pm``, ``deployment``, and
-    ``pm_user_ids_source`` from this payload. OpenClaw broker model probing
-    was removed with the ``ocb-*`` catalog (OC-5); this no longer calls the
-    broker.
+    ``git_dirty``, ``user_id``, ``is_pm``, and ``deployment`` from this payload.
+    OpenClaw broker model probing was removed with the ``ocb-*`` catalog (OC-5);
+    this no longer calls the broker.
     """
     from src.dalton.access_tiers import is_admin_user
-    from src.dalton.settings import is_dalton_auth_enabled
 
     git_sha, git_dirty = get_startup_git_info()
     caller_is_pm = bool(
@@ -272,11 +269,6 @@ async def probe_health(user_id: str | None = None) -> dict[str, Any]:
         "user_id": user_id,
         "is_pm": caller_is_pm,
         "deployment": _DEPLOYMENT_MODE,
-        "pm_user_ids_source": (
-            "dalton_user_roles"
-            if is_dalton_auth_enabled()
-            else get_pm_user_ids_source()
-        ),
     }
 
 

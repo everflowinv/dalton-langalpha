@@ -5824,6 +5824,48 @@ async def test_probe_script_refreshes_drops_stale_and_caps_at_three(
 
 
 @pytest.mark.asyncio
+async def test_probe_script_optional_user_id_resolves_primary_admin_and_oss_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """probe_workspace_dedup.py defaults --user-id to primary admin in team mode or local default user in oss."""
+    import scripts.dalton.ops.probe_workspace_dedup as probe_mod
+    import src.dalton.access_tiers as access_tiers_mod
+    import src.server.database.pool as pool_mod
+
+    fake_pool = create_autospec(pool_mod.get_or_create_pool(), instance=True)
+    fake_pool.open.return_value = None
+    fake_pool.close.return_value = None
+    monkeypatch.setattr(
+        pool_mod,
+        "get_or_create_pool",
+        create_autospec(pool_mod.get_or_create_pool, return_value=fake_pool),
+    )
+    _install_db(monkeypatch, ws_rows=[])
+    monkeypatch.setattr(pool_mod, "get_db_connection", dedup_mod.get_db_connection)
+    _install_read_access(monkeypatch, web_readable=set())
+
+    # 1. Multi-user mode without --user-id -> uses get_primary_admin_user_id()
+    _enable_team_mode(monkeypatch)
+    primary_mock = create_autospec(
+        access_tiers_mod.get_primary_admin_user_id, return_value=USER_RICHARD
+    )
+    monkeypatch.setattr(access_tiers_mod, "get_primary_admin_user_id", primary_mock)
+    report_team = await probe_mod.probe_names(["Anthropic"])
+    assert report_team["user_id"] == USER_RICHARD
+
+    # 2. Multi-user mode with no primary admin -> raises ValueError
+    primary_mock.return_value = None
+    with pytest.raises(ValueError, match="no primary admin"):
+        await probe_mod.probe_names(["Anthropic"])
+
+    # 3. Single-user oss mode without --user-id -> uses local default user
+    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("AUTH_USER_ID", "local-dev-user")
+    report_oss = await probe_mod.probe_names(["Anthropic"])
+    assert report_oss["user_id"] == "local-dev-user"
+
+
+@pytest.mark.asyncio
 async def test_auto_register_warning_returns_structured_code_and_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

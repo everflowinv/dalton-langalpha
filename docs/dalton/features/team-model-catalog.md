@@ -375,7 +375,7 @@ sequenceDiagram
 
 1. **三认证模式统一的管理员权限规则（前后端同源）**：全部团队目录管理、测试调用、旧文件修复与回滚接口统一通过后端守卫 `require_catalog_admin(user_id)`（位于 `src/dalton/credentials.py:291-322` 与 `src/dalton/access_tiers.py:165-220`）鉴权，并与前端导航准入（`web/src/hooks/useTeamCredentials.ts:58-73` → `web/src/pages/Settings/components/SettingsRail.tsx:57-59` → `web/src/pages/Settings/sections.ts:99` `minTier: 'admin'`）共用同一条规则：
    - **`DALTON_AUTH_MODE=local`（独立核心多用户认证）**：直查 PostgreSQL `dalton_user_roles.tier == 'admin'`（`src/dalton/auth/roles.py:54-79`），数据库异常返回 `503`（Fail-Closed）；
-   - **`DALTON_AUTH_MODE=supabase`（Everflow 团队认证）**：校验 `user_id` 属于 `DALTON_PM_USER_IDS`（`credentials.py:303`）；
+   - **`DALTON_AUTH_MODE=supabase`（Everflow 团队认证）**：管理员 / 成员名单在数据库 `dalton_user_roles`（设置 → 团队管理 → 成员），校验 `tier == 'admin'`；
    - **`DALTON_AUTH_MODE=oss`（独立核心默认回环试用模式，`scripts/standalone/init.sh:1005-1009` 启用 `DALTON_ALLOW_DEV_OSS_AUTH=1`）**：本机所有者（已通过鉴权且非 `COMPANY_SYSTEM_USER_ID` 的当前用户）视为管理员（`admin`），前后端一致展示目录管理入口并放行接口；其余非管理员请求一律返回 `403 Forbidden`。
 2. **显式 Pydantic 字段白名单（`extra="forbid"`）**：
    - 提供商变体仅允许字段：`display_name`、`sdk`、`parent_provider`、`access_type`（`api_key` 或 `coding_plan`）、`billing`（`cash` 或 `subscription`）、`base_url`（校验为纯 `https://host[:port][/path]`，拒绝 `userinfo`、`?query`、`#fragment`、反斜杠与编码路径穿越 `%2e/%2f/%5c`，复用 `src/dalton/llm/egress_policy.py:65-112`）；

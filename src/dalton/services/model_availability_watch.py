@@ -2,7 +2,7 @@
 
 Checks each connected subscription provider via
 ``src.server.services.llm.provider_models.service.available_models(user_id, provider, refresh=True)``
-under the team credential holder (``DALTON_PM_USER_IDS[0]`` via ``credential_user_id``),
+under the team credential holder (``dalton_credential_holder`` via ``credential_user_id``),
 flags any visible configured model (manifest + overlay) that appears in ``missing``,
 and optionally probes Codex with the latest ``@openai/codex`` npm version when newer
 than ``get_codex_client_version()``.

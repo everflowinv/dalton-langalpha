@@ -3339,7 +3339,7 @@ class FeishuReadScopesUpdateRequest(BaseModel):
 
 
 async def _require_feishu_admin(user_id: str | None) -> str:
-    """Require an administrator (`dalton_user_roles` in `local` mode, `DALTON_PM_USER_IDS` otherwise)."""
+    """Require an administrator (`dalton_user_roles`)."""
     require_capability(CapabilityId.FEISHU_DOCS)
     from src.dalton.access_tiers import is_admin_user
 

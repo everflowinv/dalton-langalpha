@@ -4,7 +4,7 @@
 Responsibilities:
 1. Build the mandatory v2 evidence envelope (`evidence_version: 2`, `git_sha`, `git_dirty`,
    `backend_git_sha`, `backend_git_dirty`, `script_path`, `script_sha256`, `started_at`,
-   `ended_at`, `backend`, `test_user_id`, `identity_mode`, `pm_user_ids_source`, `deployment`,
+   `ended_at`, `backend`, `test_user_id`, `identity_mode`, `deployment`,
    `environment`, `synthetic` / `synthetic_seed`, `request_trace`, `journal` / `llm_journal`,
    `conversation_usages`, `assertions`, `summary_title`, `key_findings`, `notes`,
    `valid`, `invalid_reasons`).
@@ -806,10 +806,6 @@ def build_evidence_envelope(
         )
     backend_git_dirty = bool(health.get("git_dirty", True))
     deployment = str(health.get("deployment") or ("docker" if os.path.exists("/.dockerenv") else "host"))
-    pm_source = str(
-        health.get("pm_user_ids_source")
-        or ("env" if os.getenv("DALTON_PM_USER_IDS", "").strip() else "default")
-    )
 
     if record or _env_check_fn is not None:
         resolved_env_check = _env_check_fn or _default_live_env_check
@@ -910,7 +906,6 @@ def build_evidence_envelope(
         "backend": backend,
         "test_user_id": test_user_id,
         "identity_mode": "service_token",
-        "pm_user_ids_source": pm_source,
         "deployment": deployment,
         "environment": env_payload,
         "synthetic": validated_synthetic,
@@ -972,7 +967,6 @@ def render_summary_markdown(
         f"| `deployment` | `{envelope.get('deployment', 'host')}` |",
         f"| `test_user_id` | `{envelope.get('test_user_id')}` |",
         f"| `identity_mode` | `{envelope.get('identity_mode', 'service_token')}` |",
-        f"| `pm_user_ids_source` | `{envelope.get('pm_user_ids_source', 'env')}` |",
         f"| `valid` | `{str(bool(envelope.get('valid', True))).lower()}` |",
         f"| 原始证据路径 | `{raw_json_rel_path}` |",
         f"| 原始 JSON `sha256` | `{raw_json_sha256}` |",

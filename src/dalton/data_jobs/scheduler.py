@@ -1173,7 +1173,7 @@ async def start_claimed_container_run(
     """Create and start a task container with lock checks and ``status = 'starting'`` guard (§3.2.4).
 
     Steps:
-    1. Fetch decrypted Vault secrets from primary PM admin (`DALTON_PM_USER_IDS[0]`) when needed,
+    1. Fetch decrypted Vault secrets from the primary administrator (``dalton_credential_holder`` / ``dalton_user_roles``) when needed,
        and write `/app/var/dalton/run-secrets/<run_id>`;
     2. Verify lock (`SELECT 1` on `lock_conn`), then call `docker create`;
     3. Verify lock (`SELECT 1` on `lock_conn`) BEFORE the DB update (if lock is lost, stop immediately

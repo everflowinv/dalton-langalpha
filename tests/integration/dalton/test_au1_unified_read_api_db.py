@@ -34,6 +34,7 @@ from src.server.dependencies import principal as principal_mod
 from tests.integration.dalton.test_au1_company_foundation_db import (
     _insert_computer,
     _insert_user,
+    _insert_user_role,
     _insert_workspace,
     au1_live_pool as _foundation_au1_live_pool,
 )
@@ -377,6 +378,9 @@ async def _seed_identity(pool: AsyncConnectionPool) -> Seed:
         await _insert_user(conn, EXTERNAL, "external@guest.test")
         await _insert_user(conn, OTHER, "other@dalton.test")
         await _insert_user(conn, ADMIN, "admin@dalton.test")
+        await _insert_user_role(conn, INTERNAL, "internal")
+        await _insert_user_role(conn, OTHER, "internal")
+        await _insert_user_role(conn, ADMIN, "admin")
         await _insert_computer(conn, comp_a, INTERNAL, "Comp A")
         await _insert_computer(conn, comp_b, INTERNAL, "Comp B")
         await _insert_workspace(
@@ -741,14 +745,7 @@ async def _configure_scripts(pool: AsyncConnectionPool) -> None:
 
 
 def _patch_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        access_tiers,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            access_tiers.get_dalton_allowed_emails,
-            return_value=frozenset({"internal@dalton.test", "other@dalton.test"}),
-        ),
-    )
+    access_tiers.reset_access_tier_caches_for_test()
     monkeypatch.setattr(
         access_tiers,
         "is_invite_pm",
