@@ -71,7 +71,7 @@
 - **按指定模型取 model 和 auth：** `openclaw/plugin-sdk/simple-completion-runtime` 的 `prepareSimpleCompletionModelForAgent({cfg, agentId, modelRef: "xai/grok-4.7"})` 返回 `{model, auth, selection}`。`modelRef` 参数见 `dist/simple-completion-runtime-BYHNOuzH.mjs` 的 `resolveSimpleCompletionSelectionRequest`。
 - **模型调用的权限：** `docs/plugins/sdk-runtime/models.md` 规定，插件必须由 operator 在 `plugins.entries.<id>.llm` 里显式授权（`allowModelOverride`、`allowedModels`、`allowedCompletionModels`、`allowAuthProfileOverride`）。
 - **HTTP 路由：** 插件可以用 `api.registerHttpRoute({path, auth:"plugin", match:"prefix", handler})` 在网关端口上注册路由（`docs/plugins/architecture-internals/gateway-routes.md`）。
-- **broker v1 可复用的部分**（`/Users/everflow/Projects/dalton-batch-cnhk/integrations/openclaw-model-broker/src/{broker,journal,auth,protocol,server}.mjs`）：
+- **broker v1 可复用的部分**（`/Users/<宿主用户>/Projects/dalton-batch-cnhk/integrations/openclaw-model-broker/src/{broker,journal,auth,protocol,server}.mjs`）：
   - 认证（HMAC 和 owner-only 的 key 文件）；
   - 持久幂等日志（发出前先记 pending；崩溃后返回 `IDEMPOTENCY_INDETERMINATE`；`replayOnly`；0600 权限、原子替换）；
   - 每个 profile 的上限（`maxTokens`、`timeoutMs`、`maxConcurrent`、`maxQueued`）；
@@ -147,7 +147,7 @@ docker info --format '{{.Name}} {{.OperatingSystem}} cpus={{.NCPU}} mem={{.MemTo
 #### 1. 生成 `.env`
 
 ```bash
-cd /Users/everflow/Projects/dalton-langalpha
+cd /Users/<宿主用户>/Projects/dalton-langalpha
 cp .env.example .env
 make config        # 交互向导
 ```
@@ -624,7 +624,7 @@ LangAlpha 的 `classify_error` 会把 5xx 和 429 当作可重试，见 `src/ser
 ```json5
 // ~/.openclaw/openclaw.json（已获授权，lead/运维操作）
 plugins: {
-  load: { paths: [ /* 现有项…, */ "/Users/everflow/.openclaw/managed-plugins/dalton-langalpha-broker-<git sha>" ] },
+  load: { paths: [ /* 现有项…, */ "/Users/<宿主用户>/.openclaw/managed-plugins/dalton-langalpha-broker-<git sha>" ] },
   allow: [ /* 现有项…, */ "dalton-langalpha-broker" ],
   entries: {
     "dalton-langalpha-broker": {
@@ -675,7 +675,7 @@ plugins: {
 v1 的做法：
 - 插件代码按 git sha 内容寻址，复制到 `managed-plugins/<包名>-<sha>/`。现有目录如 `~/.openclaw/managed-plugins/openclaw-model-broker-3855c1e3…`，当前生效的 v1 路径在 `/Volumes/EveSSD/Dalton/…/managed-plugins/openclaw-model-broker-1d1faf86…`，见 `plugins.load.paths`。
 - 把路径写进 `plugins.load.paths`，id 加进 `plugins.allow`，配置 `plugins.entries.<id>`。
-- 在停机窗口里重启网关（`/Users/everflow/Projects/dalton-batch-cnhk/scripts/openclaw_broker_stopped_window.py` 用 launchd label `ai.openclaw.gateway` 做 stop / 配置 CAS / start）。
+- 在停机窗口里重启网关（`/Users/<宿主用户>/Projects/dalton-batch-cnhk/scripts/openclaw_broker_stopped_window.py` 用 launchd label `ai.openclaw.gateway` 做 stop / 配置 CAS / start）。
 
 v2 新写一个更简单的脚本 `scripts/dalton/install_broker_v2.sh`【新建】，**lead/运维执行**（owner 已授权修改 OpenClaw 配置和重启网关），不由 LangAlpha 进程调用：
 

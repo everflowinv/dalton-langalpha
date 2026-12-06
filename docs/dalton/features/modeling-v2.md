@@ -2,7 +2,7 @@
 
 > **状态**：定稿
 > **适用形态**：同时支持 **Everflow 生产形态**（部署形态配置变量 `DALTON_PROFILE=everflow`）与 **独立核心安装形态**（`DALTON_PROFILE=core`，双形态分离规范见 `docs/dalton/features/standalone-core.md`）
-> **演进关系**：完整沿用 `plugins/dalton/skills/dalton-model/` 与 `plugins/dalton/skills/dalton-conventions/references/model-standards.md` 的全部既有建模约定，在其之上升级默认模板投放、工作簿原地编辑、本轮范围增量检查与多阶段建模工作流；在 P1 接入 `gridcraft`（命令行电子表格原地编辑与重算工具）时同步修订 `docs/dalton/archive/dev-guide/README.md` 决定记录 `L14`
+> **演进关系**：完整沿用 `plugins/dalton/skills/dalton-model/` 与 `plugins/dalton/skills/dalton-conventions/references/model-standards.md` 的全部既有建模约定，在其之上升级默认模板投放、工作簿原地编辑、本轮范围增量检查与多阶段建模工作流；已接入 `gridcraft`（命令行电子表格原地编辑与重算工具）承担单元格写值与第二引擎核验（同步修订 `docs/dalton/archive/dev-guide/README.md` 决定记录 `L14`）
 
 ---
 
@@ -18,7 +18,7 @@
 |---|---|---|
 | **既有建模约定与版本链** | 写在提示词中靠智能体自觉遵守；深度链与完整覆盖契约固定匹配单公司文件名通配符 | **100% 沿用现有建模约定与文件命名**（第 2 章）：单公司模型沿用 `model/<TICKER>-model-vNN.xlsx`（`.xlsx` 为 Excel 电子表格工作簿），多公司行业整本沿用原文件名递增版本；行业工作区传入本工作区整本 `model_path` 时单列放行，按家串行显式传递上一轮完成路径与 `SHA-256`（安全哈希算法 256 位摘要）；三条链统一按账本精确核对模型路径与哈希，报告修订联动改模共用同一入口 |
 | **默认格式来源与投放** | 仅提供样式常量与统计摘要 | 按大文件通道（`dalton_chat_file_uploads.actual_sha256`）或工作区首轮改模前用户回合附件历史（限定首轮改模时间上限查 `conversation_queries.metadata->'attachments'`，无 `url` 时按回合实际发送人、文件名、大小与发送时间窗枚举 `chat_attachments` 候选并以最早血统哈希 `records[0].input_sha256` 验真确认，缺失时回退改坏前 Google Drive 的 `rclone`〔命令行云存储同步工具〕加密备份）锁定验真中国电商原件，脱敏提取「公司 `sheet`（工作表）标准格式」模板，随现有技能同步机制自动投放到沙箱 |
-| **编辑与复算写回** | 智能体常编写大型 `openpyxl`（Python 电子表格读写库）脚本整本重写 `.xlsx`（且整包保存会清空全书未触及公式的缓存值）；`insert.py` 写死 `fullCalcOnLoad=1`（打开时强制全表重算属性）；`recalc.py --force` 会用错误值覆盖插件格与非目标公司表缓存 | **P0 采用受控 `openpyxl` 只改目标格**（保持原 `calcPr`），**母本缓存恢复独立于复算并在候选可交付前原子完成**（从扩列后、`openpyxl` 保存前的母本包按坐标先行恢复非目标公司表及外链、插件、既有循环格与未改公式格的原始缓存 `<v>` 与 `t`），随后在临时副本上用 `LibreOffice`（开源办公套件）单引擎算值（报告如实注明只用一个引擎）并仅合并非错误计算值；**P1 接入 `gridcraft`** 实现原地编辑与双引擎独立交叉核验；两条编辑路径输出同一份坐标映射 |
+| **编辑与复算写回** | 智能体常编写大型 `openpyxl`（Python 电子表格读写库）脚本整本重写 `.xlsx`（且整包保存会清空全书未触及公式的缓存值）；`insert.py` 写死 `fullCalcOnLoad=1`（打开时强制全表重算属性）；`recalc.py --force` 会用错误值覆盖插件格与非目标公司表缓存 | **现行规则（`model_edit.py` / `model_check.py`）**：行列扩展、`clone_columns` 与单元格样式由 `openpyxl`（`insert.py`）处理（保持原 `calcPr`）；单元格值与公式优先由 `gridcraft-cli run` 写入母本并合并回候选（单元格级 `style_from` / `style_role` 不阻止 `gridcraft` 写值，样式仍由 `openpyxl` 补上）；存在 `clone_columns`、计划指定 `edit_engine="openpyxl"`、缺少 `gridcraft-cli`、无单元格写入或 `gridcraft` 执行失败时回退由 `openpyxl` 写入；**母本缓存恢复独立于复算并在候选可交付前原子完成**（从扩列后、`openpyxl` 保存前的母本包按坐标恢复非目标公司表及外链、插件、既有循环格与未改公式格的原始缓存 `<v>` 与 `t`）；复算在临时副本上由 `LibreOffice`（开源办公套件）计算并仅选择性写回非错误计算值；仅当 `LibreOffice` 复算未失败、未跳过且未不完整，且 `gridcraft-cli check` 打开成功、`checked > 0` 且差异明细未截断时，标记 `calc_engine="libreoffice+gridcraft"` 与 `independent_verify: true`，其余情况记为 `LibreOffice` 单引擎；两条编辑路径输出同一份坐标映射 |
 | **检查范围、分类与勾稽** | 单智能体手写 `Checks` 页 + `model_scan.py` 全表提示性扫描 | **只检查本轮改动单元格、转实际值列、新增期间列与预测区**；刚披露季明细行转实际值由编辑器登记自动放行；行项类型**以报表分节与标签语义、数字格式、披露口径为主，旧公式为辅**（冲突记「缺证据」）；问题分为**「本轮可修 / 基线遗留 / 缺证据 / 不适用」**四类，仅「本轮可修」进入修改回路 |
 | **一致预期隔离与对照** | 常在建模过程中向结果格直接写入目标常数或因缓存值碰撞误判 | **独立建模在前、对照在后**：外部参考值写入单独标注的快照单元格区；仅在「本方结果格为常数且等于一致预期」或「公式直接/可确定间接依赖快照单元格」时判问题；每次改模后按最新哈希重做差异表 |
 | **工作流、免审落盘与终态交付** | 单步子任务派发，异常转 `null` 易中断整条深度链；机器报告落研究根目录易触发语言审查冲突；静态必检文件易卡住超时降级 | 共享流水线 `runModelingPipeline` 始终返回结构化结果；机器报告与账本统一放入免语言审查目录 `<R>/model_dump/`；契约仅将终态账本列为静态必检产物，由 `verify-done` 按终态账本分别核对已完成阶段实物或失败阶段记录，**凡存在可读候选模型一律顺畅交付**（`pass` 或 `delivered_with_open_issues`，`fix_rounds` 取 0–2 均放行），在回复顶部列出剩余问题 |
@@ -26,7 +26,7 @@
 ### 3. 分批实施概览（严格对齐阶段、契约、工具与文件）
 
 - **P0（母本验真与模板同步 + 指纹与语义优先行项推断 + `openpyxl` 受控编辑、落盘前原子母本缓存恢复与复算选择性写回 + 本轮范围四分类检查与一致预期对照 + 超时短子任务补写账本、可读即交付与共享报告改模入口 + 行业工作区单列放行、一轮一家 + `Home`〔主空间〕附原话）**：启用「准备 → 建模/更新与一致预期对照（候选落盘前先从保存前母本包原子恢复豁免格与非目标表缓存，并由子任务回传 `run_id`） → 本轮范围格式结构检查（含 `LibreOffice` 临时副本单引擎复算与非错误值选择性写回）→ 最多两轮修改 → 交付（超时或返回空时单派短子任务补写终态账本）」，机器产物统一落 `<R>/model_dump/`，保持工作流宿主 `tool.py` 原状。
-- **P1（`gridcraft` 接入与双引擎复算 + 服务端数字核验 + 注入只读审查摘录包的零工具异族独立审查）**：接入 `gridcraft`（修订 `L14`，双引擎完整核验且差异明细未被截断时记 `independent_verify: true`，否则记 `false` 并回退标注单引擎）+ 子任务调用服务端 `check_model_numbers` 写 `<R>/model_dump/model-audit.json` 并返回计数（兼容报告联动改模版本衔接）+ 工作流驱动 `driver.py` 只读注入检查/核验报告与绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md` 供零工具异族审查，并入两轮修改回路。
+- **P1（`gridcraft` 写值与双引擎核验已合入现行脚本 + 服务端数字核验 + 注入只读审查摘录包的零工具异族独立审查）**：`gridcraft` 单元格写值（遇 `clone_columns`、显式 `edit_engine="openpyxl"`、缺少 `gridcraft-cli`、无单元格写入或执行失败时回退 `openpyxl`，单元格级 `style_from` / `style_role` 不阻止写值）与第二引擎核验已启用（修订 `L14`；仅当 `LibreOffice` 复算未失败、未跳过且未不完整，同时 `gridcraft-cli check` 打开成功、`checked > 0` 且差异明细未被截断时记 `calc_engine="libreoffice+gridcraft"` 与 `independent_verify: true`，其余情况记为 `LibreOffice` 单引擎）+ 子任务调用服务端 `check_model_numbers` 写 `<R>/model_dump/model-audit.json` 并返回计数（兼容报告联动改模版本衔接）+ 工作流驱动 `driver.py` 只读注入检查/核验报告与绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md` 供零工具异族审查，并入两轮修改回路。
 - **P2（历史披露数据结构化自动填充）**：法定财报 `XBRL`（可扩展商业报告语言）与财报表格结构化提取 → 行项映射持久化缓存 → 历史实际值与累计拆单季确定性回填。
 
 ---
@@ -264,7 +264,7 @@ flowchart TD
 3. **P1 接入路径：已定案选形态 A + toolset 单元机制（`gridcraft-cli` v0.20.0）**：
    - **沙箱分发方式**：走现有 `toolset` 单元机制（`src/ptc_agent/core/sandbox/toolset_runtime/units.json`，`revision: 2`，新增 `kind: "tar_binary"` 单元形态，改动处附 `# DALTON-HOOK(sandbox-gridcraft)`），按 `linux-x64` / `linux-arm64` 下载官方发行包 `gridcraft-0.20.0-linux-{x86_64,aarch64}.tar.gz`、校验整包 `SHA-256`、提取 `bin/gridcraft-cli` 至版本目录并软链暴露到 `/usr/local/bin/gridcraft-cli`，已运行的沙箱电脑可直接收敛获取，保持 `Dockerfile.sandbox` 原状；
    - **实测数字与现状命令流（Linux 容器 debian bookworm arm64，官方 `gridcraft-0.20.0`）**：`bin/gridcraft-cli` 仅依赖 `libc` / `libm` / `libgcc_s`，可直接运行；对中国电商原模型（57,173 条公式）执行 `run --script x.jsonl --out out.xlsx` **0.6 秒**完成并保存；现状中所有结构操作（插删行列与 `copy_style_from`）统一由 P0 `insert.py` 在母本上完成，有单元格值/公式写入时 `gridcraft` 仅用 `range.setValues`（`parse: false`）写值且保存后一律从母本合并未编辑工作表（无单元格写入的纯结构计划直接用 P0 产物，不调用 `gridcraft`）；`check --json` 给出逐函数核对计数；打开时提示丢弃 1 个不支持的扩展与部分 `dataBar` 条件格式，按修订后的 `L14` 写入检查报告提示栏；
-   - **双引擎与自动回退**：`model_edit.py` 检测到 `gridcraft-cli` 且计划包含单元格值/公式写入时，在 `insert.py` 扩列后的母本上优先走 `gridcraft` 写值并输出同一份 `coord_map.json`（无单元格写入的纯结构计划不调用 `gridcraft`，直接沿用 P0 产物）；`model_check.py` 追加 `gridcraft-cli check --json` 与 `LibreOffice` 交叉核验，在双引擎均完整产出且差异明细未被截断时记 `independent_verify: true`（差异明细被截断、环境缺少 `gridcraft-cli` 或任一引擎失败时记 `independent_verify: false` 并回退标注单引擎）。
+   - **双引擎与自动回退**：`model_edit.py` 检测到 `gridcraft-cli` 且计划包含单元格值/公式写入时，在 `insert.py` 扩列后的母本上优先走 `gridcraft` 写值并输出同一份 `coord_map.json`（无单元格写入的纯结构计划不调用 `gridcraft`，直接沿用 P0 产物）；`model_check.py` 追加 `gridcraft-cli check --json` 与 `LibreOffice` 交叉核验，在双引擎均完整产出且差异明细未被截断时记 `independent_verify: true`（差异明细被截断、环境缺少 `gridcraft-cli` 或任一引擎失败时记 `independent_verify: false` 并回退标注单引擎）。（现行写值与双引擎条件以文首「现行规则」为准）
 4. **母本缓存恢复与临时副本复算解耦、选择性写回及分阶段引擎如实记录**：
    - **第一步（落盘前原子恢复母本缓存，独立于 `LibreOffice` 复算）**：
      - **恢复范围与执行时机**：外链单元格（`external_links_baseline`）、终端插件单元格（`CIQ` 等）、`circular_baseline` 平移后的既有循环引用单元格、多公司整本中的非目标公司工作表（`C14` 范围）以及本轮未改动的其余公式格，在 `model_edit.py` 产出可交付候选前（以及单独调用 `recalc.py --keep-cache-spec` 启动 `soffice_calculate` 之前）**先行由 `restore_donor_cache` 按坐标从扩列后母本包（`cache_donor_path`）原子写回原始缓存 `<v>` 与单元格值类型属性 `t`**；即使后续 `LibreOffice` 复算超时或无产物退出，候选文件已完整保有母本原缓存；
@@ -274,7 +274,7 @@ flowchart TD
      - **下游缓存偏差归类**：引用了上述豁免格的下游公式在重算时出现的缓存偏差，记为 **`baseline_legacy`（基线遗留）**，不进入修改回路。
    - **计算引擎分阶段如实表述**：
      - **P0 阶段**：写入用 `openpyxl`（本身不计算公式），算值用 `LibreOffice`（与写入方不同）；**P0 没有第二个独立计算引擎**，账本如实记录 `calc_engine: "libreoffice"`、`independent_verify: false`，检查报告固定写明一行：**「本轮复算只用一个引擎」**；
-     - **P1 阶段**：接入独立第二计算引擎 `gridcraft`（有单元格写入时在 `insert.py` 扩列后的母本上由 `gridcraft` 写值并在临时副本用 `LibreOffice` 独立核验；纯结构计划不调用 `gridcraft`，与 `openpyxl` 回退写入一样由 `gridcraft` 和 `LibreOffice` 交叉核验），双引擎完整核验且差异明细未被截断时账本记录 `calc_engine: "libreoffice+gridcraft"`、`independent_verify: true`，差异明细被截断或第二引擎不可用/失败时不标双引擎（记 `calc_engine: "libreoffice"`、`independent_verify: false`）；
+     - **P1 阶段**：接入独立第二计算引擎 `gridcraft`（有单元格写入时在 `insert.py` 扩列后的母本上由 `gridcraft` 写值并在临时副本用 `LibreOffice` 独立核验；纯结构计划不调用 `gridcraft`，与 `openpyxl` 回退写入一样由 `gridcraft` 和 `LibreOffice` 交叉核验），双引擎完整核验且差异明细未被截断时账本记录 `calc_engine: "libreoffice+gridcraft"`、`independent_verify: true`，差异明细被截断或第二引擎不可用/失败时不标双引擎（记 `calc_engine: "libreoffice"`、`independent_verify: false`）；（现行写值与双引擎条件以文首「现行规则」为准）
      - 复算若发生超时或无产物退出，已完成第一步母本缓存恢复的可读候选文件直接按第 3.2 节经短账本子任务归入 `delivered_with_open_issues`（把失败阶段与候选哈希记入 `model-verification.json` 与 `model_dump/remaining-issues.md`），照常交付。
    - **扩展条件格式如实报告**：编辑或保存引起原模型 Excel 2010 扩展条件格式（`<extLst>` / `x14`）丢失或区间未随列扩展时，对照基线指纹 `ext_cf_summary` 在检查报告提示栏如实列出受影响工作表与原规则区间。
 
@@ -420,7 +420,7 @@ flowchart TD
 - **实际改动与新增文件**：
   1. **`gridcraft` 接入、双引擎复算与 `L14` 修订**：
      - `src/ptc_agent/core/sandbox/toolset_runtime/{units.json,units.py,converge.py}`（附 `# DALTON-HOOK(sandbox-gridcraft)`，新增 `tar_binary` 单元形态并提升 `revision` 至 `2`，安装官方固定版本 `gridcraft-0.20.0` 双架构 Linux 发行包、校验整包 `SHA-256` 并提取 `bin/gridcraft-cli` 暴露至 `/usr/local/bin/gridcraft-cli`）；
-     - `plugins/dalton/skills/dalton-model/scripts/model_edit.py`、`model_check.py`（修改）：`gridcraft-cli` 可用且计划包含单元格值/公式写入时，在 `insert.py` 扩列后的母本上优先走 `gridcraft` 写值并输出同一份 `coord_map.json`（无单元格写入的纯结构计划不调用 `gridcraft`）；开启 `LibreOffice` 与 `gridcraft` 双引擎独立核验，完整核验且差异明细未截断时记 `independent_verify: true`（明细被截断时不标双引擎），将打开时丢弃的扩展与 `dataBar` 条件格式记入检查报告提示栏，并在检查阶段同步产出绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md`；无 `gridcraft-cli` 环境自动回退 P0；
+     - `plugins/dalton/skills/dalton-model/scripts/model_edit.py`、`model_check.py`（修改）：`gridcraft-cli` 可用且计划包含单元格值/公式写入时，在 `insert.py` 扩列后的母本上优先走 `gridcraft` 写值并输出同一份 `coord_map.json`（无单元格写入的纯结构计划不调用 `gridcraft`）；开启 `LibreOffice` 与 `gridcraft` 双引擎独立核验，完整核验且差异明细未截断时记 `independent_verify: true`（明细被截断时不标双引擎），将打开时丢弃的扩展与 `dataBar` 条件格式记入检查报告提示栏，并在检查阶段同步产出绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md`；无 `gridcraft-cli` 环境自动回退 P0；（现行写值与双引擎条件以文首「现行规则」为准）
      - `docs/dalton/archive/dev-guide/README.md`（修改）：修订决定记录 `L14`。
   2. **服务端数字核验工具 `check_model_numbers`（按出处核对、只提示供复核）**：
      - `src/dalton/tools/model_audit_tools.py`（新建）、`src/dalton/tools/__init__.py`（注册）、`src/ptc_agent/agent/agent.py`（附 `# DALTON-HOOK(dalton-tools)` 挂载给工作流子智能体）：按模型标注的精确出处（完整 `URL`、精确文件路径或明确文档标识，覆盖财报、业绩新闻稿、投资者演示、电话会纪要、上传文件及经受控网页抓取读取的公开网页链接）逐项核对原文，支持会计括号负数与备注单位换算，并在单表或单段落内确认期间列与指标行；输出三类提示结论——一致记 `MATCH`、原文找到且数值不同记 `POSSIBLE_MISMATCH`（附单元格、所标出处、模型值、原文值与原文摘录）、其余情形记 `MISSING_EVIDENCE`；`SEC` 结构化数据（`companyfacts` / `XBRL`）仅在所标出处为该 `SEC` 定期报告且期间明确时用于判定 `MATCH`；分部重述按双侧均明确的列口径分别核对重述来源与原始披露（任一侧未知或口径不同记 `MISSING_EVIDENCE`，重叠期对账行跳过逐格核验）；核验结果绑定完整 64 位 `model_sha256` 写入 `<R>/model_dump/model-audit.md/.json`，作为只读附件注入独立审查并在交付时将 `POSSIBLE_MISMATCH` 列入 `remaining-issues.md` 供人核对，修改回路保持由 P0 结构/公式检查与独立审查明确建议驱动；`verify-done` 从明细重算三类计数并逐跳按精确实际值与完整 64 位哈希核对 `report_revision` 衔接闭合。

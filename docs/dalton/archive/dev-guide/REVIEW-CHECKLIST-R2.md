@@ -39,7 +39,7 @@
 ## 1. 先跑的命令
 
 ```bash
-cd /Users/everflow/Projects/dalton-langalpha && git checkout 0e68b9a8
+cd /Users/<宿主用户>/Projects/dalton-langalpha && git checkout 0e68b9a8
 ./scripts/dalton/check_hooks.sh --strict --audit
 uv run pytest tests/unit/dalton tests/unit/llms tests/unit/middleware/skills tests/unit/mcp_servers -q   # 声称 1,674 项全部通过
 (cd integrations/openclaw/dalton-langalpha-broker && node --test test/*.test.mjs)                        # 声称 13 项

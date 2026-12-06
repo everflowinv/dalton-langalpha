@@ -2,7 +2,7 @@
 审查人：ZCode 审查智能体  日期：2026-10-18  代码版本：66a662ac（源码=18bd3d8e）
 
 审查范围：`dc16c3f0..18bd3d8e`，只读。涉及 LLM 的检查为零次真实调用，花费 **$0**。
-所有命令在 `/Users/everflow/Projects/dalton-langalpha` 工作副本（`git diff --stat 18bd3d8e 66a662ac -- src/dalton` 为空，源码与 18bd3d8e 一致）上执行。
+所有命令在 `/Users/<宿主用户>/Projects/dalton-langalpha` 工作副本（`git diff --stat 18bd3d8e 66a662ac -- src/dalton` 为空，源码与 18bd3d8e 一致）上执行。
 
 ## 总判断（规则还在长吗；流程离 L32 多远）
 

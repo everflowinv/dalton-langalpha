@@ -21,7 +21,7 @@
 | `host_mode` | `"mirror"` \| `"run"` \| `null` | `runner="host"` 时的运行模式 |
 | `cron` / `timezone` | Cron 表达式与 IANA 时区 | 比如 `"45 17 * * 1-5"` 和 `"Asia/Shanghai"`；可选 `cutover_cron` / `cutover_timezone` |
 | `timeout_seconds` | 超时秒数 | 没填时用 `DEFAULT_TIMEOUT_SECONDS = 1800`；还支持 `no_output_timeout_seconds`（无输出超时）和 `output_max_bytes` |
-| `cwd` | 执行工作目录（默认 `/Users/everflow/.openclaw/workspace`） | 容器里会映射到受管工作副本目录 |
+| `cwd` | 执行工作目录（清单显式填写的路径照用；默认值与工作区占位符按环境变量 `DALTON_DATA_TASK_CONTAINER_WORKSPACE` → Everflow 叠加配置 → 核心默认 `/workspace` 解析，容器 `HOME` 核心默认 `/home/dalton`，见 `src/dalton/data_jobs/task_config.py`） | 容器里会映射到受管工作副本目录 |
 | `command` / `command_argv` | Shell 命令串与显式 `argv` 列表 | 容器里用 `/app/.venv/bin/python`（`CONTAINER_PYTHON_BIN`）跑 Python 脚本 |
 | `secret_names` / `env` | 要注入的 Vault 密钥名列表与明文环境字典 | URL 等非敏感环境声明在 `env` 里 |
 | `freeze_paths` | 产物冻结路径 glob 列表 | 任务跑完后核对关键数据和 HTML 输出 |
@@ -30,7 +30,7 @@
 ## 3. 容器执行器与宿主机执行器
 
 - **容器执行器（`src/dalton/data_jobs/container_runner.py`）**：
-  - 调度器通过 `aiodocker`（`docker.sock`）为每次运行拉起**独立的临时 Docker 容器**（`dalton-dt-<job_key>-<run_id8>`，镜像默认 `dalton-langalpha-backend`），并加上资源与挂载硬限：内存硬限 `1 GiB`（`Memory = MemorySwap = 1 GiB`）、CPU 限额 `2.0` 核（`NanoCpus`）、进程上限 `PidsLimit = 256`、读写挂载 `var/dalton/openclaw-data` 到 `/Users/everflow/.openclaw/workspace`、只读挂载 `var/dalton/run-secrets/<run_id>` 和宿主机 `src/`（`/app/src`），再加上 `16 MiB` `tmpfs`（`/tmp/dalton-outbox`）。排查任务日志和容器资源占用时，直接看对应的临时任务容器。
+  - 调度器通过 `aiodocker`（`docker.sock`）为每次运行拉起**独立的临时 Docker 容器**（`dalton-dt-<job_key>-<run_id8>`，镜像默认 `dalton-langalpha-backend`），并加上资源与挂载硬限：内存硬限 `1 GiB`（`Memory = MemorySwap = 1 GiB`）、CPU 限额 `2.0` 核（`NanoCpus`）、进程上限 `PidsLimit = 256`、读写挂载 `var/dalton/openclaw-data` 到解析后的工作区挂载路径（核心默认 `/workspace`，Everflow 由叠加配置指定）、只读挂载 `var/dalton/run-secrets/<run_id>` 和宿主机 `src/`（`/app/src`），再加上 `16 MiB` `tmpfs`（`/run/dalton-outbox`，`src/dalton/data_jobs/runner_wrapper.py:DEFAULT_TMPFS_OUTBOX_DIR`）。排查任务日志和容器资源占用时，直接看对应的临时任务容器。
   - **并发与内存保护**：`src/dalton/data_jobs/scheduler.py` 在派发前检查宿主机或容器可用空闲内存不少于 `min_free_mem_mb`（`1280` MiB），防止多个大内存行情计算或绘图脚本同时拉起来把机器打爆。
 - **宿主机执行器（`src/dalton/data_jobs/host_runner.py`）**：
   - 用来跑必须在宿主机执行的任务，比如通过 SSH 触发 Windows 端刷新的 `T1`（`bbg-data-pull-asia`）/ `T29`（`bbg-data-pull-us`）BBG 数据拉取、`T34`（`richard-relative-dashboard-refresh`）、`T58`（`gs-pb-weekly-rundown`）、`T60`（`podcast-weekly-pipeline`）、`T61`（`weekly-token-usage`）用量统计、`T87`（`model-availability-watch`）模型可用性监控等。注意 `T22`（`us-top-monitor`）和 `T83`（`semi-bottom-checklist-1030et`）都是容器任务。

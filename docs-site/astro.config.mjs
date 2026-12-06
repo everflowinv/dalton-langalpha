@@ -42,6 +42,7 @@ const sidebar = [
       { label: '界面导览', slug: 'get-started/interface-tour' },
       { label: '用 ChatGPT、Claude 等 AI 客户端连接', slug: 'get-started/connect-ai-clients' },
       { label: '集成凭据配置', slug: 'get-started/admin-integrations' },
+      { label: '独立核心安装与部署', slug: 'get-started/standalone-core' },
     ],
   },
   {

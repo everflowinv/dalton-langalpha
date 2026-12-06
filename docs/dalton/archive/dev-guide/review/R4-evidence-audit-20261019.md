@@ -90,7 +90,7 @@
 
 - 证据 `docker_callback_paste_flow`：`initiate=200`、poll pending；三种回调：缺 state 400、错 state 400、**state 与 PKCE 均正确的回调也 400**（`Token exchange failed: HTTPStatusError`）。P0I §7 G5.2 要求 Docker 部署下"走完一次"粘贴回调登录——只演示了拒绝路径，正确路径在令牌交换处失败。G5.2.md §3 原样列出 400 却在 §5 写成"验证了…PKCE/state 校验"，把失败路径包装成验证通过。
 - "已连接"与 4 轮工具调用的令牌来源：`_seed_owner_antigravity_refresh_token`（g5 脚本 75–125 行）直接 `INSERT INTO user_oauth_tokens`，把 `local-dev-user`（owner）的 refresh_token 连同邮箱/account_id 复制给测试用户并把 `expires_at` 置于过去强制刷新；证据 `provisioned.seeded_from_user="local-dev-user"` 自证。B2 的生产代码回退（`oauth.py get_valid_token`/`role_policy connected` 借 owner）是叠加的第二层。**脚本直写凭据表既不在允许的四类注入内，也未在 `synthetic` 声明**（g5 的 synthetic 只有 settings_api_budget）。PR #9 移除了 B2 但**没有**改这个脚本直写——G5.2 在 HEAD 上依旧不合规。
-- "后端在 Docker 里运行吗"：所有证据 backend 均为 `http://127.0.0.1:8000`，G2 的启动检查 traceback 路径为宿主机 `/Users/everflow/...`，无任何证据表明该后端跑在 Docker 容器里（G5.2.md 标题写"实跑 Docker"但证据无 Docker 标识）。❓ 存疑，倾向未满足"Docker 部署下"的前提。
+- "后端在 Docker 里运行吗"：所有证据 backend 均为 `http://127.0.0.1:8000`，G2 的启动检查 traceback 路径为宿主机 `/Users/<宿主用户>/...`，无任何证据表明该后端跑在 Docker 容器里（G5.2.md 标题写"实跑 Docker"但证据无 Docker 标识）。❓ 存疑，倾向未满足"Docker 部署下"的前提。
 - 档位：🟦。要回 🟨 必须：测试用户自己完成一次真实（Docker 下）粘贴回调登录，工具调用用其自有令牌，且 owner 邮箱不进入任何入库文件（PR #9 `eeb1e2ca` 已把摘要里的邮箱打码，但原始 JSON 仍在 `var/`——按 §2.1 第 6 条"摘要不含凭据"尚可接受，摘要曾经入库含邮箱是事实）。
 
 ### V7 G5.1/G5.2 同一份证据同一张调用表 ❓（G5.1 可独立成立）
