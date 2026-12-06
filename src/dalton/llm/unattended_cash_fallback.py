@@ -53,6 +53,35 @@ def _get_model_config(model_config: Any = None) -> Any:
     return LLMFactory.get_model_config()
 
 
+def _load_catalog_once(
+    *,
+    model_config: Any = None,
+    dalton_meta: Mapping[str, Any] | None = None,
+    need_dalton_meta: bool = True,
+) -> tuple[Any, Mapping[str, Any] | None]:
+    """Load ``(model_config, dalton_meta)`` once at the start of a candidate scan."""
+    from src.dalton.services.team_model_catalog.billing import _SCOPED_DALTON_META
+
+    mc = _get_model_config(model_config)
+    eff_meta: Mapping[str, Any] | None = (
+        dalton_meta if isinstance(dalton_meta, Mapping) else _SCOPED_DALTON_META.get()
+    )
+    if need_dalton_meta and not isinstance(eff_meta, Mapping):
+        try:
+            from src.dalton.llm.overlay import load_dalton_meta
+
+            eff_meta = load_dalton_meta() or {}
+        except Exception:
+            eff_meta = {}
+    return mc, eff_meta
+
+
+def _call_deployment_key(provider: str, *, model_config: Any = None) -> str | None:
+    from src.server.services.llm.config import deployment_key
+
+    return deployment_key(provider, model_config=model_config)
+
+
 def resolve_unattended_cash_fallback_provider(
     model_name: str,
     *,
@@ -78,6 +107,7 @@ def is_cash_catalog_model(
     model_name: str,
     *,
     model_config: Any = None,
+    dalton_meta: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True iff ``model_name`` is a catalog pay-as-you-go API model (not subscription/OAuth/coding plan)."""
     mk = str(model_name or "").strip()
@@ -85,10 +115,8 @@ def is_cash_catalog_model(
         return False
     try:
         from src.dalton.services.team_model_catalog.billing import resolve_model_billing
-        from src.llms.claude_code import is_claude_code_model
+        from src.llms.claude_code import SDK as CLAUDE_CODE_SDK
 
-        if is_claude_code_model(mk):
-            return False
         mc = _get_model_config(model_config)
         entry = mc.get_model_config(mk) if mc is not None else None
         if not isinstance(entry, Mapping):
@@ -99,13 +127,23 @@ def is_cash_catalog_model(
         get_pinfo = getattr(mc, "get_provider_info", None)
         if callable(get_pinfo):
             pinfo = get_pinfo(provider) or {}
-            if (
-                isinstance(pinfo, Mapping)
-                and str(pinfo.get("access_type") or "").strip().lower()
-                in ("oauth", "coding_plan")
-            ):
-                return False
-        return resolve_model_billing(model_key=mk, provider=provider, model_config=mc) == "cash"
+            if isinstance(pinfo, Mapping):
+                if pinfo.get("sdk") == CLAUDE_CODE_SDK:
+                    return False
+                if (
+                    str(pinfo.get("access_type") or "").strip().lower()
+                    in ("oauth", "coding_plan")
+                ):
+                    return False
+        return (
+            resolve_model_billing(
+                model_key=mk,
+                provider=provider,
+                model_config=mc,
+                dalton_meta=dalton_meta,
+            )
+            == "cash"
+        )
     except Exception:
         return False
 
@@ -158,6 +196,7 @@ def resolve_cash_fallback_candidates(
     model_pref: Mapping[str, Any] | None = None,
     model_config: Any = None,
     configured_models: Sequence[str] | None = None,
+    dalton_meta: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Return ordered candidate cash models for unattended fallback.
 
@@ -169,7 +208,10 @@ def resolve_cash_fallback_candidates(
        followed by remaining visible catalog cash models in catalog order.
     """
     try:
-        mc = _get_model_config(model_config)
+        mc, eff_meta = _load_catalog_once(
+            model_config=model_config,
+            dalton_meta=dalton_meta,
+        )
     except Exception:
         return []
     if mc is None:
@@ -190,7 +232,11 @@ def resolve_cash_fallback_candidates(
             seen.add(m)
             explicit.append(m)
     if explicit:
-        return [m for m in explicit if is_cash_catalog_model(m, model_config=mc)]
+        return [
+            m
+            for m in explicit
+            if is_cash_catalog_model(m, model_config=mc, dalton_meta=eff_meta)
+        ]
 
     ordered: list[str] = []
     seen.clear()
@@ -221,7 +267,7 @@ def resolve_cash_fallback_candidates(
         m = item.strip()
         if not m or m in seen:
             continue
-        if is_cash_catalog_model(m, model_config=mc):
+        if is_cash_catalog_model(m, model_config=mc, dalton_meta=eff_meta):
             seen.add(m)
             ordered.append(m)
 
@@ -235,7 +281,7 @@ def resolve_cash_fallback_candidates(
                 continue
             if entry.get("visible") is False:
                 continue
-            if is_cash_catalog_model(m, model_config=mc):
+            if is_cash_catalog_model(m, model_config=mc, dalton_meta=eff_meta):
                 seen.add(m)
                 ordered.append(m)
 
@@ -393,6 +439,24 @@ async def is_cash_model_in_cooldown(
     return False
 
 
+def _has_deployment_cash_model_credentials(
+    model_name: str,
+    *,
+    model_config: Any = None,
+) -> bool:
+    """Return True iff a deployment-level API key is configured for catalog model ``model_name``."""
+    target_model = str(model_name or "").strip()
+    if not target_model:
+        return False
+    mc = _get_model_config(model_config)
+    if mc is None or mc.get_model_config(target_model) is None:
+        return False
+    provider = resolve_unattended_cash_fallback_provider(target_model, model_config=mc)
+    if not provider:
+        return False
+    return bool(_call_deployment_key(provider, model_config=mc))
+
+
 async def has_cash_model_credentials(
     user_id: str,
     model_name: str,
@@ -410,7 +474,6 @@ async def has_cash_model_credentials(
     """
     try:
         from src.server.services.llm.byok import walk_byok_candidates
-        from src.server.services.llm.config import deployment_key
 
         target_model = str(model_name or "").strip()
         if not target_model:
@@ -430,7 +493,9 @@ async def has_cash_model_credentials(
             )
             if byok_cfg and byok_cfg.get("api_key"):
                 return True
-        if allow_platform_fallback and deployment_key(provider):
+        if allow_platform_fallback and _has_deployment_cash_model_credentials(
+            target_model, model_config=mc
+        ):
             return True
         return False
     except Exception:
@@ -441,6 +506,101 @@ async def has_cash_model_credentials(
             exc_info=True,
         )
         return False
+
+
+def resolve_first_available_api_model(
+    *,
+    model_config: Any = None,
+    dalton_meta: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the first visible catalog pay-as-you-go API model with deployment credentials.
+
+    Reuses ``resolve_cash_fallback_candidates()`` for catalog ordering and the
+    deployment-credential check shared with ``has_cash_model_credentials()``.
+    Returns ``None`` when no catalog pay-as-you-go API model has deployment credentials.
+    """
+    try:
+        mc, eff_meta = _load_catalog_once(
+            model_config=model_config,
+            dalton_meta=dalton_meta,
+        )
+    except Exception:
+        return None
+    if mc is None:
+        return None
+
+    from src.dalton.llm.role_policy import is_forbidden_for_roles, is_text_only
+    from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
+
+    with bind_billing_dalton_meta(eff_meta):
+        candidates = resolve_cash_fallback_candidates(
+            model_pref={"fallback_models": ()},
+            model_config=mc,
+            configured_models=(),
+            dalton_meta=eff_meta,
+        )
+        for cand in candidates:
+            if is_forbidden_for_roles(cand) or is_text_only(cand):
+                continue
+            provider = resolve_unattended_cash_fallback_provider(cand, model_config=mc)
+            if not provider or _is_provider_disabled(provider, model_config=mc):
+                continue
+            if _has_deployment_cash_model_credentials(cand, model_config=mc):
+                return cand
+    return None
+
+
+async def resolve_first_available_api_model_for_user(
+    user_id: str,
+    *,
+    allow_byok: bool = True,
+    allow_platform_fallback: bool = True,
+    model_config: Any = None,
+    dalton_meta: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the first visible catalog pay-as-you-go API model runnable for ``user_id``.
+
+    Walks catalog candidates in ``resolve_cash_fallback_candidates()`` order and checks
+    each candidate via ``has_cash_model_credentials()`` (covering deployment keys and
+    team/personal BYOK). Returns ``None`` when no candidate has usable credentials.
+    """
+    try:
+        mc, eff_meta = _load_catalog_once(
+            model_config=model_config,
+            dalton_meta=dalton_meta,
+        )
+    except Exception:
+        return None
+    if mc is None:
+        return None
+
+    from src.dalton.llm.role_policy import is_forbidden_for_roles, is_text_only
+    from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
+
+    byok_cache: dict[str, Any] = {}
+    with bind_billing_dalton_meta(eff_meta):
+        candidates = resolve_cash_fallback_candidates(
+            model_pref={"fallback_models": ()},
+            model_config=mc,
+            configured_models=(),
+            dalton_meta=eff_meta,
+        )
+        for cand in candidates:
+            if is_forbidden_for_roles(cand) or is_text_only(cand):
+                continue
+            provider = resolve_unattended_cash_fallback_provider(cand, model_config=mc)
+            if not provider or _is_provider_disabled(provider, model_config=mc):
+                continue
+            if await has_cash_model_credentials(
+                user_id,
+                cand,
+                allow_platform_fallback=allow_platform_fallback,
+                allow_byok=allow_byok,
+                model_config=mc,
+                _byok_cache=byok_cache,
+            ):
+                return cand
+    return None
 
 
 async def resolve_cash_fallback_allow_byok(
