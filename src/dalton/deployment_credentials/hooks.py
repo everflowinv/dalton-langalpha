@@ -304,10 +304,13 @@ def apply_dalton_effective_overrides(
     #    owner-filtered fields (and their compat env-lock aliases such as
     #    GOOGLE_API_KEY) whose owning capability or LLM provider is currently
     #    disabled, while keeping persisted DB rows, startup snapshot, and
-    #    sandbox/log redaction intact. Fields whose owning capabilities have no
-    #    switch on this page (e.g. personal connectors) stay unfiltered, and
-    #    shared keys still needed by active embeddings (GEMINI_API_KEY /
-    #    GOOGLE_API_KEY / OPENAI_API_KEY) are preserved while archive uses them.
+    #    sandbox/log redaction intact. Personal-connector credentials
+    #    (google_oauth, feishu_event) and fields with owning capabilities
+    #    managed outside this page (such as feishu_app via FEISHU_DOCS) stay
+    #    unfiltered so admins can maintain credentials independently of personal
+    #    capability toggles, and shared keys still needed by active embeddings
+    #    (GEMINI_API_KEY / GOOGLE_API_KEY / OPENAI_API_KEY) are preserved while
+    #    archive uses them.
     if dc_catalog.DEFAULT_MAX_BATCH >= dc_catalog.OWNER_FILTER_MIN_BATCH:
         active_profile = resolve_profile()
         env_view = dict(os.environ)

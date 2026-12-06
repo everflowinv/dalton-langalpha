@@ -392,10 +392,20 @@ const SINGLE_KEY_PROBE_KEY: Partial<Record<StaticProbeTarget, string>> = {
  * aligned with the personal calendar/mail integration capability constants.
  */
 const GOOGLE_CONNECTOR_SWITCH_KEYS: ReadonlySet<string> = new Set([
-  'DALTON_CAP_GOOGLE_WORKSPACE',
   'DALTON_CAP_GOOGLE_CALENDAR',
-  'DALTON_CAP_GOOGLE_MAIL',
+  'DALTON_CAP_GOOGLE_GMAIL',
 ]);
+
+const CONNECTOR_SWITCH_DESC_KEYS: Readonly<Record<string, string>> = {
+  DALTON_CAP_GOOGLE_CALENDAR:
+    'settings:dalton.deploymentCredentials.connectorSwitchDescGoogleCalendar',
+  DALTON_CAP_GOOGLE_GMAIL:
+    'settings:dalton.deploymentCredentials.connectorSwitchDescGoogleGmail',
+  DALTON_CAP_FEISHU_CALENDAR:
+    'settings:dalton.deploymentCredentials.connectorSwitchDescFeishuCalendar',
+  DALTON_CAP_FEISHU_MAIL:
+    'settings:dalton.deploymentCredentials.connectorSwitchDescFeishuMail',
+};
 
 function isGoogleConnectorSwitch(field: DeploymentSettingField): boolean {
   return GOOGLE_CONNECTOR_SWITCH_KEYS.has(field.name) || field.section === 'calendar_mail';
@@ -1454,8 +1464,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   const hasFeishuAppFields = Boolean(feishuIdField || feishuSecretField);
   const hasFeishuEventFields = Boolean(feishuEncryptField || feishuVerifyField);
   const hasFeishuSection = hasFeishuAppFields || hasFeishuEventFields;
-  const hasConnectorSwitchesSection =
-    connectorBooleanFields.length > 0 || hasGoogleOAuthSection || hasFeishuSection;
+  const hasConnectorSwitchesSection = connectorBooleanFields.length > 0;
   const hasMarketSecSection = fields.some((f) => f.section === 'market_sec');
   const hasWebSearchSection = fields.some((f) => f.section === 'web_search');
   const hasSandboxSection = fields.some((f) => f.section === 'sandbox');
@@ -2926,21 +2935,12 @@ export default function DaltonDeploymentCredentialsPanel() {
         title={t('settings:dalton.deploymentCredentials.googleTitle')}
         description={t('settings:dalton.deploymentCredentials.googleDesc')}
         action={
-          <div className="flex flex-wrap items-center gap-1.5">
-            {connectorBooleanFields.length === 0 && (
-              <DaltonStatusBadge
-                tone="neutral"
-                label={t('settings:dalton.deploymentCredentials.personalConnectorComingSoonBadge')}
-                testId="google-connector-availability-badge"
-              />
-            )}
-            <DaltonStatusBadge
-              tone={SOURCE_TONE[googleSource]}
-              dot
-              label={sourceBadgeLabel(googleSource, t)}
-              testId="google-oauth-source-badge"
-            />
-          </div>
+          <DaltonStatusBadge
+            tone={SOURCE_TONE[googleSource]}
+            dot
+            label={sourceBadgeLabel(googleSource, t)}
+            testId="google-oauth-source-badge"
+          />
         }
       >
         <div className="space-y-4">
@@ -2955,15 +2955,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                 <div>{redirectReasonMessage(data.google_redirect_uri_reason, t)}</div>
               </div>
             </DaltonInlineNotice>
-          )}
-
-          {connectorBooleanFields.length === 0 && (
-            <p
-              className="text-xs text-[var(--color-text-tertiary)]"
-              data-testid="google-callback-availability-hint"
-            >
-              {t('settings:dalton.deploymentCredentials.googleCallbackComingSoonHint')}
-            </p>
           )}
 
           <CopyableUrlRow
@@ -3106,35 +3097,18 @@ export default function DaltonDeploymentCredentialsPanel() {
         title={t('settings:dalton.deploymentCredentials.feishuTitle')}
         description={t('settings:dalton.deploymentCredentials.feishuDesc')}
         action={
-          <div className="flex flex-wrap items-center gap-1.5">
-            {connectorBooleanFields.length === 0 && (
-              <DaltonStatusBadge
-                tone="neutral"
-                label={t('settings:dalton.deploymentCredentials.personalConnectorComingSoonBadge')}
-                testId="feishu-connector-availability-badge"
-              />
-            )}
-            <DaltonStatusBadge
-              tone={SOURCE_TONE[feishuAppSource]}
-              dot
-              label={sourceBadgeLabel(feishuAppSource, t)}
-              testId="feishu-app-source-badge"
-            />
-          </div>
+          <DaltonStatusBadge
+            tone={SOURCE_TONE[feishuAppSource]}
+            dot
+            label={sourceBadgeLabel(feishuAppSource, t)}
+            testId="feishu-app-source-badge"
+          />
         }
       >
         <div className="space-y-5">
           {feishuAppSource === 'env' && <EnvLockedHint testId="feishu-app-env-locked-notice" />}
 
           <div className="space-y-3">
-            {connectorBooleanFields.length === 0 && (
-              <p
-                className="text-xs text-[var(--color-text-tertiary)]"
-                data-testid="feishu-callback-availability-hint"
-              >
-                {t('settings:dalton.deploymentCredentials.feishuCallbackComingSoonHint')}
-              </p>
-            )}
             <CopyableUrlRow
               label={t('settings:dalton.deploymentCredentials.feishuCallbackLabel')}
               url={data.redirect_uris.feishu}
@@ -3409,7 +3383,7 @@ export default function DaltonDeploymentCredentialsPanel() {
       </DaltonSettingsCard>
       )}
 
-      {/* Connector capability switches: live tri-state switches once registered, or coming-soon status in Batch 1 */}
+      {/* Personal connector capability switches (tri-state boolean toggles) */}
       {hasConnectorSwitchesSection && (
       <DaltonSettingsCard
         id="deployment-credentials-switches"
@@ -3418,119 +3392,67 @@ export default function DaltonDeploymentCredentialsPanel() {
         description={t('settings:dalton.deploymentCredentials.switchesDesc')}
         layout="rows"
       >
-        {connectorBooleanFields.length > 0 ? (
-          connectorBooleanFields.map((field) => {
-            const googleBlocked =
-              isGoogleConnectorSwitch(field) && !data.google_redirect_uri_eligible;
-            const checked = Boolean(field.effective_value);
-            const disabled = field.readonly || googleBlocked || saveMutation.isPending;
-            const label = isZh ? field.label_zh : field.label_en;
-            return (
-              <div
-                key={field.name}
-                className="settings-row is-inline"
-                data-testid={`switch-row-${field.name}`}
-              >
-                <div className="settings-row-text">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="settings-row-label">{label}</span>
-                    <DaltonStatusBadge
-                      tone={SOURCE_TONE[field.source]}
-                      label={sourceBadgeLabel(field.source, t)}
-                    />
-                  </div>
-                  {googleBlocked && (
-                    <p className="settings-row-desc">
-                      {t('settings:dalton.deploymentCredentials.googleSwitchDisabledHint')}
-                    </p>
-                  )}
-                </div>
-                <div className="settings-row-control flex items-center gap-2">
-                  {field.source === 'saved' && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={saveMutation.isPending}
-                      onClick={() => handleResetBoolean(field)}
-                      data-testid={`reset-switch-${field.name}`}
-                    >
-                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                    </Button>
-                  )}
-                  <ToggleSwitch
-                    id={`${baseId}-sw-${field.name}`}
-                    checked={checked}
-                    disabled={disabled}
-                    ariaLabel={label}
-                    onChange={() => handleToggleBoolean(field, !checked)}
-                  />
-                </div>
-              </div>
-            );
-          })
-        ) : (
-          <>
+        {connectorBooleanFields.map((field) => {
+          const googleBlocked =
+            isGoogleConnectorSwitch(field) && !data.google_redirect_uri_eligible;
+          const checked = Boolean(field.effective_value);
+          const disabled = field.readonly || (googleBlocked && !checked) || saveMutation.isPending;
+          const label = isZh ? field.label_zh : field.label_en;
+          const descKey = CONNECTOR_SWITCH_DESC_KEYS[field.name];
+          return (
             <div
+              key={field.name}
               className="settings-row is-inline"
-              data-testid="switch-row-coming-soon-google"
+              data-testid={`switch-row-${field.name}`}
             >
               <div className="settings-row-text">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="settings-row-label">
-                    {t('settings:dalton.deploymentCredentials.switchGoogleCalendarLabel')}
-                  </span>
+                  <span className="settings-row-label">{label}</span>
                   <DaltonStatusBadge
-                    tone="neutral"
-                    label={t('settings:dalton.deploymentCredentials.comingSoonBadge')}
+                    tone={SOURCE_TONE[field.source]}
+                    label={sourceBadgeLabel(field.source, t)}
                   />
                 </div>
-                <p className="settings-row-desc">
-                  {!data.google_redirect_uri_eligible
-                    ? t('settings:dalton.deploymentCredentials.googleSwitchDisabledHint')
-                    : t('settings:dalton.deploymentCredentials.switchGoogleCalendarDesc')}
-                </p>
+                {googleBlocked ? (
+                  <p className="settings-row-desc">
+                    {t('settings:dalton.deploymentCredentials.googleSwitchDisabledHint')}
+                  </p>
+                ) : (
+                  <>
+                    {descKey && <p className="settings-row-desc">{t(descKey)}</p>}
+                    {field.source === 'env' && (
+                      <p className="settings-row-desc">
+                        {t('settings:dalton.deploymentCredentials.envLockedHint')}
+                      </p>
+                    )}
+                  </>
+                )}
               </div>
-              <div className="settings-row-control">
+              <div className="settings-row-control flex items-center gap-2">
+                {field.source === 'saved' && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    // Restoring the default may switch a blocked Google connector back on.
+                    disabled={saveMutation.isPending || (googleBlocked && !checked)}
+                    onClick={() => handleResetBoolean(field)}
+                    data-testid={`reset-switch-${field.name}`}
+                  >
+                    {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                  </Button>
+                )}
                 <ToggleSwitch
-                  id={`${baseId}-sw-google-coming-soon`}
-                  checked={false}
-                  disabled
-                  ariaLabel={t('settings:dalton.deploymentCredentials.switchGoogleCalendarLabel')}
-                  onChange={() => {}}
+                  id={`${baseId}-sw-${field.name}`}
+                  checked={checked}
+                  disabled={disabled}
+                  ariaLabel={label}
+                  onChange={() => handleToggleBoolean(field, !checked)}
                 />
               </div>
             </div>
-            <div
-              className="settings-row is-inline"
-              data-testid="switch-row-coming-soon-feishu"
-            >
-              <div className="settings-row-text">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="settings-row-label">
-                    {t('settings:dalton.deploymentCredentials.switchFeishuCalendarLabel')}
-                  </span>
-                  <DaltonStatusBadge
-                    tone="neutral"
-                    label={t('settings:dalton.deploymentCredentials.comingSoonBadge')}
-                  />
-                </div>
-                <p className="settings-row-desc">
-                  {t('settings:dalton.deploymentCredentials.switchFeishuCalendarDesc')}
-                </p>
-              </div>
-              <div className="settings-row-control">
-                <ToggleSwitch
-                  id={`${baseId}-sw-feishu-coming-soon`}
-                  checked={false}
-                  disabled
-                  ariaLabel={t('settings:dalton.deploymentCredentials.switchFeishuCalendarLabel')}
-                  onChange={() => {}}
-                />
-              </div>
-            </div>
-          </>
-        )}
+          );
+        })}
       </DaltonSettingsCard>
       )}
 

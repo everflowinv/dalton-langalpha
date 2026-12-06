@@ -155,6 +155,10 @@ FEISHU_APP_ID_KEY = "DALTON_FEISHU_APP_ID"
 FEISHU_APP_SECRET_KEY = "DALTON_FEISHU_APP_SECRET"
 FEISHU_ENCRYPT_KEY = "DALTON_FEISHU_ENCRYPT_KEY"
 FEISHU_VERIFICATION_TOKEN_KEY = "DALTON_FEISHU_VERIFICATION_TOKEN"
+DALTON_CAP_GOOGLE_CALENDAR_KEY = "DALTON_CAP_GOOGLE_CALENDAR"
+DALTON_CAP_GOOGLE_GMAIL_KEY = "DALTON_CAP_GOOGLE_GMAIL"
+DALTON_CAP_FEISHU_CALENDAR_KEY = "DALTON_CAP_FEISHU_CALENDAR"
+DALTON_CAP_FEISHU_MAIL_KEY = "DALTON_CAP_FEISHU_MAIL"
 
 # ── Batch 2 key names (B2 / B3 / B4) ────────────────────────────────────────
 SEC_USER_AGENT_KEY = "SEC_USER_AGENT"
@@ -530,6 +534,18 @@ _FEISHU_APP_OWNER = CapabilityOwner(
 _FEISHU_EVENT_OWNER = CapabilityOwner(
     (CapabilityId.FEISHU_CALENDAR, CapabilityId.FEISHU_MAIL)
 )
+# Personal connector capabilities control member authorization and chat tools
+# independently of admin credential maintenance: Google OAuth and Feishu event
+# credentials remain visible, writable, probable, and exported regardless of
+# whether these 4 switches are ON or OFF.
+_UNFILTERED_CREDENTIAL_OWNER_CAPABILITIES: frozenset[CapabilityId] = frozenset(
+    {
+        CapabilityId.GOOGLE_CALENDAR,
+        CapabilityId.GOOGLE_GMAIL,
+        CapabilityId.FEISHU_CALENDAR,
+        CapabilityId.FEISHU_MAIL,
+    }
+)
 _COLLEAGUE_SHARING_OWNER = CapabilityOwner((CapabilityId.COLLEAGUE_SHARING,))
 _CHANNEL_GATEWAY_TOPOLOGY_OWNER = PlatformOwner(predicate="channel_gateway_topology")
 _CHANNEL_GATEWAY_OWNER = CapabilityOwner((CapabilityId.CHANNEL_GATEWAY,))
@@ -640,6 +656,70 @@ BATCH1_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         pair_with=FEISHU_ENCRYPT_KEY,
         input_kind="secret",
         owner=_FEISHU_EVENT_OWNER,
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=1,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_GOOGLE_CALENDAR_KEY,
+        group="oauth",
+        provider="google",
+        section="calendar_mail",
+        label_zh="Google 个人日历连接能力",
+        label_en="Google Personal Calendar",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        owner=PLATFORM_OWNER,
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=1,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_GOOGLE_GMAIL_KEY,
+        group="oauth",
+        provider="google",
+        section="calendar_mail",
+        label_zh="Gmail 个人邮箱连接能力",
+        label_en="Gmail Personal Mail",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        owner=PLATFORM_OWNER,
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=1,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_FEISHU_CALENDAR_KEY,
+        group="feishu",
+        provider="feishu",
+        section="feishu_app",
+        label_zh="飞书个人日历连接能力",
+        label_en="Feishu Personal Calendar",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        owner=PLATFORM_OWNER,
+        profiles=ALL_PROFILES,
+        requires_restart="none",
+        test_kind=None,
+        batch=1,
+    ),
+    DaltonDeploymentFieldSpec(
+        name=DALTON_CAP_FEISHU_MAIL_KEY,
+        group="feishu",
+        provider="feishu",
+        section="feishu_app",
+        label_zh="飞书个人邮箱连接能力",
+        label_en="Feishu Personal Mail",
+        secret=False,
+        credential_group=None,
+        input_kind="boolean",
+        owner=PLATFORM_OWNER,
         profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind=None,
@@ -2097,17 +2177,23 @@ def is_owner_filter_active(
 ) -> bool:
     """Return True when declarative ``owner`` filtering is enforced for ``spec``.
 
-    For ``CapabilityOwner``, filtering applies only when every owning capability
-    has a corresponding ``DALTON_CAP_*`` switch on this page (so personal
-    connector fields such as Google OAuth and Feishu personal connectors keep
-    Batch 3 visibility and export behavior when their switches are not managed here).
+    For ``CapabilityOwner``, filtering applies when every owning capability has
+    a corresponding ``DALTON_CAP_*`` switch on this page and participates in
+    credential gating. Personal connector credentials (``google_oauth`` and
+    ``feishu_event``) stay unfiltered regardless of the 4 personal connector
+    capability switches so administrators can maintain and probe credentials
+    independently of member access, and ``feishu_app`` stays unfiltered while
+    ``FEISHU_DOCS`` is managed outside this page.
     """
     if spec.batch < OWNER_FILTER_MIN_BATCH:
         return False
     if isinstance(spec.owner, CapabilityOwner):
-        toggleable = _page_toggleable_capability_ids(
-            profile=profile,
-            max_batch=max_batch,
+        toggleable = (
+            _page_toggleable_capability_ids(
+                profile=profile,
+                max_batch=max_batch,
+            )
+            - _UNFILTERED_CREDENTIAL_OWNER_CAPABILITIES
         )
         if not spec.owner.capabilities or not all(
             cap in toggleable for cap in spec.owner.capabilities
