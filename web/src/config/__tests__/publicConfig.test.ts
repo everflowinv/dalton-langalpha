@@ -474,4 +474,170 @@ describe('publicConfig runtime loading and fallback', () => {
     expect(auth.isDaltonSupabaseAuth).toBe(false);
     expect(supa.getSupabaseClient()).toBeNull();
   });
+
+  it('loads cookie_domain, contact_emails, and privacy_url from public-config and updates locale and supportLinks', async () => {
+    vi.stubEnv('VITE_COOKIE_DOMAIN', '.build.example.com');
+    vi.stubEnv('VITE_CONTACT_EMAILS', 'build@example.com');
+    vi.stubEnv('VITE_PRIVACY_URL', 'https://build.example.com/privacy');
+    vi.resetModules();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          auth_mode: 'local',
+          profile: 'core',
+          brand_name: 'Acme',
+          brand_mark: 'langalpha',
+          invite_email_domain: 'acme.internal',
+          cookie_domain: '.runtime.example.com',
+          contact_emails: ['support@runtime.example.com', 'ops@runtime.example.com'],
+          privacy_url: 'https://runtime.example.com/legal/privacy',
+        }),
+      ),
+    );
+
+    const cookieWrites: string[] = [];
+    const cookieDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')!;
+    Object.defineProperty(document, 'cookie', {
+      configurable: true,
+      get: () => cookieDescriptor.get!.call(document),
+      set: (value: string) => {
+        cookieWrites.push(value);
+        cookieDescriptor.set!.call(document, value);
+      },
+    });
+
+    try {
+      const publicConfig = await import('../publicConfig');
+      const supportLinks = await import('../supportLinks');
+      const locale = await import('@/lib/locale');
+
+      // Before loading public-config, readers fall back to build-time VITE_* values.
+      expect(publicConfig.readCookieDomain()).toBe('.build.example.com');
+      expect(supportLinks.getContactEmails()).toEqual(['build@example.com']);
+      expect(supportLinks.getSupportEmail()).toBe('build@example.com');
+      expect(supportLinks.SUPPORT_EMAIL).toBe('build@example.com');
+      expect(supportLinks.getPrivacyUrl()).toBe('https://build.example.com/privacy');
+      expect(supportLinks.PRIVACY_URL).toBe('https://build.example.com/privacy');
+
+      await publicConfig.loadDaltonPublicConfig();
+
+      // After loading public-config, runtime values win over build-time VITE_*.
+      expect(publicConfig.readCookieDomain()).toBe('.runtime.example.com');
+      expect(supportLinks.getContactEmails()).toEqual([
+        'support@runtime.example.com',
+        'ops@runtime.example.com',
+      ]);
+      expect(supportLinks.getSupportEmail()).toBe('support@runtime.example.com');
+      expect(supportLinks.SUPPORT_EMAIL).toBe('support@runtime.example.com');
+      expect(supportLinks.getPrivacyUrl()).toBe('https://runtime.example.com/legal/privacy');
+      expect(supportLinks.PRIVACY_URL).toBe('https://runtime.example.com/legal/privacy');
+
+      cookieWrites.length = 0;
+      locale.setLocaleCookie('zh-CN');
+      expect(cookieWrites).toHaveLength(1);
+      expect(cookieWrites[0]).toContain('domain=.runtime.example.com');
+    } finally {
+      delete (document as { cookie?: string }).cookie;
+    }
+  });
+
+  it('reads build-time cookie_domain, contact_emails, and privacy_url on every call without module-load caching and ignores invalid runtime values', async () => {
+    vi.stubEnv('VITE_COOKIE_DOMAIN', '');
+    vi.stubEnv('VITE_CONTACT_EMAILS', '');
+    vi.stubEnv('VITE_PRIVACY_URL', '');
+    vi.resetModules();
+
+    const cookieWrites: string[] = [];
+    const cookieDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')!;
+    Object.defineProperty(document, 'cookie', {
+      configurable: true,
+      get: () => cookieDescriptor.get!.call(document),
+      set: (value: string) => {
+        cookieWrites.push(value);
+        cookieDescriptor.set!.call(document, value);
+      },
+    });
+
+    try {
+      const publicConfig = await import('../publicConfig');
+      const supportLinks = await import('../supportLinks');
+      const locale = await import('@/lib/locale');
+
+      expect(publicConfig.readCookieDomain()).toBe('');
+      expect(supportLinks.getContactEmails()).toEqual([]);
+      expect(supportLinks.getSupportEmail()).toBeNull();
+      expect(supportLinks.getPrivacyUrl()).toBeNull();
+
+      cookieWrites.length = 0;
+      locale.setLocaleCookie('en-US');
+      expect(cookieWrites[0]).not.toContain('domain=');
+
+      // Update build-time env without resetting modules: every reader picks up the new values immediately.
+      vi.stubEnv('VITE_COOKIE_DOMAIN', '.dynamic.example.com');
+      vi.stubEnv('VITE_CONTACT_EMAILS', ' help@dynamic.example.com , ops@dynamic.example.com ');
+      vi.stubEnv('VITE_PRIVACY_URL', '/help/everflow/privacy/');
+
+      expect(publicConfig.readCookieDomain()).toBe('.dynamic.example.com');
+      expect(supportLinks.getContactEmails()).toEqual([
+        'help@dynamic.example.com',
+        'ops@dynamic.example.com',
+      ]);
+      expect(supportLinks.getSupportEmail()).toBe('help@dynamic.example.com');
+      expect(supportLinks.getPrivacyUrl()).toBe('/help/everflow/privacy/');
+
+      cookieWrites.length = 0;
+      locale.setLocaleCookie('zh-CN');
+      expect(cookieWrites[0]).toContain('domain=.dynamic.example.com');
+
+      // Empty or unsafe runtime values fall back per-field to build-time VITE_*.
+      publicConfig.applyDaltonPublicConfig({
+        cookie_domain: '.evil.com; secure',
+        contact_emails: [],
+        privacy_url: 'javascript:alert(1)',
+      });
+      expect(publicConfig.readCookieDomain()).toBe('.dynamic.example.com');
+      expect(supportLinks.getSupportEmail()).toBe('help@dynamic.example.com');
+      expect(supportLinks.SUPPORT_EMAIL).toBe('help@dynamic.example.com');
+      expect(supportLinks.getPrivacyUrl()).toBe('/help/everflow/privacy/');
+      expect(supportLinks.PRIVACY_URL).toBe('/help/everflow/privacy/');
+    } finally {
+      delete (document as { cookie?: string }).cookie;
+    }
+  });
+
+  it('routes creditPauseCard to Dalton budget settings based on isDaltonBuild', async () => {
+    vi.stubEnv('VITE_HOST_MODE', 'oss');
+    vi.stubEnv('VITE_DALTON_UI', 'false');
+    vi.resetModules();
+
+    const publicConfig = await import('../publicConfig');
+    const { buildCreditPauseState } = await import(
+      '@/pages/ChatAgent/session/interrupts/creditPauseCard'
+    );
+
+    const nonDalton = buildCreditPauseState(
+      { type: 'credit_pause', message: 'Quota reached' },
+      'int-1',
+    );
+    expect(
+      (nonDalton.links ?? []).some((l) => l.url === '/settings?tab=budget#dalton-budget'),
+    ).toBe(false);
+
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    publicConfig.resetDaltonPublicConfig();
+
+    const dalton = buildCreditPauseState(
+      { type: 'credit_pause', message: 'Quota reached' },
+      'int-2',
+    );
+    expect(dalton.links).toEqual([
+      {
+        label: '调整日预算',
+        labelKey: 'dalton.budget.adjust',
+        url: '/settings?tab=budget#dalton-budget',
+      },
+    ]);
+  });
 });

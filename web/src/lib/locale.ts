@@ -1,5 +1,7 @@
 import type { i18n as I18n } from 'i18next';
 import { DEFAULT_LOCALE, resolveLocale } from './resolveLocale';
+// DALTON-HOOK(deployment-credentials): read cookie_domain from runtime public-config with build-time VITE_* fallback
+import { readCookieDomain } from '../config/publicConfig';
 
 // Shared locale helpers, deliberately standalone (no runtime i18next/react-i18next
 // import; switchLocale takes the instance) so hooks/components that are
@@ -15,8 +17,6 @@ export type Locale = (typeof SUPPORTED_LOCALES)[number];
 
 export const isSupported = (v: string | null | undefined): v is Locale =>
   !!v && (SUPPORTED_LOCALES as readonly string[]).includes(v);
-
-const COOKIE_DOMAIN: string = import.meta.env.VITE_COOKIE_DOMAIN ?? '';
 
 export function getLocaleCookie(): Locale | null {
   if (typeof document === 'undefined') return null;
@@ -36,7 +36,9 @@ export function getLocaleCookie(): Locale | null {
 export function setLocaleCookie(locale: string): void {
   if (typeof document === 'undefined' || !isSupported(locale)) return;
   const attrs = [`locale=${locale}`, 'path=/', 'max-age=31536000', 'samesite=lax'];
-  if (COOKIE_DOMAIN) attrs.push(`domain=${COOKIE_DOMAIN}`);
+  // DALTON-HOOK(deployment-credentials): resolve cookie_domain per call without module-load caching
+  const cookieDomain = readCookieDomain();
+  if (cookieDomain) attrs.push(`domain=${cookieDomain}`);
   if (window.location.protocol === 'https:') attrs.push('secure');
   document.cookie = attrs.join('; ');
 }

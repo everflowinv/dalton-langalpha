@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTestQueryClient, renderWithProviders } from '@/test/utils';
+import { resetDaltonPublicConfig } from '@/config/publicConfig';
 import { queryKeys } from '@/lib/queryKeys';
 import type { CapabilitiesApiResponse } from '@/hooks/useCapabilities';
 import BottomTabBar from '../BottomTabBar';
@@ -43,6 +44,7 @@ function getPrimaryLabels(container: HTMLElement): string[] {
 describe('BottomTabBar mobile overflow menu', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    resetDaltonPublicConfig();
     openPalette.mockClear();
     preloadPalette.mockClear();
   });
@@ -128,9 +130,10 @@ describe('BottomTabBar mobile overflow menu', () => {
     expect(await screen.findByRole('menuitem', { name: 'Automations' })).toBeInTheDocument();
   });
 
-  it('uses real useNavItems + useCapabilities chain for Dalton mode (VITE_DALTON_MODE=1): [Chat, Market, Monitors, Settings] when market capability is enabled', async () => {
+  it('uses real useNavItems + useCapabilities chain for Dalton build (isDaltonBuild): [Chat, Market, Monitors, Settings] when market capability is enabled', async () => {
     const user = userEvent.setup();
-    vi.stubEnv('VITE_DALTON_MODE', '1');
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    resetDaltonPublicConfig();
     const { container } = renderWithProviders(<BottomTabBar />, {
       route: '/chat',
       queryClient: makeClient({ marketEnabled: true }),
@@ -162,8 +165,9 @@ describe('BottomTabBar mobile overflow menu', () => {
     expect(screen.queryByRole('button', { name: 'Market View' })).not.toBeInTheDocument();
     unmount();
 
-    // Case 2: Dalton mode (VITE_DALTON_MODE=1, no dashboard) + market_enabled: false
-    vi.stubEnv('VITE_DALTON_MODE', '1');
+    // Case 2: Dalton build (isDaltonBuild, no dashboard) + market_enabled: false
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    resetDaltonPublicConfig();
     const { container: daltonModeContainer } = renderWithProviders(<BottomTabBar />, {
       route: '/chat',
       queryClient: makeClient({ marketEnabled: false }),

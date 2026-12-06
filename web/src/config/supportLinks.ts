@@ -6,6 +6,8 @@
  */
 import { isDaltonBuild } from './brand'; // DALTON-HOOK(help)
 import { isPlatformMode } from './hostMode';
+// DALTON-HOOK(deployment-credentials): read contact_emails and privacy_url from runtime public-config with build-time fallback
+import { readContactEmails, readPrivacyUrl, subscribePublicConfig } from './publicConfig';
 
 /**
  * The account portal's base, from `VITE_PLATFORM_URL`: a path on this origin or
@@ -29,11 +31,20 @@ export const INTEGRATIONS_URL: string | null = consoleUrl('integrations');
 /** The hosted onboarding questions; null where this app asks them. */
 export const ONBOARDING_USE_URL: string | null = consoleUrl('onboarding/use');
 
-export const SUPPORT_EMAIL: string | null =
-  (import.meta.env.VITE_CONTACT_EMAILS ?? '')
-    .split(',')
-    .map((email) => email.trim())
-    .find(Boolean) ?? null;
+// DALTON-HOOK(deployment-credentials): read contact_emails and privacy_url per call with live bindings for existing imports
+export function getContactEmails(): string[] {
+  return readContactEmails();
+}
+
+export function getSupportEmail(): string | null {
+  return readContactEmails()[0] ?? null;
+}
+
+export function getPrivacyUrl(): string | null {
+  return readPrivacyUrl();
+}
+
+export let SUPPORT_EMAIL: string | null = getSupportEmail();
 
 // DALTON-HOOK(help): Dalton builds omit the desktop download and point docs to self-hosted /help
 /** Where to get the desktop app. Null in Dalton builds where no desktop client is offered. */
@@ -52,4 +63,10 @@ export const HOSTED_OR_SELF_HOSTED_URL = 'https://docs.langalpha.ai/get-started/
 export const SUPPORT_URL: string | null =
   import.meta.env.VITE_SUPPORT_CONTACT_ENABLED === 'true' ? consoleUrl('support/contact') : null;
 
-export const PRIVACY_URL: string | null = import.meta.env.VITE_PRIVACY_URL || null;
+// DALTON-HOOK(deployment-credentials): live binding refreshed on public-config load
+export let PRIVACY_URL: string | null = getPrivacyUrl();
+
+subscribePublicConfig(() => {
+  SUPPORT_EMAIL = getSupportEmail();
+  PRIVACY_URL = getPrivacyUrl();
+});

@@ -11,6 +11,9 @@ export interface DaltonPublicConfig {
   supabase_url?: string;
   supabase_publishable_key?: string;
   auth_user_id?: string;
+  cookie_domain?: string;
+  contact_emails?: string[];
+  privacy_url?: string;
 }
 
 export const PUBLIC_CONFIG_TIMEOUT_MS = 3000;
@@ -76,6 +79,26 @@ export function readSupabaseCreds(): { url: string; key: string } {
   };
 }
 
+export function readCookieDomain(): string {
+  if (config.cookie_domain) return config.cookie_domain;
+  return ((import.meta.env.VITE_COOKIE_DOMAIN as string | undefined) ?? '').trim();
+}
+
+export function readContactEmails(): string[] {
+  if (config.contact_emails && config.contact_emails.length > 0) {
+    return [...config.contact_emails];
+  }
+  return ((import.meta.env.VITE_CONTACT_EMAILS as string | undefined) ?? '')
+    .split(',')
+    .map((email) => email.trim())
+    .filter(Boolean);
+}
+
+export function readPrivacyUrl(): string | null {
+  if (config.privacy_url) return config.privacy_url;
+  return readSafePrivacyUrl(import.meta.env.VITE_PRIVACY_URL) ?? null;
+}
+
 export function renderPublicConfigBootError(
   rootEl: HTMLElement,
   onRetry: () => void = () => window.location.reload(),
@@ -130,6 +153,38 @@ function readStr(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function readSafeCookieDomain(value: unknown): string | undefined {
+  const trimmed = readStr(value);
+  if (!trimmed || hasControlChar(trimmed) || /[\s;,]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function readSafePrivacyUrl(value: unknown): string | undefined {
+  const trimmed = readStr(value);
+  if (!trimmed || hasControlChar(trimmed)) return undefined;
+  if (trimmed.startsWith('/')) {
+    // "//host" and "/\\host" both leave the site in a browser.
+    return trimmed[1] === '/' || trimmed[1] === '\\' ? undefined : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 function parsePublicConfig(raw: unknown): DaltonPublicConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const data = raw as Record<string, unknown>;
@@ -164,6 +219,19 @@ function parsePublicConfig(raw: unknown): DaltonPublicConfig {
 
   const authUserId = readStr(data.auth_user_id);
   if (authUserId) out.auth_user_id = authUserId;
+
+  const cookieDomain = readSafeCookieDomain(data.cookie_domain);
+  if (cookieDomain) out.cookie_domain = cookieDomain;
+
+  if (Array.isArray(data.contact_emails)) {
+    const emails = data.contact_emails
+      .map((entry) => readStr(entry))
+      .filter((entry): entry is string => typeof entry === 'string' && !hasControlChar(entry));
+    if (emails.length > 0) out.contact_emails = emails;
+  }
+
+  const privacyUrl = readSafePrivacyUrl(data.privacy_url);
+  if (privacyUrl) out.privacy_url = privacyUrl;
 
   return out;
 }
