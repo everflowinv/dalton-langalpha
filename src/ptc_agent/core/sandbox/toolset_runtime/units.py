@@ -11,6 +11,7 @@ import json
 import os
 import posixpath
 import re
+from collections.abc import Collection  # DALTON-HOOK(browser-kill-switch)
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -44,11 +45,21 @@ _SCHEMES = ("https", "file")
 _COMMON = {"name", "version", "kind", "file", "expose"}
 _FIELDS = {
     "binary": _COMMON | {"platforms", "mode"},
+    # DALTON-HOOK(sandbox-gridcraft): single-member extraction from a SHA-256 verified .tar.gz release.
+    "tar_binary": _COMMON | {"platforms", "mode", "member"},
     "link": _COMMON | {"target_glob"},
     "file": _COMMON | {"content", "mode"},
 }
 _PLATFORM_FIELDS = {"url", "sha256"}
 _PLATFORM_OPTIONAL = {"size"}
+
+# DALTON-HOOK(browser-kill-switch): browser-only toolset units omitted when
+# deployment disables features.browser so non-browser units still converge.
+BROWSER_UNITS: frozenset[str] = frozenset({
+    "agent-browser",
+    "chrome-for-testing",
+    "chrome-policy",
+})
 
 
 class UnitsError(ValueError):
@@ -118,6 +129,17 @@ def version(table: Table | None = None) -> str:
     return (table if table is not None else load()).version
 
 
+def without(table: Table, excluded: Collection[str]) -> Table:
+    """DALTON-HOOK(browser-kill-switch): *table* with units named in *excluded* removed."""
+    if not excluded:
+        return table
+    skip = frozenset(excluded)
+    kept = tuple(unit for unit in table.units if unit["name"] not in skip)
+    if not kept:
+        raise UnitsError("units is a non-empty list")
+    return Table(table.revision, kept)
+
+
 def canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -181,6 +203,10 @@ def _check(unit: object) -> None:
         raise UnitsError(f"{name}: mode {unit['mode']!r} is not an octal mode like 0755")
     if kind == "binary":
         _check_platforms(name, unit["platforms"])
+    elif kind == "tar_binary":  # DALTON-HOOK(sandbox-gridcraft)
+        _check_platforms(name, unit["platforms"])
+        if not _valid_member(unit["member"]):
+            raise UnitsError(f"{name}: member {unit['member']!r} is not a clean relative path")
     elif kind == "link":
         if not (isinstance(unit["target_glob"], str) and _absolute(unit["target_glob"])):
             raise UnitsError(f"{name}: target_glob is an absolute pattern")
@@ -221,6 +247,19 @@ def _check_platforms(name: str, platforms: object) -> None:
         size = release.get("size")
         if size is not None and not (type(size) is int and size > 0):
             raise UnitsError(f"{name} {platform}: size is a positive integer")
+
+
+def _valid_member(path: object) -> bool:
+    """DALTON-HOOK(sandbox-gridcraft): clean relative POSIX path of a single archive member."""
+    return (
+        isinstance(path, str)
+        and bool(path)
+        and not path.startswith("/")
+        and "\0" not in path
+        and posixpath.normpath(path) == path
+        and path not in (".", "..")
+        and not path.startswith("../")
+    )
 
 
 def _absolute(path: str) -> bool:

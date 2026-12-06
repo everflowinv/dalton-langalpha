@@ -182,6 +182,166 @@ def _norm_formula_xml(text: str | None) -> str:
     return s[1:] if s.startswith("=") else s
 
 
+def _formula_case_ws_key(text: str | None) -> str:
+    """Normalize formula text by removing leading ``=``, all whitespace, and case."""
+    if not text:
+        return ""
+    s = "".join(str(text).split())
+    if s.startswith("="):
+        s = s[1:]
+    return s.casefold()
+
+
+def _extract_donor_formula_texts(
+    donor_payload: dict[str, bytes],
+) -> dict[str, dict[str, str]]:
+    """Extract ``{sheet: {COORD: formula_text}}`` from post-insert donor OOXML, expanding shared slaves."""
+    out: dict[str, dict[str, str]] = {}
+    translator_cls: Any | None = None
+    for name, part in _sheet_parts(donor_payload).items():
+        if part not in donor_payload:
+            continue
+        root = etree.fromstring(donor_payload[part], _XML)
+        formulas: dict[str, str] = {}
+        shared_masters: dict[str, tuple[str, str]] = {}
+        shared_slaves: list[tuple[str, str]] = []
+        for c in root.iter(f"{{{_SML}}}c"):
+            ref = (c.get("r") or "").upper()
+            if not ref:
+                continue
+            f_el = c.find(f"{{{_SML}}}f")
+            if f_el is None:
+                continue
+            f_txt = f_el.text
+            f_type = (f_el.get("t") or "").strip().lower()
+            si = f_el.get("si")
+            if f_txt:
+                formulas[ref] = f_txt
+                if f_type == "shared" and si is not None:
+                    shared_masters[si] = (ref, f_txt)
+            elif f_type == "shared" and si is not None:
+                shared_slaves.append((ref, si))
+        if shared_slaves and shared_masters:
+            if translator_cls is None:
+                from openpyxl.formula.translate import Translator as _Translator
+
+                translator_cls = _Translator
+            for slave_ref, si in shared_slaves:
+                master = shared_masters.get(si)
+                if master is None:
+                    continue
+                master_ref, master_txt = master
+                try:
+                    src_expr = master_txt if master_txt.startswith("=") else f"={master_txt}"
+                    translated = translator_cls(src_expr, origin=master_ref).translate_formula(slave_ref)
+                    if isinstance(translated, str) and translated:
+                        formulas[slave_ref] = translated[1:] if translated.startswith("=") else translated
+                except Exception:
+                    continue
+        out[name] = formulas
+    return out
+
+
+def restore_untouched_formulas_from_donor(
+    target_path: str | Path,
+    donor_path: str | Path,
+    *,
+    touched_cells: dict[str, Any] | None = None,
+    touched_formula_cells: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Restore untouched formula text in ``target_path`` when gridcraft only altered case/whitespace.
+
+    ``donor_path`` is the post-insert donor workbook (already shifted by ``coord_map`` / ``ops``,
+    matching ``restore_donor_cache``). For every untouched formula cell present in both files:
+    - If old and new formula text differ ONLY in case and/or whitespace, restore exact donor text.
+    - Otherwise, keep ``target_path``'s formula text and record the diff for L14 non-actionable reporting.
+    """
+    target = Path(target_path).expanduser().resolve()
+    donor = Path(donor_path).expanduser().resolve()
+    if not donor.is_file():
+        raise FileNotFoundError(f"donor workbook not found: {donor}")
+
+    touched_all = {
+        str(sh): {str(coord).upper() for coord in (coords or ())}
+        for sh, coords in (touched_cells or {}).items()
+    }
+    touched_f = {
+        str(sh): {str(coord).upper() for coord in (coords or ())}
+        for sh, coords in (touched_formula_cells or {}).items()
+    }
+
+    _, donor_payload = _read_package(donor)
+    donor_parts = _sheet_parts(donor_payload)
+    donor_formulas = _extract_donor_formula_texts(donor_payload)
+    infos, payload = _read_package(target)
+
+    restored_count = 0
+    diffs: list[dict[str, str]] = []
+    any_changed = False
+
+    for name, part in _sheet_parts(payload).items():
+        if part not in payload:
+            continue
+        donor_part = donor_parts.get(name)
+        if donor_part and donor_part in donor_payload and payload.get(part) == donor_payload[donor_part]:
+            continue
+        d_sheet_f = donor_formulas.get(name)
+        if not d_sheet_f:
+            continue
+        sheet_touched = touched_all.get(name, set()) | touched_f.get(name, set())
+        root = etree.fromstring(payload[part], _XML)
+        sheet_changed = False
+
+        for c in root.iter(f"{{{_SML}}}c"):
+            ref = (c.get("r") or "").upper()
+            if not ref or ref in sheet_touched:
+                continue
+            f_el = c.find(f"{{{_SML}}}f")
+            if f_el is None or not f_el.text:
+                continue
+            donor_f = d_sheet_f.get(ref)
+            if not donor_f:
+                continue
+            cand_f = f_el.text
+            if cand_f == donor_f:
+                continue
+            if _formula_case_ws_key(cand_f) == _formula_case_ws_key(donor_f):
+                f_el.text = donor_f
+                if donor_f != donor_f.strip():
+                    f_el.set(_XML_SPACE, "preserve")
+                restored_count += 1
+                sheet_changed = True
+            else:
+                diffs.append(
+                    {
+                        "sheet": name,
+                        "cell": ref,
+                        "baseline_formula": donor_f if donor_f.startswith("=") else f"={donor_f}",
+                        "gridcraft_formula": cand_f if cand_f.startswith("=") else f"={cand_f}",
+                    }
+                )
+
+        if sheet_changed:
+            payload[part] = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            any_changed = True
+
+    if any_changed:
+        tmp = target.with_name(target.name + ".frestore.tmp")
+        with zipfile.ZipFile(tmp, "w") as zout:
+            for info in infos:
+                zout.writestr(info, payload[info.filename], compress_type=info.compress_type)
+        os.replace(tmp, target)
+
+    return {
+        "status": "ok",
+        "file": str(target),
+        "restored_count": restored_count,
+        "diffs": diffs,
+    }
+
+
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 _PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -1087,6 +1247,8 @@ def merge_edited_sheets_into_donor(
     edited_path: str | Path,
     output_path: str | Path,
     modified_sheets: set[str] | list[str],
+    *,
+    drop_calc_chain: bool = False,
 ) -> dict[str, Any]:
     """Merge ONLY ``modified_sheets`` from openpyxl's ``edited_path`` back into ``donor_path``'s package.
 
@@ -1405,6 +1567,49 @@ def merge_edited_sheets_into_donor(
 
     styles_mut.flush()
     sst_mut.flush()
+
+    if drop_calc_chain:
+        removed_cc_parts: set[str] = {"xl/calcChain.xml"}
+        wb_rels_raw = donor_payload.get("xl/_rels/workbook.xml.rels")
+        if wb_rels_raw:
+            wb_rels_root = etree.fromstring(wb_rels_raw, _XML)
+            wb_rels_changed = False
+            for rel_el in list(wb_rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship")):
+                rel_type = rel_el.get("Type") or ""
+                rel_tgt = rel_el.get("Target") or ""
+                resolved_tgt = _resolve_rel_target("xl/workbook.xml", rel_tgt) if rel_tgt else ""
+                if rel_type.endswith("/calcChain") or resolved_tgt.lower() == "xl/calcchain.xml":
+                    if resolved_tgt:
+                        removed_cc_parts.add(resolved_tgt)
+                    wb_rels_root.remove(rel_el)
+                    wb_rels_changed = True
+            if wb_rels_changed:
+                donor_payload["xl/_rels/workbook.xml.rels"] = etree.tostring(
+                    wb_rels_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
+
+        removed_cc_lower = {p.lower() for p in removed_cc_parts}
+        for part_k in [k for k in donor_payload if k.lower() in removed_cc_lower]:
+            donor_payload.pop(part_k, None)
+        donor_infos = [info for info in donor_infos if info.filename.lower() not in removed_cc_lower]
+
+        ct_raw = donor_payload.get("[Content_Types].xml")
+        if ct_raw:
+            ct_root = etree.fromstring(ct_raw, _XML)
+            ct_changed = False
+            for ov_el in list(ct_root.findall(f"{{{_CT_NS}}}Override")):
+                part_name = (ov_el.get("PartName") or "").lstrip("/")
+                content_type = ov_el.get("ContentType") or ""
+                if (
+                    part_name.lower() in removed_cc_lower
+                    or content_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"
+                ):
+                    ct_root.remove(ov_el)
+                    ct_changed = True
+            if ct_changed:
+                donor_payload["[Content_Types].xml"] = etree.tostring(
+                    ct_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
 
     tmp = out_p.with_name(out_p.name + ".merge.tmp")
     with zipfile.ZipFile(tmp, "w") as zout:

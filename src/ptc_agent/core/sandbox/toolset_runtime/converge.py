@@ -16,12 +16,15 @@ import http.client
 import json
 import os
 import platform
+import posixpath  # DALTON-HOOK(sandbox-gridcraft)
 import shutil
 import stat
 import sys
+import tarfile  # DALTON-HOOK(sandbox-gridcraft)
 import tempfile
 import time
 import urllib.request
+from collections.abc import Collection  # DALTON-HOOK(browser-kill-switch)
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
@@ -94,8 +97,12 @@ def platform_name() -> str | None:
     return f"{system}-{machine}" if system and machine else None
 
 
-def converge(root: str, table: units.Table) -> Answer:
+def converge(root: str, table: units.Table, *, exclude: Collection[str] = ()) -> Answer:
     """Install every unit that is not current, under the root's lock."""
+    # DALTON-HOOK(browser-kill-switch): excluded units are skipped for this run
+    # (kept as-is on disk, never retired); only units absent from *table* retire.
+    excluded = frozenset(exclude)
+    active = units.without(table, excluded) if excluded else table
     # Every link written points at a path under it, which a relative root
     # would make relative to the link's own folder.
     root = os.path.abspath(root)
@@ -105,33 +112,35 @@ def converge(root: str, table: units.Table) -> Answer:
             held.enter_context(_locked(root))
         except TimeoutError:
             print(f"toolset: {root}: another converge held the lock for {_LOCK_WAIT_S} s", file=sys.stderr)
-            return Answer(table.version, None, failures={u["name"]: "busy" for u in table.units})
+            return Answer(active.version, None, failures={u["name"]: "busy" for u in active.units})
         except OSError as exc:
             print(f"toolset: {root}: {exc}", file=sys.stderr)
-            return Answer(table.version, None, failures={u["name"]: "root" for u in table.units})
+            return Answer(active.version, None, failures={u["name"]: "root" for u in active.units})
         try:
-            return _converge(root, table)
+            return _converge(root, table, exclude=excluded)
         except OSError as exc:
             # The record could not be written: what was swapped in stays, and
             # the next run, finding it in place, records it.
             print(f"toolset: {root}: cannot write {STATE}: {exc}", file=sys.stderr)
-            return Answer(table.version, None, failures={u["name"]: "state" for u in table.units})
+            return Answer(active.version, None, failures={u["name"]: "state" for u in active.units})
 
 
-def _converge(root: str, table: units.Table) -> Answer:
+def _converge(root: str, table: units.Table, *, exclude: Collection[str] = ()) -> Answer:
+    excluded = frozenset(exclude)  # DALTON-HOOK(browser-kill-switch)
+    active = units.without(table, excluded) if excluded else table  # DALTON-HOOK(browser-kill-switch)
     try:
         state = read_state(root, strict=True)
     except OSError as exc:
         # The record holds the revision this machine took, so a run that
         # cannot read it cannot know which tables to refuse.
         print(f"toolset: {root}: cannot read {STATE}: {exc}", file=sys.stderr)
-        return Answer(table.version, None, failures={u["name"]: "state" for u in table.units})
+        return Answer(active.version, None, failures={u["name"]: "state" for u in active.units})
     if state["revision"] is not None and table.revision < state["revision"]:
         print(
             f"toolset: table revision {table.revision} is older than {state['revision']}, which this machine has taken",
             file=sys.stderr,
         )
-        return Answer(table.version, state["version"], refused="older")
+        return Answer(active.version, state["version"], refused="older")
     record = {
         "revision": table.revision,
         "version": state["version"],
@@ -142,8 +151,10 @@ def _converge(root: str, table: units.Table) -> Answer:
         # Taken before any unit moves, so a run cut short after its first swap
         # still refuses the older table that would swap it back.
         write_state(root, record)
-    answer = Answer(table.version, state["version"])
-    for unit in table.units:
+    answer = Answer(active.version, state["version"])
+    # DALTON-HOOK(browser-kill-switch): converge only non-excluded units; keep
+    # excluded units (still in *table*) untouched in place and in state.json.
+    for unit in active.units:
         name = unit["name"]
         prior = record["exposed"].get(name, [])
         try:
@@ -195,19 +206,20 @@ def _converge(root: str, table: units.Table) -> Answer:
     # A set's version says every unit is at it; with one behind, it stays
     # where it was, so the next run retries.
     if not answer.failures:
-        record["version"] = table.version
+        record["version"] = active.version
     if record != state:
         write_state(root, record)
     answer.version = record["version"]
     return answer
 
 
-def status(root: str, table: units.Table) -> dict[str, object]:
+def status(root: str, table: units.Table, *, exclude: Collection[str] = ()) -> dict[str, object]:
+    active = units.without(table, exclude) if exclude else table  # DALTON-HOOK(browser-kill-switch)
     state = read_state(root)
     return {
         "revision": state["revision"],
         "version": state["version"],
-        "target": table.version,
+        "target": active.version,
         "converging": converging(root),
         "units": state["units"],
     }
@@ -312,7 +324,29 @@ class _File(_Kind):
         os.chmod(path, units.mode(self.unit))
 
 
-_KINDS = {"binary": _Binary, "link": _Link, "file": _File}
+class _TarBinary(_Kind):
+    """DALTON-HOOK(sandbox-gridcraft): download a .tar.gz release, verify the whole
+    archive's SHA-256, and extract one regular-file member into the version folder."""
+
+    def _holds(self, path: str) -> bool:
+        return False
+
+    def write(self, path: str) -> None:
+        archive = path + ".archive.tmp"
+        try:
+            _fetch(self.unit, archive)
+            _extract_tar_member(archive, self.unit["member"], path)
+        finally:
+            _remove(archive)
+        os.chmod(path, units.mode(self.unit))
+
+
+_KINDS = {
+    "binary": _Binary,
+    "tar_binary": _TarBinary,  # DALTON-HOOK(sandbox-gridcraft)
+    "link": _Link,
+    "file": _File,
+}
 
 
 class _Slot:
@@ -513,6 +547,52 @@ def _fetch(unit: Unit, path: str) -> None:
         raise Failed("size", f"{url} is {size} bytes, not {pinned}")
     if digest.hexdigest() != release["sha256"]:
         raise Failed("digest", f"{url} is not the release the table pins")
+
+
+def _extract_tar_member(archive_path: str, member: str, dest_path: str) -> None:
+    """DALTON-HOOK(sandbox-gridcraft): extract one regular file *member* from a gzip tarball."""
+    try:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            exact = None
+            prefixed = []
+            for info in tf.getmembers():
+                raw = info.name
+                while raw.startswith("./"):
+                    raw = raw[2:]
+                if not raw or raw.startswith("/") or "\0" in raw:
+                    continue
+                norm = posixpath.normpath(raw)
+                if norm in (".", "..") or norm.startswith("../"):
+                    continue
+                if norm == member:
+                    exact = info
+                    break
+                parts = norm.split("/", 1)
+                if len(parts) == 2 and parts[1] == member:
+                    prefixed.append(info)
+            chosen = exact if exact is not None else (prefixed[0] if len(prefixed) == 1 else None)
+            if chosen is None:
+                raise Failed("archive", f"{member!r} not found in archive")
+            if not chosen.isreg():
+                raise Failed("archive", f"{member!r} is not a regular file")
+            src = tf.extractfile(chosen)
+            if src is None:
+                raise Failed("archive", f"cannot read {member!r} from archive")
+            written = 0
+            with src, open(dest_path, "wb") as out:
+                while True:
+                    chunk = src.read(_CHUNK)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > _MAX_UNSIZED:
+                        raise Failed("size", f"{member!r} exceeds {_MAX_UNSIZED} bytes")
+                    out.write(chunk)
+                _sync(out)
+    except Failed:
+        raise
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise Failed("archive", f"{archive_path}: {exc}") from exc
 
 
 def swap_link(value: str, path: str) -> None:

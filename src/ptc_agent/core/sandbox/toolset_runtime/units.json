@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 1,
+  "revision": 2,
   "units": [
     {
       "name": "chrome-policy",
@@ -94,6 +94,27 @@
       "mode": "0755",
       "expose": [
         "/usr/local/lib/agent-browser/agent-browser"
+      ]
+    },
+    {
+      "name": "gridcraft-cli",
+      "version": "0.20.0",
+      "kind": "tar_binary",
+      "platforms": {
+        "linux-x64": {
+          "url": "https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.tar.gz",
+          "sha256": "c990bb81168d50382ac5194b09cb93db4cd37a21ccd517c190f5557f57233165"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-aarch64.tar.gz",
+          "sha256": "34afda8d11522185d13c54e2ca9d6d7d28d54be5c1e1894ab90fd928c36bcf53"
+        }
+      },
+      "member": "bin/gridcraft-cli",
+      "file": "gridcraft-cli",
+      "mode": "0755",
+      "expose": [
+        "/usr/local/bin/gridcraft-cli"
       ]
     }
   ]

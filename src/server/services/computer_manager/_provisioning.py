@@ -369,10 +369,11 @@ class ProvisioningMixin:
         so, both in the background so no tool call waits on a download, and
         the machine takes its owner's browser settings. Only the first acquire
         on a sandbox writes those, or one whose row says they changed."""
-        # DALTON-HOOK(browser-kill-switch): skip toolset converge, browser setup and settings sync when features.browser is off.
+        toolset.converge_soon(sandbox, binding.computer_id, binding.toolset_version)
+        # DALTON-HOOK(browser-kill-switch): skip browser setup and settings sync when features.browser is off
+        # (non-browser toolset units still converge above, with browser units filtered out).
         if not is_feature_enabled_system("browser"):
             return
-        toolset.converge_soon(sandbox, binding.computer_id, binding.toolset_version)
         browser_view.install_soon(sandbox)
         await browser_settings.keep(sandbox, binding.browser)
 
@@ -382,8 +383,10 @@ class ProvisioningMixin:
         """Hand a sandbox just bound the settings its row holds now. One saved
         while it was building found no machine running it and was left for the
         acquire, whose binding was read before the save."""
-        # DALTON-HOOK(browser-kill-switch): skip browser settings read/sync when features.browser is off.
+        # DALTON-HOOK(browser-kill-switch): skip browser settings read/sync when features.browser is off,
+        # while still allowing post-bind toolset converge to stamp the newly bound sandbox.
         if not is_feature_enabled_system("browser"):
+            toolset.converge_soon(sandbox, binding.computer_id, None)
             return
         try:
             computer = await get_computer(binding.computer_id)

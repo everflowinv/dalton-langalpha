@@ -756,14 +756,24 @@ def clone_period_column_style(
             dc.protection = copy.copy(sc.protection)
             dc.number_format = sc.number_format
 
-    if copy_width and src_ltr in ws.column_dimensions:
-        sdim = ws.column_dimensions[src_ltr]
-        ddim = ws.column_dimensions[dst_ltr]
-        if sdim.width is not None:
+    if copy_width:
+        sdim = ws.column_dimensions.get(src_ltr)
+        if sdim is None or sdim.width is None:
+            for cd in ws.column_dimensions.values():
+                if (
+                    cd.min is not None
+                    and cd.max is not None
+                    and cd.min <= src_idx <= cd.max
+                    and cd.width is not None
+                ):
+                    sdim = cd
+                    break
+        if sdim is not None and sdim.width is not None:
+            ddim = ws.column_dimensions[dst_ltr]
             ddim.width = sdim.width
-        if copy_outline:
-            ddim.outlineLevel = sdim.outlineLevel
-            ddim.hidden = sdim.hidden
+            if copy_outline:
+                ddim.outlineLevel = sdim.outlineLevel
+                ddim.hidden = sdim.hidden
 
 
 # ---------------------------------------------------------------------------
