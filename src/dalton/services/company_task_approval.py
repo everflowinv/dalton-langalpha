@@ -40,6 +40,7 @@ from src.dalton.watchlist.task_owner import (
 from src.server.database.home_workspace import get_home_workspace_id, is_reserved_row
 from src.server.services.automation_scheduler import AutomationScheduler
 from src.server.services.automations import lifecycle
+from src.server.services.computer_errors import NeedsComputer
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,17 @@ COMPANY_TASK_TOOL_NAME = "dalton_company_tasks"
 COMPANY_TASK_WRITE_ACTION_TYPE = "dalton_company_task_write"
 COMPANY_TASK_WRITE_ACTIONS: frozenset[str] = frozenset(
     {"create", "update", "pause", "resume", "delete"}
+)
+
+OSS_UNSUPPORTED_MESSAGE = "无密码 OSS 模式不支持通过研究总监创建或修改公司公共任务。"
+AUTOMATION_TURN_READ_ONLY_MESSAGE = (
+    "无人值守自动任务回合仅支持只读查看公司公共任务，如需修改请由管理员在交互对话中发起。"
+)
+ADMIN_ONLY_MESSAGE = "仅管理员可创建或修改公司公共任务。"
+FORBIDDEN_MESSAGE = "仅内部成员与管理员可访问公司公共任务。"
+NEEDS_COMPUTER_MESSAGE = (
+    "当前部署未配置可自动创建容器的沙箱提供方，无法自动新建公司专属工作区；"
+    "请显式传入已有的公司属主工作区 workspace_id，或在部署中启用容器沙箱提供方。"
 )
 
 _ACTION_TITLES: dict[str, str] = {
@@ -342,17 +354,79 @@ async def _load_explicit_company_workspace(workspace_id: str) -> dict[str, Any] 
     return dict(ws_row)
 
 
+def _status_code_to_error(status_code: int) -> str:
+    if status_code == 404:
+        return "not_found"
+    if status_code == 403:
+        return "forbidden"
+    if status_code == 409:
+        return "conflict"
+    if status_code in (400, 422):
+        return "invalid_request"
+    if status_code == 503:
+        return "service_unavailable"
+    return "request_failed"
+
+
+def extract_http_error(exc: HTTPException) -> tuple[str, str]:
+    """Extract ``(error_code, message)`` from a FastAPI ``HTTPException``."""
+    detail = exc.detail
+    if isinstance(detail, Mapping):
+        code = str(detail.get("code") or "").strip() or _status_code_to_error(
+            exc.status_code
+        )
+        msg = (
+            str(detail.get("message") or detail.get("detail") or "").strip()
+            or f"HTTP {exc.status_code}"
+        )
+        return code, msg
+    code = _status_code_to_error(exc.status_code)
+    msg = str(detail or "").strip() or f"HTTP {exc.status_code}"
+    return code, msg
+
+
+def _refusal_snapshot(
+    tool_call_id: str,
+    code: str,
+    message: str,
+    *,
+    action: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "action_type": COMPANY_TASK_WRITE_ACTION_TYPE,
+        "tool_call_id": tool_call_id,
+        "action": action,
+        "requires_confirmation": False,
+        "no_op": False,
+        "precheck_error_code": code,
+        "precheck_error": message,
+        "confirm_token": None,
+        "frozen_plan": None,
+        "card_payload": None,
+    }
+
+
 async def _build_create_snapshot(
     caller_user_id: str,
     tool_call_id: str,
     args: Mapping[str, Any],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     clean_name = str(args.get("name") or "").strip()
     if not clean_name or len(clean_name) > 255:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            "create 需要提供 1–255 字符的任务名称 name。",
+            action="create",
+        )
     clean_instruction = str(args.get("instruction") or "").strip()
     if not clean_instruction:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            "create 需要提供非空执行指令 instruction。",
+            action="create",
+        )
     raw_desc = args.get("description")
     clean_description = (
         str(raw_desc).strip() if isinstance(raw_desc, str) else None
@@ -360,7 +434,12 @@ async def _build_create_snapshot(
 
     clean_trigger = str(args.get("trigger_type") or "cron").strip().lower()
     if clean_trigger not in writes._VALID_CREATE_TRIGGER_TYPES:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            f"不支持的 trigger_type={args.get('trigger_type')!r}，请使用 'cron' 或 'once'。",
+            action="create",
+        )
 
     default_tz = (
         str(getattr(get_dalton_settings().autonomy, "timezone", "") or "").strip()
@@ -374,12 +453,29 @@ async def _build_create_snapshot(
     raw_next_run = args.get("next_run_at")
     if clean_trigger == "cron":
         if raw_next_run is not None:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "cron 触发类型不使用 next_run_at。",
+                action="create",
+            )
         clean_cron = writes._validate_cron_expression(raw_cron)
         AutomationScheduler.calculate_first_run(clean_cron, tz)
     else:
-        if raw_cron is not None or raw_next_run is None:
-            return None
+        if raw_cron is not None:
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "once 触发类型不使用 cron_expression。",
+                action="create",
+            )
+        if raw_next_run is None:
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "once 触发类型需要提供 next_run_at。",
+                action="create",
+            )
         resolved_utc = writes._parse_once_run_at(raw_next_run, tz, require_future=True)
         frozen_once_iso = resolved_utc.astimezone(ZoneInfo(tz)).isoformat()
 
@@ -410,7 +506,12 @@ async def _build_create_snapshot(
     elif isinstance(raw_notify_enabled, bool):
         clean_notify_enabled = raw_notify_enabled
     else:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            "notify_enabled 须为布尔值。",
+            action="create",
+        )
 
     clean_routes = writes.normalize_company_notify_routes(args.get("notify_routes"))
 
@@ -421,7 +522,12 @@ async def _build_create_snapshot(
     if clean_watchlist_owner is not None:
         resolution = await validate_watchlist_owner_candidate(clean_watchlist_owner)
         if not resolution.is_valid:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                f"watchlist_owner_user_id 须为在职内部成员或管理员（{resolution.reason or resolution.status}）。",
+                action="create",
+            )
 
     raw_workspace_id = args.get("workspace_id")
     explicit_ws_id: str | None = None
@@ -430,7 +536,12 @@ async def _build_create_snapshot(
     if raw_workspace_id is not None and str(raw_workspace_id).strip():
         ws_row = await _load_explicit_company_workspace(str(raw_workspace_id))
         if ws_row is None:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "workspace_id 须为已存在的公司属主独立工作区 UUID（不可为共享 Home）。",
+                action="create",
+            )
         explicit_ws_id = str(ws_row["workspace_id"])
         explicit_ws_name = str(ws_row.get("name") or explicit_ws_id)
     else:
@@ -523,11 +634,16 @@ async def _build_update_snapshot(
     caller_user_id: str,
     tool_call_id: str,
     args: Mapping[str, Any],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     clean_id = writes._parse_company_agent_uuid(args.get("automation_id"))
     current = await company_data_db.get_company_agent_detail(clean_id)
     if current is None:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "not_found",
+            f"未找到公司公共任务 {clean_id}。",
+            action="update",
+        )
     writes.assert_locked_company_agent(current)
 
     stored_name = str(current.get("name") or clean_id)
@@ -552,7 +668,12 @@ async def _build_update_snapshot(
     if args.get("trigger_type") is not None:
         req_trigger = str(args.get("trigger_type")).strip().lower()
         if req_trigger != stored_trigger:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                f"已有任务的 trigger_type（{stored_trigger}）创建后保持不变，如需更换触发方式请新建任务。",
+                action="update",
+            )
 
     provided_any_field = False
     frozen_updates: dict[str, Any] = {}
@@ -562,7 +683,12 @@ async def _build_update_snapshot(
         provided_any_field = True
         new_name = str(args.get("name") or "").strip()
         if not new_name or len(new_name) > 255:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "name 须为 1–255 字符。",
+                action="update",
+            )
         if new_name != stored_name:
             frozen_updates["name"] = new_name
             diff_rows[_UPDATE_FIELD_LABELS["name"]] = f"{stored_name} → {new_name}"
@@ -571,7 +697,12 @@ async def _build_update_snapshot(
         provided_any_field = True
         raw_desc = args.get("description")
         if not isinstance(raw_desc, str):
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "description 须为字符串。",
+                action="update",
+            )
         new_desc = raw_desc.strip() or None
         old_desc = (
             str(current.get("description")).strip()
@@ -588,7 +719,12 @@ async def _build_update_snapshot(
         provided_any_field = True
         new_inst = str(args.get("instruction") or "").strip()
         if not new_inst:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "instruction 须为非空字符串。",
+                action="update",
+            )
         old_inst = str(current.get("instruction") or "").strip()
         if new_inst != old_inst:
             frozen_updates["instruction"] = new_inst
@@ -599,7 +735,12 @@ async def _build_update_snapshot(
         provided_any_field = True
         raw_tz = str(args.get("timezone") or "").strip()
         if not raw_tz:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "timezone 须为非空 IANA 时区名。",
+                action="update",
+            )
         new_tz = writes._parse_and_validate_timezone(raw_tz, default_tz=raw_tz)
         eff_tz = new_tz
         if new_tz != stored_tz:
@@ -612,7 +753,12 @@ async def _build_update_snapshot(
         provided_any_field = True
     if stored_trigger == "cron":
         if once_provided:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "cron 触发类型不使用 next_run_at。",
+                action="update",
+            )
         if cron_provided:
             new_cron = writes._validate_cron_expression(args.get("cron_expression"))
             AutomationScheduler.calculate_first_run(new_cron, eff_tz)
@@ -625,7 +771,12 @@ async def _build_update_snapshot(
             AutomationScheduler.calculate_first_run(stored_cron, eff_tz)
     elif stored_trigger == "once":
         if cron_provided:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "once 触发类型不使用 cron_expression。",
+                action="update",
+            )
         if once_provided:
             resolved_once_utc = writes._parse_once_run_at(
                 args.get("next_run_at"), eff_tz, require_future=True
@@ -645,7 +796,12 @@ async def _build_update_snapshot(
                 )
     else:
         if cron_provided or once_provided:
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                f"当前触发类型 '{stored_trigger}' 不支持修改调度时间字段。",
+                action="update",
+            )
 
     model_provided = args.get("llm_model") is not None
     effort_provided = args.get("reasoning_effort") is not None
@@ -663,7 +819,7 @@ async def _build_update_snapshot(
     )
     model_changed = model_provided and (new_model != stored_model)
     classified: tuple[str, dict[str, Any]] | None = None
-    if model_provided and new_model is not None:
+    if model_changed and new_model is not None:
         classified = await _preflight_validate_company_model(new_model)
     if model_changed:
         frozen_updates["llm_model"] = new_model
@@ -684,8 +840,12 @@ async def _build_update_snapshot(
                 model_changed=model_changed,
             )
         )
-        if should_write_effort and normalized_effort != stored_effort:
+        # Always freeze the effective reasoning_effort when the model actually changes
+        # (even if unchanged) so a concurrent catalog edit cannot silently alter effort
+        # after approval without re-confirmation.
+        if model_changed or (should_write_effort and normalized_effort != stored_effort):
             frozen_updates["reasoning_effort"] = normalized_effort
+        if should_write_effort and normalized_effort != stored_effort:
             old_effort_label = stored_effort or "默认"
             new_effort_label = (
                 normalized_effort if normalized_effort is not None else "清空"
@@ -698,7 +858,12 @@ async def _build_update_snapshot(
         provided_any_field = True
         raw_ne = args.get("notify_enabled")
         if not isinstance(raw_ne, bool):
-            return None
+            return _refusal_snapshot(
+                tool_call_id,
+                "invalid_request",
+                "notify_enabled 须为布尔值。",
+                action="update",
+            )
         if raw_ne != stored_notify_enabled:
             frozen_updates["notify_enabled"] = raw_ne
             diff_rows[_UPDATE_FIELD_LABELS["notify_enabled"]] = (
@@ -720,7 +885,12 @@ async def _build_update_snapshot(
         if new_owner is not None:
             resolution = await validate_watchlist_owner_candidate(new_owner)
             if not resolution.is_valid:
-                return None
+                return _refusal_snapshot(
+                    tool_call_id,
+                    "invalid_request",
+                    f"watchlist_owner_user_id 须为在职内部成员或管理员（{resolution.reason or resolution.status}）。",
+                    action="update",
+                )
         if new_owner != stored_watchlist_owner:
             frozen_updates["watchlist_owner_user_id"] = new_owner
             diff_rows[_UPDATE_FIELD_LABELS["watchlist_owner_user_id"]] = (
@@ -728,7 +898,12 @@ async def _build_update_snapshot(
             )
 
     if not provided_any_field:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            "update 至少需要提供一个待修改字段。",
+            action="update",
+        )
 
     if not frozen_updates or not diff_rows:
         return {
@@ -791,11 +966,16 @@ async def _build_state_change_snapshot(
     caller_user_id: str,
     tool_call_id: str,
     args: Mapping[str, Any],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     clean_id = writes._parse_company_agent_uuid(args.get("automation_id"))
     current = await company_data_db.get_company_agent_detail(clean_id)
     if current is None:
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "not_found",
+            f"未找到公司公共任务 {clean_id}。",
+            action=action,
+        )
     writes.assert_locked_company_agent(current)
 
     if action == "pause":
@@ -853,12 +1033,12 @@ async def build_company_task_confirmation_snapshot(
 ) -> dict[str, Any] | None:
     """Preflight and freeze a confirmation snapshot for ``dalton_company_tasks`` writes.
 
-    Returns ``None`` (suppressing confirmation card creation so the tool returns a
-    structured error ``ToolMessage``) when:
-    - auth mode is passwordless ``oss``;
-    - the current turn is an unattended automation turn;
-    - the caller is not an ``admin``;
-    - parameters or target state fail validation.
+    Returns ``None`` only for malformed/non-write calls without a valid ``tool_call_id``.
+    For all recognized write calls that fail preflight (passwordless ``oss`` mode,
+    unattended automation turn, non-admin caller, or invalid parameters/state), returns
+    a structured refusal snapshot (``requires_confirmation=False``,
+    ``precheck_error_code``, ``precheck_error``) so the tool replies directly without
+    running a second preflight pass.
     """
     from src.dalton.access_tiers import get_user_tier
 
@@ -871,16 +1051,23 @@ async def build_company_task_confirmation_snapshot(
     tool_call_id = str(call.get("id") or "").strip()
     if not tool_call_id:
         return None
-    caller_uid = str(user_id or "").strip()
-    if not caller_uid or is_company_system_user(caller_uid):
-        return None
 
     if get_dalton_auth_mode() == "oss":
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "oss_auth_mode_unsupported",
+            OSS_UNSUPPORTED_MESSAGE,
+            action=action,
+        )
 
-    run_cfg = _current_langgraph_config(config)
-    if is_unattended_automation_turn(run_cfg):
-        return None
+    caller_uid = str(user_id or "").strip()
+    if not caller_uid or is_company_system_user(caller_uid):
+        return _refusal_snapshot(
+            tool_call_id,
+            "forbidden",
+            FORBIDDEN_MESSAGE,
+            action=action,
+        )
 
     try:
         tier = await get_user_tier(caller_uid)
@@ -889,9 +1076,36 @@ async def build_company_task_confirmation_snapshot(
             "company_task_snapshot_tier_lookup_failed exc_type=%s",
             type(exc).__name__,
         )
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "forbidden",
+            FORBIDDEN_MESSAGE,
+            action=action,
+        )
+    if tier not in ("admin", "internal"):
+        return _refusal_snapshot(
+            tool_call_id,
+            "forbidden",
+            FORBIDDEN_MESSAGE,
+            action=action,
+        )
+
+    run_cfg = _current_langgraph_config(config)
+    if is_unattended_automation_turn(run_cfg):
+        return _refusal_snapshot(
+            tool_call_id,
+            "automation_turn_read_only",
+            AUTOMATION_TURN_READ_ONLY_MESSAGE,
+            action=action,
+        )
+
     if tier != "admin":
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "forbidden_admin_only",
+            ADMIN_ONLY_MESSAGE,
+            action=action,
+        )
 
     try:
         if action == "create":
@@ -899,15 +1113,35 @@ async def build_company_task_confirmation_snapshot(
         if action == "update":
             return await _build_update_snapshot(caller_uid, tool_call_id, args)
         return await _build_state_change_snapshot(action, caller_uid, tool_call_id, args)
-    except (HTTPException, lifecycle.AutomationRefusal, ValueError):
-        return None
+    except NeedsComputer:
+        return _refusal_snapshot(
+            tool_call_id,
+            "needs_computer",
+            NEEDS_COMPUTER_MESSAGE,
+            action=action,
+        )
+    except HTTPException as exc:
+        code, msg = extract_http_error(exc)
+        return _refusal_snapshot(tool_call_id, code, msg, action=action)
+    except (lifecycle.AutomationRefusal, ValueError) as exc:
+        return _refusal_snapshot(
+            tool_call_id,
+            "invalid_request",
+            str(exc),
+            action=action,
+        )
     except Exception as exc:
         logger.warning(
             "company_task_snapshot_precheck_failed action=%s exc_type=%s",
             action,
             type(exc).__name__,
         )
-        return None
+        return _refusal_snapshot(
+            tool_call_id,
+            "precheck_failed",
+            f"公司公共任务预检失败：{type(exc).__name__}",
+            action=action,
+        )
 
 
 def verify_company_task_interrupt_resume(

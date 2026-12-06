@@ -501,7 +501,7 @@ async def test_build_update_snapshot_returns_structured_already_at_target_state_
     assert noop["config_version"] == 3
     assert "已是目标状态" in noop["message"]
 
-    # Empty update (no mutable field supplied) still fails precheck with None
+    # Empty update (no mutable field supplied) returns a structured precheck refusal
     empty_res = await build_company_task_confirmation_snapshot(
         ADMIN_ID,
         {
@@ -514,7 +514,53 @@ async def test_build_update_snapshot_returns_structured_already_at_target_state_
         },
         config={"configurable": {}},
     )
-    assert empty_res is None
+    assert empty_res is not None
+    assert empty_res["requires_confirmation"] is False
+    assert empty_res["precheck_error_code"] == "invalid_request"
+    assert empty_res["precheck_error"]
+    assert empty_res["confirm_token"] is None
+    assert empty_res["frozen_plan"] is None
+    assert empty_res["card_payload"] is None
+
+
+@pytest.mark.asyncio
+async def test_build_update_snapshot_freezes_unchanged_reasoning_effort_when_model_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex r2 #1: model-touching update must freeze final reasoning_effort in frozen_plan
+    even when it equals stored_effort so catalog drift cannot silently clamp on commit."""
+    row = _company_row(llm_model="team-model-a", reasoning_effort="high")
+    _setup_preflight_mocks(monkeypatch, detail_row=row)
+    monkeypatch.setattr(
+        approval.lifecycle,
+        "_reconcile_reasoning_effort",
+        AsyncMock(return_value=(False, "high")),
+    )
+
+    snap = await build_company_task_confirmation_snapshot(
+        ADMIN_ID,
+        {
+            "id": TOOL_CALL_ID,
+            "name": "dalton_company_tasks",
+            "args": {
+                "action": "update",
+                "automation_id": AUTOMATION_ID,
+                "llm_model": "team-model-b",
+            },
+        },
+        config={"configurable": {}},
+    )
+    assert snap is not None
+    assert snap["requires_confirmation"] is True
+    assert snap["frozen_plan"]["updates"] == {
+        "llm_model": "team-model-b",
+        "reasoning_effort": "high",
+    }
+    assert snap["card_payload"]["args"] == {
+        "任务名称": "每日美股早报",
+        "基准版本": "v3",
+        "模型": "team-model-a → team-model-b",
+    }
 
 
 @pytest.mark.asyncio
@@ -568,11 +614,15 @@ async def test_build_snapshot_refuses_oss_unattended_non_admin_and_capability_ga
         },
     }
 
-    # Passwordless OSS mode -> None
+    # Passwordless OSS mode -> structured refusal snapshot
     _setup_preflight_mocks(monkeypatch, auth_mode="oss", tier="admin")
-    assert await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config={}) is None
+    oss_res = await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config={})
+    assert oss_res is not None
+    assert oss_res["requires_confirmation"] is False
+    assert oss_res["precheck_error_code"] == "oss_auth_mode_unsupported"
+    assert oss_res["confirm_token"] is None
 
-    # Unattended automation turns -> None (all 4 markers)
+    # Unattended automation turns -> structured refusal snapshot (all 4 markers)
     _setup_preflight_mocks(monkeypatch, auth_mode="local", tier="admin")
     for cfg in (
         {"configurable": {"automation_execution_id": "exec-99"}},
@@ -580,18 +630,27 @@ async def test_build_snapshot_refuses_oss_unattended_non_admin_and_capability_ga
         {"configurable": {"platform": "automation"}},
         {"configurable": {"surface": {"platform": "automation"}}},
     ):
-        assert await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config=cfg) is None
+        auto_res = await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config=cfg)
+        assert auto_res is not None
+        assert auto_res["requires_confirmation"] is False
+        assert auto_res["precheck_error_code"] == "automation_turn_read_only"
 
-    # Non-admin callers -> None
-    for tier in ("internal", "external"):
+    # Non-admin callers -> structured refusal snapshot with tier-specific code
+    for tier, expected_code in (("internal", "forbidden_admin_only"), ("external", "forbidden")):
         _setup_preflight_mocks(monkeypatch, auth_mode="local", tier=tier)
-        assert await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config={}) is None
+        tier_res = await build_company_task_confirmation_snapshot(ADMIN_ID, base_call, config={})
+        assert tier_res is not None
+        assert tier_res["requires_confirmation"] is False
+        assert tier_res["precheck_error_code"] == expected_code
 
-    # Non-empty notify_routes when CHANNEL_GATEWAY capability is disabled -> None
+    # Non-empty notify_routes when CHANNEL_GATEWAY capability is disabled -> structured refusal
     _setup_preflight_mocks(monkeypatch, auth_mode="local", tier="admin", channel_gateway_cap=False)
     call_with_route = copy.deepcopy(base_call)
     call_with_route["args"]["notify_routes"] = ["feishu:chat:oc_group_1"]
-    assert await build_company_task_confirmation_snapshot(ADMIN_ID, call_with_route, config={}) is None
+    cap_res = await build_company_task_confirmation_snapshot(ADMIN_ID, call_with_route, config={})
+    assert cap_res is not None
+    assert cap_res["requires_confirmation"] is False
+    assert cap_res["precheck_error_code"] == "channel_gateway_unavailable"
 
 
 # ---------------------------------------------------------------------------

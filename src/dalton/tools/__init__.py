@@ -304,6 +304,17 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         swallow_errors=False,
     ),
     DaltonToolRegistration(
+        id="company_task_tools_cos",
+        module="src.dalton.tools.company_task_tools",
+        builder_name="create_company_task_tools",
+        tool_names=("dalton_company_tasks",),
+        roles=_COS_ONLY,
+        min_tier="non_external",
+        capability=CORE_CAPABILITY,
+        description="核心：公司公共 Agent 定时任务查看与管理员确认后管理",
+        setting_gate="autonomy",
+    ),
+    DaltonToolRegistration(
         id="conversation_tools_cos",
         module="src.dalton.tools.conversation_tools",
         builder_name="create_conversation_tools",
