@@ -402,13 +402,17 @@ def _violated_index(error: Exception) -> str | None:
     return getattr(getattr(error, "diag", None), "constraint_name", None)
 
 
-async def find_workspace_by_name_key(user_id: str, key: str) -> Optional[Dict[str, Any]]:
-    """The live workspace holding a name, read on a fresh connection.
+# DALTON-HOOK(company-tasks-cos): allow reusing caller conn after savepoint rollback
+async def find_workspace_by_name_key(
+    user_id: str, key: str, *, conn=None
+) -> Optional[Dict[str, Any]]:
+    """The live workspace holding a name, read on ``conn`` or a fresh connection.
 
-    Callers reach this after a UniqueViolation, when their own transaction is
-    already aborted.
+    Callers outside a savepoint pass ``conn=None`` because their own
+    transaction is aborted; callers whose savepoint already rolled back pass
+    their connection so a single-connection pool never deadlocks.
     """
-    async with _ws_cursor() as cur:
+    async with _ws_cursor(conn) as cur:
         await cur.execute(
             f"""
             SELECT workspace_id, name FROM workspaces
@@ -437,8 +441,14 @@ async def free_workspace_name(user_id: str, name: str) -> str:
     return name
 
 
-async def _name_taken(user_id: str, name: str) -> WorkspaceNameTaken:
-    holder = await find_workspace_by_name_key(user_id, workspace_name_key(name))
+# DALTON-HOOK(company-tasks-cos): forward optional conn to avoid borrowing a second pool conn
+async def _name_taken(user_id: str, name: str, *, conn=None) -> WorkspaceNameTaken:
+    key = workspace_name_key(name)
+    holder = (
+        await find_workspace_by_name_key(user_id, key, conn=conn)
+        if conn is not None
+        else await find_workspace_by_name_key(user_id, key)
+    )
     if holder is None:
         return WorkspaceNameTaken(name)
     return WorkspaceNameTaken(holder["name"], str(holder["workspace_id"]))
@@ -1081,7 +1091,8 @@ async def create_workspace_on_computer(
                 raise WorkspaceDirNameTaken(workspace_id, computer_id, dir_name)
     except UniqueViolation as e:
         if _violated_index(e) == _USER_NAME_INDEX:
-            raise await _name_taken(user_id, name) from e
+            # DALTON-HOOK(company-tasks-cos): folder_allocation rolled back its savepoint, so reuse caller conn
+            raise await _name_taken(user_id, name, conn=conn) from e
         raise
 
     if row is None:

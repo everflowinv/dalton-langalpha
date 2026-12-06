@@ -1123,3 +1123,208 @@ async def prepare_update_history_columns(
         },
         False,
     )
+
+
+async def insert_company_agent_automation_in_tx(
+    conn: Any,
+    *,
+    automation_id: str,
+    actor_user_id: str,
+    name: str,
+    trigger_type: str,
+    instruction: str,
+    workspace_id: str,
+    description: str | None = None,
+    cron_expression: str | None = None,
+    timezone: str = "Asia/Shanghai",
+    next_run_at: datetime | None = None,
+    llm_model: str | None = None,
+    reasoning_effort: str | None = None,
+    notify_enabled: bool = True,
+    notify_routes: list[str] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    thread_strategy: str = "new",
+    max_failures: int = 3,
+    status: str = "active",
+    file_name: str | None = None,
+) -> dict[str, Any]:
+    """Insert a company-owned agent automation inside an already-open write transaction.
+
+    Enforces ``scope='company'``, ``user_id=COMPANY_SYSTEM_USER_ID``, and
+    ``notify_storage_mode='task_row'``, builds initial ``v1`` ``audit_history``
+    attributed to ``actor_user_id``, replays idempotently when ``automation_id``
+    already exists for the same company owner and actor, and retries generated
+    ``file_name`` collisions via savepoints up to ``_FILE_NAME_ATTEMPTS``.
+    """
+    from psycopg.errors import UniqueViolation
+    from psycopg.types.json import Json
+
+    from src.dalton.company_identity import is_company_system_user
+    from src.server.database.automation import (
+        AUTOMATION_COLUMNS,
+        _FILE_NAME_ATTEMPTS,
+        _free_file_name,
+    )
+
+    clean_id = _valid_uuid(automation_id)
+    if clean_id is None:
+        raise ValueError(f"Invalid automation_id: {automation_id!r}")
+    clean_ws_id = _valid_uuid(workspace_id)
+    if clean_ws_id is None:
+        raise ValueError(f"Invalid workspace_id: {workspace_id!r}")
+    clean_actor = normalize_scope_text(actor_user_id)
+    if not clean_actor or is_company_system_user(clean_actor):
+        raise ValueError("actor_user_id must be a real human admin user")
+
+    async def _find_existing_by_id() -> dict[str, Any] | None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {AUTOMATION_COLUMNS}
+                FROM automations
+                WHERE automation_id = %s::uuid
+                """,
+                (clean_id,),
+            )
+            found = await cur.fetchone()
+            return dict(found) if found else None
+
+    def _is_idempotent_replay(row: Mapping[str, Any]) -> bool:
+        return (
+            str(row.get("scope") or "").strip() == "company"
+            and str(row.get("user_id") or "").strip() == COMPANY_SYSTEM_USER_ID
+            and normalize_scope_text(row.get("created_by")) == clean_actor
+        )
+
+    existing = await _find_existing_by_id()
+    if existing is not None:
+        if _is_idempotent_replay(existing):
+            return existing
+        raise ValueError(
+            f"Automation {clean_id} already exists with a different owner or creator"
+        )
+
+    eff_status = str(status or "active").strip() or "active"
+    effective_routes = list(notify_routes or [])
+    effective_enabled = bool(notify_enabled)
+    effective_metadata: dict[str, Any] = (
+        dict(metadata) if isinstance(metadata, Mapping) else {}
+    )
+    if trigger_type == "once" and next_run_at is not None:
+        once_iso = _to_iso_str(next_run_at)
+        if once_iso is not None:
+            effective_metadata["once_schedule_at"] = once_iso
+
+    now_iso = datetime.now(UTC).isoformat()
+    hist_cols = await build_create_history_columns(
+        {
+            "automation_id": clean_id,
+            "user_id": COMPANY_SYSTEM_USER_ID,
+            "name": name,
+            "description": description,
+            "status": eff_status,
+            "trigger_type": trigger_type,
+            "cron_expression": cron_expression,
+            "next_run_at": next_run_at,
+            "trigger_config": {},
+            "timezone": timezone,
+            "instruction": instruction,
+            "workspace_id": clean_ws_id,
+            "llm_model": llm_model,
+            "reasoning_effort": reasoning_effort,
+            "additional_context": None,
+            "thread_strategy": thread_strategy,
+            "conversation_thread_id": None,
+            "max_failures": max_failures,
+            "delivery_config": {},
+            "metadata": effective_metadata,
+            "scope": "company",
+            "notify_storage_mode": "task_row",
+            "notify_enabled": effective_enabled,
+            "notify_routes": effective_routes,
+        },
+        actor_user_id=clean_actor,
+        desired_status="paused" if eff_status == "paused" else "active",
+        pref_row={},
+        changed_at_iso=now_iso,
+        conn=conn,
+    )
+
+    clashes = 0
+    while True:
+        chosen = file_name or await _free_file_name(COMPANY_SYSTEM_USER_ID, name, conn)
+        try:
+            async with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    f"""
+                    INSERT INTO automations (
+                        automation_id, user_id, name, file_name, description,
+                        trigger_type, cron_expression, timezone, trigger_config,
+                        next_run_at,
+                        instruction, workspace_id, llm_model, reasoning_effort, additional_context,
+                        thread_strategy, conversation_thread_id,
+                        status, max_failures, failure_count,
+                        delivery_config, metadata,
+                        scope, notify_enabled, notify_routes, notify_storage_mode,
+                        created_by, updated_by,
+                        config_version, active_version, audit_history,
+                        created_at, updated_at
+                    )
+                    VALUES (
+                        %s::uuid, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s,
+                        %s, %s::uuid, %s, %s, %s,
+                        %s, %s,
+                        %s, %s, 0,
+                        %s, %s,
+                        'company', %s, %s, 'task_row',
+                        %s, %s,
+                        %s, %s, %s,
+                        NOW(), NOW()
+                    )
+                    RETURNING {AUTOMATION_COLUMNS}
+                    """,
+                    (
+                        clean_id,
+                        COMPANY_SYSTEM_USER_ID,
+                        name,
+                        chosen,
+                        description,
+                        trigger_type,
+                        cron_expression,
+                        timezone,
+                        Json({}),
+                        next_run_at,
+                        instruction,
+                        clean_ws_id,
+                        llm_model,
+                        reasoning_effort,
+                        None,
+                        thread_strategy,
+                        None,
+                        eff_status,
+                        max_failures,
+                        Json({}),
+                        Json(effective_metadata),
+                        effective_enabled,
+                        Json(effective_routes),
+                        hist_cols["created_by"],
+                        hist_cols["updated_by"],
+                        hist_cols["config_version"],
+                        hist_cols["active_version"],
+                        Json(hist_cols["audit_history"]),
+                    ),
+                )
+                result = await cur.fetchone()
+        except UniqueViolation:
+            replayed = await _find_existing_by_id()
+            if replayed is not None:
+                if _is_idempotent_replay(replayed):
+                    return replayed
+                raise
+            clashes += 1
+            if file_name is not None or clashes >= _FILE_NAME_ATTEMPTS:
+                raise
+            continue
+        return dict(result)

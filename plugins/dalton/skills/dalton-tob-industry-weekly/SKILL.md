@@ -1,6 +1,6 @@
 ---
 name: dalton-tob-industry-weekly
-description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交纯文本。"
+description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交卡片。"
 ---
 
 # China & Global ToB Tracker
@@ -9,9 +9,9 @@ description: "无人值守的中美 ToB 软件与信息服务周报：按 120 �
 
 接收方在 `metadata.report_profile`，配置名是 `tob-industry-weekly`。技能正文和工具参数都不写接收方。
 
-状态目录是 `state/tob-industry-weekly/`，下面有 `notes.jsonl`、`sessions.json`、`collection-runs/`、`snapshots/`、`a-filings.json`、`a-scan.json`。归档是 `research-outputs/tob-industry-tracker/YYYY-MM-DD.md`。`YYYY-MM-DD` 用当周周五（Asia/Hong_Kong），公式是运行日减去 `(weekday - 4) % 7`。周日跑、文件名用周五。`report_run_id` 是 `tob-industry-weekly-<friday>`。历史状态由主助手预先导入；本轮不导入、不重建历史状态。
+状态目录是 `state/tob-industry-weekly/`，下面有 `notes.jsonl`、`sessions.json`、`collection-runs/`、`snapshots/`、`a-filings.json`、`a-scan.json`。归档是 `research-outputs/tob-industry-tracker/YYYY-MM-DD.md`。`YYYY-MM-DD` 用当周周五（Asia/Hong_Kong），公式是运行日减去 `(weekday - 4) % 7`。香港时间周五 14:00 采集、16:00 成稿，文件名用当周周五。`report_run_id` 是 `tob-industry-weekly-<friday>`。历史状态由主助手预先导入；本轮不导入、不重建历史状态。
 
-两种模式由自动化指令写明。采集只入库，不成稿、不提交、不写快照。成稿提交卡片全文，确认发送后再归档，然后写快照。
+两种模式由自动化指令写明。采集只入库，不成稿、不提交、不写快照。成稿渲染并提交飞书卡片，确认发送后再归档全文，然后写快照。
 
 正文先给判断。报告正文不用这些防御性否定：不代表、并非、而不是、不能、不构成、不应。栏目、证据等级和校验类型名保持原样。
 
@@ -116,7 +116,7 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
   --json self-test --workspace-dir <workspace> --network
 ```
 
-`--network` 只确认脚本不去连公告接口。自检失败就停止。采集失败不提交报告。成稿在正文还没保存时，按第 6 节提交一行失败说明。
+`--network` 只确认脚本不去连公告接口。自检失败就停止。采集失败不提交报告。成稿在卡片还没保存时，按第 6 节提交一行失败说明。
 
 ## 2. 周五与计划
 
@@ -232,19 +232,20 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
 
 香港时间 16:00 截稿。美股周五盘前或盘后发布的业绩进下一期，在全文「信源与数据口径」里写明。
 
-卡片按 `templates/card.md` 写到 `temp/tob-industry-weekly/<friday>-card.md`。全文按 `templates/report.md` 写到 `temp/tob-industry-weekly/<friday>.md`。栏目保留：本周总览、A股/港股业绩、美股软件业绩、信息服务、管理层重点发言、卖方点评与预测修正、下周预告、本期缺口。全文另有池外亮点、观察项、待验证、信源与数据口径、免责声明。
+卡片按 `templates/card.md` 写到 `temp/tob-industry-weekly/<friday>-card.md`。全文按 `templates/report.md` 写到 `temp/tob-industry-weekly/<friday>.md`。卡片第一节固定为「本周要点」（三条以内，带关键数字与方向；无变化写「本周无结构性变化」；淡季无池内公司发业绩时写「本周财报淡季，无池内公司发业绩」，此时只保留「本周要点」「口径说明」与「下周预告（折叠）」）。第二节固定为「口径说明」，写一行窗口与口径（`业绩窗口 MM-DD 至 MM-DD ｜ 信源窗口 MM-DD 至 MM-DD ｜ 事件驱动，覆盖 A/HK/US 120 家`）。主读数（A股/港股业绩、美股软件业绩、信息服务与IT咨询的一句话读数）保持展开；逐家公司五要素明细块及管理层重点发言、卖方点评与预测修正、下周预告、本期缺口在标题末尾加 `（折叠）` 收起。全文另有池外亮点、观察项、待验证、信源与数据口径、免责声明。
 
 ```bash
 python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py \
   --json validate --workspace-dir <workspace> \
-  --file temp/tob-industry-weekly/<friday>-card.md --profile card
+  --file temp/tob-industry-weekly/<friday>.md --profile report
 
 python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py \
-  --json validate --workspace-dir <workspace> \
-  --file temp/tob-industry-weekly/<friday>.md --profile report
+  --json render-card --workspace-dir <workspace> --validate \
+  --file temp/tob-industry-weekly/<friday>-card.md \
+  --output temp/tob-industry-weekly/<friday>-card.json
 ```
 
-`vague_phrase`、`missing_section`、`feishu_latex_risk`、`caliber_label`、`card_too_long` 清零才提交。`number_without_period` 是提醒。卡片上限 10000 字。不用 Markdown 表格，正文不出现 `$`。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
+`vague_phrase`、`missing_section`、`feishu_latex_risk`、`caliber_label`、`card_too_long` 清零才渲染与提交。`number_without_period` 是提醒。卡片上限 10000 字。不用 Markdown 表格，正文不出现 `$`。卡片修订后可直接重跑 `render-card --validate` 重新生成临时 JSON。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
 
 三组口径必须标清：指引和实际分开；营收、ARR、cRPO 不混用；beat/miss 写明对比的是市场共识还是公司指引。卖方修正那行要出现「盈利预测」或「目标价」。公司改指引时写明「指引」并给新旧区间。
 
@@ -258,31 +259,35 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
 
 ## 6. 提交
 
-提交物是卡片。全文只落本地归档。卡片不设外部文档链接，也不设「全文」栏。会影响判断的缺口写进「⚠️ 本期缺口」，最多三条。
+提交物是 `render-card` 输出的 `cards` 列表（已写入 `temp/tob-industry-weekly/<friday>-card.json`；无论单张还是多张，均直接传入 `cards=CARDS`）。全文只落本地归档。会影响判断的缺口写进「⚠️ 本期缺口（折叠）」，最多三条。
 
-校验通过后，在第一行标题之后插入一行 `-# 业绩窗口 MM-DD 至 MM-DD ｜ 信源窗口 MM-DD 至 MM-DD ｜ 事件驱动，120 家`，其余不动，然后把这份卡片放进 `text`。`report_run_id` 用 `tob-industry-weekly-<friday>`。
+校验并渲染通过后提交卡片。`report_run_id` 用 `tob-industry-weekly-<friday>`。
 
 ```python
-automation_report(action="submit", report_run_id=RUN_ID, material="yes", text=CARD_MARKDOWN)
-automation_report(action="status", report_run_id=RUN_ID)
+import json
+
+result = json.loads(automation_report(action="submit", report_run_id=RUN_ID, material="yes", cards=CARDS))
+if result.get("code") not in ("content_conflict", "not_automation_run"):
+    status = automation_report(action="status", report_run_id=RUN_ID)
+# 两种 code 时到此为止：不查 status、不归档、不写快照
 ```
 
-只有返回的 `report_run_id` 一致、`content_kind` 为 `text`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，才归档全文，再写快照。两条命令用同一组确认参数。未确认时两条都不写。
+只有返回的 `report_run_id` 一致、`content_kind` 为 `cards`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，才归档全文，再写快照。两条命令用同一组确认参数。未确认时两条都跳过。
 
 ```bash
 python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py \
   --json archive --workspace-dir <workspace> \
   --file temp/tob-industry-weekly/<friday>.md --as-of <friday> \
-  --content-kind text --delivery-confirmed --status sent
+  --content-kind cards --delivery-confirmed --status sent
 
 python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py \
   --json snapshot --workspace-dir <workspace> --as-of <friday> --write \
-  --content-kind text --delivery-confirmed --status sent
+  --content-kind cards --delivery-confirmed --status sent
 ```
 
-同一 `report_run_id` 已有不同正文时返回 `content_conflict`，不改正文，也不换第二个标识。`not_automation_run` 时停止，不归档。确认发送后，最终回复只写 `NO_REPLY`。
+`submit` 返回 `content_conflict`（同一 `report_run_id` 已有不同卡片）或 `not_automation_run`（非自动化运行）时立即停止，不查 `status`、不归档、不写快照，保留原卡片与原标识。确认发送后，最终回复只写 `NO_REPLY`。
 
-正文还没保存时，省略 `text`，提交一行说明哪一步、什么错：
+卡片还没保存时，省略 `cards`，提交一行说明哪一步、什么错：
 
 ```python
 automation_report(
@@ -293,7 +298,7 @@ automation_report(
 )
 ```
 
-正文已经保存、投递确定失败时，不再提交 `failure_text`。同一 `report_run_id` 换成另一份正文会返回 `content_conflict`。平台对已保存的纯文本，在投递确定失败后向 profile 的 `failure_targets` 发一次告警。未确定的投递，以及权限或路由跳过，不发告警。已经发出的告警不重复发。失败接收方的目标若与正文投递目标相同，就跳过该接收方，不看正文那条是否已经发送成功；其余失败接收方仍各发一次。profile 没有 `failure_targets` 时不发。
+卡片已经保存、投递确定失败时，跳过 `failure_text` 提交（同一 `report_run_id` 换成另一份卡片会返回 `content_conflict`）。失败通知由平台按告警目标发送：报告配置（`report_profile`）显式设置 `failure_targets` 时以它为准（空列表表示静默），省略时读取全局运维告警目标，均未配置时回退到主管理员私信。与卡片投递目标重叠的失败接收方直接跳过，无论卡片是否已经发送成功；其余接收方各发一次。未确定的投递以及权限或路由跳过均不触发告警，已发出的告警只发一次。
 
 ## 已知限制
 

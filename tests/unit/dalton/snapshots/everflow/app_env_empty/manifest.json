@@ -303,7 +303,9 @@
       "hidden": false,
       "in_list_skills": true,
       "in_sandbox": true,
-      "requires": []
+      "requires": [
+        "dalton-bullbear-tracker"
+      ]
     },
     "dalton-company-background": {
       "command": "dalton-company-background",
@@ -452,7 +454,9 @@
       "hidden": false,
       "in_list_skills": true,
       "in_sandbox": true,
-      "requires": []
+      "requires": [
+        "dalton-bullbear-tracker"
+      ]
     },
     "dalton-humanoid-robot-weekly": {
       "command": null,
@@ -707,7 +711,9 @@
       "hidden": false,
       "in_list_skills": true,
       "in_sandbox": true,
-      "requires": []
+      "requires": [
+        "dalton-bullbear-tracker"
+      ]
     },
     "dalton-topic-research": {
       "command": "topic-research",

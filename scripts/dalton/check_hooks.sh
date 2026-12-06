@@ -699,6 +699,9 @@ ALLOWED_HOOKS=(
   # (admit_caller before teams_door_open early return, get_user_id_any_state
   # service-token branch, and subsequent Step 1b/2/4 hooks).
   "member-removal"
+  # Lane 249: admin-only company agent task management via Chief of Staff
+  # (workspace.py same-connection _name_taken reuse after savepoint rollback).
+  "company-tasks-cos"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
