@@ -432,7 +432,7 @@ async def test_item4_admin_callers_follow_access_tiers_in_local_mode(monkeypatch
     )
     health = await openclaw_admin.probe_health("local-admin")
     assert health["is_pm"] is True
-    assert health["pm_user_ids_source"] == "dalton_user_roles"
+    assert "pm_user_ids_source" not in health
 
     # channel_vault_credentials.load_dedicated_feishu_vault_credentials
     from src.dalton.services import channel_vault_credentials

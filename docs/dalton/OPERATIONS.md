@@ -127,7 +127,7 @@ bash scripts/dalton/ops/prod/deploy_main.sh --wait-full-idle
 ## 2. `.env` 与叠加配置文件改动生效规则
 
 - **`.env` 语法**：`.env` 按标准 dotenv 语法书写（支持 `KEY=value`、单/双引号、`${VAR}` 变量引用与 `#` 注释）。
-- **改完 `.env` 必须重建容器**：Docker Compose 只在创建容器时读 `.env`；修改 `INTERNAL_SERVICE_TOKEN`、`DALTON_ALLOWED_EMAILS`、`DALTON_PM_USER_IDS`、`DALTON_ARTIFACT_PUBLISHING_ENABLED`、`GEMINI_API_KEY`、`XAI_API_KEY` 等 `.env` 变量后，执行 `--force-recreate` 使新变量生效：
+- **改完 `.env` 必须重建容器**：Docker Compose 只在创建容器时读 `.env`；修改 `INTERNAL_SERVICE_TOKEN`、`DALTON_ARTIFACT_PUBLISHING_ENABLED`、`GEMINI_API_KEY`、`XAI_API_KEY` 等 `.env` 变量后，执行 `--force-recreate` 使新变量生效（成员档位与团队凭据持有人直接保存在数据库 `dalton_user_roles` / `dalton_credential_holder`，在网页「设置 → 团队管理 → 成员」修改后直接生效）：
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --force-recreate backend

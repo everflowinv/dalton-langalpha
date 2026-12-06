@@ -5,9 +5,8 @@ Responsibilities:
 - Applies real Alembic migrations to upstream `head` and Dalton `d032`;
 - Sets synthetic `BYOK_ENCRYPTION_KEY` and `INTERNAL_SERVICE_TOKEN`;
 - Seeds two independent admin users (`admin_1`, `admin_2`), an internal user (`internal_1`),
-  and an external user (`external_1`) in `users` and `workspaces`, configuring
-  `DALTON_PM_USER_IDS` and `DALTON_ALLOWED_EMAILS` so the real `get_user_tier()` and
-  permission checks run without monkeypatching `get_user_tier`;
+  and an external user (`external_1`) in `users`, `dalton_user_roles`, and `workspaces`, so
+  the real `get_user_tier()` and permission checks run without monkeypatching `get_user_tier`;
 - Launches a real FastAPI server on an ephemeral `127.0.0.1` port mounting `dalton_router`
   (`channels_router`), synthetic SSE turn endpoints that obey `trg_responses_lifecycle_guard`
   (`in_progress` -> `completed`), and test control endpoints;
@@ -34,9 +33,13 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 import uvicorn
 
+from src.dalton import access_tiers as dalton_access_tiers
+from src.dalton import invites as dalton_invites
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app.router import router as dalton_router
+from src.dalton.auth import roles as dalton_roles
 from src.dalton.database import channel_gateway as cg_db
+from src.dalton.database import members as dalton_members
 from src.server.database import pool as db_pool
 from src.server.database import user as user_db
 from src.server.database import workspace as workspace_db
@@ -145,12 +148,6 @@ class WeixinLiveBackendHarness:
             for key, val in {
                 "BYOK_ENCRYPTION_KEY": self.encryption_key,
                 "INTERNAL_SERVICE_TOKEN": self.service_token,
-                "DALTON_PM_USER_IDS": f"{self.admin_1},{self.admin_2}",
-                "DALTON_ALLOWED_EMAILS": (
-                    f"{self.admin_1}@example.com,"
-                    f"{self.admin_2}@example.com,"
-                    f"{self.internal_1}@example.com"
-                ),
             }.items():
                 self._orig_env[key] = os.environ.get(key)
                 os.environ[key] = val
@@ -188,6 +185,9 @@ class WeixinLiveBackendHarness:
                 ("db_pool", db_pool),
                 ("cg_db", cg_db),
                 ("dalton_sharing", dalton_sharing),
+                ("dalton_invites", dalton_invites),
+                ("dalton_members", dalton_members),
+                ("dalton_roles", dalton_roles),
                 ("user_db", user_db),
                 ("workspace_db", workspace_db),
             ):
@@ -232,6 +232,22 @@ class WeixinLiveBackendHarness:
                             """,
                             (home_ws_id, uid, f"{uid}_home"),
                         )
+                    for uid, tier in (
+                        (self.admin_1, "admin"),
+                        (self.admin_2, "admin"),
+                        (self.internal_1, "internal"),
+                    ):
+                        await cur.execute(
+                            """
+                            INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                            VALUES (%s, %s, 'test', NOW(), NOW())
+                            ON CONFLICT (user_id) DO UPDATE
+                            SET tier = EXCLUDED.tier, updated_at = NOW()
+                            """,
+                            (uid, tier),
+                        )
+            dalton_access_tiers.reset_access_tier_caches_for_test()
+            dalton_invites.invalidate_team_members_cache()
 
             app = self._build_fastapi_app()
             self.port = _pick_free_local_port()
@@ -348,9 +364,36 @@ class WeixinLiveBackendHarness:
 
         @app.post("/test-control/tiers")
         async def _set_tiers(request: Request) -> dict[str, Any]:
+            assert harness.pool is not None
             body = await request.json()
             admins = [str(u).strip() for u in (body.get("admins") or []) if str(u).strip()]
-            os.environ["DALTON_PM_USER_IDS"] = ",".join(admins)
+            admin_set = set(admins)
+            async with harness.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    for uid in (harness.admin_1, harness.admin_2, harness.internal_1):
+                        tier = "admin" if uid in admin_set else "internal"
+                        await cur.execute(
+                            """
+                            INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                            VALUES (%s, %s, 'test', NOW(), NOW())
+                            ON CONFLICT (user_id) DO UPDATE
+                            SET tier = EXCLUDED.tier, updated_at = NOW()
+                            """,
+                            (uid, tier),
+                        )
+                    for uid in admins:
+                        if uid not in {harness.admin_1, harness.admin_2, harness.internal_1}:
+                            await cur.execute(
+                                """
+                                INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                                VALUES (%s, 'admin', 'test', NOW(), NOW())
+                                ON CONFLICT (user_id) DO UPDATE
+                                SET tier = 'admin', updated_at = NOW()
+                                """,
+                                (uid,),
+                            )
+            dalton_access_tiers.reset_access_tier_caches_for_test()
+            dalton_invites.invalidate_team_members_cache()
             return {"ok": True, "admins": admins}
 
         @app.post("/test-control/expire-login-session")

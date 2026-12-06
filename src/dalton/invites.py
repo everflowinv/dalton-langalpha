@@ -1,4 +1,4 @@
-"""Dalton team member lookup (`DALTON_ALLOWED_EMAILS ∪ dalton_members`) and single-use invite signup."""
+"""Dalton team member lookup (`dalton_user_roles ∪ dalton_roster_pending ∪ dalton_members`) and single-use invite signup."""
 
 from __future__ import annotations
 
@@ -185,22 +185,27 @@ async def get_team_member_emails(
 async def is_team_member(
     email: str | None,
     *,
+    user_id: str | None = None,
     bypass_cache: bool = False,
     cache: dict[str, float] | None = None,
     conn: Any = None,
 ) -> bool:
-    """Return True if ``email`` is in ``dalton_user_roles``, ``dalton_roster_pending``, or ``dalton_members``.
+    """Return True if ``email`` is in ``dalton_user_roles``, ``dalton_roster_pending``, ``dalton_members``, or ``user_id`` is in ``dalton_pending_roles_by_uuid``.
 
-    Only positive memberships are cached (max 60s TTL, evicted on role-change broadcast).
+    Only positive email memberships are cached (max 60s TTL, evicted on role-change broadcast).
     Cache misses, ``conn is not None``, and ``local`` auth mode always query PostgreSQL
     directly and never cache negative results.
     """
     normalized = str(email or "").strip().lower()
-    if not normalized:
-        return False
+    uid = str(user_id or "").strip()
     if is_dalton_local_auth_enabled():
+        if not normalized:
+            return False
         emails = await _fetch_db_roster_emails_live(cache=cache, conn=conn)
         return normalized in emails
+
+    if not normalized:
+        return False
 
     target_cache = _positive_member_cache if cache is None else cache
     now = time.monotonic()
@@ -210,6 +215,26 @@ async def is_team_member(
             if now < expires_at:
                 return True
             target_cache.pop(normalized, None)
+
+    if uid:
+        try:
+            has_pending = (
+                await members_db.has_pending_role_by_uuid(uid, conn=conn)
+                if conn is not None
+                else await members_db.has_pending_role_by_uuid(uid)
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Failed to query dalton_pending_roles_by_uuid (fail-closed 503): %s",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=503, detail=TEAM_ROSTER_UNAVAILABLE_DETAIL
+            ) from exc
+        if has_pending:
+            return True
 
     db_emails = await _fetch_db_roster_emails_live(cache=target_cache, conn=conn)
     return normalized in db_emails

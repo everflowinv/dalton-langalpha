@@ -192,8 +192,7 @@ async def check_duplicate_snapshot_unchanged(
       candidate-set drift, recording ``conflict_out["workspace_id"]`` ONLY for
       confirmed identity matches (never for pure drift).
     - Scopes team queries in SQL to internal team members (``dalton_user_roles``
-      in local auth mode, configured PMs + ``DALTON_ALLOWED_EMAILS`` in Supabase
-      auth mode) instead of full-scanning ``workspaces``.
+      ``admin`` / ``internal`` rows) instead of full-scanning ``workspaces``.
     """
     from src.tools.secretary.approvals import is_duplicate_name
 

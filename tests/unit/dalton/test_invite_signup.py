@@ -71,6 +71,11 @@ def _reset_caches_and_redis(monkeypatch: pytest.MonkeyPatch):
         "list_roster_pending_emails",
         create_autospec(_ROSTER_ORIGINALS["list_roster_pending_emails"], return_value=set()),
     )
+    monkeypatch.setattr(
+        members_db,
+        "has_pending_role_by_uuid",
+        create_autospec(_ROSTER_ORIGINALS["has_pending_role_by_uuid"], return_value=False),
+    )
 
     # Default healthy Redis counter for public endpoints unless a test overrides it.
     counts: dict[str, int] = {}

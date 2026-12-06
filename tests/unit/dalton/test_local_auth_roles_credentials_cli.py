@@ -51,6 +51,8 @@ class FakeRolesAndCliDB:
 
     def __init__(self) -> None:
         self.roles: dict[str, dict[str, Any]] = {}
+        self.pending_roles_by_uuid: dict[str, dict[str, Any]] = {}
+        self.role_audits: list[dict[str, Any]] = []
         self.credentials: dict[str, dict[str, Any]] = {}
         self.users: dict[str, dict[str, Any]] = {}
         self.sessions: list[dict[str, Any]] = []
@@ -162,6 +164,31 @@ class FakeRolesAndCliDB:
                         if removed is not None:
                             cur._rows = [{"user_id": p[0]}]
                         return cur
+                    if "INSERT INTO dalton_pending_roles_by_uuid" in sql:
+                        db.pending_roles_by_uuid[p[0]] = {
+                            "user_id": p[0],
+                            "tier": "admin",
+                            "source": "pending_pm",
+                            "granted_by": "cli",
+                        }
+                        cur._rows = [dict(db.pending_roles_by_uuid[p[0]])]
+                        return cur
+                    if "DELETE FROM dalton_pending_roles_by_uuid WHERE user_id = %s" in sql:
+                        db.pending_roles_by_uuid.pop(p[0], None)
+                        return cur
+                    if "FROM dalton_pending_roles_by_uuid WHERE user_id = %s" in sql:
+                        row = db.pending_roles_by_uuid.get(p[0])
+                        if row is not None:
+                            cur._rows = [dict(row)]
+                        return cur
+                    if "FROM dalton_roster_pending" in sql:
+                        return cur
+                    if "FROM dalton_roster_import_state" in sql:
+                        cur._rows = [{"roles_sealed": False}]
+                        return cur
+                    if "INSERT INTO dalton_user_role_audit" in sql:
+                        db.role_audits.append({"params": p})
+                        return cur
 
                     if "FROM dalton_local_credentials WHERE email = %s" in sql:
                         for row in db.credentials.values():
@@ -173,6 +200,11 @@ class FakeRolesAndCliDB:
                         if "FOR UPDATE" in sql:
                             db.cli_sql_log.append("cred_lock")
                         row = db.credentials.get(p[0])
+                        if row is not None:
+                            cur._rows = [dict(row)]
+                        return cur
+                    if "FROM users WHERE user_id = %s" in sql:
+                        row = db.users.get(p[0])
                         if row is not None:
                             cur._rows = [dict(row)]
                         return cur
@@ -779,3 +811,170 @@ async def test_primary_admin_verifies_admin_role_and_holder_demotion_is_refused(
     # And when holder IS an admin, get_primary_admin_user_id returns holder
     fake_db.holder_user_id = ADMIN_2
     assert await access_tiers.get_primary_admin_user_id() == ADMIN_2
+
+
+def test_cli_grant_admin_and_set_credential_holder_by_user_id_in_supabase_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI grant-admin --user-id --set-credential-holder and set-credential-holder work in supabase mode."""
+    monkeypatch.setenv("HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+
+    member_uid = "33333333-3333-4333-8333-333333333333"
+    fake_db = FakeRolesAndCliDB()
+    fake_db.users[ADMIN_1] = {"user_id": ADMIN_1, "email": "admin1@example.com"}
+    fake_db.users[ADMIN_2] = {"user_id": ADMIN_2, "email": "admin2@example.com"}
+    fake_db.users[member_uid] = {"user_id": member_uid, "email": "member@example.com"}
+    fake_db.roles[member_uid] = {"user_id": member_uid, "tier": "internal", "granted_by": "cli"}
+
+    conn_fn = fake_db.make_get_db_connection()
+    monkeypatch.setattr(auth_cli, "get_db_connection", conn_fn)
+    monkeypatch.setattr(roles_mod, "get_db_connection", conn_fn)
+
+    # 1. Assign first admin + team credential holder in one command by --user-id
+    out1, err1 = io.StringIO(), io.StringIO()
+    rc1 = auth_cli.main(
+        ["grant-admin", "--user-id", ADMIN_1, "--set-credential-holder"],
+        out=out1,
+        err=err1,
+        manage_pool=False,
+    )
+    assert rc1 == 0, err1.getvalue()
+    assert f"user_id={ADMIN_1}" in out1.getvalue()
+    assert "credential holder" in out1.getvalue().lower()
+    assert fake_db.roles[ADMIN_1]["tier"] == "admin"
+    assert fake_db.holder_user_id == ADMIN_1
+
+    # 2. set-credential-holder refuses a non-admin user
+    out_err, err_non_admin = io.StringIO(), io.StringIO()
+    rc_non_admin = auth_cli.main(
+        ["set-credential-holder", "--user-id", member_uid],
+        out=out_err,
+        err=err_non_admin,
+        manage_pool=False,
+    )
+    assert rc_non_admin == 1
+    assert "admin role" in err_non_admin.getvalue().lower()
+    assert fake_db.holder_user_id == ADMIN_1
+
+    # 3. Grant second admin by --user-id, then transfer credential holder via set-credential-holder
+    out2, err2 = io.StringIO(), io.StringIO()
+    assert (
+        auth_cli.main(
+            ["grant-admin", "--user-id", ADMIN_2],
+            out=out2,
+            err=err2,
+            manage_pool=False,
+        )
+        == 0
+    )
+    assert fake_db.roles[ADMIN_2]["tier"] == "admin"
+    assert fake_db.holder_user_id == ADMIN_1
+
+    out3, err3 = io.StringIO(), io.StringIO()
+    assert (
+        auth_cli.main(
+            ["set-credential-holder", "--user-id", ADMIN_2],
+            out=out3,
+            err=err3,
+            manage_pool=False,
+        )
+        == 0
+    )
+    assert fake_db.holder_user_id == ADMIN_2
+
+
+@pytest.mark.asyncio
+async def test_cli_grant_admin_unseen_user_stages_pending_role_and_refuses_holder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh Supabase deploy: grant-admin --user-id stages into dalton_pending_roles_by_uuid when unseen,
+    --set-credential-holder refuses before first login, and first login promotes pending_pm into admin."""
+    monkeypatch.setenv("HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+
+    unseen_uid = "99999999-9999-4999-8999-999999999999"
+    fake_db = FakeRolesAndCliDB()
+    conn_fn = fake_db.make_get_db_connection()
+    monkeypatch.setattr(auth_cli, "get_db_connection", conn_fn)
+    monkeypatch.setattr(roles_mod, "get_db_connection", conn_fn)
+
+    # 1. --set-credential-holder on an unseen user fails cleanly without staging anything
+    out_err, err_holder = io.StringIO(), io.StringIO()
+    rc_holder = await auth_cli._run_command(
+        auth_cli._build_parser().parse_args(
+            ["grant-admin", "--user-id", unseen_uid, "--set-credential-holder"]
+        ),
+        out=out_err,
+        err=err_holder,
+        manage_pool=False,
+    )
+    assert rc_holder == 1
+    assert "登录一次后再运行 set-credential-holder" in err_holder.getvalue()
+    assert unseen_uid not in fake_db.pending_roles_by_uuid
+    assert unseen_uid not in fake_db.roles
+    assert fake_db.holder_user_id is None
+
+    # 2. grant-admin --user-id on an unseen user writes dalton_pending_roles_by_uuid(tier='admin', source='pending_pm')
+    out_ok, err_ok = io.StringIO(), io.StringIO()
+    rc_ok = await auth_cli._run_command(
+        auth_cli._build_parser().parse_args(["grant-admin", "--user-id", unseen_uid]),
+        out=out_ok,
+        err=err_ok,
+        manage_pool=False,
+    )
+    assert rc_ok == 0, err_ok.getvalue()
+    assert unseen_uid in out_ok.getvalue()
+    assert fake_db.pending_roles_by_uuid[unseen_uid] == {
+        "user_id": unseen_uid,
+        "tier": "admin",
+        "source": "pending_pm",
+        "granted_by": "cli",
+    }
+    assert unseen_uid not in fake_db.roles
+
+    # 3. On first login, seed_user_role_on_first_login promotes pending_pm into dalton_user_roles(admin)
+    seeded = await roles_mod.seed_user_role_on_first_login(
+        unseen_uid, "first-admin@fresh.example"
+    )
+    assert seeded == "admin"
+    assert fake_db.roles[unseen_uid]["tier"] == "admin"
+    assert unseen_uid not in fake_db.pending_roles_by_uuid
+
+
+@pytest.mark.asyncio
+async def test_cli_grant_admin_unseen_user_id_rejected_in_local_and_oss_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In local (and oss) auth mode, grant-admin --user-id for a missing user fails without staging pending rows."""
+    monkeypatch.setenv("HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+
+    missing_uid = "77777777-7777-4777-8777-777777777777"
+    fake_db = FakeRolesAndCliDB()
+    conn_fn = fake_db.make_get_db_connection()
+    monkeypatch.setattr(auth_cli, "get_db_connection", conn_fn)
+    monkeypatch.setattr(roles_mod, "get_db_connection", conn_fn)
+
+    out_local, err_local = io.StringIO(), io.StringIO()
+    rc_local = await auth_cli._run_command(
+        auth_cli._build_parser().parse_args(["grant-admin", "--user-id", missing_uid]),
+        out=out_local,
+        err=err_local,
+        manage_pool=False,
+    )
+    assert rc_local == 1
+    assert "用户不存在，先创建账号或用 --email" in err_local.getvalue()
+    assert fake_db.pending_roles_by_uuid == {}
+    assert fake_db.roles == {}
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    out_oss, err_oss = io.StringIO(), io.StringIO()
+    rc_oss = await auth_cli._run_command(
+        auth_cli._build_parser().parse_args(["grant-admin", "--user-id", missing_uid]),
+        out=out_oss,
+        err=err_oss,
+        manage_pool=False,
+    )
+    assert rc_oss == 1
+    assert fake_db.pending_roles_by_uuid == {}

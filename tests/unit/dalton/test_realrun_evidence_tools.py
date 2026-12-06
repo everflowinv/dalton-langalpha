@@ -37,10 +37,10 @@ from scripts.dalton.realrun.render_report_tables import (
 )
 from src.config.env import LOCAL_DEV_USER_ID
 from src.dalton.services import openclaw_admin
-from src.dalton.settings import DaltonConfig, get_dalton_config, get_pm_user_ids_source
+from src.dalton.settings import DaltonConfig, get_dalton_config
 
 
-def test_pm_user_ids_single_definition_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pm_user_ids_default_ignores_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
     default_cfg = DaltonConfig()
     assert default_cfg.pm_user_ids == [LOCAL_DEV_USER_ID]
@@ -49,8 +49,7 @@ def test_pm_user_ids_single_definition_and_env_override(monkeypatch: pytest.Monk
 
     monkeypatch.setenv("DALTON_PM_USER_IDS", "realrun-pm-a, another-pm ")
     cfg = get_dalton_config()
-    assert cfg.pm_user_ids == ["realrun-pm-a", "another-pm"]
-    assert get_pm_user_ids_source() == "env"
+    assert cfg.pm_user_ids == [LOCAL_DEV_USER_ID]
 
 
 def test_journal_dump_normalize_rows_and_strip_body_fields() -> None:
@@ -2385,3 +2384,77 @@ def test_render_summaries_keeps_g5_subitems_unless_combined_file_exists(
     written = common_mod.render_summaries_from_var_to_docs(date_str="20261021", repo_root=tmp_path)
     names = sorted(Path(w).name for w in written)
     assert names == (["G5.md"] if with_combined else ["G5.1.md", "G5.2.md"])
+
+
+def test_check_identity_and_version_uses_actual_deployment_admin_and_health_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import create_autospec
+
+    from scripts.dalton.realrun import _common as common_mod
+    from scripts.dalton.realrun import check_env
+    from src.dalton import access_tiers as access_tiers_mod
+
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "x" * 32)
+    monkeypatch.setattr(check_env, "get_git_sha", create_autospec(check_env.get_git_sha, return_value="abc1234"))
+    monkeypatch.setattr(check_env, "is_git_dirty", create_autospec(check_env.is_git_dirty, return_value=False))
+
+    def _make_probe_factory(admin_uid: str, *, admin_is_pm: bool = True):
+        def _probe(*, base_url: str, user_id: str, timeout_s: float = 30.0):
+            client = create_autospec(common_mod.RealRunHttpClient, instance=True)
+            client.__enter__.return_value = client
+            client.__exit__.return_value = False
+            client.ensure_user.return_value = (200, {})
+            is_pm = admin_is_pm if user_id == admin_uid else False
+
+            def _get(path: str, **_kw: object):
+                if path == "/api/v1/dalton/openclaw/health":
+                    return (
+                        200,
+                        {
+                            "user_id": user_id,
+                            "is_pm": is_pm,
+                            "git_sha": "abc1234",
+                            "git_dirty": False,
+                            "deployment": "host",
+                        },
+                    )
+                if path == "/api/v1/dalton/diagnostics/browser-memory":
+                    return (200 if is_pm else 403, {})
+                raise AssertionError(f"Unexpected path {path}")
+
+            client.get.side_effect = _get
+            return client
+
+        return _probe
+
+    # 1. Multi-user deployment: uses primary admin from DB (not hardcoded realrun-pm-a)
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    actual_admin = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(
+        access_tiers_mod,
+        "get_primary_admin_user_id_sync",
+        create_autospec(access_tiers_mod.get_primary_admin_user_id_sync, return_value=actual_admin),
+    )
+    probe_mock = create_autospec(
+        common_mod.RealRunHttpClient._for_check_env_probe,
+        side_effect=_make_probe_factory(actual_admin, admin_is_pm=True),
+    )
+    monkeypatch.setattr(check_env.RealRunHttpClient, "_for_check_env_probe", probe_mock)
+    id_res, ver_res, dep_res = check_env.check_identity_and_version("http://127.0.0.1:8000")
+    assert id_res["status"] == "PASS"
+    assert id_res["pm_user"]["requested_user_id"] == actual_admin
+    assert id_res["pm_user"]["is_pm"] is True
+    assert id_res["pm_user"]["pm_endpoint_status"] == 200
+    assert id_res["non_pm_user"]["requested_user_id"] == "realrun-user-b"
+    assert id_res["non_pm_user"]["pm_endpoint_status"] == 403
+    assert ver_res["status"] == "PASS"
+    assert dep_res["status"] == "PASS"
+
+    # 2. Single-user oss mode: uses local default user
+    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("AUTH_USER_ID", "local-dev-user")
+    probe_mock.side_effect = _make_probe_factory("local-dev-user", admin_is_pm=True)
+    id_oss, _, _ = check_env.check_identity_and_version("http://127.0.0.1:8000")
+    assert id_oss["status"] == "PASS"
+    assert id_oss["pm_user"]["requested_user_id"] == "local-dev-user"

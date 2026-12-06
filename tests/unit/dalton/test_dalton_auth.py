@@ -24,7 +24,6 @@ from src.dalton.auth import (
     verify_dalton_token,
 )
 from src.dalton.settings import (
-    get_dalton_allowed_emails,
     get_dalton_auth_mode,
     get_supabase_publishable_key,
     is_dalton_supabase_auth_enabled,
@@ -105,7 +104,7 @@ def _make_websocket(
 
 
 class TestDaltonAuthSettings:
-    """Settings parsing for DALTON_AUTH_MODE, DALTON_ALLOWED_EMAILS, and switch state."""
+    """Settings parsing for DALTON_AUTH_MODE and switch state."""
 
     def test_default_is_disabled_in_oss(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
@@ -130,16 +129,6 @@ class TestDaltonAuthSettings:
         monkeypatch.setattr(app_settings, "SUPABASE_URL", "https://example.supabase.co")
         monkeypatch.setattr(app_settings, "HOST_MODE", "platform")
         assert is_dalton_supabase_auth_enabled() is False
-
-    def test_allowed_emails_normalized_to_lowercase_frozenset(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(
-            "DALTON_ALLOWED_EMAILS", " Alice@Example.com , BOB@example.com ,, "
-        )
-        assert get_dalton_allowed_emails() == frozenset(
-            {"alice@example.com", "bob@example.com"}
-        )
 
     def test_supabase_publishable_key_read_from_env(
         self, monkeypatch: pytest.MonkeyPatch
@@ -255,12 +244,6 @@ class TestSwitchOnDaltonSupabaseAuth:
         monkeypatch.setenv(
             "INTERNAL_SERVICE_TOKEN", "svc-unit-test-token-at-least-32-chars!!"
         )
-        monkeypatch.setenv(
-            "DALTON_ALLOWED_EMAILS", "analyst1@dalton.org,owner@dalton.org"
-        )
-        monkeypatch.setenv(
-            "DALTON_PM_USER_IDS", "11111111-1111-4111-8111-111111111111"
-        )
         monkeypatch.setattr(jwt_bearer, "HOST_MODE", "oss")
         monkeypatch.setattr(api_utils, "HOST_MODE", "oss")
         monkeypatch.setattr(dalton_auth, "_auth_settings_cache", None)
@@ -288,13 +271,18 @@ class TestSwitchOnDaltonSupabaseAuth:
             "list_roster_pending_emails",
             create_autospec(
                 members_db.list_roster_pending_emails,
-                side_effect=lambda **_kw: set(get_dalton_allowed_emails()),
+                return_value={"analyst1@dalton.org", "owner@dalton.org"},
             ),
         )
         monkeypatch.setattr(
             members_db,
             "list_member_emails",
             create_autospec(members_db.list_member_emails, return_value=set()),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "has_pending_role_by_uuid",
+            create_autospec(members_db.has_pending_role_by_uuid, return_value=False),
         )
         yield
         dalton_auth._cancel_background_auth_retry()
@@ -643,6 +631,86 @@ class TestSwitchOnDaltonSupabaseAuth:
         assert fetch_mock.await_count == 1  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
+    async def test_verify_dalton_token_admits_pending_role_by_uuid_on_first_login(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton.database import members as members_db
+
+        first_admin_uid = "99999999-9999-4999-8999-999999999999"
+        outsider_uid = "88888888-8888-4888-8888-888888888888"
+
+        members_db.list_roster_pending_emails.return_value = set()  # type: ignore[attr-defined]
+        members_db.has_pending_role_by_uuid.side_effect = (  # type: ignore[attr-defined]
+            lambda uid, *, conn=None: uid == first_admin_uid
+        )
+
+        admin_tok = _make_jwt(sub=first_admin_uid, email="first-admin@fresh.example")
+        outsider_tok = _make_jwt(sub=outsider_uid, email="outsider@fresh.example")
+        decode_mock = create_autospec(
+            _decode_token,
+            side_effect=lambda t: AuthInfo(
+                user_id=first_admin_uid if t == admin_tok else outsider_uid
+            ),
+        )
+        monkeypatch.setattr(jwt_bearer, "_decode_token", decode_mock)
+
+        admitted = await verify_dalton_token(admin_tok)
+        assert admitted.user_id == first_admin_uid
+        assert getattr(admitted, "email", None) == "first-admin@fresh.example"
+
+        with pytest.raises(HTTPException) as exc_403:
+            await verify_dalton_token(outsider_tok)
+        assert exc_403.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_is_team_member_checks_pending_before_email_roster_and_rejects_empty_email(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.dalton import invites as invites_mod
+        from src.dalton.database import members as members_db
+
+        first_admin_uid = "99999999-9999-4999-8999-999999999999"
+        call_order: list[str] = []
+
+        # Simulate concurrent first-login race: pending row is consumed right before
+        # has_pending_role_by_uuid returns False, so the subsequent email roster query
+        # sees the promoted dalton_user_roles email and still admits the request.
+        async def _fake_has_pending(uid: str, *, conn: Any = None) -> bool:
+            call_order.append("pending")
+            return False
+
+        async def _fake_role_emails(*, conn: Any = None) -> set[str]:
+            call_order.append("email_roster")
+            return {"first-admin@fresh.example"}
+
+        members_db.has_pending_role_by_uuid.side_effect = _fake_has_pending  # type: ignore[attr-defined]
+        members_db.list_local_role_member_emails.side_effect = _fake_role_emails  # type: ignore[attr-defined]
+        members_db.list_roster_pending_emails.return_value = set()  # type: ignore[attr-defined]
+        members_db.list_member_emails.return_value = set()  # type: ignore[attr-defined]
+        invites_mod.invalidate_team_members_cache()
+
+        admitted = await invites_mod.is_team_member(
+            "first-admin@fresh.example",
+            user_id=first_admin_uid,
+        )
+        assert admitted is True
+        assert call_order == ["pending", "email_roster"]
+
+        # A JWT without an email is rejected even when its user_id has a CLI-staged pending row.
+        members_db.has_pending_role_by_uuid.side_effect = (  # type: ignore[attr-defined]
+            lambda uid, *, conn=None: uid == first_admin_uid
+        )
+        no_email_admin_tok = _make_jwt(sub=first_admin_uid, email=None)
+        monkeypatch.setattr(
+            jwt_bearer,
+            "_decode_token",
+            create_autospec(_decode_token, return_value=AuthInfo(user_id=first_admin_uid)),
+        )
+        with pytest.raises(HTTPException) as exc_403:
+            await verify_dalton_token(no_email_admin_tok)
+        assert exc_403.value.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_misconfig_missing_supabase_url_fails_closed_503_and_logs_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -673,7 +741,9 @@ class TestSwitchOnDaltonSupabaseAuth:
     async def test_empty_allowlist_fails_closed_403_and_logs_startup_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "   ")
+        from src.dalton.database import members as members_db
+
+        members_db.list_roster_pending_emails.return_value = set()
         raw_token = _make_jwt(sub="user-uuid-42", email="owner@dalton.org")
         decode_mock = create_autospec(_decode_token)
         decode_mock.return_value = AuthInfo(user_id="user-uuid-42")
@@ -1918,7 +1988,24 @@ class TestDaltonAuthRound6WriteIsolation:
             auto_db.create_automation,
             return_value={"automation_id": "auto-1", "name": "dalton-director-daily"},
         )
-        monkeypatch.setenv("DALTON_PM_USER_IDS", "user-alice")
+        from src.dalton import access_tiers as access_tiers_mod
+
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "is_admin_user",
+            create_autospec(
+                access_tiers_mod.is_admin_user,
+                side_effect=lambda uid, **_kw: uid == "user-alice",
+            ),
+        )
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "is_admin_user_sync",
+            create_autospec(
+                access_tiers_mod.is_admin_user_sync,
+                side_effect=lambda uid, **_kw: uid == "user-alice",
+            ),
+        )
         monkeypatch.setattr(ws_db, "get_or_create_home_workspace", mock_home)
         monkeypatch.setattr(ws_db, "get_workspace", mock_get_ws)
         monkeypatch.setattr(auto_db, "list_automations", mock_list_auto)
@@ -2785,7 +2872,6 @@ class TestAuthSettingsStaleGraceAndBackgroundRefresh:
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         monkeypatch.setattr(app_settings, "SUPABASE_URL", "https://example.supabase.co")
         monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_grace_test")
-        monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "analyst1@dalton.org")
         monkeypatch.setattr(dalton_auth, "_auth_settings_cache", None)
         monkeypatch.setattr(dalton_auth, "_auth_settings_retry", None)
         dalton_auth._cancel_background_auth_retry()
@@ -2808,13 +2894,18 @@ class TestAuthSettingsStaleGraceAndBackgroundRefresh:
             "list_roster_pending_emails",
             create_autospec(
                 members_db.list_roster_pending_emails,
-                side_effect=lambda **_kw: set(get_dalton_allowed_emails()),
+                return_value={"analyst1@dalton.org"},
             ),
         )
         monkeypatch.setattr(
             members_db,
             "list_member_emails",
             create_autospec(members_db.list_member_emails, return_value=set()),
+        )
+        monkeypatch.setattr(
+            members_db,
+            "has_pending_role_by_uuid",
+            create_autospec(members_db.has_pending_role_by_uuid, return_value=False),
         )
         yield
         dalton_auth._cancel_background_auth_retry()
@@ -3327,3 +3418,62 @@ class TestAuthSettingsStaleGraceAndBackgroundRefresh:
         assert dalton_auth._auth_settings_cache is not None
         assert dalton_auth._auth_settings_cache.is_ready is True
         assert dalton_auth._auth_settings_retry is None
+
+
+@pytest.mark.asyncio
+async def test_has_pending_role_by_uuid_ignores_env_import_and_admits_cli_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+    from src.dalton.database import members as members_db
+
+    cli_uid = "11111111-1111-4111-8111-111111111111"
+    env_uid = "22222222-2222-4222-8222-222222222222"
+    rows = {
+        cli_uid: {"user_id": cli_uid, "tier": "admin", "source": "pending_pm", "granted_by": "cli"},
+        env_uid: {"user_id": env_uid, "tier": "admin", "source": "pending_pm", "granted_by": "env_import"},
+    }
+    executed_sql: list[str] = []
+
+    class _Cursor:
+        def __init__(self) -> None:
+            self._row: dict[str, Any] | None = None
+
+        async def __aenter__(self) -> _Cursor:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            norm = " ".join(sql.split())
+            executed_sql.append(norm)
+            uid = str(params[0]) if params else ""
+            row = rows.get(uid)
+            if row is not None and (
+                "granted_by = 'cli'" not in norm or row.get("granted_by") == "cli"
+            ):
+                self._row = {"?column?": 1}
+            else:
+                self._row = None
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._row
+
+    class _Conn:
+        def cursor(self, **_kwargs: Any) -> _Cursor:
+            return _Cursor()
+
+    @asynccontextmanager
+    async def _fake_get_db_connection(conn: Any = None):
+        yield conn if conn is not None else _Conn()
+
+    monkeypatch.setattr(
+        members_db,
+        "get_db_connection",
+        create_autospec(members_db.get_db_connection, side_effect=_fake_get_db_connection),
+    )
+
+    assert await members_db.has_pending_role_by_uuid(cli_uid) is True
+    assert await members_db.has_pending_role_by_uuid(env_uid) is False
+    assert any("granted_by = 'cli'" in s for s in executed_sql)

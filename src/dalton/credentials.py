@@ -8,9 +8,6 @@ and ``dalton_user_roles`` from PostgreSQL:
   logs a warning and returns LKG. On cold-start DB failure with no LKG, raises HTTP 503
   for credential-dependent requests, while status-only profile reads (``/users/me``)
   use non-throwing :func:`try_resolve_credential_holder_id`.
-- While ``dalton_roster_import_state.holder_sealed`` is ``FALSE`` in ``supabase`` mode
-  and ``dalton_credential_holder`` has no row (``PM[0]`` has not yet landed in ``users``),
-  falls back to ``DALTON_PM_USER_IDS[0]`` (removed in Step 4).
 - Administrator write guards (``resolve_credential_write_holder``, ``is_catalog_admin(_async)``,
   ``is_credential_admin``) always query live PostgreSQL fail-closed (HTTP 503 on DB failure).
 """
@@ -27,10 +24,8 @@ from fastapi import HTTPException
 from psycopg.rows import dict_row
 
 from src.dalton.settings import (
-    get_configured_pm_user_ids as _settings_configured_pm_user_ids,
     get_dalton_config,
     is_dalton_auth_enabled,
-    is_dalton_supabase_auth_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,8 +76,6 @@ def _get_holder_lkg() -> tuple[bool, str | None]:
 def _fetch_local_holder_id_sync() -> str | None:
     """Read singleton ``dalton_credential_holder.holder_user_id`` directly from PostgreSQL.
 
-    In ``supabase`` mode, when no row exists and ``holder_sealed`` is ``FALSE`` (``PM[0]``
-    has not landed in ``users`` yet), falls back to ``DALTON_PM_USER_IDS[0]``.
     Raises HTTP 503 on DB failure.
     """
     try:
@@ -98,16 +91,6 @@ def _fetch_local_holder_id_sync() -> str | None:
                 row = cur.fetchone()
                 if row and row[0] and str(row[0]).strip():
                     return str(row[0]).strip()
-                if is_dalton_supabase_auth_enabled():
-                    cur.execute(
-                        "SELECT holder_sealed FROM dalton_roster_import_state WHERE singleton_id = 1"
-                    )
-                    st = cur.fetchone()
-                    holder_sealed = bool(st[0]) if st and st[0] is not None else False
-                    if not holder_sealed:
-                        pm_ids = get_configured_pm_user_ids()
-                        if pm_ids:
-                            return pm_ids[0]
         return None
     except HTTPException:
         raise
@@ -165,17 +148,10 @@ async def get_team_credential_holder_id_async(
         return None
     if not is_dalton_auth_enabled():
         return None
-    from src.dalton.auth.roles import get_credential_holder_id, get_roster_import_state
+    from src.dalton.auth.roles import get_credential_holder_id
 
     try:
         holder = await get_credential_holder_id(conn=conn)
-        if not holder and is_dalton_supabase_auth_enabled():
-            st = await get_roster_import_state(conn=conn)
-            holder_sealed = bool((st or {}).get("holder_sealed"))
-            if not holder_sealed:
-                pm_ids = get_configured_pm_user_ids()
-                if pm_ids:
-                    holder = pm_ids[0]
         return _record_holder_lkg(holder)
     except HTTPException as exc:
         if use_lkg and exc.status_code == 503:
@@ -254,16 +230,6 @@ async def resolve_credential_write_holder(
                 if holder_row and holder_row.get("holder_user_id")
                 else ""
             )
-            if not holder_id and is_dalton_supabase_auth_enabled():
-                await cur.execute(
-                    "SELECT holder_sealed FROM dalton_roster_import_state WHERE singleton_id = 1"
-                )
-                st = await cur.fetchone()
-                holder_sealed = bool((st or {}).get("holder_sealed"))
-                if not holder_sealed:
-                    pm_ids = get_configured_pm_user_ids()
-                    if pm_ids:
-                        holder_id = pm_ids[0]
             if not holder_id:
                 return actor_user_id
 
@@ -299,15 +265,6 @@ async def resolve_credential_write_holder(
             detail=TEAM_CREDENTIAL_BASE_URL_FORBIDDEN_DETAIL,
         )
     return holder_id or actor_user_id
-
-
-def get_configured_pm_user_ids() -> list[str]:
-    """Return explicitly configured PM user IDs from `DALTON_PM_USER_IDS` (unsealed fallback / import only)."""
-    return [
-        str(u).strip()
-        for u in (_settings_configured_pm_user_ids() or [])
-        if str(u).strip()
-    ]
 
 
 def get_team_credential_holder_id(*, use_lkg: bool = True) -> str | None:

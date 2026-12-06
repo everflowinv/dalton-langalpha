@@ -18,6 +18,8 @@ import psycopg
 from psycopg.rows import dict_row
 import pytest
 
+from src.dalton import access_tiers as access_tiers_mod
+from src.dalton.auth import roles as roles_mod
 from src.dalton.data_jobs.container_runner import (
     ContainerInspectionOutcome,
     DataTaskDockerClient,
@@ -627,6 +629,16 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
                     """,
                     (pm_user_id, f"{pm_user_id}@example.com", "Test PM"),
                 )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'admin', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'admin', updated_at = NOW()
+                    """,
+                    (pm_user_id,),
+                )
+            access_tiers_mod.reset_access_tier_caches_for_test()
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
@@ -647,7 +659,11 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
             finally:
                 await c.close()
 
-        monkeypatch.setenv("DALTON_PM_USER_IDS", pm_user_id)
+        monkeypatch.setattr(
+            roles_mod,
+            "get_db_connection",
+            create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
+        )
         monkeypatch.setattr(
             system_jobs_mod,
             "get_db_connection",
@@ -875,7 +891,6 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
     """
     from contextlib import asynccontextmanager
     import src.dalton.access_tiers as access_tiers_mod
-    import src.dalton.data_jobs.scheduler as sched_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.notify.dispatch as dispatch_mod
     from src.dalton.data_jobs.scheduler import dispatch_pending_data_task_notifications
@@ -917,6 +932,16 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
                     """,
                     (pm_user_id, f"{pm_user_id}@example.com", "Notify PM"),
                 )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'admin', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'admin', updated_at = NOW()
+                    """,
+                    (pm_user_id,),
+                )
+            access_tiers_mod.reset_access_tier_caches_for_test()
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
@@ -952,11 +977,10 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
                     )
                     return await cur.fetchone()
 
-        monkeypatch.setenv("DALTON_PM_USER_IDS", pm_user_id)
         monkeypatch.setattr(
-            sched_mod,
-            "get_configured_pm_user_ids",
-            create_autospec(sched_mod.get_configured_pm_user_ids, return_value=[pm_user_id]),
+            roles_mod,
+            "get_db_connection",
+            create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
         )
         monkeypatch.setattr(
             dispatch_mod,
@@ -1159,7 +1183,6 @@ async def test_pr04_failover_aggregates_existing_sent_deliveries_without_reclaim
     """
     from contextlib import asynccontextmanager
     import src.dalton.access_tiers as access_tiers_mod
-    import src.dalton.data_jobs.scheduler as sched_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.notify.dispatch as dispatch_mod
     from src.dalton.data_jobs.scheduler import dispatch_pending_data_task_notifications
@@ -1197,6 +1220,16 @@ async def test_pr04_failover_aggregates_existing_sent_deliveries_without_reclaim
                     """,
                     (pm_user_id, f"{pm_user_id}@example.com", "Failover PM"),
                 )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'admin', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'admin', updated_at = NOW()
+                    """,
+                    (pm_user_id,),
+                )
+            access_tiers_mod.reset_access_tier_caches_for_test()
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
@@ -1229,11 +1262,10 @@ async def test_pr04_failover_aggregates_existing_sent_deliveries_without_reclaim
                     )
                     return await cur.fetchone()
 
-        monkeypatch.setenv("DALTON_PM_USER_IDS", pm_user_id)
         monkeypatch.setattr(
-            sched_mod,
-            "get_configured_pm_user_ids",
-            create_autospec(sched_mod.get_configured_pm_user_ids, return_value=[pm_user_id]),
+            roles_mod,
+            "get_db_connection",
+            create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
         )
         monkeypatch.setattr(
             dispatch_mod,
@@ -1581,6 +1613,16 @@ async def test_trial_run_blocks_enabling_until_finished(
                     """,
                     (pm_user_id, f"{pm_user_id}@example.com", "Test PM Trial"),
                 )
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, 'admin', 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = 'admin', updated_at = NOW()
+                    """,
+                    (pm_user_id,),
+                )
+            access_tiers_mod.reset_access_tier_caches_for_test()
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
@@ -1609,7 +1651,11 @@ async def test_trial_run_blocks_enabling_until_finished(
                     )
                     return await cur.fetchone()
 
-        monkeypatch.setenv("DALTON_PM_USER_IDS", pm_user_id)
+        monkeypatch.setattr(
+            roles_mod,
+            "get_db_connection",
+            create_autospec(roles_mod.get_db_connection, side_effect=_real_db_conn),
+        )
         monkeypatch.setattr(
             system_jobs_mod,
             "get_db_connection",

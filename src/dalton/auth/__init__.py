@@ -567,11 +567,11 @@ def _extract_token_claims(token: str) -> dict[str, Any]:
 
 
 async def verify_dalton_token(token: str) -> AuthInfo:
-    """Verify a Supabase JWT via upstream ``_decode_token`` and check ``DALTON_ALLOWED_EMAILS``.
+    """Verify a Supabase JWT via upstream ``_decode_token`` and check the DB team roster.
 
     - Raises 503 when auth configuration is invalid or ``/auth/v1/settings`` check fails.
     - Raises 401 when the token is missing, invalid, or unverified ``sub`` != ``auth_info.user_id``.
-    - Raises 403 when ``is_anonymous == true``, allowlist is empty, or ``email`` is not allowlisted.
+    - Raises 403 when ``is_anonymous == true``, roster is empty, or ``email`` is not in the team roster.
     - Never uses ``user_metadata.email_verified`` (user-mutable).
     """
     _verified_token_identity.set(None)
@@ -608,7 +608,7 @@ async def verify_dalton_token(token: str) -> AuthInfo:
             detail="Company system identity cannot authenticate externally",
         )
 
-    if not email or not await is_team_member(email):
+    if not email or not await is_team_member(email, user_id=auth_info.user_id):
         logger.warning(
             "Dalton Supabase auth rejected email not in team roster: email=%s",
             email or "<missing>",

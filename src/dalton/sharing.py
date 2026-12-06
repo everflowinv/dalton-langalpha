@@ -1,7 +1,7 @@
 """Dalton workspace sharing permissions (Web UI & Chief of Staff channels) and team workspace listing.
 
-Active only when ``is_dalton_supabase_auth_enabled()`` is True and the caller is
-an allowlisted team member (``DALTON_ALLOWED_EMAILS``).
+Active only when Dalton multi-user auth is enabled and the caller is
+a team member in the database roster.
 
 External members (``get_user_tier == 'external'``, roster-fixed) are fully
 isolated: they see no colleague workspace on either channel, whatever the owner
@@ -134,8 +134,8 @@ def is_internal_team_owner(
 
     Shared by lock-free company dedup (Phase 1) and locked workspace-create
     recheck (Phase 2) so both apply the exact same internal-colleague rule:
-    - In Supabase auth mode, delegates to ``_classify_owner_row_tier``
-      (configured PM user IDs and ``DALTON_ALLOWED_EMAILS`` only — never
+    - In multi-user auth modes, delegates to ``_classify_owner_row_tier``
+      (``dalton_user_roles`` ``admin`` / ``internal`` rows only — never
       ``dalton_members``, which also holds invited external members).
     - In local auth mode, when ``local_internal_user_ids`` is pre-loaded from
       ``dalton_user_roles`` on the active transaction cursor, classifies with

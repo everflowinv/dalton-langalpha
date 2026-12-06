@@ -207,6 +207,7 @@ def _capture_roster_originals() -> dict[str, Any]:
         "_fetch_local_is_admin_sync": cred_mod._fetch_local_is_admin_sync,
         "list_local_role_member_emails": members_db.list_local_role_member_emails,
         "list_roster_pending_emails": members_db.list_roster_pending_emails,
+        "has_pending_role_by_uuid": members_db.has_pending_role_by_uuid,
         "get_member_by_email": members_db.get_member_by_email,
         "list_member_emails": members_db.list_member_emails,
     }
@@ -223,6 +224,7 @@ def wire_db_roster_doubles(
     holder_user_id: str | None = None,
     member_emails: set[str] | None = None,
     pending_emails: set[str] | None = None,
+    pending_role_user_ids: set[str] | None = None,
     holder_sealed: bool = True,
     patch_members_db: bool = True,
 ) -> None:
@@ -236,6 +238,7 @@ def wire_db_roster_doubles(
     roles = {str(k).strip(): str(v).strip().lower() for k, v in (roles_by_id or {}).items()}
     members = {str(e).strip().lower() for e in (member_emails or set()) if str(e).strip()}
     pending = {str(e).strip().lower() for e in (pending_emails or set()) if str(e).strip()}
+    pending_uuids = {str(u).strip() for u in (pending_role_user_ids or set()) if str(u).strip()}
     admins = [uid for uid, t in roles.items() if t == "admin"]
     if holder_user_id and holder_user_id in admins and admins[0] != holder_user_id:
         admins = [holder_user_id, *[u for u in admins if u != holder_user_id]]
@@ -324,6 +327,9 @@ def wire_db_roster_doubles(
         async def _list_pending_emails(*, conn: Any = None) -> set[str]:
             return set(pending)
 
+        async def _has_pending_uuid(user_id: str, *, conn: Any = None) -> bool:
+            return str(user_id or "").strip() in pending_uuids
+
         async def _get_member(email: str, *, conn: Any = None) -> dict[str, Any] | None:
             norm = str(email or "").strip().lower()
             if norm in members:
@@ -335,6 +341,7 @@ def wire_db_roster_doubles(
 
         monkeypatch.setattr(members_db, "list_local_role_member_emails", create_autospec(_ROSTER_ORIGINALS["list_local_role_member_emails"], side_effect=_list_role_emails))
         monkeypatch.setattr(members_db, "list_roster_pending_emails", create_autospec(_ROSTER_ORIGINALS["list_roster_pending_emails"], side_effect=_list_pending_emails))
+        monkeypatch.setattr(members_db, "has_pending_role_by_uuid", create_autospec(_ROSTER_ORIGINALS["has_pending_role_by_uuid"], side_effect=_has_pending_uuid))
         monkeypatch.setattr(members_db, "get_member_by_email", create_autospec(_ROSTER_ORIGINALS["get_member_by_email"], side_effect=_get_member))
         monkeypatch.setattr(members_db, "list_member_emails", create_autospec(_ROSTER_ORIGINALS["list_member_emails"], side_effect=_list_member_emails))
 

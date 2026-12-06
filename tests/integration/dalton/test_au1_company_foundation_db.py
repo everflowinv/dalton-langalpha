@@ -101,6 +101,8 @@ async def _reset_au1_test_rows(conn: psycopg.AsyncConnection) -> None:
         """
     )
     await conn.execute("DELETE FROM computers")
+    await conn.execute("DELETE FROM dalton_credential_holder")
+    await conn.execute("DELETE FROM dalton_user_roles")
     await conn.execute(
         "DELETE FROM users WHERE user_id <> %s",
         (COMPANY_SYSTEM_USER_ID,),
@@ -130,6 +132,7 @@ async def au1_live_pool(
         company_identity as company_identity_mod,
         sharing as dalton_sharing_mod,
     )
+    from src.dalton.auth import roles as dalton_roles_mod
     from src.dalton.autonomy import (
         schedule as dalton_schedule_mod,
         system_jobs as dalton_system_jobs_mod,
@@ -187,6 +190,7 @@ async def au1_live_pool(
         ptc_db_json_route,
         src_db_json_route,
         company_identity_mod,
+        dalton_roles_mod,
         dalton_sharing_mod,
         dalton_schedule_mod,
         dalton_system_jobs_mod,
@@ -239,6 +243,21 @@ async def _insert_user(conn: psycopg.AsyncConnection, user_id: str, email: str) 
         """,
         (user_id, email, user_id),
     )
+
+
+async def _insert_user_role(
+    conn: psycopg.AsyncConnection, user_id: str, tier: str
+) -> None:
+    await conn.execute(
+        """
+        INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+        VALUES (%s, %s, 'test', NOW(), NOW())
+        ON CONFLICT (user_id) DO UPDATE
+        SET tier = EXCLUDED.tier, updated_at = NOW()
+        """,
+        (user_id, tier),
+    )
+    access_tiers.reset_access_tier_caches_for_test()
 
 
 async def _insert_computer(
@@ -1280,14 +1299,8 @@ async def test_http_scoped_listing_computer_isolation_and_readonly_history_real_
             ),
         )
 
-    monkeypatch.setattr(
-        access_tiers,
-        "get_dalton_allowed_emails",
-        create_autospec(
-            access_tiers.get_dalton_allowed_emails,
-            return_value=frozenset({"internal@dalton.test", "other@dalton.test"}),
-        ),
-    )
+        await _insert_user_role(db_conn, internal_uid, "internal")
+        await _insert_user_role(db_conn, other_uid, "internal")
 
     caller_holder = {"principal": principal_mod.Principal(user_id=internal_uid, auth="session")}
     app = FastAPI()
@@ -1616,10 +1629,6 @@ async def test_channels_endpoints_reject_company_identity_and_preserve_human_flo
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_token)
     monkeypatch.setattr(api_utils, "_SERVICE_TOKEN", svc_token)
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        "chan-human@dalton.test,chan-colleague@dalton.test",
-    )
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "1")
 
     human_uid = "u-chan-human"
@@ -1630,6 +1639,8 @@ async def test_channels_endpoints_reject_company_identity_and_preserve_human_flo
     async with au1_live_pool.connection() as db_conn:
         await _insert_user(db_conn, human_uid, "chan-human@dalton.test")
         await _insert_user(db_conn, colleague_uid, "chan-colleague@dalton.test")
+        await _insert_user_role(db_conn, human_uid, "internal")
+        await _insert_user_role(db_conn, colleague_uid, "internal")
         await _insert_workspace(db_conn, home_human, human_uid, "Home", status="running")
         await _insert_workspace(
             db_conn, ws_colleague, colleague_uid, "NVDA Colleague", status="running"
@@ -3808,7 +3819,6 @@ async def test_au1_batch_a_notify_snapshot_parity_and_transactional_preference_l
     from psycopg_pool import PoolTimeout
     from ptc_agent.agent.backends.automations import AutomationsBackend
     from ptc_agent.core.sandbox.livefs_mount import CallContext
-    from src.dalton import invites as dalton_invites, settings as dalton_settings
     from src.server.database import pool as pool_mod, user as user_db
     from src.server.database.user_lock import lock_user_profile
 
@@ -3818,15 +3828,8 @@ async def test_au1_batch_a_notify_snapshot_parity_and_transactional_preference_l
 
     async with au1_live_pool.connection() as conn:
         await _insert_user(conn, uid, "notify-lock@dalton.test")
+        await _insert_user_role(conn, uid, "internal")
         await _insert_workspace(conn, ws_id, uid, "Notify-Lock-WS")
-
-    # Configure uid as an internal owner OUTSIDE the configured admin list (DALTON_PM_USER_IDS is empty).
-    monkeypatch.setattr(dalton_invites, "get_configured_pm_user_ids", lambda: ())
-    monkeypatch.setattr(
-        dalton_settings,
-        "get_dalton_allowed_emails",
-        lambda: frozenset({"notify-lock@dalton.test"}),
-    )
 
     # 1. User initially has NO user_preferences row.
     #    Open a preference transaction on conn_pref holding lock_user_profile(cur, uid),

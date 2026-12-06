@@ -4,9 +4,8 @@
 Checks in order:
 1. `identity`:
    - `INTERNAL_SERVICE_TOKEN` is set in environment / `.env`.
-   - `GET /api/v1/dalton/openclaw/health` with `X-User-Id: realrun-pm-a` returns `user_id == "realrun-pm-a"`, `is_pm == True`.
-   - `GET /api/v1/dalton/openclaw/health` with `X-User-Id: realrun-user-b` returns `user_id == "realrun-user-b"`, `is_pm == False`.
-   - PM-only `GET /api/v1/dalton/diagnostics/browser-memory` returns 200 for `realrun-pm-a` and 403 for `realrun-user-b`.
+   - `GET /api/v1/dalton/openclaw/health` with the active deployment's admin `user_id` (primary admin from DB, or local default user in single-user `oss` mode) returns matching `user_id` and boolean `is_pm`, and `GET /api/v1/dalton/diagnostics/browser-memory` matches `is_pm` (`200` if `True`, `403` if `False`).
+   - `GET /api/v1/dalton/openclaw/health` with `X-User-Id: realrun-user-b` returns `user_id == "realrun-user-b"`, `is_pm == False`, and `GET /api/v1/dalton/diagnostics/browser-memory` returns `403`.
 2. `version`:
    - Local working tree is clean (`git_dirty == False`).
    - Backend `git_sha` equals local `HEAD` (`git_sha`), and `backend_git_dirty == False`.
@@ -161,6 +160,16 @@ def scan_realrun_scripts(
     }
 
 
+def _resolve_pm_probe_user_id() -> str:
+    """Resolve the active deployment's actual admin user_id for identity preflight."""
+    from src.dalton.access_tiers import get_primary_admin_user_id_sync
+    from src.dalton.settings import is_dalton_single_user_oss_mode
+
+    if is_dalton_single_user_oss_mode():
+        return resolve_local_dev_user_id()
+    return (get_primary_admin_user_id_sync() or "").strip() or resolve_local_dev_user_id()
+
+
 def check_identity_and_version(base_url: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run checks #1 (identity), #2 (version), and #6 (deployment)."""
     svc_token = os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
@@ -169,13 +178,15 @@ def check_identity_and_version(base_url: str) -> tuple[dict[str, Any], dict[str,
 
     local_sha = get_git_sha(short=True)
     local_dirty = is_git_dirty()
+    pm_probe_user_id = _resolve_pm_probe_user_id()
 
     with RealRunHttpClient._for_check_env_probe(
-        base_url=base_url, user_id="realrun-pm-a", timeout_s=30.0
+        base_url=base_url, user_id=pm_probe_user_id, timeout_s=30.0
     ) as pm_client, RealRunHttpClient._for_check_env_probe(
         base_url=base_url, user_id="realrun-user-b", timeout_s=30.0
     ) as user_b_client:
-        pm_client.ensure_user()
+        if pm_probe_user_id == resolve_local_dev_user_id():
+            pm_client.ensure_user()
         user_b_client.ensure_user()
 
         st_pm_h, body_pm_h = pm_client.get("/api/v1/dalton/openclaw/health")
@@ -188,28 +199,23 @@ def check_identity_and_version(base_url: str) -> tuple[dict[str, Any], dict[str,
     pm_is_pm = body_pm_h.get("is_pm") if isinstance(body_pm_h, dict) else None
     b_uid = body_b_h.get("user_id") if isinstance(body_b_h, dict) else None
     b_is_pm = body_b_h.get("is_pm") if isinstance(body_b_h, dict) else None
-    pm_source = (
-        body_pm_h.get("pm_user_ids_source")
-        if isinstance(body_pm_h, dict)
-        else ("env" if os.getenv("DALTON_PM_USER_IDS", "").strip() else "default")
-    )
 
+    expected_pm_status = 200 if pm_is_pm is True else 403
     identity_ok = (
         st_pm_h == 200
         and st_b_h == 200
-        and pm_uid == "realrun-pm-a"
-        and pm_is_pm is True
+        and pm_uid == pm_probe_user_id
+        and isinstance(pm_is_pm, bool)
         and b_uid == "realrun-user-b"
         and b_is_pm is False
-        and st_pm_sync == 200
+        and st_pm_sync == expected_pm_status
         and st_b_sync == 403
     )
     identity_result = {
         "status": "PASS" if identity_ok else "FAIL",
         "identity_mode": "service_token",
-        "pm_user_ids_source": pm_source,
         "pm_user": {
-            "requested_user_id": "realrun-pm-a",
+            "requested_user_id": pm_probe_user_id,
             "returned_user_id": pm_uid,
             "is_pm": pm_is_pm,
             "pm_endpoint_status": st_pm_sync,
@@ -1067,7 +1073,6 @@ def run_all_checks(
         "backend_git_dirty": version_res.get("backend_git_dirty"),
         "deployment": deployment_res.get("deployment"),
         "identity_mode": "service_token",
-        "pm_user_ids_source": identity_res.get("pm_user_ids_source"),
         "checks": checks,
     }
     assert_no_credentials_in_obj(summary)

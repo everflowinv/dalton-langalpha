@@ -106,7 +106,7 @@ _TRACKING_STATUS_TO_JOB_STATUS: dict[str, str] = {
 
 
 def is_pm_user(user_id: str) -> bool:
-    """Return True if ``user_id`` is an administrator (``dalton_user_roles`` in ``local`` mode, ``pm_user_ids`` otherwise)."""
+    """Return True if ``user_id`` is an administrator (``dalton_user_roles`` in multi-user auth, default local user in ``oss``)."""
     from src.dalton.access_tiers import is_admin_user_sync
 
     return is_admin_user_sync(user_id, include_config_defaults=True)

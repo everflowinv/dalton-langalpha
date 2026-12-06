@@ -23,10 +23,6 @@ def _roster(monkeypatch: pytest.MonkeyPatch):
     settings_mod.get_dalton_config.cache_clear()
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM_USER_ID)
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS", "internal@example.com,pm@example.com"
-    )
     yield
     settings_mod.get_dalton_config.cache_clear()
 

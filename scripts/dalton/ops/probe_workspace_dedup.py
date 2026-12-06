@@ -50,6 +50,8 @@ async def probe_names(
     show_candidates: bool = False,
 ) -> dict[str, Any]:
     """Run read-only candidate collection + real LLM dedup judgment for ``names``."""
+    from src.config.env import LOCAL_DEV_USER_ID
+    from src.dalton.access_tiers import get_primary_admin_user_id
     from src.dalton.coverage.dedup import (
         DEDUP_BATCH_SIZE,
         MAX_DUPLICATE_MATCHES,
@@ -64,20 +66,24 @@ async def probe_names(
         _resolve_live_hit_candidate,
     )
     from src.dalton.settings import (
-        get_dalton_config,
         is_coverage_units_enabled,
+        is_dalton_single_user_oss_mode,
         is_dalton_supabase_auth_enabled,
     )
     from src.server.database.pool import get_db_connection, get_or_create_pool
 
-    cfg = get_dalton_config()
-    eff_uid = (user_id or "").strip() or (cfg.pm_user_ids[0] if cfg.pm_user_ids else "")
-    if not eff_uid:
-        raise ValueError("No --user-id provided and pm_user_ids is empty")
-
     pool = get_or_create_pool()
     await pool.open()
     try:
+        eff_uid = (user_id or "").strip()
+        if not eff_uid:
+            if is_dalton_single_user_oss_mode():
+                eff_uid = (os.getenv("AUTH_USER_ID") or "").strip() or LOCAL_DEV_USER_ID
+            else:
+                eff_uid = (await get_primary_admin_user_id() or "").strip()
+        if not eff_uid:
+            raise ValueError("No --user-id provided and no primary admin found in database")
+
         caller_tier = await _resolve_caller_tier(eff_uid)
         models = await _resolve_dedup_models()
         results: list[dict[str, Any]] = []
@@ -204,7 +210,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Read-only probe for LLM-based company workspace deduplication."
     )
     parser.add_argument("names", nargs="+", help="One or more candidate workspace names to test.")
-    parser.add_argument("--user-id", default=None, help="Caller user_id (defaults to first PM user).")
+    parser.add_argument(
+        "--user-id",
+        default=None,
+        help="Caller user_id (defaults to primary admin or local default user in oss mode).",
+    )
     parser.add_argument(
         "--channel",
         choices=("web", "cos"),

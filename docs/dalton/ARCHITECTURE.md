@@ -21,7 +21,7 @@ Dalton 靠**配置叠加 + 目录隔离 + Hook 标记守卫**三层边界，保�
 - `src/dalton/app/`：后端装配入口。`dalton_router`（`src/dalton/app/__init__.py`）把知识、发布、覆盖、预算、监控、自动化、渠道和健康路由组合在一起，由 `src/server/app/setup.py` 导入并在上游 `oauth_router` 之前挂到 FastAPI 主应用。`internal_llm_router`、`internal_usage_router`、`internal_model_availability_router` 等内部路由供宿主机桥接、用量周报或模型监控调用。
 - `src/dalton/settings.py` & `src/dalton/dalton.yaml`：Dalton 配置和开关的单一权威源（`get_dalton_config`、`get_dalton_settings`），涵盖时区（`Asia/Shanghai`）、`credentials.sharing: team`、功能总开关（`coverage_units`、`data_jobs` 默认开启；`colleague_dispatch` 由 `colleague_dispatch.enabled`（代码默认 `false`）/ 环境变量 `DALTON_COLLEAGUE_DISPATCH_ENABLED` 控制，本生产部署已开启；`artifact_publishing`、`computer_cli_tokens`、`problem_reports` 代码默认关闭）、模型辅助路由（`assist_model`、`audit_model`、`language_model`、`reviewer_models`）、代理网络 fake-IP 放行和 DoH（DNS over HTTPS）真实地址解析等。
 - `src/dalton/access_tiers.py` & `src/dalton/auth.py` & `src/dalton/invites.py` & `src/dalton/sharing.py`：实现团队三层权限模型（`admin` / `internal` / `external`），对接 Supabase JWT 认证（`DALTON_AUTH_MODE=supabase`），管理 `dalton_invites` 邀请注册、工作区分享（`dalton_workspace_sharing`）和用户共享。
-- `src/dalton/credentials.py`：团队凭据共享逻辑，启用 `team` 共享后将模型凭据读写解析到 `DALTON_PM_USER_IDS[0]`，并强制仅管理员（PM）可执行凭据连接、更新与断开操作（不向成员暴露明文密钥）。
+- `src/dalton/credentials.py`：团队凭据共享逻辑，启用 `team` 共享后从数据库 `dalton_credential_holder` 读取持有人并解析模型凭据读写，按 `dalton_user_roles` 校验仅管理员可执行凭据连接、更新与断开操作（不向成员暴露明文密钥）。
 
 ### 2.2 研究资产、知识治理与覆盖
 

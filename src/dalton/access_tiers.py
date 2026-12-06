@@ -39,7 +39,6 @@ from src.dalton.company_identity import (
 from src.dalton.settings import (
     is_dalton_auth_enabled,
     is_dalton_local_auth_enabled,
-    is_dalton_supabase_auth_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -412,9 +411,6 @@ _LOCAL_EARLIEST_ADMIN_SQL = (
     "SELECT user_id FROM dalton_user_roles "
     "WHERE tier = 'admin' ORDER BY created_at ASC, user_id ASC LIMIT 1"
 )
-_HOLDER_SEALED_SQL = (
-    "SELECT holder_sealed FROM dalton_roster_import_state WHERE singleton_id = 1"
-)
 
 
 def _fetch_primary_admin_sync_strict_raw() -> str | None:
@@ -429,14 +425,6 @@ def _fetch_primary_admin_sync_strict_raw() -> str | None:
             holder = cur.fetchone()
             if holder and holder[0] and str(holder[0]).strip():
                 return str(holder[0]).strip()
-            if is_dalton_supabase_auth_enabled():
-                cur.execute(_HOLDER_SEALED_SQL)
-                st = cur.fetchone()
-                holder_sealed = bool(st[0]) if st and st[0] is not None else False
-                if not holder_sealed:
-                    pm_ids = dalton_settings.get_configured_pm_user_ids()
-                    if pm_ids:
-                        return pm_ids[0]
             cur.execute(_LOCAL_EARLIEST_ADMIN_SQL)
             row = cur.fetchone()
             if row and row[0] and str(row[0]).strip():
@@ -611,7 +599,6 @@ def list_admin_user_ids_sync(*, include_config_defaults: bool = False) -> list[s
 async def _resolve_primary_admin_async_raw(*, conn: Any = None) -> str | None:
     from src.dalton.auth.roles import (
         get_credential_holder_id,
-        get_roster_import_state,
         get_user_role,
         list_admin_user_ids as _list_db_admins,
     )
@@ -619,13 +606,6 @@ async def _resolve_primary_admin_async_raw(*, conn: Any = None) -> str | None:
     holder = await get_credential_holder_id(conn=conn)
     if holder and await get_user_role(holder, conn=conn) == "admin":
         return holder
-    if is_dalton_supabase_auth_enabled():
-        st = await get_roster_import_state(conn=conn)
-        holder_sealed = bool((st or {}).get("holder_sealed"))
-        if not holder_sealed:
-            pm_ids = dalton_settings.get_configured_pm_user_ids()
-            if pm_ids:
-                return pm_ids[0]
     admins = await _list_db_admins(conn=conn)
     return admins[0] if admins else None
 
@@ -680,15 +660,11 @@ async def get_primary_admin_user_id(*, conn: Any = None) -> str | None:
         return None
 
 
-def _fetch_local_primary_admin_on_sa_conn(
-    sa_conn: Any,
-    *,
-    allow_unsealed_env_fallback: bool | None = None,
-) -> str | None:
+def _fetch_local_primary_admin_on_sa_conn(sa_conn: Any) -> str | None:
     """Resolve the primary admin on an existing SQLAlchemy sync connection (Alembic migrations).
 
-    Always probes ``to_regclass('public.dalton_roster_import_state')`` before reading it
-    so running ``d068`` before ``d073`` on an empty database never queries an absent table.
+    Probes ``to_regclass`` before reading ``dalton_credential_holder`` and
+    ``dalton_user_roles`` so migrations on an empty database skip cleanly.
     """
     import sqlalchemy as sa
 
@@ -703,21 +679,6 @@ def _fetch_local_primary_admin_on_sa_conn(
         holder = sa_conn.execute(sa.text(_LOCAL_CREDENTIAL_HOLDER_ADMIN_SQL)).fetchone()
         if holder is not None and holder[0] and str(holder[0]).strip():
             return str(holder[0]).strip()
-
-    use_unsealed_fallback = (
-        is_dalton_supabase_auth_enabled()
-        if allow_unsealed_env_fallback is None
-        else bool(allow_unsealed_env_fallback)
-    )
-    if use_unsealed_fallback:
-        holder_sealed = False
-        if _exists("dalton_roster_import_state"):
-            st = sa_conn.execute(sa.text(_HOLDER_SEALED_SQL)).fetchone()
-            holder_sealed = bool(st[0]) if st is not None and st[0] is not None else False
-        if not holder_sealed:
-            pm_ids = dalton_settings.get_configured_pm_user_ids()
-            if pm_ids:
-                return pm_ids[0]
 
     if _exists("dalton_user_roles"):
         row = sa_conn.execute(sa.text(_LOCAL_EARLIEST_ADMIN_SQL)).fetchone()

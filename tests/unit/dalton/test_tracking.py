@@ -656,8 +656,15 @@ async def test_dalton_schedule_automation_rejects_analyst_and_non_pm_on_home_tas
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R3 Item 4: Analyst and non-PM Chief of Staff are rejected when attempting to create/modify Home tasks via `dalton_schedule_automation`."""
-    monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-user")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-user": "admin"},
+        holder_user_id="pm-user",
+        patch_members_db=False,
+    )
     ctx = _install_fake_automation_store(
         monkeypatch,
         workspace_id="ws-nvda",
@@ -1818,7 +1825,15 @@ async def test_round11_pause_resume_by_automation_id_enforces_workspace_and_uses
 
     # Chief-of-staff call with unresolved home workspace matches the ws_b row,
     # then checks unit leadership against ws_b (not the empty requested workspace_id).
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "user-1")
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"user-1": "admin"},
+        holder_user_id="user-1",
+        patch_members_db=False,
+    )
     monkeypatch.setattr(
         schedule_mod,
         "resolve_caller_home_workspace_id",

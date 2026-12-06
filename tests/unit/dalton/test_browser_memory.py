@@ -566,8 +566,16 @@ async def test_24_hour_rolling_peaks_and_admin_endpoint(
     assert peaks_rolled["cgroup_usage"]["mb"] == 1650.0
 
     # Verify admin-only diagnostic endpoint
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
     monkeypatch.setattr(BrowserMemorySampler, "_instance", sampler)
-    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-admin": "admin"},
+        holder_user_id="pm-admin",
+        patch_members_db=False,
+    )
     get_dalton_config.cache_clear()
     try:
         diag = await get_browser_memory_diagnostics_endpoint(user_id="pm-admin")

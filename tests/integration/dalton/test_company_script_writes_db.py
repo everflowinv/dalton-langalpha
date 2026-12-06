@@ -40,6 +40,7 @@ from src.server.dependencies import principal as principal_mod
 from src.server.models.automation import CompanyScriptUpdate
 from tests.integration.dalton.test_au1_company_foundation_db import (
     _insert_user,
+    _insert_user_role,
     _insert_workspace,
     au1_live_pool as _foundation_au1_live_pool,
 )
@@ -739,10 +740,8 @@ async def test_two_actors_one_version_and_old_settings_conflict(
     async def _tier(_user_id: str) -> str:
         return "internal"
 
-    monkeypatch.setattr(
-        "src.dalton.autonomy.system_jobs.get_configured_pm_user_ids",
-        lambda: [INTERNAL],
-    )
+    async with pool.connection() as conn:
+        await _insert_user_role(conn, INTERNAL, "admin")
     monkeypatch.setattr("src.dalton.autonomy.system_jobs.get_user_tier", _tier)
     await toggle_system_job(INTERNAL, f"data:{JOB}", cron_expr="30 18 * * 1-5")
     after_toggle = await _read_def(pool)

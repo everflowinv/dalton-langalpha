@@ -172,6 +172,19 @@ class UnifiedFakeDB:
                     return cur
 
                 # --- dalton_pending_roles_by_uuid ---
+                if (
+                    "DELETE FROM dalton_pending_roles_by_uuid" in sql
+                    and "source = 'pending_pm'" in sql
+                    and "granted_by = 'env_import'" in sql
+                ):
+                    for uid in list(db.pending_uuid_roles):
+                        row = db.pending_uuid_roles[uid]
+                        if (
+                            row.get("source") == "pending_pm"
+                            and row.get("granted_by") == "env_import"
+                        ):
+                            del db.pending_uuid_roles[uid]
+                    return cur
                 if sql == "DELETE FROM dalton_pending_roles_by_uuid WHERE source = 'pending_pm'":
                     for uid in list(db.pending_uuid_roles):
                         if db.pending_uuid_roles[uid].get("source") == "pending_pm":
@@ -531,8 +544,6 @@ def test_d068_respects_holder_sealed_true_and_never_reads_env(
 async def test_startup_seals_import_and_subsequent_reads_ignore_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_PM_USER_IDS", PM0_ID)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "pm0@example.com,internal@example.com")
     settings_mod.get_dalton_config.cache_clear()
 
     db = UnifiedFakeDB()
@@ -541,6 +552,11 @@ async def test_startup_seals_import_and_subsequent_reads_ignore_env(
         INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
         OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
     }
+    db.roles = {
+        PM0_ID: {"user_id": PM0_ID, "tier": "admin", "granted_by": "cli"},
+        INTERNAL_ID: {"user_id": INTERNAL_ID, "tier": "internal", "granted_by": "cli"},
+    }
+    db.holder = {"singleton_id": 1, "holder_user_id": PM0_ID, "updated_by": "cli"}
     _wire_fake_db(monkeypatch, db)
 
     import src.dalton.storage_config as storage_cfg_mod
@@ -562,7 +578,7 @@ async def test_startup_seals_import_and_subsequent_reads_ignore_env(
     assert db.import_state["roles_sealed"] is True
     assert db.import_state["holder_sealed"] is True
 
-    # Mutate env AFTER sealing: online reads and re-runs MUST ignore env!
+    # Mutate env to arbitrary values: online reads and re-runs MUST ignore env!
     monkeypatch.setenv("DALTON_PM_USER_IDS", OUTSIDER_ID)
     monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "outsider@other.example.com")
     settings_mod.get_dalton_config.cache_clear()
@@ -879,21 +895,21 @@ async def test_cold_start_outage_returns_503_for_credentials_and_200_for_users_m
 
 
 @pytest.mark.asyncio
-async def test_unsealed_holder_falls_back_to_pm0_until_sealed(
+async def test_unsealed_holder_ignores_env_and_reads_db_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_PM_USER_IDS", f"{UNSEEN_PM0_ID},{PM1_ID}")
+    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "outsider@other.example.com")
     settings_mod.get_dalton_config.cache_clear()
 
     db = UnifiedFakeDB()
     db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": False}
     _wire_fake_db(monkeypatch, db)
 
-    # holder_sealed=FALSE and dalton_credential_holder empty -> falls back strictly to PM[0]
-    assert await cred_mod.get_team_credential_holder_id_async() == UNSEEN_PM0_ID
-    assert await access_tiers_mod.get_primary_admin_user_id() == UNSEEN_PM0_ID
+    # Even if holder_sealed=FALSE and dalton_credential_holder is empty, env is never consulted
+    assert await cred_mod.get_team_credential_holder_id_async() is None
+    assert await access_tiers_mod.get_primary_admin_user_id() is None
 
-    # Once holder_sealed=TRUE, env is no longer consulted
     db.import_state["holder_sealed"] = True
     assert await cred_mod.get_team_credential_holder_id_async() is None
     assert await access_tiers_mod.get_primary_admin_user_id() is None
@@ -1306,13 +1322,14 @@ async def test_roster_db_failure_returns_503_not_403_on_auth_sync_and_users_me(
 
 
 @pytest.mark.asyncio
-async def test_first_login_seed_skips_env_pm_ids_when_holder_already_sealed(
+async def test_first_login_seed_never_reads_env_pm_for_holder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When holder_sealed is already TRUE, maybe_seed_user_role_on_login must not read DALTON_PM_USER_IDS."""
+    """maybe_seed_user_role_on_login never consults DALTON_PM_USER_IDS to populate holder."""
     from tests.unit.dalton.test_tier_import_and_shadow import FakeRosterDB
 
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    monkeypatch.setenv("DALTON_PM_USER_IDS", UNSEEN_PM0_ID)
     settings_mod.get_dalton_config.cache_clear()
 
     db = FakeRosterDB()
@@ -1325,23 +1342,69 @@ async def test_first_login_seed_skips_env_pm_ids_when_holder_already_sealed(
             "granted_by": "env_import",
         }
     }
-    db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": True}
+    db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": False}
     monkeypatch.setattr(
         roles_mod,
         "get_db_connection",
         create_autospec(_ORIG_GET_DB_CONNECTION, side_effect=db.make_get_db_connection()),
     )
 
-    pm_env_spy = create_autospec(
-        settings_mod.get_configured_pm_user_ids,
-        return_value=[UNSEEN_PM0_ID],
-    )
-    monkeypatch.setattr(settings_mod, "get_configured_pm_user_ids", pm_env_spy)
-
     seeded = await roles_mod.maybe_seed_user_role_on_login(
         user_id=UNSEEN_PM0_ID,
         email="pm0@example.com",
     )
     assert seeded == "admin"
-    pm_env_spy.assert_not_called()
     assert db.holder is None
+
+
+@pytest.mark.asyncio
+async def test_arbitrary_env_vars_do_not_affect_tiers_or_credential_holder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 4: setting DALTON_PM_USER_IDS / DALTON_ALLOWED_EMAILS to arbitrary values has zero effect."""
+    db = UnifiedFakeDB()
+    db.users = {
+        PM0_ID: {"user_id": PM0_ID, "email": "pm0@example.com"},
+        INTERNAL_ID: {"user_id": INTERNAL_ID, "email": "internal@example.com"},
+        OUTSIDER_ID: {"user_id": OUTSIDER_ID, "email": "outsider@other.example.com"},
+    }
+    db.roles = {
+        PM0_ID: {"user_id": PM0_ID, "tier": "admin", "granted_by": "cli"},
+        INTERNAL_ID: {"user_id": INTERNAL_ID, "tier": "internal", "granted_by": "cli"},
+    }
+    db.holder = {"singleton_id": 1, "holder_user_id": PM0_ID, "updated_by": "cli"}
+    db.import_state = {"singleton_id": 1, "roles_sealed": True, "holder_sealed": True}
+    _wire_fake_db(monkeypatch, db)
+
+    monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+    monkeypatch.delenv("DALTON_ALLOWED_EMAILS", raising=False)
+    settings_mod.get_dalton_config.cache_clear()
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    cred_mod.reset_credential_caches_for_test()
+
+    baseline = (
+        await access_tiers_mod.get_user_tier(PM0_ID),
+        await access_tiers_mod.get_user_tier(INTERNAL_ID),
+        await access_tiers_mod.get_user_tier(OUTSIDER_ID),
+        await access_tiers_mod.classify_owner_tier(OUTSIDER_ID),
+        await access_tiers_mod.get_primary_admin_user_id(),
+        await cred_mod.get_team_credential_holder_id_async(),
+    )
+    assert baseline == ("admin", "internal", "external", "external", PM0_ID, PM0_ID)
+
+    # Set both removed env vars to arbitrary values -> results stay identical
+    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{OUTSIDER_ID},{UNSEEN_PM0_ID}")
+    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", "outsider@other.example.com,anyone@evil.test")
+    settings_mod.get_dalton_config.cache_clear()
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    cred_mod.reset_credential_caches_for_test()
+
+    after_env = (
+        await access_tiers_mod.get_user_tier(PM0_ID),
+        await access_tiers_mod.get_user_tier(INTERNAL_ID),
+        await access_tiers_mod.get_user_tier(OUTSIDER_ID),
+        await access_tiers_mod.classify_owner_tier(OUTSIDER_ID),
+        await access_tiers_mod.get_primary_admin_user_id(),
+        await cred_mod.get_team_credential_holder_id_async(),
+    )
+    assert after_env == baseline

@@ -193,6 +193,26 @@ async def list_roster_pending_emails(*, conn: Any = None) -> set[str]:
             }
 
 
+async def has_pending_role_by_uuid(user_id: str, *, conn: Any = None) -> bool:
+    """Return True when ``user_id`` has a CLI-staged row in ``dalton_pending_roles_by_uuid``."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT 1
+                FROM dalton_pending_roles_by_uuid
+                WHERE user_id = %s
+                  AND granted_by = 'cli'
+                LIMIT 1
+                """,
+                (uid,),
+            )
+            return await cur.fetchone() is not None
+
+
 async def get_member_by_email(
     email: str,
     *,

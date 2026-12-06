@@ -71,7 +71,7 @@ export function useTeamCredentials(): {
 
   if (!isDaltonAuth) {
     // OSS local mode: the local dev user is the default PM for credentials,
-    // while `canInvite` requires explicit DALTON_PM_USER_IDS under Dalton auth.
+    // while `canInvite` requires an authenticated admin/internal member under Dalton auth.
     return {
       isShared: false,
       canDisconnect: true,

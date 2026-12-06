@@ -10,7 +10,10 @@ from unittest.mock import create_autospec
 import pytest
 
 import src.dalton.settings as settings_mod
+from src.dalton import access_tiers as access_tiers_mod, credentials as credentials_mod
+from src.dalton.auth.roles import set_credential_holder_id, set_user_role
 from src.dalton.llm.role_policy import explain_model_availability
+from src.server.database import pool as pool_mod
 from src.server.database.oauth_tokens import (
     delete_oauth_tokens,
     get_oauth_connection,
@@ -27,6 +30,7 @@ _ORIG_LOAD_BASE_CONFIG = settings_mod._load_base_dalton_config
 async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
     patched_get_db_connection,
     cleanup_tables,
+    test_db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two users in `_test` DB: holder has an OAuth token, member has none; with sharing=team, member reads holder's token and `role_policy` marks `*-oauth` models available."""
@@ -38,7 +42,11 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         monkeypatch.setenv("BYOK_ENCRYPTION_KEY", f"test-byok-key-{uuid.uuid4().hex}")
     monkeypatch.setenv("HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_PM_USER_IDS", holder_id)
+    monkeypatch.setattr(
+        pool_mod,
+        "get_db_connection_string",
+        create_autospec(pool_mod.get_db_connection_string, return_value=test_db_uri),
+    )
     base_off = settings_mod.DaltonConfig(
         enabled=True,
         credentials=settings_mod.DaltonCredentialsConfig(sharing="off"),
@@ -49,6 +57,8 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         create_autospec(_ORIG_LOAD_BASE_CONFIG, return_value=base_off),
     )
     settings_mod.get_dalton_config.cache_clear()
+    access_tiers_mod.reset_access_tier_caches_for_test()
+    credentials_mod.reset_credential_caches_for_test()
 
     await create_user(
         user_id=holder_id,
@@ -60,6 +70,8 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         email="member@everflow.ai",
         name="Team Member",
     )
+    await set_user_role(holder_id, "admin", granted_by="test")
+    await set_credential_holder_id(holder_id, updated_by="test")
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=2)
 
@@ -116,3 +128,10 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
     finally:
         settings_mod.get_dalton_config.cache_clear()
         await delete_oauth_tokens(holder_id, "codex-oauth")
+        async with pool_mod.get_db_connection() as conn:
+            await conn.execute(
+                "DELETE FROM dalton_credential_holder WHERE holder_user_id = %s",
+                (holder_id,),
+            )
+        access_tiers_mod.reset_access_tier_caches_for_test()
+        credentials_mod.reset_credential_caches_for_test()

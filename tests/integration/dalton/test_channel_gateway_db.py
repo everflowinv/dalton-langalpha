@@ -37,6 +37,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 
+from src.dalton import access_tiers as dalton_access_tiers
 from src.dalton import invites as dalton_invites
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app.channels_router import channels_router
@@ -56,6 +57,39 @@ _DSN_ENV_VARS = (
     "DALTON_TEST_DB_DSN",
     "TEST_DATABASE_URL",
 )
+
+
+async def _seed_user_roles(
+    pool: AsyncConnectionPool,
+    roles: dict[str, str],
+) -> None:
+    """Seed `dalton_user_roles` rows for test users and clear tier/member caches."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            for uid, tier in roles.items():
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_user_roles (user_id, tier, granted_by, created_at, updated_at)
+                    VALUES (%s, %s, 'test', NOW(), NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET tier = EXCLUDED.tier, updated_at = NOW()
+                    """,
+                    (uid, tier),
+                )
+    dalton_access_tiers.reset_access_tier_caches_for_test()
+    dalton_invites.invalidate_team_members_cache()
+
+
+async def _remove_user_role(pool: AsyncConnectionPool, user_id: str) -> None:
+    """Delete a test user's `dalton_user_roles` row and clear tier/member caches."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM dalton_user_roles WHERE user_id = %s",
+                (user_id,),
+            )
+    dalton_access_tiers.reset_access_tier_caches_for_test()
+    dalton_invites.invalidate_team_members_cache()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -859,8 +893,7 @@ async def test_session_generation_advancement(
 
     # 7. Multi-account Weixin credential pgp_sym_encrypt / pgp_sym_decrypt + cursor CAS round-trip
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
     async with pool.connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -1746,11 +1779,8 @@ async def test_ch1_dm_default_home_switch_new_main_ambiguous_and_real_permission
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
 
-    # Configure real internal team emails so real `get_user_tier`, `dalton_sharing`, and `_get_writable_workspace_names` run without mocks
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{user_a}@example.com,{user_b}@example.com",
-    )
+    # Configure real internal team roles so real `get_user_tier`, `dalton_sharing`, and `_get_writable_workspace_names` run without mocks
+    await _seed_user_roles(pool, {user_a: "internal", user_b: "internal"})
     monkeypatch.setenv("DALTON_SUPABASE_AUTH_ENABLED", "true")
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
 
@@ -1947,7 +1977,7 @@ async def test_ch1_six_hour_inactivity_before_boundary_after_and_concurrent_work
     pool: AsyncConnectionPool = db_env["pool"]
     home_ws_a = cg_db.get_home_workspace_id(user_a)
 
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "internal"})
     code_a = await cg_db.create_bind_code(user_id=user_a, platform="feishu")
     puid_a = f"{prefix}_ou_6h_a"
     scope_a = f"dm:{puid_a}"
@@ -2125,10 +2155,7 @@ async def test_ch1_command_idempotency_late_delivery_group_isolation_and_recover
     home_ws_a = cg_db.get_home_workspace_id(user_a)
     home_ws_b = cg_db.get_home_workspace_id(user_b)
 
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{user_a}@example.com,{user_b}@example.com",
-    )
+    await _seed_user_roles(pool, {user_a: "internal", user_b: "internal"})
     puid_a = f"{prefix}_ou_iso_a"
     puid_b = f"{prefix}_ou_iso_b"
     scope_dm_a = f"dm:{puid_a}"
@@ -2465,10 +2492,7 @@ async def test_ch1_stop_pinning_reauth_hitl_source_delivery_immutability_and_con
     user_b = db_env["user_b"]
     pool: AsyncConnectionPool = db_env["pool"]
 
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{user_a}@example.com,{user_b}@example.com",
-    )
+    await _seed_user_roles(pool, {user_a: "internal", user_b: "internal"})
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
 
@@ -4405,7 +4429,7 @@ async def _seed_real_http_e2e_fixture(
     service_token = "0123456789abcdef0123456789abcdef_real_http_token"
     os.environ["INTERNAL_SERVICE_TOKEN"] = service_token
     os.environ["DALTON_COLLEAGUE_DISPATCH_ENABLED"] = "true"
-    os.environ["DALTON_ALLOWED_EMAILS"] = f"{user_a}@example.com,{user_b}@example.com"
+    await _seed_user_roles(pool, {user_a: "internal", user_b: "internal"})
 
     ws_cn = str(uuid4())
     ws_dup_1 = str(uuid4())
@@ -4542,10 +4566,7 @@ async def test_ch1_harness_thread_routes_keep_access_workspace_and_run_checks(
     ws_a2 = db_env["ws_a2"]
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_COLLEAGUE_DISPATCH_ENABLED", "true")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{user_a}@example.com,{user_b}@example.com",
-    )
+    await _seed_user_roles(pool, {user_a: "internal", user_b: "internal"})
 
     tid_idle = str(uuid4())
     tid_running = str(uuid4())
@@ -4775,10 +4796,6 @@ async def test_ch1_real_http_gateway_orchestrator_to_fastapi_and_postgres(
         cleanup_workspace_ids=db_env["cleanup_workspace_ids"],
     )
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", bootstrap["service_token"])
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS",
-        f"{bootstrap['user_a']}@example.com,{bootstrap['user_b']}@example.com",
-    )
 
     app = _create_real_http_test_app(
         pool,
@@ -4962,10 +4979,7 @@ async def test_d032_weixin_login_sessions_context_tokens_and_group_rejection_rea
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
 
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com"
-    )
+    await _seed_user_roles(pool, {user_a: "admin", user_b: "internal"})
 
     bot_1 = f"{prefix}_wx_bot_1@im.wechat"
     bot_2 = f"{prefix}_wx_bot_2@im.wechat"
@@ -5024,7 +5038,7 @@ async def test_d032_weixin_login_sessions_context_tokens_and_group_rejection_rea
         assert exc_stale.value.status_code == 409
 
         # Roster removal mid-flow rejects confirm with 403
-        monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_b}@example.com")
+        await _remove_user_role(pool, user_a)
         with pytest.raises(HTTPException) as exc_removed:
             await wx_db.patch_weixin_login_session(
                 session_key=s2["session_key"],
@@ -5036,9 +5050,7 @@ async def test_d032_weixin_login_sessions_context_tokens_and_group_rejection_rea
                 ilink_user_id=wx_a,
             )
         assert exc_removed.value.status_code == 403
-        monkeypatch.setenv(
-            "DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com"
-        )
+        await _seed_user_roles(pool, {user_a: "admin", user_b: "internal"})
 
         confirmed_1 = await wx_db.patch_weixin_login_session(
             session_key=s2["session_key"],
@@ -5258,8 +5270,7 @@ async def test_weixin_context_order_source_and_invalid_inbound_real_pg(
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     bot = f"{prefix}_wx_bot_order@im.wechat"
     wx_a = f"{prefix}_wx_order_a@im.wechat"
@@ -5477,8 +5488,7 @@ async def test_weixin_completed_command_replay_keeps_newer_context_real_pg(
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     bot = f"{prefix}_wx_replay_bot@im.wechat"
     sender = f"{prefix}_wx_replay_sender@im.wechat"
@@ -5707,10 +5717,7 @@ async def test_weixin_first_context_token_concurrency_real_pg(
     user_b = db_env["user_b"]
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com"
-    )
+    await _seed_user_roles(pool, {user_a: "admin", user_b: "internal"})
 
     bot_a = f"{prefix}_wx_race_bot_a@im.wechat"
     bot_b = f"{prefix}_wx_race_bot_b@im.wechat"
@@ -6004,10 +6011,7 @@ async def test_weixin_settings_sender_lock_order_and_command_context_real_pg(
     user_b = db_env["user_b"]
     pool: AsyncConnectionPool = db_env["pool"]
     enc_key = os.environ["BYOK_ENCRYPTION_KEY"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com"
-    )
+    await _seed_user_roles(pool, {user_a: "admin", user_b: "internal"})
 
     bot_a1 = f"{prefix}_lock_bot_a1@im.wechat"
     bot_a2 = f"{prefix}_lock_bot_a2@im.wechat"
@@ -7592,8 +7596,7 @@ async def test_r10_i6_roster_503_i7_status_transitions_and_d049_schema_real_pg(
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     bot_id = f"{prefix}_r10_tr_bot@im.wechat"
     wx_uid = f"{prefix}_r10_tr_user@im.wechat"
@@ -7815,8 +7818,7 @@ async def test_r8_feishu_discord_i6_i7_epoch_exempt_post_lease_weixin_enforced_r
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r8_ep_gw")
     epoch = int(lease["epoch"])
@@ -7978,8 +7980,7 @@ async def test_r9_inbound_progress_spoofed_feishu_on_weixin_watch_rejected_409_r
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r9_in_gw")
     epoch = int(lease["epoch"])
@@ -8130,8 +8131,7 @@ async def test_r9_i6_notice_and_reply_for_share_serializes_with_new_session_real
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     bot_id = f"{prefix}_r9_sg_bot@im.wechat"
     wx_uid = f"{prefix}_r9_sg_u@im.wechat"
@@ -8286,8 +8286,7 @@ async def test_r10_inbound_progress_concurrent_weixin_watch_and_conversation_thr
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     tid_ct = str(uuid4())
     tid_race = str(uuid4())
@@ -8437,8 +8436,7 @@ async def test_r10_i6_claim_vs_weixin_unbind_concurrent_zero_deadlock_real_pg(
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r10_dl_gw")
     epoch = int(lease["epoch"])
@@ -8554,8 +8552,7 @@ async def test_r11_data_task_and_automation_failed_reclaim_vs_unbind_zero_deadlo
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     async def _primary_admin() -> str:
         return user_a
@@ -9037,8 +9034,7 @@ async def test_r11_inbound_progress_unrelated_feishu_and_discord_unknown_bypass_
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     tid_wx = str(uuid4())
     tid_w_int = str(uuid4())
@@ -9207,8 +9203,7 @@ async def test_r12_i7_interrupt_vs_unbind_zero_deadlock_foreign_run_and_i8_finis
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r12_int_gw")
     epoch = int(lease["epoch"])
@@ -9495,8 +9490,7 @@ async def test_r13_first_write_watch_vs_unbind_inbound_thread_check_upload_guard
     user_a = db_env["user_a"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r13_gw")
     epoch = int(lease["epoch"])
@@ -9885,8 +9879,7 @@ async def test_r14_bg_run_foreign_account_watch_vs_unbind_and_feishu_platform_ra
     user_b = db_env["user_b"]
     ws_a1 = db_env["ws_a1"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{user_a},{user_b}")
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin", user_b: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r14_gw")
     epoch = int(lease["epoch"])
@@ -10289,8 +10282,7 @@ async def test_r16_stale_mixed_inbound_progress_preserves_watch_generation_and_i
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r16_gw")
     epoch = int(lease["epoch"])
@@ -10518,8 +10510,7 @@ async def test_r17_mixed_stale_watch_gen_session_gen1_preserves_gen2_watch_inter
     prefix = db_env["prefix"]
     user_a = db_env["user_a"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", user_a)
-    monkeypatch.setenv("DALTON_ALLOWED_EMAILS", f"{user_a}@example.com")
+    await _seed_user_roles(pool, {user_a: "admin"})
 
     lease = await wx_db.acquire_gateway_lease(instance_id=f"{prefix}_r17_gw")
     epoch = int(lease["epoch"])
@@ -10685,10 +10676,7 @@ async def test_bot_topic_concurrent_i1_and_i7_two_connections_feishu_and_discord
     user_a = db_env["user_a"]
     user_b = db_env["user_b"]
     pool: AsyncConnectionPool = db_env["pool"]
-    monkeypatch.setenv("DALTON_PM_USER_IDS", f"{user_a},{user_b}")
-    monkeypatch.setenv(
-        "DALTON_ALLOWED_EMAILS", f"{user_a}@example.com,{user_b}@example.com"
-    )
+    await _seed_user_roles(pool, {user_a: "admin", user_b: "admin"})
     monkeypatch.setattr(
         cg_db,
         "require_channel_platform_capability",

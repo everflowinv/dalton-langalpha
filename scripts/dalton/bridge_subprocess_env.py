@@ -249,7 +249,6 @@ ARCHIVE_DB_OPTIONAL_KEYS: tuple[str, ...] = ("DB_SSLMODE",)
 
 ARCHIVE_OWNER_REQUIRED_KEYS: tuple[str, ...] = (
     "AUTH_USER_ID",
-    "DALTON_PM_USER_IDS",
     "DALTON_ENABLED",
 )
 ARCHIVE_OWNER_OPTIONAL_MODE_KEYS: tuple[str, ...] = (
