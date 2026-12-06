@@ -1313,7 +1313,11 @@ def test_the_set_version_follows_the_revision_the_order_and_every_unit_but_not_k
 #: Every table that has shipped, by revision. A change to the table takes a
 #: new revision and a new line here; an existing line never changes, since a
 #: machine that took a revision refuses any table numbered below it.
-_SHIPPED = {1: "7980d11cd0ddf85c"}
+_SHIPPED = {
+    1: "7980d11cd0ddf85c",
+    # DALTON-HOOK(sandbox-gridcraft): revision 2 adds gridcraft-cli tar_binary unit.
+    2: "e8d9b3f9bf0b0d00",
+}
 
 
 def test_every_change_to_the_shipped_table_raises_its_revision():
@@ -1324,13 +1328,20 @@ def test_every_change_to_the_shipped_table_raises_its_revision():
 
 
 def test_the_guard_installs_before_what_it_guards():
-    assert [unit["name"] for unit in units.load().units] ==["chrome-policy", "chrome-for-testing", "agent-browser"]
+    # DALTON-HOOK(sandbox-gridcraft): shipped table appends gridcraft-cli after browser units.
+    assert [unit["name"] for unit in units.load().units] == [
+        "chrome-policy",
+        "chrome-for-testing",
+        "agent-browser",
+        "gridcraft-cli",
+    ]
 
 
 def test_the_shipped_table_is_the_engine_and_policy_the_browser_uses():
     shipped = {unit["name"]: unit for unit in units.load().units}
 
-    assert set(shipped) == {"agent-browser", "chrome-for-testing", "chrome-policy"}
+    # DALTON-HOOK(sandbox-gridcraft): shipped table includes gridcraft-cli.
+    assert set(shipped) == {"agent-browser", "chrome-for-testing", "chrome-policy", "gridcraft-cli"}
     engine = shipped["agent-browser"]
     for name, release in engine["platforms"].items():
         assert protocol.engine_release(name) == protocol.EngineRelease(

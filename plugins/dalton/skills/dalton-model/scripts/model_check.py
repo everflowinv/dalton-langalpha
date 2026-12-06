@@ -24,6 +24,7 @@ import json
 import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 import zipfile
@@ -51,6 +52,244 @@ _ERROR_SHAPE = re.compile(r"^#(?:N/A|[A-Z0-9/]+[!?])$")
 _YOY_LABEL_RE = re.compile(r"(?:\byoy\b|y/y|y-o-y|同比)", re.IGNORECASE)
 _CHECK_ROW_LABEL_RE = re.compile(r"(?:\b(?:check|flag|status|test|alert|error|audit)\b|校验|核对|检查)", re.IGNORECASE)
 _SINGLE_ENGINE_LINE = "本轮复算只用一个引擎"
+_DUAL_ENGINE_LINE = "LibreOffice + gridcraft 双引擎交叉核验"
+
+
+def _parse_json_object_from_text(text: str) -> dict[str, Any] | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(s[start : end + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _opt_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val)
+    return None
+
+
+def _gc_json_number(val: Any) -> float | None:
+    """Return finite float only for native JSON numbers (no bool or string coercion)."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _gc_error_code(val: Any) -> str | None:
+    """Extract normalized Excel error code only from a v0.20.0 ``{"error": "#..."}`` object (strings are text)."""
+    if not (isinstance(val, dict) and isinstance(val.get("error"), str)):
+        return None
+    s = val["error"].strip().upper()
+    return s if _ERROR_SHAPE.match(s) else None
+
+
+def _summarize_gridcraft_check_payload(
+    parsed: dict[str, Any],
+    *,
+    candidate_path: Path | None = None,
+) -> dict[str, Any]:
+    """Normalize ``gridcraft-cli check --json`` v0.20.0 (``gridcraft-check/1``) payload."""
+    files_raw = parsed.get("files")
+    file_entries = [f for f in files_raw if isinstance(f, dict)] if isinstance(files_raw, list) else []
+    totals = parsed.get("totals") if isinstance(parsed.get("totals"), dict) else None
+
+    target_file: dict[str, Any] | None = None
+    if len(file_entries) == 1:
+        target_file = file_entries[0]
+    elif file_entries and candidate_path is not None:
+        cand_res = str(candidate_path.resolve())
+        cand_name = candidate_path.name
+        for f_ent in file_entries:
+            raw_p = str(f_ent.get("path") or "").strip()
+            if not raw_p:
+                continue
+            try:
+                if str(Path(raw_p).expanduser().resolve()) == cand_res:
+                    target_file = f_ent
+                    break
+            except Exception:
+                pass
+        if target_file is None:
+            for f_ent in file_entries:
+                raw_p = str(f_ent.get("path") or "").strip()
+                if raw_p and Path(raw_p).name == cand_name:
+                    target_file = f_ent
+                    break
+
+    opened = False
+    if target_file is not None:
+        raw_opened = target_file.get("opened")
+        if isinstance(raw_opened, bool):
+            opened = raw_opened
+        elif target_file.get("openError") or target_file.get("error"):
+            opened = False
+    if totals is not None:
+        tot_opened = _opt_int(totals.get("opened"))
+        if tot_opened is not None and tot_opened <= 0:
+            opened = False
+
+    calc = (
+        target_file.get("calc")
+        if (opened and isinstance(target_file, dict) and isinstance(target_file.get("calc"), dict))
+        else None
+    )
+
+    mismatches: list[dict[str, Any]] = []
+    if opened and calc is not None and isinstance(calc.get("mismatches"), list):
+        mismatches = [m for m in calc["mismatches"] if isinstance(m, dict)]
+
+    functions: dict[str, dict[str, Any]] = {}
+    raw_funcs: Any = None
+    if opened and calc is not None and "functions" in calc:
+        raw_funcs = calc.get("functions")
+    elif opened and totals is not None and "functions" in totals:
+        raw_funcs = totals.get("functions")
+    if isinstance(raw_funcs, list):
+        for item in raw_funcs:
+            if not isinstance(item, dict):
+                continue
+            fname = str(item.get("name") or item.get("function") or "").strip()
+            if not fname:
+                continue
+            functions[fname] = {
+                "checked": _opt_int(item.get("checked")),
+                "mismatched": _opt_int(item.get("mismatched")),
+                "primary": _opt_int(item.get("primary")),
+            }
+    elif isinstance(raw_funcs, dict):
+        for fname, fval in raw_funcs.items():
+            if isinstance(fval, dict):
+                functions[str(fname)] = {
+                    "checked": _opt_int(fval.get("checked")),
+                    "mismatched": _opt_int(fval.get("mismatched")),
+                    "primary": _opt_int(fval.get("primary")),
+                }
+
+    formula_cells: int | None = None
+    checked: int | None = None
+    mismatched: int | None = None
+    matched: int | None = None
+    no_oracle: int | None = None
+    volatile: int | None = None
+    if opened:
+        if calc is not None:
+            formula_cells = _opt_int(calc.get("formulaCells"))
+            checked = _opt_int(calc.get("checked"))
+            mismatched = _opt_int(calc.get("mismatched"))
+            matched = _opt_int(calc.get("matched"))
+            no_oracle = _opt_int(calc.get("noOracle"))
+            volatile = _opt_int(calc.get("volatile"))
+        if totals is not None:
+            if formula_cells is None:
+                formula_cells = _opt_int(totals.get("formulaCells"))
+            if checked is None:
+                checked = _opt_int(totals.get("checked"))
+            if mismatched is None:
+                mismatched = _opt_int(totals.get("mismatched"))
+            if matched is None:
+                matched = _opt_int(totals.get("matched"))
+            if no_oracle is None:
+                no_oracle = _opt_int(totals.get("noOracle"))
+            if volatile is None:
+                volatile = _opt_int(totals.get("volatile"))
+        if mismatched is None:
+            mismatched = len(mismatches)
+        if matched is None and checked is not None and mismatched is not None:
+            matched = max(0, checked - mismatched)
+
+    warnings: list[str] = []
+    seen_w: set[str] = set()
+    sources: list[dict[str, Any]] = [parsed]
+    if target_file is not None:
+        sources.append(target_file)
+        if isinstance(target_file.get("calc"), dict):
+            sources.append(target_file["calc"])
+        if isinstance(target_file.get("roundtrip"), dict):
+            sources.append(target_file["roundtrip"])
+    for src in sources:
+        for key in ("warnings", "import_warnings", "dropped_extensions", "skipped_extensions", "notices"):
+            items = src.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    msg = str(item).strip()
+                    if msg and msg not in seen_w:
+                        seen_w.add(msg)
+                        warnings.append(msg)
+
+    return {
+        "opened": opened,
+        "formula_cells": formula_cells,
+        "checked": checked,
+        "matched": matched,
+        "mismatched": mismatched if mismatched is not None else len(mismatches),
+        "no_oracle": no_oracle,
+        "volatile": volatile,
+        "functions": functions,
+        "mismatches": mismatches,
+        "warnings": warnings,
+        "totals": dict(totals) if totals is not None else None,
+    }
+
+
+_GRIDCRAFT_CHECK_MAX_REPORT = 100000
+
+
+def run_gridcraft_check(
+    candidate_path: Path,
+    *,
+    gridcraft_bin: str | None = None,
+    timeout: int = 120,
+    max_report: int = _GRIDCRAFT_CHECK_MAX_REPORT,
+) -> dict[str, Any] | None:
+    """Run ``gridcraft-cli check <candidate> --json --max-report <N>`` as second independent recalc engine."""
+    gc_bin = gridcraft_bin if gridcraft_bin is not None else model_edit.find_gridcraft_cli()
+    if not gc_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [gc_bin, "check", str(candidate_path), "--json", "--max-report", str(int(max_report))],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parsed = _parse_json_object_from_text(proc.stdout or "")
+    if parsed is None:
+        return None
+    summary = _summarize_gridcraft_check_payload(parsed, candidate_path=candidate_path)
+    extra_warnings = model_edit._extract_gridcraft_warnings("", proc.stderr or "")
+    all_warnings = list(dict.fromkeys([*summary["warnings"], *extra_warnings]))
+    return {
+        "status": "ok",
+        "returncode": int(proc.returncode),
+        "opened": summary["opened"],
+        "formula_cells": summary["formula_cells"],
+        "checked": summary["checked"],
+        "matched": summary["matched"],
+        "mismatched": summary["mismatched"],
+        "no_oracle": summary["no_oracle"],
+        "volatile": summary["volatile"],
+        "functions": summary["functions"],
+        "mismatches": summary["mismatches"],
+        "warnings": all_warnings,
+        "totals": summary["totals"],
+    }
 _NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.]{1,})\b")
 _EXCEL_BUILTIN_FUNCS = frozenset({
     "SUM", "AVERAGE", "AVG", "MIN", "MAX", "IF", "IFERROR", "IFNA", "AND", "OR", "NOT",
@@ -473,6 +712,19 @@ def _fmt_category(num_fmt: str | None) -> str:
     if any(ch in s for ch in ("0", "#")):
         return "number"
     return "other"
+
+
+def _format_percent_display(val: float, num_fmt: str | None) -> str:
+    """Format a stored numeric value as its Excel percentage display string (e.g. -2.2 -> '-220.0%')."""
+    fmt = str(num_fmt or "").split(";", 1)[0]
+    m = re.search(r"\.(0+)%", fmt)
+    if m:
+        decimals = len(m.group(1))
+    elif re.search(r"0%", fmt):
+        decimals = 0
+    else:
+        decimals = 1
+    return f"{float(val) * 100.0:.{decimals}f}%"
 
 
 def _extract_snapshot_entries(
@@ -1783,8 +2035,10 @@ def run_checks(
                     b_comment_coords.add(nc.upper())
 
         is_data_sheet = not any(k in sh_name.lower() for k in ("readme", "changelog", "consensus"))
+        is_changelog_sheet = any(k in sh_name.lower() for k in ("readme", "changelog"))
         added_cols_set = {str(c).upper() for c in (cm["added_period_cols"].get(sh_name) or ())}
-        check_coords_c05 = set(touched_cells.get(sh_name, set()))
+        sh_touched_c05 = set(touched_cells.get(sh_name, set()))
+        check_coords_c05 = set(sh_touched_c05)
         for crd in c_cells:
             cs, ri = coordinate_from_string(crd)
             if cs.upper() in added_cols_set and ri > hdr_r:
@@ -1794,6 +2048,20 @@ def run_checks(
             cc = c_cells.get(cu)
             if not cc:
                 continue
+            if cu in sh_touched_c05 and not is_changelog_sheet and cc.get("category") == "input":
+                cell_nf_pct = str((cc.get("role_norm") or {}).get("num_fmt") or "")
+                raw_v_pct = cc.get("cached_value")
+                if (
+                    _fmt_category(cell_nf_pct) == "percent"
+                    and isinstance(raw_v_pct, (int, float))
+                    and not isinstance(raw_v_pct, bool)
+                    and math.isfinite(float(raw_v_pct))
+                    and abs(float(raw_v_pct)) > 1.5
+                ):
+                    disp_pct = _format_percent_display(float(raw_v_pct), cell_nf_pct)
+                    optional_notices.append(
+                        f"`{sh_name}!{cu}`：请核对单位：百分比格式单元格的值显示为 {disp_pct}（原值 {float(raw_v_pct):g}）"
+                    )
             if cc.get("has_comment") and cu not in b_comment_coords:
                 _add_finding(
                     findings, "C05", "actionable",
@@ -3166,6 +3434,113 @@ def run_checks(
         if pdiff.get("has_losses"):
             optional_notices.append(str(pdiff.get("summary") or "Package parts/x14 CF changed"))
 
+    # Surface non-actionable gridcraft open/save warnings (dropped extensions / dataBar CF) recorded during edit
+    for gw in cm.get("gridcraft_warnings") or []:
+        gw_s = str(gw).strip()
+        if gw_s:
+            notice = gw_s if gw_s.lower().startswith("gridcraft") else f"gridcraft: {gw_s}"
+            if notice not in optional_notices:
+                optional_notices.append(notice)
+
+    # P1b: Second independent calculation engine cross-check via gridcraft-cli check --json
+    calc_engine = "libreoffice"
+    independent_verify = False
+    gc_check = run_gridcraft_check(cand)
+    if gc_check is not None:
+        for gw in gc_check.get("warnings") or []:
+            gw_s = str(gw).strip()
+            if gw_s:
+                notice = gw_s if gw_s.lower().startswith("gridcraft") else f"gridcraft: {gw_s}"
+                if notice not in optional_notices:
+                    optional_notices.append(notice)
+        recalc_st_local = str((cm.get("recalc_result") or {}).get("status") or "").strip().lower()
+        gc_opened = bool(gc_check.get("opened"))
+        gc_checked = gc_check.get("checked")
+        gc_mismatches = gc_check.get("mismatches") or []
+        gc_mismatched_reported = _opt_int(gc_check.get("mismatched"))
+        gc_totals_mismatched = (
+            _opt_int(gc_check["totals"].get("mismatched"))
+            if isinstance(gc_check.get("totals"), dict)
+            else None
+        )
+        gc_reported_mismatched = max(
+            (v for v in (gc_mismatched_reported, gc_totals_mismatched) if v is not None),
+            default=0,
+        )
+        gc_mismatches_truncated = gc_opened and gc_reported_mismatched > len(gc_mismatches)
+        if gc_mismatches_truncated:
+            trunc_notice = (
+                f"gridcraft: 第二引擎差异过多，明细被截断"
+                f"（报告 {gc_reported_mismatched} 条，实际返回 {len(gc_mismatches)} 条），本次不标双引擎核验"
+            )
+            if trunc_notice not in optional_notices:
+                optional_notices.append(trunc_notice)
+        gc_verified = (
+            gc_opened
+            and isinstance(gc_checked, int)
+            and not isinstance(gc_checked, bool)
+            and gc_checked > 0
+            and not gc_mismatches_truncated
+        )
+        if gc_verified and not recalc_failed and recalc_st_local not in ("recalc_failed", "incomplete", "skipped"):
+            calc_engine = "libreoffice+gridcraft"
+            independent_verify = True
+        for mm in gc_mismatches if gc_opened else []:
+            raw_sh = str(mm.get("sheet") or "").strip()
+            raw_cell = str(mm.get("cell") or "").strip()
+            if not raw_sh and "!" in raw_cell:
+                raw_sh, raw_cell = raw_cell.rsplit("!", 1)
+                raw_sh = raw_sh.strip()
+                if len(raw_sh) >= 2 and raw_sh[0] == "'" and raw_sh[-1] == "'":
+                    raw_sh = raw_sh[1:-1].replace("''", "'")
+            cu = raw_cell.replace("$", "").upper()
+            if not raw_sh or not cu:
+                continue
+            exp_val = mm.get("expected")
+            act_val = mm.get("actual")
+            exp_num = _gc_json_number(exp_val)
+            act_num = _gc_json_number(act_val)
+            if exp_num is not None and act_num is not None and _num_close(exp_num, act_num, rel_tol=1e-4, abs_tol=1e-4):
+                continue
+            node = (raw_sh, cu)
+            is_ex = (
+                (raw_sh not in target_sheets)
+                or (node in exempt_nodes)
+                or (_reaches_any(node, exempt_nodes, dep_graph, rect_graph, exempt_idx) is not None)
+            )
+            try:
+                mm_col = coordinate_from_string(cu)[0].upper()
+            except Exception:
+                mm_col = ""
+            is_in_scope = (
+                cu in touched_cells.get(raw_sh, set())
+                or cu in touched_formula_map.get(raw_sh, set())
+                or mm_col in {str(c).upper() for c in ((cm.get("added_period_cols") or {}).get(raw_sh) or ())}
+            )
+            act_err = _gc_error_code(act_val)
+            act_is_func_gap = (
+                act_err in ("#NAME?", "#VALUE!")
+                and exp_num is not None
+            )
+            if is_ex or not is_in_scope or act_is_func_gap:
+                _add_finding(
+                    findings,
+                    "C13",
+                    "baseline_legacy",
+                    f"Dual-engine diff (LibreOffice vs gridcraft) at {raw_sh}!{cu}: cached={exp_val!r}, gridcraft={act_val!r}",
+                    sheet=raw_sh,
+                    cell=cu,
+                )
+            else:
+                _add_finding(
+                    findings,
+                    "C13",
+                    "actionable",
+                    f"Dual-engine mismatch (LibreOffice vs gridcraft) at {raw_sh}!{cu}: cached={exp_val!r}, gridcraft={act_val!r}",
+                    sheet=raw_sh,
+                    cell=cu,
+                )
+
     counts = {
         "actionable": sum(1 for f in findings if f["severity_class"] == "actionable"),
         "baseline_legacy": sum(1 for f in findings if f["severity_class"] == "baseline_legacy"),
@@ -3179,8 +3554,9 @@ def run_checks(
         "baseline_path": base_fp.get("source_path"),
         "baseline_sha256": base_sha,
         "readable": True,
-        "calc_engine": "libreoffice",
-        "independent_verify": False,
+        "calc_engine": calc_engine,
+        "independent_verify": independent_verify,
+        "gridcraft_check": gc_check,
         "is_template_build": is_template_build,
         "empty_formula_count": len(empty_target_formulas),
         "full_calc_on_load": cand_full_calc,
@@ -3241,13 +3617,29 @@ def _render_check_md(
     run_id: str | None = None,
 ) -> str:
     counts = result["counts"]
+    indep = bool(result.get("independent_verify", False))
+    calc_engine_val = str(result.get("calc_engine") or "libreoffice")
     meta_payload = {
         "candidate_sha256": result.get("candidate_sha256"),
         "baseline_sha256": result.get("baseline_sha256"),
         "run_id": run_id,
         "counts": counts,
         "failed_stages": list(failed_stages),
+        "calc_engine": calc_engine_val,
+        "independent_verify": indep,
     }
+    engine_desc = _DUAL_ENGINE_LINE if indep else _SINGLE_ENGINE_LINE
+    indep_str = "true" if indep else "false"
+    gc_check_info = result.get("gridcraft_check") if isinstance(result.get("gridcraft_check"), dict) else None
+    gc_count_lines: list[str] = []
+    if gc_check_info is not None and gc_check_info.get("opened") and gc_check_info.get("checked") is not None:
+        fn_cnt = len(gc_check_info.get("functions") or {})
+        fn_part = f"，覆盖函数 `{fn_cnt}` 种" if fn_cnt else ""
+        fc_val = gc_check_info.get("formula_cells")
+        fc_part = f"`formulaCells={fc_val}` / " if fc_val is not None else ""
+        gc_count_lines.append(
+            f"- **gridcraft 核验计数**：{fc_part}`checked={gc_check_info['checked']}` / `matched={gc_check_info.get('matched')}` / `mismatched={gc_check_info.get('mismatched')}`{fn_part}"
+        )
     lines = [
         f"<!-- model-check-meta: {json.dumps(meta_payload, ensure_ascii=False, sort_keys=True)} -->",
         f"# 模型格式与结构检查报告（{ticker.upper()}）",
@@ -3255,7 +3647,8 @@ def _render_check_md(
         f"- **候选文件**：`{Path(result['candidate_path']).name}`（`sha256: {result['candidate_sha256']}`）",
         f"- **基线文件**：`{Path(result.get('baseline_path') or '').name}`（`sha256: {result.get('baseline_sha256')}`）",
         *([f"- **运行 ID**：`{run_id}`"] if run_id else []),
-        f"- **复算引擎**：`{result.get('calc_engine', 'libreoffice')}`（{_SINGLE_ENGINE_LINE}；`independent_verify: false`）",
+        f"- **复算引擎**：`{result.get('calc_engine', 'libreoffice')}`（{engine_desc}；`independent_verify: {indep_str}`）",
+        *gc_count_lines,
         "",
         "## 四类问题统计",
         "",
@@ -3303,11 +3696,16 @@ def _parse_check_md_meta(check_md_path: Path) -> dict[str, Any] | None:
             if isinstance(parsed, dict) and parsed.get("candidate_sha256"):
                 sha = str(parsed["candidate_sha256"]).strip().lower()
                 counts = parsed.get("counts") if isinstance(parsed.get("counts"), dict) else None
-                return {
+                out_meta: dict[str, Any] = {
                     "candidate_sha256": sha,
                     "run_id": parsed.get("run_id"),
                     "counts": counts,
                 }
+                if isinstance(parsed.get("independent_verify"), bool):
+                    out_meta["independent_verify"] = parsed["independent_verify"]
+                if isinstance(parsed.get("calc_engine"), str) and parsed["calc_engine"].strip():
+                    out_meta["calc_engine"] = parsed["calc_engine"].strip()
+                return out_meta
         except Exception:
             pass
 
@@ -3354,7 +3752,10 @@ def _render_summary_10lines(
             lines.append(f"{idx}. {item['period']} {item['metric']}：本方 {h} | 一致预期 {c}（{dp}）")
     else:
         lines.append("3. 核心指标对比：本次未附带一致预期差异明细。")
-    lines.append(f"8. 复算说明：{_SINGLE_ENGINE_LINE}（LibreOffice，independent_verify=false）。")
+    if result.get("independent_verify"):
+        lines.append(f"8. 复算说明：{_DUAL_ENGINE_LINE}（independent_verify=true）。")
+    else:
+        lines.append(f"8. 复算说明：{_SINGLE_ENGINE_LINE}（LibreOffice，independent_verify=false）。")
     return "\n".join(lines)
 
 
@@ -4284,6 +4685,16 @@ def _render_review_pack_md(
         lines.append("### 变更记录（README & Changelog）")
         for cl in details["changelog_lines"]:
             lines.append(f"- {cl}")
+    unit_notices = [
+        str(n).strip()
+        for n in (result.get("optional_notices") or [])
+        if str(n).strip() and "请核对单位：" in str(n)
+    ]
+    if unit_notices:
+        lines.append("")
+        lines.append("### 可选提示（请核对单位）")
+        for un in unit_notices[:30]:
+            lines.append(f"- {un}")
     lines.extend(
         [
             "",
@@ -4321,6 +4732,52 @@ def _render_review_pack_md(
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _collect_verify_by_sha(existing: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract per-candidate-SHA256 verification status from a same-run ledger."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(existing, dict):
+        return out
+    raw_map = existing.get("independent_verify_by_sha256")
+    if isinstance(raw_map, dict):
+        for k_sha, v_flag in raw_map.items():
+            sha_s = str(k_sha or "").strip().lower()
+            if _SHA64_RE.match(sha_s) and isinstance(v_flag, bool):
+                out[sha_s] = {
+                    "independent_verify": v_flag,
+                    "calc_engine": "libreoffice+gridcraft" if v_flag else "libreoffice",
+                }
+    for rnd in existing.get("rounds") or ():
+        if not isinstance(rnd, dict):
+            continue
+        r_sha = str(rnd.get("model_sha256") or "").strip().lower()
+        if not _SHA64_RE.match(r_sha):
+            continue
+        ev_chk = (rnd.get("evidence") or {}).get("check") if isinstance(rnd.get("evidence"), dict) else None
+        r_indep: bool | None = None
+        r_eng: str | None = None
+        if isinstance(ev_chk, dict) and isinstance(ev_chk.get("independent_verify"), bool):
+            r_indep = ev_chk["independent_verify"]
+            if isinstance(ev_chk.get("calc_engine"), str) and ev_chk["calc_engine"].strip():
+                r_eng = ev_chk["calc_engine"].strip()
+        elif isinstance(rnd.get("independent_verify"), bool):
+            r_indep = rnd["independent_verify"]
+            if isinstance(rnd.get("calc_engine"), str) and rnd["calc_engine"].strip():
+                r_eng = rnd["calc_engine"].strip()
+        if r_indep is not None:
+            out[r_sha] = {
+                "independent_verify": r_indep,
+                "calc_engine": r_eng or ("libreoffice+gridcraft" if r_indep else "libreoffice"),
+            }
+    fin_sha = str(existing.get("final_model_sha256") or "").strip().lower()
+    if _SHA64_RE.match(fin_sha) and fin_sha not in out and isinstance(existing.get("independent_verify"), bool):
+        fin_indep = existing["independent_verify"]
+        fin_eng = str(existing.get("calc_engine") or "").strip() or (
+            "libreoffice+gridcraft" if fin_indep else "libreoffice"
+        )
+        out[fin_sha] = {"independent_verify": fin_indep, "calc_engine": fin_eng}
+    return out
 
 
 def _load_existing_ledger(ledger_path: Path) -> dict[str, Any] | None:
@@ -4579,11 +5036,15 @@ def write_check_and_ledger(
     prev_fix_rounds = int((existing or {}).get("fix_rounds") or 0)
     eff_fix_rounds = prev_fix_rounds if kind == "report_revision" else max(prev_fix_rounds, int(fix_round))
 
+    cur_calc_engine = str(res.get("calc_engine") or "libreoffice")
+    cur_independent_verify = bool(res.get("independent_verify", False))
     evidence: dict[str, Any] = {
         "check": {
             "path": _rel_or_str(check_md_path, ws),
             "evidence_model_sha256": res["candidate_sha256"],
             "counts": res["counts"],
+            "calc_engine": cur_calc_engine,
+            "independent_verify": cur_independent_verify,
         }
     }
     if cons_valid and cons_diff is not None:
@@ -4602,12 +5063,21 @@ def write_check_and_ledger(
         "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": res["candidate_sha256"],
+        "calc_engine": cur_calc_engine,
+        "independent_verify": cur_independent_verify,
         "failed_stages": f_stages,
         "counts": res["counts"],
         "evidence": evidence,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
     }
     rounds.append(round_entry)
+
+    verify_by_sha = _collect_verify_by_sha(existing)
+    if res.get("candidate_sha256"):
+        verify_by_sha[str(res["candidate_sha256"]).lower()] = {
+            "independent_verify": cur_independent_verify,
+            "calc_engine": cur_calc_engine,
+        }
 
     raw_en_stages = (
         enabled_stages
@@ -4623,8 +5093,11 @@ def write_check_and_ledger(
         "run_id": eff_run_id,
         "baseline_path": _rel_or_str(Path(res["baseline_path"]), ws) if res.get("baseline_path") else None,
         "baseline_sha256": res.get("baseline_sha256"),
-        "calc_engine": "libreoffice",
-        "independent_verify": False,
+        "calc_engine": cur_calc_engine,
+        "independent_verify": cur_independent_verify,
+        "independent_verify_by_sha256": {
+            sha_k: bool(v["independent_verify"]) for sha_k, v in sorted(verify_by_sha.items())
+        },
         "enabled_stages": eff_enabled,
         "fix_rounds": eff_fix_rounds,
         "failed_stages": f_stages,
@@ -5042,6 +5515,7 @@ def write_fallback_ledger(
     check_md = dump_dir / "model-check.md"
     check_matched = False
     parsed_check_counts: dict[str, Any] | None = None
+    parsed_check_meta_matched: dict[str, Any] | None = None
     _four_keys = ("actionable", "baseline_legacy", "missing_evidence", "not_applicable")
     if "check" not in f_stages and check_md.is_file() and check_md.stat().st_size > 0:
         parsed_meta = _parse_check_md_meta(check_md)
@@ -5054,6 +5528,7 @@ def write_fallback_ledger(
             )
             if rid_ok and cnts_ok:
                 parsed_check_counts = {k: int(rpt_cnts[k]) for k in _four_keys}
+                parsed_check_meta_matched = parsed_meta
                 evidence["check"] = {
                     "path": _rel_or_str(check_md, ws),
                     "evidence_model_sha256": parsed_meta["candidate_sha256"],
@@ -5195,12 +5670,40 @@ def write_fallback_ledger(
             else:
                 f_stages.append("review")
 
+    verify_by_sha = _collect_verify_by_sha(existing)
+    fb_calc_engine = "libreoffice"
+    fb_independent_verify = False
+    if ok_read and cand_sha and check_matched and "check" not in f_stages and "recalc" not in f_stages:
+        if parsed_check_meta_matched is not None and isinstance(
+            parsed_check_meta_matched.get("independent_verify"), bool
+        ):
+            fb_independent_verify = parsed_check_meta_matched["independent_verify"]
+            fb_calc_engine = str(parsed_check_meta_matched.get("calc_engine") or "").strip() or (
+                "libreoffice+gridcraft" if fb_independent_verify else "libreoffice"
+            )
+        elif cand_sha.lower() in verify_by_sha:
+            fb_entry = verify_by_sha[cand_sha.lower()]
+            fb_independent_verify = bool(fb_entry.get("independent_verify", False))
+            fb_calc_engine = str(fb_entry.get("calc_engine") or "").strip() or (
+                "libreoffice+gridcraft" if fb_independent_verify else "libreoffice"
+            )
+    if check_matched and isinstance(evidence.get("check"), dict):
+        evidence["check"]["calc_engine"] = fb_calc_engine
+        evidence["check"]["independent_verify"] = fb_independent_verify
+    if ok_read and cand_sha:
+        verify_by_sha[cand_sha.lower()] = {
+            "independent_verify": fb_independent_verify,
+            "calc_engine": fb_calc_engine,
+        }
+
     round_entry = {
         "round_index": len(rounds) + 1,
         "kind": kind,
         "run_id": eff_run_id,
         "candidate_path": _rel_or_str(cand, ws),
         "model_sha256": cand_sha,
+        "calc_engine": fb_calc_engine,
+        "independent_verify": fb_independent_verify,
         "failed_stages": f_stages,
         **({"counts": parsed_check_counts} if parsed_check_counts is not None else {}),
         "evidence": evidence,
@@ -5272,8 +5775,11 @@ def write_fallback_ledger(
             _rel_or_str(base_p, ws) if base_p else (existing or {}).get("baseline_path")
         ),
         "baseline_sha256": base_sha or (existing or {}).get("baseline_sha256"),
-        "calc_engine": "libreoffice",
-        "independent_verify": False,
+        "calc_engine": fb_calc_engine,
+        "independent_verify": fb_independent_verify,
+        "independent_verify_by_sha256": {
+            sha_k: bool(v["independent_verify"]) for sha_k, v in sorted(verify_by_sha.items())
+        },
         "enabled_stages": eff_enabled,
         "fix_rounds": eff_fix,
         "failed_stages": f_stages,

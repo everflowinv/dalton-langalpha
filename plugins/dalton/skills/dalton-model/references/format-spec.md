@@ -22,7 +22,7 @@
 | `"header"` | 第 1 行期间表头与 A1 单位格 | 亮蓝底白字加粗；A1 左对齐，期间列右对齐 |
 | `"historical_actual"` | 历史实际值 | 蓝字、无底色、无边框 |
 | `"historical_estimate"` | 历史估算值 | 蓝字；`hist_est_variant="yellow"` 为浅米黄底配四边极细点虚线框，`"gray"` 为浅灰 `EDEDED` 无框 |
-| `"driver_assumption"` | 预测驱动假设、**管理层指引等直接输入的金额** | 蓝字、浅米黄底 `FFFFC8`、四边极细点虚线边框（openpyxl〔Python 表格读写库〕边框样式 `hair`）；百分比传 `is_percent=True` |
+| `"driver_assumption"` | 预测驱动假设、**管理层指引等直接输入的金额** | 蓝字、浅米黄底 `FFFFC8`、四边极细点虚线边框（openpyxl〔Python 表格读写库〕边框样式 `hair`）；百分比传 `is_percent=True`；百分比单元格写小数（-2.2% 写 -0.022），`is_percent` 只决定显示格式 |
 | `"external_input"` | 外部静态参考输入（如一致预期对照列、参考股价/汇率） | 蓝字、无底色、无边框 |
 | `"formula"`（或其他未单列值如 `"financial_output"`） | 同表公式、跨表引用、衍生比率、小计/合计 | 配合 `is_link=True`（跨表绿字）、`is_ratio=True`（衍生比率斜体）、`is_total=True`（加粗） |
 | `"source_note"` | 最右备注列的来源和说明 | 红字、无底色 |

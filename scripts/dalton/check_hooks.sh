@@ -692,6 +692,9 @@ ALLOWED_HOOKS=(
   # backoff retry in place (no model fallback, pre-output only, <= ~60s total,
   # immediate stop on cancel/turn deadline, retry warning logs).
   "antigravity-capacity-retry"
+  # Lane 239 (Modeling v2 P1b): ship official gridcraft-cli Linux binaries via
+  # toolset_runtime tar_binary unit (units.json, units.py, converge.py).
+  "sandbox-gridcraft"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
@@ -817,6 +820,10 @@ AUDIT_EXEMPT_FILES = {
     "web/src/locales/setup/zh-CN.json",
     "web/src/locales/toolArtifact/en-US.json",
     "web/src/locales/toolArtifact/zh-CN.json",
+    # Lane 239 (Modeling v2 P1b): pure JSON toolset table carrying the pinned
+    # gridcraft-cli tar_binary unit (paired with DALTON-HOOK(sandbox-gridcraft)
+    # in units.py and converge.py).
+    "src/ptc_agent/core/sandbox/toolset_runtime/units.json",
 }
 
 def is_dalton_owned(rel: str) -> bool:

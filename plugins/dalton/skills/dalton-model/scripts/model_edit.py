@@ -35,6 +35,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from typing import Any
@@ -59,6 +60,122 @@ _XML = etree.XMLParser(resolve_entities=False, no_network=True)
 _SINGLE_V_RE = re.compile(r"^([A-Za-z0-9._-]+)-model-v(\d+)\.xlsx$", re.IGNORECASE)
 _GENERIC_V_RE = re.compile(r"^(.*?)([_\-.]?v)(\d+)(\.xlsx)$", re.IGNORECASE)
 _DATE_SUFFIX_RE = re.compile(r"^(.*?[_\-.]?)(\d{4}-\d{2}-\d{2})(\.xlsx)$", re.IGNORECASE)
+_GRIDCRAFT_WARNING_RE = re.compile(
+    r"(?:warn|drop|skip|unsupported|extlst|x14|databar|conditional\s*format|extension)",
+    re.IGNORECASE,
+)
+
+
+def find_gridcraft_cli() -> str | None:
+    """Return path to ``gridcraft-cli`` when available on PATH, else ``None``."""
+    return shutil.which("gridcraft-cli")
+
+
+def _quote_sheet_a1(sheet: str, ref: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_]+", sheet):
+        return f"{sheet}!{ref}"
+    escaped = sheet.replace("'", "''")
+    return f"'{escaped}'!{ref}"
+
+
+def _extract_gridcraft_warnings(stdout: str, stderr: str) -> list[str]:
+    """Extract deduplicated non-actionable import/drop notices from gridcraft-cli output."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for stream_text in (stderr or "", stdout or ""):
+        for raw_line in stream_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    for key in ("warnings", "import_warnings", "dropped_extensions", "skipped_extensions", "notices"):
+                        items = parsed.get(key)
+                        if isinstance(items, list):
+                            for item in items:
+                                msg = str(item).strip()
+                                if msg and msg not in seen:
+                                    seen.add(msg)
+                                    warnings.append(msg)
+                    continue
+            if _GRIDCRAFT_WARNING_RE.search(line) and line not in seen:
+                seen.add(line)
+                warnings.append(line)
+    return warnings
+
+
+def _gridcraft_raw_cell_value(value: Any) -> Any:
+    """Preserve native JSON types for ``range.setValues`` with ``parse: false``.
+
+    Numbers stay JSON numbers, booleans stay JSON booleans, ``None`` stays ``null``,
+    and strings stay literal text unless prefixed with ``=`` (formula), matching openpyxl.
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _build_gridcraft_commands(
+    *,
+    cell_writes: list[tuple[str, str, Any]],
+) -> list[dict[str, Any]]:
+    """Build JSONL ``range.setValues`` command list for ``gridcraft-cli run --script``."""
+    cmds: list[dict[str, Any]] = []
+    for sh, coord, value in cell_writes:
+        cmds.append(
+            {
+                "command": "range.setValues",
+                "params": {
+                    "range": _quote_sheet_a1(sh, coord),
+                    "values": [[_gridcraft_raw_cell_value(value)]],
+                    "parse": False,
+                },
+            }
+        )
+    return cmds
+
+
+def run_gridcraft_script(
+    gridcraft_bin: str,
+    input_path: Path,
+    output_path: Path,
+    commands: list[dict[str, Any]],
+    *,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Execute a JSONL script via ``gridcraft-cli run --script ... --out ...``."""
+    script_path = output_path.with_name(f".{output_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:6]}.jsonl")
+    try:
+        script_body = "\n".join(json.dumps(cmd, ensure_ascii=False) for cmd in commands) + ("\n" if commands else "")
+        script_path.write_text(script_body, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gridcraft_bin,
+                "run",
+                "--in",
+                str(input_path),
+                "--script",
+                str(script_path),
+                "--out",
+                str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "returncode": int(proc.returncode),
+            "stdout": proc.stdout or "",
+            "stderr": proc.stderr or "",
+            "warnings": _extract_gridcraft_warnings(proc.stdout or "", proc.stderr or ""),
+        }
+    finally:
+        script_path.unlink(missing_ok=True)
 
 
 def _locate_xlsx_script(name: str) -> Path:
@@ -1673,6 +1790,16 @@ def _merge_coord_maps(
     merged["from_default_template"] = bool(prior_cm.get("from_default_template")) or bool(
         delta_cm.get("from_default_template")
     )
+    merged_gc_warnings = list(
+        dict.fromkeys(
+            [
+                *(prior_cm.get("gridcraft_warnings") or []),
+                *(delta_cm.get("gridcraft_warnings") or []),
+            ]
+        )
+    )
+    if merged_gc_warnings:
+        merged["gridcraft_warnings"] = merged_gc_warnings
     prior_temp_records = _normalize_temp_file_records(
         prior_cm.get("round_temp_file_records"),
         prior_cm.get("round_temp_files"),
@@ -2053,21 +2180,133 @@ def _apply_edit_plan_core(
                         if mapped is not None and mapped[0] not in row_is_ratio_new[sh_name]:
                             row_hist_input_kinds_new[sh_name][mapped[0]].add(str(cmeta["kind"]))
 
-    # Step 2: Controlled openpyxl edits on per-edit isolated staging copy (bound to run_id + pid + uuid)
+    # Step 2: Prefer gridcraft-cli for cell value/formula writes on the post-insert donor;
+    # fall back to P0 openpyxl path. All structural ops & copy_style_from were already applied
+    # to donor_path in Step 1 via insert.py.
     editing_tmp = cand.with_name(f".{cand.stem}.{edit_uid}.editing.tmp.xlsx")
-    shutil.copyfile(donor_path, editing_tmp)
     if _cleanup_state is not None:
         _cleanup_state["editing_tmp"] = editing_tmp
 
-    touched_cells: dict[str, set[str]] = defaultdict(set)
-    touched_formulas: dict[str, set[str]] = defaultdict(set)
-    rollover_actual_cells: dict[str, set[str]] = defaultdict(set)
-    recast_actual_cells: dict[str, set[str]] = defaultdict(set)
-    consensus_snap_cells: dict[str, set[str]] = defaultdict(set)
+    def _resolve_note_col_idx(sh_name: str, raw_note_col: Any) -> int | None:
+        if raw_note_col is not None:
+            return (
+                column_index_from_string(str(raw_note_col))
+                if isinstance(raw_note_col, str) and not str(raw_note_col).isdigit()
+                else int(raw_note_col)
+            )
+        base_note_col = (
+            fp.get("sheets", {})
+            .get(sh_name, {})
+            .get("period_axis", {})
+            .get("source_note_col")
+        )
+        if base_note_col is not None:
+            base_nc_i = (
+                column_index_from_string(str(base_note_col))
+                if isinstance(base_note_col, str) and not str(base_note_col).isdigit()
+                else int(base_note_col)
+            )
+            mapped_note = map_coord(coord_map, sh_name, 1, base_nc_i)
+            if mapped_note is not None:
+                return mapped_note[1]
+        return None
+
+    for edit in plan.get("cell_edits") or []:
+        e_sh_check = str(edit.get("sheet") or "")
+        if known_sheets and e_sh_check not in known_sheets:
+            raise ValueError(f"Unknown sheet in cell_edits: {e_sh_check!r}")
+
+    touched_cells: dict[str, set[str]] = {}
+    touched_formulas: dict[str, set[str]] = {}
+    rollover_actual_cells: dict[str, set[str]] = {}
+    recast_actual_cells: dict[str, set[str]] = {}
+    consensus_snap_cells: dict[str, set[str]] = {}
     edited_cell_flags: dict[tuple[str, str], bool] = {}
     collected_source_notes: dict[str, str] = {}
-    sheet_disclosure_notes: dict[str, list[str]] = defaultdict(list)
+    sheet_disclosure_notes: dict[str, list[str]] = {}
 
+    gridcraft_bin = find_gridcraft_cli()
+    req_edit_engine = str(plan.get("edit_engine") or "auto").strip().lower()
+    # Plans with sheet-level style copy ops (e.g. clone_columns) require openpyxl and add sheets
+    # to modified_sheets even without cell writes; route the whole round through P0 openpyxl.
+    has_sheet_style_ops = bool(plan.get("clone_columns"))
+    want_gridcraft = bool(gridcraft_bin) and req_edit_engine != "openpyxl" and not has_sheet_style_ops
+    used_gridcraft = False
+    gridcraft_warnings: list[str] = []
+    gc_changelog_written: tuple[str, list[str]] | None = None
+
+    if want_gridcraft and gridcraft_bin is not None:
+        gc_cell_writes: list[tuple[str, str, Any]] = []
+        for edit in plan.get("cell_edits") or []:
+            sh = str(edit["sheet"])
+            coord = str(edit["cell"]).upper()
+            gc_cell_writes.append((sh, coord, edit.get("value")))
+            if edit.get("note") is not None:
+                _, row_i = coordinate_from_string(coord)
+                nc_i = _resolve_note_col_idx(sh, edit.get("note_col"))
+                if nc_i is not None:
+                    gc_cell_writes.append((sh, f"{get_column_letter(nc_i)}{row_i}", str(edit["note"])))
+        changelog = plan.get("changelog_entry")
+        if isinstance(changelog, dict):
+            base_sheet_names = [str(s["name"]) for s in (fp.get("sheet_order") or []) if s.get("name")]
+            rm_name_existing = model_fingerprint.find_changelog_sheet(base_sheet_names)
+            if rm_name_existing is not None:
+                wb_rm_probe = openpyxl.load_workbook(donor_path, read_only=True, data_only=False)
+                try:
+                    next_r_gc = (wb_rm_probe[rm_name_existing].max_row or 0) + 1
+                finally:
+                    wb_rm_probe.close()
+                entry_date_gc = (
+                    str(changelog.get("date") or "").strip()
+                    or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                )
+                vals_row_gc = [
+                    changelog.get("version", cand.stem),
+                    entry_date_gc,
+                    changelog.get("baseline", base.name),
+                    changelog.get("summary", ""),
+                    changelog.get("drivers", ""),
+                    changelog.get("consensus_rationale", ""),
+                ]
+                cl_coords: list[str] = []
+                for idx, v in enumerate(vals_row_gc, start=1):
+                    if v != "" or idx <= 4:
+                        cl_coord = f"{get_column_letter(idx)}{next_r_gc}"
+                        gc_cell_writes.append((rm_name_existing, cl_coord, v))
+                        cl_coords.append(cl_coord)
+                gc_changelog_written = (rm_name_existing, cl_coords)
+
+        gc_commands = _build_gridcraft_commands(cell_writes=gc_cell_writes)
+        if gc_commands:
+            try:
+                gc_res = run_gridcraft_script(
+                    gridcraft_bin,
+                    donor_path,
+                    editing_tmp,
+                    gc_commands,
+                    timeout=int(recalc_timeout),
+                )
+                if (
+                    int(gc_res.get("returncode", 1)) == 0
+                    and editing_tmp.is_file()
+                    and model_readable.check_workbook_readable(editing_tmp)[0]
+                ):
+                    used_gridcraft = True
+                    gridcraft_warnings = list(gc_res.get("warnings") or [])
+                    coord_map["engine"] = "gridcraft"
+                else:
+                    editing_tmp.unlink(missing_ok=True)
+                    gc_changelog_written = None
+            except (OSError, subprocess.SubprocessError):
+                editing_tmp.unlink(missing_ok=True)
+                gc_changelog_written = None
+        else:
+            gc_changelog_written = None
+
+    if not used_gridcraft:
+        shutil.copyfile(donor_path, editing_tmp)
+
+    needs_openpyxl_save = False
     wb = openpyxl.load_workbook(editing_tmp, data_only=False)
     try:
         # Optional column style cloning for appended period columns
@@ -2085,6 +2324,7 @@ def _apply_edit_plan_core(
                 else int(clone_spec["dst_col"])
             )
             model_style.clone_period_column_style(ws, src_c, dst_c)
+            needs_openpyxl_save = True
 
         for edit in plan.get("cell_edits") or []:
             sh = edit["sheet"]
@@ -2095,8 +2335,14 @@ def _apply_edit_plan_core(
             col_s, row_i = coordinate_from_string(coord)
             cell = ws[coord]
 
+            if not used_gridcraft:
+                new_val = edit.get("value")
+                cell.value = new_val
+                needs_openpyxl_save = True
+
             if edit.get("style_from"):
                 _clone_cell_style(ws[str(edit["style_from"]).upper()], cell)
+                needs_openpyxl_save = True
             elif edit.get("style_role"):
                 model_style.apply_cell_style(
                     cell,
@@ -2106,47 +2352,27 @@ def _apply_edit_plan_core(
                     is_link=bool(edit.get("is_link", False)),
                     is_ratio=bool(edit.get("is_ratio", False)),
                 )
+                needs_openpyxl_save = True
 
-            new_val = edit.get("value")
-            cell.value = new_val
-            touched_cells[sh].add(coord)
+            touched_cells.setdefault(sh, set()).add(coord)
             edited_cell_flags[(sh, coord)] = bool(edit.get("is_consensus_snapshot"))
 
             if edit.get("note") is not None:
-                note_col = edit.get("note_col")
-                nc_i: int | None = None
-                if note_col is not None:
-                    nc_i = (
-                        column_index_from_string(str(note_col))
-                        if isinstance(note_col, str) and not str(note_col).isdigit()
-                        else int(note_col)
-                    )
-                else:
-                    base_note_col = (
-                        fp.get("sheets", {})
-                        .get(sh, {})
-                        .get("period_axis", {})
-                        .get("source_note_col")
-                    )
-                    if base_note_col is not None:
-                        base_nc_i = (
-                            column_index_from_string(str(base_note_col))
-                            if isinstance(base_note_col, str) and not str(base_note_col).isdigit()
-                            else int(base_note_col)
-                        )
-                        mapped_note = map_coord(coord_map, sh, 1, base_nc_i)
-                        if mapped_note is not None:
-                            nc_i = mapped_note[1]
+                nc_i = _resolve_note_col_idx(sh, edit.get("note_col"))
                 note_s = str(edit["note"]).strip()
                 if note_s:
                     collected_source_notes[f"{sh}!{coord}"] = note_s
                     if note_s.startswith(("<", "＜")) and _DISCLOSURE_SOURCE_NOTE_RE.search(note_s):
-                        if note_s not in sheet_disclosure_notes[sh]:
-                            sheet_disclosure_notes[sh].append(note_s)
+                        notes_for_sh = sheet_disclosure_notes.setdefault(sh, [])
+                        if note_s not in notes_for_sh:
+                            notes_for_sh.append(note_s)
                 if nc_i is not None:
-                    ncell = ws.cell(row_i, nc_i, str(edit["note"]))
+                    ncell = ws.cell(row_i, nc_i)
+                    if not used_gridcraft:
+                        ncell.value = str(edit["note"])
                     model_style.apply_cell_style(ncell, "source_note")
-                    touched_cells[sh].add(f"{get_column_letter(nc_i)}{row_i}")
+                    needs_openpyxl_save = True
+                    touched_cells.setdefault(sh, set()).add(f"{get_column_letter(nc_i)}{row_i}")
 
         # Classify touched formulas, consensus snapshots, source notes, rollover_actual_cells,
         # and recast_actual_cells using POST-EDIT final cell values & headers.
@@ -2163,18 +2389,19 @@ def _apply_edit_plan_core(
             cell = ws[coord]
             final_val = cell.value
             if isinstance(final_val, str) and final_val.startswith("="):
-                touched_formulas[sh].add(coord)
+                touched_formulas.setdefault(sh, set()).add(coord)
                 continue
             if is_cons_snap:
-                consensus_snap_cells[sh].add(coord)
+                consensus_snap_cells.setdefault(sh, set()).add(coord)
                 continue
             if isinstance(final_val, str):
                 val_s = final_val.strip()
                 if val_s.startswith(("<", "＜")) and len(val_s) > 1:
                     collected_source_notes[f"{sh}!{coord}"] = val_s
                     if _DISCLOSURE_SOURCE_NOTE_RE.search(val_s):
-                        if val_s not in sheet_disclosure_notes[sh]:
-                            sheet_disclosure_notes[sh].append(val_s)
+                        notes_for_sh = sheet_disclosure_notes.setdefault(sh, [])
+                        if val_s not in notes_for_sh:
+                            notes_for_sh.append(val_s)
                 continue
             if not (isinstance(final_val, (int, float)) and not isinstance(final_val, bool)):
                 continue
@@ -2209,102 +2436,86 @@ def _apply_edit_plan_core(
                     )
                 )
                 if not is_sub:
-                    rollover_actual_cells[sh].add(coord)
+                    rollover_actual_cells.setdefault(sh, set()).add(coord)
             elif (base_f is not None and has_peer_hist_input) or (
                 not is_ratio and coord in prior_recast_mapped.get(sh, set())
             ):
-                recast_actual_cells[sh].add(coord)
-
-        # Re-validate untouched prior recast_actual_cells in case their column header turned forecast or value cleared
-        invalidated_prior_recast: dict[str, set[str]] = defaultdict(set)
-        for p_sh, p_coords in prior_recast_mapped.items():
-            if p_sh not in wb.sheetnames:
-                invalidated_prior_recast[p_sh].update(p_coords)
-                continue
-            ws = wb[p_sh]
-            hdr_r = header_row_new.get(p_sh, 1)
-            for p_coord in p_coords:
-                if p_coord in touched_cells[p_sh]:
-                    continue
-                p_val = ws[p_coord].value
-                if not (isinstance(p_val, (int, float)) and not isinstance(p_val, bool)):
-                    invalidated_prior_recast[p_sh].add(p_coord)
-                    continue
-                p_col, p_row = coordinate_from_string(p_coord)
-                if p_row <= hdr_r:
-                    invalidated_prior_recast[p_sh].add(p_coord)
-                    continue
-                p_hdr_meta = model_fingerprint.parse_period_header(
-                    ws.cell(hdr_r, column_index_from_string(p_col.upper())).value
-                )
-                if (
-                    p_hdr_meta is None
-                    or p_hdr_meta.get("kind") not in ("annual", "quarter")
-                    or p_hdr_meta.get("is_forecast")
-                ):
-                    invalidated_prior_recast[p_sh].add(p_coord)
+                recast_actual_cells.setdefault(sh, set()).add(coord)
 
         # Changelog row append on README & Changelog / Change Log (auto-create at END if missing
         # so existing 0-based worksheet indices like localSheetId / activeTab never shift)
         changelog = plan.get("changelog_entry")
         if isinstance(changelog, dict):
-            rm_name = model_fingerprint.find_changelog_sheet(wb.sheetnames)
-            if rm_name is None:
-                rm_name = "README & Changelog"
-                ws_rm = wb.create_sheet(rm_name)
-                rm_headers = (
-                    "Version",
-                    "Date",
-                    "Baseline",
-                    "Scope",
-                    "Key Driver Changes & Rationale",
-                    "Consensus Diff Rationale",
-                )
-                rm_widths = (18.0, 14.0, 28.0, 42.0, 48.0, 42.0)
-                for h_idx, (h_text, h_width) in enumerate(zip(rm_headers, rm_widths), start=1):
-                    hdr_c = ws_rm.cell(1, h_idx, h_text)
-                    model_style.apply_cell_style(hdr_c, "header")
-                    hdr_c.alignment = openpyxl.styles.Alignment(horizontal="left", vertical="center")
-                    ws_rm.column_dimensions[get_column_letter(h_idx)].width = h_width
-                    touched_cells[rm_name].add(f"{get_column_letter(h_idx)}1")
-                ws_rm.freeze_panes = "A2"
-                next_r = 2
+            if used_gridcraft and gc_changelog_written is not None:
+                rm_name_gc, cl_coords_gc = gc_changelog_written
+                for cl_c in cl_coords_gc:
+                    touched_cells.setdefault(rm_name_gc, set()).add(cl_c)
             else:
-                ws_rm = wb[rm_name]
-                next_r = ws_rm.max_row + 1
-            entry_date = (
-                str(changelog.get("date") or "").strip()
-                or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            )
-            vals_row = [
-                changelog.get("version", cand.stem),
-                entry_date,
-                changelog.get("baseline", base.name),
-                changelog.get("summary", ""),
-                changelog.get("drivers", ""),
-                changelog.get("consensus_rationale", ""),
-            ]
-            for idx, v in enumerate(vals_row, start=1):
-                if v != "" or idx <= 4:
-                    ws_rm.cell(next_r, idx, v)
-                    touched_cells[rm_name].add(f"{get_column_letter(idx)}{next_r}")
+                rm_name = model_fingerprint.find_changelog_sheet(wb.sheetnames)
+                if rm_name is None:
+                    rm_name = "README & Changelog"
+                    ws_rm = wb.create_sheet(rm_name)
+                    rm_headers = (
+                        "Version",
+                        "Date",
+                        "Baseline",
+                        "Scope",
+                        "Key Driver Changes & Rationale",
+                        "Consensus Diff Rationale",
+                    )
+                    rm_widths = (18.0, 14.0, 28.0, 42.0, 48.0, 42.0)
+                    for h_idx, (h_text, h_width) in enumerate(zip(rm_headers, rm_widths), start=1):
+                        hdr_c = ws_rm.cell(1, h_idx, h_text)
+                        model_style.apply_cell_style(hdr_c, "header")
+                        hdr_c.alignment = openpyxl.styles.Alignment(horizontal="left", vertical="center")
+                        ws_rm.column_dimensions[get_column_letter(h_idx)].width = h_width
+                        touched_cells.setdefault(rm_name, set()).add(f"{get_column_letter(h_idx)}1")
+                    ws_rm.freeze_panes = "A2"
+                    next_r = 2
+                else:
+                    ws_rm = wb[rm_name]
+                    next_r = ws_rm.max_row + 1
+                entry_date = (
+                    str(changelog.get("date") or "").strip()
+                    or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                )
+                vals_row = [
+                    changelog.get("version", cand.stem),
+                    entry_date,
+                    changelog.get("baseline", base.name),
+                    changelog.get("summary", ""),
+                    changelog.get("drivers", ""),
+                    changelog.get("consensus_rationale", ""),
+                ]
+                for idx, v in enumerate(vals_row, start=1):
+                    if v != "" or idx <= 4:
+                        ws_rm.cell(next_r, idx, v)
+                        touched_cells.setdefault(rm_name, set()).add(f"{get_column_letter(idx)}{next_r}")
+                needs_openpyxl_save = True
 
-        wb.save(editing_tmp)
+        if needs_openpyxl_save:
+            wb.save(editing_tmp)
     finally:
         wb.close()
 
     coord_map["mode"] = "build" if is_template_build else "update"
     coord_map["from_default_template"] = is_template_build
 
-    # Merge ONLY modified sheets from openpyxl's editing_tmp back into the post-insert donor package
-    # so EVERY non-target / untouched sheet stays BYTE-FOR-BYTE identical to donor_path (incl. ignoredErrors, ph, s, SST)!
-    modified_sheets: set[str] = set(touched_cells.keys()) | set(added_period_cols.keys())
+    # Merge ONLY sheets with actual cell writes (or clone_columns) from editing_tmp back into the
+    # post-insert donor package so EVERY other sheet (including structural-op-only / added_period_cols-only
+    # sheets and sheets with only prior recast_actual_cells) stays BYTE-FOR-BYTE identical to donor_path!
+    modified_sheets: set[str] = {sh for sh, cs in touched_cells.items() if cs}
     for clone_spec in plan.get("clone_columns") or []:
         if clone_spec.get("sheet"):
             modified_sheets.add(str(clone_spec["sheet"]))
-    model_xlsx_hooks.merge_edited_sheets_into_donor(
-        donor_path, editing_tmp, editing_tmp, modified_sheets=modified_sheets
-    )
+    if used_gridcraft or needs_openpyxl_save:
+        model_xlsx_hooks.merge_edited_sheets_into_donor(
+            donor_path,
+            editing_tmp,
+            editing_tmp,
+            modified_sheets=modified_sheets,
+            drop_calc_chain=used_gridcraft,
+        )
 
     # Preserve exact <calcPr> from donor after merge
     _preserve_calcpr_from_donor(editing_tmp, donor_path)
@@ -2313,16 +2524,46 @@ def _apply_edit_plan_core(
     for sh, cols in added_period_cols.items():
         _extend_cf_sqref_for_appended_cols(editing_tmp, sh, cols)
 
-    coord_map["touched_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_cells.items())}
-    coord_map["touched_formula_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_formulas.items())}
-    coord_map["rollover_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(rollover_actual_cells.items())}
-    coord_map["recast_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(recast_actual_cells.items())}
-    coord_map["consensus_snapshot_cells"] = {sh: sorted(cs) for sh, cs in sorted(consensus_snap_cells.items())}
+    coord_map["touched_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_cells.items()) if cs}
+    coord_map["touched_formula_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_formulas.items()) if cs}
+    coord_map["rollover_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(rollover_actual_cells.items()) if cs}
+    coord_map["recast_actual_cells"] = {sh: sorted(cs) for sh, cs in sorted(recast_actual_cells.items()) if cs}
+    coord_map["consensus_snapshot_cells"] = {sh: sorted(cs) for sh, cs in sorted(consensus_snap_cells.items()) if cs}
     for sh_n, notes_list in sorted(sheet_disclosure_notes.items()):
         if notes_list:
             collected_source_notes[sh_n] = " ; ".join(notes_list)
     if collected_source_notes:
         coord_map["source_notes"] = dict(sorted(collected_source_notes.items()))
+
+    # Restore untouched formula text when gridcraft only changed case/whitespace; surface other diffs per L14.
+    if used_gridcraft:
+        gc_f_res = model_xlsx_hooks.restore_untouched_formulas_from_donor(
+            editing_tmp,
+            donor_path,
+            touched_cells=coord_map["touched_cells"],
+            touched_formula_cells=coord_map["touched_formula_cells"],
+        )
+        gc_f_diffs = gc_f_res.get("diffs") or []
+        if gc_f_diffs:
+            for d_ent in gc_f_diffs[:10]:
+                bf = str(d_ent.get("baseline_formula") or "")
+                gf = str(d_ent.get("gridcraft_formula") or "")
+                if len(bf) > 120:
+                    bf = bf[:117] + "..."
+                if len(gf) > 120:
+                    gf = gf[:117] + "..."
+                msg = (
+                    f"gridcraft: 未触碰公式文本存在非大小写/空白差异 {d_ent['sheet']}!{d_ent['cell']}"
+                    f"（母本 `{bf}` vs gridcraft `{gf}`）"
+                )
+                if msg not in gridcraft_warnings:
+                    gridcraft_warnings.append(msg)
+            if len(gc_f_diffs) > 10:
+                extra_msg = f"gridcraft: 另有 {len(gc_f_diffs) - 10} 个未触碰公式格存在非大小写/空白文本差异（仅作提示）"
+                if extra_msg not in gridcraft_warnings:
+                    gridcraft_warnings.append(extra_msg)
+    if gridcraft_warnings:
+        coord_map["gridcraft_warnings"] = gridcraft_warnings
 
     keep_cache_spec = _build_keep_cache_spec(
         fp,
@@ -2358,6 +2599,41 @@ def _apply_edit_plan_core(
     ok_read_tmp, read_msg_tmp = model_readable.check_workbook_readable(editing_tmp)
     if not ok_read_tmp:
         raise ValueError(f"staged candidate workbook unreadable before publish: {read_msg_tmp} ({cand})")
+
+    # Re-validate untouched prior recast_actual_cells against the final post-merge candidate workbook
+    # (not the pre-merge gridcraft temp file) in case a column header turned forecast or value cleared.
+    invalidated_prior_recast: dict[str, set[str]] = defaultdict(set)
+    if prior_recast_mapped:
+        wb_recast = openpyxl.load_workbook(editing_tmp, data_only=False)
+        try:
+            for p_sh, p_coords in prior_recast_mapped.items():
+                if p_sh not in wb_recast.sheetnames:
+                    invalidated_prior_recast[p_sh].update(p_coords)
+                    continue
+                ws_r = wb_recast[p_sh]
+                hdr_r = header_row_new.get(p_sh, 1)
+                for p_coord in p_coords:
+                    if p_coord in touched_cells.get(p_sh, ()):
+                        continue
+                    p_val = ws_r[p_coord].value
+                    if not (isinstance(p_val, (int, float)) and not isinstance(p_val, bool)):
+                        invalidated_prior_recast[p_sh].add(p_coord)
+                        continue
+                    p_col, p_row = coordinate_from_string(p_coord)
+                    if p_row <= hdr_r:
+                        invalidated_prior_recast[p_sh].add(p_coord)
+                        continue
+                    p_hdr_meta = model_fingerprint.parse_period_header(
+                        ws_r.cell(hdr_r, column_index_from_string(p_col.upper())).value
+                    )
+                    if (
+                        p_hdr_meta is None
+                        or p_hdr_meta.get("kind") not in ("annual", "quarter")
+                        or p_hdr_meta.get("is_forecast")
+                    ):
+                        invalidated_prior_recast[p_sh].add(p_coord)
+        finally:
+            wb_recast.close()
 
     pre_recalc_sha = model_fingerprint.file_sha256(editing_tmp)
     pub_rcpt_expected = publish_receipt_path(cand)

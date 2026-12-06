@@ -102,20 +102,44 @@ _ELSEWHERE_RECHECK_S: Final = 60.0
 _CONVERGES: set[asyncio.Task[None]] = set()
 
 
-@functools.cache
 def _browser_enabled() -> bool:
-    """DALTON-HOOK(browser-kill-switch): every unit of the tool table is the
-    agent's browser, so a deployment with ``features.browser`` off converges
-    nothing (no agent-browser download onto its computers)."""
+    """DALTON-HOOK(browser-kill-switch): whether deployment enables
+    ``features.browser``; when off, browser-only units are filtered out of the
+    tool table so non-browser units (e.g. ``gridcraft-cli``) still converge."""
     from src.config.features import is_feature_enabled_system
 
     return is_feature_enabled_system("browser")
 
 
+def _excluded_units() -> tuple[str, ...]:
+    """DALTON-HOOK(browser-kill-switch): browser-only unit names skipped (not
+    converged and not retired) when ``features.browser`` is off."""
+    if _browser_enabled():
+        return ()
+    present = {u["name"] for u in units.load().units}
+    return tuple(sorted(units.BROWSER_UNITS & present))
+
+
+def _table() -> units.Table:
+    """DALTON-HOOK(browser-kill-switch): active tool table for this deployment."""
+    table = units.load()
+    excluded = _excluded_units()
+    return units.without(table, excluded) if excluded else table
+
+
+def _cli_args() -> tuple[str, ...]:
+    """DALTON-HOOK(browser-kill-switch): CLI flags forwarding excluded units to
+    ``toolset_runtime``."""
+    args: list[str] = []
+    for name in _excluded_units():
+        args.extend(("--exclude", name))
+    return tuple(args)
+
+
 def target() -> str:
     """The version of the tool table this server ships, which a current
     machine answers with."""
-    return units.version(units.load())
+    return units.version(_table())  # DALTON-HOOK(browser-kill-switch)
 
 
 @functools.cache
@@ -125,8 +149,6 @@ def kind_served(kind: str) -> bool:
     off the event loop."""
     from ptc_agent.core.sandbox.providers import provider_class
 
-    if not _browser_enabled():  # DALTON-HOOK(browser-kill-switch)
-        return False
     try:
         return provider_class(kind).serves_toolset is True
     except Exception:
@@ -184,7 +206,13 @@ async def ask_status(runtime: Any, internal_src: str) -> Answer | None:
     under way; None when it did not answer. Raises for a machine that does not
     answer at all."""
     return Answer.read(
-        await TOOLSET.run(runtime, internal_src, "status", timeout=_STATUS_TIMEOUT_S)
+        await TOOLSET.run(
+            runtime,
+            internal_src,
+            "status",
+            *_cli_args(),  # DALTON-HOOK(browser-kill-switch)
+            timeout=_STATUS_TIMEOUT_S,
+        )
     )
 
 
@@ -193,7 +221,13 @@ async def converge(runtime: Any, internal_src: str) -> Answer | None:
     runtime itself, so the sweep reaches a running computer without a
     session, whose call path would start one that stopped."""
     return Answer.read(
-        await TOOLSET.run(runtime, internal_src, "converge", timeout=CONVERGE_TIMEOUT_S)
+        await TOOLSET.run(
+            runtime,
+            internal_src,
+            "converge",
+            *_cli_args(),  # DALTON-HOOK(browser-kill-switch)
+            timeout=CONVERGE_TIMEOUT_S,
+        )
     )
 
 
@@ -408,9 +442,9 @@ def converge_soon(sandbox: Any, computer_id: str, known: str | None) -> bool:
     Redis, and later calls answer from what it learned.
     """
     try:
-        if sandbox is None or not sandbox.serves_toolset:
-            return False
-        if not _browser_enabled():  # DALTON-HOOK(browser-kill-switch)
+        # DALTON-HOOK(browser-kill-switch): match kind_served's strict bool check so
+        # autospec sandboxes without serves_toolset=True do not spawn stray tasks.
+        if sandbox is None or sandbox.serves_toolset is not True:
             return False
         track = getattr(sandbox, _TRACK, None)
         if track is None:
