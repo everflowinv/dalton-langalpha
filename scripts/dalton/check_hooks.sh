@@ -695,6 +695,9 @@ ALLOWED_HOOKS=(
   # Lane 239 (Modeling v2 P1b): ship official gridcraft-cli Linux binaries via
   # toolset_runtime tar_binary unit (units.json, units.py, converge.py).
   "sandbox-gridcraft"
+  # Lane 249: admin-only company agent task management via Chief of Staff
+  # (workspace.py same-connection _name_taken reuse after savepoint rollback).
+  "company-tasks-cos"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)
