@@ -153,7 +153,7 @@ def system_default_models() -> dict[str, str]:
     }
 
 
-def deployment_key(provider: str) -> str | None:
+def deployment_key(provider: str, *, model_config: Any = None) -> str | None:
     """The deployment's own key for a provider, when a user's turn may run on it.
 
     Standalone, the server's keys are its user's, which is how the turns use
@@ -169,7 +169,9 @@ def deployment_key(provider: str) -> str | None:
     from src.config.settings import HOST_MODE
     from src.llms.llm import LLM as LLMFactory
 
-    mc = LLMFactory.get_model_config()
+    # DALTON-HOOK(deployment-credentials): reuse caller-provided ModelConfig to avoid
+    # redundant catalog version queries during candidate scans.
+    mc = model_config if model_config is not None else LLMFactory.get_model_config()
     env_key = mc.get_provider_info(provider).get("env_key")
     if HOST_MODE != "oss" or not env_key or not mc.runs_manifest_models(provider):
         return None
@@ -210,6 +212,18 @@ def deployment_serves_default() -> bool:
     sending such a user to set up a provider the deployment already has. In
     platform mode the plan answers instead.
     """
+    # DALTON-HOOK(deployment-credentials): when the deployment default is empty,
+    # check whether any catalog pay-as-you-go API model has a deployment key.
+    if not system_default_models()["default_model"]:
+        from src.config.settings import HOST_MODE
+
+        if HOST_MODE != "oss":
+            return False
+        from src.dalton.llm.unattended_cash_fallback import (
+            resolve_first_available_api_model,
+        )
+
+        return resolve_first_available_api_model() is not None
     provider, info = _default_route()
     if provider is None:
         return False
@@ -436,13 +450,17 @@ async def default_to_first_allowed(
     if (
         policy.models_allowed is None
         or request_model
-        or config.llm is None
         or saved_default_model(model_pref, slot)
     ):
         return
-    default = slot_model(config.llm, slot)
-    if policy_refuses(policy, model_pref, default) != MODELS_ALLOWED:
-        return
+    # DALTON-HOOK(deployment-credentials): when deployment llm is unset and dynamic
+    # default selection found no candidate, still fall back through models.allowed.
+    if config.llm is None:
+        default = ""
+    else:
+        default = slot_model(config.llm, slot)
+        if policy_refuses(policy, model_pref, default) != MODELS_ALLOWED:
+            return
     byok_cache: dict[str, dict | None] = {}
     for name in policy.allowed_in_order:
         if await _serves(
@@ -450,9 +468,17 @@ async def default_to_first_allowed(
             policy=policy, permits=permits, is_byok=is_byok, byok_cache=byok_cache,
         ):
             logger.info(f"[CHAT] Default {default} not allowed for user={user_id}; running {name}")
+            if config.llm is None:
+                from ptc_agent.config import LLMConfig
+
+                config.llm = LLMConfig(name=name)
             setattr(config.llm, _SLOT_MODEL_MAP[slot][0], name)
             config.llm_client = None
             return
+    if config.llm is None:
+        # Nothing allowed is runnable either: leave the missing-model prompt to
+        # require_runnable_default rather than reporting a policy refusal.
+        return
     raise_no_model_allowed(policy, default)
 
 
@@ -477,10 +503,14 @@ async def require_runnable_default(
         HOST_MODE != "oss"
         or slot != "primary"
         or request_model
-        or config.llm is None
         or saved_default_model(saved_pref, slot)
     ):
         return
+    # DALTON-HOOK(deployment-credentials): when deployment llm is unset and dynamic
+    # default selection found no runnable API model, refuse with model_required.
+    if config.llm is None:
+        logger.info(f"[CHAT] No runnable default for user={user_id}: deployment llm is unset")
+        raise_model_required("")
     from .clients import DeploymentRoute, credential_route
 
     default = slot_model(config.llm, slot)
@@ -835,6 +865,27 @@ async def resolve_llm_config(
                 where = await chief_of_staff_default_runs(user_id, workspace_id)
             if where is None:
                 model_pref, _ = drop_claude_code_roles(model_pref, [default_key])
+        # DALTON-HOOK(deployment-credentials): when deployment config leaves llm unset
+        # and this turn falls through to the deployment default, pick the first catalog
+        # pay-as-you-go API model with usable credentials (deployment key or team/personal
+        # BYOK) on this request's config copy before allow-list fallback and selection.
+        if (
+            config.llm is None
+            and not request_model
+            and not saved_default_model(model_pref, slot)
+        ):
+            from ptc_agent.config import LLMConfig
+            from src.dalton.llm.unattended_cash_fallback import (
+                resolve_first_available_api_model_for_user,
+            )
+
+            dynamic_default = await resolve_first_available_api_model_for_user(
+                user_id,
+                allow_byok=is_byok,
+            )
+            if dynamic_default:
+                config.llm = LLMConfig(name=dynamic_default)
+                config.llm_client = None
         await default_to_first_allowed(
             config, user_id, model_pref, slot, request_model,
             policy=policy, permits=permits, is_byok=is_byok,

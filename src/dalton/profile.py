@@ -128,13 +128,17 @@ def apply_core_yaml_overrides(
 ) -> dict[str, Any]:
     """Apply core-only wholesale dict replacements after key-by-key ``_deep_merge``.
 
-    ``_deep_merge`` merges nested dicts key-by-key, so ``subagents.definitions: {}``
-    in ``agent_config.core.yaml`` would otherwise inherit keys if the base file
-    ever added definitions. In ``core`` overlay mode, specifying
-    ``subagents.definitions`` replaces the merged mapping outright.
+    ``_deep_merge`` merges nested dicts key-by-key and ignores ``None`` values:
+    - ``subagents.definitions: {}`` in ``agent_config.core.yaml`` replaces the
+      merged mapping outright so base definitions are not inherited.
+    - An ``llm`` block in ``agent_config.core.yaml`` whose ``name`` is empty
+      (with no other populated model slots) clears ``llm`` to ``None`` so
+      ``load_from_dict`` leaves ``agent_config.llm = None`` for dynamic
+      credential-based default selection.
     """
     if overlay_env != DeploymentProfile.CORE.value:
         return merged
+    updated: dict[str, Any] | None = None
     overlay_subagents = overlay.get("subagents")
     if (
         isinstance(overlay_subagents, dict)
@@ -146,5 +150,21 @@ def apply_core_yaml_overrides(
         subagents = dict(updated["subagents"])
         subagents["definitions"] = dict(overlay_subagents["definitions"])
         updated["subagents"] = subagents
-        return updated
-    return merged
+
+    overlay_llm = overlay.get("llm")
+    merged_llm = (updated if updated is not None else merged).get("llm")
+    if (
+        isinstance(overlay_llm, dict)
+        and "name" in overlay_llm
+        and not str(overlay_llm.get("name") or "").strip()
+        and isinstance(merged_llm, dict)
+        and not any(
+            (str(v).strip() if isinstance(v, str) else bool(v))
+            for v in merged_llm.values()
+        )
+    ):
+        if updated is None:
+            updated = dict(merged)
+        updated["llm"] = None
+
+    return updated if updated is not None else merged

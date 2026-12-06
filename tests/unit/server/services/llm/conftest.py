@@ -25,3 +25,15 @@ def _no_bundled_agents(monkeypatch):
         "src.server.services.plugins.bundled.bundled_agent_plans",
         create_autospec(bundled_agent_plans, return_value=()),
     )
+
+
+@pytest.fixture(autouse=True)
+def _clear_ambient_provider_api_keys(monkeypatch):
+    """Keep host shell provider API keys from leaking into dynamic default-model fallback."""
+    from src.llms.llm import LLM
+
+    mc = LLM.get_model_config()
+    for info in (mc.flat_providers or {}).values():
+        env_key = info.get("env_key") if isinstance(info, dict) else None
+        if isinstance(env_key, str) and env_key:
+            monkeypatch.delenv(env_key, raising=False)

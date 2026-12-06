@@ -6,8 +6,8 @@
 # in-house fetching, and disables Everflow-only x_search and Firecrawl MCP.
 
 llm:
-  name: "claude-opus-5-5"
-  background: "claude-sonnet-5-5"
+  name: ""
+  background: ""
   compaction: ""
   fetch: ""
   fallback: []

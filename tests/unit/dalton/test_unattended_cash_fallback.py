@@ -2550,7 +2550,9 @@ async def test_main_turn_entries_retry_next_candidate_and_respect_byok_policy(
             return {"api_key": "sk-user-only"}, "openai"
         return None, None
 
-    def _fake_deploy_key(provider):
+    from src.server.services.llm.config import deployment_key as real_deployment_key
+
+    def _fake_deploy_key(provider, *, model_config=None):
         return "sk-deploy" if provider in ("anthropic", "z-ai") else None
 
     # 1) automation_subscription_fallback.resolve_automation_turn_llm_config:
@@ -2573,7 +2575,10 @@ async def test_main_turn_entries_retry_next_candidate_and_respect_byok_policy(
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch(
             "src.server.services.account.require_policy",
             new=AsyncMock(return_value=deny_byok_policy),
@@ -2639,7 +2644,10 @@ async def test_main_turn_entries_retry_next_candidate_and_respect_byok_policy(
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch(
             "src.server.services.account.require_policy",
             new=AsyncMock(return_value=None),
@@ -2697,7 +2705,10 @@ async def test_main_turn_entries_retry_next_candidate_and_respect_byok_policy(
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch(
             "src.server.services.account.require_policy",
             new=AsyncMock(return_value=deny_byok_policy),
@@ -2778,7 +2789,9 @@ async def test_is_byok_none_resolves_via_own_access_and_policy_in_both_main_entr
             return {"api_key": "sk-user-only"}, "openai"
         return None, None
 
-    def _fake_deploy_key(provider):
+    from src.server.services.llm.config import deployment_key as real_deployment_key
+
+    def _fake_deploy_key(provider, *, model_config=None):
         return "sk-deploy" if provider == "z-ai" else None
 
     allow_policy = create_autospec(Policy, instance=True)
@@ -2804,7 +2817,10 @@ async def test_is_byok_none_resolves_via_own_access_and_policy_in_both_main_entr
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch("src.server.services.account.require_policy", new=AsyncMock(return_value=allow_policy)),
         patch(
             "src.server.services.account.own_access",
@@ -2867,7 +2883,10 @@ async def test_is_byok_none_resolves_via_own_access_and_policy_in_both_main_entr
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch(
             "src.server.services.account.require_policy",
             new=AsyncMock(return_value=deny_byok_policy),
@@ -2928,7 +2947,10 @@ async def test_is_byok_none_resolves_via_own_access_and_policy_in_both_main_entr
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=mc),
         patch("src.server.services.llm.byok.walk_byok_candidates", side_effect=_fake_walk_byok),
-        patch("src.server.services.llm.config.deployment_key", side_effect=_fake_deploy_key),
+        patch(
+            "src.server.services.llm.config.deployment_key",
+            new=create_autospec(real_deployment_key, side_effect=_fake_deploy_key),
+        ),
         patch("src.server.services.account.require_policy", new=AsyncMock(return_value=allow_policy)),
         patch(
             "src.server.services.account.own_access",
