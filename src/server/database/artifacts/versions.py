@@ -645,7 +645,8 @@ async def get_version_file(
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
-                SELECT f.user_id, f.sha256, f.byte_len, f.content_type, f.content
+                SELECT f.user_id, f.sha256, f.byte_len, f.content_type, f.content,
+                       w.user_id AS owner_id  -- DALTON-HOOK(member-removal): return current workspace owner without extra query
                   FROM artifact_version_files f
                   JOIN share_links l ON l.artifact_id = f.artifact_id
                   JOIN workspaces w

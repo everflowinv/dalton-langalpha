@@ -19,8 +19,13 @@ from src.dalton.auth_guards import (
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.monitors.models import MonitorRecord, MonitorVisibility
+from src.dalton.services.member_removal_state import (
+    get_user_active_removal_phase,
+    is_user_access_revoked,
+)
 
 COMPANY_TIERS = frozenset({"admin", "internal"})
+HIDDEN_OWNER_REMOVAL_PHASES = frozenset({"sealed", "trashed", "purging"})
 EXTERNAL_MONITOR_PUBLISH_FORBIDDEN_MESSAGE = (
     "外部成员发布或更新监控面板前须先将可见性降为「仅自己」"
 )
@@ -46,6 +51,15 @@ def require_monitor_capability(
 
 def is_company_tier(tier: str | None) -> bool:
     return tier in COMPANY_TIERS
+
+
+async def is_owner_hidden_by_member_removal(owner_user_id: str | None) -> bool:
+    """Return True when *owner_user_id* is sealed, trashed, or purging in the removal ledger."""
+    uid = str(owner_user_id or "").strip()
+    if not uid or is_company_system_user(uid):
+        return False
+    phase = await get_user_active_removal_phase(uid)
+    return phase in HIDDEN_OWNER_REMOVAL_PHASES
 
 
 def can_manage_monitor_fields(
@@ -78,6 +92,10 @@ async def can_view_monitor(
         return False
     uid = str(user_id or "").strip()
     if not uid:
+        return False
+    if await is_user_access_revoked(uid):
+        return False
+    if await is_owner_hidden_by_member_removal(monitor.owner_user_id):
         return False
 
     visibility = monitor.visibility

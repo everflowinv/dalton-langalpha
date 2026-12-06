@@ -250,6 +250,23 @@ async def _owner_file(
     ).suspended:
         logger.info("Refusing artifact request: the owner's account is suspended")
         return None
+    # DALTON-HOOK(member-removal): gate owner grant by current workspace owner (w.user_id); blob reads keep stored.user_id
+    if stored is not None:
+        from src.dalton.services.member_removal_state import is_user_access_revoked
+        from src.dalton.settings import is_dalton_enabled
+
+        if is_dalton_enabled():
+            workspace_owner_id = str(stored.owner_id or stored.user_id or "").strip()
+            try:
+                if workspace_owner_id and await is_user_access_revoked(workspace_owner_id):
+                    logger.info(
+                        "Refusing artifact request: workspace owner is in removal ledger"
+                    )
+                    return None
+            except Exception as e:
+                raise ArtifactFileUnavailable(
+                    f"member removal state unreadable: {e}"
+                ) from e
     return stored
 
 
@@ -276,6 +293,24 @@ async def _workspace_member_file(
         raise ArtifactFileUnavailable(f"artifact workspace lookup failed: {e}") from e
     if workspace is None:
         return None
+    # DALTON-HOOK(member-removal): block removed/sealed viewer or workspace owner on workspace member grant
+    from src.dalton.services.member_removal_state import is_user_access_revoked
+    from src.dalton.settings import is_dalton_enabled
+
+    if is_dalton_enabled():
+        workspace_owner_id = str(workspace.get("user_id") or "").strip()
+        try:
+            if await is_user_access_revoked(viewer_id) or (
+                workspace_owner_id and await is_user_access_revoked(workspace_owner_id)
+            ):
+                logger.info(
+                    "Refusing artifact request: viewer or workspace owner is in removal ledger"
+                )
+                return None
+        except Exception as e:
+            raise ArtifactFileUnavailable(
+                f"member removal state unreadable: {e}"
+            ) from e
     reach = await verdict(workspace_access(workspace, viewer_id))
     if reach == "unknown":
         raise ArtifactFileUnavailable("the member's access is unreadable")

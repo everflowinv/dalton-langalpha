@@ -61,11 +61,13 @@ from src.dalton.monitors.permissions import (
     can_manage_monitor_fields,
     can_view_monitor,
     is_monitor_capability_enabled,
+    is_owner_hidden_by_member_removal,
     require_monitor_capability,
     require_monitor_publish_visibility,
     require_monitor_view,
     validate_publish_permissions,
 )
+from src.dalton.services.member_removal_state import is_user_access_revoked
 from src.dalton.settings import (
     get_monitor_multi_binding_publish_mode,
     is_artifact_publishing_enabled,
@@ -356,6 +358,22 @@ async def _build_monitor_detail_payload(
     }
 
 
+async def _resolve_candidate_probe_owner_id(
+    monitor: MonitorRecord | None,
+    artifact_id: str,
+) -> str | None:
+    if monitor is not None:
+        return monitor.owner_user_id
+    workspace_id = await artifacts_db.artifact_workspace_id(artifact_id)
+    if not workspace_id:
+        return None
+    workspace = await db_get_workspace(workspace_id)
+    if not workspace:
+        return None
+    owner_id = str(workspace.get("user_id") or "").strip()
+    return owner_id or None
+
+
 async def get_public_monitor_detail(
     slug: str,
     *,
@@ -371,6 +389,11 @@ async def get_public_monitor_detail(
             )
         except monitor_verify.CandidateProbeError:
             raise HTTPException(status_code=404, detail="监控面板不存在") from None
+        probe_owner_id = await _resolve_candidate_probe_owner_id(
+            monitor, verified_probe.artifact_id
+        )
+        if await is_owner_hidden_by_member_removal(probe_owner_id):
+            raise HTTPException(status_code=404, detail="监控面板不存在")
         if monitor is not None:
             if not is_monitor_capability_enabled(monitor):
                 raise HTTPException(status_code=404, detail="监控面板不存在")
@@ -422,6 +445,7 @@ async def get_public_monitor_detail(
         monitor is None
         or monitor.visibility != "public"
         or not is_monitor_capability_enabled(monitor)
+        or await is_owner_hidden_by_member_removal(monitor.owner_user_id)
         or monitor.effective_seq <= 0
         or await _get_superseded_shared_document(monitor) is not None
     ):
@@ -2483,6 +2507,8 @@ async def _authorize_grant(grant_token: str) -> tuple[MonitorRecord, str]:
         await accounts.read_standing(verified.user_id, unknown_on_cache_error=True)
     ).suspended:
         raise HTTPException(status_code=403, detail="监控面板授权无效或已过期")
+    if await is_user_access_revoked(verified.user_id):
+        raise HTTPException(status_code=403, detail="监控面板授权无效或已过期")
 
     monitor = await monitor_db.get_monitor_by_id(verified.monitor_id)
     if monitor is None:
@@ -2500,6 +2526,8 @@ async def _authorize_grant(grant_token: str) -> tuple[MonitorRecord, str]:
             )
         ).suspended
     ):
+        raise HTTPException(status_code=403, detail="监控面板授权无效或已过期")
+    if await is_owner_hidden_by_member_removal(monitor.owner_user_id):
         raise HTTPException(status_code=403, detail="监控面板授权无效或已过期")
 
     if monitor.acl_revision != verified.acl_revision:
@@ -2684,6 +2712,12 @@ async def serve_public_monitor_file(
         except monitor_verify.CandidateProbeError:
             raise HTTPException(status_code=404, detail="File not found") from None
 
+        probe_owner_id = await _resolve_candidate_probe_owner_id(
+            monitor, verified_probe.artifact_id
+        )
+        if await is_owner_hidden_by_member_removal(probe_owner_id):
+            raise HTTPException(status_code=404, detail="File not found")
+
         async def _candidate_entry_path_from_version() -> str:
             cand_ver = await artifacts_db.get_version(
                 verified_probe.artifact_id, verified_probe.candidate_seq
@@ -2753,6 +2787,7 @@ async def serve_public_monitor_file(
         monitor is None
         or monitor.visibility != "public"
         or not is_monitor_capability_enabled(monitor)
+        or await is_owner_hidden_by_member_removal(monitor.owner_user_id)
         or await _get_superseded_shared_document(monitor) is not None
     ):
         raise HTTPException(status_code=404, detail="File not found")
@@ -2880,6 +2915,7 @@ async def read_public_monitor_data(
         monitor is None
         or monitor.visibility != "public"
         or not is_monitor_capability_enabled(monitor)
+        or await is_owner_hidden_by_member_removal(monitor.owner_user_id)
         or await _get_superseded_shared_document(monitor) is not None
     ):
         raise HTTPException(status_code=404, detail="Monitor not found")

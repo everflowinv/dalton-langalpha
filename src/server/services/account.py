@@ -344,6 +344,24 @@ async def serves_public_links(owner_id: str | None) -> bool:
     """
     if not owner_id:
         return False
+    # DALTON-HOOK(member-removal): close public links while owner is sealed/trashed/purging
+    from src.dalton.services.member_removal_state import (
+        get_user_active_removal_phase,
+    )
+    from src.dalton.settings import is_dalton_enabled
+
+    if is_dalton_enabled():
+        try:
+            removal_phase = await get_user_active_removal_phase(owner_id)
+        except Exception:
+            logger.warning(
+                "Failed to verify member removal ledger for serves_public_links owner_id=%s (fail-closed)",
+                owner_id,
+                exc_info=True,
+            )
+            return False
+        if removal_phase in ("sealed", "trashed", "purging"):
+            return False
     # Not refused when suspended: a suspended owner's links are the
     # organization's published content now, and keep serving under its
     # ``public_links``.
