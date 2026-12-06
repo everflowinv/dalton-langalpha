@@ -48,6 +48,7 @@ _COLUMN_NAMES = (
 )
 
 _COLUMNS = ",\n    ".join(_COLUMN_NAMES)
+_QUALIFIED_COLUMNS = ",\n    ".join(f"u.{col}" for col in _COLUMN_NAMES)
 _U_COLUMNS = ",\n    ".join(f"u.{col}" for col in _COLUMN_NAMES)
 
 
@@ -186,9 +187,16 @@ async def get_upload(upload_id: str) -> dict[str, Any] | None:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 f"""
-                SELECT {_COLUMNS}
-                FROM dalton_chat_file_uploads
-                WHERE upload_id = %s
+                SELECT {_QUALIFIED_COLUMNS},
+                       w.user_id AS workspace_owner_user_id
+                FROM dalton_chat_file_uploads u
+                LEFT JOIN workspaces w
+                  ON w.workspace_id = CASE
+                      WHEN u.workspace_id ~ '^[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'
+                      THEN u.workspace_id::uuid
+                      ELSE NULL
+                  END
+                WHERE u.upload_id = %s
                 """,
                 (upload_id,),
             )

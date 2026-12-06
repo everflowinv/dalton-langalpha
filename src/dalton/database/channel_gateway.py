@@ -6788,6 +6788,11 @@ async def _execute_session_command_once(
                         "deny_reason": "not_linked",
                     }
                 reject_company_system_auth(cleaned_uid)
+                from src.dalton.services.member_removal_state import (
+                    require_member_access_not_revoked,
+                )
+
+                await require_member_access_not_revoked(cleaned_uid, conn=owned_conn)
                 # DALTON-HOOK(dalton-notify): deny suspended accounts before reading user data or mutating channel session state
                 from src.server.services.account import read_standing
 

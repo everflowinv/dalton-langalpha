@@ -43,9 +43,11 @@ from src.dalton.monitors.permissions import (
     can_manage_monitor_fields,
     can_view_monitor,
     is_company_tier,
+    is_owner_hidden_by_member_removal,
     require_monitor_publish_visibility,
     validate_publish_permissions,
 )
+from src.dalton.services.member_removal_state import is_user_access_revoked
 from src.dalton.settings import is_artifact_publishing_enabled
 from src.server.database import artifacts as artifacts_db
 from src.server.database.artifacts import records as artifacts_records_db
@@ -383,6 +385,10 @@ async def can_view_shared_document(
     """Apply the same 4-tier access control rules used by Dalton Monitors."""
     uid = str(user_id or "").strip()
     if not uid:
+        return False
+    if await is_user_access_revoked(uid):
+        return False
+    if await is_owner_hidden_by_member_removal(doc.owner_user_id):
         return False
 
     visibility = doc.visibility
@@ -1110,6 +1116,8 @@ async def resolve_shared_document_for_link(
         return "denied"
     if doc.visibility not in ("members", "company"):
         return "denied"
+    if await is_owner_hidden_by_member_removal(doc.owner_user_id):
+        return "denied"
     if not viewer_id:
         return "sign_in"
     if await can_view_shared_document(doc, viewer_id):
@@ -1193,6 +1201,8 @@ async def serve_shared_document_file(
         await accounts.read_standing(verified.user_id, unknown_on_cache_error=True)
     ).suspended:
         raise HTTPException(status_code=403, detail="分享文档授权无效或已过期")
+    if await is_user_access_revoked(verified.user_id):
+        raise HTTPException(status_code=403, detail="分享文档授权无效或已过期")
 
     doc, _legacy = await _find_record_or_legacy_monitor(verified.artifact_id)
     if doc is None or doc.published_seq <= 0:
@@ -1206,6 +1216,8 @@ async def serve_shared_document_file(
             )
         ).suspended
     ):
+        raise HTTPException(status_code=403, detail="分享文档授权无效或已过期")
+    if await is_owner_hidden_by_member_removal(doc.owner_user_id):
         raise HTTPException(status_code=403, detail="分享文档授权无效或已过期")
 
     if doc.acl_revision != verified.acl_revision:

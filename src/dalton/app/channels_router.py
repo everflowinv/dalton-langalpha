@@ -122,10 +122,13 @@ def _handle_structured_http_error(exc: HTTPException) -> JSONResponse:
     raise exc
 
 
-def _resolve_internal_user_id(
+async def _resolve_internal_user_id(
     request: Request, body_or_query_user_id: str | None
 ) -> str:
     from src.dalton.company_identity import reject_company_system_auth
+    from src.dalton.services.member_removal_state import (
+        require_member_access_not_revoked,
+    )
 
     header_uid = str(request.headers.get("X-User-Id") or "").strip()
     body_uid = str(body_or_query_user_id or "").strip()
@@ -136,14 +139,18 @@ def _resolve_internal_user_id(
     uid = body_uid or header_uid
     if not uid:
         raise HTTPException(status_code=400, detail="user_id or X-User-Id is required")
+    await require_member_access_not_revoked(uid)
     return uid
 
 
-def _resolve_optional_internal_user_id(
+async def _resolve_optional_internal_user_id(
     request: Request,
     *candidate_user_ids: str | None,
 ) -> str | None:
     from src.dalton.company_identity import reject_company_system_auth
+    from src.dalton.services.member_removal_state import (
+        require_member_access_not_revoked,
+    )
 
     header_uid = str(request.headers.get("X-User-Id") or "").strip() or None
     if header_uid is not None:
@@ -154,6 +161,7 @@ def _resolve_optional_internal_user_id(
     for raw_uid in (*candidate_user_ids, header_uid):
         cleaned = str(raw_uid or "").strip() or None
         if cleaned is not None:
+            await require_member_access_not_revoked(cleaned)
             return cleaned
     return None
 
@@ -1407,7 +1415,7 @@ async def internal_inbound_register_and_resolve_endpoint(
 ) -> Any:
     """I-1: Idempotently register inbound event and resolve user, tier, workspace, and generation."""
     require_channel_platform_capability(body.platform)
-    _resolve_optional_internal_user_id(
+    await _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
         getattr(body, "dalton_user_id", None),
@@ -1450,7 +1458,7 @@ async def internal_bind_code_consume_endpoint(
 ) -> Any:
     """I-2: Consume a bind code (or revoke on group leak) or unbind a platform."""
     require_channel_platform_capability(body.platform)
-    eff_uid = _resolve_optional_internal_user_id(
+    eff_uid = await _resolve_optional_internal_user_id(
         request,
         body.user_id,
         getattr(body, "dalton_user_id", None),
@@ -1493,7 +1501,7 @@ async def internal_session_command_endpoint(
 ) -> Any:
     """I-3: Execute session commands (`/workspace`, `/main`, `/new`, `/stop`)."""
     require_channel_platform_capability(body.platform)
-    eff_uid = _resolve_optional_internal_user_id(
+    eff_uid = await _resolve_optional_internal_user_id(
         request,
         body.dalton_user_id,
         getattr(body, "user_id", None),
@@ -1562,7 +1570,7 @@ async def internal_state_endpoint(
     """I-4: Query user tier, home_workspace_id, identities, settings, chat_bindings, and current conversation."""
     if platform:
         require_channel_platform_capability(platform)
-    eff_uid = _resolve_internal_user_id(request, user_id)
+    eff_uid = await _resolve_internal_user_id(request, user_id)
     return await get_channel_internal_state(
         user_id=eff_uid,
         thread_id=thread_id,
@@ -1581,7 +1589,7 @@ async def internal_settings_put_endpoint(
     request: Request,
 ) -> Any:
     """I-5: Validate and update `dalton_channel_user_settings` with string `version` CAS."""
-    eff_uid = _resolve_internal_user_id(request, body.user_id)
+    eff_uid = await _resolve_internal_user_id(request, body.user_id)
     auto_upd = body.automation_output_update
     if (
         auto_upd is None
@@ -1614,7 +1622,7 @@ async def internal_deliveries_authorize_and_claim_endpoint(
     request: Request,
 ) -> Any:
     """I-6: Authorize outbound delivery target and atomically claim `in_flight` slot."""
-    eff_uid = _resolve_optional_internal_user_id(
+    eff_uid = await _resolve_optional_internal_user_id(
         request,
         body.user_id,
         getattr(body, "dalton_user_id", None),
@@ -1677,7 +1685,7 @@ async def internal_deliveries_progress_endpoint(
     request: Request,
 ) -> Any:
     """I-7 (1): Update chunk/file progress and status on `dalton_channel_deliveries`."""
-    _resolve_optional_internal_user_id(
+    await _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
         getattr(body, "dalton_user_id", None),
@@ -1722,7 +1730,7 @@ async def internal_inbound_progress_endpoint(
         require_channel_platform_capability(str(body.thread_watch.get("platform")))
     elif isinstance(body.session_interrupt_update, dict) and body.session_interrupt_update.get("platform"):
         require_channel_platform_capability(str(body.session_interrupt_update.get("platform")))
-    _resolve_optional_internal_user_id(
+    await _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
         getattr(body, "dalton_user_id", None),
@@ -1774,7 +1782,7 @@ async def internal_steers_reconcile_endpoint(
 ) -> Any:
     """I-7 (3): Reconcile `hook_outbox` steer outcome with `conversation_responses.status`."""
     require_channel_platform_capability(body.platform)
-    _resolve_optional_internal_user_id(
+    await _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
         getattr(body, "dalton_user_id", None),
@@ -1802,7 +1810,7 @@ async def internal_recover_endpoint(
     thread_id: str | None = Query(default=None),
 ) -> Any:
     """I-7 (4): Recover channel gateway state on `startup`, `watch_reconnect`, or `interrupt_resumes`."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         # Check enabled platform capabilities BEFORE parsing X-Gateway-Epoch (§3.1 #5)
         if not cat_svc.get_enabled_channel_platforms():
@@ -1838,7 +1846,7 @@ async def internal_action_tokens_mint_endpoint(
     request: Request,
 ) -> Any:
     """Classify an HITL interrupt (L0–L3 / credit_pause) and mint an opaque action token."""
-    _resolve_optional_internal_user_id(request, body.dalton_user_id)
+    await _resolve_optional_internal_user_id(request, body.dalton_user_id)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.mint_channel_action_token(
@@ -1874,7 +1882,7 @@ async def internal_action_tokens_bind_card_endpoint(
     request: Request,
 ) -> Any:
     """Persist pre-send `send_in_flight`, confirm card message binding, or record `send_failed` / `send_unknown`."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.bind_channel_action_card(
@@ -1901,7 +1909,7 @@ async def internal_action_tokens_inspect_gate_endpoint(
     request: Request,
 ) -> Any:
     """Verify Discord group gate card click, write `gate_verified_at`, and mint ephemeral detail token."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.inspect_discord_gate_token(
@@ -1925,7 +1933,7 @@ async def internal_action_tokens_consume_endpoint(
     request: Request,
 ) -> Any:
     """Verify channel card button click and atomically claim the interrupt resume slot."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.consume_channel_action_token(
@@ -1954,7 +1962,7 @@ async def internal_interrupt_resumes_claim_text_endpoint(
     request: Request,
 ) -> Any:
     """Claim an `ask_user_question` or `credit_pause` interrupt via channel text reply."""
-    _resolve_optional_internal_user_id(request, body.dalton_user_id)
+    await _resolve_optional_internal_user_id(request, body.dalton_user_id)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.claim_channel_text_interrupt_resume(
@@ -1983,7 +1991,7 @@ async def internal_interrupt_resumes_ack_endpoint(
     request: Request,
 ) -> Any:
     """Ack origin-channel dispatch/delivery settlement or per-card / late-card terminal patches."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         raw_epoch = request.headers.get("X-Gateway-Epoch")
         return await cat_svc.ack_channel_interrupt_resume(
@@ -2012,7 +2020,7 @@ async def internal_interrupt_runtime_config_endpoint(
     request: Request,
 ) -> Any:
     """Update single-row 7b-0 runtime barrier config or enter three-switch production drain mode."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         cleaned_mode = str(body.mode or "").strip().lower()
         if cleaned_mode == "enter_drain":
@@ -2052,7 +2060,7 @@ async def internal_context_menu_prepare_endpoint(
     request: Request,
 ) -> Any:
     """Issue a 15-minute single-use Modal draft token for Discord message context menu."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         epoch = _parse_gateway_epoch(request, required=True)
         return await prepare_discord_context_menu_draft(
@@ -2084,7 +2092,7 @@ async def internal_context_menu_consume_endpoint(
     request: Request,
 ) -> Any:
     """Atomically consume a Discord context-menu draft and insert a locked ``ctx:`` inbound row."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         epoch = _parse_gateway_epoch(request, required=True)
         return await consume_discord_context_menu_draft(
@@ -2108,7 +2116,7 @@ async def internal_automation_runs_register_endpoint(
     request: Request,
 ) -> dict[str, Any]:
     """I-8 (1): Idempotently register automation run and resolve target entries."""
-    eff_uid = _resolve_internal_user_id(request, body.user_id)
+    eff_uid = await _resolve_internal_user_id(request, body.user_id)
     return await register_automation_run(
         execution_id=body.execution_id,
         user_id=eff_uid,
@@ -2127,7 +2135,7 @@ async def internal_automation_runs_finishing_endpoint(
     request: Request,
 ) -> Any:
     """I-8 read-only: list automation runs currently stuck in `finishing` for periodic gateway recovery."""
-    _resolve_optional_internal_user_id(request)
+    await _resolve_optional_internal_user_id(request)
     try:
         epoch = _parse_gateway_epoch(request, required=False)
         return await list_finishing_automation_runs(
@@ -2147,7 +2155,7 @@ async def internal_automation_runs_finish_endpoint(
     request: Request,
 ) -> Any:
     """I-8 (2): Claim or finalize automation run delivery settlement."""
-    _resolve_optional_internal_user_id(
+    await _resolve_optional_internal_user_id(
         request,
         getattr(body, "user_id", None),
     )

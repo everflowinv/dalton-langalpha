@@ -417,6 +417,15 @@ async def prepare_sandbox_object_download(
     if not await db.is_upload_retained_for_recovery(uid, ws):
         raise HTTPException(status_code=410, detail="Attachment has expired or was removed")
 
+    from src.dalton.services.member_removal_state import (
+        require_member_access_not_revoked,
+    )
+
+    ws_owner_id = str(row.get("workspace_owner_user_id") or "").strip()
+    upload_owner_id = str(row.get("user_id") or "").strip()
+    effective_owner_id = ws_owner_id or upload_owner_id
+    await require_member_access_not_revoked(effective_owner_id)
+
     # Read the first two chunks up front:
     # - Missing backing object fails before HTTP 200 headers.
     # - Single-chunk object is verified completely before HTTP 200 headers.
