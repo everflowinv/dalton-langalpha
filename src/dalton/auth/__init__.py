@@ -608,6 +608,12 @@ async def verify_dalton_token(token: str) -> AuthInfo:
             detail="Company system identity cannot authenticate externally",
         )
 
+    from src.dalton.services.member_removal_state import (
+        require_member_access_not_revoked,
+    )
+
+    await require_member_access_not_revoked(auth_info.user_id)
+
     if not email or not await is_team_member(email, user_id=auth_info.user_id):
         logger.warning(
             "Dalton Supabase auth rejected email not in team roster: email=%s",
@@ -672,11 +678,14 @@ async def authenticate_dalton_websocket(websocket: WebSocket) -> str:
 
     try:
         auth_info = await verify_dalton_token(token)
+        ws_state = getattr(websocket, "state", None)
+        if ws_state is not None:
+            ws_state.dalton_user_id = auth_info.user_id
         return auth_info.user_id
     except HTTPException as exc:
         reason = (
-            "Email is not on the Dalton allowlist"
-            if exc.status_code == 403
+            str(exc.detail)
+            if exc.status_code == 403 and exc.detail
             else "Invalid or expired token"
         )
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)

@@ -39,6 +39,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_external_access_db: keep the real Postgres external-access override loader & host DB pool",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_member_removal_ledger: keep the real dalton_member_removals DB query (no empty-ledger autouse stub)",
+    )
 
 
 async def _run_off_loop(
@@ -168,6 +172,35 @@ def _no_external_access_db_overrides_by_default(
         "open_db_pool",
         create_autospec(rh_app.ResearchHostRuntime.open_db_pool, return_value=None),
     )
+
+
+@pytest.fixture(autouse=True)
+def _empty_member_removal_ledger_by_default(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """Stub ``dalton_member_removals`` active-phase lookups to ``None`` for pool-less unit tests.
+
+    Production auth gates fail closed (HTTP 503) when the ledger cannot be queried.
+    Unit tests outside ``@pytest.mark.real_member_removal_ledger`` assume an empty
+    removal ledger so unrelated auth tests stay hermetic without a Postgres pool.
+    """
+    from src.dalton.services import member_removal_state as removal_state
+
+    removal_state.reset_member_removal_cache_for_test()
+    if not request.node.get_closest_marker("real_member_removal_ledger"):
+        from src.dalton.database import member_removals as member_removals_db
+
+        monkeypatch.setattr(
+            member_removals_db,
+            "get_active_removal_phase",
+            create_autospec(
+                member_removals_db.get_active_removal_phase,
+                return_value=None,
+            ),
+        )
+    yield
+    removal_state.reset_member_removal_cache_for_test()
 
 
 @pytest.fixture(autouse=True)

@@ -128,6 +128,11 @@ async def admit_caller(request: Request, user_id: str) -> None:
     client needs to learn that state resolve through ``*_any_state``
     instead. Once a request, however many resolvers it runs.
     """
+    # DALTON-HOOK(member-removal): block removed/sealed members before upstream teams_door_open early return
+    from src.dalton.services.member_removal_state import admit_member_not_removed
+
+    await admit_member_not_removed(user_id, request=request)
+
     from src.server.services.account import admit
     from src.server.services.membership import teams_door_open
 
@@ -172,6 +177,10 @@ async def get_user_id_any_state(
         if not user_id:
             raise HTTPException(status_code=401, detail="Missing X-User-Id")
         reject_company_system_auth(user_id)
+        # DALTON-HOOK(member-removal): block removed/sealed members on X-Service-Token + X-User-Id calls to AnyStateUserId routes
+        from src.dalton.services.member_removal_state import admit_member_not_removed
+
+        await admit_member_not_removed(user_id, request=request)
         note_caller(request, user_id, "service")
         return user_id
 
@@ -181,6 +190,10 @@ async def get_user_id_any_state(
         resolved = (await verify_dalton_bearer(credentials, missing_detail="Missing authentication")).user_id
         reject_company_system_auth(resolved)
         refuse_holder_credential(resolved)
+        # DALTON-HOOK(member-removal): avoid duplicate ledger lookup in downstream admit_caller for this request
+        from src.dalton.services.member_removal_state import note_member_removal_checked
+
+        note_member_removal_checked(request, resolved)
         note_caller(request, resolved, "session")
         return resolved
 
@@ -280,6 +293,11 @@ async def get_optional_user_id(
             user_id = await verify_dalton_optional_bearer(credentials)
             reject_company_system_auth(user_id)
             refuse_holder_credential(user_id)
+            if user_id:
+                # DALTON-HOOK(member-removal): avoid duplicate ledger lookup in downstream admit_caller for this request
+                from src.dalton.services.member_removal_state import note_member_removal_checked
+
+                note_member_removal_checked(request, user_id)
         elif HOST_MODE == "oss":
             # DALTON-HOOK(standalone-core): dispatch local/invalid Dalton auth modes before upstream OSS owner check
             # DALTON-HOOK(share-redaction): treat remote/proxied unkeyed OSS requests as anonymous on optional auth

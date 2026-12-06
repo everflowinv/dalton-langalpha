@@ -462,9 +462,21 @@ async def ws_market_data_proxy(
     connection_keys: set[str] = set()
     _msg_count = 0
     disconnected = asyncio.Event()
-    # DALTON-HOOK(standalone-core): close active local-auth WebSocket when session is revoked
-    from src.dalton.auth.dispatch import check_ws_local_session_or_close, start_ws_session_revocation_watch
-    _ws_session_watch = start_ws_session_revocation_watch(websocket, disconnected)
+    # DALTON-HOOK(standalone-core): close active WS when session or member access is revoked
+    # DALTON-HOOK(member-removal): verify once after registering watcher before processing messages, then reuse broadcast + periodic checks
+    from src.dalton.auth.dispatch import start_ws_session_revocation_watch
+    _ws_initial_checked = asyncio.Event()
+    _ws_session_watch = start_ws_session_revocation_watch(
+        websocket, disconnected, initial_checked=_ws_initial_checked
+    )
+    if _ws_session_watch is not None:
+        try:
+            await _ws_initial_checked.wait()
+        except BaseException:
+            # DALTON-HOOK(member-removal): cancelled before the main try/finally owns cleanup
+            _ws_session_watch.cancel()
+            safe_add(ws_connections_active, -1, _ws_labels)
+            raise
 
     async def on_message(raw_msg: str, bar: Optional[dict]) -> None:
         """Callback from MarketDataFeed — forward to frontend client."""
@@ -502,6 +514,10 @@ async def ws_market_data_proxy(
         # Race receive_text against disconnected event so we unblock immediately
         # if the on_message callback detects a send failure.
         while True:
+            # DALTON-HOOK(member-removal): exit before reading client frames if initial post-accept check revoked the socket
+            if disconnected.is_set():
+                _disconnect_reason = "session_revoked"
+                break
             receive_task = asyncio.ensure_future(websocket.receive_text())
             disconnect_task = asyncio.ensure_future(disconnected.wait())
             done, pending = await asyncio.wait(
@@ -522,11 +538,6 @@ async def ws_market_data_proxy(
                 break
             except Exception:
                 _disconnect_reason = "server_error"
-                break
-
-            # DALTON-HOOK(standalone-core): re-verify local session on each incoming WS message
-            if not await check_ws_local_session_or_close(websocket):
-                _disconnect_reason = "session_revoked"
                 break
 
             # Parse client subscribe/unsubscribe and route through handle

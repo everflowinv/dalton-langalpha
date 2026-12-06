@@ -695,6 +695,10 @@ ALLOWED_HOOKS=(
   # Lane 239 (Modeling v2 P1b): ship official gridcraft-cli Linux binaries via
   # toolset_runtime tar_binary unit (units.json, units.py, converge.py).
   "sandbox-gridcraft"
+  # Lane 245: member removal ledger access gates across upstream admission
+  # (admit_caller before teams_door_open early return, get_user_id_any_state
+  # service-token branch, and subsequent Step 1b/2/4 hooks).
+  "member-removal"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

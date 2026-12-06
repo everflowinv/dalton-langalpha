@@ -36,7 +36,18 @@ from src.dalton.company_identity import (
     is_company_system_user,
     reject_company_system_auth,
 )
-from src.dalton.settings import get_dalton_auth_mode, is_dalton_local_auth_enabled
+from src.dalton.services.member_removal_state import (
+    get_invalidation_epoch,
+    is_user_access_revoked,
+    note_member_removal_checked,
+    register_revocation_wake_event,
+    unregister_revocation_wake_event,
+)
+from src.dalton.settings import (
+    get_dalton_auth_mode,
+    is_dalton_local_auth_enabled,
+    is_dalton_supabase_auth_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -249,17 +260,19 @@ def is_cli_auth_required(*, host_mode: str) -> bool:
 
 
 class LocalSSESessionWatch:
-    """Session liveness verifier for long-lived SSE streams in ``local`` auth mode."""
+    """Session / removal-ledger liveness verifier for long-lived SSE streams."""
 
     def __init__(
         self,
         *,
         user_id: str,
-        session_id: str,
+        session_id: str | None = None,
         interval_seconds: float | None = None,
+        auth_mode: str = "local",
     ) -> None:
         self.user_id = user_id
-        self.session_id = session_id
+        self.session_id = session_id or ""
+        self.auth_mode = auth_mode
         raw_interval = (
             get_sse_session_recheck_seconds()
             if interval_seconds is None
@@ -267,24 +280,115 @@ class LocalSSESessionWatch:
         )
         self._interval = min(MAX_SESSION_RECHECK_SECONDS, raw_interval)
         self._last_checked = time.monotonic()
+        self._last_invalidation_epoch = get_invalidation_epoch(user_id)
 
     def seconds_until_next_check(self) -> float:
         elapsed = time.monotonic() - self._last_checked
         return min(self._interval, max(0.05, self._interval - elapsed))
 
-    async def ok(self, *, force: bool = False) -> bool:
-        """Return True while the local session remains active; False once revoked/expired."""
+    async def ok(
+        self,
+        *,
+        force: bool = False,
+        fail_closed_on_error: bool = False,
+    ) -> bool:
+        """Return True while the caller remains active; False when revoked/removed/expired.
+
+        - ``fail_closed_on_error=True`` (used for the initial pre-stream open check):
+          query errors return False so pre-stream cleanup (``on_initial_reject``) runs.
+        - ``fail_closed_on_error=False`` (default, for established connections):
+          transient query errors keep the connection alive; only confirmed revocation
+          or blocking ledger state closes the stream.
+        - Records ``check_epoch`` BEFORE running the query so an invalidation broadcast
+          that arrives while the query is in flight is never absorbed; instead the check
+          re-runs immediately against fresh state.
+        """
         now = time.monotonic()
-        if not force and (now - self._last_checked) < self._interval:
+        if (
+            not force
+            and get_invalidation_epoch(self.user_id) <= self._last_invalidation_epoch
+            and (now - self._last_checked) < self._interval
+        ):
             return True
-        try:
-            await verify_local_session_active(
-                user_id=self.user_id, session_id=self.session_id
-            )
+
+        while True:
+            check_epoch = get_invalidation_epoch(self.user_id)
+            if self.auth_mode == "supabase":
+                try:
+                    revoked = await is_user_access_revoked(
+                        self.user_id, bypass_cache=True
+                    )
+                except Exception as exc:
+                    if fail_closed_on_error:
+                        logger.warning(
+                            "Initial SSE member-removal check failed for user_id=%s (fail-closed): %s",
+                            self.user_id,
+                            type(exc).__name__,
+                        )
+                        return False
+                    logger.warning(
+                        "SSE member-removal recheck failed for user_id=%s; keeping stream open: %s",
+                        self.user_id,
+                        type(exc).__name__,
+                    )
+                    self._last_checked = time.monotonic()
+                    self._last_invalidation_epoch = max(
+                        self._last_invalidation_epoch, check_epoch
+                    )
+                    return True
+                if revoked:
+                    return False
+            else:
+                try:
+                    await verify_local_session_active(
+                        user_id=self.user_id, session_id=self.session_id
+                    )
+                except HTTPException as exc:
+                    if exc.status_code in (401, 403):
+                        return False
+                    if fail_closed_on_error:
+                        logger.warning(
+                            "Initial SSE local session check unavailable for user_id=%s (status=%s; fail-closed)",
+                            self.user_id,
+                            exc.status_code,
+                        )
+                        return False
+                    logger.warning(
+                        "SSE local session recheck unavailable for user_id=%s (status=%s); keeping stream open",
+                        self.user_id,
+                        exc.status_code,
+                    )
+                    self._last_checked = time.monotonic()
+                    self._last_invalidation_epoch = max(
+                        self._last_invalidation_epoch, check_epoch
+                    )
+                    return True
+                except Exception as exc:
+                    if fail_closed_on_error:
+                        logger.warning(
+                            "Initial SSE local session check failed for user_id=%s (fail-closed): %s",
+                            self.user_id,
+                            type(exc).__name__,
+                        )
+                        return False
+                    logger.warning(
+                        "SSE local session recheck failed for user_id=%s; keeping stream open: %s",
+                        self.user_id,
+                        type(exc).__name__,
+                    )
+                    self._last_checked = time.monotonic()
+                    self._last_invalidation_epoch = max(
+                        self._last_invalidation_epoch, check_epoch
+                    )
+                    return True
+
             self._last_checked = time.monotonic()
+            self._last_invalidation_epoch = max(
+                self._last_invalidation_epoch, check_epoch
+            )
+            if get_invalidation_epoch(self.user_id) > check_epoch:
+                continue
             return True
-        except HTTPException:
-            return False
 
 
 def create_local_sse_session_watch(
@@ -293,16 +397,28 @@ def create_local_sse_session_watch(
     *,
     interval_seconds: float | None = None,
 ) -> LocalSSESessionWatch | None:
-    """Create a session watch for an established SSE stream in ``local`` mode (None otherwise)."""
-    if not is_dalton_local_auth_enabled():
-        return None
-    sid = _read_local_session_from_request(request)
+    """Create a liveness watch for an established SSE stream in ``local`` or ``supabase`` mode."""
     uid = str(user_id or "").strip()
-    if not sid or not uid:
+    if not uid:
         return None
-    return LocalSSESessionWatch(
-        user_id=uid, session_id=sid, interval_seconds=interval_seconds
-    )
+    if is_dalton_local_auth_enabled():
+        sid = _read_local_session_from_request(request)
+        if not sid:
+            return None
+        return LocalSSESessionWatch(
+            user_id=uid,
+            session_id=sid,
+            interval_seconds=interval_seconds,
+            auth_mode="local",
+        )
+    if is_dalton_supabase_auth_enabled():
+        return LocalSSESessionWatch(
+            user_id=uid,
+            session_id=None,
+            interval_seconds=interval_seconds,
+            auth_mode="supabase",
+        )
+    return None
 
 
 def make_prestart_chat_cleanup(
@@ -374,37 +490,56 @@ def wrap_local_sse_stream(
         return stream
 
     async def _guarded() -> AsyncIterator[Any]:
-        if not await watch.ok(force=True):
-            if on_initial_reject is not None:
-                await on_initial_reject()
-            if timeout_frame is not None:
-                yield timeout_frame
-            return
-
         owner_task = asyncio.current_task()
         revoked = False
         awaiting_next = False
-
-        async def _monitor() -> None:
-            nonlocal revoked
-            try:
-                while True:
-                    await asyncio.sleep(watch.seconds_until_next_check())
-                    if not await watch.ok(force=True):
-                        revoked = True
-                        if (
-                            awaiting_next
-                            and owner_task is not None
-                            and not owner_task.done()
-                        ):
-                            owner_task.cancel()
-                        return
-            except asyncio.CancelledError:
-                return
-
-        monitor_task = asyncio.create_task(_monitor())
-        ait = stream.__aiter__()
+        monitor_task: asyncio.Task[None] | None = None
+        ait: AsyncIterator[Any] | None = None
+        wake_event = asyncio.Event()
+        # Register wake_event BEFORE the initial check so an invalidation broadcast
+        # arriving while the initial check is in flight is never missed.
+        register_revocation_wake_event(watch.user_id, wake_event)
         try:
+            while True:
+                initial_epoch = get_invalidation_epoch(watch.user_id)
+                wake_event.clear()
+                if not await watch.ok(force=True, fail_closed_on_error=True):
+                    if on_initial_reject is not None:
+                        await on_initial_reject()
+                    if timeout_frame is not None:
+                        yield timeout_frame
+                    return
+                if not wake_event.is_set() and get_invalidation_epoch(watch.user_id) <= initial_epoch:
+                    break
+
+            async def _monitor() -> None:
+                nonlocal revoked
+                try:
+                    while True:
+                        if not wake_event.is_set():
+                            try:
+                                await asyncio.wait_for(
+                                    wake_event.wait(),
+                                    timeout=watch.seconds_until_next_check(),
+                                )
+                            except asyncio.TimeoutError:
+                                pass
+                        if wake_event.is_set():
+                            wake_event.clear()
+                        if not await watch.ok(force=True):
+                            revoked = True
+                            if (
+                                awaiting_next
+                                and owner_task is not None
+                                and not owner_task.done()
+                            ):
+                                owner_task.cancel()
+                            return
+                except asyncio.CancelledError:
+                    return
+
+            monitor_task = asyncio.create_task(_monitor())
+            ait = stream.__aiter__()
             while True:
                 if revoked:
                     if timeout_frame is not None:
@@ -435,17 +570,20 @@ def wrap_local_sse_stream(
                 return
             raise
         finally:
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except BaseException:
-                pass
-            aclose = getattr(ait, "aclose", None)
-            if callable(aclose):
+            unregister_revocation_wake_event(watch.user_id, wake_event)
+            if monitor_task is not None:
+                monitor_task.cancel()
                 try:
-                    await aclose()
-                except Exception:
+                    await monitor_task
+                except BaseException:
                     pass
+            if ait is not None:
+                aclose = getattr(ait, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
     return _guarded()
 
@@ -847,6 +985,7 @@ async def dispatch_oss_user_id(
             raise HTTPException(status_code=401, detail="Missing authentication")
         claims = await _verify_local_token_and_session(credentials.credentials)
         _record_local_session_on_request(request, claims.session_id)
+        note_member_removal_checked(request, claims.user_id)
         _note_caller(request, claims.user_id, "session")
         return claims.user_id
     raise HTTPException(status_code=503, detail="Invalid DALTON_AUTH_MODE configuration")
@@ -885,6 +1024,7 @@ async def dispatch_oss_optional_user_id(
                 )
             return None
         claims = await _verify_local_token_and_session(credentials.credentials)
+        note_member_removal_checked(request, claims.user_id)
         return claims.user_id
     raise HTTPException(status_code=503, detail="Invalid DALTON_AUTH_MODE configuration")
 
@@ -987,6 +1127,7 @@ async def dispatch_oss_websocket(
         if ws_state is not None:
             ws_state.local_user_id = claims.user_id
             ws_state.local_session_id = claims.session_id
+            ws_state.dalton_user_id = claims.user_id
         return claims.user_id
     except Exception as exc:
         logger.warning("Local WS auth failed: %s", exc)
@@ -999,28 +1140,65 @@ async def dispatch_oss_websocket(
 
 
 async def check_ws_local_session_or_close(websocket: WebSocket) -> bool:
-    """Re-verify an active WebSocket's local session; close with 1008 if revoked/expired.
+    """Re-verify an active WebSocket's session or removal-ledger state; close with 1008 if confirmed revoked.
 
-    Returns True if the connection remains authorized (or if not in local auth mode),
-    False after closing the socket with code ``1008``.
+    Transient DB errors keep the established WebSocket open so a brief outage does not
+    drop active connections. Returns True if the connection remains open, False after
+    closing the socket with code ``1008``.
     """
-    if not is_dalton_local_auth_enabled():
-        return True
     ws_state = getattr(websocket, "state", None)
-    uid = getattr(ws_state, "local_user_id", None) if ws_state is not None else None
-    sid = getattr(ws_state, "local_session_id", None) if ws_state is not None else None
-    if not uid or not sid:
-        return True
-    try:
-        await verify_local_session_active(user_id=str(uid), session_id=str(sid))
-        return True
-    except HTTPException as exc:
-        reason = "Session revoked" if exc.status_code == 401 else "Auth unavailable"
+    if is_dalton_local_auth_enabled():
+        uid = getattr(ws_state, "local_user_id", None) if ws_state is not None else None
+        sid = getattr(ws_state, "local_session_id", None) if ws_state is not None else None
+        if not uid or not sid:
+            return True
         try:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
+            await verify_local_session_active(user_id=str(uid), session_id=str(sid))
+            return True
+        except HTTPException as exc:
+            if exc.status_code not in (401, 403):
+                logger.warning(
+                    "WS local session recheck unavailable for user_id=%s (status=%s); keeping socket open",
+                    uid,
+                    exc.status_code,
+                )
+                return True
+            reason = "Member access revoked" if exc.status_code == 403 else "Session revoked"
+            try:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
+            except Exception:
+                pass
+            return False
+
+    if is_dalton_supabase_auth_enabled():
+        uid = (
+            (getattr(ws_state, "dalton_user_id", None) or getattr(ws_state, "local_user_id", None))
+            if ws_state is not None
+            else None
+        )
+        if not uid:
+            return True
+        try:
+            revoked = await is_user_access_revoked(str(uid), bypass_cache=True)
+        except Exception as exc:
+            logger.warning(
+                "WS member-removal recheck failed for user_id=%s; keeping socket open: %s",
+                uid,
+                type(exc).__name__,
+            )
+            return True
+        if not revoked:
+            return True
+        try:
+            await websocket.close(
+                code=status.WS_1008_POLICY_VIOLATION,
+                reason="Member access revoked",
+            )
         except Exception:
             pass
         return False
+
+    return True
 
 
 def start_ws_session_revocation_watch(
@@ -1028,19 +1206,36 @@ def start_ws_session_revocation_watch(
     disconnected: asyncio.Event,
     *,
     interval_seconds: float | None = None,
+    initial_checked: asyncio.Event | None = None,
 ) -> asyncio.Task[None] | None:
-    """Start a lightweight background watcher that closes an active local-auth WS on session revocation.
+    """Start a lightweight background watcher that closes an active WS on revocation or member removal.
 
-    Rechecks ``dalton_local_sessions`` every ``DALTON_WS_SESSION_RECHECK_SECONDS`` (default 30s).
-    When the session is revoked or expired, closes the socket with code ``1008`` and sets
-    ``disconnected`` so the WS handler loop exits cleanly. No-op outside ``local`` mode.
+    Registers the revocation wake listener, performs one immediate verification before
+    entering the periodic ``DALTON_WS_SESSION_RECHECK_SECONDS`` (default 30s) loop, and
+    wakes immediately on Redis invalidation broadcasts. Works in both ``local`` and
+    ``supabase`` auth modes.
     """
-    if not is_dalton_local_auth_enabled():
-        return None
     ws_state = getattr(websocket, "state", None)
-    uid = getattr(ws_state, "local_user_id", None) if ws_state is not None else None
-    sid = getattr(ws_state, "local_session_id", None) if ws_state is not None else None
-    if not uid or not sid:
+    watch_uid: str | None = None
+    watch_label: str = ""
+    if is_dalton_local_auth_enabled():
+        uid = getattr(ws_state, "local_user_id", None) if ws_state is not None else None
+        sid = getattr(ws_state, "local_session_id", None) if ws_state is not None else None
+        if not uid or not sid:
+            return None
+        watch_uid = str(uid).strip()
+        watch_label = str(sid)[:8]
+    elif is_dalton_supabase_auth_enabled():
+        uid = (
+            (getattr(ws_state, "dalton_user_id", None) or getattr(ws_state, "local_user_id", None))
+            if ws_state is not None
+            else None
+        )
+        if not uid:
+            return None
+        watch_uid = str(uid).strip()
+        watch_label = watch_uid[:8]
+    else:
         return None
 
     poll_s = min(
@@ -1050,18 +1245,55 @@ def start_ws_session_revocation_watch(
         else max(0.05, float(interval_seconds)),
     )
 
-    async def _watch() -> None:
-        while not disconnected.is_set():
-            try:
-                await asyncio.wait_for(disconnected.wait(), timeout=poll_s)
-                return
-            except asyncio.TimeoutError:
-                pass
-            if not await check_ws_local_session_or_close(websocket):
-                disconnected.set()
-                return
+    wake_event = asyncio.Event()
+    register_revocation_wake_event(watch_uid, wake_event)
 
-    return asyncio.create_task(_watch(), name=f"dalton-ws-session-watch-{str(sid)[:8]}")
+    async def _watch() -> None:
+        try:
+            # Verify immediately after registering the wake listener (and re-check
+            # if a broadcast arrived mid-query) before entering periodic waiting.
+            while not disconnected.is_set():
+                check_epoch = get_invalidation_epoch(watch_uid)
+                wake_event.clear()
+                if not await check_ws_local_session_or_close(websocket):
+                    disconnected.set()
+                    return
+                if wake_event.is_set() or get_invalidation_epoch(watch_uid) > check_epoch:
+                    continue
+                if initial_checked is not None and not initial_checked.is_set():
+                    initial_checked.set()
+                disc_task = asyncio.create_task(disconnected.wait())
+                wake_task = asyncio.create_task(wake_event.wait())
+                try:
+                    _done, pending = await asyncio.wait(
+                        [disc_task, wake_task],
+                        timeout=poll_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    if not disc_task.done():
+                        disc_task.cancel()
+                    if not wake_task.done():
+                        wake_task.cancel()
+        finally:
+            if initial_checked is not None and not initial_checked.is_set():
+                initial_checked.set()
+            unregister_revocation_wake_event(watch_uid, wake_event)
+
+    task = asyncio.create_task(_watch(), name=f"dalton-ws-session-watch-{watch_label}")
+    task.add_done_callback(
+        lambda _t: (
+            initial_checked.set()
+            if initial_checked is not None and not initial_checked.is_set()
+            else None,
+            unregister_revocation_wake_event(watch_uid, wake_event),
+        )
+    )
+    return task
 
 
 def dispatch_oss_service_request(
