@@ -94,6 +94,7 @@ bash scripts/dalton/ops/dalton_data_backup.sh
 | `prod/backup.sh` | 每日全量 `pg_dump -Fc` 并调用 `prune_backups.py --apply` 按策略修剪旧备份 | `DALTON_REPO_ROOT`（脚本推导）、`DALTON_BACKUP_DIR`（`~/Backups/dalton`）、`DALTON_PRUNE_SCRIPT`（`${DALTON_BACKUP_DIR}/prune_backups.py`） |
 | `prod/watchdog.sh` | 每分钟探测 `127.0.0.1:8000/health`，连续失败 3 次重启后端容器，中断满 5 分钟及恢复时通过 Gateway `/internal/ops-alerts` 发送告警（网关不可用时改发 macOS 通知）。已加载渠道凭据的网关在后端不可用导致租约到期时，会先停止全部渠道适配器并保留仅承接 `/internal/ops-alerts` 的告警保活服务（用内存凭据外发告警），定期探测后端健康恢复后正常退出交由 launchd 重启恢复 | `DALTON_REPO_ROOT`、`DALTON_BACKUP_DIR`、`DALTON_OPS_STATE_DIR`（`~/.dalton-ops`）、`DALTON_CHANNEL_GATEWAY_ENV_FILE`（`~/.config/dalton/channel-gateway.env`） |
 | `prod/colima_launch.sh` | 等待外置盘 Colima 目录就绪后在前台启动 `colima start -f`，供 `launchd` 托管 | `DALTON_COLIMA_WAIT_DIR`（`/Volumes/EveSSD/Dalton/colima/_lima`） |
+| `prod/refresh_etf_features.py` | 离线补全美股 ETF 特点缓存（`config/etf_characteristics.json`）：每月 1–2 日在后端容器内运行一次（`docker exec <backend> .venv/bin/python scripts/dalton/ops/prod/refresh_etf_features.py`），生成的特点在 3 日 T76 月报里自动使用 | `--dry-run`、`--limit N`（默认 50） |
 
 `scripts/dalton/ops/prod/launchd/` 提供对应的三份 `LaunchAgent` 模板（安装到 `~/Library/LaunchAgents/` 时替换 `__REPO__`、`__HOME__`、`__LOG_DIR__` 占位符）：
 - `com.dalton.backend-watchdog.plist.template`：每 60 秒执行 `prod/watchdog.sh`。
