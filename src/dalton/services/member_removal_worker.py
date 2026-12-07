@@ -69,6 +69,10 @@ from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import user_integrations as user_integrations_db
 from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
 from src.dalton.database.user_integrations import RemoteRevokeStatus
+from src.dalton.services.member_purge import (
+    claim_next_member_purge,
+    run_member_purge_row,
+)
 from src.dalton.services.member_runtime_stop import (
     _STOP_ATTEMPTS,
     _STOP_RETRY_S,
@@ -197,7 +201,7 @@ class MemberRemovalWorker:
         *,
         worker_id: str | None = None,
         supported_modes: Sequence[str] = member_removals_db.SUPPORTED_STEP2B_MODES,
-        supported_phases: Sequence[str] = member_removals_db.SUPPORTED_STEP2B_PHASES,
+        supported_phases: Sequence[str] = member_removals_db.SUPPORTED_STEP2D_PHASES,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         stop_attempts: int = _STOP_ATTEMPTS,
@@ -318,13 +322,22 @@ class MemberRemovalWorker:
         return handled
 
     async def process_one(self) -> RowOutcome | None:
-        """Claim a single due row and advance its durable todos; returns ``None`` if idle."""
+        """Claim a single due row and advance its durable todos or 30-day purge; returns ``None`` if idle."""
         row = await member_removals_db.claim_next_member_removal(
             worker_id=self.worker_id,
             supported_modes=self.supported_modes,
             supported_phases=self.supported_phases,
             lease_seconds=self.lease_seconds,
         )
+        if (
+            row is None
+            and "trash_30d" in self.supported_modes
+            and "purging" in self.supported_phases
+        ):
+            row = await claim_next_member_purge(
+                worker_id=self.worker_id,
+                lease_seconds=self.lease_seconds,
+            )
         if row is None:
             return None
         return await self.process_claimed_row(row)
@@ -721,6 +734,15 @@ class MemberRemovalWorker:
             if mode not in self.supported_modes or phase not in self.supported_phases:
                 raise LeaseLostError(
                     f"claimed unsupported mode/phase ({mode!r}/{phase!r}) on removal_id={removal_id}"
+                )
+
+            if phase == "purging":
+                return await run_member_purge_row(
+                    current,
+                    lease_seconds=self.lease_seconds,
+                    stop_attempts=self._stop_attempts,
+                    stop_retry_s=self._stop_retry_s,
+                    stop_event=self._stop_event,
                 )
 
             # Fast local observation of third-party OAuth revocations (owned by run_integration_revoke_retry_loop).

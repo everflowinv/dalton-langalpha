@@ -216,12 +216,29 @@ class FakeMemberRemovalDB:
                     db.removal_query_count += 1
                     if db.fail_removal_queries:
                         raise RuntimeError("simulated db outage on dalton_member_removals")
-                    uid = str(p[0])
-                    blocking = set(member_removals_db.ACTIVE_BLOCKING_PHASES)
-                    for row in db.removals:
-                        if row["target_user_id"] == uid and row["phase"] in blocking:
-                            cur._rows = [copy.deepcopy(row)]
-                            break
+                    allowed = (
+                        set(member_removals_db.UUID_BLOCKING_PHASES)
+                        if "'purged'" in sql
+                        else set(member_removals_db.ACTIVE_BLOCKING_PHASES)
+                    )
+                    if "WHERE email_snapshot" in sql:
+                        norm_email = str(p[0]).strip().lower()
+                        for row in db.removals:
+                            if row["email_snapshot"] == norm_email and row["phase"] in allowed:
+                                cur._rows = [copy.deepcopy(row)]
+                                break
+                    elif "WHERE target_user_id" in sql:
+                        uid = str(p[0])
+                        for row in db.removals:
+                            if row["target_user_id"] == uid and row["phase"] in allowed:
+                                cur._rows = [copy.deepcopy(row)]
+                                break
+                    else:
+                        cur._rows = [
+                            copy.deepcopy(row)
+                            for row in db.removals
+                            if row["phase"] in allowed
+                        ]
                     return cur
 
                 if "INSERT INTO dalton_member_removals" in sql:
@@ -335,7 +352,11 @@ class FakeMemberRemovalDB:
                         if s is not None and s["user_id"] == str(p[1]):
                             c = db.credentials.get(s["user_id"])
                             if c is not None:
-                                blocking = member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+                                blocking = (
+                                    member_removals_db.UUID_BLOCKING_PHASE_SET
+                                    if "'purged'" in sql
+                                    else member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+                                )
                                 revoked = any(
                                     r["target_user_id"] == s["user_id"]
                                     and r["phase"] in blocking
@@ -736,7 +757,7 @@ async def test_non_blocking_ledger_phases_do_not_block_access(
     db = FakeMemberRemovalDB()
     _wire_fake_db(monkeypatch, db)
 
-    for idx, phase in enumerate(("restored", "completed", "purged")):
+    for idx, phase in enumerate(("restored", "completed")):
         uid = f"44444444-dddd-4444-8444-44444444440{idx}"
         await member_removals_db.insert_member_removal(
             target_user_id=uid,
@@ -748,6 +769,85 @@ async def test_non_blocking_ledger_phases_do_not_block_access(
             step="done",
         )
         assert await removal_state.is_user_access_revoked(uid) is False
+
+
+@pytest.mark.asyncio
+async def test_purged_uuid_stays_blocked_while_same_email_new_uuid_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+
+    db = FakeMemberRemovalDB()
+    _wire_fake_db(monkeypatch, db)
+
+    old_uid = "55555555-eeee-4555-8555-555555555501"
+    new_uid = "55555555-eeee-4555-8555-555555555502"
+    shared_email = "rejoined@example.com"
+
+    await member_removals_db.insert_member_removal(
+        target_user_id=old_uid,
+        actor_user_id=ADMIN_ID,
+        mode="trash_30d",
+        phase="purged",
+        previous_tier="internal",
+        email_snapshot=shared_email,
+        step="done",
+    )
+
+    # Old purged UUID stays permanently blocked across UUID gates (even for a stale JWT).
+    assert await member_removals_db.get_active_removal_phase(old_uid) == "purged"
+    assert await removal_state.is_user_access_revoked(old_uid) is True
+    with pytest.raises(HTTPException) as exc_old:
+        await removal_state.require_member_access_not_revoked(old_uid)
+    assert exc_old.value.status_code == 403
+
+    monkeypatch.setattr(
+        dalton_auth,
+        "_ensure_dalton_auth_ready",
+        create_autospec(dalton_auth._ensure_dalton_auth_ready, return_value=None),
+    )
+    monkeypatch.setattr(
+        jwt_bearer,
+        "_decode_token",
+        create_autospec(jwt_bearer._decode_token, return_value=AuthInfo(user_id=old_uid)),
+    )
+    monkeypatch.setattr(
+        members_db,
+        "list_local_role_member_emails",
+        create_autospec(members_db.list_local_role_member_emails, return_value={shared_email}),
+    )
+    monkeypatch.setattr(
+        members_db,
+        "list_roster_pending_emails",
+        create_autospec(members_db.list_roster_pending_emails, return_value=set()),
+    )
+    monkeypatch.setattr(
+        members_db,
+        "list_member_emails",
+        create_autospec(members_db.list_member_emails, return_value={shared_email}),
+    )
+    monkeypatch.setattr(
+        members_db,
+        "has_pending_role_by_uuid",
+        create_autospec(members_db.has_pending_role_by_uuid, return_value=False),
+    )
+    stale_token = _make_jwt(old_uid, shared_email)
+    with pytest.raises(HTTPException) as exc_jwt:
+        await dalton_auth.verify_dalton_token(stale_token)
+    assert exc_jwt.value.status_code == 403
+
+    # Email-level check does NOT block purged rows, so a new UUID with the same email
+    # can join the roster and pass /auth/sync & bootstrap identity checks normally.
+    assert await member_removals_db.get_active_removal_phase_by_email(shared_email) is None
+    blocked_uids, blocked_emails = await member_removals_db.list_active_removal_identities()
+    assert old_uid in blocked_uids
+    assert new_uid not in blocked_uids
+    assert shared_email not in blocked_emails
+    await removal_state.require_member_sync_not_revoked(
+        user_id=new_uid,
+        email=shared_email,
+    )
 
 
 # ---------------------------------------------------------------------------
