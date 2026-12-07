@@ -1789,19 +1789,73 @@ def _child_env(config: PrepareConfig, env_builder: NonarchiveEnvBuilder) -> dict
     )
 
 
-DEFAULT_SHADOW_SUBPROCESS_TIMEOUT_SECONDS = 150.0
+DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS = 120.0
+SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS = 15.0
+DEFAULT_SHADOW_SUBPROCESS_TIMEOUT_SECONDS = (
+    DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS
+)
 
 
-def _shadow_subprocess_timeout_seconds() -> float:
+def _read_config_shadow_scan_timeout_seconds(config: PrepareConfig | None) -> float | None:
+    """Read ``feishu_mail.shadow_scan_timeout_seconds`` from config.json."""
+    if config is None:
+        return None
+    candidates: list[Path] = []
+    data_root = _research_data_root_for_config(config)
+    if data_root is not None:
+        candidates.append(data_root / "config" / "config.json")
+    candidates.append(config.skill_dir / "config.json")
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        fcfg = doc.get("feishu_mail")
+        if not isinstance(fcfg, Mapping):
+            return None
+        cfg_raw = fcfg.get("shadow_scan_timeout_seconds")
+        if cfg_raw is not None and not isinstance(cfg_raw, bool):
+            try:
+                val = float(cfg_raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        return None
+    return None
+
+
+def _resolve_shadow_scan_timeout_seconds(config: PrepareConfig | None = None) -> float:
+    max_scan = MAX_TIMEOUT_SECONDS - SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS
     raw = str(os.environ.get("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS") or "").strip()
     if raw:
         try:
             val = float(raw)
             if val > 0:
-                return min(600.0, max(5.0, val + 15.0))
+                return min(max_scan, max(1.0, val))
         except ValueError:
             pass
-    return DEFAULT_SHADOW_SUBPROCESS_TIMEOUT_SECONDS
+    cfg_val = _read_config_shadow_scan_timeout_seconds(config)
+    if cfg_val is not None:
+        return min(max_scan, max(1.0, cfg_val))
+    return DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS
+
+
+def _shadow_subprocess_timeout_seconds(
+    config: PrepareConfig | None = None,
+    *,
+    scan_timeout_seconds: float | None = None,
+) -> float:
+    scan_s = (
+        float(scan_timeout_seconds)
+        if scan_timeout_seconds is not None
+        else _resolve_shadow_scan_timeout_seconds(config)
+    )
+    return min(MAX_TIMEOUT_SECONDS, max(5.0, scan_s + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS))
 
 
 def _digest_argv(
@@ -1814,6 +1868,8 @@ def _digest_argv(
     argv = [str(config.python_executable), str(script), "--json", "digest", "--period", period]
     if use_mail_proxy_stdin:
         argv.append("--mail-proxy-stdin")
+        if config.state_root:
+            argv.extend(["--inputs-state-root", str(config.state_root)])
     return argv
 
 
@@ -1825,6 +1881,7 @@ def _shadow_compare_argv(
     formal_digest_path: Path | None = None,
     formal_empty_shift: bool = False,
     formal_coverage: Mapping[str, Any] | None = None,
+    shadow_timeout_seconds: float | None = None,
 ) -> list[str]:
     script = (config.skill_dir / "scripts" / "market_digest_cli.py").resolve()
     argv = [
@@ -1844,6 +1901,10 @@ def _shadow_compare_argv(
         argv.append("--formal-empty-shift")
     if isinstance(formal_coverage, Mapping):
         argv.extend(["--formal-coverage-json", json.dumps(dict(formal_coverage), ensure_ascii=False)])
+    if config.state_root:
+        argv.extend(["--inputs-state-root", str(config.state_root)])
+    if shadow_timeout_seconds is not None:
+        argv.extend(["--shadow-timeout-seconds", str(float(shadow_timeout_seconds))])
     return argv
 
 
@@ -3222,9 +3283,13 @@ def _ensure_failed_shadow_report_on_disk(
     reason: str,
     execution_id: str,
     overwrite: bool = False,
+    shadow_coverage: Mapping[str, Any] | None = None,
+    pre_spawn_report_sha: str | None = None,
 ) -> tuple[bool, str | None]:
     """Fallback/retry writer ensuring a failed shadow report exists on disk.
 
+    Preserves real partial scan progress if provided via ``shadow_coverage`` or if this
+    child execution already wrote a fresh report on disk (distinct from ``pre_spawn_report_sha``).
     Returns ``(written_ok, write_error)``. Never raises so Gmail production is unaffected.
     """
     try:
@@ -3240,6 +3305,28 @@ def _ensure_failed_shadow_report_on_disk(
         )
         if not overwrite and expected.is_file():
             return True, None
+        eff_shadow_cov: Mapping[str, Any] | None = (
+            dict(shadow_coverage) if isinstance(shadow_coverage, Mapping) else None
+        )
+        if eff_shadow_cov is None and expected.is_file() and not expected.is_symlink():
+            try:
+                raw_bytes = expected.read_bytes()
+                cur_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if cur_sha != pre_spawn_report_sha:
+                    existing_doc = json.loads(raw_bytes.decode("utf-8"))
+                    if (
+                        isinstance(existing_doc, Mapping)
+                        and str(existing_doc.get("date") or "") == str(date_str)
+                        and str(existing_doc.get("period") or "") == str(period)
+                        and (
+                            not execution_id
+                            or str(existing_doc.get("execution_id") or "") == str(execution_id)
+                        )
+                        and isinstance(existing_doc.get("shadow_coverage"), Mapping)
+                    ):
+                        eff_shadow_cov = dict(existing_doc["shadow_coverage"])
+            except Exception:
+                pass
         script_dir = str((config.repo_root / "scripts" / "dalton" / "research_runtime" / "scripts").resolve())
         if script_dir not in sys.path:
             sys.path.insert(0, script_dir)
@@ -3250,6 +3337,7 @@ def _ensure_failed_shadow_report_on_disk(
             period=period,
             ingest_backend=ingest_backend,
             reason=reason,
+            shadow_coverage=eff_shadow_cov,
             execution_id=execution_id,
             shift_succeeded=True,
         )
@@ -3319,6 +3407,7 @@ def _record_shadow_shift_outcome(
     child_timed_out: bool,
     date_str: str | None = None,
     persist_attempt: bool = True,
+    pre_spawn_report_sha: str | None = None,
 ) -> dict[str, Any]:
     """Persist the shadow compare outcome & failure reason.
 
@@ -3430,6 +3519,12 @@ def _record_shadow_shift_outcome(
 
     if failed and (not report_written or force_overwrite):
         retry_reason = primary_reason or "shadow_failed"
+        child_shadow_cov = (
+            child_shadow.get("shadow_coverage")
+            if isinstance(child_shadow, Mapping)
+            and isinstance(child_shadow.get("shadow_coverage"), Mapping)
+            else None
+        )
         retry_ok, retry_err = _ensure_failed_shadow_report_on_disk(
             config,
             date_str=eff_date,
@@ -3438,6 +3533,8 @@ def _record_shadow_shift_outcome(
             reason=retry_reason,
             execution_id=exec_ident,
             overwrite=force_overwrite,
+            shadow_coverage=child_shadow_cov,
+            pre_spawn_report_sha=pre_spawn_report_sha,
         )
         if retry_ok:
             report_written = True
@@ -3577,6 +3674,9 @@ def _run_isolated_shadow_subprocess(
     child_timed_out = False
     proxy_revoked = False
     child_env = _child_env(config, env_builder)
+    pre_spawn_report_sha = _read_shadow_report_sha256(
+        config, date_str=date_str, period=period, execution_id=exec_ident
+    )
 
     try:
         if eff_shadow_failure is not None:
@@ -3620,6 +3720,7 @@ def _run_isolated_shadow_subprocess(
                 execution_id=exec_ident,
             )
 
+        scan_timeout_s = _resolve_shadow_scan_timeout_seconds(config)
         child = _invoke(
             config,
             runner,
@@ -3630,11 +3731,14 @@ def _run_isolated_shadow_subprocess(
                 formal_digest_path=formal_digest_path,
                 formal_empty_shift=formal_empty_shift,
                 formal_coverage=formal_coverage,
+                shadow_timeout_seconds=scan_timeout_s,
             ),
             child_env,
             lambda _pid: None,
             input_bytes=stdin_bytes,
-            timeout_seconds=_shadow_subprocess_timeout_seconds(),
+            timeout_seconds=_shadow_subprocess_timeout_seconds(
+                config, scan_timeout_seconds=scan_timeout_s
+            ),
         )
         child_timed_out = bool(child.timed_out)
         parsed_stdout = _parse_json_object(child.stdout)
@@ -3680,6 +3784,7 @@ def _run_isolated_shadow_subprocess(
         child_timed_out=child_timed_out,
         date_str=date_str,
         persist_attempt=persist_attempt,
+        pre_spawn_report_sha=pre_spawn_report_sha,
     )
 
 

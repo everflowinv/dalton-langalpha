@@ -1903,3 +1903,1365 @@ def test_b6_gmail_rollback_waits_for_live_feishu_pid_and_ignores_dead_pid(
             cfg, "AM", str(uuid.uuid4()), now=now_hkt, runner=_gmail_runner, env_builder=lambda *a, **k: {},
         )
     assert prep_res["ok"] is True and prep_res["usable"] is True
+
+
+# ===========================================================================
+# Lane 262: Shadow initial shift window & timeout progress preservation
+# ===========================================================================
+
+
+def test_shadow_initial_window_uses_shift_window_and_covers_formal_prod_emails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When no prior shadow cursor exists:
+    1. `_compute_shadow_initial_window_ms` prefers the actual start time (`started_unix`) of
+       the most recent prior successful shift from `attempts/{AM,PM}/*.json`, and falls back
+       to the fixed shift start (PM -> 08:00 HKT, AM -> prev day 18:00 HKT) when absent.
+    2. `_extract_shadow_compare_from_formal_digest` attaches `internal_date_ms`.
+    3. On the boundary page crossing `count_floor_ms`, a real sell-side domain email
+       (`analyst@gs.com`) older than `count_floor_ms` that does NOT match any formal item is
+       NOT counted as `feishu_only`, and once all formal items are matched scanning stops
+       without fetching page 2.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_win", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_win", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    empty_state = tmp_path / "empty_inputs_state"
+    empty_state.mkdir(parents=True, exist_ok=True)
+    now_pm_ms = int(datetime(2026, 12, 4, 18, 30, tzinfo=hkt).timestamp() * 1000)
+    expected_pm_start = int(datetime(2026, 12, 4, 8, 0, tzinfo=hkt).timestamp() * 1000)
+    assert (
+        cli._compute_shadow_initial_window_ms(
+            date_str="2026-12-04",
+            period="PM",
+            prod_items=[],
+            now_ms=now_pm_ms,
+            fmi=fmi,
+            inputs_state_root=empty_state,
+        )
+        == expected_pm_start
+    )
+
+    now_am_ms = int(datetime(2026, 12, 7, 8, 30, tzinfo=hkt).timestamp() * 1000)
+    expected_am_start = int(datetime(2026, 12, 6, 18, 0, tzinfo=hkt).timestamp() * 1000)
+    assert (
+        cli._compute_shadow_initial_window_ms(
+            date_str="2026-12-07",
+            period="AM",
+            prod_items=[],
+            now_ms=now_am_ms,
+            fmi=fmi,
+            inputs_state_root=empty_state,
+        )
+        == expected_am_start
+    )
+
+    # Prior successful shift attempt overrides fixed fallback with its actual `started_unix`
+    state_root = tmp_path / "inputs_state"
+    (state_root / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    (state_root / "attempts" / "AM").mkdir(parents=True, exist_ok=True)
+    fri_pm_started = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    mon_am_started = datetime(2026, 12, 7, 9, 0, tzinfo=hkt).timestamp()
+    (state_root / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "a" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": fri_pm_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+    # Current shift's own attempt must be excluded!
+    (state_root / "attempts" / "AM" / "2026-12-07.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "b" * 32,
+            "period": "AM",
+            "started_hkt_date": "2026-12-07",
+            "authoritative_date": "2026-12-07",
+            "started_unix": mon_am_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+    assert (
+        cli._compute_shadow_initial_window_ms(
+            date_str="2026-12-07",
+            period="AM",
+            prod_items=[],
+            now_ms=now_am_ms,
+            fmi=fmi,
+            inputs_state_root=state_root,
+        )
+        == int(fri_pm_started * 1000)
+    )
+
+    # Formal digest extraction attaches internal_date_ms from Gmail internalDate
+    sat_mail_ms = int(datetime(2026, 12, 5, 14, 0, tzinfo=hkt).timestamp() * 1000)
+    gmail_msg = {
+        "id": "g-ext-1",
+        "internalDate": str(sat_mail_ms),
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "analyst@gs.com"},
+                {"name": "Message-ID", "value": "<ext-1@gs.com>"},
+            ],
+            "body": {"data": base64.urlsafe_b64encode(b"NOTE_BODY").decode("ascii")},
+        },
+    }
+    fetcher = create_autospec(cli._fetch_gmail_message_full_readonly, return_value=gmail_msg)
+    extracted, _cov, err = cli._extract_shadow_compare_from_formal_digest(
+        {
+            "date": "2026-12-07",
+            "period": "AM",
+            "mail_fetch": _good_cov(1, 1),
+            "emails": [{"id": "g-ext-1", "source": "sales-notes", "body": "NOTE_BODY", "body_length": 9}],
+        },
+        data_root=tmp_path,
+        fetch_gmail_message_fn=fetcher,
+    )
+    assert err is None and extracted is not None
+    assert extracted[0]["internal_date_ms"] == sat_mail_ms
+
+    # End-to-end `_run_feishu_shadow_mailboxes` with REAL sell-side domain (`analyst@gs.com`)
+    # on the boundary page:
+    # - `fm-in` (22:00 HKT >= 21:00 HKT count_floor_ms) matches formal prod item.
+    # - `fm-prev-sales` (19:30 HKT < 21:00 HKT count_floor_ms) is a real sell-side gs.com email
+    #   already consumed by Friday PM -> MUST NOT be counted as `feishu_only`!
+    # - All formal items matched + floor reached -> MUST stop after page 1 and NOT fetch page 2.
+    in_win_ms = int(datetime(2026, 12, 4, 22, 0, tzinfo=hkt).timestamp() * 1000)
+    prev_shift_sales_ms = int(datetime(2026, 12, 4, 19, 30, tzinfo=hkt).timestamp() * 1000)
+    eml_sales_cur = (
+        b"From: analyst@gs.com\r\nSubject: Cur Note\r\nMessage-ID: <cur-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nCUR_BODY"
+    )
+    eml_sales_prev = (
+        b"From: analyst@gs.com\r\nSubject: Prior Shift Note\r\nMessage-ID: <prev-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nPREV_SHIFT_BODY"
+    )
+    listed_tokens: list[str | None] = []
+
+    def _list_pages(mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (mb, folder_id, page_size)
+        listed_tokens.append(page_token)
+        if page_token is None:
+            return {"items": ["fm-in", "fm-prev-sales"], "has_more": True, "page_token": "tok-page-2"}
+        raise AssertionError("Shadow scan must stop at count floor once all formal items are matched")
+
+    def _get_msg(mb: str, mid: str) -> dict[str, Any]:
+        _ = mb
+        if mid == "fm-in":
+            return {
+                "message_id": mid,
+                "internal_date": str(in_win_ms),
+                "raw": base64.urlsafe_b64encode(eml_sales_cur).decode("ascii"),
+            }
+        return {
+            "message_id": mid,
+            "internal_date": str(prev_shift_sales_ms),
+            "raw": base64.urlsafe_b64encode(eml_sales_prev).decode("ascii"),
+        }
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-l262-win"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = _get_msg
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"]},
+        },
+        date_str="2026-12-07",
+        period="AM",
+        prod_compare_items=[
+            {
+                "id": "g-cur-1",
+                "source_type": "sales-notes",
+                "rfc_message_id": "cur-1@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("CUR_BODY"),
+                "image_count": 0,
+                "internal_date_ms": in_win_ms,
+            }
+        ],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 1),
+        write_report=False,
+        execution_id="exec-l262-win",
+        inputs_state_root=state_root,
+    )
+    assert listed_tokens == [None]
+    assert summary["all_green"] is True
+    assert summary["matched_by_rfc"] == 1
+    assert summary["feishu_only_count"] == 0
+    assert summary["_report"]["shadow_coverage"]["pages"] == 1
+    assert summary["_report"]["shadow_coverage"]["listed"] == 2
+
+
+def test_shadow_timeout_report_preserves_real_progress_and_keeps_all_green_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When shadow scan hits `shadow_scan_timeout` mid-scan:
+    - Timeout report records actual `pages`, `listed`, `failed_reads`, and per-mailbox counts
+      rather than hardcoded `0 / 0 / 1`.
+    - `all_green` remains `False`, `shadow_failed` is `True`, `shadow_scan_complete` is `False`,
+      and `shadow_error` is `"shadow_scan_timeout"`.
+    """
+    import base64
+    from datetime import timezone as _tz
+    import time as _time
+
+    fmi = _load_module("test_fmi_l262_to", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_to", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    hkt = _tz(timedelta(hours=8))
+    msg_ts = int(datetime(2026, 12, 4, 15, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_ok = (
+        b"From: analyst@gs.com\r\nSubject: OK\r\nMessage-ID: <ok-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nOK_BODY"
+    )
+
+    # Case 1: 0 failed_reads, user mailbox finishes 1 page (2 msgs), public mailbox times out
+    # on page 1 after listing its 1st message -> total pages=2, listed=3, failed_reads=0.
+    proxy_zero = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_zero.execution_id = "exec-l262-to-0"
+    proxy_zero._deadline_monotonic = None
+
+    def _list_zero(mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size, page_token)
+        if mb == "user":
+            return {"items": ["u1", "u2"], "has_more": False, "page_token": ""}
+        return {"items": ["p1", "p2"], "has_more": True, "page_token": "pub-p2"}
+
+    def _get_zero(mb: str, mid: str) -> dict[str, Any]:
+        if mb == "public" and mid == "p1":
+            _time.sleep(0.06)
+        return {
+            "message_id": mid,
+            "internal_date": str(msg_ts),
+            "raw": base64.urlsafe_b64encode(eml_ok).decode("ascii"),
+        }
+
+    proxy_zero.list_messages.side_effect = _list_zero
+    proxy_zero.get_message.side_effect = _get_zero
+    cfg_to = {
+        "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+        "feishu_mail": {
+            "user_folders": ["INBOX"],
+            "public_folders": ["INBOX"],
+            "shadow_scan_timeout_seconds": 0.04,
+        },
+    }
+    sum_zero, rep_zero = cli._run_shadow_branch_safely(
+        fmi=fmi,
+        proxy=proxy_zero,
+        shadow_source="dual_feishu",
+        ingest_backend="shadow_compare",
+        is_gmail_prod_shadow=True,
+        shadow_failure_reason=None,
+        config=cfg_to,
+        date_str="2026-12-04",
+        period="PM",
+        prod_compare_items=[],
+        prod_coverage=_good_cov(1, 0),
+        execution_id="exec-l262-to-0",
+    )
+    assert sum_zero["ok"] is False
+    assert sum_zero["all_green"] is False
+    assert sum_zero["shadow_error"] == "shadow_scan_timeout"
+    assert sum_zero["failed_reads"] == 0
+    assert rep_zero["all_green"] is False
+    assert rep_zero["shadow_failed"] is True
+    assert rep_zero["shadow_scan_complete"] is False
+    assert rep_zero["shadow_error"] == "shadow_scan_timeout"
+    assert "shadow_scan_timeout" in rep_zero["all_green_reasons"]
+    assert rep_zero["failed_reads"] == 0
+    assert rep_zero["shadow_coverage"]["pages"] == 2
+    assert rep_zero["shadow_coverage"]["listed"] == 3
+    assert rep_zero["shadow_coverage"]["failed_reads"] == 0
+    assert rep_zero["shadow_coverage"]["more_unfetched"] is True
+    assert rep_zero["shadow_coverage"]["mailboxes"]["user"] == {
+        "pages": 1,
+        "listed": 2,
+        "more_unfetched": False,
+    }
+    assert rep_zero["shadow_coverage"]["mailboxes"]["public"] == {
+        "pages": 1,
+        "listed": 1,
+        "more_unfetched": True,
+    }
+
+    # Case 2: 2 RetryableMessageErrors before timeout on page 2 -> pages=2, listed=3, failed_reads=2.
+    proxy_errs = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_errs.execution_id = "exec-l262-to-2"
+    proxy_errs._deadline_monotonic = None
+
+    def _list_errs(mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (mb, folder_id, page_size)
+        if page_token is None:
+            return {"items": ["e1", "e2"], "has_more": True, "page_token": "p2"}
+        return {"items": ["e3"], "has_more": False, "page_token": ""}
+
+    def _get_errs(mb: str, mid: str) -> dict[str, Any]:
+        _ = mb
+        if mid in ("e1", "e2"):
+            return {"message_id": mid, "internal_date": "", "raw": ""}  # -> RetryableMessageError
+        _time.sleep(0.06)
+        return {
+            "message_id": mid,
+            "internal_date": str(msg_ts),
+            "raw": base64.urlsafe_b64encode(eml_ok).decode("ascii"),
+        }
+
+    proxy_errs.list_messages.side_effect = _list_errs
+    proxy_errs.get_message.side_effect = _get_errs
+    sum_errs, rep_errs = cli._run_shadow_branch_safely(
+        fmi=fmi,
+        proxy=proxy_errs,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        is_gmail_prod_shadow=True,
+        shadow_failure_reason=None,
+        config=cfg_to,
+        date_str="2026-12-04",
+        period="PM",
+        prod_compare_items=[],
+        prod_coverage=_good_cov(1, 0),
+        execution_id="exec-l262-to-2",
+    )
+    assert sum_errs["all_green"] is False
+    assert sum_errs["failed_reads"] == 2
+    assert rep_errs["all_green"] is False
+    assert rep_errs["shadow_error"] == "shadow_scan_timeout"
+    assert rep_errs["failed_reads"] == 2
+    assert rep_errs["shadow_coverage"]["pages"] == 2
+    assert rep_errs["shadow_coverage"]["listed"] == 3
+    assert rep_errs["shadow_coverage"]["failed_reads"] == 2
+    assert rep_errs["shadow_coverage"]["more_unfetched"] is True
+
+
+def test_shadow_r2_monday_empty_shift_catches_saturday_feishu_only_sales_mail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monday AM empty shift (`prod_compare_items=[]`) uses Friday PM's actual `started_unix`
+    as `count_floor_ms`, so a Saturday Feishu-only sell-side email (`analyst@gs.com`) is
+    captured in `feishu_only_messages` and fails `all_green` instead of false-green.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r2_mon", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r2_mon", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    state_root = tmp_path / "inputs_mon"
+    (state_root / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    fri_pm_started = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    (state_root / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "1" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": fri_pm_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+
+    sat_ms = int(datetime(2026, 12, 5, 14, 0, tzinfo=hkt).timestamp() * 1000)
+    fri_before_ms = int(datetime(2026, 12, 4, 19, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_sat = (
+        b"From: analyst@gs.com\r\nSubject: Sat Note\r\nMessage-ID: <sat-only@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nSAT_BODY"
+    )
+    eml_fri = (
+        b"From: analyst@gs.com\r\nSubject: Fri Consumed\r\nMessage-ID: <fri-old@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nFRI_BODY"
+    )
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r2-mon-empty"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.return_value = {"items": ["fm-sat", "fm-fri"], "has_more": False, "page_token": ""}
+
+    def _get_msg(_mb: str, mid: str) -> dict[str, Any]:
+        if mid == "fm-sat":
+            return {
+                "message_id": mid,
+                "internal_date": str(sat_ms),
+                "raw": base64.urlsafe_b64encode(eml_sat).decode("ascii"),
+            }
+        return {
+            "message_id": mid,
+            "internal_date": str(fri_before_ms),
+            "raw": base64.urlsafe_b64encode(eml_fri).decode("ascii"),
+        }
+
+    proxy.get_message.side_effect = _get_msg
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"]},
+        },
+        date_str="2026-12-07",
+        period="AM",
+        prod_compare_items=[],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 0),
+        write_report=False,
+        execution_id="exec-r2-mon-empty",
+        inputs_state_root=state_root,
+    )
+    assert summary["all_green"] is False
+    assert summary["ok"] is False
+    assert summary["feishu_only_count"] == 1
+    assert "feishu_only_messages" in summary["all_green_reasons"]
+    # Only the Saturday email (>= Friday 21:00 HKT) is counted; Friday 19:00 HKT is excluded!
+    feishu_only_ids = [m["feishu_message_id"] for m in summary["_report"]["feishu_only_messages"]]
+    assert feishu_only_ids == ["fm-sat"]
+
+
+def test_shadow_r2_feishu_5h_earlier_matches_past_floor_and_excludes_prior_shift_sales_mail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Feishu received a formal email 5 hours earlier than Gmail (older than `count_floor_ms`):
+    - Scanning continues past `count_floor_ms` into page 2 while formal items remain unmatched.
+    - Real sell-side emails (`analyst@gs.com`) older than `count_floor_ms` that were already
+      processed by the previous shift are NOT counted as `feishu_only`.
+    - Once the 5h-earlier email matches, scanning stops immediately without fetching page 3.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r2_5h", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r2_5h", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    state_root = tmp_path / "inputs_5h"
+    (state_root / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    prev_pm_started = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    (state_root / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "2" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": prev_pm_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+
+    gmail_ts_ms = int(datetime(2026, 12, 4, 22, 0, tzinfo=hkt).timestamp() * 1000)
+    feishu_early_ms = gmail_ts_ms - 5 * 3600 * 1000  # 17:00 HKT (< 21:00 HKT count_floor_ms)
+    prior_consumed_ms = int(datetime(2026, 12, 4, 19, 30, tzinfo=hkt).timestamp() * 1000)
+    eml_prior = (
+        b"From: analyst@gs.com\r\nSubject: Prior Consumed\r\nMessage-ID: <prior-shift@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nPRIOR_CONSUMED"
+    )
+    eml_early = (
+        b"From: analyst@gs.com\r\nSubject: Early Feishu\r\nMessage-ID: <early-5h@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nEARLY_5H_BODY"
+    )
+    seen_tokens: list[str | None] = []
+
+    def _list_pages(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size)
+        seen_tokens.append(page_token)
+        if page_token is None:
+            return {"items": ["fm-prior-p1"], "has_more": True, "page_token": "tok-p2"}
+        if page_token == "tok-p2":
+            return {"items": ["fm-early-p2"], "has_more": True, "page_token": "tok-p3"}
+        raise AssertionError("Must stop after all formal emails are matched without fetching page 3")
+
+    def _get_msg(_mb: str, mid: str) -> dict[str, Any]:
+        if mid == "fm-prior-p1":
+            return {
+                "message_id": mid,
+                "internal_date": str(prior_consumed_ms),
+                "raw": base64.urlsafe_b64encode(eml_prior).decode("ascii"),
+            }
+        return {
+            "message_id": mid,
+            "internal_date": str(feishu_early_ms),
+            "raw": base64.urlsafe_b64encode(eml_early).decode("ascii"),
+        }
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r2-5h"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = _get_msg
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"]},
+        },
+        date_str="2026-12-05",
+        period="AM",
+        prod_compare_items=[
+            {
+                "id": "g-early-5h",
+                "source_type": "sales-notes",
+                "rfc_message_id": "early-5h@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("EARLY_5H_BODY"),
+                "image_count": 0,
+                "internal_date_ms": gmail_ts_ms,
+            }
+        ],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 1),
+        write_report=False,
+        execution_id="exec-r2-5h",
+        inputs_state_root=state_root,
+    )
+    assert seen_tokens == [None, "tok-p2"]
+    assert summary["all_green"] is True
+    assert summary["matched_by_rfc"] == 1
+    assert summary["feishu_only_count"] == 0
+    assert summary["prod_only_count"] == 0
+    assert summary["shadow_scan_complete"] is True
+
+
+def test_shadow_r2_budget_exhausted_with_unmatched_prod_marks_coverage_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When page budget runs out while formal emails remain unmatched past `count_floor_ms`,
+    coverage MUST be marked incomplete (`more_unfetched=True`, `shadow_scan_complete=False`,
+    `all_green=False` with `shadow_coverage_incomplete`).
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r2_bud", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r2_bud", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    old_ms = int(datetime(2026, 12, 4, 5, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_prior = (
+        b"From: analyst@gs.com\r\nSubject: Old Sales\r\nMessage-ID: <old-sales@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nOLD_SALES"
+    )
+
+    def _list_pages(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size)
+        if page_token is None:
+            return {"items": ["fm-p1"], "has_more": True, "page_token": "tok-p2"}
+        if page_token == "tok-p2":
+            return {"items": ["fm-p2"], "has_more": True, "page_token": "tok-p3"}
+        return {"items": ["fm-p3"], "has_more": False, "page_token": ""}
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r2-budget"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = lambda _mb, mid: {
+        "message_id": mid,
+        "internal_date": str(old_ms),
+        "raw": base64.urlsafe_b64encode(eml_prior).decode("ascii"),
+    }
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {
+                "user_folders": ["INBOX"],
+                "max_top_pages": 1,
+                "max_backfill_pages": 1,
+            },
+        },
+        date_str="2026-12-04",
+        period="PM",
+        prod_compare_items=[
+            {
+                "id": "g-unmatched",
+                "source_type": "sales-notes",
+                "rfc_message_id": "never-found@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("NEVER_FOUND"),
+                "image_count": 0,
+            }
+        ],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 1),
+        write_report=False,
+        execution_id="exec-r2-budget",
+    )
+    assert summary["all_green"] is False
+    assert summary["shadow_scan_complete"] is False
+    assert summary["more_unfetched"] is True
+    assert "shadow_coverage_incomplete" in summary["all_green_reasons"]
+    assert summary["feishu_only_count"] == 0
+    assert summary["_report"]["shadow_coverage"]["pages"] == 2
+    assert summary["_report"]["shadow_coverage"]["more_unfetched"] is True
+
+
+def test_shadow_r2_sqlite_ledger_cold_start_timeout_does_not_persist_cursor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a cold-start SQLite shadow ledger (`FeishuLedger`), timing out during Case A MUST NOT
+    pre-write a cursor row, so the next shift does not mistake an aborted cold start for
+    restorable progress.
+    """
+    import time as _time
+
+    fmi = _load_module("test_fmi_l262_r2_sql", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    ledger = fmi.FeishuLedger(tmp_path / "feishu_shadow_ledger.sqlite")
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.list_messages.return_value = {"items": ["m1", "m2"], "has_more": True, "page_token": "p2"}
+
+    def _slow_mid(_mid: str) -> int | None:
+        _time.sleep(0.05)
+        return int(datetime(2026, 12, 4, 10, 0, tzinfo=UTC).timestamp() * 1000)
+
+    with pytest.raises(fmi.ShadowScanTimeoutError) as exc_info:
+        fmi.scan_mailbox_folder(
+            proxy=proxy,
+            ledger=ledger,
+            mailbox_key="public",
+            folder_id="INBOX",
+            initial_watermark_ms=int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp() * 1000),
+            initial_floor_ms=int(datetime(2026, 12, 4, 8, 0, tzinfo=UTC).timestamp() * 1000),
+            on_message_id=_slow_mid,
+            deadline_monotonic=_time.monotonic() + 0.02,
+        )
+    assert exc_info.value.progress is not None
+    assert exc_info.value.progress["pages"] == 1
+    assert exc_info.value.progress["listed"] == 1
+    # No premature cursor persisted on SQLite cold-start timeout!
+    assert ledger.get_cursor("public", "INBOX") is None
+
+
+def test_shadow_r2_epoch_check_timeout_and_host_timeout_alignment_and_fallback_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify remaining timeout paths preserve real progress and host timeout aligns with config.json:
+    1. `_finalize_shadow_compare_after_gmail`: when scan succeeded (pages=1, listed=1) and
+       `proxy.check_epoch()` raises `ShadowScanTimeoutError`, the written report keeps real
+       `pages=1, listed=1, failed_reads=0` while marking `all_green=False`.
+    2. `_shadow_subprocess_timeout_seconds(config)`: reads `feishu_mail.shadow_scan_timeout_seconds`
+       from `config.json` and returns `val + 15.0` (e.g. 480 -> 495.0).
+    3. Host `_ensure_failed_shadow_report_on_disk` preserves partial progress from a report
+       written by THIS child run before the host subprocess timeout fired.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r2_ep", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r2_ep", CLI_SCRIPT)
+    mdi = _load_module("test_mdi_l262_r2_ep", SCRIPTS_DIR / "market_digest_inputs.py")
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.delenv("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    # 1. Final check_epoch() timeout preserves scanned pages=1, listed=1, failed_reads=0
+    msg_ts = int(datetime(2026, 12, 4, 15, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_ok = (
+        b"From: analyst@gs.com\r\nSubject: OK\r\nMessage-ID: <ep-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nEP_BODY"
+    )
+    proxy_ep = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_ep.execution_id = "exec-r2-epoch-to"
+    proxy_ep._deadline_monotonic = None
+    proxy_ep.list_messages.return_value = {"items": ["fm-ep-1"], "has_more": False, "page_token": ""}
+    proxy_ep.get_message.return_value = {
+        "message_id": "fm-ep-1",
+        "internal_date": str(msg_ts),
+        "raw": base64.urlsafe_b64encode(eml_ok).decode("ascii"),
+    }
+    proxy_ep.check_epoch.side_effect = fmi.ShadowScanTimeoutError("shadow_scan_timeout")
+
+    summary_ep = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=proxy_ep,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config={"email_sources": {"domains": ["gs.com"], "priority_senders": []}, "feishu_mail": {"user_folders": ["INBOX"]}},
+        date_str="2026-12-04",
+        period="PM",
+        prod_compare_items=[
+            {
+                "id": "g-ep-1",
+                "source_type": "sales-notes",
+                "rfc_message_id": "ep-1@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("EP_BODY"),
+                "image_count": 0,
+                "internal_date_ms": msg_ts,
+            }
+        ],
+        prod_coverage=_good_cov(1, 1),
+        execution_id="exec-r2-epoch-to",
+    )
+    assert summary_ep["ok"] is False
+    assert summary_ep["all_green"] is False
+    assert summary_ep["shadow_error"] == "shadow_scan_timeout"
+    rep_ep_path = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / "shadow_2026-12-04_PM_exec-r2-epoch-to.json"
+    rep_ep = json.loads(rep_ep_path.read_text(encoding="utf-8"))
+    assert rep_ep["all_green"] is False
+    assert rep_ep["shadow_error"] == "shadow_scan_timeout"
+    assert rep_ep["shadow_coverage"]["pages"] == 1
+    assert rep_ep["shadow_coverage"]["listed"] == 1
+    assert rep_ep["shadow_coverage"]["failed_reads"] == 0
+
+    # 2. Host subprocess timeout aligns with config.json feishu_mail.shadow_scan_timeout_seconds + 15s
+    prep_cfg = _make_prepare_config(mdi, tmp_path / "host_cfg")
+    cfg_json = tmp_path / "config" / "config.json"
+    cfg_json.parent.mkdir(parents=True, exist_ok=True)
+    cfg_json.write_text(json.dumps({"feishu_mail": {"shadow_scan_timeout_seconds": 480}}), encoding="utf-8")
+    assert mdi._shadow_subprocess_timeout_seconds(prep_cfg) == 495.0
+
+    # 3. Host fallback report preserves partial progress written by THIS child run on timeout
+    exec_fb = "exec-r2-host-fb"
+    child_partial = fmi.build_failed_shadow_compare_report(
+        date_str="2026-12-04",
+        period="PM",
+        ingest_backend="shadow_compare",
+        reason="shadow_scan_timeout",
+        shadow_coverage={"pages": 6, "listed": 115, "more_unfetched": True, "failed_reads": 0, "mailboxes": {"user": {"pages": 6, "listed": 115, "more_unfetched": True}}},
+        execution_id=exec_fb,
+        shift_succeeded=True,
+    )
+    fmi.write_shadow_compare_report(tmp_path, child_partial, shift_succeeded=True)
+    ok_fb, err_fb = mdi._ensure_failed_shadow_report_on_disk(
+        prep_cfg,
+        date_str="2026-12-04",
+        period="PM",
+        ingest_backend="shadow_compare",
+        reason="shadow_scan_timeout",
+        execution_id=exec_fb,
+        overwrite=True,
+        pre_spawn_report_sha=None,  # no report existed before spawn -> fresh child write
+    )
+    assert ok_fb is True and err_fb is None
+    fb_path = fmi.mail_ingest_state_dir(tmp_path) / "shadow_reports" / f"shadow_2026-12-04_PM_{exec_fb}.json"
+    fb_doc = json.loads(fb_path.read_text(encoding="utf-8"))
+    assert fb_doc["all_green"] is False
+    assert fb_doc["shadow_error"] == "shadow_scan_timeout"
+    assert fb_doc["shadow_coverage"]["pages"] == 6
+    assert fb_doc["shadow_coverage"]["listed"] == 115
+    assert fb_doc["shadow_coverage"]["failed_reads"] == 0
+
+
+def test_shadow_r3_same_call_backfill_clears_more_unfetched_and_stops_mid_page_once_matched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 1: Top scan budget is 1 page and the matching formal email sits on page 2
+    (deep backfill in the SAME call), followed by another older item on page 2 and page 3:
+    - Backfill matches the formal email, stops mid-page without fetching the remaining older
+      message on page 2 (or page 3), clears `more_unfetched` back to `False`, and passes `all_green`.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r3_bf", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r3_bf", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    state_root = tmp_path / "inputs_r3_bf"
+    (state_root / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    prev_pm_started = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    (state_root / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "3" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": prev_pm_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+
+    prior_ms = int(datetime(2026, 12, 4, 19, 30, tzinfo=hkt).timestamp() * 1000)
+    early_match_ms = int(datetime(2026, 12, 4, 17, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_prior = (
+        b"From: analyst@gs.com\r\nSubject: Prior\r\nMessage-ID: <prior-r3@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nPRIOR_R3"
+    )
+    eml_match = (
+        b"From: analyst@gs.com\r\nSubject: Match\r\nMessage-ID: <match-p2@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nMATCH_P2_BODY"
+    )
+    fetched_ids: list[str] = []
+
+    def _list_pages(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size)
+        if page_token is None:
+            return {"items": ["fm-p1-prior"], "has_more": True, "page_token": "tok-p2"}
+        if page_token == "tok-p2":
+            return {"items": ["fm-p2-match", "fm-p2-tail-unfetched"], "has_more": True, "page_token": "tok-p3"}
+        raise AssertionError("Must not fetch page 3 after matching in backfill page 2")
+
+    def _get_msg(_mb: str, mid: str) -> dict[str, Any]:
+        fetched_ids.append(mid)
+        if mid == "fm-p1-prior":
+            return {
+                "message_id": mid,
+                "internal_date": str(prior_ms),
+                "raw": base64.urlsafe_b64encode(eml_prior).decode("ascii"),
+            }
+        if mid == "fm-p2-match":
+            return {
+                "message_id": mid,
+                "internal_date": str(early_match_ms),
+                "raw": base64.urlsafe_b64encode(eml_match).decode("ascii"),
+            }
+        raise AssertionError(f"Must stop mid-page in backfill once matched; unexpectedly fetched {mid}")
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r3-bf"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = _get_msg
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"], "max_top_pages": 1, "max_backfill_pages": 2},
+        },
+        date_str="2026-12-05",
+        period="AM",
+        prod_compare_items=[
+            {
+                "id": "g-p2-match",
+                "source_type": "sales-notes",
+                "rfc_message_id": "match-p2@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("MATCH_P2_BODY"),
+                "image_count": 0,
+            }
+        ],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 1),
+        write_report=False,
+        execution_id="exec-r3-bf",
+        inputs_state_root=state_root,
+    )
+    assert fetched_ids == ["fm-p1-prior", "fm-p2-match"]
+    assert summary["more_unfetched"] is False
+    assert summary["shadow_scan_complete"] is True
+    assert summary["all_green"] is True
+    assert summary["matched_by_rfc"] == 1
+    assert summary["feishu_only_count"] == 0
+
+
+def test_shadow_r4_stateless_shadow_ignores_stale_cursors_and_backfill_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 1: Shadow scans (both in-memory and SQLite shadow ledgers) NEVER read or write
+    top/backfill cursors and ALWAYS cold-start from page 1 down to `count_floor_ms`:
+    - Even if a prior shadow report carries a stale watermark + `backfill_page_token`, or the
+      SQLite shadow ledger has a stale cursor row with a `backfill_page_token`, shadow scan
+      ignores it, scans page 1 -> page 2 down to `count_floor_ms`, catches Saturday 02:00 HKT
+      Feishu-only mail, fails `all_green`, and does NOT mutate or write any cursor.
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r4_cur", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r4_cur", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    state_root = tmp_path / "inputs_r4_cur"
+    (state_root / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    fri_pm_started = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    (state_root / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "4" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": fri_pm_started,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+
+    # Seed a prior green report with a stale cursor + backfill_page_token that would skip page 1/2
+    mon_wm_ms = int(datetime(2026, 12, 7, 8, 30, tzinfo=hkt).timestamp() * 1000)
+    prior_rep = fmi.build_shadow_compare_report(
+        shadow_items=[],
+        prod_items=[],
+        date_str="2026-12-07",
+        period="AM",
+        ingest_backend="shadow_compare_user_only",
+        shadow_coverage=_good_cov(1, 0),
+        prod_coverage=_good_cov(1, 0),
+        shift_succeeded=True,
+        execution_id="exec-r4-prior-ok",
+    )
+    prior_rep["shadow_scan_state"] = {
+        "cursors": {
+            "user:INBOX": {
+                "mailbox_key": "user",
+                "folder_id": "INBOX",
+                "watermark_internal_date_ms": mon_wm_ms,
+                "top_resume_page_token": None,
+                "top_target_floor_ms": None,
+                "backfill_page_token": "stale-skip-tok",
+                "backfill_target_floor_ms": mon_wm_ms,
+                "candidate_new_watermark_ms": mon_wm_ms,
+                "updated_at": fmi.utc_now_iso(),
+            }
+        },
+        "committed_ids": {},
+    }
+    fmi.write_shadow_compare_report(tmp_path, prior_rep, shift_succeeded=True)
+
+    sat_07_ms = int(datetime(2026, 12, 5, 7, 0, tzinfo=hkt).timestamp() * 1000)
+    sat_02_ms = int(datetime(2026, 12, 5, 2, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_noise = (
+        b"From: notices@company.com\r\nSubject: Noise\r\nMessage-ID: <noise@company.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nNOISE"
+    )
+    eml_sat_sales = (
+        b"From: analyst@gs.com\r\nSubject: Sat Early\r\nMessage-ID: <sat-02@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nSAT_02_BODY"
+    )
+
+    def _list_pages(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size)
+        assert page_token != "stale-skip-tok", "Shadow scan must never resume a stale backfill cursor"
+        if page_token is None:
+            return {"items": ["fm-sat-07"], "has_more": True, "page_token": "tok-p2"}
+        return {"items": ["fm-sat-02"], "has_more": False, "page_token": ""}
+
+    def _get_msg(_mb: str, mid: str) -> dict[str, Any]:
+        if mid == "fm-sat-07":
+            return {
+                "message_id": mid,
+                "internal_date": str(sat_07_ms),
+                "raw": base64.urlsafe_b64encode(eml_noise).decode("ascii"),
+            }
+        return {
+            "message_id": mid,
+            "internal_date": str(sat_02_ms),
+            "raw": base64.urlsafe_b64encode(eml_sat_sales).decode("ascii"),
+        }
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r4-rerun"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = _get_msg
+
+    # 1. In-memory shadow ledger ignores prior report cursor and writes no cursors
+    summary_mem = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"]},
+        },
+        date_str="2026-12-07",
+        period="AM",
+        prod_compare_items=[],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 0),
+        write_report=False,
+        execution_id="exec-r4-rerun",
+        inputs_state_root=state_root,
+    )
+    assert summary_mem["all_green"] is False
+    assert summary_mem["feishu_only_count"] == 1
+    assert [m["feishu_message_id"] for m in summary_mem["_report"]["feishu_only_messages"]] == ["fm-sat-02"]
+    assert summary_mem["_report"]["shadow_scan_state"]["cursors"] == {}
+
+    # 2. SQLite shadow ledger ignores pre-existing stale cursor + backfill token and does not overwrite it
+    sql_ledger = fmi.FeishuLedger(fmi.shadow_ledger_path(tmp_path))
+    sql_ledger.upsert_cursor(
+        "public",
+        "INBOX",
+        watermark_internal_date_ms=mon_wm_ms,
+        backfill_page_token="stale-skip-tok",
+        backfill_target_floor_ms=mon_wm_ms,
+    )
+    eml_sat_funda = (
+        b"From: fundaai@substack.com\r\nSubject: Sat Funda\r\nMessage-ID: <sat-funda@substack.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nSAT_FUNDA_BODY"
+    )
+    proxy_pub = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy_pub.execution_id = "exec-r4-rerun-sql"
+    proxy_pub._deadline_monotonic = None
+    proxy_pub.list_messages.side_effect = _list_pages
+    proxy_pub.get_message.side_effect = lambda _mb, mid: (
+        {
+            "message_id": mid,
+            "internal_date": str(sat_07_ms),
+            "raw": base64.urlsafe_b64encode(eml_noise).decode("ascii"),
+        }
+        if mid == "fm-sat-07"
+        else {
+            "message_id": mid,
+            "internal_date": str(sat_02_ms),
+            "raw": base64.urlsafe_b64encode(eml_sat_funda).decode("ascii"),
+        }
+    )
+    summary_sql = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy_pub,
+        shadow_mailboxes=["public"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"public_folders": ["INBOX"]},
+        },
+        date_str="2026-12-07",
+        period="AM",
+        prod_compare_items=[],
+        ingest_backend="feishu_user_prod_plus_public_shadow",
+        prod_coverage=_good_cov(1, 0),
+        write_report=False,
+        execution_id="exec-r4-rerun-sql",
+        inputs_state_root=state_root,
+    )
+    assert summary_sql["all_green"] is False
+    assert summary_sql["feishu_only_count"] == 1
+    assert [m["feishu_message_id"] for m in summary_sql["_report"]["feishu_only_messages"]] == ["fm-sat-02"]
+    # Cursor row untouched (never written by stateless shadow scan)
+    cur_after = sql_ledger.get_cursor("public", "INBOX")
+    assert cur_after is not None and cur_after["backfill_page_token"] == "stale-skip-tok"
+
+
+def test_shadow_r3_attempts_only_lookup_inline_digest_state_root_and_symlink_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R3 Items 3, 4, and 5:
+    - Item 4: `_find_previous_successful_shift_started_ms` reads ONLY `attempts/{AM,PM}/<date>.json`
+      with `phase=='complete'`, `result.ok is True`, and `started_unix`, ignoring `executions/*.json`.
+    - Item 3: `_digest_argv(..., use_mail_proxy_stdin=True)` passes `--inputs-state-root`, while
+      legacy Gmail (`use_mail_proxy_stdin=False`) stays untouched; `cmd_digest` forwards
+      `inputs_state_root` to `_run_shadow_branch_safely`.
+    - Item 5: `_shadow_subprocess_timeout_seconds(config)` follows a symlinked `config.json`.
+    """
+    from datetime import timezone as _tz
+
+    cli = _load_module("test_cli_l262_r3_misc", CLI_SCRIPT)
+    mdi = _load_module("test_mdi_l262_r3_misc", SCRIPTS_DIR / "market_digest_inputs.py")
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.delenv("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    # Item 4: executions/*.json with non-formal status='completed' is ignored; only attempts/ counts
+    sr = tmp_path / "inputs_attempts_only"
+    (sr / "executions").mkdir(parents=True, exist_ok=True)
+    (sr / "attempts" / "PM").mkdir(parents=True, exist_ok=True)
+    (sr / "attempts" / "AM").mkdir(parents=True, exist_ok=True)
+    fake_exec_ts = datetime(2026, 12, 6, 12, 0, tzinfo=hkt).timestamp()
+    (sr / "executions" / f"{uuid.uuid4()}.json").write_text(
+        json.dumps({
+            "period": "PM",
+            "started_hkt_date": "2026-12-06",
+            "status": "completed",
+            "started_unix": fake_exec_ts,
+        }),
+        encoding="utf-8",
+    )
+    # Incomplete newer attempt is skipped; older complete+ok attempt is returned
+    fri_am_ts = datetime(2026, 12, 4, 9, 0, tzinfo=hkt).timestamp()
+    fri_pm_failed_ts = datetime(2026, 12, 4, 21, 0, tzinfo=hkt).timestamp()
+    (sr / "attempts" / "PM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "5" * 32,
+            "period": "PM",
+            "started_hkt_date": "2026-12-04",
+            "started_unix": fri_pm_failed_ts,
+            "phase": "digest_claimed",
+            "result": {"ok": False},
+        }),
+        encoding="utf-8",
+    )
+    (sr / "attempts" / "AM" / "2026-12-04.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "execution_id": "6" * 32,
+            "period": "AM",
+            "started_hkt_date": "2026-12-04",
+            "authoritative_date": "2026-12-04",
+            "started_unix": fri_am_ts,
+            "phase": "complete",
+            "result": {"ok": True},
+        }),
+        encoding="utf-8",
+    )
+    assert (
+        cli._find_previous_successful_shift_started_ms(
+            state_root=sr,
+            date_str="2026-12-07",
+            period="AM",
+        )
+        == int(fri_am_ts * 1000)
+    )
+
+    # Item 3: _digest_argv includes --inputs-state-root ONLY for Feishu proxy mode (not legacy Gmail)
+    prep_cfg = _make_prepare_config(mdi, tmp_path / "host_r3_argv")
+    argv_gmail = mdi._digest_argv(prep_cfg, "AM", use_mail_proxy_stdin=False)
+    assert "--inputs-state-root" not in argv_gmail
+    argv_feishu = mdi._digest_argv(prep_cfg, "AM", use_mail_proxy_stdin=True)
+    assert "--mail-proxy-stdin" in argv_feishu
+    assert "--inputs-state-root" in argv_feishu
+    assert argv_feishu[argv_feishu.index("--inputs-state-root") + 1] == str(prep_cfg.state_root)
+
+    # Item 5: Symlinked config.json is followed by _shadow_subprocess_timeout_seconds
+    real_cfg = tmp_path / "real_config.json"
+    real_cfg.write_text(json.dumps({"feishu_mail": {"shadow_scan_timeout_seconds": 360}}), encoding="utf-8")
+    link_cfg = tmp_path / "config" / "config.json"
+    link_cfg.parent.mkdir(parents=True, exist_ok=True)
+    link_cfg.symlink_to(real_cfg)
+    assert link_cfg.is_symlink() and link_cfg.is_file()
+    assert mdi._shadow_subprocess_timeout_seconds(prep_cfg) == 375.0
+
+
+def test_shadow_r4_backfill_page_incomplete_checked_before_early_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 2: When a backfill page returns `has_more=True` with missing `page_token`
+    (`page_incomplete=True`), `page_incomplete` MUST mark coverage incomplete even if all
+    formal emails matched on that page (no false green).
+    """
+    import base64
+    from datetime import timezone as _tz
+
+    fmi = _load_module("test_fmi_l262_r4_inc", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r4_inc", CLI_SCRIPT)
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.delenv("DALTON_MARKET_DIGEST_STATE_ROOT", raising=False)
+    hkt = _tz(timedelta(hours=8))
+
+    prior_ms = int(datetime(2026, 12, 4, 6, 0, tzinfo=hkt).timestamp() * 1000)
+    early_match_ms = int(datetime(2026, 12, 4, 4, 0, tzinfo=hkt).timestamp() * 1000)
+    eml_prior = (
+        b"From: analyst@gs.com\r\nSubject: Prior\r\nMessage-ID: <prior-inc@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nPRIOR_INC"
+    )
+    eml_match = (
+        b"From: analyst@gs.com\r\nSubject: Match\r\nMessage-ID: <match-inc@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nMATCH_INC_BODY"
+    )
+
+    def _list_pages(_mb: str, *, folder_id: str = "INBOX", page_size: int = 20, page_token: str | None = None) -> dict[str, Any]:
+        _ = (folder_id, page_size)
+        if page_token is None:
+            return {"items": ["fm-p1"], "has_more": True, "page_token": "tok-p2"}
+        # Malformed pagination: claims has_more=True without a page_token!
+        return {"items": ["fm-p2-match"], "has_more": True, "page_token": ""}
+
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.execution_id = "exec-r4-inc"
+    proxy._deadline_monotonic = None
+    proxy.list_messages.side_effect = _list_pages
+    proxy.get_message.side_effect = lambda _mb, mid: (
+        {
+            "message_id": mid,
+            "internal_date": str(prior_ms),
+            "raw": base64.urlsafe_b64encode(eml_prior).decode("ascii"),
+        }
+        if mid == "fm-p1"
+        else {
+            "message_id": mid,
+            "internal_date": str(early_match_ms),
+            "raw": base64.urlsafe_b64encode(eml_match).decode("ascii"),
+        }
+    )
+
+    summary = cli._run_feishu_shadow_mailboxes(
+        proxy=proxy,
+        shadow_mailboxes=["user"],
+        config={
+            "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+            "feishu_mail": {"user_folders": ["INBOX"], "max_top_pages": 1, "max_backfill_pages": 2},
+        },
+        date_str="2026-12-04",
+        period="PM",
+        prod_compare_items=[
+            {
+                "id": "g-match-inc",
+                "source_type": "sales-notes",
+                "rfc_message_id": "match-inc@gs.com",
+                "body_sha256": fmi.canonical_body_sha256("MATCH_INC_BODY"),
+                "image_count": 0,
+            }
+        ],
+        ingest_backend="shadow_compare_user_only",
+        prod_coverage=_good_cov(1, 1),
+        write_report=False,
+        execution_id="exec-r4-inc",
+    )
+    assert summary["matched_by_rfc"] == 1
+    assert summary["more_unfetched"] is True
+    assert summary["shadow_scan_complete"] is False
+    assert summary["all_green"] is False
+    assert "shadow_coverage_incomplete" in summary["all_green_reasons"]
+
+
+def test_shadow_r4_host_passes_shadow_timeout_seconds_to_child_and_child_honors_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 Item 3: Host computes shadow scan timeout once, passes `--shadow-timeout-seconds <val>`
+    to the shadow child, and sets subprocess timeout to `val + 15s`; child honors the flag over
+    any different value in its own config dict.
+    """
+    from io import StringIO
+    import time as _time
+
+    fmi = _load_module("test_fmi_l262_r4_to", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _load_module("test_cli_l262_r4_to", CLI_SCRIPT)
+    mdi = _load_module("test_mdi_l262_r4_to", SCRIPTS_DIR / "market_digest_inputs.py")
+    monkeypatch.setattr(cli, "DATA_ROOT", tmp_path)
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
+    monkeypatch.delenv("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", raising=False)
+
+    prep_cfg = _make_prepare_config(mdi, tmp_path / "host_r4_to")
+    cfg_json = tmp_path / "config" / "config.json"
+    cfg_json.parent.mkdir(parents=True, exist_ok=True)
+    cfg_json.write_text(json.dumps({"feishu_mail": {"shadow_scan_timeout_seconds": 300}}), encoding="utf-8")
+
+    seen_calls: list[tuple[list[str], float]] = []
+
+    def _capture_runner(argv: list[str], **kw: Any) -> Any:
+        seen_calls.append((list(argv), float(kw["timeout_seconds"])))
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps({
+                "ok": True,
+                "date": "2026-12-04",
+                "period": "PM",
+                "shadow_compare": {"ok": False, "all_green": False, "shadow_error": "shadow_scan_timeout", "report_written": False, "failed_reads": 0, "prod_failed_reads": 0},
+            }),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=99001,
+            still_running=False,
+        )
+
+    fake_uds = SimpleNamespace(is_revoked=False, stop=lambda: None)
+    s_desc = json.dumps({"execution_id": "exec-r4-to", "ingest_backend": "shadow_compare_user_only"}).encode("utf-8") + b"\n"
+    with patch.object(
+        mdi,
+        "_start_mail_uds_proxy",
+        create_autospec(mdi._start_mail_uds_proxy, return_value=(fake_uds, s_desc)),
+    ):
+        mdi._run_isolated_shadow_subprocess(
+            prep_cfg,
+            prep_cfg.state_root,
+            None,
+            period="PM",
+            date_str="2026-12-04",
+            exec_ident="exec-r4-to",
+            runner=_capture_runner,
+            env_builder=lambda *a, **k: {},
+            mail_bundle={"ingest_backend": "shadow_compare_user_only"},
+            formal_empty_shift=True,
+            formal_coverage=_good_cov(1, 0),
+        )
+    assert len(seen_calls) == 1
+    argv_seen, sub_timeout = seen_calls[0]
+    assert "--shadow-timeout-seconds" in argv_seen
+    assert float(argv_seen[argv_seen.index("--shadow-timeout-seconds") + 1]) == 300.0
+    assert sub_timeout == 315.0
+
+    # Child `cmd_shadow_compare` honors `--shadow-timeout-seconds 0.03` even when config says 480s
+    slow_proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    slow_proxy.production_source = "legacy_gws"
+    slow_proxy.shadow_source = "user_only"
+    slow_proxy.ingest_backend = "shadow_compare_user_only"
+    slow_proxy.execution_id = "exec-r4-child-flag"
+    slow_proxy._deadline_monotonic = None
+
+    def _slow_list(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        _time.sleep(0.06)
+        return {"items": ["m1"], "has_more": False, "page_token": ""}
+
+    slow_proxy.list_messages.side_effect = _slow_list
+    desc = {
+        "uds_socket_path": "/tmp/unused.sock",
+        "session_secret": "sec",
+        "production_source": "legacy_gws",
+        "shadow_source": "user_only",
+        "ingest_backend": "shadow_compare_user_only",
+        "execution_id": "exec-r4-child-flag",
+    }
+    out_buf = StringIO()
+    with (
+        patch.object(sys, "stdin", StringIO(json.dumps(desc) + "\n")),
+        patch.object(cli, "JSON_MODE", True),
+        patch.object(cli, "feishu_ingest_helpers", return_value=fmi),
+        patch.object(fmi, "FeishuMailProxyClient", return_value=slow_proxy),
+        patch.object(cli, "output", side_effect=lambda d: out_buf.write(json.dumps(d))),
+    ):
+        cli.cmd_shadow_compare(
+            SimpleNamespace(
+                period="PM",
+                date="2026-12-04",
+                mail_proxy_stdin=True,
+                formal_digest_file=None,
+                formal_empty_shift=True,
+                formal_coverage_json=json.dumps(_good_cov(1, 0)),
+                inputs_state_root=None,
+                shadow_timeout_seconds=0.03,
+            ),
+            {
+                "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+                "feishu_mail": {"shadow_scan_timeout_seconds": 480},
+            },
+        )
+    parsed = json.loads(out_buf.getvalue())
+    assert parsed["shadow_compare"]["ok"] is False
+    assert parsed["shadow_compare"]["all_green"] is False
+    assert parsed["shadow_compare"]["shadow_error"] == "shadow_scan_timeout"

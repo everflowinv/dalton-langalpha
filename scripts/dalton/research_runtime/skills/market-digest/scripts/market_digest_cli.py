@@ -1955,6 +1955,7 @@ def _run_feishu_production_mailboxes(
             "rfc_message_id": mail.get("rfc_message_id", ""),
             "body_sha256": mail.get("body_sha256", ""),
             "image_count": len(feishu_items(feishu_payload)),
+            "internal_date_ms": int(mail.get("internal_date_ms") or 0),
         })
 
     formal_output_dir = out_file.parent if out_file is not None else DIGEST_OUTPUT_DIR
@@ -2336,6 +2337,216 @@ def _run_feishu_production_mailboxes(
     return prod_res
 
 
+def _parse_email_timestamp_ms(raw_value, fmi):
+    """Parse an epoch-ms/sec int, RFC 2822 Date header, or ISO date string into epoch ms."""
+    ts_ms = fmi._parse_internal_date_ms(raw_value)
+    if ts_ms is not None:
+        return ts_ms
+    if not isinstance(raw_value, str):
+        return None
+    text = raw_value.strip()
+    if not text:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() * 1000)
+    except Exception:
+        pass
+    return fmi._iso_or_date_to_ms(text)
+
+
+def _resolve_inputs_state_root(*, inputs_state_root=None, formal_digest_file=None):
+    """Resolve the host ``market-digest-inputs`` state_root directory if present."""
+    if inputs_state_root:
+        p = Path(inputs_state_root).expanduser()
+        if p.is_dir():
+            return p
+    if formal_digest_file:
+        fp = Path(formal_digest_file).expanduser()
+        if len(fp.parents) >= 4 and fp.parents[2].name == "batches":
+            cand = fp.parents[3]
+            if cand.is_dir():
+                return cand
+    env_root = str(os.environ.get("DALTON_MARKET_DIGEST_STATE_ROOT") or "").strip()
+    if env_root:
+        p = Path(env_root).expanduser()
+        if p.is_dir():
+            return p
+    try:
+        repo_default = CODE_ROOT.parents[2] / "var" / "dalton" / "market-digest-inputs"
+        if repo_default.is_dir():
+            return repo_default
+    except IndexError:
+        pass
+    return None
+
+
+def _parse_attempt_started_ms(doc):
+    """Extract shift start time (epoch ms) from a formal ``attempts`` JSON record."""
+    if not isinstance(doc, dict):
+        return None
+    raw_unix = doc.get("started_unix")
+    if isinstance(raw_unix, (int, float)) and not isinstance(raw_unix, bool) and raw_unix > 0:
+        return int(float(raw_unix) * 1000)
+    return None
+
+
+def _find_previous_successful_shift_started_ms(
+    *,
+    state_root,
+    date_str,
+    period,
+    execution_id="",
+    fmi=None,
+):
+    """Return actual start time (epoch ms) of the most recent prior successful shift.
+
+    Reads only ``attempts/{AM,PM}/<YYYY-MM-DD>.json`` in descending shift order, selecting
+    the newest prior shift with ``phase == 'complete'`` and ``result.ok is True`` via its
+    ``started_unix`` timestamp. Excludes the current shift and any later shifts.
+    """
+    _ = fmi
+    if state_root is None:
+        return None
+    attempts_dir = Path(state_root) / "attempts"
+    if not attempts_dir.is_dir():
+        return None
+
+    period_order = {"AM": 0, "PM": 1}
+    cur_date = str(date_str or "").strip()
+    cur_period = str(period or "").strip().upper()
+    cur_key = (
+        (cur_date, period_order[cur_period])
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cur_date) and cur_period in period_order
+        else None
+    )
+    cur_eid = str(execution_id or "").strip()
+
+    entries = []
+    for per_name, per_ord in period_order.items():
+        per_dir = attempts_dir / per_name
+        if not per_dir.is_dir():
+            continue
+        try:
+            att_paths = list(per_dir.glob("*.json"))
+        except OSError:
+            continue
+        for ap in att_paths:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ap.stem):
+                continue
+            entries.append((ap.stem, per_ord, per_name, ap))
+
+    if not entries:
+        return None
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    cur_started_ms = None
+    if cur_key is not None:
+        cur_path = attempts_dir / cur_period / f"{cur_date}.json"
+        if cur_path.is_file() and not cur_path.is_symlink():
+            try:
+                cur_doc = json.loads(cur_path.read_text(encoding="utf-8"))
+                cur_started_ms = _parse_attempt_started_ms(cur_doc)
+            except Exception:
+                cur_started_ms = None
+
+    for stem_date, _per_ord, per_name, ap in entries:
+        if cur_key is not None and (stem_date, period_order[per_name]) >= cur_key:
+            continue
+        if ap.is_symlink() or not ap.is_file():
+            continue
+        try:
+            doc = json.loads(ap.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        cand_ms = _parse_attempt_started_ms(doc)
+        if cand_ms is None:
+            continue
+        cand_eid = str(doc.get("execution_id") or "").strip()
+        cand_period = str(doc.get("period") or per_name).strip().upper()
+        cand_date = str(
+            doc.get("authoritative_date") or doc.get("started_hkt_date") or stem_date
+        ).strip()
+        if cur_eid and cand_eid == cur_eid:
+            cur_started_ms = cand_ms if cur_started_ms is None else min(cur_started_ms, cand_ms)
+            continue
+        if (
+            cur_key is not None
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cand_date)
+            and cand_period in period_order
+            and (cand_date, period_order[cand_period]) >= cur_key
+        ):
+            if (cand_date, period_order[cand_period]) == cur_key:
+                cur_started_ms = cand_ms if cur_started_ms is None else min(cur_started_ms, cand_ms)
+            continue
+        if cur_started_ms is not None and cand_ms >= cur_started_ms:
+            continue
+        res_obj = doc.get("result")
+        if doc.get("phase") != "complete" or not isinstance(res_obj, dict) or res_obj.get("ok") is not True:
+            continue
+        return cand_ms
+
+    return None
+
+
+def _compute_shadow_initial_window_ms(
+    *,
+    date_str,
+    period,
+    prod_items,
+    now_ms,
+    fmi,
+    inputs_state_root=None,
+    formal_digest_file=None,
+    execution_id="",
+):
+    """Compute the counting-floor timestamp (``count_floor_ms``) for shadow compare.
+
+    Prefers the actual start time (``started_unix``) of the most recent prior successful shift
+    from ``market-digest-inputs`` execution/attempt records so the counting boundary aligns
+    with when Gmail last labelled processed mail (covering weekends on Monday AM empty shifts
+    without pulling prior-shift mail into ``feishu_only``). Falls back to the fixed shift start
+    (HKT 08:00 for PM, previous day HKT 18:00 for AM) when no prior shift record is available.
+    """
+    _ = prod_items
+    state_root = _resolve_inputs_state_root(
+        inputs_state_root=inputs_state_root,
+        formal_digest_file=formal_digest_file,
+    )
+    prev_shift_ms = _find_previous_successful_shift_started_ms(
+        state_root=state_root,
+        date_str=date_str,
+        period=period,
+        execution_id=execution_id,
+        fmi=fmi,
+    )
+    if prev_shift_ms is not None:
+        return prev_shift_ms
+
+    hkt = timezone(timedelta(hours=8))
+    period_u = str(period or "").strip().upper()
+    raw_date = str(date_str or "").strip()
+    if raw_date:
+        try:
+            day_hkt = datetime.strptime(raw_date, "%Y-%m-%d").replace(tzinfo=hkt)
+            if period_u == "PM":
+                start_dt = day_hkt.replace(hour=8, minute=0, second=0, microsecond=0)
+            else:
+                start_dt = (day_hkt - timedelta(days=1)).replace(
+                    hour=18, minute=0, second=0, microsecond=0
+                )
+            return int(start_dt.timestamp() * 1000)
+        except ValueError:
+            pass
+    return int(now_ms) - 16 * 3600 * 1000
+
+
 def _run_feishu_shadow_mailboxes(
     *,
     proxy,
@@ -2349,6 +2560,8 @@ def _run_feishu_shadow_mailboxes(
     write_report=False,
     execution_id="",
     shadow_timeout_seconds=None,
+    inputs_state_root=None,
+    formal_digest_file=None,
 ):
     """Run shadow scan strictly into ``feishu_shadow_ledger.sqlite``; never touches production state.
 
@@ -2366,9 +2579,7 @@ def _run_feishu_shadow_mailboxes(
     fmi = feishu_ingest_helpers()
     use_in_memory_shadow = ingest_backend in ("shadow_compare", "shadow_compare_user_only")
     if use_in_memory_shadow:
-        shadow_ledger = fmi.InMemoryShadowLedger.from_latest_report(
-            DATA_ROOT, ingest_backend=ingest_backend
-        )
+        shadow_ledger = fmi.InMemoryShadowLedger()
     else:
         shadow_ledger = fmi.FeishuLedger(fmi.shadow_ledger_path(DATA_ROOT))
     domains = config["email_sources"]["domains"]
@@ -2387,17 +2598,83 @@ def _run_feishu_shadow_mailboxes(
         "mailboxes": {},
     }
 
+    # In feishu_user_prod_plus_public_shadow, compare public-mailbox shadow items specifically
+    # against funda-ai items produced by the user-mailbox production branch (§4.1(2) item 1).
+    effective_prod = (
+        [p for p in prod_compare_items if p.get("source_type") == "funda-ai"]
+        if ingest_backend == "feishu_user_prod_plus_public_shadow"
+        else list(prod_compare_items)
+    )
+    count_floor_ms = _compute_shadow_initial_window_ms(
+        date_str=date_str,
+        period=period,
+        prod_items=effective_prod,
+        now_ms=now_ms,
+        fmi=fmi,
+        inputs_state_root=inputs_state_root,
+        formal_digest_file=formal_digest_file,
+        execution_id=str(execution_id or getattr(proxy, "execution_id", "") or "").strip(),
+    )
+
+    # Track remaining unmatched formal items using the exact same RFC Message-ID / body SHA-256
+    # matching rule as build_shadow_compare_report so scanning can extend past count_floor_ms
+    # purely to match older-timestamped formal emails without counting prior-shift mail as feishu_only.
+    prod_by_rfc = {}
+    prod_no_rfc_by_sha = {}
+    unmatched_prod_indices = set()
+    for idx, p in enumerate(effective_prod):
+        unmatched_prod_indices.add(idx)
+        p_rfc = fmi.normalize_rfc_message_id(str(p.get("rfc_message_id") or ""))
+        p_sha = str(p.get("body_sha256") or "")
+        if p_rfc:
+            prod_by_rfc.setdefault(p_rfc, []).append(idx)
+        elif p_sha:
+            prod_no_rfc_by_sha.setdefault(p_sha, []).append(idx)
+
+    def _find_unmatched_prod_idx(s_rfc, s_sha):
+        if s_rfc and s_rfc in prod_by_rfc:
+            for idx in prod_by_rfc[s_rfc]:
+                if idx in unmatched_prod_indices:
+                    return idx
+        elif s_sha and s_sha in prod_no_rfc_by_sha:
+            for idx in prod_no_rfc_by_sha[s_sha]:
+                if idx in unmatched_prod_indices:
+                    return idx
+        return None
+
+    seen_feishu_match_keys = set()
+    has_both_mailboxes = ("user" in shadow_mailboxes) and ("public" in shadow_mailboxes)
+
     has_deadline_attr = hasattr(proxy, "_deadline_monotonic")
     prev_deadline = getattr(proxy, "_deadline_monotonic", None) if has_deadline_attr else None
     if has_deadline_attr:
         proxy._deadline_monotonic = deadline_mono
 
+    active_mb_key = None
+    active_mb_cov = None
     try:
         for mailbox_key in shadow_mailboxes:
             if time.monotonic() >= deadline_mono:
                 raise fmi.ShadowScanTimeoutError("shadow_scan_timeout")
-            initial_wm = now_ms - fmi.OVERLAP_48H_MS
             mb_cov = {"pages": 0, "listed": 0, "more_unfetched": False}
+            active_mb_key = mailbox_key
+            active_mb_cov = mb_cov
+
+            def _should_continue_past_floor(_mb=mailbox_key):
+                if not unmatched_prod_indices:
+                    return False
+                if has_both_mailboxes:
+                    if _mb == "public":
+                        return any(
+                            str(effective_prod[idx].get("source_type") or "").strip() == "funda-ai"
+                            for idx in unmatched_prod_indices
+                        )
+                    if _mb == "user":
+                        return any(
+                            str(effective_prod[idx].get("source_type") or "").strip() != "funda-ai"
+                            for idx in unmatched_prod_indices
+                        )
+                return True
 
             def _handle_one_shadow_id(fmsg_id, _mb=mailbox_key):
                 nonlocal failed_reads
@@ -2421,6 +2698,22 @@ def _run_feishu_shadow_mailboxes(
                 stype = fmi.classify_feishu_mail(mail, mailbox_key=_mb, domains=domains, is_funda_fn=is_funda)
                 if stype is None:
                     return internal_ms
+
+                s_rfc = fmi.normalize_rfc_message_id(str(mail.get("rfc_message_id") or ""))
+                s_sha = str(mail.get("body_sha256") or "")
+                feishu_key = (_mb, fmsg_id)
+                matched_idx = None
+                if feishu_key not in seen_feishu_match_keys:
+                    matched_idx = _find_unmatched_prod_idx(s_rfc, s_sha)
+                    if matched_idx is not None:
+                        unmatched_prod_indices.discard(matched_idx)
+                        seen_feishu_match_keys.add(feishu_key)
+
+                # Messages older than count_floor_ms are ONLY kept for matching against
+                # unmatched formal emails; never counted as feishu_only.
+                if internal_ms < count_floor_ms and matched_idx is None:
+                    return internal_ms
+
                 feishu_payload = {
                     "mime_payload": mail["_mime_payload"],
                     "mailbox_key": _mb,
@@ -2462,7 +2755,10 @@ def _run_feishu_shadow_mailboxes(
                     ledger=shadow_ledger,
                     mailbox_key=mailbox_key,
                     folder_id=folder_id,
-                    initial_watermark_ms=initial_wm,
+                    initial_watermark_ms=count_floor_ms,
+                    initial_floor_ms=count_floor_ms,
+                    should_continue_past_floor=_should_continue_past_floor,
+                    stateless_cursors=True,
                     max_top_pages=max_top_pages,
                     max_backfill_pages=max_bf_pages,
                     on_message_id=_handle_one_shadow_id,
@@ -2476,19 +2772,31 @@ def _run_feishu_shadow_mailboxes(
             shadow_coverage["pages"] += mb_cov["pages"]
             shadow_coverage["listed"] += mb_cov["listed"]
             shadow_coverage["more_unfetched"] = shadow_coverage["more_unfetched"] or mb_cov["more_unfetched"]
+            active_mb_key = None
+            active_mb_cov = None
+    except fmi.ShadowScanTimeoutError as exc:
+        partial_folder = getattr(exc, "progress", None)
+        if active_mb_key is not None and active_mb_cov is not None:
+            if isinstance(partial_folder, dict):
+                active_mb_cov["pages"] += int(partial_folder.get("pages") or 0)
+                active_mb_cov["listed"] += int(partial_folder.get("listed") or 0)
+            active_mb_cov["more_unfetched"] = True
+            shadow_coverage["mailboxes"][active_mb_key] = dict(active_mb_cov)
+            shadow_coverage["pages"] += active_mb_cov["pages"]
+            shadow_coverage["listed"] += active_mb_cov["listed"]
+        shadow_coverage["more_unfetched"] = True
+        shadow_coverage["failed_reads"] = failed_reads
+        exc.progress = {
+            **shadow_coverage,
+            "mailboxes": {k: dict(v) for k, v in shadow_coverage["mailboxes"].items()},
+        }
+        raise
     finally:
         if has_deadline_attr:
             proxy._deadline_monotonic = prev_deadline
 
     shadow_coverage["failed_reads"] = failed_reads
 
-    # In feishu_user_prod_plus_public_shadow, compare public-mailbox shadow items specifically
-    # against funda-ai items produced by the user-mailbox production branch (§4.1(2) item 1).
-    effective_prod = (
-        [p for p in prod_compare_items if p.get("source_type") == "funda-ai"]
-        if ingest_backend == "feishu_user_prod_plus_public_shadow"
-        else list(prod_compare_items)
-    )
     report = fmi.build_shadow_compare_report(
         shadow_items=shadow_items,
         prod_items=effective_prod,
@@ -2599,6 +2907,7 @@ def _build_failed_shadow_result(
     prod_compare_items,
     prod_coverage,
     execution_id,
+    shadow_coverage=None,
 ):
     report = fmi.build_failed_shadow_compare_report(
         date_str=date_str,
@@ -2607,6 +2916,7 @@ def _build_failed_shadow_result(
         reason=reason,
         prod_items=prod_compare_items,
         prod_coverage=prod_coverage,
+        shadow_coverage=shadow_coverage,
         execution_id=execution_id,
         shift_succeeded=False,
     )
@@ -2630,6 +2940,7 @@ def _build_failed_shadow_result(
         "image_diff_count": 0,
         "failed_reads": report["failed_reads"],
         "prod_failed_reads": report["prod_failed_reads"],
+        "shadow_coverage": dict(report["shadow_coverage"]),
     }
     return summary, report
 
@@ -2648,6 +2959,9 @@ def _run_shadow_branch_safely(
     prod_compare_items,
     prod_coverage,
     execution_id,
+    inputs_state_root=None,
+    formal_digest_file=None,
+    shadow_timeout_seconds=None,
 ):
     """Run shadow compare without ever failing Gmail production in shadow modes."""
     if shadow_source is None:
@@ -2698,11 +3012,15 @@ def _run_shadow_branch_safely(
             prod_coverage=prod_coverage,
             write_report=False,
             execution_id=execution_id,
+            shadow_timeout_seconds=shadow_timeout_seconds,
+            inputs_state_root=inputs_state_root,
+            formal_digest_file=formal_digest_file,
         )
         pending_shadow_report = shadow_summary.pop("_report", None)
         return shadow_summary, pending_shadow_report
-    except timeout_exc_types:
+    except timeout_exc_types as exc:
         log("Shadow compare scan timed out; recording failed shadow compare and continuing formal digest production")
+        timeout_progress = getattr(exc, "progress", None)
         return _build_failed_shadow_result(
             fmi=fmi,
             date_str=date_str,
@@ -2712,6 +3030,7 @@ def _run_shadow_branch_safely(
             prod_compare_items=prod_compare_items,
             prod_coverage=prod_coverage,
             execution_id=execution_id,
+            shadow_coverage=timeout_progress if isinstance(timeout_progress, dict) else None,
         )
     except epoch_exc_types:
         if not is_gmail_prod_shadow:
@@ -2772,6 +3091,9 @@ def _finalize_shadow_compare_after_gmail(
     prod_compare_items,
     prod_coverage,
     execution_id,
+    inputs_state_root=None,
+    formal_digest_file=None,
+    shadow_timeout_seconds=None,
 ):
     """Run Feishu shadow scan + epoch check + report write strictly in the isolated shadow process.
 
@@ -2779,7 +3101,7 @@ def _finalize_shadow_compare_after_gmail(
     Returns ``shadow_summary`` with explicit ``report_written`` and error fields so the
     host can persist any failure reason (including report write failure) with the shift state.
     """
-    timeout_s = _feishu_shadow_scan_timeout_seconds(config)
+    timeout_s = _feishu_shadow_scan_timeout_seconds(config, override=shadow_timeout_seconds)
     overall_deadline = time.monotonic() + timeout_s
     shadow_summary, pending_shadow_report = _run_shadow_branch_safely(
         fmi=fmi,
@@ -2794,6 +3116,9 @@ def _finalize_shadow_compare_after_gmail(
         prod_compare_items=prod_compare_items,
         prod_coverage=prod_coverage,
         execution_id=execution_id,
+        inputs_state_root=inputs_state_root,
+        formal_digest_file=formal_digest_file,
+        shadow_timeout_seconds=shadow_timeout_seconds,
     )
     should_check_epoch = (
         proxy is not None
@@ -2805,6 +3130,13 @@ def _finalize_shadow_compare_after_gmail(
         )
     )
     if should_check_epoch:
+        helper_fmi = feishu_ingest_helpers()
+        timeout_exc_types = tuple(
+            {t for t in (getattr(fmi, "ShadowScanTimeoutError", None), getattr(helper_fmi, "ShadowScanTimeoutError", None)) if t is not None}
+        )
+        epoch_exc_types = tuple(
+            {t for t in (getattr(fmi, "EpochRevokedError", None), getattr(helper_fmi, "EpochRevokedError", None)) if t is not None}
+        )
         has_dl = hasattr(proxy, "_deadline_monotonic")
         prev_dl = getattr(proxy, "_deadline_monotonic", None) if has_dl else None
         if has_dl:
@@ -2816,10 +3148,10 @@ def _finalize_shadow_compare_after_gmail(
         except Exception as exc:
             err_reason = (
                 "shadow_scan_timeout"
-                if isinstance(exc, fmi.ShadowScanTimeoutError)
+                if (timeout_exc_types and isinstance(exc, timeout_exc_types))
                 else (
                     "integration_epoch_revoked"
-                    if isinstance(exc, fmi.EpochRevokedError)
+                    if (epoch_exc_types and isinstance(exc, epoch_exc_types))
                     else f"shadow_epoch_check_failed:{type(exc).__name__}"
                 )
             )
@@ -2840,6 +3172,12 @@ def _finalize_shadow_compare_after_gmail(
                     r_reasons.insert(0, err_reason)
                 pending_shadow_report["all_green_reasons"] = r_reasons
             else:
+                prior_shadow_cov = (
+                    pending_shadow_report.get("shadow_coverage")
+                    if isinstance(pending_shadow_report, dict)
+                    and isinstance(pending_shadow_report.get("shadow_coverage"), dict)
+                    else None
+                )
                 shadow_summary, pending_shadow_report = _build_failed_shadow_result(
                     fmi=fmi,
                     date_str=date_str,
@@ -2849,6 +3187,7 @@ def _finalize_shadow_compare_after_gmail(
                     prod_compare_items=prod_compare_items,
                     prod_coverage=prod_coverage,
                     execution_id=execution_id,
+                    shadow_coverage=prior_shadow_cov,
                 )
         finally:
             if has_dl:
@@ -3040,6 +3379,20 @@ def _extract_shadow_compare_from_formal_digest(
 
             _dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key(rfc_raw, body_text)
             image_count = len(gmail_items(mime_payload))
+            internal_date_ms = _parse_email_timestamp_ms(
+                mime_payload.get("internalDate") if isinstance(mime_payload, dict) else None,
+                fmi,
+            )
+            if internal_date_ms is None:
+                raw_date_hdr = ""
+                if isinstance(mime_payload, dict):
+                    for h in fmi.extract_valid_gmail_headers(mime_payload) or ():
+                        if str(h.get("name") or "").strip().lower() == "date":
+                            raw_date_hdr = str(h.get("value") or "").strip()
+                            break
+                if not raw_date_hdr:
+                    raw_date_hdr = str(e.get("date") or "").strip()
+                internal_date_ms = _parse_email_timestamp_ms(raw_date_hdr, fmi)
 
             items.append({
                 "id": eid,
@@ -3047,6 +3400,7 @@ def _extract_shadow_compare_from_formal_digest(
                 "rfc_message_id": norm_rfc,
                 "body_sha256": body_sha,
                 "image_count": image_count,
+                "internal_date_ms": int(internal_date_ms or 0),
             })
         return items, prod_coverage, None
     except Exception as exc:
@@ -3342,6 +3696,9 @@ def cmd_shadow_compare(args, config):
         prod_compare_items=prod_compare_items,
         prod_coverage=prod_coverage,
         execution_id=current_execution_id,
+        inputs_state_root=getattr(args, "inputs_state_root", None),
+        formal_digest_file=formal_digest_file,
+        shadow_timeout_seconds=getattr(args, "shadow_timeout_seconds", None),
     )
     output({
         "ok": True,
@@ -3455,6 +3812,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
                 prod_compare_items=prod_res["prod_compare_items"],
                 prod_coverage=prod_res["coverage"],
                 execution_id=current_execution_id,
+                inputs_state_root=getattr(args, "inputs_state_root", None),
             )
             # Atomic batch-level auth check + SQLite commit + stage publish + durable batch commit record
             _commit_feishu_production_batch(
@@ -4708,6 +5066,7 @@ def main():
     p_digest = sub.add_parser("digest", help="Fetch & process new sales emails")
     p_digest.add_argument("--period", required=True, choices=["AM", "PM", "am", "pm"])
     p_digest.add_argument("--mail-proxy-stdin", action="store_true", help="Read Feishu UDS proxy descriptor JSON from stdin")
+    p_digest.add_argument("--inputs-state-root", help="Optional host market-digest-inputs state_root directory for inline shadow previous shift lookup")
 
     # shadow-compare (isolated subprocess for shadow modes)
     p_shadow = sub.add_parser("shadow-compare", help="Run isolated Feishu shadow scan & compare report after formal Gmail digest")
@@ -4717,6 +5076,8 @@ def main():
     p_shadow.add_argument("--formal-digest-file", help="Path to persisted formal digest JSON file to extract Gmail baseline from (read-only)")
     p_shadow.add_argument("--formal-empty-shift", action="store_true", help="Formal Gmail shift completed with no_new_emails (no digest JSON file written)")
     p_shadow.add_argument("--formal-coverage-json", help="Optional JSON string carrying the current shift's formal Gmail mail_fetch coverage (takes precedence over archived digest mail_fetch)")
+    p_shadow.add_argument("--inputs-state-root", help="Optional host market-digest-inputs state_root directory for resolving previous shift start time")
+    p_shadow.add_argument("--shadow-timeout-seconds", type=float, default=None, help="Authoritative shadow scan timeout (seconds) passed by host")
 
     # backfill-dedupe-keys
     sub.add_parser("backfill-dedupe-keys", help="Backfill RFC Message-ID & body SHA-256 dedupe keys in vectors.db")
