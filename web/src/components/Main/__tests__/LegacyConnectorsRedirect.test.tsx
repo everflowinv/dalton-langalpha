@@ -77,8 +77,8 @@ describe('LegacyConnectorsRedirect', () => {
     expect(screen.queryByTestId('orders-page')).not.toBeInTheDocument();
   });
 
-  // DALTON-HOOK(dalton-nav): Dalton builds redirect /orders to /chat via isDaltonBuild
-  it('redirects /orders to /chat when isDaltonBuild is enabled', async () => {
+  // DALTON-HOOK(dalton-nav): Dalton builds send /orders to the dashboard, like every other build
+  it('redirects /orders to /dashboard in a Dalton build', async () => {
     vi.stubEnv('VITE_DALTON_UI', 'true');
     resetDaltonPublicConfig();
     renderWithProviders(
@@ -88,8 +88,9 @@ describe('LegacyConnectorsRedirect', () => {
       </>,
       { route: '/orders' },
     );
-    expect(await screen.findByTestId('chat-page')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('probe').textContent).toBe('/dashboard');
+    });
     expect(screen.queryByTestId('orders-page')).not.toBeInTheDocument();
-    expect(screen.getByTestId('probe').textContent).toBe('/chat');
   });
 });

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(dalton-nav)
+import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(dalton-nav)
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
 import { NAV_ITEMS, NEW_CHAT_ITEM, type NavItem } from './navItems';
 
@@ -12,17 +12,18 @@ import { NAV_ITEMS, NEW_CHAT_ITEM, type NavItem } from './navItems';
  */
 export function useNavItems(): NavItem[] {
   // DALTON-HOOK(hide-trading): do not call useOrdersVisible() and never show 'orders' nav item
-  const daltonMode = isDaltonBuild; // DALTON-HOOK(dalton-nav)
+  const { marketEnabled } = useCapabilities(); // DALTON-HOOK(dalton-nav)
   const { data: features } = useFeatures();
   return useMemo(
     () =>
       NAV_ITEMS.filter((item) => {
         if (!item.requires) return true;
         if (item.requires === 'orders') return false; // DALTON-HOOK(hide-trading)
-        if (item.requires === 'market' || item.requires === 'dashboard') return !daltonMode; // DALTON-HOOK(dalton-nav)
+        if (item.requires === 'market') return marketEnabled !== false; // DALTON-HOOK(dalton-nav)
+        if (item.requires === 'dashboard') return true; // DALTON-HOOK(dalton-nav)
         return isFeatureEnabled(features, item.requires);
       }),
-    [daltonMode, features],
+    [marketEnabled, features],
   );
 }
 

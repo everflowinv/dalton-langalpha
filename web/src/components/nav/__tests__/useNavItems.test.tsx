@@ -38,6 +38,8 @@ let servers: CatalogServer[] | undefined;
 let ledgerRows: number | undefined;
 /** The flags as `/users/me/features` lists them; `undefined` is still in flight. */
 let features: { key: string; enabled: boolean }[] | undefined;
+/** The deployment capabilities payload; `undefined` is still in flight. */
+let capabilities: { market_enabled?: boolean } | undefined; // DALTON-HOOK(dalton-nav)
 
 /** What the shared cache holds for each query the gate asks. */
 function cached(queryKey: readonly unknown[]) {
@@ -50,6 +52,7 @@ function cached(queryKey: readonly unknown[]) {
     return ledgerRows === undefined ? undefined : { items: Array(ledgerRows).fill({}), next_cursor: null };
   }
   if (key === JSON.stringify(queryKeys.features.list())) return features;
+  if (key === JSON.stringify(queryKeys.dalton.capabilities())) return capabilities; // DALTON-HOOK(dalton-nav)
   throw new Error(`the nav gate asked an unexpected query: ${key}`);
 }
 
@@ -67,6 +70,7 @@ beforeEach(() => {
   servers = [];
   ledgerRows = 0;
   features = [];
+  capabilities = undefined;
 });
 
 describe('the primary nav', () => {
@@ -79,18 +83,25 @@ describe('the primary nav', () => {
     expect(keys()).toEqual(expect.arrayContaining(defaultItems));
   });
 
-  it('hides /market and /dashboard when isDaltonBuild is enabled', () => {
+  // DALTON-HOOK(dalton-nav): the Everflow build keeps 行情 and the dashboard; market follows the deployment capability
+  it('keeps /market and /dashboard in a Dalton build', () => {
     vi.stubEnv('VITE_DALTON_UI', 'true');
     resetDaltonPublicConfig();
     try {
-      expect(keys()).not.toContain('/market');
-      expect(keys()).not.toContain('/dashboard');
-      // DALTON-HOOK(monitors): include top-level /monitors route in Dalton build nav list
-      expect(keys()).toEqual(['/chat', '/automations', '/monitors', '/plugins']);
+      expect(keys()).toContain('/market');
+      expect(keys()).toContain('/dashboard');
+      expect(keys()).toContain('/monitors');
     } finally {
       vi.unstubAllEnvs();
       resetDaltonPublicConfig();
     }
+  });
+
+  it('hides /market when the deployment turns the market capability off', () => {
+    capabilities = { market_enabled: false };
+    expect(keys()).not.toContain('/market');
+    capabilities = { market_enabled: true };
+    expect(keys()).toContain('/market');
   });
 
   // DALTON-HOOK(hide-trading): Orders nav item is unconditionally hidden and never queries brokerage/order state

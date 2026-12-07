@@ -617,7 +617,7 @@
 
 | 变量名 | 来源 | 用途 | 谁读取 | 读取时机 | 改动后生效方式与收敛建议 | 核心安装是否需要 |
 |---|---|---|---|---|---|---|
-| `VITE_DALTON_MODE` | `web/src/components/Main/Main.tsx:81,189,196`, `useNavItems.ts:14`, `creditPauseCard.ts:29` | 早期遗留的 Dalton 导航重定向判断变量（现已由 `isDaltonBuild` 涵盖） | `Main.tsx`, `useNavItems.ts`, `creditPauseCard.ts` | 前端构建期 | 第 4 批步骤 4d 将这 3 个文件的引用统一替换为 `isDaltonBuild`（`web/src/config/brand.ts:41`）后退役该变量 | 否（代码内部清理） |
+| `VITE_DALTON_MODE` | `web/src/components/Main/Main.tsx:81,189,196`, `useNavItems.ts:14`, `creditPauseCard.ts:29` | 早期遗留的导航开关：设了就隐藏行情和仪表盘。Everflow 生产从未设置，两者一直显示（12-06 修正：行情改看能力 `market_enabled`，仪表盘始终显示，跳转回到 `/dashboard`） | `Main.tsx`, `useNavItems.ts`, `creditPauseCard.ts` | 前端构建期 | 第 4 批步骤 4d 将这 3 个文件的引用统一替换为 `isDaltonBuild`（`web/src/config/brand.ts:41`）后退役该变量 | 否（代码内部清理） |
 | `VITE_APP_ENTRY_PATH` | `web/src/config/hostMode.ts` | 上游 `VITE_HOST_MODE=platform` 模式下 SPA（单页网页应用）挂载子路径（默认 `/app`） | `web/src/config/hostMode.ts` | 前端构建期 | 仅上游多租户平台使用，保持构建期不变 | 否 |
 | `VITE_PLATFORM_URL` | `web/src/config/supportLinks.ts`, `Dockerfile.web` | 上游 `platform` 模式下跳转账户与账单门户根路径（默认 `/account`） | `supportLinks.ts`, `Automations/utils/status.ts`, `ChatAgent/` | 前端构建期 | 仅上游多租户平台使用，保持构建期不变 | 否 |
 

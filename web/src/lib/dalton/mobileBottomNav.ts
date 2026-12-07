@@ -14,8 +14,8 @@ export interface MobileBottomNavPartition {
 /**
  * Partition mobile bottom-bar items into 4 primary tabs + "More" overflow.
  *
- * - Reads market capability from `useCapabilities()` rather than relying on the
- *   `isDaltonBuild` filter in `useNavItems()`.
+ * - Reads market capability from `useCapabilities()`, the same capability
+ *   `useNavItems()` checks.
  * - Standard mode (dashboard present) + market enabled: `[Dashboard, Chat, Market, Monitors]`
  * - Dalton mode (dashboard absent) + market enabled: `[Chat, Market, Monitors, Settings]`
  * - Market capability unavailable: falls back to `/automations` in place of `/market`

@@ -130,7 +130,7 @@ describe('BottomTabBar mobile overflow menu', () => {
     expect(await screen.findByRole('menuitem', { name: 'Automations' })).toBeInTheDocument();
   });
 
-  it('uses real useNavItems + useCapabilities chain for Dalton build (isDaltonBuild): [Chat, Market, Monitors, Settings] when market capability is enabled', async () => {
+  it('uses real useNavItems + useCapabilities chain for Dalton build: same tabs as standard mode, [Dashboard, Chat, Market, Monitors]', async () => {
     const user = userEvent.setup();
     vi.stubEnv('VITE_DALTON_UI', 'true');
     resetDaltonPublicConfig();
@@ -140,10 +140,10 @@ describe('BottomTabBar mobile overflow menu', () => {
     });
 
     expect(getPrimaryLabels(container)).toEqual([
+      'Dashboard',
       'Chat Agent',
       'Market View',
       'Monitors',
-      'Settings',
     ]);
 
     await user.click(screen.getByTestId('bottom-tab-more'));
@@ -165,7 +165,7 @@ describe('BottomTabBar mobile overflow menu', () => {
     expect(screen.queryByRole('button', { name: 'Market View' })).not.toBeInTheDocument();
     unmount();
 
-    // Case 2: Dalton build (isDaltonBuild, no dashboard) + market_enabled: false
+    // Case 2: Dalton build (dashboard present) + market_enabled: false
     vi.stubEnv('VITE_DALTON_UI', 'true');
     resetDaltonPublicConfig();
     const { container: daltonModeContainer } = renderWithProviders(<BottomTabBar />, {
@@ -173,10 +173,10 @@ describe('BottomTabBar mobile overflow menu', () => {
       queryClient: makeClient({ marketEnabled: false }),
     });
     expect(getPrimaryLabels(daltonModeContainer)).toEqual([
+      'Dashboard',
       'Chat Agent',
       'Automations',
       'Monitors',
-      'Settings',
     ]);
     expect(screen.queryByRole('button', { name: 'Market View' })).not.toBeInTheDocument();
   });
