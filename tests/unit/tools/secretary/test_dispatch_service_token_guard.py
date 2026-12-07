@@ -11,7 +11,7 @@ fire.
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -191,6 +191,8 @@ async def test_report_back_oss_mode_posts_without_token(monkeypatch):
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     _unset_token(monkeypatch)
     # DALTON-HOOK(member-removal): no Postgres pool here; the owner is not being removed
+    from unittest.mock import create_autospec
+
     from src.dalton.services import member_runtime_stop
 
     monkeypatch.setattr(
