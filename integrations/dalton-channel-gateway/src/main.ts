@@ -129,6 +129,7 @@ export interface PrepareGatewayRuntimeOptions {
   logger?: SubsystemLogger;
   vaultTimeoutMs?: number;
   onLeaseLost?: (reason: string, error?: unknown) => void;
+  onBackendRecoveredExit?: () => void;
   adapterOverrides?: {
     feishu?: Partial<FeishuChannelAdapterOptions>;
   };
@@ -257,7 +258,9 @@ export async function prepareGatewayRuntime(
     config,
     backend,
     adapters,
+    fetchImpl: options.fetchImpl,
     onLeaseLost: options.onLeaseLost,
+    onBackendRecoveredExit: options.onBackendRecoveredExit,
   });
 
   return {
@@ -280,6 +283,12 @@ export async function main(
         `[dalton-channel-gateway] fatal: gateway lease lost (${reason}); exiting\n`,
       );
       process.exit(1);
+    },
+    onBackendRecoveredExit: () => {
+      process.stdout.write(
+        "[dalton-channel-gateway] backend recovered; exiting alerts-only degraded mode for restart\n",
+      );
+      process.exit(0);
     },
   });
 

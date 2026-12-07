@@ -7,7 +7,10 @@ import {
 import type { AddressInfo } from "node:net";
 import { AgentRoutesHandler } from "./agent-routes.js";
 import { extractUserIdHeader, verifyServiceToken } from "./auth.js";
-import type { BackendClient } from "./backend-client.js";
+import {
+  type BackendClient,
+  isBackendAlertsOnlyError,
+} from "./backend-client.js";
 import type { ChannelAdapter } from "./channels/adapter.js";
 import {
   resolveSafeQrError,
@@ -33,6 +36,11 @@ import {
   StaleGatewayEpochError,
 } from "./gateway-lease.js";
 import { ChannelGatewayOrchestrator } from "./orchestrator.js";
+import { waitForAbortableDelay } from "./shared/async.js";
+import {
+  createSubsystemLogger,
+  extractSafeLogErrorFields,
+} from "./shared/logger.js";
 import type {
   AgentAutomationOutputPutRequest,
   AgentAutomationRunFinishRequest,
@@ -203,8 +211,9 @@ export function sanitizePublicWeixinQrResponse(
 export function createOpsAlertSender(options: {
   adapters: ReadonlyMap<ChannelPlatform, ChannelAdapter>;
   backend: BackendClient;
+  isBackendDegraded?: () => boolean;
 }): OpsAlertSender {
-  const { adapters, backend } = options;
+  const { adapters, backend, isBackendDegraded } = options;
   return async (
     targetAddress: string,
     text: string,
@@ -249,6 +258,11 @@ export function createOpsAlertSender(options: {
       return { messageId: sent.messageId };
     }
     if (targetAddress.startsWith("weixin:user:")) {
+      if (isBackendDegraded?.()) {
+        throw new Error(
+          "Backend is unavailable; Weixin ops alerts cannot be sent in degraded mode.",
+        );
+      }
       const weixinAdapter = adapters.get("weixin");
       if (!weixinAdapter) {
         throw new Error("Weixin adapter is not configured for ops alerts.");
@@ -287,6 +301,9 @@ export function createOpsAlertSender(options: {
   };
 }
 
+const DEFAULT_DEGRADED_HEALTH_PROBE_INTERVAL_MS = 10_000;
+const DEFAULT_DEGRADED_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+
 export function createGatewayApp(options: {
   config: GatewayConfig;
   backend: BackendClient;
@@ -294,10 +311,12 @@ export function createGatewayApp(options: {
   backoffDelayFn?: (ms: number) => Promise<void>;
   busyThreadMaxWaitMs?: number;
   nowFn?: () => number;
+  fetchImpl?: typeof fetch;
   leaseManager?: GatewayLeaseManager;
   enableLease?: boolean;
   leaseTtlSeconds?: number;
   leaseHeartbeatIntervalMs?: number;
+  leaseSafetyMarginMs?: number;
   leaseAcquireRetryMs?: number;
   retryDelayFn?: (ms: number, signal?: AbortSignal) => Promise<boolean>;
   preflightRetryMaxElapsedMs?: number;
@@ -306,7 +325,10 @@ export function createGatewayApp(options: {
   opsAlertTargetsFetcher?: OpsAlertTargetsFetcher;
   opsAlertTargetsCachePath?: string;
   opsAlertTargetsRefreshIntervalMs?: number;
+  degradedHealthProbeIntervalMs?: number;
+  backendHealthCheck?: (signal: AbortSignal) => Promise<boolean>;
   onLeaseLost?: (reason: string, error?: unknown) => void;
+  onBackendRecoveredExit?: () => void;
 }): GatewayApp {
   const { config, backend, adapters } = options;
   if (config.host !== "127.0.0.1") {
@@ -353,7 +375,13 @@ export function createGatewayApp(options: {
     backend,
     dataTaskNotifications,
   );
-  const sendOpsPlainText = createOpsAlertSender({ adapters, backend });
+  const serverLogger = createSubsystemLogger("gateway-server");
+  let alertsOnlyDegraded = false;
+  const sendOpsPlainText = createOpsAlertSender({
+    adapters,
+    backend,
+    isBackendDegraded: () => alertsOnlyDegraded,
+  });
   const opsAlertTargetsFetcher =
     options.opsAlertTargetsFetcher ??
     (config.backendUrl && config.serviceToken
@@ -413,8 +441,98 @@ export function createGatewayApp(options: {
   const shouldUseLease =
     config.mode !== "outgoing" && options.enableLease !== false;
   let leaseReady = !shouldUseLease;
+  let hasStartedNormally = false;
   let stopInProgress = false;
-  const handleFatalLeaseLost = (reason: string, error?: unknown): void => {
+  let degradedProbeAbortController: AbortController | null = null;
+  let degradedKeepaliveTask: Promise<void> | null = null;
+
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const checkBackendHealth =
+    options.backendHealthCheck ??
+    (async (signal: AbortSignal): Promise<boolean> => {
+      if (!config.backendUrl) {
+        return false;
+      }
+      const timeoutSignal = AbortSignal.timeout(
+        DEFAULT_DEGRADED_HEALTH_PROBE_TIMEOUT_MS,
+      );
+      const combinedSignal = AbortSignal.any([signal, timeoutSignal]);
+      const resp = await fetchImpl(`${config.backendUrl}/health`, {
+        method: "GET",
+        redirect: "error",
+        cache: "no-store",
+        signal: combinedSignal,
+      });
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // Ignore stream cancellation errors.
+      }
+      return resp.status === 200;
+    });
+
+  const hasLoadedOutboundAlertCredentials = (): boolean => {
+    const feishu = adapters.get("feishu");
+    if (feishu?.isConfigured() && typeof feishu.sendPlainText === "function") {
+      return true;
+    }
+    const discord = adapters.get("discord");
+    if (discord?.isConfigured()) {
+      return true;
+    }
+    return false;
+  };
+
+  const extractHttpStatus = (error: unknown): number | undefined => {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "status" in error &&
+      typeof (error as { status?: unknown }).status === "number"
+    ) {
+      return (error as { status: number }).status;
+    }
+    return undefined;
+  };
+
+  const isStaleEpochTakeover = (reason: string, error?: unknown): boolean =>
+    isStaleGatewayEpochError(error) || reason.includes("stale_epoch");
+
+  const isBackendUnreachableLeaseExpiry = (
+    reason: string,
+    error?: unknown,
+  ): boolean => {
+    if (isStaleEpochTakeover(reason, error)) {
+      return false;
+    }
+    const status = extractHttpStatus(error);
+    if (
+      status !== undefined &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 408 &&
+      status !== 429
+    ) {
+      return false;
+    }
+    return (
+      reason === "lease_expired_timer" ||
+      reason === "heartbeat_expired" ||
+      reason === "lease_expired_local_check"
+    );
+  };
+
+  const canEnterAlertsOnlyDegraded = (
+    reason: string,
+    error?: unknown,
+  ): boolean =>
+    !stopInProgress &&
+    !alertsOnlyDegraded &&
+    hasStartedNormally &&
+    isBackendUnreachableLeaseExpiry(reason, error) &&
+    hasLoadedOutboundAlertCredentials();
+
+  const abortRuntimeWorkSync = (): void => {
     // Decision #1 & R5 #3: synchronously abort ALL in-flight sends, uploads, QR, inbound
     // attachment uploads, in-delivery retry waits, and long-polling loops BEFORE waiting on
     // any async teardown, and prevent any post-lease-loss I-7 settlement.
@@ -428,6 +546,100 @@ export function createGatewayApp(options: {
     for (const adapter of adapters.values()) {
       adapter.abortAllInFlight?.();
     }
+  };
+
+  const stopWatchesAndAdaptersBounded = async (): Promise<void> => {
+    await Promise.race([
+      (async () => {
+        await orchestrator.stopAllWatches();
+        for (const adapter of adapters.values()) {
+          try {
+            await adapter.stop();
+          } catch {
+            // Best-effort adapter shutdown.
+          }
+        }
+      })(),
+      new Promise<void>((resolveTimeout) => {
+        const timer = setTimeout(resolveTimeout, 1_500);
+        timer.unref?.();
+      }),
+    ]);
+  };
+
+  const enterAlertsOnlyDegraded = (reason: string, error?: unknown): void => {
+    alertsOnlyDegraded = true;
+    backend.setAlertsOnlyMode?.(true);
+    abortRuntimeWorkSync();
+    serverLogger.warn(
+      "Gateway lease expired while backend is unavailable; entering alerts-only degraded keepalive",
+      {
+        reason,
+        ...(error !== undefined ? extractSafeLogErrorFields(error) : {}),
+      },
+    );
+
+    const probeController = new AbortController();
+    degradedProbeAbortController = probeController;
+    const task = (async () => {
+      await stopWatchesAndAdaptersBounded();
+      const probeIntervalMs = Math.max(
+        20,
+        options.degradedHealthProbeIntervalMs ??
+          DEFAULT_DEGRADED_HEALTH_PROBE_INTERVAL_MS,
+      );
+      while (!stopInProgress && !probeController.signal.aborted) {
+        const slept = await waitForAbortableDelay(
+          probeIntervalMs,
+          probeController.signal,
+        );
+        if (!slept || stopInProgress || probeController.signal.aborted) {
+          return;
+        }
+        let healthy = false;
+        try {
+          healthy = await checkBackendHealth(probeController.signal);
+        } catch {
+          healthy = false;
+        }
+        if (!healthy || stopInProgress || probeController.signal.aborted) {
+          continue;
+        }
+        serverLogger.info(
+          "Backend health recovered during alerts-only degraded keepalive; exiting for restart",
+        );
+        stopInProgress = true;
+        try {
+          if (server.listening) {
+            (
+              server as Server & { closeAllConnections?: () => void }
+            ).closeAllConnections?.();
+            await Promise.race([
+              new Promise<void>((resolveClose) => {
+                server.close(() => resolveClose());
+              }),
+              new Promise<void>((resolveTimeout) => {
+                const timer = setTimeout(resolveTimeout, 1_500);
+                timer.unref?.();
+              }),
+            ]);
+          }
+        } finally {
+          alertsOnlyDegraded = false;
+          options.onBackendRecoveredExit?.();
+        }
+        return;
+      }
+    })().finally(() => {
+      if (degradedKeepaliveTask === task) {
+        degradedKeepaliveTask = null;
+      }
+    });
+    degradedKeepaliveTask = task;
+  };
+
+  const handleFatalLeaseLost = (reason: string, error?: unknown): void => {
+    abortRuntimeWorkSync();
     if (!stopInProgress) {
       stopInProgress = true;
       void (async () => {
@@ -453,10 +665,41 @@ export function createGatewayApp(options: {
             }),
           ]);
         } finally {
+          alertsOnlyDegraded = false;
           options.onLeaseLost?.(reason, error);
         }
       })();
     }
+  };
+
+  const isFatalDegradedSupersede = (
+    reason: string,
+    error?: unknown,
+  ): boolean => {
+    if (
+      isStaleEpochTakeover(reason, error) ||
+      reason === "heartbeat_auth_failed"
+    ) {
+      return true;
+    }
+    const status = extractHttpStatus(error);
+    return status === 401 || status === 403;
+  };
+
+  const handleLeaseLost = (reason: string, error?: unknown): void => {
+    if (alertsOnlyDegraded) {
+      if (isFatalDegradedSupersede(reason, error)) {
+        degradedProbeAbortController?.abort();
+        degradedProbeAbortController = null;
+        handleFatalLeaseLost(reason, error);
+      }
+      return;
+    }
+    if (canEnterAlertsOnlyDegraded(reason, error)) {
+      enterAlertsOnlyDegraded(reason, error);
+      return;
+    }
+    handleFatalLeaseLost(reason, error);
   };
 
   const activeFeishuAppId = adapters.get("feishu")?.getActiveAppId?.();
@@ -466,12 +709,13 @@ export function createGatewayApp(options: {
         backend,
         ttlSeconds: options.leaseTtlSeconds,
         heartbeatIntervalMs: options.leaseHeartbeatIntervalMs,
+        safetyMarginMs: options.leaseSafetyMarginMs,
         acquireRetryMs: options.leaseAcquireRetryMs,
         ...(activeFeishuAppId ? { feishuAppId: activeFeishuAppId } : {}),
         onEpochAcquired: (epoch) => {
           backend.setGatewayEpoch?.(epoch);
         },
-        onLeaseLost: handleFatalLeaseLost,
+        onLeaseLost: handleLeaseLost,
         onLeaseRecovered: () => {
           adapters.get("weixin")?.ensurePollableMonitorsRunning?.();
         },
@@ -518,7 +762,11 @@ export function createGatewayApp(options: {
       };
 
       if (method === "GET" && pathname === "/health") {
-        sendJson(res, 200, { ok: true, ready: isGatewayReady() });
+        sendJson(res, 200, {
+          ok: true,
+          ready: isGatewayReady(),
+          ...(alertsOnlyDegraded ? { degraded: true } : {}),
+        });
         return;
       }
 
@@ -540,8 +788,19 @@ export function createGatewayApp(options: {
           configPath: config.opsAlertsFile,
           sendPlainText: sendOpsPlainText,
           targetResolver: opsAlertTargetResolver,
+          skipBackendFetch: alertsOnlyDegraded,
         });
         sendJson(res, result.status, result.data);
+        return;
+      }
+
+      if (alertsOnlyDegraded) {
+        sendJson(res, 503, {
+          ok: false,
+          code: "backend_unavailable",
+          detail:
+            "Gateway is in alerts-only degraded mode while backend is unavailable.",
+        });
         return;
       }
 
@@ -554,6 +813,15 @@ export function createGatewayApp(options: {
             ok: false,
             code: "invalid_json",
             message: "Malformed JSON request body.",
+          });
+          return;
+        }
+        if (alertsOnlyDegraded || stopInProgress) {
+          sendJson(res, 503, {
+            ok: false,
+            code: "backend_unavailable",
+            detail:
+              "Gateway is in alerts-only degraded mode while backend is unavailable.",
           });
           return;
         }
@@ -897,6 +1165,15 @@ export function createGatewayApp(options: {
 
       sendJson(res, 404, { detail: "Not found" });
     } catch (err) {
+      if (isBackendAlertsOnlyError(err)) {
+        sendJson(res, 503, {
+          ok: false,
+          code: "backend_unavailable",
+          detail:
+            "Gateway is in alerts-only degraded mode while backend is unavailable.",
+        });
+        return;
+      }
       if (isLeaseSafetyMarginPauseError(err)) {
         sendJson(res, 503, {
           code: "gateway_lease_paused",
@@ -989,6 +1266,16 @@ export function createGatewayApp(options: {
               await adapter.start();
             }
           }
+          if (
+            stopInProgress ||
+            (leaseManager && (leaseManager.isLost || leaseManager.isLeaseExpired()))
+          ) {
+            throw new StaleGatewayEpochError(
+              "Gateway lease lost while starting adapters",
+              { status: 409, epoch: leaseManager?.epoch ?? null },
+            );
+          }
+          hasStartedNormally = true;
         } catch (err) {
           leaseReady = false;
           deliveryService.setStartupBlocked(true);
@@ -1012,8 +1299,21 @@ export function createGatewayApp(options: {
       return { host: addr.address, port: addr.port };
     },
     async stop(): Promise<void> {
+      const wasAlertsOnlyDegraded = alertsOnlyDegraded;
       stopInProgress = true;
       leaseReady = false;
+      degradedProbeAbortController?.abort();
+      degradedProbeAbortController = null;
+      if (wasAlertsOnlyDegraded && server.listening) {
+        (
+          server as Server & { closeAllConnections?: () => void }
+        ).closeAllConnections?.();
+        await new Promise<void>((resolveClose) => {
+          server.close(() => resolveClose());
+        });
+      }
+      await degradedKeepaliveTask?.catch(() => undefined);
+      alertsOnlyDegraded = false;
       stopOpsAlertRefreshTimer();
       agentRoutes.dispose();
       deliveryService.setStartupBlocked(true);

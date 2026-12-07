@@ -466,6 +466,7 @@ export class OpsAlertTargetResolver {
     fileTargetsOrLoader:
       | readonly string[]
       | (() => Promise<readonly string[]>),
+    options?: { skipBackendFetch?: boolean },
   ): Promise<ResolvedOpsAlertTargets> {
     const loadFileTargets = async (): Promise<string[]> => {
       if (typeof fileTargetsOrLoader === "function") {
@@ -482,7 +483,7 @@ export class OpsAlertTargetResolver {
       return { targets: await loadFileTargets(), source: "file_unconfigured" };
     }
 
-    if (this.fetcher) {
+    if (this.fetcher && !options?.skipBackendFetch) {
       const refreshed = await this.runSingleFlightRefresh();
       if (refreshed.ok) {
         if (refreshed.configured) {
@@ -627,6 +628,7 @@ export async function handleOpsAlert(options: {
   configPath: string | undefined;
   sendPlainText: OpsAlertSender | undefined;
   targetResolver?: OpsAlertTargetResolver;
+  skipBackendFetch?: boolean;
 }): Promise<OpsAlertResult> {
   if (!isLoopbackAddress(options.remoteAddress)) {
     return {
@@ -718,7 +720,9 @@ export async function handleOpsAlert(options: {
   }
   const loadFileTargets = () => loadOpsAlertFileTargets(options.configPath);
   const resolved = options.targetResolver
-    ? await options.targetResolver.resolve(loadFileTargets)
+    ? await options.targetResolver.resolve(loadFileTargets, {
+        skipBackendFetch: options.skipBackendFetch,
+      })
     : { targets: await loadFileTargets(), source: "file_fallback" as const };
   if (resolved.targets.length === 0) {
     return invalidConfig();
