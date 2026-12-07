@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import asyncio
 import hashlib
 import json
 import logging
@@ -418,6 +419,69 @@ async def record_capacity_unavailable(
         return None
 
 
+async def read_capacity_unavailable_cooldown(
+    *,
+    user_id: str,
+    provider: str,
+    model_name: str,
+    cred_user_id: str = "",
+    credential_id: str = "",
+    now_ts: float | None = None,
+    cache: Any = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read active ``dalton:capacity_unavailable:*`` cooldown from Redis, failing open."""
+    cred_user = await _resolve_cred_user_async(user_id, cred_user_id=cred_user_id)
+    key = capacity_unavailable_redis_key(
+        cred_user_id=cred_user,
+        provider=provider,
+        model_name=model_name,
+        credential_id=credential_id,
+    )
+    if not key:
+        return None, None
+    eff_cache = cache if cache is not None else get_cache_client()
+    if eff_cache is None:
+        return key, None
+
+    raw: Any = None
+    try:
+        cache_get = getattr(eff_cache, "get", None)
+        if callable(cache_get):
+            raw = await cache_get(key)
+        elif getattr(eff_cache, "enabled", False) and getattr(eff_cache, "client", None) is not None:
+            client_get = getattr(eff_cache.client, "get", None)
+            if callable(client_get):
+                raw = await client_get(key)
+    except Exception as exc:
+        logger.debug(
+            "[credential_health] read_capacity_unavailable_cooldown failed (key=%s): %s",
+            key,
+            type(exc).__name__,
+        )
+        return key, None
+
+    if raw is None:
+        return key, None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return key, None
+    elif isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return key, None
+    if not isinstance(raw, Mapping):
+        return key, None
+
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    expires_at_raw = raw.get("expires_at")
+    if isinstance(expires_at_raw, (int, float)) and float(expires_at_raw) <= eff_now:
+        return key, None
+    return key, dict(raw)
+
+
 def _provider_display_label(provider: str) -> str:
     prov = str(provider or "").strip()
     if not prov:
@@ -607,3 +671,261 @@ async def send_model_unavailable_alert(
             type(exc).__name__,
         )
         return False
+
+
+_CREDENTIAL_HEALTH_RECORDED_ATTR = "_dalton_credential_health_recorded"
+_BACKGROUND_HEALTH_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _mark_exc_health_recorded(exc: BaseException) -> None:
+    try:
+        setattr(exc, _CREDENTIAL_HEALTH_RECORDED_ATTR, True)
+    except Exception:
+        pass
+
+
+def _extract_subscription_client_context(
+    client: Any,
+    *,
+    model_name: str = "",
+    exc: BaseException | None = None,
+) -> dict[str, str] | None:
+    """Extract subscription metadata from a chat client, or ``None`` for non-OAuth clients."""
+    if client is None:
+        return None
+    from src.dalton.llm.oauth_refresh import oauth_rebuild_spec
+
+    spec = oauth_rebuild_spec(client)
+    meta = getattr(client, "metadata", None)
+    call_meta = getattr(client, "_call_metadata", None)
+
+    def _meta_str(key: str) -> str:
+        for container in (call_meta, meta):
+            if isinstance(container, Mapping):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
+
+    billing = _meta_str("billing_type").lower()
+    if spec is None and billing != "oauth":
+        return None
+
+    user_id = (spec.user_id if spec is not None else "") or ""
+    if not user_id:
+        try:
+            from langgraph.config import get_config
+
+            cfg_user = (get_config().get("configurable") or {}).get("user_id")
+            if cfg_user:
+                user_id = str(cfg_user).strip()
+        except Exception:
+            pass
+
+    provider = (spec.provider if spec is not None else "") or _meta_str("pricing_provider")
+    eff_model = (
+        (spec.model_name if spec is not None else "")
+        or _meta_str("manifest_model")
+        or _meta_str("catalog_model")
+        or str(model_name or "").strip()
+        or str(getattr(client, "model", "") or getattr(client, "model_name", "") or "").strip()
+    )
+    if not provider and eff_model:
+        try:
+            from src.dalton.llm.unattended_fallback import _resolve_model_subscription_info
+
+            sub_id, _, _, _ = _resolve_model_subscription_info(eff_model, ignore_custom_models=True)
+            if sub_id:
+                provider = sub_id
+        except Exception:
+            pass
+    if not provider and exc is not None:
+        try:
+            from src.dalton.llm.providers.antigravity.client import is_antigravity_capacity_error
+
+            if is_antigravity_capacity_error(exc):
+                provider = ANTIGRAVITY_PROVIDER
+        except Exception:
+            pass
+
+    token_digest_val = (spec.token_digest if spec is not None else "").strip().lower()
+    cred_id = ""
+    if spec is not None:
+        cred_id = (spec.credential_id or "").strip()
+        if not cred_id:
+            acct = (spec.account_id or "").strip()
+            if acct and not acct.startswith("muse-api-key"):
+                cred_id = acct
+
+    return {
+        "user_id": user_id.strip(),
+        "provider": provider.strip(),
+        "model_name": eff_model.strip(),
+        "token_digest": token_digest_val,
+        "credential_id": cred_id,
+    }
+
+
+async def arecord_model_failure_health(
+    exc: BaseException,
+    *,
+    client: Any,
+    model_name: str = "",
+    capacity_retries_exhausted: bool = False,
+) -> None:
+    """Record account-ban 403 / exhausted Antigravity capacity 503 and send ops alert.
+
+    Called from ``ModelResilienceMiddleware`` when giving up on a candidate. Never raises
+    non-cancellation exceptions and never alters retry, fallback, or error behavior.
+    """
+    try:
+        if getattr(exc, _CREDENTIAL_HEALTH_RECORDED_ATTR, False):
+            return
+
+        ban_code = classify_account_ban_403(exc)
+        cap_503 = bool(capacity_retries_exhausted and is_capacity_exhausted_503(exc))
+        if ban_code is None and not cap_503:
+            return
+
+        if cap_503:
+            from src.llms.error_classification import (
+                has_streamed_output,
+                model_call_has_emitted_output,
+            )
+
+            if has_streamed_output(exc) or model_call_has_emitted_output():
+                cap_503 = False
+                if ban_code is None:
+                    return
+
+        ctx = _extract_subscription_client_context(
+            client,
+            model_name=model_name,
+            exc=exc,
+        )
+        if ctx is None or not ctx["user_id"] or not ctx["provider"] or not ctx["model_name"]:
+            return
+
+        if ban_code is not None:
+            marked = await record_account_ban(
+                user_id=ctx["user_id"],
+                provider=ctx["provider"],
+                error_code=ban_code,
+                token_digest=ctx["token_digest"],
+                model_name=ctx["model_name"],
+            )
+            _mark_exc_health_recorded(exc)
+            if marked:
+                await send_model_unavailable_alert(
+                    kind="account_ban",
+                    user_id=ctx["user_id"],
+                    provider=ctx["provider"],
+                    model_name=ctx["model_name"],
+                    reason_code=ban_code,
+                    credential_id=ctx["credential_id"],
+                )
+            else:
+                logger.warning(
+                    "[credential_health] 403 %s did not update credential row; skipping ops alert (provider=%s, model=%s)",
+                    ban_code,
+                    ctx["provider"],
+                    ctx["model_name"],
+                )
+            return
+
+        if cap_503 and ctx["provider"] == ANTIGRAVITY_PROVIDER:
+            await record_capacity_unavailable(
+                user_id=ctx["user_id"],
+                provider=ctx["provider"],
+                model_name=ctx["model_name"],
+                credential_id=ctx["credential_id"],
+            )
+            _mark_exc_health_recorded(exc)
+            await send_model_unavailable_alert(
+                kind="capacity_unavailable",
+                user_id=ctx["user_id"],
+                provider=ctx["provider"],
+                model_name=ctx["model_name"],
+                reason_code="capacity_exhausted_503",
+                credential_id=ctx["credential_id"],
+            )
+    except Exception as err:
+        logger.warning(
+            "[credential_health] arecord_model_failure_health skipped (%s)",
+            type(err).__name__,
+        )
+
+
+def schedule_background_health_task(coro: Any) -> asyncio.Task[Any] | None:
+    """Schedule a credential-health coroutine on the running loop with strong-ref cleanup."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            coro.close()
+        except Exception:
+            pass
+        logger.debug(
+            "[credential_health] no running event loop; skipping background health task"
+        )
+        return None
+    try:
+        task = loop.create_task(coro)
+    except Exception:
+        # A closing loop must not replace the caller's original error.
+        coro.close()
+        logger.debug("[credential_health] could not schedule background health task", exc_info=True)
+        return None
+    _BACKGROUND_HEALTH_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_HEALTH_TASKS.discard)
+    return task
+
+
+def schedule_model_failure_health(
+    exc: BaseException,
+    *,
+    client: Any,
+    model_name: str = "",
+    capacity_retries_exhausted: bool = False,
+) -> asyncio.Task[Any] | None:
+    """Schedule ``arecord_model_failure_health`` on the running loop off the critical path.
+
+    - Used by both async and sync ``ModelResilienceMiddleware`` give-up points so slow
+      alerts, DB/Redis I/O, or task cancellation never delay or alter the raised 403/503.
+    - Holds a strong reference in ``_BACKGROUND_HEALTH_TASKS`` until the task finishes.
+    - Never calls ``asyncio.run``, never blocks, and never raises non-cancellation errors.
+    """
+    try:
+        if getattr(exc, _CREDENTIAL_HEALTH_RECORDED_ATTR, False):
+            return None
+        ban_code = classify_account_ban_403(exc)
+        cap_503 = bool(capacity_retries_exhausted and is_capacity_exhausted_503(exc))
+        if ban_code is None and not cap_503:
+            return None
+        if cap_503:
+            from src.llms.error_classification import (
+                has_streamed_output,
+                model_call_has_emitted_output,
+            )
+
+            if has_streamed_output(exc) or model_call_has_emitted_output():
+                cap_503 = False
+                if ban_code is None:
+                    return None
+        return schedule_background_health_task(
+            arecord_model_failure_health(
+                exc,
+                client=client,
+                model_name=model_name,
+                capacity_retries_exhausted=cap_503,
+            )
+        )
+    except Exception as err:
+        logger.warning(
+            "[credential_health] schedule_model_failure_health skipped (%s)",
+            type(err).__name__,
+        )
+        return None
+
+
+record_model_failure_health_sync = schedule_model_failure_health

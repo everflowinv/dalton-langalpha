@@ -2695,6 +2695,17 @@ class ModelResilienceMiddleware(AgentMiddleware):
                                 frozen_expires_at=frozen_expires_at,
                                 now_epoch=now_epoch,
                             )
+                        try:  # DALTON-HOOK(credential-health): record account-ban 403 / exhausted capacity 503 and alert
+                            from src.dalton.llm.credential_health import schedule_model_failure_health
+
+                            schedule_model_failure_health(
+                                exc,
+                                client=req.model,
+                                model_name=name,
+                                capacity_retries_exhausted=is_capacity_503 and in_capacity_backoff,
+                            )
+                        except Exception:
+                            pass
                         if self._hands_up(exc):
                             overflow = exc
                             refused_at = max(refused_at or 0, _window(req.model) or math.inf)
@@ -2827,6 +2838,17 @@ class ModelResilienceMiddleware(AgentMiddleware):
                             frozen_expires_at=frozen_expires_at,
                             now_epoch=now_epoch,
                         )
+                    try:  # DALTON-HOOK(credential-health): record account-ban 403 / exhausted capacity 503 and alert
+                        from src.dalton.llm.credential_health import schedule_model_failure_health
+
+                        schedule_model_failure_health(
+                            exc,
+                            client=req.model,
+                            model_name=name,
+                            capacity_retries_exhausted=is_capacity_503 and in_capacity_backoff,
+                        )
+                    except Exception:
+                        pass
                     return None, _AttemptRecord(name, exc, status, attempts)
                 self._emit_retry(name, attempts, exc, status, recovery.delay)
                 if is_capacity_503:  # DALTON-HOOK(antigravity-capacity-retry)
@@ -3113,6 +3135,17 @@ class ModelResilienceMiddleware(AgentMiddleware):
                                 frozen_expires_at=frozen_expires_at,
                                 now_epoch=now_epoch,
                             )
+                        try:  # DALTON-HOOK(credential-health): record account-ban 403 / exhausted capacity 503 and alert
+                            from src.dalton.llm.credential_health import schedule_model_failure_health
+
+                            schedule_model_failure_health(
+                                exc,
+                                client=req.model,
+                                model_name=name,
+                                capacity_retries_exhausted=is_capacity_503 and in_capacity_backoff,
+                            )
+                        except Exception:
+                            pass
                         if self._hands_up(exc):
                             overflow = exc
                             refused_at = max(refused_at or 0, _window(req.model) or math.inf)

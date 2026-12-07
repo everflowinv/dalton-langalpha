@@ -3868,3 +3868,969 @@ def test_legacy_record_with_credential_reason_rerenders_as_auth_notice():
     assert _resolve_record_notice_kind({"reason": "plan_limit"}) == "subscription_quota_exhausted"
     assert _resolve_record_notice_kind({"reason": "out_of_credit"}) == "subscription_quota_exhausted"
     assert _resolve_record_notice_kind({"notice_kind": "subscription_quota_exhausted", "reason": "needs_reauth"}) == "subscription_quota_exhausted"
+    assert _resolve_record_notice_kind({"notice_kind": "subscription_capacity_unavailable", "reason": "capacity_exhausted_503"}) == "subscription_capacity_unavailable"
+    assert _resolve_record_notice_kind({"reason": "capacity_exhausted_503"}) == "subscription_capacity_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_capacity_cooldown_switches_subscription_pre_dispatch_and_never_triggers_cash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capacity 503 cooldown switches to another subscription model with Chinese notice and never uses cash."""
+    import json
+
+    from src.dalton.llm import credential_health as ch
+    from src.dalton.llm import unattended_cash_fallback as ucash_mod
+    from src.dalton.llm.providers.antigravity.client import AntigravityApiError
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    user_id = "user-cap-1"
+    holder_id = "holder-cap-1"
+    updated_at = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    healthy_conn = {
+        "account_id": "acct-ag-cap",
+        "email": "cap@everflow.test",
+        "plan_type": "ultra",
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+        "updated_at": updated_at,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+    }
+    cred_id = uf.resolve_oauth_credential_id_from_row(healthy_conn)
+
+    # Shared in-memory Redis cache backing both record_capacity_unavailable and inspect_subscription_availability
+    store: dict[str, str] = {}
+
+    class _FakeRedisClient:
+        async def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False) -> bool:
+            if nx and key in store:
+                return False
+            store[key] = value
+            return True
+
+        async def get(self, key: str) -> str | None:
+            return store.get(key)
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.client = _FakeRedisClient()
+
+        async def get(self, key: str) -> Any:
+            raw = store.get(key)
+            return json.loads(raw) if raw is not None else None
+
+    fake_cache = _FakeCache()
+    monkeypatch.setattr(ch, "get_cache_client", create_autospec(ch.get_cache_client, return_value=fake_cache))
+    monkeypatch.setattr(
+        redis_cache_mod,
+        "get_cache_client",
+        create_autospec(redis_cache_mod.get_cache_client, return_value=fake_cache),
+    )
+    monkeypatch.setattr(
+        ch,
+        "try_resolve_credential_holder_id_async",
+        create_autospec(ch.try_resolve_credential_holder_id_async, return_value=(holder_id, False)),
+    )
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, return_value=healthy_conn),
+    )
+
+    sub_map = {
+        "gemini-4-neon-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-high", False),
+        "gemini-4-neon-medium-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-medium", False),
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+        "gpt-6.2-sol-oauth": ("codex-oauth", "codex-oauth", "gpt-6.2-sol", False),
+    }
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            side_effect=lambda m, **_kw: sub_map.get(m, (None, "", m, False)),
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        create_autospec(uf.is_verified_system_subscription_model, side_effect=lambda m: m in sub_map),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_classify_candidate_billing",
+        create_autospec(uf._classify_candidate_billing, side_effect=lambda m, **_kw: ("oauth", sub_map[m][0])),
+    )
+
+    # 1) Write capacity cooldown via Step 1's record_capacity_unavailable
+    written_key = await ch.record_capacity_unavailable(
+        user_id=user_id,
+        provider="antigravity-oauth",
+        model_name="gemini-4-neon-high-oauth",
+        credential_id=cred_id,
+        ttl_seconds=600,
+    )
+    assert written_key is not None
+    assert written_key.startswith("dalton:capacity_unavailable:")
+
+    # 2) inspect_subscription_availability detects capacity cooldown only when include_capacity_cooldown=True
+    avail_default = await uf.inspect_subscription_availability(user_id, "gemini-4-neon-high-oauth")
+    assert avail_default.available is True
+
+    avail_neon_high = await uf.inspect_subscription_availability(
+        user_id, "gemini-4-neon-high-oauth", include_capacity_cooldown=True
+    )
+    assert avail_neon_high.available is False
+    assert avail_neon_high.kind == "capacity_unavailable"
+    assert avail_neon_high.refusal_code == "capacity_exhausted_503"
+    assert avail_neon_high.cooldown_key == written_key
+    assert "订阅模型暂时没有容量" in (avail_neon_high.message or "")
+
+    avail_neon_med = await uf.inspect_subscription_availability(
+        user_id, "gemini-4-neon-medium-oauth", include_capacity_cooldown=True
+    )
+    assert avail_neon_med.available is False
+    assert avail_neon_med.kind == "capacity_unavailable"
+
+    avail_hydrogen = await uf.inspect_subscription_availability(
+        user_id, "gemini-4-hydrogen-high-oauth", include_capacity_cooldown=True
+    )
+    assert avail_hydrogen.available is True
+
+    # 3) After expiry, inspect_subscription_availability returns available=True again
+    future_now = datetime.now(timezone.utc) + timedelta(seconds=605)
+    avail_after_expiry = await uf.inspect_subscription_availability(
+        user_id,
+        "gemini-4-neon-high-oauth",
+        include_capacity_cooldown=True,
+        now=future_now,
+    )
+    assert avail_after_expiry.available is True
+
+    # 4) 503 capacity error is never a quota/auth switch trigger for cash fallback
+    cap_503_exc = AntigravityApiError(
+        "Antigravity API error 503: No capacity available for model gemini-4-neon-high on the server",
+        status=503,
+    )
+    assert uf.is_quota_or_auth_switch_trigger(cap_503_exc) is False
+
+    # 5) Pre-dispatch switches from gemini-4-neon-high-oauth (skipping cooled neon-medium)
+    #    to healthy subscription gemini-4-hydrogen-high-oauth with Chinese capacity notice
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                [
+                    "gemini-4-neon-high-oauth",
+                    "gemini-4-neon-medium-oauth",
+                    "gemini-4-hydrogen-high-oauth",
+                ]
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        account_svc,
+        "require_policy",
+        create_autospec(account_svc.require_policy, return_value=ALLOW_ALL),
+    )
+
+    async def _fake_route(mk: str, **kwargs: Any) -> RouteFingerprint:
+        return RouteFingerprint(
+            model_key=mk,
+            provider=sub_map[mk][0],
+            model_id=sub_map[mk][2],
+            bound_base_url=None,
+            key_fingerprint=None,
+            billing="oauth",
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "resolve_live_route_fingerprint",
+        create_autospec(uf.resolve_live_route_fingerprint, side_effect=_fake_route),
+    )
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, return_value={}),
+    )
+
+    async def _fake_resolve_llm(base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model_name), llm_client=object())
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "resolve_llm_config",
+        create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
+    )
+    reserve_cash_spy = create_autospec(
+        ucash_mod.reserve_unattended_cash_fallback,
+        side_effect=AssertionError("capacity_unavailable must never trigger cash fallback"),
+    )
+    check_cash_spy = create_autospec(
+        ucash_mod.check_unattended_cash_fallback_eligibility,
+        side_effect=AssertionError("capacity_unavailable must never check cash fallback"),
+    )
+    monkeypatch.setattr(ucash_mod, "reserve_unattended_cash_fallback", reserve_cash_spy)
+    monkeypatch.setattr(ucash_mod, "check_unattended_cash_fallback_eligibility", check_cash_spy)
+
+    cfg, record = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        user_id,
+        "gemini-4-neon-high-oauth",
+        run_id="run-cap-1",
+    )
+    assert cfg.llm.name == "gemini-4-hydrogen-high-oauth"
+    assert record is not None
+    assert record["notice_kind"] == "subscription_capacity_unavailable"
+    assert "订阅模型暂时没有容量" in record["notice"]
+    reserve_cash_spy.assert_not_called()
+    check_cash_spy.assert_not_called()
+
+    # 6) Even when ALL subscription candidates are in capacity cooldown and cash fallback is ON,
+    #    pay-as-you-go cash fallback MUST NOT be triggered
+    await ch.record_capacity_unavailable(
+        user_id=user_id,
+        provider="antigravity-oauth",
+        model_name="gemini-4-hydrogen-high-oauth",
+        credential_id=cred_id,
+        ttl_seconds=600,
+    )
+    cfg_all_cool, record_all_cool = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        user_id,
+        "gemini-4-neon-high-oauth",
+        run_id="run-cap-2",
+    )
+    assert cfg_all_cool.llm.name == "gemini-4-neon-high-oauth"
+    assert record_all_cool is None
+    reserve_cash_spy.assert_not_called()
+    check_cash_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_primary_needs_reauth_with_only_capacity_cooled_backup_uses_backup_not_cash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When primary needs_reauth and the ONLY subscription backup is capacity-cooled,
+    automation pre-dispatch, continuation, and unattended subagent pool all use that backup
+    instead of falling through to pay-as-you-go cash fallback."""
+    import json
+
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from src.dalton.llm import credential_health as ch
+    from src.dalton.llm import subagent_quota_fallback as sqf
+    from src.dalton.llm import unattended_cash_fallback as ucash_mod
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    user_id = "user-reauth-cap-1"
+    holder_id = "holder-reauth-cap-1"
+    updated_at = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    reauth_codex_conn = {
+        "account_id": "acct-cx-dead",
+        "email": "cx@everflow.test",
+        "plan_type": "pro",
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+        "updated_at": updated_at,
+        "needs_reauth_at": datetime.now(timezone.utc),
+        "last_error_code": "invalid_grant",
+    }
+    healthy_ag_conn = {
+        "account_id": "acct-ag-live",
+        "email": "ag@everflow.test",
+        "plan_type": "ultra",
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+        "updated_at": updated_at,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+    }
+    ag_cred_id = uf.resolve_oauth_credential_id_from_row(healthy_ag_conn)
+
+    store: dict[str, str] = {}
+
+    class _FakeRedisClient:
+        async def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False) -> bool:
+            if nx and key in store:
+                return False
+            store[key] = value
+            return True
+
+        async def get(self, key: str) -> str | None:
+            return store.get(key)
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.client = _FakeRedisClient()
+
+        async def get(self, key: str) -> Any:
+            raw = store.get(key)
+            return json.loads(raw) if raw is not None else None
+
+    fake_cache = _FakeCache()
+    monkeypatch.setattr(ch, "get_cache_client", create_autospec(ch.get_cache_client, return_value=fake_cache))
+    monkeypatch.setattr(
+        redis_cache_mod,
+        "get_cache_client",
+        create_autospec(redis_cache_mod.get_cache_client, return_value=fake_cache),
+    )
+    monkeypatch.setattr(
+        ch,
+        "try_resolve_credential_holder_id_async",
+        create_autospec(ch.try_resolve_credential_holder_id_async, return_value=(holder_id, False)),
+    )
+
+    async def _fake_get_conn(_uid: str, provider: str) -> dict[str, Any] | None:
+        if provider == "codex-oauth":
+            return reauth_codex_conn
+        if provider == "antigravity-oauth":
+            return healthy_ag_conn
+        return None
+
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, side_effect=_fake_get_conn),
+    )
+
+    sub_map = {
+        "gpt-6.2-sol-oauth": ("codex-oauth", "codex-oauth", "gpt-6.2-sol", False),
+        "gemini-4-neon-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-high", False),
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+    }
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            side_effect=lambda m, **_kw: sub_map.get(m, (None, "", m, False)),
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        create_autospec(uf.is_verified_system_subscription_model, side_effect=lambda m: m in sub_map),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_classify_candidate_billing",
+        create_autospec(uf._classify_candidate_billing, side_effect=lambda m, **_kw: ("oauth", sub_map[m][0])),
+    )
+    monkeypatch.setattr(
+        account_svc,
+        "require_policy",
+        create_autospec(account_svc.require_policy, return_value=ALLOW_ALL),
+    )
+
+    async def _fake_route(mk: str, **kwargs: Any) -> RouteFingerprint:
+        return RouteFingerprint(
+            model_key=mk,
+            provider=sub_map[mk][0],
+            model_id=sub_map[mk][2],
+            bound_base_url=None,
+            key_fingerprint=None,
+            billing="oauth",
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "resolve_live_route_fingerprint",
+        create_autospec(uf.resolve_live_route_fingerprint, side_effect=_fake_route),
+    )
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, return_value={}),
+    )
+
+    async def _fake_resolve_llm(base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model_name), llm_client=object())
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "resolve_llm_config",
+        create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
+    )
+
+    async def _fake_turn_resolve(model: str | None, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model), llm_client=object())
+
+    # Mark gemini-4-neon-high-oauth (the ONLY backup in pool) in capacity cooldown
+    await ch.record_capacity_unavailable(
+        user_id=user_id,
+        provider="antigravity-oauth",
+        model_name="gemini-4-neon-high-oauth",
+        credential_id=ag_cred_id,
+        ttl_seconds=600,
+    )
+
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                ["gpt-6.2-sol-oauth", "gemini-4-neon-high-oauth"]
+            ),
+        ),
+    )
+    reserve_cash_spy = create_autospec(
+        ucash_mod.reserve_unattended_cash_fallback,
+        side_effect=AssertionError("must use capacity-cooled subscription backup, not cash"),
+    )
+    check_cash_spy = create_autospec(
+        ucash_mod.check_unattended_cash_fallback_eligibility,
+        side_effect=AssertionError("must not check cash when subscription backup exists"),
+    )
+    monkeypatch.setattr(ucash_mod, "reserve_unattended_cash_fallback", reserve_cash_spy)
+    monkeypatch.setattr(ucash_mod, "check_unattended_cash_fallback_eligibility", check_cash_spy)
+
+    # 1) Automation pre-dispatch: primary needs_reauth, sole backup capacity-cooled -> uses backup, not cash
+    cfg, record = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        user_id,
+        "gpt-6.2-sol-oauth",
+        run_id="run-reauth-1",
+    )
+    assert cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert record is not None
+    assert record["fallback_model"] == "gemini-4-neon-high-oauth"
+    assert record["notice_kind"] == "oauth_auth_unavailable"
+    reserve_cash_spy.assert_not_called()
+    check_cash_spy.assert_not_called()
+
+    # 2) Automation continuation: primary needs_reauth, sole backup capacity-cooled -> uses backup, not cash
+    cont_records: list[dict[str, Any]] = []
+    cont_req = SimpleNamespace(
+        llm_model=None,
+        query_type="notification",
+        platform=None,
+        origin=SimpleNamespace(type="automation"),
+        reasoning_effort=None,
+        fast_mode=None,
+        hitl_response=None,
+    )
+    cont_cfg = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id="thread-reauth-1",
+        request=cont_req,
+        requested_model="gpt-6.2-sol-oauth",
+        held_model=None,
+        from_service=True,
+        resolve=_fake_turn_resolve,
+        on_fallback=cont_records.append,
+        run_id="run-reauth-2",
+    )
+    assert cont_cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert len(cont_records) == 1
+    assert cont_records[0]["fallback_model"] == "gemini-4-neon-high-oauth"
+    reserve_cash_spy.assert_not_called()
+    check_cash_spy.assert_not_called()
+
+    # 3) Unattended subagent subscription pool: sole backup capacity-cooled -> uses backup, not cash;
+    #    when a healthy candidate also exists, healthy candidate wins over capacity-cooled one.
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.task_models = None
+    neon_client = _FakeModel("gemini-4-neon-high-oauth", billing_type="oauth", provider="antigravity-oauth")
+    neon_client.metadata = dict(neon_client._call_metadata)
+    hydro_client = _FakeModel("gemini-4-hydrogen-high-oauth", billing_type="oauth", provider="antigravity-oauth")
+    hydro_client.metadata = dict(hydro_client._call_metadata)
+    mw.fallback_models = ["gemini-4-neon-high-oauth", "gemini-4-hydrogen-high-oauth"]
+    mw.fallback_clients = [
+        ("gemini-4-neon-high-oauth", neon_client),
+        ("gemini-4-hydrogen-high-oauth", hydro_client),
+    ]
+
+    picked_only, err_only = await sqf.resolve_subscription_pool_fallback(
+        mw,
+        "general-purpose",
+        failed_model_name="gpt-6.2-sol-oauth",
+        user_id=user_id,
+        allowed_pool=["gpt-6.2-sol-oauth", "gemini-4-neon-high-oauth"],
+        unattended_turn=True,
+        run_id="run-sub-1",
+    )
+    assert err_only == ""
+    assert isinstance(picked_only, sqf.TaskModel)
+    assert picked_only.name == "gemini-4-neon-high-oauth"
+    reserve_cash_spy.assert_not_called()
+
+    picked_healthy, err_healthy = await sqf.resolve_subscription_pool_fallback(
+        mw,
+        "general-purpose",
+        failed_model_name="gpt-6.2-sol-oauth",
+        user_id=user_id,
+        allowed_pool=["gpt-6.2-sol-oauth", "gemini-4-neon-high-oauth", "gemini-4-hydrogen-high-oauth"],
+        unattended_turn=True,
+        run_id="run-sub-2",
+    )
+    assert err_healthy == ""
+    assert isinstance(picked_healthy, sqf.TaskModel)
+    assert picked_healthy.name == "gemini-4-hydrogen-high-oauth"
+
+
+@pytest.mark.asyncio
+async def test_channel_human_chat_ignores_capacity_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Feishu/WeChat/Discord human chat turns do not read capacity cooldown or auto-switch on 503."""
+    import json
+
+    from src.dalton.llm import credential_health as ch
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    user_id = "user-chan-cap-1"
+    updated_at = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    healthy_conn = {
+        "account_id": "acct-ag-chan",
+        "email": "chan@everflow.test",
+        "plan_type": "ultra",
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+        "updated_at": updated_at,
+        "needs_reauth_at": None,
+        "last_error_code": None,
+    }
+    cred_id = uf.resolve_oauth_credential_id_from_row(healthy_conn)
+    store: dict[str, str] = {}
+
+    class _FakeRedisClient:
+        async def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False) -> bool:
+            store[key] = value
+            return True
+
+        async def get(self, key: str) -> str | None:
+            return store.get(key)
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.client = _FakeRedisClient()
+
+        async def get(self, key: str) -> Any:
+            raw = store.get(key)
+            return json.loads(raw) if raw is not None else None
+
+    fake_cache = _FakeCache()
+    monkeypatch.setattr(ch, "get_cache_client", create_autospec(ch.get_cache_client, return_value=fake_cache))
+    monkeypatch.setattr(
+        redis_cache_mod,
+        "get_cache_client",
+        create_autospec(redis_cache_mod.get_cache_client, return_value=fake_cache),
+    )
+    monkeypatch.setattr(
+        ch,
+        "try_resolve_credential_holder_id_async",
+        create_autospec(ch.try_resolve_credential_holder_id_async, return_value=(user_id, False)),
+    )
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, return_value=healthy_conn),
+    )
+
+    sub_map = {
+        "gemini-4-neon-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-high", False),
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+    }
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            side_effect=lambda m, **_kw: sub_map.get(m, (None, "", m, False)),
+        ),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                ["gemini-4-neon-high-oauth", "gemini-4-hydrogen-high-oauth"]
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_channel_quota_fallback_enabled",
+        create_autospec(dalton_settings_mod.is_channel_quota_fallback_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, return_value={}),
+    )
+
+    async def _fake_resolve_llm(base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model_name), llm_client=object())
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "resolve_llm_config",
+        create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
+    )
+
+    async def _fake_chan_turn_resolve(model: str | None, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model), llm_client=object())
+
+    await ch.record_capacity_unavailable(
+        user_id=user_id,
+        provider="antigravity-oauth",
+        model_name="gemini-4-neon-high-oauth",
+        credential_id=cred_id,
+        ttl_seconds=600,
+    )
+
+    # Channel chat via resolve_automation_turn_llm_config(channel_platform="feishu"): stays on primary
+    chan_cfg, chan_rec = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        user_id,
+        "gemini-4-neon-high-oauth",
+        channel_platform="feishu",
+    )
+    assert chan_cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert chan_rec is None
+
+    # Channel chat via resolve_turn_config_with_automation_inheritance: stays on primary
+    chan_fb_records: list[dict[str, Any]] = []
+    chan_req = SimpleNamespace(
+        llm_model="gemini-4-neon-high-oauth",
+        query_type="chat",
+        platform="feishu",
+        origin=None,
+        reasoning_effort=None,
+        fast_mode=None,
+        hitl_response=None,
+    )
+    chan_tm_cfg = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id="thread-feishu-1",
+        request=chan_req,
+        requested_model="gemini-4-neon-high-oauth",
+        held_model=None,
+        from_service=True,
+        service_token_verified=True,
+        resolve=_fake_chan_turn_resolve,
+        on_fallback=chan_fb_records.append,
+    )
+    assert chan_tm_cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert chan_fb_records == []
+
+
+@pytest.mark.asyncio
+async def test_non_antigravity_candidate_does_not_probe_capacity_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-Antigravity subscription providers never query dalton:capacity_unavailable:* or holder lookup."""
+    from src.dalton.llm import credential_health as ch
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    healthy_conn = {
+        "account_id": "acct-cx-1",
+        "email": "cx@everflow.test",
+        "plan_type": "pro",
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+        "updated_at": datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+        "needs_reauth_at": None,
+        "last_error_code": None,
+    }
+    monkeypatch.setattr(
+        oauth_tokens_db,
+        "get_oauth_connection",
+        create_autospec(oauth_tokens_db.get_oauth_connection, return_value=healthy_conn),
+    )
+
+    queried_redis_keys: list[str] = []
+
+    class _RecordingCache:
+        async def get(self, key: str) -> Any:
+            queried_redis_keys.append(key)
+            return None
+
+    monkeypatch.setattr(
+        redis_cache_mod,
+        "get_cache_client",
+        create_autospec(redis_cache_mod.get_cache_client, return_value=_RecordingCache()),
+    )
+    cap_read_spy = create_autospec(
+        ch.read_capacity_unavailable_cooldown,
+        side_effect=AssertionError("non-Antigravity provider must not probe capacity cooldown"),
+    )
+    holder_spy = create_autospec(
+        ch.try_resolve_credential_holder_id_async,
+        side_effect=AssertionError("non-Antigravity provider must not do extra holder lookup"),
+    )
+    monkeypatch.setattr(ch, "read_capacity_unavailable_cooldown", cap_read_spy)
+    monkeypatch.setattr(ch, "try_resolve_credential_holder_id_async", holder_spy)
+
+    non_ag_map = {
+        "gpt-6.2-sol-oauth": ("codex-oauth", "codex-oauth", "gpt-6.2-sol", False),
+        "claude-opus-5-5-oauth": ("claude-oauth", "claude-oauth", "claude-opus-5-5", False),
+        "muse-spark-1.3-oauth": ("muse-oauth", "muse-oauth", "muse-spark-1.3", False),
+    }
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            side_effect=lambda m, **_kw: non_ag_map[m],
+        ),
+    )
+    for model_name in non_ag_map:
+        avail = await uf.inspect_subscription_availability(
+            "user-non-ag",
+            model_name,
+            include_capacity_cooldown=True,
+        )
+        assert avail.available is True
+
+    cap_read_spy.assert_not_called()
+    holder_spy.assert_not_called()
+    assert not any(k.startswith("dalton:capacity_unavailable:") for k in queried_redis_keys)
+
+
+@pytest.mark.asyncio
+async def test_subagent_pool_primary_capacity_cooled_still_uses_sole_capacity_cooled_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When primary probe returns capacity_unavailable and only capacity-cooled backups remain,
+    unattended subagent subscription pool still picks that backup (no error, no cash fallback)."""
+    from ptc_agent.agent.middleware.background_subagent.middleware import (
+        BackgroundSubagentMiddleware,
+    )
+    from src.dalton.llm import subagent_quota_fallback as sqf
+    from src.dalton.llm import unattended_cash_fallback as ucash_mod
+
+    user_id = "user-sub-cap-1"
+    sub_map = {
+        "gemini-4-neon-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-high", False),
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+    }
+    monkeypatch.setattr(
+        uf,
+        "_resolve_model_subscription_info",
+        create_autospec(
+            uf._resolve_model_subscription_info,
+            side_effect=lambda m, **_kw: sub_map.get(m, (None, "", m, False)),
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        create_autospec(uf.is_verified_system_subscription_model, side_effect=lambda m: m in sub_map),
+    )
+    monkeypatch.setattr(
+        uf,
+        "_classify_candidate_billing",
+        create_autospec(uf._classify_candidate_billing, side_effect=lambda m, **_kw: ("oauth", sub_map[m][0])),
+    )
+    monkeypatch.setattr(
+        account_svc,
+        "require_policy",
+        create_autospec(account_svc.require_policy, return_value=ALLOW_ALL),
+    )
+
+    async def _fake_route(mk: str, **kwargs: Any) -> RouteFingerprint:
+        return RouteFingerprint(
+            model_key=mk,
+            provider=sub_map[mk][0],
+            model_id=sub_map[mk][2],
+            bound_base_url=None,
+            key_fingerprint=None,
+            billing="oauth",
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "resolve_live_route_fingerprint",
+        create_autospec(uf.resolve_live_route_fingerprint, side_effect=_fake_route),
+    )
+
+    async def _both_capacity_cooled(
+        _uid: str, model_name: str, **kwargs: Any
+    ) -> uf.SubscriptionAvailability:
+        return uf.SubscriptionAvailability(
+            available=False,
+            kind="capacity_unavailable",
+            refusal_code="capacity_exhausted_503",
+            provider="antigravity-oauth",
+            model_name=model_name,
+        )
+
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
+    reserve_cash_spy = create_autospec(
+        ucash_mod.reserve_unattended_cash_fallback,
+        side_effect=AssertionError("subagent must use capacity-cooled backup, never cash"),
+    )
+    monkeypatch.setattr(ucash_mod, "reserve_unattended_cash_fallback", reserve_cash_spy)
+
+    mw = create_autospec(BackgroundSubagentMiddleware, instance=True)
+    mw.task_models = None
+    hydro_client = _FakeModel("gemini-4-hydrogen-high-oauth", billing_type="oauth", provider="antigravity-oauth")
+    hydro_client.metadata = dict(hydro_client._call_metadata)
+    mw.fallback_models = ["gemini-4-hydrogen-high-oauth"]
+    mw.fallback_clients = [("gemini-4-hydrogen-high-oauth", hydro_client)]
+
+    picked, err = await sqf.resolve_subscription_pool_fallback(
+        mw,
+        "general-purpose",
+        failed_model_name="gemini-4-neon-high-oauth",
+        user_id=user_id,
+        allowed_pool=["gemini-4-neon-high-oauth", "gemini-4-hydrogen-high-oauth"],
+        availability_fn=_both_capacity_cooled,
+        unattended_turn=True,
+        run_id="run-sub-cap-only",
+    )
+    assert err == ""
+    assert isinstance(picked, sqf.TaskModel)
+    assert picked.name == "gemini-4-hydrogen-high-oauth"
+    reserve_cash_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_capacity_cooled_candidates_preserve_whitelist_order_across_initial_and_variant_recheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When whitelist [A, B] are both capacity-cooled (A at initial admission, B at variant re-check),
+    both timed dispatch and continuation select A first, preserving whitelist order."""
+    user_id = "user-order-cap-1"
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+
+    sub_map = {
+        "gpt-6.2-sol-oauth": ("codex-oauth", "codex-oauth", "gpt-6.2-sol", False),
+        "gemini-4-neon-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-high", False),
+        "gemini-4-hydrogen-alias-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen", False),
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+    }
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "get_dalton_config",
+        create_autospec(
+            dalton_settings_mod.get_dalton_config,
+            return_value=_make_dalton_config_with_pool(
+                [
+                    "gpt-6.2-sol-oauth",
+                    "gemini-4-neon-high-oauth",
+                    "gemini-4-hydrogen-alias-oauth",
+                    "gemini-4-hydrogen-high-oauth",
+                ]
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        uf,
+        "is_verified_system_subscription_model",
+        create_autospec(uf.is_verified_system_subscription_model, side_effect=lambda m: m in sub_map),
+    )
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(user_models.get_model_preference, return_value={}),
+    )
+
+    async def _fake_inspect(_uid: str, model_name: str, **kwargs: Any) -> uf.SubscriptionAvailability:
+        if model_name == "gpt-6.2-sol-oauth":
+            return uf.SubscriptionAvailability(
+                available=False,
+                kind="auth_unavailable",
+                refusal_code="invalid_grant",
+                provider="codex-oauth",
+                model_name=model_name,
+            )
+        return uf.SubscriptionAvailability(available=True, provider="antigravity-oauth", model_name=model_name)
+
+    monkeypatch.setattr(
+        uf,
+        "inspect_subscription_availability",
+        create_autospec(uf.inspect_subscription_availability, side_effect=_fake_inspect),
+    )
+
+    async def _fake_acquire(
+        *,
+        candidate_model: str,
+        **kwargs: Any,
+    ) -> uf.FallbackAdmissionResult:
+        # A (neon-high) is capacity_cooled at initial check;
+        # B (hydrogen-alias) appears healthy initially, then resolves to hydrogen-high which is capacity_cooled
+        cooled = candidate_model in ("gemini-4-neon-high-oauth", "gemini-4-hydrogen-high-oauth")
+        return uf.FallbackAdmissionResult(
+            admitted=True,
+            model_name=candidate_model,
+            reason="capacity_exhausted_503" if cooled else None,
+            billing="oauth",
+            capacity_cooled=cooled,
+        )
+
+    monkeypatch.setattr(
+        uf,
+        "acquire_fallback_candidate_live",
+        create_autospec(uf.acquire_fallback_candidate_live, side_effect=_fake_acquire),
+    )
+
+    async def _resolve_variant(model_name: str | None) -> Any:
+        actual = (
+            "gemini-4-hydrogen-high-oauth"
+            if model_name == "gemini-4-hydrogen-alias-oauth"
+            else model_name
+        )
+        return SimpleNamespace(llm=SimpleNamespace(name=actual), llm_client=object())
+
+    async def _fake_resolve_llm(base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any) -> Any:
+        return await _resolve_variant(model_name)
+
+    monkeypatch.setattr(
+        auto_fb_mod,
+        "resolve_llm_config",
+        create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
+    )
+
+    # 1) Timed dispatch picks A (gemini-4-neon-high-oauth) over B (gemini-4-hydrogen-high-oauth)
+    cfg, rec = await auto_fb_mod.resolve_automation_turn_llm_config(
+        SimpleNamespace(),
+        user_id,
+        "gpt-6.2-sol-oauth",
+        run_id="run-order-1",
+    )
+    assert cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert rec is not None
+    assert rec["fallback_model"] == "gemini-4-neon-high-oauth"
+
+    # 2) Continuation also picks A (gemini-4-neon-high-oauth) over B
+    cont_records: list[dict[str, Any]] = []
+    cont_req = SimpleNamespace(
+        llm_model=None,
+        query_type="notification",
+        platform=None,
+        origin=SimpleNamespace(type="automation"),
+        reasoning_effort=None,
+        fast_mode=None,
+        hitl_response=None,
+    )
+
+    async def _fake_turn_resolve(model: str | None, **kwargs: Any) -> Any:
+        return await _resolve_variant(model)
+
+    cont_cfg = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+        user_id=user_id,
+        thread_id="thread-order-1",
+        request=cont_req,
+        requested_model="gpt-6.2-sol-oauth",
+        held_model=None,
+        from_service=True,
+        resolve=_fake_turn_resolve,
+        on_fallback=cont_records.append,
+        run_id="run-order-2",
+    )
+    assert cont_cfg.llm.name == "gemini-4-neon-high-oauth"
+    assert len(cont_records) == 1
+    assert cont_records[0]["fallback_model"] == "gemini-4-neon-high-oauth"

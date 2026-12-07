@@ -708,6 +708,7 @@ async def test_alert_body_uses_fixed_copy_without_upstream_raw_text_or_credentia
     ):
         with pytest.raises(_StructuredApiError) as exc_info:
             await client._agenerate([])
+        await _drain_health_tasks()
 
     assert exc_info.value is muse_403
     assert len(captured_payloads) == 1
@@ -764,6 +765,7 @@ async def test_muse_client_403_zero_rows_updated_skips_alert_and_logs_warning(
     ):
         with pytest.raises(_StructuredApiError) as exc_info:
             await client._agenerate([])
+        await _drain_health_tasks()
 
     assert exc_info.value is muse_403
     ban_mock.assert_called_once()
@@ -801,3 +803,807 @@ async def test_muse_client_ordinary_403_does_not_mark_or_alert() -> None:
     assert exc_info.value is plain_403
     ban_mock.assert_not_called()
     alert_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 6. ModelResilienceMiddleware integration (403 ban / 503 exhaustion / sync / E2E)
+# ---------------------------------------------------------------------------
+
+
+def _make_antigravity_oauth_double(
+    model_name: str = "gemini-4-hydrogen-high-oauth",
+    *,
+    user_id: str = "member-1",
+    access_token: str = "ag-access-token-live",
+    account_id: str = "acct-ag-1",
+    email: str = "team@everflow.test",
+    updated_at: datetime | None = None,
+) -> Any:
+    from src.dalton.llm.oauth_refresh import (
+        OAuthRebuildSpec,
+        credential_identity,
+        tag_oauth_client,
+        token_digest,
+    )
+    from src.dalton.llm.providers.antigravity.client import ChatAntigravity
+
+    client = create_autospec(ChatAntigravity, instance=True)
+    client.model = model_name
+    client.metadata = {
+        "manifest_model": model_name,
+        "billing_type": "oauth",
+        "pricing_provider": "antigravity-oauth",
+    }
+    client.profile = None
+    return tag_oauth_client(
+        client,
+        OAuthRebuildSpec(
+            user_id=user_id,
+            model_name=model_name,
+            provider="antigravity-oauth",
+            token_digest=token_digest(access_token),
+            account_id=account_id,
+            credential_id=credential_identity(
+                account_id=account_id,
+                email=email,
+                updated_at=updated_at or datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+            ),
+        ),
+    )
+
+
+def _make_model_request(client: Any) -> Any:
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.messages import HumanMessage
+
+    return ModelRequest(
+        model=client,
+        messages=[HumanMessage("hello")],
+        state={"messages": []},
+    )
+
+
+async def _drain_health_tasks() -> None:
+    if ch._BACKGROUND_HEALTH_TASKS:
+        await asyncio.gather(*list(ch._BACKGROUND_HEALTH_TASKS), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_resilience_middleware_403_ban_and_503_exhausted_record_and_alert_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware.types import ModelResponse
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from src.dalton.llm.oauth_refresh import token_digest
+
+    # 1) Account-ban 403 triggers record_account_ban + send_model_unavailable_alert once
+    ag_client_403 = _make_antigravity_oauth_double(
+        model_name="gemini-4-hydrogen-high-oauth",
+        user_id="member-1",
+        access_token="ag-banned-token",
+    )
+    ban_exc = AntigravityApiError(
+        "Antigravity API error 403: This service has been disabled in this account "
+        "for violation of Terms of Service. Please submit an appeal.",
+        status=403,
+    )
+    mw_403 = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client_403,
+        max_retries=3,
+        jitter=False,
+    )
+    attempts_403 = 0
+
+    async def _fail_403(_req: Any) -> ModelResponse:
+        nonlocal attempts_403
+        attempts_403 += 1
+        raise ban_exc
+
+    with (
+        patch.object(ch, "record_account_ban", autospec=True, return_value=True) as ban_mock,
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, return_value=True) as alert_mock,
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info:
+            await mw_403.awrap_model_call(_make_model_request(ag_client_403), _fail_403)
+        await _drain_health_tasks()
+
+    assert exc_info.value is ban_exc
+    assert attempts_403 == 1
+    ban_mock.assert_awaited_once()
+    assert ban_mock.call_args.kwargs["user_id"] == "member-1"
+    assert ban_mock.call_args.kwargs["provider"] == "antigravity-oauth"
+    assert ban_mock.call_args.kwargs["error_code"] == "tos_violation"
+    assert ban_mock.call_args.kwargs["token_digest"] == token_digest("ag-banned-token")
+    assert ban_mock.call_args.kwargs["model_name"] == "gemini-4-hydrogen-high-oauth"
+    alert_mock.assert_awaited_once()
+    assert alert_mock.call_args.kwargs["kind"] == "account_ban"
+    assert alert_mock.call_args.kwargs["reason_code"] == "tos_violation"
+
+    # 2) Antigravity capacity 503 retries exhausted -> record_capacity_unavailable + alert once
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", create_autospec(asyncio.sleep, side_effect=_fake_sleep))
+
+    ag_client_503 = _make_antigravity_oauth_double(
+        model_name="gemini-4-neon-high-oauth",
+        user_id="member-1",
+        access_token="ag-cap-token",
+    )
+    mw_503 = ModelResilienceMiddleware(
+        primary_name="gemini-4-neon-high-oauth",
+        primary_client=ag_client_503,
+        max_retries=3,
+        jitter=False,
+    )
+    attempts_503 = 0
+    last_503: AntigravityApiError | None = None
+
+    async def _fail_503(_req: Any) -> ModelResponse:
+        nonlocal attempts_503, last_503
+        attempts_503 += 1
+        last_503 = AntigravityApiError(
+            "Antigravity API error 503: No capacity available for model gemini-4-neon-high on the server",
+            status=503,
+        )
+        raise last_503
+
+    with (
+        patch.object(
+            ch,
+            "record_capacity_unavailable",
+            autospec=True,
+            return_value="dalton:capacity_unavailable:holder:antigravity-oauth:series:gemini-4-neon",
+        ) as cap_mock,
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, return_value=True) as alert_503_mock,
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info_503:
+            await mw_503.awrap_model_call(_make_model_request(ag_client_503), _fail_503)
+        await _drain_health_tasks()
+
+    assert exc_info_503.value is last_503
+    assert attempts_503 == 4
+    assert sleeps == [5.0, 15.0, 30.0]
+    cap_mock.assert_awaited_once()
+    assert cap_mock.call_args.kwargs["user_id"] == "member-1"
+    assert cap_mock.call_args.kwargs["provider"] == "antigravity-oauth"
+    assert cap_mock.call_args.kwargs["model_name"] == "gemini-4-neon-high-oauth"
+    alert_503_mock.assert_awaited_once()
+    assert alert_503_mock.call_args.kwargs["kind"] == "capacity_unavailable"
+    assert alert_503_mock.call_args.kwargs["reason_code"] == "capacity_exhausted_503"
+
+
+@pytest.mark.asyncio
+async def test_resilience_middleware_ordinary_403_and_single_503_do_not_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware.types import ModelResponse
+    from langchain_core.messages import AIMessage
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from src.dalton.llm.providers.antigravity.client import ChatAntigravity
+
+    async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", create_autospec(asyncio.sleep, side_effect=_fake_sleep))
+
+    ag_client = _make_antigravity_oauth_double()
+
+    with (
+        patch.object(ch, "record_account_ban", autospec=True) as ban_mock,
+        patch.object(ch, "record_capacity_unavailable", autospec=True) as cap_mock,
+        patch.object(ch, "send_model_unavailable_alert", autospec=True) as alert_mock,
+    ):
+        # 1) Ordinary 403 (single model permission denied)
+        plain_403 = AntigravityApiError(
+            "Antigravity API error 403: Project does not have access to model gemini-4-ultra.",
+            status=403,
+        )
+        mw_plain = ModelResilienceMiddleware(
+            primary_name="gemini-4-hydrogen-high-oauth",
+            primary_client=ag_client,
+            max_retries=3,
+            jitter=False,
+        )
+
+        async def _raise_plain_403(_req: Any) -> ModelResponse:
+            raise plain_403
+
+        with pytest.raises(AntigravityApiError):
+            await mw_plain.awrap_model_call(_make_model_request(ag_client), _raise_plain_403)
+
+        # 2) Non-subscription (BYOK) client hitting TOS 403
+        byok_client = create_autospec(ChatAntigravity, instance=True)
+        byok_client.model = "gemini-4-pro"
+        byok_client.metadata = {"manifest_model": "gemini-4-pro", "billing_type": "byok"}
+        byok_client.profile = None
+        mw_byok = ModelResilienceMiddleware(
+            primary_name="gemini-4-pro",
+            primary_client=byok_client,
+            max_retries=3,
+            jitter=False,
+        )
+
+        async def _raise_byok_403(_req: Any) -> ModelResponse:
+            raise AntigravityApiError(
+                "Antigravity API error 403: This service has been disabled in this account "
+                "for violation of Terms of Service.",
+                status=403,
+            )
+
+        with pytest.raises(AntigravityApiError):
+            await mw_byok.awrap_model_call(_make_model_request(byok_client), _raise_byok_403)
+
+        # 3) Single 503 that recovers on retry
+        mw_single_503 = ModelResilienceMiddleware(
+            primary_name="gemini-4-hydrogen-high-oauth",
+            primary_client=ag_client,
+            max_retries=3,
+            jitter=False,
+        )
+        single_calls = 0
+        ok_resp = ModelResponse(result=[AIMessage("ok")])
+
+        async def _one_503_then_ok(_req: Any) -> ModelResponse:
+            nonlocal single_calls
+            single_calls += 1
+            if single_calls == 1:
+                raise AntigravityApiError(
+                    "Antigravity API error 503: No capacity available for model gemini-4-hydrogen-high on the server",
+                    status=503,
+                )
+            return ok_resp
+
+        res = await mw_single_503.awrap_model_call(_make_model_request(ag_client), _one_503_then_ok)
+        assert res is ok_resp
+        assert single_calls == 2
+
+        # 4) Single mid-stream 503 (output already emitted, 0 retries)
+        mw_mid = ModelResilienceMiddleware(
+            primary_name="gemini-4-hydrogen-high-oauth",
+            primary_client=ag_client,
+            max_retries=3,
+            jitter=False,
+        )
+
+        async def _mid_stream_503(_req: Any) -> ModelResponse:
+            raise AntigravityApiError(
+                "Antigravity API error 503: No capacity available for model gemini-4-hydrogen-high on the server",
+                status=503,
+                mid_stream=True,
+            )
+
+        with pytest.raises(AntigravityApiError):
+            await mw_mid.awrap_model_call(_make_model_request(ag_client), _mid_stream_503)
+
+        # 5) Single 503 with max_retries=0 (no retry exhaustion)
+        mw_zero_retry = ModelResilienceMiddleware(
+            primary_name="gemini-4-hydrogen-high-oauth",
+            primary_client=ag_client,
+            max_retries=0,
+            jitter=False,
+        )
+
+        async def _single_no_retry_503(_req: Any) -> ModelResponse:
+            raise AntigravityApiError(
+                "Antigravity API error 503: No capacity available for model gemini-4-hydrogen-high on the server",
+                status=503,
+            )
+
+        with pytest.raises(AntigravityApiError):
+            await mw_zero_retry.awrap_model_call(_make_model_request(ag_client), _single_no_retry_503)
+
+    ban_mock.assert_not_called()
+    cap_mock.assert_not_called()
+    alert_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resilience_middleware_recording_failure_does_not_affect_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware.types import ModelResponse
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+
+    async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", create_autospec(asyncio.sleep, side_effect=_fake_sleep))
+
+    ag_client = _make_antigravity_oauth_double()
+    ban_exc = AntigravityApiError(
+        "Antigravity API error 403: This service has been disabled in this account "
+        "for violation of Terms of Service.",
+        status=403,
+    )
+    mw_403 = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client,
+        max_retries=3,
+        jitter=False,
+    )
+
+    async def _raise_403(_req: Any) -> ModelResponse:
+        raise ban_exc
+
+    with patch.object(
+        ch, "record_account_ban", autospec=True, side_effect=RuntimeError("db crashed")
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info_403:
+            await mw_403.awrap_model_call(_make_model_request(ag_client), _raise_403)
+        await _drain_health_tasks()
+    assert exc_info_403.value is ban_exc
+
+    cap_exc = AntigravityApiError(
+        "Antigravity API error 503: No capacity available for model gemini-4-hydrogen-high on the server",
+        status=503,
+    )
+    mw_503 = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client,
+        max_retries=2,
+        jitter=False,
+    )
+
+    async def _raise_503(_req: Any) -> ModelResponse:
+        raise cap_exc
+
+    with patch.object(
+        ch,
+        "record_capacity_unavailable",
+        autospec=True,
+        side_effect=RuntimeError("redis crashed"),
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info_503:
+            await mw_503.awrap_model_call(_make_model_request(ag_client), _raise_503)
+        await _drain_health_tasks()
+    assert exc_info_503.value is cap_exc
+
+
+@pytest.mark.asyncio
+async def test_resilience_middleware_sync_path_schedules_background_task_without_asyncio_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain.agents.middleware.types import ModelResponse
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+
+    ag_client = _make_antigravity_oauth_double()
+    ban_exc = AntigravityApiError(
+        "Antigravity API error 403: This service has been disabled in this account "
+        "for violation of Terms of Service.",
+        status=403,
+    )
+    mw = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client,
+        max_retries=3,
+        jitter=False,
+    )
+
+    def _sync_fail(_req: Any) -> ModelResponse:
+        raise ban_exc
+
+    run_spy = create_autospec(
+        asyncio.run,
+        side_effect=AssertionError("sync path must never call asyncio.run"),
+    )
+    monkeypatch.setattr(asyncio, "run", run_spy)
+
+    with (
+        patch.object(ModelResilienceMiddleware, "_quota_skipped", autospec=True, return_value=False),
+        patch.object(ch, "record_account_ban", autospec=True, return_value=True) as ban_mock,
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, return_value=True) as alert_mock,
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info:
+            mw.wrap_model_call(_make_model_request(ag_client), _sync_fail)
+        if ch._BACKGROUND_HEALTH_TASKS:
+            await asyncio.gather(*list(ch._BACKGROUND_HEALTH_TASKS))
+
+    assert exc_info.value is ban_exc
+    run_spy.assert_not_called()
+    ban_mock.assert_awaited_once()
+    alert_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_403_marks_shared_holder_row_and_next_automation_switches_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end: Antigravity 403 -> record_account_ban (holder row) -> get_oauth_connection
+    -> inspect_subscription_availability -> resolve_automation_turn_llm_config switches model."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from langchain.agents.middleware.types import ModelResponse
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton.llm import unattended_fallback as uf
+    from src.dalton.llm.oauth_refresh import token_digest
+    from src.dalton.services import automation_subscription_fallback as auto_fb_mod
+    from src.dalton.services.team_model_catalog.snapshot import RouteFingerprint
+    from src.server.database import oauth_tokens as oauth_tokens_db
+    from src.server.services.llm import user_models
+    from src.server.services.policy import ALLOW_ALL
+
+    holder_id = "admin-holder"
+    ag_token = "ag-shared-secret-token"
+    saved_at = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+
+    # Simulated user_oauth_tokens table shared by record_account_ban and get_oauth_connection
+    oauth_table: dict[tuple[str, str], dict[str, Any]] = {
+        (holder_id, "antigravity-oauth"): {
+            "user_id": holder_id,
+            "provider": "antigravity-oauth",
+            "access_token_digest": token_digest(ag_token),
+            "account_id": "acct-ag-team",
+            "email": "team@everflow.test",
+            "plan_type": "ultra",
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+            "updated_at": saved_at,
+            "needs_reauth_at": None,
+            "last_error_code": None,
+        },
+        (holder_id, "codex-oauth"): {
+            "user_id": holder_id,
+            "provider": "codex-oauth",
+            "access_token_digest": token_digest("cx-shared-token"),
+            "account_id": "acct-cx-team",
+            "email": "team@everflow.test",
+            "plan_type": "pro",
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=2),
+            "updated_at": saved_at,
+            "needs_reauth_at": None,
+            "last_error_code": None,
+        },
+    }
+
+    @asynccontextmanager
+    async def _shared_db_conn():
+        conn = create_autospec(AsyncConnection, instance=True)
+
+        @asynccontextmanager
+        async def _cursor(*args: Any, **kwargs: Any):
+            cur = create_autospec(AsyncCursor, instance=True)
+            fetched: dict[str, Any] | None = None
+
+            async def _execute(
+                query: Any,
+                params: Any = None,
+                *,
+                prepare: bool | None = None,
+                binary: bool | None = None,
+            ) -> Any:
+                nonlocal fetched
+                sql = str(query)
+                if "UPDATE user_oauth_tokens" in sql:
+                    code, uid, prov, _enc, dig = params
+                    row = oauth_table.get((uid, prov))
+                    if row is not None and row["access_token_digest"] == dig:
+                        row["needs_reauth_at"] = datetime.now(timezone.utc)
+                        row["last_error_code"] = code
+                        cur.rowcount = 1
+                    else:
+                        cur.rowcount = 0
+                elif "FROM user_oauth_tokens" in sql:
+                    uid, prov = params
+                    row = oauth_table.get((uid, prov))
+                    if row is None:
+                        fetched = None
+                    else:
+                        # Mirror oauth_tokens._LIVE_FLAG: needs_reauth_at >= updated_at
+                        live_flag = (
+                            row["needs_reauth_at"] is not None
+                            and row["needs_reauth_at"] >= row["updated_at"]
+                        )
+                        fetched = {
+                            "account_id": row["account_id"],
+                            "email": row["email"],
+                            "plan_type": row["plan_type"],
+                            "expires_at": row["expires_at"],
+                            "updated_at": row["updated_at"],
+                            "needs_reauth_at": row["needs_reauth_at"] if live_flag else None,
+                            "last_error_code": row["last_error_code"] if live_flag else None,
+                        }
+                return cur
+
+            async def _fetchone() -> Any:
+                return fetched
+
+            cur.execute.side_effect = _execute
+            cur.fetchone.side_effect = _fetchone
+            cur.rowcount = 0
+            yield cur
+
+        conn.cursor.side_effect = _cursor
+        yield conn
+
+    fake_redis = _FakeRedis()
+    fake_cache = _FakeCache(fake_redis)
+
+    # Step 1: Member 1 hits Antigravity 403 TOS ban through ModelResilienceMiddleware
+    ag_client = _make_antigravity_oauth_double(
+        model_name="gemini-4-hydrogen-high-oauth",
+        user_id="member-1",
+        access_token=ag_token,
+        account_id="acct-ag-team",
+        email="team@everflow.test",
+        updated_at=saved_at,
+    )
+    ban_exc = AntigravityApiError(
+        "Antigravity API error 403: This service has been disabled in this account "
+        "for violation of Terms of Service.",
+        status=403,
+    )
+    mw = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client,
+        max_retries=3,
+        jitter=False,
+    )
+
+    async def _fail_403(_req: Any) -> ModelResponse:
+        raise ban_exc
+
+    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
+
+    sub_map = {
+        "gemini-4-hydrogen-high-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-hydrogen-high", False),
+        "gemini-4-neon-medium-oauth": ("antigravity-oauth", "antigravity-oauth", "gemini-4-neon-medium", False),
+        "gpt-6.2-sol-oauth": ("codex-oauth", "codex-oauth", "gpt-6.2-sol", False),
+    }
+
+    async def _fake_resolve_llm_config(base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(llm=SimpleNamespace(name=model_name), llm_client=object())
+
+    async def _fake_resolve_route(mk: str, **kwargs: Any) -> RouteFingerprint:
+        prov = sub_map[mk][0]
+        return RouteFingerprint(
+            model_key=mk,
+            provider=prov,
+            model_id=sub_map[mk][2],
+            bound_base_url=None,
+            key_fingerprint=None,
+            billing="oauth",
+        )
+
+    from src.server.services import account as account_svc
+    from src.utils.cache import redis_cache as redis_cache_mod
+
+    with (
+        patch.object(
+            ch,
+            "try_resolve_credential_holder_id_async",
+            autospec=True,
+            return_value=(holder_id, False),
+        ),
+        patch.object(
+            oauth_tokens_db,
+            "credential_user_id",
+            autospec=True,
+            return_value=holder_id,
+        ),
+        patch.object(ch, "get_encryption_key", autospec=True, return_value="enc-key"),
+        patch.object(ch, "get_db_connection", autospec=True, side_effect=_shared_db_conn),
+        patch.object(oauth_tokens_db, "get_db_connection", autospec=True, side_effect=_shared_db_conn),
+        patch.object(ch, "get_cache_client", autospec=True, return_value=fake_cache),
+        patch.object(redis_cache_mod, "get_cache_client", autospec=True, return_value=fake_cache),
+        patch.object(ch, "record_provider_event", autospec=True, return_value=1),
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, return_value=True) as alert_mock,
+        patch.object(
+            uf,
+            "_resolve_model_subscription_info",
+            autospec=True,
+            side_effect=lambda m, **_kw: sub_map.get(m, (None, "", m, False)),
+        ),
+        patch.object(
+            uf,
+            "is_verified_system_subscription_model",
+            autospec=True,
+            side_effect=lambda m: m in sub_map,
+        ),
+        patch.object(
+            uf,
+            "_classify_candidate_billing",
+            autospec=True,
+            side_effect=lambda m, **_kw: ("oauth", sub_map[m][0]),
+        ),
+        patch.object(
+            dalton_settings_mod,
+            "get_dalton_config",
+            autospec=True,
+            return_value=dalton_settings_mod.DaltonConfig(
+                internal_llm=dalton_settings_mod.DaltonInternalLLMConfig(
+                    allowed_models=[
+                        "gemini-4-hydrogen-high-oauth",
+                        "gemini-4-neon-medium-oauth",
+                        "gpt-6.2-sol-oauth",
+                    ]
+                )
+            ),
+        ),
+        patch.object(account_svc, "require_policy", autospec=True, return_value=ALLOW_ALL),
+        patch.object(uf, "resolve_live_route_fingerprint", autospec=True, side_effect=_fake_resolve_route),
+        patch.object(user_models, "get_model_preference", autospec=True, return_value={}),
+        patch.object(auto_fb_mod, "resolve_llm_config", autospec=True, side_effect=_fake_resolve_llm_config),
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info:
+            await mw.awrap_model_call(_make_model_request(ag_client), _fail_403)
+        assert exc_info.value is ban_exc
+        await _drain_health_tasks()
+        alert_mock.assert_awaited_once()
+
+        # Verify record_account_ban wrote needs_reauth_at onto the shared holder's row
+        assert oauth_table[(holder_id, "antigravity-oauth")]["needs_reauth_at"] is not None
+        assert oauth_table[(holder_id, "antigravity-oauth")]["last_error_code"] == "tos_violation"
+
+        # Step 2: Member 2's next scheduled task probes the SAME holder row via real get_oauth_connection
+        avail = await uf.inspect_subscription_availability(
+            "member-2", "gemini-4-hydrogen-high-oauth"
+        )
+        assert avail.available is False
+        assert avail.kind == "auth_unavailable"
+        assert avail.refusal_code == "tos_violation"
+
+        # Step 3: Member 2's automation pre-dispatch skips banned Antigravity (hydrogen & neon)
+        # and switches to Codex subscription candidate gpt-6.2-sol-oauth
+        cfg, record = await auto_fb_mod.resolve_automation_turn_llm_config(
+            SimpleNamespace(),
+            "member-2",
+            "gemini-4-hydrogen-high-oauth",
+        )
+        assert cfg.llm.name == "gpt-6.2-sol-oauth"
+        assert record is not None
+        assert record["original_model"] == "gemini-4-hydrogen-high-oauth"
+        assert record["fallback_model"] == "gpt-6.2-sol-oauth"
+        assert record["notice_kind"] == "oauth_auth_unavailable"
+        assert record["reason"] == "tos_violation"
+
+
+@pytest.mark.asyncio
+async def test_resilience_middleware_slow_or_cancelled_alert_does_not_delay_or_replace_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off-critical-path background task: slow/hanging or cancelled alert never delays or replaces 403/503."""
+    from langchain.agents.middleware.types import ModelResponse
+    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+
+    async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", create_autospec(asyncio.sleep, side_effect=_fake_sleep))
+
+    # 1) Slow/hanging alert on 403: awrap_model_call raises original 403 immediately
+    #    while background task stays strongly referenced until done/cancelled.
+    ag_client_403 = _make_antigravity_oauth_double(model_name="gemini-4-hydrogen-high-oauth")
+    ban_exc = AntigravityApiError(
+        "Antigravity API error 403: This service has been disabled in this account "
+        "for violation of Terms of Service.",
+        status=403,
+    )
+    mw_403 = ModelResilienceMiddleware(
+        primary_name="gemini-4-hydrogen-high-oauth",
+        primary_client=ag_client_403,
+        max_retries=3,
+        jitter=False,
+    )
+    alert_started = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    async def _hanging_alert(**kwargs: Any) -> bool:
+        alert_started.set()
+        await never_finish.wait()
+        return True
+
+    async def _raise_403(_req: Any) -> ModelResponse:
+        raise ban_exc
+
+    ch._BACKGROUND_HEALTH_TASKS.clear()
+    with (
+        patch.object(ch, "record_account_ban", autospec=True, return_value=True),
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, side_effect=_hanging_alert),
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info_403:
+            await asyncio.wait_for(
+                mw_403.awrap_model_call(_make_model_request(ag_client_403), _raise_403),
+                timeout=0.5,
+            )
+        assert exc_info_403.value is ban_exc
+        assert len(ch._BACKGROUND_HEALTH_TASKS) == 1
+        bg_task = next(iter(ch._BACKGROUND_HEALTH_TASKS))
+        await asyncio.wait_for(alert_started.wait(), timeout=0.5)
+        bg_task.cancel()
+        await _drain_health_tasks()
+        assert bg_task not in ch._BACKGROUND_HEALTH_TASKS
+
+    # 2) CancelledError inside background task on 503 exhaustion: original 503 still raised verbatim
+    ag_client_503 = _make_antigravity_oauth_double(model_name="gemini-4-neon-high-oauth")
+    mw_503 = ModelResilienceMiddleware(
+        primary_name="gemini-4-neon-high-oauth",
+        primary_client=ag_client_503,
+        max_retries=2,
+        jitter=False,
+    )
+    last_503: AntigravityApiError | None = None
+
+    async def _raise_503(_req: Any) -> ModelResponse:
+        nonlocal last_503
+        last_503 = AntigravityApiError(
+            "Antigravity API error 503: No capacity available for model gemini-4-neon-high on the server",
+            status=503,
+        )
+        raise last_503
+
+    async def _cancelled_alert(**kwargs: Any) -> bool:
+        raise asyncio.CancelledError()
+
+    with (
+        patch.object(
+            ch,
+            "record_capacity_unavailable",
+            autospec=True,
+            return_value="dalton:capacity_unavailable:holder:antigravity-oauth:series:gemini-4-neon",
+        ),
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, side_effect=_cancelled_alert),
+    ):
+        with pytest.raises(AntigravityApiError) as exc_info_503:
+            await mw_503.awrap_model_call(_make_model_request(ag_client_503), _raise_503)
+        assert exc_info_503.value is last_503
+        await _drain_health_tasks()
+        assert len(ch._BACKGROUND_HEALTH_TASKS) == 0
+
+
+@pytest.mark.asyncio
+async def test_muse_client_403_hanging_alert_raises_original_immediately_and_dedups_middleware() -> None:
+    """Muse 403 runs record+alert off the critical path, raises original 403 immediately, and dedups middleware."""
+    muse_403 = _StructuredApiError(
+        "Error code: 403",
+        status_code=403,
+        body={
+            "error": {
+                "code": "client_attestation_denied",
+                "message": "This API key is billed to a Muse Code subscription.",
+                "type": "permission_error",
+            }
+        },
+    )
+    client = ChatMuseOpenAI(
+        model="muse-spark-1.3",
+        api_key="muse_hanging_alert_key",
+        muse_user_id="user-muse-hang",
+        muse_cred_user_id="holder-muse",
+    )
+    alert_started = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    async def _hanging_alert(**kwargs: Any) -> bool:
+        alert_started.set()
+        await never_finish.wait()
+        return True
+
+    ch._BACKGROUND_HEALTH_TASKS.clear()
+    with (
+        patch.object(
+            ChatMuseOpenAI.__mro__[1],
+            "_agenerate",
+            autospec=True,
+            side_effect=muse_403,
+        ),
+        patch.object(ch, "record_account_ban", autospec=True, return_value=True),
+        patch.object(ch, "send_model_unavailable_alert", autospec=True, side_effect=_hanging_alert),
+    ):
+        with pytest.raises(_StructuredApiError) as exc_info:
+            await asyncio.wait_for(client._agenerate([]), timeout=0.5)
+        assert exc_info.value is muse_403
+        # Dedup marker set synchronously before raise so middleware does not schedule a second task
+        assert getattr(muse_403, "_dalton_credential_health_recorded", False) is True
+        assert ch.schedule_model_failure_health(muse_403, client=client, model_name="muse-spark-1.3") is None
+        assert len(ch._BACKGROUND_HEALTH_TASKS) == 1
+        bg_task = next(iter(ch._BACKGROUND_HEALTH_TASKS))
+        await asyncio.wait_for(alert_started.wait(), timeout=0.5)
+        bg_task.cancel()
+        await _drain_health_tasks()
+        assert len(ch._BACKGROUND_HEALTH_TASKS) == 0

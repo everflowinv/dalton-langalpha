@@ -387,6 +387,8 @@ async def resolve_subscription_pool_fallback(
         excluded.add(failed_name)
 
     skip_keys: list[str] = []
+    primary_avail_kind: str | None = None
+    use_capacity_cooldown = bool(unattended_turn)
     _avail_probe = availability_fn or inspect_subscription_availability
     if user_id and failed_name:
         try:
@@ -396,7 +398,9 @@ async def resolve_subscription_pool_fallback(
                 client=failed_client,
                 ignore_custom_models=True,
                 include_any_cooldown=True,
+                **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
             )
+            primary_avail_kind = getattr(primary_avail, "kind", None)
             if primary_avail.cooldown_key:
                 skip_keys.append(primary_avail.cooldown_key)
         except Exception:
@@ -424,21 +428,22 @@ async def resolve_subscription_pool_fallback(
                 ordered.append(cand)
         pool_candidates = ordered
     if not pool_candidates:
-        cash_tm, cash_err = await _try_subagent_cash_fallback(
-            mw,
-            subagent_type,
-            user_id=user_id,
-            unattended_turn=unattended_turn,
-            quota_msg=quota_msg,
-            run_id=run_id,
-            subject_id=subject_id,
-            port=budget_port,
-            credential_check_fn=cash_credential_check_fn,
-        )
-        if cash_tm is not None:
-            return cash_tm, ""
-        if cash_err:
-            return None, cash_err
+        if primary_avail_kind != "capacity_unavailable":
+            cash_tm, cash_err = await _try_subagent_cash_fallback(
+                mw,
+                subagent_type,
+                user_id=user_id,
+                unattended_turn=unattended_turn,
+                quota_msg=quota_msg,
+                run_id=run_id,
+                subject_id=subject_id,
+                port=budget_port,
+                credential_check_fn=cash_credential_check_fn,
+            )
+            if cash_tm is not None:
+                return cash_tm, ""
+            if cash_err:
+                return None, cash_err
         return None, f"{quota_msg}（已授权 $0 订阅池无其他可用模型）" if quota_msg else "已授权 $0 订阅池无其他可用模型"
 
     _, clients_by_name = _candidate_names_and_clients(mw, failed_name)
@@ -515,6 +520,8 @@ async def resolve_subscription_pool_fallback(
 
     from src.dalton.llm.unattended_fallback import is_verified_system_subscription_model
 
+    deferred_capacity_picks: list[tuple[TaskModel, str]] = []
+
     for cand_name in pool_candidates:
         if _is_custom_shadowed(cand_name):
             tried_details.append(f"{cand_name}(被同名自定义模型覆盖)")
@@ -576,6 +583,7 @@ async def resolve_subscription_pool_fallback(
             continue
 
         # Step 3: Live admission bound to THIS exact resolved client object & final model name.
+        cand_capacity_cooled = False
         if user_id or acquire_fn is not None:
             _base_avail = availability_fn or inspect_subscription_availability
 
@@ -587,6 +595,8 @@ async def resolve_subscription_pool_fallback(
                 **kwargs: Any,
             ) -> Any:
                 kwargs["client"] = _bound_client
+                if use_capacity_cooldown:
+                    kwargs.setdefault("include_capacity_cooldown", True)
                 return await _base_avail(subj_uid, m_name, *args, **kwargs)
 
             try:
@@ -595,10 +605,16 @@ async def resolve_subscription_pool_fallback(
                     candidate_model=final_name,
                     allowed_pool=allowed_pool,
                     availability_fn=_client_bound_avail,
+                    **(
+                        {"include_capacity_cooldown": True}
+                        if (use_capacity_cooldown and acquire_fn is None)
+                        else {}
+                    ),
                 )
                 if not admission.admitted:
                     tried_details.append(f"{final_name}({admission.reason or '未通过准入'})")
                     continue
+                cand_capacity_cooled = bool(getattr(admission, "capacity_cooled", False))
                 if getattr(admission, "billing", None) not in ("oauth", "subscription"):
                     tried_details.append(f"{final_name}(非 $0 订阅计费路由)")
                     continue
@@ -633,6 +649,10 @@ async def resolve_subscription_pool_fallback(
             tried_details.append(f"{final_name}(额度冷却中)")
             continue
 
+        if use_capacity_cooldown and cand_capacity_cooled:
+            deferred_capacity_picks.append((picked, final_name))
+            continue
+
         logger.warning(
             "[SubagentQuotaFallback] Switching subagent to $0 subscription pool model",
             subagent_type=subagent_type,
@@ -641,21 +661,32 @@ async def resolve_subscription_pool_fallback(
         )
         return picked, ""
 
-    cash_tm, cash_err = await _try_subagent_cash_fallback(
-        mw,
-        subagent_type,
-        user_id=user_id,
-        unattended_turn=unattended_turn,
-        quota_msg=quota_msg,
-        run_id=run_id,
-        subject_id=subject_id,
-        port=budget_port,
-        credential_check_fn=cash_credential_check_fn,
-    )
-    if cash_tm is not None:
-        return cash_tm, ""
-    if cash_err:
-        return None, cash_err
+    if deferred_capacity_picks:
+        deferred_picked, deferred_name = deferred_capacity_picks[0]
+        logger.warning(
+            "[SubagentQuotaFallback] Switching subagent to capacity-cooled $0 subscription backup (no healthy candidate)",
+            subagent_type=subagent_type,
+            from_model=failed_name or "default",
+            to_model=deferred_name,
+        )
+        return deferred_picked, ""
+
+    if primary_avail_kind != "capacity_unavailable":
+        cash_tm, cash_err = await _try_subagent_cash_fallback(
+            mw,
+            subagent_type,
+            user_id=user_id,
+            unattended_turn=unattended_turn,
+            quota_msg=quota_msg,
+            run_id=run_id,
+            subject_id=subject_id,
+            port=budget_port,
+            credential_check_fn=cash_credential_check_fn,
+        )
+        if cash_tm is not None:
+            return cash_tm, ""
+        if cash_err:
+            return None, cash_err
 
     detail_str = "、".join(tried_details[:6])
     suffix = (

@@ -1571,11 +1571,13 @@ async def resolve_turn_config_with_automation_inheritance(
         if not probe_model:
             return None
         default_pref_for_probe = await _get_default_pref_for_probe()
+        use_capacity_cooldown = unattended_any_on and not channel_quota_on
         primary_avail = await inspect_subscription_availability(
             user_id,
             probe_model,
             prefs=default_pref_for_probe,
             ignore_custom_models=inherited_system_only,
+            **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
         )
         if primary_avail.available:
             return None
@@ -1587,45 +1589,14 @@ async def resolve_turn_config_with_automation_inheritance(
             user_id=user_id,
             ignore_custom_models=True,
         )
-        for cand in cands:
-            admission = await acquire_fallback_candidate_live(
-                subject_user_id=user_id,
-                payer_user_id=eff_payer_id,
-                candidate_model=cand,
-                ignore_custom_models=True,
-                model_pref=default_pref_for_probe,
-            )
-            if not admission.admitted:
-                continue
-            try:
-                cfg = await _resolve_unattended_candidate(cand)
-            except Exception:
-                continue
-            chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
-            final_admission = admission
-            if chosen != cand:
-                if chosen == probe_model:
-                    continue
-                final_admission = await acquire_fallback_candidate_live(
-                    subject_user_id=user_id,
-                    payer_user_id=eff_payer_id,
-                    candidate_model=chosen,
-                    ignore_custom_models=True,
-                    model_pref=default_pref_for_probe,
-                )
-                if not final_admission.admitted:
-                    logger.debug(
-                        "[AUTOMATION_THREAD_MODEL] Resolved variant %r (from %r) rejected by live admission (%s)",
-                        chosen,
-                        cand,
-                        final_admission.reason,
-                    )
-                    continue
-            kind = (
-                "oauth_auth_unavailable"
-                if primary_avail.kind == "auth_unavailable"
-                else "subscription_quota_exhausted"
-            )
+
+        def _finalize_pre_candidate(cfg: Any, chosen: str, final_admission: Any) -> Any:
+            if primary_avail.kind == "auth_unavailable":
+                kind = "oauth_auth_unavailable"
+            elif primary_avail.kind == "capacity_unavailable":
+                kind = "subscription_capacity_unavailable"
+            else:
+                kind = "subscription_quota_exhausted"
             if channel_quota_on:
                 record: dict[str, Any] = {
                     "scope": "channel_chat",
@@ -1675,7 +1646,85 @@ async def resolve_turn_config_with_automation_inheritance(
                 prefs_map=default_pref_for_probe,
                 initial_rec=record,
             )
+
+        deferred_queue: list[tuple[Any, ...]] = []
+
+        async def _try_one_cand(
+            cand: str,
+            admission: Any,
+            *,
+            allow_capacity_cooled: bool,
+        ) -> Any | None:
+            try:
+                cfg = await _resolve_unattended_candidate(cand)
+            except Exception:
+                return None
+            chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
+            final_admission = admission
+            if chosen != cand:
+                if chosen == probe_model:
+                    return None
+                final_admission = await acquire_fallback_candidate_live(
+                    subject_user_id=user_id,
+                    payer_user_id=eff_payer_id,
+                    candidate_model=chosen,
+                    ignore_custom_models=True,
+                    model_pref=default_pref_for_probe,
+                    **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
+                )
+                if not final_admission.admitted:
+                    logger.debug(
+                        "[AUTOMATION_THREAD_MODEL] Resolved variant %r (from %r) rejected by live admission (%s)",
+                        chosen,
+                        cand,
+                        final_admission.reason,
+                    )
+                    return None
+                if (
+                    use_capacity_cooldown
+                    and not allow_capacity_cooled
+                    and getattr(final_admission, "capacity_cooled", False)
+                ):
+                    if primary_avail.kind != "capacity_unavailable":
+                        deferred_queue.append(("resolved", cfg, chosen, final_admission))
+                    return None
+            return _finalize_pre_candidate(cfg, chosen, final_admission)
+
+        for cand in cands:
+            admission = await acquire_fallback_candidate_live(
+                subject_user_id=user_id,
+                payer_user_id=eff_payer_id,
+                candidate_model=cand,
+                ignore_custom_models=True,
+                model_pref=default_pref_for_probe,
+                **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
+            )
+            if not admission.admitted:
+                continue
+            if use_capacity_cooldown and getattr(admission, "capacity_cooled", False):
+                if primary_avail.kind != "capacity_unavailable":
+                    deferred_queue.append(("candidate", cand, admission))
+                continue
+            picked_cfg = await _try_one_cand(cand, admission, allow_capacity_cooled=False)
+            if picked_cfg is not None:
+                return picked_cfg
+
+        if primary_avail.kind != "capacity_unavailable":
+            for entry in deferred_queue:
+                if entry[0] == "resolved":
+                    _, cfg_d, chosen_d, adm_d = entry
+                    return _finalize_pre_candidate(cfg_d, chosen_d, adm_d)
+                _, def_cand, def_adm = entry
+                picked_cfg = await _try_one_cand(
+                    def_cand, def_adm, allow_capacity_cooled=True
+                )
+                if picked_cfg is not None:
+                    return picked_cfg
+
         # All $0 subscription candidates unavailable -> attempt cash fallback when enabled.
+        # Short-term 503 capacity cooldown never triggers pay-as-you-go cash fallback.
+        if primary_avail.kind == "capacity_unavailable":
+            return None
         kind = (
             "oauth_auth_unavailable"
             if primary_avail.kind == "auth_unavailable"

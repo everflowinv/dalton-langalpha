@@ -104,6 +104,7 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/credential_health.py", "codex-oauth"): "OAuth provider ID in ops-alert display label table",
     ("llm/credential_health.py", "xai-oauth"): "OAuth provider ID in ops-alert display label table",
     ("llm/credential_health.py", "muse-api-key:invalid"): "Muse invalid-key account marker written on an account ban",
+    ("llm/credential_health.py", "muse-api-key"): "Muse API-key account prefix recognised when skipping already-handled bans",
     ("llm/native_catalog.py", "codex-oauth"): "Native OAuth provider ID in native catalog builder",
     ("llm/native_catalog.py", "muse-oauth"): "Native OAuth provider ID in native catalog builder",
     ("llm/native_catalog.py", "xai-oauth"): "Native OAuth provider ID in native catalog builder",

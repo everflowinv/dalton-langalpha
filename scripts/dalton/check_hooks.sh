@@ -709,6 +709,9 @@ ALLOWED_HOOKS=(
   # snapshots (yahoo.py, data_source.py) so HK/CN price-move triggers verify the
   # previous close belongs to the prior trading session.
   "non-us-prev-close-date"
+  # Lane 272: record account-ban 403 / exhausted Antigravity capacity 503 and
+  # send deduplicated ops alerts when ModelResilienceMiddleware gives up on a candidate.
+  "credential-health"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

@@ -275,6 +275,168 @@ async def resolve_with_subscription_fallback(
             **({"ignore_custom_models": True} if ignore_custom_models else {}),
         )
 
+    use_cap_cooldown = bool(unattended_gate and not channel_platform)
+    deferred_capacity_queue: list[tuple[Any, ...]] = []
+
+    def _build_record(chosen_model: str, final_admission: Any) -> dict[str, Any]:
+        orig_label = (
+            failed_subject
+            or original_model
+            or (f"{failed_provider} 订阅" if failed_provider else "当前订阅")
+        )
+        if channel_platform:
+            from src.dalton.llm.unattended_fallback import (
+                format_channel_quota_fallback_notice,
+            )
+
+            rec: dict[str, Any] = {
+                "scope": "channel_chat",
+                "platform": channel_platform,
+                "original_model": orig_label,
+                "fallback_model": chosen_model,
+                "provider": failed_provider,
+                "reason": reason,
+                "notice_kind": "oauth_auth_unavailable",
+                "reset_at": None,
+                "notice": format_channel_quota_fallback_notice(
+                    original_model=orig_label,
+                    fallback_model=chosen_model,
+                    kind="oauth_auth_unavailable",
+                ),
+            }
+        else:
+            rec = build_subscription_fallback_record(
+                original_model=orig_label,
+                fallback_model=chosen_model,
+                provider=failed_provider,
+                reason=reason,
+            )
+        if final_admission is not None and final_admission.route is not None:
+            rec["selected_route"] = route_fingerprint_to_dict(final_admission.route)
+        logger.warning(
+            "[AUTOMATION_SUB_FALLBACK] user=%s primary=%r (%s provider=%s) -> fallback=%r",
+            user_id,
+            orig_label,
+            reason,
+            failed_provider,
+            chosen_model,
+        )
+        return rec
+
+    async def _resolve_and_verify(
+        candidate: str,
+        admission: Any,
+        *,
+        allow_capacity_cooled: bool,
+    ) -> tuple[Any, dict[str, Any]] | None:
+        try:
+            config = await resolve_candidate(candidate)
+        except HTTPException as cand_exc:
+            if _is_quota_outage(cand_exc):
+                raise
+            logger.debug(
+                "[AUTOMATION_SUB_FALLBACK] Candidate %r failed for user=%s: %s",
+                candidate,
+                user_id,
+                cand_exc.detail,
+            )
+            return None
+        except ValueError as cand_exc:
+            logger.debug(
+                "[AUTOMATION_SUB_FALLBACK] Candidate %r invalid for user=%s: %s",
+                candidate,
+                user_id,
+                cand_exc,
+            )
+            return None
+        except Exception as cand_exc:
+            logger.warning(
+                "[AUTOMATION_SUB_FALLBACK] Candidate %r resolution raised %s for user=%s: %s",
+                candidate,
+                type(cand_exc).__name__,
+                user_id,
+                cand_exc,
+            )
+            return None
+
+        if getattr(config, "llm_client", None) is None:
+            builder = getattr(config, "get_llm_client", None)
+            if not callable(builder):
+                logger.debug(
+                    "[AUTOMATION_SUB_FALLBACK] Candidate %r resolved with llm_client=None and no builder for user=%s; skipping",
+                    candidate,
+                    user_id,
+                )
+                return None
+            try:
+                built_client = builder()
+            except HTTPException as build_exc:
+                if _is_quota_outage(build_exc):
+                    raise
+                logger.debug(
+                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build failed for user=%s: %s",
+                    candidate,
+                    user_id,
+                    build_exc.detail,
+                )
+                return None
+            except Exception as build_exc:
+                logger.debug(
+                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build raised %s for user=%s: %s",
+                    candidate,
+                    type(build_exc).__name__,
+                    user_id,
+                    build_exc,
+                )
+                return None
+            if built_client is None:
+                logger.debug(
+                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build returned None for user=%s; skipping",
+                    candidate,
+                    user_id,
+                )
+                return None
+
+        chosen_model = getattr(getattr(config, "llm", None), "name", None) or candidate
+        final_admission = admission
+        if unattended_gate and chosen_model != candidate:
+            if original_model and chosen_model == original_model:
+                return None
+            if failed_provider:
+                chosen_provider = await _subscription_provider_for_model(
+                    user_id,
+                    chosen_model,
+                    filter_prefs,
+                    ignore_custom_models=True,
+                )
+                if chosen_provider == failed_provider:
+                    return None
+            final_admission = await acquire_fallback_candidate_live(
+                subject_user_id=user_id,
+                payer_user_id=payer_user_id or user_id,
+                candidate_model=chosen_model,
+                ignore_custom_models=True,
+                model_pref=filter_prefs,
+                **({"include_capacity_cooldown": True} if use_cap_cooldown else {}),
+            )
+            if not final_admission.admitted:
+                logger.debug(
+                    "[AUTOMATION_SUB_FALLBACK] Resolved variant %r (from %r) rejected by live admission (%s)",
+                    chosen_model,
+                    candidate,
+                    final_admission.reason,
+                )
+                return None
+            if (
+                use_cap_cooldown
+                and not allow_capacity_cooled
+                and getattr(final_admission, "capacity_cooled", False)
+            ):
+                deferred_capacity_queue.append(("resolved", config, chosen_model, final_admission))
+                return None
+
+        return config, _build_record(chosen_model, final_admission)
+
     seen: set[str] = set()
     for raw_candidate in candidates:
         if not isinstance(raw_candidate, str):
@@ -307,6 +469,7 @@ async def resolve_with_subscription_fallback(
                 candidate_model=candidate,
                 ignore_custom_models=True,
                 model_pref=filter_prefs,
+                **({"include_capacity_cooldown": True} if use_cap_cooldown else {}),
             )
             if not admission.admitted:
                 logger.debug(
@@ -315,147 +478,26 @@ async def resolve_with_subscription_fallback(
                     admission.reason,
                 )
                 continue
-
-        try:
-            config = await resolve_candidate(candidate)
-        except HTTPException as cand_exc:
-            if _is_quota_outage(cand_exc):
-                raise
-            logger.debug(
-                "[AUTOMATION_SUB_FALLBACK] Candidate %r failed for user=%s: %s",
-                candidate,
-                user_id,
-                cand_exc.detail,
-            )
-            continue
-        except ValueError as cand_exc:
-            logger.debug(
-                "[AUTOMATION_SUB_FALLBACK] Candidate %r invalid for user=%s: %s",
-                candidate,
-                user_id,
-                cand_exc,
-            )
-            continue
-        except Exception as cand_exc:
-            logger.warning(
-                "[AUTOMATION_SUB_FALLBACK] Candidate %r resolution raised %s for user=%s: %s",
-                candidate,
-                type(cand_exc).__name__,
-                user_id,
-                cand_exc,
-            )
-            continue
-
-        if getattr(config, "llm_client", None) is None:
-            builder = getattr(config, "get_llm_client", None)
-            if not callable(builder):
-                logger.debug(
-                    "[AUTOMATION_SUB_FALLBACK] Candidate %r resolved with llm_client=None and no builder for user=%s; skipping",
-                    candidate,
-                    user_id,
-                )
-                continue
-            try:
-                built_client = builder()
-            except HTTPException as build_exc:
-                if _is_quota_outage(build_exc):
-                    raise
-                logger.debug(
-                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build failed for user=%s: %s",
-                    candidate,
-                    user_id,
-                    build_exc.detail,
-                )
-                continue
-            except Exception as build_exc:
-                logger.debug(
-                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build raised %s for user=%s: %s",
-                    candidate,
-                    type(build_exc).__name__,
-                    user_id,
-                    build_exc,
-                )
-                continue
-            if built_client is None:
-                logger.debug(
-                    "[AUTOMATION_SUB_FALLBACK] Candidate %r client build returned None for user=%s; skipping",
-                    candidate,
-                    user_id,
-                )
+            if use_cap_cooldown and getattr(admission, "capacity_cooled", False):
+                deferred_capacity_queue.append(("candidate", candidate, admission))
                 continue
 
-        chosen_model = getattr(getattr(config, "llm", None), "name", None) or candidate
-        final_admission = admission
-        if unattended_gate and chosen_model != candidate:
-            if original_model and chosen_model == original_model:
-                continue
-            if failed_provider:
-                chosen_provider = await _subscription_provider_for_model(
-                    user_id,
-                    chosen_model,
-                    filter_prefs,
-                    ignore_custom_models=True,
-                )
-                if chosen_provider == failed_provider:
-                    continue
-            final_admission = await acquire_fallback_candidate_live(
-                subject_user_id=user_id,
-                payer_user_id=payer_user_id or user_id,
-                candidate_model=chosen_model,
-                ignore_custom_models=True,
-                model_pref=filter_prefs,
-            )
-            if not final_admission.admitted:
-                logger.debug(
-                    "[AUTOMATION_SUB_FALLBACK] Resolved variant %r (from %r) rejected by live admission (%s)",
-                    chosen_model,
-                    candidate,
-                    final_admission.reason,
-                )
-                continue
-        orig_label = (
-            failed_subject
-            or original_model
-            or (f"{failed_provider} 订阅" if failed_provider else "当前订阅")
+        picked_pair = await _resolve_and_verify(
+            candidate, admission, allow_capacity_cooled=False
         )
-        if channel_platform:
-            from src.dalton.llm.unattended_fallback import (
-                format_channel_quota_fallback_notice,
-            )
+        if picked_pair is not None:
+            return picked_pair
 
-            record = {
-                "scope": "channel_chat",
-                "platform": channel_platform,
-                "original_model": orig_label,
-                "fallback_model": chosen_model,
-                "provider": failed_provider,
-                "reason": reason,
-                "notice_kind": "oauth_auth_unavailable",
-                "reset_at": None,
-                "notice": format_channel_quota_fallback_notice(
-                    original_model=orig_label,
-                    fallback_model=chosen_model,
-                    kind="oauth_auth_unavailable",
-                ),
-            }
-        else:
-            record = build_subscription_fallback_record(
-                original_model=orig_label,
-                fallback_model=chosen_model,
-                provider=failed_provider,
-                reason=reason,
-            )
-        if final_admission is not None and final_admission.route is not None:
-            record["selected_route"] = route_fingerprint_to_dict(final_admission.route)
-        logger.warning(
-            "[AUTOMATION_SUB_FALLBACK] user=%s primary=%r (%s provider=%s) -> fallback=%r",
-            user_id,
-            orig_label,
-            reason,
-            failed_provider,
-            chosen_model,
+    for entry in deferred_capacity_queue:
+        if entry[0] == "resolved":
+            _, cfg_def, chosen_def, adm_def = entry
+            return cfg_def, _build_record(chosen_def, adm_def)
+        _, deferred_cand, deferred_adm = entry
+        picked_pair = await _resolve_and_verify(
+            deferred_cand, deferred_adm, allow_capacity_cooled=True
         )
-        return config, record
+        if picked_pair is not None:
+            return picked_pair
 
     raise exc_to_raise
 
@@ -685,11 +727,13 @@ async def resolve_automation_turn_llm_config(
         )
         probe_model_resolved = probe_model
         if probe_model:
+            use_capacity_cooldown = not is_channel_chat
             avail = await inspect_subscription_availability(
                 user_id,
                 probe_model,
                 prefs=default_pre_prefs,
                 ignore_custom_models=ignore_custom_models,
+                **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
             )
             if not avail.available:
                 cands = resolve_unattended_fallback_chain(
@@ -698,47 +742,16 @@ async def resolve_automation_turn_llm_config(
                     user_id=user_id,
                     ignore_custom_models=True,
                 )
-                for cand in cands:
-                    admission = await acquire_fallback_candidate_live(
-                        subject_user_id=user_id,
-                        payer_user_id=eff_payer_id,
-                        candidate_model=cand,
-                        ignore_custom_models=True,
-                        model_pref=default_pre_prefs,
-                    )
-                    if not admission.admitted:
-                        continue
-                    try:
-                        cfg = await _resolve_fallback_candidate(cand)
-                    except Exception:
-                        continue
-                    chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
-                    final_admission = admission
-                    if chosen != cand:
-                        if chosen == probe_model:
-                            continue
-                        final_admission = await acquire_fallback_candidate_live(
-                            subject_user_id=user_id,
-                            payer_user_id=eff_payer_id,
-                            candidate_model=chosen,
-                            ignore_custom_models=True,
-                            model_pref=default_pre_prefs,
-                        )
-                        if not final_admission.admitted:
-                            logger.debug(
-                                "[AUTOMATION_SUB_FALLBACK] Resolved variant %r (from %r) rejected by live admission (%s)",
-                                chosen,
-                                cand,
-                                final_admission.reason,
-                            )
-                            continue
-                    kind = (
-                        "oauth_auth_unavailable"
-                        if avail.kind == "auth_unavailable"
-                        else "subscription_quota_exhausted"
-                    )
+
+                def _build_pre_record(chosen: str, final_admission: Any) -> dict[str, Any]:
+                    if avail.kind == "auth_unavailable":
+                        kind = "oauth_auth_unavailable"
+                    elif avail.kind == "capacity_unavailable":
+                        kind = "subscription_capacity_unavailable"
+                    else:
+                        kind = "subscription_quota_exhausted"
                     if is_channel_chat:
-                        record: dict[str, Any] = {
+                        rec: dict[str, Any] = {
                             "scope": "channel_chat",
                             "platform": channel_platform,
                             "original_model": probe_model,
@@ -757,7 +770,7 @@ async def resolve_automation_turn_llm_config(
                             ),
                         }
                     else:
-                        record = {
+                        rec = {
                             "original_model": probe_model,
                             "fallback_model": chosen,
                             "provider": avail.provider,
@@ -771,9 +784,53 @@ async def resolve_automation_turn_llm_config(
                             ),
                         }
                     if final_admission.route is not None:
-                        record["selected_route"] = route_fingerprint_to_dict(
+                        rec["selected_route"] = route_fingerprint_to_dict(
                             final_admission.route
                         )
+                    return rec
+
+                deferred_pre_queue: list[tuple[Any, ...]] = []
+
+                async def _try_pre_cand(
+                    cand: str,
+                    admission: Any,
+                    *,
+                    allow_capacity_cooled: bool,
+                ) -> tuple[Any, dict[str, Any]] | None:
+                    try:
+                        cfg = await _resolve_fallback_candidate(cand)
+                    except Exception:
+                        return None
+                    chosen = getattr(getattr(cfg, "llm", None), "name", None) or cand
+                    final_admission = admission
+                    if chosen != cand:
+                        if chosen == probe_model:
+                            return None
+                        final_admission = await acquire_fallback_candidate_live(
+                            subject_user_id=user_id,
+                            payer_user_id=eff_payer_id,
+                            candidate_model=chosen,
+                            ignore_custom_models=True,
+                            model_pref=default_pre_prefs,
+                            **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
+                        )
+                        if not final_admission.admitted:
+                            logger.debug(
+                                "[AUTOMATION_SUB_FALLBACK] Resolved variant %r (from %r) rejected by live admission (%s)",
+                                chosen,
+                                cand,
+                                final_admission.reason,
+                            )
+                            return None
+                        if (
+                            use_capacity_cooldown
+                            and not allow_capacity_cooled
+                            and getattr(final_admission, "capacity_cooled", False)
+                        ):
+                            if avail.kind != "capacity_unavailable":
+                                deferred_pre_queue.append(("resolved", cfg, chosen, final_admission))
+                            return None
+                    record = _build_pre_record(chosen, final_admission)
                     _attach_channel_controller(
                         cfg,
                         orig_model=probe_model,
@@ -781,21 +838,64 @@ async def resolve_automation_turn_llm_config(
                         initial_rec=record,
                     )
                     return cfg, record
+
+                for cand in cands:
+                    admission = await acquire_fallback_candidate_live(
+                        subject_user_id=user_id,
+                        payer_user_id=eff_payer_id,
+                        candidate_model=cand,
+                        ignore_custom_models=True,
+                        model_pref=default_pre_prefs,
+                        **({"include_capacity_cooldown": True} if use_capacity_cooldown else {}),
+                    )
+                    if not admission.admitted:
+                        continue
+                    if use_capacity_cooldown and getattr(admission, "capacity_cooled", False):
+                        if avail.kind != "capacity_unavailable":
+                            deferred_pre_queue.append(("candidate", cand, admission))
+                        continue
+                    pre_pair = await _try_pre_cand(
+                        cand, admission, allow_capacity_cooled=False
+                    )
+                    if pre_pair is not None:
+                        return pre_pair
+
+                if avail.kind != "capacity_unavailable":
+                    for entry in deferred_pre_queue:
+                        if entry[0] == "resolved":
+                            _, cfg_d, chosen_d, adm_d = entry
+                            rec_d = _build_pre_record(chosen_d, adm_d)
+                            _attach_channel_controller(
+                                cfg_d,
+                                orig_model=probe_model,
+                                prefs_map=default_pre_prefs,
+                                initial_rec=rec_d,
+                            )
+                            return cfg_d, rec_d
+                        _, def_cand, def_adm = entry
+                        pre_pair = await _try_pre_cand(
+                            def_cand, def_adm, allow_capacity_cooled=True
+                        )
+                        if pre_pair is not None:
+                            return pre_pair
+
                 # All $0 subscription candidates unavailable -> attempt cash fallback when enabled.
-                kind = (
-                    "oauth_auth_unavailable"
-                    if avail.kind == "auth_unavailable"
-                    else "subscription_quota_exhausted"
-                )
-                cash_res = await _try_unattended_cash_fallback(
-                    original_model=probe_model,
-                    provider=avail.provider,
-                    reason=avail.refusal_code or kind,
-                    notice_kind=kind,
-                    model_pref=default_pre_prefs,
-                )
-                if cash_res is not None:
-                    return cash_res
+                # Short-term 503 capacity cooldown never triggers pay-as-you-go cash fallback.
+                if avail.kind != "capacity_unavailable":
+                    kind = (
+                        "oauth_auth_unavailable"
+                        if avail.kind == "auth_unavailable"
+                        else "subscription_quota_exhausted"
+                    )
+                    cash_res = await _try_unattended_cash_fallback(
+                        original_model=probe_model,
+                        provider=avail.provider,
+                        reason=avail.refusal_code or kind,
+                        notice_kind=kind,
+                        model_pref=default_pre_prefs,
+                    )
+                    if cash_res is not None:
+                        return cash_res
 
     with capture_resolved_effective_model() as captured_model:
         try:
