@@ -225,7 +225,7 @@ describe("ops-alerts backup_failed", () => {
 });
 
 describe("ops-alerts alphaengine watchdog codes", () => {
-  it("returns ops_alerts_unconfigured (503) when alphaengine message keys are omitted without breaking required keys", async () => {
+  it("falls back to built-in default messages when alphaengine message keys are omitted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "dalton-ops-ae-missing-"));
     const configPath = join(dir, "ops-alerts.json");
     writeFileSync(
@@ -256,14 +256,17 @@ describe("ops-alerts alphaengine watchdog codes", () => {
         configPath,
         sendPlainText: sender,
       });
-      expect(res.status).toBe(503);
-      expect(res.data.code).toBe("ops_alerts_unconfigured");
+      expect(res.status).toBe(200);
+      expect(sender).toHaveBeenLastCalledWith(
+        "feishu:user:ou_ops_a",
+        DEFAULT_FIXED_MESSAGES[code],
+      );
     }
-    expect(sender).toHaveBeenCalledTimes(1);
+    expect(sender).toHaveBeenCalledTimes(3);
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("handles configured alphaengine watchdog codes via handleOpsAlert and rejects blank text or detail", async () => {
+  it("handles configured alphaengine watchdog codes via handleOpsAlert, falls back on blank override, and rejects detail", async () => {
     const dir = mkdtempSync(join(tmpdir(), "dalton-ops-ae-direct-"));
     const configPath = join(dir, "ops-alerts.json");
     writeFileSync(
@@ -323,8 +326,11 @@ describe("ops-alerts alphaengine watchdog codes", () => {
       configPath,
       sendPlainText: sender,
     });
-    expect(rBlank.status).toBe(503);
-    expect(rBlank.data.code).toBe("ops_alerts_unconfigured");
+    expect(rBlank.status).toBe(200);
+    expect(sender).toHaveBeenLastCalledWith(
+      "feishu:user:ou_ops_a",
+      DEFAULT_FIXED_MESSAGES.alphaengine_login_required,
+    );
 
     rmSync(dir, { recursive: true, force: true });
   });

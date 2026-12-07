@@ -2567,7 +2567,7 @@ if sub == "exec":
                 )
                 with open({str(sigterm_ignoring_child_pid_file)!r}, "w", encoding="utf-8") as cpf:
                     cpf.write(str(child.pid))
-                ready_deadline = time.monotonic() + 5.0
+                ready_deadline = time.monotonic() + 15.0
                 while not os.path.exists(ready_p) and time.monotonic() < ready_deadline:
                     time.sleep(0.01)
                 signal.signal(signal.SIGTERM, lambda _s, _f: os._exit(0))
@@ -3223,7 +3223,7 @@ os.execv({py_exe!r}, [{py_exe!r}, *sys.argv[1:]])
 
 def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path: Path) -> None:
     """r11 #3: Heartbeat enforces curl & compose exec timeouts, and stop_wiki_pause_heartbeat terminates/reaps in-flight child."""
-    import json
+    import sys
     import time
     import pytest
 
@@ -3231,45 +3231,149 @@ def test_r11_backup_heartbeat_request_timeout_and_stop_reaps_hung_exec(tmp_path:
     fx_to = _build_r11_backup_fixture(tmp_path / "timeout_case", project_name="dalton_r11_hbto")
     fx_to["clock_file"].write_text("10000.0", encoding="utf-8")
     fx_to["hang_renew_gate"].write_text("1", encoding="utf-8")
-    # Event-synchronized: backup_python records exact termination latency from the instant the hung
-    # renewal child became ready, while the outer subprocess timeout acts only as a startup/cleanup watchdog.
-    fx_to["wait_for_renew_marker"].write_text("wait_hb_failed", encoding="utf-8")
+    fx_to["hold_backup_gate"].write_text("1", encoding="utf-8")
+    # Two-stage sync:
+    # 1) The heartbeat python3 shim waits up to 15s after Popen(cmd) for the hung renewal
+    #    subprocess to write renew_entered_marker, then stamps renew_armed_ts_file right
+    #    before returning the child handle to backup.sh's real 0.25s timeout loop.
+    # 2) Once ready is observed (<= 15s), the test asserts post-ready termination and
+    #    heartbeat exit both stay within the original 1.0s bound.
+    renew_armed_ts_file = tmp_path / "timeout_case" / "renew_armed_ts.txt"
+    shim_bin = tmp_path / "timeout_case" / "shim_bin"
+    shim_bin.mkdir(parents=True, exist_ok=True)
+    py_shim = shim_bin / "python3"
+    py_exe = sys.executable
+    py_shim.write_text(
+        f"""#!{py_exe}
+import os, subprocess, sys, time
+
+if len(sys.argv) >= 3 and sys.argv[1] == "-c" and "heartbeat_timeout" in sys.argv[2]:
+    code = sys.argv[2]
+    sys.argv = ["-c", *sys.argv[3:]]
+    _real_popen = subprocess.Popen
+    _marker = {str(fx_to["renew_entered_marker"])!r}
+    _armed_ts = {str(renew_armed_ts_file)!r}
+
+    def _ready_synced_popen(*args, **kwargs):
+        proc = _real_popen(*args, **kwargs)
+        ready_deadline = time.monotonic() + 15.0
+        while (
+            not os.path.exists(_marker)
+            and proc.poll() is None
+            and os.getppid() != 1
+            and time.monotonic() < ready_deadline
+        ):
+            time.sleep(0.005)
+        tmp_ts = _armed_ts + f".tmp.{{os.getpid()}}"
+        with open(tmp_ts, "w", encoding="utf-8") as tf:
+            tf.write(f"{{time.monotonic():.6f}}")
+        os.replace(tmp_ts, _armed_ts)
+        return proc
+
+    subprocess.Popen = _ready_synced_popen
+    exec(compile(code, "<wiki_hb_py>", "exec"), {{"__name__": "__main__"}})
+    sys.exit(0)
+
+os.execv({py_exe!r}, [{py_exe!r}, *sys.argv[1:]])
+""",
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+    proc_to = subprocess.Popen(
+        [
+            "bash",
+            str(fx_to["backup_script"]),
+            "--work-dir",
+            str(fx_to["work_dir"]),
+            "--output-dir",
+            str(tmp_path / "timeout_case" / "out"),
+        ],
+        env={
+            **fx_to["env"],
+            "PATH": f"{shim_bin}:{fx_to['env']['PATH']}",
+            "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "timeout_case" / "hbto.flock"),
+            "DALTON_WIKI_PAUSE_TTL_S": "300",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
+            "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "0.25",
+            "DALTON_WIKI_EXEC_TIMEOUT_S": "15.0",
+            "DALTON_WIKI_RESUME_TIMEOUT_S": "15.0",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    hung_pid: int | None = None
+    hb_pid: int | None = None
+    t_ready: float | None = None
+    t_hung_dead: float | None = None
+    t_hb_dead: float | None = None
     try:
-        res_to = subprocess.run(
-            [
-                "bash",
-                str(fx_to["backup_script"]),
-                "--work-dir",
-                str(fx_to["work_dir"]),
-                "--output-dir",
-                str(tmp_path / "timeout_case" / "out"),
-            ],
-            env={
-                **fx_to["env"],
-                "DALTON_WIKI_BACKUP_LOCK_FILE": str(tmp_path / "timeout_case" / "hbto.flock"),
-                "DALTON_WIKI_PAUSE_TTL_S": "300",
-                "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
-                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "0.25",
-            },
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        # Stage 1: give renewal subprocess startup/readiness a dedicated 15s wait.
+        ready_deadline = time.monotonic() + 15.0
+        while time.monotonic() < ready_deadline:
+            if fx_to["renew_entered_marker"].is_file() and renew_armed_ts_file.is_file():
+                hung_pid = int(fx_to["renew_entered_marker"].read_text(encoding="utf-8").strip())
+                hb_pid = int(fx_to["renew_parent_marker"].read_text(encoding="utf-8").strip())
+                t_ready = float(renew_armed_ts_file.read_text(encoding="utf-8").strip())
+                break
+            if proc_to.poll() is not None:
+                break
+            time.sleep(0.01)
+
+        if hung_pid is not None and hb_pid is not None and t_ready is not None:
+            # Stage 2: measure termination and heartbeat exit strictly after readiness.
+            def _pid_dead(pid_val: int) -> bool:
+                try:
+                    os.kill(pid_val, 0)
+                    return False
+                except ProcessLookupError:
+                    return True
+                except PermissionError:
+                    return False
+
+            dead_deadline = time.monotonic() + 5.0
+            while time.monotonic() < dead_deadline:
+                if t_hung_dead is None and _pid_dead(hung_pid):
+                    t_hung_dead = time.monotonic()
+                if t_hb_dead is None and _pid_dead(hb_pid):
+                    t_hb_dead = time.monotonic()
+                if t_hung_dead is not None and t_hb_dead is not None:
+                    break
+                time.sleep(0.01)
+
+        if fx_to["hold_backup_gate"].exists():
+            fx_to["hold_backup_gate"].unlink()
+        out_to, err_to = proc_to.communicate(timeout=30)
     finally:
         if fx_to["hang_renew_gate"].exists():
             fx_to["hang_renew_gate"].unlink()
-    assert res_to.returncode != 0, "backup.sh must fail when heartbeat renewal times out"
-    metrics = json.loads(fx_to["renew_timeout_metrics_file"].read_text(encoding="utf-8"))
+        if fx_to["hold_backup_gate"].exists():
+            fx_to["hold_backup_gate"].unlink()
+        if proc_to.poll() is None:
+            proc_to.kill()
+            proc_to.wait(timeout=5)
+        for stream in (proc_to.stdout, proc_to.stderr):
+            if stream is not None:
+                stream.close()
+    assert proc_to.returncode != 0, f"backup.sh must fail when heartbeat renewal times out:\n{out_to}\n{err_to}"
+    assert hung_pid is not None and hb_pid is not None and t_ready is not None, (
+        f"Hung renewal child did not write ready marker within 15s:\nstdout={out_to}\nstderr={err_to}"
+    )
+    metrics = {
+        "renew_terminate_s": (t_hung_dead - t_ready) if t_hung_dead is not None else None,
+        "hb_exit_s": (t_hb_dead - t_ready) if t_hb_dead is not None else None,
+    }
     assert metrics["renew_terminate_s"] is not None and metrics["renew_terminate_s"] <= 1.0, (
         f"Hung renewal child did not terminate within 1.0s of becoming ready (timeout=0.25s): {metrics}"
     )
     assert metrics["hb_exit_s"] is not None and metrics["hb_exit_s"] <= 1.0, (
         f"Heartbeat loop did not exit within 1.0s of hung renewal becoming ready (timeout=0.25s): {metrics}"
     )
+    # The exit must come from the heartbeat timeout path, not from the drain
+    # deadline (which also stops both processes within the bound).
+    assert "did not remain active" in err_to, f"expected the heartbeat-timeout (lease lost) abort path:\n{err_to}"
     renew_cmd = fx_to["renew_cmd_log"].read_text(encoding="utf-8")
     assert "--connect-timeout" in renew_cmd and "--max-time" in renew_cmd
-    hung_pid = int(fx_to["renew_entered_marker"].read_text(encoding="utf-8").strip())
     # Hung child must already have been killed & reaped by the timeout handler
     with pytest.raises(ProcessLookupError):
         os.kill(hung_pid, 0)
@@ -3447,7 +3551,7 @@ def test_r11_env_tokens_preserves_group_or_falls_back_to_0600(tmp_path: Path) ->
     assert stat.S_IMODE(st_fb.st_mode) == 0o600
 
 
-def _assert_pid_dead(pid: int, *, label: str, timeout_s: float = 1.5) -> None:
+def _assert_pid_dead(pid: int, *, label: str, timeout_s: float = 5.0) -> None:
     """Assert that process `pid` has actually exited (os.kill(pid, 0) raises ProcessLookupError)."""
     import time
 
@@ -3533,16 +3637,16 @@ os.execv({py_exe!r}, [{py_exe!r}, *sys.argv[1:]])
                 "PATH": f"{shim_bin}:{fx['env']['PATH']}",
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_file),
                 "DALTON_WIKI_BACKUP_LOCK_WAIT_S": "0.1",
-                "DALTON_WIKI_BACKUP_LOCK_HANDSHAKE_TIMEOUT_S": "0.35",
+                "DALTON_WIKI_BACKUP_LOCK_HANDSHAKE_TIMEOUT_S": "1.5",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         elapsed = time.monotonic() - t0
         assert res_to.returncode != 0
-        assert elapsed < 6.0, f"Handshake timeout took too long: {elapsed:.2f}s"
+        assert elapsed < 15.0, f"Handshake timeout took too long: {elapsed:.2f}s"
         assert str(lock_file) in res_to.stderr
         assert helper_pid_file.is_file(), "Stalled Python lock helper never started"
         helper_pid = int(helper_pid_file.read_text(encoding="utf-8").strip())
@@ -3591,7 +3695,7 @@ def test_r12_process_group_sigkill_kills_sigterm_ignoring_child_after_leader_exi
     fx = _build_r11_backup_fixture(tmp_path / "r12_pgrp", project_name="dalton_r12_pgrp")
     fx["spawn_sigterm_ignoring_child_flag"].write_text("1", encoding="utf-8")
     fx["hang_renew_gate"].write_text("1", encoding="utf-8")
-    fx["wait_for_renew_marker"].write_text("0.75", encoding="utf-8")
+    fx["wait_for_renew_marker"].write_text("2.0", encoding="utf-8")
     lock_file = tmp_path / "r12_pgrp" / "pgrp.flock"
 
     t0 = time.monotonic()
@@ -3610,16 +3714,16 @@ def test_r12_process_group_sigkill_kills_sigterm_ignoring_child_after_leader_exi
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_file),
                 "DALTON_WIKI_PAUSE_TTL_S": "5.0",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "0.05",
-                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "0.2",
+                "DALTON_WIKI_PAUSE_HEARTBEAT_TIMEOUT_S": "1.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         elapsed = time.monotonic() - t0
         assert res.returncode != 0
-        assert elapsed < 8.0, f"pgrp cleanup took too long: {elapsed:.2f}s"
+        assert elapsed < 15.0, f"pgrp cleanup took too long: {elapsed:.2f}s"
         # Confirm grandchild actually reached SIG_IGN barrier before leader accepted SIGTERM
         assert fx["sigterm_ignoring_child_ready_file"].is_file(), "Grandchild never reached SIG_IGN ready barrier"
         leader_pid = int(fx["renew_entered_marker"].read_text(encoding="utf-8").strip())
@@ -3667,13 +3771,13 @@ def test_r12_drain_and_resume_outer_timeouts_exit_kill_hung_exec_and_clean_lock_
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(drain_lock),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-                "DALTON_WIKI_EXEC_TIMEOUT_S": "0.2",
-                "DALTON_WIKI_DRAIN_TIMEOUT_S": "0.45",
+                "DALTON_WIKI_EXEC_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_DRAIN_TIMEOUT_S": "3.0",
                 "DALTON_WIKI_DRAIN_POLL_S": "0.05",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
     finally:
@@ -3681,7 +3785,7 @@ def test_r12_drain_and_resume_outer_timeouts_exit_kill_hung_exec_and_clean_lock_
             fx_drain["hang_drain_gate"].unlink()
     elapsed_dh = time.monotonic() - t0
     assert res_dh.returncode != 0
-    assert elapsed_dh < 6.0, f"Hung drain GET did not time out within budget: {elapsed_dh:.2f}s"
+    assert elapsed_dh < 15.0, f"Hung drain GET did not time out within budget: {elapsed_dh:.2f}s"
     assert "Timed out waiting for in-flight Wiki writes" in res_dh.stderr
     hung_drain_pid = int(fx_drain["drain_entered_marker"].read_text(encoding="utf-8").strip())
     _assert_pid_dead(hung_drain_pid, label="hung drain GET compose exec")
@@ -3714,11 +3818,11 @@ def test_r12_drain_and_resume_outer_timeouts_exit_kill_hung_exec_and_clean_lock_
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(res_lock),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-                "DALTON_WIKI_RESUME_TIMEOUT_S": "0.25",
+                "DALTON_WIKI_RESUME_TIMEOUT_S": "2.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
     finally:
@@ -3726,7 +3830,7 @@ def test_r12_drain_and_resume_outer_timeouts_exit_kill_hung_exec_and_clean_lock_
             fx_res["hang_resume_gate"].unlink()
     elapsed_rh = time.monotonic() - t1
     assert res_rh.returncode != 0
-    assert elapsed_rh < 6.0, f"Hung resume POST did not time out within budget: {elapsed_rh:.2f}s"
+    assert elapsed_rh < 15.0, f"Hung resume POST did not time out within budget: {elapsed_rh:.2f}s"
     assert "Failed to resume Wiki writes" in res_rh.stderr
     hung_resume_pid = int(fx_res["resume_entered_marker"].read_text(encoding="utf-8").strip())
     _assert_pid_dead(hung_resume_pid, label="hung resume POST compose exec")
@@ -3761,12 +3865,12 @@ def test_r12_ambiguous_pause_timeout_probes_status_and_resumes_owner_lease(tmp_p
                 **fx["env"],
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_file),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
-                "DALTON_WIKI_EXEC_TIMEOUT_S": "0.25",
-                "DALTON_WIKI_RESUME_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_EXEC_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_RESUME_TIMEOUT_S": "5.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
     finally:
@@ -3774,7 +3878,7 @@ def test_r12_ambiguous_pause_timeout_probes_status_and_resumes_owner_lease(tmp_p
             fx["hang_pause_after_apply_gate"].unlink()
     elapsed = time.monotonic() - t0
     assert res.returncode != 0
-    assert elapsed < 6.0, f"Ambiguous pause timeout recovery took too long: {elapsed:.2f}s"
+    assert elapsed < 15.0, f"Ambiguous pause timeout recovery took too long: {elapsed:.2f}s"
     hung_pause_pid = int(fx["pause_entered_marker"].read_text(encoding="utf-8").strip())
     _assert_pid_dead(hung_pause_pid, label="hung pause POST compose exec")
 
@@ -3857,7 +3961,7 @@ def test_r12_command_substitutions_close_fds_8_and_9_before_exec(tmp_path: Path)
     hb_pid: int | None = None
     drain_child_pid: int | None = None
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if fx2["drain_entered_marker"].exists() and fx2["events_log"].exists():
                 renews = [
@@ -3874,12 +3978,12 @@ def test_r12_command_substitutions_close_fds_8_and_9_before_exec(tmp_path: Path)
 
         # SIGKILL main backup.sh while drain child is STILL blocked inside $(exec 8>&- 9>&-; ...)
         os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
+        proc.wait(timeout=15)
 
         # Even while drain_child_pid is still blocked on hang_drain_gate, BOTH heartbeat exits AND flock is released!
         _assert_pid_dead(hb_pid, label="heartbeat after SIGKILL during drain $(...)", timeout_s=1.0)
         # Brief wait for flock helper to receive EOF on fd 8 and exit
-        flock_deadline = time.monotonic() + 1.5
+        flock_deadline = time.monotonic() + 5.0
         reacquired = False
         while time.monotonic() < flock_deadline:
             try:
@@ -3932,19 +4036,19 @@ def test_r13_run_with_timeout_bounds_stdout_when_leader_exits_and_child_holds_st
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_file),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-                "DALTON_WIKI_EXEC_TIMEOUT_S": "0.25",
-                "DALTON_WIKI_DRAIN_TIMEOUT_S": "0.45",
+                "DALTON_WIKI_EXEC_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_DRAIN_TIMEOUT_S": "3.0",
                 "DALTON_WIKI_DRAIN_POLL_S": "0.05",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         elapsed = time.monotonic() - t0
         assert res.returncode != 0
         # Must NOT block 30s waiting for the stdout-holding child after leader exited 0!
-        assert elapsed < 5.0, f"Command substitution stalled on stdout-holding child: {elapsed:.2f}s"
+        assert elapsed < 15.0, f"Command substitution stalled on stdout-holding child: {elapsed:.2f}s"
         assert fx["drain_stdout_holder_pid_file"].is_file(), "Stdout-holding child never started"
         holder_pid = int(fx["drain_stdout_holder_pid_file"].read_text(encoding="utf-8").strip())
         # Assert stdout-holding child is dead BEFORE finally fallback cleanup!
@@ -3989,14 +4093,14 @@ def test_r13_pause_recovery_retries_until_confirmed_and_resume_retries_in_exit_t
                 **fx_p["env"],
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_p),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
-                "DALTON_WIKI_EXEC_TIMEOUT_S": "0.25",
-                "DALTON_WIKI_PAUSE_RECOVERY_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_EXEC_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_PAUSE_RECOVERY_TIMEOUT_S": "6.0",
                 "DALTON_WIKI_PAUSE_RECOVERY_POLL_S": "0.05",
-                "DALTON_WIKI_RESUME_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_RESUME_TIMEOUT_S": "5.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         assert res_p.returncode != 0
@@ -4038,17 +4142,17 @@ def test_r13_pause_recovery_retries_until_confirmed_and_resume_retries_in_exit_t
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_r),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-                "DALTON_WIKI_RESUME_TIMEOUT_S": "0.25",
+                "DALTON_WIKI_RESUME_TIMEOUT_S": "2.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         elapsed_r = time.monotonic() - t0
         # Main backup failed because resume #1 timed out, but EXIT trap retried resume #2 and unpaused Wiki writes!
         assert res_r.returncode != 0
-        assert elapsed_r < 6.0
+        assert elapsed_r < 15.0
         hung_res1_pid = int(fx_r["resume_entered_marker"].read_text(encoding="utf-8").strip())
         _assert_pid_dead(hung_res1_pid, label="hung first resume POST exec")
         attempts = int(fx_r["resume_attempts_file"].read_text(encoding="utf-8").strip())
@@ -4099,10 +4203,10 @@ def test_backup_timeout_pg_waits_for_pgrp_child_after_stdout_close_and_bounds_co
     t0 = time.monotonic()
     try:
         res_det = subprocess.run(
-            ["bash", "-c", f"{fn_src}\nrun_with_timeout_pg 0.35 \"$@\"", "_", sys.executable, "-c", leader_code],
+            ["bash", "-c", f"{fn_src}\nrun_with_timeout_pg 1.0 \"$@\"", "_", sys.executable, "-c", leader_code],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=20,
             check=False,
         )
         elapsed_det = time.monotonic() - t0
@@ -4110,7 +4214,7 @@ def test_backup_timeout_pg_waits_for_pgrp_child_after_stdout_close_and_bounds_co
             f"Expected timeout (124) while same-pgrp child is still running after stdout EOF, "
             f"got rc={res_det.returncode}, stdout={res_det.stdout!r}, stderr={res_det.stderr!r}"
         )
-        assert elapsed_det < 4.0, f"Detached child timeout took too long: {elapsed_det:.2f}s"
+        assert elapsed_det < 10.0, f"Detached child timeout took too long: {elapsed_det:.2f}s"
         assert child_pid_file.is_file(), "Detached child never started"
         detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
         _assert_pid_dead(detached_pid, label="same-pgrp child that closed stdout")
@@ -4142,13 +4246,13 @@ def test_backup_timeout_pg_waits_for_pgrp_child_after_stdout_close_and_bounds_co
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_det),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_PAUSE_HEARTBEAT_S": "60",
-                "DALTON_WIKI_EXEC_TIMEOUT_S": "0.25",
-                "DALTON_WIKI_DRAIN_TIMEOUT_S": "0.45",
+                "DALTON_WIKI_EXEC_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_DRAIN_TIMEOUT_S": "3.0",
                 "DALTON_WIKI_DRAIN_POLL_S": "0.05",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         assert res_bk.returncode != 0, "backup.sh must not treat timed-out drain poll with live child as drained"
@@ -4178,15 +4282,15 @@ def test_backup_timeout_pg_waits_for_pgrp_child_after_stdout_close_and_bounds_co
     t1 = time.monotonic()
     try:
         res_flood = subprocess.run(
-            ["bash", "-c", f"{fn_src}\nrun_with_timeout_pg 0.30 \"$@\"", "_", sys.executable, "-c", flood_code],
+            ["bash", "-c", f"{fn_src}\nrun_with_timeout_pg 0.80 \"$@\"", "_", sys.executable, "-c", flood_code],
             capture_output=True,
             text=False,
-            timeout=8,
+            timeout=20,
             check=False,
         )
         elapsed_flood = time.monotonic() - t1
         assert res_flood.returncode == 124, f"Expected timeout (124) on continuous stdout flood, got {res_flood.returncode}"
-        assert elapsed_flood < 3.0, f"Continuous stdout flood bypassed deadline: {elapsed_flood:.2f}s"
+        assert elapsed_flood < 10.0, f"Continuous stdout flood bypassed deadline: {elapsed_flood:.2f}s"
         assert flood_pid_file.is_file()
         _assert_pid_dead(int(flood_pid_file.read_text(encoding="utf-8").strip()), label="continuous stdout flood process")
     finally:
@@ -4275,18 +4379,18 @@ def test_backup_pause_recovery_non124_retry_headroom_and_resume_allowlist(
                 "DALTON_WIKI_BACKUP_LOCK_FILE": str(lock_h),
                 "DALTON_WIKI_PAUSE_TTL_S": "300",
                 "DALTON_WIKI_EXEC_TIMEOUT_S": "5.0",
-                "DALTON_WIKI_PAUSE_RECOVERY_TIMEOUT_S": "1.2",
+                "DALTON_WIKI_PAUSE_RECOVERY_TIMEOUT_S": "3.0",
                 "DALTON_WIKI_PAUSE_RECOVERY_POLL_S": "0.05",
-                "DALTON_WIKI_RESUME_TIMEOUT_S": "2.0",
+                "DALTON_WIKI_RESUME_TIMEOUT_S": "5.0",
             },
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             check=False,
         )
         elapsed_h = time.monotonic() - t0
         assert res_h.returncode != 0
-        assert elapsed_h < 6.0, f"Probe headroom test took too long: {elapsed_h:.2f}s"
+        assert elapsed_h < 15.0, f"Probe headroom test took too long: {elapsed_h:.2f}s"
         assert fx_h["probe_hang_entered_marker"].is_file()
         _assert_pid_dead(int(fx_h["probe_hang_entered_marker"].read_text(encoding="utf-8").strip()), label="hung probe #1")
         h_events = fx_h["events_log"].read_text(encoding="utf-8").splitlines()

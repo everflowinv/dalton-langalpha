@@ -1326,6 +1326,8 @@ class TestGlobMatchesNamesAsTheDiskGlob:
         ]
 
 
+# DALTON-HOOK(test-isolation): serialize timing-sensitive polynomial checks in one xdist group under --dist loadgroup
+@pytest.mark.xdist_group("composite_folder_search_timing")
 class TestMatchingTakesPolynomialTime:
     """A pattern is matched by a state set, one character at a time, so no
     pattern takes the server's event loop for longer than the path is long."""

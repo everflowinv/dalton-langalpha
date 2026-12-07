@@ -37,6 +37,10 @@ BATCH2_SKILL_DIRS: frozenset[str] = frozenset(
 # Skills that run as scheduled automation turns (or have a scheduled automation
 # branch that calls automation-only report/ingest tools). Normal-conversation
 # skills outside this set must only call tools mounted on non-automation turns.
+# Shared reference files read only by automation turns (not by normal conversations).
+AUTOMATION_TURN_SKILL_FILES: frozenset[str] = frozenset(
+    {"dalton-conventions/references/general-card-report.md"}
+)
 AUTOMATION_TURN_SKILL_DIRS: frozenset[str] = frozenset(
     {
         "dalton-ai-app-weekly-monitor",
@@ -745,7 +749,7 @@ def test_skill_markdown_tool_calls_match_signatures(
         skill_dir = rel_path.split("/", 1)[0]
         target_registry = (
             automation_registry
-            if skill_dir in AUTOMATION_TURN_SKILL_DIRS
+            if skill_dir in AUTOMATION_TURN_SKILL_DIRS or rel_path in AUTOMATION_TURN_SKILL_FILES
             else normal_registry
         )
         text = md_path.read_text(encoding="utf-8")

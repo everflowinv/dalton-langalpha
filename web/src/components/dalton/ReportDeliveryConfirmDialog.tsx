@@ -12,6 +12,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import type { ReportDeliveryPrecheckResponse } from '@/lib/dalton/reportDeliveryConfirmation';
+import { formatReportProfileLabel } from './AutomationNotifySection';
 import { useChannelTargetDirectory } from './ChannelTargetPicker';
 
 export interface ReportDeliveryConfirmDialogProps {
@@ -89,6 +90,11 @@ export default function ReportDeliveryConfirmDialog({
 
   const isCreate = precheck.action === 'create';
   const labels = precheck.target_labels || {};
+  const profileLabel = precheck.profile ? formatReportProfileLabel(precheck.profile, t) : '';
+  const profileDisplay =
+    precheck.profile && profileLabel && profileLabel !== precheck.profile
+      ? `${profileLabel} (${precheck.profile})`
+      : precheck.profile;
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && !loading) onCancel(); }}>
@@ -124,8 +130,8 @@ export default function ReportDeliveryConfirmDialog({
             <span style={{ color: 'var(--color-text-secondary)' }}>
               {t('automation:reportDeliveryConfirmProfile', '报告类型')}
             </span>
-            <span className="font-mono text-xs self-center" style={{ color: 'var(--color-text-primary)' }}>
-              {precheck.profile}
+            <span className="text-xs self-center break-all" style={{ color: 'var(--color-text-primary)' }}>
+              {profileDisplay}
             </span>
           </div>
 

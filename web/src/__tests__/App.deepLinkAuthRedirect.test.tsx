@@ -10,6 +10,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthContext, _localDevValue } from '@/contexts/AuthContext';
+import { APP_ENTRY_PATH } from '@/config/hostMode';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { clearAuthToken } from '@/lib/authToken';
 import { LocalAuthProvider } from '@/lib/dalton/LocalAuthProvider';
@@ -187,7 +188,7 @@ describe('deep-link preservation across login', () => {
 
     const loginScreen = await screen.findByTestId('login-screen');
     expect(loginScreen.textContent).toBe(
-      `/?redirect=${encodeURIComponent(deepLink)}`,
+      `${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
@@ -203,7 +204,7 @@ describe('deep-link preservation across login', () => {
 
     const loginScreen = await screen.findByTestId('login-screen');
     expect(loginScreen.textContent).toBe(
-      `/?redirect=${encodeURIComponent(deepLink)}`,
+      `${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
@@ -274,7 +275,7 @@ describe('deep-link preservation across login', () => {
 
     const loginScreen = await screen.findByTestId('login-screen');
     expect(loginScreen.textContent).toBe(
-      `/?redirect=${encodeURIComponent(deepLink)}`,
+      `${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
@@ -287,11 +288,11 @@ describe('deep-link preservation across login', () => {
   });
 
   it.each([
-    '/?redirect=https://evil.example/phish',
-    '/?redirect=//evil.example/phish',
-    '/?redirect=//in-app.invalid/chat',
-    '/?redirect=/\\evil.example/phish',
-    '/?redirect=%2F%3Floop%3D1',
+    `${APP_ENTRY_PATH}?redirect=https://evil.example/phish`,
+    `${APP_ENTRY_PATH}?redirect=//evil.example/phish`,
+    `${APP_ENTRY_PATH}?redirect=//in-app.invalid/chat`,
+    `${APP_ENTRY_PATH}?redirect=/\\evil.example/phish`,
+    `${APP_ENTRY_PATH}?redirect=${encodeURIComponent(`${APP_ENTRY_PATH}?loop=1`)}`,
   ])('rejects open redirect %s and falls back to /dashboard after login', async (entry) => {
     renderAppAt(entry, true);
 
@@ -304,7 +305,7 @@ describe('deep-link preservation across login', () => {
     renderAppAt(deepLink, false);
 
     const loginScreen = await screen.findByTestId('login-screen');
-    expect(loginScreen.textContent).toBe(`/?redirect=${encodeURIComponent(deepLink)}`);
+    expect(loginScreen.textContent).toBe(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`);
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -317,7 +318,7 @@ describe('deep-link preservation across login', () => {
     renderAppAt(deepLink, false);
 
     const loginScreen = await screen.findByTestId('login-screen');
-    expect(loginScreen.textContent).toBe(`/?redirect=${encodeURIComponent(deepLink)}`);
+    expect(loginScreen.textContent).toBe(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`);
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -340,10 +341,10 @@ describe('deep-link preservation across login', () => {
 
   it('restores a members-only /s/:shareToken link after sign-in via ?redirect=', async () => {
     const shareLink = '/s/private-share-token?as=member#turn-2';
-    renderAppAt(`/?redirect=${encodeURIComponent(shareLink)}`, false);
+    renderAppAt(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(shareLink)}`, false);
 
     const loginScreen = await screen.findByTestId('login-screen');
-    expect(loginScreen.textContent).toBe(`/?redirect=${encodeURIComponent(shareLink)}`);
+    expect(loginScreen.textContent).toBe(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(shareLink)}`);
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -363,7 +364,7 @@ describe('deep-link preservation across login', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
 
-    renderAppAt('/', true, { queryClient: qc });
+    renderAppAt(APP_ENTRY_PATH, true, { queryClient: qc });
 
     const mainScreen = await screen.findByTestId('main-screen');
     expect(mainScreen.textContent).toBe('/market');
@@ -382,7 +383,7 @@ describe('deep-link preservation across login', () => {
     qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
 
     const deepLink = '/chat/t/11111111-2222-3333-4444-555555555555?file=results%2Freport.md';
-    renderAppAt(`/?redirect=${encodeURIComponent(deepLink)}`, true, { queryClient: qc });
+    renderAppAt(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`, true, { queryClient: qc });
 
     const mainScreen = await screen.findByTestId('main-screen');
     expect(mainScreen.textContent).toBe(deepLink);
@@ -391,7 +392,7 @@ describe('deep-link preservation across login', () => {
   it.each([
     '/..//evil.example/phish',
     '/%2F%2Fevil.example/phish',
-    '/./?loop=1',
+    APP_ENTRY_PATH === '/' ? '/./?loop=1' : `/./${APP_ENTRY_PATH.slice(1)}?loop=1`,
   ])('falls back to /dashboard when saved page tab path is unsafe (%s)', async (unsafePath) => {
     setStorageUser('u-1');
     userLocalStorage.setItem(
@@ -404,7 +405,7 @@ describe('deep-link preservation across login', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
 
-    renderAppAt('/', true, { queryClient: qc });
+    renderAppAt(APP_ENTRY_PATH, true, { queryClient: qc });
 
     const mainScreen = await screen.findByTestId('main-screen');
     expect(mainScreen.textContent).toBe('/dashboard');

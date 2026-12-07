@@ -27,7 +27,12 @@ MiB = 1024 * 1024
 
 @pytest.fixture(autouse=True)
 def _bucket():
-    with patch.object(s3_client.StorageConfig, "BUCKET_NAME", BUCKET):
+    # DALTON-HOOK(test-isolation): patch both s3_client and s3_compatible StorageConfig
+    # in case an earlier test in the same worker reloaded s3_client independently.
+    with (
+        patch.object(s3_client.StorageConfig, "BUCKET_NAME", BUCKET),
+        patch.object(s3_compatible.StorageConfig, "BUCKET_NAME", BUCKET),
+    ):
         yield
 
 

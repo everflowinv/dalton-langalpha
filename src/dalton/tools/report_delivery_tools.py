@@ -229,13 +229,13 @@ def create_report_delivery_tools() -> list[BaseTool]:
         """读取、配置或撤销定时报告任务（调用 `automation_report` 的任务）的发送对象（`metadata.report_profile` 与通知路由）。
 
         适用范围（仅内部成员和管理员可用，且只能修改自己的任务；管理员可代改）：
-        - 与 `dalton_notify_settings` 的区别：凡是用报告技能（调用 `automation_report` 提交卡片/文字）的定时任务，投递目标由任务的 `metadata.report_profile` 决定，并用本工具配置；本工具在写入 `report_profile` 时会同步打开对应的 `automation:<id>` 通知路由。
+        - 与 `dalton_notify_settings` 的区别：凡是调用 `automation_report` 提交卡片/文字的定时任务，投递目标由任务的 `metadata.report_profile` 决定，并用本工具配置；本工具在写入 `report_profile` 时会同步打开对应的 `automation:<id>` 通知路由。
 
         动作说明：
         - `action="get"`：查看 `automation_id` 当前的发送配置（`report_profile`、成功/失败目标、是否被属主推送总开关或 `automation:<id>` 路由拦截），并列出可选的发送对象（已绑定私信渠道 + 已开通报告接收且非管理员调用者在指定 `automation_id` 时会核对为群成员的群/频道）。省略 `automation_id` 时列出你的报告类任务与可选目标（群列表此时不逐群核对成员资格，`membership_status="unchecked_in_list"`）。
         - `action="set"`：配置 `report_profile` 并打开 `automation:<id>` 路由。
           - `automation_id` 必填。
-          - `profile`：需在 `REPORT_PROFILES` 中且与任务指令引用的技能匹配；若任务指令可唯一推断（如 `dalton-daily-filing-alert` -> `daily-filing-alert`）可省略，推断不出时必须显式传入。
+          - `profile`（报告类型）：有专用报告技能时填对应类型（指令可唯一推断时可省略）。其他通用报告任务显式填 `general-card-report`（通用卡片报告，卡片发给报告卡片目标 `report_targets`，须至少配置一个飞书卡片目标），并在任务指令中写明三件事：按通用卡片格式调用 `automation_report` 提交卡片；无新增时保持静默；遇到运行失败（如取数或入库中断）时，调用 `automation_report(action="submit", report_run_id="<失败批次ID>", material="yes", failure_text="<简短失败说明>")` 提交，且失败批次 ID 与成功卡片的批次 ID 区分开。提交 `failure_text` 后，系统会发送给失败提醒目标（`failure_targets`）或全局运维通知目标。
           - `report_targets`：报告卡片目标列表（仅支持已授权 `feishu:chat:oc_*` 或已绑定 `feishu:user:ou_*`）。
           - `text_targets`：可选纯文字摘要目标列表（支持飞书、Discord 或个人微信 `weixin:user:*`）。
           - `failure_targets`：可选失败提醒目标。省略时跟随全局的「运维通知发送位置」；传入目标列表（支持飞书群/私聊、Discord 频道/私信、微信私信）会覆盖本任务的失败提醒位置；传 `[]` 会关闭本任务的失败提醒。

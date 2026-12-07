@@ -255,6 +255,30 @@ async def get_active_member_removal(
             return _normalize_row(await cur.fetchone())
 
 
+async def list_active_member_removals(
+    *,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """Return active blocking ``dalton_member_removals`` rows ordered by ``removed_at DESC``."""
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {_LEDGER_COLS}, clock_timestamp() AS db_now
+                FROM dalton_member_removals
+                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                ORDER BY removed_at DESC, removal_id DESC
+                """
+            )
+            rows = await cur.fetchall() or []
+            return [
+                normalized
+                for row in rows
+                if isinstance(row, Mapping)
+                and (normalized := _normalize_row(row)) is not None
+            ]
+
+
 async def insert_member_removal(
     *,
     target_user_id: str,
@@ -440,9 +464,14 @@ async def transition_member_removal_to_restored(
     target_user_id: str,
     actor_user_id: str,
     supabase_synced: bool,
+    expected_removal_id: str | None = None,
     conn: Any,
 ) -> dict[str, Any] | None:
     """Atomically transition a ``sealed`` or unexpired ``trashed`` row to ``restored``.
+
+    When ``expected_removal_id`` is provided, matches ``removal_id`` in the same
+    ``UPDATE`` predicate so stale UI actions against a replaced or already-restored
+    record fail cleanly instead of mutating a newer removal record.
 
     Increments ``attempt_gen``, clears any active worker lease, sets
     ``runtime_stopped = TRUE`` and ``coverage_unbound = TRUE``, sets
@@ -454,6 +483,22 @@ async def transition_member_removal_to_restored(
     actor = str(actor_user_id or "").strip()
     if not uid or not actor:
         return None
+    removal_clause = ""
+    params: dict[str, Any] = {
+        "target_user_id": uid,
+        "actor_user_id": actor,
+        "supabase_synced": bool(supabase_synced),
+    }
+    if expected_removal_id is not None:
+        rid = str(expected_removal_id).strip()
+        if not rid:
+            return None
+        try:
+            rid = str(uuid.UUID(rid))
+        except ValueError:
+            return None
+        removal_clause = "\n              AND removal_id = %(expected_removal_id)s::uuid"
+        params["expected_removal_id"] = rid
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             f"""
@@ -480,18 +525,14 @@ async def transition_member_removal_to_restored(
                 summary_json = COALESCE(summary_json, '{{}}'::jsonb) - 'todo_state',
                 next_retry_at = clock_timestamp(),
                 updated_at = clock_timestamp()
-            WHERE target_user_id = %(target_user_id)s
+            WHERE target_user_id = %(target_user_id)s{removal_clause}
               AND (
                   phase = 'sealed'
                   OR (phase = 'trashed' AND purge_after > clock_timestamp())
               )
             RETURNING {_LEDGER_COLS}
             """,
-            {
-                "target_user_id": uid,
-                "actor_user_id": actor,
-                "supabase_synced": bool(supabase_synced),
-            },
+            params,
         )
         return _normalize_row(await cur.fetchone())
 

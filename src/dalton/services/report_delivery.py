@@ -27,8 +27,12 @@ from src.dalton.bullbear_tickers import (
     supported_bullbear_tickers,
 )
 from src.dalton.database.automation_reports import (
+    GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
+    GENERAL_CARD_REPORT_PROFILE,
+    GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE,
     REPORT_PROFILES,
     automation_has_validated_report_profile,
+    is_general_card_report_enabled,
     parse_report_profile,
 )
 from src.dalton.database.channel_gateway import (
@@ -326,12 +330,21 @@ def resolve_report_profile_id(
     skills = extract_report_skills(instruction)
     cleaned = str(requested_profile or "").strip()
     if cleaned:
+        if cleaned == GENERAL_CARD_REPORT_PROFILE and not is_general_card_report_enabled():
+            raise ReportDeliveryError(
+                GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
+                code="capability_disabled",
+            )
         if cleaned not in REPORT_PROFILES:
             raise ReportDeliveryError(
                 f"无效的 profile {cleaned!r}。合法值为: {', '.join(sorted(REPORT_PROFILES))}",
                 code="invalid_profile",
             )
-        if skills and cleaned not in allowed_for_skill:
+        if (
+            cleaned != GENERAL_CARD_REPORT_PROFILE
+            and skills
+            and cleaned not in allowed_for_skill
+        ):
             raise ReportDeliveryError(
                 f"profile {cleaned!r} 与任务指令中的技能 ({', '.join(skills)}) 不匹配，应为: {', '.join(allowed_for_skill)}",
                 code="profile_skill_mismatch",
@@ -354,8 +367,13 @@ def resolve_report_profile_id(
             f"无法从任务指令唯一推断 profile（匹配到技能 {', '.join(skills)}），请显式传入 profile，可选值: {', '.join(candidates)}",
             code="profile_required",
         )
+    general_hint = (
+        f"无专用报告技能时请使用 {GENERAL_CARD_REPORT_PROFILE!r}；其余"
+        if is_general_card_report_enabled()
+        else "必须是 REPORT_PROFILES 之一，"
+    )
     raise ReportDeliveryError(
-        f"任务指令未引用已知报告技能，请显式传入 profile（必须是 REPORT_PROFILES 之一，如 {', '.join(candidates[:6])} ... 共 {len(candidates)} 个）",
+        f"任务指令未引用已知报告技能，请显式传入 profile（{general_hint}可选值如 {', '.join(candidates[:6])} ... 共 {len(candidates)} 个）",
         code="profile_required",
     )
 
@@ -2667,6 +2685,22 @@ async def precheck_report_profile_change(
             code="profile_invalid",
         )
 
+    raw_profile_id = str(new_profile.get("profile") or "").strip()
+    if raw_profile_id == GENERAL_CARD_REPORT_PROFILE:
+        if not is_general_card_report_enabled():
+            raise ReportDeliveryError(
+                GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
+                code="capability_disabled",
+            )
+        raw_report_targets = new_profile.get("report_targets")
+        if not isinstance(raw_report_targets, list) or not any(
+            isinstance(item, str) and item.strip() for item in raw_report_targets
+        ):
+            raise ReportDeliveryError(
+                GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE,
+                code="report_targets_required",
+            )
+
     parsed_ok, parse_err = parse_report_profile({"report_profile": new_profile})
     if parse_err or parsed_ok is None:
         raise ReportDeliveryError(
@@ -2674,7 +2708,7 @@ async def precheck_report_profile_change(
             code="profile_invalid",
         )
 
-    if not skip_skill_match:
+    if not skip_skill_match and parsed_ok["profile"] != GENERAL_CARD_REPORT_PROFILE:
         instruction = auto_map.get("instruction")
         skills = extract_report_skills(instruction)
         allowed_for_skill = allowed_profiles_for_instruction(instruction)

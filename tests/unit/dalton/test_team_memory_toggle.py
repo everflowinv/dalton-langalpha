@@ -30,6 +30,7 @@ from src.dalton.data_map import builder as map_builder
 from src.dalton.database import data_map as db_data_map
 from src.dalton.migrations.versions import d028_workspace_settings
 from src.dalton.tools import build_dalton_tools
+from src.dalton.tools import conversation_tools as conv_tools_mod
 from src.server.database import user as user_db
 from src.server.database import workspace as ws_db
 
@@ -60,6 +61,42 @@ USERS_BY_ID: dict[str, dict[str, Any]] = {
         "name": "External Analyst",
     },
 }
+
+
+@pytest.fixture(autouse=True)
+def _isolated_team_memory_env(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Keep profile/capability env, model catalog cache, and turn data map hermetic."""
+    from src.dalton import settings as dalton_settings_mod
+    from src.dalton.services.team_model_catalog.compiled import (
+        invalidate_compiled_catalog_cache,
+    )
+    from src.llms.llm import LLM
+
+    for key in (
+        "DALTON_CAP_CONVERSATION_ARCHIVE",
+        "DALTON_CONVERSATIONS_ENABLED",
+        "DALTON_DISABLED_PROVIDERS",
+        "DALTON_OPERATOR_LLM_ENDPOINTS",
+        "DALTON_CAP_TRANSCRIPTION",
+        "DALTON_TRANSCRIPTION_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DALTON_PROFILE", "")
+    monkeypatch.setenv("APP_ENV", "")
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    monkeypatch.setattr(LLM, "_model_config", None)
+    # Guard against another test having lazily imported conversation_tools while
+    # dalton_tiers.get_user_tier was monkeypatched to an AsyncMock.
+    monkeypatch.setattr(conv_tools_mod, "get_user_tier", dalton_tiers.get_user_tier)
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    invalidate_compiled_catalog_cache()
+    map_builder.set_turn_data_map(None)
+    try:
+        yield
+    finally:
+        map_builder.set_turn_data_map(None)
+        dalton_settings_mod.get_dalton_config.cache_clear()
+        invalidate_compiled_catalog_cache()
 
 
 def _enable_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1218,7 +1255,7 @@ async def test_conversation_search_tool_rechecks_team_memory_toggle_at_execution
     monkeypatch.setattr(
         conv_tools_mod,
         "get_user_tier",
-        create_autospec(conv_tools_mod.get_user_tier, return_value="internal"),
+        create_autospec(dalton_tiers.get_user_tier, return_value="internal"),
     )
     search_mock = create_autospec(
         conv_tools_mod.hybrid_search_conversations,
@@ -2160,7 +2197,7 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
     monkeypatch.setattr(
         conv_tools_mod,
         "get_user_tier",
-        create_autospec(conv_tools_mod.get_user_tier, return_value="company"),
+        create_autospec(dalton_tiers.get_user_tier, return_value="company"),
     )
     company_cs = conv_tools_mod.create_conversation_tools(role="analyst")[0]
     company_refused = json.loads(
