@@ -141,6 +141,180 @@ printf '503'
     assert "AlphaEngine 登录失效" in osa_log.read_text(encoding="utf-8")
 
 
+def test_desktop_watchdog_alerts_login_required_on_upstream_rejected_health(
+    tmp_path: Path,
+) -> None:
+    app_bundle = tmp_path / "AlphaEngine.app"
+    app_exec = app_bundle / "Contents" / "MacOS" / "AlphaEngine"
+    app_exec.parent.mkdir(parents=True)
+    app_exec.write_text("", encoding="utf-8")
+
+    gw_env = tmp_path / "channel-gateway.env"
+    gw_env.write_text("INTERNAL_SERVICE_TOKEN=gw_tok_upstream_rejected\n", encoding="utf-8")
+    gw_env.chmod(0o600)
+
+    ps_stub = _make_stub(
+        tmp_path / "ps",
+        f'printf "%s\\n" "{app_exec} --type=renderer"\n',
+    )
+    open_stub = _make_stub(tmp_path / "open", "exit 0\n")
+
+    for renderer_count in (1, 0):
+        case_dir = tmp_path / f"case_renderer_{renderer_count}"
+        research_home = case_dir / "research_home"
+        curl_argv_log = case_dir / "curl_argv.log"
+        curl_hdr_log = case_dir / "curl_hdr.log"
+        osa_log = case_dir / "osascript.log"
+        case_dir.mkdir(parents=True)
+
+        osa_stub = _make_stub(
+            case_dir / "osascript",
+            f'printf "%s\\n" "$*" >> "{osa_log}"\n',
+        )
+        health_payload = json.dumps(
+            {
+                "ok": True,
+                "service": "alphaengine-mcp",
+                "authenticated": False,
+                "auth_reason": "upstream_rejected",
+                "desktop_renderer_processes": renderer_count,
+                "upstream_auth_rejected": {
+                    "rejected_at": "2026-12-07T10:00:00.000Z",
+                    "user_id": "acc_a",
+                    "reason": "upstream_rejected",
+                },
+            },
+            ensure_ascii=False,
+        )
+        curl_stub = _make_stub(
+            case_dir / "curl",
+            f"""
+url="${{@: -1}}"
+if [[ "$url" == *"/health" ]]; then
+  printf '%s' '{health_payload}'
+  exit 0
+fi
+printf '%s\\n' "$*" >> "{curl_argv_log}"
+for arg in "$@"; do
+  if [[ "$arg" == @* ]]; then
+    cat "${{arg#@}}" >> "{curl_hdr_log}"
+  fi
+done
+printf '200'
+""",
+        )
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "DALTON_RESEARCH_HOME": str(research_home),
+            "DALTON_CHANNEL_GATEWAY_ENV_FILE": str(gw_env),
+            "ALPHAENGINE_APP_BUNDLE": str(app_bundle),
+            "ALPHAENGINE_APP_EXECUTABLE": str(app_exec),
+            "PS_BIN": str(ps_stub),
+            "OPEN_BIN": str(open_stub),
+            "OSASCRIPT_BIN": str(osa_stub),
+            "CURL_BIN": str(curl_stub),
+            "ALPHAENGINE_NOTIFY_COOLDOWN_SECONDS": "21600",
+        }
+        res = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
+        state = json.loads((research_home / "state" / "alphaengine-desktop-watchdog.json").read_text(encoding="utf-8"))
+        assert state["status"] == "login_required"
+        assert state["app_running"] is True
+        assert state["mcp_authenticated"] is False
+
+        argv_text = curl_argv_log.read_text(encoding="utf-8")
+        assert '"code":"alphaengine_login_required"' in argv_text
+        assert "alphaengine_module_page_required" not in argv_text
+        assert "gw_tok_upstream_rejected" not in argv_text
+        assert "X-Service-Token: gw_tok_upstream_rejected" in curl_hdr_log.read_text(encoding="utf-8")
+        assert not osa_log.exists()
+
+        # Cooldown suppresses immediate repeat alert
+        curl_argv_log.unlink()
+        res2 = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=env, capture_output=True, text=True)
+        assert res2.returncode == 0, res2.stderr
+        assert not curl_argv_log.exists()
+
+    # Separate cooldown per alert code: module_page_required must NOT suppress login_required
+    shared_dir = tmp_path / "case_separate_cooldown"
+    shared_research_home = shared_dir / "research_home"
+    shared_health_file = shared_dir / "health.json"
+    shared_curl_log = shared_dir / "curl_argv.log"
+    shared_osa_log = shared_dir / "osascript.log"
+    shared_dir.mkdir(parents=True)
+
+    shared_osa = _make_stub(shared_dir / "osascript", f'printf "%s\\n" "$*" >> "{shared_osa_log}"\n')
+    shared_curl = _make_stub(
+        shared_dir / "curl",
+        f"""
+url="${{@: -1}}"
+if [[ "$url" == *"/health" ]]; then
+  cat "{shared_health_file}"
+  exit 0
+fi
+printf '%s\\n' "$*" >> "{shared_curl_log}"
+printf '200'
+""",
+    )
+    shared_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "DALTON_RESEARCH_HOME": str(shared_research_home),
+        "DALTON_CHANNEL_GATEWAY_ENV_FILE": str(gw_env),
+        "ALPHAENGINE_APP_BUNDLE": str(app_bundle),
+        "ALPHAENGINE_APP_EXECUTABLE": str(app_exec),
+        "PS_BIN": str(ps_stub),
+        "OPEN_BIN": str(open_stub),
+        "OSASCRIPT_BIN": str(shared_osa),
+        "CURL_BIN": str(shared_curl),
+        "ALPHAENGINE_NOTIFY_COOLDOWN_SECONDS": "21600",
+    }
+
+    # 1. Trigger module_page_required first
+    shared_health_file.write_text(
+        json.dumps({"ok": True, "authenticated": False, "desktop_renderer_processes": 0}),
+        encoding="utf-8",
+    )
+    r_mod = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=shared_env, capture_output=True, text=True)
+    assert r_mod.returncode == 0, r_mod.stderr
+    assert '"code":"alphaengine_module_page_required"' in shared_curl_log.read_text(encoding="utf-8")
+
+    # 2. Immediately switch to upstream_rejected -> login_required MUST still fire despite module_page cooldown
+    shared_curl_log.unlink()
+    shared_health_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "authenticated": False,
+                "auth_reason": "upstream_rejected",
+                "desktop_renderer_processes": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_login = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=shared_env, capture_output=True, text=True)
+    assert r_login.returncode == 0, r_login.stderr
+    assert '"code":"alphaengine_login_required"' in shared_curl_log.read_text(encoding="utf-8")
+
+    # 3. Immediate repeat of login_required IS suppressed by its own cooldown
+    shared_curl_log.unlink()
+    r_login2 = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=shared_env, capture_output=True, text=True)
+    assert r_login2.returncode == 0, r_login2.stderr
+    assert not shared_curl_log.exists()
+
+    # 4. Immediate repeat of module_page_required is still suppressed by its own cooldown
+    shared_health_file.write_text(
+        json.dumps({"ok": True, "authenticated": False, "desktop_renderer_processes": 0}),
+        encoding="utf-8",
+    )
+    r_mod2 = subprocess.run(["/bin/bash", str(WATCHDOG_SH)], env=shared_env, capture_output=True, text=True)
+    assert r_mod2.returncode == 0, r_mod2.stderr
+    assert not shared_curl_log.exists()
+    assert not shared_osa_log.exists()
+
+
 def test_prod_watchdog_gateway_token_via_header_file_and_macos_fallback(tmp_path: Path) -> None:
     backup_dir = tmp_path / "backups"
     ops_state_dir = tmp_path / "ops_state"

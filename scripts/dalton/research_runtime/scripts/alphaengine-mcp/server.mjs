@@ -537,6 +537,22 @@ const UNAMBIGUOUS_QUOTA_PHRASES = [
   "超出频率",
 ];
 
+const ANONYMOUS_ACCOUNT_KEY = "__anonymous__";
+
+function authAccountKey(userId) {
+  const id = String(userId || "").trim();
+  return id || ANONYMOUS_ACCOUNT_KEY;
+}
+
+function hasUpstreamAuthRejectionText(text) {
+  return typeof text === "string" && (text.includes("用户状态发生变更") || /刷新\s*token/i.test(text));
+}
+
+function tokenFingerprint(token) {
+  if (!token) return null;
+  return createHash("sha256").update(String(token)).digest("hex").slice(0, 16);
+}
+
 // Upstream fields are read as numbers only when they are primitives: an object
 // field in a malformed body must not throw and hide the rest of the body.
 function primitiveNumber(v) {
@@ -566,10 +582,15 @@ function classifyUpstreamErrorUnsafe(errorOrInfo) {
     typeof errorOrInfo.httpStatus === "number" || typeof errorOrInfo.httpStatus === "string"
       ? Number(errorOrInfo.httpStatus) || 0
       : 0;
+  const hasTransportStatus =
+    typeof errorOrInfo.transportStatus === "number" || typeof errorOrInfo.transportStatus === "string";
+  const transportStatus = hasTransportStatus ? Number(errorOrInfo.transportStatus) || 0 : 0;
   const body =
     errorOrInfo.upstreamBody && typeof errorOrInfo.upstreamBody === "object"
       ? errorOrInfo.upstreamBody
       : null;
+
+  if (transportStatus === 401) return "auth";
 
   if (body) {
     const nestedErr = body.error && typeof body.error === "object" ? body.error : null;
@@ -629,6 +650,10 @@ function classifyUpstreamErrorUnsafe(errorOrInfo) {
       return "quota";
     }
 
+    if (body.success !== true && hasUpstreamAuthRejectionText(msgText)) {
+      return "auth";
+    }
+
     return "none";
   }
 
@@ -654,6 +679,12 @@ function classifyUpstreamErrorUnsafe(errorOrInfo) {
     UNAMBIGUOUS_QUOTA_PHRASES.some((phrase) => text.includes(phrase))
   ) {
     return "quota";
+  }
+  if (
+    (!hasTransportStatus && /^E_UPSTREAM_(?:HTTP|RESPONSE):\s*HTTP\s+401\b/i.test(text)) ||
+    hasUpstreamAuthRejectionText(text)
+  ) {
+    return "auth";
   }
   return "none";
 }
@@ -699,8 +730,75 @@ function createAccountManager({
   const ephemeralSecrets = new Set();
   let memoryState = { version: 1, last_used_user_id: null, accounts: {} };
   const memoryClearMap = {};
+  let requestSeq = 0;
+  const lastSuccessSeqByAccount = new Map();
+  const upstreamAuthRejectedByAccount = new Map();
   let warnedStateWriteFailure = false;
   let warnedMarkerDirFailure = false;
+
+  function nextRequestSeq() {
+    requestSeq += 1;
+    return requestSeq;
+  }
+
+  function isCurrentCredential(userId, credFp) {
+    if (!credFp) return false;
+    let currentSnapshot;
+    try {
+      currentSnapshot = syncAccounts({ readOnly: true });
+    } catch {
+      // A failed account scan must not escape from an error callback.
+      return false;
+    }
+    if (userId) {
+      const currentAcc = currentSnapshot.orderedAccounts.find((acc) => acc.userId === userId);
+      return Boolean(currentAcc && tokenFingerprint(currentAcc.token) === credFp);
+    }
+    return currentSnapshot.orderedAccounts.some((acc) => !acc.userId && tokenFingerprint(acc.token) === credFp);
+  }
+
+  function markUpstreamAuthRejected(userId, callSeq, credFp, rejectedAtMs) {
+    const key = authAccountKey(userId);
+    const lastSuccess = lastSuccessSeqByAccount.get(key) || 0;
+    if (!Number.isInteger(callSeq) || callSeq <= lastSuccess) return false;
+    const existing = upstreamAuthRejectedByAccount.get(key);
+    if (existing && existing.cred_fp === credFp && callSeq <= existing.rejected_seq) return false;
+    if (!isCurrentCredential(userId, credFp)) return false;
+    upstreamAuthRejectedByAccount.set(key, {
+      rejected_at: new Date(rejectedAtMs).toISOString(),
+      rejected_seq: callSeq,
+      cred_fp: credFp,
+      user_id: userId || null,
+    });
+    return true;
+  }
+
+  function clearUpstreamAuthRejected(userId, callSeq, credFp) {
+    if (!Number.isInteger(callSeq)) return;
+    const key = authAccountKey(userId);
+    const prevSuccess = lastSuccessSeqByAccount.get(key) || 0;
+    if (callSeq > prevSuccess) {
+      lastSuccessSeqByAccount.set(key, callSeq);
+    }
+    const existing = upstreamAuthRejectedByAccount.get(key);
+    if (existing && credFp && existing.cred_fp === credFp && callSeq > existing.rejected_seq) {
+      upstreamAuthRejectedByAccount.delete(key);
+    }
+  }
+
+  function getActiveUpstreamAuthRejection(account) {
+    if (!account) return null;
+    const key = authAccountKey(account.userId);
+    const record = upstreamAuthRejectedByAccount.get(key);
+    if (!record) return null;
+    const currentFp = tokenFingerprint(account.token);
+    if (!currentFp || record.cred_fp !== currentFp) return null;
+    return {
+      rejected_at: record.rejected_at,
+      user_id: record.user_id,
+      reason: "upstream_rejected",
+    };
+  }
 
   function parseIsoMs(value) {
     if (typeof value !== "string" || !value) return null;
@@ -1049,14 +1147,22 @@ function createAccountManager({
       primaryValid?.userId ||
       null;
 
+    const upstreamRejected = getActiveUpstreamAuthRejection(primaryValid);
+    const isAuthenticated = Boolean(primaryValid) && !upstreamRejected;
+
     let statusKey;
     let customHint = null;
     if (primaryValid) {
-      statusKey = "ready";
-      if (!primaryValid.inDesktopApp) {
-        customHint = appRunning
-          ? "AlphaEngine Desktop 未打开模块页，当前使用钥匙串中已保存的账号令牌。"
-          : "AlphaEngine Desktop 未运行，当前使用钥匙串中已保存的账号令牌。";
+      if (upstreamRejected) {
+        statusKey = "token_expired";
+        customHint = "上游已拒绝当前登录态，请在 AlphaEngine App 内重新登录。";
+      } else {
+        statusKey = "ready";
+        if (!primaryValid.inDesktopApp) {
+          customHint = appRunning
+            ? "AlphaEngine Desktop 未打开模块页，当前使用钥匙串中已保存的账号令牌。"
+            : "AlphaEngine Desktop 未运行，当前使用钥匙串中已保存的账号令牌。";
+        }
       }
     } else if (orderedAccounts.length > 0) {
       statusKey = "token_expired";
@@ -1105,7 +1211,9 @@ function createAccountManager({
       ...(customHint ? { hint: customHint } : {}),
       app_running: appRunning,
       desktop_renderer_processes: desktopCandidates.length,
-      authenticated: Boolean(primaryValid),
+      authenticated: isAuthenticated,
+      auth_reason: upstreamRejected ? "upstream_rejected" : null,
+      upstream_auth_rejected: upstreamRejected,
       current_user_id: currentUserId,
       desktop_user_id: desktopUserId,
       active_search_user_id: activeSearchUserId,
@@ -1258,9 +1366,17 @@ function createAccountManager({
       }
       primary = available[0];
     }
+    const primarySeq = nextRequestSeq();
+    const primaryCredFp = tokenFingerprint(primary.token);
+    const primaryOnAuthError = () => {
+      markUpstreamAuthRejected(primary.userId, primarySeq, primaryCredFp, nowMs());
+    };
     try {
-      const result = await invokeWithToken(primary.token, primary, secrets);
+      const result = await invokeWithToken(primary.token, primary, secrets, {
+        onAuthError: primaryOnAuthError,
+      });
       clearQuotaExhausted(primary.userId, quotaType, requestStartMs);
+      clearUpstreamAuthRejected(primary.userId, primarySeq, primaryCredFp);
       return result;
     } catch (primaryErr) {
       const safePrimaryErr = primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr));
@@ -1269,8 +1385,10 @@ function createAccountManager({
       const errKind = classifyUpstreamError(safePrimaryErr);
       if (errKind === "quota") {
         markQuotaExhausted(primary.userId, quotaType, nowMs());
+      } else if (errKind === "auth") {
+        primaryOnAuthError();
       }
-      if (errKind === "none" || !allowFailover) {
+      if (errKind === "none" || errKind === "auth" || !allowFailover) {
         throw safePrimaryErr;
       }
 
@@ -1283,9 +1401,17 @@ function createAccountManager({
         throw safePrimaryErr;
       }
 
+      const fallbackSeq = nextRequestSeq();
+      const fallbackCredFp = tokenFingerprint(fallback.token);
+      const fallbackOnAuthError = () => {
+        markUpstreamAuthRejected(fallback.userId, fallbackSeq, fallbackCredFp, nowMs());
+      };
       try {
-        const retryResult = await invokeWithToken(fallback.token, fallback, retrySecrets);
+        const retryResult = await invokeWithToken(fallback.token, fallback, retrySecrets, {
+          onAuthError: fallbackOnAuthError,
+        });
         clearQuotaExhausted(fallback.userId, quotaType, requestStartMs);
+        clearUpstreamAuthRejected(fallback.userId, fallbackSeq, fallbackCredFp);
         return retryResult;
       } catch (fallbackErr) {
         const safeFallbackErr = fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr));
@@ -1295,6 +1421,9 @@ function createAccountManager({
           markQuotaExhausted(fallback.userId, quotaType, nowMs());
           // Return the original error when both accounts fail.
           throw safePrimaryErr;
+        }
+        if (fallbackKind === "auth") {
+          fallbackOnAuthError();
         }
         if (errKind === "ambiguous_retry") {
           throw safePrimaryErr;
@@ -1345,13 +1474,23 @@ async function fetchWithToken(apiPath, options = {}, token, knownSecrets = []) {
     },
     signal: fetchOptions.signal || AbortSignal.timeout(120000),
   });
-  const responseText = await response.text();
+  let responseText;
+  try {
+    responseText = await response.text();
+  } catch (readErr) {
+    const err = new Error(redactSecrets(`E_UPSTREAM_RESPONSE: HTTP ${response.status}, body read failed`, secrets));
+    err.httpStatus = response.status;
+    err.transportStatus = response.status;
+    err.cause = readErr;
+    throw err;
+  }
   let parsed;
   try {
     parsed = JSON.parse(responseText);
   } catch {
     const err = new Error(redactSecrets(`E_UPSTREAM_RESPONSE: HTTP ${response.status}, non-JSON response`, secrets));
     err.httpStatus = response.status;
+    err.transportStatus = response.status;
     throw err;
   }
   const bodyStatusCode = firstStatusCode(parsed?.status_code, parsed?.error?.status_code);
@@ -1360,6 +1499,7 @@ async function fetchWithToken(apiPath, options = {}, token, knownSecrets = []) {
     const snippet = formatSanitizedErrorSnippet(parsed, secrets, 600);
     const err = new Error(`E_UPSTREAM_HTTP: HTTP ${effectiveStatus}: ${snippet}`);
     err.httpStatus = effectiveStatus;
+    err.transportStatus = response.status;
     err.upstreamBody = sanitizeErrorValue(parsed, secrets);
     throw err;
   }
@@ -1371,15 +1511,21 @@ async function fetchWithToken(apiPath, options = {}, token, knownSecrets = []) {
         : formatSanitizedErrorSnippet(parsed, secrets, 600);
     const err = new Error(`E_UPSTREAM_API: ${snippet}`);
     err.httpStatus = response.status;
+    err.transportStatus = response.status;
     err.upstreamBody = sanitizeErrorValue(parsed, secrets);
     throw err;
   }
   if (parsed && typeof parsed === "object") {
-    const structuredKind = classifyUpstreamError({ httpStatus: response.status, upstreamBody: parsed });
+    const structuredKind = classifyUpstreamError({
+      httpStatus: response.status,
+      transportStatus: response.status,
+      upstreamBody: parsed,
+    });
     if (structuredKind !== "none") {
       const snippet = formatSanitizedErrorSnippet(parsed, secrets, 600);
       const err = new Error(`E_UPSTREAM_API: ${snippet}`);
       err.httpStatus = response.status;
+      err.transportStatus = response.status;
       err.upstreamBody = sanitizeErrorValue(parsed, secrets);
       throw err;
     }
@@ -2148,10 +2294,11 @@ async function listRecordingTasks(args, request = apiRequest) {
 async function getRecordingStatus(args, request = apiRequest, manager = defaultAccountManager) {
   const type = recordingType(args);
   // A quota error ends the pair at once (whatever the other request is
-  // doing) so the failover marks this account and switches; otherwise both
+  // doing) so the failover marks this account and switches; any auth failure
+  // on either leg is also reported to the account manager; otherwise both
   // settle and the error reported is quota, then ambiguous, then the first.
   const kindOf = classifyUpstreamError;
-  const runPair = (invoke) =>
+  const runPair = (invoke, onAuthError) =>
     new Promise((resolve, reject) => {
       const calls = [
         invoke(`/summary/search/booked/count/list?type=${type}`),
@@ -2159,7 +2306,11 @@ async function getRecordingStatus(args, request = apiRequest, manager = defaultA
       ];
       for (const call of calls) {
         call.catch((err) => {
-          if (kindOf(err) === "quota") reject(err);
+          const kind = kindOf(err);
+          if (kind === "auth" && typeof onAuthError === "function") {
+            onAuthError(err);
+          }
+          if (kind === "quota") reject(err);
         });
       }
       Promise.allSettled(calls).then((settled) => {
@@ -2167,15 +2318,15 @@ async function getRecordingStatus(args, request = apiRequest, manager = defaultA
         if (!failures.length) return resolve(settled.map((r) => r.value));
         reject(
           failures.find((err) => kindOf(err) === "quota") ||
-            failures.find((err) => kindOf(err) !== "none") ||
+            failures.find((err) => kindOf(err) === "ambiguous_retry") ||
             failures[0],
         );
       });
     });
   const [counts, preview] =
     request === apiRequest
-      ? await manager.executeWithFailover("search", (token, _acc, secrets) =>
-          runPair((apiPath, opts = {}) => fetchWithToken(apiPath, opts, token, secrets)),
+      ? await manager.executeWithFailover("search", (token, _acc, secrets, ctx) =>
+          runPair((apiPath, opts = {}) => fetchWithToken(apiPath, opts, token, secrets), ctx?.onAuthError),
         )
       : await runPair(request);
   return { meeting_scope: args.meeting_scope || "institution", counts, preview: safeMetadata(preview),
@@ -3512,11 +3663,11 @@ async function readJsonBody(request) {
   return JSON.parse(body || "{}");
 }
 
-function startHttp() {
-  const server = http.createServer(async (request, response) => {
+function createHttpHandler(manager = defaultAccountManager) {
+  return async (request, response) => {
     try {
       if (request.method === "GET" && request.url === "/health") {
-        const status = await authStatus();
+        const status = await authStatus({}, manager);
         return writeJson(response, 200, {
           ok: true,
           service: "alphaengine-mcp",
@@ -3537,7 +3688,11 @@ function startHttp() {
     } catch (error) {
       return writeJson(response, 400, rpcError(null, -32700, String(error.message || error)));
     }
-  });
+  };
+}
+
+function startHttp() {
+  const server = http.createServer(createHttpHandler(defaultAccountManager));
   server.listen(PORT, HOST, () => {
     process.stderr.write(`[alphaengine-mcp] listening on http://${HOST}:${PORT}/mcp (v${VERSION})\n`);
   });
@@ -3573,7 +3728,7 @@ export { isValidDocumentId, fetchDocumentDetail, searchLibrary, listFilters, lis
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
   classifyUpstreamError, isQuotaOrRateLimitError, resolveEndpointQuotaType, ENDPOINT_QUOTA_RULES,
   formatSanitizedErrorSnippet, sanitizeErrorValue, fetchWithToken, apiRequest, downloadDocument,
-  authStatus, redactSecrets, sendDefaultOpsAlert };
+  authStatus, createHttpHandler, redactSecrets, sendDefaultOpsAlert };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--stdio")) startStdio();
   else startHttp();

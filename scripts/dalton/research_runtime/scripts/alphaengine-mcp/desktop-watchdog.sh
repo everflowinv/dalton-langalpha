@@ -79,9 +79,10 @@ write_state() {
 notify() {
   local title="$1" body="$2" ops_code="${3:-}"
   local now last=0 token="" http_code=000
+  local notify_file="${NOTIFY_FILE}.${ops_code:-generic}"
   now="$(/bin/date +%s)"
-  if [[ -f "$NOTIFY_FILE" ]]; then
-    read -r last <"$NOTIFY_FILE" || last=0
+  if [[ -f "$notify_file" ]]; then
+    read -r last <"$notify_file" || last=0
   fi
   if (( now - last < NOTIFY_COOLDOWN_SECONDS )); then
     return 0
@@ -104,7 +105,7 @@ notify() {
     "$OSASCRIPT_CMD" -e "display notification \"$body\" with title \"$title\"" \
       >/dev/null 2>&1 || true
   fi
-  printf '%s\n' "$now" >"$NOTIFY_FILE"
+  printf '%s\n' "$now" >"$notify_file"
 }
 
 notify_module_page_required() {
@@ -149,8 +150,8 @@ if [[ -z "$health" ]]; then
 fi
 
 # token 只随模块页的 webview 子进程下发；App 开着但没开模块页时 renderer 数为 0，
-# 这时登录态是好的，别提示重新登录。
-if "$JQ_CMD" -e '.desktop_renderer_processes == 0' >/dev/null 2>&1 <<<"$health"; then
+# 这时登录态是好的，别提示重新登录（除非上游已明确拒登）。
+if "$JQ_CMD" -e '.desktop_renderer_processes == 0 and .auth_reason != "upstream_rejected"' >/dev/null 2>&1 <<<"$health"; then
   write_state "module_page_required" true false
   notify_module_page_required
   exit 0
