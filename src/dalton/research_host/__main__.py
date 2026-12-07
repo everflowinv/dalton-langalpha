@@ -44,10 +44,10 @@ ALLOWED_HOST_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _discover_extra_module_env_keys(
+def _resolve_extra_module_names(
     env: Mapping[str, str],
     host_env_file: str | None = None,
-) -> frozenset[str]:
+) -> list[str]:
     extra_mods_raw = str(env.get("DALTON_RESEARCH_HOST_EXTRA_MODULES") or "").strip()
     extra_paths_raw = str(env.get("DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH") or "").strip()
     if host_env_file and (not extra_mods_raw or not extra_paths_raw):
@@ -59,16 +59,20 @@ def _discover_extra_module_env_keys(
             if not extra_paths_raw:
                 extra_paths_raw = str(parsed.get("DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH") or "").strip()
     if not extra_mods_raw:
-        return frozenset()
+        return []
     for raw_p in extra_paths_raw.split(","):
         p = raw_p.strip()
         if p and p not in sys.path:
             sys.path.insert(0, p)
+    return [raw_m.strip() for raw_m in extra_mods_raw.split(",") if raw_m.strip()]
+
+
+def _discover_extra_module_env_keys(
+    env: Mapping[str, str],
+    host_env_file: str | None = None,
+) -> frozenset[str]:
     discovered: set[str] = set()
-    for raw_m in extra_mods_raw.split(","):
-        mod_name = raw_m.strip()
-        if not mod_name:
-            continue
+    for mod_name in _resolve_extra_module_names(env, host_env_file):
         try:
             mod = importlib.import_module(mod_name)
             keys = getattr(mod, "EXTRA_HOST_ENV_KEYS", None)
@@ -79,6 +83,25 @@ def _discover_extra_module_env_keys(
         except Exception as exc:
             logger.debug("Skipping EXTRA_HOST_ENV_KEYS discovery for %s: %s", mod_name, exc)
     return frozenset(discovered)
+
+
+def _apply_extra_module_host_env_overrides(
+    target_env: MutableMapping[str, str],
+    host_env_file: str,
+) -> None:
+    """Allow loaded extension modules to apply host-env-file overrides onto `target_env`."""
+    host_path = Path(host_env_file).expanduser()
+    if not host_path.is_file():
+        return
+    resolved_path = host_path.resolve()
+    for mod_name in _resolve_extra_module_names(target_env, host_env_file):
+        try:
+            mod = importlib.import_module(mod_name)
+            hook = getattr(mod, "apply_host_env_overrides", None)
+            if callable(hook):
+                hook(target_env, resolved_path)
+        except Exception as exc:
+            logger.debug("Skipping apply_host_env_overrides for %s: %s", mod_name, exc)
 
 
 def _is_allowed_host_env_key(key: str) -> bool:
@@ -94,7 +117,7 @@ def load_shared_and_host_env(
     """Load shared backend `.env` and optional host env file via `load_deployment_capability_env`."""
     target_env: MutableMapping[str, str] = os.environ if environ is None else environ
     loaded: list[Path] = []
-    host_raw = env_file or target_env.get("DALTON_RESEARCH_HOST_ENV_FILE", "").strip()
+    host_raw = str(env_file or "").strip() or str(target_env.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
     extra_keys = _discover_extra_module_env_keys(target_env, host_raw or None)
     merged = load_deployment_capability_env(
         repo_env_file=repo_env_file,
@@ -105,6 +128,8 @@ def load_shared_and_host_env(
     )
     for k, v in merged.items():
         target_env.setdefault(k, v)
+    if host_raw:
+        _apply_extra_module_host_env_overrides(target_env, host_raw)
     return loaded
 
 
@@ -115,12 +140,19 @@ def build_config_from_env(
     environ: Mapping[str, str] | None = None,
 ) -> ResearchHostConfig:
     """Build `ResearchHostConfig` using the shared backend capability env + host connection settings."""
+    explicit_host_raw = str(env_file or "").strip()
     if environ is None:
+        host_raw = explicit_host_raw or str(os.environ.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
         load_shared_and_host_env(env_file=env_file, repo_env_file=repo_env_file)
-        return ResearchHostConfig.from_env()
-    merged = dict(environ)
-    load_shared_and_host_env(env_file=env_file, repo_env_file=repo_env_file, environ=merged)
-    return ResearchHostConfig.from_env(merged)
+        cfg = ResearchHostConfig.from_env()
+    else:
+        host_raw = explicit_host_raw or str(environ.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
+        merged = dict(environ)
+        load_shared_and_host_env(env_file=env_file, repo_env_file=repo_env_file, environ=merged)
+        cfg = ResearchHostConfig.from_env(merged)
+    if host_raw:
+        cfg.host_env_file = Path(host_raw).expanduser().resolve()
+    return cfg
 
 
 def main(argv: list[str] | None = None) -> int:

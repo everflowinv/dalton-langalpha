@@ -7,7 +7,7 @@ with `DALTON_RESEARCH_HOST_EXTRA_PYTHONPATH=<repo>/scripts/dalton/research_runti
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 import os
 from pathlib import Path
 from typing import Any
@@ -20,8 +20,10 @@ from src.dalton.capabilities import (
     is_research_host_internal_route_enabled_by_cutover,
     resolve_connector_cutover_state,
 )
+from src.dalton.config_env import parse_and_resolve_dotenv
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 
+from .ai_finance_internal import AiFinanceInternalRoutes
 from .alphaengine import AlphaEngineConnector, DEFAULT_ALPHAENGINE_UPSTREAM_URL
 from .bbg import BbgConnector
 from .bridge_alphaengine_proxy import (
@@ -43,6 +45,7 @@ from .library_connectors import (
     SalesNotesConnector,
     TmtbConnector,
 )
+from .market_digest_internal import MarketDigestInternalRoutes
 from .market_regime import MarketRegimeConnector
 from .office import OfficeConnector
 
@@ -110,8 +113,66 @@ EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(
         "DALTON_CN_LEVERAGE_STATUS_JSON",
         "DALTON_CN_LEVERAGE_UNWIND_CSV",
         "DALTON_BBG_CSV_PATH",
+        "DALTON_MARKET_DIGEST_STATE_ROOT",
+        "DALTON_MARKET_DIGEST_PREPARE_CONFIG",
+        "DALTON_MARKET_DIGEST_OUTPUT_CONFIG",
+        "DALTON_AI_FINANCE_CONFIG",
+        "DALTON_AI_FINANCE_OWNER_USER_ID",
+        "DALTON_AI_FINANCE_FIRST_REPORT_DATE",
+        "DALTON_BRIDGE_SUBPROCESS_PROXY",
+        "MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS",
     }
 )
+
+AUTOMATION_HOST_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "DALTON_MARKET_DIGEST_STATE_ROOT",
+        "DALTON_MARKET_DIGEST_PREPARE_CONFIG",
+        "DALTON_MARKET_DIGEST_OUTPUT_CONFIG",
+        "DALTON_AI_FINANCE_CONFIG",
+        "DALTON_AI_FINANCE_OWNER_USER_ID",
+        "DALTON_AI_FINANCE_FIRST_REPORT_DATE",
+        "DALTON_BRIDGE_SUBPROCESS_PROXY",
+        "DALTON_BACKEND_INTERNAL_URL",
+        "DALTON_BRIDGE_ADMIN_TOKEN",
+        "MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS",
+    }
+)
+
+_HOST_ENV_DIR_KEYS: frozenset[str] = frozenset(
+    {
+        "DALTON_RESEARCH_HOME",
+        "DALTON_RESEARCH_CODE",
+    }
+)
+
+
+def apply_host_env_overrides(
+    target_env: MutableMapping[str, str],
+    host_env_file: Path | str,
+) -> None:
+    """Write automation runtime keys from ``research-host.env`` into ``target_env`` (process env).
+
+    Host-file values take precedence over empty or inherited values in shared ``.env`` / process env;
+    keys absent from the host file are left untouched; ``DALTON_RESEARCH_HOME`` and
+    ``DALTON_RESEARCH_CODE`` are normalized to absolute paths before writing.
+    """
+    host_path = Path(host_env_file).expanduser()
+    if not host_path.is_file():
+        return
+    parsed = parse_and_resolve_dotenv(
+        host_path.resolve(),
+        base_env=target_env,
+        override=True,
+    )
+    for key in AUTOMATION_HOST_ENV_KEYS:
+        if key in parsed:
+            target_env[key] = parsed[key]
+    for dir_key in _HOST_ENV_DIR_KEYS:
+        if dir_key in parsed:
+            raw_dir = str(parsed[dir_key] or "").strip()
+            if raw_dir:
+                target_env[dir_key] = str(Path(raw_dir).expanduser().resolve())
 
 
 def resolve_default_data_root(_environ: Mapping[str, str] | None = None) -> str:
@@ -441,6 +502,21 @@ def register(
             "tracker-calendar/legacy-gws", profile=cfg_profile, environ=cfg_env
         ):
             office_conn.register_internal_routes(registry)
+
+    # 5b. Market Digest (6 routes) & AI + Finance Daily (5 routes) internal admin endpoints.
+    # Registered unconditionally so `internal_route_endpoint` enforces `CapabilityId.FUND_AUTOMATIONS`
+    # at dispatch time (returning 403 when disabled).
+    host_env_file = getattr(config, "host_env_file", None)
+    MarketDigestInternalRoutes(
+        host_env_file=host_env_file,
+    ).register_internal_routes(registry)
+    AiFinanceInternalRoutes(
+        registry=registry,
+        profile=cfg_profile,
+        cutover_environ=cfg_env,
+        admin_token=str(getattr(config, "admin_token", "") or ""),
+        host_env_file=host_env_file,
+    ).register_internal_routes(registry)
 
     # 6. Estimates (`/mcp/estimates`)
     if CapabilityId.ESTIMATES in caps and is_research_host_connector_enabled_by_cutover(
