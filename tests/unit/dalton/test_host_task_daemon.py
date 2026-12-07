@@ -635,7 +635,9 @@ async def test_bridge_and_daemon_shared_module_produce_identical_responses_and_s
     b_cfg.research_home = tmp_path / "research-home"
     b_cfg.repo_python = Path(sys.executable)
     b_cfg.host_task_sigterm_grace_s = 0.1
+    b_cfg.host_runner_url = ""
     bridge = bridge_mod.ResearchDataBridge(b_cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
 
     d_cfg = daemon_mod.HostTaskDaemonConfig(
         host="127.0.0.1",
@@ -770,6 +772,7 @@ async def test_bridge_and_daemon_shared_module_produce_identical_responses_and_s
         assert _normalize_state(daemon_root)["max_seen_generation"] == 12
         assert _normalize_state(daemon_root)["fence_lost"] is False
     finally:
+        bridge.release_host_runner_owner_lock()
         await daemon_rt.close()
 
 
@@ -1076,3 +1079,1023 @@ async def test_drain_deadline_covers_runner_mutex_acquisition_and_returns_drain_
         assert ok_body["state_synced"] is True
     finally:
         await rt.close()
+
+
+async def _drive_bridge_http(
+    bridge: bridge_mod.ResearchDataBridge,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Feed one HTTP/1.1 request through `bridge_mod._handle_client` via StreamReader + autospecced StreamWriter."""
+    if body is None:
+        body_bytes = b""
+    elif isinstance(body, str):
+        body_bytes = body.encode("utf-8")
+    else:
+        body_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req_headers = {
+        "Host": "127.0.0.1:8960",
+        "Connection": "close",
+        "Content-Length": str(len(body_bytes)),
+    }
+    if body is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    lines = [f"{method.upper()} {path} HTTP/1.1"]
+    for hk, hv in req_headers.items():
+        lines.append(f"{hk}: {hv}")
+    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(raw_req)
+    reader.feed_eof()
+    writer = create_autospec(asyncio.StreamWriter, instance=True)
+    await bridge_mod._handle_client(bridge, reader, writer)
+    written = b"".join(call.args[0] for call in writer.write.call_args_list)
+    status_line = written.split(b"\r\n", 1)[0].decode("utf-8")
+    status_code = int(status_line.split(" ")[1])
+    resp_body = written.split(b"\r\n\r\n", 1)[1]
+    return status_code, json.loads(resp_body.decode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_bridge_owner_lock_blocks_daemon_startup_until_bridge_closes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When legacy bridge acquires `.dalton-host-runner.owner.lock`, daemon startup raises HostRunnerLockBusyError."""
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "shared-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+    try:
+        rec = await bridge.initialize_host_runner_on_startup()
+        assert rec["owner_lock_held"] is True
+        assert bridge._host_runner_owner_lock is not None
+        assert bridge._host_runner_owner_lock.is_held is True
+
+        # Daemon must fail fast with HostRunnerLockBusyError before constructing HostTaskManager
+        manager_factory = create_autospec(daemon_mod.HostTaskManager)
+        d_cfg = daemon_mod.HostTaskDaemonConfig(
+            host="127.0.0.1",
+            port=0,
+            data_tasks_data_root=data_root,
+            research_home=tmp_path / "research-home",
+            repo_python=Path(sys.executable),
+            admin_token="daemon-admin-tok",
+            lock_timeout_s=0.0,
+        )
+        daemon_rt = daemon_mod.HostTaskDaemonRuntime(d_cfg, manager_factory=manager_factory)
+        with pytest.raises(daemon_mod.HostRunnerLockBusyError) as exc_info:
+            await daemon_rt.start()
+
+        assert "com.dalton.researchdata-bridge" in str(exc_info.value)
+        assert manager_factory.call_count == 0
+        assert daemon_rt.owner_lock_held is False
+    finally:
+        await bridge.close()
+
+    assert bridge._host_runner_owner_lock is None
+    # Once bridge closes and releases the lock, daemon acquires it cleanly
+    d_cfg_after = daemon_mod.HostTaskDaemonConfig(
+        host="127.0.0.1",
+        port=0,
+        data_tasks_data_root=data_root,
+        research_home=tmp_path / "research-home",
+        repo_python=Path(sys.executable),
+        admin_token="daemon-admin-tok",
+        lock_timeout_s=0.0,
+    )
+    daemon_after = daemon_mod.HostTaskDaemonRuntime(d_cfg_after)
+    try:
+        await daemon_after.start()
+        assert daemon_after.owner_lock_held is True
+    finally:
+        await daemon_after.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_stays_alive_when_daemon_holds_lock_and_returns_503_for_data_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `:8952` holds `.dalton-host-runner.owner.lock`, bridge skips recovery without exiting,
+    returns `503 owner_lock_not_held` on `/internal/data-tasks/*`, and keeps `/feishu/*` working.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "contended-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+    corrupt_content = "{untouched-while-daemon-holds-lock"
+    state_file.write_text(corrupt_content, encoding="utf-8")
+
+    holder_proc, _holder_pid = _spawn_real_lock_holder(
+        data_root,
+        service_name="com.dalton.host-task-daemon",
+    )
+    try:
+        b_cfg = bridge_mod.BridgeConfig()
+        b_cfg.admin_token = "bridge-admin-tok"
+        b_cfg.token = "bridge-mcp-tok"
+        b_cfg.data_tasks_data_root = data_root
+        b_cfg.research_home = tmp_path / "research-home"
+        b_cfg.host_runner_url = ""
+        bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+        recover_spy = create_autospec(bridge.recover_host_runner_state_on_startup)
+        monkeypatch.setattr(bridge, "recover_host_runner_state_on_startup", recover_spy)
+        feishu_spy = create_autospec(
+            bridge.handle_feishu_bot_info,
+            return_value=(200, {"ok": True, "bot_name": "Everflow"}),
+        )
+        monkeypatch.setattr(bridge, "handle_feishu_bot_info", feishu_spy)
+
+        res = await bridge.initialize_host_runner_on_startup()
+        assert res["skipped"] is True
+        assert res["reason"] == "owner_lock_not_held"
+        assert res["owner_lock_held"] is False
+        assert recover_spy.call_count == 0
+        # State file must not have been read/archived/mutated by bridge
+        assert state_file.read_text(encoding="utf-8") == corrupt_content
+
+        admin_hdrs = {"Authorization": "Bearer bridge-admin-tok"}
+        run_code, run_body = await _drive_bridge_http(
+            bridge,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers=admin_hdrs,
+            body={"generation": 1, "run_id": "r1", "job_key": "bbg-data-pull-asia"},
+        )
+        assert run_code == 503
+        assert run_body == {"ok": False, "error": "owner_lock_not_held"}
+
+        kill_code, kill_body = await _drive_bridge_http(
+            bridge,
+            "POST",
+            "/internal/data-tasks/host-kill",
+            headers=admin_hdrs,
+            body={"generation": 2},
+        )
+        assert kill_code == 503
+        assert kill_body == {"ok": False, "error": "owner_lock_not_held"}
+
+        feishu_code, feishu_body = await _drive_bridge_http(
+            bridge,
+            "POST",
+            "/feishu/bot-info",
+            headers=admin_hdrs,
+            body={},
+        )
+        assert feishu_code == 200
+        assert feishu_body == {"ok": True, "bot_name": "Everflow"}
+    finally:
+        if holder_proc.stdin is not None:
+            holder_proc.stdin.close()
+        holder_proc.wait(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_bridge_yields_host_tasks_when_host_runner_url_targets_daemon(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `DALTON_HOST_RUNNER_URL` is non-empty, bridge skips lock & recovery and returns
+    `503 host_tasks_migrated_to_daemon` (unified rule with backend; even `:8960` counts as set),
+    while unset/empty keeps built-in host tasks active.
+    """
+    data_root = tmp_path / "yield-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+    corrupt_content = "{untouched-when-migrated-to-daemon"
+    state_file.write_text(corrupt_content, encoding="utf-8")
+
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://host.docker.internal:8952")
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+    recover_spy = create_autospec(bridge.recover_host_runner_state_on_startup)
+    monkeypatch.setattr(bridge, "recover_host_runner_state_on_startup", recover_spy)
+    feishu_spy = create_autospec(
+        bridge.handle_feishu_bot_info,
+        return_value=(200, {"ok": True, "bot_name": "Everflow"}),
+    )
+    monkeypatch.setattr(bridge, "handle_feishu_bot_info", feishu_spy)
+
+    res = await bridge.initialize_host_runner_on_startup()
+    assert res["skipped"] is True
+    assert res["reason"] == "host_tasks_migrated_to_daemon"
+    assert res["owner_lock_held"] is False
+    assert bridge._host_runner_owner_lock is None
+    assert recover_spy.call_count == 0
+    assert state_file.read_text(encoding="utf-8") == corrupt_content
+
+    admin_hdrs = {"Authorization": "Bearer bridge-admin-tok"}
+    for route in ("/internal/data-tasks/host-run", "/internal/data-tasks/host-kill"):
+        code, body = await _drive_bridge_http(
+            bridge,
+            "POST",
+            route,
+            headers=admin_hdrs,
+            body={"generation": 1},
+        )
+        assert code == 503
+        assert body == {"ok": False, "error": "host_tasks_migrated_to_daemon"}
+
+    feishu_code, feishu_body = await _drive_bridge_http(
+        bridge,
+        "POST",
+        "/feishu/bot-info",
+        headers=admin_hdrs,
+        body={},
+    )
+    assert feishu_code == 200
+    assert feishu_body == {"ok": True, "bot_name": "Everflow"}
+
+    # Because bridge yielded without acquiring the lock, daemon acquires it immediately
+    state_file.write_text(
+        json.dumps({"fence_lost": False, "max_seen_generation": 2, "pgids": [], "active_runs": []}),
+        encoding="utf-8",
+    )
+    d_cfg = daemon_mod.HostTaskDaemonConfig(
+        host="127.0.0.1",
+        port=0,
+        data_tasks_data_root=data_root,
+        research_home=tmp_path / "research-home",
+        repo_python=Path(sys.executable),
+        admin_token="daemon-admin-tok",
+        lock_timeout_s=0.0,
+    )
+    daemon_rt = daemon_mod.HostTaskDaemonRuntime(d_cfg)
+    try:
+        await daemon_rt.start()
+        assert daemon_rt.owner_lock_held is True
+    finally:
+        bridge.release_host_runner_owner_lock()
+        await daemon_rt.close()
+
+    # Unified rule: any non-empty DALTON_HOST_RUNNER_URL (even :8960) yields to daemon
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://127.0.0.1:8960")
+    b_cfg_8960 = bridge_mod.BridgeConfig()
+    b_cfg_8960.admin_token = "bridge-admin-tok"
+    b_cfg_8960.token = "bridge-mcp-tok"
+    b_cfg_8960.data_tasks_data_root = data_root
+    b_cfg_8960.research_home = tmp_path / "research-home"
+    bridge_8960 = bridge_mod.ResearchDataBridge(b_cfg_8960)
+    assert bridge_8960.is_host_tasks_migrated_to_daemon() is True
+    rec_8960 = await bridge_8960.initialize_host_runner_on_startup()
+    assert rec_8960["skipped"] is True
+    assert rec_8960["reason"] == "host_tasks_migrated_to_daemon"
+    assert rec_8960["owner_lock_held"] is False
+
+    # Unset/empty DALTON_HOST_RUNNER_URL keeps built-in host tasks active and acquires the lock
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "")
+    b_cfg_empty = bridge_mod.BridgeConfig()
+    b_cfg_empty.admin_token = "bridge-admin-tok"
+    b_cfg_empty.token = "bridge-mcp-tok"
+    b_cfg_empty.data_tasks_data_root = data_root
+    b_cfg_empty.research_home = tmp_path / "research-home"
+    bridge_empty = bridge_mod.ResearchDataBridge(b_cfg_empty)
+    try:
+        assert bridge_empty.is_host_tasks_migrated_to_daemon() is False
+        rec_empty = await bridge_empty.initialize_host_runner_on_startup()
+        assert rec_empty["owner_lock_held"] is True
+        assert bridge_empty.host_tasks_unavailable_response() is None
+    finally:
+        await bridge_empty.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_repo_env_host_runner_url_wins_over_service_env_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repo `.env` (`DALTON_REPO_ENV_FILE`) decides cutover; `researchdata-bridge.env` cannot override it."""
+    data_root = tmp_path / "env-precedence-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    repo_env = tmp_path / "repo.env"
+    service_env = tmp_path / "researchdata-bridge.env"
+
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.delenv("DALTON_DOTENV_PATH", raising=False)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.setenv("DALTON_REPO_ENV_FILE", str(repo_env))
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(service_env))
+
+    # Case 1: repo .env sets daemon URL, service env file has stale/empty value -> bridge STILL yields
+    repo_env.write_text("DALTON_HOST_RUNNER_URL=http://host.docker.internal:8952\n", encoding="utf-8")
+    for svc_val in ("", "http://127.0.0.1:8960"):
+        service_env.write_text(
+            f"DALTON_BRIDGE_TOKEN=svc-mcp-tok\n"
+            f"DALTON_BRIDGE_ADMIN_TOKEN=svc-admin-tok\n"
+            f"DALTON_HOST_RUNNER_URL={svc_val}\n",
+            encoding="utf-8",
+        )
+        cfg = bridge_mod.BridgeConfig()
+        cfg.data_tasks_data_root = data_root
+        cfg.research_home = tmp_path / "research-home"
+        # Service env file must not pollute os.environ with DALTON_HOST_RUNNER_URL
+        assert "DALTON_HOST_RUNNER_URL" not in os.environ
+        assert cfg.host_runner_url == "http://host.docker.internal:8952"
+
+        bridge = bridge_mod.ResearchDataBridge(cfg)
+        assert bridge.is_host_tasks_migrated_to_daemon() is True
+        rec = await bridge.initialize_host_runner_on_startup()
+        assert rec["skipped"] is True
+        assert rec["reason"] == "host_tasks_migrated_to_daemon"
+        assert rec["owner_lock_held"] is False
+        code, payload = await _drive_bridge_http(
+            bridge,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers={"Authorization": "Bearer svc-admin-tok"},
+            body={"generation": 1},
+        )
+        assert code == 503
+        assert payload == {"ok": False, "error": "host_tasks_migrated_to_daemon"}
+
+    # Case 2: repo .env does NOT set DALTON_HOST_RUNNER_URL, service env has stale daemon URL -> bridge stays owner
+    repo_env.write_text("DALTON_HOST_RUNNER_URL=\n", encoding="utf-8")
+    service_env.write_text(
+        "DALTON_BRIDGE_TOKEN=svc-mcp-tok\n"
+        "DALTON_BRIDGE_ADMIN_TOKEN=svc-admin-tok\n"
+        "DALTON_HOST_RUNNER_URL=http://host.docker.internal:8952\n",
+        encoding="utf-8",
+    )
+    cfg_stay = bridge_mod.BridgeConfig()
+    cfg_stay.data_tasks_data_root = data_root
+    cfg_stay.research_home = tmp_path / "research-home"
+    assert "DALTON_HOST_RUNNER_URL" not in os.environ
+    assert cfg_stay.host_runner_url == ""
+    bridge_stay = bridge_mod.ResearchDataBridge(cfg_stay)
+    try:
+        assert bridge_stay.is_host_tasks_migrated_to_daemon() is False
+        rec_stay = await bridge_stay.initialize_host_runner_on_startup()
+        assert rec_stay["owner_lock_held"] is True
+    finally:
+        await bridge_stay.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_owner_lock_permission_error_returns_503_and_keeps_channels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any lock acquisition failure (e.g. PermissionError / EIO) disables host tasks (503),
+    skips recovery, and keeps channel routes (`/feishu/*`) working; unheld lock also returns 503.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "perm-err-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+    corrupt_content = "{untouched-on-permission-error"
+    state_file.write_text(corrupt_content, encoding="utf-8")
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+    admin_hdrs = {"Authorization": "Bearer bridge-admin-tok"}
+
+    # Even before startup init (lock never acquired), HTTP /internal/data-tasks/* returns 503
+    pre_code, pre_body = await _drive_bridge_http(
+        bridge,
+        "POST",
+        "/internal/data-tasks/host-run",
+        headers=admin_hdrs,
+        body={"generation": 1},
+    )
+    assert pre_code == 503
+    assert pre_body == {"ok": False, "error": "owner_lock_not_held"}
+
+    # Simulate PermissionError during HostRunnerOwnerLock.acquire
+    monkeypatch.setattr(
+        bridge_mod.HostRunnerOwnerLock,
+        "acquire",
+        create_autospec(
+            bridge_mod.HostRunnerOwnerLock.acquire,
+            side_effect=PermissionError("Operation not permitted"),
+        ),
+    )
+    recover_spy = create_autospec(bridge.recover_host_runner_state_on_startup)
+    monkeypatch.setattr(bridge, "recover_host_runner_state_on_startup", recover_spy)
+    feishu_spy = create_autospec(
+        bridge.handle_feishu_bot_info,
+        return_value=(200, {"ok": True, "bot_name": "Everflow"}),
+    )
+    monkeypatch.setattr(bridge, "handle_feishu_bot_info", feishu_spy)
+
+    res = await bridge.initialize_host_runner_on_startup()
+    assert res["skipped"] is True
+    assert res["reason"] == "owner_lock_not_held"
+    assert res["owner_lock_held"] is False
+    assert bridge._host_runner_disabled_reason == "owner_lock_not_held"
+    assert recover_spy.call_count == 0
+    assert state_file.read_text(encoding="utf-8") == corrupt_content
+
+    for route in ("/internal/data-tasks/host-run", "/internal/data-tasks/host-kill"):
+        code, body = await _drive_bridge_http(
+            bridge,
+            "POST",
+            route,
+            headers=admin_hdrs,
+            body={"generation": 2},
+        )
+        assert code == 503
+        assert body == {"ok": False, "error": "owner_lock_not_held"}
+
+    feishu_code, feishu_body = await _drive_bridge_http(
+        bridge,
+        "POST",
+        "/feishu/bot-info",
+        headers=admin_hdrs,
+        body={},
+    )
+    assert feishu_code == 200
+    assert feishu_body == {"ok": True, "bot_name": "Everflow"}
+
+
+@pytest.mark.asyncio
+async def test_bridge_close_waits_for_inflight_host_task_before_releasing_owner_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`bridge.close()` stops new host tasks, waits for in-flight run & state write to finish
+    before releasing `.dalton-host-runner.owner.lock`, and logs a warning before releasing on timeout.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "close-drain-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    started_flag = tmp_path / "bridge-inflight-started.flag"
+    release_flag = tmp_path / "bridge-inflight-release.flag"
+    _make_bbg_script(
+        data_root,
+        f'touch "{started_flag}"\n'
+        f'while [ ! -f "{release_flag}" ]; do sleep 0.05; done\n'
+        'echo \'{"ok": true, "finished": true}\'',
+    )
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.repo_python = Path(sys.executable)
+    b_cfg.host_task_sigterm_grace_s = 0.2
+    b_cfg.host_task_close_drain_timeout_s = 10.0
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+    _attach_live_ps_autospec(bridge, monkeypatch)
+
+    init_res = await bridge.initialize_host_runner_on_startup()
+    assert init_res["owner_lock_held"] is True
+
+    admin_hdrs = {"Authorization": "Bearer bridge-admin-tok"}
+    run_task = asyncio.create_task(
+        _drive_bridge_http(
+            bridge,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers=admin_hdrs,
+            body={
+                "generation": 10,
+                "run_id": "bridge-close-drain-1",
+                "job_key": "bbg-data-pull-asia",
+                "host_mode": "run",
+                "timeout": 20,
+                "no_output_timeout": 20,
+            },
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while not started_flag.exists():
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.05)
+
+    # Start bridge.close() while host task is still running
+    close_task = asyncio.create_task(bridge.close())
+    await asyncio.sleep(0.15)
+    assert not close_task.done(), "bridge.close() must wait for in-flight host task before releasing lock"
+    assert bridge.has_host_runner_owner_lock() is True
+
+    # New host tasks are rejected immediately while closing
+    rej_code, rej_body = await _drive_bridge_http(
+        bridge,
+        "POST",
+        "/internal/data-tasks/host-run",
+        headers=admin_hdrs,
+        body={"generation": 11, "run_id": "rejected-during-close", "job_key": "bbg-data-pull-asia"},
+    )
+    assert rej_code == 503
+    assert rej_body["error"] == "service_draining"
+
+    # Contending daemon lock probe must still see the lock held while in-flight task runs
+    probe_lock = shared_host_runner.HostRunnerOwnerLock(
+        data_root,
+        service_name="com.dalton.host-task-daemon",
+    )
+    with pytest.raises(shared_host_runner.HostRunnerLockBusyError):
+        probe_lock.acquire(timeout_s=0.0)
+
+    # Let in-flight task complete -> state file flushed -> close() finishes and releases lock
+    release_flag.write_text("go\n", encoding="utf-8")
+    run_code, run_body = await asyncio.wait_for(run_task, timeout=10.0)
+    assert run_code == 200
+    assert run_body["ok"] is True
+    assert run_body["exit_confirmed"] is True
+
+    await asyncio.wait_for(close_task, timeout=10.0)
+    assert bridge.has_host_runner_owner_lock() is False
+
+    persisted = json.loads(
+        (data_root / shared_host_runner.HOST_TASK_STATE_FILENAME).read_text(encoding="utf-8")
+    )
+    assert persisted["max_seen_generation"] == 10
+    assert persisted["active_runs"] == []
+
+    # Now daemon acquires the lock cleanly
+    probe_lock.acquire(timeout_s=0.0)
+    probe_lock.release()
+
+    # Timeout case: when close drain budget expires, bridge logs a warning and still releases lock
+    b_cfg_to = bridge_mod.BridgeConfig()
+    b_cfg_to.admin_token = "bridge-admin-tok"
+    b_cfg_to.token = "bridge-mcp-tok"
+    b_cfg_to.data_tasks_data_root = data_root
+    b_cfg_to.research_home = tmp_path / "research-home"
+    b_cfg_to.host_task_close_drain_timeout_s = 0.08
+    b_cfg_to.host_runner_url = ""
+    bridge_to = bridge_mod.ResearchDataBridge(b_cfg_to)
+    await bridge_to.initialize_host_runner_on_startup()
+    assert bridge_to.has_host_runner_owner_lock() is True
+    bridge_to._host_inflight_runs = 1
+
+    with caplog.at_level("WARNING"):
+        await asyncio.wait_for(bridge_to.close(), timeout=5.0)
+    assert bridge_to.has_host_runner_owner_lock() is False
+    assert any("Timed out" in rec.getMessage() and "owner lock" in rec.getMessage() for rec in caplog.records)
+    probe_lock.acquire(timeout_s=0.0)
+    probe_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_bridge_late_cleanup_after_timeout_unlock_does_not_overwrite_daemon_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After close() times out and releases the owner lock, a late in-flight host-run's `finally`
+    (and any post-handoff state write) must skip writing `.dalton-host-runner-state.json` and
+    preserve the generation written by the daemon.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "late-cleanup-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    started_flag = tmp_path / "late-run-started.flag"
+    release_flag = tmp_path / "late-run-release.flag"
+    _make_bbg_script(
+        data_root,
+        f'touch "{started_flag}"\n'
+        f'while [ ! -f "{release_flag}" ]; do sleep 0.05; done\n'
+        'echo \'{"ok": true, "late": true}\'',
+    )
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.repo_python = Path(sys.executable)
+    b_cfg.host_task_sigterm_grace_s = 0.2
+    b_cfg.host_task_close_drain_timeout_s = 0.08
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+    _attach_live_ps_autospec(bridge, monkeypatch)
+
+    init_res = await bridge.initialize_host_runner_on_startup()
+    assert init_res["owner_lock_held"] is True
+
+    # Start a real host-run at generation=10 via HTTP
+    run_task = asyncio.create_task(
+        _drive_bridge_http(
+            bridge,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers={"Authorization": "Bearer bridge-admin-tok"},
+            body={
+                "generation": 10,
+                "run_id": "late-cleanup-run",
+                "job_key": "bbg-data-pull-asia",
+                "host_mode": "run",
+                "timeout": 20,
+                "no_output_timeout": 20,
+            },
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while not started_flag.exists():
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.05)
+
+    # Bridge close times out and releases the lock while the request is still running
+    await asyncio.wait_for(bridge.close(), timeout=5.0)
+    assert bridge.has_host_runner_owner_lock() is False
+    assert bridge._host_runner_ownership_handed_off is True
+
+    # Daemon takes over the lock and advances max_seen_generation to 42 on disk
+    d_cfg = daemon_mod.HostTaskDaemonConfig(
+        host="127.0.0.1",
+        port=0,
+        data_tasks_data_root=data_root,
+        research_home=tmp_path / "research-home",
+        repo_python=Path(sys.executable),
+        admin_token="daemon-admin-tok",
+        host_task_sigterm_grace_s=0.1,
+        lock_timeout_s=0.0,
+    )
+    daemon_rt = daemon_mod.HostTaskDaemonRuntime(d_cfg)
+    try:
+        # Hold the lock and bump generation via daemon's host-kill without killing our waiting script yet
+        # (use an empty ps view on daemon startup so the bridge's late run finishes via release_flag after daemon writes gen=42)
+        def _mgr_factory(runner_cfg: daemon_mod.HostRunnerConfig) -> daemon_mod.HostTaskManager:
+            mgr = daemon_mod.HostTaskManager(runner_cfg)
+            mgr._host_ps_list_fn = create_autospec(
+                shared_host_runner._list_host_processes_ps,
+                return_value=[],
+            )
+            return mgr
+
+        daemon_rt = daemon_mod.HostTaskDaemonRuntime(d_cfg, manager_factory=_mgr_factory)
+        await daemon_rt.start()
+        assert daemon_rt.owner_lock_held is True
+        assert daemon_rt.manager is not None
+        kill_code, kill_body = await daemon_rt.manager.handle_data_task_host_kill({"generation": 42})
+        assert kill_code == 200
+        assert kill_body["max_seen_generation"] == 42
+
+        state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+        assert json.loads(state_file.read_text(encoding="utf-8"))["max_seen_generation"] == 42
+
+        # Now let the bridge's late in-flight request finish and run its `finally` cleanup
+        with caplog.at_level("WARNING"):
+            release_flag.write_text("finish\n", encoding="utf-8")
+            late_code, _late_body = await asyncio.wait_for(run_task, timeout=10.0)
+            assert late_code == 200
+            # Direct post-handoff state write attempt must also be skipped
+            bridge._write_host_runner_state_file_sync(max_seen_generation=11)
+
+        # Daemon's generation=42 MUST NOT have been overwritten by bridge's stale generation=10/11
+        after_state = json.loads(state_file.read_text(encoding="utf-8"))
+        assert after_state["max_seen_generation"] == 42
+        assert any(
+            "Skipping host runner state file write" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        release_flag.write_text("cleanup\n", encoding="utf-8")
+        if not run_task.done():
+            await asyncio.wait_for(run_task, timeout=10.0)
+        await daemon_rt.close()
+
+
+def test_bridge_and_backend_share_config_env_var_expansion_for_host_runner_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both bridge and backend resolve `DALTON_HOST_RUNNER_URL=${RUNNER_URL}` identically via
+    `src.dalton.config_env`, and service env files (`researchdata-bridge.env`) never override or inject vars.
+    """
+    from src.dalton import config_env as dalton_config_env
+    from src.dalton import settings as dalton_settings
+
+    repo_env = tmp_path / "repo.env"
+    service_env = tmp_path / "researchdata-bridge.env"
+
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.delenv("RUNNER_URL", raising=False)
+    monkeypatch.delenv("DALTON_DOTENV_PATH", raising=False)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.setenv("DALTON_REPO_ENV_FILE", str(repo_env))
+    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(service_env))
+
+    # Case 1: RUNNER_URL defined in repo .env -> ${RUNNER_URL} expands on both backend and bridge
+    repo_env.write_text(
+        "RUNNER_URL=http://host.docker.internal:8952\n"
+        "DALTON_HOST_RUNNER_URL=${RUNNER_URL}\n",
+        encoding="utf-8",
+    )
+    service_env.write_text(
+        "DALTON_BRIDGE_TOKEN=svc-tok\n"
+        "DALTON_BRIDGE_ADMIN_TOKEN=svc-admin\n"
+        "RUNNER_URL=\n"
+        "DALTON_HOST_RUNNER_URL=\n",
+        encoding="utf-8",
+    )
+    backend_env_1: dict[str, str] = dict(os.environ)
+    dalton_config_env.load_shared_dotenv(repo_env, environ=backend_env_1)
+    backend_migrated_1 = dalton_settings.has_explicit_host_runner_url(backend_env_1)
+
+    cfg_1 = bridge_mod.BridgeConfig()
+    bridge_1 = bridge_mod.ResearchDataBridge(cfg_1)
+    assert backend_env_1["DALTON_HOST_RUNNER_URL"] == "http://host.docker.internal:8952"
+    assert cfg_1.host_runner_url == "http://host.docker.internal:8952"
+    assert backend_migrated_1 is True
+    assert bridge_1.is_host_tasks_migrated_to_daemon() is backend_migrated_1
+
+    # Case 2: RUNNER_URL unset in process & repo .env, but set in researchdata-bridge.env -> both False
+    monkeypatch.delenv("RUNNER_URL", raising=False)
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    repo_env.write_text("DALTON_HOST_RUNNER_URL=${RUNNER_URL}\n", encoding="utf-8")
+    service_env.write_text(
+        "DALTON_BRIDGE_TOKEN=svc-tok\n"
+        "DALTON_BRIDGE_ADMIN_TOKEN=svc-admin\n"
+        "RUNNER_URL=http://127.0.0.1:8952\n"
+        "DALTON_HOST_RUNNER_URL=http://127.0.0.1:8952\n",
+        encoding="utf-8",
+    )
+    backend_env_2: dict[str, str] = dict(os.environ)
+    dalton_config_env.load_shared_dotenv(repo_env, environ=backend_env_2)
+    backend_migrated_2 = dalton_settings.has_explicit_host_runner_url(backend_env_2)
+
+    cfg_2 = bridge_mod.BridgeConfig()
+    bridge_2 = bridge_mod.ResearchDataBridge(cfg_2)
+    assert backend_migrated_2 is False
+    assert cfg_2.host_runner_url == ""
+    assert bridge_2.is_host_tasks_migrated_to_daemon() is backend_migrated_2
+    assert "DALTON_HOST_RUNNER_URL" not in os.environ
+
+    # Case 3: RUNNER_URL set in process env -> ${RUNNER_URL} expands identically on both sides
+    monkeypatch.setenv("RUNNER_URL", "http://127.0.0.1:8952")
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    backend_env_3: dict[str, str] = dict(os.environ)
+    dalton_config_env.load_shared_dotenv(repo_env, environ=backend_env_3)
+    backend_migrated_3 = dalton_settings.has_explicit_host_runner_url(backend_env_3)
+
+    cfg_3 = bridge_mod.BridgeConfig()
+    bridge_3 = bridge_mod.ResearchDataBridge(cfg_3)
+    assert backend_env_3["DALTON_HOST_RUNNER_URL"] == "http://127.0.0.1:8952"
+    assert cfg_3.host_runner_url == "http://127.0.0.1:8952"
+    assert backend_migrated_3 is True
+    assert bridge_3.is_host_tasks_migrated_to_daemon() is backend_migrated_3
+
+
+@pytest.mark.asyncio
+async def test_bridge_close_releases_host_runner_lock_before_alphaengine_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`bridge.close()` drains and releases the host-runner owner lock BEFORE AlphaEngine drain begins."""
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "close-order-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+    init_res = await bridge.initialize_host_runner_on_startup()
+    assert init_res["owner_lock_held"] is True
+
+    ae_entered = asyncio.Event()
+    ae_release = asyncio.Event()
+    observed_lock_held_at_ae_entry: list[bool] = []
+    observed_handed_off_at_ae_entry: list[bool] = []
+
+    ae_lock_mod = bridge_mod._load_alphaengine_lock_module()
+
+    async def _slow_ae_drain(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        observed_lock_held_at_ae_entry.append(bridge.has_host_runner_owner_lock())
+        observed_handed_off_at_ae_entry.append(bridge._host_runner_ownership_handed_off)
+        ae_entered.set()
+        await ae_release.wait()
+
+    monkeypatch.setattr(
+        ae_lock_mod,
+        "drain_and_release_alphaengine_owner_lock",
+        create_autospec(
+            ae_lock_mod.drain_and_release_alphaengine_owner_lock,
+            side_effect=_slow_ae_drain,
+        ),
+    )
+
+    close_task = asyncio.create_task(bridge.close())
+    await asyncio.wait_for(ae_entered.wait(), timeout=5.0)
+    try:
+        # Even while AlphaEngine close is still blocked, host-runner lock is ALREADY released
+        assert observed_lock_held_at_ae_entry == [False]
+        assert observed_handed_off_at_ae_entry == [True]
+        assert bridge.has_host_runner_owner_lock() is False
+
+        probe_lock = shared_host_runner.HostRunnerOwnerLock(
+            data_root,
+            service_name="com.dalton.host-task-daemon",
+        )
+        probe_lock.acquire(timeout_s=0.0)
+        probe_lock.release()
+    finally:
+        ae_release.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_bridge_host_run_aborts_before_go_when_ownership_handed_off_before_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When ownership is handed off while the gate child waits before registration write,
+    `_write_host_runner_state_file_sync` skips writing, the child NEVER receives `GO`,
+    its process group is stopped, and `host-run` returns an error.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "pre-go-handoff-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    executed_flag = tmp_path / "child-must-never-run.flag"
+    _make_bbg_script(
+        data_root,
+        f'touch "{executed_flag}"\necho \'{{"ok": true}}\'',
+    )
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.admin_token = "bridge-admin-tok"
+    b_cfg.token = "bridge-mcp-tok"
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.repo_python = Path(sys.executable)
+    b_cfg.host_task_sigterm_grace_s = 0.1
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+
+    init_res = await bridge.initialize_host_runner_on_startup()
+    assert init_res["owner_lock_held"] is True
+
+    tracked: dict[int, tuple[str, str]] = {}
+    orig_create = asyncio.create_subprocess_exec
+
+    async def _wrapped_create(*args: Any, **kwargs: Any) -> Any:
+        proc = await orig_create(*args, **kwargs)
+        tracked[int(proc.pid)] = ("Tue Dec  1 02:00:00 2026", " ".join(str(a) for a in args))
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _wrapped_create)
+    handoff_triggered = [False]
+
+    def _ps_and_handoff_before_registration() -> list[tuple[int, int, str, str]]:
+        rows: list[tuple[int, int, str, str]] = []
+        for pgid, (lstart, cmd) in list(tracked.items()):
+            shared_host_runner._reap_pgid_zombies(pgid)
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                tracked.pop(pgid, None)
+                continue
+            except PermissionError:
+                pass
+            rows.append((pgid, pgid, lstart, cmd))
+        # Trigger handoff on the leader-lstart check right before state registration write
+        if rows and not handoff_triggered[0]:
+            handoff_triggered[0] = True
+            bridge.release_host_runner_owner_lock()
+        return rows
+
+    bridge._host_ps_list_fn = create_autospec(
+        shared_host_runner._list_host_processes_ps,
+        side_effect=_ps_and_handoff_before_registration,
+    )
+
+    state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+    assert not state_file.exists()
+
+    with caplog.at_level("WARNING"):
+        code, payload = await bridge.handle_data_task_host_run(
+            {
+                "generation": 5,
+                "run_id": "pre-go-handoff-run",
+                "job_key": "bbg-data-pull-asia",
+                "host_mode": "run",
+                "timeout": 15,
+                "no_output_timeout": 15,
+            }
+        )
+
+    assert handoff_triggered[0] is True
+    assert code == 503
+    assert payload == {"ok": False, "error": "owner_lock_not_held"}
+    assert not executed_flag.exists(), "Child script must NEVER receive GO or execute after handoff"
+    assert not state_file.exists(), "State file must not be written after handoff"
+    assert bridge._host_active_runs == {}
+    assert bridge._host_running_procs == {}
+    # Every spawned gate process group must be gone
+    for pgid in list(tracked.keys()):
+        shared_host_runner._reap_pgid_zombies(pgid)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    assert any(
+        "Skipping host runner state file write" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_bridge_corrupt_state_archive_and_writes_blocked_without_lock_or_after_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """State file writes and corrupt-state `os.replace` archiving are skipped with warning
+    both when the lock was never acquired and after ownership handoff.
+    """
+    monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    data_root = tmp_path / "archive-guard-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    state_file = data_root / shared_host_runner.HOST_TASK_STATE_FILENAME
+    corrupt_raw = "{corrupt-must-not-be-archived-without-lock"
+    state_file.write_text(corrupt_raw, encoding="utf-8")
+
+    b_cfg = bridge_mod.BridgeConfig()
+    b_cfg.data_tasks_data_root = data_root
+    b_cfg.research_home = tmp_path / "research-home"
+    b_cfg.host_runner_url = ""
+    bridge = bridge_mod.ResearchDataBridge(b_cfg)
+    bridge._host_ps_list_fn = create_autospec(
+        shared_host_runner._list_host_processes_ps,
+        return_value=[],
+    )
+
+    # 1. Never acquired lock: write & corrupt archive are both skipped
+    with caplog.at_level("WARNING"):
+        assert bridge._write_host_runner_state_file_sync(max_seen_generation=7) is False
+        bridge._enter_fence_lost_on_corrupt_state_sync()
+    assert state_file.is_file()
+    assert state_file.read_text(encoding="utf-8") == corrupt_raw
+    assert list(data_root.glob(".dalton-host-runner-state.json.corrupt-*")) == []
+    assert not (data_root / shared_host_runner.HOST_TASK_FENCE_LOST_FILENAME).exists()
+    assert any("Skipping corrupt host runner state file archive" in rec.getMessage() for rec in caplog.records)
+
+    # 2. Acquire lock then hand off -> corrupt archive is still skipped
+    caplog.clear()
+    assert bridge.acquire_host_runner_owner_lock()[0]
+    bridge.release_host_runner_owner_lock()
+    with caplog.at_level("WARNING"):
+        assert bridge._archive_corrupt_host_runner_state_file_sync() is False
+        bridge._enter_fence_lost_on_corrupt_state_sync()
+    assert state_file.is_file()
+    assert state_file.read_text(encoding="utf-8") == corrupt_raw
+    assert list(data_root.glob(".dalton-host-runner-state.json.corrupt-*")) == []
+    assert any("Skipping corrupt host runner state file archive" in rec.getMessage() for rec in caplog.records)
+
+
+def test_bridge_repo_env_host_runner_url_propagates_config_env_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `src.dalton.config_env` cannot be imported, no secondary literal parser fallback runs."""
+    monkeypatch.setattr(
+        bridge_mod,
+        "_import_dalton_config_env",
+        create_autospec(
+            bridge_mod._import_dalton_config_env,
+            side_effect=ModuleNotFoundError("No module named 'src.dalton.config_env'"),
+        ),
+    )
+    with pytest.raises(ModuleNotFoundError):
+        bridge_mod._read_repo_env_host_runner_url({})

@@ -1,8 +1,7 @@
-"""Host bridge runner client for OC-1 deterministic data tasks (`T1` / `T29`, §2.3 item 3, §3.2–§3.4).
+"""Host runner client for OC-1 deterministic data tasks (`T1` / `T29`, §2.3 item 3, §3.2–§3.4).
 
-Calls the host bridge management endpoints (`POST /internal/data-tasks/host-run` and
-`POST /internal/data-tasks/host-kill`) authenticated with `DALTON_BRIDGE_ADMIN_TOKEN`
-via `get_dalton_bridge_base_url()` and `get_dalton_bridge_admin_token()`.
+Calls the host task daemon (`DALTON_HOST_RUNNER_URL`, `:8952`) or legacy bridge fallback
+(`POST /internal/data-tasks/host-run` and `POST /internal/data-tasks/host-kill`).
 """
 
 from __future__ import annotations
@@ -18,9 +17,13 @@ from src.dalton.data_jobs.runner_wrapper import (
     EXIT_CODE_NO_OUTPUT_TIMEOUT,
     EXIT_CODE_TOTAL_TIMEOUT,
 )
+from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
+    get_dalton_host_runner_base_url,
+    get_dalton_host_task_admin_token,
+    has_explicit_host_runner_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,31 +114,50 @@ async def _post_bridge_data_tasks(
     *,
     http_timeout_s: float,
 ) -> dict[str, Any]:
-    """Call `POST {bridge}{route}` with `DALTON_BRIDGE_ADMIN_TOKEN` (following `src/dalton/feishu.py:84`)."""
+    """Call `POST {host_runner}{route}` with host-task admin token (falling back to bridge admin token)."""
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+    if not has_capability(CapabilityId.DATA_JOBS):
         raise HostBridgeError(
             "capability_disabled",
-            "researchdata_bridge capability is disabled",
+            "data_jobs capability is disabled",
         )
-    base_url = get_dalton_bridge_base_url().rstrip("/")
+    use_daemon = has_explicit_host_runner_url()
+    if use_daemon:
+        base_url = get_dalton_host_runner_base_url().rstrip("/")
+    elif resolve_profile() is DeploymentProfile.EVERFLOW:
+        base_url = get_dalton_bridge_base_url().rstrip("/")
+    else:
+        base_url = get_dalton_host_runner_base_url().rstrip("/")
     if not base_url:
         raise HostBridgeError(
-            "bridge_unconfigured",
-            "researchdata bridge URL is not configured",
+            "host_runner_unconfigured",
+            "host task runner URL is not configured",
         )
-    token = get_dalton_bridge_admin_token()  # DALTON-HOOK(data-jobs): /internal/data-tasks/* are admin routes
-    if not token:
-        raise HostBridgeError(
-            "bridge_unauthorized",
-            "DALTON_BRIDGE_ADMIN_TOKEN is not configured",
-        )
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        "X-Dalton-Bridge-Token": token,
-    }
+    if use_daemon:
+        token = get_dalton_host_task_admin_token() or get_dalton_bridge_admin_token()
+        if not token:
+            raise HostBridgeError(
+                "bridge_unauthorized",
+                "DALTON_HOST_TASK_ADMIN_TOKEN / DALTON_BRIDGE_ADMIN_TOKEN is not configured",
+            )
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-Dalton-Host-Task-Token": token,
+        }
+    else:
+        token = get_dalton_bridge_admin_token()  # DALTON-HOOK(data-jobs): /internal/data-tasks/* are admin routes
+        if not token:
+            raise HostBridgeError(
+                "bridge_unauthorized",
+                "DALTON_BRIDGE_ADMIN_TOKEN is not configured",
+            )
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-Dalton-Bridge-Token": token,
+        }
     try:
         async with httpx.AsyncClient(timeout=http_timeout_s, trust_env=False) as client:
             resp = await client.post(f"{base_url}{route}", json=body, headers=headers)
