@@ -581,6 +581,7 @@ def register_mcp_gateway_tools(
                         )
                     end_d = _cnhk_today()
                     start_d = end_d - timedelta(days=safe_days)
+                    upstream_limit = 100 if clean_query else 20
                     payload = await rh.call_tool(
                         "cnhk",
                         "filings",
@@ -588,13 +589,21 @@ def register_mcp_gateway_tools(
                             "ticker": norm_code,
                             "start": start_d.isoformat(),
                             "end": end_d.isoformat(),
-                            "limit": 20,
+                            "limit": upstream_limit,
                         },
                         user_id=principal.user_id,
                     )
                     _raise_if_upstream_error(payload, "检索港 A 公告失败。")
+                    raw_items = _extract_cnhk_raw_items(payload)
+                    if clean_query:
+                        needle = clean_query.lower()
+                        raw_items = [
+                            it
+                            for it in raw_items
+                            if needle in str(it.get("title") or it.get("name") or "").lower()
+                        ]
                     items: list[dict[str, Any]] = []
-                    for it in _extract_cnhk_raw_items(payload)[:20]:
+                    for it in raw_items[:20]:
                         item_copy = dict(it)
                         cn_date = _extract_cnhk_date_cn(item_copy)
                         if cn_date:
@@ -604,16 +613,7 @@ def register_mcp_gateway_tools(
                             continue
                         item_copy["doc_id"] = built_doc_id
                         items.append(item_copy)
-                    if clean_query and items:
-                        needle = clean_query.lower()
-                        filtered = [
-                            it
-                            for it in items
-                            if needle in str(it.get("title") or it.get("name") or "").lower()
-                        ]
-                        if filtered:
-                            items = filtered
-                    return {
+                    out: dict[str, Any] = {
                         "action": "search",
                         "market": market,
                         "symbol_or_code": norm_code,
@@ -621,6 +621,17 @@ def register_mcp_gateway_tools(
                         "filings": items,
                         "count": len(items),
                     }
+                    inner = (
+                        payload.get("data")
+                        if isinstance(payload.get("data"), dict)
+                        else None
+                    )
+                    for meta_key in ("has_more", "pagination_complete"):
+                        if meta_key in payload:
+                            out[meta_key] = payload[meta_key]
+                        elif inner is not None and meta_key in inner:
+                            out[meta_key] = inner[meta_key]
+                    return out
 
                 if action == "read":
                     if not clean_doc_id:

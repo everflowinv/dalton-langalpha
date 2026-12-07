@@ -120,6 +120,12 @@ class _FakeCacheWrapper:
         self.enabled = enabled
         self.client = client
 
+    async def release_lock(self, key: str, token: str) -> None:
+        if not self.enabled or not self.client or self.client.fail:
+            return
+        if self.client.store.get(key) == token:
+            self.client.store.pop(key, None)
+
 
 def _bind_principal(
     *,
@@ -734,10 +740,28 @@ class TestSubmitResearchTaskAndIdempotency:
             side_effect=_fake_dispatch,
         )
 
+        async def _fake_get_thread(tid: str) -> dict[str, Any] | None:
+            for t in created_threads:
+                if t["conversation_thread_id"] == tid:
+                    return {
+                        "conversation_thread_id": tid,
+                        "workspace_id": t["workspace_id"],
+                        "user_id": t["user_id"],
+                        "metadata": t.get("metadata") or {},
+                    }
+            return None
+
+        get_thread_mock = create_autospec(
+            agent_tools.conv_db.get_thread_by_id,
+            spec_set=True,
+            side_effect=_fake_get_thread,
+        )
+
         monkeypatch.setattr(agent_tools.ws_db, "get_or_create_home_workspace", home_mock)
         monkeypatch.setattr(agent_tools, "_db_get_grant", grant_mock)
         monkeypatch.setattr(agent_tools.tl_db, "find_run_by_request_key", find_run_mock)
         monkeypatch.setattr(agent_tools.conv_db, "create_thread", create_thread_mock)
+        monkeypatch.setattr(agent_tools.conv_db, "get_thread_by_id", get_thread_mock)
         monkeypatch.setattr(agent_tools, "_dispatch_thread_message_asgi", dispatch_mock)
 
         tokens = _bind_principal(
@@ -1390,6 +1414,20 @@ class TestReviewRound2Fixes:
         )
         monkeypatch.setattr(
             agent_tools.conv_db,
+            "get_thread_by_id",
+            create_autospec(
+                agent_tools.conv_db.get_thread_by_id,
+                spec_set=True,
+                side_effect=lambda tid: {
+                    "conversation_thread_id": tid,
+                    "workspace_id": home_ws_id,
+                    "user_id": "ext-user-1",
+                    "metadata": {"role": "chief_of_staff"},
+                },
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
             "create_thread",
             create_autospec(
                 agent_tools.conv_db.create_thread,
@@ -1564,6 +1602,20 @@ class TestReviewRound2Fixes:
                 side_effect=lambda rk: stored_runs.get(rk),
             ),
         )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "get_thread_by_id",
+            create_autospec(
+                agent_tools.conv_db.get_thread_by_id,
+                spec_set=True,
+                side_effect=lambda tid: {
+                    "conversation_thread_id": tid,
+                    "workspace_id": home_ws_id,
+                    "user_id": "ext-user-1",
+                    "metadata": {"role": "chief_of_staff"},
+                },
+            ),
+        )
 
         async def _fake_dispatch(**kw: Any) -> tuple[int, dict[str, Any]]:
             rid = str(uuid4())
@@ -1733,6 +1785,20 @@ class TestReviewRound2Fixes:
                 agent_tools.tl_db.find_run_by_request_key,
                 spec_set=True,
                 side_effect=lambda rk: stored_runs.get(rk),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "get_thread_by_id",
+            create_autospec(
+                agent_tools.conv_db.get_thread_by_id,
+                spec_set=True,
+                side_effect=lambda tid: {
+                    "conversation_thread_id": tid,
+                    "workspace_id": home_ws_id,
+                    "user_id": "ext-user-1",
+                    "metadata": {"role": "chief_of_staff"},
+                },
             ),
         )
 
@@ -2123,6 +2189,20 @@ class TestReviewRound2Fixes:
                     if rk in dispatched_rks
                     else None
                 ),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "get_thread_by_id",
+            create_autospec(
+                agent_tools.conv_db.get_thread_by_id,
+                spec_set=True,
+                return_value={
+                    "conversation_thread_id": real_tid,
+                    "workspace_id": home_ws_id,
+                    "user_id": "ext-user-1",
+                    "metadata": {"role": "chief_of_staff"},
+                },
             ),
         )
 
@@ -2674,6 +2754,20 @@ class TestReviewRound3Fixes:
                 side_effect=lambda rk: stored_runs.get(rk),
             ),
         )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "get_thread_by_id",
+            create_autospec(
+                agent_tools.conv_db.get_thread_by_id,
+                spec_set=True,
+                side_effect=lambda tid: {
+                    "conversation_thread_id": tid,
+                    "workspace_id": home_ws_id,
+                    "user_id": "ext-user-1",
+                    "metadata": {"role": "chief_of_staff"},
+                },
+            ),
+        )
 
         rk_explicit = agent_tools._compute_request_key(
             user_id="ext-user-1",
@@ -3106,3 +3200,300 @@ class TestReviewRound3Fixes:
         assert read_res.is_error is True
         assert _decode_result(read_res)["error"] == "not_found"
         read_mock.assert_not_called()
+
+
+class TestLane266AgentHardening:
+    """Targeted regression tests for retained lane 266 receipt & lock-release fixes."""
+
+    @pytest.mark.asyncio
+    async def test_expired_receipt_uses_existing_thread_workspace_and_role_and_fails_retryably_on_read_error(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.server.database.home_workspace import get_home_workspace_id
+
+        user_id = "ext-user-1"
+        ws_a = str(uuid4())
+        ws_b = str(uuid4())
+        user_home_ws_id = get_home_workspace_id(user_id)
+        existing_tid = str(uuid4())
+        existing_rid = str(uuid4())
+
+        async def _ws_access(
+            workspace_id: str,
+            uid: str,
+            *,
+            channel: str = "web",
+            need: str = "read",
+            workspace: Any = None,
+        ) -> dict[str, Any]:
+            return {
+                "workspace_id": workspace_id,
+                "user_id": uid,
+                "is_home": False,
+                "status": "running",
+            }
+
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access,
+                spec_set=True,
+                side_effect=_ws_access,
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key,
+                spec_set=True,
+                return_value={
+                    "conversation_thread_id": existing_tid,
+                    "conversation_response_id": existing_rid,
+                    "user_id": user_id,
+                },
+            ),
+        )
+        create_thread_mock = create_autospec(agent_tools.conv_db.create_thread, spec_set=True)
+        monkeypatch.setattr(agent_tools.conv_db, "create_thread", create_thread_mock)
+
+        # 1) DB read failure -> retryable service_unavailable, never returns ws_b, never writes Redis.
+        get_thread_mock = create_autospec(
+            agent_tools.conv_db.get_thread_by_id,
+            spec_set=True,
+            side_effect=RuntimeError("db read failed"),
+        )
+        monkeypatch.setattr(agent_tools.conv_db, "get_thread_by_id", get_thread_mock)
+
+        tokens = _bind_principal(user_id=user_id, scopes=("agent:run",))
+        try:
+            err_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {
+                    "prompt": "Compare NVDA vs AMD",
+                    "workspace_id": ws_b,
+                    "idempotency_key": "retry-after-expiry-key",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert err_res.is_error is True
+        err_body = _decode_result(err_res)
+        assert err_body["error"] == "service_unavailable"
+        assert err_body["retryable"] is True
+        assert not any(k.startswith("dalton:mcp:idem:") for k in mcp_env["redis"].store)
+        create_thread_mock.assert_not_called()
+
+        # 2) Thread has no metadata['role'] and sits in user's Home workspace:
+        #    verifies is_home_id(user_id, resolved_ws_id) parameter order -> role='chief_of_staff'.
+        get_thread_mock.side_effect = None
+        get_thread_mock.return_value = {
+            "conversation_thread_id": existing_tid,
+            "workspace_id": user_home_ws_id,
+            "user_id": user_id,
+            "metadata": {},
+        }
+        tokens = _bind_principal(user_id=user_id, scopes=("agent:run",))
+        try:
+            home_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {
+                    "prompt": "Compare NVDA vs AMD",
+                    "workspace_id": ws_b,
+                    "idempotency_key": "retry-after-expiry-key",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert home_res.is_error is False
+        home_body = _decode_result(home_res)
+        assert home_body["deduplicated"] is True
+        assert home_body["workspace_id"] == user_home_ws_id
+        assert home_body["role"] == "chief_of_staff"
+
+        # 3) Expired receipt retried on ws_b when existing thread lives in ws_a -> returns ws_a & analyst.
+        mcp_env["redis"].store.clear()
+        get_thread_mock.return_value = {
+            "conversation_thread_id": existing_tid,
+            "workspace_id": ws_a,
+            "user_id": user_id,
+            "metadata": {},
+        }
+        tokens = _bind_principal(user_id=user_id, scopes=("agent:run",))
+        try:
+            ws_res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {
+                    "prompt": "Compare NVDA vs AMD",
+                    "workspace_id": ws_b,
+                    "idempotency_key": "retry-after-expiry-key",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert ws_res.is_error is False
+        ws_body = _decode_result(ws_res)
+        assert ws_body["workspace_id"] == ws_a
+        assert ws_body["role"] == "analyst"
+        idem_entries = [
+            json.loads(v)
+            for k, v in mcp_env["redis"].store.items()
+            if k.startswith("dalton:mcp:idem:")
+        ]
+        assert len(idem_entries) == 1
+        assert idem_entries[0]["workspace_id"] == ws_a
+
+    @pytest.mark.asyncio
+    async def test_lock_release_uses_redis_cache_atomic_release_lock_with_independent_short_deadline(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.utils.cache.redis_cache import RedisCacheClient
+
+        monkeypatch.setattr(guards, "_LOCK_RELEASE_TIMEOUT_SECONDS", 0.08)
+
+        raw_client = _FakeRedisClient()
+        cache_double = create_autospec(RedisCacheClient, instance=True)
+        cache_double.enabled = True
+        cache_double.client = raw_client
+
+        async def _hang_release(key: str, token: str) -> None:
+            await asyncio.sleep(5.0)
+
+        cache_double.release_lock.side_effect = _hang_release
+        monkeypatch.setattr(
+            agent_tools,
+            "get_cache_client",
+            create_autospec(agent_tools.get_cache_client, return_value=cache_double),
+        )
+
+        t0 = asyncio.get_running_loop().time()
+        await agent_tools._idem_release("rk-hanging", "tok-1")
+        elapsed = asyncio.get_running_loop().time() - t0
+
+        cache_double.release_lock.assert_awaited_once_with("dalton:mcp:idem:rk-hanging", "tok-1")
+        assert 0.06 <= elapsed < 0.5
+
+        # Also verify task_dispatch_admission delegates lock release to RedisCacheClient.release_lock.
+        cache_double.release_lock.reset_mock()
+        cache_double.release_lock.side_effect = None
+        cache_double.release_lock.return_value = None
+        monkeypatch.setattr(
+            guards,
+            "get_cache_client",
+            create_autospec(guards.get_cache_client, return_value=cache_double),
+        )
+        monkeypatch.setattr(
+            guards,
+            "_check_task_concurrency",
+            create_autospec(guards._check_task_concurrency, return_value=None),
+        )
+        async with guards.task_dispatch_admission(user_id="ext-user-1", user_tier="external"):
+            pass
+        cache_double.release_lock.assert_awaited_once()
+        assert cache_double.release_lock.await_args.args[0] == "dalton:mcp:task_lock:ext-user-1"
+
+        # Verify _release_with_deadline uses ONE absolute deadline (cancellation does not reset timer).
+        async def _slow_cleanup() -> None:
+            await asyncio.sleep(5.0)
+
+        t0 = asyncio.get_running_loop().time()
+        runner = asyncio.create_task(guards._release_with_deadline(_slow_cleanup(), timeout_s=0.10))
+        await asyncio.sleep(0.06)
+        runner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await runner
+        cancelled_elapsed = asyncio.get_running_loop().time() - t0
+        assert 0.09 <= cancelled_elapsed < 0.16
+
+        # Without release_lock or eval, _release_redis_lock skips cleanup instead of non-atomic GET+DELETE.
+        class _GetDelOnlyRedis:
+            async def get(self, key: str) -> Any:
+                return "tok-1"
+
+            async def delete(self, key: str) -> int:
+                return 1
+
+        no_atomic_client = create_autospec(_GetDelOnlyRedis, instance=True, spec_set=True)
+        await guards._release_redis_lock(no_atomic_client, "dalton:mcp:idem:k", "tok-1")
+        no_atomic_client.get.assert_not_called()
+        no_atomic_client.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_submit_research_task_uses_turn_route_for_home_workspace_role(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.server.database.home_workspace import get_home_workspace_id
+
+        user_id = "ext-user-1"
+        user_home_ws_id = get_home_workspace_id(user_id)
+        home_row = {
+            "workspace_id": user_home_ws_id,
+            "user_id": user_id,
+            "status": "home",
+            "config": {"is_home": True},
+        }
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access, spec_set=True, return_value=home_row
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key, spec_set=True, return_value=None
+            ),
+        )
+        created_meta: list[dict[str, Any]] = []
+
+        async def _capture_create(**kwargs: Any) -> dict[str, Any]:
+            created_meta.append(dict(kwargs.get("metadata") or {}))
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread, spec_set=True, side_effect=_capture_create
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_dispatch_thread_message_asgi",
+            create_autospec(
+                agent_tools._dispatch_thread_message_asgi,
+                spec_set=True,
+                return_value=(200, {"thread_id": str(uuid4()), "run_id": str(uuid4())}),
+            ),
+        )
+
+        tokens = _bind_principal(user_id=user_id, scopes=("agent:run",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "总结本周持仓变化", "workspace_id": user_home_ws_id},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is False
+        body = _decode_result(res)
+        assert body["role"] == "chief_of_staff"
+        assert body["workspace_id"] == user_home_ws_id
+        assert created_meta and created_meta[0]["role"] == "chief_of_staff"

@@ -47,6 +47,7 @@ from src.dalton.maintenance_gate import enforce_maintenance_admission_for_automa
 from src.dalton.mcp_gateway.guards import (
     DEFAULT_SLICE_CHARS,
     McpToolError,
+    _release_redis_lock,
     extract_markdown_toc_and_section,
     hash_text_for_audit,
     run_tool,
@@ -70,6 +71,7 @@ from src.server.database import conversation as conv_db
 from src.server.database import portfolio as portfolio_db
 from src.server.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
+from src.server.database.home_workspace import is_home_id
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import lifecycle as tl_db
 from src.server.database.shared_workspaces import is_holder
@@ -78,6 +80,7 @@ from src.server.database.workspace_file_blobs import fetch_blob
 from src.server.models.workspace import served_from_mirror
 from src.server.services.automations import lifecycle as automation_lifecycle
 from src.server.services.thread_output import extract_text_from_thread
+from src.server.services.turn_runtime import turn_route
 from src.server.services.thread_status import read_thread_runtime_status
 from src.server.services.workspace_file_containment import (
     contained_absolute_path,
@@ -389,18 +392,86 @@ async def _idem_complete(
 async def _idem_release(request_key: str, lock_token: str | None) -> None:
     if not lock_token:
         return
+    cache = get_cache_client()
     redis_client = _get_idem_redis()
     if redis_client is None:
         return
+    use_cache = cache if getattr(cache, "client", None) is redis_client else None
+    await _release_redis_lock(
+        redis_client,
+        f"dalton:mcp:idem:{request_key}",
+        lock_token,
+        cache=use_cache,
+    )
+
+
+async def _resolve_existing_research_receipt(
+    existing_run: dict[str, Any],
+    *,
+    user_id: str,
+) -> dict[str, Any]:
+    """Build a deduplicated research-task receipt from the existing run's own thread."""
+    existing_tid = str(existing_run["conversation_thread_id"])
+    existing_rid = (
+        str(existing_run["conversation_response_id"])
+        if existing_run.get("conversation_response_id") is not None
+        else None
+    )
     try:
-        idem_key = f"dalton:mcp:idem:{request_key}"
-        raw = await redis_client.get(idem_key)
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8", errors="replace")
-        if raw == lock_token:
-            await redis_client.delete(idem_key)
-    except Exception:
-        pass
+        thread = await conv_db.get_thread_by_id(existing_tid)
+    except Exception as exc:
+        logger.warning(
+            "Failed to load existing thread for deduplicated MCP receipt thread_id=%s: %s",
+            existing_tid,
+            type(exc).__name__,
+        )
+        raise McpToolError(
+            "service_unavailable",
+            "无法读取已有研究任务的线程信息，请稍后使用同一 idempotency_key 重试。",
+            retryable=True,
+            retry_after_s=5,
+        ) from exc
+
+    resolved_ws_id = ""
+    thread_meta: dict[str, Any] | None = None
+    if isinstance(thread, dict):
+        if thread.get("workspace_id"):
+            resolved_ws_id = str(thread["workspace_id"]).strip()
+        if isinstance(thread.get("metadata"), dict):
+            thread_meta = thread["metadata"]
+
+    if not resolved_ws_id:
+        raise McpToolError(
+            "service_unavailable",
+            "无法读取已有研究任务的工作区信息，请稍后使用同一 idempotency_key 重试。",
+            retryable=True,
+            retry_after_s=5,
+        )
+
+    meta_role: Any = None
+    if isinstance(thread_meta, dict):
+        meta_role = thread_meta.get("role")
+        if meta_role not in ("analyst", "chief_of_staff"):
+            origin = thread_meta.get("origin")
+            if isinstance(origin, dict):
+                meta_role = origin.get("role")
+    if meta_role in ("analyst", "chief_of_staff"):
+        resolved_role: Literal["analyst", "chief_of_staff"] = meta_role
+    else:
+        resolved_role = (
+            "chief_of_staff" if is_home_id(user_id, resolved_ws_id) else "analyst"
+        )
+
+    return {
+        "task_id": existing_tid,
+        "run_id": existing_rid,
+        "workspace_id": resolved_ws_id,
+        "role": resolved_role,
+        "status": "running",
+        "deduplicated": True,
+        "poll_after_s": 30,
+        "dalton_url": _thread_url(existing_tid),
+    }
 
 
 async def _idem_record_execution_id(
@@ -1359,12 +1430,13 @@ def register_agent_tools(server: MCPServer) -> None:
                 ws = await require_workspace_access(
                     ws_arg, principal.user_id, channel="web", need="write"
                 )
-                target_ws_id = str(ws["workspace_id"])
-                role: Literal["analyst", "chief_of_staff"] = "analyst"
+                route = turn_route(principal.user_id, ws)
+                target_ws_id = route.workspace_id
+                role: Literal["analyst", "chief_of_staff"] = route.role
             else:
                 home_ws = await ws_db.get_or_create_home_workspace(principal.user_id)
                 target_ws_id = str(home_ws["workspace_id"])
-                role = "chief_of_staff"
+                role = turn_route(principal.user_id, None).role
 
             idem_key = _compute_request_key(
                 user_id=principal.user_id,
@@ -1416,18 +1488,10 @@ def register_agent_tools(server: MCPServer) -> None:
                         existing_run is not None
                         and str(existing_run.get("user_id") or "") == principal.user_id
                     ):
-                        existing_tid = str(existing_run["conversation_thread_id"])
-                        existing_rid = str(existing_run["conversation_response_id"])
-                        payload = {
-                            "task_id": existing_tid,
-                            "run_id": existing_rid,
-                            "workspace_id": target_ws_id,
-                            "role": role,
-                            "status": "running",
-                            "deduplicated": True,
-                            "poll_after_s": 30,
-                            "dalton_url": _thread_url(existing_tid),
-                        }
+                        payload = await _resolve_existing_research_receipt(
+                            existing_run,
+                            user_id=principal.user_id,
+                        )
                         await _idem_complete(
                             idem_key, payload, ttl_seconds=_remaining_ttl()
                         )
@@ -1444,6 +1508,7 @@ def register_agent_tools(server: MCPServer) -> None:
                 origin_meta = stamp_origin(
                     principal, grant_id=grant_id, client_name=client_prefix
                 )
+                origin_meta["role"] = role
 
                 thread_id = str(uuid4())
                 dispatch_prompt = (
@@ -1484,18 +1549,11 @@ def register_agent_tools(server: MCPServer) -> None:
                         dup_run is not None
                         and str(dup_run.get("user_id") or "") == principal.user_id
                     ):
-                        dup_tid = str(dup_run["conversation_thread_id"])
-                        dup_rid = str(dup_run["conversation_response_id"])
-                        payload = {
-                            "task_id": dup_tid,
-                            "run_id": dup_rid,
-                            "workspace_id": target_ws_id,
-                            "role": role,
-                            "status": "running",
-                            "deduplicated": True,
-                            "poll_after_s": 30,
-                            "dalton_url": _thread_url(dup_tid),
-                        }
+                        dispatch_state = "before"
+                        payload = await _resolve_existing_research_receipt(
+                            dup_run,
+                            user_id=principal.user_id,
+                        )
                         await _idem_complete(
                             idem_key, payload, ttl_seconds=_remaining_ttl()
                         )
@@ -1525,10 +1583,27 @@ def register_agent_tools(server: MCPServer) -> None:
                     and str(actual_run.get("user_id") or "") == principal.user_id
                 ):
                     resolved_tid = str(actual_run["conversation_thread_id"])
-                    resolved_rid: str | None = str(
-                        actual_run["conversation_response_id"]
-                    )
                     was_dedup = resolved_tid != thread_id
+                    if was_dedup:
+                        dispatch_state = "before"
+                        result_payload = await _resolve_existing_research_receipt(
+                            actual_run,
+                            user_id=principal.user_id,
+                        )
+                    else:
+                        resolved_rid: str | None = str(
+                            actual_run["conversation_response_id"]
+                        )
+                        result_payload = {
+                            "task_id": resolved_tid,
+                            "run_id": resolved_rid,
+                            "workspace_id": target_ws_id,
+                            "role": role,
+                            "status": "running",
+                            "deduplicated": False,
+                            "poll_after_s": 30,
+                            "dalton_url": _thread_url(resolved_tid),
+                        }
                 else:
                     resolved_tid = str(resp_data.get("thread_id") or thread_id)
                     resolved_rid = (
@@ -1536,18 +1611,16 @@ def register_agent_tools(server: MCPServer) -> None:
                         if resp_data.get("run_id") is not None
                         else None
                     )
-                    was_dedup = False
-
-                result_payload = {
-                    "task_id": resolved_tid,
-                    "run_id": resolved_rid,
-                    "workspace_id": target_ws_id,
-                    "role": role,
-                    "status": "running",
-                    "deduplicated": was_dedup,
-                    "poll_after_s": 30,
-                    "dalton_url": _thread_url(resolved_tid),
-                }
+                    result_payload = {
+                        "task_id": resolved_tid,
+                        "run_id": resolved_rid,
+                        "workspace_id": target_ws_id,
+                        "role": role,
+                        "status": "running",
+                        "deduplicated": False,
+                        "poll_after_s": 30,
+                        "dalton_url": _thread_url(resolved_tid),
+                    }
                 await _idem_complete(
                     idem_key, result_payload, ttl_seconds=_remaining_ttl()
                 )

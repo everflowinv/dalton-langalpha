@@ -2774,3 +2774,49 @@ def test_claude_code_localhost_callback_matches_cimd_registration() -> None:
     for bad in ("https://localhost/callback", "http://evil.localhost/callback"):
         with pytest.raises(ValueError):
             mcp_oauth.validate_redirect_uri_syntax(bad)
+
+
+class TestLane266Hardening:
+    """Targeted regression tests for retained lane 266 Caddy log redaction."""
+
+    def test_item2_caddy_log_redaction_matches_percent_encoded_mcp_paths_and_queries(
+        self,
+    ) -> None:
+        """Both production and standalone Caddyfiles redact percent-encoded /mcp and OAuth paths."""
+        for rel in ("deploy/dalton/Caddyfile", "deploy/standalone/Caddyfile"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            uri_patterns = re.findall(
+                r"request>uri regexp `([^`]+)` `\$\{1\}\$\{2\}REDACTED`", text
+            )
+            ref_patterns = re.findall(
+                r"request>headers>Referer regexp `([^`]+)` `\$\{1\}\$\{2\}REDACTED`",
+                text,
+            )
+            assert uri_patterns and ref_patterns, rel
+            for idx, (u_pat, r_pat) in enumerate(zip(uri_patterns, ref_patterns, strict=True)):
+                uri_re = re.compile(u_pat)
+                ref_re = re.compile(r_pat)
+                for raw_uri, secret in (
+                    ("/%6Dcp?token=secretMcp1", "secretMcp1"),
+                    ("/%6d%63%70/?session=secretMcp2", "secretMcp2"),
+                    ("/./%6Dcp?foo=secretDot3", "secretDot3"),
+                    ("/%6fauth/%6dcp/%63onsent?%72eq_id=secretCon4", "secretCon4"),
+                    ("/api/v1/oauth/%6dcp/consent/secretPath5", "secretPath5"),
+                    ("/api/v1/oauth/mcp/%61uthorize?code_challenge=secretAuth6", "secretAuth6"),
+                ):
+                    red_u = uri_re.sub(
+                        lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED", raw_uri
+                    )
+                    assert secret not in red_u, f"{rel}[{idx}] uri leaked {secret} in {red_u}"
+                    red_r = ref_re.sub(
+                        lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED",
+                        f"https://dalton.example.com{raw_uri}",
+                    )
+                    assert secret not in red_r, f"{rel}[{idx}] referer leaked {secret} in {red_r}"
+
+                # Non-MCP path without sensitive params must not be over-redacted.
+                benign = "/api/v1/mcp-servers?limit=10"
+                assert (
+                    uri_re.sub(lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED", benign)
+                    == benign
+                )
