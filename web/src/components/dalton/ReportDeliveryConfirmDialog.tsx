@@ -10,7 +10,9 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import type { ReportDeliveryPrecheckResponse } from '@/lib/dalton/reportDeliveryConfirmation';
+import { useChannelTargetDirectory } from './ChannelTargetPicker';
 
 export interface ReportDeliveryConfirmDialogProps {
   open: boolean;
@@ -26,12 +28,14 @@ function TargetList({
   note,
   targets,
   labels,
+  resolveTargetLabel,
   emptyText,
 }: {
   label: string;
   note?: string | null;
   targets: string[] | null;
   labels: Record<string, string>;
+  resolveTargetLabel: (target: string) => string | null;
   emptyText: string;
 }) {
   return (
@@ -46,11 +50,18 @@ function TargetList({
       </div>
       {targets && targets.length > 0 ? (
         <ul className="list-disc pl-5 space-y-0.5" style={{ color: 'var(--color-text-primary)' }}>
-          {targets.map((t) => (
-            <li key={t} className="break-all">
-              {labels[t] || t}
-            </li>
-          ))}
+          {targets.map((target) => {
+            const displayName = labels[target]?.trim() || resolveTargetLabel(target) || target;
+            return (
+              <li
+                key={target}
+                className="break-all"
+                title={displayName !== target ? target : undefined}
+              >
+                {displayName}
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <div style={{ color: 'var(--color-text-tertiary)' }}>{emptyText}</div>
@@ -68,6 +79,11 @@ export default function ReportDeliveryConfirmDialog({
   onConfirm,
 }: ReportDeliveryConfirmDialogProps) {
   const { t } = useTranslation();
+  const { isAdmin } = useCallerIdentity({ enabled: open && !!precheck });
+  const { resolveTargetLabel } = useChannelTargetDirectory({
+    enabled: open && !!precheck,
+    includeGroups: isAdmin,
+  });
 
   if (!precheck) return null;
 
@@ -121,6 +137,7 @@ export default function ReportDeliveryConfirmDialog({
               label={t('automation:reportDeliveryConfirmReportTargets', '报告卡片目标')}
               targets={precheck.report_targets}
               labels={labels}
+              resolveTargetLabel={resolveTargetLabel}
               emptyText={t('automation:reportDeliveryTargetNone', '无')}
             />
             <TargetList
@@ -136,12 +153,14 @@ export default function ReportDeliveryConfirmDialog({
                   : precheck.text_targets
               }
               labels={labels}
+              resolveTargetLabel={resolveTargetLabel}
               emptyText={t('automation:reportDeliveryTextDisabled', '不发送纯文本')}
             />
             <TargetList
               label={t('automation:reportDeliveryConfirmFailureTargets', '失败告警目标')}
               targets={precheck.failure_targets}
               labels={labels}
+              resolveTargetLabel={resolveTargetLabel}
               emptyText={
                 precheck.failure_targets === null
                   ? t('automation:reportDeliveryFailureInherited', '跟随全局运维通知设置')
