@@ -23,6 +23,10 @@ import {
   updateCompanyAutomationNotify,
   type DaltonFeishuGroup,
 } from '@/pages/Settings/utils/daltonApi';
+import {
+  GENERAL_CARD_REPORT_PROFILE,
+  KNOWN_REPORT_PROFILE_IDS,
+} from '@/lib/dalton/reportProfileUtils';
 import type { Automation } from '@/types/automation';
 
 const NOTIFY_CHANNEL_CAPABILITIES = [
@@ -33,30 +37,6 @@ const NOTIFY_CHANNEL_CAPABILITIES = [
 ] as const;
 
 const EXCLUDED_AUTO_RE = /^dalton-(?:[a-z0-9.]+-(?:watch|delta)|director-daily|data-health)$/i;
-
-const KNOWN_REPORT_PROFILE_IDS = new Set<string>([
-  'market-digest-am',
-  'market-digest-pm',
-  'ai-finance-daily',
-  'us-weekly-movers',
-  'x-accounts-daily',
-  'humanoid-robot-weekly',
-  'weekly-trend-impact-scan',
-  'ct-semi-sentiment',
-  'china-consumer-weekly',
-  'global-consumer-weekly',
-  'daily-filing-alert',
-  'tob-industry-weekly',
-  'vip-news-alert',
-  'mark-weekly-newenergy',
-  'tmeet-weekly-minutes',
-  'ai-app-weekly',
-  'richard-earnings',
-  'richard-coverage-weekly',
-  'wiki-auto-ingest',
-  'podcast-weekly',
-  'market-alert-ta-screen',
-]);
 
 const NOTIFY_SETTINGS_PATH = '/settings?tab=integrations#dalton-notify-targets';
 const CHANNEL_BIND_PATH = '/settings?tab=integrations#dalton-channel-bindings';
@@ -451,11 +431,14 @@ export function AutomationNotifySection({
   };
 
   const validProfileId = extractValidReportProfileId(automation);
-  const contentDescription = validProfileId
-    ? t('automation:notifyContentReportProfile', {
-        name: formatReportProfileLabel(validProfileId, t),
-      })
-    : t('automation:notifyContentSummaryCard');
+  const contentDescription =
+    validProfileId === GENERAL_CARD_REPORT_PROFILE
+      ? t('automation:notifyContentGeneralCardReport', '推送内容：按任务指令生成的通用飞书卡片')
+      : validProfileId
+        ? t('automation:notifyContentReportProfile', {
+            name: formatReportProfileLabel(validProfileId, t),
+          })
+        : t('automation:notifyContentSummaryCard');
 
   // 1. Excluded background patrol tasks (dalton-*-watch, dalton-*-delta, dalton-director-daily, dalton-data-health)
   if (isExcluded) {

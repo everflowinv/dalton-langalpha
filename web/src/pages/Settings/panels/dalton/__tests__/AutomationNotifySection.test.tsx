@@ -226,6 +226,7 @@ describe('AutomationNotifySection', () => {
   });
 
   it('renders report_profile fixed-format description and price_move quiet note', () => {
+    expect(formatReportProfileLabel('general-card-report')).toBe('通用卡片报告');
     expect(formatReportProfileLabel('ai-finance-daily')).toBe('AI + 金融日报');
     expect(formatReportProfileLabel('tsla-tracker')).toBe('TSLA 多空跟踪报告');
 
@@ -486,6 +487,7 @@ describe('AutomationNotifySection', () => {
 
   it('localizes report profile names in en-US', async () => {
     await i18n.changeLanguage('en-US');
+    expect(formatReportProfileLabel('general-card-report')).toBe('General Card Report');
     expect(formatReportProfileLabel('ai-finance-daily')).toBe('AI + Finance Daily');
     expect(formatReportProfileLabel('tsla-tracker')).toBe('TSLA Bull/Bear Tracker Report');
 

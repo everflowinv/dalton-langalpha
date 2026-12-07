@@ -5919,3 +5919,251 @@ def test_collect_only_instruction_without_automation_report_skips_missing_profil
         rd_svc.build_missing_report_profile_warning(publish_inst, {})
         == rd_svc.MISSING_REPORT_PROFILE_WARNING
     )
+
+
+@pytest.mark.asyncio
+async def test_general_card_report_profile_inference_skill_bypass_group_confirm_and_failure_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """general-card-report works without a report skill, never auto-infers, and keeps all guardrails."""
+    plain_inst = "每日 09:00 / 18:00 增量整理机构会议入库，有新增时构造飞书卡片调用 automation_report 推送，0 新增静默。"
+    general_id = reports_db.GENERAL_CARD_REPORT_PROFILE
+    assert general_id == "general-card-report"
+    assert general_id in reports_db.REPORT_PROFILES
+
+    # 1. Auto-inference never infers general-card-report; dedicated skills still infer normally.
+    inferred_plain, candidates_plain = rd_svc.infer_report_profile(plain_inst, name="机构会议增量")
+    assert inferred_plain is None
+    assert general_id in candidates_plain
+    with pytest.raises(rd_svc.ReportDeliveryError) as req_exc:
+        rd_svc.resolve_report_profile_id(plain_inst, name="机构会议增量")
+    assert req_exc.value.code == "profile_required"
+
+    inferred_dedicated, _ = rd_svc.infer_report_profile(_DAILY_FILING_INST)
+    assert inferred_dedicated == "daily-filing-alert"
+
+    # 2. Dedicated profile skill match validation still rejects mismatches.
+    with pytest.raises(rd_svc.ReportDeliveryError) as mismatch_exc:
+        rd_svc.resolve_report_profile_id(
+            _DAILY_FILING_INST,
+            requested_profile="ai-finance-daily",
+        )
+    assert mismatch_exc.value.code == "profile_skill_mismatch"
+
+    # Explicit general-card-report skips skill matching even if instruction mentions a report skill.
+    assert (
+        rd_svc.resolve_report_profile_id(_DAILY_FILING_INST, requested_profile=general_id)
+        == general_id
+    )
+    assert (
+        rd_svc.resolve_report_profile_id(plain_inst, requested_profile=general_id)
+        == general_id
+    )
+
+    # 3. Saving general-card-report on a skill-less task with a group target still requires HITL confirm,
+    #    and preserves explicit failure_targets routing.
+    plain_row = _make_automation_row(name="AlphaEngine 机构会议增量", instruction=plain_inst)
+    _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal", auto_row=plain_row)
+    tool = create_report_delivery_tools()[0]
+
+    # Tool docstring documents general-card-report, report_targets, and failure_text routing
+    desc = tool.description or ""
+    assert "general-card-report" in desc
+    assert "通用卡片报告" in desc
+    assert "failure_text" in desc
+    assert "report_targets" in desc
+    assert "出错照常失败走失败分流" not in desc
+
+    # Declining HITL confirmation blocks group target write under general-card-report
+    decline_hitl = create_autospec(
+        _REAL_HITL_CONFIRM,
+        return_value=(False, {"decisions": [{"type": "reject"}]}),
+    )
+    monkeypatch.setattr(rd_tools, "hitl_confirm", decline_hitl)
+    res_declined = await _call_tool(
+        tool,
+        {
+            "action": "set",
+            "automation_id": _AUTO_UUID,
+            "profile": general_id,
+            "report_targets": [_FEISHU_CHAT_AUTH],
+            "failure_targets": [_CALLER_DISCORD_DM],
+        },
+        config=_cfg(_OWNER),
+    )
+    assert res_declined["ok"] is False
+    assert res_declined["error"] == "user_declined"
+    decline_hitl.assert_called_once()
+
+    # Approving HITL confirmation saves general-card-report + group target + failure_targets
+    hitl_calls = _patch_hitl_approve(monkeypatch)
+    res_ok = await _call_tool(
+        tool,
+        {
+            "action": "set",
+            "automation_id": _AUTO_UUID,
+            "profile": general_id,
+            "report_targets": [_FEISHU_CHAT_AUTH],
+            "failure_targets": [_CALLER_DISCORD_DM],
+        },
+        config=_cfg(_OWNER),
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["report_profile"]["profile"] == general_id
+    assert res_ok["report_profile"]["report_targets"] == [_FEISHU_CHAT_AUTH]
+    assert res_ok["report_profile"]["failure_targets"] == [_CALLER_DISCORD_DM]
+    assert len(hitl_calls) == 1
+    assert hitl_calls[0][1]["profile"] == general_id
+
+    # 4. REST precheck_report_profile_change also enforces skill mismatch on dedicated profiles
+    #    while accepting general-card-report and still flagging group confirmation.
+    skill_row = _make_automation_row(name="Daily Filing", instruction=_DAILY_FILING_INST)
+    with pytest.raises(rd_svc.ReportDeliveryError) as precheck_mismatch:
+        await rd_svc.precheck_report_profile_change(
+            _OWNER,
+            skill_row,
+            {"profile": "ai-finance-daily", "report_targets": [_CALLER_FEISHU_DM]},
+            via_rest=True,
+            action="update",
+        )
+    assert precheck_mismatch.value.code == "profile_skill_mismatch"
+
+    # Internal non-admin via REST is still blocked from setting group targets;
+    # admin via REST gets needs_confirmation=True (confirm dialog still required).
+    with pytest.raises(rd_svc.ReportDeliveryError) as rest_group_exc:
+        await rd_svc.precheck_report_profile_change(
+            _OWNER,
+            plain_row,
+            {
+                "profile": general_id,
+                "report_targets": [_FEISHU_CHAT_AUTH],
+                "failure_targets": [_CALLER_DISCORD_DM],
+            },
+            via_rest=True,
+            action="update",
+        )
+    assert rest_group_exc.value.code == "rest_group_target_forbidden"
+
+    rd_svc.get_user_tier.return_value = "admin"
+    precheck_general_group = await rd_svc.precheck_report_profile_change(
+        _OWNER,
+        plain_row,
+        {
+            "profile": general_id,
+            "report_targets": [_FEISHU_CHAT_AUTH],
+            "failure_targets": [_CALLER_DISCORD_DM],
+        },
+        via_rest=True,
+        action="update",
+    )
+    assert precheck_general_group.profile == general_id
+    assert precheck_general_group.needs_confirmation is True
+    assert precheck_general_group.group_targets == [_FEISHU_CHAT_AUTH]
+    assert precheck_general_group.failure_targets == [_CALLER_DISCORD_DM]
+
+    # 5. general-card-report refuses text-only targets (requires non-empty report_targets)
+    #    on both tool and REST precheck/model validation with a Chinese hint.
+    res_text_only = await _call_tool(
+        tool,
+        {
+            "action": "set",
+            "automation_id": _AUTO_UUID,
+            "profile": general_id,
+            "report_targets": [],
+            "text_targets": [_CALLER_FEISHU_DM],
+        },
+        config=_cfg(_OWNER),
+    )
+    assert res_text_only["ok"] is False
+    assert res_text_only["error"] == "report_targets_required"
+    assert "报告卡片目标" in res_text_only["message"]
+
+    with pytest.raises(rd_svc.ReportDeliveryError) as precheck_text_only:
+        await rd_svc.precheck_report_profile_change(
+            _OWNER,
+            plain_row,
+            {
+                "profile": general_id,
+                "report_targets": [],
+                "text_targets": [_CALLER_FEISHU_DM],
+            },
+            via_rest=True,
+            action="update",
+        )
+    assert precheck_text_only.value.code == "report_targets_required"
+    assert "报告卡片目标" in precheck_text_only.value.message
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="报告卡片目标"):
+        AutomationCreate(
+            name="Text Only General Card",
+            trigger_type="cron",
+            cron_expression="0 9 * * *",
+            instruction=plain_inst,
+            workspace_id=UUID(_WS_UUID),
+            metadata={
+                "report_profile": {
+                    "profile": general_id,
+                    "report_targets": [],
+                    "text_targets": [_CALLER_FEISHU_DM],
+                }
+            },
+        )
+
+    # 6. FUND_AUTOMATIONS capability off blocks general-card-report on resolve, REST precheck, and AutomationCreate
+    monkeypatch.setattr(
+        reports_db,
+        "has_capability",
+        create_autospec(reports_db.has_capability, return_value=False),
+    )
+    with pytest.raises(rd_svc.ReportDeliveryError) as cap_resolve_exc:
+        rd_svc.resolve_report_profile_id(plain_inst, requested_profile=general_id)
+    assert cap_resolve_exc.value.code == "capability_disabled"
+
+    with pytest.raises(rd_svc.ReportDeliveryError) as cap_precheck_exc:
+        await rd_svc.precheck_report_profile_change(
+            _OWNER,
+            plain_row,
+            {"profile": general_id, "report_targets": [_CALLER_FEISHU_DM]},
+            via_rest=True,
+            action="update",
+        )
+    assert cap_precheck_exc.value.code == "capability_disabled"
+
+    with pytest.raises(ValidationError, match="未启用通用卡片报告能力"):
+        AutomationCreate(
+            name="Capability Off General Card",
+            trigger_type="cron",
+            cron_expression="0 9 * * *",
+            instruction=plain_inst,
+            workspace_id=UUID(_WS_UUID),
+            metadata={
+                "report_profile": {
+                    "profile": general_id,
+                    "report_targets": [_CALLER_FEISHU_DM],
+                }
+            },
+        )
+
+    # 7. Concise general card format reference doc exists in dalton-conventions
+    guide_path = (
+        Path(__file__).resolve().parents[3]
+        / "plugins"
+        / "dalton"
+        / "skills"
+        / "dalton-conventions"
+        / "references"
+        / "general-card-report.md"
+    )
+    guide_text = guide_path.read_text(encoding="utf-8")
+    assert "general-card-report" in guide_text
+    assert '"schema": "2.0"' in guide_text
+    assert "30,720" in guide_text
+    assert "262,144" in guide_text
+    assert "failure_text" in guide_text
+    assert "report_targets" in guide_text
+    assert "collapsible_panel" not in guide_text
+    assert "按常规方式失败退出" not in guide_text
+

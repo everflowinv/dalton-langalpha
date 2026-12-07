@@ -1,5 +1,34 @@
 import type { ReportProfileConfig } from '@/types/automation';
 
+export const GENERAL_CARD_REPORT_PROFILE = 'general-card-report';
+
+export const STATIC_REPORT_PROFILE_IDS = [
+  GENERAL_CARD_REPORT_PROFILE,
+  'market-digest-am',
+  'market-digest-pm',
+  'ai-finance-daily',
+  'us-weekly-movers',
+  'x-accounts-daily',
+  'humanoid-robot-weekly',
+  'weekly-trend-impact-scan',
+  'ct-semi-sentiment',
+  'china-consumer-weekly',
+  'global-consumer-weekly',
+  'daily-filing-alert',
+  'tob-industry-weekly',
+  'vip-news-alert',
+  'mark-weekly-newenergy',
+  'tmeet-weekly-minutes',
+  'ai-app-weekly',
+  'richard-earnings',
+  'richard-coverage-weekly',
+  'wiki-auto-ingest',
+  'podcast-weekly',
+  'market-alert-ta-screen',
+] as const;
+
+export const KNOWN_REPORT_PROFILE_IDS = new Set<string>(STATIC_REPORT_PROFILE_IDS);
+
 export function extractReportProfile(metadata: Record<string, unknown> | null | undefined): ReportProfileConfig | null {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
   const raw = metadata.report_profile;
