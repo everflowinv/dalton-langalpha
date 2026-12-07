@@ -2961,3 +2961,33 @@ async def test_muse_task_alias_real_background_subagent_middleware_graph():
         item.get("type") == "function_call" and item.get("name") == "DaltonTask"
         for item in main_reqs[1]["input"]
     )
+
+
+def test_gemini_25_pro_oauth_notional_ref_resolves_without_missing_pricing_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Historical gemini-2.5-pro-oauth notional_ref points to a priced Gemini Pro-tier model."""
+    import logging
+
+    from src.dalton.llm.notional_pricing import build_notional_price_index
+    from src.llms import pricing_utils
+
+    meta = load_dalton_meta()
+    ref = meta["gemini-2.5-pro-oauth"]["notional_ref"]
+    assert ref == "gemini-4-neon"
+
+    monkeypatch.setattr(pricing_utils, "_WARNED_MISSING_PRICING", set())
+    with caplog.at_level(logging.WARNING, logger="src.llms.pricing_utils"):
+        ref_provider, ref_pricing_id = pricing_utils.resolve_pricing_identity(ref)
+        ref_card = pricing_utils.find_model_pricing(ref_pricing_id, provider=ref_provider)
+        idx = build_notional_price_index()
+
+    assert ref_card is not None
+    assert idx.get("gemini-2.5-pro-oauth") == {
+        "input": 3.0,
+        "output": 15.0,
+        "cached_input": 0.15,
+    }
+    assert "gemini-3.1-pro-preview" not in caplog.text
+    assert ref not in caplog.text

@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+# DALTON-HOOK(plugin-meta-tolerant): validate ServerMeta auth/tools invariant after ignoring unknown keys
+from pydantic import BaseModel, Field, model_validator
 
 from ptc_agent.config.core import MCPServerConfig, ServerAuth, VaultBlueprint
 from ptc_agent.config.file_utils import substitute_env_vars
@@ -68,7 +69,17 @@ class ServerMeta(BaseModel):
     auth: ServerAuth | None = None
     tools: list[str] | None = None
 
-    model_config = {"extra": "forbid"}
+    # DALTON-HOOK(plugin-meta-tolerant): ignore unknown keys in extensions["ai.langalpha"] server metadata so rolling deploys tolerate newer plugin.json fields, while still requiring a valid tools allowlist whenever auth is declared
+    model_config = {"extra": "ignore"}
+
+    @model_validator(mode="after")
+    def _auth_requires_tools_allowlist(self) -> ServerMeta:
+        if self.auth is not None:
+            if not self.tools or any(not t.strip() for t in self.tools):
+                raise ValueError(
+                    "server declaring auth must specify a non-empty tools allowlist"
+                )
+        return self
 
 
 def _read_json(path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -219,11 +230,29 @@ def _server_metas(block: dict[str, Any], bundle: str) -> dict[str, ServerMeta | 
     plain built-in exposing every tool its vendor lists, on a credential it
     was never meant to have.
     """
+    # DALTON-HOOK(plugin-meta-tolerant): ignore unknown keys in extensions["ai.langalpha"] with debug logs instead of rejecting bundled servers
+    unknown_ns_keys = sorted(set(block) - {"servers", "skills", "icon", "secrets"})
+    if unknown_ns_keys:
+        logger.debug(
+            "bundled plugin %s: extensions.%s ignoring unknown keys: %s",
+            bundle,
+            NAMESPACE,
+            ", ".join(unknown_ns_keys),
+        )
     declared = block.get("servers")
     if not isinstance(declared, dict):
         return {}
     metas: dict[str, ServerMeta | None] = {}
     for key, payload in declared.items():
+        if isinstance(payload, dict):
+            unknown_keys = sorted(set(payload) - set(ServerMeta.model_fields))
+            if unknown_keys:
+                logger.debug(
+                    "bundled plugin %s: server %r ignoring unknown meta keys: %s",
+                    bundle,
+                    key,
+                    ", ".join(unknown_keys),
+                )
         try:
             metas[key] = ServerMeta(**payload)
         except (TypeError, ValueError) as e:

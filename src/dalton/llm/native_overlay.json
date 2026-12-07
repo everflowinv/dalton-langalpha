@@ -1192,9 +1192,9 @@
     "gemini-2.5-pro-oauth": {
       "family": "google-gemini",
       "billing": "subscription",
-      "notional_ref": "gemini-3.1-pro-preview",
+      "notional_ref": "gemini-4-neon",
       "tool_calling": true,
-      "comment": "Hidden 2026-11-19: the Antigravity subscription no longer lists this model (agy models); kept for old thread references."
+      "comment": "Hidden 2026-11-19: the Antigravity subscription no longer lists this model (agy models); kept for old thread references. Notional pricing references gemini-4-neon (Pro-tier equivalent)."
     },
     "claude-opus-5-5-low-oauth": {
       "family": "anthropic-claude",

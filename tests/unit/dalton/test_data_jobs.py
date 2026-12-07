@@ -333,8 +333,8 @@ def test_manifest_matches_baseline_and_approved_changes() -> None:
         "FEISHU_APP_SECRET",
     ]
     assert list(by_code["T25"].secret_names) == []
-    assert list(by_code["T52"].secret_names) == ["FEISHU_APP_ID", "FEISHU_APP_SECRET"]
-    assert list(by_code["T54"].secret_names) == ["FEISHU_APP_ID", "FEISHU_APP_SECRET"]
+    assert list(by_code["T52"].secret_names) == []
+    assert list(by_code["T54"].secret_names) == []
 
 
 def test_manifest_excludes_cos_upload_and_cos_secrets() -> None:
