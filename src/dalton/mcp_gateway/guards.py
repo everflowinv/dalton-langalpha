@@ -329,6 +329,9 @@ async def _consume_task_daily_quota(
         )
 
 
+_DETACHED_RELEASES: set[asyncio.Future[Any]] = set()
+
+
 async def _release_with_deadline(
     coro: Awaitable[Any],
     *,
@@ -348,19 +351,11 @@ async def _release_with_deadline(
             return
         await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
     except asyncio.CancelledError:
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and not task.done():
-            try:
-                await asyncio.wait_for(task, timeout=remaining)
-            except BaseException:
-                if not task.done():
-                    task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-        elif not task.done():
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
+        # The caller is being cancelled: let the shielded release finish on its own
+        # (it is a short compare-and-delete) instead of awaiting inside a cancelled task.
+        if not task.done():
+            _DETACHED_RELEASES.add(task)
+            task.add_done_callback(_DETACHED_RELEASES.discard)
         raise
     except BaseException:
         if not task.done():

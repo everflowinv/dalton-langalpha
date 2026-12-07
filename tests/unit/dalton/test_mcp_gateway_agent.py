@@ -3399,18 +3399,19 @@ class TestLane266AgentHardening:
         cache_double.release_lock.assert_awaited_once()
         assert cache_double.release_lock.await_args.args[0] == "dalton:mcp:task_lock:ext-user-1"
 
-        # Verify _release_with_deadline uses ONE absolute deadline (cancellation does not reset timer).
-        async def _slow_cleanup() -> None:
-            await asyncio.sleep(5.0)
+        # A cancelled caller returns at once; the shielded release keeps running and still finishes.
+        released = asyncio.Event()
 
-        t0 = asyncio.get_running_loop().time()
-        runner = asyncio.create_task(guards._release_with_deadline(_slow_cleanup(), timeout_s=0.10))
-        await asyncio.sleep(0.06)
+        async def _short_cleanup() -> None:
+            await asyncio.sleep(0.05)
+            released.set()
+
+        runner = asyncio.create_task(guards._release_with_deadline(_short_cleanup(), timeout_s=2.0))
+        await asyncio.sleep(0.01)
         runner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await runner
-        cancelled_elapsed = asyncio.get_running_loop().time() - t0
-        assert 0.09 <= cancelled_elapsed < 0.16
+        await asyncio.wait_for(released.wait(), timeout=1.0)
 
         # Without release_lock or eval, _release_redis_lock skips cleanup instead of non-atomic GET+DELETE.
         class _GetDelOnlyRedis:
