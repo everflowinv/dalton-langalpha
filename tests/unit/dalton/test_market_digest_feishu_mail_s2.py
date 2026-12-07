@@ -9526,7 +9526,7 @@ def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_fai
     cursors_after_wf, _ = fmi.load_latest_shadow_scan_state(tmp_path, ingest_backend="shadow_compare_user_only")
     assert cursors_after_wf == {}
 
-    # --- 1c. Successful report write persists `shadow_scan_state` and next shift restores cursor from it! ---
+    # --- 1c. Successful report write persists shadow report without saving pagination cursors ---
     proxy_ok_1.execution_id = "exec-shift-1-ok"
     sum_ok1 = cli._finalize_shadow_compare_after_gmail(
         fmi=fmi,
@@ -9554,8 +9554,7 @@ def test_r4_shadow_in_memory_pagination_resumes_only_from_written_report_and_fai
     cursors_after_ok, committed_after_ok = fmi.load_latest_shadow_scan_state(
         tmp_path, ingest_backend="shadow_compare_user_only"
     )
-    assert ("user", "INBOX") in cursors_after_ok
-    assert cursors_after_ok[("user", "INBOX")]["watermark_internal_date_ms"] >= t1_ms
+    assert cursors_after_ok == {}
     assert "fm-1" in committed_after_ok.get("user", set())
 
     # --- 2. Per-message RetryableMessageError (`failed_reads > 0`) marks shift FAILED while preserving data (Codex line 14) ---

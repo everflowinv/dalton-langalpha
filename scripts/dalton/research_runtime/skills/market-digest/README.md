@@ -50,6 +50,13 @@ See `config.example.json` for all available options:
 
 This is an [OpenClaw](https://github.com/openclaw/openclaw) skill. See `SKILL.md` for agent integration details.
 
+## Feishu Shadow Compare Known Boundaries
+
+- 双邮箱共用同一扫描时限；个人邮箱为未匹配正式邮件翻满预算触发超时时，本班按失败处理并交由人工复核。
+- 上一班开始后、该班 Gmail 列表请求前到达的域内邮件，在本班对账中可能被记为飞书独有（误红），按人工复核处理。
+- 跨邮箱同正文哈希的临时配对场景下，下限前的旧邮件可能被归为飞书独有（误红），按人工复核处理。
+- 冷启动在首段写回游标前被终止时，下一班按当时时间重新计算起始水位并继续对账。
+
 ## License
 
 MIT

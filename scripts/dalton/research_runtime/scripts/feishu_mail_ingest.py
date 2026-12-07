@@ -68,6 +68,17 @@ class RetryableMessageError(RuntimeError):
 class ShadowScanTimeoutError(TimeoutError):
     """Raised when a shadow compare scan exceeds its overall deadline."""
 
+    def __init__(
+        self,
+        message: str = "shadow_scan_timeout",
+        *,
+        progress: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.progress: dict[str, Any] | None = (
+            dict(progress) if isinstance(progress, Mapping) else None
+        )
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -1824,6 +1835,9 @@ def scan_mailbox_folder(
     mailbox_key: str,
     folder_id: str,
     initial_watermark_ms: int,
+    initial_floor_ms: int | None = None,
+    should_continue_past_floor: Callable[[], bool] | None = None,
+    stateless_cursors: bool = False,
     max_top_pages: int = DEFAULT_MAX_TOP_PAGES,
     max_backfill_pages: int = DEFAULT_MAX_BACKFILL_PAGES,
     on_message_id: Callable[[str], int | None],
@@ -1836,40 +1850,14 @@ def scan_mailbox_folder(
     ``internal_date_ms`` (or ``None`` if fetch failed/retryable).
     When ``deadline_monotonic`` is set, every list page, expired page-token retry, and message
     callback counts against the overall deadline and raises ``ShadowScanTimeoutError`` on expiry.
+    When ``stateless_cursors`` is ``True`` (shadow paths), scans always cold-start from
+    ``initial_floor_ms`` (or ``initial_watermark_ms - OVERLAP_48H_MS``) without reading or
+    writing top/backfill cursors in ``ledger``.
+    When ``should_continue_past_floor`` is provided and returns ``True`` after ``floor_ms`` is
+    crossed, scanning continues past ``floor_ms`` (within existing page & deadline budgets) until
+    it returns ``False`` or pages run out.
     """
-    def _check_deadline() -> None:
-        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
-            raise ShadowScanTimeoutError("shadow_scan_timeout")
-
     expired_token_limit = max(1, int(max_expired_token_retries))
-    _check_deadline()
-    cursor = ledger.get_cursor(mailbox_key, folder_id)
-    if cursor is None:
-        cursor = ledger.upsert_cursor(
-            mailbox_key,
-            folder_id,
-            watermark_internal_date_ms=initial_watermark_ms,
-        )
-
-    watermark_ms = int(cursor["watermark_internal_date_ms"])
-    top_resume_tok: str | None = cursor.get("top_resume_page_token") or None
-    top_floor_ms: int | None = (
-        int(cursor["top_target_floor_ms"])
-        if cursor.get("top_target_floor_ms") is not None
-        else None
-    )
-    backfill_tok: str | None = cursor.get("backfill_page_token") or None
-    backfill_floor_ms: int | None = (
-        int(cursor["backfill_target_floor_ms"])
-        if cursor.get("backfill_target_floor_ms") is not None
-        else None
-    )
-    candidate_wm_ms: int | None = (
-        int(cursor["candidate_new_watermark_ms"])
-        if cursor.get("candidate_new_watermark_ms") is not None
-        else None
-    )
-
     top_pages_used = 0
     backfill_pages_used = 0
     listed_count = 0
@@ -1878,24 +1866,92 @@ def scan_mailbox_folder(
     seen_ids: set[str] = set()
     seen_ts: dict[str, int] = {}
 
+    def _timeout_progress() -> dict[str, Any]:
+        return {
+            "mailbox_key": mailbox_key,
+            "folder_id": folder_id,
+            "top_pages": top_pages_used,
+            "backfill_pages": backfill_pages_used,
+            "pages": top_pages_used + backfill_pages_used,
+            "listed": listed_count,
+            "more_unfetched": True,
+        }
+
+    def _check_deadline() -> None:
+        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            raise ShadowScanTimeoutError("shadow_scan_timeout", progress=_timeout_progress())
+
+    def _list_page(tok: str | None) -> dict[str, Any]:
+        try:
+            return proxy.list_messages(
+                mailbox_key,
+                folder_id=folder_id,
+                page_size=20,
+                page_token=tok,
+            )
+        except ShadowScanTimeoutError as exc:
+            if exc.progress is None:
+                exc.progress = _timeout_progress()
+            raise
+
+    def _handle_mid(mid: str) -> int | None:
+        try:
+            return on_message_id(mid)
+        except ShadowScanTimeoutError as exc:
+            if exc.progress is None:
+                exc.progress = _timeout_progress()
+            raise
+
+    _check_deadline()
+    cursor = None if stateless_cursors else ledger.get_cursor(mailbox_key, folder_id)
+    has_restored_cursor = cursor is not None
+    if cursor is None:
+        watermark_ms = int(initial_watermark_ms)
+        top_resume_tok: str | None = None
+        top_floor_ms: int | None = None
+        backfill_tok: str | None = None
+        backfill_floor_ms: int | None = None
+        candidate_wm_ms: int | None = None
+    else:
+        watermark_ms = int(cursor["watermark_internal_date_ms"])
+        top_resume_tok = cursor.get("top_resume_page_token") or None
+        top_floor_ms = (
+            int(cursor["top_target_floor_ms"])
+            if cursor.get("top_target_floor_ms") is not None
+            else None
+        )
+        backfill_tok = cursor.get("backfill_page_token") or None
+        backfill_floor_ms = (
+            int(cursor["backfill_target_floor_ms"])
+            if cursor.get("backfill_target_floor_ms") is not None
+            else None
+        )
+        candidate_wm_ms = (
+            int(cursor["candidate_new_watermark_ms"])
+            if cursor.get("candidate_new_watermark_ms") is not None
+            else None
+        )
+
+    case_a_reached_floor = False
+    top_incomplete = False
+
     # ---- Segment 1: Top New Mail Scan (independent budget = max_top_pages) ----
     if backfill_tok is None and top_resume_tok is None and top_floor_ms is None:
-        # Case A: Clean steady-state scan from page 1 down to (watermark_ms - 48h)
-        floor_ms = watermark_ms - OVERLAP_48H_MS
+        # Case A: Clean steady-state scan from page 1 down to floor_ms
+        if not has_restored_cursor and initial_floor_ms is not None:
+            floor_ms = int(initial_floor_ms)
+        else:
+            floor_ms = watermark_ms - OVERLAP_48H_MS
         page_tok: str | None = None
         reached_floor = False
+        scan_done = False
         last_next_tok: str | None = None
         last_has_more = False
         expired_retries = 0
 
         while top_pages_used < max_top_pages:
             _check_deadline()
-            page = proxy.list_messages(
-                mailbox_key,
-                folder_id=folder_id,
-                page_size=20,
-                page_token=page_tok,
-            )
+            page = _list_page(page_tok)
             _check_deadline()
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
@@ -1915,7 +1971,7 @@ def scan_mailbox_folder(
                     continue
                 seen_ids.add(mid)
                 listed_count += 1
-                msg_ts = on_message_id(mid)
+                msg_ts = _handle_mid(mid)
                 _check_deadline()
                 if msg_ts is not None:
                     if candidate_wm_ms is None or msg_ts > candidate_wm_ms:
@@ -1924,46 +1980,55 @@ def scan_mailbox_folder(
                         reached_floor = True
 
             if page_incomplete:
+                top_incomplete = True
                 more_unfetched = True
                 break
-            if reached_floor or not has_more:
-                reached_floor = True
+            need_more_for_match = (
+                reached_floor
+                and should_continue_past_floor is not None
+                and bool(should_continue_past_floor())
+            )
+            if (reached_floor and not need_more_for_match) or not has_more:
+                scan_done = True
                 break
             page_tok = next_tok
 
-        if reached_floor:
+        case_a_reached_floor = reached_floor
+        if scan_done:
             if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
                 watermark_ms = candidate_wm_ms
             candidate_wm_ms = None
             top_resume_tok = None
             top_floor_ms = None
-            ledger.upsert_cursor(
-                mailbox_key,
-                folder_id,
-                watermark_internal_date_ms=watermark_ms,
-                top_resume_page_token=None,
-                top_target_floor_ms=None,
-                backfill_page_token=None,
-                backfill_target_floor_ms=None,
-                candidate_new_watermark_ms=None,
-            )
+            if not stateless_cursors:
+                ledger.upsert_cursor(
+                    mailbox_key,
+                    folder_id,
+                    watermark_internal_date_ms=watermark_ms,
+                    top_resume_page_token=None,
+                    top_target_floor_ms=None,
+                    backfill_page_token=None,
+                    backfill_target_floor_ms=None,
+                    candidate_new_watermark_ms=None,
+                )
         else:
-            # Exhausted max_top_pages before reaching 48h overlap floor -> initialize deep backfill!
+            # Exhausted max_top_pages before completing scan -> initialize deep backfill!
             backfill_tok = last_next_tok if last_has_more else None
             backfill_floor_ms = floor_ms if backfill_tok else None
             top_resume_tok = None
             top_floor_ms = None
             more_unfetched = more_unfetched or bool(backfill_tok)
-            ledger.upsert_cursor(
-                mailbox_key,
-                folder_id,
-                watermark_internal_date_ms=watermark_ms,
-                top_resume_page_token=None,
-                top_target_floor_ms=None,
-                backfill_page_token=backfill_tok,
-                backfill_target_floor_ms=backfill_floor_ms,
-                candidate_new_watermark_ms=candidate_wm_ms,
-            )
+            if not stateless_cursors:
+                ledger.upsert_cursor(
+                    mailbox_key,
+                    folder_id,
+                    watermark_internal_date_ms=watermark_ms,
+                    top_resume_page_token=None,
+                    top_target_floor_ms=None,
+                    backfill_page_token=backfill_tok,
+                    backfill_target_floor_ms=backfill_floor_ms,
+                    candidate_new_watermark_ms=candidate_wm_ms,
+                )
     else:
         # Case B: Active deep backfill cursor OR unfinished top-resume debt exists.
         # Persist & preserve a FIXED junction lower bound (`top_target_floor_ms`) for the
@@ -1983,12 +2048,7 @@ def scan_mailbox_folder(
 
         while top_pages_used < max_top_pages:
             _check_deadline()
-            page = proxy.list_messages(
-                mailbox_key,
-                folder_id=folder_id,
-                page_size=20,
-                page_token=page_tok,
-            )
+            page = _list_page(page_tok)
             _check_deadline()
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
@@ -2013,7 +2073,7 @@ def scan_mailbox_folder(
                     continue
                 seen_ids.add(mid)
                 listed_count += 1
-                msg_ts = on_message_id(mid)
+                msg_ts = _handle_mid(mid)
                 _check_deadline()
                 if msg_ts is not None:
                     seen_ts[mid] = msg_ts
@@ -2025,6 +2085,7 @@ def scan_mailbox_folder(
                         top_reached_junction = True
 
             if page_incomplete:
+                top_incomplete = True
                 more_unfetched = True
                 break
             if top_reached_junction or not has_more:
@@ -2058,12 +2119,7 @@ def scan_mailbox_folder(
                     fresh_expired_retries = 0
                     while top_pages_used < max_top_pages:
                         _check_deadline()
-                        fpage = proxy.list_messages(
-                            mailbox_key,
-                            folder_id=folder_id,
-                            page_size=20,
-                            page_token=fresh_tok,
-                        )
+                        fpage = _list_page(fresh_tok)
                         _check_deadline()
                         if isinstance(fpage, Mapping) and fpage.get("_expired_page_token"):
                             fresh_expired_retries += 1
@@ -2088,7 +2144,7 @@ def scan_mailbox_folder(
                                 continue
                             seen_ids.add(mid)
                             listed_count += 1
-                            msg_ts = on_message_id(mid)
+                            msg_ts = _handle_mid(mid)
                             _check_deadline()
                             if msg_ts is not None:
                                 seen_ts[mid] = msg_ts
@@ -2097,6 +2153,7 @@ def scan_mailbox_folder(
                                 if msg_ts < fresh_floor_ms:
                                     fresh_reached = True
                         if f_incomplete:
+                            top_incomplete = True
                             more_unfetched = True
                             break
                         if fresh_reached or not f_more:
@@ -2152,25 +2209,25 @@ def scan_mailbox_folder(
             backfill_floor_ms if backfill_floor_ms is not None else (watermark_ms - OVERLAP_48H_MS)
         )
         page_tok = backfill_tok
-        bf_reached_floor = False
+        bf_reached_floor = case_a_reached_floor
+        bf_done = False
         fast_forward_mode = False
         bf_expired_retries = 0
 
         while backfill_pages_used < max_backfill_pages and page_tok is not None:
             _check_deadline()
-            page = proxy.list_messages(
-                mailbox_key,
-                folder_id=folder_id,
-                page_size=20,
-                page_token=None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok,
+            page = _list_page(
+                None if (fast_forward_mode and page_tok == "__FAST_FORWARD_START__") else page_tok
             )
             _check_deadline()
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 bf_expired_retries += 1
                 if bf_expired_retries > expired_token_limit:
                     raise RuntimeError("expired_page_token_retries_exhausted")
-                # Expired cursor -> fast-forward from page 1 skipping committed message IDs
+                # Expired cursor -> fast-forward from page 1 skipping committed message IDs.
+                # The rescan starts above the floor again, so re-detect it from the new pages.
                 fast_forward_mode = True
+                bf_reached_floor = False
                 page_tok = "__FAST_FORWARD_START__"
                 continue
             bf_expired_retries = 0
@@ -2185,47 +2242,67 @@ def scan_mailbox_folder(
                     continue
                 seen_ids.add(mid)
                 listed_count += 1
-                msg_ts = on_message_id(mid)
+                msg_ts = _handle_mid(mid)
                 _check_deadline()
                 if msg_ts is not None and msg_ts < effective_floor:
                     bf_reached_floor = True
+                if (
+                    not page_incomplete
+                    and bf_reached_floor
+                    and should_continue_past_floor is not None
+                    and not bool(should_continue_past_floor())
+                ):
+                    bf_done = True
+                    backfill_tok = None
+                    break
 
             if page_incomplete:
                 more_unfetched = True
                 break
-            if bf_reached_floor or not has_more:
-                bf_reached_floor = True
+            if bf_done:
+                break
+            bf_need_more_for_match = (
+                bf_reached_floor
+                and should_continue_past_floor is not None
+                and bool(should_continue_past_floor())
+            )
+            if (bf_reached_floor and not bf_need_more_for_match) or not has_more:
+                bf_done = True
                 backfill_tok = None
                 break
 
             page_tok = next_tok
             backfill_tok = next_tok
             # Persist backfill cursor after each durably processed page
-            ledger.upsert_cursor(
-                mailbox_key,
-                folder_id,
-                watermark_internal_date_ms=watermark_ms,
-                top_resume_page_token=top_resume_tok,
-                top_target_floor_ms=top_floor_ms,
-                backfill_page_token=backfill_tok,
-                backfill_target_floor_ms=effective_floor,
-                candidate_new_watermark_ms=candidate_wm_ms,
-            )
-
-        if bf_reached_floor:
-            if top_resume_tok is None and not needs_fresh_page1_sweep:
-                if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
-                    watermark_ms = candidate_wm_ms
+            if not stateless_cursors:
                 ledger.upsert_cursor(
                     mailbox_key,
                     folder_id,
                     watermark_internal_date_ms=watermark_ms,
-                    top_resume_page_token=None,
-                    top_target_floor_ms=None,
-                    backfill_page_token=None,
-                    backfill_target_floor_ms=None,
-                    candidate_new_watermark_ms=None,
+                    top_resume_page_token=top_resume_tok,
+                    top_target_floor_ms=top_floor_ms,
+                    backfill_page_token=backfill_tok,
+                    backfill_target_floor_ms=effective_floor,
+                    candidate_new_watermark_ms=candidate_wm_ms,
                 )
+
+        if bf_done:
+            if top_resume_tok is None and not needs_fresh_page1_sweep:
+                if candidate_wm_ms is not None and candidate_wm_ms > watermark_ms:
+                    watermark_ms = candidate_wm_ms
+                if not top_incomplete:
+                    more_unfetched = False
+                if not stateless_cursors:
+                    ledger.upsert_cursor(
+                        mailbox_key,
+                        folder_id,
+                        watermark_internal_date_ms=watermark_ms,
+                        top_resume_page_token=None,
+                        top_target_floor_ms=None,
+                        backfill_page_token=None,
+                        backfill_target_floor_ms=None,
+                        candidate_new_watermark_ms=None,
+                    )
             elif needs_fresh_page1_sweep:
                 # Deep backfill finished in the same shift as an old mid-wave top resume,
                 # but this shift never swept from page 1! Advance watermark ONLY to the covered
@@ -2268,7 +2345,7 @@ def scan_mailbox_folder(
         "pages": top_pages_used + backfill_pages_used,
         "listed": listed_count,
         "more_unfetched": more_unfetched,
-        "cursor": ledger.get_cursor(mailbox_key, folder_id),
+        "cursor": None if stateless_cursors else ledger.get_cursor(mailbox_key, folder_id),
     }
 
 
@@ -3715,26 +3792,58 @@ def build_failed_shadow_compare_report(
     reason: str,
     prod_items: Sequence[Mapping[str, Any]] = (),
     prod_coverage: Mapping[str, Any] | None = None,
+    shadow_coverage: Mapping[str, Any] | None = None,
+    shadow_failed_reads: int | None = None,
     execution_id: str = "",
     shift_succeeded: bool = True,
 ) -> dict[str, Any]:
     """Build a failed shadow-compare report while Gmail production finishes normally."""
     clean_reason = str(reason or "shadow_failed").strip()[:200] or "shadow_failed"
+    if isinstance(shadow_coverage, Mapping):
+        raw_failed = (
+            shadow_failed_reads
+            if shadow_failed_reads is not None
+            else shadow_coverage.get("failed_reads", 0)
+        )
+        eff_failed = (
+            max(0, int(raw_failed))
+            if raw_failed is not None and not isinstance(raw_failed, bool)
+            else 0
+        )
+        eff_shadow_cov: dict[str, Any] = {
+            "pages": max(0, int(shadow_coverage.get("pages") or 0)),
+            "listed": max(0, int(shadow_coverage.get("listed") or 0)),
+            "more_unfetched": True,
+            "failed_reads": eff_failed,
+            "mailboxes": (
+                dict(shadow_coverage.get("mailboxes") or {})
+                if isinstance(shadow_coverage.get("mailboxes"), Mapping)
+                else {}
+            ),
+            "error": clean_reason,
+        }
+    else:
+        eff_failed = (
+            max(0, int(shadow_failed_reads))
+            if shadow_failed_reads is not None and not isinstance(shadow_failed_reads, bool)
+            else 1
+        )
+        eff_shadow_cov = {
+            "pages": 0,
+            "listed": 0,
+            "more_unfetched": True,
+            "failed_reads": eff_failed,
+            "error": clean_reason,
+        }
     report = build_shadow_compare_report(
         shadow_items=[],
         prod_items=prod_items,
         date_str=date_str,
         period=period,
         ingest_backend=ingest_backend,
-        shadow_coverage={
-            "pages": 0,
-            "listed": 0,
-            "more_unfetched": True,
-            "failed_reads": 1,
-            "error": clean_reason,
-        },
+        shadow_coverage=eff_shadow_cov,
         prod_coverage=prod_coverage,
-        shadow_failed_reads=1,
+        shadow_failed_reads=eff_failed,
         shift_succeeded=shift_succeeded,
         execution_id=execution_id,
     )
