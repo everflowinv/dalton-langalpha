@@ -1579,7 +1579,7 @@ def test_ashare_pagination_rejects_null_empty_diff_and_count_mismatch(
     for bad_case, bad_b2 in [
         ("data_null", {"data": None}),
         ("empty_diff", {"data": {"diff": []}}),
-        ("duplicate_code", "dup_first"),
+        ("duplicate_code_low_coverage", "dup_all"),
     ]:
         batch_seen = {"n": 0}
 
@@ -1587,16 +1587,10 @@ def test_ashare_pagination_rejects_null_empty_diff_and_count_mismatch(
             if "ulist.np/get" in url and "f62" in url and "f184" not in url:
                 _seen["n"] += 1
                 if _seen["n"] >= 2:
-                    if _b2 == "dup_first":
+                    if _b2 == "dup_all":
                         payload = j_ok(url, **kw)
-                        return {
-                            "data": {
-                                "diff": [
-                                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8},
-                                    *payload["data"]["diff"],
-                                ]
-                            }
-                        }
+                        dup_row = {"f12": "000001", "f13": 0, "f14": "平安银行", "f3": 1.1, "f6": 1.5e9, "f62": 0.8e8}
+                        return {"data": {"diff": [dup_row] * len(payload["data"]["diff"])}}
                     return _b2
                 return j_ok(url, **kw)
             return j_ok(url, **kw)
