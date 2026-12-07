@@ -1352,9 +1352,8 @@ async def write_settings(
                             )
                 if firecrawl_pool_ops is not None:
                     fc_spec = get_field_spec(FIRECRAWL_API_KEY, profile=active_profile)
-                    if (
-                        fc_spec is not None
-                        and is_owner_filter_active(fc_spec, profile=active_profile)
+                    if fc_spec is None or (
+                        is_owner_filter_active(fc_spec, profile=active_profile)
                         and not is_field_owner_enabled(
                             fc_spec.owner, merged_env, profile=active_profile
                         )

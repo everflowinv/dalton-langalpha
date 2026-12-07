@@ -611,8 +611,9 @@ ALLOWED_HOOKS=(
   # FOR SHARE dual-generation writeback fences (replay, search, transcripts), closed-range
   # search guard & truncate/fork clipping, startup purge resume, and callback query redaction.
   "personal-integrations"
-  # Deployment credentials Batch 1: setup_settings thin hooks, vault invalidation sync,
-  # and deployment secret redaction.
+  # Deployment credentials Batch 1–4 (incl. Step 4g): setup_settings thin hooks,
+  # vault invalidation sync, deployment secret redaction, and bundled plugin
+  # deployment_blueprints parsing (core.py, plugins.py).
   "deployment-credentials"
   # Research data source external-readability access control: hide external-unreadable
   # research MCP servers/plugins/data_map rows for external accounts and expose the
@@ -833,6 +834,11 @@ AUDIT_EXEMPT_FILES = {
     # gridcraft-cli tar_binary unit (paired with DALTON-HOOK(sandbox-gridcraft)
     # in units.py and converge.py).
     "src/ptc_agent/core/sandbox/toolset_runtime/units.json",
+    # Lane 260 (Deployment credentials Step 4g): pure JSON bundled plugin manifests
+    # declaring deployment_blueprints (paired with DALTON-HOOK(deployment-credentials)
+    # in src/ptc_agent/config/core.py and src/ptc_agent/config/plugins.py).
+    "plugins/langalpha_market_data/plugin.json",
+    "plugins/firecrawl/plugin.json",
 }
 
 def is_dalton_owned(rel: str) -> bool:

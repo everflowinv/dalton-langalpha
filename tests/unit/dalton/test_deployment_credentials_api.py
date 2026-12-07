@@ -7709,3 +7709,1022 @@ class TestStep4cPrimeOwnerGating:
         assert r_wh.json()["whisper_worker_eligible"] is True
 
 
+class TestStep4gPluginAndWebProviderBlueprints:
+    """Step 4g: Class c plugin deployment_blueprints and web_providers dynamic summarization."""
+
+    def test_plugin_deployment_blueprints_parsed_and_isolated_from_personal_vault(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bundled plugin manifests parse into MCPServerConfig.deployment_blueprints without leaking into personal vault_blueprints."""
+        from ptc_agent.config.plugins import bundled_deployment_blueprints, bundled_mcp_servers
+        from src.server.app import setup as server_setup
+        from src.server.app import user_vault
+
+        servers_by_name = {srv.name: srv for srv in bundled_mcp_servers()}
+        assert [bp.name for bp in servers_by_name["dalton_sec"].deployment_blueprints] == [
+            "SEC_USER_AGENT"
+        ]
+        assert [bp.name for bp in servers_by_name["price_data"].deployment_blueprints] == [
+            "FMP_API_KEY"
+        ]
+        assert [bp.name for bp in servers_by_name["fundamentals"].deployment_blueprints] == [
+            "FMP_API_KEY",
+            "SEC_USER_AGENT",
+        ]
+        assert [bp.name for bp in servers_by_name["macro"].deployment_blueprints] == [
+            "FMP_API_KEY"
+        ]
+        assert [bp.name for bp in servers_by_name["firecrawl"].deployment_blueprints] == [
+            "FIRECRAWL_API_KEY"
+        ]
+        for srv_name in ("dalton_sec", "price_data", "fundamentals", "macro", "firecrawl"):
+            assert servers_by_name[srv_name].vault_blueprints == []
+
+        # Personal vault blueprint collection must ignore deployment_blueprints.
+        from ptc_agent.config.agent import AgentConfig
+        from ptc_agent.config.core import MCPConfig
+
+        fake_cfg = create_autospec(AgentConfig, instance=True)
+        fake_cfg.mcp = MCPConfig(
+            servers=[
+                servers_by_name["dalton_sec"],
+                servers_by_name["price_data"],
+                servers_by_name["fundamentals"],
+                servers_by_name["firecrawl"],
+            ]
+        )
+        monkeypatch.setattr(server_setup, "agent_config", fake_cfg)
+        assert user_vault._collect_config_blueprints() == {}
+
+        # Dynamic plugin catalog specs aggregate owners without duplicating Firecrawl's web-provider pool.
+        raw_bps = bundled_deployment_blueprints(include_disabled=True)
+        assert any(
+            item.plugin_name == "firecrawl" and item.blueprint.name == "FIRECRAWL_API_KEY"
+            for item in raw_bps
+        )
+        plugin_specs = {
+            spec.name: spec for spec in dc_catalog.iter_all_plugin_deployment_field_specs()
+        }
+        assert set(plugin_specs.keys()) == {"SEC_USER_AGENT", "FMP_API_KEY"}
+        assert plugin_specs["SEC_USER_AGENT"].owner == dc_catalog.PluginOwner(
+            plugins=("dalton-sec", "langalpha-market-data"),
+            servers=(
+                ("dalton-sec", "dalton_sec"),
+                ("langalpha-market-data", "fundamentals"),
+            ),
+        )
+        assert plugin_specs["FMP_API_KEY"].owner == dc_catalog.PluginOwner(
+            plugins=("langalpha-market-data",),
+            servers=(
+                ("langalpha-market-data", "price_data"),
+                ("langalpha-market-data", "fundamentals"),
+                ("langalpha-market-data", "macro"),
+            ),
+        )
+
+    def test_disabling_plugin_hides_fmp_and_sec_preserves_saved_read_and_probe_contract(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Disabling plugins hides FMP/SEC rows, rejects PUT/probe with 422 owner_disabled, pauses export, and preserves saved contract."""
+        from src.dalton import capabilities as dalton_caps
+        from src.dalton.deployment_credentials import router as dc_router
+        import httpx
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+        key_specs.cache_clear()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        fmp_secret = "fmp-saved-step4g-0001"
+        sec_ua = "DaltonStep4g research@acme-capital.org"
+        fake_db = _FakeEncryptedStore(
+            revision=1,
+            rows={"FMP_API_KEY": fmp_secret, "SEC_USER_AGENT": sec_ua},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, fake_db.rows))
+        client = _make_client()
+
+        def _fmp_probe_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            _ = (args, kwargs)
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json=[{"symbol": "AAPL"}])
+                )
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, side_effect=_fmp_probe_client),
+        )
+
+        # 1. Enabled baseline: both fields shown, exported, readable via get_credential_group, and probable.
+        g_on = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_on.status_code == 200
+        by_name_on = {f["name"]: f for f in g_on.json()["fields"]}
+        assert "FMP_API_KEY" in by_name_on
+        assert by_name_on["FMP_API_KEY"]["owner"] == {
+            "kind": "plugin",
+            "plugins": ["langalpha-market-data"],
+        }
+        assert "SEC_USER_AGENT" in by_name_on
+        assert by_name_on["SEC_USER_AGENT"]["owner"] == {
+            "kind": "plugin",
+            "plugins": ["dalton-sec", "langalpha-market-data"],
+        }
+        assert setup_env.effective_values(fake_db.rows)["FMP_API_KEY"] == fmp_secret
+        assert dc_snapshot.get_credential_group("fmp").values["FMP_API_KEY"] == fmp_secret
+        p_on = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "fmp", "expected_revision": 1},
+        )
+        assert p_on.status_code == 200
+        assert p_on.json()["verdict"] == "valid"
+
+        # 2. Disable langalpha-market-data only: FMP_API_KEY hidden/blocked/paused; SEC_USER_AGENT stays via dalton-sec.
+        orig_plugin_enabled = dalton_caps.is_bundled_plugin_enabled_by_capability
+        disabled_plugins: set[str] = {"langalpha-market-data"}
+
+        def _plugin_gate(bundle_name: str | None, **kwargs: Any) -> bool:
+            norm = str(bundle_name or "").strip().replace("_", "-")
+            if norm in disabled_plugins:
+                return False
+            return orig_plugin_enabled(bundle_name, **kwargs)
+
+        monkeypatch.setattr(
+            dalton_caps,
+            "is_bundled_plugin_enabled_by_capability",
+            create_autospec(orig_plugin_enabled, side_effect=_plugin_gate),
+        )
+
+        for prof in ("core", "everflow"):
+            monkeypatch.setenv("DALTON_PROFILE", prof)
+            g_no_fmp = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_no_fmp.status_code == 200
+            names_no_fmp = {f["name"] for f in g_no_fmp.json()["fields"]}
+            assert "FMP_API_KEY" not in names_no_fmp
+            assert "SEC_USER_AGENT" in names_no_fmp
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        r_put_fmp = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"expected_revision": 1, "values": {"FMP_API_KEY": "fmp-blocked-0002"}},
+        )
+        assert r_put_fmp.status_code == 422
+        assert r_put_fmp.json()["errors"] == [
+            {"setting_name": "FMP_API_KEY", "reason": "owner_disabled"}
+        ]
+        assert "fmp-blocked-0002" not in r_put_fmp.text
+
+        p_fmp_blocked = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "fmp", "expected_revision": 1},
+        )
+        assert p_fmp_blocked.status_code == 422
+        assert p_fmp_blocked.json()["errors"] == [
+            {"setting_name": "FMP_API_KEY", "reason": "owner_disabled"}
+        ]
+
+        # Runtime export pauses while saved DB row & get_credential_group("fmp") contract stay intact.
+        assert setup_env.effective_values(fake_db.rows)["FMP_API_KEY"] is None
+        assert fake_db.rows["FMP_API_KEY"] == fmp_secret
+        fmp_res = dc_snapshot.get_credential_group("fmp")
+        assert fmp_res.source == "saved"
+        assert fmp_res.ready is True
+        assert fmp_res.values["FMP_API_KEY"] == fmp_secret
+
+        # 3. Disable dalton-sec as well: SEC_USER_AGENT hides, rejects PUT, and pauses export.
+        disabled_plugins.add("dalton-sec")
+        g_no_both = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_no_both.status_code == 200
+        names_no_both = {f["name"] for f in g_no_both.json()["fields"]}
+        assert "FMP_API_KEY" not in names_no_both
+        assert "SEC_USER_AGENT" not in names_no_both
+        r_put_sec = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {"SEC_USER_AGENT": "BlockedCorp research@acme-capital.org"},
+            },
+        )
+        assert r_put_sec.status_code == 422
+        assert r_put_sec.json()["errors"] == [
+            {"setting_name": "SEC_USER_AGENT", "reason": "owner_disabled"}
+        ]
+        assert setup_env.effective_values(fake_db.rows)["SEC_USER_AGENT"] is None
+
+        # 4. Re-enable both plugins: saved FMP_API_KEY resumes export and probing immediately.
+        disabled_plugins.clear()
+        assert setup_env.effective_values(fake_db.rows)["FMP_API_KEY"] == fmp_secret
+        p_restored = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "fmp", "expected_revision": 1},
+        )
+        assert p_restored.status_code == 200
+        assert p_restored.json()["verdict"] == "valid"
+
+    def test_disabling_web_provider_hides_search_and_firecrawl_pool_preserves_contract(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Disabling search/fetch web providers hides rows, rejects PUT/pool/probe, pauses export, and preserves firecrawl_keys contract."""
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.tools.web import manifest as web_manifest
+        import httpx
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        for key in (
+            "TAVILY_API_KEY",
+            "FIRECRAWL_API_KEY",
+            "FIRECRAWL_API_KEY_2",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        key_specs.cache_clear()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        tavily_secret = "tvly-step4g-0001"
+        fc_secret_1 = "fc-step4g-slot1-0001"
+        fc_secret_2 = "fc-step4g-slot2-0002"
+        fake_db = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "TAVILY_API_KEY": tavily_secret,
+                "FIRECRAWL_API_KEY": fc_secret_1,
+                "FIRECRAWL_API_KEY_2": fc_secret_2,
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(2, fake_db.rows))
+        client = _make_client()
+
+        def _fc_probe_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            _ = (args, kwargs)
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json={"success": True})
+                )
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, side_effect=_fc_probe_client),
+        )
+
+        # 1. All 5 search providers + Firecrawl pool are derived from get_web_providers(); LLM keys stay out of web_search.
+        g_all = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_all.status_code == 200
+        web_fields = {
+            f["name"]: f
+            for f in g_all.json()["fields"]
+            if f["section"] == "web_search"
+        }
+        assert set(web_fields.keys()) == {
+            "TAVILY_API_KEY",
+            "SERPER_API_KEY",
+            "EXA_API_KEY",
+            "BOCHA_API_KEY",
+            "PARALLEL_API_KEY",
+            "FIRECRAWL_API_KEY",
+        }
+        assert web_fields["FIRECRAWL_API_KEY"]["input_kind"] == "secret_list"
+        assert web_fields["FIRECRAWL_API_KEY"]["slot_count"] == 2
+        assert web_fields["FIRECRAWL_API_KEY"]["owner"] == {
+            "kind": "web_provider",
+            "provider": "firecrawl",
+        }
+
+        p_fc_on = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "firecrawl_keys", "slot": 1, "expected_revision": 2},
+        )
+        assert p_fc_on.status_code == 200
+        assert p_fc_on.json()["verdict"] == "valid"
+
+        # 2. Disable tavily & firecrawl in get_web_providers(): both hide, reject PUT/pool/probe, and pause export.
+        orig_providers = dict(web_manifest.get_web_providers())
+        disabled_web: set[str] = {"tavily", "firecrawl"}
+
+        def _filtered_web_providers() -> dict[str, Any]:
+            return {k: v for k, v in orig_providers.items() if k not in disabled_web}
+
+        monkeypatch.setattr(
+            web_manifest,
+            "get_web_providers",
+            create_autospec(web_manifest.get_web_providers, side_effect=_filtered_web_providers),
+        )
+
+        g_dis = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_dis.status_code == 200
+        web_names_dis = {
+            f["name"] for f in g_dis.json()["fields"] if f["section"] == "web_search"
+        }
+        assert web_names_dis == {
+            "SERPER_API_KEY",
+            "EXA_API_KEY",
+            "BOCHA_API_KEY",
+            "PARALLEL_API_KEY",
+        }
+
+        r_put_tavily = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"expected_revision": 2, "values": {"TAVILY_API_KEY": "tvly-blocked-0009"}},
+        )
+        assert r_put_tavily.status_code == 422
+        assert r_put_tavily.json()["errors"] == [
+            {"setting_name": "TAVILY_API_KEY", "reason": "owner_disabled"}
+        ]
+
+        r_put_fc = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 2,
+                "key_pools": {"firecrawl_keys": [{"value": "fc-blocked-0009"}]},
+            },
+        )
+        assert r_put_fc.status_code == 422
+        assert r_put_fc.json()["errors"] == [
+            {"setting_name": "FIRECRAWL_API_KEY", "reason": "owner_disabled"}
+        ]
+
+        for target in ("tavily", "firecrawl_keys"):
+            p_blocked = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": target, "slot": 1 if target == "firecrawl_keys" else None, "expected_revision": 2},
+            )
+            assert p_blocked.status_code == 422
+            assert p_blocked.json()["errors"][0]["reason"] == "owner_disabled"
+
+        eff_dis = setup_env.effective_values(fake_db.rows)
+        assert eff_dis["TAVILY_API_KEY"] is None
+        assert eff_dis["FIRECRAWL_API_KEY"] is None
+        assert eff_dis["FIRECRAWL_API_KEY_2"] is None
+        # Saved DB rows and get_credential_group("firecrawl_keys") contract stay unchanged.
+        pool_res = dc_snapshot.get_credential_group("firecrawl_keys")
+        assert pool_res.source == "saved"
+        assert pool_res.ready is True
+        assert pool_res.values == {
+            "FIRECRAWL_API_KEY": fc_secret_1,
+            "FIRECRAWL_API_KEY_2": fc_secret_2,
+        }
+
+        # 3. Re-enable providers: rows reappear, export resumes, and firecrawl_keys probe works again.
+        disabled_web.clear()
+        eff_on = setup_env.effective_values(fake_db.rows)
+        assert eff_on["TAVILY_API_KEY"] == tavily_secret
+        assert eff_on["FIRECRAWL_API_KEY"] == fc_secret_1
+        assert eff_on["FIRECRAWL_API_KEY_2"] == fc_secret_2
+        p_fc_restored = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "firecrawl_keys", "slot": 2, "expected_revision": 2},
+        )
+        assert p_fc_restored.status_code == 200
+        assert p_fc_restored.json()["verdict"] == "valid"
+
+    def test_invalid_web_providers_manifest_does_not_crash_import_or_get(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Corrupt web_providers.json must not crash GET, hides FIRECRAWL_API_KEY even when Firecrawl MCP is enabled, does not poison key_specs cache, and blocks pool clear."""
+        import logging
+
+        from ptc_agent.config.file_utils import clear_config_cache
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.tools.web import manifest as web_manifest
+
+        # BATCH2_FIELD_SPECS is exposed lazily via PEP 562 __getattr__, not evaluated at import time.
+        assert "BATCH2_FIELD_SPECS" not in dc_catalog.__dict__
+
+        bad_manifest = tmp_path / "web_providers.json"
+        bad_manifest.write_text("{not valid json", encoding="utf-8")
+        # Enable Firecrawl MCP server in real agent_config.yaml to prove parse failure
+        # still withholds FIRECRAWL_API_KEY (unlike a valid manifest that omits firecrawl).
+        cfg_path = tmp_path / "agent_config.yaml"
+        cfg_path.write_text(
+            "sandbox:\n"
+            "  provider: docker\n"
+            "mcp:\n"
+            "  servers:\n"
+            "    - name: firecrawl\n"
+            "      enabled: true\n"
+            "search_api: tavily\n",
+            encoding="utf-8",
+        )
+
+        orig_manifest_path = web_manifest._MANIFEST_PATH
+        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+        monkeypatch.setattr(web_manifest, "_MANIFEST_PATH", bad_manifest)
+        clear_config_cache()
+        web_manifest._load_manifest.cache_clear()
+        web_manifest.get_web_providers.cache_clear()
+        web_manifest._load_base_web_providers.cache_clear()
+        key_specs.cache_clear()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+        fake_db = _FakeEncryptedStore(
+            revision=1,
+            rows={"FIRECRAWL_API_KEY": "fc-keep-on-bad-manifest-0001"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, fake_db.rows))
+        client = _make_client()
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="src.dalton.deployment_credentials"):
+                assert dc_catalog.iter_all_web_provider_field_specs() == ()
+                assert "FIRECRAWL_API_KEY" not in {
+                    s.name for s in dc_catalog.iter_all_plugin_deployment_field_specs()
+                }
+                resp = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+
+            assert resp.status_code == 200
+            body = resp.json()
+            names = {f["name"] for f in body["fields"]}
+            for web_key in (
+                "TAVILY_API_KEY",
+                "SERPER_API_KEY",
+                "EXA_API_KEY",
+                "BOCHA_API_KEY",
+                "PARALLEL_API_KEY",
+                "FIRECRAWL_API_KEY",
+            ):
+                assert web_key not in names
+            for non_web_key in (
+                "DALTON_GOOGLE_OAUTH_CLIENT_ID",
+                "SEC_USER_AGENT",
+                "FMP_API_KEY",
+                "SANDBOX_PROVIDER",
+                "BRAND_NAME",
+            ):
+                assert non_web_key in names
+            assert body["search_routing"]["providers"] == {}
+            assert any(
+                "web providers manifest" in rec.getMessage().lower()
+                for rec in caplog.records
+                if rec.levelno >= logging.WARNING
+            )
+
+            # Failed manifest load must NOT poison key_specs lru_cache; once manifest recovers,
+            # key_specs() populates and caches full web provider specs without manual cache_clear.
+            assert key_specs.cache_info().currsize == 0
+
+            # Hidden Firecrawl pool cannot be cleared via PUT while manifest load failed.
+            r_clear = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 1, "key_pools": {"firecrawl_keys": []}},
+            )
+            assert r_clear.status_code == 422
+            assert r_clear.json()["errors"] == [
+                {"setting_name": "FIRECRAWL_API_KEY", "reason": "owner_disabled"}
+            ]
+            assert fake_db.rows["FIRECRAWL_API_KEY"] == "fc-keep-on-bad-manifest-0001"
+
+            # Restore valid manifest and verify key_specs recovers cleanly without cache_clear.
+            monkeypatch.setattr(web_manifest, "_MANIFEST_PATH", orig_manifest_path)
+            web_manifest._load_manifest.cache_clear()
+            web_manifest.get_web_providers.cache_clear()
+            web_manifest._load_base_web_providers.cache_clear()
+            recovered_names = {spec.name for spec in key_specs()}
+            assert "TAVILY_API_KEY" in recovered_names
+            assert "FIRECRAWL_API_KEY" in recovered_names
+            assert key_specs.cache_info().currsize == 1
+        finally:
+            clear_config_cache()
+            web_manifest._load_manifest.cache_clear()
+            web_manifest.get_web_providers.cache_clear()
+            web_manifest._load_base_web_providers.cache_clear()
+            key_specs.cache_clear()
+
+    def test_saved_fmp_credential_group_readable_when_plugin_not_bundled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """Saved FMP_API_KEY remains readable via get_credential_group('fmp') even when langalpha_market_data is absent from bundles."""
+        import asyncio
+
+        from ptc_agent.config import plugins as ptc_plugins
+        from src.dalton.deployment_credentials import hooks as dc_hooks
+        from src.dalton.deployment_credentials import router as dc_router
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        empty_bundles = tmp_path / "empty_plugins"
+        empty_bundles.mkdir()
+        monkeypatch.setattr(ptc_plugins, "BUNDLES_DIR", empty_bundles)
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        fmp_secret = "fmp-unbundled-saved-0007"
+        fake_db = _FakeEncryptedStore(revision=4, rows={"FMP_API_KEY": fmp_secret})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # Real snapshot load path (store.read_settings_snapshot -> allowed_db_setting_names -> commit)
+        state = asyncio.run(dc_hooks.read_dalton_snapshot_state())
+        dc_hooks.commit_dalton_snapshot(state)
+
+        res = dc_snapshot.get_credential_group("fmp")
+        assert res.source == "saved"
+        assert res.ready is True
+        assert res.values == {"FMP_API_KEY": fmp_secret}
+
+        # Admin GET still hides FMP_API_KEY and PUT/test reject it because the plugin is absent.
+        g_resp = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert g_resp.status_code == 200
+        assert "FMP_API_KEY" not in {f["name"] for f in g_resp.json()["fields"]}
+
+        p_resp = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"expected_revision": 4, "values": {"FMP_API_KEY": "fmp-rejected-0008"}},
+        )
+        assert p_resp.status_code == 422
+
+        t_resp = client.post(
+            f"{ENDPOINT}/test",
+            headers={"Authorization": "Bearer local-jwt"},
+            json={"target": "fmp", "expected_revision": 4},
+        )
+        assert t_resp.status_code == 422
+
+    def test_fmp_field_follows_agent_config_mcp_server_enabled_switches(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """FMP_API_KEY hides when price_data/fundamentals/macro are all enabled: false in real agent_config.yaml, and reappears when any is enabled."""
+        import httpx
+        from ptc_agent.config.file_utils import clear_config_cache
+        from ptc_agent.core import mcp_registry
+        from src.dalton.deployment_credentials import router as dc_router
+
+        cfg_path = tmp_path / "agent_config.yaml"
+        cfg_path.write_text(
+            "sandbox:\n"
+            "  provider: docker\n"
+            "mcp:\n"
+            "  servers:\n"
+            "    - name: price_data\n"
+            "      enabled: false\n"
+            "    - name: fundamentals\n"
+            "      enabled: false\n"
+            "    - name: macro\n"
+            "      enabled: false\n"
+            "search_api: tavily\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        clear_config_cache()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        def _fmp_probe_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            _ = (args, kwargs)
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json=[{"symbol": "AAPL"}])
+                )
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, side_effect=_fmp_probe_client),
+        )
+
+        fmp_secret = "fmp-mcp-switch-0001"
+        fake_db = _FakeEncryptedStore(revision=1, rows={"FMP_API_KEY": fmp_secret})
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, fake_db.rows))
+        client = _make_client()
+
+        try:
+            for srv in ("price_data", "fundamentals", "macro"):
+                assert mcp_registry.is_configured_mcp_server_enabled(srv) is False
+            assert mcp_registry.is_configured_mcp_server_enabled("dalton_sec") is True
+
+            g_off = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_off.status_code == 200
+            names_off = {f["name"] for f in g_off.json()["fields"]}
+            assert "FMP_API_KEY" not in names_off
+            assert "SEC_USER_AGENT" in names_off
+
+            r_put_off = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 1, "values": {"FMP_API_KEY": "fmp-blocked-0002"}},
+            )
+            assert r_put_off.status_code == 422
+            assert r_put_off.json()["errors"] == [
+                {"setting_name": "FMP_API_KEY", "reason": "owner_disabled"}
+            ]
+
+            r_test_off = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": "fmp", "expected_revision": 1},
+            )
+            assert r_test_off.status_code == 422
+            assert r_test_off.json()["errors"] == [
+                {"setting_name": "FMP_API_KEY", "reason": "owner_disabled"}
+            ]
+
+            # Runtime env export is NOT affected by mcp.servers switches: FMP_API_KEY stays exported.
+            assert setup_env.effective_values(fake_db.rows)["FMP_API_KEY"] == fmp_secret
+
+            # Re-enable one FMP-consuming server (macro): FMP_API_KEY reappears and probes cleanly.
+            cfg_path.write_text(
+                "sandbox:\n"
+                "  provider: docker\n"
+                "mcp:\n"
+                "  servers:\n"
+                "    - name: price_data\n"
+                "      enabled: false\n"
+                "    - name: fundamentals\n"
+                "      enabled: false\n"
+                "    - name: macro\n"
+                "      enabled: true\n"
+                "search_api: tavily\n",
+                encoding="utf-8",
+            )
+            clear_config_cache()
+            assert mcp_registry.is_configured_mcp_server_enabled("macro") is True
+
+            g_on = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_on.status_code == 200
+            assert "FMP_API_KEY" in {f["name"] for f in g_on.json()["fields"]}
+
+            r_test_on = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": "fmp", "expected_revision": 1},
+            )
+            assert r_test_on.status_code == 200
+            assert r_test_on.json()["verdict"] == "valid"
+        finally:
+            clear_config_cache()
+
+    def test_firecrawl_stays_pooled_when_removed_from_web_manifest_and_hides_when_plugin_disabled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """Removing firecrawl from web_providers never degrades FIRECRAWL_API_KEY to a scalar row."""
+        import httpx
+        from ptc_agent.config import plugins as ptc_plugins
+        from ptc_agent.config.file_utils import clear_config_cache
+        from src.dalton.deployment_credentials import router as dc_router
+        from src.tools.web import manifest as web_manifest
+
+        orig_active = dict(web_manifest.get_web_providers())
+        orig_base = dict(web_manifest._load_base_web_providers())
+        no_firecrawl_active = {k: v for k, v in orig_active.items() if k != "firecrawl"}
+        no_firecrawl_base = {k: v for k, v in orig_base.items() if k != "firecrawl"}
+
+        monkeypatch.setattr(
+            web_manifest,
+            "get_web_providers",
+            create_autospec(web_manifest.get_web_providers, return_value=no_firecrawl_active),
+        )
+        monkeypatch.setattr(
+            web_manifest,
+            "_load_base_web_providers",
+            create_autospec(web_manifest._load_base_web_providers, return_value=no_firecrawl_base),
+        )
+
+        cfg_path = tmp_path / "agent_config.yaml"
+        cfg_path.write_text(
+            "sandbox:\n"
+            "  provider: docker\n"
+            "mcp:\n"
+            "  servers:\n"
+            "    - name: firecrawl\n"
+            "      enabled: true\n"
+            "search_api: tavily\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        for key in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_KEY_2"):
+            monkeypatch.delenv(key, raising=False)
+        clear_config_cache()
+        key_specs.cache_clear()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
+        )
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+
+        def _fc_probe_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            _ = (args, kwargs)
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json={"success": True})
+                )
+            )
+
+        monkeypatch.setattr(
+            dc_probes,
+            "create_probe_http_client",
+            create_autospec(_ORIG_CREATE_PROBE_HTTP_CLIENT, side_effect=_fc_probe_client),
+        )
+
+        fake_db = _FakeEncryptedStore(
+            revision=2,
+            rows={
+                "FIRECRAWL_API_KEY": "fc-plugin-slot1-0001",
+                "FIRECRAWL_API_KEY_2": "fc-plugin-slot2-0002",
+            },
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(2, fake_db.rows))
+        client = _make_client()
+
+        try:
+            # 1. Web manifest omits firecrawl, plugin MCP server enabled -> renders as pooled secret_list row.
+            g_plugin_on = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_plugin_on.status_code == 200
+            fields_on = {f["name"]: f for f in g_plugin_on.json()["fields"]}
+            assert "FIRECRAWL_API_KEY" in fields_on
+            fc_field = fields_on["FIRECRAWL_API_KEY"]
+            assert fc_field["input_kind"] == "secret_list"
+            assert fc_field["credential_group"] == "firecrawl_keys"
+            assert fc_field["test_kind"] == "firecrawl_keys"
+            assert fc_field["slot_count"] == 2
+            assert fc_field["owner"] == {"kind": "plugin", "plugins": ["firecrawl"]}
+
+            # Scalar PUT stays rejected; key_pools PUT and firecrawl_keys probe continue to work.
+            r_scalar = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"expected_revision": 2, "values": {"FIRECRAWL_API_KEY": "fc-scalar-nope"}},
+            )
+            assert r_scalar.status_code == 422
+            assert r_scalar.json()["errors"] == [
+                {"setting_name": "FIRECRAWL_API_KEY", "reason": "use_key_pools_field"}
+            ]
+
+            r_pool = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 2,
+                    "key_pools": {"firecrawl_keys": [{"value": "fc-updated-slot1-0003"}]},
+                },
+            )
+            assert r_pool.status_code == 200
+            assert fake_db.rows["FIRECRAWL_API_KEY"] == "fc-updated-slot1-0003"
+
+            r_probe = client.post(
+                f"{ENDPOINT}/test",
+                headers={"Authorization": "Bearer local-jwt"},
+                json={"target": "firecrawl_keys", "slot": 1, "expected_revision": 3},
+            )
+            assert r_probe.status_code == 200
+            assert r_probe.json()["verdict"] == "valid"
+
+            # 2. Web manifest omits firecrawl AND plugin MCP server is disabled -> row hides.
+            cfg_path.write_text(
+                "sandbox:\n"
+                "  provider: docker\n"
+                "mcp:\n"
+                "  servers:\n"
+                "    - name: firecrawl\n"
+                "      enabled: false\n"
+                "search_api: tavily\n",
+                encoding="utf-8",
+            )
+            clear_config_cache()
+            g_plugin_off = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_plugin_off.status_code == 200
+            assert "FIRECRAWL_API_KEY" not in {f["name"] for f in g_plugin_off.json()["fields"]}
+
+            r_pool_off = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 3,
+                    "key_pools": {"firecrawl_keys": []},
+                },
+            )
+            assert r_pool_off.status_code == 422
+            assert r_pool_off.json()["errors"] == [
+                {"setting_name": "FIRECRAWL_API_KEY", "reason": "owner_disabled"}
+            ]
+            assert fake_db.rows["FIRECRAWL_API_KEY"] == "fc-updated-slot1-0003"
+
+            # 3. Neither web manifest nor plugins declare firecrawl -> row hides and PUT cannot clear saved slots.
+            orig_bps = ptc_plugins.bundled_deployment_blueprints(include_disabled=True)
+            bps_without_fc = tuple(b for b in orig_bps if b.plugin_name != "firecrawl")
+            monkeypatch.setattr(
+                ptc_plugins,
+                "bundled_deployment_blueprints",
+                create_autospec(
+                    ptc_plugins.bundled_deployment_blueprints,
+                    return_value=bps_without_fc,
+                ),
+            )
+            g_neither = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+            assert g_neither.status_code == 200
+            assert "FIRECRAWL_API_KEY" not in {f["name"] for f in g_neither.json()["fields"]}
+
+            r_clear_neither = client.put(
+                ENDPOINT,
+                headers={"Authorization": "Bearer local-jwt"},
+                json={
+                    "expected_revision": 3,
+                    "key_pools": {"firecrawl_keys": []},
+                },
+            )
+            assert r_clear_neither.status_code == 422
+            assert r_clear_neither.json()["errors"] == [
+                {"setting_name": "FIRECRAWL_API_KEY", "reason": "owner_disabled"}
+            ]
+            assert fake_db.rows["FIRECRAWL_API_KEY"] == "fc-updated-slot1-0003"
+        finally:
+            clear_config_cache()
+            key_specs.cache_clear()
+
+    def test_get_field_specs_reads_plugin_manifests_once_via_single_entry_point(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One get_field_specs() generation reads bundled_deployment_blueprints only once and has no dual scan path."""
+        from ptc_agent.config import plugins as ptc_plugins
+        from src.dalton.profile import DeploymentProfile
+
+        assert not hasattr(dc_catalog, "_is_plugins_bundles_overridden")
+
+        orig_fn = ptc_plugins.bundled_deployment_blueprints
+        spy = create_autospec(orig_fn, side_effect=orig_fn)
+        monkeypatch.setattr(ptc_plugins, "bundled_deployment_blueprints", spy)
+
+        specs = dc_catalog.get_field_specs(
+            profile=DeploymentProfile.CORE,
+            only_enabled=True,
+        )
+        assert spy.call_count == 1
+        names = {s.name for s in specs}
+        assert "FMP_API_KEY" in names
+        assert "SEC_USER_AGENT" in names
+
+        # Replacing the single entry point also drives owner filtering cleanly.
+        only_sec = tuple(
+            entry for entry in orig_fn(include_disabled=True) if entry.plugin_name == "dalton-sec"
+        )
+        single_stub = create_autospec(orig_fn, return_value=only_sec)
+        monkeypatch.setattr(ptc_plugins, "bundled_deployment_blueprints", single_stub)
+
+        filtered = dc_catalog.get_field_specs(
+            profile=DeploymentProfile.CORE,
+            only_enabled=True,
+        )
+        assert single_stub.call_count == 1
+        filtered_names = {s.name for s in filtered}
+        assert "SEC_USER_AGENT" in filtered_names
+        assert "FMP_API_KEY" not in filtered_names
+
+    def test_full_get_endpoint_reads_plugin_manifests_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One full GET /api/v1/dalton/deployment-settings request reads bundled_deployment_blueprints only once."""
+        from ptc_agent.config import plugins as ptc_plugins
+        from src.dalton.deployment_credentials import router as dc_router
+
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        key_specs.cache_clear()
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        monkeypatch.setattr(
+            dc_router,
+            "read_existing_cloud_computer_counts",
+            create_autospec(
+                dc_router.read_existing_cloud_computer_counts,
+                return_value={"daytona": 0, "e2b": 0},
+            ),
+        )
+        fake_db = _FakeEncryptedStore(
+            revision=1,
+            rows={"FMP_API_KEY": "fmp-get-once-0001", "SEC_USER_AGENT": "Acme research@acme.org"},
+        )
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        dc_snapshot.set_active_snapshot(dc_snapshot.build_snapshot(1, fake_db.rows))
+        client = _make_client()
+
+        orig_fn = ptc_plugins.bundled_deployment_blueprints
+        spy = create_autospec(orig_fn, side_effect=orig_fn)
+        monkeypatch.setattr(ptc_plugins, "bundled_deployment_blueprints", spy)
+
+        resp = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
+        assert resp.status_code == 200
+        assert spy.call_count == 1
+        by_name = {f["name"]: f for f in resp.json()["fields"]}
+        assert by_name["FMP_API_KEY"]["owner_enabled"] is True
+        assert by_name["SEC_USER_AGENT"]["owner_enabled"] is True
+
+
+

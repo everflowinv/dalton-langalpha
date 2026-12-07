@@ -24,17 +24,47 @@
         "price_data": {
           "description": "OHLCV price data and short sale analytics for stocks, commodities, crypto, forex",
           "instruction": "Use for raw OHLCV time series data (get_stock_data/get_asset_data) and short interest/volume data (get_short_data). Supports daily and intraday intervals. Short data supports date range filters.",
-          "tool_exposure_mode": "detailed"
+          "tool_exposure_mode": "detailed",
+          "deployment_blueprints": [
+            {
+              "name": "FMP_API_KEY",
+              "label": "FMP Financial Data API Key",
+              "description": "Financial Modeling Prep API key for market prices, financial statements, and macroeconomic data.",
+              "docs_url": "https://site.financialmodelingprep.com/developer/docs"
+            }
+          ]
         },
         "fundamentals": {
           "description": "Raw fundamental data, analyst estimates and ratings, ownership, and technical indicators for multi-year analysis",
           "instruction": "Use for financial statements, ratios, growth metrics, analyst estimates, ratings and price targets, earnings surprises, insider trades, dividends/splits, shares float, key executives, and technical indicators. Returns raw JSON for programmatic analysis, charting, and model building.",
-          "tool_exposure_mode": "summary"
+          "tool_exposure_mode": "summary",
+          "deployment_blueprints": [
+            {
+              "name": "FMP_API_KEY",
+              "label": "FMP Financial Data API Key",
+              "description": "Financial Modeling Prep API key for market prices, financial statements, and macroeconomic data.",
+              "docs_url": "https://site.financialmodelingprep.com/developer/docs"
+            },
+            {
+              "name": "SEC_USER_AGENT",
+              "label": "SEC EDGAR Identity (User-Agent)",
+              "description": "SEC EDGAR compliant User-Agent header used for SEC filing lookups.",
+              "docs_url": "https://www.sec.gov/os/accessing-edgar-data"
+            }
+          ]
         },
         "macro": {
           "description": "Economic indicators, treasury rates, earnings calendar, and macro events",
           "instruction": "Use for macro-economic data: GDP, CPI, unemployment, treasury yield curve, risk-free rate for DCF, earnings calendar by date range, and economic event calendar. Returns raw JSON.",
-          "tool_exposure_mode": "summary"
+          "tool_exposure_mode": "summary",
+          "deployment_blueprints": [
+            {
+              "name": "FMP_API_KEY",
+              "label": "FMP Financial Data API Key",
+              "description": "Financial Modeling Prep API key for market prices, financial statements, and macroeconomic data.",
+              "docs_url": "https://site.financialmodelingprep.com/developer/docs"
+            }
+          ]
         },
         "options": {
           "description": "Options contracts chain, historical OHLCV, and delayed snapshots",

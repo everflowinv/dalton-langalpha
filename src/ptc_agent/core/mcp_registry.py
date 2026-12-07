@@ -10,6 +10,7 @@ import asyncio
 import os
 import random
 import sys
+from collections.abc import Mapping, Sequence  # DALTON-HOOK(deployment-credentials)
 from types import TracebackType
 from typing import Any
 
@@ -41,9 +42,13 @@ __all__ = [
     "build_composite_registry",
     "classify_startup_failure",
     "clear_global_registry",
+    # DALTON-HOOK(deployment-credentials): shared MCP server enabled predicates
+    "enabled_mcp_servers",
     "follow_config",
     "get_global_registry",
+    "is_configured_mcp_server_enabled",
     "reconnect_builtin_remote",
+    "resolve_enabled_mcp_server_names",
     "set_global_registry",
 ]
 
@@ -65,6 +70,48 @@ def _stdio_launch(command: str, args: list[str]) -> tuple[str, list[str]]:
     ):
         return sys.executable, ["-B", *args[2:]]
     return command, args
+
+
+# DALTON-HOOK(deployment-credentials): shared MCP server enabled predicate reused by runtime registry and deployment-credentials catalog
+def enabled_mcp_servers(servers: Sequence[MCPServerConfig]) -> list[MCPServerConfig]:
+    """Return configured MCP servers that are enabled at runtime."""
+    return [s for s in servers if s.enabled]
+
+
+def resolve_enabled_mcp_server_names(
+    *,
+    servers: Sequence[MCPServerConfig] | None = None,
+    config_data: Mapping[str, Any] | None = None,
+) -> frozenset[str]:
+    """Return enabled MCP server names from the runtime merged MCP server config.
+
+    Reuses :func:`ptc_agent.config.utils.merge_mcp_servers` and
+    :func:`enabled_mcp_servers` so deployment-credential visibility uses the
+    exact same merged configuration as :meth:`MCPRegistry.connect_all`.
+    """
+    if servers is None:
+        from ptc_agent.config.file_utils import load_agent_config
+        from ptc_agent.config.utils import merge_mcp_servers
+
+        if config_data is None:
+            config_data = load_agent_config()
+        mcp_section = config_data.get("mcp") if isinstance(config_data, Mapping) else None
+        servers_data = mcp_section.get("servers") if isinstance(mcp_section, Mapping) else None
+        servers = merge_mcp_servers(servers_data)
+    return frozenset(s.name for s in enabled_mcp_servers(servers))
+
+
+def is_configured_mcp_server_enabled(
+    server_name: str,
+    *,
+    servers: Sequence[MCPServerConfig] | None = None,
+    config_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return whether *server_name* is enabled in the runtime merged MCP server config."""
+    return server_name in resolve_enabled_mcp_server_names(
+        servers=servers,
+        config_data=config_data,
+    )
 
 
 class MCPServerConnector:
@@ -707,7 +754,7 @@ class MCPRegistry:
         if self._frozen:
             return
 
-        enabled_servers = [s for s in self.config.mcp.servers if s.enabled]
+        enabled_servers = enabled_mcp_servers(self.config.mcp.servers)  # DALTON-HOOK(deployment-credentials)
         disabled_count = len(self.config.mcp.servers) - len(enabled_servers)
 
         if disabled_count > 0:
@@ -983,7 +1030,7 @@ async def follow_config(config: CoreConfig) -> None:
     current = get_global_registry()
     if current is None:
         return
-    enabled = [s for s in config.mcp.servers if s.enabled]
+    enabled = enabled_mcp_servers(config.mcp.servers)  # DALTON-HOOK(deployment-credentials)
     on = {s.name for s in enabled}
     known = set(current.connectors) | set(current.failed_builtin_remote)
     added = [s for s in enabled if s.name not in known]

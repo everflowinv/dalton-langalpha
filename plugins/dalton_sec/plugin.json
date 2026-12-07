@@ -13,7 +13,15 @@
         "dalton_sec": {
           "description": "SEC EDGAR XBRL facts with deterministic period normalization (calendar/fiscal quarter, annual, YTD, derived Q4, trailing) and restatement selection.",
           "tool_exposure_mode": "summary",
-          "instruction": "Use `get_company_facts(ticker, concepts, period)` for exact quarterly/annual/YTD/derived Q4/trailing SEC XBRL numbers with explicit `restatement` (`as_reported` vs `latest`) and `accession_no` provenance. Use `list_filings(ticker)` to list recent 10-K/10-Q/20-F/6-K filings."
+          "instruction": "Use `get_company_facts(ticker, concepts, period)` for exact quarterly/annual/YTD/derived Q4/trailing SEC XBRL numbers with explicit `restatement` (`as_reported` vs `latest`) and `accession_no` provenance. Use `list_filings(ticker)` to list recent 10-K/10-Q/20-F/6-K filings.",
+          "deployment_blueprints": [
+            {
+              "name": "SEC_USER_AGENT",
+              "label": "SEC EDGAR Identity (User-Agent)",
+              "description": "SEC EDGAR compliant User-Agent header (e.g. 'CompanyName contact@domain.com') used for public SEC filings and XBRL facts.",
+              "docs_url": "https://www.sec.gov/os/accessing-edgar-data"
+            }
+          ]
         }
       }
     }

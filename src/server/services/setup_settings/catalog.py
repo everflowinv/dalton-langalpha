@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # DALTON-HOOK(deployment-credentials)
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any  # DALTON-HOOK(deployment-credentials)
 
 from ptc_agent.config.core import KEYED_KINDS, DaytonaConfig, E2BConfig
 from src.tools.web.manifest import CAPABILITY_SEARCH, get_web_providers
@@ -32,21 +34,15 @@ class KeySpec:
     provider: str
 
 
-@lru_cache(maxsize=1)
-def key_specs() -> tuple[KeySpec, ...]:
-    """The keys the app may hold, in the order it lists them.
-
-    Web providers come from their manifest, so a new one needs no change here.
-    A key that only fetches is its own group, since the agent's search does not
-    run on it.
-    """
+# DALTON-HOOK(deployment-credentials): cache only successful manifest loads so corrupt manifests never poison lru_cache
+def _build_key_specs(web_providers: Mapping[str, Any]) -> tuple[KeySpec, ...]:
     web = tuple(
         KeySpec(
             name=spec.env_key,
             group="search" if spec.capability(CAPABILITY_SEARCH) else "fetch",
             provider=name,
         )
-        for name, spec in get_web_providers().items()
+        for name, spec in web_providers.items()
         if spec.env_key
     )
     sandbox = tuple(
@@ -58,6 +54,28 @@ def key_specs() -> tuple[KeySpec, ...]:
     from src.dalton.deployment_credentials.catalog import merge_dalton_key_specs
 
     return merge_dalton_key_specs(base)
+
+
+@lru_cache(maxsize=1)
+def _cached_key_specs() -> tuple[KeySpec, ...]:
+    return _build_key_specs(get_web_providers())
+
+
+def key_specs() -> tuple[KeySpec, ...]:
+    """The keys the app may hold, in the order it lists them.
+
+    Web providers come from their manifest, so a new one needs no change here.
+    A key that only fetches is its own group, since the agent's search does not
+    run on it.
+    """
+    try:
+        return _cached_key_specs()
+    except Exception:
+        return _build_key_specs({})
+
+
+key_specs.cache_clear = _cached_key_specs.cache_clear  # type: ignore[attr-defined]  # DALTON-HOOK(deployment-credentials)
+key_specs.cache_info = _cached_key_specs.cache_info  # type: ignore[attr-defined]  # DALTON-HOOK(deployment-credentials)
 
 
 def key_names() -> frozenset[str]:

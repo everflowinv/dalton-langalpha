@@ -341,6 +341,8 @@ class MCPServerConfig(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)  # For SSE/HTTP transports
     tool_exposure_mode: Literal["summary", "detailed"] | None = None  # Per-server override
     vault_blueprints: list[VaultBlueprint] = Field(default_factory=list)
+    # DALTON-HOOK(deployment-credentials): deployment-level credential blueprints declared by bundled plugins (separate from personal vault_blueprints)
+    deployment_blueprints: list[VaultBlueprint] = Field(default_factory=list)
     # 'builtin' = from agent_config.yaml; 'user' = user-level server inherited
     # by every workspace of the user unless that workspace switched it off;
     # 'org' = a connector the user's organization sets up. User and org

@@ -33,6 +33,14 @@
             "firecrawl_map",
             "firecrawl_crawl",
             "firecrawl_check_crawl_status"
+          ],
+          "deployment_blueprints": [
+            {
+              "name": "FIRECRAWL_API_KEY",
+              "label": "Firecrawl API Key Pool",
+              "description": "Firecrawl API key for web scraping, crawling, and structured data access.",
+              "docs_url": "https://docs.firecrawl.dev/"
+            }
           ]
         }
       },

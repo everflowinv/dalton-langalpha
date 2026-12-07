@@ -59,6 +59,8 @@ class ServerMeta(BaseModel):
     # expects through the namespace's ``secrets[]``, which also says where
     # each one binds; the request model refuses this key on a user server.
     vault_blueprints: list[VaultBlueprint] = Field(default_factory=list)
+    # DALTON-HOOK(deployment-credentials): deployment-level credential blueprints declared by bundled plugins
+    deployment_blueprints: list[VaultBlueprint] = Field(default_factory=list)
     # The mark this server wears when it is a different brand from its
     # package's, as a site or the https address of the image itself.
     icon: str | None = None
@@ -247,6 +249,8 @@ def _server(
         "instruction": meta.instruction,
         "tool_exposure_mode": meta.tool_exposure_mode,
         "vault_blueprints": list(meta.vault_blueprints),
+        # DALTON-HOOK(deployment-credentials): propagate deployment-level credential blueprints onto MCPServerConfig
+        "deployment_blueprints": list(meta.deployment_blueprints),
         "tools": meta.tools,
         "auth": meta.auth,
     }
@@ -375,3 +379,82 @@ def skills_needing_own_data() -> frozenset[str]:
             if isinstance(meta, dict) and meta.get("needs_own_data") is True
         )
     return frozenset(names)
+
+
+# DALTON-HOOK(deployment-credentials): read deployment_blueprints declared by bundled plugins for deployment credentials catalog
+@dataclass(frozen=True)
+class BundledDeploymentBlueprint:
+    """One deployment-level credential blueprint declared by a bundled plugin server."""
+
+    plugin_name: str
+    bundle_dir_name: str
+    server_name: str
+    blueprint: VaultBlueprint
+
+
+def bundled_deployment_blueprints(
+    *,
+    include_disabled: bool = False,
+) -> tuple[BundledDeploymentBlueprint, ...]:
+    """Collect ``deployment_blueprints`` declared by bundled plugin servers in bundle order.
+
+    When ``include_disabled=False`` (default), inspects only capability-enabled
+    bundles and MCP servers. When ``include_disabled=True``, scans every
+    discovered bundle directory so deployment-credential validation and runtime
+    export can still recognize blueprints belonging to currently disabled
+    plugins without reading ``mcp.json`` transport secrets.
+    """
+    from src.dalton.capabilities import (
+        is_bundled_plugin_enabled_by_capability,
+        is_mcp_server_enabled_by_capability,
+    )
+
+    collected: list[BundledDeploymentBlueprint] = []
+    if include_disabled:
+        raw_bundles: list[Bundle] = []
+        for path in _bundle_dirs():
+            manifest, manifest_ok = _read_json(path / "plugin.json")
+            manifest = manifest or {}
+            declared, servers_ok = _read_json(path / "mcp.json")
+            entries = (declared or {}).get("mcpServers")
+            raw_bundles.append(
+                Bundle(
+                    name=path.name,
+                    path=path,
+                    manifest=manifest,
+                    namespace=_namespace_block(manifest),
+                    servers=entries if isinstance(entries, dict) else {},
+                    readable=manifest_ok and servers_ok,
+                )
+            )
+    else:
+        raw_bundles = bundles()
+
+    for bundle in raw_bundles:
+        plugin_name = (
+            bundle.manifest.get("name").strip()
+            if isinstance(bundle.manifest.get("name"), str)
+            and bundle.manifest.get("name").strip()
+            else bundle.name
+        )
+        if not include_disabled and not is_bundled_plugin_enabled_by_capability(plugin_name):
+            continue
+        metas = _server_metas(bundle.namespace, bundle.name)
+        for key, entry in bundle.servers.items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            if not include_disabled and not is_mcp_server_enabled_by_capability(key):
+                continue
+            meta = metas.get(key)
+            if meta is None or not meta.deployment_blueprints:
+                continue
+            for bp in meta.deployment_blueprints:
+                collected.append(
+                    BundledDeploymentBlueprint(
+                        plugin_name=plugin_name,
+                        bundle_dir_name=bundle.name,
+                        server_name=key,
+                        blueprint=bp,
+                    )
+                )
+    return tuple(collected)
