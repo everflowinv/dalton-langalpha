@@ -6325,4 +6325,86 @@ async def test_data_job_promote_tx_receives_none_for_omitted_registry_fields(
     assert monitors_table[cn_mid]["sort_order"] == 88
 
 
+@pytest.mark.asyncio
+async def test_update_monitor_settings_enforces_org_public_links_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.server.services import policy as policy_mod
+    from src.server.services import share_audience
+
+    mon = _make_monitor(
+        slug="policy-check-mon",
+        owner_user_id="adm-1",
+        visibility="company",
+        source_kind="workspace",
+    )
+    monkeypatch.setattr(
+        monitor_db,
+        "get_monitor_by_slug",
+        create_autospec(monitor_db.get_monitor_by_slug, return_value=mon),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "get_user_tier",
+        create_autospec(monitor_service.get_user_tier, return_value="admin"),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "db_get_workspace",
+        create_autospec(
+            monitor_service.db_get_workspace,
+            return_value={"workspace_id": WS_ID, "user_id": "adm-1", "status": "running"},
+        ),
+    )
+    monkeypatch.setattr(
+        monitor_service,
+        "is_artifact_publishing_enabled",
+        create_autospec(monitor_service.is_artifact_publishing_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        monitor_db,
+        "list_monitor_versions",
+        create_autospec(monitor_db.list_monitor_versions, return_value=[]),
+    )
+    tx_spy = create_autospec(
+        monitor_db.update_monitor_settings_tx,
+        return_value=_make_monitor(
+            slug="policy-check-mon",
+            owner_user_id="adm-1",
+            visibility="own",
+            source_kind="workspace",
+        ),
+    )
+    monkeypatch.setattr(monitor_db, "update_monitor_settings_tx", tx_spy)
+
+    denied_policy = policy_mod.merge(
+        None,
+        policy_mod.PolicyLayer(public_links=False),
+    )
+    monkeypatch.setattr(
+        share_audience,
+        "require_policy",
+        create_autospec(share_audience.require_policy, return_value=denied_policy),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await monitor_service.update_monitor_settings(
+            "policy-check-mon",
+            UpdateMonitorRequest(visibility="public"),
+            caller_id="adm-1",
+        )
+    assert exc_info.value.status_code == 403
+    tx_spy.assert_not_awaited()
+
+    # Non-public update still succeeds when org disables public_links
+    res = await monitor_service.update_monitor_settings(
+        "policy-check-mon",
+        UpdateMonitorRequest(visibility="own"),
+        caller_id="adm-1",
+    )
+    assert res["monitor"]["visibility"] == "own"
+    tx_spy.assert_awaited_once()
+
+
+
 

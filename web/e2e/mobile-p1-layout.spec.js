@@ -14,7 +14,7 @@
  * Run outside sandbox via Playwright (`cd web && pnpm test:e2e e2e/mobile-p1-layout.spec.js`).
  */
 import { test, expect, mockAPI, configureSSE, resetMockServer } from './fixtures.js';
-import { sampleWorkspace, sampleThread, sseEvents } from './helpers/mockResponses.js';
+import { defaultResponses, sampleWorkspace, sampleThread, sseEvents } from './helpers/mockResponses.js';
 
 const VIEWPORT = { width: 390, height: 844 };
 
@@ -548,6 +548,19 @@ test.describe('Mobile 390x844 interactive flows (HTML crumbs + Publish 2x2, Bott
     const thread = sampleThread({ thread_id: THREAD_ID, workspace_id: WS_ID });
     await mockAPI(page, {
       ...capabilityMocks(true),
+      // Public links allowed, so the publish dialog shows all four choices.
+      'GET /users/me': {
+        ...defaultResponses['GET /users/me'],
+        policy: {
+          models: { allowed: null },
+          own_model_access: { api_keys: true, subscriptions: true },
+          public_links: true,
+          trading: true,
+          own_machines: true,
+          user_connectors: true,
+          set_by: {},
+        },
+      },
       'GET /workspaces': { workspaces: [ws], total: 1, limit: 20, offset: 0 },
       'GET /workspaces/*': ws,
       'GET /threads': { threads: [thread], total: 1, limit: 20, offset: 0 },
@@ -625,7 +638,7 @@ test.describe('Mobile 390x844 interactive flows (HTML crumbs + Publish 2x2, Bott
     const grid = page.getByTestId('publish-visibility-grid');
     await expect(grid).toBeVisible({ timeout: 10000 });
     const visButtons = grid.locator('button');
-    expect(await visButtons.count()).toBe(4);
+    await expect(visButtons).toHaveCount(4);
     const boxes = await Promise.all([0, 1, 2, 3].map((i) => visButtons.nth(i).boundingBox()));
     for (const b of boxes) expect(b).not.toBeNull();
     // Row 1: two side-by-side columns
