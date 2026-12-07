@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import i18n from '@/i18n';
 import { renderWithProviders } from '@/test/utils';
 import type { Automation, DeliveryOptions } from '@/types/automation';
@@ -150,6 +150,24 @@ afterEach(() => {
 
 const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts);
 
+async function pickManualTargets(groupName: string, rawTargets: string) {
+  const group = await screen.findByRole('group', { name: groupName });
+  const trigger = within(group).getByRole('button', {
+    name: new RegExp(label('automation:notifyPickTargets')),
+  });
+  fireEvent.click(trigger);
+  const manualToggle = screen.queryByRole('button', {
+    name: label('automation:channelTargetManualToggle'),
+  });
+  if (manualToggle) {
+    fireEvent.click(manualToggle);
+  }
+  const input = await screen.findByLabelText(label('automation:channelTargetManualInputLabel'));
+  fireEvent.change(input, { target: { value: rawTargets } });
+  fireEvent.click(screen.getByRole('button', { name: label('automation:channelTargetManualAdd') }));
+  fireEvent.click(trigger);
+}
+
 describe('Automations report delivery confirmation dialog (AD5)', () => {
   it('shows confirmation dialog for group targets, issues one-time token on confirm, and aborts on cancel', async () => {
     confirmMocks.precheck.mockResolvedValue({
@@ -204,8 +222,10 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     );
     const profileInput = await screen.findByLabelText(label('automation:reportDeliveryConfirmProfile'));
     fireEvent.change(profileInput, { target: { value: 'daily-filing-alert' } });
-    const targetsInput = await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets'));
-    fireEvent.change(targetsInput, { target: { value: 'feishu:chat:oc_group_auth_1' } });
+    await pickManualTargets(
+      label('automation:reportDeliveryConfirmReportTargets'),
+      'feishu:chat:oc_group_auth_1',
+    );
 
     // Submit form -> precheck runs, dialog opens, createAutomation NOT called yet
     const submitBtn = screen.getByRole('button', { name: label('common.create') });
@@ -241,7 +261,7 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     expect(sentPayload?.report_delivery_confirmation_token).toBe('one-time-tok-xyz');
   });
 
-  it('preserves trailing comma while typing multiple targets and distinguishes inherit vs disabled text_targets', async () => {
+  it('supports adding multiple targets and distinguishes inherit vs disabled text_targets', async () => {
     confirmMocks.precheck.mockResolvedValue({
       data: {
         needs_confirmation: true,
@@ -280,14 +300,16 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
       target: { value: 'daily-filing-alert' },
     });
 
-    // Trailing comma must stay intact so user can type a second target.
-    const reportInput = (await screen.findByLabelText(
+    // Add multiple targets via manual input in the picker.
+    await pickManualTargets(
       label('automation:reportDeliveryConfirmReportTargets'),
-    )) as HTMLInputElement;
-    fireEvent.change(reportInput, { target: { value: 'feishu:chat:oc_group_1,' } });
-    expect(reportInput.value).toBe('feishu:chat:oc_group_1,');
-    fireEvent.change(reportInput, { target: { value: 'feishu:chat:oc_group_1, feishu:chat:oc_group_2' } });
-    expect(reportInput.value).toBe('feishu:chat:oc_group_1, feishu:chat:oc_group_2');
+      'feishu:chat:oc_group_1, feishu:chat:oc_group_2',
+    );
+    const reportGroup = screen.getByRole('group', {
+      name: label('automation:reportDeliveryConfirmReportTargets'),
+    });
+    expect(within(reportGroup).getByText('feishu:chat:oc_group_1')).toBeTruthy();
+    expect(within(reportGroup).getByText('feishu:chat:oc_group_2')).toBeTruthy();
 
     // Explicitly choose "Do not send plain text" -> sends text_targets: [] instead of omitting it.
     const textModeSelect = screen.getByLabelText(label('automation:reportDeliveryTextMode'));
@@ -423,9 +445,9 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     fireEvent.change(await screen.findByLabelText(label('automation:reportDeliveryConfirmProfile')), {
       target: { value: 'daily-filing-alert' },
     });
-    fireEvent.change(
-      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
-      { target: { value: 'feishu:chat:oc_group_1' } },
+    await pickManualTargets(
+      label('automation:reportDeliveryConfirmReportTargets'),
+      'feishu:chat:oc_group_1',
     );
 
     const failureModeSelect = screen.getByLabelText(
@@ -522,9 +544,17 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     renderWithProviders(<Automations />, { route: '/automations?view=manage&id=auto-follow-global' });
     fireEvent.click(await screen.findByRole('button', { name: label('automation:edit') }));
     fireEvent.click(await screen.findByRole('button', { name: new RegExp(label('automation:moreOptions')) }));
-    fireEvent.change(
-      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
-      { target: { value: 'feishu:user:ou_new_2' } },
+    const editReportGroup = await screen.findByRole('group', {
+      name: label('automation:reportDeliveryConfirmReportTargets'),
+    });
+    fireEvent.click(
+      within(editReportGroup).getByRole('button', {
+        name: label('automation:notifyRemoveTarget', { name: 'feishu:user:ou_old_1' }),
+      }),
+    );
+    await pickManualTargets(
+      label('automation:reportDeliveryConfirmReportTargets'),
+      'feishu:user:ou_new_2',
     );
     fireEvent.click(screen.getByRole('button', { name: label('automation:saveChanges') }));
 
@@ -577,9 +607,9 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     fireEvent.change(await screen.findByLabelText(label('automation:reportDeliveryConfirmProfile')), {
       target: { value: 'daily-filing-alert' },
     });
-    fireEvent.change(
-      await screen.findByLabelText(label('automation:reportDeliveryConfirmReportTargets')),
-      { target: { value: 'feishu:chat:oc_group_1' } },
+    await pickManualTargets(
+      label('automation:reportDeliveryConfirmReportTargets'),
+      'feishu:chat:oc_group_1',
     );
 
     const failureModeSelect = screen.getByLabelText(label('automation:reportDeliveryFailureMode'));
@@ -587,17 +617,16 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     // Switch to "none" (explicit []) then to "custom" with a group target
     fireEvent.change(failureModeSelect, { target: { value: 'none' } });
     expect(
-      screen.queryByLabelText(label('automation:reportDeliveryConfirmFailureTargets'), {
-        selector: 'input',
+      screen.queryByRole('group', {
+        name: label('automation:reportDeliveryConfirmFailureTargets'),
       }),
     ).toBeNull();
 
     fireEvent.change(failureModeSelect, { target: { value: 'custom' } });
-    const failureInput = await screen.findByLabelText(
+    await pickManualTargets(
       label('automation:reportDeliveryConfirmFailureTargets'),
-      { selector: 'input' },
+      'feishu:chat:oc_example_ops_group',
     );
-    fireEvent.change(failureInput, { target: { value: 'feishu:chat:oc_example_ops_group' } });
 
     fireEvent.click(screen.getByRole('button', { name: label('common.create') }));
     await waitFor(() => {

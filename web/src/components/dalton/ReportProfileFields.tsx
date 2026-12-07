@@ -2,7 +2,11 @@ import React, { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import type { ReportProfileConfig } from '@/types/automation';
+import ChannelTargetPicker, { type ChannelTargetChannel } from './ChannelTargetPicker';
+
+const REPORT_CARD_CHANNELS: readonly ChannelTargetChannel[] = ['feishu'];
 
 interface ReportProfileFieldsProps {
   value: ReportProfileConfig | null | undefined;
@@ -11,22 +15,6 @@ interface ReportProfileFieldsProps {
 
 type TextTargetMode = 'inherit' | 'custom' | 'none';
 type FailureTargetMode = 'inherit' | 'custom' | 'none';
-
-function parseTargetLines(raw: string): string[] {
-  return raw
-    .split(/[\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function formatTargetLines(targets: string[] | null | undefined): string {
-  return (targets ?? []).join(', ');
-}
-
-function sameTargetList(a: string[], b: string[] | null | undefined): boolean {
-  const right = b ?? [];
-  return a.length === right.length && a.every((item, idx) => item === right[idx]);
-}
 
 function deriveTextMode(textTargets: string[] | null | undefined): TextTargetMode {
   if (textTargets === undefined || textTargets === null) return 'inherit';
@@ -40,51 +28,44 @@ function deriveFailureMode(failureTargets: string[] | null | undefined): Failure
 
 export default function ReportProfileFields({ value, onChange }: ReportProfileFieldsProps) {
   const { t } = useTranslation();
+  const { isAdmin } = useCallerIdentity();
   const uid = useId();
   const [expanded, setExpanded] = useState(!!value);
-  const [reportDraft, setReportDraft] = useState(() => formatTargetLines(value?.report_targets));
-  const [textDraft, setTextDraft] = useState(() => formatTargetLines(value?.text_targets));
-  const [failureDraft, setFailureDraft] = useState(() => formatTargetLines(value?.failure_targets));
   const [textMode, setTextMode] = useState<TextTargetMode>(() => deriveTextMode(value?.text_targets));
   const [failureMode, setFailureMode] = useState<FailureTargetMode>(() => deriveFailureMode(value?.failure_targets));
-
-  // Resync drafts only when the controlled value diverges from what the user's raw draft parses to
-  // (e.g. switching automations or clearing), preserving trailing commas/whitespace while typing.
-  useEffect(() => {
-    const nextReport = value?.report_targets ?? [];
-    setReportDraft((prev) => (sameTargetList(parseTargetLines(prev), nextReport) ? prev : formatTargetLines(nextReport)));
-  }, [value?.report_targets]);
+  const [customTextDraft, setCustomTextDraft] = useState<string[]>(() =>
+    value?.text_targets && value.text_targets.length > 0 ? value.text_targets : [],
+  );
+  const [customFailureDraft, setCustomFailureDraft] = useState<string[]>(() =>
+    value?.failure_targets && value.failure_targets.length > 0 ? value.failure_targets : [],
+  );
 
   useEffect(() => {
     const incoming = value?.failure_targets;
     if (incoming === undefined || incoming === null) {
       setFailureMode('inherit');
-      setFailureDraft((prev) => (parseTargetLines(prev).length === 0 ? prev : ''));
       return;
     }
     if (incoming.length === 0) {
       setFailureMode((prev) => (prev === 'custom' ? 'custom' : 'none'));
-      setFailureDraft((prev) => (parseTargetLines(prev).length === 0 ? prev : ''));
       return;
     }
     setFailureMode('custom');
-    setFailureDraft((prev) => (sameTargetList(parseTargetLines(prev), incoming) ? prev : formatTargetLines(incoming)));
+    setCustomFailureDraft(incoming);
   }, [value?.failure_targets]);
 
   useEffect(() => {
     const incoming = value?.text_targets;
     if (incoming === undefined || incoming === null) {
       setTextMode('inherit');
-      setTextDraft((prev) => (parseTargetLines(prev).length === 0 ? prev : ''));
       return;
     }
     if (incoming.length === 0) {
       setTextMode((prev) => (prev === 'custom' ? 'custom' : 'none'));
-      setTextDraft((prev) => (parseTargetLines(prev).length === 0 ? prev : ''));
       return;
     }
     setTextMode('custom');
-    setTextDraft((prev) => (sameTargetList(parseTargetLines(prev), incoming) ? prev : formatTargetLines(incoming)));
+    setCustomTextDraft(incoming);
   }, [value?.text_targets]);
 
   const active = expanded || !!value;
@@ -98,11 +79,10 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         className="h-7 px-2 text-xs"
         onClick={() => {
           setExpanded(true);
-          setReportDraft('');
-          setTextDraft('');
-          setFailureDraft('');
           setTextMode('inherit');
           setFailureMode('inherit');
+          setCustomTextDraft([]);
+          setCustomFailureDraft([]);
           onChange({
             profile: '',
             report_targets: [],
@@ -133,11 +113,10 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
       return;
     }
     if (mode === 'none') {
-      setTextDraft('');
       onChange({ ...current, text_targets: [] });
       return;
     }
-    onChange({ ...current, text_targets: parseTargetLines(textDraft) });
+    onChange({ ...current, text_targets: customTextDraft });
   };
 
   const handleFailureModeChange = (mode: FailureTargetMode) => {
@@ -154,11 +133,10 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
       return;
     }
     if (mode === 'none') {
-      setFailureDraft('');
       onChange({ ...current, failure_targets: [] });
       return;
     }
-    onChange({ ...current, failure_targets: parseTargetLines(failureDraft) });
+    onChange({ ...current, failure_targets: customFailureDraft });
   };
 
   return (
@@ -180,15 +158,13 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         <label htmlFor={`${uid}-report`} className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
           {t('automation:reportDeliveryConfirmReportTargets', '报告卡片目标')}
         </label>
-        <Input
+        <ChannelTargetPicker
           id={`${uid}-report`}
-          aria-label={t('automation:reportDeliveryConfirmReportTargets', '报告卡片目标')}
-          value={reportDraft}
-          onChange={(e) => {
-            const raw = e.target.value;
-            setReportDraft(raw);
-            onChange({ ...current, report_targets: parseTargetLines(raw) });
-          }}
+          ariaLabel={t('automation:reportDeliveryConfirmReportTargets', '报告卡片目标')}
+          value={current.report_targets}
+          onChange={(next) => onChange({ ...current, report_targets: next })}
+          channels={REPORT_CARD_CHANNELS}
+          includeGroups={isAdmin}
           placeholder="feishu:chat:oc_... / feishu:user:ou_..."
         />
       </div>
@@ -214,18 +190,15 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           <option value="none">{t('automation:reportDeliveryTextModeNone', '不发送纯文本')}</option>
         </select>
         {textMode === 'custom' && (
-          <Input
+          <ChannelTargetPicker
             id={`${uid}-text`}
-            aria-label={t('automation:reportDeliveryConfirmTextTargets', '纯文本目标')}
-            value={textDraft}
-            onChange={(e) => {
-              const raw = e.target.value;
-              setTextDraft(raw);
-              onChange({
-                ...current,
-                text_targets: parseTargetLines(raw),
-              });
+            ariaLabel={t('automation:reportDeliveryConfirmTextTargets', '纯文本目标')}
+            value={current.text_targets ?? []}
+            onChange={(next) => {
+              setCustomTextDraft(next);
+              onChange({ ...current, text_targets: next });
             }}
+            includeGroups={isAdmin}
             placeholder="feishu:chat:oc_... / discord:channel:..."
           />
         )}
@@ -252,15 +225,15 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           <option value="none">{t('automation:reportDeliveryFailureModeNone', '关闭失败提醒')}</option>
         </select>
         {failureMode === 'custom' && (
-          <Input
+          <ChannelTargetPicker
             id={`${uid}-failure`}
-            aria-label={t('automation:reportDeliveryConfirmFailureTargets', '失败告警目标')}
-            value={failureDraft}
-            onChange={(e) => {
-              const raw = e.target.value;
-              setFailureDraft(raw);
-              onChange({ ...current, failure_targets: parseTargetLines(raw) });
+            ariaLabel={t('automation:reportDeliveryConfirmFailureTargets', '失败告警目标')}
+            value={current.failure_targets ?? []}
+            onChange={(next) => {
+              setCustomFailureDraft(next);
+              onChange({ ...current, failure_targets: next });
             }}
+            includeGroups={isAdmin}
             placeholder="feishu:chat:oc_... / discord:channel:... / feishu:user:ou_..."
           />
         )}
@@ -274,11 +247,10 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           className="h-7 px-2 text-xs"
           onClick={() => {
             setExpanded(false);
-            setReportDraft('');
-            setTextDraft('');
-            setFailureDraft('');
             setTextMode('inherit');
             setFailureMode('inherit');
+            setCustomTextDraft([]);
+            setCustomFailureDraft([]);
             onChange(null);
           }}
         >
