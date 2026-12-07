@@ -29,8 +29,6 @@ from src.dalton.deployment_credentials.catalog import (
     PLUGIN_MARKETPLACE_URL_KEY,
     DaltonDeploymentFieldSpec,
     get_field_specs,
-    is_field_owner_enabled,
-    is_owner_filter_active,
     serialize_field_owner,
 )
 from src.dalton.deployment_credentials.probes import ProbeTarget, run_credential_probe
@@ -404,91 +402,101 @@ async def get_deployment_settings_endpoint(
     _loaded_catalog, catalog_available = (
         await dc_catalog.try_ensure_team_catalog_loaded_for_deployment_credentials()
     )
-    revision, saved_rows, updated_at_map = await read_settings_snapshot_detailed()
-    at_start = setup_env._snapshot()
-    current_env = _build_merged_env_for_validation(saved_rows, at_start)
+    with dc_catalog.catalog_eval_scope():
+        revision, saved_rows, updated_at_map = await read_settings_snapshot_detailed()
+        at_start = setup_env._snapshot()
+        current_env = _build_merged_env_for_validation(saved_rows, at_start)
 
-    fields = [
-        _resolve_field_view(
-            spec,
-            revision=revision,
-            saved_rows=saved_rows,
-            updated_at_map=updated_at_map,
-            profile=profile,
-            owner_enabled=(
-                is_field_owner_enabled(spec.owner, current_env, profile=profile)
-                if is_owner_filter_active(spec, profile=profile)
-                else True
-            ),
-        )
-        for spec in get_field_specs(
+        visible_specs = get_field_specs(
             profile=profile,
             env_view=current_env,
             only_enabled=True,
             include_llm=catalog_available,
         )
-    ]
+        fields = [
+            _resolve_field_view(
+                spec,
+                revision=revision,
+                saved_rows=saved_rows,
+                updated_at_map=updated_at_map,
+                profile=profile,
+                owner_enabled=True,
+            )
+            for spec in visible_specs
+        ]
 
-    public_url = get_dalton_public_app_url()
-    google_eligible, google_reason = google_redirect_uri_eligible(public_url)
-    applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
-        local_applied_revision=get_applied_revision(),
-        local_unapplied=bool(setup_apply._unapplied),
-    )
-    pending_apply = bool(applied_revision < revision or any_worker_unapplied)
-
-    content: dict[str, Any] = {
-        "profile": profile.value,
-        "revision": revision,
-        "applied_revision": applied_revision,
-        "pending_apply": pending_apply,
-        "encryption_configured": encryption_configured(),
-        "fields": fields,
-        "redirect_uris": {
-            "google": build_integration_redirect_uri("google"),
-            "feishu": build_integration_redirect_uri("feishu"),
-        },
-        "feishu_events_url": build_feishu_integration_events_url(),
-        "google_redirect_uri_eligible": google_eligible,
-        "google_redirect_uri_reason": google_reason,
-    }
-
-    if dc_catalog.DEFAULT_MAX_BATCH >= 2:
-        content["required_cloud_providers"] = list(
-            compute_required_cloud_providers(current_env)
+        public_url = get_dalton_public_app_url()
+        google_eligible, google_reason = google_redirect_uri_eligible(public_url)
+        applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
+            local_applied_revision=get_applied_revision(),
+            local_unapplied=bool(setup_apply._unapplied),
         )
-        content["existing_cloud_computer_counts"] = (
-            await read_existing_cloud_computer_counts()
-        )
-        content["search_routing"] = resolve_deployment_search_routing(
-            profile=profile,
-        )
+        pending_apply = bool(applied_revision < revision or any_worker_unapplied)
 
-    if dc_catalog.DEFAULT_MAX_BATCH >= 3:
-        env_with_gateway_on = dict(current_env)
-        env_with_gateway_on[dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY] = "true"
-        channel_sub_states: dict[str, bool] = {}
-        for spec in get_field_specs(profile=profile, include_llm=False):
-            if (
-                spec.section == "channels"
-                and spec.input_kind in ("boolean", "boolean_one")
-                and spec.name != dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY
-            ):
-                channel_sub_states[spec.name] = resolve_runtime_boolean_setting(
-                    spec.name,
-                    input_kind=spec.input_kind,
+        content: dict[str, Any] = {
+            "profile": profile.value,
+            "revision": revision,
+            "applied_revision": applied_revision,
+            "pending_apply": pending_apply,
+            "encryption_configured": encryption_configured(),
+            "fields": fields,
+            "redirect_uris": {
+                "google": build_integration_redirect_uri("google"),
+                "feishu": build_integration_redirect_uri("feishu"),
+            },
+            "feishu_events_url": build_feishu_integration_events_url(),
+            "google_redirect_uri_eligible": google_eligible,
+            "google_redirect_uri_reason": google_reason,
+        }
+
+        if dc_catalog.DEFAULT_MAX_BATCH >= 2:
+            content["required_cloud_providers"] = list(
+                compute_required_cloud_providers(current_env)
+            )
+            content["existing_cloud_computer_counts"] = (
+                await read_existing_cloud_computer_counts()
+            )
+            try:
+                content["search_routing"] = resolve_deployment_search_routing(
                     profile=profile,
-                    environ=env_with_gateway_on,
                 )
-        if channel_sub_states:
-            content["channel_subordinate_switch_states"] = channel_sub_states
+            except Exception as exc:
+                logger.warning(
+                    "Failed to resolve deployment search routing (web providers manifest unavailable): %s",
+                    exc,
+                )
+                content["search_routing"] = {
+                    "configured_search_api": None,
+                    "primary_provider": None,
+                    "primary_display_name": None,
+                    "providers": {},
+                }
 
-    if dc_catalog.DEFAULT_MAX_BATCH >= 4:
-        content["model_catalog_available"] = catalog_available
-        content["whisper_worker_eligible"] = dc_catalog.is_whisper_worker_eligible(
-            current_env,
-            profile=profile,
-        )
+        if dc_catalog.DEFAULT_MAX_BATCH >= 3:
+            env_with_gateway_on = dict(current_env)
+            env_with_gateway_on[dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY] = "true"
+            channel_sub_states: dict[str, bool] = {}
+            for spec in get_field_specs(profile=profile, include_llm=False):
+                if (
+                    spec.section == "channels"
+                    and spec.input_kind in ("boolean", "boolean_one")
+                    and spec.name != dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY
+                ):
+                    channel_sub_states[spec.name] = resolve_runtime_boolean_setting(
+                        spec.name,
+                        input_kind=spec.input_kind,
+                        profile=profile,
+                        environ=env_with_gateway_on,
+                    )
+            if channel_sub_states:
+                content["channel_subordinate_switch_states"] = channel_sub_states
+
+        if dc_catalog.DEFAULT_MAX_BATCH >= 4:
+            content["model_catalog_available"] = catalog_available
+            content["whisper_worker_eligible"] = dc_catalog.is_whisper_worker_eligible(
+                current_env,
+                profile=profile,
+            )
 
     return JSONResponse(
         status_code=200,

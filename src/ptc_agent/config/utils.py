@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         KindsInReach,
         LoggingConfig,
         MCPConfig,
+        MCPServerConfig,  # DALTON-HOOK(deployment-credentials)
         SandboxConfig,
     )
 
@@ -285,6 +286,57 @@ def default_search_api(config_data: Mapping[str, Any], *, autodetect: bool = Tru
     )
 
 
+# DALTON-HOOK(deployment-credentials): shared runtime MCP server merge reused by create_mcp_config and mcp_registry
+def merge_mcp_servers(
+    servers_data: Any,
+    *,
+    log_summary: bool = False,
+) -> list[MCPServerConfig]:
+    """Merge bundled MCP servers with YAML ``mcp.servers`` overrides and capability filtering."""
+    from ptc_agent.config.core import MCPServerConfig
+    from ptc_agent.config.plugins import bundled_mcp_servers
+    # DALTON-HOOK(standalone-core): filter YAML and merged MCP servers by active capabilities
+    from src.dalton.capabilities import (
+        filter_mcp_server_dicts_by_capability,
+        filter_mcp_servers_by_capability,
+    )
+
+    mcp_servers = bundled_mcp_servers()
+    bundled = len(mcp_servers)
+    overridden = 0
+    index = {s.name: i for i, s in enumerate(mcp_servers)}
+    for server in filter_mcp_server_dicts_by_capability(servers_data):
+        fields = {k: v for k, v in server.items() if k != "source"}
+        position = index.get(fields.get("name"))
+        if position is None:
+            # DALTON-HOOK(standalone-core): delegate unmounted extra-plugin partial-override check to Dalton
+            from src.dalton.plugin_loader import should_skip_unmounted_partial_override
+
+            if should_skip_unmounted_partial_override(fields):
+                continue
+            config = MCPServerConfig(**fields)
+            index[config.name] = len(mcp_servers)
+            mcp_servers.append(config)
+            continue
+        # Re-validate the merged whole rather than model_copy(update=...),
+        # which would write the YAML values in unchecked.
+        base = mcp_servers[position]
+        mcp_servers[position] = MCPServerConfig(**{**base.model_dump(), **fields})
+        overridden += 1
+        if log_summary:
+            logger.info(
+                "agent_config.yaml overrides bundled MCP server %r: %s",
+                base.name, ", ".join(sorted(k for k in fields if k != "name")) or "nothing",
+            )
+    mcp_servers = filter_mcp_servers_by_capability(mcp_servers)
+    if log_summary:
+        logger.info(
+            "MCP servers configured: %d (%d bundled, %d added, %d overridden)",
+            len(mcp_servers), bundled, len(mcp_servers) - bundled, overridden,
+        )
+    return mcp_servers
+
+
 def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
     """Create MCPConfig from config data dictionary.
 
@@ -294,8 +346,7 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
     Returns:
         Configured MCPConfig object
     """
-    from ptc_agent.config.core import MCPConfig, MCPServerConfig
-    from ptc_agent.config.plugins import bundled_mcp_servers
+    from ptc_agent.config.core import MCPConfig
 
     validate_section_fields(data, MCP_REQUIRED_FIELDS, "mcp")
     # The bundles under plugins/ are where the shipped servers are declared;
@@ -315,43 +366,7 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
     # ignored so a config file can't mark one as an (untrusted) workspace
     # server. ``headers`` passes through as a model field (built-ins may
     # declare http/sse headers too).
-    # DALTON-HOOK(standalone-core): filter YAML and merged MCP servers by active capabilities
-    from src.dalton.capabilities import (
-        filter_mcp_server_dicts_by_capability,
-        filter_mcp_servers_by_capability,
-    )
-
-    mcp_servers = bundled_mcp_servers()
-    bundled = len(mcp_servers)
-    overridden = 0
-    index = {s.name: i for i, s in enumerate(mcp_servers)}
-    for server in filter_mcp_server_dicts_by_capability(data.get("servers")):
-        fields = {k: v for k, v in server.items() if k != "source"}
-        position = index.get(fields.get("name"))
-        if position is None:
-            # DALTON-HOOK(standalone-core): delegate unmounted extra-plugin partial-override check to Dalton
-            from src.dalton.plugin_loader import should_skip_unmounted_partial_override
-
-            if should_skip_unmounted_partial_override(fields):
-                continue
-            config = MCPServerConfig(**fields)
-            index[config.name] = len(mcp_servers)
-            mcp_servers.append(config)
-            continue
-        # Re-validate the merged whole rather than model_copy(update=...),
-        # which would write the YAML values in unchecked.
-        base = mcp_servers[position]
-        mcp_servers[position] = MCPServerConfig(**{**base.model_dump(), **fields})
-        overridden += 1
-        logger.info(
-            "agent_config.yaml overrides bundled MCP server %r: %s",
-            base.name, ", ".join(sorted(k for k in fields if k != "name")) or "nothing",
-        )
-    mcp_servers = filter_mcp_servers_by_capability(mcp_servers)
-    logger.info(
-        "MCP servers configured: %d (%d bundled, %d added, %d overridden)",
-        len(mcp_servers), bundled, len(mcp_servers) - bundled, overridden,
-    )
+    mcp_servers = merge_mcp_servers(data.get("servers"), log_summary=True)  # DALTON-HOOK(deployment-credentials)
     return MCPConfig(
         servers=mcp_servers,
         tool_discovery_enabled=data["tool_discovery_enabled"],

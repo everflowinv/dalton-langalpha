@@ -1407,6 +1407,9 @@ sequenceDiagram
    - **修改文件**：`src/ptc_agent/config/core.py`、`src/ptc_agent/config/plugins.py`、`plugins/dalton_sec/plugin.json`、`plugins/langalpha_market_data/plugin.json`、`plugins/firecrawl/plugin.json`、`scripts/dalton/check_hooks.sh`、`src/dalton/deployment_credentials/catalog.py`、`tests/unit/dalton/test_deployment_credentials_api.py`、`tests/unit/dalton/test_settings_registry.py`。
    - **实施要点**：在 `core.py` 与 `plugins.py`（标注 `DALTON-HOOK(deployment-credentials)`）解析 `deployment_blueprints: list[VaultBlueprint]`（将无注释 JSON `plugins/langalpha_market_data/plugin.json` 登记入 `check_hooks.sh` 的 `AUDIT_EXEMPT_FILES`）；`SEC_USER_AGENT`、`FMP_API_KEY` 迁入插件清单声明，5 家搜索引擎与 `FIRECRAWL_API_KEY` 密钥池改为从 `src/tools/web/manifest.py:get_web_providers()` 动态汇总并叠加池化与探测配置，仅在对应插件或搜索/抓取服务商启用时显示。
    - **验收方法**：`bash scripts/dalton/check_hooks.sh --strict && uv run pytest tests/unit/dalton/test_deployment_credentials_api.py tests/unit/dalton/test_settings_registry.py tests/unit/dalton/test_deployment_credentials_env_inventory.py -v --tb=short`（验证禁用插件或搜索服务商后对应密钥行自动隐藏，已存 `FMP_API_KEY` 与 `firecrawl_keys` 读写探测契约保持一致）。
+   - **已知边界**：
+     - `web_providers.json` 随代码发布，应用启动时读取；文件内容由测试保证。
+     - 通过插件 `deployment_blueprints` 新增、且没有静态凭据组的密钥，读取随插件在场；现有 FMP、SEC、Firecrawl 均有静态组。
 
 ---
 

@@ -10,7 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -98,6 +100,7 @@ class PluginOwner:
     """Field owned by one or more plugins (step 4g wires plugin manifest blueprints)."""
 
     plugins: tuple[str, ...]
+    servers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -727,137 +730,143 @@ BATCH1_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     ),
 )
 
-BATCH2_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
-    # B2: Market data & SEC identity (2 open fields)
-    DaltonDeploymentFieldSpec(
-        name=SEC_USER_AGENT_KEY,
-        group="data",
-        provider="sec",
-        section="market_sec",
-        label_zh="SEC EDGAR 合规身份（User-Agent）",
-        label_en="SEC EDGAR Identity (User-Agent)",
-        secret=False,
-        credential_group="sec_identity",
-        input_kind="text",
-        owner=PluginOwner(("dalton-sec", "langalpha-market-data")),
-        profiles=ALL_PROFILES,
-        requires_restart="sandbox_hint",
-        test_kind=None,
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=FMP_API_KEY,
-        group="data",
-        provider="fmp",
-        section="market_sec",
-        label_zh="FMP 金融行情与财务 API 密钥",
-        label_en="FMP Financial Data API Key",
-        secret=True,
-        credential_group="fmp",
-        input_kind="secret",
-        owner=PluginOwner(("langalpha-market-data",)),
-        profiles=ALL_PROFILES,
-        requires_restart="sandbox_hint",
-        test_kind="fmp",
-        batch=2,
-    ),
-    # B3: Web search & crawl (6 open fields, Firecrawl uses secret_list key pool)
-    DaltonDeploymentFieldSpec(
-        name=TAVILY_API_KEY,
-        group="search",
-        provider="tavily",
-        section="web_search",
-        label_zh="Tavily 网页搜索 API 密钥",
-        label_en="Tavily Search API Key",
-        secret=True,
-        credential_group="tavily",
-        input_kind="secret",
-        owner=WebProviderOwner("tavily"),
-        profiles=ALL_PROFILES,
-        requires_restart="next_turn",
-        test_kind="tavily",
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=SERPER_API_KEY,
-        group="search",
-        provider="serper",
-        section="web_search",
-        label_zh="Serper Google 搜索 API 密钥",
-        label_en="Serper Search API Key",
-        secret=True,
-        credential_group="serper",
-        input_kind="secret",
-        owner=WebProviderOwner("serper"),
-        profiles=ALL_PROFILES,
-        requires_restart="next_turn",
-        test_kind="serper",
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=EXA_API_KEY,
-        group="search",
-        provider="exa",
-        section="web_search",
-        label_zh="Exa 语义搜索 API 密钥",
-        label_en="Exa Search API Key",
-        secret=True,
-        credential_group="exa",
-        input_kind="secret",
-        owner=WebProviderOwner("exa"),
-        profiles=ALL_PROFILES,
-        requires_restart="next_turn",
-        test_kind="exa",
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=BOCHA_API_KEY,
-        group="search",
-        provider="bocha",
-        section="web_search",
-        label_zh="博查（Bocha）中文搜索 API 密钥",
-        label_en="Bocha Search API Key",
-        secret=True,
-        credential_group="bocha",
-        input_kind="secret",
-        owner=WebProviderOwner("bocha"),
-        profiles=ALL_PROFILES,
-        requires_restart="next_turn",
-        test_kind="bocha",
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=PARALLEL_API_KEY,
-        group="search",
-        provider="parallel",
-        section="web_search",
-        label_zh="Parallel 网页深度检索 API 密钥",
-        label_en="Parallel Search API Key",
-        secret=True,
-        credential_group="parallel",
-        input_kind="secret",
-        owner=WebProviderOwner("parallel"),
-        profiles=ALL_PROFILES,
-        requires_restart="next_turn",
-        test_kind="parallel",
-        batch=2,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=FIRECRAWL_API_KEY,
-        group="fetch",
-        provider="firecrawl",
-        section="web_search",
-        label_zh="Firecrawl 网页抓取密钥池",
-        label_en="Firecrawl API Key Pool",
-        secret=True,
-        credential_group="firecrawl_keys",
-        input_kind="secret_list",
-        owner=WebProviderOwner("firecrawl"),
-        profiles=ALL_PROFILES,
-        requires_restart="none",
-        test_kind="firecrawl_keys",
-        batch=2,
-    ),
+@dataclass(frozen=True)
+class _PluginBlueprintFieldOverlay:
+    """Dalton UI, credential-group, restart, and probe overlay for plugin-declared blueprints."""
+
+    group: str
+    provider: str
+    section: str
+    label_zh: str
+    label_en: str
+    secret: bool
+    credential_group: str | None = None
+    input_kind: InputKind = "secret"
+    requires_restart: RestartKind = "sandbox_hint"
+    test_kind: str | None = None
+    batch: BatchNumber = 2
+
+
+@dataclass(frozen=True)
+class _WebProviderFieldOverlay:
+    """Dalton UI, pooling, restart, and probe overlay for web search / fetch providers."""
+
+    label_zh: str
+    label_en: str
+    credential_group: str
+    input_kind: InputKind = "secret"
+    requires_restart: RestartKind = "next_turn"
+    test_kind: str | None = None
+    batch: BatchNumber = 2
+
+
+_PLUGIN_BLUEPRINT_FIELD_OVERLAYS: Mapping[str, _PluginBlueprintFieldOverlay] = MappingProxyType(
+    {
+        SEC_USER_AGENT_KEY: _PluginBlueprintFieldOverlay(
+            group="data",
+            provider="sec",
+            section="market_sec",
+            label_zh="SEC EDGAR 合规身份（User-Agent）",
+            label_en="SEC EDGAR Identity (User-Agent)",
+            secret=False,
+            credential_group="sec_identity",
+            input_kind="text",
+            requires_restart="sandbox_hint",
+            test_kind=None,
+            batch=2,
+        ),
+        FMP_API_KEY: _PluginBlueprintFieldOverlay(
+            group="data",
+            provider="fmp",
+            section="market_sec",
+            label_zh="FMP 金融行情与财务 API 密钥",
+            label_en="FMP Financial Data API Key",
+            secret=True,
+            credential_group="fmp",
+            input_kind="secret",
+            requires_restart="sandbox_hint",
+            test_kind="fmp",
+            batch=2,
+        ),
+        FIRECRAWL_API_KEY: _PluginBlueprintFieldOverlay(
+            group="fetch",
+            provider="firecrawl",
+            section="web_search",
+            label_zh="Firecrawl 网页抓取密钥池",
+            label_en="Firecrawl API Key Pool",
+            secret=True,
+            credential_group="firecrawl_keys",
+            input_kind="secret_list",
+            requires_restart="none",
+            test_kind="firecrawl_keys",
+            batch=2,
+        ),
+    }
+)
+
+_WEB_PROVIDER_FIELD_OVERLAYS: Mapping[str, _WebProviderFieldOverlay] = MappingProxyType(
+    {
+        "tavily": _WebProviderFieldOverlay(
+            label_zh="Tavily 网页搜索 API 密钥",
+            label_en="Tavily Search API Key",
+            credential_group="tavily",
+            input_kind="secret",
+            requires_restart="next_turn",
+            test_kind="tavily",
+            batch=2,
+        ),
+        "serper": _WebProviderFieldOverlay(
+            label_zh="Serper Google 搜索 API 密钥",
+            label_en="Serper Search API Key",
+            credential_group="serper",
+            input_kind="secret",
+            requires_restart="next_turn",
+            test_kind="serper",
+            batch=2,
+        ),
+        "exa": _WebProviderFieldOverlay(
+            label_zh="Exa 语义搜索 API 密钥",
+            label_en="Exa Search API Key",
+            credential_group="exa",
+            input_kind="secret",
+            requires_restart="next_turn",
+            test_kind="exa",
+            batch=2,
+        ),
+        "bocha": _WebProviderFieldOverlay(
+            label_zh="博查（Bocha）中文搜索 API 密钥",
+            label_en="Bocha Search API Key",
+            credential_group="bocha",
+            input_kind="secret",
+            requires_restart="next_turn",
+            test_kind="bocha",
+            batch=2,
+        ),
+        "parallel": _WebProviderFieldOverlay(
+            label_zh="Parallel 网页深度检索 API 密钥",
+            label_en="Parallel Search API Key",
+            credential_group="parallel",
+            input_kind="secret",
+            requires_restart="next_turn",
+            test_kind="parallel",
+            batch=2,
+        ),
+        "firecrawl": _WebProviderFieldOverlay(
+            label_zh="Firecrawl 网页抓取密钥池",
+            label_en="Firecrawl API Key Pool",
+            credential_group="firecrawl_keys",
+            input_kind="secret_list",
+            requires_restart="none",
+            test_kind="firecrawl_keys",
+            batch=2,
+        ),
+    }
+)
+
+# Static Batch 2 (B4) fields: sandbox, brand/policy, plugin marketplace, and APNs (18 fields).
+# Class c fields (B2 market/SEC plugin blueprints & B3 web search/fetch providers) are derived
+# dynamically from plugin ``deployment_blueprints`` and ``get_web_providers()`` (§2.1, §5.4.2 4g).
+BATCH2_STATIC_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     # B4: Sandbox runtime & cloud providers (3 open fields)
     DaltonDeploymentFieldSpec(
         name=SANDBOX_PROVIDER_KEY,
@@ -1653,12 +1662,482 @@ BATCH4_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
 
 # Active static field registry tuple; tests may monkeypatch this to register temporary fields
 # (for example, a temporary tri-state boolean field in unit tests).
+# Class c (plugin blueprints & web providers) and Class d (LLM providers) are derived dynamically.
 _ACTIVE_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
     *BATCH1_FIELD_SPECS,
-    *BATCH2_FIELD_SPECS,
+    *BATCH2_STATIC_FIELD_SPECS,
     *BATCH3_FIELD_SPECS,
     *BATCH4_FIELD_SPECS,
 )
+
+
+def _normalize_plugin_name(name: str) -> str:
+    return str(name or "").strip().replace("_", "-")
+
+
+@dataclass(frozen=True)
+class _WebProvidersLoadResult:
+    """Distinguishes manifest load failure (``loaded=False``) from valid manifests lacking a provider."""
+
+    active: Mapping[str, Any]
+    base: Mapping[str, Any]
+    loaded: bool
+
+
+class _CatalogEvalScope:
+    """Per-request / per-call cache for Class c manifests and merged MCP server switches."""
+
+    __slots__ = ("plugin_blueprints", "web_providers", "enabled_mcp_names", "enabled_mcp_resolved")
+
+    def __init__(self) -> None:
+        self.plugin_blueprints: tuple[Any, ...] | None = None
+        self.web_providers: _WebProvidersLoadResult | None = None
+        self.enabled_mcp_names: frozenset[str] | None = None
+        self.enabled_mcp_resolved: bool = False
+
+
+_catalog_eval_scope_var: ContextVar[_CatalogEvalScope | None] = ContextVar(
+    "dalton_deployment_credentials_catalog_eval_scope",
+    default=None,
+)
+
+
+@contextmanager
+def catalog_eval_scope() -> Iterator[_CatalogEvalScope]:
+    """Reuse plugin blueprints, web manifest, and merged MCP switches within a single operation."""
+    existing = _catalog_eval_scope_var.get()
+    if existing is not None:
+        yield existing
+        return
+    scope = _CatalogEvalScope()
+    token = _catalog_eval_scope_var.set(scope)
+    try:
+        yield scope
+    finally:
+        _catalog_eval_scope_var.reset(token)
+
+
+def _scoped_plugin_blueprints() -> tuple[Any, ...]:
+    scope = _catalog_eval_scope_var.get()
+    if scope is not None and scope.plugin_blueprints is not None:
+        return scope.plugin_blueprints
+    from ptc_agent.config.plugins import bundled_deployment_blueprints
+
+    loaded = tuple(bundled_deployment_blueprints(include_disabled=True))
+    if scope is not None:
+        scope.plugin_blueprints = loaded
+    return loaded
+
+
+def _safe_web_providers() -> _WebProvidersLoadResult:
+    """Load active and base web providers without crashing on malformed manifests."""
+    scope = _catalog_eval_scope_var.get()
+    if scope is not None and scope.web_providers is not None:
+        return scope.web_providers
+    from src.tools.web.manifest import _load_base_web_providers, get_web_providers
+
+    try:
+        active = get_web_providers()
+    except Exception as exc:
+        logger.warning(
+            "Failed to load web providers manifest; hiding web search/fetch rows: %s",
+            exc,
+        )
+        res = _WebProvidersLoadResult(active={}, base={}, loaded=False)
+        if scope is not None:
+            scope.web_providers = res
+        return res
+    try:
+        base = _load_base_web_providers()
+    except Exception as exc:
+        logger.warning(
+            "Failed to load base web providers manifest; continuing with active providers only: %s",
+            exc,
+        )
+        base = {}
+    res = _WebProvidersLoadResult(active=active, base=base, loaded=True)
+    if scope is not None:
+        scope.web_providers = res
+    return res
+
+
+def _safe_enabled_mcp_server_names() -> frozenset[str] | None:
+    """Return enabled MCP server names from runtime merged config, or ``None`` if unavailable."""
+    scope = _catalog_eval_scope_var.get()
+    if scope is not None and scope.enabled_mcp_resolved:
+        return scope.enabled_mcp_names
+    from ptc_agent.core.mcp_registry import resolve_enabled_mcp_server_names
+
+    try:
+        names: frozenset[str] | None = resolve_enabled_mcp_server_names()
+    except Exception as exc:
+        logger.warning(
+            "Failed to resolve runtime merged MCP servers; skipping MCP switch filter: %s",
+            exc,
+        )
+        names = None
+    if scope is not None:
+        scope.enabled_mcp_names = names
+        scope.enabled_mcp_resolved = True
+    return names
+
+
+def _build_web_provider_field_spec(
+    provider_name: str,
+    provider_spec: Any,
+) -> DaltonDeploymentFieldSpec:
+    from src.tools.web.manifest import CAPABILITY_SEARCH
+
+    env_key = str(provider_spec.env_key)
+    is_search = bool(provider_spec.capability(CAPABILITY_SEARCH))
+    group = "search" if is_search else "fetch"
+    overlay = _WEB_PROVIDER_FIELD_OVERLAYS.get(provider_name)
+    if overlay is not None:
+        return DaltonDeploymentFieldSpec(
+            name=env_key,
+            group=group,
+            provider=provider_name,
+            section="web_search",
+            label_zh=overlay.label_zh,
+            label_en=overlay.label_en,
+            secret=True,
+            credential_group=overlay.credential_group,
+            input_kind=overlay.input_kind,
+            owner=WebProviderOwner(provider=provider_name),
+            profiles=ALL_PROFILES,
+            requires_restart=overlay.requires_restart,
+            test_kind=overlay.test_kind,
+            batch=overlay.batch,
+        )
+    display = str(getattr(provider_spec, "display_name", None) or provider_name).strip()
+    label_zh = f"{display} 网页搜索 API 密钥" if is_search else f"{display} 网页抓取 API 密钥"
+    label_en = f"{display} Search API Key" if is_search else f"{display} Fetch API Key"
+    return DaltonDeploymentFieldSpec(
+        name=env_key,
+        group=group,
+        provider=provider_name,
+        section="web_search",
+        label_zh=label_zh,
+        label_en=label_en,
+        secret=True,
+        credential_group=provider_name,
+        input_kind="secret",
+        owner=WebProviderOwner(provider=provider_name),
+        profiles=ALL_PROFILES,
+        requires_restart="next_turn" if is_search else "none",
+        test_kind=None,
+        batch=2,
+    )
+
+
+def iter_all_web_provider_field_specs(
+    *,
+    active_providers: Mapping[str, Any] | None = None,
+    base_providers: Mapping[str, Any] | None = None,
+) -> tuple[DaltonDeploymentFieldSpec, ...]:
+    """Derive Class c web search & fetch field specs dynamically from ``get_web_providers()`` (§2.1, 4g).
+
+    Reads active providers from ``src.tools.web.manifest.get_web_providers()`` in manifest order
+    and appends any base-manifest providers omitted by runtime overrides so disabled providers
+    stay recognizable for ``422 owner_disabled`` validation, runtime export pausing, and DB row
+    retention. If the web manifest fails to load, logs a warning and returns ``()`` so other
+    deployment settings stay unaffected. Providers sharing an LLM catalog env key (such as
+    ``deepseek`` or ``gemini_grounding``) remain owned by Class d LLM provider specs.
+    """
+    if active_providers is None or base_providers is None:
+        loaded = _safe_web_providers()
+        if active_providers is None:
+            active_providers = loaded.active
+        if base_providers is None:
+            base_providers = loaded.base
+
+    llm_env_keys = frozenset(get_catalog_llm_secret_env_names())
+
+    ordered_items: list[tuple[str, Any]] = list(active_providers.items())
+    seen_providers = {name for name, _ in ordered_items}
+    for name, spec in base_providers.items():
+        if name not in seen_providers:
+            seen_providers.add(name)
+            ordered_items.append((name, spec))
+
+    specs: list[DaltonDeploymentFieldSpec] = []
+    seen_env_keys: set[str] = set()
+    for provider_name, provider_spec in ordered_items:
+        env_key = getattr(provider_spec, "env_key", None)
+        if not isinstance(env_key, str) or not env_key.strip():
+            continue
+        cleaned_key = env_key.strip()
+        if cleaned_key in llm_env_keys or cleaned_key in seen_env_keys:
+            continue
+        seen_env_keys.add(cleaned_key)
+        specs.append(_build_web_provider_field_spec(provider_name, provider_spec))
+    return tuple(specs)
+
+
+def iter_active_web_provider_field_specs(
+    env_view: Mapping[str, str] | None = None,
+    *,
+    profile: DeploymentProfile | None = None,
+) -> tuple[DaltonDeploymentFieldSpec, ...]:
+    """Return Class c web search & fetch field specs for currently enabled web providers (§2.1)."""
+    web_res = _safe_web_providers()
+    return tuple(
+        spec
+        for spec in iter_all_web_provider_field_specs(
+            active_providers=web_res.active,
+            base_providers=web_res.base,
+        )
+        if _is_field_owner_enabled_with_context(
+            spec.owner,
+            env_view,
+            profile=profile,
+            active_web_providers=web_res.active,
+        )
+    )
+
+
+def iter_all_plugin_deployment_field_specs(
+    *,
+    plugin_blueprints: Sequence[Any] | None = None,
+    active_web_providers: Mapping[str, Any] | None = None,
+    base_web_providers: Mapping[str, Any] | None = None,
+    web_manifest_loaded: bool | None = None,
+) -> tuple[DaltonDeploymentFieldSpec, ...]:
+    """Derive Class c plugin credential field specs from bundled plugin ``deployment_blueprints`` (§2.1, 4g).
+
+    Aggregates all ``deployment_blueprints`` declared across discovered bundled plugins
+    (including capability-disabled ones so ``PUT``/``/test`` return ``422 owner_disabled`` and
+    runtime export pauses cleanly while preserving saved DB rows). Keys declared in the web
+    manifest (such as ``FIRECRAWL_API_KEY``'s web-provider pool) or Class d LLM providers stay
+    owned by those specialized catalogs without duplication. When the web manifest fails to
+    parse (``web_manifest_loaded=False``), ``FIRECRAWL_API_KEY`` is withheld together with
+    web search rows; when the web manifest loads cleanly without Firecrawl, its plugin
+    declaration still renders as the pooled ``firecrawl_keys`` row via
+    ``_PLUGIN_BLUEPRINT_FIELD_OVERLAYS`` and never degrades to a plain scalar field.
+    """
+    if active_web_providers is None or base_web_providers is None or web_manifest_loaded is None:
+        loaded_web = _safe_web_providers()
+        if active_web_providers is None:
+            active_web_providers = loaded_web.active
+        if base_web_providers is None:
+            base_web_providers = loaded_web.base
+        if web_manifest_loaded is None:
+            web_manifest_loaded = loaded_web.loaded
+    declared_web_env_keys = {
+        env_key.strip()
+        for providers in (active_web_providers, base_web_providers)
+        for spec in providers.values()
+        if isinstance((env_key := getattr(spec, "env_key", None)), str) and env_key.strip()
+    }
+    llm_env_keys = frozenset(get_catalog_llm_secret_env_names())
+    entries = (
+        _scoped_plugin_blueprints()
+        if plugin_blueprints is None
+        else plugin_blueprints
+    )
+
+    first_blueprint: dict[str, Any] = {}
+    declaring_plugins: dict[str, list[str]] = {}
+    declaring_servers: dict[str, list[tuple[str, str]]] = {}
+    for entry in entries:
+        key = entry.blueprint.name
+        if key in declared_web_env_keys or key in llm_env_keys:
+            continue
+        if not web_manifest_loaded and key == FIRECRAWL_API_KEY:
+            continue
+        pair = (entry.plugin_name, entry.server_name)
+        if key not in first_blueprint:
+            first_blueprint[key] = entry.blueprint
+            declaring_plugins[key] = [entry.plugin_name]
+            declaring_servers[key] = [pair]
+        else:
+            if entry.plugin_name not in declaring_plugins[key]:
+                declaring_plugins[key].append(entry.plugin_name)
+            if pair not in declaring_servers[key]:
+                declaring_servers[key].append(pair)
+
+    specs: list[DaltonDeploymentFieldSpec] = []
+    for key, bp in first_blueprint.items():
+        plugins = tuple(declaring_plugins[key])
+        servers = tuple(declaring_servers[key])
+        overlay = _PLUGIN_BLUEPRINT_FIELD_OVERLAYS.get(key)
+        if overlay is not None:
+            specs.append(
+                DaltonDeploymentFieldSpec(
+                    name=key,
+                    group=overlay.group,
+                    provider=overlay.provider,
+                    section=overlay.section,
+                    label_zh=overlay.label_zh,
+                    label_en=overlay.label_en,
+                    secret=overlay.secret,
+                    credential_group=overlay.credential_group,
+                    input_kind=overlay.input_kind,
+                    owner=PluginOwner(plugins=plugins, servers=servers),
+                    profiles=ALL_PROFILES,
+                    requires_restart=overlay.requires_restart,
+                    test_kind=overlay.test_kind,
+                    batch=overlay.batch,
+                )
+            )
+        else:
+            specs.append(
+                DaltonDeploymentFieldSpec(
+                    name=key,
+                    group="plugin",
+                    provider=plugins[0],
+                    section="market_sec",
+                    label_zh=bp.label,
+                    label_en=bp.label,
+                    secret=True,
+                    credential_group=None,
+                    input_kind="secret",
+                    owner=PluginOwner(plugins=plugins, servers=servers),
+                    profiles=ALL_PROFILES,
+                    requires_restart="sandbox_hint",
+                    test_kind=None,
+                    batch=2,
+                )
+            )
+    return tuple(specs)
+
+
+def iter_active_plugin_deployment_field_specs(
+    env_view: Mapping[str, str] | None = None,
+    *,
+    profile: DeploymentProfile | None = None,
+) -> tuple[DaltonDeploymentFieldSpec, ...]:
+    """Return Class c plugin field specs for currently enabled bundled plugins (§2.1)."""
+    with catalog_eval_scope():
+        plugin_blueprints = _scoped_plugin_blueprints()
+        web_res = _safe_web_providers()
+        enabled_mcp_names = _safe_enabled_mcp_server_names()
+        return tuple(
+            spec
+            for spec in iter_all_plugin_deployment_field_specs(
+                plugin_blueprints=plugin_blueprints,
+                active_web_providers=web_res.active,
+                base_web_providers=web_res.base,
+                web_manifest_loaded=web_res.loaded,
+            )
+            if _is_field_owner_enabled_with_context(
+                spec.owner,
+                env_view,
+                profile=profile,
+                plugin_blueprints=plugin_blueprints,
+                active_web_providers=web_res.active,
+                enabled_mcp_names=enabled_mcp_names,
+            )
+        )
+
+
+def _is_plugin_owner_enabled(
+    owner: PluginOwner,
+    env_view: Mapping[str, str],
+    *,
+    profile: DeploymentProfile,
+    plugin_blueprints: Sequence[Any] | None = None,
+    enabled_mcp_names: frozenset[str] | None = None,
+    check_mcp_config: bool = True,
+) -> bool:
+    """Return True iff at least one owning plugin and declaring MCP server is enabled."""
+    if not owner.plugins:
+        return False
+
+    from src.dalton.capabilities import (
+        is_bundled_plugin_enabled_by_capability,
+        is_mcp_server_enabled_by_capability,
+    )
+
+    entries = (
+        _scoped_plugin_blueprints()
+        if plugin_blueprints is None
+        else plugin_blueprints
+    )
+    discovered_plugins: set[str] = set()
+    servers_by_plugin: dict[str, set[str]] = {}
+    for entry in entries:
+        norm_plugin = _normalize_plugin_name(entry.plugin_name)
+        norm_dir = _normalize_plugin_name(getattr(entry, "bundle_dir_name", ""))
+        if norm_plugin:
+            discovered_plugins.add(norm_plugin)
+            servers_by_plugin.setdefault(norm_plugin, set()).add(entry.server_name)
+        if norm_dir:
+            discovered_plugins.add(norm_dir)
+            servers_by_plugin.setdefault(norm_dir, set()).add(entry.server_name)
+
+    resolved_mcp_names: frozenset[str] | None = None
+    if check_mcp_config:
+        resolved_mcp_names = (
+            _safe_enabled_mcp_server_names()
+            if enabled_mcp_names is None
+            else enabled_mcp_names
+        )
+
+    def _server_mcp_enabled(srv_name: str) -> bool:
+        if not check_mcp_config or resolved_mcp_names is None:
+            return True
+        return srv_name in resolved_mcp_names
+
+    if owner.servers:
+        for plugin_name, server_name in owner.servers:
+            norm = _normalize_plugin_name(plugin_name)
+            if norm not in discovered_plugins:
+                continue
+            if server_name not in servers_by_plugin.get(norm, ()):
+                continue
+            if not is_bundled_plugin_enabled_by_capability(
+                plugin_name, profile=profile, environ=env_view
+            ):
+                continue
+            if not is_mcp_server_enabled_by_capability(
+                server_name, profile=profile, environ=env_view
+            ):
+                continue
+            if not _server_mcp_enabled(server_name):
+                continue
+            return True
+        return False
+
+    for plugin_name in owner.plugins:
+        norm = _normalize_plugin_name(plugin_name)
+        if norm not in discovered_plugins:
+            continue
+        if not is_bundled_plugin_enabled_by_capability(
+            plugin_name, profile=profile, environ=env_view
+        ):
+            continue
+        candidate_servers = servers_by_plugin.get(norm)
+        if candidate_servers and not any(
+            is_mcp_server_enabled_by_capability(srv, profile=profile, environ=env_view)
+            and _server_mcp_enabled(srv)
+            for srv in candidate_servers
+        ):
+            continue
+        return True
+    return False
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose compatibility snapshot ``BATCH2_FIELD_SPECS`` without import-time manifest I/O."""
+    if name == "BATCH2_FIELD_SPECS":
+        with catalog_eval_scope():
+            plugin_blueprints = _scoped_plugin_blueprints()
+            web_res = _safe_web_providers()
+            return (
+                *iter_all_plugin_deployment_field_specs(
+                    plugin_blueprints=plugin_blueprints,
+                    active_web_providers=web_res.active,
+                    base_web_providers=web_res.base,
+                    web_manifest_loaded=web_res.loaded,
+                ),
+                *iter_all_web_provider_field_specs(
+                    active_providers=web_res.active,
+                    base_providers=web_res.base,
+                ),
+                *BATCH2_STATIC_FIELD_SPECS,
+            )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def llm_credential_group_name(provider_id: str) -> str:
@@ -2123,13 +2602,17 @@ def _page_toggleable_capability_ids(
     )
 
 
-def is_field_owner_enabled(
+def _is_field_owner_enabled_with_context(
     owner: CredentialOwner,
     env_view: Mapping[str, str] | None = None,
     *,
     profile: DeploymentProfile | None = None,
+    plugin_blueprints: Sequence[Any] | None = None,
+    active_web_providers: Mapping[str, Any] | None = None,
+    enabled_mcp_names: frozenset[str] | None = None,
+    check_mcp_config: bool = True,
 ) -> bool:
-    """Single authoritative owner-enablement evaluator shared across Core and Everflow (§2.1)."""
+    """Evaluate owner enablement reusing per-call manifest/config snapshots when supplied."""
     env = os.environ if env_view is None else env_view
     active_profile = _resolve_profile_from_env(env_view, profile=profile)
 
@@ -2156,17 +2639,41 @@ def is_field_owner_enabled(
         return True
 
     if isinstance(owner, PluginOwner):
-        return bool(owner.plugins)
+        return _is_plugin_owner_enabled(
+            owner,
+            env,
+            profile=active_profile,
+            plugin_blueprints=plugin_blueprints,
+            enabled_mcp_names=enabled_mcp_names,
+            check_mcp_config=check_mcp_config,
+        )
 
     if isinstance(owner, WebProviderOwner):
-        from src.tools.web.manifest import get_web_providers
-
-        return owner.provider in get_web_providers()
+        if active_web_providers is None:
+            active_web_providers = _safe_web_providers().active
+        web_spec = active_web_providers.get(owner.provider)
+        return web_spec is not None and bool(getattr(web_spec, "env_key", None))
 
     if isinstance(owner, LlmProviderOwner):
         return _is_llm_provider_active(owner.provider, env, profile=active_profile)
 
     raise TypeError(f"Unsupported CredentialOwner: {owner!r}")
+
+
+def is_field_owner_enabled(
+    owner: CredentialOwner,
+    env_view: Mapping[str, str] | None = None,
+    *,
+    profile: DeploymentProfile | None = None,
+    check_mcp_config: bool = True,
+) -> bool:
+    """Single authoritative owner-enablement evaluator shared across Core and Everflow (§2.1)."""
+    return _is_field_owner_enabled_with_context(
+        owner,
+        env_view,
+        profile=profile,
+        check_mcp_config=check_mcp_config,
+    )
 
 
 def is_owner_filter_active(
@@ -2244,37 +2751,77 @@ def get_field_specs(
     specs: list[DaltonDeploymentFieldSpec] = []
     seen: set[str] = set()
 
-    for s in _ACTIVE_FIELD_SPECS:
-        if s.batch <= min(eff_batch, 3) and s.name not in seen:
-            seen.add(s.name)
-            specs.append(s)
+    with catalog_eval_scope():
+        plugin_blueprints: Sequence[Any] | None = None
+        web_res: _WebProvidersLoadResult | None = None
 
-    if eff_batch >= 4:
-        if include_llm:
-            llm_specs = (
-                iter_all_catalog_llm_field_specs()
-                if include_inactive_llm
-                else iter_active_llm_field_specs(env_view, profile=profile)
-            )
-            for s in llm_specs:
-                if s.name not in seen:
-                    seen.add(s.name)
-                    specs.append(s)
         for s in _ACTIVE_FIELD_SPECS:
-            if s.batch == 4 and s.name not in seen:
+            if s.batch == 1 and s.batch <= eff_batch and s.name not in seen:
                 seen.add(s.name)
                 specs.append(s)
 
-    if profile is not None:
-        specs = [s for s in specs if profile in s.profiles]
-    if only_enabled:
-        specs = [
-            s
-            for s in specs
-            if not is_owner_filter_active(s, profile=profile, max_batch=eff_batch)
-            or is_field_owner_enabled(s.owner, env_view, profile=profile)
-        ]
-    return tuple(specs)
+        if eff_batch >= 2:
+            plugin_blueprints = _scoped_plugin_blueprints()
+            web_res = _safe_web_providers()
+            for s in iter_all_plugin_deployment_field_specs(
+                plugin_blueprints=plugin_blueprints,
+                active_web_providers=web_res.active,
+                base_web_providers=web_res.base,
+                web_manifest_loaded=web_res.loaded,
+            ):
+                if s.batch <= eff_batch and s.name not in seen:
+                    seen.add(s.name)
+                    specs.append(s)
+            for s in iter_all_web_provider_field_specs(
+                active_providers=web_res.active,
+                base_providers=web_res.base,
+            ):
+                if s.batch <= eff_batch and s.name not in seen:
+                    seen.add(s.name)
+                    specs.append(s)
+            for s in _ACTIVE_FIELD_SPECS:
+                if 2 <= s.batch <= min(eff_batch, 3) and s.name not in seen:
+                    seen.add(s.name)
+                    specs.append(s)
+
+        if eff_batch >= 4:
+            if include_llm:
+                llm_specs = (
+                    iter_all_catalog_llm_field_specs()
+                    if include_inactive_llm
+                    else iter_active_llm_field_specs(env_view, profile=profile)
+                )
+                for s in llm_specs:
+                    if s.name not in seen:
+                        seen.add(s.name)
+                        specs.append(s)
+            for s in _ACTIVE_FIELD_SPECS:
+                if s.batch == 4 and s.name not in seen:
+                    seen.add(s.name)
+                    specs.append(s)
+
+        if profile is not None:
+            specs = [s for s in specs if profile in s.profiles]
+        if only_enabled:
+            enabled_mcp_names = (
+                _safe_enabled_mcp_server_names()
+                if any(isinstance(s.owner, PluginOwner) for s in specs)
+                else None
+            )
+            specs = [
+                s
+                for s in specs
+                if not is_owner_filter_active(s, profile=profile, max_batch=eff_batch)
+                or _is_field_owner_enabled_with_context(
+                    s.owner,
+                    env_view,
+                    profile=profile,
+                    plugin_blueprints=plugin_blueprints,
+                    active_web_providers=web_res.active if web_res is not None else None,
+                    enabled_mcp_names=enabled_mcp_names,
+                )
+            ]
+        return tuple(specs)
 
 
 def get_field_spec(
@@ -2336,6 +2883,13 @@ def allowed_db_setting_names(
         spec.name
         for spec in get_field_specs(max_batch=eff_batch, include_inactive_llm=True)
     }
+    # Always retain every statically known credential-group key for active batches
+    # (including Class c keys such as FMP_API_KEY, SEC_USER_AGENT, and web search/fetch
+    # keys) so saved snapshot reads and get_credential_group() stay independent of
+    # which plugins or manifests are bundled or enabled on the admin page.
+    for grp in CREDENTIAL_GROUP_SPECS.values():
+        if grp.batch <= eff_batch:
+            names.update(grp.keys)
     names.update(SANDBOX_SECRET_NAMESPACE_KEYS)
     if eff_batch >= 2:
         names.update(FIRECRAWL_WEB_POOL_KEYS)
@@ -2350,29 +2904,88 @@ def extra_snapshot_env_names() -> tuple[str, ...]:
     ``APNS_PRIVATE_KEY_PATH``, ``GOOGLE_API_KEY``, ``DALTON_TRANSCRIPTION_ENABLED``)
     so ``.env`` locks and sandbox redaction stay complete (§2.1).
     """
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for name in (
-        *(spec.name for spec in _ACTIVE_FIELD_SPECS),
-        *all_catalog_llm_secret_env_names(),
-        *SEC_IDENTITY_ENV_KEYS,
-        *FIRECRAWL_WEB_POOL_KEYS,
-        APNS_PRIVATE_KEY_PATH_KEY,
-        *BATCH4_ENV_LOCK_ALIASES,
-    ):
-        if name not in seen:
-            seen.add(name)
-            ordered.append(name)
-    return tuple(ordered)
+    with catalog_eval_scope():
+        plugin_blueprints = _scoped_plugin_blueprints()
+        web_res = _safe_web_providers()
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for name in (
+            *(spec.name for spec in _ACTIVE_FIELD_SPECS),
+            *(
+                spec.name
+                for spec in iter_all_plugin_deployment_field_specs(
+                    plugin_blueprints=plugin_blueprints,
+                    active_web_providers=web_res.active,
+                    base_web_providers=web_res.base,
+                    web_manifest_loaded=web_res.loaded,
+                )
+            ),
+            *(
+                spec.name
+                for spec in iter_all_web_provider_field_specs(
+                    active_providers=web_res.active,
+                    base_providers=web_res.base,
+                )
+            ),
+            *(
+                key
+                for grp in CREDENTIAL_GROUP_SPECS.values()
+                for key in (*grp.keys, *grp.lock_keys)
+            ),
+            *all_catalog_llm_secret_env_names(),
+            *SEC_IDENTITY_ENV_KEYS,
+            *FIRECRAWL_WEB_POOL_KEYS,
+            APNS_PRIVATE_KEY_PATH_KEY,
+            *BATCH4_ENV_LOCK_ALIASES,
+        ):
+            if name not in seen:
+                seen.add(name)
+                ordered.append(name)
+        return tuple(ordered)
+
+
+def _dynamic_class_c_group_specs() -> dict[str, CredentialGroupSpec]:
+    """Derive single-key ``CredentialGroupSpec`` entries for dynamic web/plugin fields not in static specs."""
+    with catalog_eval_scope():
+        plugin_blueprints = _scoped_plugin_blueprints()
+        web_res = _safe_web_providers()
+        dynamic: dict[str, CredentialGroupSpec] = {}
+        for field in (
+            *iter_all_plugin_deployment_field_specs(
+                plugin_blueprints=plugin_blueprints,
+                active_web_providers=web_res.active,
+                base_web_providers=web_res.base,
+                web_manifest_loaded=web_res.loaded,
+            ),
+            *iter_all_web_provider_field_specs(
+                active_providers=web_res.active,
+                base_providers=web_res.base,
+            ),
+        ):
+            if not field.credential_group:
+                continue
+            if field.credential_group in CREDENTIAL_GROUP_SPECS or field.credential_group in dynamic:
+                continue
+            dynamic[field.credential_group] = CredentialGroupSpec(
+                group=field.credential_group,
+                keys=(field.name,),
+                pair_required=False,
+                vault_fallback=False,
+                batch=field.batch,
+            )
+        return dynamic
 
 
 def iter_credential_group_specs(
     *,
     max_batch: int | None = None,
 ) -> dict[str, CredentialGroupSpec]:
-    """Return static and (when ``max_batch >= 4`` or omitted) cached dynamic ``*_llm`` group specs."""
+    """Return static and dynamic (Class c web/plugin + Class d ``*_llm``) credential group specs."""
     if max_batch is None:
         groups = dict(CREDENTIAL_GROUP_SPECS)
+        for group_name, spec in _dynamic_class_c_group_specs().items():
+            if group_name not in groups:
+                groups[group_name] = spec
         for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
             if group_name not in groups:
                 groups[group_name] = spec
@@ -2382,6 +2995,10 @@ def iter_credential_group_specs(
         for group_name, spec in CREDENTIAL_GROUP_SPECS.items()
         if spec.batch <= max_batch
     }
+    if max_batch >= 2:
+        for group_name, spec in _dynamic_class_c_group_specs().items():
+            if spec.batch <= max_batch and group_name not in groups:
+                groups[group_name] = spec
     if max_batch >= 4:
         for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
             if group_name not in groups:
@@ -2390,12 +3007,14 @@ def iter_credential_group_specs(
 
 
 def get_credential_group_spec(group: str) -> CredentialGroupSpec | None:
-    """Return the group specification for ``group`` (static or cached dynamic ``*_llm``), or ``None``."""
+    """Return the group specification for ``group`` (static or dynamic Class c / Class d), or ``None``."""
     static = CREDENTIAL_GROUP_SPECS.get(group)
     if static is not None:
         return static
     if isinstance(group, str) and group.endswith("_llm"):
         return _get_catalog_llm_specs_cache().group_specs.get(group)
+    if isinstance(group, str):
+        return _dynamic_class_c_group_specs().get(group)
     return None
 
 
@@ -2422,9 +3041,24 @@ def group_for_key(name: str) -> str | None:
     for group_name, spec in CREDENTIAL_GROUP_SPECS.items():
         if name in spec.keys or name in spec.lock_keys:
             return group_name
-    for field in _ACTIVE_FIELD_SPECS:
-        if field.name == name:
-            return field.credential_group
+    with catalog_eval_scope():
+        plugin_blueprints = _scoped_plugin_blueprints()
+        web_res = _safe_web_providers()
+        for field in (
+            *_ACTIVE_FIELD_SPECS,
+            *iter_all_plugin_deployment_field_specs(
+                plugin_blueprints=plugin_blueprints,
+                active_web_providers=web_res.active,
+                base_web_providers=web_res.base,
+                web_manifest_loaded=web_res.loaded,
+            ),
+            *iter_all_web_provider_field_specs(
+                active_providers=web_res.active,
+                base_providers=web_res.base,
+            ),
+        ):
+            if field.name == name:
+                return field.credential_group
     if DEFAULT_MAX_BATCH >= 4:
         for group_name, spec in _get_catalog_llm_specs_cache().group_specs.items():
             if name in spec.keys or name in spec.lock_keys:
@@ -2433,12 +3067,46 @@ def group_for_key(name: str) -> str | None:
 
 
 def secret_field_names() -> frozenset[str]:
-    """Return all registered field names marked ``secret=True`` (including all LLM and Firecrawl pool keys)."""
-    return (
-        frozenset(spec.name for spec in _ACTIVE_FIELD_SPECS if spec.secret)
-        | frozenset(all_catalog_llm_secret_env_names())
-        | frozenset(FIRECRAWL_WEB_POOL_KEYS)
+    """Return all registered field names marked ``secret=True`` (including plugin, web, LLM, and Firecrawl pool keys)."""
+    static_class_c_secrets = frozenset(
+        key for key, overlay in _PLUGIN_BLUEPRINT_FIELD_OVERLAYS.items() if overlay.secret
+    ) | frozenset(
+        {
+            TAVILY_API_KEY,
+            SERPER_API_KEY,
+            EXA_API_KEY,
+            BOCHA_API_KEY,
+            PARALLEL_API_KEY,
+            FIRECRAWL_API_KEY,
+        }
     )
+    with catalog_eval_scope():
+        plugin_blueprints = _scoped_plugin_blueprints()
+        web_res = _safe_web_providers()
+        return (
+            frozenset(spec.name for spec in _ACTIVE_FIELD_SPECS if spec.secret)
+            | frozenset(
+                spec.name
+                for spec in iter_all_plugin_deployment_field_specs(
+                    plugin_blueprints=plugin_blueprints,
+                    active_web_providers=web_res.active,
+                    base_web_providers=web_res.base,
+                    web_manifest_loaded=web_res.loaded,
+                )
+                if spec.secret
+            )
+            | frozenset(
+                spec.name
+                for spec in iter_all_web_provider_field_specs(
+                    active_providers=web_res.active,
+                    base_providers=web_res.base,
+                )
+                if spec.secret
+            )
+            | static_class_c_secrets
+            | frozenset(all_catalog_llm_secret_env_names())
+            | frozenset(FIRECRAWL_WEB_POOL_KEYS)
+        )
 
 
 def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]:

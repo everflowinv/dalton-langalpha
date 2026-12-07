@@ -340,7 +340,10 @@ def apply_dalton_effective_overrides(
             if not is_owner_filter_active(field_spec, profile=active_profile):
                 continue
             owner_enabled = is_field_owner_enabled(
-                field_spec.owner, env_view, profile=active_profile
+                field_spec.owner,
+                env_view,
+                profile=active_profile,
+                check_mcp_config=False,
             )
             alias_keys: tuple[str, ...] = ()
             if field_spec.credential_group:

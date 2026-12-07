@@ -2980,11 +2980,14 @@ def test_workspace_computer_and_deployment_settings_are_registered():
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
+        BATCH2_STATIC_FIELD_SPECS,
         BATCH3_FIELD_SPECS,
         BATCH4_FIELD_SPECS,
         FIRECRAWL_API_KEY,
         is_firecrawl_pool_key,
         iter_all_catalog_llm_field_specs,
+        iter_all_plugin_deployment_field_specs,
+        iter_all_web_provider_field_specs,
     )
 
     catalog.key_specs.cache_clear()
@@ -2995,6 +2998,9 @@ def test_workspace_computer_and_deployment_settings_are_registered():
         *(spec.name for spec in catalog.key_specs()),
         *(spec.name for spec in BATCH1_FIELD_SPECS),
         *(spec.name for spec in BATCH2_FIELD_SPECS),
+        *(spec.name for spec in BATCH2_STATIC_FIELD_SPECS),
+        *(spec.name for spec in iter_all_plugin_deployment_field_specs()),
+        *(spec.name for spec in iter_all_web_provider_field_specs()),
         *(spec.name for spec in BATCH3_FIELD_SPECS),
         *(spec.name for spec in BATCH4_FIELD_SPECS),
         *(spec.name for spec in iter_all_catalog_llm_field_specs()),
@@ -3017,21 +3023,38 @@ def test_deployment_credentials_catalog_matches_settings_registry():
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
+        BATCH2_STATIC_FIELD_SPECS,
         BATCH3_FIELD_SPECS,
         BATCH4_FIELD_SPECS,
         iter_all_catalog_llm_field_specs,
+        iter_all_plugin_deployment_field_specs,
+        iter_all_web_provider_field_specs,
     )
 
     entries_by_key = {str(item["key"]): item for item in _load_registry()}
+    plugin_specs = iter_all_plugin_deployment_field_specs()
+    web_specs = iter_all_web_provider_field_specs()
     llm_specs = iter_all_catalog_llm_field_specs()
     all_specs = (
         *BATCH1_FIELD_SPECS,
-        *BATCH2_FIELD_SPECS,
+        *plugin_specs,
+        *web_specs,
+        *BATCH2_STATIC_FIELD_SPECS,
         *BATCH3_FIELD_SPECS,
         *BATCH4_FIELD_SPECS,
         *llm_specs,
     )
     assert len(BATCH1_FIELD_SPECS) == 10
+    assert {s.name for s in plugin_specs} == {"SEC_USER_AGENT", "FMP_API_KEY"}
+    assert {s.name for s in web_specs} == {
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "EXA_API_KEY",
+        "BOCHA_API_KEY",
+        "PARALLEL_API_KEY",
+        "FIRECRAWL_API_KEY",
+    }
+    assert len(BATCH2_STATIC_FIELD_SPECS) == 18
     assert len(BATCH2_FIELD_SPECS) == 26
     assert len(BATCH3_FIELD_SPECS) == 17
     assert len(BATCH4_FIELD_SPECS) == 14
