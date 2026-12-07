@@ -548,11 +548,38 @@ export interface DaltonMemberItem {
   is_credential_holder: boolean;
 }
 
+export type DaltonMemberRemovalMode = 'transfer_to_admin' | 'seal_external' | 'trash_30d';
+export type DaltonMemberRemovalPhase = 'transferring' | 'sealed' | 'trashed' | 'purging';
+
+export interface DaltonRemovedMemberItem {
+  removal_id: string;
+  user_id: string;
+  name: string | null;
+  email: string | null;
+  display_name: string;
+  previous_tier: DaltonMemberTier;
+  mode: DaltonMemberRemovalMode;
+  phase: DaltonMemberRemovalPhase;
+  removed_at: string | null;
+  purge_after: string | null;
+  days_remaining: number | null;
+}
+
 export interface DaltonMembersListResponse {
   members: DaltonMemberItem[];
+  removed_members?: DaltonRemovedMemberItem[];
+  internal_transfer_enabled?: boolean;
 }
 
 export interface DaltonMemberUpdateResponse {
+  member: DaltonMemberItem;
+}
+
+export interface DaltonMemberRemoveResponse {
+  removed_member: DaltonRemovedMemberItem;
+}
+
+export interface DaltonMemberRestoreResponse {
   member: DaltonMemberItem;
 }
 
@@ -570,6 +597,30 @@ export async function updateDaltonMemberTier(
   const { data } = await api.patch<DaltonMemberUpdateResponse>(
     `/api/v1/dalton/members/${encodeURIComponent(userId)}`,
     { tier },
+  );
+  return data;
+}
+
+/** Admin-only removal of a team member (external seal or 30-day trash). */
+export async function removeDaltonMember(
+  userId: string,
+  keepData: boolean,
+): Promise<DaltonMemberRemoveResponse> {
+  const { data } = await api.post<DaltonMemberRemoveResponse>(
+    `/api/v1/dalton/members/${encodeURIComponent(userId)}/remove`,
+    { keep_data: keepData },
+  );
+  return data;
+}
+
+/** Admin-only restore of a trashed (within 30 days) or sealed member. */
+export async function restoreDaltonMember(
+  userId: string,
+  removalId: string,
+): Promise<DaltonMemberRestoreResponse> {
+  const { data } = await api.post<DaltonMemberRestoreResponse>(
+    `/api/v1/dalton/members/${encodeURIComponent(userId)}/restore`,
+    { removal_id: removalId },
   );
   return data;
 }

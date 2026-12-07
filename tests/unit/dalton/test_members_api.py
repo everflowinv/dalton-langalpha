@@ -346,8 +346,13 @@ def test_patch_member_demote_to_external_disables_cos_rw_in_same_tx(
     assert audit_spy.await_args.kwargs["previous_tier"] == "internal"
     assert audit_spy.await_args.kwargs["new_tier"] == "external"
     assert audit_spy.await_args.kwargs["action"] == "set_tier"
-    assert len(executed_sqls) == 1
-    sql_text, params = executed_sqls[0]
+    cos_sqls = [
+        (sql_text, params)
+        for sql_text, params in executed_sqls
+        if "dalton_user_sharing" in sql_text
+    ]
+    assert len(cos_sqls) == 1
+    sql_text, params = cos_sqls[0]
     assert "INSERT INTO dalton_user_sharing" in sql_text
     assert "cos_rw_enabled = FALSE" in sql_text
     assert params == (INTERNAL_UID,)
@@ -398,7 +403,8 @@ def test_patch_member_last_admin_returns_409_chinese_detail(
         json={"tier": "internal"},
     )
     assert resp.status_code == 409
-    assert "管理员" in resp.json()["detail"]
+    assert resp.json()["detail"]["code"] == "last_admin"
+    assert "管理员" in resp.json()["detail"]["message"]
     assert tx_state["rolled_back"] == 1
     assert tx_state["committed"] == 0
     audit_spy.assert_not_awaited()
@@ -449,7 +455,8 @@ def test_patch_member_credential_holder_returns_409_chinese_detail(
         json={"tier": "external"},
     )
     assert resp.status_code == 409
-    assert "凭据持有人" in resp.json()["detail"]
+    assert resp.json()["detail"]["code"] == "credential_holder"
+    assert "凭据持有人" in resp.json()["detail"]["message"]
     assert tx_state["rolled_back"] == 1
     assert tx_state["committed"] == 0
     audit_spy.assert_not_awaited()

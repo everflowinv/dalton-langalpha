@@ -89,6 +89,16 @@ from src.server.database.user_lock import lock_user_profile
 
 logger = logging.getLogger(__name__)
 
+
+class InternalTransferDisabledError(HTTPException):
+    """Raised (HTTP 409) when internal member data transfer is not yet enabled."""
+
+    def __init__(
+        self,
+        detail: str = "内部成员保留数据（转交管理员）稍后开放，当前请选择不保留数据。",
+    ) -> None:
+        super().__init__(status_code=409, detail=detail)
+
 _PERSONAL_SECRET_TABLES: tuple[str, ...] = (
     "user_api_keys",
     "user_oauth_tokens",
@@ -850,6 +860,7 @@ async def execute_member_removal_phase1(
     target_user_id: str,
     keep_data: bool,
     client_ip: str | None = None,
+    allow_internal_transfer: bool = True,
 ) -> dict[str, Any]:
     """Atomically execute Phase 1 member removal cutoff in a single PostgreSQL transaction.
 
@@ -993,6 +1004,8 @@ async def execute_member_removal_phase1(
                     keep_data=bool(keep_data),
                     purge_after_30d=purge_after_30d,
                 )
+                if mode == "transfer_to_admin" and not allow_internal_transfer:
+                    raise InternalTransferDisabledError()
 
                 # 4. Channel unbind (Level 1 -> Weixin helper -> Level 6 -> Level 7).
                 await _unbind_channels_in_tx(

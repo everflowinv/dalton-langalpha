@@ -9,12 +9,16 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import time
+import uuid
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -3302,6 +3306,9 @@ _MEMBERS_NO_STORE_HEADERS: dict[str, str] = {
     "Pragma": "no-cache",
 }
 
+# Step 3 keeps internal member data transfer disabled until Step 4 ships.
+INTERNAL_MEMBER_TRANSFER_ENABLED: bool = False
+
 
 class MemberTierUpdateRequest(BaseModel):
     """Payload for ``PATCH /api/v1/dalton/members/{user_id}``."""
@@ -3311,20 +3318,117 @@ class MemberTierUpdateRequest(BaseModel):
     tier: Literal["admin", "internal", "external"]
 
 
+class MemberRemoveRequest(BaseModel):
+    """Payload for ``POST /api/v1/dalton/members/{user_id}/remove``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keep_data: bool
+
+
+class MemberRestoreRequest(BaseModel):
+    """Payload for ``POST /api/v1/dalton/members/{user_id}/restore``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    removal_id: str | None = None
+
+
+def _as_utc_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return (
+            parsed.replace(tzinfo=timezone.utc)
+            if parsed.tzinfo is None
+            else parsed.astimezone(timezone.utc)
+        )
+    return None
+
+
+def _iso_timestamp(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = _as_utc_dt(value)
+        return dt.isoformat() if dt is not None else value.isoformat()
+    text = str(value).strip()
+    return text or None
+
+
+def _format_removed_member_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    uid = str(row.get("target_user_id") or "").strip()
+    raw_name = row.get("name_snapshot")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    raw_email = row.get("email_snapshot")
+    email = (
+        raw_email.strip().lower()
+        if isinstance(raw_email, str) and raw_email.strip()
+        else None
+    )
+    raw_tier = str(row.get("previous_tier") or "external").strip().lower()
+    previous_tier = raw_tier if raw_tier in ("admin", "internal", "external") else "external"
+    mode = str(row.get("mode") or "").strip().lower()
+    phase = str(row.get("phase") or "").strip().lower()
+    purge_after_dt = _as_utc_dt(row.get("purge_after"))
+    days_remaining: int | None = None
+    if purge_after_dt is not None:
+        if phase == "purging":
+            days_remaining = 0
+        else:
+            now_dt = _as_utc_dt(row.get("db_now")) or datetime.now(timezone.utc)
+            remaining_s = (purge_after_dt - now_dt).total_seconds()
+            days_remaining = 0 if remaining_s <= 0 else math.ceil(remaining_s / 86400)
+    return {
+        "removal_id": str(row.get("removal_id") or ""),
+        "user_id": uid,
+        "name": name,
+        "email": email,
+        "display_name": name or email or uid,
+        "previous_tier": previous_tier,
+        "mode": mode,
+        "phase": phase,
+        "removed_at": _iso_timestamp(row.get("removed_at")),
+        "purge_after": _iso_timestamp(row.get("purge_after")),
+        "days_remaining": days_remaining,
+    }
+
+
 @router.get("/members")
 @handle_api_exceptions("list dalton members", logger)
 async def list_members_endpoint(
     admin_user_id: AdminSessionUserId,
 ) -> JSONResponse:
-    """List team members with their role tier, grantor, updated_at, and holder flag."""
+    """List team members with their role tier, grantor, updated_at, holder flag, and active removals."""
     _ = admin_user_id
     _require_dalton_enabled()
+    from src.dalton.database import member_removals as member_removals_db
     from src.dalton.database import members as members_db
 
     members = await members_db.list_members_with_roles()
+    active_removals = await member_removals_db.list_active_member_removals()
+    removed_members = [
+        _format_removed_member_row(row)
+        for row in active_removals
+        if isinstance(row, Mapping)
+        and str(row.get("phase") or "").strip().lower()
+        in member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+    ]
     return JSONResponse(
         status_code=200,
-        content={"members": members},
+        content={
+            "members": members,
+            "removed_members": removed_members,
+            "internal_transfer_enabled": INTERNAL_MEMBER_TRANSFER_ENABLED,
+        },
         headers=_MEMBERS_NO_STORE_HEADERS,
     )
 
@@ -3340,9 +3444,11 @@ async def update_member_tier_endpoint(
     """Update a member's tier with last-admin/holder protection, audit, and cache invalidation."""
     _require_dalton_enabled()
     from src.dalton.auth import roles as auth_roles
-    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.auth.sessions import account_advisory_lock_key, extract_client_ip
     from src.dalton.company_identity import is_company_system_user
+    from src.dalton.database import member_removals as member_removals_db
     from src.dalton.database import members as members_db
+    from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
     from src.server.database.pool import get_db_connection
 
     target_uid = str(user_id or "").strip()
@@ -3352,6 +3458,26 @@ async def update_member_tier_endpoint(
     client_ip = extract_client_ip(request)
     async with get_db_connection() as conn:
         async with conn.transaction():
+            # Follow the member-removal lock order (catalog shared -> target account
+            # advisory lock -> role row locks) so concurrent removal/restore/purge
+            # serializes cleanly and a tier update never resurrects a removed member.
+            await conn.execute("SET LOCAL lock_timeout = '5s'")
+            await acquire_catalog_shared_lock(conn)
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (account_advisory_lock_key(target_uid),),
+            )
+            if await member_removals_db.has_active_member_removal(
+                target_uid, conn=conn
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "member_removed",
+                        "message": "该成员处于删除或封存流程中，请先恢复后再调整档位。",
+                    },
+                )
+
             existing = await members_db.get_member_with_role(target_uid, conn=conn)
             if existing is None:
                 raise HTTPException(status_code=404, detail="成员不存在")
@@ -3366,12 +3492,18 @@ async def update_member_tier_endpoint(
             except auth_roles.LastAdminProtectedError as exc:
                 raise HTTPException(
                     status_code=409,
-                    detail="至少需要保留一位管理员，请先将其他成员设为管理员后再调整。",
+                    detail={
+                        "code": "last_admin",
+                        "message": "至少需要保留一位管理员，请先将其他成员设为管理员后再调整。",
+                    },
                 ) from exc
             except auth_roles.CredentialHolderProtectedError as exc:
                 raise HTTPException(
                     status_code=409,
-                    detail="当前成员是团队凭据持有人，请先转移凭据持有人身份后再调整档位。",
+                    detail={
+                        "code": "credential_holder",
+                        "message": "当前成员是团队凭据持有人，请先转移凭据持有人身份后再调整档位。",
+                    },
                 ) from exc
 
             await auth_roles.record_role_audit(
@@ -3407,6 +3539,211 @@ async def update_member_tier_endpoint(
     return JSONResponse(
         status_code=200,
         content={"member": member_payload},
+        headers=_MEMBERS_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/members/{user_id}/remove")
+@handle_api_exceptions("remove dalton member", logger)
+async def remove_member_endpoint(
+    user_id: str,
+    body: MemberRemoveRequest,
+    request: Request,
+    admin_user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Remove a team member via Phase 1 cutoff (external seal or 30-day trash)."""
+    _require_dalton_enabled()
+    from src.dalton.auth import roles as auth_roles
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.company_identity import is_company_system_user
+    from src.dalton.services import member_removal_phase1 as phase1_mod
+
+    target_uid = str(user_id or "").strip()
+    if not target_uid or is_company_system_user(target_uid):
+        raise HTTPException(status_code=400, detail="无效的成员 ID")
+
+    client_ip = extract_client_ip(request)
+    try:
+        removal_row = await phase1_mod.execute_member_removal_phase1(
+            actor_user_id=admin_user_id,
+            target_user_id=target_uid,
+            keep_data=body.keep_data,
+            client_ip=client_ip,
+            allow_internal_transfer=INTERNAL_MEMBER_TRANSFER_ENABLED,
+        )
+    except auth_roles.SelfRemovalProtectedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "self",
+                "message": "当前登录账号需要由其他管理员操作删除。",
+            },
+        ) from exc
+    except auth_roles.LastAdminProtectedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "last_admin",
+                "message": "团队至少保留一位管理员，请先将其他成员设为管理员后再删除。",
+            },
+        ) from exc
+    except auth_roles.CredentialHolderProtectedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "credential_holder",
+                "message": "当前成员是团队凭据持有人，请先转移凭据持有人身份后再删除。",
+            },
+        ) from exc
+    except phase1_mod.InternalTransferDisabledError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "internal_keep_unavailable",
+                "message": "内部成员当前仅支持移入 30 天回收站。",
+            },
+        ) from exc
+    except HTTPException as exc:
+        if exc.status_code == 403 and not isinstance(exc.detail, dict):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "admin_session_required",
+                    "message": str(exc.detail or "Administrator privileges are required."),
+                },
+            ) from exc
+        if exc.status_code == 404:
+            raise HTTPException(status_code=404, detail="成员不存在") from exc
+        if exc.status_code == 409 and "already removed" in str(exc.detail).lower():
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "already_removed",
+                    "message": "该成员已处于删除或封存状态。",
+                },
+            ) from exc
+        raise
+
+    try:
+        from src.dalton.services.member_removal_worker import MemberRemovalWorker
+
+        MemberRemovalWorker.get_instance().wake()
+    except Exception:
+        pass
+
+    return JSONResponse(
+        status_code=200,
+        content={"removed_member": _format_removed_member_row(removal_row)},
+        headers=_MEMBERS_NO_STORE_HEADERS,
+    )
+
+
+@router.post("/members/{user_id}/restore")
+@handle_api_exceptions("restore dalton member", logger)
+async def restore_member_endpoint(
+    user_id: str,
+    request: Request,
+    admin_user_id: AdminSessionUserId,
+    body: MemberRestoreRequest | None = Body(default=None),
+) -> JSONResponse:
+    """Restore a member from the 30-day trash or unseal a sealed external member."""
+    _require_dalton_enabled()
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.company_identity import is_company_system_user
+    from src.dalton.database import members as members_db
+    from src.dalton.services import member_restore as restore_mod
+
+    target_uid = str(user_id or "").strip()
+    if not target_uid or is_company_system_user(target_uid):
+        raise HTTPException(status_code=400, detail="无效的成员 ID")
+
+    client_ip = extract_client_ip(request)
+    raw_removal_id = (
+        body.removal_id.strip()
+        if body is not None and isinstance(body.removal_id, str)
+        else ""
+    )
+    if not raw_removal_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "removal_id_required",
+                "message": "请提供有效的删除记录编号（removal_id）。",
+            },
+        )
+    try:
+        expected_removal_id = str(uuid.UUID(raw_removal_id))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "removal_id_required",
+                "message": "请提供有效的删除记录编号（removal_id）。",
+            },
+        ) from exc
+    try:
+        restored_row = await restore_mod.restore_member(
+            target_uid,
+            admin_user_id,
+            expected_removal_id=expected_removal_id,
+            client_ip=client_ip,
+        )
+    except restore_mod.MemberRestoreConflictError as exc:
+        if exc.reason == "expired":
+            detail = {
+                "code": "expired",
+                "message": "该成员的 30 天回收站保留期已结束，即将清理。",
+            }
+        elif exc.reason in ("record_changed", "not_found"):
+            detail = {
+                "code": "record_changed",
+                "message": "该成员的删除或封存记录已变化，请刷新后重试。",
+            }
+        else:
+            detail = {
+                "code": "not_restorable",
+                "message": "该成员当前状态无法恢复。",
+            }
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except HTTPException as exc:
+        if exc.status_code == 403 and not isinstance(exc.detail, dict):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "admin_session_required",
+                    "message": str(exc.detail or "Administrator privileges are required."),
+                },
+            ) from exc
+        raise
+
+    member = await members_db.get_member_with_role(target_uid)
+    if member is None:
+        raw_name = restored_row.get("name_snapshot")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        raw_email = restored_row.get("email_snapshot")
+        email = (
+            raw_email.strip().lower()
+            if isinstance(raw_email, str) and raw_email.strip()
+            else None
+        )
+        raw_tier = str(restored_row.get("previous_tier") or "external").strip().lower()
+        tier = raw_tier if raw_tier in ("admin", "internal", "external") else "external"
+        member = {
+            "user_id": target_uid,
+            "name": name,
+            "email": email,
+            "display_name": name or email or target_uid,
+            "tier": tier,
+            "granted_by": admin_user_id,
+            "updated_at": _iso_timestamp(
+                restored_row.get("restored_at") or restored_row.get("updated_at")
+            ),
+            "is_credential_holder": False,
+        }
+
+    return JSONResponse(
+        status_code=200,
+        content={"member": member},
         headers=_MEMBERS_NO_STORE_HEADERS,
     )
 
