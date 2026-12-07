@@ -191,7 +191,7 @@ tasks:
 
   - task_code: "T21"
     job_key: "us-bottom-monitor"
-    title: "us-bottom-monitor"
+    title: "美股阶段底部信号监控"
     batch_no: 2
     runner: "container"
     cron: "5 22 * * 1-5"
@@ -212,7 +212,7 @@ tasks:
 
   - task_code: "T22"
     job_key: "us-top-monitor"
-    title: "us-top-monitor"
+    title: "美股阶段顶部信号监控"
     batch_no: 2
     runner: "container"
     cron: "10 22 * * 1-5"
@@ -254,7 +254,7 @@ tasks:
 
   - task_code: "T26"
     job_key: "us-topbottom-dm-v23"
-    title: "us-topbottom-dm-v23"
+    title: "美股顶底信号汇总私信（Discord）"
     batch_no: 4
     runner: "container"
     cron: "25 22 * * 1-5"
@@ -343,7 +343,7 @@ tasks:
 
   - task_code: "T32"
     job_key: "quantum-ew-monitor"
-    title: "quantum-ew-monitor"
+    title: "量子计算等权指数（QQQ 顶部信号）监控"
     batch_no: 1
     runner: "container"
     cron: "27 10 * * 1-5"
@@ -364,7 +364,7 @@ tasks:
 
   - task_code: "T40"
     job_key: "ah-premium-am"
-    title: "ah-premium-am"
+    title: "AH 股溢价监控（上午）"
     batch_no: 2
     runner: "container"
     cron: "5 10 * * 1-5"
@@ -385,7 +385,7 @@ tasks:
 
   - task_code: "T44"
     job_key: "ah-premium-pm"
-    title: "ah-premium-pm"
+    title: "AH 股溢价监控（下午）"
     batch_no: 2
     runner: "container"
     # Approved migration change #2 (USER_DECISIONS_20261107.md §2, design §1.1):
@@ -408,7 +408,7 @@ tasks:
 
   - task_code: "T52"
     job_key: "softbank-nav-monitor"
-    title: "softbank-nav-monitor"
+    title: "软银集团（9984.T）NAV 折溢价监控"
     batch_no: 1
     runner: "container"
     cron: "0 16 * * 1-5"
@@ -431,7 +431,7 @@ tasks:
 
   - task_code: "T54"
     job_key: "tsmc-adr-premium"
-    title: "tsmc-adr-premium"
+    title: "台积电 ADR 相对台股溢价监控"
     batch_no: 1
     runner: "container"
     cron: "15 16 * * 1-5"
@@ -456,7 +456,7 @@ tasks:
   # until a side-by-side preview is accepted. batch_no stays in 1..4.
   - task_code: "T20"
     job_key: "ai-chain-daily"
-    title: "ai-chain-daily"
+    title: "AI 产业链事件与动态追踪"
     batch_no: 1
     runner: "container"
     cron: "50 8 * * *"
@@ -481,7 +481,7 @@ tasks:
 
   - task_code: "T76"
     job_key: "us-etf-monthly-flows"
-    title: "us-etf-monthly-flows"
+    title: "美股 ETF 资金净流入月榜"
     batch_no: 1
     runner: "container"
     cron: "0 10 3 * *"
@@ -502,7 +502,7 @@ tasks:
 
   - task_code: "T42"
     job_key: "vol-surface-daily-snapshot"
-    title: "vol-surface-daily-snapshot"
+    title: "SPX/QQQ 波动率曲面与 VIX 快照"
     batch_no: 1
     runner: "container"
     cron: "10 21 * * 1-5"
@@ -526,7 +526,7 @@ tasks:
 
   - task_code: "T58"
     job_key: "gs-pb-weekly-rundown"
-    title: "gs-pb-weekly-rundown"
+    title: "高盛 PB 美股周报 PDF 抓取解析"
     batch_no: 1
     runner: "host"
     host_mode: "run"
@@ -555,7 +555,7 @@ tasks:
 
   - task_code: "T9"
     job_key: "fde-hiring-snapshot-daily"
-    title: "fde-hiring-snapshot-daily"
+    title: "AI 公司 FDE 招聘岗位快照采集"
     batch_no: 1
     runner: "container"
     cron: "20 6 * * *"
@@ -581,7 +581,7 @@ tasks:
 
   - task_code: "T73"
     job_key: "fde-hiring-weekly-report"
-    title: "fde-hiring-weekly-report"
+    title: "AI 公司 FDE 招聘周报生成与摘要"
     batch_no: 1
     runner: "container"
     cron: "10 7 * * 1"
@@ -602,7 +602,7 @@ tasks:
 
   - task_code: "T36"
     job_key: "semi-rescue-alert-am"
-    title: "semi-rescue-alert-am"
+    title: "半导体环境追踪提醒（上午）"
     batch_no: 1
     runner: "container"
     cron: "0 8 * * 2-6"
@@ -627,7 +627,7 @@ tasks:
 
   - task_code: "T16"
     job_key: "semi-rescue-alert-pm"
-    title: "semi-rescue-alert-pm"
+    title: "半导体环境追踪提醒（下午）"
     batch_no: 1
     runner: "container"
     cron: "0 21 * * 1-5"
@@ -652,7 +652,7 @@ tasks:
 
   - task_code: "T83"
     job_key: "semi-bottom-checklist-1030et"
-    title: "semi-bottom-checklist-1030et"
+    title: "半导体见底清单盘中核对"
     batch_no: 1
     runner: "container"
     cron: "30 10 * * 1-5"
@@ -675,7 +675,7 @@ tasks:
   # enabled and notify_enabled stay false until a later cutover.
   - task_code: "T35"
     job_key: "e-watch-daily"
-    title: "e-watch-daily"
+    title: "e-watch 自选股池技术信号全量报告"
     batch_no: 1
     runner: "container"
     cron: "0 8 * * 1-6"
@@ -699,7 +699,7 @@ tasks:
 
   - task_code: "T2"
     job_key: "e-watch-intraday"
-    title: "e-watch-intraday"
+    title: "e-watch 自选股池盘中增量扫描"
     batch_no: 1
     runner: "container"
     cron: "5,35 * * * *"
@@ -721,7 +721,7 @@ tasks:
 
   - task_code: "T41"
     job_key: "pt-watchlist-asia"
-    title: "pt-watchlist-asia"
+    title: "PT 重点关注名单增量监控（亚盘）"
     batch_no: 1
     runner: "container"
     cron: "8 10 * * 1-5"
@@ -744,7 +744,7 @@ tasks:
 
   - task_code: "T23"
     job_key: "pt-watchlist-us"
-    title: "pt-watchlist-us"
+    title: "PT 重点关注名单增量监控（美盘）"
     batch_no: 1
     runner: "container"
     cron: "12 22 * * 1-5"
@@ -767,7 +767,7 @@ tasks:
 
   - task_code: "T43"
     job_key: "china-2c-hk-monitor"
-    title: "china-2c-hk-monitor"
+    title: "中国 2C 消费/互联网港股买卖点监控"
     batch_no: 1
     runner: "container"
     cron: "10 10 * * 1-5"
@@ -790,7 +790,7 @@ tasks:
 
   - task_code: "T24"
     job_key: "china-2c-us-monitor"
-    title: "china-2c-us-monitor"
+    title: "中国 2C 消费/互联网美股买卖点监控"
     batch_no: 1
     runner: "container"
     cron: "15 22 * * 1-5"
@@ -813,7 +813,7 @@ tasks:
 
   - task_code: "T38"
     job_key: "a-share-bottom-volume-watch"
-    title: "a-share-bottom-volume-watch"
+    title: "A 股低位底部放量盘中监控"
     batch_no: 1
     runner: "container"
     cron: "*/2 9-11,13-15 * * 1-5"
@@ -835,7 +835,7 @@ tasks:
   # OC-1 batch 5 host tasks.
   - task_code: "T34"
     job_key: "richard-relative-dashboard-refresh"
-    title: "richard-relative-dashboard-refresh"
+    title: "中概/美股金融/ETF 相对强弱看板重建"
     batch_no: 1
     runner: "host"
     host_mode: "run"
@@ -860,7 +860,7 @@ tasks:
 
   - task_code: "T60"
     job_key: "podcast-weekly-pipeline"
-    title: "podcast-weekly-pipeline"
+    title: "英文投资播客自动转写翻译流水线"
     batch_no: 1
     runner: "host"
     host_mode: "run"
@@ -897,7 +897,7 @@ tasks:
 
   - task_code: "T61"
     job_key: "weekly-token-usage"
-    title: "weekly-token-usage"
+    title: "LLM Token 用量与成本周报"
     batch_no: 1
     runner: "host"
     host_mode: "run"

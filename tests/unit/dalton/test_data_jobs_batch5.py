@@ -110,7 +110,8 @@ def test_t34_manifest_matches_openclaw_schedule() -> None:
     entry = by_code["T34"]
     assert entry is by_key[JOB_KEY]
     assert entry.job_key == JOB_KEY
-    assert entry.title == JOB_KEY
+    assert entry.title and entry.title != JOB_KEY
+    assert len(entry.title) <= 30
     assert entry.batch_no == 1
     assert entry.runner == "host"
     assert entry.host_mode == "run"
