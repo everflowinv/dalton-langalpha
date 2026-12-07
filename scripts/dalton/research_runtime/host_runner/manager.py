@@ -96,6 +96,10 @@ class HostRunnerMixin:
         """Return True while the host runner is draining and rejecting new ``host-run`` requests."""
         return bool(getattr(self, "_host_runner_draining", False))
 
+    def _can_write_host_runner_state_file(self) -> bool:
+        """Return True iff this runner currently owns state-file writes (overridden by legacy bridge)."""
+        return True
+
     def _host_runner_state_file(self) -> Path:
         """Return `<data_root>/.dalton-host-runner-state.json`."""
         return Path(self.cfg.data_tasks_data_root).resolve() / HOST_TASK_STATE_FILENAME
@@ -149,7 +153,7 @@ class HostRunnerMixin:
         max_seen_generation: int | None = None,
         active_runs: dict[int, dict[str, Any]] | None = None,
         fence_lost: bool | None = None,
-    ) -> None:
+    ) -> bool:
         """Atomically persist `fence_lost`, `max_seen_generation`, and active process groups (`pgid` + leader `lstart`) with mode `0600`."""
         if fence_lost is not None:
             self._host_fence_lost = bool(fence_lost)
@@ -186,6 +190,7 @@ class HostRunnerMixin:
         os.replace(tmp_path, state_file)
         os.chmod(state_file, 0o600)
         _fsync_dir(state_file.parent)
+        return True
 
     def _read_host_runner_state_file_sync(
         self,
@@ -269,6 +274,30 @@ class HostRunnerMixin:
 
         return int(raw_gen), active, False, bool(raw_fence_lost)
 
+    def _archive_corrupt_host_runner_state_file_sync(self) -> bool:
+        """Archive corrupt `.dalton-host-runner-state.json` only when state-file writes are owned."""
+        if not self._can_write_host_runner_state_file():
+            logger.warning(
+                "Skipping corrupt host runner state file archive after ownership handoff/lock release"
+            )
+            return False
+        state_file = self._host_runner_state_file()
+        if not state_file.exists():
+            return False
+        utc_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_path = state_file.with_name(f"{state_file.name}.corrupt-{utc_tag}")
+        suffix = 1
+        while archive_path.exists():
+            archive_path = state_file.with_name(f"{state_file.name}.corrupt-{utc_tag}-{suffix}")
+            suffix += 1
+        try:
+            os.replace(state_file, archive_path)
+            logger.warning("Archived corrupt host runner state file to %s", archive_path)
+            return True
+        except OSError as exc:
+            logger.warning("Failed archiving corrupt host runner state file: %s", type(exc).__name__)
+            return False
+
     def _enter_fence_lost_on_corrupt_state_sync(self) -> tuple[list[int], list[int], bool]:
         """Atomically create `.dalton-host-runner-fence-lost` (0600) first; only on success archive corrupt state file, write new state file, and scan/stop Dalton task groups."""
         self._host_fence_lost = True
@@ -283,19 +312,7 @@ class HostRunnerMixin:
             )
             return [], sorted(self._host_active_runs.keys()), False
 
-        state_file = self._host_runner_state_file()
-        if state_file.exists():
-            utc_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            archive_path = state_file.with_name(f"{state_file.name}.corrupt-{utc_tag}")
-            suffix = 1
-            while archive_path.exists():
-                archive_path = state_file.with_name(f"{state_file.name}.corrupt-{utc_tag}-{suffix}")
-                suffix += 1
-            try:
-                os.replace(state_file, archive_path)
-                logger.warning("Archived corrupt host runner state file to %s", archive_path)
-            except OSError as exc:
-                logger.warning("Failed archiving corrupt host runner state file: %s", type(exc).__name__)
+        self._archive_corrupt_host_runner_state_file_sync()
 
         try:
             self._write_host_runner_state_file_sync()
@@ -746,7 +763,9 @@ class HostRunnerMixin:
                     "started_at": datetime.now(timezone.utc).isoformat(),
                 }
                 self._host_running_procs[pgid] = proc
-                await asyncio.to_thread(self._write_host_runner_state_file_sync)
+                wrote_state = await asyncio.to_thread(self._write_host_runner_state_file_sync)
+                if wrote_state is False or not self._can_write_host_runner_state_file():
+                    raise PermissionError("owner_lock_not_held")
                 if self._host_abort_before_gate_release:
                     raise RuntimeError("aborted_before_gate_release")
                 if proc.stdin is not None:
@@ -779,6 +798,11 @@ class HostRunnerMixin:
                         await asyncio.to_thread(self._write_host_runner_state_file_sync)
                 except Exception:
                     pass
+                if isinstance(exc, PermissionError) and str(exc) == "owner_lock_not_held":
+                    return 503, {
+                        "ok": False,
+                        "error": "owner_lock_not_held",
+                    }
                 return 500, {
                     "ok": False,
                     "error": f"gate_registration_failed:{type(exc).__name__}",

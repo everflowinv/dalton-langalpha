@@ -6,10 +6,12 @@ from datetime import date, datetime
 import json
 import math
 from pathlib import Path
+import ssl
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
+import urllib.error
 import urllib.parse
 
 import akshare as ak
@@ -22,6 +24,8 @@ import yfinance as yf
 
 from scripts.dalton.monitor_feeds import common as feeds_common
 from scripts.dalton.monitor_feeds.ashare_monitor import collect as ashare_collect
+from scripts.dalton.monitor_feeds.ashare_monitor import render as ashare_render
+from scripts.dalton.monitor_feeds.ashare_monitor.ui_copy import UI_COPY as ASHARE_UI_COPY
 from scripts.dalton.monitor_feeds.hk_momentum import compute as hkmom_compute
 from scripts.dalton.monitor_feeds.hk_momentum import fetch_data as hkmom_fetch
 from scripts.dalton.monitor_feeds.hk_momentum import render as hkmom_render
@@ -30,6 +34,7 @@ from scripts.dalton.monitor_feeds.pm_cockpit import collect as pm_collect
 from scripts.dalton.monitor_feeds.pm_cockpit import run as pm_run
 
 _REAL_SLEEP = time.sleep
+_REAL_MONOTONIC = time.monotonic
 _REAL_FETCH_HKEX = hkmom_fetch.fetch_hkex_universe
 _REAL_BUILD_UNIVERSE = hkmom_fetch.build_universe
 _REAL_DOWNLOAD_HISTORY = hkmom_fetch.download_history
@@ -3588,6 +3593,7 @@ def test_ashare_stock_market_batches_by_sw3_mapping_and_ignores_missing_codes(
         json.dumps({"asof": "2026-07-31", "source": "申万2021三级行业", "stocks": stocks_map}),
         encoding="utf-8",
     )
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
 
     seen_secid_batches: list[list[str]] = []
     seen_timeouts: list[float] = []
@@ -3767,6 +3773,7 @@ def test_ashare_per_source_last_good_persists_independently_and_reads_legacy_sna
         ),
         encoding="utf-8",
     )
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
 
     # 1) Seed a legacy 11-18 last_snapshot.json WITHOUT by_source
     legacy_snap = {
@@ -3869,6 +3876,7 @@ def test_ashare_etf_fallback_sets_sub_source_reasons_to_etf_scan_failed(
         ),
         encoding="utf-8",
     )
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
 
     old_etf_radar = {
         "scanned": 1,
@@ -3928,6 +3936,7 @@ def test_ashare_warm_cache_etf_failure_marks_subsources_stale_and_skips_directio
         ),
         encoding="utf-8",
     )
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
 
     tick = {"dt": datetime(2026, 12, 4, 10, 30, 0, tzinfo=feeds_common.CN_TZ)}
     g_ok, j_ok = _build_ashare_prod_fix_handlers()
@@ -4004,6 +4013,7 @@ def test_ashare_fallback_preserves_snapshot_timestamp_without_status_and_freezes
         ),
         encoding="utf-8",
     )
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
 
     # Case A: Snapshot with by_source + by_source_as_of, NO status.json
     st_a = tmp_path / "ashare_no_status_new"
@@ -4090,3 +4100,616 @@ def test_ashare_ulist_batch_coverage_counts_only_requested_codes() -> None:
         {"data": {"diff": diff[:399] + [{"f12": "000399"}]}}, batch=1, requested=500, requested_codes=requested
     )
     assert err is None and len(rows) == 400
+
+
+def _write_synthetic_sw3_mapping(path: Path, count: int) -> list[str]:
+    """Create a synthetic sw3_mapping.json with ``count`` stocks split across two SW3 industries."""
+    stocks: dict[str, dict[str, str]] = {}
+    codes: list[str] = []
+    half = count // 2
+    for i in range(count):
+        code = f"{i + 1:06d}" if i < half else f"{600001 + (i - half):06d}"
+        codes.append(code)
+        if i < half:
+            stocks[code] = {
+                "stock_code": code,
+                "industry_code": "480201",
+                "industry_name": "国有大型银行",
+                "parent_name": "银行",
+            }
+        else:
+            stocks[code] = {
+                "stock_code": code,
+                "industry_code": "270104",
+                "industry_name": "数字芯片设计",
+                "parent_name": "半导体",
+            }
+    path.write_text(
+        json.dumps({"asof": "2026-07-31", "source": "申万2021三级行业", "stocks": stocks}),
+        encoding="utf-8",
+    )
+    return codes
+
+
+def test_ashare_stock_market_ssl_batch_failure_recovers_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When one ulist.np batch hits SSL EOF, it recovers via the existing per-batch retry
+    (at most EASTMONEY_PAGE_ATTEMPTS attempts, no extra post-pass retry)."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    mapping_file = tmp_path / "sw3_1000.json"
+    _write_synthetic_sw3_mapping(mapping_file, 1000)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
+
+    batch2_calls = {"n": 0}
+    seen_timeouts: list[float] = []
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        seen_timeouts.append(timeout)
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if "1.600001" in secids:
+            batch2_calls["n"] += 1
+            # Fail attempts 1 & 2 on push2delay with SSL EOF, recover on attempt 3 (push2).
+            if batch2_calls["n"] < ashare_collect.EASTMONEY_PAGE_ATTEMPTS:
+                raise urllib.error.URLError(
+                    ssl.SSLEOFError("EOF occurred in violation of protocol")
+                )
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_ssl_retry",
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    industry, err = collector.fetch_industry_flow()
+    assert err is None
+    assert batch2_calls["n"] == ashare_collect.EASTMONEY_PAGE_ATTEMPTS
+    assert all(t == ashare_collect.EASTMONEY_REQUEST_TIMEOUT for t in seen_timeouts)
+    assert industry["coverage_pct"] == 100.0
+    assert industry["dropped_rows"] == 0
+    assert {r["name"] for r in industry["rows"]} == {"国有大型银行", "数字芯片设计"}
+
+    # Permanent SSL failure on batch 2 makes at most EASTMONEY_PAGE_ATTEMPTS calls (no extra pass).
+    perm_calls = {"n": 0}
+
+    def _perm_ssl_b2(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if "1.600001" in secids:
+            perm_calls["n"] += 1
+            raise urllib.error.URLError(ssl.SSLEOFError("EOF"))
+        return _fake_json(url, timeout=timeout)
+
+    collector._get_json = create_autospec(ashare_collect.default_http_get_json, side_effect=_perm_ssl_b2)
+    collector._stock_scan_cache["ts"] = 0.0
+    _, err_perm = collector.fetch_industry_flow()
+    assert err_perm is not None
+    assert perm_calls["n"] == ashare_collect.EASTMONEY_PAGE_ATTEMPTS
+
+
+def test_ashare_stock_market_1_pct_bad_rows_succeeds_with_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1% bad rows (99% >= 95% valid code coverage) succeeds, drops bad/dup rows with a counter,
+    and reports coverage_pct in the industry payload."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    mapping_file = tmp_path / "sw3_200.json"
+    _write_synthetic_sw3_mapping(mapping_file, 200)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        diff: list[Any] = []
+        for idx, s in enumerate(secids):
+            mkt, code = s.split(".", 1)
+            if idx == 0:
+                diff.append({"f12": "BAD_CODE", "f13": int(mkt), "f14": "坏行1", "f3": 1.0, "f6": 1e8, "f62": 1e7})
+            elif idx == 1:
+                diff.append({"f12": code, "f13": int(mkt), "f14": "坏行2", "f3": 1.0, "f6": "corrupt", "f62": 1e7})
+            else:
+                diff.append({"f12": code, "f13": int(mkt), "f14": f"股{code}", "f3": 1.2, "f6": 2e8, "f62": 3e7})
+        # Also include 1 duplicate of a valid row to verify bad+dup are counted together
+        diff.append(dict(diff[2]))
+        return {"data": {"diff": diff}}
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_1pct_bad",
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    industry, err = collector.fetch_industry_flow()
+    assert err is None
+    assert industry["coverage_pct"] == 99.0
+    assert industry["dropped_rows"] == 3
+    assert industry["industry_count"] == 2
+    assert sum(r["stock_count"] for r in industry["rows"]) == 198
+
+
+def test_ashare_stock_market_80_pct_coverage_fails_and_preserves_last_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """80% valid code coverage (< 95%) fails, preserves last complete stock/industry data,
+    and marks industry stale."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    mapping_file = tmp_path / "sw3_100.json"
+    _write_synthetic_sw3_mapping(mapping_file, 100)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
+    mode = {"ratio": 1.0}
+
+    def _fake_json(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        keep = int(len(secids) * mode["ratio"])
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 5e7 if mode["ratio"] == 1.0 else -9e7,
+                    }
+                    for s in secids[:keep]
+                ]
+            }
+        }
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_80pct",
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_fake_json),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    ind_ok, err_ok = collector.fetch_industry_flow()
+    assert err_ok is None
+    assert ind_ok["coverage_pct"] == 100.0
+    assert len(collector._stock_scan_cache["rows"]) == 100
+
+    # Drop coverage to 80% (< STOCK_SCAN_MIN_COVERAGE=0.95)
+    mode["ratio"] = 0.8
+    collector._stock_scan_cache["ts"] = 0.0
+    ind_fail, err_fail = collector.fetch_industry_flow()
+    assert err_fail is not None
+    assert "80.0%" in err_fail
+    assert ind_fail["rows"] == ind_ok["rows"]
+    assert ind_fail["coverage_pct"] == 100.0
+    assert len(collector._stock_scan_cache["rows"]) == 100
+
+
+def test_ashare_state_dir_truncated_mapping_uses_bundled_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When state_dir/sw3_mapping.json has fewer stocks than the repo-bundled mapping, coverage
+    denominator uses max(current, bundled) so a truncated state mapping cannot report 100%."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    st_dir = tmp_path / "ashare_trunc_map"
+    st_dir.mkdir(parents=True)
+    # Truncated state-dir mapping with only 100 stocks (vs ~5,000+ in repo DEFAULT_SW3_MAPPING)
+    _write_synthetic_sw3_mapping(st_dir / "sw3_mapping.json", 100)
+
+    def _all_ok_json(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    # Omit mapping_path so collector loads state_dir/sw3_mapping.json and compares against DEFAULT_SW3_MAPPING
+    collector = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_all_ok_json),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    ind, err = collector.fetch_industry_flow()
+    assert err is not None
+    assert "覆盖率不足" in err
+    assert "100.0%" not in err
+    assert ind["rows"] == []
+
+    # Explicit mapping_path MUST also apply the bundled floor (cannot bypass via mapping_path=)
+    explicit_map = tmp_path / "explicit_100.json"
+    _write_synthetic_sw3_mapping(explicit_map, 100)
+    col_explicit = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_trunc_explicit",
+        mapping_path=explicit_map,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_all_ok_json),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    ind_exp, err_exp = col_explicit.fetch_industry_flow()
+    assert err_exp is not None
+    assert "覆盖率不足" in err_exp
+    assert "100.0%" not in err_exp
+    assert ind_exp["rows"] == []
+
+    # Conversely, when current mapping is LARGER than bundled mapping, current count is the denominator
+    small_bundled = tmp_path / "bundled_50.json"
+    _write_synthetic_sw3_mapping(small_bundled, 50)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", small_bundled)
+
+    def _return_94_of_100(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids[:94]
+                ]
+            }
+        }
+
+    col_larger = ashare_collect.AShareCollector(
+        state_dir=st_dir,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_return_94_of_100),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    _, err_larger = col_larger.fetch_industry_flow()
+    assert err_larger is not None and "94/100" in err_larger
+
+
+def test_ashare_stock_market_time_budget_stops_and_judges_by_collected_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stock scan enforces a 60s total budget: each request timeout is min(single_timeout, remaining),
+    no request is sent once budget is exhausted, and a slow response finishing past the deadline
+    is NOT counted toward coverage."""
+    assert ashare_collect.STOCK_SCAN_TIME_BUDGET_SEC == 60.0
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+
+    # Case A: 1,020 stocks -> 3 batches (500 + 500 + 20).
+    # Batch 1 finishes at +28s, Batch 2 at +56s (remaining=4s), Batch 3 gets timeout=4s and
+    # returns late at +62s (> 60s deadline) -> Batch 3 is NOT counted, collected 1,000/1,020 = 98.0% >= 95% -> SUCCEEDS!
+    mapping_a = tmp_path / "sw3_1020.json"
+    _write_synthetic_sw3_mapping(mapping_a, 1020)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_a)
+    mono_a = {"t": 100.0}
+    timeouts_a: list[float] = []
+    monkeypatch.setattr(
+        ashare_collect.time,
+        "monotonic",
+        create_autospec(_REAL_MONOTONIC, side_effect=lambda: mono_a["t"]),
+    )
+
+    def _json_a(url: str, *, timeout: float = 15.0) -> Any:
+        timeouts_a.append(timeout)
+        if len(timeouts_a) <= 2:
+            mono_a["t"] += 28.0  # batch 1 -> 128s, batch 2 -> 156s (4s left)
+        else:
+            mono_a["t"] += 6.0  # batch 3 slow response finishes at 162s (> 160s deadline)
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    col_a = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "budget_ok",
+        mapping_path=mapping_a,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_json_a),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    ind_a, err_a = col_a.fetch_industry_flow()
+    assert err_a is None
+    assert timeouts_a == [10.0, 10.0, 4.0]
+    assert ind_a["coverage_pct"] == 98.0  # batch 3 over-deadline response excluded!
+    assert sum(r["stock_count"] for r in ind_a["rows"]) == 1000
+
+    # Case B: 1,000 stocks -> 2 batches (500 + 500).
+    # Batch 1 finishes at +55s (5s left); Batch 2 gets timeout=5s and returns late at +62s (> 60s)
+    # -> Batch 2 is NOT counted -> only 500/1000 (50.0% < 95%) -> FAILS with no retry after deadline!
+    mapping_b = tmp_path / "sw3_1000.json"
+    _write_synthetic_sw3_mapping(mapping_b, 1000)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_b)
+    mono_b = {"t": 200.0}
+    timeouts_b: list[float] = []
+    monkeypatch.setattr(
+        ashare_collect.time,
+        "monotonic",
+        create_autospec(_REAL_MONOTONIC, side_effect=lambda: mono_b["t"]),
+    )
+
+    def _json_b(url: str, *, timeout: float = 15.0) -> Any:
+        timeouts_b.append(timeout)
+        if len(timeouts_b) == 1:
+            mono_b["t"] += 55.0  # 255s (5s left)
+        else:
+            mono_b["t"] += 7.0  # 262s (> 260s deadline) -> must NOT count!
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    col_b = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "budget_fail",
+        mapping_path=mapping_b,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_json_b),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    _, err_b = col_b.fetch_industry_flow()
+    assert err_b is not None
+    assert "50.0%" in err_b
+    assert timeouts_b == [10.0, 5.0]
+
+
+def test_ashare_stock_market_short_batch_retries_then_keeps_partial_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A batch below 80% valid (code + f62) rows triggers retries (at most EASTMONEY_PAGE_ATTEMPTS),
+    keeps the attempt with the MOST valid rows (not longest raw list), and lets the 95% threshold decide."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    # 550 stocks -> batch 1 (500, 100% ok) + batch 2 (50):
+    # - attempt 1: 30 valid rows (< 80%)
+    # - attempt 2: 5 valid rows + 45 rows missing f62 (raw len=50, but only 5 valid -> must NOT beat attempt 1!)
+    # - attempt 3: 35 valid rows (< 80%, beats attempt 1 & attempt 2!)
+    # Kept rows = 500 + 35 = 535/550 = 97.3% >= 95% -> succeeds!
+    mapping_ok = tmp_path / "sw3_550.json"
+    _write_synthetic_sw3_mapping(mapping_ok, 550)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_ok)
+    b2_calls = {"n": 0}
+
+    def _json_short_b2(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if len(secids) == 50:
+            b2_calls["n"] += 1
+            if b2_calls["n"] == 1:
+                pick = secids[:30]
+                return {
+                    "data": {
+                        "diff": [
+                            {"f12": s.split(".", 1)[1], "f13": int(s.split(".", 1)[0]), "f14": f"股{s}", "f3": 1.0, "f6": 2e8, "f62": 2e7}
+                            for s in pick
+                        ]
+                    }
+                }
+            if b2_calls["n"] == 2:
+                # 50 raw items (longer list!), but 45 lack valid f62 -> only 5 valid rows!
+                diff = [
+                    {"f12": s.split(".", 1)[1], "f13": int(s.split(".", 1)[0]), "f14": f"股{s}", "f3": 1.0, "f6": 2e8, "f62": 2e7}
+                    for s in secids[:5]
+                ] + [
+                    {"f12": s.split(".", 1)[1], "f13": int(s.split(".", 1)[0]), "f14": f"股{s}", "f3": 1.0, "f6": 2e8, "f62": None}
+                    for s in secids[5:]
+                ]
+                return {"data": {"diff": diff}}
+            # attempt 3: 35 valid rows (highest valid count)
+            secids = secids[:35]
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    col_ok = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "short_batch_ok",
+        mapping_path=mapping_ok,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_json_short_b2),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    ind_ok, err_ok = col_ok.fetch_industry_flow()
+    assert err_ok is None
+    assert b2_calls["n"] == ashare_collect.EASTMONEY_PAGE_ATTEMPTS
+    assert ind_ok["coverage_pct"] == 97.3
+    assert sum(r["stock_count"] for r in ind_ok["rows"]) == 535
+
+    # Counter-case: 1,000 stocks -> batch 2 (500) returns 350/500 (70% < 80%) -> kept 850/1000 = 85% < 95% -> fails!
+    mapping_fail = tmp_path / "sw3_1000_short.json"
+    _write_synthetic_sw3_mapping(mapping_fail, 1000)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_fail)
+
+    def _json_short_fail(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        if "1.600001" in secids:
+            secids = secids[:350]
+        return {
+            "data": {
+                "diff": [
+                    {
+                        "f12": s.split(".", 1)[1],
+                        "f13": int(s.split(".", 1)[0]),
+                        "f14": f"股{s}",
+                        "f3": 1.0,
+                        "f6": 2e8,
+                        "f62": 2e7,
+                    }
+                    for s in secids
+                ]
+            }
+        }
+
+    col_fail = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "short_batch_fail",
+        mapping_path=mapping_fail,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_json_short_fail),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+    _, err_fail = col_fail.fetch_industry_flow()
+    assert err_fail is not None and "85.0%" in err_fail
+
+
+def test_ashare_stock_market_missing_f62_excluded_from_coverage_and_all_missing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing/abnormal f62 does not count toward valid coverage; suspended placeholders
+    (f6='-', f62='-') do count; all-missing f62 fails and preserves prior data."""
+    monkeypatch.setattr(ashare_collect.time, "sleep", create_autospec(_REAL_SLEEP, return_value=None))
+    mapping_file = tmp_path / "sw3_f62_100.json"
+    _write_synthetic_sw3_mapping(mapping_file, 100)
+    monkeypatch.setattr(ashare_collect, "DEFAULT_SW3_MAPPING", mapping_file)
+    case = {"mode": "suspended_ok"}
+
+    def _json_f62(url: str, *, timeout: float = 15.0) -> Any:
+        secids = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["secids"][0].split(",")
+        diff = []
+        for idx, s in enumerate(secids):
+            mkt, code = s.split(".", 1)
+            if case["mode"] == "suspended_ok":
+                if idx < 2:
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"停牌{code}", "f3": "-", "f6": "-", "f62": "-"})
+                else:
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股{code}", "f3": 1.0, "f6": 2e8, "f62": 3e7})
+            elif case["mode"] == "ten_missing_f62":
+                if idx < 5:
+                    # Active turnover but f62 is "-" (abnormal missing)
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股{code}", "f3": 1.0, "f6": 2e8, "f62": "-"})
+                elif idx < 10:
+                    # f62 is None (abnormal missing)
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股{code}", "f3": 1.0, "f6": 2e8, "f62": None})
+                elif idx < 12:
+                    # Suspended placeholder (counts as valid)
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"停牌{code}", "f3": "-", "f6": "-", "f62": "-"})
+                else:
+                    diff.append({"f12": code, "f13": int(mkt), "f14": f"股{code}", "f3": 1.0, "f6": 2e8, "f62": 3e7})
+            elif case["mode"] == "all_placeholders":
+                diff.append({"f12": code, "f13": int(mkt), "f14": f"停牌{code}", "f3": "-", "f6": "-", "f62": "-"})
+        return {"data": {"diff": diff}}
+
+    collector = ashare_collect.AShareCollector(
+        state_dir=tmp_path / "ashare_f62",
+        mapping_path=mapping_file,
+        http_get=create_autospec(ashare_collect.default_http_get, return_value=""),
+        http_get_json=create_autospec(ashare_collect.default_http_get_json, side_effect=_json_f62),
+        now_fn=lambda: datetime(2026, 12, 7, 10, 30, 0, tzinfo=feeds_common.CN_TZ),
+    )
+
+    # 1) 2 suspended placeholders + 98 numeric -> 100% coverage, succeeds
+    ind_ok, err_ok = collector.fetch_industry_flow()
+    assert err_ok is None
+    assert ind_ok["coverage_pct"] == 100.0
+    assert ind_ok["dropped_rows"] == 0
+
+    # 2) 10 active rows missing f62 -> 90% coverage (< 95%) -> fails & preserves prior data
+    case["mode"] = "ten_missing_f62"
+    collector._stock_scan_cache["ts"] = 0.0
+    ind_miss, err_miss = collector.fetch_industry_flow()
+    assert err_miss is not None
+    assert "90.0%" in err_miss
+    assert ind_miss["rows"] == ind_ok["rows"]
+
+    # 3) All rows have "-" placeholder (0 numeric f62) -> fails & preserves prior data
+    case["mode"] = "all_placeholders"
+    collector._stock_scan_cache["ts"] = 0.0
+    ind_all, err_all = collector.fetch_industry_flow()
+    assert err_all is not None
+    assert "f62" in err_all
+    assert ind_all["rows"] == ind_ok["rows"]
+
+
+def test_ashare_render_industry_copy_and_per_section_status() -> None:
+    """Industry UI copy uses '个股覆盖率' and renders its own update time and stale badge."""
+    assert "个股覆盖率" in ASHARE_UI_COPY["industry"]["meta_tpl"]
+    assert "成分股成交覆盖率" not in ASHARE_UI_COPY["industry"]["meta_tpl"]
+
+    base_snap: dict[str, Any] = {
+        "as_of": "2026-12-07 20:08:00",
+        "stale": False,
+        "overall": {"ok": True, "stale": False, "stale_sources": [], "reason": None},
+        "industry": {
+            "rows": [{"code": "480301", "name": "股份制银行", "parent": "银行", "pct": 1.1, "inflow_yi": 2.8, "share": 5.1, "turnover_yi": 55.0, "stock_count": 3}],
+            "source": "申万2021三级行业",
+            "mapping_asof": "2026-07-31",
+            "industry_count": 1,
+            "coverage_pct": 99.0,
+        },
+        "sources": {
+            "industry": {
+                "name": "industry",
+                "label": "申万三级行业资金",
+                "ok": True,
+                "stale": False,
+                "reason": None,
+                "last_success_at": "2026-12-07 15:10:00",
+                "as_of": "2026-12-07 15:10:00",
+            }
+        },
+    }
+    html_ok = ashare_render.render_ashare_html(base_snap)
+    assert "个股覆盖率" in html_ok
+    assert "更新时间：2026-12-07 15:10:00" in html_ok
+    assert 'id="ind-status" class="tag ok"' in html_ok
+
+    stale_snap = json.loads(json.dumps(base_snap))
+    stale_snap["sources"]["industry"]["ok"] = False
+    stale_snap["sources"]["industry"]["stale"] = True
+    stale_snap["sources"]["industry"]["reason"] = "HTTP Error 502: Bad Gateway"
+    html_stale = ashare_render.render_ashare_html(stale_snap)
+    assert "已过期（上次成功：2026-12-07 15:10:00）" in html_stale
+    assert 'id="ind-status" class="tag watch"' in html_stale

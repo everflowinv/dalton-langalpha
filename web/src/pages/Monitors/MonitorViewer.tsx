@@ -2,7 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'reac
 import { Link, useNavigate } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ArrowLeft, Check, Code, Copy, Download, ExternalLink, Eye, FileCode2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, Code, Copy, Download, ExternalLink, Eye, FileCode2 } from 'lucide-react';
 import { withCopy } from '@/i18n';
 import { isMarkdownFile } from '@/lib/dalton/sharedMarkdown';
 import { downloadServedFile } from '@/pages/SharedChat/api';
@@ -12,6 +12,7 @@ import { Select } from '@/components/ui/select';
 import { toast } from '@/components/ui/use-toast';
 import { ListError, TagBadge } from '@/components/mcp/McpPrimitives';
 import { apiErrorStatus } from '@/api/errors';
+import { useAuth } from '@/contexts/AuthContext';
 // DALTON-HOOK(monitors): normalize entry paths and track unified HtmlFrameDocState in monitor frames
 import { artifactPathKey } from '@/hooks/useArtifact';
 import { useCapabilities } from '@/hooks/useCapabilities';
@@ -36,6 +37,8 @@ import {
   monitorShareUrl,
   type MonitorDetail,
 } from './api';
+import { MonitorVisibilityDialog } from './MonitorVisibilityDialog';
+import { canEditMonitorVisibility } from './monitorVisibility';
 
 interface MonitorViewerProps {
   slug: string;
@@ -51,6 +54,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
   const { t } = useTranslation();
   const locale = useLocale();
   const navigate = useNavigate();
+  const { userId } = useAuth();
   // Anonymous public viewers must not hit authenticated /api/v1/dalton/capabilities
   // (which 401s under Supabase auth); GET /api/v1/dalton/monitors/public/{slug} already
   // enforces data_jobs server-side and returns 404 when disabled.
@@ -86,10 +90,12 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
   const [copied, setCopied] = useState(false);
   const [rawSource, setRawSource] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [visibilityDialogOpen, setVisibilityDialogOpen] = useState(false);
 
   useEffect(() => {
     setSelectedSeq(null);
     setRawSource(false);
+    setVisibilityDialogOpen(false);
   }, [slug]);
 
   // Periodically renew monitor_grant before its 12h expiry and push to iframe via postMessage.
@@ -299,6 +305,9 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
     !isLinkedDoc &&
     Boolean(monitor.can_manage && monitor.source_kind === 'workspace' && monitor.workspace_id);
 
+  const canEditVisibility = canEditMonitorVisibility(monitor, userId, publicMode);
+  const isDataJob = monitor.source_kind === 'data_job';
+
   return (
     <div className="monitors-viewer">
       <header className="monitors-topbar">
@@ -319,7 +328,37 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
         <h1 className="monitors-topbar-title" title={monitor.title}>
           {monitor.title}
         </h1>
-        <TagBadge soft>{t(`monitors:visibility.${monitor.visibility}`)}</TagBadge>
+        {canEditVisibility ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="monitor-visibility-trigger"
+            className="tap-target h-[28px] shrink-0 gap-1 px-2 text-xs"
+            onClick={() => setVisibilityDialogOpen(true)}
+            title={t('monitors:visibilityDialog.trigger')}
+            aria-label={t('monitors:visibilityDialog.editAria', {
+              title: monitor.title,
+              visibility: t(`monitors:visibility.${monitor.visibility}`),
+            })}
+          >
+            <span>{t(`monitors:visibility.${monitor.visibility}`)}</span>
+            <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+          </Button>
+        ) : (
+          <>
+            <TagBadge soft>{t(`monitors:visibility.${monitor.visibility}`)}</TagBadge>
+            {isDataJob && (
+              <span
+                data-testid="monitor-data-job-visibility-note"
+                className="shrink-0 text-[0.6875rem]"
+                style={{ color: 'var(--color-text-tertiary)' }}
+              >
+                {t('monitors:visibilityManagedByDataJob')}
+              </span>
+            )}
+          </>
+        )}
 
         <div className="monitors-topbar-actions">
           {!publicMode && detail.versions.length > 0 && (
@@ -491,6 +530,13 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
           />
         )}
       </div>
+      {canEditVisibility && (
+        <MonitorVisibilityDialog
+          open={visibilityDialogOpen}
+          monitor={monitor}
+          onClose={() => setVisibilityDialogOpen(false)}
+        />
+      )}
     </div>
   );
 }

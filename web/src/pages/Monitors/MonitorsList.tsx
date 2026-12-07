@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ExternalLink, FileText, Link2Off, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ExternalLink, FileText, Link2Off, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { toast } from '@/components/ui/use-toast';
@@ -23,17 +23,21 @@ import {
   type MonitorSummary,
   type SharedDocumentSummary,
 } from './api';
+import { MonitorVisibilityDialog } from './MonitorVisibilityDialog';
+import { canEditMonitorVisibility } from './monitorVisibility';
 import '../Automations/Automations.css';
 
 export function MonitorsList(): React.ReactElement {
   const { t } = useTranslation();
   const locale = useLocale();
+  const navigate = useNavigate();
   const { userId } = useAuth();
   const queryClient = useQueryClient();
   const { hasCapability, isLoading: capsLoading } = useCapabilities();
   const dataJobsEnabled = hasCapability('data_jobs');
   const [revokeTarget, setRevokeTarget] = useState<SharedDocumentSummary | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [visibilityTarget, setVisibilityTarget] = useState<MonitorSummary | null>(null);
   const { data, isLoading, isError, isFetching, refetch } = useQuery<MonitorSummary[]>({
     queryKey: queryKeys.daltonMonitors.list(),
     queryFn: listMonitors,
@@ -241,26 +245,58 @@ export function MonitorsList(): React.ReactElement {
                       const ownerLabel = item.owner_name || item.owner_email || item.owner_user_id;
                       const pageTime = formatTimestamp(item.updated_at, locale);
                       const dataTime = item.data_as_of ? formatTimestamp(item.data_as_of, locale) : null;
+                      const canEditVisibility = canEditMonitorVisibility(item, userId);
+                      const targetPath = `/monitors/${encodeURIComponent(item.slug)}`;
                       return (
-                        <Link
+                        <div
                           key={item.monitor_id}
-                          to={`/monitors/${encodeURIComponent(item.slug)}`}
-                          className="shell-box flex flex-col justify-between gap-3 rounded-lg p-4 transition-colors hover:bg-(--color-bg-hover)"
+                          data-testid={`monitor-card-${item.slug}`}
+                          onClick={(e) => {
+                            const target = e.target as HTMLElement | null;
+                            if (target?.closest('a, button')) return;
+                            navigate(targetPath);
+                          }}
+                          className="shell-box relative flex cursor-pointer flex-col justify-between gap-3 rounded-lg p-4 transition-colors hover:bg-(--color-bg-hover)"
                           style={{
                             backgroundColor: 'var(--color-shell-fill, var(--color-bg-card))',
                             borderColor: 'var(--color-shell-edge, var(--color-border-muted))',
                           }}
                         >
                           <div className="flex items-start justify-between gap-2 min-w-0">
-                            <span
-                              className="text-sm font-medium leading-snug line-clamp-2"
+                            <Link
+                              to={targetPath}
+                              className='min-w-0 flex-1 text-left outline-hidden after:absolute after:inset-0 after:rounded-lg after:content-[""] focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-(--color-focus-ring)'
                               style={{ color: 'var(--color-text-primary)' }}
                             >
-                              {item.title}
-                            </span>
-                            <TagBadge soft>
-                              {t(`monitors:visibility.${item.visibility}`)}
-                            </TagBadge>
+                              <span className="line-clamp-2 text-sm font-medium leading-snug">
+                                {item.title}
+                              </span>
+                            </Link>
+                            {canEditVisibility ? (
+                              <button
+                                type="button"
+                                data-testid={`monitor-card-visibility-${item.slug}`}
+                                onClick={() => setVisibilityTarget(item)}
+                                title={t('monitors:visibilityDialog.trigger')}
+                                aria-label={t('monitors:visibilityDialog.editAria', {
+                                  title: item.title,
+                                  visibility: t(`monitors:visibility.${item.visibility}`),
+                                })}
+                                className="tap-target relative z-10 inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors hover:bg-(--color-bg-hover)"
+                                style={{
+                                  borderColor: 'var(--color-border-muted)',
+                                  backgroundColor: 'var(--tag-badge-fill, var(--color-bg-tag))',
+                                  color: 'var(--color-text-secondary)',
+                                }}
+                              >
+                                <span>{t(`monitors:visibility.${item.visibility}`)}</span>
+                                <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                              </button>
+                            ) : (
+                              <TagBadge soft>
+                                {t(`monitors:visibility.${item.visibility}`)}
+                              </TagBadge>
+                            )}
                           </div>
 
                           <div className="flex flex-col gap-1">
@@ -268,6 +304,9 @@ export function MonitorsList(): React.ReactElement {
                             <MetaText>{t('monitors:pageUpdatedAt', { time: pageTime })}</MetaText>
                             {dataTime && (
                               <MetaText>{t('monitors:dataUpdatedAt', { time: dataTime })}</MetaText>
+                            )}
+                            {item.source_kind === 'data_job' && (
+                              <MetaText>{t('monitors:visibilityManagedByDataJob')}</MetaText>
                             )}
                             {item.last_publish_error && item.last_publish_failed_at && (
                               <span
@@ -281,7 +320,7 @@ export function MonitorsList(): React.ReactElement {
                               </span>
                             )}
                           </div>
-                        </Link>
+                        </div>
                       );
                     })}
                   </div>
@@ -344,6 +383,12 @@ export function MonitorsList(): React.ReactElement {
           </div>
         </div>
       </div>
+
+      <MonitorVisibilityDialog
+        open={visibilityTarget !== null}
+        monitor={visibilityTarget}
+        onClose={() => setVisibilityTarget(null)}
+      />
 
       <ConfirmDialog
         open={revokeTarget !== null}

@@ -1162,6 +1162,11 @@ def log_dalton_startup_warnings() -> None:
             "(or EDGAR_IDENTITY) as '<Organization> <contact_email>' for SEC EDGAR fair-access compliance.",
             sec_identity,
         )
+    if os.getenv("DALTON_DISCORD_BRIDGE_MCP_URL", "").strip():
+        logger.warning(
+            "DALTON WARNING: DALTON_DISCORD_BRIDGE_MCP_URL is deprecated and ignored; "
+            "use DALTON_DISCORD_HISTORY_MCP_URL instead."
+        )
 
 
 XAI_OAUTH_CLIENT_ID: str = os.getenv("DALTON_XAI_OAUTH_CLIENT_ID", "")
@@ -1389,6 +1394,11 @@ def get_dalton_research_admin_token() -> str:
     return os.getenv("DALTON_RESEARCH_ADMIN_TOKEN", "").strip()
 
 
+def get_dalton_host_task_admin_token() -> str:
+    """Return backend-only host task daemon admin token ``DALTON_HOST_TASK_ADMIN_TOKEN`` (empty string if unset)."""
+    return os.getenv("DALTON_HOST_TASK_ADMIN_TOKEN", "").strip()
+
+
 def get_dalton_transcription_ticket_secret() -> str:
     """Return ``DALTON_TRANSCRIPTION_TICKET_SECRET`` from environment (empty string if unset)."""
     return os.getenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "").strip()
@@ -1529,6 +1539,7 @@ _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "DALTON_TRANSCRIPTION_TICKET_SECRET",
         "DALTON_TRANSCRIPTION_TOKEN",
         "DALTON_RESEARCH_ADMIN_TOKEN",
+        "DALTON_HOST_TASK_ADMIN_TOKEN",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_FEISHU_ENCRYPT_KEY",
@@ -1649,7 +1660,7 @@ def managed_secret_token_values() -> tuple[str, ...]:
 
     Includes ``DALTON_BRIDGE_ADMIN_TOKEN``, ``INTERNAL_SERVICE_TOKEN``,
     ``DALTON_TRANSCRIPTION_TICKET_SECRET``, ``DALTON_TRANSCRIPTION_TOKEN``,
-    ``DALTON_RESEARCH_ADMIN_TOKEN``, active deployment credential secrets
+    ``DALTON_RESEARCH_ADMIN_TOKEN``, ``DALTON_HOST_TASK_ADMIN_TOKEN``, active deployment credential secrets
     meeting ``MIN_REDACT_SECRET_LEN`` (environment, startup snapshot, and saved snapshot
     via ``active_deployment_secret_values``), and remaining configured host-infrastructure
     values in ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
@@ -1663,6 +1674,7 @@ def managed_secret_token_values() -> tuple[str, ...]:
         get_dalton_transcription_ticket_secret(),
         get_dalton_transcription_token(),
         get_dalton_research_admin_token(),
+        get_dalton_host_task_admin_token(),
     ):
         if token and token not in seen:
             seen.add(token)
@@ -1964,16 +1976,30 @@ def has_explicit_research_host_url(environ: Mapping[str, str] | None = None) -> 
     return bool(_raw_explicit_research_host_url(environ))
 
 
+def _raw_explicit_host_runner_url(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    val = str(env.get("DALTON_HOST_RUNNER_URL") or "").strip()
+    if val and not (val.startswith("${") and val.endswith("}")):
+        return val
+    return ""
+
+
+def has_explicit_host_runner_url(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``DALTON_HOST_RUNNER_URL`` is explicitly configured."""
+    return bool(_raw_explicit_host_runner_url(environ))
+
+
 def resolve_connector_env_defaults(
     profile: DeploymentProfile | None = None,
 ) -> dict[str, str]:
     """Return deployment-profile default service URLs for split connector services.
 
     - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``,
-      and empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` (Core runs without the host legacy bridge until Phase 3).
+      and empty ``DALTON_DISCORD_HISTORY_MCP_URL`` (opt-in via explicit ``.env`` URL).
     - ``DeploymentProfile.EVERFLOW``: keeps legacy bridge defaults until explicit cutover sets
       ``DALTON_TRANSCRIPTION_SERVICE_URL`` / ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (never hardcodes
-      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_BRIDGE_MCP_URL`` to the host bridge ``/mcp``.
+      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_HISTORY_MCP_URL`` to ``""`` (opt-in via
+      explicit ``.env`` URL once channel gateway ``/mcp/discord-history`` is deployed and verified).
     """
     active = resolve_profile() if profile is None else profile
     if active is DeploymentProfile.CORE:
@@ -1981,11 +2007,11 @@ def resolve_connector_env_defaults(
             "DALTON_TRANSCRIPTION_SERVICE_URL": "http://transcription:8965",
             "DALTON_RESEARCH_HOST_URL": "http://research-host:8951",
             "DALTON_RESEARCH_HOST_BASE_URL": "http://research-host:8951",
-            "DALTON_DISCORD_BRIDGE_MCP_URL": "",
+            "DALTON_DISCORD_HISTORY_MCP_URL": "",
         }
     return {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
-        "DALTON_DISCORD_BRIDGE_MCP_URL": "http://host.docker.internal:8960/mcp",
+        "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
 
 
@@ -2000,18 +2026,25 @@ def is_valid_http_url(raw_url: str | None) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
 
 
-def get_dalton_discord_bridge_mcp_url(
+def get_dalton_discord_history_mcp_url(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Return effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` merged with profile defaults.
+    """Return effective ``DALTON_DISCORD_HISTORY_MCP_URL`` merged with profile defaults.
 
-    - Explicit non-empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` in env wins (trimmed).
-    - If unset/empty: Everflow defaults to ``http://host.docker.internal:8960/mcp``;
-      Standalone Core defaults to ``""`` (disabling the transition history plugin).
+    - Explicit ``DALTON_DISCORD_HISTORY_MCP_URL`` in env wins (trimmed); setting it
+      explicitly to ``""`` disables the connector.
+    - Never falls back to deprecated ``DALTON_DISCORD_BRIDGE_MCP_URL``.
+    - If unset: defaults to ``""`` in both Everflow and Standalone Core (explicit opt-in).
     """
     env = os.environ if environ is None else environ
+    if "DALTON_DISCORD_HISTORY_MCP_URL" in env:
+        explicit = str(env.get("DALTON_DISCORD_HISTORY_MCP_URL") or "").strip()
+        if not explicit:
+            return ""
+        if not (explicit.startswith("${") and explicit.endswith("}")):
+            return explicit
     active = (
         resolve_profile(
             app_env=env.get("APP_ENV", "") if environ is not None else None,
@@ -2020,10 +2053,16 @@ def get_dalton_discord_bridge_mcp_url(
         if profile is None
         else profile
     )
-    explicit = str(env.get("DALTON_DISCORD_BRIDGE_MCP_URL") or "").strip()
-    if explicit and not (explicit.startswith("${") and explicit.endswith("}")):
-        return explicit
-    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_BRIDGE_MCP_URL", "")
+    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_HISTORY_MCP_URL", "")
+
+
+def get_dalton_discord_bridge_mcp_url(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Backward-compatible alias for :func:`get_dalton_discord_history_mcp_url`."""
+    return get_dalton_discord_history_mcp_url(profile=profile, environ=environ)
 
 
 def get_dalton_research_host_base_url(host: str | None = None) -> str:
@@ -2228,6 +2267,30 @@ def get_dalton_bridge_base_url(host: str | None = None) -> str:
         return rewrite_loopback_url_for_container(origin, host=host)
     port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
     return f"http://{resolved_host}:{port}"
+
+
+def get_dalton_host_runner_base_url(host: str | None = None) -> str:
+    """Return the host data-task runner base URL, or ``""`` when disabled or unconfigured.
+
+    - Requires ``CapabilityId.DATA_JOBS`` (decoupled from ``RESEARCHDATA_BRIDGE``).
+    - Explicit ``DALTON_HOST_RUNNER_URL`` wins (with loopback rewritten for Docker containers
+      under ``DeploymentProfile.EVERFLOW``).
+    - When unset: ``DeploymentProfile.EVERFLOW`` falls back to ``get_dalton_bridge_base_url()``
+      during Batch 5 transition; ``DeploymentProfile.CORE`` has no default and returns ``""``.
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if not has_capability(CapabilityId.DATA_JOBS):
+        return ""
+    profile = resolve_profile()
+    explicit = _raw_explicit_host_runner_url()
+    if explicit:
+        if profile is DeploymentProfile.EVERFLOW:
+            return rewrite_loopback_url_for_container(explicit, host=host)
+        return explicit.rstrip("/")
+    if profile is DeploymentProfile.EVERFLOW:
+        return get_dalton_bridge_base_url(host=host)
+    return ""
 
 
 def get_dalton_channel_gateway_url(host: str | None = None) -> str:

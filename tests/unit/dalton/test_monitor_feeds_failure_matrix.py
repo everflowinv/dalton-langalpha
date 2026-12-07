@@ -891,8 +891,10 @@ def test_ashare_parametrized_failure_matrix(
                     return {"data": {"diff": []}}
                 return base_s
             if mode == "duplicate_or_meta":
-                d0 = base_s["data"]["diff"][0]
-                return {"data": {"diff": [d0, *base_s["data"]["diff"]]}}
+                diff = base_s["data"]["diff"]
+                d0 = diff[0]
+                replace_n = max(1, len(diff) // 5)
+                return {"data": {"diff": [d0] * replace_n + diff[replace_n:]}}
         return base_json(url, **kw)
 
     orig_write = ashare_render.write_ashare_panel

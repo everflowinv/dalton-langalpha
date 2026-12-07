@@ -1288,8 +1288,9 @@ BATCH3_CUTOVER_INGEST_TARGETS: frozenset[str] = frozenset(
 
 # Batch 4 split MCP servers / bundled plugins: opt-in in Everflow via
 # `DALTON_BATCH4_CONNECTORS_ENABLED=true` + `DALTON_BRIDGE_MCP_MODE=forward_migrated|discord_only`
-# (§6.5 (3) #1). `dalton_discord_history` is additionally gated on a valid HTTP(S)
-# `DALTON_DISCORD_BRIDGE_MCP_URL` in both Everflow and Standalone Core.
+# (§6.5 (3) #1). `dalton_discord_history` is hosted on `dalton-channel-gateway` and decoupled
+# from Batch 4 cutover state (gated solely on `CapabilityId.CHANNEL_DISCORD` + valid HTTP(S)
+# `DALTON_DISCORD_HISTORY_MCP_URL`).
 BATCH4_COMMERCIAL_MCP_SERVERS: frozenset[str] = frozenset(
     {
         "dalton_alphaengine",
@@ -1312,13 +1313,9 @@ BATCH4_COMMERCIAL_BUNDLED_PLUGINS: frozenset[str] = frozenset(
     }
 )
 
-BATCH4_CONNECTOR_MCP_SERVERS: frozenset[str] = (
-    BATCH4_COMMERCIAL_MCP_SERVERS | frozenset({"dalton_discord_history"})
-)
+BATCH4_CONNECTOR_MCP_SERVERS: frozenset[str] = BATCH4_COMMERCIAL_MCP_SERVERS
 
-BATCH4_CONNECTOR_BUNDLED_PLUGINS: frozenset[str] = (
-    BATCH4_COMMERCIAL_BUNDLED_PLUGINS | frozenset({"dalton-discord-history"})
-)
+BATCH4_CONNECTOR_BUNDLED_PLUGINS: frozenset[str] = BATCH4_COMMERCIAL_BUNDLED_PLUGINS
 
 # The 18 host-side MCP sub-routes forwarded from `:8960/mcp` to `:8951/mcp/<connector>`
 # during the Batch 4 observation window (`DALTON_BRIDGE_MCP_MODE=forward_migrated`).
@@ -2042,10 +2039,10 @@ def is_discord_history_connector_url_valid(
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return True iff the effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` is a valid HTTP(S) URL."""
-    from src.dalton.settings import get_dalton_discord_bridge_mcp_url, is_valid_http_url
+    """Return True iff the effective ``DALTON_DISCORD_HISTORY_MCP_URL`` is a valid HTTP(S) URL."""
+    from src.dalton.settings import get_dalton_discord_history_mcp_url, is_valid_http_url
 
-    url = get_dalton_discord_bridge_mcp_url(profile=profile, environ=environ)
+    url = get_dalton_discord_history_mcp_url(profile=profile, environ=environ)
     return is_valid_http_url(url)
 
 
@@ -2114,13 +2111,7 @@ def is_mcp_server_enabled_by_capability(
     ):
         return False
     if cleaned == "dalton_discord_history":
-        if cutover_state in (
-            ConnectorCutoverState.B4_FORWARDING,
-            ConnectorCutoverState.B4_DISCORD_ONLY,
-        ):
-            if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
-                return False
-        else:
+        if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
             return False
     elif cleaned in BATCH4_COMMERCIAL_MCP_SERVERS:
         if cutover_state not in (
@@ -2211,13 +2202,7 @@ def is_bundled_plugin_enabled_by_capability(
     ):
         return False
     if normalized == "dalton-discord-history":
-        if cutover_state in (
-            ConnectorCutoverState.B4_FORWARDING,
-            ConnectorCutoverState.B4_DISCORD_ONLY,
-        ):
-            if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
-                return False
-        else:
+        if not is_discord_history_connector_url_valid(profile=profile, environ=environ):
             return False
     elif normalized in BATCH4_COMMERCIAL_BUNDLED_PLUGINS:
         if cutover_state not in (

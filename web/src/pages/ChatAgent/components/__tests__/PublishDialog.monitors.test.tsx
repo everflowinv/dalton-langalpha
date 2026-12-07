@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ApiError } from '@/api/client';
-import { renderWithProviders } from '@/test/utils';
+import { createTestQueryClient, renderWithProviders } from '@/test/utils';
 import { runAuthResets } from '@/lib/authResets';
 import { queryKeys } from '@/lib/queryKeys';
 import type { CallerIdentity, CallerIdentitySnapshot } from '@/hooks/useCallerIdentity';
@@ -194,6 +194,14 @@ vi.mock('@/pages/ChatAgent/utils/api/artifacts', async (importOriginal) => {
   };
 });
 
+vi.mock('@/pages/Dashboard/utils/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/pages/Dashboard/utils/api')>();
+  return {
+    ...actual,
+    getCurrentUser: vi.fn<typeof actual.getCurrentUser>(),
+  };
+});
+
 vi.mock('@/pages/Monitors/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/pages/Monitors/api')>();
   return {
@@ -210,6 +218,7 @@ vi.mock('@/pages/Monitors/api', async (importOriginal) => {
   };
 });
 
+import { getCurrentUser } from '@/pages/Dashboard/utils/api';
 import { getWorkspace } from '@/pages/ChatAgent/utils/api';
 import {
   ensureArtifact,
@@ -231,6 +240,7 @@ import { usePanelFiles } from '../chatView/usePanelFiles';
 import { fileTarget } from '../filePanel/types';
 import PublishDialog from '../PublishDialog';
 
+const mockGetCurrentUser = vi.mocked(getCurrentUser);
 const mockGetWorkspace = vi.mocked(getWorkspace);
 const mockFind = vi.mocked(findArtifact);
 const mockEnsure = vi.mocked(ensureArtifact);
@@ -286,6 +296,22 @@ describe('PublishDialog 4-tier monitor visibility (Checklist 8)', () => {
       auto_publish_pause_token: null,
     };
     workspaceState.requestedIds = [];
+    mockGetCurrentUser.mockResolvedValue({
+      user: {
+        user_id: 'u-1',
+        email: 'alice@company.com',
+        name: 'Alice',
+        policy: {
+          models: { allowed: null },
+          own_model_access: { api_keys: true, subscriptions: true },
+          public_links: true,
+          trading: true,
+          own_machines: true,
+          user_connectors: true,
+          set_by: {},
+        },
+      },
+    });
     mockGetWorkspace.mockImplementation(async () => ({
       workspace_id: 'ws-1',
       is_home: false,
@@ -791,7 +817,9 @@ describe('PublishDialog 4-tier monitor visibility (Checklist 8)', () => {
       );
       const grid = await screen.findByTestId('publish-visibility-grid');
       expect(grid.className).toContain('grid-cols-2');
-      expect(grid.querySelectorAll('button')).toHaveLength(4);
+      await waitFor(() => {
+        expect(grid.querySelectorAll('button')).toHaveLength(4);
+      });
       const inlineReasons = await screen.findAllByTestId('publish-file-inline-reason');
       expect(inlineReasons.length).toBeGreaterThan(0);
       unmount();
@@ -1397,5 +1425,44 @@ describe('PublishDialog 4-tier monitor visibility (Checklist 8)', () => {
     expect(screen.getByTestId('publish-status-pending')).toHaveTextContent(
       'After saving: Only you can open this link.',
     );
+  });
+
+  it('hides public link option for admin when /users/me fails or omits policy', async () => {
+    tierState.callerTier = 'admin';
+
+    // 1. /users/me fails -> wait for query error state, public option stays hidden
+    mockGetCurrentUser.mockRejectedValue(new Error('Account service unavailable'));
+    const errorQc = createTestQueryClient();
+    const errorView = renderWithProviders(
+      <PublishDialog open workspaceId="ws-1" path="results/report.html" onClose={() => {}} />,
+      { queryClient: errorQc },
+    );
+
+    expect(await screen.findByRole('button', { name: 'Company' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(errorQc.getQueryState(queryKeys.user.me())?.status).toBe('error');
+    });
+    expect(screen.queryByRole('button', { name: /Anyone \(Public link\)/i })).toBeNull();
+    errorView.unmount();
+
+    // 2. /users/me succeeds without policy -> public option stays hidden
+    mockGetCurrentUser.mockResolvedValue({
+      user: {
+        user_id: 'u-1',
+        email: 'alice@company.com',
+        name: 'Alice',
+      },
+    });
+    const noPolicyQc = createTestQueryClient();
+    renderWithProviders(
+      <PublishDialog open workspaceId="ws-1" path="results/report.html" onClose={() => {}} />,
+      { queryClient: noPolicyQc },
+    );
+
+    expect(await screen.findByRole('button', { name: 'Company' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(noPolicyQc.getQueryState(queryKeys.user.me())?.status).toBe('success');
+    });
+    expect(screen.queryByRole('button', { name: /Anyone \(Public link\)/i })).toBeNull();
   });
 });

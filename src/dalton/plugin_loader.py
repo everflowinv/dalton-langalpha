@@ -479,11 +479,13 @@ def find_extra_plugin_by_route_id(
 def resolve_bundled_server_env_defaults() -> dict[str, str]:
     """Return profile-aware connector URL defaults unified with backend research-host resolution."""
     from src.dalton.settings import (
+        get_dalton_discord_history_mcp_url,
         get_dalton_research_host_base_url,
         resolve_connector_env_defaults,
     )
 
     env_defaults = dict(resolve_connector_env_defaults())
+    env_defaults["DALTON_DISCORD_HISTORY_MCP_URL"] = get_dalton_discord_history_mcp_url()
     resolved_rh = get_dalton_research_host_base_url()
     if resolved_rh:
         normalized = resolved_rh.rstrip("/")

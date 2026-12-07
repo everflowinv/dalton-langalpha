@@ -260,7 +260,30 @@ def build_tool_signature_registry(*, is_automation_turn: bool = False) -> dict[s
             object.__new__(mr_connector_mod.MarketRegimeConnector).list_tools(),
         ),
         ("dalton_community", object.__new__(community_connector_mod.CommunityConnector).list_tools()),
-        ("dalton_discord_history", [rb._DISCORD_ONLY_STATIC_TOOL]),
+        (
+            "dalton_discord_history",
+            [
+                {
+                    "name": "research",
+                    "description": (
+                        "Read-only Discord channel message history connector "
+                        "(`route='discord-history'`, `operation='list_messages'`)."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "route": {"type": "string", "enum": ["discord-history"]},
+                            "operation": {"type": "string", "enum": ["list_messages"]},
+                            "channel_id": {"type": "string"},
+                            "after": {"type": "string"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "timeout": {"type": "number"},
+                        },
+                        "required": ["route"],
+                    },
+                }
+            ],
+        ),
     ]
     wxmp_connector_path = (
         REPO_ROOT
