@@ -1098,3 +1098,168 @@ def test_fetch_single_snapshot_quote_type_survives_fallback_history_call():
     assert snap is not None
     assert snap["previous_close"] is None
     assert snap["change"] is None
+
+
+def test_fetch_single_snapshot_stamps_previous_close_date_for_hk_and_cn_only():
+    """Lane 270: HK and CN yfinance snapshots stamp previous_close_date from
+    the confirming daily bar (e.g. 2026-12-03 when Yahoo missed 2026-12-04),
+    while US and other foreign markets (e.g. JP) remain unchanged.
+    """
+    from src.dalton import extended_hours
+    from src.data_client.yfinance import data_source as yf_ds
+
+    mon_open_sh = int(datetime(2026, 12, 7, 9, 31, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    ticker_cn = _stub_ticker(
+        [("2026-12-03", 211.65, 10_000_000), ("2026-12-07", 203.00, 1_000_000)],
+        fast_info={"lastPrice": 203.00, "regularMarketPreviousClose": 211.65},
+        regular_market_time=mon_open_sh,
+        quote_type="EQUITY",
+    )
+    ticker_cn.history_metadata["exchangeTimezoneName"] = "Asia/Shanghai"
+
+    with (
+        patch(
+            "src.data_client.yfinance.data_source.yahoo_ticker",
+            new=create_autospec(yf_ds.yahoo_ticker, return_value=ticker_cn),
+        ),
+        patch(
+            "src.dalton.extended_hours.enrich_yfinance_snapshot_extended_hours",
+            new=create_autospec(
+                extended_hours.enrich_yfinance_snapshot_extended_hours,
+                side_effect=lambda snap, sym, tk: snap,
+            ),
+        ),
+    ):
+        snap_cn = _fetch_single_snapshot("300750.SZ")
+    assert snap_cn is not None
+    assert snap_cn["previous_close"] == 211.65
+    assert snap_cn["previous_close_date"] == "2026-12-03"
+    assert snap_cn["previous_close_confirmed"] == 211.65
+
+    mon_open_hk = int(datetime(2026, 12, 7, 9, 35, tzinfo=ZoneInfo("Asia/Hong_Kong")).timestamp())
+    ticker_hk = _stub_ticker(
+        [("2026-12-04", 22.30, 5_000_000), ("2026-12-07", 21.20, 1_000_000)],
+        fast_info={"lastPrice": 21.20, "regularMarketPreviousClose": 22.30},
+        regular_market_time=mon_open_hk,
+        quote_type="EQUITY",
+    )
+    ticker_hk.history_metadata["exchangeTimezoneName"] = "Asia/Hong_Kong"
+
+    with (
+        patch(
+            "src.data_client.yfinance.data_source.yahoo_ticker",
+            new=create_autospec(yf_ds.yahoo_ticker, return_value=ticker_hk),
+        ),
+        patch(
+            "src.dalton.extended_hours.enrich_yfinance_snapshot_extended_hours",
+            new=create_autospec(
+                extended_hours.enrich_yfinance_snapshot_extended_hours,
+                side_effect=lambda snap, sym, tk: snap,
+            ),
+        ),
+    ):
+        snap_hk = _fetch_single_snapshot("2338.HK")
+    assert snap_hk is not None
+    assert snap_hk["previous_close"] == 22.30
+    assert snap_hk["previous_close_date"] == "2026-12-04"
+    assert snap_hk["previous_close_confirmed"] == 22.30
+
+    mon_open_us = int(datetime(2026, 12, 7, 10, 0, tzinfo=ZoneInfo("America/New_York")).timestamp())
+    ticker_us = _stub_ticker(
+        [("2026-12-04", 100.0, 20_000_000), ("2026-12-07", 95.5, 5_000_000)],
+        fast_info={"lastPrice": 95.5, "regularMarketPreviousClose": 100.0},
+        regular_market_time=mon_open_us,
+        quote_type="EQUITY",
+    )
+    ticker_us.history_metadata["exchangeTimezoneName"] = "America/New_York"
+
+    with (
+        patch(
+            "src.data_client.yfinance.data_source.yahoo_ticker",
+            new=create_autospec(yf_ds.yahoo_ticker, return_value=ticker_us),
+        ),
+        patch(
+            "src.dalton.extended_hours.enrich_yfinance_snapshot_extended_hours",
+            new=create_autospec(
+                extended_hours.enrich_yfinance_snapshot_extended_hours,
+                side_effect=lambda snap, sym, tk: snap,
+            ),
+        ),
+    ):
+        snap_us = _fetch_single_snapshot("NVDA")
+    assert snap_us is not None
+    assert snap_us["previous_close"] == 100.0
+    assert "previous_close_date" not in snap_us
+
+    mon_open_jp = int(datetime(2026, 12, 7, 10, 0, tzinfo=ZoneInfo("Asia/Tokyo")).timestamp())
+    ticker_jp = _stub_ticker(
+        [("2026-12-04", 2500.0, 8_000_000), ("2026-12-07", 2350.0, 2_000_000)],
+        fast_info={"lastPrice": 2350.0, "regularMarketPreviousClose": 2500.0},
+        regular_market_time=mon_open_jp,
+        quote_type="EQUITY",
+    )
+    ticker_jp.history_metadata["exchangeTimezoneName"] = "Asia/Tokyo"
+
+    with (
+        patch(
+            "src.data_client.yfinance.data_source.yahoo_ticker",
+            new=create_autospec(yf_ds.yahoo_ticker, return_value=ticker_jp),
+        ),
+        patch(
+            "src.dalton.extended_hours.enrich_yfinance_snapshot_extended_hours",
+            new=create_autospec(
+                extended_hours.enrich_yfinance_snapshot_extended_hours,
+                side_effect=lambda snap, sym, tk: snap,
+            ),
+        ),
+    ):
+        snap_jp = _fetch_single_snapshot("7203.T")
+    assert snap_jp is not None
+    assert snap_jp["previous_close"] == 2500.0
+    assert "previous_close_date" not in snap_jp
+    assert "previous_close_confirmed" not in snap_jp
+
+
+def test_fetch_single_snapshot_zero_volume_fill_omits_previous_close_date():
+    """第 3 轮回归（Yahoo 零成交填充行不写 previous_close_date / previous_close_confirmed）：
+    当用于校验的日线行成交量为 0（例如缺失 quote_type 时的零成交填充行）时，
+    港/A 股快照不写 previous_close_date 和 previous_close_confirmed。
+    """
+    from src.dalton import extended_hours
+    from src.data_client.yfinance import data_source as yf_ds
+
+    mon_open_hk = int(datetime(2026, 12, 7, 9, 35, tzinfo=ZoneInfo("Asia/Hong_Kong")).timestamp())
+    ticker_zero_vol = _stub_ticker(
+        [("2026-12-04", 22.30, 0.0), ("2026-12-07", 21.20, 0.0)],
+        fast_info={"lastPrice": 21.20, "regularMarketPreviousClose": 22.30},
+        regular_market_time=mon_open_hk,
+        quote_type=None,
+    )
+    ticker_zero_vol.history_metadata["exchangeTimezoneName"] = "Asia/Hong_Kong"
+
+    with (
+        patch(
+            "src.data_client.yfinance.data_source.yahoo_ticker",
+            new=create_autospec(yf_ds.yahoo_ticker, return_value=ticker_zero_vol),
+        ),
+        patch(
+            "src.dalton.extended_hours.enrich_yfinance_snapshot_extended_hours",
+            new=create_autospec(
+                extended_hours.enrich_yfinance_snapshot_extended_hours,
+                side_effect=lambda snap, sym, tk: snap,
+            ),
+        ),
+    ):
+        snap = _fetch_single_snapshot("2338.HK")
+    assert snap is not None
+    assert snap["previous_close"] == 22.30
+    assert "previous_close_date" not in snap
+    assert "previous_close_confirmed" not in snap
+
+    from src.data_client.yfinance.yahoo import validated_previous_close_with_date
+
+    # When chart/fast_info prev_close differs slightly within tolerance (100.09 vs daily bar 100.00),
+    # confirmed_daily_close carries the traded daily bar's close (100.00), not fast_info's 100.09.
+    assert validated_previous_close_with_date(
+        100.09, [("2026-12-04", 100.00, 1_000_000)], "2026-12-07", quote_type="EQUITY"
+    ) == (100.09, "2026-12-04", 100.00)

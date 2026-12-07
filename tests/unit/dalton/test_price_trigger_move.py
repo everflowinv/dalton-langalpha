@@ -50,12 +50,13 @@ def _make_dalton_move_automation(
     automation_id: str = "auto-nvda-down",
     user_id: str = "user-1",
     name_override: str | None = None,
+    timezone_name: str = "America/New_York",
 ) -> dict[str, Any]:
     specs = build_company_watch_specs(
         ticker=ticker,
         tier="Core",
         workspace_id=f"ws-{ticker.lower()}",
-        timezone_name="America/New_York",
+        timezone_name=timezone_name,
     )
     target_name = f"dalton-{ticker.lower()}-move-{direction}"
     spec = next(s for s in specs if s["name"] == target_name)
@@ -1247,3 +1248,794 @@ async def test_price_trigger_unbound_executing_not_skipped_and_bound_nonlead_rea
     assert started_nonlead is None
     assert state["exec_status"] == "skipped"
     assert state["auto_status"] != "executing"
+
+
+SH = ZoneInfo("Asia/Shanghai")
+HK = ZoneInfo("Asia/Hong_Kong")
+
+
+@pytest.mark.asyncio
+async def test_monday_300750_stale_previous_close_does_not_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """回归 1（12-07 周一 300750.SZ 过期前收）：
+    快照把 12-07 价格 203.00 与 12-03 收盘 211.65 比较（假 -4.09%，真实前收是 12-04 的 205.02）。
+    无论快照自带过期 previous_close_date，还是无日期走日线核对（对不上或缺少 12-04 日线），
+    一律不触发且只记 info 日志。
+    """
+    mon_open = datetime(2026, 12, 7, 9, 31, tzinfo=SH)
+    harness = _Harness(monkeypatch, mon_open)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-down",
+        timezone_name="Asia/Shanghai",
+    )
+    svc = harness.make_service(auto)
+
+    # Case A: snapshot carries stale previous_close_date="2026-12-03" (expected "2026-12-04")
+    caplog.set_level("INFO", logger=price_trigger.logger.name)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 203.00,
+                "previous_close": 211.65,
+                "previous_close_date": "2026-12-03",
+                "open": 203.00,
+                "as_of": _ms(mon_open),
+                "regular_as_of": _ms(mon_open),
+                "regular_trading_date": "2026-12-07",
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("300750.SZ", MarketType.STOCK) not in svc._dalton_move_refs
+    assert harness.provider.get_daily.await_count == 0
+    assert any(
+        rec.levelname == "INFO" and "2026-12-03" in rec.message and "2026-12-04" in rec.message
+        for rec in caplog.records
+    )
+
+    # Case B: snapshot has no previous_close_date; daily bars have 12-04 close=205.02 != 211.65
+    caplog.clear()
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 3, 0, 0, tzinfo=SH)), "close": 211.65, "volume": 1_000_000},
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 205.02, "volume": 1_100_000},
+    ]
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 203.00,
+                "previous_close": 211.65,
+                "open": 203.00,
+                "as_of": _ms(mon_open),
+                "regular_as_of": _ms(mon_open),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("300750.SZ", MarketType.STOCK) not in svc._dalton_move_refs
+    assert harness.provider.get_daily.await_count == 1
+    assert any(
+        rec.levelname == "INFO" and "211.6500" in rec.message and "205.0200" in rec.message
+        for rec in caplog.records
+    )
+
+    # Case C: snapshot has no previous_close_date and daily bars stop at 12-03 (missing 12-04)
+    caplog.clear()
+    svc_c = harness.make_service(auto)
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 3, 0, 0, tzinfo=SH)), "close": 211.65, "volume": 1_000_000},
+    ]
+    await svc_c._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("300750.SZ", MarketType.STOCK) not in svc_c._dalton_move_refs
+    assert any(
+        rec.levelname == "INFO" and "2026-12-04" in rec.message
+        for rec in caplog.records
+    )
+    assert not any(rec.levelname in ("WARNING", "ERROR") for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_2338_hk_auction_reference_price_does_not_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """回归 2（12-01 2338.HK 竞价参考价）：
+    港股集合竞价（09:20 HKT）参考价或竞价状态快照一律不触发，即使跌超 4% 或叠加滞后昨收。
+    """
+    tue_just_open = datetime(2026, 12, 1, 9, 30, 5, tzinfo=HK)
+    tue_auction_ts = datetime(2026, 12, 1, 9, 20, 0, tzinfo=HK)
+    harness = _Harness(monkeypatch, tue_just_open)
+    auto = _make_dalton_move_automation(
+        "2338.HK",
+        "down",
+        automation_id="auto-2338-down",
+        timezone_name="Asia/Hong_Kong",
+    )
+    svc = harness.make_service(auto)
+    caplog.set_level("INFO", logger=price_trigger.logger.name)
+
+    # Case A: poll runs right after 09:30, but snapshot still carries 09:20 auction IEP print
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "2338.HK",
+                "price": 20.60,
+                "previous_close": 21.72,
+                "previous_close_date": "2026-11-30",
+                "open": 20.60,
+                "as_of": _ms(tue_just_open),
+                "regular_as_of": _ms(tue_auction_ts),
+                "regular_trading_date": "2026-12-01",
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("2338.HK", MarketType.STOCK) not in svc._dalton_move_refs
+    assert harness.provider.get_daily.await_count == 0
+    assert any(
+        rec.levelname == "INFO" and "before today's continuous open" in rec.message
+        for rec in caplog.records
+    )
+
+    # Case B: snapshot explicitly tagged with auction market_status
+    caplog.clear()
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "2338.HK",
+                "price": 20.60,
+                "previous_close": 22.30,
+                "previous_close_date": "2026-11-30",
+                "open": 20.60,
+                "market_status": "opening_auction",
+                "as_of": _ms(tue_just_open),
+                "regular_as_of": _ms(tue_just_open),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert any(
+        rec.levelname == "INFO" and "opening_auction" in rec.message
+        for rec in caplog.records
+    )
+
+    # Case C: during the pre-opening auction window itself (09:20 HKT)
+    harness.set_time(tue_auction_ts)
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_2338_hk_pre_open_and_open_reading_prior_session_close_does_not_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """回归 3（12-07 2338.HK 09:30 前及 09:30 开盘读到上周五 12-04 收盘变动）：
+    09:30 前或 09:30 刚开盘仍拿着上周五 12-04 收盘价（regular_as_of 在 12-04）或无时间戳时，不重报旧数据。
+    """
+    fri_close = datetime(2026, 12, 4, 16, 0, tzinfo=HK)
+    mon_before_open = datetime(2026, 12, 7, 9, 29, 30, tzinfo=HK)
+    mon_open_exact = datetime(2026, 12, 7, 9, 30, 0, tzinfo=HK)
+
+    harness = _Harness(monkeypatch, mon_before_open)
+    auto = _make_dalton_move_automation(
+        "2338.HK",
+        "down",
+        automation_id="auto-2338-prev-close-replay",
+        timezone_name="Asia/Hong_Kong",
+    )
+    svc = harness.make_service(auto)
+    caplog.set_level("INFO", logger=price_trigger.logger.name)
+
+    friday_snapshot = {
+        "symbol": "2338.HK",
+        "price": 21.00,
+        "previous_close": 22.30,
+        "previous_close_date": "2026-12-03",
+        "open": 22.10,
+        "as_of": _ms(mon_open_exact),
+        "regular_as_of": _ms(fri_close),
+    }
+
+    # Case A: 09:29:30 HKT (before continuous trading open) -> never polls or triggers
+    harness.set_snapshots([friday_snapshot])
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert harness.provider.get_snapshots.await_count == 0
+
+    # Case B: 09:30:00 HKT, poll fetches snapshot still stamped with Friday 12-04 close
+    harness.set_time(mon_open_exact)
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("2338.HK", MarketType.STOCK) not in svc._dalton_move_refs
+    assert any(
+        rec.levelname == "INFO" and "before today's continuous open" in rec.message
+        for rec in caplog.records
+    )
+
+    # Case C: 09:30:00 HKT, snapshot missing both regular_as_of and as_of
+    caplog.clear()
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "2338.HK",
+                "price": 21.00,
+                "previous_close": 22.30,
+                "previous_close_date": "2026-12-04",
+                "regular_trading_date": "2026-12-07",
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.scheduler.dispatch.call_count == 0
+    assert any(
+        rec.levelname == "INFO" and "missing regular_as_of/as_of" in rec.message
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_us_valid_continuous_session_move_still_triggers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正常用例：港 / A 股在 09:30 连续竞价开始后，前收确认是上一交易日收盘且跌幅超 4%，仍正常触发。"""
+    mon_intraday_sh = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, mon_intraday_sh)
+
+    auto_cn = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-valid-down",
+        timezone_name="Asia/Shanghai",
+    )
+    auto_hk = _make_dalton_move_automation(
+        "2338.HK",
+        "down",
+        automation_id="auto-2338-valid-down",
+        timezone_name="Asia/Hong_Kong",
+    )
+    svc = harness.make_service(auto_cn, auto_hk)
+
+    # 1. 300750.SZ with explicit previous_close_date="2026-12-04" (-4.40% vs 205.02) -> triggers without get_daily
+    # 2. 2338.HK without previous_close_date, confirmed via get_daily for 2026-12-04 (22.30 -> 21.20, -4.93%) -> triggers
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 3, 0, 0, tzinfo=HK)), "close": 21.72, "volume": 900_000},
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=HK)), "close": 22.30, "volume": 1_200_000},
+    ]
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 196.00,
+                "previous_close": 205.02,
+                "previous_close_date": "2026-12-04",
+                "open": 204.50,
+                "as_of": _ms(mon_intraday_sh),
+                "regular_as_of": _ms(mon_intraday_sh),
+            },
+            {
+                "symbol": "2338.HK",
+                "price": 21.20,
+                "previous_close": 22.30,
+                "open": 22.10,
+                "as_of": _ms(datetime(2026, 12, 7, 9, 35, tzinfo=HK)),
+                "regular_as_of": _ms(datetime(2026, 12, 7, 9, 35, tzinfo=HK)),
+            },
+        ]
+    )
+
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+
+    dispatched = [
+        call.args[0]["automation_id"]
+        for call in harness.scheduler.dispatch.call_args_list
+    ]
+    assert dispatched == ["auto-300750-valid-down", "auto-2338-valid-down"]
+    assert harness.provider.get_daily.await_count == 1
+    assert svc._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close_date"] == "2026-12-04"
+    assert svc._dalton_move_refs[("2338.HK", MarketType.STOCK)]["previous_close_date"] == "2026-12-04"
+
+    # Subsequent poll on the same trading day with the same confirmed previous_close reuses cache (no extra get_daily)
+    harness.set_time(datetime(2026, 12, 7, 9, 40, tzinfo=SH))
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.scheduler.dispatch.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_confirmed_daily_close_prevents_previous_close_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 2 轮回归 1（前收漂移不误触发）：
+    日线确认 12-04 收盘 100.00 后，缓存锁定为 100.00；后续快照前收 100.00 → 100.09 → 100.18
+    逐轮漂移时，不再用快照值覆盖缓存，price=96.10 始终按 100.00 计算为 -3.90%，不会误触发。
+    """
+    mon_intraday = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, mon_intraday)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-drift",
+        timezone_name="Asia/Shanghai",
+    )
+    svc = harness.make_service(auto)
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 100.00, "volume": 1_500_000},
+    ]
+
+    for idx, drifted_prev in enumerate((100.00, 100.09, 100.18)):
+        t = datetime(2026, 12, 7, 9, 35 + idx, tzinfo=SH)
+        harness.set_time(t)
+        harness.set_snapshots(
+            [
+                {
+                    "symbol": "300750.SZ",
+                    "price": 96.10,
+                    "previous_close": drifted_prev,
+                    "open": 99.50,
+                    "as_of": _ms(t),
+                    "regular_as_of": _ms(t),
+                }
+            ]
+        )
+        await svc._poll_snapshots(poll_stock=False, poll_index=False)
+        assert svc._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close"] == 100.00
+        assert harness.scheduler.dispatch.call_count == 0
+
+    assert harness.provider.get_daily.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_failed_prev_close_verification_cached_and_narrowed_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 2 轮回归 2（同一错误前收连续 3 轮只查 1 次日线 + 请求失败/空结果缓存 + 前收变动重查）：
+    并验证日线查询窗口收窄到待核验的上一交易日附近。
+    """
+    mon_intraday = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, mon_intraday)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-neg-cache",
+        timezone_name="Asia/Shanghai",
+    )
+    svc = harness.make_service(auto)
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 205.02, "volume": 1_200_000},
+    ]
+
+    # 3 consecutive polls with the same stale previous_close (211.65) -> only 1 get_daily call
+    for idx in range(3):
+        t = datetime(2026, 12, 7, 9, 35 + idx, tzinfo=SH)
+        harness.set_time(t)
+        harness.set_snapshots(
+            [
+                {
+                    "symbol": "300750.SZ",
+                    "price": 203.00,
+                    "previous_close": 211.65,
+                    "open": 203.00,
+                    "as_of": _ms(t),
+                    "regular_as_of": _ms(t),
+                }
+            ]
+        )
+        await svc._poll_snapshots(poll_stock=False, poll_index=False)
+
+    assert harness.scheduler.dispatch.call_count == 0
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.provider.get_daily.await_args.kwargs["from_date"] == "2026-12-03"
+    assert harness.provider.get_daily.await_args.kwargs["to_date"] == "2026-12-04"
+
+    # Exception on a fresh service (no confirmed daily close yet) is cached across repeated polls
+    svc_err = harness.make_service(auto)
+    harness.provider.get_daily.side_effect = RuntimeError("daily endpoint timeout")
+    for idx in range(2):
+        t = datetime(2026, 12, 7, 9, 40 + idx, tzinfo=SH)
+        harness.set_time(t)
+        harness.set_snapshots(
+            [
+                {
+                    "symbol": "300750.SZ",
+                    "price": 200.00,
+                    "previous_close": 210.00,
+                    "open": 203.00,
+                    "as_of": _ms(t),
+                    "regular_as_of": _ms(t),
+                }
+            ]
+        )
+        await svc_err._poll_snapshots(poll_stock=False, poll_index=False)
+
+    assert harness.provider.get_daily.await_count == 2
+    assert harness.scheduler.dispatch.call_count == 0
+
+    # Once snapshot previous_close changes to the real 205.02 and daily endpoint recovers -> re-verifies and triggers
+    harness.provider.get_daily.side_effect = None
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 205.02, "volume": 1_200_000},
+    ]
+    t_recover = datetime(2026, 12, 7, 9, 45, tzinfo=SH)
+    harness.set_time(t_recover)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 196.00,
+                "previous_close": 205.02,
+                "open": 203.00,
+                "as_of": _ms(t_recover),
+                "regular_as_of": _ms(t_recover),
+            }
+        ]
+    )
+    await svc_err._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 3
+    assert harness.scheduler.dispatch.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_zero_volume_daily_bar_does_not_confirm_previous_close(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """第 2 轮回归 3（零成交日线不算确认）：
+    Yahoo 零成交填充行不能用来确认上一交易日收盘价。
+    """
+    mon_intraday = datetime(2026, 12, 7, 9, 35, tzinfo=HK)
+    harness = _Harness(monkeypatch, mon_intraday)
+    auto = _make_dalton_move_automation(
+        "2338.HK",
+        "down",
+        automation_id="auto-2338-zero-vol",
+        timezone_name="Asia/Hong_Kong",
+    )
+    svc = harness.make_service(auto)
+    caplog.set_level("INFO", logger=price_trigger.logger.name)
+
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=HK)), "close": 22.30, "volume": 0},
+    ]
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "2338.HK",
+                "price": 21.00,
+                "previous_close": 22.30,
+                "open": 22.00,
+                "as_of": _ms(mon_intraday),
+                "regular_as_of": _ms(mon_intraday),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("2338.HK", MarketType.STOCK) not in svc._dalton_move_refs
+    assert any(
+        rec.levelname == "INFO" and "volume>0" in rec.message
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_other_foreign_market_jp_uses_original_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 2 轮回归 4（日股等其他非港/A 股市场走原路径）：
+    日股 7203.T 不要求 previous_close_date、不触发日线核对，按原规则正常评估并触发。
+    """
+    jst = ZoneInfo("Asia/Tokyo")
+    mon_jp = datetime(2026, 12, 7, 10, 0, tzinfo=jst)
+    harness = _Harness(monkeypatch, mon_jp)
+    auto = _make_dalton_move_automation(
+        "7203.T",
+        "down",
+        automation_id="auto-7203t-down",
+        timezone_name="Asia/Tokyo",
+    )
+    svc = harness.make_service(auto)
+
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "7203.T",
+                "price": 2350.0,
+                "previous_close": 2500.0,
+                "open": 2480.0,
+                "as_of": _ms(mon_jp),
+                "regular_as_of": _ms(mon_jp),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+
+    assert harness.provider.get_daily.await_count == 0
+    assert harness.scheduler.dispatch.call_count == 1
+    assert harness.scheduler.dispatch.call_args.args[0]["automation_id"] == "auto-7203t-down"
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_data_source_switch_keeps_confirmed_daily_close_as_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 3 轮回归 1（数据源切换：Yahoo 带日期 100.09 → 无日期 100.18 → 带日期 100.00）：
+    1) Yahoo 带日期且携带成交量>0日线收盘 previous_close_confirmed=100.00 时，基准始终为 100.00，
+       price=96.05 算 -3.95% 不误触发（不会按 100.09 算成 -4.04%）。
+    2) 若首轮带日期快照不含 previous_close_confirmed，绝不将未核实的 100.09 写入成功缓存或标为
+       daily_confirmed；切到无日期 100.18 时查日线确认 100.00 并拒绝 100.18；再切回 100.00 时
+       基准固定为日线收盘 100.00。
+    """
+    t1 = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, t1)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-switch",
+        timezone_name="Asia/Shanghai",
+    )
+
+    # Part A: Yahoo hook path with previous_close_confirmed=100.00
+    svc_a = harness.make_service(auto)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 96.05,
+                "previous_close": 100.09,
+                "previous_close_date": "2026-12-04",
+                "previous_close_confirmed": 100.00,
+                "open": 99.50,
+                "as_of": _ms(t1),
+                "regular_as_of": _ms(t1),
+            }
+        ]
+    )
+    await svc_a._poll_snapshots(poll_stock=False, poll_index=False)
+    assert svc_a._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close"] == 100.00
+    assert harness.scheduler.dispatch.call_count == 0
+    assert harness.provider.get_daily.await_count == 0
+
+    t2 = datetime(2026, 12, 7, 9, 36, tzinfo=SH)
+    harness.set_time(t2)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 96.05,
+                "previous_close": 100.18,
+                "open": 99.50,
+                "as_of": _ms(t2),
+                "regular_as_of": _ms(t2),
+            }
+        ]
+    )
+    await svc_a._poll_snapshots(poll_stock=False, poll_index=False)
+    assert svc_a._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close"] == 100.00
+    assert harness.scheduler.dispatch.call_count == 0
+    assert harness.provider.get_daily.await_count == 0
+
+    t3 = datetime(2026, 12, 7, 9, 37, tzinfo=SH)
+    harness.set_time(t3)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 96.05,
+                "previous_close": 100.00,
+                "previous_close_date": "2026-12-04",
+                "previous_close_confirmed": 100.00,
+                "open": 99.50,
+                "as_of": _ms(t3),
+                "regular_as_of": _ms(t3),
+            }
+        ]
+    )
+    await svc_a._poll_snapshots(poll_stock=False, poll_index=False)
+    assert svc_a._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close"] == 100.00
+    assert harness.scheduler.dispatch.call_count == 0
+
+    # Part B: Dated snapshot without previous_close_confirmed (unverified 100.09) must never be locked
+    svc_b = harness.make_service(auto)
+    harness.set_time(t1)
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 100.00, "volume": 1_500_000},
+    ]
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 97.00,
+                "previous_close": 100.09,
+                "previous_close_date": "2026-12-04",
+                "open": 99.50,
+                "as_of": _ms(t1),
+                "regular_as_of": _ms(t1),
+            }
+        ]
+    )
+    await svc_b._poll_snapshots(poll_stock=False, poll_index=False)
+    assert not svc_b._dalton_move_refs[("300750.SZ", MarketType.STOCK)].get("daily_confirmed")
+    assert getattr(svc_b, "_dalton_prev_close_verify_cache", {}) == {}
+    assert getattr(svc_b, "_dalton_confirmed_daily_closes", {}) == {}
+
+    harness.set_time(t2)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 96.05,
+                "previous_close": 100.18,
+                "open": 99.50,
+                "as_of": _ms(t2),
+                "regular_as_of": _ms(t2),
+            }
+        ]
+    )
+    await svc_b._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.scheduler.dispatch.call_count == 0
+    assert svc_b._dalton_confirmed_daily_closes[("300750.SZ", MarketType.STOCK, "2026-12-07")] == 100.00
+
+    harness.set_time(t3)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 96.05,
+                "previous_close": 100.00,
+                "previous_close_date": "2026-12-04",
+                "open": 99.50,
+                "as_of": _ms(t3),
+                "regular_as_of": _ms(t3),
+            }
+        ]
+    )
+    await svc_b._poll_snapshots(poll_stock=False, poll_index=False)
+    assert svc_b._dalton_move_refs[("300750.SZ", MarketType.STOCK)]["previous_close"] == 100.00
+    assert harness.scheduler.dispatch.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_confirmed_daily_close_overrides_earlier_failure_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第 3 轮回归 2（先失败后成功，第三次快照按核实收盘触发，失败缓存不再挡住且不新增请求）：
+    1) 首轮无日期快照 previous_close=205.02 因日线接口超时失败，写入失败缓存。
+    2) 次轮收到带核实日线收盘 205.02 的快照（跌幅未到 4%，不触发），确立当日已核实日线收盘。
+    3) 第三轮再收到无日期快照 previous_close=205.02、price=196.00（-4.40%），直接按已核实收盘
+       比对并触发，不再被首轮失败缓存挡住，也不再发日线请求。
+    """
+    t1 = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, t1)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-fail-then-ok",
+        timezone_name="Asia/Shanghai",
+    )
+    svc = harness.make_service(auto)
+
+    # Poll 1: dateless snapshot fails daily fetch -> failure cached for 205.02
+    harness.provider.get_daily.side_effect = RuntimeError("transient daily error")
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 196.00,
+                "previous_close": 205.02,
+                "open": 204.00,
+                "as_of": _ms(t1),
+                "regular_as_of": _ms(t1),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.scheduler.dispatch.call_count == 0
+    assert ("300750.SZ", MarketType.STOCK, "2026-12-07", 205.02) in svc._dalton_prev_close_retry_after
+
+    # Poll 2: Yahoo snapshot with confirmed traded daily close 205.02 succeeds (price not breached yet)
+    t2 = datetime(2026, 12, 7, 9, 36, tzinfo=SH)
+    harness.set_time(t2)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 204.00,
+                "previous_close": 205.02,
+                "previous_close_date": "2026-12-04",
+                "previous_close_confirmed": 205.02,
+                "open": 204.00,
+                "as_of": _ms(t2),
+                "regular_as_of": _ms(t2),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.scheduler.dispatch.call_count == 0
+
+    # Poll 3: dateless snapshot returns with previous_close=205.02 & -4.40% -> triggers without new get_daily
+    t3 = datetime(2026, 12, 7, 9, 37, tzinfo=SH)
+    harness.set_time(t3)
+    harness.set_snapshots(
+        [
+            {
+                "symbol": "300750.SZ",
+                "price": 196.00,
+                "previous_close": 205.02,
+                "open": 204.00,
+                "as_of": _ms(t3),
+                "regular_as_of": _ms(t3),
+            }
+        ]
+    )
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+    assert harness.scheduler.dispatch.call_count == 1
+    assert harness.scheduler.dispatch.call_args.args[0]["automation_id"] == "auto-300750-fail-then-ok"
+
+
+@pytest.mark.asyncio
+async def test_hk_cn_failed_daily_lookup_retries_after_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A daily-bar timeout at the open is retried after a short pause, so the
+    same dateless previous_close can still trigger later that day."""
+    import src.dalton.autonomy.price_trigger as pt
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(pt.time, "monotonic", lambda: clock["now"])
+    t0 = datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    harness = _Harness(monkeypatch, t0)
+    auto = _make_dalton_move_automation(
+        "300750.SZ",
+        "down",
+        automation_id="auto-300750-retry",
+        timezone_name="Asia/Shanghai",
+    )
+    svc = harness.make_service(auto)
+    harness.provider.get_daily.side_effect = RuntimeError("daily endpoint timeout")
+
+    def _snap(t: datetime, price: float) -> None:
+        harness.set_time(t)
+        harness.set_snapshots(
+            [
+                {
+                    "symbol": "300750.SZ",
+                    "price": price,
+                    "previous_close": 205.02,
+                    "open": 203.00,
+                    "as_of": _ms(t),
+                    "regular_as_of": _ms(t),
+                }
+            ]
+        )
+
+    _snap(t0, 203.00)
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    _snap(datetime(2026, 12, 7, 9, 36, tzinfo=SH), 203.00)
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 1
+
+    harness.provider.get_daily.side_effect = None
+    harness.provider.get_daily.return_value = [
+        {"time": _ms(datetime(2026, 12, 4, 0, 0, tzinfo=SH)), "close": 205.02, "volume": 1_200_000},
+    ]
+    clock["now"] += pt._DAILY_VERIFY_RETRY_SECONDS + 1
+    _snap(datetime(2026, 12, 7, 9, 45, tzinfo=SH), 196.00)
+    await svc._poll_snapshots(poll_stock=False, poll_index=False)
+    assert harness.provider.get_daily.await_count == 2
+    assert harness.scheduler.dispatch.call_count == 1

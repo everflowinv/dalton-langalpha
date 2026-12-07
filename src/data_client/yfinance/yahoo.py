@@ -159,6 +159,60 @@ def quote_type_from_history_metadata(meta: Any) -> str | None:  # DALTON-HOOK(yf
     return _normalize_quote_type(get("instrumentType"))
 
 
+def validated_previous_close_with_date(  # DALTON-HOOK(non-us-prev-close-date)
+    fast_info_prev: float | None,
+    daily_rows: list[tuple[str, float, float]] | None,
+    quote_date: str | None,
+    quote_type: str | None = None,
+) -> tuple[float | None, str | None, float | None]:
+    """Like :func:`validated_previous_close`, returning
+    ``(prev_close, prev_date, confirmed_daily_close)``.
+
+    ``prev_date`` and ``confirmed_daily_close`` are populated ONLY when the
+    confirming daily bar before ``quote_date`` has positive traded volume
+    (``volume > 0``); zero-volume fill rows return ``(prev, None, None)``.
+    """
+    normalized_type = _normalize_quote_type(quote_type)  # DALTON-HOOK(yfinance-prev-close)
+    if daily_rows is None:
+        return None, None, None
+
+    rows_before = [r for r in daily_rows if not quote_date or r[0] < quote_date]
+    any_volume = any(v > 0 for _, _, v in daily_rows)
+    if normalized_type in _VOLUME_REQUIRED_QUOTE_TYPES and not any_volume:  # DALTON-HOOK(yfinance-prev-close)
+        # EQUITY/ETF with no traded row in the whole window (suspended longer
+        # than a month): every row is Yahoo fill, so there is no previous
+        # session to quote against — unknown, never the fill price.
+        return None, None, None
+    if not rows_before and not any_volume:
+        # Volume-less instrument (e.g. an index) whose daily series holds
+        # only the current session's bar: there are no fill rows before the
+        # quote date to reject, so the chart's previous close stands.
+        return fast_info_prev, None, None
+    candidates = [r for r in rows_before if r[2] > 0] if any_volume else rows_before
+    if not candidates:
+        # Rows exist but every one before the quote is a frozen fill: there is
+        # no valid previous session to quote a change against.
+        return None, None, None
+    last_valid = candidates[-1]
+    if any_volume and any(r[2] <= 0 for r in rows_before if r[0] > last_valid[0]):
+        # Frozen fills sit between the last bar that traded and the quote's
+        # own date: the sessions in between were never fetched, so the last
+        # traded bar's close is not the previous session's close (2525.HK
+        # resumed 2026-10-26 quoting −12.28% on this path; the real move was
+        # ~+8.6%).
+        return None, None, None
+    daily_prev = last_valid[1]
+    has_traded_volume = last_valid[2] > 0
+    confirmed_date = last_valid[0] if has_traded_volume else None
+    confirmed_close = daily_prev if has_traded_volume else None
+
+    if fast_info_prev is None:
+        return daily_prev, confirmed_date, confirmed_close
+    if math.isclose(daily_prev, fast_info_prev, rel_tol=1e-3, abs_tol=1e-4):
+        return fast_info_prev, confirmed_date, confirmed_close
+    return None, None, None
+
+
 def validated_previous_close(  # DALTON-HOOK(yfinance-prev-close)
     fast_info_prev: float | None,
     daily_rows: list[tuple[str, float, float]] | None,
@@ -198,42 +252,10 @@ def validated_previous_close(  # DALTON-HOOK(yfinance-prev-close)
     Volumeless types (``INDEX``, ``CURRENCY``, …) and an unknown type keep
     the volumeless-window behaviour above, unchanged.
     """
-    normalized_type = _normalize_quote_type(quote_type)  # DALTON-HOOK(yfinance-prev-close)
-    if daily_rows is None:
-        return None
-
-    rows_before = [r for r in daily_rows if not quote_date or r[0] < quote_date]
-    any_volume = any(v > 0 for _, _, v in daily_rows)
-    if normalized_type in _VOLUME_REQUIRED_QUOTE_TYPES and not any_volume:  # DALTON-HOOK(yfinance-prev-close)
-        # EQUITY/ETF with no traded row in the whole window (suspended longer
-        # than a month): every row is Yahoo fill, so there is no previous
-        # session to quote against — unknown, never the fill price.
-        return None
-    if not rows_before and not any_volume:
-        # Volume-less instrument (e.g. an index) whose daily series holds
-        # only the current session's bar: there are no fill rows before the
-        # quote date to reject, so the chart's previous close stands.
-        return fast_info_prev
-    candidates = [r for r in rows_before if r[2] > 0] if any_volume else rows_before
-    if not candidates:
-        # Rows exist but every one before the quote is a frozen fill: there is
-        # no valid previous session to quote a change against.
-        return None
-    last_valid = candidates[-1]
-    if any_volume and any(r[2] <= 0 for r in rows_before if r[0] > last_valid[0]):
-        # Frozen fills sit between the last bar that traded and the quote's
-        # own date: the sessions in between were never fetched, so the last
-        # traded bar's close is not the previous session's close (2525.HK
-        # resumed 2026-10-26 quoting −12.28% on this path; the real move was
-        # ~+8.6%).
-        return None
-    daily_prev = last_valid[1]
-
-    if fast_info_prev is None:
-        return daily_prev
-    if math.isclose(daily_prev, fast_info_prev, rel_tol=1e-3, abs_tol=1e-4):
-        return fast_info_prev
-    return None
+    prev, _, _ = validated_previous_close_with_date(  # DALTON-HOOK(non-us-prev-close-date)
+        fast_info_prev, daily_rows, quote_date, quote_type=quote_type
+    )
+    return prev
 
 
 # DALTON-HOOK(yfinance-prev-close): daily-rows helper & (symbol, trading date) memo
