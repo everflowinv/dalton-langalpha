@@ -1394,6 +1394,11 @@ def get_dalton_research_admin_token() -> str:
     return os.getenv("DALTON_RESEARCH_ADMIN_TOKEN", "").strip()
 
 
+def get_dalton_host_task_admin_token() -> str:
+    """Return backend-only host task daemon admin token ``DALTON_HOST_TASK_ADMIN_TOKEN`` (empty string if unset)."""
+    return os.getenv("DALTON_HOST_TASK_ADMIN_TOKEN", "").strip()
+
+
 def get_dalton_transcription_ticket_secret() -> str:
     """Return ``DALTON_TRANSCRIPTION_TICKET_SECRET`` from environment (empty string if unset)."""
     return os.getenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "").strip()
@@ -1534,6 +1539,7 @@ _BASE_SERVER_ONLY_CREDENTIAL_ENV_NAMES: frozenset[str] = frozenset(
         "DALTON_TRANSCRIPTION_TICKET_SECRET",
         "DALTON_TRANSCRIPTION_TOKEN",
         "DALTON_RESEARCH_ADMIN_TOKEN",
+        "DALTON_HOST_TASK_ADMIN_TOKEN",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
         "DALTON_FEISHU_APP_SECRET",
         "DALTON_FEISHU_ENCRYPT_KEY",
@@ -1654,7 +1660,7 @@ def managed_secret_token_values() -> tuple[str, ...]:
 
     Includes ``DALTON_BRIDGE_ADMIN_TOKEN``, ``INTERNAL_SERVICE_TOKEN``,
     ``DALTON_TRANSCRIPTION_TICKET_SECRET``, ``DALTON_TRANSCRIPTION_TOKEN``,
-    ``DALTON_RESEARCH_ADMIN_TOKEN``, active deployment credential secrets
+    ``DALTON_RESEARCH_ADMIN_TOKEN``, ``DALTON_HOST_TASK_ADMIN_TOKEN``, active deployment credential secrets
     meeting ``MIN_REDACT_SECRET_LEN`` (environment, startup snapshot, and saved snapshot
     via ``active_deployment_secret_values``), and remaining configured host-infrastructure
     values in ``SERVER_ONLY_CREDENTIAL_ENV_NAMES`` meeting ``SERVER_ONLY_SECRET_MIN_SUBSTRING_LEN``
@@ -1668,6 +1674,7 @@ def managed_secret_token_values() -> tuple[str, ...]:
         get_dalton_transcription_ticket_secret(),
         get_dalton_transcription_token(),
         get_dalton_research_admin_token(),
+        get_dalton_host_task_admin_token(),
     ):
         if token and token not in seen:
             seen.add(token)
@@ -1969,6 +1976,19 @@ def has_explicit_research_host_url(environ: Mapping[str, str] | None = None) -> 
     return bool(_raw_explicit_research_host_url(environ))
 
 
+def _raw_explicit_host_runner_url(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    val = str(env.get("DALTON_HOST_RUNNER_URL") or "").strip()
+    if val and not (val.startswith("${") and val.endswith("}")):
+        return val
+    return ""
+
+
+def has_explicit_host_runner_url(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``DALTON_HOST_RUNNER_URL`` is explicitly configured."""
+    return bool(_raw_explicit_host_runner_url(environ))
+
+
 def resolve_connector_env_defaults(
     profile: DeploymentProfile | None = None,
 ) -> dict[str, str]:
@@ -2247,6 +2267,30 @@ def get_dalton_bridge_base_url(host: str | None = None) -> str:
         return rewrite_loopback_url_for_container(origin, host=host)
     port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
     return f"http://{resolved_host}:{port}"
+
+
+def get_dalton_host_runner_base_url(host: str | None = None) -> str:
+    """Return the host data-task runner base URL, or ``""`` when disabled or unconfigured.
+
+    - Requires ``CapabilityId.DATA_JOBS`` (decoupled from ``RESEARCHDATA_BRIDGE``).
+    - Explicit ``DALTON_HOST_RUNNER_URL`` wins (with loopback rewritten for Docker containers
+      under ``DeploymentProfile.EVERFLOW``).
+    - When unset: ``DeploymentProfile.EVERFLOW`` falls back to ``get_dalton_bridge_base_url()``
+      during Batch 5 transition; ``DeploymentProfile.CORE`` has no default and returns ``""``.
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if not has_capability(CapabilityId.DATA_JOBS):
+        return ""
+    profile = resolve_profile()
+    explicit = _raw_explicit_host_runner_url()
+    if explicit:
+        if profile is DeploymentProfile.EVERFLOW:
+            return rewrite_loopback_url_for_container(explicit, host=host)
+        return explicit.rstrip("/")
+    if profile is DeploymentProfile.EVERFLOW:
+        return get_dalton_bridge_base_url(host=host)
+    return ""
 
 
 def get_dalton_channel_gateway_url(host: str | None = None) -> str:

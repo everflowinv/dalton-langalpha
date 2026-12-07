@@ -1,5 +1,5 @@
 // DALTON-HOOK(monitors): integrate 4-tier monitor publishing, ACLs, and admin public confirmation
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Check, Copy, ExternalLink, Link2, Lock } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
@@ -12,7 +12,6 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Loader } from '@/components/ui/loader';
-import { SegmentedControl, type SegmentedOption } from '@/components/ui/segmented-control';
 import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -38,8 +37,13 @@ import {
   useOwnedArtifact,
   sharedSeq,
 } from '@/hooks/useArtifact';
-// DALTON-HOOK(monitors): ConfirmDialog, Monitor & shared-document API helpers for 4-tier publish
+// DALTON-HOOK(monitors): ConfirmDialog, Monitor & shared-document API helpers and shared visibility controls
 import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import { MonitorVisibilityFields } from '@/pages/Monitors/MonitorVisibilityFields';
+import {
+  resolveEffectiveMonitorVisibility,
+  useMonitorPublicAllowed,
+} from '@/pages/Monitors/monitorVisibility';
 import {
   getMonitorByArtifact,
   getSharedDocumentByArtifact,
@@ -681,19 +685,19 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
   const effectiveTitle = titleDraft ?? existingMonitor?.title ?? name.replace(/\.html?$/i, '');
   const effectiveCategory: MonitorCategory = categoryDraft ?? existingMonitor?.category ?? 'other';
   // DALTON-HOOK(external-share-guard): enforce tier-aware visibility selection and block external republish on non-own shares
+  const publicLinksAllowed = useMonitorPublicAllowed(workspaceId);
   const externalNeedsDowngrade =
     !unshareOnly && isExternal && Boolean(activeShare && activeShare.visibility !== 'own');
   const rawVisibility: MonitorVisibility | null =
     publicReselectRequired && visibilityDraft === null
       ? null
       : (visibilityDraft ?? activeShare?.visibility ?? 'own');
-  const effectiveVisibility: MonitorVisibility | null = isExternal
-    ? 'own'
-    : rawVisibility === null
-      ? null
-      : !isAdmin && rawVisibility === 'public'
-        ? null
-        : rawVisibility;
+  const effectiveVisibility = resolveEffectiveMonitorVisibility({
+    visibility: rawVisibility,
+    isExternal,
+    isAdmin,
+    publicAllowed: publicLinksAllowed,
+  });
   const effectiveMembers = membersDraft ?? activeShare?.member_user_ids ?? [];
   const keepOn = isExternal
     ? false
@@ -705,21 +709,6 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
     enabled: !unshareOnly && identity.status === 'ready' && !isExternal && identity.canActAsOwner && effectiveVisibility === 'members',
     staleTime: 60_000,
   });
-
-  const visibilityOptions = useMemo<SegmentedOption<MonitorVisibility>[]>(() => {
-    if (isExternal) {
-      return [{ value: 'own', label: t('monitors:visibility.own') }];
-    }
-    const base: SegmentedOption<MonitorVisibility>[] = [
-      { value: 'own', label: t('monitors:visibility.own') },
-      { value: 'members', label: t('monitors:visibility.members') },
-      { value: 'company', label: t('monitors:visibility.company') },
-    ];
-    if (isAdmin) {
-      base.push({ value: 'public', label: t('monitors:visibility.public') });
-    }
-    return base;
-  }, [isExternal, isAdmin, t]);
 
   const membersInvalid = effectiveVisibility === 'members' && effectiveMembers.length === 0;
   // DALTON-HOOK(external-share-guard): fail closed while existing monitor state is pending or errored
@@ -781,7 +770,7 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
     } else if (!latest.canActAsOwner) {
       return;
     }
-    if (effectiveVisibility === 'public' && !latest.canPublishPublic) return;
+    if (effectiveVisibility === 'public' && (!latest.canPublishPublic || !publicLinksAllowed)) return;
     const loads = pageLoadsOf(artifact.workspace_id, artifact.path);
     const statusAt = statusQuery.dataUpdatedAt;
     setOutcome(null);
@@ -923,7 +912,7 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
       return;
     }
     if (effectiveVisibility === 'public') {
-      if (!latest.canPublishPublic) return;
+      if (!latest.canPublishPublic || !publicLinksAllowed) return;
       setPublicConfirmOpen(true);
       return;
     }
@@ -1216,146 +1205,58 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
             </div>
             )}
 
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                {t('monitors:dialog.visibilityField')}
-              </span>
-              {/* DALTON-HOOK(mobile-web): render 4-tier visibility as a 2x2 grid on phones so labels never clip */}
-              {isMobile ? (
-                <div
-                  role="group"
-                  aria-label={t('monitors:dialog.visibilityField')}
-                  data-testid="publish-visibility-grid"
-                  className="grid grid-cols-2 gap-1.5"
-                >
-                  {visibilityOptions.map((option) => {
-                    const selected = option.value === effectiveVisibility;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        aria-pressed={selected}
-                        disabled={busy || isIdentityBlocked || externalNeedsDowngrade || option.disabled}
-                        onClick={() => handleVisibilityChange(option.value)}
-                        data-testid={option.testId}
-                        className={cn(
-                          'flex min-h-10 items-center justify-center gap-1.5 rounded-md border px-2.5 py-2 text-xs font-medium transition-colors disabled:cursor-default',
-                          option.disabled
-                            ? 'text-(--color-text-quaternary)'
-                            : selected
-                              ? 'text-(--color-text-primary)'
-                              : 'text-(--color-text-secondary)',
-                        )}
-                        style={{
-                          borderColor: selected
-                            ? 'var(--color-border-strong, var(--color-text-tertiary))'
-                            : 'var(--color-border-muted)',
-                          backgroundColor: selected
-                            ? 'var(--color-shell-fill, var(--color-bg-tag))'
-                            : 'transparent',
-                        }}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <SegmentedControl
-                  value={(effectiveVisibility ?? '') as MonitorVisibility}
-                  onChange={handleVisibilityChange}
-                  options={visibilityOptions}
-                  label={t('monitors:dialog.visibilityField')}
-                  disabled={busy || isIdentityBlocked || externalNeedsDowngrade}
-                  size="compact"
-                />
-              )}
-              {isExternal && !externalNeedsDowngrade && (
-                <p className="text-[0.6875rem]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  {t('monitors:dialog.externalOwnOnlyHint')}
-                </p>
-              )}
-              {externalNeedsDowngrade && (
-                <div
-                  role="note"
-                  className="flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs"
-                  style={{ borderColor: 'var(--color-border-muted)', color: 'var(--color-warning)' }}
-                >
-                  <p>{t('monitors:dialog.externalDowngradeNotice')}</p>
-                  <div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-7 gap-1.5 px-2.5 text-xs"
-                      onClick={() => void downgradeToOwn()}
-                      disabled={busy || isIdentityBlocked}
+            {/* DALTON-HOOK(monitors): shared 4-tier visibility & member selector */}
+            <MonitorVisibilityFields
+              value={effectiveVisibility}
+              onChange={handleVisibilityChange}
+              selectedMembers={effectiveMembers}
+              onToggleMember={toggleMember}
+              companyMembers={companyMembersQuery.data ?? []}
+              companyMembersLoading={companyMembersQuery.isLoading}
+              isExternal={isExternal}
+              isAdmin={isAdmin}
+              publicAllowed={publicLinksAllowed}
+              disabled={busy || isIdentityBlocked || externalNeedsDowngrade}
+              isMobile={isMobile}
+              visibilityGridTestId="publish-visibility-grid"
+              showExternalOwnHint={!externalNeedsDowngrade}
+              membersInvalid={membersInvalid}
+              visibilityNotices={
+                <>
+                  {externalNeedsDowngrade && (
+                    <div
+                      role="note"
+                      className="flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs"
+                      style={{ borderColor: 'var(--color-border-muted)', color: 'var(--color-warning)' }}
                     >
-                      {downgradingToOwn && <Loader size={12} style={{ color: 'inherit' }} />}
-                      {t('monitors:dialog.downgradeToOwn')}
-                    </Button>
-                  </div>
-                </div>
-              )}
-              {publicReselectRequired && effectiveVisibility === null && (
-                <p className="text-[0.6875rem]" role="note" style={{ color: 'var(--color-warning)' }}>
-                  {t('monitors:dialog.adminDowngradedReselectHint')}
-                </p>
-              )}
-              {identity.isInternal && !isAdmin && !publicReselectRequired && activeShare?.visibility === 'public' && effectiveVisibility === null && (
-                <p className="text-[0.6875rem]" role="note" style={{ color: 'var(--color-warning)' }}>
-                  {t('monitors:dialog.nonAdminPublicDowngradeHint')}
-                </p>
-              )}
-            </div>
-
-            {!isExternal && effectiveVisibility === 'members' && (
-              <div className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                  {t('monitors:dialog.membersField')}
-                </span>
-                {companyMembersQuery.isLoading ? (
-                  <div className="flex items-center gap-2 py-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                    <Loader size={14} />
-                    {t('monitors:dialog.membersLoading')}
-                  </div>
-                ) : (companyMembersQuery.data ?? []).length === 0 ? (
-                  <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {t('monitors:dialog.membersEmpty')}
-                  </p>
-                ) : (
-                  <div
-                    className="max-h-32 overflow-y-auto rounded-md border divide-y"
-                    style={{ borderColor: 'var(--color-border-muted)' }}
-                  >
-                    {(companyMembersQuery.data ?? []).map((member) => {
-                      const selected = effectiveMembers.includes(member.user_id);
-                      const labelText = member.name
-                        ? `${member.name} (${member.email || member.user_id})`
-                        : member.email || member.user_id;
-                      return (
-                        <button
-                          key={member.user_id}
-                          type="button"
-                          onClick={() => toggleMember(member.user_id)}
-                          disabled={busy || isIdentityBlocked || externalNeedsDowngrade}
-                          aria-pressed={selected}
-                          className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-(--color-bg-hover) disabled:opacity-50 disabled:cursor-not-allowed"
-                          style={{ color: 'var(--color-text-primary)' }}
+                      <p>{t('monitors:dialog.externalDowngradeNotice')}</p>
+                      <div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1.5 px-2.5 text-xs"
+                          onClick={() => void downgradeToOwn()}
+                          disabled={busy || isIdentityBlocked}
                         >
-                          <span className="truncate">{labelText}</span>
-                          {selected && <Check className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-success)' }} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                {membersInvalid && (
-                  <p className="text-[0.6875rem]" style={{ color: 'var(--color-warning)' }}>
-                    {t('monitors:dialog.membersRequired')}
-                  </p>
-                )}
-              </div>
-            )}
+                          {downgradingToOwn && <Loader size={12} style={{ color: 'inherit' }} />}
+                          {t('monitors:dialog.downgradeToOwn')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {publicReselectRequired && effectiveVisibility === null && (
+                    <p className="text-[0.6875rem]" role="note" style={{ color: 'var(--color-warning)' }}>
+                      {t('monitors:dialog.adminDowngradedReselectHint')}
+                    </p>
+                  )}
+                  {identity.isInternal && !isAdmin && !publicReselectRequired && activeShare?.visibility === 'public' && effectiveVisibility === null && (
+                    <p className="text-[0.6875rem]" role="note" style={{ color: 'var(--color-warning)' }}>
+                      {t('monitors:dialog.nonAdminPublicDowngradeHint')}
+                    </p>
+                  )}
+                </>
+              }
+            />
           </div>
         )}
 

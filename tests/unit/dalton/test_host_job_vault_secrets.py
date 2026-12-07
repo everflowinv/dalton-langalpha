@@ -322,6 +322,7 @@ async def test_bridge_host_run_enforces_manifest_vault_whitelist_and_masks_logs(
     )
 
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(
         rb._list_host_processes_ps, side_effect=_ps_for_bridge
     )
@@ -477,6 +478,7 @@ async def test_undeclared_host_task_never_inherits_internal_service_token_or_mis
         return proc
 
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(
         rb._list_host_processes_ps, side_effect=_ps_rows
     )
@@ -567,6 +569,7 @@ async def test_host_run_outbox_redaction_failure_blocks_delivery_and_hides_final
         return proc
 
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(
         rb._list_host_processes_ps, side_effect=_ps_rows
     )
@@ -651,6 +654,7 @@ async def test_host_run_outbox_staging_allows_read_modify_write_append_and_clean
         return proc
 
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(rb._list_host_processes_ps, side_effect=_ps_rows)
     bridge._host_task_command_override = [sys.executable, str(probe)]
 

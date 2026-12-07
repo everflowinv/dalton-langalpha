@@ -80,6 +80,22 @@ def render_ashare_html(initial_snapshot: dict[str, Any] | None = None) -> str:
         market="cn",
     )
 
+    ind_src = (seed.get("sources") or {}).get("industry") if isinstance(seed, dict) else None
+    ind_ts = ""
+    ind_stale = False
+    if isinstance(ind_src, dict):
+        ind_ts = str(ind_src.get("last_success_at") or ind_src.get("as_of") or "")
+        ind_stale = (not bool(ind_src.get("ok"))) or bool(ind_src.get("stale"))
+    if ind_stale:
+        ind_status_text = cp["industry"]["stale_tpl"].replace("{ts}", ind_ts or "无")
+        ind_status_cls = "tag watch"
+    elif ind_ts:
+        ind_status_text = cp["industry"]["updated_tpl"].replace("{ts}", ind_ts)
+        ind_status_cls = "tag ok"
+    else:
+        ind_status_text = ""
+        ind_status_cls = ""
+
     ind_headers = "".join(
         f'<th data-key="{k}" data-type="{tp}">{html.escape(label)}</th>'
         for (k, tp), label in zip(
@@ -335,7 +351,7 @@ function paintIndustry() {
     : `<tr><td colspan="6" class="muted">${esc(COPY.industry.empty || '行业映射不可用时本区暂停显示')}</td></tr>`;
 }
 
-function renderIndustry(d) {
+function renderIndustry(d, src) {
   tableState.ind.rows = d?.rows || [];
   const meta = d
     ? COPY.industry.meta_tpl
@@ -345,6 +361,24 @@ function renderIndustry(d) {
         .replace('{cov}', fmt(d.coverage_pct, 1))
     : '';
   document.getElementById('ind-meta').textContent = meta;
+  const stEl = document.getElementById('ind-status');
+  if (stEl) {
+    const ts = (src && (src.last_success_at || src.as_of)) || '';
+    const stale = Boolean(src && (!src.ok || src.stale));
+    if (stale) {
+      stEl.className = 'tag watch';
+      stEl.textContent = (COPY.industry.stale_tpl || '已过期（上次成功：{ts}）').replace('{ts}', ts || '无');
+      stEl.title = (src && src.reason) || '';
+    } else if (ts) {
+      stEl.className = 'tag ok';
+      stEl.textContent = (COPY.industry.updated_tpl || '更新时间：{ts}').replace('{ts}', ts);
+      stEl.title = '';
+    } else {
+      stEl.className = '';
+      stEl.textContent = '';
+      stEl.title = '';
+    }
+  }
   paintIndustry();
 }
 
@@ -454,7 +488,7 @@ function render(d) {
   const prog = d.progress || {};
   document.getElementById('v_progress').textContent = (prog.pct ?? 0) + '%';
   document.getElementById('v_progress_lbl').textContent = COPY.volume.progress_label_tpl.replace('{elapsed}', String(prog.elapsed ?? 0));
-  renderIndustry(d.industry);
+  renderIndustry(d.industry, d.sources?.industry);
   renderAlerts(d.alerts);
   renderETF(d.etf_radar);
   drawBreadth();
@@ -542,7 +576,8 @@ window.addEventListener('resize', () => { drawBreadth(); drawVolume(); });
         '<section class="panel" style="margin-bottom:16px">'
         f'  <div class="panel-head"><div><h3>{html.escape(cp["industry"]["title"])}</h3>'
         f'    <div class="panel-sub">{html.escape(cp["industry"]["intro"])}</div></div>'
-        '    <div class="table-controls"><span id="ind-meta">加载中…</span><label>显示 '
+        '    <div class="table-controls"><span id="ind-meta">加载中…</span>'
+        f'<span id="ind-status" class="{ind_status_cls}">{html.escape(ind_status_text)}</span><label>显示 '
         '      <select id="ind-limit"><option value="15">15条</option><option value="30">30条</option>'
         '      <option value="50">50条</option><option value="9999">全部</option></select></label></div></div>'
         f'  <div class="table-wrap"><table id="ind"><thead><tr>{ind_headers}</tr></thead><tbody></tbody></table></div>'
