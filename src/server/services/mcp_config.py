@@ -211,6 +211,8 @@ class ResolvedMCP:
     #: The organization's connectors this set was resolved from, for the
     #: host-side discovery an acquire kicks for those not yet discovered.
     org_connectors: tuple[OrgConnector, ...] = ()
+    # DALTON-HOOK(research-source-access): built-in MCP servers omitted for this caller by external-tier policy
+    hidden_builtin_names: frozenset[str] = frozenset()
 
     def _names(self, origin: Origin, state: State) -> frozenset[str]:
         return frozenset(
@@ -224,7 +226,8 @@ class ResolvedMCP:
 
     @cached_property
     def disabled_builtin_names(self) -> frozenset[str]:
-        return self._names(Origin.BUILTIN, State.DISABLED)
+        # DALTON-HOOK(research-source-access): exclude hidden built-ins from composite registry and sandbox asset sync
+        return self._names(Origin.BUILTIN, State.DISABLED) | self.hidden_builtin_names
 
     @cached_property
     def binding_plans_by_name(self) -> dict[str, BindingPlan]:
@@ -438,10 +441,14 @@ async def resolve_mcp_config(
     # DALTON-HOOK(research-source-access): omit external-unreadable research MCP servers from external accounts' sandboxes
     from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
 
+    unfiltered_builtin_names = frozenset(s.name for s in builtin_servers)
     builtin_servers = await filter_builtin_mcp_servers_for_user(
         builtin_servers,
         user_id,
         allow_holder_superset=bool(user_id and is_holder(user_id)),
+    )
+    hidden_builtin_names = unfiltered_builtin_names - frozenset(
+        s.name for s in builtin_servers
     )
 
     # Version is read BEFORE the rows (READ COMMITTED, not a snapshot) so a
@@ -481,6 +488,7 @@ async def resolve_mcp_config(
                 for s in builtin_servers
             ),
             version=version,
+            hidden_builtin_names=hidden_builtin_names,  # DALTON-HOOK(research-source-access)
         )
 
     # A revoked connection is history, not a claim on the row: it neither binds
@@ -733,6 +741,7 @@ async def resolve_mcp_config(
         version=version,
         org_digest=org_connectors.org_digest(connectors),
         org_connectors=tuple(connectors),
+        hidden_builtin_names=hidden_builtin_names,  # DALTON-HOOK(research-source-access)
     )
 
 

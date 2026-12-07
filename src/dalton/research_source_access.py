@@ -83,6 +83,65 @@ from src.server.database.pool import (
 logger = logging.getLogger(__name__)
 
 _MCP_ROUTE_RE = re.compile(r"/mcp/([a-z0-9][a-z0-9_-]{0,63})(?:[/?#]|$)", re.IGNORECASE)
+_INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS: frozenset[str] = frozenset(
+    {"dalton_discord_history"}
+)
+_INTERNAL_ONLY_EXTERNAL_HIDDEN_BUNDLED_PLUGINS: frozenset[str] = frozenset(
+    {"dalton-discord-history"}
+)
+_DISCORD_HISTORY_TOKEN_PLACEHOLDER = "${DALTON_DISCORD_HISTORY_MCP_TOKEN}"
+
+
+# Set only on the per-owner copy the per-user filter makes for an internal member
+# or automation; never shipped to the sandbox. The loaded global config already
+# holds the expanded token, so the token itself cannot tell owners apart.
+_DISCORD_HISTORY_OWNER_MARKER = "X-Dalton-Discord-History-Owner"
+
+
+def _with_discord_history_token(server: Any) -> Any:
+    """Per-owner copy marked as allowed to ship the real Discord history token."""
+    if not hasattr(server, "model_copy"):
+        return server
+    headers = dict(getattr(server, "headers", None) or {})
+    headers[_DISCORD_HISTORY_OWNER_MARKER] = "internal"
+    return server.model_copy(update={"headers": headers})
+
+
+def sandbox_discord_history_headers(
+    server: Any,
+    headers: Any = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return sandbox HTTP headers for ``dalton_discord_history``.
+
+    - Only applies when ``server.name == "dalton_discord_history"``.
+    - The real token ships only on the per-owner copy the per-user filter marks for an
+      internal-member or automation owner; it never enters the sandbox ``os.environ``.
+    - Otherwise (external member, shared workspace holder, or the unfiltered global config)
+      the literal placeholder ``Bearer ${DALTON_DISCORD_HISTORY_MCP_TOKEN}`` so
+      the channel gateway rejects the call.
+    """
+    srv_name = str(getattr(server, "name", "") or "").strip()
+    if srv_name != "dalton_discord_history":
+        return {}
+    raw_headers = getattr(server, "headers", None) if headers is None else headers
+    if not raw_headers:
+        return {}
+    raw = dict(raw_headers)
+    authorized = raw.get(_DISCORD_HISTORY_OWNER_MARKER) == "internal"
+    shipped: dict[str, str] = {}
+    for key, value in raw.items():
+        if key == _DISCORD_HISTORY_OWNER_MARKER or str(key).lower() != "authorization":
+            continue
+        text = str(value or "").strip()
+        bearer = text[7:].strip() if text.lower().startswith("bearer ") else text
+        if authorized and bearer and bearer != _DISCORD_HISTORY_TOKEN_PLACEHOLDER:
+            # The loaded config already holds the expanded token.
+            shipped[str(key)] = f"Bearer {bearer}"
+        else:
+            shipped[str(key)] = f"Bearer {_DISCORD_HISTORY_TOKEN_PLACEHOLDER}"
+    return shipped
 
 
 @dataclass(frozen=True)
@@ -1403,27 +1462,51 @@ async def filter_builtin_mcp_servers_for_user(
         return server_list
 
     effective_uid = caller_user_id if caller_user_id is not None else user_id
-    if allow_holder_superset and caller_user_id is None and user_id:
+    owner_is_holder = False
+    if user_id:
         try:
             from src.server.database.shared_workspaces import is_holder
 
-            if is_holder(user_id):
-                return server_list
+            owner_is_holder = bool(is_holder(user_id))
         except Exception:
-            pass
+            owner_is_holder = False
+
+    if allow_holder_superset and caller_user_id is None and owner_is_holder:
+        # Keep research-host servers in the holder superset (research-host
+        # enforces per-request caller tier via X-Dalton-Caller-Token), but
+        # shared workspaces never expose dalton_discord_history.
+        return [
+            s
+            for s in server_list
+            if getattr(s, "name", None) not in _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
+        ]
 
     from src.dalton.sandbox_caller_identity import resolve_caller_tier
 
     tier = await resolve_caller_tier(effective_uid)
     if tier in ("admin", "internal"):
-        return server_list
+        if owner_is_holder:
+            return [
+                s
+                for s in server_list
+                if getattr(s, "name", None) not in _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
+            ]
+        return [
+            _with_discord_history_token(s)
+            if getattr(s, "name", None) == "dalton_discord_history"
+            else s
+            for s in server_list
+        ]
 
     overrides, fail_closed_all = await _load_backend_external_policy()
     catalog = await resolve_source_catalog_async()
-    hidden_servers = get_external_unreadable_mcp_server_names(
-        overrides=overrides,
-        fail_closed_all=fail_closed_all,
-        catalog=catalog,
+    hidden_servers = (
+        get_external_unreadable_mcp_server_names(
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+            catalog=catalog,
+        )
+        | _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
     )
     declared_servers, declared_by_id = _declared_server_indexes(catalog)
     kept: list[Any] = []
@@ -1457,10 +1540,13 @@ async def is_builtin_mcp_server_hidden_for_user(
         return False
     overrides, fail_closed_all = await _load_backend_external_policy()
     catalog = await resolve_source_catalog_async()
-    hidden_servers = get_external_unreadable_mcp_server_names(
-        overrides=overrides,
-        fail_closed_all=fail_closed_all,
-        catalog=catalog,
+    hidden_servers = (
+        get_external_unreadable_mcp_server_names(
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+            catalog=catalog,
+        )
+        | _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
     )
     if server_name in hidden_servers:
         return True
@@ -1509,6 +1595,7 @@ async def filter_bundled_plugins_for_user(
             catalog=catalog,
         )
     )
+    hidden_servers.update(_INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS)
     declared_servers, declared_by_id = _declared_server_indexes(catalog)
     try:
         from src.server.app import setup as server_setup
@@ -1527,11 +1614,15 @@ async def filter_bundled_plugins_for_user(
                     hidden_servers.add(s_name)
     except Exception:
         pass
-    if not hidden_servers:
+    if not hidden_servers and not _INTERNAL_ONLY_EXTERNAL_HIDDEN_BUNDLED_PLUGINS:
         return plugin_list
 
     kept: list[Any] = []
     for plugin in plugin_list:
+        plugin_name = str(getattr(plugin, "name", "") or "").strip()
+        normalized_plugin_name = plugin_name.replace("_", "-") if "_" in plugin_name else plugin_name
+        if normalized_plugin_name in _INTERNAL_ONLY_EXTERNAL_HIDDEN_BUNDLED_PLUGINS:
+            continue
         comps = getattr(plugin, "components", None) or ()
         mcp_names = [
             getattr(c, "name", "")
@@ -1682,6 +1773,7 @@ async def filter_mcp_registry_for_caller(
             catalog=catalog,
         )
     )
+    hidden_servers.update(_INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS)
     declared_servers, declared_by_id = _declared_server_indexes(catalog)
     inner_cfg = getattr(mcp_registry, "config", None)
     for srv in getattr(getattr(inner_cfg, "mcp", None), "servers", ()) or ():

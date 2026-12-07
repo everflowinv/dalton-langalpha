@@ -733,6 +733,10 @@ except ImportError:
                 # Any other built-in header (vendor API keys, bridge tokens) stays a
                 # host-side discovery credential, as upstream intends.
                 ships = _sandbox_research_host_headers(server.headers)
+                # DALTON-HOOK(discord-history-token): resolve dalton_discord_history Bearer header for authorized internal/automation owners (placeholder otherwise)
+                from src.dalton.research_source_access import sandbox_discord_history_headers
+
+                ships.update(sandbox_discord_history_headers(server))
                 if ships:
                     entry["headers"] = ships
             if server.call_timeout_s:  # DALTON-HOOK(mcp-call-timeout)

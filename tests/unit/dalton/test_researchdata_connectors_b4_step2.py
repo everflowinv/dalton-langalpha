@@ -99,6 +99,7 @@ def _set_state_env(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
         "DALTON_RESEARCH_HOST_TOKEN",
         "DALTON_RESEARCH_ADMIN_TOKEN",
         "DALTON_DISCORD_BRIDGE_MCP_URL",
+        "DALTON_DISCORD_HISTORY_MCP_URL",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -113,7 +114,9 @@ def _set_state_env(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
     monkeypatch.setenv("DALTON_RESEARCH_HOST_BASE_URL", "http://127.0.0.1:8951")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "test-host-token-redacted")
     monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "test-admin-token-redacted")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp")
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "http://host.docker.internal:8962/mcp/discord-history"
+    )
 
     if state in ("b3b_steady", "rollback_to_b3b"):
         monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
@@ -549,7 +552,8 @@ def test_content_assembly_three_states_and_rollback(
 def test_old_sandbox_reconnect_and_server_gating_three_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`is_mcp_server_enabled_by_capability` toggles Batch 4 servers vs `researchdata` cleanly across states."""
+    """`is_mcp_server_enabled_by_capability` toggles Batch 4 commercial servers vs `researchdata`
+    across cutover states while `dalton_discord_history` stays decoupled on channel-gateway gating."""
     b4_servers = (
         "dalton_alphaengine",
         "dalton_office",
@@ -557,24 +561,26 @@ def test_old_sandbox_reconnect_and_server_gating_three_states(
         "dalton_cnhk",
         "dalton_market_regime",
         "dalton_community",
-        "dalton_discord_history",
     )
 
     _set_state_env(monkeypatch, "b3b_steady")
     assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is True
     for srv in b4_servers:
         assert cap_mod.is_mcp_server_enabled_by_capability(srv) is False
+    assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
     for b4_state in ("b4_forwarding", "b4_discord_only"):
         _set_state_env(monkeypatch, b4_state)
         assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is False
         for srv in b4_servers:
             assert cap_mod.is_mcp_server_enabled_by_capability(srv) is True
+        assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
     _set_state_env(monkeypatch, "rollback_to_b3b")
     assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is True
     for srv in b4_servers:
         assert cap_mod.is_mcp_server_enabled_by_capability(srv) is False
+    assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
 
 # ---------------------------------------------------------------------------
@@ -3042,7 +3048,9 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
     _set_state_env(monkeypatch, "core_split_public")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "https://discord-bridge.example.com/mcp")
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "https://channel-gateway.example.com/mcp/discord-history"
+    )
     core_caps = effective_capabilities(profile=DeploymentProfile.CORE)
     disc_only = {"dalton_discord_history": {"enabled": True, "tools": ["research"]}}
 
@@ -3764,14 +3772,14 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     assert hrw_core["tool_calls"]["x_timeline"][0].get("unavailable") is True
 
 
-def test_r4_core_excludes_discord_history_in_runtime_and_package_export(
+def test_r4_core_discord_history_gating_and_package_export(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Codex R3 Row 6 (High) + Lead decision #2:
-    Core runtime never mounts `dalton_discord_history` / `dalton-discord-history` even when
-    Discord capability & valid bridge URL are set, and `package_release.sh` excludes it while
-    `check_core_release_package.py` forbids it."""
+    """Lane 277 Step 3: Core mounts `dalton_discord_history` / `dalton-discord-history` iff
+    `CHANNEL_DISCORD` is enabled and `DALTON_DISCORD_HISTORY_MCP_URL` is a valid HTTP(S) URL
+    (default empty URL stays unmounted), and `package_release.sh` / `check_core_release_package.py`
+    ship and scan `plugins/dalton_discord_history` as a public plugin."""
     import subprocess
     from src.dalton.capabilities import (
         is_bundled_plugin_enabled_by_capability,
@@ -3781,7 +3789,20 @@ def test_r4_core_excludes_discord_history_in_runtime_and_package_export(
     _set_state_env(monkeypatch, "core_split_public")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "https://discord-bridge.example.com/mcp")
+
+    # Default empty URL in Core -> unmounted
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
+
+    # Valid DALTON_DISCORD_HISTORY_MCP_URL + CHANNEL_DISCORD -> mounted in Core
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "https://channel-gateway.example.com/mcp/discord-history"
+    )
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is True
+
+    # CHANNEL_DISCORD off -> unmounted even with valid URL
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "false")
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
 
@@ -3802,7 +3823,7 @@ def test_r4_core_excludes_discord_history_in_runtime_and_package_export(
         check=False,
     )
     assert proc.returncode == 0, f"package_release.sh failed:\n{proc.stdout}\n{proc.stderr}"
-    assert not (export_dir / "plugins" / "dalton_discord_history").exists()
+    assert (export_dir / "plugins" / "dalton_discord_history").is_dir()
 
     checker = _load_module(
         "_r4_core_pkg_checker",
@@ -3810,15 +3831,9 @@ def test_r4_core_excludes_discord_history_in_runtime_and_package_export(
     )
     clean_rep = checker.check_core_release_package(repo_root=REPO_ROOT, export_dir=export_dir)
     assert clean_rep.ok is True
-    assert "plugins/dalton_discord_history" in checker.EXPORT_FORBIDDEN_PATHS
-
-    # Injecting `plugins/dalton_discord_history` into an export MUST fail check_core_release_package
-    leaked_dir = export_dir / "plugins" / "dalton_discord_history"
-    leaked_dir.mkdir(parents=True, exist_ok=True)
-    (leaked_dir / "plugin.json").write_text("{}", encoding="utf-8")
-    bad_rep = checker.check_core_release_package(repo_root=REPO_ROOT, export_dir=export_dir)
-    assert bad_rep.ok is False
-    assert "plugins/dalton_discord_history" in bad_rep.forbidden_paths_present
+    assert "plugins/dalton_discord_history" not in checker.EXPORT_FORBIDDEN_PATHS
+    assert "plugins/dalton_discord_history" in checker.PUBLIC_MIGRATED_SOURCE_DIRS
+    assert "plugins/dalton_discord_history" in checker.EXPORT_MIGRATED_TARGETS
 
 
 def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(

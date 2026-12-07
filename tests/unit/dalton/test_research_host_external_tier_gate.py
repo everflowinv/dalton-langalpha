@@ -2971,3 +2971,586 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
             assert by_id["partner-feed"]["default_external_readable"] is True
     finally:
         await host_rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_discord_history_hidden_for_external_users_without_changing_settings_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from src.dalton import research_source_access as rsa
+
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    rsa.invalidate_backend_external_access_cache()
+    rsa.get_backend_external_access_cache().update_overrides({})
+
+    # 1. Settings page 12 commercial sources list stays unchanged (no discord-history entry)
+    ef_sources = rsa.discover_local_research_sources(
+        profile=DeploymentProfile.EVERFLOW,
+        environ={
+            "DALTON_ENABLED": "true",
+            "APP_ENV": "dalton",
+            "DALTON_PROFILE": "everflow",
+            "DALTON_HOST_PLATFORM": "macos",
+            "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
+            "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
+            "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
+            "DALTON_EXTRA_PLUGINS_DIR": "",
+        },
+    )
+    ef_ids = {s.source_id for s in ef_sources}
+    assert len(ef_ids) == 12
+    assert "discord-history" not in ef_ids
+    assert "dalton_discord_history" not in ef_ids
+
+    servers = [
+        SimpleNamespace(name="dalton_discord_history", enabled=True),
+        SimpleNamespace(name="dalton_sec", enabled=True),
+    ]
+    plugins = [
+        SimpleNamespace(
+            name="dalton-discord-history",
+            components=[SimpleNamespace(kind="mcp", name="dalton_discord_history")],
+        ),
+        SimpleNamespace(
+            name="dalton-sec",
+            components=[SimpleNamespace(kind="mcp", name="dalton_sec")],
+        ),
+    ]
+
+    class _RegistryWithDiscordHistory:
+        frozen = True
+        config = SimpleNamespace(mcp=SimpleNamespace(servers=servers))
+        connectors = {s.name: SimpleNamespace(name=s.name) for s in servers}
+
+        def get_all_tools(self) -> dict[str, list[MCPToolInfo]]:
+            return {
+                "dalton_discord_history": [
+                    MCPToolInfo(
+                        name="research",
+                        description="Read-only Discord channel history",
+                        input_schema={},
+                        server_name="dalton_discord_history",
+                    )
+                ],
+                "dalton_sec": [
+                    MCPToolInfo(
+                        name="sec_filings",
+                        description="SEC filings",
+                        input_schema={},
+                        server_name="dalton_sec",
+                    )
+                ],
+            }
+
+        def get_tool_info(self, server_name: str, tool_name: str) -> Any:
+            for tool in self.get_all_tools().get(server_name, ()):
+                if tool.name == tool_name:
+                    return tool
+            return None
+
+    real_get_user_tier = access_tiers.get_user_tier
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(real_get_user_tier, return_value="external"),
+    )
+    ext_servers = await rsa.filter_builtin_mcp_servers_for_user(servers, "ext-user")
+    assert [s.name for s in ext_servers] == ["dalton_sec"]
+    assert await rsa.is_builtin_mcp_server_hidden_for_user("dalton_discord_history", "ext-user") is True
+    assert await rsa.is_builtin_mcp_server_hidden_for_user("dalton_sec", "ext-user") is False
+    ext_plugins = await rsa.filter_bundled_plugins_for_user(plugins, "ext-user")
+    assert [p.name for p in ext_plugins] == ["dalton-sec"]
+    ext_reg, was_filtered = await rsa.filter_mcp_registry_for_caller(
+        _RegistryWithDiscordHistory(), caller_tier="external", user_id="ext-user"
+    )
+    assert was_filtered is True
+    assert "dalton_discord_history" not in ext_reg.get_all_tools()
+    assert "dalton_discord_history" not in ext_reg.connectors
+    assert ext_reg.get_tool_info("dalton_discord_history", "research") is None
+    assert "dalton_sec" in ext_reg.get_all_tools()
+
+    # Internal and admin members continue to see dalton_discord_history
+    for allowed_tier in ("internal", "admin"):
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(real_get_user_tier, return_value=allowed_tier),
+        )
+        kept_servers = await rsa.filter_builtin_mcp_servers_for_user(servers, f"{allowed_tier}-user")
+        assert [s.name for s in kept_servers] == ["dalton_discord_history", "dalton_sec"]
+        assert (
+            await rsa.is_builtin_mcp_server_hidden_for_user(
+                "dalton_discord_history", f"{allowed_tier}-user"
+            )
+            is False
+        )
+        kept_plugins = await rsa.filter_bundled_plugins_for_user(plugins, f"{allowed_tier}-user")
+        assert [p.name for p in kept_plugins] == ["dalton-discord-history", "dalton-sec"]
+        kept_reg, kept_filtered = await rsa.filter_mcp_registry_for_caller(
+            _RegistryWithDiscordHistory(), caller_tier=allowed_tier, user_id=f"{allowed_tier}-user"
+        )
+        assert kept_filtered is False
+        assert "dalton_discord_history" in kept_reg.get_all_tools()
+
+
+@pytest.mark.asyncio
+async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent_in_http_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Round 3 Item 1: `DALTON_DISCORD_HISTORY_MCP_TOKEN` is substituted server-side into
+    `Authorization: Bearer <token>` in generated tool config ONLY when the computer owner
+    is an internal member or automation identity; unauthorized/external configs keep the
+    literal placeholder, and sandbox `os.environ` NEVER contains the token."""
+    import contextlib
+    import types
+    from ptc_agent.config.core import (
+        CoreConfig,
+        FilesystemConfig,
+        LoggingConfig,
+        MCPConfig,
+        MCPServerConfig,
+        SandboxConfig,
+        SecurityConfig,
+    )
+    from ptc_agent.core.sandbox import assets as sandbox_assets
+    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from src.dalton import research_source_access as rsa
+    from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+    from src.server.database.shared_workspaces import HOLDER_PREFIX
+
+    secret_token = "dh-dedicated-token-0123456789abcdef0123456789abcdef"
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", secret_token)
+    monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
+
+    discord_srv = MCPServerConfig(
+        name="dalton_discord_history",
+        transport="http",
+        url="http://host.docker.internal:8962/mcp/discord-history",
+        headers={"Authorization": f"Bearer {secret_token}"},
+        enabled=True,
+    )
+    other_srv = MCPServerConfig(
+        name="other_builtin_http",
+        transport="http",
+        url="http://other.internal/mcp",
+        headers={"Authorization": f"Bearer {secret_token}"},
+        enabled=True,
+    )
+    sec_srv = MCPServerConfig(
+        name="dalton_sec",
+        transport="stdio",
+        command="uv",
+        args=["run", "python", "plugins/dalton_sec/dalton_sec_mcp_server.py"],
+        enabled=True,
+    )
+
+    async def _tier_for(uid: str) -> str:
+        if uid == "alice-internal":
+            return "internal"
+        if uid == COMPANY_SYSTEM_USER_ID:
+            return "company"
+        return "external"
+
+    real_get_tier = access_tiers.get_user_tier
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(real_get_tier, side_effect=_tier_for),
+    )
+
+    gen = ToolFunctionGenerator()
+
+    # 1. Unauthorized / external / shared-holder global server keeps literal placeholder (never leaks real token)
+    unauth_cfg = gen.generate_client_config(
+        [discord_srv, other_srv, sec_srv], working_dir=str(tmp_path), fold_union=False
+    )
+    assert unauth_cfg["servers"]["dalton_discord_history"]["headers"] == {
+        "Authorization": "Bearer ${DALTON_DISCORD_HISTORY_MCP_TOKEN}"
+    }
+    assert "headers" not in unauth_cfg["servers"]["other_builtin_http"]
+
+    # 2. Internal member & company automation get real Bearer token directly in generated tool config
+    internal_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        [discord_srv, other_srv, sec_srv], "alice-internal"
+    )
+    internal_cfg = gen.generate_client_config(
+        internal_servers, working_dir=str(tmp_path), fold_union=False
+    )
+    assert internal_cfg["servers"]["dalton_discord_history"]["headers"] == {
+        "Authorization": f"Bearer {secret_token}"
+    }
+    assert "headers" not in internal_cfg["servers"]["other_builtin_http"]
+
+    auto_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        [discord_srv, sec_srv], COMPANY_SYSTEM_USER_ID
+    )
+    auto_cfg = gen.generate_client_config(
+        auto_servers, working_dir=str(tmp_path), fold_union=False
+    )
+    assert auto_cfg["servers"]["dalton_discord_history"]["headers"] == {
+        "Authorization": f"Bearer {secret_token}"
+    }
+
+    # The global base server object is not marked for any owner
+    assert set(discord_srv.headers) == {"Authorization"}
+
+    # External member & shared workspace holder do NOT receive dalton_discord_history
+    ext_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        [discord_srv, sec_srv], "bob-external"
+    )
+    assert [s.name for s in ext_servers] == ["dalton_sec"]
+    holder_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        [discord_srv, sec_srv], f"{HOLDER_PREFIX}team-1", allow_holder_superset=True
+    )
+    assert [s.name for s in holder_servers] == ["dalton_sec"]
+
+    # 3. Sandbox env vars NEVER contain DALTON_DISCORD_HISTORY_MCP_TOKEN (internal OR external)
+    for srv_list in (internal_servers, auto_servers, [discord_srv, sec_srv]):
+        sb = object.__new__(PTCSandbox)
+        sb.config = CoreConfig(
+            sandbox=SandboxConfig(),
+            security=SecurityConfig(),
+            logging=LoggingConfig(),
+            filesystem=FilesystemConfig(),
+            mcp=MCPConfig(servers=list(srv_list)),
+        )
+        assert "DALTON_DISCORD_HISTORY_MCP_TOKEN" not in sb._deployment_env_vars({})
+
+    # 4. Remote config hash changes on token rotation so warm Docker/SSH sandboxes refresh mcp_client.py
+    sb_hash = object.__new__(PTCSandbox)
+    sb_hash.config = CoreConfig(
+        sandbox=SandboxConfig(),
+        security=SecurityConfig(),
+        logging=LoggingConfig(),
+        filesystem=FilesystemConfig(),
+        mcp=MCPConfig(servers=list(internal_servers)),
+    )
+    hash_before = sandbox_assets._compute_builtin_remote_config_hash(sb_hash)
+    # A rotation reaches the backend as a reloaded config holding the new expanded token.
+    rotated_token = "dh-rotated-token-999999999999999999999999"
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", rotated_token)
+    rotated_srv = discord_srv.model_copy(
+        update={"headers": {"Authorization": f"Bearer {rotated_token}"}}
+    )
+    rotated_servers = await rsa.filter_builtin_mcp_servers_for_user(
+        [rotated_srv, sec_srv], "alice-internal"
+    )
+    sb_hash.config.mcp.servers = list(rotated_servers)
+    hash_after = sandbox_assets._compute_builtin_remote_config_hash(sb_hash)
+    assert hash_before != hash_after
+    rotated_cfg = gen.generate_client_config(
+        rotated_servers, working_dir=str(tmp_path), fold_union=False
+    )
+    assert rotated_cfg["servers"]["dalton_discord_history"]["headers"] == {
+        "Authorization": f"Bearer {rotated_token}"
+    }
+
+    # 5. Real composed sandbox `mcp_client.py` sends real Bearer token WITHOUT env var present in sandbox
+    monkeypatch.delenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", raising=False)
+    ws_tools_dir = tmp_path / ".agents" / "tools"
+    ws_tools_dir.mkdir(parents=True, exist_ok=True)
+    ws_cfg = gen.generate_workspace_tool_config(
+        "ws-int", "", ["dalton_discord_history", "dalton_sec"]
+    )
+    (ws_tools_dir / "mcp_client_config.json").write_text(
+        json.dumps(ws_cfg), encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    composed_code = gen.compose_mcp_client_code(internal_cfg)
+    mod_name = "_test_sandbox_mcp_client_discord_history"
+    sandbox_mod = types.ModuleType(mod_name)
+    monkeypatch.setitem(sys.modules, mod_name, sandbox_mod)
+    exec(compile(composed_code, "<sandbox_mcp_client>", "exec"), sandbox_mod.__dict__)
+
+    captured_requests: list[httpx.Request] = []
+
+    def _gateway_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "dalton_discord_history", "version": "0.1.0"},
+                    },
+                },
+            )
+        if req_id is None:
+            return httpx.Response(202)
+        payload = {"ok": True, "route": "discord-history", "status": "ok", "data": {"messages": []}}
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                    "structuredContent": payload,
+                    "isError": False,
+                },
+            },
+        )
+
+    transport = httpx.MockTransport(_gateway_handler)
+
+    @contextlib.contextmanager
+    def _mock_client_for(_cfg: Any, _timeout: float):
+        with httpx.Client(transport=transport) as client:
+            yield client
+
+    monkeypatch.setattr(sandbox_mod, "_client_for", _mock_client_for)
+    is_err, result = sandbox_mod.call_mcp_tool_with_error_flag(
+        "dalton_discord_history",
+        "research",
+        {"route": "discord-history", "operation": "list_messages", "channel_id": "123456"},
+    )
+    assert is_err is False
+    assert captured_requests, "Expected sandbox mcp_client to send HTTP requests to gateway"
+    for req in captured_requests:
+        assert str(req.url) == "http://host.docker.internal:8962/mcp/discord-history"
+        assert req.headers.get("authorization") == f"Bearer {secret_token}"
+    parsed_result = json.loads(result) if isinstance(result, str) else result
+    assert parsed_result["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_external_user_and_shared_workspace_omit_discord_history_from_composite_and_assets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 Item 2 & external isolation: hidden built-ins (incl. `dalton_discord_history`)
+    are recorded in `resolved.disabled_builtin_names`, omitted from `build_composite_registry`
+    and sandbox tool overlay uploads (no wrapper, docs, or config entry), and shared workspaces
+    never list `dalton_discord_history` or fill its token."""
+    from types import SimpleNamespace
+    from ptc_agent.config.core import (
+        CoreConfig,
+        FilesystemConfig,
+        LoggingConfig,
+        MCPConfig,
+        MCPServerConfig,
+        SandboxConfig,
+        SecurityConfig,
+    )
+    from ptc_agent.core.mcp_composite import build_composite_registry
+    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from ptc_agent.core.sandbox import tool_overlay
+    from ptc_agent.core.sandbox.tool_overlay import ProjectContext
+    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from src.dalton import research_source_access as rsa
+    from src.server.database import mcp_oauth as db_mcp_oauth
+    from src.server.database import mcp_servers as db_mcp_servers
+    from src.server.database.shared_workspaces import HOLDER_PREFIX
+    from src.server.services import mcp_config as mcp_config_svc
+    from src.server.services import mcp_sources as mcp_sources_svc
+    from src.server.services import org_connectors as org_connectors_svc
+
+    secret_token = "dh-shared-ws-must-never-get-this-token-32chars"
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", secret_token)
+    rsa.invalidate_backend_external_access_cache()
+    rsa.get_backend_external_access_cache().update_overrides({})
+
+    discord_srv = MCPServerConfig(
+        name="dalton_discord_history",
+        transport="http",
+        url="http://host.docker.internal:8962/mcp/discord-history",
+        headers={"Authorization": f"Bearer {secret_token}"},
+        enabled=True,
+    )
+    sec_srv = MCPServerConfig(
+        name="dalton_sec",
+        transport="stdio",
+        command="uv",
+        args=["run", "python", "plugins/dalton_sec/dalton_sec_mcp_server.py"],
+        enabled=True,
+    )
+    base_cfg = CoreConfig(
+        sandbox=SandboxConfig(),
+        security=SecurityConfig(),
+        logging=LoggingConfig(),
+        filesystem=FilesystemConfig(),
+        mcp=MCPConfig(servers=[discord_srv, sec_srv]),
+    )
+
+    async def _tier_lookup(uid: str) -> str:
+        if uid == "alice-internal":
+            return "internal"
+        return "external"
+
+    real_get_tier = access_tiers.get_user_tier
+    monkeypatch.setattr(
+        access_tiers,
+        "get_user_tier",
+        create_autospec(real_get_tier, side_effect=_tier_lookup),
+    )
+    monkeypatch.setattr(
+        db_mcp_servers,
+        "get_workspace_servers_and_version",
+        create_autospec(db_mcp_servers.get_workspace_servers_and_version, return_value=([], 1)),
+    )
+    monkeypatch.setattr(
+        db_mcp_oauth,
+        "list_connections",
+        create_autospec(db_mcp_oauth.list_connections, return_value=[]),
+    )
+    monkeypatch.setattr(
+        mcp_sources_svc,
+        "user_tier_rows",
+        create_autospec(mcp_sources_svc.user_tier_rows, return_value=[]),
+    )
+    monkeypatch.setattr(
+        mcp_config_svc,
+        "account_disabled_builtins",
+        create_autospec(mcp_config_svc.account_disabled_builtins, return_value=frozenset()),
+    )
+    monkeypatch.setattr(
+        org_connectors_svc,
+        "org_connectors_for",
+        create_autospec(org_connectors_svc.org_connectors_for, return_value=[]),
+    )
+
+    # 1. External user's personal workspace: hidden from servers AND entries, recorded in disabled_builtin_names
+    ext_resolved = await mcp_config_svc.resolve_mcp_config(base_cfg, "bob-external", "ws-ext")
+    assert [s.name for s in ext_resolved.servers] == ["dalton_sec"]
+    assert "dalton_discord_history" not in {e.name for e in ext_resolved.entries}
+    assert "dalton_discord_history" in ext_resolved.disabled_builtin_names
+
+    class _BuiltinRegistry:
+        config = base_cfg
+        connectors = {
+            "dalton_discord_history": SimpleNamespace(name="dalton_discord_history"),
+            "dalton_sec": SimpleNamespace(name="dalton_sec"),
+        }
+
+        def get_all_tools(self) -> dict[str, list[MCPToolInfo]]:
+            return {
+                "dalton_discord_history": [
+                    MCPToolInfo(
+                        name="research",
+                        description="Discord history",
+                        input_schema={"type": "object", "properties": {"route": {"type": "string"}}},
+                        server_name="dalton_discord_history",
+                    )
+                ],
+                "dalton_sec": [
+                    MCPToolInfo(
+                        name="sec_filings",
+                        description="SEC filings",
+                        input_schema={"type": "object", "properties": {"ticker": {"type": "string"}}},
+                        server_name="dalton_sec",
+                    )
+                ],
+            }
+
+        def get_tool_info(self, server_name: str, tool_name: str) -> Any:
+            for t in self.get_all_tools().get(server_name, ()):
+                if t.name == tool_name:
+                    return t
+            return None
+
+    builtin_reg = _BuiltinRegistry()
+
+    # 2. Composite registry built with disabled_builtin_names excludes dalton_discord_history
+    ext_composite = build_composite_registry(
+        builtin_reg, [], {}, ext_resolved.disabled_builtin_names
+    )
+    assert set(ext_composite.get_all_tools().keys()) == {"dalton_sec"}
+    assert "dalton_discord_history" not in ext_composite.connectors
+    assert ext_composite.get_tool_info("dalton_discord_history", "research") is None
+
+    # 3. Asset sync (`install_tool_modules`) uploads NO wrapper, NO doc, and NO config entry for dalton_discord_history
+    uploaded_files: dict[str, bytes] = {}
+
+    class _FakeRuntime:
+        async def upload_files(self, items: list[tuple[bytes, str]]) -> None:
+            for data, dest in items:
+                uploaded_files[dest] = data
+
+        async def exec(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps({"status": "ok", "unionServers": ["dalton_sec"]}),
+                stderr="",
+            )
+
+    async def _runtime_call(fn: Any, *args: Any, **_kw: Any) -> Any:
+        return await fn(*args)
+
+    fake_sandbox = SimpleNamespace(
+        _work_dir="/home/workspace",
+        config=base_cfg.model_copy(
+            update={"mcp": base_cfg.mcp.model_copy(update={"servers": list(ext_resolved.servers)})}
+        ),
+        tool_generator=ToolFunctionGenerator(),
+        runtime=_FakeRuntime(),
+        _runtime_call=_runtime_call,
+    )
+
+    await tool_overlay.install_tool_modules(
+        fake_sandbox,
+        project=ProjectContext("ws-ext", "ws-ext"),
+        mcp_registry=ext_composite,
+        tool_version="v1",
+    )
+    uploaded_paths = set(uploaded_files.keys())
+    assert any(p.endswith("/dalton_sec.py") for p in uploaded_paths)
+    assert not any("dalton_discord_history" in p for p in uploaded_paths)
+    client_py_blobs = [
+        data.decode("utf-8") for p, data in uploaded_files.items() if p.endswith("/mcp_client.py")
+    ]
+    assert len(client_py_blobs) == 1
+    assert "dalton_discord_history" not in client_py_blobs[0]
+    assert secret_token not in client_py_blobs[0]
+    args_blobs = [
+        json.loads(data.decode("utf-8"))
+        for p, data in uploaded_files.items()
+        if ".union_args." in p
+    ]
+    assert len(args_blobs) == 1
+    assert "dalton_discord_history" not in args_blobs[0]["servers"]
+    assert "dalton_discord_history" not in args_blobs[0]["wsDocsKeep"]
+    assert "dalton_discord_history.py" not in args_blobs[0]["wsKeep"]
+    assert "dalton_discord_history" not in args_blobs[0]["wsConfig"].get("servers", [])
+
+    # 4. Shared workspace NEVER lists dalton_discord_history and NEVER fills its token
+    holder_id = f"{HOLDER_PREFIX}team-shared"
+    shared_resolved = await mcp_config_svc.resolve_mcp_config(base_cfg, holder_id, "ws-shared")
+    assert [s.name for s in shared_resolved.servers] == ["dalton_sec"]
+    assert "dalton_discord_history" not in {e.name for e in shared_resolved.entries}
+    assert "dalton_discord_history" in shared_resolved.disabled_builtin_names
+    shared_composite = build_composite_registry(
+        builtin_reg, [], {}, shared_resolved.disabled_builtin_names
+    )
+    assert "dalton_discord_history" not in shared_composite.get_all_tools()
+    assert "dalton_discord_history" not in shared_composite.connectors
+    shared_client_cfg = ToolFunctionGenerator().generate_client_config(
+        shared_resolved.servers, fold_union=False
+    )
+    assert "dalton_discord_history" not in shared_client_cfg["servers"]
+    assert secret_token not in json.dumps(shared_client_cfg)
+
+    # Even if an internal member checks filter_builtin_mcp_servers_for_user on a shared workspace,
+    # dalton_discord_history is still omitted
+    shared_with_internal_caller = await rsa.filter_builtin_mcp_servers_for_user(
+        [discord_srv, sec_srv], holder_id, caller_user_id="alice-internal"
+    )
+    assert [s.name for s in shared_with_internal_caller] == ["dalton_sec"]
