@@ -100,6 +100,7 @@ from src.server.services.artifacts.manifest import REASON_LOADED
 from src.server.services.artifacts.reader import ReadMode, Reader
 from src.server.services.file_grants import seconds_left
 from src.server.services.served_paths import may_be_artifact
+from src.server.services.share_audience import refuse_public_link_of
 from src.server.services.workspace_file_containment import contained_relative_path
 from src.server.services.workspace_files import (
     owned_workspace_on_computer,
@@ -874,6 +875,13 @@ async def update_monitor_settings(
 
     next_title = (payload.title or "").strip() or None if payload.title is not None else None
     workspace_owner_id = await _resolve_workspace_owner_id(monitor)
+    if payload.visibility == "public":
+        policy_subject_id = (
+            caller_id
+            if is_company_system_user(workspace_owner_id)
+            else workspace_owner_id
+        )
+        await refuse_public_link_of(policy_subject_id)
 
     async def _verify_data_job_patch_approver(_owner_id: str, *, conn: Any = None) -> None:
         binding = get_registered_monitor_binding_by_slug(

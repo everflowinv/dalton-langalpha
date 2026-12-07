@@ -240,6 +240,7 @@ def _compute_tool_schema_hash(sandbox: "PTCSandbox") -> str:
 
 
 from ptc_agent.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
+from src.dalton.research_source_access import sandbox_discord_history_headers  # noqa: E402  DALTON-HOOK(discord-history-token)
 
 
 def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
@@ -261,6 +262,7 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
                 "auth": getattr(server, "auth", None),
                 # DALTON-HOOK(standalone-core): digest only the headers that ship to
                 # the sandbox, so a research-host token rotation refreshes overlays.
+                # DALTON-HOOK(discord-history-token): also digest dalton_discord_history shipped headers
                 **(
                     {
                         "headers_sha256": hashlib.sha256(
@@ -268,7 +270,12 @@ def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
                         ).hexdigest()
                     }
                     if getattr(server, "auth", None) != "data_token"
-                    and (_shipped := _sandbox_research_host_headers(getattr(server, "headers", None)))
+                    and (
+                        _shipped := {
+                            **_sandbox_research_host_headers(getattr(server, "headers", None)),
+                            **sandbox_discord_history_headers(server),
+                        }
+                    )
                     else {}
                 ),
             },

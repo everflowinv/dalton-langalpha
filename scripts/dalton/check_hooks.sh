@@ -712,6 +712,10 @@ ALLOWED_HOOKS=(
   # Lane 272: record account-ban 403 / exhausted Antigravity capacity 503 and
   # send deduplicated ops alerts when ModelResilienceMiddleware gives up on a candidate.
   "credential-health"
+  # Lane 282: substitute real DALTON_DISCORD_HISTORY_MCP_TOKEN into generated MCP
+  # client headers (and remote config hash) only for authorized internal/automation owners;
+  # unauthorized configs keep the placeholder and the token never enters sandbox env.
+  "discord-history-token"
   # Lane 276: ignore unknown keys in bundled plugin extensions["ai.langalpha"]
   # ServerMeta with a debug log instead of rejecting the server during rolling deploys.
   "plugin-meta-tolerant"

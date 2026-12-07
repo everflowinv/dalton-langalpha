@@ -112,22 +112,56 @@ SINA_ETF_LIST_REFERER = "https://vip.stock.finance.sina.com.cn/"
 
 
 def _fetch_eastmoney_with_retry(
-    fetch: Callable[[str], Any],
+    fetch: Callable[..., Any],
     validate: Callable[[Any], tuple[Any, str | None]],
+    *,
+    deadline: float | None = None,
+    timeout: float | None = None,
+    score_fn: Callable[[Any], int] | None = None,
 ) -> tuple[Any, str | None]:
     last_err: str | None = None
+    best_partial: list[Any] | None = None
+    best_score = -1
     for attempt in range(EASTMONEY_PAGE_ATTEMPTS):
+        req_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_err = last_err or "扫描时间预算耗尽"
+                break
+            if req_timeout is not None:
+                req_timeout = min(req_timeout, remaining)
         host = EASTMONEY_HOSTS[-1] if attempt == EASTMONEY_PAGE_ATTEMPTS - 1 else EASTMONEY_HOSTS[0]
         try:
-            result, err = validate(fetch(host))
+            payload = fetch(host) if req_timeout is None else fetch(host, req_timeout)
+            if deadline is not None and time.monotonic() > deadline:
+                last_err = last_err or "扫描时间预算耗尽"
+                break
+            result, err = validate(payload)
             if not err:
                 return result, None
+            if isinstance(result, list) and result:
+                score = score_fn(result) if score_fn is not None else len(result)
+                if score > best_score:
+                    best_partial = result
+                    best_score = score
             last_err = err
         except Exception as exc:
             last_err = str(exc)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
         if attempt < EASTMONEY_PAGE_ATTEMPTS - 1:
-            time.sleep(1.0 * (attempt + 1))
-    return None, last_err
+            delay = 1.0 * (attempt + 1)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(delay, remaining))
+                if time.monotonic() >= deadline:
+                    break
+            else:
+                time.sleep(delay)
+    return (best_partial if best_partial else None), last_err
 
 
 def _stock_secid(code: str) -> str | None:
@@ -141,6 +175,8 @@ def _stock_secid(code: str) -> str | None:
     return None
 STOCK_SCAN_TTL_TRADING = 300
 STOCK_SCAN_TTL_CLOSED = 600
+STOCK_SCAN_MIN_COVERAGE = 0.95
+STOCK_SCAN_TIME_BUDGET_SEC = 60.0
 HISTORY_TTL = 15 * 60
 
 _SSL_CTX = ssl.create_default_context()
@@ -428,6 +464,8 @@ class AShareCollector:
         self._stock_scan_cache: dict[str, Any] = {
             "ts": 0.0,
             "rows": [],
+            "coverage_pct": None,
+            "dropped_rows": 0,
             "error": None,
             "last_success_at": None,
         }
@@ -445,6 +483,7 @@ class AShareCollector:
             "last_success_at": None,
         }
         self._sw3_mapping_cache: dict[str, Any] = {"mtime": 0.0, "data": None}
+        self._bundled_sw3_count_cache: dict[str, Any] = {"path": None, "mtime": 0.0, "count": 0}
         self._status_store = SourceStatusStore(self.state_dir)
         self._alerts: deque[dict[str, Any]] = deque(maxlen=40)
         self._last_alert_key: dict[str, int] = {}
@@ -504,6 +543,34 @@ class AShareCollector:
             return self._sw3_mapping_cache["data"]
         except Exception:
             return None
+
+    def _bundled_sw3_stock_count(self) -> int:
+        if self.mapping_path == DEFAULT_SW3_MAPPING:
+            return 0
+        try:
+            if not DEFAULT_SW3_MAPPING.is_file():
+                return 0
+            mtime = DEFAULT_SW3_MAPPING.stat().st_mtime
+            if (
+                self._bundled_sw3_count_cache["path"] == DEFAULT_SW3_MAPPING
+                and self._bundled_sw3_count_cache["mtime"] == mtime
+            ):
+                return int(self._bundled_sw3_count_cache["count"])
+            data = json.loads(DEFAULT_SW3_MAPPING.read_text(encoding="utf-8"))
+            stocks = data.get("stocks") if isinstance(data, dict) else None
+            count = (
+                len({sid.split(".", 1)[-1] for code in stocks.keys() if (sid := _stock_secid(code)) is not None})
+                if isinstance(stocks, dict)
+                else 0
+            )
+            self._bundled_sw3_count_cache = {
+                "path": DEFAULT_SW3_MAPPING,
+                "mtime": mtime,
+                "count": count,
+            }
+            return count
+        except Exception:
+            return 0
 
     # ---- Source fetchers --------------------------------------------------
 
@@ -632,8 +699,72 @@ class AShareCollector:
         )
 
     @staticmethod
+    def _is_valid_stock_flow_row(
+        item: Any, requested_codes: frozenset[str] = frozenset()
+    ) -> str | None:
+        if not isinstance(item, dict):
+            return None
+        raw_code = str(item.get("f12") or "").strip()
+        code = raw_code.zfill(6) if raw_code else ""
+        if not code.isdigit():
+            return None
+        if requested_codes and code not in requested_codes:
+            return None
+        turnover = item.get("f6")
+        flow = item.get("f62")
+        if turnover == "-":
+            is_suspended_placeholder = True
+        elif (
+            isinstance(turnover, (int, float))
+            and not isinstance(turnover, bool)
+            and math.isfinite(turnover)
+            and turnover >= 0
+        ):
+            is_suspended_placeholder = turnover == 0
+        else:
+            return None
+        if isinstance(flow, (int, float)) and not isinstance(flow, bool) and math.isfinite(flow):
+            return code
+        if flow == "-" and is_suspended_placeholder:
+            return code
+        return None
+
+    @classmethod
+    def _count_valid_batch_codes(
+        cls,
+        diff: list[Any],
+        requested_codes: frozenset[str] = frozenset(),
+        *,
+        require_flow: bool = False,
+    ) -> int:
+        if require_flow:
+            return len(
+                {
+                    code
+                    for item in diff
+                    if (code := cls._is_valid_stock_flow_row(item, requested_codes)) is not None
+                }
+            )
+        return len(
+            {
+                str(item.get("f12") or "").strip()
+                for item in diff
+                if isinstance(item, dict)
+                and str(item.get("f12") or "").strip()
+                and (not requested_codes or str(item.get("f12") or "").strip() in requested_codes)
+            }
+        )
+
+    @classmethod
     def _validate_ulist_batch(
-        payload: Any, *, batch: int, requested: int, requested_codes: frozenset[str] = frozenset()
+        cls,
+        payload: Any,
+        *,
+        batch: int,
+        requested: int,
+        requested_codes: frozenset[str] = frozenset(),
+        keep_partial: bool = False,
+        require_flow: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None]:
         if not isinstance(payload, dict):
             return [], f"第 {batch} 批响应格式无效"
@@ -645,18 +776,15 @@ class AShareCollector:
             return [], f"第 {batch} 批返回空 diff"
         # Only rows for codes this batch asked for count toward coverage, so a
         # stray or malformed row cannot carry a short batch past the retry.
-        valid_codes = {
-            str(item.get("f12") or "").strip()
-            for item in diff
-            if isinstance(item, dict) and str(item.get("f12") or "").strip()
-            and (not requested_codes or str(item.get("f12") or "").strip() in requested_codes)
-        }
+        valid_count = cls._count_valid_batch_codes(
+            diff, requested_codes, require_flow=require_flow
+        )
         if (
             requested > 0
-            and len(valid_codes) * EASTMONEY_BATCH_MIN_COVERAGE_DEN
+            and valid_count * EASTMONEY_BATCH_MIN_COVERAGE_DEN
             < requested * EASTMONEY_BATCH_MIN_COVERAGE_NUM
         ):
-            return [], f"第 {batch} 批返回不足 ({len(valid_codes)}/{requested})"
+            return (list(diff) if keep_partial else []), f"第 {batch} 批返回不足 ({valid_count}/{requested})"
         return list(diff), None
 
     def _fetch_ulist_batches(
@@ -666,26 +794,72 @@ class AShareCollector:
         fields: str,
         batch_size: int = EASTMONEY_ULIST_BATCH_SIZE,
         timeout: float = EASTMONEY_REQUEST_TIMEOUT,
+        allow_partial: bool = False,
+        time_budget: float | None = None,
+        require_flow: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None]:
         raw: list[dict[str, Any]] = []
         batches = [secids[i : i + batch_size] for i in range(0, len(secids), batch_size)]
-        for idx, batch in enumerate(batches, start=1):
-            if idx > 1:
+        deadline = (time.monotonic() + time_budget) if time_budget is not None else None
+        failed_errors: list[str] = []
+        budget_exhausted = False
+
+        def _sleep_inter_batch() -> bool:
+            if deadline is None:
                 time.sleep(EASTMONEY_BATCH_SLEEP_SEC)
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(EASTMONEY_BATCH_SLEEP_SEC, remaining))
+            return time.monotonic() < deadline
+
+        for idx, batch in enumerate(batches, start=1):
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
+            if idx > 1 and not _sleep_inter_batch():
+                budget_exhausted = True
+                break
+            codes = frozenset(sid.split(".", 1)[-1] for sid in batch)
             bdiff, berr = _fetch_eastmoney_with_retry(
-                lambda host, _b=batch: self._fetch_ulist_batch(
-                    _b, fields=fields, host=host, timeout=timeout
+                lambda host, req_timeout, _b=batch: self._fetch_ulist_batch(
+                    _b, fields=fields, host=host, timeout=req_timeout
                 ),
-                lambda payload, _i=idx, _n=len(batch), _codes=frozenset(
-                    sid.split(".", 1)[-1] for sid in batch
-                ): self._validate_ulist_batch(
-                    payload, batch=_i, requested=_n, requested_codes=_codes
+                lambda payload, _i=idx, _n=len(batch), _codes=codes: self._validate_ulist_batch(
+                    payload,
+                    batch=_i,
+                    requested=_n,
+                    requested_codes=_codes,
+                    keep_partial=allow_partial,
+                    require_flow=require_flow,
+                ),
+                deadline=deadline,
+                timeout=timeout,
+                score_fn=lambda rows, _codes=codes: self._count_valid_batch_codes(
+                    rows, _codes, require_flow=require_flow
                 ),
             )
             if berr:
-                return [], berr
+                if not allow_partial:
+                    return [], berr
+                if bdiff:
+                    raw.extend(bdiff)
+                failed_errors.append(berr)
+                if deadline is not None and time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    break
+                continue
             raw.extend(bdiff)
-        return raw, None
+
+        if not failed_errors and not budget_exhausted:
+            return raw, None
+        if budget_exhausted and not failed_errors:
+            return raw, f"扫描超出 {int(time_budget)}s 时间预算"
+        summary = failed_errors[0] + (f" 等 {len(failed_errors)} 批" if len(failed_errors) > 1 else "")
+        if budget_exhausted:
+            summary = f"扫描超时（{summary}）"
+        return raw, summary
 
     def _fetch_sina_etf_secids(self) -> list[str]:
         secids: list[str] = []
@@ -887,49 +1061,56 @@ class AShareCollector:
                 fields="f3,f6,f12,f13,f14,f62",
                 batch_size=EASTMONEY_ULIST_BATCH_SIZE,
                 timeout=EASTMONEY_REQUEST_TIMEOUT,
+                allow_partial=True,
+                time_budget=STOCK_SCAN_TIME_BUDGET_SEC,
+                require_flow=True,
             )
-            if batch_err:
-                prev_ok = self._prior_source_success("industry")
-                err = f"个股资金批次不完整 ({batch_err}；上次成功：{prev_ok or '无'})"
-                # Preserve last complete rows; do not cache incomplete rows
-                self._stock_scan_cache["ts"] = now
-                self._stock_scan_cache["error"] = err
-                return self._stock_scan_cache["rows"], err
 
+            expected_codes = {sid.split(".", 1)[-1] for sid in secids}
+            expected_count = max(len(expected_codes), self._bundled_sw3_stock_count())
             rows: list[dict[str, Any]] = []
             seen_codes: set[str] = set()
-            bad_rows = 0
-            dups = 0
+            dropped_rows = 0
+            numeric_flow_count = 0
             for item in raw:
                 if not isinstance(item, dict):
-                    bad_rows += 1
+                    dropped_rows += 1
                     continue
                 raw_code = str(item.get("f12") or "").strip()
                 code = raw_code.zfill(6) if raw_code else ""
                 turnover, flow, pct = item.get("f6"), item.get("f62"), item.get("f3")
-                if not code.isdigit():
-                    bad_rows += 1
+                if not code.isdigit() or code not in expected_codes:
+                    dropped_rows += 1
                     continue
-                if turnover in (None, "-"):
+                if turnover == "-":
                     turnover_yi = 0.0
+                    is_suspended_placeholder = True
                 elif (
                     isinstance(turnover, (int, float))
                     and not isinstance(turnover, bool)
                     and math.isfinite(turnover)
+                    and turnover >= 0
                 ):
                     turnover_yi = turnover / 1e8
+                    is_suspended_placeholder = turnover == 0
                 else:
-                    bad_rows += 1
+                    dropped_rows += 1
+                    continue
+                if isinstance(flow, (int, float)) and not isinstance(flow, bool) and math.isfinite(flow):
+                    inflow_val = flow / 1e8
+                    has_numeric_flow = True
+                elif flow == "-" and is_suspended_placeholder:
+                    inflow_val = 0.0
+                    has_numeric_flow = False
+                else:
+                    dropped_rows += 1
                     continue
                 if code in seen_codes:
-                    dups += 1
+                    dropped_rows += 1
                     continue
                 seen_codes.add(code)
-                inflow_val = (
-                    flow / 1e8
-                    if isinstance(flow, (int, float)) and not isinstance(flow, bool) and math.isfinite(flow)
-                    else 0.0
-                )
+                if has_numeric_flow:
+                    numeric_flow_count += 1
                 pct_val = (
                     pct
                     if isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct)
@@ -944,21 +1125,27 @@ class AShareCollector:
                         "inflow_yi": inflow_val,
                     }
                 )
-            if bad_rows > 0 or dups > 0:
+            coverage = len(seen_codes) / expected_count if expected_count else 0.0
+            coverage_pct = round(coverage * 100.0, 1)
+            if not rows or numeric_flow_count == 0 or coverage < STOCK_SCAN_MIN_COVERAGE:
                 prev_ok = self._prior_source_success("industry")
-                err = (
-                    f"个股资金批次完整性异常 (唯一代码 {len(seen_codes)}，重复 {dups}，无效 {bad_rows}"
-                    f"；上次成功：{prev_ok or '无'})"
-                )
+                detail_parts = [f"覆盖率 {coverage_pct:.1f}% ({len(seen_codes)}/{expected_count})"]
+                if rows and numeric_flow_count == 0:
+                    detail_parts.append("主力资金 f62 全部缺失")
+                if dropped_rows > 0:
+                    detail_parts.append(f"剔除 {dropped_rows} 行")
+                if batch_err:
+                    detail_parts.append(batch_err)
+                err = f"个股资金覆盖率不足 ({'，'.join(detail_parts)}；上次成功：{prev_ok or '无'})"
                 # Preserve last complete rows; do not cache incomplete rows
                 self._stock_scan_cache["ts"] = now
                 self._stock_scan_cache["error"] = err
                 return self._stock_scan_cache["rows"], err
-            if not rows:
-                raise RuntimeError("全市场个股资金扫描返回空")
             self._stock_scan_cache = {
                 "ts": now,
                 "rows": rows,
+                "coverage_pct": coverage_pct,
+                "dropped_rows": dropped_rows,
                 "error": None,
             }
             return rows, None
@@ -1034,12 +1221,19 @@ class AShareCollector:
                 }
             )
         rows.sort(key=lambda r: (r["inflow_yi"], r["turnover_yi"]), reverse=True)
+        scan_coverage_pct = self._stock_scan_cache.get("coverage_pct")
+        dropped_rows = int(self._stock_scan_cache.get("dropped_rows") or 0)
         return {
             "rows": rows,
             "source": mapping.get("source", "申万2021三级行业"),
             "mapping_asof": mapping.get("asof"),
             "industry_count": len(rows),
-            "coverage_pct": round(covered_turnover / total_turnover * 100.0, 1) if total_turnover else None,
+            "coverage_pct": (
+                scan_coverage_pct
+                if scan_coverage_pct is not None
+                else (round(covered_turnover / total_turnover * 100.0, 1) if total_turnover else None)
+            ),
+            "dropped_rows": dropped_rows,
         }, stock_err
 
     def _target_cn_trade_date(self, cur: datetime | None = None) -> date:

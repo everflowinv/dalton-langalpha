@@ -387,15 +387,15 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     # §1.7 incremental ledger: 29 standalone A6 + 173 ops C3 (+3 incremental-backup deploy keys, lane 174) + 57 src/gateway/plugin additions (+6 MCP gateway lane 187, +3 Whisper tuning & +4 alias-scan fallback keys lane 236, +2 Discord history gateway lane 277) = 261
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
     assert len(inv["1_7_2_c3"]) == 173, f"Expected 173 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
-    assert len(inv["1_7_3"]) == 59, f"Expected 59 §1.7.3 src/gateway/plugin keys, got {len(inv['1_7_3'])}"
+    assert len(inv["1_7_3"]) == 62, f"Expected 62 §1.7.3 src/gateway/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 261, f"Expected 261 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 264, f"Expected 264 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 724
+    assert len(baseline_all | inv["1_7"]) == 727
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 10
