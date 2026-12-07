@@ -9,7 +9,7 @@ import { searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, get
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
   classifyUpstreamError, isQuotaOrRateLimitError,
   resolveEndpointQuotaType, formatSanitizedErrorSnippet, fetchWithToken, apiRequest, listAttachments,
-  downloadDocument, authStatus, sendDefaultOpsAlert, TOOLS } from './server.mjs';
+  downloadDocument, authStatus, createHttpHandler, sendDefaultOpsAlert, TOOLS } from './server.mjs';
 
 const row = (id, extra = {}) => ({id,doc_id:id,code:'summary',title:`Meeting ${id}`,publish_time:'2026-10-28 08:00:00',
   rank_date:'2026-10-28 14:56:43',institution_meeting_flag:true,personal_meeting_flag:false,
@@ -2622,4 +2622,528 @@ test('book_institution_meeting refuses to POST when the write-ahead dedup record
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('upstream auth rejection classifier only matches explicit session phrases and transport HTTP 401, ignoring broad phrases and success:true', () => {
+  assert.equal(
+    classifyUpstreamError(new Error('E_UPSTREAM_API: 用户状态发生变更，刷新 token')),
+    'auth',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 200,
+      transportStatus: 200,
+      upstreamBody: { success: false, message: '用户状态发生变更，刷新 token' },
+    }),
+    'auth',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 500,
+      transportStatus: 401,
+      upstreamBody: { status_code: 500, message: 'opaque server error' },
+    }),
+    'auth',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 401,
+      transportStatus: 401,
+      message: 'E_UPSTREAM_RESPONSE: HTTP 401, non-JSON response',
+    }),
+    'auth',
+  );
+  // Body status_code: 401 with transport HTTP 200 and no explicit phrase must NOT classify as auth
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 401,
+      transportStatus: 200,
+      upstreamBody: { status_code: 401, message: 'body status 401 without session phrase' },
+    }),
+    'none',
+  );
+  // Broad substrings (未登录 / 登录已过期 / Unauthorized / invalid_token) must NOT classify as auth on HTTP 200
+  for (const msg of ['未登录', '登录已过期', '登录失效', 'Unauthorized', 'invalid_token']) {
+    assert.equal(
+      classifyUpstreamError({
+        httpStatus: 200,
+        transportStatus: 200,
+        upstreamBody: { success: false, message: msg },
+      }),
+      'none',
+      `broad phrase "${msg}" must not trigger auth rejection`,
+    );
+  }
+  // success: true responses must NEVER classify as failure
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 200,
+      transportStatus: 200,
+      upstreamBody: { success: true, message: '用户状态发生变更，刷新 token', data: { items: [] } },
+    }),
+    'none',
+  );
+  // Plain HTTP 403 (e.g. single-document permission denial) must NOT classify as login failure
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 403,
+      transportStatus: 403,
+      upstreamBody: { message: 'Forbidden' },
+    }),
+    'none',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 403,
+      transportStatus: 403,
+      upstreamBody: { message: '无查看权限' },
+    }),
+    'none',
+  );
+  assert.equal(
+    classifyUpstreamError(new Error('E_UPSTREAM_HTTP: HTTP 403: Forbidden')),
+    'none',
+  );
+  // HTTP 403 with explicit login-invalid phrase still matches by phrase
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 403,
+      transportStatus: 403,
+      upstreamBody: { message: '用户状态发生变更，刷新 token' },
+    }),
+    'auth',
+  );
+  // Transport HTTP 401 takes precedence over body quota/args/ambiguous classifications
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 429,
+      transportStatus: 401,
+      upstreamBody: { status_code: 429, message: 'quota_exceeded' },
+    }),
+    'auth',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 400,
+      transportStatus: 401,
+      upstreamBody: { error_code: 'E_BAD_ARGS', message: '参数错误' },
+    }),
+    'auth',
+  );
+  // Must NOT override ambiguous_retry, quota, or bad-args / echoed params on non-401 transport
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 403,
+      transportStatus: 403,
+      upstreamBody: { message: '无查看权限或额度已达上限' },
+    }),
+    'ambiguous_retry',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 429,
+      transportStatus: 429,
+      upstreamBody: { status_code: 429, message: '用户状态发生变更，刷新 token' },
+    }),
+    'quota',
+  );
+  assert.equal(
+    classifyUpstreamError({
+      httpStatus: 400,
+      transportStatus: 400,
+      upstreamBody: { message: 'invalid query', params: { query: '用户状态发生变更，刷新 token' } },
+    }),
+    'none',
+  );
+  assert.equal(
+    classifyUpstreamError(new Error('E_BAD_ARGS: 刷新 token')),
+    'none',
+  );
+});
+
+test('upstream login rejection uses transport status, strips upstream body from status, and orders by monotonic seq + credential generation', async () => {
+  const startMs = Date.parse('2026-12-07T10:00:00Z');
+  const h = makeTestHarness(startMs);
+  const origFetch = globalThis.fetch;
+
+  async function callHealth(handler) {
+    let statusCode = 0;
+    let bodyText = '';
+    await handler(
+      { method: 'GET', url: '/health' },
+      {
+        writeHead(code) { statusCode = code; },
+        end(text) { bodyText = String(text || ''); },
+      },
+    );
+    return { statusCode, bodyText, json: JSON.parse(bodyText) };
+  }
+
+  try {
+    const nowSec = Math.floor(startMs / 1000);
+    const tokenA = makeFakeJwt({ user_id: 'acc_a', nickname: '主账号', mobile: '13800001234', exp: nowSec + 20 * 86400 });
+    h.setDesktop({
+      appRunning: true,
+      candidates: [{ userId: 'acc_a', token: tokenA, exp: nowSec + 20 * 86400, nickname: '主账号', phoneLast4: '1234' }],
+    });
+
+    const handler = createHttpHandler(h.manager);
+
+    // 1. Healthy baseline + success:true with session-like text never fails or marks rejection
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ success: true, message: '用户状态发生变更，刷新 token', data: { results: ['ok'] } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const successWithText = await apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager);
+    assert.deepEqual(successWithText, { results: ['ok'] });
+
+    const healthBefore = await callHealth(handler);
+    assert.equal(healthBefore.statusCode, 200);
+    assert.equal(healthBefore.json.ok, true);
+    assert.equal(healthBefore.json.authenticated, true);
+    assert.equal(healthBefore.json.auth_reason, null);
+    assert.equal(healthBefore.json.upstream_auth_rejected, null);
+    assert.equal(healthBefore.json.status, 'ready');
+    assert.equal(healthBefore.bodyText.includes(tokenA), false);
+
+    // 2. Upstream returns "用户状态发生变更，刷新 token" -> /health & auth_status mark upstream_rejected WITHOUT upstream body text
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ success: false, message: `用户状态发生变更，刷新 token (upstream-secret-${tokenA})` }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    await assert.rejects(
+      apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager),
+      /E_UPSTREAM_API:.*用户状态发生变更，刷新 token/,
+    );
+
+    const healthRejected = await callHealth(handler);
+    assert.equal(healthRejected.statusCode, 200);
+    assert.equal(healthRejected.json.ok, true);
+    assert.equal(healthRejected.json.authenticated, false);
+    assert.equal(healthRejected.json.auth_reason, 'upstream_rejected');
+    assert.equal(healthRejected.json.status, 'token_expired');
+    assert.deepEqual(healthRejected.json.upstream_auth_rejected, {
+      rejected_at: '2026-12-07T10:00:00.000Z',
+      user_id: 'acc_a',
+      reason: 'upstream_rejected',
+    });
+    assert.equal('message' in healthRejected.json.upstream_auth_rejected, false);
+    assert.equal(healthRejected.bodyText.includes('upstream-secret'), false);
+    assert.equal(healthRejected.bodyText.includes(tokenA), false);
+
+    const statusRejected = await authStatus({}, h.manager);
+    assert.equal(statusRejected.authenticated, false);
+    assert.equal(statusRejected.auth_reason, 'upstream_rejected');
+    assert.deepEqual(statusRejected.upstream_auth_rejected, {
+      rejected_at: '2026-12-07T10:00:00.000Z',
+      user_id: 'acc_a',
+      reason: 'upstream_rejected',
+    });
+    assert.equal('message' in statusRejected.upstream_auth_rejected, false);
+    assert.equal(JSON.stringify(statusRejected).includes(tokenA), false);
+
+    // 3. Subsequent successful call clears mark EVEN WITH FROZEN CLOCK (monotonic sequence, not ms timestamp)
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, data: { results: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    const okRes = await apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager);
+    assert.deepEqual(okRes, { results: [] });
+
+    const healthRecovered = await callHealth(handler);
+    assert.equal(healthRecovered.json.authenticated, true);
+    assert.equal(healthRecovered.json.auth_reason, null);
+    assert.equal(healthRecovered.json.upstream_auth_rejected, null);
+    assert.equal(healthRecovered.json.status, 'ready');
+
+    // 4. Transport status vs body status_code:
+    // 4a. HTTP 200 with body status_code: 401 (no session phrase) must NOT set upstream_rejected
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ status_code: 401, message: 'body status 401 only' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    await assert.rejects(
+      apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager),
+      (err) => err.httpStatus === 401 && err.transportStatus === 200,
+    );
+    const healthAfterBody401 = await callHealth(handler);
+    assert.equal(healthAfterBody401.json.authenticated, true);
+    assert.equal(healthAfterBody401.json.auth_reason, null);
+
+    // 4b. Transport HTTP 401 with body status_code: 429 MUST still classify as auth & set upstream_rejected,
+    //     and an earlier in-flight success (same frozen timestamp!) must NOT clear it
+    let releaseSlowSuccess;
+    const slowSuccessPromise = h.manager.executeWithFailover(
+      'search',
+      () => new Promise((resolve) => { releaseSlowSuccess = () => resolve({ ok: true }); }),
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ status_code: 429, message: 'quota_exceeded' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    await assert.rejects(
+      apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager),
+      (err) => err.httpStatus === 429 && err.transportStatus === 401,
+    );
+
+    // Earlier call (lower seq) finishes with success -> must NOT clear newer rejection
+    releaseSlowSuccess();
+    await slowSuccessPromise;
+    const healthStillRejected = await callHealth(handler);
+    assert.equal(healthStillRejected.json.authenticated, false);
+    assert.equal(healthStillRejected.json.auth_reason, 'upstream_rejected');
+    // Must not mark search quota exhausted because transport 401 took precedence over body 429
+    assert.equal(healthStillRejected.json.accounts[0].search_quota.status, 'available');
+
+    // Fresh call (higher seq) succeeds -> clears rejection (still frozen clock!)
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ success: true, data: { ok: true } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    await apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager);
+    const healthCleared = await callHealth(handler);
+    assert.equal(healthCleared.json.authenticated, true);
+    assert.equal(healthCleared.json.auth_reason, null);
+
+    // 5. Stale credential generation: failure from old token after re-login must NOT mark upstream_rejected
+    let rejectOldCredCall;
+    const oldCredPromise = h.manager.executeWithFailover(
+      'search',
+      () => new Promise((_, reject) => {
+        rejectOldCredCall = () => {
+          const err = new Error('E_UPSTREAM_HTTP: HTTP 401: stale token');
+          err.httpStatus = 401;
+          err.transportStatus = 401;
+          reject(err);
+        };
+      }),
+    );
+
+    // User re-logs in -> Desktop now carries a newer token for acc_a
+    const tokenA2 = makeFakeJwt({ user_id: 'acc_a', nickname: '主账号', mobile: '13800001234', exp: nowSec + 30 * 86400 });
+    h.setDesktop({
+      appRunning: true,
+      candidates: [{ userId: 'acc_a', token: tokenA2, exp: nowSec + 30 * 86400, nickname: '主账号', phoneLast4: '1234' }],
+    });
+    rejectOldCredCall();
+    await assert.rejects(oldCredPromise, /HTTP 401/);
+    const healthAfterStaleCred = await callHealth(handler);
+    assert.equal(healthAfterStaleCred.json.authenticated, true);
+    assert.equal(healthAfterStaleCred.json.auth_reason, null);
+
+    // 6. Reverse sequence order: an older call failing with auth AFTER a newer call already succeeded must NOT mark rejection
+    let rejectOlderCall;
+    const olderCallPromise = h.manager.executeWithFailover(
+      'search',
+      () => new Promise((_, reject) => {
+        rejectOlderCall = () => {
+          const err = new Error('E_UPSTREAM_HTTP: HTTP 401: late failure');
+          err.httpStatus = 401;
+          err.transportStatus = 401;
+          reject(err);
+        };
+      }),
+    );
+    await apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager);
+    rejectOlderCall();
+    await assert.rejects(olderCallPromise, /HTTP 401/);
+    const healthAfterLateFail = await callHealth(handler);
+    assert.equal(healthAfterLateFail.json.authenticated, true);
+    assert.equal(healthAfterLateFail.json.auth_reason, null);
+
+    // 7. Plain HTTP 403 (single-document permission denial) does NOT set upstream_rejected
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ message: 'Forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    await assert.rejects(
+      apiRequest('/summary/detail/doc_403/true?system=false', { quotaType: 'read' }, h.manager),
+      /E_UPSTREAM_HTTP: HTTP 403/,
+    );
+    const healthAfter403 = await callHealth(handler);
+    assert.equal(healthAfter403.json.authenticated, true);
+    assert.equal(healthAfter403.json.auth_reason, null);
+    assert.equal(healthAfter403.json.upstream_auth_rejected, null);
+    assert.equal(healthAfter403.json.status, 'ready');
+
+    // 8. Per-account rejection isolation & automatic recovery on token rotation:
+    //    Account A rejected -> Account B succeeds -> A's rejection stays -> A rotates token -> /health recovers immediately without waiting for a new call
+    const tokenB = makeFakeJwt({ user_id: 'acc_b', nickname: '备账号', exp: nowSec + 15 * 86400 });
+    h.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_b', token: tokenB, exp: nowSec + 15 * 86400, nickname: '备账号' }] });
+    h.manager.syncAccounts();
+    h.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_a', token: tokenA2, exp: nowSec + 30 * 86400, nickname: '主账号', phoneLast4: '1234' }] });
+    h.manager.syncAccounts();
+
+    globalThis.fetch = async (_url, init) => {
+      if (init.headers.Authorization === `Bearer ${tokenA2}`) {
+        return new Response(JSON.stringify({ success: false, message: '用户状态发生变更，刷新 token' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ success: true, data: { from: 'B' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    // Account A fails with auth
+    await assert.rejects(
+      apiRequest('/summary/search/list/new', { method: 'POST', body: '{}' }, h.manager),
+      /用户状态发生变更，刷新 token/,
+    );
+    // Account B succeeds -> must NOT clear Account A's rejection
+    const bRes = await apiRequest('/summary/search/list/new', { method: 'POST', body: '{}', preferredUserId: 'acc_b' }, h.manager);
+    assert.deepEqual(bRes, { from: 'B' });
+
+    const healthAfterBSuccess = await callHealth(handler);
+    assert.equal(healthAfterBSuccess.json.authenticated, false);
+    assert.equal(healthAfterBSuccess.json.auth_reason, 'upstream_rejected');
+    assert.deepEqual(healthAfterBSuccess.json.upstream_auth_rejected, {
+      rejected_at: '2026-12-07T10:00:00.000Z',
+      user_id: 'acc_a',
+      reason: 'upstream_rejected',
+    });
+    assert.equal('cred_fp' in healthAfterBSuccess.json.upstream_auth_rejected, false);
+
+    // User re-logs into Account A with a new token -> /health recovers immediately without another upstream call
+    const tokenA3 = makeFakeJwt({ user_id: 'acc_a', nickname: '主账号', mobile: '13800001234', exp: nowSec + 40 * 86400 });
+    h.setDesktop({
+      appRunning: true,
+      candidates: [{ userId: 'acc_a', token: tokenA3, exp: nowSec + 40 * 86400, nickname: '主账号', phoneLast4: '1234' }],
+    });
+    const healthAfterRotation = await callHealth(handler);
+    assert.equal(healthAfterRotation.json.authenticated, true);
+    assert.equal(healthAfterRotation.json.auth_reason, null);
+    assert.equal(healthAfterRotation.json.upstream_auth_rejected, null);
+    assert.equal(healthAfterRotation.json.status, 'ready');
+  } finally {
+    globalThis.fetch = origFetch;
+    h.cleanup();
+  }
+});
+
+test('get_recording_status concurrent pair keeps original retry order while recording auth rejection on either leg', async () => {
+  const startMs = Date.parse('2026-12-07T10:00:00Z');
+  const origFetch = globalThis.fetch;
+
+  // Case A: counts returns ambiguous_retry, preview returns auth rejection ->
+  // preserves original error order (ambiguous_retry reported) AND records Account A's upstream_rejected
+  const hA = makeTestHarness(startMs);
+  try {
+    const nowSec = Math.floor(startMs / 1000);
+    const tokenA = makeFakeJwt({ user_id: 'acc_a', nickname: 'A', exp: nowSec + 20 * 86400 });
+    hA.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_a', token: tokenA, exp: nowSec + 20 * 86400 }] });
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/booked/count/list')) {
+        return new Response(JSON.stringify({ success: false, message: '无查看权限或额度已达上限' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ success: false, message: '用户状态发生变更，刷新 token' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    await assert.rejects(
+      getRecordingStatus({ meeting_scope: 'personal' }, apiRequest, hA.manager),
+      /无查看权限或额度已达上限/,
+    );
+    const stA = await authStatus({}, hA.manager);
+    assert.equal(stA.authenticated, false);
+    assert.equal(stA.auth_reason, 'upstream_rejected');
+    assert.deepEqual(stA.upstream_auth_rejected, {
+      rejected_at: '2026-12-07T10:00:00.000Z',
+      user_id: 'acc_a',
+      reason: 'upstream_rejected',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    hA.cleanup();
+  }
+
+  // Case B: two accounts (A primary, B fallback); on A, counts fails with quota (429) and pending preview fails with transport 401 ->
+  // still fails over to B and succeeds, while A's rejection record is preserved (B's success does not clear A)
+  const hB = makeTestHarness(startMs);
+  try {
+    const nowSec = Math.floor(startMs / 1000);
+    const tokenA = makeFakeJwt({ user_id: 'acc_a', nickname: 'A', exp: nowSec + 25 * 86400 });
+    const tokenB = makeFakeJwt({ user_id: 'acc_b', nickname: 'B', exp: nowSec + 20 * 86400 });
+    hB.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_b', token: tokenB, exp: nowSec + 20 * 86400 }] });
+    hB.manager.syncAccounts();
+    hB.setDesktop({ appRunning: true, candidates: [{ userId: 'acc_a', token: tokenA, exp: nowSec + 25 * 86400 }] });
+    hB.manager.syncAccounts();
+
+    let releasePreview401;
+    const previewSettled = new Promise((resolve) => { releasePreview401 = resolve; });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (init.headers.Authorization === `Bearer ${tokenA}`) {
+        if (u.includes('/booked/count/list')) {
+          return new Response(JSON.stringify({ message: 'Too Many Requests' }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        await previewSettled;
+        return new Response(JSON.stringify({ message: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const body = u.includes('/booked/count/list') ? { source_account: 'B', total: 2 } : { source_account: 'B', items: [] };
+      return new Response(JSON.stringify({ success: true, data: body }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const resB = await getRecordingStatus({ meeting_scope: 'personal' }, apiRequest, hB.manager);
+    assert.equal(resB.counts.source_account, 'B');
+    assert.equal(resB.preview.source_account, 'B');
+
+    releasePreview401();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const stB = await authStatus({}, hB.manager);
+    assert.equal(stB.authenticated, false);
+    assert.equal(stB.auth_reason, 'upstream_rejected');
+    assert.deepEqual(stB.upstream_auth_rejected, {
+      rejected_at: '2026-12-07T10:00:00.000Z',
+      user_id: 'acc_a',
+      reason: 'upstream_rejected',
+    });
+    assert.equal(stB.accounts.find((a) => a.user_id === 'acc_a').search_quota.status, 'exhausted');
+  } finally {
+    globalThis.fetch = origFetch;
+    hB.cleanup();
+  }
+});
+
+test('lane269 r5) success:true keeps business status codes; auth text on success is ignored', () => {
+  assert.equal(
+    classifyUpstreamError({ httpStatus: 200, transportStatus: 200, upstreamBody: { success: true, status_code: 429 } }),
+    'quota',
+  );
+  assert.equal(
+    classifyUpstreamError({ httpStatus: 200, transportStatus: 200, upstreamBody: { success: true, message: '用户状态发生变更，刷新 token' } }),
+    'none',
+  );
+  assert.equal(
+    classifyUpstreamError({ httpStatus: 401, transportStatus: 401, upstreamBody: { status_code: 429 } }),
+    'auth',
+  );
 });
