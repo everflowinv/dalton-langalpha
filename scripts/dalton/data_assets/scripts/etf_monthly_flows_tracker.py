@@ -90,6 +90,31 @@ DEFAULT_EVE_TRACKING_CHAT_ID = _get_config_value(
 )
 ETF_FEATURES_CONFIG_PATH = str(_resolve_workspace() / "config" / "etf_characteristics.json")
 _ETF_FEATURES_CACHE: dict[str, str] | None = None
+_LEGACY_RULE_TEMPLATES: frozenset[str] = frozenset({
+    "采用标普 500 盒式套利（Box Spread）锁定无风险利率，将利息转化为资本利得递延税负",
+    "阶梯式自动敲入敲出结构化策略，配置结构性期权/票据获取高票息并设下行保护",
+    "长端零息国债纯本金久期博弈，对长端基准利率极端敏感、降息周期高弹性",
+    "数字资产现货信托，由合规机构级冷钱包 1:1 物理锚定现货资产",
+    "跟踪 MSCI 精选子集指数，在大中盘核心资产基础上筛除高碳排与环境争议企业",
+    "买入股票现货并卖出对应指数虚值认购期权，获取丰厚月度期权费分红现金流",
+    "主动多空对冲策略，结合系统量化与主动头寸对冲以平滑市场单向波动",
+    "配置最高信评 AAA 级浮动利率抵押贷款凭证（CLO）优先档，高票息且信用风险极低",
+    "主动精选全球电力网络、交通与数字通信等派息型重资产基建龙头",
+    "基于巴黎协定温升目标加权核心股票，向清洁低碳与绿色转型核心龙头倾斜",
+    "主动配置久期 1 年以内的超短端投资级债券与票据，力争稳健收益跑赢货币基金",
+    "持有优质短端美国国债，提供优于现金的收益率与极高流动性、极低本金波动",
+    "长久期美国国债配置工具，衡量长端利率预期的核心资产",
+    "管理期货（CTA）趋势跟踪策略，复现宏观对冲基金跨资产动量交易",
+    "投资美国主流可转换债券，兼顾权益上涨弹性与债券票息托底防护",
+    "量化或主动筛选高盈利能力、强自由现金流且估值具备安全边际的价值蓝筹",
+    "主动或指数化精选小盘潜力企业，博弈经济复苏与利率宽松周期弹性",
+    "聚焦大盘与超大盘行业领军巨头，提供高流动性与高确定性的核心资产敞口",
+    "一篮子持有大宗商品期货合约，有效对冲通胀与供应链供给冲击",
+    "紧密跟踪富时台湾指数，重仓台积电及半导体先进制程核心供应链",
+    "覆盖新加坡核心蓝筹资产，高比例配置星展、大华、华侨等东南亚金融支柱",
+    "重仓存储芯片巨头与韩国核心制造业，承接半导体周期与公司治理改革红利",
+    "提供特定资产类别的主动或被动指数化风险收益敞口",
+})
 
 
 def load_credentials() -> tuple[str, str]:
@@ -198,6 +223,7 @@ def calculate_top_etfs(
     df = df[df["exchange"].isin(["NASDAQ", "NYSE", "AMEX", "CBOE", "BATS"])].copy()
 
     # 综合回报率（优先 NAV Total Return，缺失时回退价格表现）
+    df["ret_is_price"] = df["nav_return"].isna() & df["perf_return"].notna()
     df["ret"] = df["nav_return"].fillna(df["perf_return"]).fillna(0.0)
     df["r"] = df["ret"] / 100.0
 
@@ -221,7 +247,15 @@ def infer_strategy_tag(ticker: str, desc: str) -> str:
     desc_lower = (desc or "").lower()
     t = (ticker or "").upper()
 
-    if "treasury" in desc_lower or "bond" in desc_lower or "bill" in desc_lower:
+    if (
+        re.search(r"\b(?:2x|3x|leveraged|inverse|bear)\b", desc_lower)
+        or "daily bull" in desc_lower
+        or ("daily" in desc_lower and re.search(r"\bbull\b", desc_lower))
+    ):
+        return "杠杆/反向"
+    if "municipal" in desc_lower or re.search(r"\bmuni\b", desc_lower):
+        return "固收与债券配置"
+    if "treasury" in desc_lower or "bond" in desc_lower or re.search(r"\bbills?\b", desc_lower):
         if "short" in desc_lower or "0-3" in desc_lower or "ultra" in desc_lower:
             return "超短美债/现金管理"
         if "zero coupon" in desc_lower or "20+" in desc_lower or "long" in desc_lower:
@@ -231,6 +265,16 @@ def infer_strategy_tag(ticker: str, desc: str) -> str:
         return "加密资产/现货ETF"
     if "value" in desc_lower:
         return "大盘价值/主动量化"
+    if (
+        "quality" in desc_lower
+        or "factor" in desc_lower
+        or "momentum" in desc_lower
+        or "min vol" in desc_lower
+        or "minimum volatility" in desc_lower
+        or "low volatility" in desc_lower
+        or "low vol" in desc_lower
+    ):
+        return "因子策略"
     if "mega" in desc_lower or "large cap" in desc_lower:
         return "大盘/超大盘权益"
     if "small" in desc_lower:
@@ -241,11 +285,68 @@ def infer_strategy_tag(ticker: str, desc: str) -> str:
         return "全球基础设施"
     if "income" in desc_lower or "autocallable" in desc_lower or "barrier" in desc_lower:
         return "衍生品结构/高息增益"
-    if "taiwan" in desc_lower or "singapore" in desc_lower or "china" in desc_lower or "overseas" in desc_lower:
-        return "海外单一国别/区域市场"
     if "agriculture" in desc_lower or "commodity" in desc_lower or "gold" in desc_lower:
         return "大宗商品与农产品"
+    if (
+        any(
+            kw in desc_lower
+            for kw in (
+                "taiwan",
+                "singapore",
+                "china",
+                "overseas",
+                "germany",
+                "sweden",
+                "japan",
+                "india",
+                "brazil",
+                "emerging",
+                "international",
+                "developed",
+                "korea",
+                "europe",
+                "eurozone",
+                "canada",
+                "australia",
+                "mexico",
+                "france",
+                "italy",
+                "spain",
+                "switzerland",
+                "netherlands",
+                "hong kong",
+                "vietnam",
+                "indonesia",
+                "thailand",
+                "malaysia",
+                "poland",
+                "turkey",
+                "south africa",
+                "latin america",
+                "pacific",
+                "united kingdom",
+                "britain",
+                "nordic",
+                "israel",
+                "saudi",
+                "argentina",
+                "non-us",
+                "foreign",
+            )
+        )
+        or re.search(r"\b(?:uk|asia|eafe|ex-u\.?s\.?)\b", desc_lower)
+    ):
+        return "海外单一国别/区域市场"
     return "精选指数/主题权益"
+
+
+def _is_legacy_rule_template(feature: str) -> bool:
+    text = (feature or "").strip()
+    if not text:
+        return True
+    if text.startswith("精选配置 ") and text.endswith("，提供特定资产类别的流动性与风险收益敞口"):
+        return True
+    return text in _LEGACY_RULE_TEMPLATES
 
 
 def load_etf_characteristics() -> dict[str, str]:
@@ -255,8 +356,15 @@ def load_etf_characteristics() -> dict[str, str]:
     if os.path.exists(ETF_FEATURES_CONFIG_PATH):
         try:
             with open(ETF_FEATURES_CONFIG_PATH, "r", encoding="utf-8") as f:
-                _ETF_FEATURES_CACHE = json.load(f)
-                return _ETF_FEATURES_CACHE
+                raw = json.load(f)
+                if isinstance(raw, dict):
+                    _ETF_FEATURES_CACHE = {
+                        str(k).upper(): v.strip()
+                        for k, v in raw.items()
+                        if isinstance(v, str) and not _is_legacy_rule_template(v)
+                    }
+                    return _ETF_FEATURES_CACHE
+                _ETF_FEATURES_CACHE = {}
         except Exception:
             _ETF_FEATURES_CACHE = {}
     else:
@@ -264,131 +372,15 @@ def load_etf_characteristics() -> dict[str, str]:
     return _ETF_FEATURES_CACHE
 
 
-def save_etf_characteristic(ticker: str, feature: str):
-    global _ETF_FEATURES_CACHE
-    cache = load_etf_characteristics()
-    cache[ticker.upper()] = feature
-    try:
-        os.makedirs(os.path.dirname(ETF_FEATURES_CONFIG_PATH), exist_ok=True)
-        with open(ETF_FEATURES_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Warn: 保存 ETF 特征库失败: {e}", file=sys.stderr)
-
-
-def synthesize_feature_via_rule(ticker: str, desc: str, summary: str = "", category: str = "") -> str:
-    """基于标的名称、分类和业务摘要通过规则引擎推断一句话特点。"""
-    text = f"{ticker} {desc} {summary} {category}".lower()
-
-    if "box" in text and ("spread" in text or "collateral" in text):
-        return "采用标普 500 盒式套利（Box Spread）锁定无风险利率，将利息转化为资本利得递延税负"
-    if "autocallable" in text or "barrier" in text:
-        return "阶梯式自动敲入敲出结构化策略，配置结构性期权/票据获取高票息并设下行保护"
-    if "strips" in text or "zero coupon" in text:
-        return "长端零息国债纯本金久期博弈，对长端基准利率极端敏感、降息周期高弹性"
-    if "crypto" in text or "ethereum" in text or "bitcoin" in text:
-        return "数字资产现货信托，由合规机构级冷钱包 1:1 物理锚定现货资产"
-    if "subset" in text and "msci" in text:
-        return "跟踪 MSCI 精选子集指数，在大中盘核心资产基础上筛除高碳排与环境争议企业"
-    if "covered call" in text or "buywrite" in text or "premium income" in text:
-        return "买入股票现货并卖出对应指数虚值认购期权，获取丰厚月度期权费分红现金流"
-    if "long-short" in text or "long/short" in text or "flexible equity" in text:
-        return "主动多空对冲策略，结合系统量化与主动头寸对冲以平滑市场单向波动"
-    if "clo" in text:
-        return "配置最高信评 AAA 级浮动利率抵押贷款凭证（CLO）优先档，高票息且信用风险极低"
-    if "infrastructure" in text:
-        return "主动精选全球电力网络、交通与数字通信等派息型重资产基建龙头"
-    if "climate" in text or "carbon" in text or "clean energy" in text:
-        return "基于巴黎协定温升目标加权核心股票，向清洁低碳与绿色转型核心龙头倾斜"
-    if "ultra-short" in text or "ultra short" in text:
-        return "主动配置久期 1 年以内的超短端投资级债券与票据，力争稳健收益跑赢货币基金"
-    if "treasury" in text or "bill" in text:
-        if "0-3" in text or "1-3" in text or "short" in text:
-            return "持有优质短端美国国债，提供优于现金的收益率与极高流动性、极低本金波动"
-        if "20+" in text or "long" in text:
-            return "长久期美国国债配置工具，衡量长端利率预期的核心资产"
-    if "managed futures" in text or "cta" in text:
-        return "管理期货（CTA）趋势跟踪策略，复现宏观对冲基金跨资产动量交易"
-    if "convertible" in text:
-        return "投资美国主流可转换债券，兼顾权益上涨弹性与债券票息托底防护"
-    if "value" in text:
-        return "量化或主动筛选高盈利能力、强自由现金流且估值具备安全边际的价值蓝筹"
-    if "small" in text:
-        return "主动或指数化精选小盘潜力企业，博弈经济复苏与利率宽松周期弹性"
-    if "mega" in text or "large" in text:
-        return "聚焦大盘与超大盘行业领军巨头，提供高流动性与高确定性的核心资产敞口"
-    if "agriculture" in text or "commodity" in text:
-        return "一篮子持有大宗商品期货合约，有效对冲通胀与供应链供给冲击"
-    if "taiwan" in text:
-        return "紧密跟踪富时台湾指数，重仓台积电及半导体先进制程核心供应链"
-    if "singapore" in text:
-        return "覆盖新加坡核心蓝筹资产，高比例配置星展、大华、华侨等东南亚金融支柱"
-    if "korea" in text:
-        return "重仓存储芯片巨头与韩国核心制造业，承接半导体周期与公司治理改革红利"
-
-    if desc:
-        return f"精选配置 {desc}，提供特定资产类别的流动性与风险收益敞口"
-    return "提供特定资产类别的主动或被动指数化风险收益敞口"
-
-
-def query_llm_for_feature(ticker: str, desc: str, summary: str = "", category: str = "") -> str | None:
-    """尝试通过本地模型网关获取精准的一句话特点总结。"""
-    try:
-        data = {
-            "model": "gemini-4-argon",
-            "reasoning_effort": "low",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "你是一位资深 ETF 分析师。请用一句话（35字以内）用中文准确阐明该 ETF 的底层核心资产、策略机制或独特特点，重点说明让人困惑的名称（如 Subset Index, Autocallable, Collateral, Box Spread 等实质），语言精炼专业，直击投资实质。不要包含代码或多余前缀。"
-                },
-                {
-                    "role": "user",
-                    "content": f"标的代码: {ticker}, 官方名称: {desc}, 类别: {category}, 业务简介: {summary[:400]}"
-                }
-            ],
-            "max_tokens": 80,
-            "temperature": 0.2
-        }
-        req = urllib.request.Request(
-            "http://127.0.0.1:4569/v1/chat/completions",
-            data=json.dumps(data).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer openclaw"}
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            ans = res["choices"][0]["message"]["content"].strip()
-            ans = re.sub(r"^(特点[：:]|简介[：:]|核心[：:])", "", ans).strip(" \"'“”‘’")
-            if ans and len(ans) >= 8:
-                return ans
-    except Exception:
-        pass
-    return None
-
-
-def get_etf_feature(ticker: str, desc: str, category: str = "") -> str:
-    """获取单个 ETF 的简短一句话特点介绍（带持久化缓存与自动兜底推断）。"""
+def get_etf_feature(ticker: str, desc: str = "", category: str = "") -> str | None:
+    """获取单个 ETF 的可信缓存特点；无有效缓存或命中已知错误模板时返回 None。"""
+    del desc, category
     cache = load_etf_characteristics()
     t = ticker.upper()
-    if t in cache and cache[t]:
-        return cache[t]
-
-    summary = ""
-    try:
-        import yfinance as yf
-        info = yf.Ticker(t).info or {}
-        summary = info.get("longBusinessSummary") or info.get("description") or ""
-    except Exception:
-        pass
-
-    llm_feature = query_llm_for_feature(t, desc, summary=summary, category=category)
-    if llm_feature:
-        save_etf_characteristic(t, llm_feature)
-        return llm_feature
-
-    rule_feature = synthesize_feature_via_rule(t, desc, summary=summary, category=category)
-    save_etf_characteristic(t, rule_feature)
-    return rule_feature
+    cached = cache.get(t)
+    if isinstance(cached, str) and cached.strip() and not _is_legacy_rule_template(cached):
+        return cached.strip()
+    return None
 
 
 def format_amount(val_usd: float) -> str:
@@ -398,10 +390,18 @@ def format_amount(val_usd: float) -> str:
     return f"${val_usd / 1_000_000:.1f}M"
 
 
+def _is_price_return(row: Any) -> bool:
+    if "ret_is_price" in row and pd.notna(row["ret_is_price"]):
+        return bool(row["ret_is_price"])
+    return bool(pd.isna(row.get("nav_return")) and pd.notna(row.get("perf_return")))
+
+
 def build_card(top_df: pd.DataFrame, window: str = "1M", min_aum_b: float = 1.0) -> dict[str, Any]:
     """构造飞书交互式卡片 (Card Schema 2.0)。"""
     now = datetime.datetime.now()
     today_str = now.strftime("%Y-%m-%d")
+    window_cn = {"1M": "1 个月", "1Y": "1 年"}.get(window, window)
+    ret_label = {"1M": "1月回报", "1Y": "1年回报"}.get(window, f"{window}回报")
     as_of_label = f"截至 {today_str} · 过去 {window}"
 
     # 梳理宏观/流向要点
@@ -447,17 +447,19 @@ def build_card(top_df: pd.DataFrame, window: str = "1M", min_aum_b: float = 1.0)
         aum_end = format_amount(r["aum"])
         ret = r["ret"]
         ret_sign = "+" if ret > 0 else ""
+        ret_tag = "（价格）" if _is_price_return(r) else ""
         strategy = infer_strategy_tag(ticker, desc)
         feature = get_etf_feature(ticker, desc, r.get("category", ""))
 
-        # 标题行：代码 + 名称 + 流入比例徽章 + 一句话特点
-        item_text = (
-            f"**{rank}. {ticker}** <font color='grey'>· {desc}</font>  **+{flow_pct:.1f}%**\n"
-            f"<font color='grey'>· 净流入: {flow} ｜ 期初: {aum0} ｜ 期末: {aum_end} ｜ 1月回报: {ret_sign}{ret:.1f}%</font>\n"
-            f"· 特点: {feature}\n"
-            f"<font color='grey'>· 分类: {strategy} · 交易所: {r['exchange']}</font>"
-        )
-        elements.append({"tag": "markdown", "content": item_text})
+        # 标题行：代码 + 名称 + 流入比例徽章 + 一句话特点（无有效特点时省略该行）
+        lines = [
+            f"**{rank}. {ticker}** <font color='grey'>· {desc}</font>  **+{flow_pct:.1f}%**",
+            f"<font color='grey'>· 净流入: {flow} ｜ 期初: {aum0} ｜ 期末: {aum_end} ｜ {ret_label}{ret_tag}: {ret_sign}{ret:.1f}%</font>",
+        ]
+        if feature:
+            lines.append(f"· 特点: {feature}")
+        lines.append(f"<font color='grey'>· 分类: {strategy} · 交易所: {r['exchange']}</font>")
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
 
     # 第 11 - 20 名作为折叠面板展示，保持版面清爽
     if len(top_df) > 10:
@@ -471,15 +473,17 @@ def build_card(top_df: pd.DataFrame, window: str = "1M", min_aum_b: float = 1.0)
             flow = format_amount(r["fund_flow"])
             aum0 = format_amount(r["aum_0"])
             ret_sign = "+" if r["ret"] > 0 else ""
+            ret_tag = "（价格）" if _is_price_return(r) else ""
             strategy = infer_strategy_tag(ticker, desc)
             feature = get_etf_feature(ticker, desc, r.get("category", ""))
 
-            line = (
-                f"**{rank}. {ticker}** <font color='grey'>· {desc}</font> · **+{flow_pct:.1f}%**\n"
-                f"<font color='grey'>· 净流入 {flow} / 期初 {aum0} ｜ 1月回报 {ret_sign}{r['ret']:.1f}% ｜ {strategy}</font>\n"
-                f"· 特点: {feature}"
-            )
-            routine_lines.append({"tag": "markdown", "content": line})
+            lines = [
+                f"**{rank}. {ticker}** <font color='grey'>· {desc}</font> · **+{flow_pct:.1f}%**",
+                f"<font color='grey'>· 净流入 {flow} / 期初 {aum0} ｜ {ret_label}{ret_tag} {ret_sign}{r['ret']:.1f}% ｜ {strategy}</font>",
+            ]
+            if feature:
+                lines.append(f"· 特点: {feature}")
+            routine_lines.append({"tag": "markdown", "content": "\n".join(lines)})
 
         elements.append({
             "tag": "collapsible_panel",
@@ -510,7 +514,7 @@ def build_card(top_df: pd.DataFrame, window: str = "1M", min_aum_b: float = 1.0)
     elements.append({
         "tag": "markdown",
         "text_size": "notation",
-        "content": "数据源：SEC Form N-CEN / 交易所每日申赎结算 · TradingView · Modified Dietz 现金流模型"
+        "content": f"数据源：TradingView ETF 资金流（{window_cn}）与规模 · NAV 总回报（缺失时用价格涨跌，标「（价格）」） · Modified Dietz 推算期初规模"
     })
 
     return {
@@ -551,6 +555,7 @@ def send_card(chat_id: str, card: dict[str, Any]) -> dict[str, Any]:
 
 def self_test() -> int:
     """运行单元测试验证。"""
+    global _ETF_FEATURES_CACHE
     sample_records = [
         {
             "ticker": "TEST1", "description": "Test Treasury Bond ETF",
@@ -565,14 +570,19 @@ def self_test() -> int:
             "category": "71", "asset_class": "crypto", "exchange": "NYSE"
         }
     ]
-    df = calculate_top_etfs(sample_records, min_beginning_aum=500_000_000, top_n=10)
-    assert len(df) == 2, f"Expected 2, got {len(df)}"
-    card = build_card(df, window="1M", min_aum_b=0.5)
-    assert card["schema"] == "2.0"
-    assert card["header"]["template"] == "indigo"
-    assert len(card["body"]["elements"]) >= 4
-    card_str = json.dumps(card, ensure_ascii=False)
-    assert "特点:" in card_str, "Card must include '特点:' description for ETFs"
+    prev_cache = _ETF_FEATURES_CACHE
+    try:
+        _ETF_FEATURES_CACHE = {"TEST2": "测试用可信缓存特点描述"}
+        df = calculate_top_etfs(sample_records, min_beginning_aum=500_000_000, top_n=10)
+        assert len(df) == 2, f"Expected 2, got {len(df)}"
+        card = build_card(df, window="1M", min_aum_b=0.5)
+        assert card["schema"] == "2.0"
+        assert card["header"]["template"] == "indigo"
+        assert len(card["body"]["elements"]) >= 4
+        card_str = json.dumps(card, ensure_ascii=False)
+        assert "测试用可信缓存特点描述" in card_str
+    finally:
+        _ETF_FEATURES_CACHE = prev_cache
     print("self-test PASSED")
     return 0
 

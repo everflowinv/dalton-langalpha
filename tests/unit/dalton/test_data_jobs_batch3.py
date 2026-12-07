@@ -336,10 +336,12 @@ def test_batch3_manifest_matches_openclaw_schedule() -> None:
         assert "--send" not in entry.command_argv
         assert list(entry.freeze_paths) == expected["freeze_paths"]
         assert entry.secret_names == []
+        assert entry.env == {}
         assert entry.batch_no == 1
         assert entry.enabled is False
         assert entry.notify_enabled is False
-        assert entry.title == expected["job_key"]
+        assert entry.title and entry.title != expected["job_key"]
+        assert len(entry.title) <= 30
 
 
 def test_ai_chain_and_vol_and_etf_messages_match_openclaw_helpers() -> None:
