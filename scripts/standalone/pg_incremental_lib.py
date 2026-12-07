@@ -2708,7 +2708,8 @@ def run_backup(
                 rel_backup_path=stage_rel,
                 run_fn=run_fn,
             )
-            verified_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            # An injected ``now`` (tests, replays) also stamps the record, so week-based decisions stay consistent.
+            verified_at = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat(timespec="seconds")
 
             final_dir = safe_child_path(base_dir, backup_id)
             os.replace(stage_dir, final_dir)
@@ -2717,7 +2718,7 @@ def run_backup(
             manifest_file = final_dir / "backup_manifest"
             manifest_sha256 = compute_file_sha256(manifest_file)
             size_bytes = dir_size_bytes(final_dir)
-            completed_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            completed_at = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat(timespec="seconds")
             record = BackupRecord(
                 backup_id=backup_id,
                 kind=chosen_kind,
