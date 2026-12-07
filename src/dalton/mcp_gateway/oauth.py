@@ -1513,9 +1513,23 @@ async def _db_rotate_refresh_token(
                     resource = str(row["resource"])
                     user_id = str(row["user_id"])
 
-                    # Run member check (on the SAME transaction conn) + access token minting
-                    # BEFORE mutating/consuming the old refresh token.
+                    # Run removal ledger + member check (on the SAME transaction conn)
+                    # + access token minting BEFORE mutating/consuming the old refresh token.
                     try:
+                        from src.dalton.services.member_removal_state import (
+                            is_user_access_revoked,
+                        )
+
+                        try:
+                            ledger_revoked = await is_user_access_revoked(
+                                user_id, conn=conn, bypass_cache=True
+                            )
+                        except Exception as exc:
+                            raise GrantCheckUnavailableError(
+                                "Member removal status lookup failed"
+                            ) from exc
+                        if ledger_revoked:
+                            raise PermissionError("member_removed")
                         access_token = await pre_commit_check(
                             user_id, grant_id, rt_scopes, resource, conn
                         )
@@ -1681,6 +1695,18 @@ async def _check_member_active(
     """Check whether ``user_id`` is an active team member (allowing single-user OSS mode)."""
     if is_dalton_single_user_oss_mode():
         return True, None
+    try:
+        from src.dalton.services.member_removal_state import is_user_access_revoked
+
+        revoked = (
+            await is_user_access_revoked(user_id, conn=conn, bypass_cache=True)
+            if conn is not None
+            else await is_user_access_revoked(user_id, bypass_cache=True)
+        )
+    except Exception as exc:
+        raise GrantCheckUnavailableError("Member removal status lookup failed") from exc
+    if revoked:
+        return False, "member_removed"
     status = (
         await check_team_member_status_live(user_id, conn=conn)
         if conn is not None

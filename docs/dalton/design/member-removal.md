@@ -172,11 +172,12 @@ stateDiagram-v2
    - 当场复验 `actor_user_id` 仍持有 `tier = 'admin'` 且未命中 `dalton_member_removals` 阻断态（否则回滚返 `403`）；验证 `target_user_id != actor_user_id`（`409`）、删除后剩余活跃管理员 `>= 1`（`409`）；`SELECT holder_user_id FROM dalton_credential_holder WHERE singleton_id = 1 FOR SHARE` 验证非当前凭据持有人（`409`）。
 4. **渠道解绑（复用现有微信 helper 实际锁层顺序）**：
    - 先锁 `Level 1`（`lock_user_settings_in_tx(cur, [target_user_id])`）清空 `dalton_channel_user_settings.apps`，**随即调用**现有的 `revoke_weixin_account_on_member_removed_in_tx`，微信解绑完成后再清理飞书/Discord 个人 `dalton_channel_identities`、`dalton_channel_session_generations`（`Level 6`）及私聊 `dalton_channel_thread_watches`、`dalton_channel_action_tokens`（`Level 7`），保持渠道锁层只升不降；所调用的 helper 为 `revoke_weixin_account_on_member_removed_in_tx`（`src/dalton/database/weixin_multi_account.py:1670-1753`，其内部按既有实现依次获取 `Level 1` 可重入锁 → `Level 3a` `dalton_channel_weixin_accounts` → `Level 4` `_supersede_pending_login_sessions_in_tx` → `Level 3b` `lock_weixin_bot_and_users_in_tx` → `Level 6/7` 推进微信代际并关 watch → 末尾 `Level 8` `dalton_channel_weixin_config FOR UPDATE`）。
-5. **自动任务与执行行锁序（严格对齐 `begin_execution_if_not_deleted`）**：
-   - 与受管任务启动交接分支 `src/server/database/automation_executions.py:609-639` 及 `src/dalton/database/coverage_units.py:28` 保持同一加锁方向——**先锁 `automation_executions`，再锁 `automations`**：
-     ① `SELECT e.automation_execution_id FROM automation_executions e JOIN automations a ON a.automation_id = e.automation_id WHERE a.user_id = %s AND a.scope <> 'company' AND a.deleted_at IS NULL AND e.status IN ('pending', 'waiting') ORDER BY e.automation_execution_id FOR UPDATE OF e`（只锁执行行，自动任务行留到步骤 ② 拿到咨询锁之后再锁，与自动任务编辑路径「先咨询锁、后任务行」一致）；
-     ② 调用 `await auto_db.lock_user_automations(target_user_id, conn=conn)`（`src/server/database/automation.py:703`），随后 `SELECT ... FROM automations WHERE user_id = %s AND scope <> 'company' AND deleted_at IS NULL ORDER BY automation_id FOR UPDATE`；
-     ③ 保存 `automation_snapshot`，将步骤 ① 锁定的执行行置为 `status = 'skipped'`，将个人 `automations`（含当时正处于 `executing` 的行）统一置为 `status = 'paused', next_run_at = NULL`，结算未决 `dalton_budget_reservations`，停用 `wakeups` 与 `market_watch_targets`。
+5. **自动任务与执行行锁序（同时相容软删除、`begin_execution_if_not_deleted`、LiveFS 与调度认领）**：
+   - 先取得两条用户级咨询锁，再按与 `begin_execution_if_not_deleted` 同向的行锁顺序加锁，并在暂停后复扫新认领的执行：
+     ① 调用 `await auto_db.lock_user_automations(target_user_id, conn=conn)`（`src/server/database/automation.py:703`，与 LiveFS/计划写路径 `catalog_shared → lock_user_automations → lock_user_profile` 同序），紧接着调用 `await lock_user_profile(cur, target_user_id)`（`src/server/database/user_lock.py:25`，与 REST `DELETE /automations/{id}` 软删除路径 `src/dalton/services/automation_recycle.py:682` 的 `lock_user_preferences → automations FOR UPDATE → automation_executions FOR UPDATE` 在触碰任何行锁前即完全串行，消除与软删除的 AB-BA 死锁；且模型目录退役持 `catalog_exclusive` 与步骤 1 `catalog_shared` 互斥）；
+     ② `SELECT e.automation_execution_id FROM automation_executions e JOIN automations a ON a.automation_id = e.automation_id WHERE a.user_id = %s AND a.scope <> 'company' AND a.deleted_at IS NULL AND e.status IN ('pending', 'waiting') ORDER BY e.automation_execution_id FOR UPDATE OF e`（与 `src/server/database/automation_executions.py:609-639` 保持「先执行行、后任务行」同向）；
+     ③ `SELECT ... FROM automations WHERE user_id = %s AND scope <> 'company' AND deleted_at IS NULL ORDER BY automation_id FOR UPDATE`；
+     ④ 保存 `automation_snapshot`，将步骤 ② 锁定的执行行置为 `status = 'skipped'`，将个人 `automations`（含当时正处于 `executing` 的行）统一置为 `status = 'paused', next_run_at = NULL`；随后对已锁定的个人 `automation_id` 执行二次 `SELECT ... FROM automation_executions WHERE automation_id = ANY(%s) AND status IN ('pending', 'waiting') ORDER BY automation_execution_id FOR UPDATE SKIP LOCKED` 并一并置 `status = 'skipped'`（捕获步骤 ② 与 ③ 之间由调度 `claim_due_automations` 新写入且可能被心跳临时锁住的 `pending` 执行）；结算未决 `dalton_budget_reservations`，关闭未完结 `dalton_watchlist_reconcile_jobs`，停用 `wakeups` 与 `market_watch_targets`。
 6. **名册、令牌、个人密钥清理与账本落库**：
    - 删角色与名册四表、撤销未核销 `dalton_invites`；吊销 `dalton_local_sessions` 并 `DELETE FROM dalton_local_refresh_tokens`；置 `dalton_mcp_*` `revoked_at`；删自有电脑 `computer_cli_tokens` / `livefs_tokens`，按 `member=target_user_id` 写入自有及共享电脑 `computer_data_tokens` 撤销墓碑；删个人连接与自带密钥；写入 `dalton_member_removals`（`sealed` / `trashed` / `transferring`）与 `dalton_user_role_audit(action='remove_member')`。
 7. **提交后即时动作**：驱逐本进程缓存、广播 Redis `dalton:user_roles:changed`、触发 `stop_removed_member_work(target_user_id)` 并唤醒 `MemberRemovalWorker`。
@@ -340,6 +341,8 @@ RETURNING *;
 ---
 
 ## 10. 已知边界
+
+- **阶段一二次扫描跳过被临时锁住的执行**：二次扫描用 `SKIP LOCKED`，恰被执行器心跳锁住的那条 `pending` 执行可能仍会开始一次；第 2b 步后台停稳步骤会停止该成员在途的运行（等待锁会与受管任务交接分支死锁，故不采用）。
 
 按生产实际（团队十余人、删除操作低频且仅管理员可执行），以下低频竞态与基础设施固有行为直接沿用既有机制，省去额外定制规则：
 

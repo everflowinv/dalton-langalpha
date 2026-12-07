@@ -316,7 +316,35 @@ async def import_env_roster_to_db(
         roles_removed = 0
 
         if not roles_sealed:
-            # 1. Read existing invited members from dalton_members (read-only)
+            # 1. Serialize with Phase 1 member removal using the same lock order:
+            #    per-account advisory locks (sorted) -> dalton_user_roles FOR UPDATE (C-collation)
+            #    BEFORE snapshotting dalton_members and dalton_member_removals so an in-flight
+            #    removal either commits before we read or waits until our transaction ends.
+            from src.dalton.auth.sessions import account_advisory_lock_key
+
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                for uid in sorted(existing_user_ids):
+                    await cur.execute(
+                        "SELECT pg_advisory_xact_lock(%s)",
+                        (account_advisory_lock_key(uid),),
+                    )
+                await cur.execute(
+                    'SELECT user_id, tier, granted_by FROM dalton_user_roles ORDER BY user_id COLLATE "C" ASC FOR UPDATE'
+                )
+                role_rows = await cur.fetchall() or []
+
+            existing_roles: dict[str, dict[str, Any]] = {}
+            for rrow in role_rows:
+                if not isinstance(rrow, Mapping):
+                    continue
+                ruid = str(rrow.get("user_id") or "").strip()
+                if ruid:
+                    existing_roles[ruid] = {
+                        "tier": str(rrow.get("tier") or "").strip().lower(),
+                        "granted_by": rrow.get("granted_by"),
+                    }
+
+            # 2. Read existing invited members from dalton_members AFTER acquiring role locks
             async with db_conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -332,27 +360,18 @@ async def import_env_roster_to_db(
                 if isinstance(r, Mapping) and str(r.get("email") or "").strip()
             }
 
-            # 3. Snapshot current dalton_user_roles so we preserve manual/local roles & audit deltas
-            async with db_conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    "SELECT user_id, tier, granted_by FROM dalton_user_roles"
-                )
-                role_rows = await cur.fetchall() or []
-            existing_roles: dict[str, dict[str, Any]] = {}
-            for rrow in role_rows:
-                if not isinstance(rrow, Mapping):
-                    continue
-                ruid = str(rrow.get("user_id") or "").strip()
-                if ruid:
-                    existing_roles[ruid] = {
-                        "tier": str(rrow.get("tier") or "").strip().lower(),
-                        "granted_by": rrow.get("granted_by"),
-                    }
+            # 3. Classify remaining users against dalton_members (no env rosters),
+            #    excluding any user_id or email currently in an active removal phase.
+            from src.dalton.database import member_removals as member_removals_db
 
-            # 4. Classify remaining users against dalton_members (no env rosters)
+            removed_uids, removed_emails = (
+                await member_removals_db.list_active_removal_identities(conn=db_conn)
+            )
             desired: dict[str, str] = {}
             for uid in sorted(existing_user_ids):
                 norm_email = user_emails_by_id.get(uid, "")
+                if uid in removed_uids or (norm_email and norm_email in removed_emails):
+                    continue
                 if norm_email and norm_email in member_emails:
                     desired[uid] = "external"
 

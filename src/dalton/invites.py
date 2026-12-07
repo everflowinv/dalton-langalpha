@@ -890,6 +890,37 @@ async def ensure_supabase_invite_user(
     raise HTTPException(status_code=502, detail="创建账户失败，请稍后重试")
 
 
+async def _require_invite_creator_not_removed(
+    invite: dict[str, Any],
+    *,
+    conn: Any = None,
+) -> None:
+    """Reject invite redemption if the invite's creator is in an active blocking removal phase."""
+    creator_uid = str(invite.get("created_by_user_id") or "").strip()
+    if not creator_uid:
+        return
+    from src.dalton.services.member_removal_state import is_user_access_revoked
+
+    try:
+        revoked = (
+            await is_user_access_revoked(creator_uid, conn=conn, bypass_cache=True)
+            if conn is not None
+            else await is_user_access_revoked(creator_uid, bypass_cache=True)
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to verify invite creator removal status creator=%s (fail-closed 503): %s",
+            creator_uid,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="服务暂时不可用，请稍后重试",
+        ) from exc
+    if revoked:
+        raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+
+
 async def _redeem_invite_token_local(
     *,
     token: str,
@@ -931,6 +962,7 @@ async def _redeem_invite_token_local(
     pre_status, _ = compute_invite_status(precheck)
     if pre_status != "pending":
         raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+    await _require_invite_creator_not_removed(precheck)
 
     password_hash = await hash_password_async(password)
     default_tz = os.getenv("DALTON_TIMEZONE", "UTC").strip() or "UTC"
@@ -957,6 +989,7 @@ async def _redeem_invite_token_local(
                     status, _ = compute_invite_status(invite, now=db_now)
                     if status != "pending":
                         raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+                    await _require_invite_creator_not_removed(invite, conn=conn)
 
                     await cur.execute(
                         "SELECT 1 FROM dalton_local_credentials WHERE email = %s OR username = %s LIMIT 1",
@@ -1115,6 +1148,7 @@ async def redeem_invite_token(
             status, _ = compute_invite_status(invite)
             if status != "pending":
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+            await _require_invite_creator_not_removed(invite, conn=conn)
 
             prior_redeeming_username = (
                 str(invite.get("redeeming_username") or "").strip().lower() or None
@@ -1194,6 +1228,7 @@ async def redeem_invite_token(
             status, _ = compute_invite_status(locked_invite)
             if status != "pending":
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
+            await _require_invite_creator_not_removed(locked_invite, conn=conn)
 
             locked_redeeming = (
                 str(locked_invite.get("redeeming_username") or "").strip().lower() or None

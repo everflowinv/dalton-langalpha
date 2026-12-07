@@ -86,6 +86,7 @@ _AUTOMATION_NON_SETTING_FIELDS: frozenset[str] = frozenset(
 _USER_UPDATE_INTERNAL_PARAMS: frozenset[str] = frozenset(
     {
         "user_id",  # target primary key
+        "conn",  # caller transaction connection (member removal sync serialization)
         "last_login_at",  # server auth timestamp
         "auth_provider",  # auth provider backfill from identity token
     }

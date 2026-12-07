@@ -1525,6 +1525,14 @@ async def _finalize_connection(
                 raise MissingRefreshTokenOnAccountSwitchError(
                     "missing_refresh_token_on_account_switch"
                 )
+            from src.dalton.services.member_removal_state import is_user_access_revoked
+
+            if await is_user_access_revoked(user_id, bypass_cache=True):
+                raise PersonalIntegrationError(
+                    "Member access has been revoked; authorization discarded.",
+                    code="member_access_revoked",
+                    status_code=403,
+                )
             try:
                 switch_res = await replace_connection_for_account_switch(
                     user_id,
@@ -1621,6 +1629,17 @@ async def _finalize_connection(
                 await tx_conn.execute("SELECT pg_advisory_xact_lock(%s)", (coord_key,))
                 lock_stack.enter_context(
                     track_advisory_lock("google_project_coord", coord_key)
+                )
+
+            # Final transactional check against dalton_member_removals under lifecycle lock
+            # so an in-flight OAuth callback cannot write back after Phase 1 commits.
+            from src.dalton.services.member_removal_state import is_user_access_revoked
+
+            if await is_user_access_revoked(user_id, conn=tx_conn):
+                raise PersonalIntegrationError(
+                    "Member access has been revoked; authorization discarded.",
+                    code="member_access_revoked",
+                    status_code=403,
                 )
 
             # Atomically consume & verify pending connect intent (core direct callback) OR

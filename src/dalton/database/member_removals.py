@@ -81,6 +81,72 @@ async def has_active_member_removal(
     return await get_active_removal_phase(user_id, conn=conn) is not None
 
 
+async def get_active_removal_phase_by_email(
+    email: str,
+    *,
+    conn: Any = None,
+) -> str | None:
+    """Return the active blocking phase for normalized ``email``, or ``None``."""
+    norm_email = str(email or "").strip().lower()
+    if not norm_email:
+        return None
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT phase
+                FROM dalton_member_removals
+                WHERE email_snapshot = LOWER(BTRIM(%s))
+                  AND phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                LIMIT 1
+                """,
+                (norm_email,),
+            )
+            row = await cur.fetchone()
+            if not row or not row.get("phase"):
+                return None
+            phase = str(row["phase"]).strip().lower()
+            return phase if phase in ACTIVE_BLOCKING_PHASE_SET else None
+
+
+async def has_active_member_removal_by_email(
+    email: str,
+    *,
+    conn: Any = None,
+) -> bool:
+    """Return True iff normalized ``email`` has an active blocking removal row."""
+    return await get_active_removal_phase_by_email(email, conn=conn) is not None
+
+
+async def list_active_removal_identities(
+    *,
+    conn: Any = None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(user_ids, email_snapshots)`` for all active blocking removal rows."""
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT target_user_id, email_snapshot
+                FROM dalton_member_removals
+                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                """
+            )
+            rows = await cur.fetchall() or []
+    user_ids: set[str] = set()
+    emails: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        uid = str(row.get("target_user_id") or "").strip()
+        if uid:
+            user_ids.add(uid)
+        email = str(row.get("email_snapshot") or "").strip().lower()
+        if email:
+            emails.add(email)
+    return user_ids, emails
+
+
 async def get_active_member_removal(
     user_id: str,
     *,

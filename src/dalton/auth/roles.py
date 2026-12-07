@@ -38,6 +38,7 @@ LAST_ADMIN_PROTECTED_DETAIL = (
 CREDENTIAL_HOLDER_PROTECTED_DETAIL = (
     "Cannot demote or remove the current team credential holder; transfer credential holder first"
 )
+SELF_REMOVAL_PROTECTED_DETAIL = "Cannot remove your own administrator account"
 
 
 class LastAdminProtectedError(HTTPException):
@@ -51,6 +52,13 @@ class CredentialHolderProtectedError(HTTPException):
     """Raised (HTTP 409) when attempting to demote or remove the active credential holder."""
 
     def __init__(self, detail: str = CREDENTIAL_HOLDER_PROTECTED_DETAIL) -> None:
+        super().__init__(status_code=409, detail=detail)
+
+
+class SelfRemovalProtectedError(HTTPException):
+    """Raised (HTTP 409) when an administrator attempts to remove their own account."""
+
+    def __init__(self, detail: str = SELF_REMOVAL_PROTECTED_DETAIL) -> None:
         super().__init__(status_code=409, detail=detail)
 
 
@@ -648,6 +656,18 @@ async def seed_user_role_on_first_login(
     norm_email = str(email or "").strip().lower()
 
     async def _run(db_conn: Any) -> RoleTier | None:
+        from src.dalton.database import member_removals as member_removals_db
+
+        if await member_removals_db.get_active_removal_phase(uid, conn=db_conn) is not None:
+            return None
+        if norm_email and (
+            await member_removals_db.get_active_removal_phase_by_email(
+                norm_email, conn=db_conn
+            )
+            is not None
+        ):
+            return None
+
         existing_tier = await get_user_role(uid, conn=db_conn)
         if existing_tier is not None:
             return existing_tier
