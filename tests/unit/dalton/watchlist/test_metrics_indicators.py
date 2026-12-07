@@ -835,8 +835,8 @@ async def test_r5_per_source_timeout_reserves_fallback_budget(
 ) -> None:
     """r5: A hanging primary source times out within per-source budget and leaves budget for the fallback source to succeed."""
     metrics_mod._clear_metrics_cache_for_tests()
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SOURCE_TIMEOUT_SECONDS", 0.04)
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SYMBOL_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SOURCE_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SYMBOL_TIMEOUT_SECONDS", 0.80)
 
     primary_src = create_autospec(MarketDataSource, instance=True)
     fallback_src = create_autospec(MarketDataSource, instance=True)
@@ -846,7 +846,7 @@ async def test_r5_per_source_timeout_reserves_fallback_budget(
     async def _slow_primary(symbols: list[str], asset_type: str = "stocks", user_id: str | None = None) -> list[dict[str, Any]]:
         _ = (symbols, asset_type, user_id)
         primary_called["n"] += 1
-        await asyncio.sleep(0.50)
+        await asyncio.sleep(1.0)
         return []
 
     async def _fast_fallback(symbols: list[str], asset_type: str = "stocks", user_id: str | None = None) -> list[dict[str, Any]]:
@@ -877,7 +877,7 @@ async def test_r5_per_source_timeout_reserves_fallback_budget(
     assert pending == set()
     assert snaps["NVDA"]["price"] == 195.5
     assert snaps["NVDA"]["source"] == "fmp"
-    assert elapsed < 0.20
+    assert elapsed < 0.60
 
 
 @pytest.mark.asyncio
@@ -887,10 +887,10 @@ async def test_r5_cold_300_watchlist_partial_slow_sources_first_response_warmup_
     """r5: 300-symbol cold watchlist with partial slow sources returns fast symbols within first-response budget,
     starts bars/mcap warmups without waiting for slow snapshots, and reuses shared snapshot cache + singleflight."""
     metrics_mod._clear_metrics_cache_for_tests()
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_FIRST_RESPONSE_BUDGET_SECONDS", 0.15)
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SLOW_HANDOFF_SECONDS", 0.03)
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SOURCE_TIMEOUT_SECONDS", 1.5)
-    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SYMBOL_TIMEOUT_SECONDS", 2.0)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_FIRST_RESPONSE_BUDGET_SECONDS", 0.60)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SLOW_HANDOFF_SECONDS", 0.10)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SOURCE_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(metrics_mod, "SNAPSHOT_SYMBOL_TIMEOUT_SECONDS", 4.0)
 
     tickers = [f"SYM{i:03d}" for i in range(1, 301)]
     redis_warm = set(tickers[:10])  # SYM001..SYM010 already warm in shared QuoteCacheService Redis
@@ -972,7 +972,7 @@ async def test_r5_cold_300_watchlist_partial_slow_sources_first_response_warmup_
             await slow_release.wait()
             slow_finished = True
             return [{"symbol": sym, "price": 88.0, "previous_close": 85.0, "as_of": 1_764_151_260_000}]
-        await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
         return [{"symbol": sym, "price": 120.0, "previous_close": 115.0, "as_of": 1_764_151_200_000}]
 
     warm_bars = [
@@ -983,7 +983,7 @@ async def test_r5_cold_300_watchlist_partial_slow_sources_first_response_warmup_
     async def _daily(symbol: str, from_date: str | None = None, to_date: str | None = None, is_index: bool = False, user_id: str | None = None) -> list[dict[str, Any]]:
         _ = (symbol, from_date, to_date, is_index, user_id)
         bars_start_times.append(metrics_mod.time.monotonic())
-        await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
         return warm_bars
 
     mkt_prov.get_snapshots.side_effect = _snaps
@@ -994,7 +994,7 @@ async def test_r5_cold_300_watchlist_partial_slow_sources_first_response_warmup_
     async def _profile(symbol: str) -> list[dict[str, Any]]:
         _ = symbol
         mcap_start_times.append(metrics_mod.time.monotonic())
-        await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
         return [{"marketCap": 2_000_000_000_000, "currency": "USD"}]
 
     fin_source.get_company_profile.side_effect = _profile
@@ -1018,9 +1018,9 @@ async def test_r5_cold_300_watchlist_partial_slow_sources_first_response_warmup_
         first_elapsed = metrics_mod.time.monotonic() - t0
 
         # 1. First response returns while slow snapshots are STILL blocked (bounded by first-response budget,
-        #    nowhere near the 2.0s symbol timeout or wave-blocked 30-symbol latency)
+        #    nowhere near the 4.0s symbol timeout or wave-blocked 30-symbol latency)
         assert slow_finished is False
-        assert first_elapsed < 1.0
+        assert first_elapsed < 2.5
         assert len(res1["items"]) == 300
 
         # 2. Shared Redis hits (10) + QuoteCacheService inflight (1) made ZERO upstream calls

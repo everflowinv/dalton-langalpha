@@ -28,6 +28,31 @@ from src.dalton.tools import build_dalton_tools
 _ROLES = ("analyst", "chief_of_staff")
 
 
+@pytest.fixture(autouse=True)
+def _clean_transcription_switch_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate transcription switch tests from worker env/cache leftovers."""
+    from src.dalton import settings as dalton_settings
+
+    for key in (
+        "DALTON_CAP_TRANSCRIPTION",
+        "DALTON_TRANSCRIPTION_ENABLED",
+        "DALTON_TRANSCRIPTION_RECONCILE_ENABLED",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_BUCKET_NAME",
+        "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
+        "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
+        "DALTON_ASR_STORAGE_KEY_PREFIX",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DALTON_PROFILE", "")
+    monkeypatch.setenv("APP_ENV", "")
+    monkeypatch.setenv("DALTON_ENABLED", "1")
+    dalton_settings.get_dalton_config.cache_clear()
+    yield
+    dalton_settings.get_dalton_config.cache_clear()
+
+
 def _set_storage(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
     monkeypatch.setattr(
         svc_transcriptions,
@@ -40,6 +65,7 @@ def _set_storage(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
 
 
 def _switch_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
 
 

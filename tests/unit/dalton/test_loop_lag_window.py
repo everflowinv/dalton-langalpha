@@ -70,6 +70,7 @@ async def test_default_1_5s_stall_captures_stack_and_main_process_heavy_task(
     """Blocking the event loop past the default 1.5s threshold triggers stack capture
     and prints the main-process heavy_task tag in the watchdog warning."""
     monkeypatch.delenv(STALL_THRESHOLD_ENV, raising=False)
+    monkeypatch.delenv("LOOP_LAG_WATCHDOG_ENABLED", raising=False)
     monitor = EventLoopLagMonitor(stall_cooldown_s=60.0, interval_s=0.05)
 
     with caplog.at_level(logging.WARNING, logger="src.observability.loop_lag"):
@@ -77,9 +78,29 @@ async def test_default_1_5s_stall_captures_stack_and_main_process_heavy_task(
         try:
             await asyncio.sleep(0.06)
             with heavy_task("redis.cache.serialize"):
-                time.sleep(1.75)
-            await asyncio.sleep(0.1)
+                # Keep blocking the event loop (sync sleep slices) until the watchdog
+                # thread finishes capturing stacks and emits the warning carrying our
+                # heavy_task tag AND lag exceeds 1.5s.
+                stall_start = time.monotonic()
+                deadline = stall_start + 5.0
+                while time.monotonic() < deadline:
+                    elapsed = time.monotonic() - stall_start
+                    captured = any(
+                        r.levelno == logging.WARNING
+                        and "heartbeat stalled" in r.getMessage()
+                        and "redis.cache.serialize" in r.getMessage()
+                        for r in list(caplog.records)
+                    )
+                    if captured and elapsed >= 1.65:
+                        break
+                    time.sleep(0.05)
+            settle_deadline = time.monotonic() + 1.5
             snap = monitor.snapshot_recent_lag()
+            while time.monotonic() < settle_deadline and (
+                snap["over_300ms_count_60s"] < 1 or snap["max_5s_ms"] < 1500.0
+            ):
+                await asyncio.sleep(0.02)
+                snap = monitor.snapshot_recent_lag()
         finally:
             await monitor.stop()
 

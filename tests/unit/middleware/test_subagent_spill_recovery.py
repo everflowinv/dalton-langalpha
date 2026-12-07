@@ -12,7 +12,7 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from structlog.testing import capture_logs
 
-from ptc_agent.agent.middleware.background_subagent import redis_stream
+from ptc_agent.agent.middleware.background_subagent import redis_stream, subagent
 from ptc_agent.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
@@ -25,6 +25,19 @@ from ptc_agent.agent.middleware.background_subagent.subagent import (
     arun_subagent_streaming,
 )
 from ptc_agent.agent.middleware.background_subagent.task import BackgroundTask
+
+
+@pytest.fixture(autouse=True)
+def _fresh_spill_recovery_loggers(monkeypatch: pytest.MonkeyPatch):
+    """Avoid cached structlog proxies from earlier worker tests hiding capture_logs()."""
+    import structlog
+
+    saved = structlog.get_config()
+    structlog.configure(cache_logger_on_first_use=False)
+    monkeypatch.setattr(redis_stream, "logger", structlog.get_logger(redis_stream.__name__))
+    monkeypatch.setattr(subagent, "logger", structlog.get_logger(subagent.__name__))
+    yield
+    structlog.configure(**saved)
 
 # A thread id whose first 8 chars name the transcript directory the failure
 # must point the parent at.

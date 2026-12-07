@@ -224,9 +224,26 @@ def _install_fake_worker_redis(
     return shared_hash, fake_cache, fake_redis
 
 
+_CONFTEST_MANAGED_ENV_KEYS = frozenset(
+    {
+        "LANGCHAIN_OPENAI_TCP_KEEPALIVE",
+        "DALTON_COVERAGE_UNITS_ENABLED",
+        "DALTON_BRIDGE_ENV_FILE",
+        "DALTON_ALPHAENGINE_USAGE_FILE",
+        "DALTON_ALPHAENGINE_CACHE_DB",
+        "DALTON_BRIDGE_CACHE_DIR",
+    }
+)
+
+
 @pytest.fixture(autouse=True)
 def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     import os
+    from src.dalton.services.team_model_catalog.compiled import (
+        invalidate_compiled_catalog_cache,
+    )
+    from src.dalton.transcription_service import worker_registry as ts_worker_registry
+    from src.llms.llm import LLM
 
     saved_environ = dict(os.environ)
 
@@ -281,11 +298,37 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_AUTH_MODE",
         "DALTON_ASR_WORKER_MODE",
         "DALTON_ASR_WORKER_FACTORY",
+        "DALTON_ASR_FAKE_TEXT",
+        "DALTON_ASR_FAKE_FAIL_CATEGORY",
         "DALTON_TRANSCRIPTION_TOKEN",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
         "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
         "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
+        "DALTON_ASR_STORAGE_KEY_PREFIX",
+        "DALTON_WHISPER_API_BASE_URL",
+        "DALTON_WHISPER_API_KEY",
+        "DALTON_WHISPER_MODEL",
+        "DALTON_WHISPER_RESPONSE_FORMAT",
+        "DALTON_WHISPER_ALLOW_NO_AUTH",
+        "DALTON_EMBEDDING_PROVIDER",
+        "DALTON_EMBEDDING_MODEL",
+        "DALTON_EMBEDDING_API_MODEL",
+        "DALTON_EMBEDDING_API_KEY",
+        "DALTON_EMBEDDING_DIMENSIONS",
+        "DALTON_EMBEDDING_BASE_URL",
+        "DALTON_EMBEDDING_TASK_TYPE_DOC",
+        "DALTON_EMBEDDING_TASK_TYPE_QUERY",
+        "DALTON_EMBED_MAX_CONCURRENCY",
+        "SEED_ASR_APP_ID",
+        "SEED_ASR_ACCESS_KEY",
+        "SEED_ASR_RESOURCE_ID",
+        "VOLC_TOS_AK",
+        "VOLC_TOS_SK",
+        "VOLC_TOS_BUCKET",
+        "VOLC_TOS_ENDPOINT",
+        "VOLC_TOS_REGION",
         "DALTON_OPERATOR_LLM_ENDPOINTS",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
@@ -304,6 +347,7 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "SENTRY_DSN",
         "SENTRY_ENVIRONMENT",
         "SENTRY_TRACES_SAMPLE_RATE",
+        *dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES,
     ):
         monkeypatch.delenv(key, raising=False)
     for k in list(os.environ):
@@ -313,24 +357,39 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-key-not-real-0123456789abcdef")
     monkeypatch.setattr(setup_env, "_at_start", None)
     monkeypatch.setattr(setup_apply, "_unapplied", set())
+    monkeypatch.setattr(ts_worker_registry, "_WORKER_FACTORIES", {})
+    monkeypatch.setattr(LLM, "_model_config", None)
     _install_fake_worker_redis(monkeypatch)
     key_specs.cache_clear()
     dalton_settings.get_dalton_config.cache_clear()
+    dalton_settings._load_profile_dalton_raw.cache_clear()
+    dalton_settings._load_profile_dalton_config.cache_clear()
+    invalidate_compiled_catalog_cache()
+    dc_catalog.invalidate_catalog_llm_specs_cache()
+    ptc_file_utils.clear_config_cache()
     dc_snapshot.reset_active_snapshot_for_test()
     try:
         yield
     finally:
-        # Restore direct os.environ mutations (from setup_env.export / dc_hooks / setup_apply.refresh)
-        # that bypass monkeypatch tracking and would otherwise leak into later test modules.
+        # Undo monkeypatch explicitly BEFORE restoring direct os.environ mutations
+        # (from setup_env.export / dc_hooks / setup_apply.refresh) so pytest's
+        # monkeypatch teardown (which otherwise runs after module fixtures due to
+        # conftest autouse fixtures requesting monkeypatch) cannot re-apply leaked keys.
+        monkeypatch.undo()
         for k in list(os.environ):
             if k not in saved_environ:
                 os.environ.pop(k, None)
         for k, v in saved_environ.items():
+            if k in _CONFTEST_MANAGED_ENV_KEYS:
+                continue
             if os.environ.get(k) != v:
                 os.environ[k] = v
         dc_snapshot.reset_active_snapshot_for_test()
         key_specs.cache_clear()
         dalton_settings.get_dalton_config.cache_clear()
+        dalton_settings._load_profile_dalton_raw.cache_clear()
+        dalton_settings._load_profile_dalton_config.cache_clear()
+        invalidate_compiled_catalog_cache()
         dc_catalog.invalidate_catalog_llm_specs_cache()
         ptc_file_utils.clear_config_cache()
 
