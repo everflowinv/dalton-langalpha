@@ -121,7 +121,7 @@ def test_markdown_skills_wechat_mp_capability_on_and_off(
             or "wechat-mp" in rendered_on
             or "wxmp:" in rendered_on
         ), f"{rel_path} (batch4={b4}) missing wechat_mp mention when enabled"
-        if not rel_path.endswith("templates/preview.md"):
+        if not rel_path.endswith(("templates/preview.md", "dalton-bullbear-tracker/references/common-rules.md")):
             assert "evidence-and-sources.md" in rendered_on, (
                 f"{rel_path} (batch4={b4}) missing conventions reference when wechat_mp enabled"
             )

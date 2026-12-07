@@ -6,7 +6,7 @@
 
 <!-- DALTON_CAP:batch4_connectors -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）、AlphaEngine（`dalton_alphaengine`）和 SEC 公告（`dalton_sec`）调用对应的独立连接器。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
 <!-- DALTON_CAP_ELSE -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
-<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->公众号文章库（`dalton_wechat_mp`）作为可选来源，在全部原有来源之后按需补充采集，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。
+<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->公众号文章库（`dalton_wechat_mp`）作为可选来源，在全部原有来源之后按需补充采集；与 AlphaEngine 同一文档只计 1 条，财务或经营数字回溯原始出处。
 <!-- /DALTON_CAP -->
 ## 工作底稿要保住的内容
 
