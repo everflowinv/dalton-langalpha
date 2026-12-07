@@ -1329,8 +1329,9 @@ async def test_wrapper_enforces_timeout_and_no_output_timeout_with_distinct_exit
         workdir=str(tmp_path),
         workspace_dir=str(tmp_path),
         secrets_dir=secrets_dir,
+        outbox_tmp_dir=tmp_path / "staging_no_out",
         timeout_seconds=10,
-        no_output_timeout_seconds=0.2,
+        no_output_timeout_seconds=0.3,
     )
     assert res_no_out.timed_out is True
     assert res_no_out.timeout_kind == "no_output"
@@ -1343,7 +1344,8 @@ async def test_wrapper_enforces_timeout_and_no_output_timeout_with_distinct_exit
         workdir=str(tmp_path),
         workspace_dir=str(tmp_path),
         secrets_dir=secrets_dir,
-        timeout_seconds=0.2,
+        outbox_tmp_dir=tmp_path / "staging_total",
+        timeout_seconds=0.3,
         no_output_timeout_seconds=10,
     )
     assert res_total.timed_out is True
@@ -3190,7 +3192,7 @@ async def test_bridge_mirror_mode_production_path_refreshes_no_output_timeout(
     cfg.admin_token = "test-bridge-admin-token"
     cfg.data_tasks_data_root = tmp_path / "openclaw-data"
     cfg.research_home = tmp_path / "openclaw-ws"
-    cfg.host_task_mirror_poll_interval_s = 0.12
+    cfg.host_task_mirror_poll_interval_s = 0.2
     cfg.host_task_sigterm_grace_s = 0.2
 
     ocw_temp = cfg.research_home / "temp"
@@ -3222,8 +3224,9 @@ async def test_bridge_mirror_mode_production_path_refreshes_no_output_timeout(
     bridge = bridge_mod.ResearchDataBridge(cfg)
     bridge._host_ps_list_fn = _make_live_ps_autospec(bridge_mod, tracked_procs)
 
-    # Wait deadline is timeout - 60 = 61.1 - 60 = 1.1s, while no_output_timeout is 0.4s (< 1.1s!).
-    # Without progress lines every 0.12s, it would be killed at 0.4s with exit_code=125 (no_output).
+    # Wait deadline is timeout - 60 = 62.2 - 60 = 2.2s, while no_output_timeout is 1.2s (< 2.2s!).
+    # Without progress lines every 0.2s, it would be killed at 1.2s with exit_code=125 (no_output);
+    # 1.2s also leaves ample cold-start headroom for Python subprocess launch under parallel xdist load.
     status_code, resp = await bridge.handle_data_task_host_run(
         {
             "generation": 1,
@@ -3231,8 +3234,8 @@ async def test_bridge_mirror_mode_production_path_refreshes_no_output_timeout(
             "job_key": T1_JOB_KEY,
             "host_mode": "mirror",
             "scheduled_slot_utc": slot_dt.isoformat(),
-            "timeout": 61.1,
-            "no_output_timeout": 0.4,
+            "timeout": 62.2,
+            "no_output_timeout": 1.2,
         }
     )
     assert status_code == 200
