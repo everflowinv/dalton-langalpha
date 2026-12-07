@@ -63,6 +63,17 @@
     "publishedToast": "已发布到监控面板",
     "sharedDocumentToast": "已更新文档分享设置"
   },
+  "visibilityManagedByDataJob": "可见范围由数据任务设置",
+  "visibilityDialog": {
+    "trigger": "修改可见范围",
+    "editAria": "修改「{{title}}」的可见范围（当前：{{visibility}}）",
+    "title": "可见范围",
+    "description": "选择哪些成员可以查看「{{title}}」。",
+    "membersLoadFailed": "加载公司成员失败，请重试",
+    "save": "保存",
+    "savedToast": "已更新可见范围",
+    "saveFailed": "更新可见范围失败，请重试"
+  },
   "sharedDocuments": {
     "title": "分享的文档",
     "sharedByMe": "我分享的",

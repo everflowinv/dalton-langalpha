@@ -63,6 +63,17 @@
     "publishedToast": "Published to Monitors",
     "sharedDocumentToast": "Document sharing updated"
   },
+  "visibilityManagedByDataJob": "Visibility is set by the data job",
+  "visibilityDialog": {
+    "trigger": "Change visibility",
+    "editAria": "Change visibility for {{title}} (currently {{visibility}})",
+    "title": "Visibility",
+    "description": "Choose who can view “{{title}}”.",
+    "membersLoadFailed": "Failed to load company members. Please try again.",
+    "save": "Save",
+    "savedToast": "Visibility updated",
+    "saveFailed": "Failed to update visibility. Please try again."
+  },
   "sharedDocuments": {
     "title": "Shared documents",
     "sharedByMe": "Shared by me",
