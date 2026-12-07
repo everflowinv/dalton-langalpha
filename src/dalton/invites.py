@@ -53,6 +53,9 @@ _DEFAULT_OTHER_PREFERENCE = {"auto_approve_handoffs": True}
 
 INVITE_NOT_CONFIGURED_DETAIL = "邀请注册未配置"
 INVITE_LIMIT_EXCEEDED_DETAIL = "你当前有效的邀请已达 20 个上限，请先撤销不用的邀请"
+INVITE_SEALED_MEMBER_DETAIL = "该邮箱的成员已封存，请在成员页恢复"
+INVITE_TRASHED_MEMBER_DETAIL = "该邮箱的成员在回收站中，请在成员页撤回删除"
+INVITE_REMOVAL_IN_PROGRESS_DETAIL = "该邮箱的成员正在删除处理中，请稍后再试"
 
 _STATUS_LABELS: dict[str, str] = {
     "pending": "待使用",
@@ -921,6 +924,45 @@ async def _require_invite_creator_not_removed(
         raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
 
 
+async def _require_invite_email_not_removed(
+    email: str | None,
+    *,
+    conn: Any = None,
+) -> None:
+    """Reject invite redemption if ``email`` hits an active removal ledger row."""
+    norm_email = str(email or "").strip().lower()
+    if not norm_email:
+        return
+    from src.dalton.database import member_removals as member_removals_db
+
+    try:
+        phase = (
+            await member_removals_db.get_active_removal_phase_by_email(
+                norm_email, conn=conn
+            )
+            if conn is not None
+            else await member_removals_db.get_active_removal_phase_by_email(norm_email)
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Failed to verify invite email removal status email=%s (fail-closed 503): %s",
+            norm_email,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="服务暂时不可用，请稍后重试",
+        ) from exc
+    if phase == "sealed":
+        raise HTTPException(status_code=409, detail=INVITE_SEALED_MEMBER_DETAIL)
+    if phase == "trashed":
+        raise HTTPException(status_code=409, detail=INVITE_TRASHED_MEMBER_DETAIL)
+    if phase is not None:
+        raise HTTPException(status_code=409, detail=INVITE_REMOVAL_IN_PROGRESS_DETAIL)
+
+
 async def _redeem_invite_token_local(
     *,
     token: str,
@@ -963,6 +1005,7 @@ async def _redeem_invite_token_local(
     if pre_status != "pending":
         raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
     await _require_invite_creator_not_removed(precheck)
+    await _require_invite_email_not_removed(email)
 
     password_hash = await hash_password_async(password)
     default_tz = os.getenv("DALTON_TIMEZONE", "UTC").strip() or "UTC"
@@ -990,6 +1033,7 @@ async def _redeem_invite_token_local(
                     if status != "pending":
                         raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
                     await _require_invite_creator_not_removed(invite, conn=conn)
+                    await _require_invite_email_not_removed(email, conn=conn)
 
                     await cur.execute(
                         "SELECT 1 FROM dalton_local_credentials WHERE email = %s OR username = %s LIMIT 1",
@@ -1149,6 +1193,7 @@ async def redeem_invite_token(
             if status != "pending":
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
             await _require_invite_creator_not_removed(invite, conn=conn)
+            await _require_invite_email_not_removed(email, conn=conn)
 
             prior_redeeming_username = (
                 str(invite.get("redeeming_username") or "").strip().lower() or None
@@ -1229,6 +1274,7 @@ async def redeem_invite_token(
             if status != "pending":
                 raise HTTPException(status_code=400, detail="邀请链接无效或已过期")
             await _require_invite_creator_not_removed(locked_invite, conn=conn)
+            await _require_invite_email_not_removed(email, conn=conn)
 
             locked_redeeming = (
                 str(locked_invite.get("redeeming_username") or "").strip().lower() or None

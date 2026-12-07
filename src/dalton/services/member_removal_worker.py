@@ -1,11 +1,11 @@
-"""Multi-worker generational-lease background worker for member removal (Lane 245 Step 2b).
+"""Multi-worker generational-lease background worker for member removal (Lane 245 Step 2b / 2c).
 
 Drives independent durable todos on ``dalton_member_removals`` across workers with
-PostgreSQL as the single source of truth (design §5.2):
+PostgreSQL as the single source of truth (design §5.2 & §6.1):
 
 - **Claim**: CAS-increments ``attempt_gen`` and takes a 120s lease using
   ``FOR UPDATE SKIP LOCKED``; only claims ``supported_modes`` and
-  ``supported_phases`` (Step 2b: ``seal_external`` & ``trash_30d`` in
+  ``supported_phases`` (Step 2b/2c: ``seal_external`` & ``trash_30d`` in
   ``sealed | trashed | restored``) with a predicate aligned directly to
   ``idx_dalton_member_removals_worker_due``.
 - **Fence**: every lease renewal, todo/step commit, and failure/deferral writeback
@@ -17,6 +17,11 @@ PostgreSQL as the single source of truth (design §5.2):
      reassigns ``owner_user_id`` / ``lead_analyst_user_id`` to ``actor_user_id``
      in an independent PostgreSQL transaction atomically with the fenced ledger
      commit; a fenced ``rowcount == 0`` rolls back the entire transaction.
+  1b. ``coverage_restored`` (``restored`` durable fallback): restores previously
+     unbound active coverage units (``status = 'active' AND workspace_id IS NULL``)
+     back to their original ``workspace_id`` / ``owner_user_id`` /
+     ``lead_analyst_user_id`` (rebuilding sector projections) in an independent
+     PostgreSQL transaction atomically with the fenced ledger commit.
   2. ``supabase_synced``: under ``pg_advisory_xact_lock(hashtext('dalton_supabase_sync:'
      || target_user_id))``, re-reads the row without ``FOR UPDATE`` (so
      concurrent restore is never blocked during slow Supabase HTTP calls),
@@ -53,6 +58,7 @@ from typing import Any, Literal
 from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 
+from src.dalton.auth.sessions import account_advisory_lock_key
 from src.dalton.auth.supabase_admin import (
     ban_supabase_user,
     is_supabase_admin_mode,
@@ -61,6 +67,7 @@ from src.dalton.auth.supabase_admin import (
 from src.dalton.database import coverage_units as coverage_units_db
 from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import user_integrations as user_integrations_db
+from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
 from src.dalton.database.user_integrations import RemoteRevokeStatus
 from src.dalton.services.member_runtime_stop import (
     _STOP_ATTEMPTS,
@@ -506,6 +513,70 @@ class MemberRemovalWorker:
                 todo_state.update(next_state)
                 return updated
 
+    async def _run_coverage_restore_todo(
+        self,
+        row: dict[str, Any],
+        *,
+        todo_state: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Restore unbound active coverage units in an independent transaction with atomic fenced ledger commit."""
+        removal_id = str(row["removal_id"])
+        target_user_id = str(row["target_user_id"])
+        summary = row.get("summary_json")
+        raw_snapshots = (
+            summary.get("unbound_coverage_units")
+            if isinstance(summary, Mapping)
+            else None
+        )
+        snapshots = list(raw_snapshots) if isinstance(raw_snapshots, list) else []
+
+        next_state = dict(todo_state)
+        _mark_todo_done(next_state, "coverage_restore")
+
+        async with get_db_connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await acquire_catalog_shared_lock(conn)
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (account_advisory_lock_key(target_user_id),),
+                )
+                active_phase = await member_removals_db.get_active_removal_phase(
+                    target_user_id, conn=conn
+                )
+                if active_phase is not None:
+                    logger.info(
+                        "%s skipping stale coverage_restore for removal_id=%s user=%s: "
+                        "superseded by newer active removal phase=%s",
+                        _LOG,
+                        removal_id,
+                        target_user_id,
+                        active_phase,
+                    )
+                elif snapshots:
+                    await coverage_units_db.restore_member_coverage_units_from_snapshot(
+                        snapshots=snapshots,
+                        conn=conn,
+                    )
+                updated = await member_removals_db.commit_member_removal_todo(
+                    removal_id=removal_id,
+                    expected_attempt_gen=int(row["attempt_gen"]),
+                    expected_phase=str(row["phase"]),
+                    expected_step=str(row["step"]),
+                    coverage_restored=True,
+                    summary_patch={"todo_state": next_state},
+                    lease_seconds=self.lease_seconds,
+                    conn=conn,
+                )
+                if updated is None:
+                    # Raising inside conn.transaction() rolls back all coverage unit writes.
+                    raise LeaseLostError(
+                        f"fenced out committing coverage_restored for removal_id={removal_id}"
+                    )
+                todo_state.clear()
+                todo_state.update(next_state)
+                return updated
+
     async def _run_supabase_sync_todo(
         self,
         row: dict[str, Any],
@@ -577,7 +648,20 @@ class MemberRemovalWorker:
                 if expected_phase in ("sealed", "trashed", "transferring"):
                     await ban_supabase_user(target_user_id)
                 elif expected_phase == "restored":
-                    await unban_supabase_user(target_user_id)
+                    active_phase = await member_removals_db.get_active_removal_phase(
+                        target_user_id, conn=conn
+                    )
+                    if active_phase is not None:
+                        logger.info(
+                            "%s skipping stale supabase unban for removal_id=%s user=%s: "
+                            "superseded by newer active removal phase=%s",
+                            _LOG,
+                            removal_id,
+                            target_user_id,
+                            active_phase,
+                        )
+                    else:
+                        await unban_supabase_user(target_user_id)
                 else:
                     raise LeaseLostError(
                         f"unsupported phase {expected_phase!r} for Supabase sync on removal_id={removal_id}"
@@ -682,6 +766,33 @@ class MemberRemovalWorker:
                         failure_errors.append(f"coverage_unbind: {err_msg}")
                     await _renew_if_holding_lease()
 
+            # Required todo 1b: durable fallback for coverage unit restoration (restored rows).
+            if phase == "restored" and not bool(current.get("coverage_restored")):
+                cov_restore_due, _ = _is_todo_due(
+                    todo_state, "coverage_restore", _now_utc()
+                )
+                if cov_restore_due:
+                    try:
+                        current = await self._run_coverage_restore_todo(
+                            current, todo_state=todo_state
+                        )
+                    except (LeaseLostError, asyncio.CancelledError):
+                        raise
+                    except Exception as exc:
+                        err_msg = _format_error_message(exc)
+                        logger.warning(
+                            "%s coverage_restore failed removal_id=%s: %s",
+                            _LOG,
+                            removal_id,
+                            err_msg,
+                        )
+                        _record_todo_failure(
+                            todo_state, "coverage_restore", err_msg, _now_utc()
+                        )
+                        had_failure = True
+                        failure_errors.append(f"coverage_restore: {err_msg}")
+                    await _renew_if_holding_lease()
+
             # Required todo 2: Supabase ban / unban convergence (never blocked by runtime_stop or OAuth).
             if not bool(current.get("supabase_synced")):
                 sb_due, _ = _is_todo_due(todo_state, "supabase_sync", _now_utc())
@@ -770,6 +881,8 @@ class MemberRemovalWorker:
                 if not bool(current.get("supabase_synced")):
                     pending_todo_keys.append("supabase_sync")
             elif phase == "restored":
+                if not bool(current.get("coverage_restored")):
+                    pending_todo_keys.append("coverage_restore")
                 if not bool(current.get("supabase_synced")):
                     pending_todo_keys.append("supabase_sync")
 

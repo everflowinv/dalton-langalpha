@@ -1608,3 +1608,216 @@ async def unbind_member_coverage_units_for_removal(
     async with get_db_connection() as c:
         async with c.transaction():
             return await _run_in_tx(c)
+
+
+async def restore_member_coverage_units_from_snapshot(
+    *,
+    snapshots: Sequence[Mapping[str, Any]],
+    conn: Any = None,
+) -> dict[str, list[str]]:
+    """Restore previously unbound active coverage units from a Step 2b snapshot (inverse of unbind).
+
+    Must run in an independent transaction (NEVER in the same transaction as
+    ``automations`` / ``automation_executions`` / ``user_automations_lock``),
+    following the global lock order in this module's docstring:
+      1. ``dalton_coverage_units`` (``ORDER BY unit_id ASC FOR UPDATE OF u``)
+      2. Candidate target ``workspaces`` (``ORDER BY w.created_at, w.workspace_id FOR UPDATE``)
+      3. Sorted sector advisory locks ``dalton:kv:<ws_id>:sector`` before
+         rebuilding ``dalton_sector_members`` via ``sync_projection_to_latest_doc``.
+
+    Only units that are still ``status = 'active' AND workspace_id IS NULL`` are
+    restored. Units that were archived, deleted, rebound to another workspace,
+    or whose target workspace was deleted or bound to another active unit are
+    skipped and logged.
+
+    Returns ``{"restored": [...unit_ids], "skipped": [...unit_ids]}``.
+    """
+    deduped: list[dict[str, Any]] = []
+    seen_units: set[str] = set()
+    for raw in snapshots or ():
+        if not isinstance(raw, Mapping):
+            continue
+        uid = _norm_uuid(raw.get("unit_id"))
+        if not uid or uid in seen_units:
+            continue
+        seen_units.add(uid)
+        raw_ws = _norm_uuid(raw.get("workspace_id")) or None
+        deduped.append(
+            {
+                "unit_id": uid,
+                "kind": str(raw.get("kind") or "").strip().lower(),
+                "workspace_id": raw_ws,
+                "owner_user_id": str(raw.get("owner_user_id") or "").strip(),
+                "lead_analyst_user_id": str(raw.get("lead_analyst_user_id") or "").strip(),
+            }
+        )
+    if not deduped:
+        return {"restored": [], "skipped": []}
+
+    unit_ids = sorted(item["unit_id"] for item in deduped)
+    target_ws_ids = sorted({item["workspace_id"] for item in deduped if item["workspace_id"]})
+
+    async def _run_in_tx(c: Any) -> dict[str, list[str]]:
+        from src.dalton.database.sector_members import sync_projection_to_latest_doc
+
+        restored_ids: list[str] = []
+        skipped_ids: list[str] = []
+
+        async with c.cursor(row_factory=dict_row) as cur:
+            # 1. Lock snapshot units in deterministic unit_id order.
+            await cur.execute(
+                """
+                SELECT u.unit_id::text AS unit_id,
+                       u.kind,
+                       u.status,
+                       u.owner_user_id,
+                       u.lead_analyst_user_id,
+                       u.workspace_id::text AS workspace_id
+                FROM dalton_coverage_units u
+                WHERE u.unit_id = ANY(%(unit_ids)s::uuid[])
+                ORDER BY u.unit_id ASC
+                FOR UPDATE OF u
+                """,
+                {"unit_ids": unit_ids},
+            )
+            locked_rows = [dict(r) for r in (await cur.fetchall() or [])]
+            locked_by_unit: dict[str, dict[str, Any]] = {}
+            for r in locked_rows:
+                ruid = _norm_uuid(r.get("unit_id"))
+                if ruid:
+                    locked_by_unit[ruid] = r
+
+            # 2. Lock candidate target workspaces in global workspace lock order,
+            #    then inspect active occupancy AFTER holding the workspace locks
+            #    (matching bind_coverage_unit_workspace) so concurrent binds cannot
+            #    slip between the occupancy check and UPDATE and roll back the batch.
+            ws_by_id: dict[str, dict[str, Any]] = {}
+            occupied_ws: dict[str, str] = {}
+            if target_ws_ids:
+                await cur.execute(
+                    """
+                    SELECT w.workspace_id::text AS workspace_id,
+                           w.user_id,
+                           w.status
+                    FROM workspaces w
+                    WHERE w.workspace_id = ANY(%s::uuid[])
+                    ORDER BY w.created_at, w.workspace_id
+                    FOR UPDATE
+                    """,
+                    (target_ws_ids,),
+                )
+                for wr in await cur.fetchall() or []:
+                    wkey = _norm_uuid(wr.get("workspace_id"))
+                    if wkey:
+                        ws_by_id[wkey] = dict(wr)
+
+                await cur.execute(
+                    """
+                    SELECT workspace_id::text AS workspace_id,
+                           unit_id::text AS unit_id
+                    FROM dalton_coverage_units
+                    WHERE status = 'active'
+                      AND workspace_id = ANY(%s::uuid[])
+                    """,
+                    (target_ws_ids,),
+                )
+                for occ in await cur.fetchall() or []:
+                    ows = _norm_uuid(occ.get("workspace_id"))
+                    ouid = _norm_uuid(occ.get("unit_id"))
+                    if ows and ouid:
+                        occupied_ws[ows] = ouid
+
+            # 3. Restore eligible active unbound units and collect sector units for projection rebuild.
+            sector_to_rebuild: list[tuple[str, str]] = []
+            for snap in deduped:
+                uid = snap["unit_id"]
+                existing = locked_by_unit.get(uid)
+                if existing is None:
+                    logger.info(
+                        "[coverage_units] skipping restore for missing unit_id=%s",
+                        uid,
+                    )
+                    skipped_ids.append(uid)
+                    continue
+                if str(existing.get("status") or "").strip().lower() != "active":
+                    logger.info(
+                        "[coverage_units] skipping restore for non-active unit_id=%s status=%s",
+                        uid,
+                        existing.get("status"),
+                    )
+                    skipped_ids.append(uid)
+                    continue
+                if existing.get("workspace_id") is not None:
+                    logger.warning(
+                        "[coverage_units] skipping restore for unit_id=%s: already rebound to workspace_id=%s",
+                        uid,
+                        existing.get("workspace_id"),
+                    )
+                    skipped_ids.append(uid)
+                    continue
+
+                target_ws = snap["workspace_id"]
+                if target_ws is not None:
+                    ws_row = ws_by_id.get(target_ws)
+                    if ws_row is None or str(ws_row.get("status") or "").strip().lower() == "deleted":
+                        logger.warning(
+                            "[coverage_units] skipping restore for unit_id=%s: target workspace_id=%s missing or deleted",
+                            uid,
+                            target_ws,
+                        )
+                        skipped_ids.append(uid)
+                        continue
+                    occupant = occupied_ws.get(target_ws)
+                    if occupant is not None and occupant != uid:
+                        logger.warning(
+                            "[coverage_units] skipping restore for unit_id=%s: workspace_id=%s already bound to unit_id=%s",
+                            uid,
+                            target_ws,
+                            occupant,
+                        )
+                        skipped_ids.append(uid)
+                        continue
+
+                restored_owner = snap["owner_user_id"] or str(existing.get("owner_user_id") or "").strip()
+                restored_lead = (
+                    snap["lead_analyst_user_id"]
+                    or str(existing.get("lead_analyst_user_id") or "").strip()
+                )
+                await cur.execute(
+                    """
+                    UPDATE dalton_coverage_units
+                    SET workspace_id = %s::uuid,
+                        owner_user_id = %s,
+                        lead_analyst_user_id = %s,
+                        updated_at = NOW()
+                    WHERE unit_id = %s::uuid
+                      AND status = 'active'
+                      AND workspace_id IS NULL
+                    """,
+                    (target_ws, restored_owner, restored_lead, uid),
+                )
+                if target_ws is not None:
+                    occupied_ws[target_ws] = uid
+                restored_ids.append(uid)
+                unit_kind = str(existing.get("kind") or snap["kind"] or "").strip().lower()
+                if unit_kind == "sector" and target_ws is not None:
+                    sector_to_rebuild.append((target_ws, uid))
+
+            # 4. Acquire sorted sector advisory locks and rebuild dalton_sector_members projections.
+            for ws_id in sorted({ws for ws, _ in sector_to_rebuild}):
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"dalton:kv:{ws_id}:sector",),
+                )
+            for ws_id, sector_uid in sector_to_rebuild:
+                await sync_projection_to_latest_doc(
+                    cur, ws_id, sector_uid, clear_when_no_doc=True
+                )
+
+        return {"restored": restored_ids, "skipped": skipped_ids}
+
+    if conn is not None:
+        return await _run_in_tx(conn)
+    async with get_db_connection() as c:
+        async with c.transaction():
+            return await _run_in_tx(c)
