@@ -2499,6 +2499,7 @@ BACKGROUND_LOOP_REGISTRY: Mapping[str, CapabilityId | None] = MappingProxyType(
         "dalton-personal-purge-resume": CORE_CAPABILITY,
         "dalton-integration-revoke-retry": CORE_CAPABILITY,
         "dalton-integration-health-sweep": CORE_CAPABILITY,
+        "MemberRemovalWorker": CORE_CAPABILITY,
         # Filtered by filter_reconnectable_builtin_mcp (skips disabled servers like researchdata)
         "mcp-builtin-reconnect": CORE_CAPABILITY,
         # Upstream core platform background tasks & services
