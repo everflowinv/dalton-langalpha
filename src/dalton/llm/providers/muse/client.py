@@ -745,6 +745,7 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
     muse_parent_thread_id: str | None = None
     muse_is_subagent: bool = False
     muse_user_id: str | None = None
+    muse_cred_user_id: str | None = None
     muse_is_oauth: bool = True
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False) -> Any:
@@ -815,6 +816,49 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
                 "Muse 凭据已失效（401 invalid_api_key），请重新连接 Muse。",
                 failed_key_fp=_muse_key_fp(api_key),
             ) from exc
+
+        from src.dalton.llm.credential_health import (
+            classify_account_ban_403,
+            record_account_ban,
+            send_model_unavailable_alert,
+        )
+
+        ban_code = classify_account_ban_403(exc)
+        # Muse's only observed account-level 403 is the client attestation refusal.
+        if ban_code == "client_attestation_denied":
+            active_ctx = get_active_muse_context()
+            uid = str(self.muse_user_id or active_ctx.get("user_id") or "").strip()
+            cred_uid = str(
+                self.muse_cred_user_id or active_ctx.get("cred_user_id") or ""
+            ).strip()
+            api_key = self._extract_api_key_str()
+            model_name = str(
+                getattr(self, "model_name", None) or getattr(self, "model", None) or ""
+            )
+            marked = await record_account_ban(
+                user_id=uid,
+                cred_user_id=cred_uid,
+                provider=MUSE_PROVIDER,
+                error_code=ban_code,
+                api_key=api_key,
+                model_name=model_name,
+            )
+            if marked:
+                await send_model_unavailable_alert(
+                    kind="account_ban",
+                    user_id=uid,
+                    cred_user_id=cred_uid,
+                    provider=MUSE_PROVIDER,
+                    model_name=model_name,
+                    reason_code=ban_code,
+                    credential_id=_muse_key_fp(api_key),
+                )
+            else:
+                logger.warning(
+                    "[muse_client] Muse 403 %s did not update credential row; skipping ops alert (model=%s)",
+                    ban_code,
+                    model_name,
+                )
 
     def _generate(
         self,
@@ -959,6 +1003,7 @@ def build_muse_client(
         "timeout": 600.0,
         "stream_chunk_timeout": STREAM_CHUNK_TIMEOUT_S,
         "muse_user_id": active_ctx.get("user_id") or None,
+        "muse_cred_user_id": active_ctx.get("cred_user_id") or None,
         "muse_is_oauth": is_muse_oauth and (not ctx_key_fp or ctx_key_fp == _muse_key_fp(resolved_api_key)),
     }
     params.update(resolved_base)
