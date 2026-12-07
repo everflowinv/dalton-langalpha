@@ -188,6 +188,8 @@ class ConnectorRegistry:
     internal_routes: dict[tuple[str, str], tuple[CapabilityId | None, InternalRouteHandler]] = field(
         default_factory=dict
     )
+    # Optional runtime-bound generic dispatcher for in-process connector `tools/call`
+    connector_tool_dispatcher: Callable[..., Awaitable[tuple[int, dict[str, Any]]]] | None = None
     # Optional shutdown hooks (e.g., releasing exclusive file locks)
     shutdown_hooks: list[Callable[[], Awaitable[None] | None]] = field(default_factory=list)
 

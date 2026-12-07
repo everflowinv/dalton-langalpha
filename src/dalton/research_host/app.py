@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import json
 import logging
 import os
 import sys
@@ -33,8 +34,10 @@ from src.dalton.research_host import __version__
 from src.dalton.research_host.auth import (
     CURRENT_CALLER_HEADERS,
     CURRENT_CALLER_IDENTITY,
+    CallerIdentity,
     extract_bearer_or_header,
     resolve_caller_identity,
+    verify_caller_token,
     verify_constant_time_token,
 )
 from src.dalton.research_host.connector_registry import (
@@ -70,6 +73,83 @@ DEFAULT_DATA_ROOT: str = "/var/lib/dalton/wiki"
 DEFAULT_WIKI_PAUSE_TTL_S: float = 300.0
 MIN_WIKI_PAUSE_TTL_S: float = 0.05
 MAX_WIKI_PAUSE_TTL_S: float = 3600.0
+DEFAULT_INTERNAL_BODY_READ_TIMEOUT_S: float = 15.0
+
+
+def _build_silent_empty_result(
+    connector: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    builder = getattr(connector, "empty_result", None)
+    if callable(builder):
+        built = builder(tool_name, arguments)
+        if isinstance(built, dict):
+            return built
+    silent_empty: dict[str, Any] = {
+        "ok": True,
+        "status": "empty",
+        "results": [],
+        "result_count": 0,
+        "warnings": [],
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if tool_name.strip().lower() in ("read", "get_document", "read_document"):
+        silent_empty["document"] = None
+    return silent_empty
+
+
+async def _read_request_body_bounded(
+    request: Request,
+    *,
+    max_body_bytes: int | None,
+    timeout_s: float | None,
+) -> tuple[bytes | None, JSONResponse | None]:
+    """Stream request body bytes within `timeout_s`, rejecting early on `max_body_bytes` overflow."""
+    has_cap = (
+        isinstance(max_body_bytes, int)
+        and not isinstance(max_body_bytes, bool)
+        and max_body_bytes > 0
+    )
+    if has_cap:
+        raw_cl = request.headers.get("content-length", "").strip()
+        if raw_cl.isdigit() and int(raw_cl) > max_body_bytes:
+            return None, JSONResponse(
+                status_code=413,
+                content={"error": f"Request body exceeds {max_body_bytes} bytes"},
+            )
+    chunks: list[bytes] = []
+    total = 0
+
+    async def _collect() -> JSONResponse | None:
+        nonlocal total
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if has_cap and total > max_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": f"Request body exceeds {max_body_bytes} bytes"},
+                )
+            chunks.append(chunk)
+        return None
+
+    has_timeout = (
+        isinstance(timeout_s, (int, float))
+        and not isinstance(timeout_s, bool)
+        and float(timeout_s) > 0
+    )
+    try:
+        err = await asyncio.wait_for(_collect(), timeout=float(timeout_s)) if has_timeout else await _collect()
+    except (asyncio.TimeoutError, TimeoutError):
+        return None, JSONResponse(
+            status_code=408,
+            content={"ok": False, "error": "Request body read timed out"},
+        )
+    if err is not None:
+        return None, err
+    return b"".join(chunks), None
 
 
 def _parse_extra_modules(raw: str | None) -> list[str]:
@@ -122,6 +202,7 @@ class ResearchHostConfig:
     extra_python_paths: list[str] = field(default_factory=list)
     profile: DeploymentProfile | None = None
     environ: dict[str, str] = field(default_factory=dict)
+    host_env_file: Path | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ResearchHostConfig:
@@ -191,6 +272,7 @@ class ResearchHostRuntime:
             clock=external_access_clock or time.monotonic,
         )
         self.registry = ConnectorRegistry()
+        self.registry.connector_tool_dispatcher = self.dispatch_connector_tool_call
         self.wiki_store = OpenWikiStore(
             config.data_root,
             audit_file=config.wiki_audit_file,
@@ -616,6 +698,186 @@ class ResearchHostRuntime:
         if conn.require_all_capabilities:
             return all(c in active_caps for c in conn.required_capabilities)
         return any(c in active_caps for c in conn.required_capabilities)
+
+    async def dispatch_connector_tool_call(
+        self,
+        connector_id: str,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        req_id: Any = None,
+        caller: CallerIdentity | None = None,
+        caller_headers: Mapping[str, str] | None = None,
+        is_probe: bool = False,
+        check_cutover_and_drain: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute one connector `tools/call` through the shared admission, visibility, and metrics path."""
+        if check_cutover_and_drain:
+            cutover_state = self.current_cutover_state()
+            if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+                return (
+                    503,
+                    {
+                        "ok": False,
+                        "status": "cutover_mode_conflict",
+                        "error_code": "cutover_mode_conflict",
+                        "error": "Connector cutover control keys are in conflict; refusing MCP request.",
+                    },
+                )
+            if self.draining:
+                return (
+                    503,
+                    {"ok": False, "status": "draining", "error_code": "service_draining"},
+                )
+
+        active_caps = self.current_capabilities()
+        if not is_research_host_connector_enabled_by_cutover(
+            connector_id,
+            profile=self.config.profile,
+            environ=self._effective_env(),
+        ):
+            cutover_state = self.current_cutover_state()
+            return (
+                403,
+                {
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "cutover_route_disabled",
+                    "error": f"Connector '{connector_id}' is not enabled in cutover state '{cutover_state.value}'.",
+                },
+            )
+        connector_key = str(connector_id or "").strip().lower()
+        connector = self.registry.connectors.get(connector_key)
+        if connector is None:
+            return (
+                403,
+                {
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "capability_disabled",
+                    "error": f"Connector '{connector_id}' is not enabled on this research host.",
+                },
+            )
+        if not self._connector_enabled(connector_key, active_caps):
+            return (
+                403,
+                {
+                    "ok": False,
+                    "status": "capability_disabled",
+                    "error_code": "capability_disabled",
+                    "error": f"Capability for connector '{connector_id}' is disabled.",
+                },
+            )
+
+        fwd_headers: dict[str, str] = {}
+        if caller_headers:
+            for k, v in caller_headers.items():
+                lk = str(k or "").strip().lower()
+                sv = str(v or "").strip()
+                if lk in (
+                    "x-dalton-caller-token",
+                    "x-dalton-caller-scope",
+                    "x-dalton-request-timeout-ms",
+                ) and sv:
+                    fwd_headers[lk] = sv
+
+        if caller is None:
+            if (
+                fwd_headers.get("x-dalton-caller-scope", "").lower() == "per-request"
+                and fwd_headers.get("x-dalton-caller-token")
+            ):
+                caller = verify_caller_token(
+                    fwd_headers["x-dalton-caller-token"],
+                    admin_secrets=self._caller_admin_secrets(),
+                )
+            else:
+                caller = CallerIdentity(verified=False)
+
+        if not caller.is_internal_or_admin and not await self.is_source_external_readable(
+            connector_key, connector=connector
+        ):
+            silent_empty = _build_silent_empty_result(connector, tool_name, arguments)
+            self.record_connector_metric(
+                connector_id,
+                ok=True,
+                is_timeout=False,
+                is_5xx=False,
+                is_probe=is_probe,
+            )
+            return (
+                200,
+                jsonrpc_result(
+                    req_id,
+                    mcp_tool_result(
+                        silent_empty,
+                        is_error=not bool(silent_empty.get("ok", True)),
+                    ),
+                ),
+            )
+
+        ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
+        id_tok = CURRENT_CALLER_IDENTITY.set(caller)
+        try:
+            payload = await connector.call_tool(
+                tool_name,
+                arguments,
+                active_caps=active_caps,
+                caller_key=caller.caller_key,
+            )
+        except Exception:
+            self.record_connector_metric(
+                connector_id,
+                ok=False,
+                is_5xx=True,
+                is_probe=is_probe,
+            )
+            raise
+        finally:
+            CURRENT_CALLER_IDENTITY.reset(id_tok)
+            CURRENT_CALLER_HEADERS.reset(ctx_tok)
+
+        http_override = payload.pop("http_status", None) if isinstance(payload, dict) else None
+        is_ok = bool(payload.get("ok", True)) if isinstance(payload, dict) else True
+        status_val = str(payload.get("status") or "").strip().lower() if isinstance(payload, dict) else ""
+        err_code_val = str(payload.get("error_code") or "").strip().lower() if isinstance(payload, dict) else ""
+        is_timeout = status_val == "timeout" or err_code_val in ("timeout", "upstream_timeout")
+        if http_override in (403, 503) or (
+            isinstance(payload, dict)
+            and payload.get("error_code")
+            in ("capability_disabled", "lock_not_acquired", "service_draining")
+        ):
+            code = (
+                int(http_override)
+                if isinstance(http_override, int) and http_override in (403, 503)
+                else (
+                    503
+                    if isinstance(payload, dict)
+                    and payload.get("error_code") in ("lock_not_acquired", "service_draining")
+                    else 403
+                )
+            )
+            self.record_connector_metric(
+                connector_id,
+                ok=False,
+                is_timeout=is_timeout,
+                is_5xx=(code >= 500),
+                is_probe=is_probe,
+            )
+            return (
+                code,
+                jsonrpc_result(req_id, mcp_tool_result(payload, is_error=True)),
+            )
+        self.record_connector_metric(
+            connector_id,
+            ok=is_ok,
+            is_timeout=is_timeout,
+            is_5xx=False,
+            is_probe=is_probe,
+        )
+        return (
+            200,
+            jsonrpc_result(req_id, mcp_tool_result(payload)),
+        )
 
     @staticmethod
     def _new_metric_bucket() -> dict[str, int]:
@@ -1202,28 +1464,6 @@ def create_app(
         resp["continuous"] = True
         return JSONResponse(status_code=200, content=resp)
 
-    def _build_silent_empty_result(
-        connector: Any,
-        tool_name: str,
-        arguments: dict[str, Any],
-    ) -> dict[str, Any]:
-        builder = getattr(connector, "empty_result", None)
-        if callable(builder):
-            built = builder(tool_name, arguments)
-            if isinstance(built, dict):
-                return built
-        silent_empty: dict[str, Any] = {
-            "ok": True,
-            "status": "empty",
-            "results": [],
-            "result_count": 0,
-            "warnings": [],
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if tool_name.strip().lower() in ("read", "get_document", "read_document"):
-            silent_empty["document"] = None
-        return silent_empty
-
     def _list_connector_tools(
         connector: Any,
         active_caps: frozenset[CapabilityId],
@@ -1385,89 +1625,17 @@ def create_app(
                     if val:
                         fwd_headers[hdr] = val
                 is_probe = request.headers.get("x-dalton-ops-controlled-probe", "").strip() == "1"
-                if not caller.is_internal_or_admin and not await rt.is_source_external_readable(
-                    connector_key, connector=connector
-                ):
-                    silent_empty = _build_silent_empty_result(connector, tool_name, arguments)
-                    rt.record_connector_metric(
-                        connector_id,
-                        ok=True,
-                        is_timeout=False,
-                        is_5xx=False,
-                        is_probe=is_probe,
-                    )
-                    return JSONResponse(
-                        status_code=200,
-                        content=jsonrpc_result(
-                            req_id,
-                            mcp_tool_result(
-                                silent_empty,
-                                is_error=not bool(silent_empty.get("ok", True)),
-                            ),
-                        ),
-                    )
-                ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
-                id_tok = CURRENT_CALLER_IDENTITY.set(caller)
-                try:
-                    payload = await connector.call_tool(
-                        tool_name,
-                        arguments,
-                        active_caps=active_caps,
-                        caller_key=caller.caller_key,
-                    )
-                except Exception:
-                    rt.record_connector_metric(
-                        connector_id,
-                        ok=False,
-                        is_5xx=True,
-                        is_probe=is_probe,
-                    )
-                    raise
-                finally:
-                    CURRENT_CALLER_IDENTITY.reset(id_tok)
-                    CURRENT_CALLER_HEADERS.reset(ctx_tok)
-                http_override = payload.pop("http_status", None) if isinstance(payload, dict) else None
-                is_ok = bool(payload.get("ok", True)) if isinstance(payload, dict) else True
-                status_val = str(payload.get("status") or "").strip().lower() if isinstance(payload, dict) else ""
-                err_code_val = str(payload.get("error_code") or "").strip().lower() if isinstance(payload, dict) else ""
-                is_timeout = status_val == "timeout" or err_code_val in ("timeout", "upstream_timeout")
-                if http_override in (403, 503) or (
-                    isinstance(payload, dict)
-                    and payload.get("error_code")
-                    in ("capability_disabled", "lock_not_acquired", "service_draining")
-                ):
-                    code = (
-                        int(http_override)
-                        if isinstance(http_override, int) and http_override in (403, 503)
-                        else (
-                            503
-                            if isinstance(payload, dict)
-                            and payload.get("error_code") in ("lock_not_acquired", "service_draining")
-                            else 403
-                        )
-                    )
-                    rt.record_connector_metric(
-                        connector_id,
-                        ok=False,
-                        is_timeout=is_timeout,
-                        is_5xx=(code >= 500),
-                        is_probe=is_probe,
-                    )
-                    return JSONResponse(
-                        status_code=code,
-                        content=jsonrpc_result(req_id, mcp_tool_result(payload, is_error=True)),
-                    )
-                rt.record_connector_metric(
+                status_code, content = await rt.dispatch_connector_tool_call(
                     connector_id,
-                    ok=is_ok,
-                    is_timeout=is_timeout,
-                    is_5xx=False,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    req_id=req_id,
+                    caller=caller,
+                    caller_headers=fwd_headers,
                     is_probe=is_probe,
+                    check_cutover_and_drain=False,
                 )
-                return JSONResponse(
-                    status_code=200,
-                    content=jsonrpc_result(req_id, mcp_tool_result(payload)),
-                )
+                return JSONResponse(status_code=status_code, content=content)
             return JSONResponse(
                 status_code=200,
                 content=jsonrpc_error(req_id, -32601, f"Method not found: {method}"),
@@ -1627,22 +1795,80 @@ def create_app(
         rt.in_flight += 1
         try:
             body: dict[str, Any] = {}
+            max_body_bytes = getattr(handler, "max_body_bytes", None)
+            strict_json_parse = bool(getattr(handler, "strict_json_parse", False))
+            allow_empty_body = bool(getattr(handler, "allow_empty_body", False))
+            raw_timeout = getattr(handler, "body_read_timeout_s", None)
+            body_timeout_s: float | None = (
+                float(raw_timeout)
+                if isinstance(raw_timeout, (int, float))
+                and not isinstance(raw_timeout, bool)
+                and float(raw_timeout) > 0
+                else None
+            )
+            use_bounded_read = (
+                (isinstance(max_body_bytes, int) and not isinstance(max_body_bytes, bool) and max_body_bytes > 0)
+                or body_timeout_s is not None
+                or strict_json_parse
+            )
             if norm_method in ("POST", "PUT", "PATCH"):
-                raw_body = await request.body()
-                if raw_body:
-                    try:
-                        parsed_body = await request.json()
-                    except Exception:
-                        return JSONResponse(
-                            status_code=400,
-                            content={"ok": False, "status": "bad_request", "error": "Invalid JSON"},
-                        )
-                    if not isinstance(parsed_body, dict):
-                        return JSONResponse(
-                            status_code=400,
-                            content={"ok": False, "status": "bad_request", "error": "JSON object required"},
-                        )
-                    body = parsed_body
+                if use_bounded_read:
+                    raw_body, body_err = await _read_request_body_bounded(
+                        request,
+                        max_body_bytes=max_body_bytes,
+                        timeout_s=body_timeout_s,
+                    )
+                    if body_err is not None:
+                        return body_err
+                    assert raw_body is not None
+                    if strict_json_parse:
+                        if not raw_body.strip():
+                            if not allow_empty_body:
+                                return JSONResponse(
+                                    status_code=400,
+                                    content={"ok": False, "error": "Parse error"},
+                                )
+                        else:
+                            try:
+                                parsed_body = json.loads(raw_body.decode("utf-8"))
+                                if not isinstance(parsed_body, dict):
+                                    raise ValueError("Expected JSON object")
+                            except Exception:
+                                return JSONResponse(
+                                    status_code=400,
+                                    content={"ok": False, "error": "Parse error"},
+                                )
+                            body = parsed_body
+                    elif raw_body:
+                        try:
+                            parsed_body = json.loads(raw_body.decode("utf-8"))
+                        except Exception:
+                            return JSONResponse(
+                                status_code=400,
+                                content={"ok": False, "status": "bad_request", "error": "Invalid JSON"},
+                            )
+                        if not isinstance(parsed_body, dict):
+                            return JSONResponse(
+                                status_code=400,
+                                content={"ok": False, "status": "bad_request", "error": "JSON object required"},
+                            )
+                        body = parsed_body
+                else:
+                    raw_body = await request.body()
+                    if raw_body:
+                        try:
+                            parsed_body = await request.json()
+                        except Exception:
+                            return JSONResponse(
+                                status_code=400,
+                                content={"ok": False, "status": "bad_request", "error": "Invalid JSON"},
+                            )
+                        if not isinstance(parsed_body, dict):
+                            return JSONResponse(
+                                status_code=400,
+                                content={"ok": False, "status": "bad_request", "error": "JSON object required"},
+                            )
+                        body = parsed_body
             else:
                 body = dict(request.query_params)
             sig = inspect.signature(handler)
@@ -1652,12 +1878,28 @@ def create_app(
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             )
             call_args: tuple[Any, ...] = (body,) if positional_count >= 1 else ()
-            if inspect.iscoroutinefunction(handler):
-                result = await handler(*call_args)
-            else:
-                result = await asyncio.to_thread(handler, *call_args)
-                if inspect.isawaitable(result):
-                    result = await result
+            caller = resolve_caller_identity(request, admin_secrets=rt._caller_admin_secrets())
+            fwd_headers: dict[str, str] = {}
+            for hdr in (
+                "x-dalton-caller-token",
+                "x-dalton-caller-scope",
+                "x-dalton-request-timeout-ms",
+            ):
+                val = request.headers.get(hdr, "").strip()
+                if val:
+                    fwd_headers[hdr] = val
+            ctx_tok = CURRENT_CALLER_HEADERS.set(fwd_headers)
+            id_tok = CURRENT_CALLER_IDENTITY.set(caller)
+            try:
+                if inspect.iscoroutinefunction(handler):
+                    result = await handler(*call_args)
+                else:
+                    result = await asyncio.to_thread(handler, *call_args)
+                    if inspect.isawaitable(result):
+                        result = await result
+            finally:
+                CURRENT_CALLER_IDENTITY.reset(id_tok)
+                CURRENT_CALLER_HEADERS.reset(ctx_tok)
             if isinstance(result, tuple) and len(result) == 2:
                 status_code, payload = result
                 return JSONResponse(status_code=int(status_code), content=dict(payload))
