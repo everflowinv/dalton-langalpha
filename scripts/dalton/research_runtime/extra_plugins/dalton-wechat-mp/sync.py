@@ -54,6 +54,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_MAX_DAILY_PER_ACCOUNT = 10
 DEFAULT_MAX_DAILY_TOTAL = 40
+DEFAULT_MAX_DAILY_IMAGE_DISCOVERS = 10
 DEFAULT_BACKFILL_MONTHS = 6
 DEFAULT_BACKFILL_MAX_READS = 100
 GET_DOC_MAX_CHARS = 30000
@@ -790,10 +791,16 @@ def fetch_full_document(
     offset = 0
     sha: str | None = None
     last_meta: dict[str, Any] = {}
+    image_urls: list[str] | None = None
 
     for _ in range(MAX_DOC_PAGES):
-        res = _invoke_mcp(mcp_fn, "get_document", {"doc_id": doc_id, "offset": offset, "max_chars": GET_DOC_MAX_CHARS})
+        req_args: dict[str, Any] = {"doc_id": doc_id, "offset": offset, "max_chars": GET_DOC_MAX_CHARS}
+        if offset == 0:
+            req_args["include_image_urls"] = True
+        res = _invoke_mcp(mcp_fn, "get_document", req_args)
         pages.append(res)
+        if offset == 0 and isinstance(res.get("image_urls"), list):
+            image_urls = [str(u).strip() for u in res["image_urls"] if isinstance(u, str) and str(u).strip()]
         page_sha = res.get("content_sha256")
         if sha and page_sha and page_sha != sha:
             raise AlphaEngineError("E_VERSION_CHANGED")
@@ -806,7 +813,7 @@ def fetch_full_document(
         next_offset = res.get("next_offset")
         if next_offset is None or res.get("complete") is True:
             full_text = "".join(parts)
-            raw_record = {
+            raw_record: dict[str, Any] = {
                 "doc_id": doc_id,
                 "fetched_at": now_iso(),
                 "content_sha256": sha,
@@ -814,6 +821,8 @@ def fetch_full_document(
                 "metadata": last_meta,
                 "pages": pages,
             }
+            if image_urls:
+                raw_record["image_urls"] = image_urls
             return full_text, last_meta, raw_record
 
         next_off_int = int(next_offset)
@@ -838,13 +847,24 @@ def _extract_source_url(meta: dict[str, Any], raw_item: dict[str, Any]) -> str |
     return None
 
 
-def _default_image_drain(code_root: Path, *, max_jobs: int) -> dict[str, Any]:
+def _default_image_drain(
+    code_root: Path,
+    *,
+    max_jobs: int,
+    max_discoveries: int | None = None,
+    usage_date: str | None = None,
+) -> dict[str, Any]:
     scripts_dir = str(code_root / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     from research_images import drain
 
-    return drain(SOURCE_ID, max_jobs=max_jobs)
+    return drain(
+        SOURCE_ID,
+        max_jobs=max_jobs,
+        max_discoveries=max_discoveries,
+        usage_date=usage_date,
+    )
 
 
 def _list_pending_image_jobs(root: Path, source: str = SOURCE_ID) -> list[dict[str, Any]]:
@@ -875,10 +895,27 @@ def _call_image_drainer(
     image_drainer: Callable[..., dict[str, Any]] | None,
     code_root: Path,
     max_jobs: int,
+    *,
+    max_discoveries: int | None = None,
+    usage_date: str | None = None,
 ) -> dict[str, Any]:
     if image_drainer is None:
-        return _default_image_drain(code_root, max_jobs=max_jobs)
+        return _default_image_drain(
+            code_root,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
     params = list(inspect.signature(image_drainer).parameters.values())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    param_names = {p.name for p in params}
+    kwargs: dict[str, Any] = {}
+    if has_var_kw or "max_discoveries" in param_names:
+        kwargs["max_discoveries"] = max_discoveries
+    if has_var_kw or "usage_date" in param_names:
+        kwargs["usage_date"] = usage_date
+    if kwargs:
+        return image_drainer(max_jobs, **kwargs)
     if params:
         return image_drainer(max_jobs)
     return image_drainer()
@@ -889,13 +926,13 @@ def _enqueue_and_drain_images(
     *,
     enqueue_images: bool,
     drain_images: bool,
-    quota_hit: bool,
+    read_quota_hit: bool,
     remaining_quota: int,
-    reserve_reads: Callable[[int], None],
+    usage_date: str,
     image_enqueuer: Callable[..., dict[str, Any] | None] | None,
     image_drainer: Callable[..., dict[str, Any]] | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
-    """Retry pending image enqueues, reserve quota before HTML discovery, and bound worker by remaining_quota."""
+    """Retry pending image enqueues and trigger worker; worker owns discovery ledger charging."""
     enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     if enqueue_images:
         enqueue_res = store.enqueue_pending_images(image_enqueuer=image_enqueuer)
@@ -906,26 +943,43 @@ def _enqueue_and_drain_images(
     pending_before = _list_pending_image_jobs(store.root, SOURCE_ID)
     if not pending_before:
         return enqueue_res, None, 0
-    if quota_hit:
+
+    undiscovered_count = sum(1 for j in pending_before if "items" not in j)
+    pre_discovered_count = len(pending_before) - undiscovered_count
+
+    if pre_discovered_count == 0 and read_quota_hit:
         return enqueue_res, {"ok": True, "status": "pending", "reason": "upstream_quota_hit"}, 0
 
-    budget = max(0, int(remaining_quota))
-    if budget <= 0:
+    discovery_budget = 0 if read_quota_hit else max(0, int(remaining_quota))
+    reserved_legacy = min(discovery_budget, undiscovered_count)
+    max_jobs = min(500, reserved_legacy + pre_discovered_count)
+    if max_jobs <= 0:
         return enqueue_res, {"ok": True, "status": "pending", "reason": "quota_exhausted"}, 0
 
-    max_jobs = min(budget, len(pending_before))
-    planned_discoveries = sum(1 for j in pending_before[:max_jobs] if "items" not in j)
-    if planned_discoveries > 0:
-        reserve_reads(planned_discoveries)
-
+    before_discover = store.get_daily_usage(usage_date)["image_discover"]
     try:
-        drain_res = _call_image_drainer(image_drainer, store.code_root, max_jobs)
+        drain_res = _call_image_drainer(
+            image_drainer,
+            store.code_root,
+            max_jobs,
+            max_discoveries=reserved_legacy,
+            usage_date=usage_date,
+        )
     except Exception as exc:
-        drain_res = {"ok": False, "status": "partial", "error": classify_error_code(exc)}
+        drain_res = {"ok": False, "status": "partial", "error": classify_error_code(exc), "discovery_reads": 0}
+
+    after_discover = store.get_daily_usage(usage_date)["image_discover"]
+    ledger_delta = max(0, after_discover - before_discover)
+    reported = (
+        max(0, int(drain_res.get("discovery_reads") or 0))
+        if isinstance(drain_res, dict) and "discovery_reads" in drain_res
+        else 0
+    )
+    actual_discoveries = ledger_delta if ledger_delta > 0 else reported
 
     if isinstance(drain_res, dict):
-        drain_res = {**drain_res, "max_jobs": max_jobs, "discovery_reads": planned_discoveries}
-    return enqueue_res, drain_res, planned_discoveries
+        drain_res = {**drain_res, "max_jobs": max_jobs, "discovery_reads": actual_discoveries}
+    return enqueue_res, drain_res, actual_discoveries
 
 
 def _format_unresolved_detail(unresolved: list[dict[str, Any]]) -> str:
@@ -1106,12 +1160,13 @@ def _run_sync_locked(
     batch_date_from = date_from or shift_date(today_str, -lookback_days)
 
     # 3. Single batched search_library query across all known IDs until has_more=false
-    quota_hit = bool(res_info["quota_hit"])
+    search_quota_hit = bool(res_info["quota_hit"])
+    read_quota_hit = False
     listed: list[dict[str, Any]] = []
     pages_fetched = 0
     list_exhausted = True
     unattributed_count = 0
-    if not quota_hit and id_to_account:
+    if not search_quota_hit and id_to_account:
         try:
             list_res = list_batched_articles(
                 mcp,
@@ -1134,7 +1189,7 @@ def _run_sync_locked(
         except AlphaEngineError as exc:
             err_code = classify_error_code(exc)
             if err_code == "E_QUOTA_EXCEEDED":
-                quota_hit = True
+                search_quota_hit = True
             elif err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 unavail_status = (
                     "no_module_page"
@@ -1200,7 +1255,7 @@ def _run_sync_locked(
     unread.sort(key=lambda x: (x["publish_date"], x["publish_time"], x["doc_id"]))
 
     usage_today = store.get_daily_usage(today_str)
-    used_total_today = int(usage_today["total"])
+    used_total_today = max(0, int(usage_today["total"]) - int(usage_today["image_discover"]))
     used_by_account_today: dict[str, int] = dict(usage_today["accounts"])
 
     per_account_reads: dict[str, int] = {}
@@ -1226,7 +1281,7 @@ def _run_sync_locked(
         iid = item["institution_id"]
         acc = id_to_account[iid]
         acc_cap = max(1, int(acc.get("max_daily_reads") or per_account_default))
-        if quota_hit or used_total_today >= total_cap or used_by_account_today.get(iid, 0) >= acc_cap:
+        if read_quota_hit or used_total_today >= total_cap or used_by_account_today.get(iid, 0) >= acc_cap:
             deferred_by_account.setdefault(iid, []).append(item)
             continue
 
@@ -1242,7 +1297,7 @@ def _run_sync_locked(
         except AlphaEngineError as exc:
             err_code = classify_error_code(exc)
             if err_code == "E_QUOTA_EXCEEDED":
-                quota_hit = True
+                read_quota_hit = True
                 deferred_by_account.setdefault(iid, []).append(item)
                 continue
             if err_code == "E_NO_ACCESS":
@@ -1296,6 +1351,7 @@ def _run_sync_locked(
             source_url=_extract_source_url(meta, item["raw_item"]),
             raw_payload=raw_record,
             enqueue_images=enqueue_images,
+            image_urls=raw_record.get("image_urls"),
             image_enqueuer=image_enqueuer,
         )
         if cap["reused"]:
@@ -1309,6 +1365,7 @@ def _run_sync_locked(
             max_read_pub_at[iid] = pub
 
     # 5. Update per-account failure_dates (adjacent Shanghai calendar days >= 2 alerts)
+    quota_hit = search_quota_hit or read_quota_hit
     failing_alert_items: list[str] = []
     if not (quota_hit and not listed):
         for iid, acc in id_to_account.items():
@@ -1355,18 +1412,18 @@ def _run_sync_locked(
     # 6. Stage 2: embed pending docs (always runs even if quota_hit or disconnected)
     embed_res = store.index_pending(embed=embed_fn)
 
-    # 7. Retry pending image enqueues + drain at most remaining daily quota jobs (pre-deducted)
+    # 7. Retry pending image enqueues + drain images (worker charges daily discovery ledger under lock)
     image_enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     image_drain_res: dict[str, Any] | None = None
     if not disconnected:
-        remaining_daily = max(0, total_cap - store.get_daily_usage(today_str)["total"])
+        remaining_image_daily = max(0, DEFAULT_MAX_DAILY_IMAGE_DISCOVERS - store.get_daily_usage(today_str)["image_discover"])
         image_enqueue_res, image_drain_res, _ = _enqueue_and_drain_images(
             store,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
-            quota_hit=quota_hit,
-            remaining_quota=remaining_daily,
-            reserve_reads=lambda n: store.record_daily_read(today_str, count=n, is_image_discover=True),
+            read_quota_hit=read_quota_hit,
+            remaining_quota=remaining_image_daily,
+            usage_date=today_str,
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
@@ -1554,19 +1611,14 @@ def _run_backfill_locked(
     # Auto-stop once every known enabled account has completed every month slice.
     if id_to_account and not pending_slices:
         embed_res = store.index_pending(embed=embed_fn)
-        img_reads = 0
-
-        def _reserve_completed_img(n: int) -> None:
-            nonlocal img_reads
-            img_reads += n
-
-        image_enqueue_res, image_drain_res, _ = _enqueue_and_drain_images(
+        remaining_image_daily = max(0, DEFAULT_MAX_DAILY_IMAGE_DISCOVERS - store.get_daily_usage(today_str)["image_discover"])
+        image_enqueue_res, image_drain_res, img_reads = _enqueue_and_drain_images(
             store,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
-            quota_hit=False,
-            remaining_quota=read_limit,
-            reserve_reads=_reserve_completed_img,
+            read_quota_hit=False,
+            remaining_quota=remaining_image_daily,
+            usage_date=today_str,
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
@@ -1690,7 +1742,8 @@ def _run_backfill_locked(
     pending_slices = _pending_month_slices(month_slices, list(id_to_account.keys()), completed_months)
 
     existing_ids = store.existing_ae_doc_ids()
-    quota_hit = bool(res_info["quota_hit"])
+    search_quota_hit = bool(res_info["quota_hit"])
+    read_quota_hit = False
     reads_used = 0
     text_reads_used = 0
     image_reads_used = 0
@@ -1709,7 +1762,7 @@ def _run_backfill_locked(
     months_processed: list[str] = []
 
     for month_key, win_from, win_to, missing_ids in pending_slices:
-        if quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
+        if search_quota_hit or read_quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
             break
         month_id_to_account = {iid: id_to_account[iid] for iid in missing_ids}
         try:
@@ -1723,7 +1776,7 @@ def _run_backfill_locked(
         except AlphaEngineError as exc:
             err_code = classify_error_code(exc)
             if err_code == "E_QUOTA_EXCEEDED":
-                quota_hit = True
+                search_quota_hit = True
                 break
             if err_code in ("E_MCP_UNREACHABLE", "E_AUTH_REQUIRED", "E_MODULE_PAGE_REQUIRED"):
                 disconnected = True
@@ -1763,7 +1816,7 @@ def _run_backfill_locked(
         month_had_failure = False
         month_had_unprocessed = False
         for item in unread:
-            if quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
+            if read_quota_hit or disconnected or no_access_paused or reads_used >= read_limit:
                 month_had_unprocessed = True
                 break
 
@@ -1777,7 +1830,7 @@ def _run_backfill_locked(
             except AlphaEngineError as exc:
                 err_code = classify_error_code(exc)
                 if err_code == "E_QUOTA_EXCEEDED":
-                    quota_hit = True
+                    read_quota_hit = True
                     month_had_unprocessed = True
                     break
                 if err_code == "E_NO_ACCESS":
@@ -1831,6 +1884,7 @@ def _run_backfill_locked(
                 source_url=_extract_source_url(meta, item["raw_item"]),
                 raw_payload=raw_record,
                 enqueue_images=enqueue_images,
+                image_urls=raw_record.get("image_urls"),
                 image_enqueuer=image_enqueuer,
             )
             existing_ids.add(item["doc_id"])
@@ -1844,7 +1898,7 @@ def _run_backfill_locked(
         month_done = (
             month_exhausted
             and month_unattributed == 0
-            and not quota_hit
+            and not (search_quota_hit or read_quota_hit)
             and not disconnected
             and not month_had_failure
             and not month_had_unprocessed
@@ -1881,27 +1935,24 @@ def _run_backfill_locked(
 
     embed_res = store.index_pending(embed=embed_fn)
 
+    quota_hit = search_quota_hit or read_quota_hit
     image_enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     image_drain_res: dict[str, Any] | None = None
     if not disconnected:
-        remaining_backfill = max(0, read_limit - reads_used)
-
-        def _reserve_backfill_img(n: int) -> None:
-            nonlocal reads_used, image_reads_used
-            reads_used += n
-            image_reads_used += n
-
-        image_enqueue_res, image_drain_res, reserved_img = _enqueue_and_drain_images(
+        remaining_image_daily = max(0, DEFAULT_MAX_DAILY_IMAGE_DISCOVERS - store.get_daily_usage(today_str)["image_discover"])
+        image_enqueue_res, image_drain_res, recorded_img = _enqueue_and_drain_images(
             store,
             enqueue_images=enqueue_images,
             drain_images=drain_images,
-            quota_hit=quota_hit,
-            remaining_quota=remaining_backfill,
-            reserve_reads=_reserve_backfill_img,
+            read_quota_hit=read_quota_hit,
+            remaining_quota=remaining_image_daily,
+            usage_date=today_str,
             image_enqueuer=image_enqueuer,
             image_drainer=image_drainer,
         )
-        if reserved_img > 0:
+        if recorded_img > 0:
+            reads_used += recorded_img
+            image_reads_used += recorded_img
             new_state = _build_state(reads_used)
             atomic_write_json(_backfill_state_path(store), new_state)
         img_unavail_err = _extract_image_drain_unavailable_error(image_drain_res)

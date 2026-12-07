@@ -226,8 +226,9 @@ class ImageStore:
             job=json.loads(file.read_text())
             if job['source']!=source or (doc_key is not None and job['doc_key']!=doc_key):continue
             counts['tracked_jobs']+=1
-            counts['complete_jobs' if job['status']=='complete' else 'pending_jobs']+=1
-            if job['status']!='complete' and job.get('attempts',0)>=3:counts['exhausted_jobs']+=1
+            if job['status']=='complete':counts['complete_jobs']+=1
+            elif job.get('attempts',0)>=3:counts['exhausted_jobs']+=1
+            else:counts['pending_jobs']+=1
         return {**counts,'scope':'only_captured_assets; historical_documents_not_fully_backfilled'}
 
     def related(self,source,doc_key):
@@ -304,23 +305,27 @@ class ImageStore:
             'warning':'视觉提取可能漏读数字或正负号，引用前须核原图。'}
 
 
-def enqueue(source,doc_key,kind,payload,metadata,root=None):
+def enqueue(source,doc_key,kind,payload,metadata,root=None,items=None):
     store=ImageStore(DATA_ROOT if root is None else root);key=sha((source+'\0'+doc_key).encode())
     store.home.mkdir(parents=True,exist_ok=True,mode=0o700)
     os.chmod(store.home,0o700)
     file=store.home/'queue'/(key+'.json')
     if file.exists():return {'job':key,'status':'queued_or_existing'}
-    atomic_json(file,{'key':key,'source':source,'doc_key':doc_key,'kind':kind,'payload':payload,
-                     'metadata':metadata,'created_at':now(),'status':'queued','results':{},'attempts':0})
+    job={'key':key,'source':source,'doc_key':doc_key,'kind':kind,'payload':payload,
+         'metadata':metadata,'created_at':now(),'status':'queued','results':{},'attempts':0}
+    if items:job['items']=list(items)
+    atomic_json(file,job)
     return {'job':key,'status':'queued'}
 
 
-def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None):
+def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None,max_discoveries=None,usage_date=None):
     """Called by existing ingestion CLIs; worker has Pillow/PyMuPDF in wiki venv."""
     import subprocess
     args=['bash',str(CODE_ROOT/'scripts/research_images.sh'),'process','--seconds',str(seconds),'--max-images',str(max_images)]
     if source:args+=['--source',source]
     if max_jobs is not None:args+=['--max-jobs',str(int(max_jobs))]
+    if max_discoveries is not None:args+=['--max-discoveries',str(int(max_discoveries))]
+    if usage_date:args+=['--usage-date',str(usage_date)]
     if legacy_gmail_only:args.append('--legacy-gmail-only')
     stdin_text=None
     if not legacy_gmail_only and isinstance(proxy_ctx,dict) and proxy_ctx.get('uds_socket_path') and proxy_ctx.get('session_secret'):
@@ -337,7 +342,7 @@ def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest='command',required=True)
-    p=sub.add_parser('process');p.add_argument('--source',choices=allowed_sources());p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--max-jobs',type=int,default=None);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true');p.add_argument('--legacy-gmail-only',action='store_true')
+    p=sub.add_parser('process');p.add_argument('--source',choices=allowed_sources());p.add_argument('--seconds',type=int,default=120);p.add_argument('--max-images',type=int,default=48);p.add_argument('--max-jobs',type=int,default=None);p.add_argument('--max-discoveries',type=int,default=None);p.add_argument('--usage-date',default=None);p.add_argument('--retry',action='store_true');p.add_argument('--proxy-stdin',action='store_true');p.add_argument('--legacy-gmail-only',action='store_true')
     for name in ('read','describe'):
         p=sub.add_parser(name);p.add_argument('--document',required=True)
     sub.add_parser('status')
@@ -360,6 +365,8 @@ def main():
                 proxy_ctx=proxy_ctx,
                 legacy_gmail_only=bool(getattr(a,'legacy_gmail_only',False)),
                 max_jobs=getattr(a,'max_jobs',None),
+                max_discoveries=getattr(a,'max_discoveries',None),
+                usage_date=getattr(a,'usage_date',None),
             )
         elif a.command=='read':result=store.read(a.document)
         elif a.command=='describe':result=store.describe(a.document)

@@ -12,6 +12,7 @@ import sys
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
@@ -1132,7 +1133,16 @@ def test_real_image_worker_entry_accepts_wechat_mp_without_research_connector(
     assert payload["jobs"] == [{"source": "wechat-mp", "doc_key": "alphaengine:ae_img_1", "status": "complete"}]
 
 
-def test_image_enqueue_retry_backlog_drain_and_quota_accounting(tmp_path: Path) -> None:
+def test_image_enqueue_retry_backlog_drain_and_quota_accounting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
     store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
     acc_file = _write_accounts(
         tmp_path / "accounts.json",
@@ -1167,20 +1177,32 @@ def test_image_enqueue_retry_backlog_drain_and_quota_accounting(tmp_path: Path) 
     assert r1["captured_new"] == 1
     assert store.status()["pending_image_enqueues"] == 1
 
-    # 2. Run 2 has 0 new articles, idempotently retries pending enqueue, drains backlog, and counts discovery read
+    # 2. Run 2 has 0 new articles, idempotently retries pending enqueue, drains backlog, and worker records discovery read
     drain_calls = 0
+    img_store = research_images.ImageStore(root=tmp_path, code_root=CODE_ROOT)
+    monkeypatch.setattr(
+        research_image_ingest,
+        "discover",
+        create_autospec(research_image_ingest.discover, return_value=[]),
+    )
 
-    def fake_drainer() -> dict[str, Any]:
+    def real_worker_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
         nonlocal drain_calls
         drain_calls += 1
-        # Simulate worker discovering items on every pending queue job
-        for qf in (tmp_path / "state" / "research-images" / "queue").glob("*.json"):
-            job = json.loads(qf.read_text(encoding="utf-8"))
-            job["items"] = []
-            job["attempts"] = job.get("attempts", 0) + 1
-            job["status"] = "complete"
-            qf.write_text(json.dumps(job), encoding="utf-8")
-        return {"ok": True, "status": "ok", "indexed": 0, "pending_jobs": 0}
+        return research_image_ingest.process(
+            img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
 
     r2 = sync_mod.run_sync(
         store=store,
@@ -1190,7 +1212,7 @@ def test_image_enqueue_retry_backlog_drain_and_quota_accounting(tmp_path: Path) 
         mcp_fn=fake_mcp,
         embed_fn=_fake_embed,
         drain_images=True,
-        image_drainer=fake_drainer,
+        image_drainer=real_worker_drainer,
     )
     assert r2["captured_new"] == 0
     assert r2["image_enqueue"]["enqueued"] == 1
@@ -1377,16 +1399,18 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
     import research_image_ingest
     import research_images
 
-    # 1. Daily sync at 39/40 with 2 undiscovered image jobs -> pre-deducts 1 (40/40) BEFORE worker runs,
-    #    passes max_jobs=1, real process() only discovers 1 job even when 0 images are found, never hits 41.
+    # 1. Daily sync hits full 40/40 text cap -> legacy image discovery STILL gets its own separate daily cap
+    #    (module constant DEFAULT_MAX_DAILY_IMAGE_DISCOVERS, default 10), pre-deducts BEFORE worker runs,
+    #    passes bounded max_jobs, and stops with quota_exhausted once image cap is reached.
+    assert sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS == 10
     store = store_mod.Store(root=tmp_path / "daily", code_root=CODE_ROOT)
     acc_file = _write_accounts(
         tmp_path / "accounts.json",
         [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
     )
     store.ensure_schema()
-    store.record_daily_read("2026-12-02", institution_id="INST_A", count=39)
-    for k in ("img_q1", "img_q2"):
+    store.record_daily_read("2026-12-02", institution_id="INST_A", count=40)
+    for k in ("img_q1", "img_q2", "img_q3"):
         research_images.enqueue(
             "wechat-mp",
             f"alphaengine:{k}",
@@ -1397,10 +1421,11 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
         )
 
     discovered_docs: list[str] = []
-    usage_seen_during_worker: list[int] = []
+    usage_seen_during_worker: list[tuple[int, int]] = []
 
     def fake_discover_zero_imgs(job: dict[str, Any], _store: Any) -> list[dict[str, Any]]:
-        usage_seen_during_worker.append(store.get_daily_usage("2026-12-02")["total"])
+        u = store.get_daily_usage("2026-12-02")
+        usage_seen_during_worker.append((u["total"], u["image_discover"]))
         discovered_docs.append(job["doc_key"])
         return []  # 0 images: max_images would NOT stop this, only max_jobs stops it!
 
@@ -1408,52 +1433,134 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
     img_store = research_images.ImageStore(root=store.root, code_root=CODE_ROOT)
     passed_max_jobs: list[int] = []
 
-    def bounded_drainer(max_jobs: int) -> dict[str, Any]:
+    def bounded_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
         passed_max_jobs.append(max_jobs)
-        return research_image_ingest.process(img_store, source="wechat-mp", seconds=30, max_images=48, max_jobs=max_jobs)
+        return research_image_ingest.process(
+            img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
 
     def empty_mcp(name: str, _args: dict[str, Any]) -> dict[str, Any]:
         if name == "auth_status":
             return {"status": "ready"}
         return {"results": [], "has_more": False, "cursor": None}
 
-    r1 = sync_mod.run_sync(
-        store=store,
-        accounts_path=acc_file,
-        today="2026-12-02",
-        max_total=40,
-        mcp_fn=empty_mcp,
-        embed_fn=_fake_embed,
-        drain_images=True,
-        image_drainer=bounded_drainer,
-    )
-    assert passed_max_jobs == [1]
-    assert usage_seen_during_worker == [40]  # pre-deducted BEFORE worker fetched HTML!
-    assert len(discovered_docs) == 1  # only 1 of 2 jobs processed
-    assert r1["daily_reads_total"] == 40
-    assert r1["image_drain"]["max_jobs"] == 1
-    assert r1["image_drain"]["discovery_reads"] == 1
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "DEFAULT_MAX_DAILY_IMAGE_DISCOVERS", 2)
+        r1 = sync_mod.run_sync(
+            store=store,
+            accounts_path=acc_file,
+            today="2026-12-02",
+            max_total=40,
+            mcp_fn=empty_mcp,
+            embed_fn=_fake_embed,
+            drain_images=True,
+            image_drainer=bounded_drainer,
+        )
+        assert passed_max_jobs == [2]
+        # Worker writes +1 into daily ledger under worker.lock right BEFORE each discover() call!
+        assert usage_seen_during_worker == [(41, 1), (42, 2)]
+        assert len(discovered_docs) == 2  # only 2 of 3 jobs processed
+        assert r1["daily_reads_total"] == 42
+        assert store.get_daily_usage("2026-12-02")["image_discover"] == 2
+        assert r1["image_drain"]["max_jobs"] == 2
+        assert r1["image_drain"]["discovery_reads"] == 2
 
-    # Second sync same day (40/40): remaining quota is 0 -> worker NOT called at all
-    r2 = sync_mod.run_sync(
-        store=store,
-        accounts_path=acc_file,
-        today="2026-12-02",
-        max_total=40,
-        mcp_fn=empty_mcp,
-        embed_fn=_fake_embed,
-        drain_images=True,
-        image_drainer=bounded_drainer,
-    )
-    assert passed_max_jobs == [1]  # not invoked again
-    assert r2["image_drain"]["reason"] == "quota_exhausted"
-    assert r2["daily_reads_total"] == 40
+        # Second sync same day (image_discover 2/2): remaining image quota is 0 -> worker NOT called at all
+        r2 = sync_mod.run_sync(
+            store=store,
+            accounts_path=acc_file,
+            today="2026-12-02",
+            max_total=40,
+            mcp_fn=empty_mcp,
+            embed_fn=_fake_embed,
+            drain_images=True,
+            image_drainer=bounded_drainer,
+        )
+        assert passed_max_jobs == [2]  # not invoked again
+        assert r2["image_drain"]["reason"] == "quota_exhausted"
+        assert r2["daily_reads_total"] == 42
 
-    # 2. Backfill cap includes BOTH text reads and image reads; stops at cap and does NOT starve daily sync!
+    # 2. Default module constant (10) works after text hits 40/40 without starving legacy image discovery.
+    store_default = store_mod.Store(root=tmp_path / "daily_default", code_root=CODE_ROOT)
+    acc_default = _write_accounts(
+        tmp_path / "accounts_default.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True, "max_daily_reads": 50}],
+    )
+    catalog_45 = [
+        {
+            "doc_id": f"art_{i:02d}",
+            "title": f"Article {i}",
+            "publish_time": f"2026-12-02 08:{i:02d}:00",
+            "institution_id": ["INST_A"],
+        }
+        for i in range(45)
+    ]
+
+    def full_day_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {"results": catalog_45, "has_more": False, "cursor": None}
+        if name == "get_document":
+            return {"text": f"正文 {args['doc_id']}", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    default_img_store = research_images.ImageStore(root=store_default.root, code_root=CODE_ROOT)
+    default_drainer_calls: list[int] = []
+
+    def default_worker_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
+        default_drainer_calls.append(max_jobs)
+        return research_image_ingest.process(
+            default_img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
+
+    r_full = sync_mod.run_sync(
+        store=store_default,
+        accounts_path=acc_default,
+        today="2026-12-02",
+        mcp_fn=full_day_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=default_worker_drainer,
+    )
+    assert r_full["reads_used"] == 40  # text cap remains 40
+    assert r_full["deferred_count"] == 5
+    assert default_drainer_calls == [sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS]  # 10 images still drained!
+    assert r_full["image_drain"]["discovery_reads"] == 10
+    assert r_full["daily_reads_total"] == 50  # 40 text + 10 image_discover recorded by worker
+    assert store_default.get_daily_usage("2026-12-02")["image_discover"] == 10
+
+    # 3. Backfill also uses the separate daily image cap (not read_limit - reads_used),
+    #    worker records image_discover into daily_usage, and does not starve images when text hits read_limit.
     bf_store = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
+    bf_img_store = research_images.ImageStore(root=bf_store.root, code_root=CODE_ROOT)
     bf_catalog = [
         {"doc_id": "bf_1", "title": "BF1", "publish_time": "2026-11-01 09:00:00", "institution_id": ["INST_A"]},
         {"doc_id": "bf_2", "title": "BF2", "publish_time": "2026-11-02 09:00:00", "institution_id": ["INST_A"]},
+        {"doc_id": "bf_3", "title": "BF3", "publish_time": "2026-11-03 09:00:00", "institution_id": ["INST_A"]},
     ]
 
     def bf_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1468,45 +1575,63 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
         raise AssertionError(name)
 
     bf_drainer_calls: list[int] = []
-    # max_reads=3: reads 2 text articles (enqueuing 2 image jobs), leaving remaining_quota=1 for image worker
-    rb = sync_mod.run_backfill(
-        store=bf_store,
-        accounts_path=acc_file,
-        since="2026-11-01",
-        today="2026-11-30",
-        max_reads=3,
-        mcp_fn=bf_mcp,
-        embed_fn=_fake_embed,
-        enqueue_images=True,
-        drain_images=True,
-        image_drainer=lambda mj: (bf_drainer_calls.append(mj), {"ok": True, "status": "ok"})[1],
-    )
-    assert rb["text_reads_used"] == 2
-    assert rb["image_reads_used"] == 1
-    assert rb["reads_used"] == 3
-    assert bf_drainer_calls == [1]
-    # Backfill reads did NOT pollute daily sync's Shanghai-date ledger
-    assert bf_store.get_daily_usage("2026-11-30")["total"] == 0
 
-    # Backfill hitting text cap (max_reads=2 with 2 text articles): remaining_quota=0 -> image worker NOT called
-    bf_store2 = store_mod.Store(root=tmp_path / "bf2", code_root=CODE_ROOT)
-    bf_drainer_calls2: list[int] = []
-    rb2 = sync_mod.run_backfill(
-        store=bf_store2,
-        accounts_path=acc_file,
-        since="2026-11-01",
-        today="2026-11-30",
-        max_reads=2,
-        mcp_fn=bf_mcp,
-        embed_fn=_fake_embed,
-        enqueue_images=True,
-        drain_images=True,
-        image_drainer=lambda mj: (bf_drainer_calls2.append(mj), {"ok": True, "status": "ok"})[1],
-    )
-    assert rb2["reads_used"] == 2
-    assert rb2["image_reads_used"] == 0
-    assert bf_drainer_calls2 == []
-    assert rb2["image_drain"]["reason"] == "quota_exhausted"
+    def bf_worker_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
+        bf_drainer_calls.append(max_jobs)
+        return research_image_ingest.process(
+            bf_img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "DEFAULT_MAX_DAILY_IMAGE_DISCOVERS", 2)
+        # max_reads=2 hits text cap (2/2), yet legacy image discovery still runs with its separate cap (2)
+        rb = sync_mod.run_backfill(
+            store=bf_store,
+            accounts_path=acc_file,
+            since="2026-11-01",
+            today="2026-11-30",
+            max_reads=2,
+            mcp_fn=bf_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=True,
+            drain_images=True,
+            image_drainer=bf_worker_drainer,
+        )
+        assert rb["text_reads_used"] == 2
+        assert rb["image_reads_used"] == 2
+        assert rb["reads_used"] == 4
+        assert bf_drainer_calls == [2]
+        assert bf_store.get_daily_usage("2026-11-30")["total"] == 2
+        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 2
+
+        # Second backfill same day: daily image_discover cap (2/2) already exhausted -> image worker NOT called
+        rb2 = sync_mod.run_backfill(
+            store=bf_store,
+            accounts_path=acc_file,
+            since="2026-11-01",
+            today="2026-11-30",
+            max_reads=2,
+            mcp_fn=bf_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=True,
+            drain_images=True,
+            image_drainer=bf_worker_drainer,
+        )
+        assert rb2["text_reads_used"] == 1
+        assert rb2["image_reads_used"] == 0
+        assert bf_drainer_calls == [2]
+        assert rb2["image_drain"]["reason"] == "quota_exhausted"
 
 
 def test_transport_errors_http_401_whitelist_and_adjacent_failure_days(tmp_path: Path) -> None:
@@ -2258,3 +2383,243 @@ def test_account_errors_structured_doc_id_cannot_bypass_whitelist(tmp_path: Path
     assert "E_OTHER" in detail
     assert "E_FAKE_INJECTED" not in detail
     assert "SECRET123" not in detail
+
+
+def test_sync_populates_image_items_from_get_document_and_drains_without_detail_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+    store.ensure_schema()
+
+    # Seed one legacy job (no 'items') and exhaust today's legacy image discovery cap (10/10)
+    # to prove pre-discovered jobs neither consume discovery quota nor invoke discover().
+    research_images.enqueue(
+        "wechat-mp",
+        "alphaengine:legacy_no_items",
+        "tmtb",
+        {"doc_id": "legacy_no_items"},
+        {"title": "Legacy", "date": "2026-12-01"},
+        root=tmp_path,
+    )
+    store.record_daily_read("2026-12-07", count=sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS, is_image_discover=True)
+
+    get_doc_calls: list[dict[str, Any]] = []
+    img_url = "https://mmbiz.qpic.cn/chart_pre_discovered.png?wx_fmt=png"
+
+    def fake_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            return {
+                "results": [
+                    {
+                        "doc_id": "doc_with_img",
+                        "title": "含图新文",
+                        "publish_time": "2026-12-07 09:00:00",
+                        "institution_id": ["INST_A"],
+                    },
+                    {
+                        "doc_id": "doc_no_img",
+                        "title": "无图新文",
+                        "publish_time": "2026-12-07 09:30:00",
+                        "institution_id": ["INST_A"],
+                    },
+                ],
+                "has_more": False,
+                "cursor": None,
+            }
+        if name == "get_document":
+            get_doc_calls.append(dict(args))
+            if args["doc_id"] == "doc_with_img":
+                return {
+                    "text": "含图正文",
+                    "next_offset": None,
+                    "complete": True,
+                    "metadata": {},
+                    "image_urls": [img_url, img_url],
+                }
+            return {
+                "text": "无图正文",
+                "next_offset": None,
+                "complete": True,
+                "metadata": {},
+                "image_urls": [],
+            }
+        raise AssertionError(name)
+
+    png_buf = io.BytesIO()
+    Image.new("RGB", (200, 160), color=(20, 110, 200)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    discover_stub = create_autospec(research_image_ingest.discover, side_effect=AssertionError("discover must not run"))
+    download_stub = create_autospec(research_image_ingest.download_image, return_value=png_bytes)
+    monkeypatch.setattr(research_image_ingest, "discover", discover_stub)
+    monkeypatch.setattr(research_image_ingest, "download_image", download_stub)
+
+    img_store = research_images.ImageStore(root=tmp_path, code_root=CODE_ROOT)
+    img_store.embed = create_autospec(img_store.embed, return_value=np.ones(research_images.DIMS, dtype=np.float32))
+    monkeypatch.setattr(research_images, "allowed_sources", lambda *_a, **_kw: ("company-wiki", "sales-notes", "tmtb", "funda-ai", "wechat-mp"))
+
+    def real_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
+        return research_image_ingest.process(
+            img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
+
+    res = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-07",
+        mcp_fn=fake_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert res["ok"] is True
+    assert res["captured_new"] == 2
+    assert all(call.get("include_image_urls") is True for call in get_doc_calls)
+
+    # Pre-discovered job completed with 0 detail reads and 0 discovery quota consumed
+    assert discover_stub.call_count == 0
+    assert download_stub.call_count == 1
+    assert download_stub.call_args[0][0] == img_url
+    assert res["image_drain"]["discovery_reads"] == 0
+    assert res["image_drain"]["indexed"] == 1
+    assert store.get_daily_usage("2026-12-07")["image_discover"] == sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS
+
+    # Inspect queue files:
+    # - doc_with_img (non-empty image_urls) got 'items' and completed without discover()
+    # - doc_no_img (empty image_urls=[]) did NOT write 'items' so attachment discovery stays available
+    # - legacy_no_items stayed untouched because discovery quota was already 10/10
+    by_key = {
+        json.loads(qf.read_text(encoding="utf-8"))["doc_key"]: json.loads(qf.read_text(encoding="utf-8"))
+        for qf in (tmp_path / "state" / "research-images" / "queue").glob("*.json")
+    }
+    assert by_key["alphaengine:doc_with_img"]["status"] == "complete"
+    assert len(by_key["alphaengine:doc_with_img"]["items"]) == 1
+    assert by_key["alphaengine:doc_with_img"]["items"][0]["src"] == img_url
+    assert by_key["alphaengine:doc_no_img"]["status"] == "queued"
+    assert "items" not in by_key["alphaengine:doc_no_img"]
+    assert by_key["alphaengine:legacy_no_items"]["status"] == "queued"
+    assert by_key["alphaengine:legacy_no_items"]["attempts"] == 0
+    assert "items" not in by_key["alphaengine:legacy_no_items"]
+
+
+def test_post_hoc_discovery_ledger_lock_contention_and_search_quota_independence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+
+    def search_quota_mcp(name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            raise sync_mod.AlphaEngineError("E_QUOTA_EXCEEDED: search quota reached")
+        raise AssertionError(name)
+
+    store = store_mod.Store(root=tmp_path / "case", code_root=CODE_ROOT)
+    store.ensure_schema()
+    for k in ("legacy_1", "legacy_2", "legacy_3"):
+        research_images.enqueue(
+            "wechat-mp",
+            f"alphaengine:{k}",
+            "tmtb",
+            {"doc_id": k},
+            {"title": k, "date": "2026-12-01"},
+            root=store.root,
+        )
+
+    img_store = research_images.ImageStore(root=store.root, code_root=CODE_ROOT)
+    discover_stub = create_autospec(research_image_ingest.discover, return_value=[])
+    monkeypatch.setattr(research_image_ingest, "discover", discover_stub)
+
+    def real_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
+        return research_image_ingest.process(
+            img_store,
+            source="wechat-mp",
+            seconds=30,
+            max_images=48,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
+
+    # 1. Worker lock held -> 0 discoveries performed, 0 deducted from daily ledger!
+    img_store.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (img_store.home / "worker.lock").open("w") as held_lock:
+        fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            r_locked = sync_mod.run_sync(
+                store=store,
+                accounts_path=acc_file,
+                today="2026-12-07",
+                mcp_fn=search_quota_mcp,
+                embed_fn=_fake_embed,
+                drain_images=True,
+                image_drainer=real_drainer,
+            )
+        finally:
+            fcntl.flock(held_lock, fcntl.LOCK_UN)
+
+    assert r_locked["quota_hit"] is True
+    assert r_locked["image_drain"]["status"] == "pending"
+    assert r_locked["image_drain"]["discovery_reads"] == 0
+    assert discover_stub.call_count == 0
+    assert store.get_daily_usage("2026-12-07")["image_discover"] == 0
+
+    # 2. After lock releases, search_library E_QUOTA_EXCEEDED does NOT block image discovery:
+    #    all 3 legacy jobs run and exactly 3 discoveries are written to the daily ledger.
+    r_after = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-07",
+        mcp_fn=search_quota_mcp,
+        embed_fn=_fake_embed,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert r_after["quota_hit"] is True
+    assert discover_stub.call_count == 3
+    assert r_after["image_drain"]["discovery_reads"] == 3
+    assert store.get_daily_usage("2026-12-07")["image_discover"] == 3

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, getRecordingTask, getDocumentInfo,
+import { searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, getRecordingTask, getDocument, getDocumentInfo,
+  extractImageUrlsFromHtml,
   bookInstitutionMeeting, formatInstitutionMeetingContent, resolveInstitutionChatId, BOOKING_API_PATH,
   compactSearchResult, documentMetadata, resultMatches, requireDatePair,
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
@@ -3146,4 +3147,101 @@ test('lane269 r5) success:true keeps business status codes; auth text on success
     classifyUpstreamError({ httpStatus: 401, transportStatus: 401, upstreamBody: { status_code: 429 } }),
     'auth',
   );
+});
+
+test('get_document include_image_urls extracts img URLs in a single upstream call and stays off by default', async () => {
+  assert.equal(TOOLS.get_document.inputSchema.properties.include_image_urls.default, false);
+
+  const html = [
+    '<p>正文段落</p>',
+    '<img src="https://mmbiz.qpic.cn/a.png?wx_fmt=png&amp;tp=webp" alt="chart 1" />',
+    '<img data-src=\'https://mmbiz.qpic.cn/b.jpg?wx_fmt=jpeg\' />',
+    '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" data-src="https://mmbiz.qpic.cn/c.png" />',
+    '<img src="https://mmbiz.qpic.cn/a.png?wx_fmt=png&amp;tp=webp" />',
+  ].join('');
+
+  let upstreamCalls = 0;
+  const fakeRequest = async (apiPath) => {
+    upstreamCalls += 1;
+    assert.match(apiPath, /\/summary\/detail\//);
+    return {
+      doc_id: 'wx_img_doc_1',
+      title: '公众号含图文章',
+      content: '纯文本正文内容',
+      original_text: html,
+    };
+  };
+
+  // With include_image_urls=true: single upstream call, returns deduplicated decoded image_urls without raw HTML
+  const withImgs = await getDocument(
+    { doc_id: 'wx_img_doc_1', include_image_urls: true },
+    fakeRequest,
+  );
+  assert.equal(upstreamCalls, 1);
+  assert.equal(withImgs.text, '纯文本正文内容');
+  assert.equal('original_text' in withImgs, false);
+  assert.deepEqual(withImgs.image_urls, [
+    'https://mmbiz.qpic.cn/a.png?wx_fmt=png&tp=webp',
+    'https://mmbiz.qpic.cn/b.jpg?wx_fmt=jpeg',
+    'https://mmbiz.qpic.cn/c.png',
+  ]);
+
+  // Default (include_image_urls omitted) on a fresh doc_id: omits image_urls completely
+  let defaultCalls = 0;
+  const withoutImgs = await getDocument(
+    { doc_id: 'wx_img_doc_default_off' },
+    async () => {
+      defaultCalls += 1;
+      return { doc_id: 'wx_img_doc_default_off', content: '纯文本', original_text: html };
+    },
+  );
+  assert.equal(defaultCalls, 1);
+  assert.equal('image_urls' in withoutImgs, false);
+
+  // Empty or missing original_text returns [] when include_image_urls=true
+  const noImgs = await getDocument(
+    { doc_id: 'wx_img_doc_empty', include_image_urls: true },
+    async () => ({ doc_id: 'wx_img_doc_empty', content: '无图正文', original_text: '<p>纯文字</p>' }),
+  );
+  assert.deepEqual(noImgs.image_urls, []);
+
+  // Rejects non-boolean include_image_urls
+  await assert.rejects(
+    getDocument({ doc_id: 'wx_img_doc_bad', include_image_urls: 'yes' }, fakeRequest),
+    /E_BAD_ARGS/,
+  );
+
+  assert.deepEqual(extractImageUrlsFromHtml(null), []);
+});
+
+test('extractImageUrlsFromHtml handles quoted > in attributes, drops only bad-entity img, and getDocument survives extractor crash', async () => {
+  const html = [
+    '<img alt="revenue > 10B" src="https://mmbiz.qpic.cn/gt-double.png?a=1&amp;b=2" />',
+    "<img title='q1 > q0' data-src='https://mmbiz.qpic.cn/gt-single.jpg' />",
+    '<img src="https://mmbiz.qpic.cn/bad-entity.png?x=&#x110000;" />',
+    '<img src="https://mmbiz.qpic.cn/bad-dec.png?x=&#99999999;" />',
+    '<img alt="after bad" src="https://mmbiz.qpic.cn/still-kept.png" />',
+  ].join('');
+
+  assert.deepEqual(extractImageUrlsFromHtml(html), [
+    'https://mmbiz.qpic.cn/gt-double.png?a=1&b=2',
+    'https://mmbiz.qpic.cn/gt-single.jpg',
+    'https://mmbiz.qpic.cn/still-kept.png',
+  ]);
+
+  // If the extractor throws unexpectedly, get_document still returns text normally and omits image_urls
+  const res = await getDocument(
+    { doc_id: 'wx_img_doc_extract_fail', include_image_urls: true },
+    async () => ({
+      doc_id: 'wx_img_doc_extract_fail',
+      title: '异常容错测试',
+      content: '正文内容必须正常返回',
+      original_text: '<img src="https://mmbiz.qpic.cn/x.png">',
+    }),
+    () => {
+      throw new Error('simulated extractor crash');
+    },
+  );
+  assert.equal(res.text, '正文内容必须正常返回');
+  assert.equal('image_urls' in res, false);
 });
