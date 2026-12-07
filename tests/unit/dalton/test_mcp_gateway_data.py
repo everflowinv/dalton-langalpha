@@ -1467,9 +1467,12 @@ async def test_sec_xbrl_and_treasury_enforce_remaining_deadlines_in_bounded_exec
     # 2. Treasury pagination loop shares one total deadline and stops before page 2 once expired.
     pages_requested: list[str] = []
 
-    def _slow_treasury_http(url: str, *, timeout: float = 25.0) -> str:
+    def _slow_treasury_http(
+        url: str, *, timeout: float = 25.0, deadline: float | None = None
+    ) -> str:
         pages_requested.append(url)
         assert 0 < timeout <= 0.5
+        assert deadline is not None
         _time.sleep(0.6)  # Exceeds the 0.5s total budget during page 1
         return json.dumps(
             {
@@ -2821,3 +2824,266 @@ async def test_r5_cnhk_read_partial_or_page_error_returns_retryable_upstream_err
         assert e5 is True
         assert r5["error"] == "not_found"
         assert r5["retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_item7_data_tools_chunked_deadline_timer_budget_and_cnhk_search_doc_id(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+    tmp_path: Any,
+) -> None:
+    """Lane 266 item 7: chunked read1 deadline, non-resetting timers, empty unmatched search, unique doc_id."""
+    import http.client
+    import io
+    import time as _time
+
+    from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
+    from plugins.dalton_sec import dalton_sec_mcp_server as sec_mod
+
+    # 7a) Chunked read1 decoding obeys deadline AND accurately decodes multi-chunk payloads.
+    def _make_chunked_response(chunks: list[bytes], *, delay_s: float = 0.0) -> Any:
+        it = iter(chunks)
+        fp = create_autospec(io.BufferedReader, instance=True)
+
+        def _read1(size: int = -1) -> bytes:
+            if delay_s > 0:
+                _time.sleep(delay_s)
+            return next(it, b"")
+
+        fp.read1.side_effect = _read1
+        resp = create_autospec(http.client.HTTPResponse, instance=True)
+        resp.chunked = True
+        resp.chunk_left = None
+        resp.fp = fp
+        return resp
+
+    # Valid multi-chunk decode for both SEC and macro helpers.
+    payload_chunks = [b"5;ext=1\r\nhello", b"\r\n6\r\n world\r\n0\r\nX-Tr: 1\r\n\r\n"]
+    assert (
+        sec_mod._read_response_with_deadline(
+            _make_chunked_response(payload_chunks),
+            deadline=_time.monotonic() + 2.0,
+        )
+        == b"hello world"
+    )
+    assert (
+        macro_mod._read_response_with_deadline(
+            _make_chunked_response(payload_chunks),
+            deadline=_time.monotonic() + 2.0,
+        )
+        == b"hello world"
+    )
+
+    # Slow chunk drip across read1() hits TimeoutError within deadline in both SEC and macro.
+    drip_chunks = [b"1\r\na\r\n"] * 20 + [b"0\r\n\r\n"]
+    with pytest.raises(TimeoutError):
+        sec_mod._read_response_with_deadline(
+            _make_chunked_response(drip_chunks, delay_s=0.04),
+            deadline=_time.monotonic() + 0.08,
+        )
+    with pytest.raises(TimeoutError):
+        macro_mod._read_response_with_deadline(
+            _make_chunked_response(drip_chunks, delay_s=0.04),
+            deadline=_time.monotonic() + 0.08,
+        )
+
+    # 7b-1) SEC _http_get_json computes deadline BEFORE cache check (slow cache check consumes budget).
+    seen_sec_timeout: list[float] = []
+
+    def _slow_cache_dir() -> Any:
+        _time.sleep(0.15)
+        return tmp_path
+
+    fast_resp = create_autospec(http.client.HTTPResponse, instance=True)
+    fast_resp.chunked = False
+    fast_resp.chunk_left = None
+    fast_resp.fp = None
+    fast_resp.__enter__.return_value = fast_resp
+    fast_resp.__exit__.return_value = None
+    fast_resp.read1.side_effect = [b'{"ok":true}', b""]
+    fast_resp.read.side_effect = [b'{"ok":true}', b""]
+
+    def _fake_urlopen(req: Any, *, timeout: float = 0.0) -> Any:
+        seen_sec_timeout.append(timeout)
+        return fast_resp
+
+    monkeypatch.setattr(sec_mod, "_LAST_HTTP_TS", 0.0)
+    monkeypatch.setattr(
+        sec_mod,
+        "_cache_dir",
+        create_autospec(sec_mod._cache_dir, side_effect=_slow_cache_dir),
+    )
+    monkeypatch.setattr(
+        sec_mod.urllib.request,
+        "urlopen",
+        create_autospec(sec_mod.urllib.request.urlopen, side_effect=_fake_urlopen),
+    )
+
+    res_sec = sec_mod._http_get_json(
+        "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
+        cache_key="slow_cache_budget_test",
+        timeout=1.0,
+    )
+    assert res_sec == {"ok": True}
+    assert len(seen_sec_timeout) == 1
+    assert 0 < seen_sec_timeout[0] <= 0.88  # Cache check consumed >= 0.15s of the 1.0s total budget.
+
+    # 7b-2) Macro pagination shares one non-resetting deadline across pages even when deadline=None.
+    seen_deadlines: list[float | None] = []
+    seen_timeouts: list[float] = []
+
+    def _two_page_http(
+        url: str, *, timeout: float = 25.0, deadline: float | None = None
+    ) -> str:
+        seen_deadlines.append(deadline)
+        seen_timeouts.append(timeout)
+        page_num = len(seen_deadlines)
+        if page_num == 1:
+            _time.sleep(0.06)
+        return json.dumps(
+            {
+                "data": [
+                    {
+                        "record_date": f"2026-11-0{page_num}",
+                        "account_type": "Treasury General Account (TGA) Closing Balance",
+                        "open_today_bal": "800000",
+                    }
+                ],
+                "meta": {"total-pages": 2},
+            }
+        )
+
+    patched_http = create_autospec(macro_mod._http_get_text, side_effect=_two_page_http)
+    monkeypatch.setattr(macro_mod, "_http_get_text", patched_http)
+    tr_res = macro_mod.fetch_treasury_data(
+        "tga", "2026-11-01", "2026-11-30", fetch=macro_mod._http_get_text
+    )
+    assert tr_res["count"] == 2
+    assert len(seen_deadlines) == 2
+    assert seen_deadlines[0] is not None and seen_deadlines[0] == seen_deadlines[1]
+    assert seen_timeouts[1] < seen_timeouts[0]
+
+    # 7c) cnhk_filings search returns [] when query has zero hits (not the unfiltered list).
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+    row_a = {
+        "index": 1,
+        "title": "腾讯控股 2026年第三季度业绩公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://static.cninfo.com.cn/finalpage/2026-11-12/00700_q3.PDF",
+    }
+    row_b = {
+        "index": 2,
+        "title": "腾讯控股 股份回购补充公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://static.cninfo.com.cn/finalpage/2026-11-12/00700_buyback.PDF",
+    }
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.side_effect = [
+        {"ok": True, "status": "ok", "rows": [row_a, row_b]},  # unmatched search
+    ]
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-lane266-cnhk")):
+        err_miss, res_miss = await _call_tool(
+            server,
+            "cnhk_filings",
+            {
+                "action": "search",
+                "symbol_or_code": "700.HK",
+                "market": "HK",
+                "query": "绝对不存在的关键词XYZ",
+            },
+        )
+        assert err_miss is False
+        assert res_miss["filings"] == []
+        assert res_miss["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cnhk_search_filters_before_truncation_and_forwards_pagination_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """cnhk_filings(search) filters by query before [:20] cap and preserves upstream has_more/pagination_complete."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    filler_rows = [
+        {
+            "index": i + 1,
+            "title": f"翌日披露报表 {i + 1}",
+            "date": "2026-11-12",
+            "pdf_link": f"https://static.cninfo.com.cn/finalpage/2026-11-12/filler_{i + 1}.PDF",
+        }
+        for i in range(21)
+    ]
+    target_row = {
+        "index": 22,
+        "title": "腾讯控股 2026年第三季度业绩公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://static.cninfo.com.cn/finalpage/2026-11-12/00700_q3_hit.PDF",
+    }
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.side_effect = [
+        # 1) Match sits past the first 20 rows -> filtering before [:20] finds it!
+        {
+            "ok": True,
+            "status": "ok",
+            "rows": [*filler_rows, target_row],
+            "has_more": True,
+            "pagination_complete": False,
+        },
+        # 2) Zero hits with nested pagination flags -> flags forwarded verbatim!
+        {
+            "ok": True,
+            "status": "ok",
+            "data": {
+                "rows": filler_rows[:2],
+                "has_more": True,
+                "pagination_complete": False,
+            },
+        },
+    ]
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    with _bind_principal(_make_principal(user_id="ext-lane266-cnhk-page")):
+        err_hit, res_hit = await _call_tool(
+            server,
+            "cnhk_filings",
+            {
+                "action": "search",
+                "symbol_or_code": "700.HK",
+                "market": "HK",
+                "query": "业绩公告",
+            },
+        )
+        assert err_hit is False
+        assert res_hit["count"] == 1
+        assert res_hit["filings"][0]["title"] == target_row["title"]
+        assert res_hit["has_more"] is True
+        assert res_hit["pagination_complete"] is False
+        assert mock_client.call_tool.await_args_list[0].args[2]["limit"] == 100
+
+        err_zero, res_zero = await _call_tool(
+            server,
+            "cnhk_filings",
+            {
+                "action": "search",
+                "symbol_or_code": "700.HK",
+                "market": "HK",
+                "query": "未查完的关键词",
+            },
+        )
+        assert err_zero is False
+        assert res_zero["filings"] == []
+        assert res_zero["count"] == 0
+        assert res_zero["has_more"] is True
+        assert res_zero["pagination_complete"] is False

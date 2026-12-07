@@ -297,6 +297,115 @@ def _sec_user_agent() -> str:
 
 
 _HTTP_READ_CHUNK_BYTES = 65536
+_CHUNKED_MAX_LINE_BYTES = 65536
+_CHUNKED_MAX_TRAILERS = 100
+
+
+def _read_chunked_with_deadline(
+    resp: Any,
+    fp: Any,
+    *,
+    deadline: float,
+    chunk_size: int = _HTTP_READ_CHUNK_BYTES,
+) -> bytes:
+    """Decode HTTP/1.1 chunked framing via ``fp.read1`` while enforcing ``deadline`` on every read."""
+    read1 = fp.read1
+    buf = bytearray()
+    pos = 0
+    chunks: list[bytes] = []
+
+    def _fill() -> bool:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+        _set_response_socket_timeout(resp, rem)
+        raw = read1(chunk_size)
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("SEC response read exceeded deadline")
+        if not raw:
+            return False
+        buf.extend(raw)
+        return True
+
+    def _compact() -> None:
+        nonlocal pos
+        if pos == len(buf):
+            buf.clear()
+            pos = 0
+        elif pos >= chunk_size:
+            del buf[:pos]
+            pos = 0
+
+    def _read_line() -> bytes:
+        nonlocal pos
+        while True:
+            nl = buf.find(b"\n", pos)
+            if nl != -1:
+                line = bytes(buf[pos : nl + 1])
+                if len(line) > _CHUNKED_MAX_LINE_BYTES:
+                    raise http.client.LineTooLong("chunked line")
+                pos = nl + 1
+                _compact()
+                return line
+            if len(buf) - pos > _CHUNKED_MAX_LINE_BYTES:
+                raise http.client.LineTooLong("chunked line")
+            if not _fill():
+                if pos < len(buf):
+                    line = bytes(buf[pos:])
+                    buf.clear()
+                    pos = 0
+                    return line
+                return b""
+
+    def _discard_crlf() -> None:
+        nonlocal pos
+        need = 2
+        while len(buf) - pos < need:
+            if not _fill():
+                raise http.client.IncompleteRead(b"".join(chunks))
+        pos += need
+        _compact()
+
+    while True:
+        size_line = _read_line()
+        if not size_line:
+            raise http.client.IncompleteRead(b"".join(chunks))
+        size_token = size_line.split(b";", 1)[0].strip()
+        try:
+            chunk_left = int(size_token, 16)
+        except ValueError as exc:
+            raise http.client.IncompleteRead(b"".join(chunks)) from exc
+        if chunk_left < 0:
+            raise http.client.IncompleteRead(b"".join(chunks))
+        if chunk_left == 0:
+            trailers = 0
+            while True:
+                tline = _read_line()
+                if not tline or tline in (b"\r\n", b"\n"):
+                    break
+                trailers += 1
+                if trailers > _CHUNKED_MAX_TRAILERS:
+                    raise http.client.HTTPException(
+                        f"got more than {_CHUNKED_MAX_TRAILERS} trailers"
+                    )
+            close_conn = getattr(resp, "_close_conn", None)
+            if callable(close_conn):
+                try:
+                    close_conn()
+                except Exception:
+                    pass
+            return b"".join(chunks)
+
+        while chunk_left > 0:
+            if pos >= len(buf):
+                if not _fill():
+                    raise http.client.IncompleteRead(b"".join(chunks), chunk_left)
+            take = min(chunk_left, len(buf) - pos)
+            chunks.append(bytes(buf[pos : pos + take]))
+            pos += take
+            chunk_left -= take
+            _compact()
+        _discard_crlf()
 
 
 def _set_response_socket_timeout(resp: Any, remaining: float) -> None:
@@ -356,6 +465,15 @@ def _read_response_with_deadline(
     deadline: float,
     chunk_size: int = _HTTP_READ_CHUNK_BYTES,
 ) -> bytes:
+    if (
+        getattr(resp, "chunked", False) is True
+        and getattr(resp, "chunk_left", None) is None
+    ):
+        fp = getattr(resp, "fp", None)
+        if fp is not None and callable(getattr(fp, "read1", None)):
+            return _read_chunked_with_deadline(
+                resp, fp, deadline=deadline, chunk_size=chunk_size
+            )
     expected_length = _expected_content_length(resp)
     chunks: list[bytes] = []
     read_chunk = getattr(resp, "read1", None)
@@ -386,6 +504,17 @@ def _http_get_json(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     global _LAST_HTTP_TS
+    if deadline is not None:
+        abs_deadline = float(deadline)
+        if timeout is not None:
+            abs_deadline = min(abs_deadline, time.monotonic() + float(timeout))
+    else:
+        eff_timeout = 30.0 if timeout is None else float(timeout)
+        abs_deadline = time.monotonic() + eff_timeout
+
+    if abs_deadline - time.monotonic() <= 0:
+        raise TimeoutError("SEC request timed out before dispatch")
+
     cache_file = _cache_dir() / f"{cache_key}.json"
     now = time.time()
     if cache_file.is_file():
@@ -394,14 +523,6 @@ def _http_get_json(
                 return json.loads(cache_file.read_text(encoding="utf-8"))
         except Exception:
             pass
-
-    if deadline is not None:
-        abs_deadline = float(deadline)
-        if timeout is not None:
-            abs_deadline = min(abs_deadline, time.monotonic() + float(timeout))
-    else:
-        eff_timeout = 30.0 if timeout is None else float(timeout)
-        abs_deadline = time.monotonic() + eff_timeout
 
     rem = abs_deadline - time.monotonic()
     if rem <= 0:

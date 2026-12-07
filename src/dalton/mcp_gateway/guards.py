@@ -43,7 +43,7 @@ from src.dalton.mcp_gateway.server import (
 )
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import lifecycle as tl_db
-from src.utils.cache.redis_cache import get_cache_client
+from src.utils.cache.redis_cache import _RELEASE_LOCK_LUA, get_cache_client
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ _MINUTE_TTL_SECONDS: int = 120
 _DAY_TTL_SECONDS: int = 90_000
 _TASK_LOCK_TTL_SECONDS: int = 30
 _TASK_LOCK_POLL_SECONDS: float = 0.05
+_LOCK_RELEASE_TIMEOUT_SECONDS: float = 2.0
 
 # Tiered default limits from DESIGN §6.3
 _GLOBAL_PER_MINUTE: dict[str, int] = {"external": 45, "internal": 120}
@@ -328,16 +329,65 @@ async def _consume_task_daily_quota(
         )
 
 
-async def _release_redis_lock(redis_client: Any, key: str, token: str) -> None:
-    """Release a Redis lock only if it is still owned by ``token``."""
+_DETACHED_RELEASES: set[asyncio.Future[Any]] = set()
+
+
+async def _release_with_deadline(
+    coro: Awaitable[Any],
+    *,
+    timeout_s: float | None = None,
+) -> None:
+    """Run a Redis lock cleanup under a single absolute short deadline."""
+    eff_timeout = _LOCK_RELEASE_TIMEOUT_SECONDS if timeout_s is None else timeout_s
+    deadline = time.monotonic() + eff_timeout
+    task = asyncio.ensure_future(coro)
     try:
-        raw = await redis_client.get(key)
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8", errors="replace")
-        if raw == token:
-            await redis_client.delete(key)
-    except Exception:
-        pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            return
+        await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+    except asyncio.CancelledError:
+        # The caller is being cancelled: let the shielded release finish on its own
+        # (it is a short compare-and-delete) instead of awaiting inside a cancelled task.
+        if not task.done():
+            _DETACHED_RELEASES.add(task)
+            task.add_done_callback(_DETACHED_RELEASES.discard)
+        raise
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+
+
+async def _release_redis_lock(
+    redis_client: Any,
+    key: str,
+    token: str,
+    *,
+    cache: Any | None = None,
+) -> None:
+    """Release a Redis lock atomically (compare-and-delete) under a single short deadline."""
+    release_fn = getattr(cache, "release_lock", None) if cache is not None else None
+    eval_fn = getattr(redis_client, "eval", None)
+    if not callable(release_fn) and not callable(eval_fn):
+        logger.warning(
+            "Skipping non-atomic Redis lock release for key=%s (no release_lock/eval)",
+            key,
+        )
+        return
+
+    async def _do_release() -> None:
+        if callable(release_fn):
+            await release_fn(key, token)
+            return
+        await eval_fn(_RELEASE_LOCK_LUA, 1, key, token)
+
+    await _release_with_deadline(_do_release())
 
 
 @contextlib.asynccontextmanager
@@ -353,6 +403,7 @@ async def task_dispatch_admission(
     External accounts fail closed when Redis is unavailable.
     """
     bucket = _limit_bucket(user_tier)
+    cache = get_cache_client()
     redis_client = _get_redis_client()
     if redis_client is None:
         if bucket == "external":
@@ -416,7 +467,10 @@ async def task_dispatch_admission(
         yield
     finally:
         if lock_acquired:
-            await _release_redis_lock(redis_client, lock_key, lock_token)
+            use_cache = cache if getattr(cache, "client", None) is redis_client else None
+            await _release_redis_lock(
+                redis_client, lock_key, lock_token, cache=use_cache
+            )
 
 
 async def _enforce_rate_limits_once(

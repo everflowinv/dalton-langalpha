@@ -39,7 +39,7 @@ from ptc_agent.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import service as coverage_service
 from src.dalton.coverage.workspace_create import create_workspace_for_web
-from src.dalton.mcp_gateway.guards import McpToolError, run_tool
+from src.dalton.mcp_gateway.guards import McpToolError, _release_redis_lock, run_tool
 from src.dalton.mcp_gateway.oauth import _db_get_grant, get_mcp_public_base_url
 from src.dalton.mcp_gateway.server import current_mcp_grant_id, current_mcp_principal
 from src.dalton.settings import get_dalton_public_app_url
@@ -47,7 +47,6 @@ from src.dalton.sharing import require_workspace_access
 from src.server.app import calendar as calendar_app
 from src.server.app.workspace_files import crud as workspace_files_crud
 from src.server.database import conversation as conv_db
-from src.server.database.conversation import threads_read as threads_read_db
 from src.server.database import portfolio as portfolio_db
 from src.server.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
@@ -346,18 +345,47 @@ async def _resolve_existing_run_hit(
     """Validate parameter binding on a DB idempotency hit and warm Redis."""
     existing_tid = str(existing_run["conversation_thread_id"])
     existing_rid = str(existing_run["conversation_response_id"])
+    try:
+        thread = await conv_db.get_thread_by_id(existing_tid)
+    except Exception as exc:
+        logger.warning(
+            "Failed to load existing thread for deduplicated MCP modeling receipt thread_id=%s: %s",
+            existing_tid,
+            type(exc).__name__,
+        )
+        raise McpToolError(
+            "service_unavailable",
+            "无法读取已有建模任务的线程信息，请稍后使用同一 idempotency_key 重试。",
+            retryable=True,
+            retry_after_s=5,
+        ) from exc
+    if not isinstance(thread, dict):
+        raise McpToolError(
+            "service_unavailable",
+            "无法读取已有建模任务的线程信息，请稍后使用同一 idempotency_key 重试。",
+            retryable=True,
+            retry_after_s=5,
+        )
     if expected_binding is not None:
-        thread_meta = await threads_read_db.get_thread_metadata(existing_tid)
+        thread_meta = thread.get("metadata")
         stored_binding = (
             thread_meta.get(_THREAD_IDEM_BINDING_META_KEY)
             if isinstance(thread_meta, dict)
             else None
         )
         _assert_idem_binding_matches(stored_binding, expected_binding)
+    resolved_ws_id = str(thread.get("workspace_id") or "").strip()
+    if not resolved_ws_id:
+        raise McpToolError(
+            "service_unavailable",
+            "无法读取已有建模任务的工作区信息，请稍后使用同一 idempotency_key 重试。",
+            retryable=True,
+            retry_after_s=5,
+        )
     payload = {
         "task_id": existing_tid,
         "run_id": existing_rid,
-        "workspace_id": target_ws_id,
+        "workspace_id": resolved_ws_id,
         "role": "analyst",
         "ticker": ticker_arg,
         "mode": mode_arg,
@@ -374,18 +402,17 @@ async def _resolve_existing_run_hit(
 async def _idem_release(request_key: str, lock_token: str | None) -> None:
     if not lock_token:
         return
+    cache = get_cache_client()
     redis_client = _get_idem_redis()
     if redis_client is None:
         return
-    try:
-        idem_key = f"dalton:mcp:idem:{request_key}"
-        raw = await redis_client.get(idem_key)
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8", errors="replace")
-        if raw == lock_token:
-            await redis_client.delete(idem_key)
-    except Exception:
-        pass
+    use_cache = cache if getattr(cache, "client", None) is redis_client else None
+    await _release_redis_lock(
+        redis_client,
+        f"dalton:mcp:idem:{request_key}",
+        lock_token,
+        cache=use_cache,
+    )
 
 
 def _get_asgi_app() -> Any:
@@ -928,7 +955,7 @@ def register_more_agent_tools(server: MCPServer) -> None:
                 is_home_row(ws)
                 or is_reserved_row(ws)
                 or bool(ws.get("is_home"))
-                or is_home_id(ws_arg, uid)
+                or is_home_id(uid, ws_arg)
             ):
                 raise McpToolError(
                     "invalid_argument",

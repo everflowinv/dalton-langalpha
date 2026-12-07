@@ -446,7 +446,7 @@ def test_dalton_macro_fred_live_and_vintage_and_treasury_tga_debt(
 ) -> None:
     mod = _load_dalton_macro_module()
 
-    def _fake_http_get_text(url: str, *, timeout: float = 25.0) -> str:
+    def _fake_http_get_text(url: str, *, timeout: float = 25.0, deadline: float | None = None) -> str:
         _ = timeout
         if "fredgraph.csv" in url and "vintage_date=" in url:
             return "observation_date,CPIAUCSL_20260315\n2026-01-01,318.2\n2026-02-01,.\n"
