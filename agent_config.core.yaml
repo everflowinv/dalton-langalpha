@@ -25,6 +25,8 @@ mcp:
   servers:
     - name: "price_data"
       enabled: true
+    - name: "dalton_discord_history"
+      call_timeout_s: 90
     - name: "firecrawl"
       enabled: false
 

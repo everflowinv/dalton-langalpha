@@ -862,17 +862,99 @@ def test_transcription_capability_independent_of_researchdata_bridge_but_require
 
 def test_backend_settings_resolve_connector_env_defaults_and_secret_redaction(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     assert dalton_settings.resolve_connector_env_defaults(DeploymentProfile.CORE) == {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://transcription:8965",
         "DALTON_RESEARCH_HOST_URL": "http://research-host:8951",
         "DALTON_RESEARCH_HOST_BASE_URL": "http://research-host:8951",
-        "DALTON_DISCORD_BRIDGE_MCP_URL": "",
+        "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
     assert dalton_settings.resolve_connector_env_defaults(DeploymentProfile.EVERFLOW) == {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
-        "DALTON_DISCORD_BRIDGE_MCP_URL": "http://host.docker.internal:8960/mcp",
+        "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
+
+    # Discord history URL resolution: default empty in both profiles (explicit opt-in),
+    # explicit empty disables, no legacy fallback, alias parity
+    assert (
+        dalton_settings.get_dalton_discord_history_mcp_url(
+            profile=DeploymentProfile.EVERFLOW,
+            environ={"DALTON_DISCORD_BRIDGE_MCP_URL": "http://legacy-bridge:8960/mcp"},
+        )
+        == ""
+    )
+    assert (
+        dalton_settings.get_dalton_discord_history_mcp_url(
+            profile=DeploymentProfile.CORE,
+            environ={"DALTON_DISCORD_BRIDGE_MCP_URL": "http://legacy-bridge:8960/mcp"},
+        )
+        == ""
+    )
+    assert (
+        dalton_settings.get_dalton_discord_history_mcp_url(
+            profile=DeploymentProfile.EVERFLOW,
+            environ={"DALTON_DISCORD_HISTORY_MCP_URL": ""},
+        )
+        == ""
+    )
+    assert (
+        dalton_settings.get_dalton_discord_history_mcp_url(
+            profile=DeploymentProfile.EVERFLOW,
+            environ={
+                "DALTON_DISCORD_HISTORY_MCP_URL": "http://host.docker.internal:8962/mcp/discord-history"
+            },
+        )
+        == "http://host.docker.internal:8962/mcp/discord-history"
+    )
+    assert (
+        dalton_settings.get_dalton_discord_history_mcp_url(
+            profile=DeploymentProfile.CORE,
+            environ={"DALTON_DISCORD_HISTORY_MCP_URL": "http://gateway:8962/mcp/discord-history"},
+        )
+        == "http://gateway:8962/mcp/discord-history"
+    )
+    assert (
+        dalton_settings.get_dalton_discord_bridge_mcp_url(
+            profile=DeploymentProfile.EVERFLOW,
+            environ={
+                "DALTON_DISCORD_HISTORY_MCP_URL": "http://host.docker.internal:8962/mcp/discord-history"
+            },
+        )
+        == "http://host.docker.internal:8962/mcp/discord-history"
+    )
+
+    # Dedicated Discord history MCP token is delivered to internal sandboxes (not server-only)
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", "discord-history-sandbox-token-32ch")
+    assert "discord-history-sandbox-token-32ch" not in dalton_settings.managed_secret_token_values()
+
+    # Legacy DALTON_DISCORD_BRIDGE_MCP_URL triggers a single-line startup deprecation warning
+    monkeypatch.setenv("DALTON_ENABLED", "true")
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://host.docker.internal:8960/mcp")
+    with caplog.at_level("WARNING", logger=dalton_settings.logger.name):
+        dalton_settings.log_dalton_startup_warnings()
+    assert any(
+        "DALTON_DISCORD_BRIDGE_MCP_URL" in rec.getMessage()
+        and "DALTON_DISCORD_HISTORY_MCP_URL" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # plugin_loader resolves bundled server env defaults in sync with get_dalton_discord_history_mcp_url
+    from src.dalton import plugin_loader
+
+    monkeypatch.delenv("DALTON_DISCORD_HISTORY_MCP_URL", raising=False)
+    assert plugin_loader.resolve_bundled_server_env_defaults()["DALTON_DISCORD_HISTORY_MCP_URL"] == ""
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "http://host.docker.internal:8962/mcp/discord-history"
+    )
+    assert (
+        plugin_loader.resolve_bundled_server_env_defaults()["DALTON_DISCORD_HISTORY_MCP_URL"]
+        == "http://host.docker.internal:8962/mcp/discord-history"
+    )
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_URL", "")
+    assert plugin_loader.resolve_bundled_server_env_defaults()["DALTON_DISCORD_HISTORY_MCP_URL"] == ""
 
     monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "super-secret-ts-token-999")
     assert "super-secret-ts-token-999" in dalton_settings.managed_secret_token_values()

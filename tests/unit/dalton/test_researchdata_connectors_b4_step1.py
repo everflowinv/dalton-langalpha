@@ -93,6 +93,8 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str = "dalton") -> N
             "DALTON_BATCH4_CONNECTORS_ENABLED",
             "DALTON_BRIDGE_MCP_MODE",
             "DALTON_DISCORD_BRIDGE_MCP_URL",
+            "DALTON_DISCORD_HISTORY_MCP_URL",
+            "DALTON_DISCORD_HISTORY_MCP_TOKEN",
             "DALTON_RESEARCH_HOST_URL",
             "DALTON_RESEARCH_HOST_TOKEN",
             "DALTON_RESEARCH_ADMIN_TOKEN",
@@ -183,7 +185,8 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
 ) -> None:
     _clean_env(monkeypatch, app_env="dalton")
 
-    # Default Everflow state = b3b_steady: Batch 4 connectors NOT mounted in production
+    # Default Everflow state = b3b_steady: Batch 4 commercial connectors NOT mounted in production,
+    # and `dalton_discord_history` defaults OFF until `DALTON_DISCORD_HISTORY_MCP_URL` is explicitly set.
     assert resolve_connector_cutover_state() == ConnectorCutoverState.B3B_STEADY
     assert is_mcp_server_enabled_by_capability("researchdata") is True
     assert is_bundled_plugin_enabled_by_capability("dalton-data") is True
@@ -193,11 +196,24 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
         assert is_bundled_plugin_enabled_by_capability(plg) is False
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
+    # Explicitly setting DALTON_DISCORD_HISTORY_MCP_URL mounts it in b3b_steady (decoupled from cutover_state)
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "http://host.docker.internal:8962/mcp/discord-history"
+    )
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is True
+    # Explicitly setting DALTON_DISCORD_HISTORY_MCP_URL="" disables it again
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_URL", "")
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
+    monkeypatch.delenv("DALTON_DISCORD_HISTORY_MCP_URL", raising=False)
 
     # b4_forwarding: Batch 4 mounted, legacy researchdata/dalton-data unmounted
     monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://host.docker.internal:8960/mcp")
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "http://host.docker.internal:8962/mcp/discord-history"
+    )
     assert resolve_connector_cutover_state() == ConnectorCutoverState.B4_FORWARDING
     assert is_mcp_server_enabled_by_capability("researchdata") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-data") is False
@@ -215,15 +231,18 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
     assert is_mcp_server_enabled_by_capability("dalton_alphaengine") is True
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
-    # cutover_mode_conflict #1: BATCH4=true + MODE=full -> fail-closed for ALL old & new servers
+    # cutover_mode_conflict #1: BATCH4=true + MODE=full -> fail-closed for research bridge / host servers,
+    # while channel-gateway `dalton_discord_history` stays unaffected by research cutover conflict.
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
     assert resolve_connector_cutover_state() == ConnectorCutoverState.CUTOVER_MODE_CONFLICT
     conflicts = find_capability_env_conflicts()
     assert any(c.get("reason") == "cutover_mode_conflict" for c in conflicts)
     assert is_mcp_server_enabled_by_capability("researchdata") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-data") is False
-    for srv in (*BATCH4_COMMERCIAL_MCP_SERVERS, "dalton_company_wiki", "dalton_guidepoint", "dalton_discord_history"):
+    for srv in (*BATCH4_COMMERCIAL_MCP_SERVERS, "dalton_company_wiki", "dalton_guidepoint"):
         assert is_mcp_server_enabled_by_capability(srv) is False
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is True
 
     # cutover_mode_conflict #2: BATCH4=false + MODE=forward_migrated -> fail-closed
     monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
@@ -340,18 +359,34 @@ def test_group_a_core_discord_history_three_cases_and_alphaengine_decoupled(
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
 
+    # Core default URL is empty -> disabled even when CHANNEL_DISCORD is enabled
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
+
+    # Legacy DALTON_DISCORD_BRIDGE_MCP_URL is ignored (no fallback)
     monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://discord-bridge:8960/mcp")
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
 
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "")
+    # Valid DALTON_DISCORD_HISTORY_MCP_URL + CHANNEL_DISCORD -> enabled in Core
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "http://channel-gateway:8962/mcp/discord-history"
+    )
+    assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
+    assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is True
+
+    # Explicit empty or non-HTTP(S) URL -> disabled
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_URL", "")
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "ftp://bad-scheme/mcp")
+    monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_URL", "ftp://bad-scheme/mcp/discord-history")
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
 
+    # CHANNEL_DISCORD disabled -> disabled even with valid URL
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "false")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "https://bridge.example.com/mcp")
+    monkeypatch.setenv(
+        "DALTON_DISCORD_HISTORY_MCP_URL", "https://gateway.example.com/mcp/discord-history"
+    )
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
 
@@ -2090,7 +2125,7 @@ def test_item14_real_core_release_package_export_and_public_scan(tmp_path: Path)
         check=False,
     )
     assert proc.returncode == 0, f"package_release.sh failed: {proc.stdout}\n{proc.stderr}"
-    assert not (export_dir / "plugins" / "dalton_discord_history").exists()
+    assert (export_dir / "plugins" / "dalton_discord_history").is_dir()
     assert (export_dir / "plugins" / "dalton_sec").is_dir()
     assert (export_dir / "plugins" / "dalton_macro").is_dir()
     assert (export_dir / "plugins" / "dalton_company_wiki").is_dir()

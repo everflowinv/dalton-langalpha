@@ -243,6 +243,7 @@ ALLOWLIST_OPTIONAL=(
   "plugins/dalton_macro"
   "plugins/dalton_company_wiki"
   "plugins/dalton_research_all"
+  "plugins/dalton_discord_history"
 )
 
 # Exported only when `--include-ci` is explicitly passed so customer release
@@ -299,7 +300,6 @@ git archive --format=tar "$COMMIT_SHA" -- "${ARCHIVE_PATHS[@]}" | tar ${TAR_EXTR
 # under Core, so stripping them keeps the Core release clean.
 DENY_PATHS=(
   "plugins/dalton_data"
-  "plugins/dalton_discord_history"
   "plugins/dalton/skills/dalton-richard-coverage-weekly"
   "plugins/dalton/skills/dalton-richard-earnings"
   "plugins/dalton/skills/dalton-ai-app-weekly-monitor"

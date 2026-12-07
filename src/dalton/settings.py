@@ -1162,6 +1162,11 @@ def log_dalton_startup_warnings() -> None:
             "(or EDGAR_IDENTITY) as '<Organization> <contact_email>' for SEC EDGAR fair-access compliance.",
             sec_identity,
         )
+    if os.getenv("DALTON_DISCORD_BRIDGE_MCP_URL", "").strip():
+        logger.warning(
+            "DALTON WARNING: DALTON_DISCORD_BRIDGE_MCP_URL is deprecated and ignored; "
+            "use DALTON_DISCORD_HISTORY_MCP_URL instead."
+        )
 
 
 XAI_OAUTH_CLIENT_ID: str = os.getenv("DALTON_XAI_OAUTH_CLIENT_ID", "")
@@ -1990,10 +1995,11 @@ def resolve_connector_env_defaults(
     """Return deployment-profile default service URLs for split connector services.
 
     - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``,
-      and empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` (Core runs without the host legacy bridge until Phase 3).
+      and empty ``DALTON_DISCORD_HISTORY_MCP_URL`` (opt-in via explicit ``.env`` URL).
     - ``DeploymentProfile.EVERFLOW``: keeps legacy bridge defaults until explicit cutover sets
       ``DALTON_TRANSCRIPTION_SERVICE_URL`` / ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (never hardcodes
-      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_BRIDGE_MCP_URL`` to the host bridge ``/mcp``.
+      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_HISTORY_MCP_URL`` to ``""`` (opt-in via
+      explicit ``.env`` URL once channel gateway ``/mcp/discord-history`` is deployed and verified).
     """
     active = resolve_profile() if profile is None else profile
     if active is DeploymentProfile.CORE:
@@ -2001,11 +2007,11 @@ def resolve_connector_env_defaults(
             "DALTON_TRANSCRIPTION_SERVICE_URL": "http://transcription:8965",
             "DALTON_RESEARCH_HOST_URL": "http://research-host:8951",
             "DALTON_RESEARCH_HOST_BASE_URL": "http://research-host:8951",
-            "DALTON_DISCORD_BRIDGE_MCP_URL": "",
+            "DALTON_DISCORD_HISTORY_MCP_URL": "",
         }
     return {
         "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
-        "DALTON_DISCORD_BRIDGE_MCP_URL": "http://host.docker.internal:8960/mcp",
+        "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
 
 
@@ -2020,18 +2026,25 @@ def is_valid_http_url(raw_url: str | None) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
 
 
-def get_dalton_discord_bridge_mcp_url(
+def get_dalton_discord_history_mcp_url(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Return effective ``DALTON_DISCORD_BRIDGE_MCP_URL`` merged with profile defaults.
+    """Return effective ``DALTON_DISCORD_HISTORY_MCP_URL`` merged with profile defaults.
 
-    - Explicit non-empty ``DALTON_DISCORD_BRIDGE_MCP_URL`` in env wins (trimmed).
-    - If unset/empty: Everflow defaults to ``http://host.docker.internal:8960/mcp``;
-      Standalone Core defaults to ``""`` (disabling the transition history plugin).
+    - Explicit ``DALTON_DISCORD_HISTORY_MCP_URL`` in env wins (trimmed); setting it
+      explicitly to ``""`` disables the connector.
+    - Never falls back to deprecated ``DALTON_DISCORD_BRIDGE_MCP_URL``.
+    - If unset: defaults to ``""`` in both Everflow and Standalone Core (explicit opt-in).
     """
     env = os.environ if environ is None else environ
+    if "DALTON_DISCORD_HISTORY_MCP_URL" in env:
+        explicit = str(env.get("DALTON_DISCORD_HISTORY_MCP_URL") or "").strip()
+        if not explicit:
+            return ""
+        if not (explicit.startswith("${") and explicit.endswith("}")):
+            return explicit
     active = (
         resolve_profile(
             app_env=env.get("APP_ENV", "") if environ is not None else None,
@@ -2040,10 +2053,16 @@ def get_dalton_discord_bridge_mcp_url(
         if profile is None
         else profile
     )
-    explicit = str(env.get("DALTON_DISCORD_BRIDGE_MCP_URL") or "").strip()
-    if explicit and not (explicit.startswith("${") and explicit.endswith("}")):
-        return explicit
-    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_BRIDGE_MCP_URL", "")
+    return resolve_connector_env_defaults(active).get("DALTON_DISCORD_HISTORY_MCP_URL", "")
+
+
+def get_dalton_discord_bridge_mcp_url(
+    *,
+    profile: DeploymentProfile | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Backward-compatible alias for :func:`get_dalton_discord_history_mcp_url`."""
+    return get_dalton_discord_history_mcp_url(profile=profile, environ=environ)
 
 
 def get_dalton_research_host_base_url(host: str | None = None) -> str:
