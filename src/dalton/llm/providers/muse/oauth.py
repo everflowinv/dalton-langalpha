@@ -202,6 +202,7 @@ async def mark_muse_token_invalid(
         return False
 
     cred_user_id = credential_user_id(eff_user_id)
+    eff_reason = str(reason or "invalid_api_key").strip() or "invalid_api_key"
     try:
         updated = await mark_muse_key_invalid_if_current(cred_user_id, key_clean)
     except Exception as exc:
@@ -220,13 +221,18 @@ async def mark_muse_token_invalid(
     except Exception as exc:
         logger.debug("[muse_oauth] invalidate_oauth_active_cache skipped: %s", type(exc).__name__)
 
+    event_message = (
+        "Muse API key 已失效（401 invalid_api_key），请重新连接 Muse。"
+        if eff_reason == "invalid_api_key"
+        else f"Muse 凭据已失效（{eff_reason}），请重新连接 Muse。"
+    )
     await _record_provider_event_safe(
         eff_user_id,
         "auth_expired",
         {
             "error_kind": "auth_expired",
-            "reason": reason,
-            "message": "Muse API key 已失效（401 invalid_api_key），请重新连接 Muse。",
+            "reason": eff_reason,
+            "message": event_message,
         },
     )
     return True
