@@ -2685,7 +2685,7 @@ def test_pg_basebackup_launchd_plist_template_valid_and_staggered(tmp_path: Path
     db_offsite_plist = plistlib.loads(
         (REPO_ROOT / "scripts/dalton/ops/launchd/com.dalton.db-offsite.plist.template").read_bytes()
     )
-    assert db_offsite_plist["StartCalendarInterval"] == {"Weekday": 0, "Hour": 14, "Minute": 30}
+    assert db_offsite_plist["StartCalendarInterval"] == {"Weekday": 0, "Hour": 17, "Minute": 30}
 
 
 def test_prod_backup_test_guard_rejects_production_library_logs_path(tmp_path: Path) -> None:

@@ -2,7 +2,6 @@ import { Suspense, useEffect, type ReactNode } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router';
 import type { QueryClient } from '@tanstack/react-query';
 import PageLoading from '@/components/PageLoading/PageLoading';
-import { isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(dalton-nav)
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSyncUserLocale } from '@/hooks/useSyncUserLocale';
@@ -79,7 +78,7 @@ function FeatureRoute({ feature, children }: { feature: string; children: ReactN
   if (isPending) return <PageLoading variant="pane" />;
   return isFeatureEnabled(data, feature)
     ? children
-    : <Navigate to={isDaltonBuild ? '/chat' : '/dashboard'} replace />; // DALTON-HOOK(dalton-nav)
+    : <Navigate to="/dashboard" replace />; // DALTON-HOOK(dalton-nav)
 }
 const Plugins = lazyWithMotion(routeChunks.plugins);
 const Settings = lazyWithMotion(routeChunks.settings);
@@ -187,14 +186,14 @@ function Main() {
           {/* DALTON-HOOK(monitors): Monitors list & viewer routes */}
           <Route path="/monitors" element={<Monitors />} />
           <Route path="/monitors/:slug" element={<Monitors />} />
-          <Route path="/orders" element={<Navigate to={isDaltonBuild ? '/chat' : '/dashboard'} replace />} /> {/* DALTON-HOOK(hide-trading) */}
+          <Route path="/orders" element={<Navigate to="/dashboard" replace />} /> {/* DALTON-HOOK(hide-trading) */}
           <Route path="/library" element={<FeatureRoute feature="org_library"><Library /></FeatureRoute>} />
           <Route path="/drive" element={<FeatureRoute feature="drive"><Drive /></FeatureRoute>} />
           <Route path="/plugins" element={<Plugins />} />
           <Route path="/connectors" element={<LegacyConnectorsRedirect />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/news/:id" element={<NewsDetailPage />} />
-          <Route path="*" element={<Navigate to={isDaltonBuild ? '/chat' : '/dashboard'} replace />} /> {/* DALTON-HOOK(dalton-nav) */}
+          <Route path="*" element={<Navigate to="/dashboard" replace />} /> {/* DALTON-HOOK(dalton-nav) */}
         </Routes>
       </StaleBuildBoundary>
     </Suspense>
