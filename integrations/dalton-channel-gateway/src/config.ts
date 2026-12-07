@@ -1,8 +1,14 @@
-import type { SubsystemLogger } from "./shared/logger.js";
+import { MIN_SERVICE_TOKEN_LENGTH } from "./auth.js";
+import {
+  createSubsystemLogger,
+  type SubsystemLogger,
+} from "./shared/logger.js";
 import {
   type LoadedDeploymentRuntimeCredentials,
   loadSecureGatewayEnvFile,
 } from "./vault-credentials.js";
+
+const DISCORD_SNOWFLAKE_RE = /^[0-9]{1,32}$/;
 
 export type GatewayStartupMode = "incoming" | "outgoing";
 export type FeishuCredentialSource = "vault" | "env" | "deployment";
@@ -31,6 +37,10 @@ export interface GatewayConfig {
   feishuCredentialSource?: FeishuCredentialSource;
   /** Shared `INTERNAL_SERVICE_TOKEN` (length >= 32, §1.1). */
   serviceToken: string;
+  /** Dedicated Bearer token for `POST /mcp/discord-history` (empty when disabled; length >= 32 and != serviceToken when set). */
+  discordHistoryMcpToken?: string;
+  /** Whitelisted Discord channel snowflake IDs for `POST /mcp/discord-history` (`DALTON_DISCORD_HISTORY_CHANNELS`). */
+  discordHistoryChannels?: ReadonlySet<string>;
   /** Backend base URL, e.g. `http://127.0.0.1:8000`. */
   backendUrl: string;
   /** Frontend web base URL for settings/interrupt links, e.g. `https://app.ginlix.ai` or `http://localhost:5173`. */
@@ -81,10 +91,13 @@ function parseBool(value: string | undefined, defaultValue = false): boolean {
 
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
+  logger?: SubsystemLogger,
 ): GatewayConfig & {
   mode: GatewayStartupMode;
   feishuCredentialSource: FeishuCredentialSource;
   statusFeedback: StatusFeedbackConfig;
+  discordHistoryMcpToken: string;
+  discordHistoryChannels: ReadonlySet<string>;
 } {
   const explicitCredSourceRaw = (env.DALTON_FEISHU_CREDENTIAL_SOURCE ?? "")
     .trim()
@@ -156,6 +169,43 @@ export function loadConfig(
       : 8962;
 
   const serviceToken = (mergedEnv.INTERNAL_SERVICE_TOKEN ?? "").trim();
+  const discordHistoryMcpToken = (
+    mergedEnv.DALTON_DISCORD_HISTORY_MCP_TOKEN ?? ""
+  ).trim();
+  if (discordHistoryMcpToken) {
+    if (discordHistoryMcpToken.length < MIN_SERVICE_TOKEN_LENGTH) {
+      throw new Error(
+        `DALTON_DISCORD_HISTORY_MCP_TOKEN must be at least ${MIN_SERVICE_TOKEN_LENGTH} characters long.`,
+      );
+    }
+    if (discordHistoryMcpToken === serviceToken) {
+      throw new Error(
+        "DALTON_DISCORD_HISTORY_MCP_TOKEN must not equal INTERNAL_SERVICE_TOKEN.",
+      );
+    }
+  }
+
+  const discordHistoryChannels = new Set<string>();
+  const rawDiscordHistoryChannels = mergedEnv.DALTON_DISCORD_HISTORY_CHANNELS ?? "";
+  let invalidDiscordHistoryChannelCount = 0;
+  for (const segment of rawDiscordHistoryChannels.split(",")) {
+    const trimmed = segment.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (DISCORD_SNOWFLAKE_RE.test(trimmed)) {
+      discordHistoryChannels.add(trimmed);
+    } else {
+      invalidDiscordHistoryChannelCount += 1;
+    }
+  }
+  if (invalidDiscordHistoryChannelCount > 0) {
+    const configLogger = logger ?? createSubsystemLogger("gateway-config");
+    configLogger.warn(
+      "Ignoring invalid channel ID fragment(s) in DALTON_DISCORD_HISTORY_CHANNELS",
+      { invalidCount: invalidDiscordHistoryChannelCount },
+    );
+  }
   const backendUrl = (
     mergedEnv.DALTON_BACKEND_URL ??
     mergedEnv.BACKEND_URL ??
@@ -251,6 +301,8 @@ export function loadConfig(
     mode,
     feishuCredentialSource,
     serviceToken,
+    discordHistoryMcpToken,
+    discordHistoryChannels,
     backendUrl,
     webBaseUrl,
     opsAlertsFile: (mergedEnv.DALTON_OPS_ALERTS_FILE ?? "").trim(),
