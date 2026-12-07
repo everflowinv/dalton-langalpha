@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -173,6 +174,48 @@ def make_default_embedder(code_root: Path | None = None) -> Callable[[list[str]]
     return _embed
 
 
+def build_image_items(image_urls: list[str] | None) -> list[dict[str, str]] | None:
+    if not image_urls:
+        return None
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in image_urls:
+        url = str(raw or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        items.append(
+            {
+                "kind": "url",
+                "src": url,
+                "name": "",
+                "locator": f"html:{sha256_text(url)}",
+            }
+        )
+    return items or None
+
+
+def _call_image_enqueuer(
+    image_enqueuer: Callable[..., dict[str, Any] | None],
+    *,
+    ae_doc_id: str,
+    title: str,
+    publish_date: str,
+    account_name: str,
+    image_urls: list[str] | None = None,
+) -> dict[str, Any] | None:
+    kwargs: dict[str, Any] = {
+        "ae_doc_id": ae_doc_id,
+        "title": title,
+        "publish_date": publish_date,
+        "account_name": account_name,
+    }
+    params = inspect.signature(image_enqueuer).parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "image_urls" for p in params):
+        kwargs["image_urls"] = image_urls
+    return image_enqueuer(**kwargs)
+
+
 def _default_image_enqueue(
     code_root: Path,
     root: Path,
@@ -181,6 +224,7 @@ def _default_image_enqueue(
     title: str,
     publish_date: str,
     account_name: str,
+    image_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     scripts_dir = str(code_root / "scripts")
     if scripts_dir not in sys.path:
@@ -200,6 +244,7 @@ def _default_image_enqueue(
             "date_basis": "AlphaEngine 公众号发布日期",
         },
         root=root,
+        items=build_image_items(image_urls),
     )
 
 
@@ -395,6 +440,7 @@ class Store:
         raw_payload: dict[str, Any] | None = None,
         enqueue_images: bool = True,
         defer_image_enqueue: bool = False,
+        image_urls: list[str] | None = None,
         image_enqueuer: Callable[..., dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Stage 1: persist original response, deduplicate atomically, and store text or no_body marker."""
@@ -491,11 +537,13 @@ class Store:
         if enqueue_images and not reused and not defer_image_enqueue:
             try:
                 if image_enqueuer is not None:
-                    image_job = image_enqueuer(
+                    image_job = _call_image_enqueuer(
+                        image_enqueuer,
                         ae_doc_id=doc_id_str,
                         title=str(title or "").strip() or doc_id_str,
                         publish_date=str(publish_date or "").strip(),
                         account_name=str(account_name or "").strip(),
+                        image_urls=image_urls,
                     )
                 else:
                     image_job = _default_image_enqueue(
@@ -505,6 +553,7 @@ class Store:
                         title=str(title or "").strip() or doc_id_str,
                         publish_date=str(publish_date or "").strip(),
                         account_name=str(account_name or "").strip(),
+                        image_urls=image_urls,
                     )
                 with self._write_immediate_tx() as conn:
                     conn.execute(
@@ -652,7 +701,7 @@ class Store:
             if max_jobs is not None:
                 rows = conn.execute(
                     """
-                    SELECT id, ae_doc_id, title, publish_date, account_name
+                    SELECT id, ae_doc_id, title, publish_date, account_name, raw_path
                     FROM documents
                     WHERE image_enqueue_status = 'pending'
                     ORDER BY id ASC
@@ -663,7 +712,7 @@ class Store:
             else:
                 rows = conn.execute(
                     """
-                    SELECT id, ae_doc_id, title, publish_date, account_name
+                    SELECT id, ae_doc_id, title, publish_date, account_name, raw_path
                     FROM documents
                     WHERE image_enqueue_status = 'pending'
                     ORDER BY id ASC
@@ -673,13 +722,27 @@ class Store:
         enqueued = 0
         failed = 0
         for row in rows:
+            saved_image_urls: list[str] | None = None
+            raw_rel = row["raw_path"]
+            if raw_rel:
+                raw_file = self.root / str(raw_rel)
+                try:
+                    raw_obj = json.loads(raw_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_obj, dict) and isinstance(raw_obj.get("image_urls"), list):
+                        saved_image_urls = [
+                            str(u).strip() for u in raw_obj["image_urls"] if isinstance(u, str) and str(u).strip()
+                        ]
+                except (OSError, json.JSONDecodeError):
+                    saved_image_urls = None
             try:
                 if image_enqueuer is not None:
-                    image_enqueuer(
+                    _call_image_enqueuer(
+                        image_enqueuer,
                         ae_doc_id=str(row["ae_doc_id"]),
                         title=str(row["title"]),
                         publish_date=str(row["publish_date"]),
                         account_name=str(row["account_name"]),
+                        image_urls=saved_image_urls,
                     )
                 else:
                     _default_image_enqueue(
@@ -689,6 +752,7 @@ class Store:
                         title=str(row["title"]),
                         publish_date=str(row["publish_date"]),
                         account_name=str(row["account_name"]),
+                        image_urls=saved_image_urls,
                     )
                 with self._write_immediate_tx() as conn:
                     conn.execute(

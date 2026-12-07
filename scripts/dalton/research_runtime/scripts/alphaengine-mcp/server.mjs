@@ -2049,7 +2049,60 @@ function documentMetadata(detail) {
   );
 }
 
-async function getDocument(args) {
+function decodeHtmlEntities(value) {
+  return String(value || "").replace(
+    /&(#x[0-9a-fA-F]+|#\d+|amp|quot|apos|lt|gt);/g,
+    (match, entity) => {
+      if (entity === "amp") return "&";
+      if (entity === "quot") return '"';
+      if (entity === "apos") return "'";
+      if (entity === "lt") return "<";
+      if (entity === "gt") return ">";
+      if (entity.startsWith("#x") || entity.startsWith("#X")) {
+        const cp = Number.parseInt(entity.slice(2), 16);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
+      }
+      if (entity.startsWith("#")) {
+        const cp = Number.parseInt(entity.slice(1), 10);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
+      }
+      return match;
+    },
+  );
+}
+
+function extractImageUrlsFromHtml(html) {
+  if (typeof html !== "string" || !html) return [];
+  const urls = [];
+  const seen = new Set();
+  const imgTagRe = /<img\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi;
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const tagMatch of html.matchAll(imgTagRe)) {
+    try {
+      const rawAttrs = {};
+      for (const attrMatch of tagMatch[0].slice(4).matchAll(attrRe)) {
+        const name = attrMatch[1].toLowerCase();
+        if ((name === "src" || name === "data-src") && !(name in rawAttrs)) {
+          rawAttrs[name] = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? "";
+        }
+      }
+      const src = rawAttrs.src !== undefined ? decodeHtmlEntities(rawAttrs.src).trim() : "";
+      const needsDataSrc = !src || /^data:image\/svg/i.test(src);
+      const dataSrc = needsDataSrc && rawAttrs["data-src"] !== undefined
+        ? decodeHtmlEntities(rawAttrs["data-src"]).trim()
+        : "";
+      const chosen = needsDataSrc ? (dataSrc || src) : src;
+      if (!chosen || seen.has(chosen)) continue;
+      seen.add(chosen);
+      urls.push(chosen);
+    } catch {
+      // Drop only this malformed <img>; preserve other images and never fail document reads.
+    }
+  }
+  return urls;
+}
+
+async function getDocument(args, request = apiRequest, extractImageUrls = extractImageUrlsFromHtml) {
   if (!args.doc_id) throw new Error("E_BAD_ARGS: doc_id 必填");
   const mode = args.mode || "auto";
   if (!["auto", "public", "private"].includes(mode)) {
@@ -2059,13 +2112,28 @@ async function getDocument(args) {
   if (!["auto", "original_text", "content", "digest", "digest_cn", "main_point", "question_answer"].includes(contentField)) {
     throw new Error("E_BAD_CONTENT_FIELD: 不支持的正文字段");
   }
-  const detail = await fetchDocumentDetail(String(args.doc_id), mode);
+  if (args.include_image_urls !== undefined && typeof args.include_image_urls !== "boolean") {
+    throw new Error("E_BAD_ARGS: include_image_urls 应为布尔值");
+  }
+  const includeImageUrls = args.include_image_urls === true;
+  const detail = await fetchDocumentDetail(String(args.doc_id), mode, request);
   const text = selectDocumentText(detail, contentField);
   const availableFields = Object.fromEntries(["content", "original_text", "full_content", "text", "markdown", "digest", "digest_cn", "main_point", "question_answer"]
     .filter((key) => typeof detail?.[key] === "string" && detail[key].length).map((key) => [key, detail[key].length]));
   const offset = Math.max(0, Number(args.offset || 0));
   const maxChars = Math.max(1, Math.min(Number(args.max_chars || 12000), 30000));
   const textChunk = text.slice(offset, offset + maxChars);
+  let imageUrlsField = {};
+  if (includeImageUrls) {
+    try {
+      const extracted = extractImageUrls(detail?.original_text);
+      if (Array.isArray(extracted)) {
+        imageUrlsField = { image_urls: extracted };
+      }
+    } catch {
+      // Extraction failure must not break get_document; omit image_urls and return text normally.
+    }
+  }
   return {
     metadata: documentMetadata(detail),
     content_field: contentField,
@@ -2078,6 +2146,7 @@ async function getDocument(args) {
     text: textChunk,
     next_offset: offset + textChunk.length < text.length ? offset + textChunk.length : null,
     complete: offset === 0 && textChunk.length === text.length,
+    ...imageUrlsField,
   };
 }
 
@@ -3450,7 +3519,7 @@ const TOOLS = {
   },
   get_document: {
     description:
-      "按 doc_id 读取完整文档正文。正文较长时用 next_offset 连续分段读取，content_sha256 用于校验各段属于同一版本。",
+      "按 doc_id 读取完整文档正文。正文较长时用 next_offset 连续分段读取，content_sha256 用于校验各段属于同一版本。传入 include_image_urls=true 可同时提取原文 HTML（网页源码）中的图片地址列表。",
     inputSchema: {
       type: "object",
       properties: {
@@ -3459,6 +3528,7 @@ const TOOLS = {
         offset: { type: "integer", minimum: 0, default: 0 },
         max_chars: { type: "integer", minimum: 1, maximum: 30000, default: 12000 },
         content_field: { type: "string", enum: ["auto", "original_text", "content", "digest", "digest_cn", "main_point", "question_answer"], default: "auto", description: "正文/转录/摘要/要点/问答可分别分页；auto 保持既有正文优先顺序" },
+        include_image_urls: { type: "boolean", default: false, description: "为 true 时从原文 HTML 提取图片地址并返回 image_urls 列表" },
       },
       required: ["doc_id"],
       additionalProperties: false,
@@ -3723,7 +3793,7 @@ export { isValidDocumentId, fetchDocumentDetail, searchLibrary, listFilters, lis
   evaluateBookingConfirmation, buildBookingSnapshot, isUncertainWriteError, sanitizeBookingErrorForLog,
   createBookingDedupStore, defaultBookingDedupStateFile,
   resolveInstitutionChatId, readEnvFileValue, BOOKING_API_PATH,
-  getDocumentInfo, listAttachments, selectDocumentText, documentFileCandidates, extensionFor, compactSearchResult,
+  getDocument, extractImageUrlsFromHtml, getDocumentInfo, listAttachments, selectDocumentText, documentFileCandidates, extensionFor, compactSearchResult,
   documentMetadata, resultMatches, requireDatePair, TOOLS, handleRpc,
   createAccountManager, createMacOsKeychain, isValidKeychainAccount, quoteSecurityInteractiveArg,
   classifyUpstreamError, isQuotaOrRateLimitError, resolveEndpointQuotaType, ENDPOINT_QUOTA_RULES,

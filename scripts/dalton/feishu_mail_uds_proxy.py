@@ -110,9 +110,28 @@ def _default_http_bytes(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = int(resp.status)
-            raw = resp.read(max_bytes + 1)
-            if len(raw) > max_bytes:
+            raw_cl = ""
+            if getattr(resp, "headers", None) is not None:
+                raw_cl = str(resp.headers.get("Content-Length") or "").strip()
+            expected_len = int(raw_cl) if raw_cl.isdigit() else None
+            if expected_len is not None and expected_len > max_bytes:
                 return 413, b""
+            buf = bytearray()
+            while len(buf) <= max_bytes:
+                chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return 413, b""
+            raw = bytes(buf)
+            if expected_len is not None and len(raw) < expected_len:
+                return 502, b""
+            remaining_len = getattr(resp, "length", None)
+            if isinstance(remaining_len, int) and remaining_len > 0:
+                return 502, b""
+            if expected_len is None and not raw and not getattr(resp, "chunked", False):
+                return 502, b""
             return status, raw
     except urllib.error.HTTPError as exc:
         return int(exc.code), b""

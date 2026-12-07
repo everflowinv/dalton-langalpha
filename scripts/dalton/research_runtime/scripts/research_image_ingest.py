@@ -1,6 +1,7 @@
 """Bounded, resumable image ingestion. Uses original authenticated sources only."""
 import base64
 import http.client
+from datetime import datetime
 from html.parser import HTMLParser
 import ipaddress
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import time
@@ -16,8 +18,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from zoneinfo import ZoneInfo
 
 from research_images import MAX_BYTES,atomic_json,sha,now
+
+WECHAT_MP_DAILY_IMAGE_DISCOVERY_CAP=10
+_SHANGHAI_TZ=ZoneInfo('Asia/Shanghai')
+_FEISHU_PROXY_SAFE_CODES=frozenset({
+    'attachment_download_url_missing',
+    'attachment_download_failed',
+    'feishu_upstream_error',
+    'missing_attachment_ids',
+    'invalid_params',
+    'token_refresh_failed',
+    'invalid_session_secret',
+    'readonly_proxy_forbidden',
+    'mailbox_override_forbidden',
+    'mailbox_not_allowed',
+    'rate_limited',
+})
+_FEISHU_PERMANENT_MISSING_CODES=frozenset({'attachment_download_url_missing','missing_attachment_ids'})
+_FEISHU_404_MISSING_CODES=frozenset({'attachment_download_url_missing','attachment_download_failed','feishu_upstream_error'})
 
 
 _MCP_TRANSPORT_ERRORS=(http.client.HTTPException,urllib.error.URLError,TimeoutError,OSError)
@@ -25,6 +46,159 @@ _MCP_HTTP_AUTH_RE=re.compile(
     r'(?:(?:http|status(?:[_\s-]?code)?|e_upstream_http)[_\s:=/-]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b)',
     re.IGNORECASE,
 )
+_IMAGE_HTTP_RE=re.compile(r'^image_http_(\d{3})$')
+_PERMANENT_VALUE_ERRORS={
+    'not_an_image_response':'not_an_image_response',
+    'unsupported_image_url':'unsupported_image_url',
+    'unsupported_data_image':'unsupported_data_image',
+    'non_public_image_host':'non_public_image_host',
+    'image_too_large':'image_too_large',
+    'too_many_image_redirects':'too_many_image_redirects',
+    'missing_feishu_attachment_locator':'missing_feishu_attachment_locator',
+    '图片格式不支持':'unsupported_image_format',
+    '图片为空或超过 20MB':'image_empty_or_too_large',
+    '图片像素过大':'image_too_large',
+}
+
+
+class FeishuAttachmentProxyError(RuntimeError):
+    """Sanitized error from local Feishu mail UDS proxy preserving status and error category."""
+    def __init__(self,code,status=None,feishu_code=None):
+        self.code=code
+        self.status=status
+        self.feishu_code=feishu_code
+        super().__init__(self.safe_label())
+
+    def safe_label(self):
+        prefix=self.code if self.code.startswith('feishu_') else f'feishu_{self.code}'
+        if self.status is not None:
+            return f'{prefix}_{self.status}'
+        return prefix
+
+
+def _classify_permanent_item_error(exc):
+    """Return a short, credential-free skip reason for permanent image failures, or None if retryable."""
+    if isinstance(exc,(http.client.HTTPException,ConnectionError,TimeoutError)):
+        return None
+    if isinstance(exc,FeishuAttachmentProxyError):
+        if exc.code in _FEISHU_PERMANENT_MISSING_CODES:
+            return exc.safe_label()
+        if exc.status in (404,410) and exc.code in _FEISHU_404_MISSING_CODES:
+            return exc.safe_label()
+        return None
+    cls_name=type(exc).__name__
+    if cls_name=='UnidentifiedImageError':
+        return 'unsupported_or_invalid_image'
+    if cls_name=='DecompressionBombError':
+        return 'image_too_large'
+    if isinstance(exc,urllib.error.HTTPError):
+        if 400<=exc.code<500 and exc.code not in (408,429):
+            return f'image_http_{exc.code}'
+        return None
+    if isinstance(exc,ValueError):
+        msg=str(exc).strip()
+        m=_IMAGE_HTTP_RE.fullmatch(msg)
+        if m:
+            code=int(m.group(1))
+            if 400<=code<500 and code not in (408,429):
+                return f'image_http_{code}'
+            return None
+        if msg in _PERMANENT_VALUE_ERRORS:
+            return _PERMANENT_VALUE_ERRORS[msg]
+        if cls_name=='Error' and type(exc).__module__=='binascii':
+            return 'invalid_image_data'
+    return None
+
+
+def _safe_item_error(exc):
+    """Return a short, credential-free error code for retryable image failures."""
+    if isinstance(exc,FeishuAttachmentProxyError):
+        return exc.safe_label()
+    if isinstance(exc,urllib.error.HTTPError):
+        return f'image_http_{exc.code}'
+    if isinstance(exc,ValueError):
+        msg=str(exc).strip()
+        if _IMAGE_HTTP_RE.fullmatch(msg):
+            return msg
+    return type(exc).__name__
+
+
+def _shanghai_today(override=None):
+    if override:
+        return str(override).strip()
+    return datetime.now(_SHANGHAI_TZ).strftime('%Y-%m-%d')
+
+
+def _wechat_mp_daily_usage_read(root,usage_date):
+    db_path=Path(root)/'state'/'wechat-mp'/'index.sqlite'
+    if not db_path.is_file():
+        return 0
+    try:
+        conn=sqlite3.connect(db_path.resolve().as_uri()+'?mode=ro',uri=True,timeout=20)
+        try:
+            row=conn.execute(
+                "SELECT reads FROM daily_usage WHERE usage_date = ? AND scope = 'image_discover'",
+                (usage_date,),
+            ).fetchone()
+            return max(0,int(row[0])) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0
+
+
+def _wechat_mp_try_consume_discovery(root,usage_date,cap=WECHAT_MP_DAILY_IMAGE_DISCOVERY_CAP):
+    """Atomically check daily image_discover cap and increment by 1 before issuing a detail read."""
+    limit=max(0,int(cap))
+    if limit<=0:
+        return False
+    db_dir=Path(root)/'state'/'wechat-mp'
+    db_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+    os.chmod(db_dir,0o700)
+    db_path=db_dir/'index.sqlite'
+    ts=now()
+    conn=sqlite3.connect(db_path,timeout=30,isolation_level=None)
+    try:
+        os.chmod(db_path,0o600)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS daily_usage (
+              usage_date TEXT NOT NULL,
+              scope TEXT NOT NULL,
+              reads INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (usage_date, scope)
+            )
+        ''')
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            row=conn.execute(
+                "SELECT reads FROM daily_usage WHERE usage_date = ? AND scope = 'image_discover'",
+                (usage_date,),
+            ).fetchone()
+            used=max(0,int(row[0])) if row and row[0] is not None else 0
+            if used>=limit:
+                conn.execute('ROLLBACK')
+                return False
+            for scope in ('__total__','image_discover'):
+                conn.execute(
+                    '''
+                    INSERT INTO daily_usage(usage_date, scope, reads, updated_at)
+                    VALUES(?, ?, 1, ?)
+                    ON CONFLICT(usage_date, scope) DO UPDATE SET
+                      reads = reads + 1,
+                      updated_at = excluded.updated_at
+                    ''',
+                    (usage_date,scope,ts),
+                )
+            conn.execute('COMMIT')
+            return True
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+    finally:
+        conn.close()
 
 
 class MCPUpstreamError(RuntimeError):
@@ -131,9 +305,24 @@ def download_image(url):
                 url=urllib.parse.urljoin(url,r.getheader('Location',''));continue
             if r.status!=200:raise ValueError('image_http_'+str(r.status))
             mime=r.getheader('Content-Type','').lower().split(';')[0].strip()
+            raw_cl=(r.getheader('Content-Length') or '').strip()
+            expected_len=int(raw_cl) if raw_cl.isdigit() else None
+            if expected_len is not None and expected_len>MAX_BYTES:raise ValueError('image_too_large')
+            buf=bytearray()
+            while len(buf)<=MAX_BYTES:
+                chunk=r.read(min(65536,MAX_BYTES+1-len(buf)))
+                if not chunk:break
+                buf.extend(chunk)
+            if len(buf)>MAX_BYTES:raise ValueError('image_too_large')
+            data=bytes(buf)
+            if expected_len is not None and len(data)<expected_len:
+                raise http.client.IncompleteRead(data,expected_len-len(data))
+            remaining_len=getattr(r,'length',None)
+            if isinstance(remaining_len,int) and remaining_len>0:
+                raise http.client.IncompleteRead(data,remaining_len)
+            if expected_len is None and not data and not getattr(r,'chunked',False):
+                raise http.client.IncompleteRead(b'')
             if not mime.startswith('image/') and mime!='application/octet-stream':raise ValueError('not_an_image_response')
-            data=r.read(MAX_BYTES+1)
-            if len(data)>MAX_BYTES:raise ValueError('image_too_large')
             return data
         finally:c.close()
     raise ValueError('too_many_image_redirects')
@@ -326,7 +515,13 @@ def _call_feishu_attachment_proxy(proxy_ctx, mailbox_key, feishu_message_id, att
     if resp.get('code') == 'integration_epoch_revoked':
         raise ChannelPausedError('integration_epoch_revoked')
     if resp.get('ok') is not True:
-        raise RuntimeError('feishu_attachment_fetch_failed')
+        raw_code = str(resp.get('code') or '').strip().lower()
+        safe_code = raw_code if raw_code in _FEISHU_PROXY_SAFE_CODES else 'attachment_fetch_failed'
+        raw_status = resp.get('status')
+        status = int(raw_status) if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 100 <= raw_status <= 599 else None
+        raw_fc = resp.get('feishu_code')
+        feishu_code = int(raw_fc) if isinstance(raw_fc, int) and not isinstance(raw_fc, bool) else None
+        raise FeishuAttachmentProxyError(safe_code, status=status, feishu_code=feishu_code)
     b64 = (resp.get('data') or {}).get('content_b64')
     if not isinstance(b64, str) or not b64:
         raise RuntimeError('feishu_attachment_empty')
@@ -428,41 +623,76 @@ def _is_feishu_queue_job(job):
     return False
 
 
-def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None):
+def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None,max_discoveries=None,usage_date=None):
     if not 1<=seconds<=600 or not 1<=max_images<=500:raise ValueError('invalid_worker_limits')
     if max_jobs is not None and not 1<=max_jobs<=500:raise ValueError('invalid_worker_limits')
+    if max_discoveries is not None and not 0<=max_discoveries<=500:raise ValueError('invalid_worker_limits')
     import fcntl
     store.home.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock=(store.home/'worker.lock').open('w')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
-        lock.close();return {'ok':True,'status':'pending','reason':'另一个图片 worker 正在处理，队列保留'}
-    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;jobs=[];upstream_error=None
+        lock.close();return {'ok':True,'status':'pending','reason':'另一个图片 worker 正在处理，队列保留','discovery_reads':0}
+    day_str=_shanghai_today(usage_date)
+    wechat_used_today=_wechat_mp_daily_usage_read(store.root,day_str)
+    wechat_remaining_today=max(0,WECHAT_MP_DAILY_IMAGE_DISCOVERY_CAP-wechat_used_today)
+    wechat_discover_limit=min(wechat_remaining_today,max_discoveries) if max_discoveries is not None else wechat_remaining_today
+    deadline=time.monotonic()+seconds;processed=0;indexed=0;skipped=0;errors=0;paused=0;discoveries=0;wechat_discoveries=0;jobs=[];upstream_error=None
     try:
         # New mail arrivals precede historical EML backfill, so history cannot
         # hold up the image evidence needed for the next market digest.
         # In legacy_gmail_only mode (legacy_gws / Gmail formal), never touch Feishu queue jobs
         # (including Feishu FUNDA AI inline image jobs queued as kind='file').
-        queue_entries=[]
+        # Only wechat-mp reserves min(remaining discovery budget, legacy jobs) slots ahead of
+        # pre-discovered jobs; all other sources keep the original mtime ordering.
+        mail_entries=[]
+        other_non_mail=[]
+        wechat_legacy=[]
+        wechat_predisc=[]
         for qf in (store.home/'queue').glob('*.json'):
             qdoc=json.loads(qf.read_text())
             if legacy_gmail_only and _is_feishu_queue_job(qdoc):continue
-            queue_entries.append((qf,qdoc.get('kind')))
-        if legacy_gmail_only:
-            queue_entries.sort(key=lambda pair:(pair[1]!='gmail',pair[0].stat().st_mtime))
-        else:
-            queue_entries.sort(key=lambda pair:(pair[1] not in ('feishu','gmail'),pair[0].stat().st_mtime))
-        files=[pair[0] for pair in queue_entries]
+            if (source and source!=qdoc.get('source')) or qdoc.get('status')=='complete':continue
+            if qdoc.get('attempts',0)>=3 and not retry:continue
+            mtime=qf.stat().st_mtime
+            kind=qdoc.get('kind')
+            is_mail=(kind=='gmail') if legacy_gmail_only else (kind in ('feishu','gmail'))
+            if is_mail:
+                mail_entries.append((mtime,qf))
+            elif qdoc.get('source')=='wechat-mp':
+                if 'items' in qdoc:
+                    wechat_predisc.append((mtime,qf))
+                else:
+                    wechat_legacy.append((mtime,qf))
+            else:
+                other_non_mail.append((mtime,qf))
+        mail_entries.sort(key=lambda pair:pair[0])
+        other_non_mail.sort(key=lambda pair:pair[0])
+        wechat_legacy.sort(key=lambda pair:pair[0])
+        wechat_predisc.sort(key=lambda pair:pair[0])
+        reserved_wechat_legacy=wechat_legacy[:wechat_discover_limit]
+        files=[pair[1] for pair in (mail_entries+other_non_mail+reserved_wechat_legacy+wechat_predisc)]
         for file in files:
             if time.monotonic()>=deadline or processed>=max_images or (max_jobs is not None and len(jobs)>=max_jobs):break
             job=json.loads(file.read_text())
             if legacy_gmail_only and _is_feishu_queue_job(job):continue
             if (source and source!=job['source']) or job['status']=='complete':continue
             if job.get('attempts',0)>=3 and not retry:continue
+            needs_discover='items' not in job
+            is_wechat=job['source']=='wechat-mp'
+            if needs_discover:
+                if max_discoveries is not None and discoveries>=max_discoveries:continue
+                if is_wechat:
+                    if wechat_discoveries>=wechat_discover_limit:continue
+                    if not _wechat_mp_try_consume_discovery(store.root,day_str,cap=WECHAT_MP_DAILY_IMAGE_DISCOVERY_CAP):
+                        continue
+                    wechat_discoveries+=1
+                discoveries+=1
             job['attempts']=job.get('attempts',0)+1
             had_channel_pause=False
             try:
-                if 'items' not in job:job['items']=discover(job,store)
+                if needs_discover:
+                    job['items']=discover(job,store)
                 for item in job['items']:
                     locator=item['locator'];prev=job['results'].get(locator,{})
                     if prev.get('status') in ('indexed','skipped'):continue
@@ -481,8 +711,12 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
                         paused+=1
                         job['results'][locator]={'status':'channel_paused','reason':str(exc) or 'channel_paused'}
                     except Exception as exc:
-                        # Do not store auth exceptions, attachment URLs or signed queries in diagnostics.
-                        job['results'][locator]={'status':'error','error':type(exc).__name__};errors+=1
+                        perm_reason=_classify_permanent_item_error(exc)
+                        if perm_reason is not None:
+                            job['results'][locator]={'status':'skipped','reason':perm_reason};skipped+=1
+                        else:
+                            # Do not store auth exceptions, attachment URLs or signed queries in diagnostics.
+                            job['results'][locator]={'status':'error','error':_safe_item_error(exc)};errors+=1
                     atomic_json(file,job)
                 done=all(job['results'].get(i['locator'],{}).get('status') in ('indexed','skipped') for i in job['items'])
                 if done and job.get('next_page_cursor') is not None:
@@ -505,14 +739,16 @@ def process(store,source=None,seconds=120,max_images=48,retry=False,proxy_ctx=No
             except Exception as exc:job['status']='pending';job['error']=type(exc).__name__;errors+=1
             job['updated_at']=now();atomic_json(file,job)
             jobs.append({'source':job['source'],'doc_key':job['doc_key'],'status':job['status']})
-        remaining=[]
+        remaining=[];exhausted=[]
         for file in (store.home/'queue').glob('*.json'):
             j=json.loads(file.read_text())
             if legacy_gmail_only and _is_feishu_queue_job(j):continue
             if (not source or j['source']==source) and j['status']!='complete':
-                remaining.append(j['key'])
+                if j.get('attempts',0)>=3:exhausted.append(j['key'])
+                else:remaining.append(j['key'])
         out={'ok':upstream_error is None,'status':'partial' if remaining else 'ok','indexed':indexed,'skipped':skipped,
-             'errors':errors,'pending_jobs':len(remaining),'jobs':jobs,'ocr_calls':0}
+             'errors':errors,'pending_jobs':len(remaining),'exhausted_jobs':len(exhausted),'discovery_reads':discoveries,
+             'jobs':jobs,'ocr_calls':0}
         if upstream_error is not None:
             out['error']=upstream_error
         if not legacy_gmail_only and (proxy_ctx is not None or paused > 0):
