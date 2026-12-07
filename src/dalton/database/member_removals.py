@@ -20,6 +20,16 @@ ACTIVE_BLOCKING_PHASES: tuple[str, ...] = (
 )
 ACTIVE_BLOCKING_PHASE_SET: frozenset[str] = frozenset(ACTIVE_BLOCKING_PHASES)
 
+# Phases that permanently or actively block access by target_user_id (UUID).
+# ``purged`` is included here so stale JWTs minted before purge remain rejected
+# forever, while email-based checks stay scoped to ACTIVE_BLOCKING_PHASES so a
+# new UUID with the same email can still join the roster and sign in.
+UUID_BLOCKING_PHASES: tuple[str, ...] = (
+    *ACTIVE_BLOCKING_PHASES,
+    "purged",
+)
+UUID_BLOCKING_PHASE_SET: frozenset[str] = frozenset(UUID_BLOCKING_PHASES)
+
 REMOVAL_MODES: frozenset[str] = frozenset(
     {"transfer_to_admin", "seal_external", "trash_30d"}
 )
@@ -37,6 +47,7 @@ REMOVAL_PHASES: frozenset[str] = frozenset(
 
 SUPPORTED_STEP2B_MODES: tuple[str, ...] = ("seal_external", "trash_30d")
 SUPPORTED_STEP2B_PHASES: tuple[str, ...] = ("sealed", "trashed", "restored")
+SUPPORTED_STEP2D_PHASES: tuple[str, ...] = ("sealed", "trashed", "restored", "purging")
 
 _LEDGER_COLS = """
     removal_id::text AS removal_id,
@@ -83,7 +94,11 @@ async def get_active_removal_phase(
     *,
     conn: Any = None,
 ) -> str | None:
-    """Return the active blocking phase for ``user_id``, or ``None`` if not blocked."""
+    """Return the UUID-blocking removal phase for ``user_id``, or ``None`` if not blocked.
+
+    Includes ``purged`` so old tokens/JWTs for a purged UUID stay rejected
+    indefinitely, while email lookups remain limited to active non-purged phases.
+    """
     uid = str(user_id or "").strip()
     if not uid:
         return None
@@ -94,7 +109,9 @@ async def get_active_removal_phase(
                 SELECT phase
                 FROM dalton_member_removals
                 WHERE target_user_id = %s
-                  AND phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                  AND phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged')
+                ORDER BY CASE WHEN phase = 'purged' THEN 1 ELSE 0 END ASC,
+                         updated_at DESC
                 LIMIT 1
                 """,
                 (uid,),
@@ -103,7 +120,7 @@ async def get_active_removal_phase(
             if not row or not row.get("phase"):
                 return None
             phase = str(row["phase"]).strip().lower()
-            return phase if phase in ACTIVE_BLOCKING_PHASE_SET else None
+            return phase if phase in UUID_BLOCKING_PHASE_SET else None
 
 
 async def has_active_member_removal(
@@ -156,14 +173,19 @@ async def list_active_removal_identities(
     *,
     conn: Any = None,
 ) -> tuple[set[str], set[str]]:
-    """Return ``(user_ids, email_snapshots)`` for all active blocking removal rows."""
+    """Return ``(blocked_user_ids, active_email_snapshots)`` for bootstrap/roster sync.
+
+    ``blocked_user_ids`` includes ``purged`` UUIDs (so a purged UUID is never
+    re-granted a role), while ``active_email_snapshots`` excludes ``purged`` so
+    a newly registered UUID with the same email can join the roster normally.
+    """
     async with get_db_connection(conn) as c:
         async with c.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
-                SELECT target_user_id, email_snapshot
+                SELECT target_user_id, email_snapshot, phase
                 FROM dalton_member_removals
-                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging')
+                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged')
                 """
             )
             rows = await cur.fetchall() or []
@@ -172,11 +194,12 @@ async def list_active_removal_identities(
     for row in rows:
         if not isinstance(row, Mapping):
             continue
+        phase = str(row.get("phase") or "").strip().lower()
         uid = str(row.get("target_user_id") or "").strip()
-        if uid:
+        if uid and phase in UUID_BLOCKING_PHASE_SET:
             user_ids.add(uid)
         email = str(row.get("email_snapshot") or "").strip().lower()
-        if email:
+        if email and phase in ACTIVE_BLOCKING_PHASE_SET:
             emails.add(email)
     return user_ids, emails
 
@@ -554,7 +577,11 @@ async def claim_next_member_removal(
                       AND phase = ANY(%(supported_phases)s::text[])
                       AND mode = ANY(%(supported_modes)s::text[])
                       AND (
-                          phase IN ('sealed', 'trashed')
+                          phase = 'sealed'
+                          OR (
+                              phase = 'trashed'
+                              AND (purge_after IS NULL OR purge_after > clock_timestamp())
+                          )
                           OR (
                               phase = 'restored'
                               AND (NOT supabase_synced OR NOT coverage_restored)

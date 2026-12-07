@@ -45,7 +45,7 @@
    - `phase TEXT NOT NULL CHECK (phase IN ('transferring', 'completed', 'sealed', 'trashed', 'restored', 'purging', 'purged'))`
    - `step TEXT NOT NULL DEFAULT 'pending_ops'`，各流程步骤取值唯一固定：
      - 封存 / 回收站：`pending_ops` → `done`；
-     - 30 天到期清理（唯一固定顺序）：**`purge_prepare` → `purge_sandboxes` → `purge_checkpoints` → `purge_db` → `purge_storage` → `purge_auth` → `done`**；
+     - 30 天到期清理（唯一固定三步顺序）：**`purge_prepare` → `purge_db` → `purge_auth` → `done`**；
      - 内部过户：`stop_and_backup` → `copy_ws_blobs` → `transfer_db` → `transfer_store` → `retire_source_user` → `done`。
    - `previous_tier TEXT NOT NULL CHECK (previous_tier IN ('admin', 'internal', 'external'))`
    - `email_snapshot TEXT NOT NULL CHECK (email_snapshot = LOWER(BTRIM(email_snapshot)))`
@@ -83,7 +83,7 @@ stateDiagram-v2
     sealed --> restored: 管理员点「恢复成员」（attempt_gen+1 清旧租约 + 写回角色名册）
     trashed --> restored: 未到期时管理员点「撤回删除」（attempt_gen+1 + 持久待办恢复覆盖绑定）
     trashed --> purging: clock_timestamp() >= purge_after 时原子递增 attempt_gen 接管租约
-    purging --> purged: prepare -> sandboxes -> checkpoints -> db -> storage -> auth 全部完成
+    purging --> purged: prepare -> db -> auth 全部完成（身份与个人配置清空、账号匿名化，内容原地保留）
     transferring --> completed: 停稳 + 复制工作区块 + 六项过户 + 恢复任务 + 原号退役完成
 ```
 
@@ -108,6 +108,9 @@ stateDiagram-v2
 
 | 领域 | 真实表名 / 存储键（附归属列与外键形态） | 转给管理员（`transfer_to_admin`） | 原地封存（`seal_external`） | 进回收站后删除（`trash_30d`） |
 |---|---|---|---|---|
+
+> 说明：表中「不保留数据」列里到期（30 天）才执行的删除，以 §6.2 为准——到期清理只处理身份与个人配置，对话、文件、工作区等内容原地保留。
+
 | **1. 名册、邀请与角色** | `dalton_user_roles`（FK 级联）、`dalton_members(email)`、`dalton_roster_pending(email_norm)`、`dalton_pending_roles_by_uuid(user_id)`、`dalton_invites(created_by_user_id)` | **阶段一同事务**：删角色与名册四表对应行；将该成员创建的未核销 `dalton_invites`（`used_at IS NULL AND revoked_at IS NULL`）置 `revoked_at = clock_timestamp()`。 | **阶段一同事务**：同左；原档位 `'external'` 与规范化邮箱存于 `dalton_member_removals`。 | **阶段一同事务**：同左；30 天内撤回按账本快照写回角色与 `dalton_members`。 |
 | **2. 会话、平台与网关凭据** | `dalton_local_sessions` / `dalton_local_refresh_tokens` / `dalton_local_credentials`（FK 级联）；平台 PAT（Personal Access Token，个人访问令牌，Redis 30s 缓存，`src/server/auth/pats.py:49`）；`dalton_mcp_pats` / `dalton_mcp_oauth_grants` / `dalton_mcp_oauth_refresh_tokens`（裸 `user_id`，`d070`/`d072`）及 Redis MCP（Model Context Protocol，模型上下文协议）授权码；`computer_cli_tokens` / `computer_data_tokens` / `livefs_tokens` | **阶段一同事务**：调 `revoke_all_user_sessions` 吊销本地会话并执行 `DELETE FROM dalton_local_refresh_tokens WHERE user_id = %s`；`dalton_mcp_pats` / `grants` / `refresh_tokens` 置 `revoked_at = clock_timestamp()`；删除该用户自有电脑的 `computer_cli_tokens` 与 `livefs_tokens`；对自有电脑及**以该成员身份签发令牌的共享电脑**统一按 `member=target_user_id` 登记 `computer_data_tokens` 撤销墓碑（后台调 `data_tokens.settle` 向平台结算）；过户完随 `users` 级联删 `dalton_local_credentials`。 | **阶段一同事务**：同左吊销全部会话与自有/共享电脑令牌；保留 `dalton_local_credentials` 供恢复后用原密码登录。 | **阶段一同事务**：同左吊销全部会话与令牌；30 天内保留 `dalton_local_credentials`，**到期清理**显式删无 FK 的 `dalton_mcp_*` 令牌行，其余随 `users` 级联清理。 |
 | **3. 个人连接、渠道与个人配置** | 个人集成（裸列，`d064`）：`dalton_user_integrations(user_id)`、`dalton_user_integration_oauth_states(user_id)`、`dalton_user_integration_pending_confirmations(user_id)`、`dalton_integration_action_approvals(caller_user_id)`、`dalton_integration_purge_ledger(user_id)` | **阶段一同事务**：删除 `dalton_user_integrations`、`oauth_states`、`pending_confirmations`，过期未决 `action_approvals`，向 `dalton_integration_purge_ledger` 写入远端 OAuth（开放授权协议）撤销待办；并在 `_finalize_connection`（`src/dalton/services/user_integrations_oauth.py:1446`）生命周期锁内最终写入处查一次账本拦截在途回调；过户完删残留裸行。 | **阶段一同事务**：同左立即清除本地授权、拦截在途回调并排队远端撤销。 | **阶段一同事务**：同左立即清除并排队远端撤销；**到期清理**显式删除上述裸 `user_id` 残余行。 |
@@ -252,7 +255,7 @@ stateDiagram-v2
    - 同事务在 `auto_db.lock_user_automations` 下读取 `automation_snapshot`，通过 `src/dalton/services/automation_recycle.py:124` 的 `decide_effective_state` 与 `AutomationScheduler.calculate_first_run(cron_expression, tz_name)`（`src/server/services/automation_scheduler.py:383`）恢复原启停意图并重算当前时刻之后的下一次触发（跳过封存期历史计划）；个人连接与密钥维持已清除状态；
    - 若 `coverage_restored = FALSE`，提交后立即在独立事务（及 `MemberRemovalWorker` 持久兜底扫描 `NOT coverage_restored`）中将仍处于 `status = 'active' AND workspace_id IS NULL` 的覆盖单元还原原 `workspace_id`、`owner_user_id` 与 `lead_analyst_user_id`（行业单元重建投影）并置 `coverage_restored = TRUE`，避免跨事务崩溃丢失恢复操作。
 
-### 6.2 30 天到期彻底清理（单一固定六步顺序 + 保护保留团队资产）
+### 6.2 30 天到期清理（三步状态机：关闭登录、清个人配置与账号匿名化）
 
 后台到期巡检使用完整租约接管语句认领已满 30 天的回收站记录（代际加一使任何残留停稳 worker 立即失效）：
 
@@ -276,20 +279,21 @@ WHERE removal_id = (
 RETURNING *;
 ```
 
-认领后严格按与 §2.1 完全一致的单一顺序推进，每步校验 `attempt_gen`、当前 `step` 与未过期租约：
+认领后严格按固定三步顺序推进，每步校验 `attempt_gen`、当前 `step` 与未过期租约：
 
-1. **`purge_prepare`（复核停稳并按保留引用反查固化对象清单）**：
-   - 若 `runtime_stopped = FALSE` 或 `coverage_unbound = FALSE`，先执行停稳核验与覆盖单元独立事务解绑并保持在 `purge_prepare`，待二者均为 `TRUE` 后继续；
-   - 计算待删自有工作区 `W_del`（`SELECT workspace_id FROM workspaces WHERE user_id = %(uid)s`，天然排除 `shared-%` 共享工作区）与待删线程 `T_del`（`W_del` 下全部线程 ∪ 共享工作区中 `created_by = %(uid)s AND workspace_shared_at IS NULL` 的未分享私有线程）；定义保留线程集合 `T_keep` 为共享工作区中 `workspace_shared_at IS NOT NULL` 的已分享线程及他人工作区的全部线程；
-   - **按保留资产实际引用反查待删非内容寻址对象键**写入 `summary_json["purge_manifest"]`：
-     - `dalton_transcription_jobs`（`src/dalton/migrations/versions/d022_transcription_jobs.py:19-50`）：仅选取属于 `W_del` 或 `T_del`、且 `thread_id` 与对象键均未被任何 `T_keep` 保留线程引用的作业，提取其真实的 **`source_object_key`** 与非空的 **`result_object_key`**（保护共享工作区已分享线程中同事仍可读的转录音频与结果，`src/dalton/services/transcriptions.py:410`）；
-     - `dalton_chat_file_uploads` 与 `chat_attachments`：仅选取属于 `W_del` / `T_del`、或由本人上传（`user_id = target_user_id`）且未发送、并且未被任何 `T_keep` 保留线程消息引用的记录 `object_key`（其他成员待发送的附件不进入清单，验收用他人待发送附件做反例）；
-     - 拼接 `user_skills` 的 `user-skills/{uid}/{hash}.zip`、`T_del` 的 `channel-snapshots/{thread_id}/` 前缀与个人备忘录 `memo/{uid}/` 前缀，记录电脑列表 `C_del`，推进至 **`purge_sandboxes`**。
-2. **`purge_sandboxes`**：遍历 `C_del` 销毁云端 Daytona / E2B / Docker 沙箱实例并完成自有与共享电脑 `data_tokens.settle` 结算，推进至 **`purge_checkpoints`**。
-3. **`purge_checkpoints`**：在检查点库按 `T_del`（排除被存活跨工作区分叉借用子任务通道引用的记录）批量删除 `checkpoint_writes`、`checkpoint_blobs`、`checkpoints`，并在 `store` 表删除 `<store_label(uid)>` 及其子前缀，推进至 **`purge_db`**。
-4. **`purge_db`**：在应用库单个事务内：删除共享工作区中属于 `T_del` 的私有 `conversation_threads`；删除 `purge_manifest` 圈定的孤立 `dalton_transcription_jobs`、`dalton_chat_file_uploads`、`chat_attachments`（保留被 `T_keep` 引用的行）；按子父顺序删除 §3.2 其余全部无 `users` 外键的裸 `user_id` 表；执行 `DELETE FROM users WHERE user_id = %(uid)s` 级联删除 §3.1 全部表；对 `workspace_file_blobs WHERE user_id = %(uid)s AND condemned_at IS NULL AND NOT <REFERENCED_SQL>` 置 `condemned_at` **交由现有 `WorkspaceFileGCService`（`src/server/database/workspace_file_blobs.py:439` `_reap_one` 行锁复验 `NOT REFERENCED_SQL`）安全回收内容寻址块**；同事务推进至 **`purge_storage`**。
-5. **`purge_storage`**：幂等删除 `purge_manifest` 固化的非内容寻址对象键（孤立聊天附件、大文件上传、转录 `source_object_key`/`result_object_key`、技能包、渠道截图与个人备忘录二进制），推进至 **`purge_auth`**。
-6. **`purge_auth`（由本步骤直接发出认证侧注销）**：在 `dalton_supabase_sync:<uid>` 咨询锁下，若为 `supabase` 模式直接调用 `DELETE /auth/v1/admin/users/{uid}`（返回 `200/204/404` 均视为成功；`local` 模式免外部调用），成功后在同一条件更新内校验 `attempt_gen` 与 `step = 'purge_auth'`，原子置 `supabase_synced = TRUE, phase = 'purged', step = 'done', settled_at = clock_timestamp()`。
+1. **`purge_prepare`（复核停稳）**：
+   - 若 `coverage_unbound = FALSE` 或 `runtime_stopped = FALSE`，先完成覆盖单元独立事务解绑与停稳核验并保持在 `purge_prepare`，待二者均为 `TRUE` 后推进至 **`purge_db`**。
+2. **`purge_db`（删除个人凭据与配置 + 原地匿名化 `users`）**：
+   - 在应用库单个事务内（持 `account_advisory_lock_key(target_uid)`）：
+     - 删除本地登录凭据、会话、刷新令牌与角色（`dalton_local_refresh_tokens`、`dalton_local_sessions`、`dalton_local_credentials`、`dalton_user_roles`、`dalton_pending_roles_by_uuid`）；
+     - 删除个人 MCP 授权与 PAT（`dalton_mcp_oauth_refresh_tokens`、`dalton_mcp_oauth_grants`、`dalton_mcp_pats`）、个人集成及 OAuth 态（`dalton_user_integrations`、`dalton_user_integration_oauth_states`、`dalton_user_integration_pending_confirmations`）；
+     - 删除个人渠道身份与绑定表（`dalton_channel_weixin_account_tokens`、`dalton_channel_weixin_login_sessions`、`dalton_channel_identities`、`dalton_channel_user_settings`、`dalton_channel_bind_codes`；微信账号行 `dalton_channel_weixin_accounts` 保留，账本经外键引用它），**不删除任何投递、入站事件、自动任务运行、会话代际、监听或动作令牌等账本**；
+     - 删除个人自带密钥、OAuth 令牌、Vault 密钥、个人 MCP 连接器、SSH 密钥及个人设置偏好（`user_api_keys`、`user_oauth_tokens`、`user_vault_secrets`、`user_ssh_keys`、`ssh_tunnels`、`user_mcp_servers` / `user_mcp_tool_schemas` / `user_mcp_builtin_disables`、`user_preferences`、`dalton_user_settings`、`onboarding_progress`、`push_devices`、`trading_permissions`、`dalton_plugin_disable_overrides`、`dalton_user_sharing`、`dalton_budget_config` / `dalton_budget_task_caps` 等；Home 回迁记录 `home_away` / `home_handbacks`、预算结算账本、转发来源、MCP 描述任务队列与 MCP 连接（阶段一已处理）保留）；不按邮箱删 `dalton_members` / `dalton_roster_pending`；
+     - **不删除 `users` 行，也不删除任何工作区、对话线程、检查点、`store`、电脑/沙箱、附件/上传/转录对象或内容寻址块**，所有内容原地保留在匿名占位账号名下；
+     - 原地匿名化 `users` 行（清空 `email`、`name`、`avatar_url`、`timezone`、`locale`、`last_login_at`、`computer_choice`，置 `auth_provider = 'purged'`、`onboarding_completed = FALSE`、`byok_enabled = FALSE`、`personalization_completed = FALSE`），同事务带代际与租约围栏推进至 **`purge_auth`**。
+3. **`purge_auth`（认证侧注销 + 持续按 UUID 拒绝）**：
+   - 在 `dalton_supabase_sync:<uid>` 咨询锁下，若为 `supabase` 模式直接调用 `DELETE /auth/v1/admin/users/{uid}`（返回 `200/204/404` 均视为成功；`local` 模式免外部调用），成功后在同事务原子置 `supabase_synced = TRUE, phase = 'purged', step = 'done', settled_at = clock_timestamp()`，驱逐缓存并广播 `dalton:user_roles:changed`；
+   - 认证侧删除门禁对 `phase = 'purged'` 按 **UUID** 持续拒绝（旧 UUID 即使持有阶段一封禁失败期间签发的旧 JWT 也无法通过），而按 **邮箱** 的入册与同步检查仅拦截未清理阶段（同邮箱的新 UUID 仍可正常加入名册并登录）。
 
 ---
 
@@ -334,7 +338,7 @@ RETURNING *;
 | **Step 2a**<br/>阶段一同步切断事务 | 实现阶段一单事务：锁内复验执行人管理员资格、防锁死 409、渠道与微信解绑、对齐 `execution → lock_user_automations → automation` 锁序暂停个人任务并存快照、自有与共享电脑按成员吊销数据令牌、清除个人连接与密钥（含 `_finalize_connection` 锁内账本复验）、阻止 `/auth/sync` 与名册导入写回。 | 1. `src/dalton/services/member_removal_phase1.py`（新）<br/>2. `src/dalton/auth/roles.py`<br/>3. `src/dalton/auth/bootstrap.py`<br/>4. `src/dalton/services/user_integrations_oauth.py`<br/>5. `src/dalton/mcp_gateway/oauth.py`<br/>6. `src/server/app/users.py`<br/>7. `src/server/database/computer_data_tokens.py`<br/>8. `tests/unit/dalton/test_member_removal_phase1.py`（新） | 真实库双事务并发验证：管理员 A/B 互删串行拒绝后者、与受管任务交接分支 `begin_execution_if_not_deleted`（`FOR UPDATE OF e → automations`）并发无死锁、在途个人 OAuth 回调最终写入被拒、共享电脑数据令牌按成员记录撤销、异常整体回滚。<br/>命令：`uv run pytest tests/unit/dalton/test_member_removal_phase1.py -v --tb=short && bash scripts/dalton/check_hooks.sh --strict` |
 | **Step 2b**<br/>停稳核验与代际租约 Worker | 实现无开始时间过滤的 `stop_removed_member_work`（取消全部未结束轮次/子任务/命令）、`attempt_gen` 代际认领/续租/回写 `MemberRemovalWorker`、独立事务覆盖单元解绑、Supabase 封禁/解封状态收敛、执行器与通知轮次门禁，并在 `setup.py` `lifespan` 挂载。 | 1. `src/dalton/services/member_runtime_stop.py`（新）<br/>2. `src/dalton/services/member_removal_worker.py`（新）<br/>3. `src/dalton/auth/supabase_admin.py`（新）<br/>4. `src/dalton/database/coverage_units.py`<br/>5. `src/server/services/automation_executor.py`<br/>6. `src/server/services/report_back/notify_turn.py`<br/>7. `src/server/app/setup.py`<br/>8. `tests/unit/dalton/test_member_removal_worker.py`（新） | 验证删除事务开始后提交前刚获准的轮次同样被取消、失租旧 worker 被 `attempt_gen` 拦截、覆盖单元独立事务解绑并改指管理员满足 `NOT NULL`、Supabase 超时自动退避重试且仅认领已支持 `mode`。<br/>命令：`uv run pytest tests/unit/dalton/test_member_removal_worker.py -v --tb=short && bash scripts/dalton/check_hooks.sh --strict` |
 | **Step 2c**<br/>撤回与外部解封恢复 | 实现互斥撤回与外部解封（`attempt_gen + 1` 清空旧租约并置 `runtime_stopped = TRUE`）、写回角色名册、持久待办 `coverage_restored` 恢复覆盖绑定、通过 `decide_effective_state` 与 `calculate_first_run` 恢复原启停意图并重算未来触发，以及邀请撞封存邮箱提示。 | 1. `src/dalton/services/member_restore.py`（新）<br/>2. `src/dalton/services/member_removal_worker.py`<br/>3. `src/dalton/invites.py`<br/>4. `tests/unit/dalton/test_member_restore.py`（新） | 验证远端封禁超时期间仍可立即撤回、撤回递增代际废止旧 worker 续租与回写、撤回提交后模拟崩溃重启仍由 worker 完成覆盖绑定恢复、任务恢复原启停且跳过封存期历史计划。<br/>命令：`uv run pytest tests/unit/dalton/test_member_restore.py -v --tb=short` |
-| **Step 2d**<br/>30 天到期彻底清理 | 实现完整租约接管的到期认领与唯一固定六步清理（`purge_prepare → purge_sandboxes → purge_checkpoints → purge_db → purge_storage → purge_auth → done`）：按保留线程反查保护共享转录（`source_object_key`/`result_object_key`）与附件、内容寻址块交现有 GC 复验回收、`purge_auth` 发出 Supabase 注销。 | 1. `src/dalton/services/member_purge.py`（新）<br/>2. `src/dalton/database/member_purge_sql.py`（新）<br/>3. `src/dalton/services/member_removal_worker.py`<br/>4. `tests/unit/dalton/test_member_purge_real_schema.py`（新） | 在跑完真实迁移的数据库上验证：撤回与到期在边界时间互斥、共享工作区已分享线程及其音频转录与附件完好可读、裸表与 `users` 级联干净删除、内容寻址块经 GC 复验回收、外部删除失败可重试收敛至 `purged`。<br/>命令：`uv run pytest tests/unit/dalton/test_member_purge_real_schema.py -v --tb=short` |
+| **Step 2d**<br/>30 天到期清理（身份与个人配置） | 实现完整租约接管的到期认领与三步状态机（`purge_prepare → purge_db → purge_auth → done`）：永久关闭登录（Supabase 注销 / local 删本地凭据与会话，且认证门禁按 UUID 持续拒绝 `purged` 而放行同邮箱新 UUID）、删除个人凭据/集成/渠道身份与绑定/个人设置并原地匿名化 `users`；对话、文件、工作区等内容原地保留，私有内容删除随 Step 4 一起设计。 | 1. `src/dalton/services/member_purge.py`（新）<br/>2. `src/dalton/database/member_purge_sql.py`（新）<br/>3. `src/dalton/database/member_removals.py`<br/>4. `src/dalton/auth/sessions.py`<br/>5. `src/dalton/services/member_removal_worker.py`<br/>6. `tests/unit/dalton/test_member_purge.py`（新）<br/>7. `tests/integration/dalton/test_member_purge_db.py`（新） | 在真实迁移库与单测中验证：撤回与到期在边界时间互斥、到期后个人凭据/集成/渠道身份绑定/个人设置被清且 `users` 匿名化、旧 UUID（含旧 JWT）持续被拒而同邮箱新 UUID 可正常入册、线程/工作区/附件/投递与入站账本/检查点/电脑/文件块全部原地保留、外部注销失败可重试收敛至 `purged`。 |
 | **Step 3**<br/>管理接口与成员页上线 | 在 `2a–2d` 全部合齐后，暴露 `GET /members` 扩展字段与 `POST .../remove`、`POST .../restore` 接口；上线成员页行尾「删除」按钮、普通后果说明确认弹窗与回收站/已封存恢复区（此时 `internal_transfer_enabled=False`，内部成员仅开放「不保留数据」）。 | 1. `src/dalton/app/router.py`<br/>2. `src/dalton/capabilities.py`<br/>3. `web/src/pages/Settings/utils/daltonApi.ts`<br/>4. `web/src/pages/Settings/panels/dalton/DaltonMembersCard.tsx`<br/>5. `web/src/pages/Settings/panels/dalton/MemberRemoveDialog.tsx`（新）<br/>6. `web/src/locales/settings/zh-CN.json`<br/>7. `web/src/locales/settings/en-US.json`<br/>8. `tests/unit/dalton/test_member_removal_api.py`（新）<br/>9. `web/src/pages/Settings/panels/dalton/__tests__/DaltonMembersCard.test.tsx` | 验证非管理员/PAT/CLI 返 `403`、自删/末位管理员/持有人置灰与 `409`、外部封存与解封闭环、全员 30 天回收站与撤回闭环、前端单测与静态检查全绿。<br/>命令：`uv run pytest tests/unit/dalton/test_member_removal_api.py -v --tb=short && cd web && pnpm test DaltonMembersCard && pnpm typecheck && cd .. && make lint` |
 | **Step 4**<br/>内部成员「保留数据」过户并开放选项 | 实现 `transfer_to_admin`：写入事务内复验接收人管理员资格与未删状态、按 `workspace_file_blobs.byte_len` 复制工作区块、6 项核心资产过户、云盘 `kind='team'` 按 `space_id` 接入 `drive_mount.py` 沙箱挂载列表、离线 SSH 等待源机上线备份重试、过户完退役原账号；置 `internal_transfer_enabled=True` 开放前端选项。 | 1. `src/dalton/services/member_transfer.py`（新）<br/>2. `src/dalton/database/member_transfer_sql.py`（新）<br/>3. `src/dalton/services/member_removal_worker.py`<br/>4. `src/dalton/app/router.py`<br/>5. `src/server/services/drive/__init__.py`<br/>6. `src/server/app/drive_mount.py`<br/>7. `web/src/pages/Settings/panels/dalton/MemberRemoveDialog.tsx`<br/>8. `tests/unit/dalton/test_member_transfer.py`（新）<br/>9. `web/src/pages/Settings/panels/dalton/__tests__/DaltonMembersCard.test.tsx` | 验证打包块按 `byte_len` 完整复制、产物按工作区新属主验门禁并按文件行原属主读字节、转交云盘空间在 `/api/v1/livefs/drive/spaces` 与 manifest 端到端挂载可读、接收人并发被删时中止过户保留源资产、过户完成前原 `users` 行始终保留。<br/>命令：`uv run pytest tests/unit/dalton/test_member_transfer.py -v --tb=short && cd web && pnpm test DaltonMembersCard && pnpm typecheck && cd .. && make lint && bash scripts/dalton/check_hooks.sh --strict` |
 
@@ -356,3 +360,4 @@ RETURNING *;
 6. **跨进程失效广播丢失时的短缓存窗口**：漏收失效广播的进程在缓存有效期（约 5 秒）内仍可能放行命中进程内缓存的请求（如 Supabase JWT、`admit_caller` 或服务令牌调用）；缓存到期后或任何持数据库连接的事务路径（本地重登、刷新、会话复验）会立即按 PostgreSQL 账本拒绝。
 7. **撤回解封与随即再次删除并发时的远端封禁收敛**：若旧撤回待办在检查之后、远端解封生效之前恰有同一成员的新一轮删除提交，远端账号可能短暂处于解封状态，随后由新一轮删除的 Supabase 封禁待办自动收敛回封禁态（应用侧 PostgreSQL 账本门禁仍即时生效）。
 8. **连续删撤回后的覆盖单元重新绑定**：旧一轮撤回待办被新一轮删除标记为完成后，若管理员再次撤回第二次删除，第一轮删除时解绑的覆盖单元由管理员手动重新绑定。
+9. **到期清理聚焦身份与个人配置，内容原地保留**：到期清理永久关闭登录（认证门禁持续按 UUID 拒绝已清理账号，同邮箱新 UUID 仍可正常入册）、删除个人凭据与个人配置、并将账号原地匿名化；对话、文件、工作区、投递与入站账本等内容原地保留在匿名占位账号名下，删除私有内容随 Step 4（内部成员过户）一起设计。

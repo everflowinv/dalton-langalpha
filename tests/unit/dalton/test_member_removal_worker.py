@@ -43,6 +43,7 @@ from psycopg import AsyncConnection, AsyncCursor
 
 import src.dalton.auth.supabase_admin as supabase_admin_mod
 import src.dalton.database.coverage_units as coverage_units_db
+import src.dalton.database.member_purge_sql as purge_sql_db
 import src.dalton.database.member_removals as member_removals_db
 import src.dalton.database.user_integrations as user_integrations_db
 import src.dalton.services.integration_revoke as integration_revoke_mod
@@ -228,6 +229,65 @@ class WorkerFakeDB:
                 else:
                     db.advisory_locks.append(str(arg))
                 return [{"pg_advisory_xact_lock": None}]
+
+            # Claim expired trashed row for 30d purge (Step 2d)
+            if (
+                low.startswith("update dalton_member_removals")
+                and "set phase = 'purging'" in low
+                and "step = 'purge_prepare'" in low
+            ):
+                assert isinstance(params, dict)
+                cands = [
+                    r
+                    for r in db.removals.values()
+                    if r["phase"] == "trashed"
+                    and r["mode"] == "trash_30d"
+                    and r["purge_after"] is not None
+                    and r["purge_after"] <= db.now
+                ]
+                cands.sort(key=lambda r: (r["purge_after"], r["removal_id"]))
+                if not cands:
+                    return []
+                target = cands[0]
+                target["phase"] = "purging"
+                target["step"] = "purge_prepare"
+                target["attempt_gen"] += 1
+                target["lease_owner"] = str(params["worker_id"])
+                target["lease_expires_at"] = db.now + timedelta(
+                    seconds=int(params["lease_seconds"])
+                )
+                target["updated_at"] = db.now
+                return [copy.deepcopy(target)]
+
+            # Claim due purging row (Step 2d)
+            if (
+                low.startswith("update dalton_member_removals")
+                and "where phase = 'purging'" in low
+                and "mode = 'trash_30d'" in low
+            ):
+                assert isinstance(params, dict)
+                cands = [
+                    r
+                    for r in db.removals.values()
+                    if r["phase"] == "purging"
+                    and r["mode"] == "trash_30d"
+                    and r["next_retry_at"] <= db.now
+                    and (
+                        r["lease_expires_at"] is None
+                        or r["lease_expires_at"] <= db.now
+                    )
+                ]
+                cands.sort(key=lambda r: (r["next_retry_at"], r["removal_id"]))
+                if not cands:
+                    return []
+                target = cands[0]
+                target["attempt_gen"] += 1
+                target["lease_owner"] = str(params["worker_id"])
+                target["lease_expires_at"] = db.now + timedelta(
+                    seconds=int(params["lease_seconds"])
+                )
+                target["updated_at"] = db.now
+                return [copy.deepcopy(target)]
 
             # Claim next member removal (strictly index-aligned; NO step='pending_ops' fallback)
             if low.startswith("update dalton_member_removals") and "attempt_gen = attempt_gen + 1" in low:
@@ -511,6 +571,7 @@ class WorkerFakeDB:
             yield self.make_connection()
 
         monkeypatch.setattr(member_removals_db, "get_db_connection", _get_conn)
+        monkeypatch.setattr(purge_sql_db, "get_db_connection", _get_conn)
         monkeypatch.setattr(coverage_units_db, "get_db_connection", _get_conn)
         monkeypatch.setattr(worker_mod, "get_db_connection", _get_conn)
 
@@ -1248,13 +1309,13 @@ async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
         coverage_unbound=True,
         supabase_synced=False,
     )
-    r_purging = fake_db.add_removal(
+    r_purged = fake_db.add_removal(
         mode="trash_30d",
-        phase="purging",
-        step="purge_prepare",
-        runtime_stopped=False,
-        coverage_unbound=False,
-        supabase_synced=False,
+        phase="purged",
+        step="done",
+        runtime_stopped=True,
+        coverage_unbound=True,
+        supabase_synced=True,
     )
     r_restored_done = fake_db.add_removal(
         mode="trash_30d",
@@ -1276,7 +1337,7 @@ async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
     )
 
     assert await worker.process_one() is None
-    for r in (r_transfer, r_purging, r_restored_done, r_all_true):
+    for r in (r_transfer, r_purged, r_restored_done, r_all_true):
         assert fake_db.removals[r["removal_id"]]["attempt_gen"] == 0
 
 

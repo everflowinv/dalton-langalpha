@@ -521,8 +521,13 @@ class Phase1FakeDB:
                 # --- dalton_member_removals ---
                 if "SELECT phase FROM dalton_member_removals WHERE target_user_id = %s" in sql:
                     uid = str(params[0])
+                    allowed = (
+                        member_removals_db.UUID_BLOCKING_PHASE_SET
+                        if "'purged'" in sql
+                        else member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+                    )
                     for r in db.removals:
-                        if r["target_user_id"] == uid and r["phase"] in member_removals_db.ACTIVE_BLOCKING_PHASE_SET:
+                        if r["target_user_id"] == uid and r["phase"] in allowed:
                             cur._rows = [{"phase": r["phase"]}]
                             break
                     return cur
@@ -533,11 +538,23 @@ class Phase1FakeDB:
                             cur._rows = [{"phase": r["phase"]}]
                             break
                     return cur
-                if "SELECT target_user_id, email_snapshot FROM dalton_member_removals" in sql:
+                if (
+                    "SELECT target_user_id, email_snapshot" in sql
+                    and "FROM dalton_member_removals" in sql
+                ):
+                    allowed = (
+                        member_removals_db.UUID_BLOCKING_PHASE_SET
+                        if "'purged'" in sql
+                        else member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+                    )
                     cur._rows = [
-                        {"target_user_id": r["target_user_id"], "email_snapshot": r["email_snapshot"]}
+                        {
+                            "target_user_id": r["target_user_id"],
+                            "email_snapshot": r["email_snapshot"],
+                            "phase": r["phase"],
+                        }
                         for r in db.removals
-                        if r["phase"] in member_removals_db.ACTIVE_BLOCKING_PHASE_SET
+                        if r["phase"] in allowed
                     ]
                     return cur
                 if sql.startswith("INSERT INTO dalton_member_removals"):
