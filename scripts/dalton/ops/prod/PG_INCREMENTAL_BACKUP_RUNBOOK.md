@@ -217,7 +217,7 @@ ls -la /Volumes/EveSSD/Dalton/backups/pg-base/meta/
 
 ## 4. 安装并加载 launchd 定时任务（每天 12:45 美东，北京凌晨）
 
-1. **由模板生成 plist（与 `com.dalton.pg-backup` 周日 13:00 和 `com.dalton.db-offsite` 周日 14:30 错开）**：
+1. **由模板生成 plist（与 `com.dalton.pg-backup` 周日 13:00 和 `com.dalton.db-offsite` 周日 17:30 错开）**：
    ```bash
    REPO_DIR="$HOME/Projects/dalton-langalpha"
    LOG_DIR="$HOME/Library/Logs"
