@@ -590,6 +590,82 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
     expect(h.fetchGroups).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '手动输入目标' })).toBeInTheDocument();
   });
+
+  it('gates general-card-report on fund_automations and preserves saved profile during manual custom entry', async () => {
+    // 1. With fund_automations disabled, general-card-report is hidden and rejected in custom input
+    h.capabilities = new Set<CapabilityId>(['channel_gateway', 'channel_feishu']);
+    const snapshotsOff: Array<ReportProfileConfig | null> = [];
+    function HostOff() {
+      const [cfg, setCfg] = React.useState<ReportProfileConfig | null>({
+        profile: 'daily-filing-alert',
+        report_targets: ['feishu:chat:oc_eve_1'],
+      });
+      return (
+        <ReportProfileFields
+          value={cfg}
+          onChange={(next) => {
+            setCfg(next);
+            snapshotsOff.push(next);
+          }}
+        />
+      );
+    }
+
+    const { unmount } = renderWithProviders(<HostOff />);
+    const selectOff = screen.getByLabelText('报告类型') as HTMLSelectElement;
+    expect(within(selectOff).queryByRole('option', { name: '通用卡片报告' })).not.toBeInTheDocument();
+
+    // Selecting "其他类型（手动输入）" keeps the saved report_profile intact (never sends empty/null)
+    fireEvent.change(selectOff, { target: { value: '__custom__' } });
+    expect(snapshotsOff).toHaveLength(0);
+    const customInputOff = screen.getByLabelText('自定义报告类型标识');
+    // Invalid / incomplete input or gated general-card-report keeps the original saved profile
+    fireEvent.change(customInputOff, { target: { value: 'abc' } });
+    expect(snapshotsOff).toHaveLength(0);
+    fireEvent.change(customInputOff, { target: { value: 'general-card-report' } });
+    expect(snapshotsOff).toHaveLength(0);
+    // Valid custom tracker profile replaces it
+    fireEvent.change(customInputOff, { target: { value: 'msft-tracker' } });
+    expect(snapshotsOff[snapshotsOff.length - 1]?.profile).toBe('msft-tracker');
+    // Clearing custom input back to empty restores preserved profile instead of clearing to ''/null
+    fireEvent.change(customInputOff, { target: { value: '' } });
+    expect(snapshotsOff[snapshotsOff.length - 1]?.profile).toBe('daily-filing-alert');
+    unmount();
+
+    // 2. With fund_automations enabled, general-card-report is selectable in zh-CN and en-US
+    h.capabilities = new Set<CapabilityId>(['channel_gateway', 'channel_feishu', 'fund_automations']);
+    const snapshotsOn: Array<ReportProfileConfig | null> = [];
+    function HostOn() {
+      const [cfg, setCfg] = React.useState<ReportProfileConfig | null>(null);
+      return (
+        <ReportProfileFields
+          value={cfg}
+          onChange={(next) => {
+            setCfg(next);
+            snapshotsOn.push(next);
+          }}
+        />
+      );
+    }
+
+    renderWithProviders(<HostOn />);
+    fireEvent.click(screen.getByRole('button', { name: '配置报告外发对象' }));
+    const profileSelect = screen.getByLabelText('报告类型') as HTMLSelectElement;
+    expect(within(profileSelect).getByRole('option', { name: '通用卡片报告' })).toHaveValue(
+      'general-card-report',
+    );
+
+    fireEvent.change(profileSelect, { target: { value: 'general-card-report' } });
+    expect(snapshotsOn[snapshotsOn.length - 1]?.profile).toBe('general-card-report');
+    expect(screen.getByText(/卡片发给报告卡片目标/)).toBeInTheDocument();
+
+    // English locale shows General Card Report option
+    await i18n.changeLanguage('en-US');
+    const enSelect = screen.getByLabelText('Report profile') as HTMLSelectElement;
+    expect(within(enSelect).getByRole('option', { name: 'General Card Report' })).toHaveValue(
+      'general-card-report',
+    );
+  });
 });
 
 describe('ReportDeliveryConfirmDialog target names', () => {
@@ -657,5 +733,34 @@ describe('ReportDeliveryConfirmDialog target names', () => {
     expect(await screen.findByText('我的飞书私聊（张三）')).toBeInTheDocument();
     // Missing from both -> falls back to raw ID
     expect(screen.getByText('feishu:chat:oc_unknown_404')).toBeInTheDocument();
+  });
+
+  it('displays localized profile name alongside profile ID for general-card-report', async () => {
+    renderWithProviders(
+      <ReportDeliveryConfirmDialog
+        open
+        loading={false}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+        precheck={{
+          needs_confirmation: true,
+          action: 'update',
+          automation_id: 'auto-2',
+          automation_name: '机构会议增量整理入库',
+          config_version: 1,
+          profile: 'general-card-report',
+          report_targets: ['feishu:chat:oc_eve_1'],
+          text_targets: null,
+          failure_targets: [],
+          group_targets: ['feishu:chat:oc_eve_1'],
+          non_caller_dm_targets: [],
+          target_labels: {
+            'feishu:chat:oc_eve_1': 'Eve tracking',
+          },
+        }}
+      />,
+    );
+
+    expect(await screen.findByText('通用卡片报告 (general-card-report)')).toBeInTheDocument();
   });
 });

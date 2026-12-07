@@ -672,13 +672,11 @@ def _validate_metadata_report_profile(metadata: Any, *, allow_null: bool = False
 
     if not is_dalton_enabled():
         return
-    from src.dalton.database.automation_reports import parse_report_profile
+    from src.dalton.database.automation_reports import (
+        validate_report_profile_metadata_for_rest,
+    )
 
-    parsed, err = parse_report_profile(metadata)
-    if err or parsed is None:
-        raise ValueError(
-            "Invalid metadata.report_profile: must provide a valid profile and delivery targets"
-        )
+    validate_report_profile_metadata_for_rest(metadata)
 
 
 # DALTON-HOOK(company-automations): optional version body for pause/resume endpoints

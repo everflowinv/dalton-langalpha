@@ -72,7 +72,8 @@ description: "Dalton 投研方法论总纲：规定覆盖阶段问题、六级�
 | 财务建模 / 历史对表 / 财务镜头 | `references/model-standards.md`、`.agents/skills/dalton-model/SKILL.md` |
 | 内部检索 / 引用标注 / 来源去重 / 专家合规 | `references/evidence-and-sources.md` |
 | 报告撰写 / 正文给人读 / 格式排版 / 语言风味 | `references/writing.md`（重点见 §2「正文给人读」） |
-| 分析师能力自评与进阶标准 | `references/analyst-levels.md` |
+| 分析师能力自评与进阶标准 | `references/analyst-levels.md` |<!-- DALTON_CAP:fund_automations -->
+| 通用卡片报告推送（`general-card-report` 定时任务） | `references/general-card-report.md` |<!-- /DALTON_CAP -->
 
 ## 5. 合规口径
 

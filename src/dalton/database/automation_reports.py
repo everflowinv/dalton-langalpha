@@ -42,7 +42,11 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 from src.dalton.bullbear_tickers import bullbear_report_profiles
-from src.dalton.capabilities import is_channel_target_enabled
+from src.dalton.capabilities import (
+    CapabilityId,
+    has_capability,
+    is_channel_target_enabled,
+)
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskNotificationError,
     extract_feishu_cards_body_fingerprint,
@@ -93,6 +97,13 @@ _UNRESOLVED_NATIVE_ITEM_STATUSES = frozenset(
     {"in_flight", "unknown", "partial", "gateway_restarted"}
 )
 _RECONCILE_LOCK_ATTEMPTS = 4
+GENERAL_CARD_REPORT_PROFILE = "general-card-report"
+GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE = (
+    "当前部署未启用通用卡片报告能力，无法使用 general-card-report。"
+)
+GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE = (
+    "通用卡片报告的卡片只发给报告卡片目标，请至少配置一个飞书卡片目标（report_targets）。"
+)
 _STATIC_REPORT_PROFILES = frozenset(
     {
         "market-digest-am",
@@ -120,17 +131,27 @@ _STATIC_REPORT_PROFILES = frozenset(
 )
 
 
+def is_general_card_report_enabled() -> bool:
+    """True when the deployment enables ``FUND_AUTOMATIONS`` (same gate as ``automation_report``)."""
+    return has_capability(CapabilityId.FUND_AUTOMATIONS)
+
+
 class _DynamicReportProfiles(AbstractSet[str]):
-    """Set view of static report profiles plus config-derived bull/bear tracker profiles."""
+    """Set view of static report profiles, capability-gated general card report, and bull/bear tracker profiles."""
 
     @classmethod
     def _from_iterable(cls, it: Any) -> frozenset[str]:
         return frozenset(it)
 
     def _all(self) -> frozenset[str]:
-        return _STATIC_REPORT_PROFILES | frozenset(bullbear_report_profiles())
+        profiles = _STATIC_REPORT_PROFILES | frozenset(bullbear_report_profiles())
+        if is_general_card_report_enabled():
+            return profiles | {GENERAL_CARD_REPORT_PROFILE}
+        return profiles
 
     def __contains__(self, item: object) -> bool:
+        if item == GENERAL_CARD_REPORT_PROFILE:
+            return is_general_card_report_enabled()
         if item in _STATIC_REPORT_PROFILES:
             return True
         return item in bullbear_report_profiles()
@@ -374,8 +395,12 @@ def parse_report_profile(
     else:
         text_targets = None
     # A report needs somewhere to send. failure_targets alone is not enough.
-    # text_targets counts only when that key is present.
-    if text_targets is None:
+    # General card report delivers cards to report_targets, so report_targets must be non-empty.
+    # For other profiles, text_targets counts only when that key is present.
+    if profile_id == GENERAL_CARD_REPORT_PROFILE:
+        if not report_targets:
+            return None, "profile_invalid"
+    elif text_targets is None:
         if not report_targets:
             return None, "profile_invalid"
     elif not report_targets and not text_targets:
@@ -386,6 +411,26 @@ def parse_report_profile(
         "failure_targets": failure_targets,
         "text_targets": text_targets,
     }, None
+
+
+def validate_report_profile_metadata_for_rest(metadata: Mapping[str, Any]) -> None:
+    """Validate ``metadata.report_profile`` for REST create/update with actionable errors."""
+    raw = metadata.get("report_profile")
+    if isinstance(raw, Mapping):
+        raw_profile = str(raw.get("profile") or "").strip()
+        if raw_profile == GENERAL_CARD_REPORT_PROFILE:
+            if not is_general_card_report_enabled():
+                raise ValueError(GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE)
+            raw_report_targets = raw.get("report_targets")
+            if not isinstance(raw_report_targets, list) or not any(
+                isinstance(item, str) and item.strip() for item in raw_report_targets
+            ):
+                raise ValueError(GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE)
+    parsed, err = parse_report_profile(metadata)
+    if err or parsed is None:
+        raise ValueError(
+            "Invalid metadata.report_profile: must provide a valid profile and delivery targets"
+        )
 
 
 def automation_has_validated_report_profile(automation: Any) -> bool:

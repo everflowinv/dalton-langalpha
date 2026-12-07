@@ -100,6 +100,7 @@ def test_profile_accepts_only_named_profiles() -> None:
         "wiki-auto-ingest",
         "podcast-weekly",
         "market-alert-ta-screen",
+        "general-card-report",
     ):
         parsed, err = parse_report_profile(_profile(profile_id))
         assert err is None
@@ -108,6 +109,7 @@ def test_profile_accepts_only_named_profiles() -> None:
         assert parsed["report_targets"] == ["feishu:chat:oc_msftboard"]
         assert parsed["failure_targets"] == ["discord:user:424242424242424242"]
     assert REPORT_PROFILES == {
+        "general-card-report",
         "msft-tracker",
         "meta-tracker",
         "amzn-tracker",
@@ -2128,4 +2130,191 @@ async def test_submit_automation_report_presubmit_card_limit_exceeded_includes_r
     assert res["delivery_confirmed"] is False
     assert res["report_run_id"] == report_run_id
     assert not any("INSERT INTO dalton_notify_deliveries" in sql for sql in executed_sqls)
+
+
+@pytest.mark.asyncio
+async def test_general_card_report_enforces_card_limits_and_failure_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """general-card-report keeps the exact same card caps and failure_targets routing rules."""
+    profile_id = reports.GENERAL_CARD_REPORT_PROFILE
+    assert profile_id == "general-card-report"
+    assert profile_id in REPORT_PROFILES
+
+    # 1. Valid Schema 2.0 card succeeds
+    valid_card = {
+        "schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": "机构会议纪要｜2026-12-07"}, "template": "indigo"},
+        "body": {"elements": [{"tag": "markdown", "content": "**核心要点**\n- 订单增速超预期"}]},
+    }
+    prepared, err = prepare_automation_report_content(
+        profile=profile_id,
+        cards=[valid_card],
+        failure_text=None,
+    )
+    assert err is None
+    assert prepared is not None
+    assert prepared["content_kind"] == "cards"
+    assert prepared["expected_item_count"] == 1
+
+    # 2. Card count ceiling (> MAX_CARDS) is still enforced
+    from copy import deepcopy
+
+    too_many_cards = [deepcopy(valid_card) for _ in range(reports.MAX_CARDS + 1)]
+    over_count, count_err = prepare_automation_report_content(
+        profile=profile_id,
+        cards=too_many_cards,
+        failure_text=None,
+    )
+    assert over_count is None
+    assert count_err == "invalid_card"
+
+    # 3. Total JSON byte ceiling (> MAX_CARD_JSON_BYTES) is still enforced
+    large_card = {
+        "schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": "超长卡片"}, "template": "indigo"},
+        "body": {"elements": [{"tag": "markdown", "content": "A" * 20_000}]},
+    }
+    too_large_batch = [deepcopy(large_card) for _ in range(15)]
+    over_bytes, bytes_err = prepare_automation_report_content(
+        profile=profile_id,
+        cards=too_large_batch,
+        failure_text=None,
+    )
+    assert over_bytes is None
+    assert bytes_err == "content_too_large"
+
+    # 4. failure_targets override, silence ([]), and global ops fallback work identically
+    parsed_ops, parse_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": profile_id,
+                "report_targets": ["feishu:chat:oc_eve_tracking"],
+                "failure_targets": ["feishu:chat:oc_ops_alert"],
+            }
+        }
+    )
+    assert parse_err is None and parsed_ops is not None
+    targets, source = await reports._resolve_failure_targets(parsed_ops, conn=None)
+    assert targets == ["feishu:chat:oc_ops_alert"]
+    assert source == reports.FAILURE_TARGETS_SOURCE_PROFILE
+
+    parsed_silent, silent_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": profile_id,
+                "report_targets": ["feishu:chat:oc_eve_tracking"],
+                "failure_targets": [],
+            }
+        }
+    )
+    assert silent_err is None and parsed_silent is not None
+    silent_targets, silent_source = await reports._resolve_failure_targets(parsed_silent, conn=None)
+    assert silent_targets == []
+    assert silent_source == reports.FAILURE_TARGETS_SOURCE_PROFILE
+
+    from unittest.mock import create_autospec
+    from src.dalton import ops_notify_targets
+
+    fake_ops_snap = ops_notify_targets.OpsNotifyTargetsSnapshot(
+        revision=1,
+        configured=True,
+        targets=("feishu:chat:oc_global_ops",),
+    )
+    monkeypatch.setattr(
+        ops_notify_targets,
+        "read_ops_notify_targets",
+        create_autospec(ops_notify_targets.read_ops_notify_targets, return_value=fake_ops_snap),
+    )
+    monkeypatch.setattr(
+        reports,
+        "is_channel_target_enabled",
+        create_autospec(reports.is_channel_target_enabled, return_value=True),
+    )
+    parsed_default, default_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": profile_id,
+                "report_targets": ["feishu:chat:oc_eve_tracking"],
+            }
+        }
+    )
+    assert default_err is None and parsed_default is not None
+    ops_targets, ops_source = await reports._resolve_failure_targets(parsed_default, conn=None)
+    assert ops_targets == ["feishu:chat:oc_global_ops"]
+    assert ops_source == reports.FAILURE_TARGETS_SOURCE_OPS_SETTINGS
+
+    # 5. failure_text content preparation works identically
+    fail_prepared, fail_err = prepare_automation_report_content(
+        profile=profile_id,
+        cards=None,
+        failure_text="本轮抓取超时，未生成卡片",
+    )
+    assert fail_err is None and fail_prepared is not None
+    assert fail_prepared["content_kind"] == "failure_text"
+
+    # 6. general-card-report requires non-empty report_targets (text-only is refused),
+    #    while dedicated profiles continue accepting text-only targets.
+    text_only_general, text_only_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": profile_id,
+                "report_targets": [],
+                "text_targets": ["feishu:user:ou_owner_1"],
+            }
+        }
+    )
+    assert text_only_general is None
+    assert text_only_err == "profile_invalid"
+
+    with pytest.raises(ValueError, match="报告卡片目标"):
+        reports.validate_report_profile_metadata_for_rest(
+            {
+                "report_profile": {
+                    "profile": profile_id,
+                    "report_targets": [],
+                    "text_targets": ["feishu:user:ou_owner_1"],
+                }
+            }
+        )
+
+    text_only_dedicated, dedicated_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": "daily-filing-alert",
+                "report_targets": [],
+                "text_targets": ["feishu:user:ou_owner_1"],
+            }
+        }
+    )
+    assert dedicated_err is None and text_only_dedicated is not None
+
+    # 7. When FUND_AUTOMATIONS capability is disabled, general-card-report is excluded and refused
+    monkeypatch.setattr(
+        reports,
+        "has_capability",
+        create_autospec(reports.has_capability, return_value=False),
+    )
+    assert profile_id not in REPORT_PROFILES
+    disabled_parsed, disabled_err = parse_report_profile(
+        {
+            "report_profile": {
+                "profile": profile_id,
+                "report_targets": ["feishu:chat:oc_eve_tracking"],
+            }
+        }
+    )
+    assert disabled_parsed is None
+    assert disabled_err == "profile_invalid"
+    with pytest.raises(ValueError, match="未启用通用卡片报告能力"):
+        reports.validate_report_profile_metadata_for_rest(
+            {
+                "report_profile": {
+                    "profile": profile_id,
+                    "report_targets": ["feishu:chat:oc_eve_tracking"],
+                }
+            }
+        )
+
+
 
