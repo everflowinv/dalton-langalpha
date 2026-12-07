@@ -713,6 +713,22 @@ async def post_notification_turn(
         )
         return "drop", None
 
+    # DALTON-HOOK(member-removal): drop notification turn before posting if user is in an active removal phase
+    from src.dalton.services.member_runtime_stop import (
+        is_notification_turn_blocked_by_member_removal,
+    )
+
+    if await is_notification_turn_blocked_by_member_removal(user_id):
+        logger.info(
+            "%s Member %s is in an active removal phase; dropping notification "
+            "for %s on thread %s",
+            log_prefix,
+            user_id,
+            subject or "background work",
+            thread_id,
+        )
+        return "drop", None
+
     headers = {
         "X-Service-Token": service_token,
         "X-User-Id": user_id,
@@ -723,6 +739,7 @@ async def post_notification_turn(
     deadline = asyncio.get_running_loop().time() + wait_cap
     backoff = 1.0
     answered = True
+    is_retry = False  # DALTON-HOOK(member-removal): avoid duplicate ledger check on first POST
     async with aiohttp.ClientSession() as session:
         while True:
             if still_due is not None and answered and not await still_due():
@@ -731,6 +748,18 @@ async def post_notification_turn(
                     f"thread {thread_id} is superseded; not posting"
                 )
                 return "superseded", None
+            # DALTON-HOOK(member-removal): re-check removal ledger only on deferred retry POSTs
+            if is_retry and answered and await is_notification_turn_blocked_by_member_removal(user_id):
+                logger.info(
+                    "%s Member %s entered an active removal phase; dropping "
+                    "notification for %s on thread %s",
+                    log_prefix,
+                    user_id,
+                    subject or "background work",
+                    thread_id,
+                )
+                return "drop", None
+            is_retry = True  # DALTON-HOOK(member-removal)
             answered = False
             try:
                 async with session.post(

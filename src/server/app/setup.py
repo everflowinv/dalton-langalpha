@@ -1189,6 +1189,12 @@ async def _lifespan(app: FastAPI):
     _dalton_integration_revoke_retry_task = asyncio.create_task(run_integration_revoke_retry_loop(), name="dalton-integration-revoke-retry") if is_dalton_enabled() else None
     _dalton_integration_health_sweep_task = asyncio.create_task(run_integration_health_sweep_loop(), name="dalton-integration-health-sweep") if is_dalton_enabled() else None
 
+    # DALTON-HOOK(member-removal): start MemberRemovalWorker generational-lease background loop when Dalton is enabled
+    from src.dalton.services.member_removal_worker import MemberRemovalWorker
+
+    if is_dalton_enabled():
+        MemberRemovalWorker.get_instance().start()
+
     # DALTON-HOOK(transcriptions-reconcile): start 5-minute background reconciliation loop when Dalton & ASR reconciliation are enabled
     from src.dalton.services.transcriptions import (
         is_transcription_reconciliation_enabled,
@@ -1295,6 +1301,11 @@ async def _lifespan(app: FastAPI):
     for _t in (_dalton_personal_purge_resume_task, _dalton_integration_revoke_retry_task, _dalton_integration_health_sweep_task):
         if _t is not None: _t.cancel()
     await asyncio.gather(*[t for t in (_dalton_personal_purge_resume_task, _dalton_integration_revoke_retry_task, _dalton_integration_health_sweep_task) if t is not None], return_exceptions=True)
+    # DALTON-HOOK(member-removal): gracefully stop MemberRemovalWorker on shutdown
+    try:
+        await MemberRemovalWorker.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping MemberRemovalWorker: {e}")
     # DALTON-HOOK(transcriptions-reconcile): cancel periodic ASR reconciliation task on shutdown
     if _dalton_transcription_reconcile_task is not None:
         _dalton_transcription_reconcile_task.cancel()

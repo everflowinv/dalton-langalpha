@@ -1449,3 +1449,162 @@ async def unbind_coverage_unit_workspace(
     async with get_db_connection() as c:
         async with c.transaction():
             return await _run_in_tx(c)
+
+
+async def unbind_member_coverage_units_for_removal(
+    *,
+    target_user_id: str,
+    actor_user_id: str,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """Unbind active coverage units bound to ``target_user_id``'s workspaces and
+    reassign ``owner_user_id`` / ``lead_analyst_user_id`` to ``actor_user_id``.
+
+    Must run in an independent transaction (NEVER in the same transaction as
+    ``automations`` / ``automation_executions`` / ``user_automations_lock``),
+    following the global lock order in this module's docstring:
+      1. ``dalton_coverage_units`` (``ORDER BY unit_id ASC FOR UPDATE OF u``)
+      2. Bound ``workspaces`` belonging to ``target_user_id``
+         (``ORDER BY w.created_at, w.workspace_id FOR UPDATE``)
+      3. Sorted sector advisory locks ``dalton:kv:<ws_id>:sector`` before
+         clearing ``dalton_sector_members`` for unbound sector units.
+
+    Preserves ``NOT NULL`` on ``owner_user_id`` and ``lead_analyst_user_id`` by
+    reassigning any reference to ``target_user_id`` to ``actor_user_id`` while
+    leaving ``created_by_user_id`` intact as historical attribution.
+
+    Returns the pre-update snapshot list suitable for storing in
+    ``dalton_member_removals.summary_json['unbound_coverage_units']``.
+    """
+    target_uid = str(target_user_id or "").strip()
+    actor_uid = str(actor_user_id or "").strip()
+    if not target_uid or not actor_uid:
+        raise ValueError("target_user_id and actor_user_id are required")
+
+    async def _run_in_tx(c: Any) -> list[dict[str, Any]]:
+        async with c.cursor(row_factory=dict_row) as cur:
+            # 1. Lock candidate active coverage units in deterministic unit_id order.
+            await cur.execute(
+                """
+                SELECT u.unit_id::text AS unit_id,
+                       u.kind,
+                       u.owner_user_id,
+                       u.lead_analyst_user_id,
+                       u.workspace_id::text AS workspace_id,
+                       w.user_id AS workspace_owner_id
+                FROM dalton_coverage_units u
+                LEFT JOIN workspaces w ON w.workspace_id = u.workspace_id
+                WHERE u.status = 'active'
+                  AND (
+                      u.owner_user_id = %(target_uid)s
+                      OR u.lead_analyst_user_id = %(target_uid)s
+                      OR w.user_id = %(target_uid)s
+                  )
+                ORDER BY u.unit_id ASC
+                FOR UPDATE OF u
+                """,
+                {"target_uid": target_uid},
+            )
+            matched = [dict(r) for r in (await cur.fetchall() or [])]
+            if not matched:
+                return []
+
+            # 2. Lock bound workspaces owned by target_user_id in global workspace lock order.
+            ws_to_unbind = sorted(
+                {
+                    str(r["workspace_id"]).strip()
+                    for r in matched
+                    if r.get("workspace_id")
+                    and str(r.get("workspace_owner_id") or "").strip() == target_uid
+                }
+            )
+            if ws_to_unbind:
+                await cur.execute(
+                    """
+                    SELECT w.workspace_id::text AS workspace_id, w.user_id
+                    FROM workspaces w
+                    WHERE w.workspace_id = ANY(%s::uuid[])
+                    ORDER BY w.created_at, w.workspace_id
+                    FOR UPDATE
+                    """,
+                    (ws_to_unbind,),
+                )
+                locked_ws_owners = {
+                    _norm_uuid(r["workspace_id"]): str(r.get("user_id") or "").strip()
+                    for r in (await cur.fetchall() or [])
+                }
+            else:
+                locked_ws_owners = {}
+
+            # 3. Acquire sorted sector advisory locks before clearing sector projections.
+            sector_units_to_clear: list[tuple[str, str]] = []
+            for r in matched:
+                raw_ws = str(r.get("workspace_id") or "").strip()
+                norm_ws = _norm_uuid(raw_ws)
+                if (
+                    raw_ws
+                    and locked_ws_owners.get(norm_ws) == target_uid
+                    and str(r.get("kind") or "").strip().lower() == "sector"
+                ):
+                    sector_units_to_clear.append((raw_ws, str(r["unit_id"]).strip()))
+
+            for ws_id in sorted({ws for ws, _ in sector_units_to_clear}):
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"dalton:kv:{ws_id}:sector",),
+                )
+            if sector_units_to_clear:
+                await cur.execute(
+                    """
+                    DELETE FROM dalton_sector_members
+                    WHERE sector_unit_id = ANY(%s::uuid[])
+                    """,
+                    ([uid for _, uid in sector_units_to_clear],),
+                )
+
+            # 4. Unbind target-owned workspaces and reassign owner/lead to actor_user_id.
+            snapshots: list[dict[str, Any]] = []
+            for r in matched:
+                unit_id = str(r["unit_id"]).strip()
+                kind = str(r.get("kind") or "").strip()
+                prev_owner = str(r.get("owner_user_id") or "").strip()
+                prev_lead = str(r.get("lead_analyst_user_id") or "").strip()
+                raw_ws = str(r.get("workspace_id") or "").strip() or None
+                unbind_ws = bool(
+                    raw_ws and locked_ws_owners.get(_norm_uuid(raw_ws)) == target_uid
+                )
+                new_ws = None if unbind_ws else raw_ws
+                new_owner = actor_uid if prev_owner == target_uid else prev_owner
+                new_lead = actor_uid if prev_lead == target_uid else prev_lead
+
+                if not unbind_ws and new_owner == prev_owner and new_lead == prev_lead:
+                    continue
+
+                await cur.execute(
+                    """
+                    UPDATE dalton_coverage_units
+                    SET workspace_id = %s::uuid,
+                        owner_user_id = %s,
+                        lead_analyst_user_id = %s,
+                        updated_at = NOW()
+                    WHERE unit_id = %s::uuid
+                      AND status = 'active'
+                    """,
+                    (new_ws, new_owner, new_lead, unit_id),
+                )
+                snapshots.append(
+                    {
+                        "unit_id": unit_id,
+                        "kind": kind,
+                        "workspace_id": raw_ws if unbind_ws else None,
+                        "owner_user_id": prev_owner,
+                        "lead_analyst_user_id": prev_lead,
+                    }
+                )
+            return snapshots
+
+    if conn is not None:
+        return await _run_in_tx(conn)
+    async with get_db_connection() as c:
+        async with c.transaction():
+            return await _run_in_tx(c)

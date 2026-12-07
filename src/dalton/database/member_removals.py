@@ -1,10 +1,11 @@
-"""Raw psycopg3 SQL queries for ``dalton_member_removals`` (Lane 245 Step 1a)."""
+"""Raw psycopg3 SQL queries for ``dalton_member_removals`` (Lane 245 Step 1a / 2b)."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -33,6 +34,39 @@ REMOVAL_PHASES: frozenset[str] = frozenset(
         "purged",
     }
 )
+
+SUPPORTED_STEP2B_MODES: tuple[str, ...] = ("seal_external", "trash_30d")
+SUPPORTED_STEP2B_PHASES: tuple[str, ...] = ("sealed", "trashed", "restored")
+
+_LEDGER_COLS = """
+    removal_id::text AS removal_id,
+    target_user_id,
+    actor_user_id,
+    mode,
+    phase,
+    step,
+    previous_tier,
+    email_snapshot,
+    name_snapshot,
+    removed_at,
+    purge_after,
+    settled_at,
+    restored_by_user_id,
+    restored_at,
+    runtime_stopped,
+    supabase_synced,
+    coverage_unbound,
+    coverage_restored,
+    attempt_gen,
+    lease_owner,
+    lease_expires_at,
+    attempt_count,
+    next_retry_at,
+    last_error,
+    automation_snapshot,
+    summary_json,
+    updated_at
+"""
 
 
 def _normalize_row(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -330,3 +364,361 @@ async def insert_member_removal(
                 "automation_snapshot": auto_snap,
                 "summary_json": summary,
             }
+
+
+async def get_member_removal_by_id(
+    removal_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Fetch a single ``dalton_member_removals`` row by ``removal_id`` (no row lock)."""
+    rid = str(removal_id or "").strip()
+    if not rid:
+        return None
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {_LEDGER_COLS}
+                FROM dalton_member_removals
+                WHERE removal_id = %s::uuid
+                """,
+                (rid,),
+            )
+            return _normalize_row(await cur.fetchone())
+
+
+async def claim_next_member_removal(
+    *,
+    worker_id: str,
+    supported_modes: Sequence[str] = SUPPORTED_STEP2B_MODES,
+    supported_phases: Sequence[str] = SUPPORTED_STEP2B_PHASES,
+    lease_seconds: int = 120,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Atomically claim one due ``dalton_member_removals`` row, incrementing ``attempt_gen``.
+
+    Only claims rows matching ``supported_modes`` and ``supported_phases`` with pending
+    Step 2b work (so older workers never steal ``transfer_to_admin``, ``purging``, or
+    Step 2c ``coverage_restored`` rows). Uses ``FOR UPDATE SKIP LOCKED`` so concurrent
+    workers never claim the same row.
+    """
+    wid = str(worker_id or "").strip()
+    if not wid:
+        raise ValueError("worker_id is required")
+    modes = [str(m).strip().lower() for m in supported_modes if str(m or "").strip()]
+    phases = [str(p).strip().lower() for p in supported_phases if str(p or "").strip()]
+    if not modes or not phases:
+        return None
+    lease_s = max(1, int(lease_seconds))
+
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                UPDATE dalton_member_removals
+                SET attempt_gen = attempt_gen + 1,
+                    lease_owner = %(worker_id)s,
+                    lease_expires_at = clock_timestamp() + make_interval(secs => %(lease_seconds)s),
+                    updated_at = clock_timestamp()
+                WHERE removal_id = (
+                    SELECT removal_id
+                    FROM dalton_member_removals
+                    WHERE (
+                          NOT runtime_stopped
+                          OR NOT supabase_synced
+                          OR NOT coverage_unbound
+                      )
+                      AND phase = ANY(%(supported_phases)s::text[])
+                      AND mode = ANY(%(supported_modes)s::text[])
+                      AND (
+                          phase IN ('sealed', 'trashed')
+                          OR (phase = 'restored' AND NOT supabase_synced)
+                      )
+                      AND next_retry_at <= clock_timestamp()
+                      AND (
+                          lease_expires_at IS NULL
+                          OR lease_expires_at <= clock_timestamp()
+                      )
+                    ORDER BY next_retry_at ASC, removal_id ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                RETURNING {_LEDGER_COLS}
+                """,
+                {
+                    "worker_id": wid,
+                    "supported_modes": modes,
+                    "supported_phases": phases,
+                    "lease_seconds": lease_s,
+                },
+            )
+            return _normalize_row(await cur.fetchone())
+
+
+async def renew_member_removal_lease(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_phase: str,
+    expected_step: str,
+    lease_seconds: int = 120,
+    conn: Any = None,
+) -> bool:
+    """Renew an active unexpired worker lease fenced by ``attempt_gen``, ``phase``, and ``step``."""
+    rid = str(removal_id or "").strip()
+    if not rid:
+        return False
+    lease_s = max(1, int(lease_seconds))
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                UPDATE dalton_member_removals
+                SET lease_expires_at = clock_timestamp() + make_interval(secs => %(lease_seconds)s),
+                    updated_at = clock_timestamp()
+                WHERE removal_id = %(removal_id)s::uuid
+                  AND attempt_gen = %(expected_attempt_gen)s
+                  AND phase = %(expected_phase)s
+                  AND step = %(expected_step)s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                RETURNING removal_id::text AS removal_id
+                """,
+                {
+                    "removal_id": rid,
+                    "expected_attempt_gen": int(expected_attempt_gen),
+                    "expected_phase": str(expected_phase),
+                    "expected_step": str(expected_step),
+                    "lease_seconds": lease_s,
+                },
+            )
+            return (await cur.fetchone()) is not None
+
+
+async def commit_member_removal_todo(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_phase: str,
+    expected_step: str,
+    runtime_stopped: bool | None = None,
+    coverage_unbound: bool | None = None,
+    supabase_synced: bool | None = None,
+    summary_patch: Mapping[str, Any] | None = None,
+    lease_seconds: int = 120,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Commit durable todo flag progress under ``attempt_gen``, ``phase``, ``step``, and live-lease fence.
+
+    When all durable todos for a ``sealed`` / ``trashed`` row are satisfied, atomically
+    advances ``step = 'done'``, stamps ``settled_at``, resets ``attempt_count = 0``, and
+    releases the lease in the same SQL statement. When ``phase = 'restored'`` finishes
+    ``supabase_synced = TRUE``, releases the lease cleanly. Returns ``None`` if fenced out.
+    """
+    rid = str(removal_id or "").strip()
+    if not rid:
+        return None
+    lease_s = max(1, int(lease_seconds))
+    patch_payload = Jsonb(dict(summary_patch)) if summary_patch is not None else None
+
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                UPDATE dalton_member_removals
+                SET runtime_stopped = COALESCE(%(runtime_stopped)s::boolean, runtime_stopped),
+                    coverage_unbound = COALESCE(%(coverage_unbound)s::boolean, coverage_unbound),
+                    supabase_synced = COALESCE(%(supabase_synced)s::boolean, supabase_synced),
+                    summary_json = CASE
+                        WHEN %(summary_patch)s::jsonb IS NOT NULL
+                        THEN COALESCE(summary_json, '{{}}'::jsonb) || %(summary_patch)s::jsonb
+                        ELSE summary_json
+                    END,
+                    step = CASE
+                        WHEN phase IN ('sealed', 'trashed')
+                         AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
+                         AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
+                         AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                         AND coverage_restored
+                        THEN 'done'
+                        ELSE step
+                    END,
+                    settled_at = CASE
+                        WHEN phase IN ('sealed', 'trashed')
+                         AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
+                         AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
+                         AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                         AND coverage_restored
+                        THEN COALESCE(settled_at, clock_timestamp())
+                        ELSE settled_at
+                    END,
+                    lease_owner = CASE
+                        WHEN (
+                            phase IN ('sealed', 'trashed')
+                            AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
+                            AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND coverage_restored
+                        ) OR (
+                            phase = 'restored'
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                        )
+                        THEN NULL
+                        ELSE lease_owner
+                    END,
+                    lease_expires_at = CASE
+                        WHEN (
+                            phase IN ('sealed', 'trashed')
+                            AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
+                            AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND coverage_restored
+                        ) OR (
+                            phase = 'restored'
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                        )
+                        THEN NULL
+                        ELSE clock_timestamp() + make_interval(secs => %(lease_seconds)s)
+                    END,
+                    attempt_count = CASE
+                        WHEN (
+                            phase IN ('sealed', 'trashed')
+                            AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
+                            AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND coverage_restored
+                        ) OR (
+                            phase = 'restored'
+                            AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                        )
+                        THEN 0
+                        ELSE attempt_count
+                    END,
+                    last_error = NULL,
+                    updated_at = clock_timestamp()
+                WHERE removal_id = %(removal_id)s::uuid
+                  AND attempt_gen = %(expected_attempt_gen)s
+                  AND phase = %(expected_phase)s
+                  AND step = %(expected_step)s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                RETURNING {_LEDGER_COLS}
+                """,
+                {
+                    "removal_id": rid,
+                    "expected_attempt_gen": int(expected_attempt_gen),
+                    "expected_phase": str(expected_phase),
+                    "expected_step": str(expected_step),
+                    "runtime_stopped": runtime_stopped,
+                    "coverage_unbound": coverage_unbound,
+                    "supabase_synced": supabase_synced,
+                    "summary_patch": patch_payload,
+                    "lease_seconds": lease_s,
+                },
+            )
+            return _normalize_row(await cur.fetchone())
+
+
+async def record_member_removal_failure(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_phase: str,
+    expected_step: str,
+    error_message: str | None,
+    backoff_seconds: int | None = None,
+    next_retry_at: datetime | None = None,
+    summary_patch: Mapping[str, Any] | None = None,
+    increment_attempt: bool = True,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Record a retryable failure/deferral, schedule next retry, and release the lease.
+
+    Prefers an explicit absolute ``next_retry_at`` timestamp (so slow subsequent
+    todos in the same pass never push out an earlier todo's deadline); falls back
+    to ``clock_timestamp() + backoff_seconds`` only when ``next_retry_at`` is None.
+
+    Fenced by ``removal_id``, ``attempt_gen``, ``phase``, ``step``, AND an active
+    unexpired lease (``lease_expires_at > clock_timestamp()``) so an expired worker
+    can never overwrite ledger state even before a sibling worker reclaims the row.
+    """
+    rid = str(removal_id or "").strip()
+    if not rid:
+        return None
+    if next_retry_at is None and backoff_seconds is None:
+        raise ValueError("Either next_retry_at or backoff_seconds must be provided")
+    delay_s = max(1, int(backoff_seconds)) if backoff_seconds is not None else 1
+    err_text = (
+        str(error_message).strip()[:500]
+        if error_message is not None and str(error_message).strip()
+        else None
+    )
+    patch_payload = Jsonb(dict(summary_patch)) if summary_patch is not None else None
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                UPDATE dalton_member_removals
+                SET attempt_count = attempt_count + CASE WHEN %(increment_attempt)s THEN 1 ELSE 0 END,
+                    next_retry_at = CASE
+                        WHEN %(next_retry_at)s::timestamptz IS NOT NULL
+                        THEN %(next_retry_at)s::timestamptz
+                        ELSE clock_timestamp() + make_interval(secs => %(backoff_seconds)s)
+                    END,
+                    last_error = COALESCE(%(error_message)s, last_error),
+                    summary_json = CASE
+                        WHEN %(summary_patch)s::jsonb IS NOT NULL
+                        THEN COALESCE(summary_json, '{{}}'::jsonb) || %(summary_patch)s::jsonb
+                        ELSE summary_json
+                    END,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = clock_timestamp()
+                WHERE removal_id = %(removal_id)s::uuid
+                  AND attempt_gen = %(expected_attempt_gen)s
+                  AND phase = %(expected_phase)s
+                  AND step = %(expected_step)s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                RETURNING {_LEDGER_COLS}
+                """,
+                {
+                    "removal_id": rid,
+                    "expected_attempt_gen": int(expected_attempt_gen),
+                    "expected_phase": str(expected_phase),
+                    "expected_step": str(expected_step),
+                    "error_message": err_text,
+                    "backoff_seconds": delay_s,
+                    "next_retry_at": next_retry_at,
+                    "summary_patch": patch_payload,
+                    "increment_attempt": bool(increment_attempt),
+                },
+            )
+            return _normalize_row(await cur.fetchone())
+
+
+async def list_owed_data_token_revocations_for_member(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> list[dict[str, Any]]:
+    """Return unexpired ``computer_data_tokens`` revocation tombstones owed for ``user_id``."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT computer_id::text AS computer_id,
+                       generation,
+                       revoke_users
+                FROM computer_data_tokens
+                WHERE revoke_until > NOW()
+                  AND %(uid)s = ANY(COALESCE(revoke_users, ARRAY[]::text[]))
+                ORDER BY computer_id ASC
+                """,
+                {"uid": uid},
+            )
+            return [dict(r) for r in (await cur.fetchall() or [])]

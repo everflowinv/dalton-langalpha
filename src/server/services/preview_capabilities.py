@@ -360,14 +360,20 @@ async def until_revoked(capability: Capability) -> None:
             continue
 
 
-async def revoke(sandbox_id: str | None) -> None:
+# DALTON-HOOK(member-removal): return bool indicating whether revocation counter write succeeded
+async def revoke(sandbox_id: str | None) -> bool:
     """End every capability minted for *sandbox_id*, on every worker.
 
     Best effort, and idempotent: a failure is logged, and the capabilities
-    still lapse on their own expiry.
+    still lapse on their own expiry. Returns True when the revocation counter
+    was written (or there is no sandbox id), False when Redis is disabled/unavailable
+    or the write fails.
     """
     if not sandbox_id:
-        return
+        return True
+    cache = get_cache_client()
+    if not cache.enabled:
+        return False
     try:
         client = _redis()
         key = _generation_key(sandbox_id)
@@ -375,8 +381,10 @@ async def revoke(sandbox_id: str | None) -> None:
             pipe.incr(key)
             pipe.expire(key, _GENERATION_TTL_S)
             await pipe.execute()
+        return True
     except Exception as e:
         logger.warning("Could not revoke previews of sandbox %s: %s", sandbox_id, e)
+        return False
 
 
 def proxied(link: PreviewInfo) -> PreviewInfo:
