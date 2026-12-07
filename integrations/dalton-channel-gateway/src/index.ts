@@ -12,6 +12,7 @@ export * from "./gateway-lease.js";
 export * from "./processing-feedback.js";
 export * from "./data-task-notification-types.js";
 export * from "./data-task-notifications.js";
+export * from "./discord-history-mcp.js";
 export * from "./vault-credentials.js";
 export * from "./agent-routes.js";
 export * from "./orchestrator.js";

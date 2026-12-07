@@ -28,6 +28,34 @@ export function verifyServiceToken(
 }
 
 /**
+ * Constant-time `Authorization: Bearer <token>` verification for dedicated connector tokens.
+ * Requires configured token >= 32 chars and exact match via `crypto.timingSafeEqual`.
+ */
+export function verifyBearerToken(
+  headerValue: string | string[] | undefined,
+  expectedToken: string,
+): boolean {
+  if (!expectedToken || expectedToken.length < MIN_SERVICE_TOKEN_LENGTH) {
+    return false;
+  }
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
+  const provided = match?.[1];
+  if (!provided || provided.length < MIN_SERVICE_TOKEN_LENGTH) {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expectedToken, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(expectedBuf, providedBuf);
+}
+
+/**
  * Extract `X-User-Id` header from incoming request headers.
  */
 export function extractUserIdHeader(

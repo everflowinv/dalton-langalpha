@@ -20,6 +20,10 @@ import type { GatewayConfig } from "./config.js";
 import { AutomationNotificationService } from "./automation-notifications.js";
 import { DataTaskNotificationService } from "./data-task-notifications.js";
 import {
+  DISCORD_HISTORY_MCP_PATH,
+  DiscordHistoryMcpHandler,
+} from "./discord-history-mcp.js";
+import {
   createBackendOpsAlertTargetsFetcher,
   handleOpsAlert,
   handleOpsAlertTest,
@@ -312,6 +316,7 @@ export function createGatewayApp(options: {
   busyThreadMaxWaitMs?: number;
   nowFn?: () => number;
   fetchImpl?: typeof fetch;
+  discordHistorySleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   leaseManager?: GatewayLeaseManager;
   enableLease?: boolean;
   leaseTtlSeconds?: number;
@@ -447,6 +452,17 @@ export function createGatewayApp(options: {
   let degradedKeepaliveTask: Promise<void> | null = null;
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const emptyDiscordHistoryChannels: ReadonlySet<string> = new Set();
+  const discordHistoryMcpHandler = new DiscordHistoryMcpHandler({
+    getExpectedToken: () => config.discordHistoryMcpToken ?? "",
+    getAllowedChannels: () =>
+      config.discordHistoryChannels ?? emptyDiscordHistoryChannels,
+    getBotToken: () => config.channels.discord.botToken,
+    isStopping: () => stopInProgress,
+    fetchImpl,
+    sleepFn: options.discordHistorySleepFn,
+    nowFn: options.nowFn,
+  });
   const checkBackendHealth =
     options.backendHealthCheck ??
     (async (signal: AbortSignal): Promise<boolean> => {
@@ -734,6 +750,11 @@ export function createGatewayApp(options: {
       const method = (req.method ?? "GET").toUpperCase();
       const parsedUrl = new URL(req.url ?? "/", `http://${config.host}:${config.port}`);
       const pathname = parsedUrl.pathname;
+
+      if (pathname === DISCORD_HISTORY_MCP_PATH) {
+        await discordHistoryMcpHandler.handleHttpRequest(req, res);
+        return;
+      }
 
       // Authenticate all requests with constant-time X-Service-Token check (§1.1)
       if (!verifyServiceToken(req.headers, config.serviceToken)) {
