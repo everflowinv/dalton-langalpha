@@ -109,6 +109,7 @@ EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(
         "DALTON_INDEX_CROWDING_JSON",
         "DALTON_CN_LEVERAGE_STATUS_JSON",
         "DALTON_CN_LEVERAGE_UNWIND_CSV",
+        "DALTON_BBG_CSV_PATH",
     }
 )
 

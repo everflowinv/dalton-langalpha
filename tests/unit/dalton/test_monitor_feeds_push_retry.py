@@ -478,3 +478,69 @@ def test_calendar_error_preserves_newer_pending_push_and_409_clears_stale_pendin
     res_409 = daemon._collect_and_push_one("cn", cur, force=False)
     assert res_409["action"] == "stale_pending_cleared"
     assert "pending_push" not in daemon.state["cn"]
+
+
+def test_push_monitor_data_rebuilds_connection_and_retries_once_on_remote_disconnected() -> None:
+    """push_monitor_data closes the stale session and retries once on RemoteDisconnected."""
+    import http.client
+
+    import pytest
+    import requests
+    import urllib3
+
+    ok_resp = create_autospec(requests.Response, instance=True)
+    ok_resp.status_code = 200
+    ok_resp.content = b'{"ok": true}'
+    ok_resp.json.return_value = {"ok": True}
+
+    remote_closed = requests.exceptions.ConnectionError(
+        urllib3.exceptions.ProtocolError(
+            "Connection aborted.",
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        )
+    )
+
+    sess = create_autospec(requests.Session, instance=True)
+    sess.put.side_effect = [remote_closed, ok_resp]
+
+    result = feed_common.push_monitor_data(
+        "cn-intraday",
+        "snapshot",
+        {"v": 1},
+        backend_url="http://127.0.0.1:8000",
+        token="test-token",
+        session=sess,
+    )
+    assert result == {"ok": True}
+    assert sess.put.call_count == 2
+    sess.close.assert_called_once()
+
+    # A second RemoteDisconnected fails after the single retry (no infinite loop).
+    sess_fail = create_autospec(requests.Session, instance=True)
+    sess_fail.put.side_effect = [remote_closed, remote_closed]
+    with pytest.raises(requests.exceptions.ConnectionError):
+        feed_common.push_monitor_data(
+            "cn-intraday",
+            "snapshot",
+            {"v": 2},
+            backend_url="http://127.0.0.1:8000",
+            token="test-token",
+            session=sess_fail,
+        )
+    assert sess_fail.put.call_count == 2
+    sess_fail.close.assert_called_once()
+
+    # Non-RemoteDisconnected errors are not retried.
+    sess_timeout = create_autospec(requests.Session, instance=True)
+    sess_timeout.put.side_effect = requests.exceptions.ReadTimeout("timed out")
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        feed_common.push_monitor_data(
+            "cn-intraday",
+            "snapshot",
+            {"v": 3},
+            backend_url="http://127.0.0.1:8000",
+            token="test-token",
+            session=sess_timeout,
+        )
+    assert sess_timeout.put.call_count == 1
+    sess_timeout.close.assert_not_called()

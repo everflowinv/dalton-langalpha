@@ -712,6 +712,9 @@ ALLOWED_HOOKS=(
   # Lane 272: record account-ban 403 / exhausted Antigravity capacity 503 and
   # send deduplicated ops alerts when ModelResilienceMiddleware gives up on a candidate.
   "credential-health"
+  # Lane 276: ignore unknown keys in bundled plugin extensions["ai.langalpha"]
+  # ServerMeta with a debug log instead of rejecting the server during rolling deploys.
+  "plugin-meta-tolerant"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

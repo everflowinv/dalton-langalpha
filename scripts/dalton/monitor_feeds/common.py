@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from functools import lru_cache
 import html
+import http.client
 import json
 import logging
 import os
@@ -971,6 +972,31 @@ class MonitorPushHttpError(RuntimeError):
         self.detail = detail
 
 
+def _is_remote_disconnected(exc: BaseException) -> bool:
+    """Return True when ``exc`` is or wraps ``http.client.RemoteDisconnected``."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(cur, http.client.RemoteDisconnected):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return (
+        isinstance(exc, (requests.exceptions.ConnectionError, http.client.RemoteDisconnected))
+        and "RemoteDisconnected" in str(exc)
+    )
+
+
 def push_monitor_data(
     slug: str,
     data_key: str,
@@ -1015,7 +1041,19 @@ def push_monitor_data(
         "Content-Type": "application/json",
     }
     client = session or requests
-    resp = client.put(url, json=body, headers=headers, timeout=timeout)
+    try:
+        resp = client.put(url, json=body, headers=headers, timeout=timeout)
+    except Exception as exc:
+        if not _is_remote_disconnected(exc):
+            raise
+        logger.warning(
+            "push_monitor_data %s/%s encountered RemoteDisconnected; rebuilding connection and retrying once",
+            slug,
+            data_key,
+        )
+        if session is not None:
+            session.close()
+        resp = client.put(url, json=body, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
         detail = ""
         try:

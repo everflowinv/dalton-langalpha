@@ -422,9 +422,7 @@ tasks:
       - "python3"
       - "scripts/cron_command_tasks.py"
       - "softbank-nav-monitor"
-    secret_names:
-      - "FEISHU_APP_ID"
-      - "FEISHU_APP_SECRET"
+    secret_names: []
     freeze_paths: []
     notify_enabled: false
     enabled: false
@@ -445,9 +443,7 @@ tasks:
       - "python3"
       - "scripts/cron_command_tasks.py"
       - "tsmc-adr-premium"
-    secret_names:
-      - "FEISHU_APP_ID"
-      - "FEISHU_APP_SECRET"
+    secret_names: []
     freeze_paths: []
     notify_enabled: false
     enabled: false
