@@ -174,77 +174,88 @@ async def sync_user(
 
     sync_email, allow_legacy_migration = resolve_dalton_sync_email(auth_info, body.email)
 
-    # 1. Already exists by UUID?
-    existing = await db_get_user(user_id)
-    if existing:
-        updates = {}
-
-        # Lazy-backfill NULL fields. Deliberately skip `locale` — that column
-        # encodes the user's explicit Settings preference. A NULL row means
-        # "no preference; use browser locale via the frontend detector".
-        if auth_provider and not existing.get("auth_provider"):
-            updates["auth_provider"] = auth_provider
-        if body.timezone and not existing.get("timezone"):
-            updates["timezone"] = body.timezone
-
-        # Throttle last_login_at writes — only update if stale (>1 hour)
-        last_login = existing.get("last_login_at")
-        now = datetime.now(tz=last_login.tzinfo if last_login else None)
-        if not last_login or (now - last_login).total_seconds() > 3600:
-            updates["last_login_at"] = now
-
-        if updates:
-            await db_update_user(user_id=user_id, **updates)
-
-        # DALTON-HOOK(dalton-auth): idempotently seed missing dalton_user_roles on existing-user /auth/sync
-        from src.dalton.auth.roles import maybe_seed_user_role_on_login
-
-        await maybe_seed_user_role_on_login(
-            user_id=user_id,
-            email=sync_email or existing.get("email"),
-        )
-
-        result = await get_user_with_preferences(user_id)
-        if not result:
-            raise_not_found("User")
-        user_resp = UserResponse.model_validate(result["user"])
-        pref_resp = None
-        if result.get("preferences"):
-            pref_resp = UserPreferencesResponse.model_validate(result["preferences"])
-        return UserWithPreferencesResponse(user=user_resp, preferences=pref_resp)
-
-    # 2. Legacy email-based user?
-    # DALTON-HOOK(dalton-auth): legacy email migration disabled in Dalton mode; new user uses token email
-    if allow_legacy_migration and sync_email:
-        legacy = await find_user_by_email(sync_email)
-        if legacy:
-            migrated = await migrate_user_id(legacy["user_id"], user_id)
-            if migrated:
-                logger.info(f"Migrated legacy user {legacy['user_id']} -> {user_id}")
-                result = await get_user_with_preferences(user_id)
-                if not result:
-                    raise_not_found("User")
-                user_resp = UserResponse.model_validate(result["user"])
-                pref_resp = None
-                if result.get("preferences"):
-                    pref_resp = UserPreferencesResponse.model_validate(result["preferences"])
-                return UserWithPreferencesResponse(user=user_resp, preferences=pref_resp)
-
-    # 3. Brand-new user. `locale` is left NULL — only set when the user
-    # explicitly picks a language in Settings. The frontend detector handles
-    # browser-locale and English-fallback at render time.
-    await create_user_from_auth(
-        user_id=user_id,
-        email=sync_email,
-        name=body.name,
-        avatar_url=body.avatar_url,
-        auth_provider=auth_provider,
-        timezone=body.timezone,
-        locale=None,
+    # DALTON-HOOK(member-removal): serialize /auth/sync writes against Phase 1 removal under account_advisory_lock_key and re-check ledger inside the write tx
+    from src.dalton.services.member_removal_state import (
+        require_member_sync_not_revoked,
+        serialized_auth_sync_tx,
     )
+
+    async with serialized_auth_sync_tx(user_id=user_id, email=sync_email) as sync_conn:
+        conn_kw = {"conn": sync_conn} if sync_conn is not None else {}
+
+        # 1. Already exists by UUID?
+        existing = await db_get_user(user_id, **conn_kw)
+        if existing:
+            # DALTON-HOOK(member-removal): check persisted email inside account-locked tx when /auth/sync omitted email
+            if not sync_email and existing.get("email"):
+                await require_member_sync_not_revoked(email=existing.get("email"), **conn_kw)
+            updates = {}
+
+            # Lazy-backfill NULL fields. Deliberately skip `locale` — that column
+            # encodes the user's explicit Settings preference. A NULL row means
+            # "no preference; use browser locale via the frontend detector".
+            if auth_provider and not existing.get("auth_provider"):
+                updates["auth_provider"] = auth_provider
+            if body.timezone and not existing.get("timezone"):
+                updates["timezone"] = body.timezone
+
+            # Throttle last_login_at writes — only update if stale (>1 hour)
+            last_login = existing.get("last_login_at")
+            now = datetime.now(tz=last_login.tzinfo if last_login else None)
+            if not last_login or (now - last_login).total_seconds() > 3600:
+                updates["last_login_at"] = now
+
+            if updates:
+                await db_update_user(user_id=user_id, **updates, **conn_kw)
+
+            # DALTON-HOOK(dalton-auth): idempotently seed missing dalton_user_roles on existing-user /auth/sync
+            from src.dalton.auth.roles import maybe_seed_user_role_on_login
+
+            await maybe_seed_user_role_on_login(
+                user_id=user_id,
+                email=sync_email or existing.get("email"),
+                **conn_kw,
+            )
+            synced_branch = "existing"
+        elif allow_legacy_migration and sync_email:
+            # 2. Legacy email-based user?
+            # DALTON-HOOK(dalton-auth): legacy email migration disabled in Dalton mode; new user uses token email
+            legacy = await find_user_by_email(sync_email)
+            if legacy and await migrate_user_id(legacy["user_id"], user_id):
+                logger.info(f"Migrated legacy user {legacy['user_id']} -> {user_id}")
+                synced_branch = "migrated"
+            else:
+                await create_user_from_auth(
+                    user_id=user_id,
+                    email=sync_email,
+                    name=body.name,
+                    avatar_url=body.avatar_url,
+                    auth_provider=auth_provider,
+                    timezone=body.timezone,
+                    locale=None,
+                    **conn_kw,
+                )
+                synced_branch = "created"
+        else:
+            # 3. Brand-new user. `locale` is left NULL — only set when the user
+            # explicitly picks a language in Settings. The frontend detector handles
+            # browser-locale and English-fallback at render time.
+            await create_user_from_auth(
+                user_id=user_id,
+                email=sync_email,
+                name=body.name,
+                avatar_url=body.avatar_url,
+                auth_provider=auth_provider,
+                timezone=body.timezone,
+                locale=None,
+                **conn_kw,
+            )
+            synced_branch = "created"
+
     # DALTON-HOOK(user-defaults): return the seeded preferences row (the
     # hand-off default) instead of None, so the client's first sync does not
     # cache "no preferences" over it.
+    _ = synced_branch
     result = await get_user_with_preferences(user_id)
     if not result:
         raise_not_found("User")

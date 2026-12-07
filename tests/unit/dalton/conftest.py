@@ -199,6 +199,36 @@ def _empty_member_removal_ledger_by_default(
                 return_value=None,
             ),
         )
+        monkeypatch.setattr(
+            member_removals_db,
+            "get_active_removal_phase_by_email",
+            create_autospec(
+                member_removals_db.get_active_removal_phase_by_email,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            member_removals_db,
+            "list_active_removal_identities",
+            create_autospec(
+                member_removals_db.list_active_removal_identities,
+                return_value=(set(), set()),
+            ),
+        )
+        from contextlib import asynccontextmanager as _acm
+
+        @_acm
+        async def _noop_sync_tx(*, user_id: str, email: str | None = None):
+            yield None
+
+        monkeypatch.setattr(
+            removal_state,
+            "serialized_auth_sync_tx",
+            create_autospec(
+                removal_state.serialized_auth_sync_tx,
+                side_effect=_noop_sync_tx,
+            ),
+        )
     yield
     removal_state.reset_member_removal_cache_for_test()
 

@@ -16,6 +16,8 @@ Multi-worker contract (``src/server/AGENTS.md`` & ``docs/dalton/design/member-re
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import logging
 import threading
 import time
@@ -61,7 +63,9 @@ __all__ = [
     "publish_member_removal_changed",
     "register_revocation_wake_event",
     "require_member_access_not_revoked",
+    "require_member_sync_not_revoked",
     "reset_member_removal_cache_for_test",
+    "serialized_auth_sync_tx",
     "unregister_revocation_wake_event",
 ]
 
@@ -353,3 +357,76 @@ async def admit_member_not_removed(
         return
     await require_member_access_not_revoked(uid)
     note_member_removal_checked(request, uid)
+
+
+async def require_member_sync_not_revoked(
+    *,
+    user_id: str | None = None,
+    email: str | None = None,
+    conn: Any = None,
+    detail: str = MEMBER_REMOVAL_FORBIDDEN_DETAIL,
+) -> None:
+    """Block ``/auth/sync`` from recreating or reseeding a user or email in the removal ledger."""
+    if not is_dalton_auth_enabled():
+        return
+    uid = str(user_id or "").strip()
+    if uid and not is_company_system_user(uid):
+        await require_member_access_not_revoked(
+            uid,
+            conn=conn,
+            bypass_cache=True,
+            detail=detail,
+        )
+    norm_email = str(email or "").strip().lower()
+    if not norm_email:
+        return
+    try:
+        phase = await member_removals_db.get_active_removal_phase_by_email(
+            norm_email, conn=conn
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Failed to verify member removal ledger by email (fail-closed 503): %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=MEMBER_REMOVAL_UNAVAILABLE_DETAIL,
+        ) from exc
+    if phase is not None:
+        raise HTTPException(status_code=403, detail=detail)
+
+
+@asynccontextmanager
+async def serialized_auth_sync_tx(
+    *,
+    user_id: str,
+    email: str | None = None,
+) -> AsyncIterator[Any]:
+    """Serialize ``/auth/sync`` writes against Phase 1 removal under ``account_advisory_lock_key``."""
+    if not is_dalton_auth_enabled():
+        yield None
+        return
+    uid = str(user_id or "").strip()
+    if not uid or is_company_system_user(uid):
+        yield None
+        return
+
+    from src.dalton.auth.sessions import account_advisory_lock_key
+    from src.server.database.pool import get_db_connection
+
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (account_advisory_lock_key(uid),),
+                )
+            await require_member_sync_not_revoked(
+                user_id=uid,
+                email=email,
+                conn=conn,
+            )
+            yield conn

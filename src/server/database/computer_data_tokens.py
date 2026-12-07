@@ -101,6 +101,33 @@ async def save(
                             tokens_until = GREATEST(
                                 t.tokens_until, t.expires_at, EXCLUDED.expires_at
                             ),
+                            -- DALTON-HOOK(member-removal): record displaced member as prior-minter history without queuing platform revocation
+                            revoke_users = NULLIF(
+                                ARRAY(
+                                    SELECT DISTINCT u FROM unnest(
+                                        COALESCE(
+                                            ARRAY(
+                                                SELECT x FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS x
+                                                WHERE x IS NOT NULL
+                                                  AND (
+                                                      (x LIKE 'dalton:minted:%%' AND GREATEST(t.tokens_until, t.expires_at) > NOW())
+                                                      OR (x NOT LIKE 'dalton:minted:%%' AND t.revoke_until > NOW())
+                                                  )
+                                            ),
+                                            ARRAY[]::text[]
+                                        )
+                                        || CASE
+                                            WHEN t.user_id IS DISTINCT FROM EXCLUDED.user_id
+                                             AND t.user_id NOT LIKE 'shared-%%'
+                                             AND GREATEST(t.tokens_until, t.expires_at) > NOW()
+                                            THEN ARRAY['dalton:minted:' || t.user_id]::text[]
+                                            ELSE ARRAY[]::text[]
+                                           END
+                                    ) AS u
+                                    WHERE u IS NOT NULL
+                                ),
+                                ARRAY[]::text[]
+                            ),
                             user_id = EXCLUDED.user_id,
                             generation = t.generation + 1, updated_at = NOW()
                         WHERE t.generation = %(generation)s
@@ -147,12 +174,30 @@ class Revocation:
     generation: int
 
 
+# DALTON-HOOK(member-removal): prefix distinguishing unexpired prior-minter history from owed revocations in revoke_users
+_MINTED_PREFIX = "dalton:minted:"
+
+
 def _users(*user_ids: Any) -> tuple[str, ...]:
     # A holder never had a token minted for it, so none is revoked for it.
-    return tuple(dict.fromkeys(str(u) for u in user_ids if u and not is_holder(u)))
+    # DALTON-HOOK(member-removal): exclude prior-minter history entries so background settle only revokes owed users.
+    return tuple(
+        dict.fromkeys(
+            str(u)
+            for u in user_ids
+            if u and not is_holder(u) and not str(u).startswith(_MINTED_PREFIX)
+        )
+    )
 
 
-async def revoke(computer_id: str, *, member: str | None = None) -> Revocation | None:
+# DALTON-HOOK(member-removal): reuse caller transaction conn, include member in revoke_users, and support deferred settle
+async def revoke(
+    computer_id: str,
+    *,
+    member: str | None = None,
+    conn: Any = None,
+    defer_settle: bool = False,
+) -> Revocation | None:
     """Leave the row with no token and a new generation, inserting it if the
     computer has none, record the revocation as owed until the last token it
     covers runs out, and answer what to send the platform.
@@ -169,8 +214,8 @@ async def revoke(computer_id: str, *, member: str | None = None) -> Revocation |
     computer's holder, for whom nothing mints, so the next token waits for a
     member's turn.
     """
-    async with get_db_connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
                 INSERT INTO computer_data_tokens AS t
@@ -178,10 +223,44 @@ async def revoke(computer_id: str, *, member: str | None = None) -> Revocation |
                      revoke_generation, revoke_users, revoke_attempted_at,
                      updated_at)
                 SELECT computer_id, user_id, NULL, NULL, 1, 1,
-                       ARRAY[user_id]::text[], NOW(), NOW()
+                       ARRAY(
+                           SELECT DISTINCT u FROM unnest(
+                               ARRAY[user_id, %(member)s]::text[]
+                           ) AS u
+                           WHERE u IS NOT NULL
+                       ),
+                       CASE WHEN %(defer_settle)s THEN NULL ELSE NOW() END,
+                       NOW()
                 FROM computers WHERE computer_id = %(computer_id)s
                 ON CONFLICT (computer_id) DO UPDATE
-                    SET expires_at = NULL, held_by = NULL, tokens_until = NULL,
+                    -- DALTON-HOOK(member-removal): on a shared computer, keep another member's live token fields intact,
+                    -- preserve unexpired prior-minter history entries for other members, and queue only the removed member.
+                    SET expires_at = CASE
+                            WHEN %(member)s IS NOT NULL
+                             AND t.user_id IS DISTINCT FROM %(member)s
+                             AND EXCLUDED.user_id LIKE 'shared-%%'
+                            THEN t.expires_at ELSE NULL END,
+                        held_by = CASE
+                            WHEN %(member)s IS NOT NULL
+                             AND t.user_id IS DISTINCT FROM %(member)s
+                             AND EXCLUDED.user_id LIKE 'shared-%%'
+                            THEN t.held_by ELSE NULL END,
+                        tokens_until = CASE
+                            WHEN %(member)s IS NOT NULL
+                             AND EXCLUDED.user_id LIKE 'shared-%%'
+                             AND (
+                                 (t.user_id IS DISTINCT FROM %(member)s AND t.user_id NOT LIKE 'shared-%%')
+                                 OR (
+                                     GREATEST(t.tokens_until, t.expires_at) > NOW()
+                                     AND EXISTS (
+                                         SELECT 1
+                                         FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS x
+                                         WHERE x LIKE 'dalton:minted:%%'
+                                           AND x <> 'dalton:minted:' || %(member)s
+                                     )
+                                 )
+                             )
+                            THEN GREATEST(t.tokens_until, t.expires_at) ELSE NULL END,
                         user_id = CASE WHEN t.user_id = %(member)s
                                        THEN EXCLUDED.user_id ELSE t.user_id END,
                         generation = t.generation + 1,
@@ -189,29 +268,127 @@ async def revoke(computer_id: str, *, member: str | None = None) -> Revocation |
                             t.revoke_until, t.tokens_until, t.expires_at
                         ),
                         revoke_generation = t.generation + 1,
-                        -- The row's user and the computer's, which differ
-                        -- until a save after the computer changes hands.
-                        revoke_users = ARRAY(
-                            SELECT DISTINCT u FROM unnest(
-                                CASE WHEN t.revoke_until > NOW()
-                                     THEN t.revoke_users END
-                                || ARRAY[t.user_id, EXCLUDED.user_id]::text[]
-                            ) AS u
-                        ),
-                        -- This revoke sends it next, so the sweep leaves
-                        -- it a retry interval before sending it again.
-                        revoke_attempted_at = NOW(),
+                        revoke_users = CASE
+                            WHEN %(member)s IS NOT NULL
+                             AND EXCLUDED.user_id LIKE 'shared-%%'
+                            THEN ARRAY(
+                                SELECT DISTINCT u FROM unnest(
+                                    COALESCE(
+                                        ARRAY(
+                                            SELECT x FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS x
+                                            WHERE x IS NOT NULL
+                                              AND (
+                                                  (
+                                                      x LIKE 'dalton:minted:%%'
+                                                      AND x <> 'dalton:minted:' || %(member)s
+                                                      AND GREATEST(t.tokens_until, t.expires_at) > NOW()
+                                                  )
+                                                  OR (
+                                                      x NOT LIKE 'dalton:minted:%%'
+                                                      AND x NOT LIKE 'shared-%%'
+                                                      AND t.revoke_until > NOW()
+                                                  )
+                                              )
+                                        ),
+                                        ARRAY[]::text[]
+                                    )
+                                    || ARRAY[%(member)s]::text[]
+                                ) AS u
+                                WHERE u IS NOT NULL
+                            )
+                            WHEN %(member)s IS NOT NULL
+                            THEN ARRAY(
+                                SELECT DISTINCT u FROM unnest(
+                                    COALESCE(
+                                        ARRAY(
+                                            SELECT x FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS x
+                                            WHERE x IS NOT NULL
+                                              AND x NOT LIKE 'dalton:minted:%%'
+                                              AND t.revoke_until > NOW()
+                                        ),
+                                        ARRAY[]::text[]
+                                    )
+                                    || ARRAY[t.user_id, EXCLUDED.user_id, %(member)s]::text[]
+                                ) AS u
+                                WHERE u IS NOT NULL
+                            )
+                            ELSE ARRAY(
+                                SELECT DISTINCT u FROM unnest(
+                                    COALESCE(
+                                        ARRAY(
+                                            SELECT CASE
+                                                WHEN x LIKE 'dalton:minted:%%' THEN SUBSTRING(x FROM 15)
+                                                ELSE x
+                                            END
+                                            FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS x
+                                            WHERE x IS NOT NULL
+                                              AND (
+                                                  (x LIKE 'dalton:minted:%%' AND GREATEST(t.tokens_until, t.expires_at) > NOW())
+                                                  OR (x NOT LIKE 'dalton:minted:%%' AND t.revoke_until > NOW())
+                                              )
+                                        ),
+                                        ARRAY[]::text[]
+                                    )
+                                    || ARRAY[t.user_id, EXCLUDED.user_id]::text[]
+                                ) AS u
+                                WHERE u IS NOT NULL
+                            )
+                        END,
+                        -- This revoke sends it next unless deferred to a background worker.
+                        revoke_attempted_at = CASE WHEN %(defer_settle)s THEN NULL ELSE NOW() END,
                         updated_at = NOW()
                 RETURNING generation, revoke_users
                 """,
-                {"computer_id": computer_id, "member": member},
+                {
+                    "computer_id": computer_id,
+                    "member": member,
+                    "defer_settle": bool(defer_settle),
+                },
             )
             row = await cur.fetchone()
     if row is None:
         return None
     return Revocation(
-        computer_id, _users(*row["revoke_users"]), int(row["generation"])
+        computer_id, _users(*(row["revoke_users"] or ())), int(row["generation"])
     )
+
+
+# DALTON-HOOK(member-removal): find own computers and shared computers with live tokens actually issued for member
+async def list_computers_for_member_revocation(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> list[str]:
+    """Return sorted ``computer_id`` strings for own computers and computers
+    holding unexpired data tokens issued for ``user_id``."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT DISTINCT computer_id::text AS computer_id
+                FROM (
+                    SELECT c.computer_id
+                    FROM computers c
+                    WHERE c.user_id = %(uid)s
+                    UNION
+                    SELECT t.computer_id
+                    FROM computer_data_tokens t
+                    WHERE GREATEST(t.revoke_until, t.tokens_until, t.expires_at) > NOW()
+                      AND (
+                          t.user_id = %(uid)s
+                          OR %(uid)s = ANY(COALESCE(t.revoke_users, ARRAY[]::text[]))
+                          OR ('dalton:minted:' || %(uid)s) = ANY(COALESCE(t.revoke_users, ARRAY[]::text[]))
+                      )
+                ) targets
+                ORDER BY computer_id ASC
+                """,
+                {"uid": uid},
+            )
+            rows = await cur.fetchall() or []
+    return [str(r["computer_id"]) for r in rows if r and r.get("computer_id")]
 
 
 async def revoked(revocation: Revocation, users: tuple[str, ...]) -> bool:
@@ -237,9 +414,18 @@ async def revoked(revocation: Revocation, users: tuple[str, ...]) -> bool:
                 """
                 WITH owed AS (
                     SELECT computer_id,
+                           -- DALTON-HOOK(member-removal): drop confirmed owed users while keeping unexpired prior-minter history entries
                            CASE WHEN COALESCE(revoke_generation, 0) <= %(generation)s
-                                THEN ARRAY(SELECT u FROM unnest(revoke_users) AS u
-                                           WHERE u <> ALL(%(users)s::text[]))
+                                THEN ARRAY(
+                                    SELECT u FROM unnest(COALESCE(revoke_users, ARRAY[]::text[])) AS u
+                                    WHERE u IS NOT NULL
+                                      AND u NOT LIKE 'shared-%%'
+                                      AND u <> ALL(%(users)s::text[])
+                                      AND (
+                                          u NOT LIKE 'dalton:minted:%%'
+                                          OR GREATEST(tokens_until, expires_at) > NOW()
+                                      )
+                                )
                                 ELSE revoke_users END AS users
                     FROM computer_data_tokens
                     WHERE computer_id = %(computer_id)s
@@ -247,19 +433,29 @@ async def revoked(revocation: Revocation, users: tuple[str, ...]) -> bool:
                 ),
                 confirmed AS (
                     UPDATE computer_data_tokens AS t
+                    -- DALTON-HOOK(member-removal): clear revoke_until once no owed revocations remain, and leave another member's live held token intact
                     SET revoke_users = NULLIF(owed.users, '{}'),
-                        revoke_until = CASE WHEN cardinality(owed.users) > 0
-                                            THEN t.revoke_until END,
-                        held_by = NULL, attempted_at = NULL,
+                        revoke_until = CASE
+                            WHEN EXISTS (
+                                SELECT 1 FROM unnest(COALESCE(owed.users, ARRAY[]::text[])) AS u
+                                WHERE u NOT LIKE 'dalton:minted:%%'
+                                  AND u NOT LIKE 'shared-%%'
+                            )
+                            THEN t.revoke_until END,
+                        held_by = CASE WHEN t.user_id = ANY(%(users)s::text[])
+                                       THEN NULL ELSE t.held_by END,
+                        attempted_at = CASE WHEN t.user_id = ANY(%(users)s::text[])
+                                            THEN NULL ELSE t.attempted_at END,
                         generation = t.generation + 1, updated_at = NOW()
                     FROM owed
                     WHERE t.computer_id = owed.computer_id
-                    RETURNING t.computer_id
+                    RETURNING t.computer_id, t.held_by
                 )
                 SELECT EXISTS (
                     SELECT 1 FROM confirmed JOIN computers c USING (computer_id)
                     WHERE c.status IN ('starting', 'running')
                       AND c.provider_ref IS NOT NULL
+                      AND confirmed.held_by IS NULL
                 ) AS in_service
                 """,
                 {
@@ -286,6 +482,12 @@ async def claim_revocations(*, retry_after: timedelta, limit: int) -> list[Revoc
                 WITH due AS (
                     SELECT computer_id FROM computer_data_tokens
                     WHERE revoke_until > NOW()
+                      -- DALTON-HOOK(member-removal): only claim rows with actual owed revocations (not history-only entries)
+                      AND EXISTS (
+                          SELECT 1 FROM unnest(COALESCE(revoke_users, ARRAY[]::text[])) AS u
+                          WHERE u NOT LIKE 'dalton:minted:%%'
+                            AND u NOT LIKE 'shared-%%'
+                      )
                       AND (revoke_attempted_at IS NULL
                            OR revoke_attempted_at < NOW() - %(retry_after)s)
                     ORDER BY revoke_attempted_at ASC NULLS FIRST, computer_id
@@ -298,6 +500,11 @@ async def claim_revocations(*, retry_after: timedelta, limit: int) -> list[Revoc
                   -- Again on the locked row: a sibling's claim since the
                   -- listing has already taken it.
                   AND t.revoke_until > NOW()
+                  AND EXISTS (
+                      SELECT 1 FROM unnest(COALESCE(t.revoke_users, ARRAY[]::text[])) AS u
+                      WHERE u NOT LIKE 'dalton:minted:%%'
+                        AND u NOT LIKE 'shared-%%'
+                  )
                   AND (t.revoke_attempted_at IS NULL
                        OR t.revoke_attempted_at < NOW() - %(retry_after)s)
                 RETURNING t.computer_id, t.generation, t.revoke_users
@@ -308,7 +515,7 @@ async def claim_revocations(*, retry_after: timedelta, limit: int) -> list[Revoc
     return [
         Revocation(
             str(row["computer_id"]),
-            _users(*row["revoke_users"]),
+            _users(*(row["revoke_users"] or ())),
             int(row["generation"]),
         )
         for row in rows
