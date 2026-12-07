@@ -190,6 +190,19 @@ async def test_a_hand_off_in_oss_mode_proceeds_without_token(monkeypatch):
 async def test_report_back_oss_mode_posts_without_token(monkeypatch):
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     _unset_token(monkeypatch)
+    # DALTON-HOOK(member-removal): no Postgres pool here; the owner is not being removed
+    from unittest.mock import create_autospec
+
+    from src.dalton.services import member_runtime_stop
+
+    monkeypatch.setattr(
+        member_runtime_stop,
+        "is_notification_turn_blocked_by_member_removal",
+        create_autospec(
+            member_runtime_stop.is_notification_turn_blocked_by_member_removal,
+            return_value=False,
+        ),
+    )
 
     session = _FakeSession(_FakeResp(200, {"run_id": "rid-1"}))
     with patch("aiohttp.ClientSession", MagicMock(return_value=session)):

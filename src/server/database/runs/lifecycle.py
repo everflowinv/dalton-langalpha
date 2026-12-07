@@ -412,6 +412,13 @@ async def start_run(
     try:
         async with _lifecycle_connection(conn) as conn:
             async with conn.transaction():
+                # DALTON-HOOK(member-removal): serialize START with Phase 1 under account_advisory_lock_key and check removal ledger before any fork/truncation writes
+                from src.dalton.services.member_runtime_stop import (
+                    refuse_run_start_if_member_removed_tx,
+                )
+
+                await refuse_run_start_if_member_removed_tx(conn, user_id)
+
                 from src.server.database.workspace import lock_run_workspace
 
                 # DALTON-HOOK(colleague-dispatch): pass turn user, origin channel, wakeup notice ids, and tail-turn probe to lock_run_workspace

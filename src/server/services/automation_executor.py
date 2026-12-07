@@ -1197,6 +1197,13 @@ class AutomationExecutor:
             )
             # Generate run_id locally: automations don't pass through the
             # HTTP handler that normally creates it. Per-turn keying for
+            # DALTON-HOOK(member-removal): final pre-workflow removal ledger check after thread resolve and delivery start
+            from src.dalton.services.member_runtime_stop import (
+                refuse_automation_if_member_removed,
+            )
+
+            await refuse_automation_if_member_removed(user_id)
+
             # BTM / persistence / Redis stream.
             firing.run_id = str(uuid4())
             firing.admitted = admission_known = False
@@ -1233,9 +1240,13 @@ class AutomationExecutor:
                         )
             except Exception as e:
                 from src.dalton.sharing import ColleagueAccessRevokedError
+                # DALTON-HOOK(member-removal): preserve AccountSuspended from START boundary so executor settles as Outcome.SUSPENDED
+                from src.server.services.account import AccountSuspended
 
                 if isinstance(e, ColleagueAccessRevokedError) or (
-                    isinstance(e, HTTPException) and e.status_code in (403, 404)
+                    isinstance(e, HTTPException)
+                    and not isinstance(e, AccountSuspended)
+                    and e.status_code in (403, 404)
                 ):
                     raise ValueError(str(getattr(e, "detail", e))) from e
                 if firing.admitted or not _lost_thread_race(e):
@@ -1259,6 +1270,12 @@ class AutomationExecutor:
             from src.server.services.account import read_standing
 
             (await read_standing(user_id)).refuse_if_suspended()
+            # DALTON-HOOK(member-removal): refuse execution after thread wait if user entered a removal phase
+            from src.dalton.services.member_runtime_stop import (
+                refuse_automation_if_member_removed,
+            )
+
+            await refuse_automation_if_member_removed(user_id)
             # DALTON-HOOK(coverage-units): re-verify owner, resolved workspace, pinned thread, and thread match after wait
             if str(fresh.get("user_id") or "").strip() != str(user_id or "").strip():
                 raise ValueError("Automation owner changed while waiting for thread")
@@ -1439,6 +1456,12 @@ class AutomationExecutor:
             from src.server.services.account import read_standing
 
             (await read_standing(user_id)).refuse_if_suspended()
+            # DALTON-HOOK(member-removal): refuse claimed execution before delivery/waits if user is in removal ledger
+            from src.dalton.services.member_runtime_stop import (
+                refuse_automation_if_member_removed,
+            )
+
+            await refuse_automation_if_member_removed(user_id)
 
             # ─── Wait out a running turn ──────────────────────────
             # A run on a pinned thread is a turn of its own, so it waits for
@@ -1547,6 +1570,8 @@ class AutomationExecutor:
             # ─── Credential check + credit gate ───────────────────
             # Again past the wait, which a suspension may have landed in.
             (await read_standing(user_id)).refuse_if_suspended()
+            # DALTON-HOOK(member-removal): re-verify removal ledger after waits/preflight before starting turn
+            await refuse_automation_if_member_removed(user_id)
             has_byok, has_cred = await _credentials(user_id)
             await enforce_credit_limit(carried_recorded_as(automation), byok=has_cred)
 
