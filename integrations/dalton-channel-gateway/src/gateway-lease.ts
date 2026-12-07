@@ -147,6 +147,14 @@ function parseExpiresAtMs(expiresAt: string | undefined, ttlSeconds: number): nu
   return Date.now() + ttlSeconds * 1000;
 }
 
+function isAuthFailureError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null || !("status" in err)) {
+    return false;
+  }
+  const status = (err as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
+
 export class GatewayLeaseManager {
   readonly instanceId: string;
   private readonly backend: GatewayLeaseBackend;
@@ -167,7 +175,9 @@ export class GatewayLeaseManager {
   private currentEpoch: number | null = null;
   private expiresAtMs = 0;
   private lastHeartbeatOk = false;
+  private lastHeartbeatError: unknown = undefined;
   private leaseLost = false;
+  private fatalSupersedeNotified = false;
   private stopped = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -266,7 +276,7 @@ export class GatewayLeaseManager {
         this.currentEpoch !== null &&
         this.expiresAtMs <= nowMs
       ) {
-        this.notifyLeaseLost("lease_expired_local_check");
+        this.notifyLeaseLost("lease_expired_local_check", this.lastHeartbeatError);
       }
       throw new StaleGatewayEpochError(
         `Gateway lease is expired or lost before ${operation}`,
@@ -284,6 +294,8 @@ export class GatewayLeaseManager {
   async acquireUntilGranted(signal?: AbortSignal): Promise<number> {
     this.stopped = false;
     this.leaseLost = false;
+    this.fatalSupersedeNotified = false;
+    this.lastHeartbeatError = undefined;
     let attempt = 0;
 
     while (!this.stopped && !signal?.aborted) {
@@ -298,7 +310,9 @@ export class GatewayLeaseManager {
           this.currentEpoch = res.epoch;
           this.expiresAtMs = parseExpiresAtMs(res.expires_at, this.ttlSeconds);
           this.lastHeartbeatOk = true;
+          this.lastHeartbeatError = undefined;
           this.leaseLost = false;
+          this.fatalSupersedeNotified = false;
           this.onEpochAcquired?.(res.epoch);
           this.scheduleExpiryTimer();
           this.startHeartbeat();
@@ -352,7 +366,7 @@ export class GatewayLeaseManager {
       }
       const remainingMs = this.expiresAtMs - Date.now();
       if (remainingMs <= 0) {
-        this.notifyLeaseLost("lease_expired_timer");
+        this.notifyLeaseLost("lease_expired_timer", this.lastHeartbeatError);
       } else {
         this.scheduleExpiryTimer();
       }
@@ -409,6 +423,7 @@ export class GatewayLeaseManager {
       const wasLocallyValid = this.isLeaseLocallyValid();
       this.expiresAtMs = parseExpiresAtMs(res.expires_at, this.ttlSeconds);
       this.lastHeartbeatOk = true;
+      this.lastHeartbeatError = undefined;
       this.scheduleExpiryTimer();
       if (!wasLocallyValid && this.isLeaseLocallyValid()) {
         this.onLeaseRecovered?.(epoch);
@@ -422,16 +437,27 @@ export class GatewayLeaseManager {
       }
       return true;
     } catch (err) {
-      if (this.stopped || this.leaseLost) {
+      if (this.stopped) {
         return false;
       }
       if (isStaleGatewayEpochError(err)) {
         this.lastHeartbeatOk = false;
+        this.lastHeartbeatError = err;
         this.notifyLeaseLost("heartbeat_stale_epoch", err);
+        return false;
+      }
+      if (isAuthFailureError(err) && this.leaseLost) {
+        this.lastHeartbeatOk = false;
+        this.lastHeartbeatError = err;
+        this.notifyLeaseLost("heartbeat_auth_failed", err);
+        return false;
+      }
+      if (this.leaseLost) {
         return false;
       }
       const remainingMs = this.expiresAtMs - Date.now();
       this.lastHeartbeatOk = remainingMs > this.safetyMarginMs;
+      this.lastHeartbeatError = err;
       this.logger.warn("Gateway lease heartbeat failed", {
         instance_id: this.instanceId,
         epoch,
@@ -452,10 +478,38 @@ export class GatewayLeaseManager {
    * response or expired heartbeat) and invokes `onLeaseLost` once.
    */
   notifyLeaseLost(reason: string, error?: unknown): void {
+    const isFatalSupersede =
+      isStaleGatewayEpochError(error) ||
+      reason.includes("stale_epoch") ||
+      isAuthFailureError(error) ||
+      reason === "heartbeat_auth_failed";
     if (this.leaseLost) {
+      if (!isFatalSupersede || this.fatalSupersedeNotified || this.stopped) {
+        return;
+      }
+      this.fatalSupersedeNotified = true;
+      this.logger.error(
+        "Gateway deployment lease superseded by fatal backend rejection",
+        {
+          instance_id: this.instanceId,
+          epoch: this.currentEpoch,
+          reason,
+        },
+      );
+      this.onLeaseLost?.(reason, error);
+      for (const listener of [...this.leaseLostListeners]) {
+        try {
+          listener(reason, error);
+        } catch {
+          // Ignore listener errors during lease loss notification
+        }
+      }
       return;
     }
     this.leaseLost = true;
+    if (isFatalSupersede) {
+      this.fatalSupersedeNotified = true;
+    }
     this.lastHeartbeatOk = false;
     this.stopHeartbeat();
     this.stopExpiryTimer();

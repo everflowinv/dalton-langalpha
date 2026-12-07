@@ -1533,6 +1533,7 @@ export interface BackendClient {
   setGatewayEpoch?(epoch: number | null): void;
   getGatewayEpoch?(): number | null;
   setOnStaleGatewayEpoch?(handler: ((err: StaleGatewayEpochError) => void) | null): void;
+  setAlertsOnlyMode?(enabled: boolean): void;
 
   // Gateway Deployment Lease (D1)
   acquireGatewayLease(
@@ -1826,6 +1827,33 @@ export class BackendHttpError extends Error {
   }
 }
 
+export class BackendAlertsOnlyError extends BackendHttpError {
+  readonly code = "backend_unavailable";
+
+  constructor(operation?: string) {
+    super(
+      operation
+        ? `Gateway is in alerts-only degraded mode; refusing backend request (${operation})`
+        : "Gateway is in alerts-only degraded mode; refusing backend request",
+      503,
+      { ok: false, code: "backend_unavailable" },
+    );
+    this.name = "BackendAlertsOnlyError";
+  }
+}
+
+export function isBackendAlertsOnlyError(
+  err: unknown,
+): err is BackendAlertsOnlyError {
+  return (
+    err instanceof BackendAlertsOnlyError ||
+    (typeof err === "object" &&
+      err !== null &&
+      "name" in err &&
+      (err as { name?: unknown }).name === "BackendAlertsOnlyError")
+  );
+}
+
 export class HttpBackendClient implements BackendClient {
   private readonly baseUrl: string;
   private readonly serviceToken: string;
@@ -1833,6 +1861,7 @@ export class HttpBackendClient implements BackendClient {
   private gatewayEpoch: number | null = null;
   private lastGatewayEpoch: number | null = null;
   private hasHeldGatewayLease = false;
+  private alertsOnlyMode = false;
   private onStaleGatewayEpoch: ((err: StaleGatewayEpochError) => void) | null = null;
 
   constructor(options: {
@@ -1869,6 +1898,26 @@ export class HttpBackendClient implements BackendClient {
 
   setOnStaleGatewayEpoch(handler: ((err: StaleGatewayEpochError) => void) | null): void {
     this.onStaleGatewayEpoch = handler;
+  }
+
+  setAlertsOnlyMode(enabled: boolean): void {
+    this.alertsOnlyMode = enabled;
+  }
+
+  private async backendFetch(
+    input: URL | RequestInfo,
+    init?: RequestInit,
+  ): Promise<Response> {
+    if (this.alertsOnlyMode) {
+      const target =
+        input instanceof URL
+          ? input.pathname
+          : typeof input === "string"
+            ? input
+            : input.url;
+      throw new BackendAlertsOnlyError(target);
+    }
+    return this.fetchImpl(input, init);
   }
 
   private headers(
@@ -1971,7 +2020,7 @@ export class HttpBackendClient implements BackendClient {
       ...(options?.cache ? { cache: options.cache } : {}),
       ...(effectiveSignal ? { signal: effectiveSignal } : {}),
     };
-    const resp = await this.fetchImpl(url, init);
+    const resp = await this.backendFetch(url, init);
     const text = await resp.text();
     if (resp.status === 409 && text.trim()) {
       try {
@@ -2062,7 +2111,7 @@ export class HttpBackendClient implements BackendClient {
       ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(options.headers ?? {}),
     });
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method,
       headers: reqHeaders,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -3065,7 +3114,7 @@ export class HttpBackendClient implements BackendClient {
       }
     }
 
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method: "POST",
       headers: this.headers(
         userId,
@@ -3162,7 +3211,7 @@ export class HttpBackendClient implements BackendClient {
       duplex: "half",
       ...(params.signal ? { signal: params.signal } : {}),
     };
-    const resp = await this.fetchImpl(url, requestInit);
+    const resp = await this.backendFetch(url, requestInit);
     if (!resp.ok) {
       const errText = await resp.text();
       const parsedErr = (() => {
@@ -3194,7 +3243,7 @@ export class HttpBackendClient implements BackendClient {
     );
     url.searchParams.set("path", workspacePath);
 
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method: "GET",
       headers: this.headers(userId),
     });
@@ -3324,7 +3373,7 @@ export class HttpBackendClient implements BackendClient {
     url.searchParams.set("workspace_id", params.workspaceId);
     url.searchParams.set("path", params.path);
 
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method: "GET",
       headers: this.headers(undefined, undefined, true),
     });
@@ -3443,7 +3492,7 @@ export class HttpBackendClient implements BackendClient {
     }
     const maxBytes = params.maxBytes ?? MAX_ATTACHMENT_BYTES;
 
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method: "GET",
       headers: this.headers(undefined, undefined, true),
       redirect: "error",
@@ -3603,7 +3652,7 @@ export class HttpBackendClient implements BackendClient {
     const url = new URL(
       `${this.baseUrl}/api/v1/dalton/channels/internal/data-task-notifications/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`,
     );
-    const resp = await this.fetchImpl(url, {
+    const resp = await this.backendFetch(url, {
       method: "GET",
       headers: this.headers(),
       redirect: "error",
