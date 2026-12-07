@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from datetime import datetime, timezone
+import time
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from uuid import uuid4
 
-from market_protocol import AssetClass, InstrumentRef, MarketPhase, to_canonical
+from market_protocol import AssetClass, InstrumentRef, MarketPhase, market_of, to_canonical
+from market_protocol.calendars import get_calendar
 from src.data_client.instrument_clock import clock_for_ref
 from src.server.models.automation import (
     MarketType,
@@ -46,6 +49,31 @@ _EXTENDED_OR_CLOSED_STATUSES = frozenset(
 
 _EXTENDED_MODES = frozenset({"pre", "post"})
 
+_NON_US_AUCTION_OR_PREOPEN_STATUSES = _EXTENDED_OR_CLOSED_STATUSES | frozenset(
+    {
+        "auction",
+        "opening_auction",
+        "call_auction",
+        "closing_auction",
+        "pre_open",
+        "pre_opening",
+        "preopen",
+        "lunch",
+        "break",
+        "halted",
+        "suspended",
+    }
+)
+
+_HK_CN_MARKETS = frozenset({"hk", "cn"})
+
+_PREV_CLOSE_REL_TOL = 1e-3
+_PREV_CLOSE_ABS_TOL = 1e-4
+_DAILY_VERIFY_PAD_DAYS = 1
+# Pause before retrying a daily lookup that failed or found no traded bar.
+_DAILY_VERIFY_RETRY_SECONDS = 300.0
+_SERVICE_USER_ID = "langalpha-service"
+
 _MIN_LOCK_TTL_SECONDS = 300
 _DEFAULT_LOCK_TTL_SECONDS = 86400
 
@@ -57,7 +85,7 @@ def _positive(value: Any) -> Optional[float]:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    return num if num > 0 else None
+    return num if math.isfinite(num) and num > 0 else None
 
 
 def listing_ref(
@@ -182,6 +210,12 @@ def trading_session_date(
         return None
 
 
+def _raw_ts_to_ms(raw_ts: float) -> int:
+    """Convert Unix seconds or milliseconds to epoch milliseconds."""
+    ts_sec = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+    return int(ts_sec * 1000)
+
+
 def _timestamp_to_venue_date_iso(
     raw_ts: float,
     bare_symbol: str,
@@ -197,6 +231,188 @@ def _timestamp_to_venue_date_iso(
         return None
 
 
+def _is_hk_cn_listing(
+    bare_symbol: str, watched_market: Optional[MarketType]
+) -> bool:
+    """Return True iff the listing trades on HK or CN (A-share) venues."""
+    try:
+        return market_of(listing_ref(bare_symbol, watched_market)) in _HK_CN_MARKETS
+    except Exception:
+        return False
+
+
+def _hk_cn_session_info(
+    bare_symbol: str,
+    watched_market: Optional[MarketType],
+    now: datetime,
+) -> Optional[Tuple[str, str, int, Any]]:
+    """For an HK/CN listing in REGULAR trading hours, return
+    ``(today_iso, expected_prev_iso, open_ms, cal)``, else ``None``.
+    """
+    try:
+        ref = listing_ref(bare_symbol, watched_market)
+        clock = clock_for_ref(ref)
+        if clock.phase(now) is not MarketPhase.REGULAR:
+            return None
+        cal = get_calendar(ref.calendar_id)
+        today_date = now.astimezone(cal.tz).date()
+        if not cal.is_trading_day(today_date):
+            return None
+        open_ms = cal.session_open_ms(today_date)
+        prev_date = cal.previous_session(today_date)
+        if open_ms is None or prev_date is None:
+            return None
+        return today_date.isoformat(), prev_date.isoformat(), open_ms, cal
+    except Exception:
+        logger.info(
+            "[DaltonPriceTrigger] Skipping %s: unable to resolve HK/CN trading calendar",
+            bare_symbol,
+        )
+        return None
+
+
+def _validate_hk_cn_basic_snapshot(
+    bare_symbol: str,
+    snapshot: Mapping[str, Any],
+    today_iso: str,
+    open_ms: int,
+    cal: Any,
+    *,
+    log_skip: bool,
+) -> Optional[Tuple[float, float, float]]:
+    """Validate HK/CN continuous-session status, prices, and print timestamp.
+
+    Rejects auction/pre-open statuses, missing timestamps, and any quote whose
+    ``regular_as_of`` (falling back to ``as_of``) is before today's continuous
+    trading open (09:30 for HK/CN).
+    """
+    market_status = str(snapshot.get("market_status") or "").strip().lower()
+    if market_status in _NON_US_AUCTION_OR_PREOPEN_STATUSES:
+        if log_skip:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot market_status=%r is outside continuous session",
+                bare_symbol,
+                market_status,
+            )
+        return None
+
+    ext_mode = str(snapshot.get("extended_hours_mode") or "").strip().lower()
+    if ext_mode in _EXTENDED_MODES:
+        if log_skip:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot extended_hours_mode=%r",
+                bare_symbol,
+                ext_mode,
+            )
+        return None
+
+    regular_price = _positive(snapshot.get("price"))
+    prev_close = _positive(snapshot.get("previous_close"))
+    if regular_price is None or prev_close is None:
+        return None
+    day_open = _positive(snapshot.get("open")) or 0.0
+
+    for date_key in (
+        "reference_date",
+        "regular_trading_date",
+        "trading_date",
+        "session_date",
+    ):
+        raw_date = snapshot.get(date_key)
+        if raw_date is not None and str(raw_date).strip():
+            date_iso = str(raw_date).strip()[:10]
+            if date_iso != today_iso:
+                if log_skip:
+                    logger.info(
+                        "[DaltonPriceTrigger] Skipping %s: snapshot %s=%s does not match today %s",
+                        bare_symbol,
+                        date_key,
+                        date_iso,
+                        today_iso,
+                    )
+                return None
+
+    reg_ts = _positive(snapshot.get("regular_as_of"))
+    if reg_ts is None:
+        reg_ts = _positive(snapshot.get("as_of"))
+    if reg_ts is None:
+        if log_skip:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot missing regular_as_of/as_of timestamp",
+                bare_symbol,
+            )
+        return None
+
+    ts_ms = _raw_ts_to_ms(reg_ts)
+    try:
+        print_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(cal.tz)
+    except (OverflowError, OSError, ValueError):
+        if log_skip:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot has unreadable timestamp=%s",
+                bare_symbol,
+                reg_ts,
+            )
+        return None
+
+    if print_dt.date().isoformat() != today_iso or ts_ms < open_ms:
+        if log_skip:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot print time %s is before today's continuous open",
+                bare_symbol,
+                print_dt.isoformat(),
+            )
+        return None
+
+    return regular_price, prev_close, day_open
+
+
+def _bar_venue_date_iso(bar: Mapping[str, Any], tz: Any) -> Optional[str]:
+    raw_date = bar.get("date")
+    if isinstance(raw_date, str) and len(raw_date.strip()) >= 10:
+        return raw_date.strip()[:10]
+    raw_ts = _positive(bar.get("time"))
+    if raw_ts is None:
+        return None
+    try:
+        ts_sec = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+        return datetime.fromtimestamp(ts_sec, tz=timezone.utc).astimezone(tz).date().isoformat()
+    except Exception:
+        return None
+
+
+def _daily_close_for_date(
+    bars: Any, expected_prev_iso: str, tz: Any
+) -> Optional[float]:
+    """Return the close of the traded (volume > 0) daily bar on ``expected_prev_iso``."""
+    if not isinstance(bars, Iterable) or isinstance(bars, (str, bytes, Mapping)):
+        return None
+    for bar in bars:
+        if not isinstance(bar, Mapping):
+            continue
+        if _bar_venue_date_iso(bar, tz) == expected_prev_iso:
+            close = _positive(bar.get("close"))
+            volume = _positive(bar.get("volume"))
+            if close is not None and volume is not None:
+                return close
+    return None
+
+
+def _latest_daily_date_before(
+    bars: Any, today_iso: str, tz: Any
+) -> Optional[str]:
+    if not isinstance(bars, Iterable) or isinstance(bars, (str, bytes, Mapping)):
+        return None
+    dates = [
+        d
+        for bar in bars
+        if isinstance(bar, Mapping)
+        and (d := _bar_venue_date_iso(bar, tz)) is not None
+        and d < today_iso
+    ]
+    return max(dates, default=None)
+
+
 def extract_today_regular_snapshot(
     bare_symbol: str,
     watched_market: Optional[MarketType],
@@ -206,10 +422,62 @@ def extract_today_regular_snapshot(
     """Validate that ``now`` is in regular trading hours and ``snapshot`` holds
     today's regular-session price and today's refreshed ``previous_close``.
 
+    For HK and CN (A-share) venues, also enforces that the print timestamp is
+    at or after today's continuous trading open (09:30 for HK/CN) and that
+    ``previous_close_date`` matches the exchange's previous trading day.
+
     Returns ``(trading_date_iso, regular_price, previous_close, day_open)`` or
-    ``None`` when outside regular session, during extended hours, or when the
-    quote/reference price has not rolled to today's trading day.
+    ``None`` when outside regular session, during extended/auction hours, or
+    when the quote/reference price cannot be confirmed for today's trading day.
     """
+    if _is_hk_cn_listing(bare_symbol, watched_market):
+        session_info = _hk_cn_session_info(bare_symbol, watched_market, now)
+        if session_info is None:
+            return None
+        today_iso, expected_prev_iso, open_ms, cal = session_info
+        basic = _validate_hk_cn_basic_snapshot(
+            bare_symbol, snapshot, today_iso, open_ms, cal, log_skip=True
+        )
+        if basic is None:
+            return None
+        regular_price, prev_close, day_open = basic
+
+        raw_prev_date = snapshot.get("previous_close_date")
+        if raw_prev_date is None or not str(raw_prev_date).strip():
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot missing confirmed previous_close_date (expected %s)",
+                bare_symbol,
+                expected_prev_iso,
+            )
+            return None
+        prev_date_iso = str(raw_prev_date).strip()[:10]
+        if prev_date_iso != expected_prev_iso:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: HK/CN previous_close_date=%s does not match expected previous trading day %s",
+                bare_symbol,
+                prev_date_iso,
+                expected_prev_iso,
+            )
+            return None
+        confirmed_close = _positive(snapshot.get("previous_close_confirmed"))
+        if confirmed_close is not None:
+            if not math.isclose(
+                prev_close,
+                confirmed_close,
+                rel_tol=_PREV_CLOSE_REL_TOL,
+                abs_tol=_PREV_CLOSE_ABS_TOL,
+            ):
+                logger.info(
+                    "[DaltonPriceTrigger] Skipping %s: HK/CN snapshot previous_close=%.4f does not match %s confirmed daily close=%.4f",
+                    bare_symbol,
+                    prev_close,
+                    expected_prev_iso,
+                    confirmed_close,
+                )
+                return None
+            prev_close = confirmed_close
+        return today_iso, regular_price, prev_close, day_open
+
     today_iso = trading_session_date(bare_symbol, watched_market, now)
     if today_iso is None:
         return None
@@ -292,6 +560,82 @@ def get_dalton_move_refs(target: Any) -> Dict[Tuple[str, Optional[MarketType]], 
     return refs
 
 
+def _get_prev_close_verify_cache(
+    target: Any,
+) -> Dict[Tuple[str, Optional[MarketType], str, float], Optional[float]]:
+    """Per-service cache of HK/CN daily-bar verification outcomes keyed by
+    ``(symbol, market, trading_date, snapshot_prev_close)`` → confirmed traded
+    daily close (volume > 0) or ``None`` when verification failed/mismatched.
+    """
+    service = _resolve_service(target)
+    cache = getattr(service, "_dalton_prev_close_verify_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(service, "_dalton_prev_close_verify_cache", cache)
+    return cache
+
+
+def _get_prev_close_retry_after(target: Any) -> Dict[Any, float]:
+    """Per-service monotonic time before which a failed daily lookup is not retried."""
+    service = _resolve_service(target)
+    store = getattr(service, "_dalton_prev_close_retry_after", None)
+    if store is None:
+        store = {}
+        setattr(service, "_dalton_prev_close_retry_after", store)
+    return store
+
+
+def _get_confirmed_daily_closes(
+    target: Any,
+) -> Dict[Tuple[str, Optional[MarketType], str], float]:
+    """Per-service store of confirmed traded (volume > 0) previous-session
+    daily closes keyed by ``(symbol, market, trading_date)``.
+
+    Only populated from an actual traded daily bar (via ``provider.get_daily``
+    or Yahoo's ``previous_close_confirmed``). Never populated from an
+    unverified snapshot ``previous_close``.
+    """
+    service = _resolve_service(target)
+    store = getattr(service, "_dalton_confirmed_daily_closes", None)
+    if store is None:
+        store = {}
+        setattr(service, "_dalton_confirmed_daily_closes", store)
+    return store
+
+
+def _record_confirmed_daily_close(
+    target: Any,
+    listing: Tuple[str, Optional[MarketType]],
+    today_iso: str,
+    daily_close: float,
+) -> None:
+    store = _get_confirmed_daily_closes(target)
+    sym, watched_market = listing
+    stale_keys = [
+        k for k in store if k[0] == sym and k[1] == watched_market and k[2] != today_iso
+    ]
+    for k in stale_keys:
+        store.pop(k, None)
+    store[(sym, watched_market, today_iso)] = daily_close
+
+
+def _cache_prev_close_verification(
+    target: Any,
+    listing: Tuple[str, Optional[MarketType]],
+    today_iso: str,
+    prev_close_key: float,
+    confirmed_close: Optional[float],
+) -> None:
+    cache = _get_prev_close_verify_cache(target)
+    sym, watched_market = listing
+    stale_keys = [
+        k for k in cache if k[0] == sym and k[1] == watched_market and k[2] != today_iso
+    ]
+    for k in stale_keys:
+        cache.pop(k, None)
+    cache[(sym, watched_market, today_iso, prev_close_key)] = confirmed_close
+
+
 def symbol_has_dalton_move(
     target: Any, bare_symbol: str, watched_market: Optional[MarketType]
 ) -> bool:
@@ -309,6 +653,57 @@ def symbol_has_dalton_move(
     return any(is_dalton_price_move_automation(a) for a in autos)
 
 
+def _store_validated_reference(
+    target: Any,
+    bare_symbol: str,
+    watched_market: Optional[MarketType],
+    validated: Optional[Tuple[str, float, float, float]],
+    snapshot: Mapping[str, Any],
+    now: datetime,
+) -> Optional[str]:
+    sym = bare_symbol.upper()
+    listing = (sym, watched_market)
+    refs = get_dalton_move_refs(target)
+    if validated is not None:
+        today_iso, _, prev_close, day_open = validated
+        raw_prev_date = snapshot.get("previous_close_date")
+        prev_date_iso = (
+            str(raw_prev_date).strip()[:10]
+            if raw_prev_date is not None and str(raw_prev_date).strip()
+            else None
+        )
+        confirmed_from_bar = _positive(snapshot.get("previous_close_confirmed"))
+        confirmed_store = _get_confirmed_daily_closes(target)
+        locked_daily = confirmed_store.get((sym, watched_market, today_iso))
+        daily_confirmed = False
+        if locked_daily is not None:
+            prev_close = locked_daily
+            daily_confirmed = True
+        elif confirmed_from_bar is not None and prev_date_iso is not None:
+            prev_close = confirmed_from_bar
+            daily_confirmed = True
+            _record_confirmed_daily_close(target, listing, today_iso, confirmed_from_bar)
+        entry: Dict[str, Any] = {
+            "previous_close": prev_close,
+            "day_open": day_open,
+            "trading_date": today_iso,
+        }
+        if prev_date_iso is not None:
+            entry["previous_close_date"] = prev_date_iso
+        if daily_confirmed:
+            entry["daily_confirmed"] = True
+        refs[listing] = entry
+        return today_iso
+
+    today_iso = trading_session_date(sym, watched_market, now)
+    existing = refs.get(listing)
+    if existing is not None and existing.get("trading_date") == today_iso and today_iso is not None:
+        return today_iso
+
+    refs.pop(listing, None)
+    return None
+
+
 def record_snapshot_reference(
     target: Any,
     bare_symbol: str,
@@ -322,25 +717,8 @@ def record_snapshot_reference(
     symbol in another market keeps its own reference.
     """
     sym = bare_symbol.upper()
-    listing = (sym, watched_market)
-    refs = get_dalton_move_refs(target)
     validated = extract_today_regular_snapshot(sym, watched_market, snapshot, now)
-    if validated is not None:
-        today_iso, _, prev_close, day_open = validated
-        refs[listing] = {
-            "previous_close": prev_close,
-            "day_open": day_open,
-            "trading_date": today_iso,
-        }
-        return today_iso
-
-    today_iso = trading_session_date(sym, watched_market, now)
-    existing = refs.get(listing)
-    if existing is not None and existing.get("trading_date") == today_iso and today_iso is not None:
-        return today_iso
-
-    refs.pop(listing, None)
-    return None
+    return _store_validated_reference(target, sym, watched_market, validated, snapshot, now)
 
 
 def refresh_dalton_reference_if_needed(
@@ -452,6 +830,209 @@ async def evaluate_and_trigger_dalton_move(
     )
 
 
+async def _resolve_hk_cn_prev_close_date(
+    service: Any,
+    bare_symbol: str,
+    watched_market: Optional[MarketType],
+    snapshot: Mapping[str, Any],
+    now: datetime,
+) -> Optional[Mapping[str, Any]]:
+    """Resolve and verify an HK/CN snapshot's ``previous_close`` against the
+    prior trading day's traded (volume > 0) daily close.
+
+    Priority:
+      1. If a traded daily close is already confirmed for ``(listing, today)``
+         (from an earlier ``get_daily`` or Yahoo ``previous_close_confirmed``),
+         compare the snapshot's ``previous_close`` against it directly — this
+         overrides any earlier failure entry in ``_dalton_prev_close_verify_cache``
+         and never issues another ``get_daily`` call.
+      2. If the snapshot carries ``previous_close_date == expected_prev_iso``
+         and ``previous_close_confirmed`` (Yahoo traded daily close), verify
+         and record that daily close.
+      3. Otherwise (dateless snapshot), consult ``_dalton_prev_close_verify_cache``
+         and on miss fetch daily bars around ``expected_prev_iso`` (requiring
+         ``volume > 0``). Unverified snapshot ``previous_close`` values are
+         never stored as confirmed daily closes.
+    """
+    session_info = _hk_cn_session_info(bare_symbol, watched_market, now)
+    if session_info is None:
+        return snapshot
+    today_iso, expected_prev_iso, open_ms, cal = session_info
+
+    basic = _validate_hk_cn_basic_snapshot(
+        bare_symbol, snapshot, today_iso, open_ms, cal, log_skip=False
+    )
+    if basic is None:
+        return snapshot
+    _, prev_close, _ = basic
+
+    raw_prev_date = snapshot.get("previous_close_date")
+    prev_date_iso = (
+        str(raw_prev_date).strip()[:10]
+        if raw_prev_date is not None and str(raw_prev_date).strip()
+        else None
+    )
+    if prev_date_iso is not None and prev_date_iso != expected_prev_iso:
+        return snapshot
+
+    sym = bare_symbol.upper()
+    listing = (sym, watched_market)
+    prev_close_key = round(prev_close, 6)
+    verify_cache = _get_prev_close_verify_cache(service)
+    cache_key = (sym, watched_market, today_iso, prev_close_key)
+
+    # 1. Confirmed traded daily close takes precedence over failure cache.
+    confirmed_daily = _get_confirmed_daily_closes(service).get(
+        (sym, watched_market, today_iso)
+    )
+    if confirmed_daily is not None:
+        if math.isclose(
+            prev_close,
+            confirmed_daily,
+            rel_tol=_PREV_CLOSE_REL_TOL,
+            abs_tol=_PREV_CLOSE_ABS_TOL,
+        ):
+            _cache_prev_close_verification(
+                service, listing, today_iso, prev_close_key, confirmed_daily
+            )
+            return {
+                **snapshot,
+                "previous_close": confirmed_daily,
+                "previous_close_date": expected_prev_iso,
+                "previous_close_confirmed": confirmed_daily,
+            }
+        if cache_key not in verify_cache:
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: snapshot previous_close=%.4f does not match %s confirmed daily close=%.4f",
+                bare_symbol,
+                prev_close,
+                expected_prev_iso,
+                confirmed_daily,
+            )
+        _cache_prev_close_verification(
+            service, listing, today_iso, prev_close_key, None
+        )
+        return None
+
+    # 2. Dated snapshot (e.g. Yahoo hook): only record confirmed close when
+    #    previous_close_confirmed from a volume > 0 daily bar is present.
+    if prev_date_iso is not None:
+        bar_close = _positive(snapshot.get("previous_close_confirmed"))
+        if bar_close is None:
+            return snapshot
+        if not math.isclose(
+            prev_close,
+            bar_close,
+            rel_tol=_PREV_CLOSE_REL_TOL,
+            abs_tol=_PREV_CLOSE_ABS_TOL,
+        ):
+            logger.info(
+                "[DaltonPriceTrigger] Skipping %s: snapshot previous_close=%.4f does not match %s confirmed daily close=%.4f",
+                bare_symbol,
+                prev_close,
+                expected_prev_iso,
+                bar_close,
+            )
+            return None
+        _record_confirmed_daily_close(service, listing, today_iso, bar_close)
+        _cache_prev_close_verification(
+            service, listing, today_iso, prev_close_key, bar_close
+        )
+        return {
+            **snapshot,
+            "previous_close": bar_close,
+            "previous_close_date": expected_prev_iso,
+            "previous_close_confirmed": bar_close,
+        }
+
+    # 3. Dateless snapshot: check per-(listing, day, prev_close) verify cache.
+    if cache_key in verify_cache:
+        cached_daily = verify_cache[cache_key]
+        if cached_daily is None:
+            return None
+        return {
+            **snapshot,
+            "previous_close": cached_daily,
+            "previous_close_date": expected_prev_iso,
+            "previous_close_confirmed": cached_daily,
+        }
+
+    # A failed or empty daily lookup is retried after a short pause rather than
+    # held for the day: one timeout at the open must not silence the listing.
+    retry_after = _get_prev_close_retry_after(service)
+    for stale in [k for k in retry_after if k[2] != today_iso]:
+        retry_after.pop(stale, None)
+    if time.monotonic() < retry_after.get(cache_key, 0.0):
+        return None
+
+    try:
+        from src.data_client import get_market_data_provider
+
+        provider = await get_market_data_provider()
+        expected_prev_date = date.fromisoformat(expected_prev_iso)
+        from_date = (
+            expected_prev_date - timedelta(days=_DAILY_VERIFY_PAD_DAYS)
+        ).isoformat()
+        bars = await provider.get_daily(
+            symbol=bare_symbol,
+            from_date=from_date,
+            to_date=expected_prev_iso,
+            is_index=(watched_market == MarketType.INDEX),
+            user_id=_SERVICE_USER_ID,
+        )
+    except Exception:
+        retry_after[cache_key] = time.monotonic() + _DAILY_VERIFY_RETRY_SECONDS
+        logger.info(
+            "[DaltonPriceTrigger] Skipping %s: unable to fetch daily bars to verify previous_close for %s",
+            bare_symbol,
+            expected_prev_iso,
+        )
+        return None
+
+    daily_close = _daily_close_for_date(bars, expected_prev_iso, cal.tz)
+    if daily_close is None:
+        retry_after[cache_key] = time.monotonic() + _DAILY_VERIFY_RETRY_SECONDS
+        latest_date = _latest_daily_date_before(bars, today_iso, cal.tz)
+        logger.info(
+            "[DaltonPriceTrigger] Skipping %s: daily bars have no traded close (volume>0) for previous trading day %s (latest before %s is %s)",
+            bare_symbol,
+            expected_prev_iso,
+            today_iso,
+            latest_date,
+        )
+        return None
+
+    _record_confirmed_daily_close(service, listing, today_iso, daily_close)
+
+    if not math.isclose(
+        prev_close,
+        daily_close,
+        rel_tol=_PREV_CLOSE_REL_TOL,
+        abs_tol=_PREV_CLOSE_ABS_TOL,
+    ):
+        _cache_prev_close_verification(
+            service, listing, today_iso, prev_close_key, None
+        )
+        logger.info(
+            "[DaltonPriceTrigger] Skipping %s: snapshot previous_close=%.4f does not match %s daily close=%.4f",
+            bare_symbol,
+            prev_close,
+            expected_prev_iso,
+            daily_close,
+        )
+        return None
+
+    _cache_prev_close_verification(
+        service, listing, today_iso, prev_close_key, daily_close
+    )
+    return {
+        **snapshot,
+        "previous_close": daily_close,
+        "previous_close_date": expected_prev_iso,
+        "previous_close_confirmed": daily_close,
+    }
+
+
 async def process_polled_snapshot(
     service: Any,
     bare_symbol: str,
@@ -481,13 +1062,22 @@ async def process_polled_snapshot(
     normal_autos = [a for a in automations if not is_dalton_price_move_automation(a)]
     market = watched_market
 
-    validated = extract_today_regular_snapshot(bare_symbol, market, snapshot, now)
+    effective_snapshot: Mapping[str, Any] = snapshot
+    if _is_hk_cn_listing(bare_symbol, market):
+        resolved = await _resolve_hk_cn_prev_close_date(
+            service, bare_symbol, market, snapshot, now
+        )
+        if resolved is None:
+            _store_validated_reference(service, bare_symbol, market, None, snapshot, now)
+            return normal_autos or None
+        effective_snapshot = resolved
+
+    validated = extract_today_regular_snapshot(bare_symbol, market, effective_snapshot, now)
+    _store_validated_reference(service, bare_symbol, market, validated, effective_snapshot, now)
     if validated is None:
-        record_snapshot_reference(service, bare_symbol, snapshot, market, now)
         return normal_autos or None
 
     _, regular_price, _, _ = validated
-    record_snapshot_reference(service, bare_symbol, snapshot, market, now)
     for auto in dalton_autos:
         try:
             await service._evaluate_and_trigger(auto, regular_price)

@@ -705,6 +705,10 @@ ALLOWED_HOOKS=(
   # approvals.py snapshot freezing, checkpoint_handler.py explicit resume check,
   # toolApprovalCard.ts DALTON_NOTIFY_APPROVAL_TYPES).
   "company-tasks-cos"
+  # Lane 270: expose confirming daily-bar previous_close_date on HK/CN yfinance
+  # snapshots (yahoo.py, data_source.py) so HK/CN price-move triggers verify the
+  # previous close belongs to the prior trading session.
+  "non-us-prev-close-date"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

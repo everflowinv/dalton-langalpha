@@ -26,7 +26,7 @@ from src.data_client.normalize import (
     scale_snapshot_prices,
     symbol_timezone,
 )
-from market_protocol import InstrumentRef, Series, to_canonical, to_major_units
+from market_protocol import InstrumentRef, Series, market_of, to_canonical, to_major_units  # DALTON-HOOK(non-us-prev-close-date)
 from market_protocol.calendars import get_calendar, session_bounds
 from market_protocol.enums import AssetClass
 from market_protocol.symbology import ALWAYS_24_7, FUTURES_MIC, WEEKDAYS_24_5
@@ -35,7 +35,7 @@ from src.utils.market_hours import interval_seconds
 from .yahoo import (
     _recent_daily_rows_cached,  # DALTON-HOOK(yfinance-prev-close)
     quote_type_from_history_metadata,  # DALTON-HOOK(yfinance-prev-close)
-    validated_previous_close,  # DALTON-HOOK(yfinance-prev-close)
+    validated_previous_close_with_date,  # DALTON-HOOK(non-us-prev-close-date)
     yahoo_symbol,
     yahoo_ticker,
 )
@@ -307,6 +307,8 @@ def _fetch_single_snapshot(sym: str) -> dict[str, Any] | None:
             logger.warning("yfinance.snapshot.no_chart | symbol=%s", sym)
             return None
         printed = _print_time_ms(meta)
+        prev_close_date: str | None = None  # DALTON-HOOK(non-us-prev-close-date)
+        prev_close_confirmed: float | None = None  # DALTON-HOOK(non-us-prev-close-date)
         if continuous:
             bar = days.iloc[-1] if not days.empty else None
             prev = _finite(meta.get("chartPreviousClose"))
@@ -338,7 +340,9 @@ def _fetch_single_snapshot(sym: str) -> dict[str, Any] | None:
                     daily_rows = [(d, c, 0.0) for d, c, _ in daily_rows]
                 if daily_rows is not None and quote_date is None:
                     quote_date = daily_rows[-1][0]
-                prev = validated_previous_close(prev, daily_rows, quote_date, quote_type=quote_type)  # DALTON-HOOK(yfinance-prev-close)
+                prev, prev_close_date, prev_close_confirmed = validated_previous_close_with_date(  # DALTON-HOOK(non-us-prev-close-date)
+                    prev, daily_rows, quote_date, quote_type=quote_type
+                )
         volume = _finite(bar["Volume"]) if bar is not None and not a_share_index else None
         change, change_pct = change_from(price, prev)
         snap = {
@@ -360,6 +364,16 @@ def _fetch_single_snapshot(sym: str) -> dict[str, Any] | None:
             "as_of": printed,
             "regular_only": True,
         }
+        # DALTON-HOOK(non-us-prev-close-date): expose confirming traded daily bar date & close for HK/CN snapshots
+        if (
+            prev is not None
+            and prev_close_date is not None
+            and prev_close_confirmed is not None
+            and ref is not None
+            and market_of(ref) in ("hk", "cn")
+        ):
+            snap["previous_close_date"] = prev_close_date
+            snap["previous_close_confirmed"] = prev_close_confirmed
         return enrich_yfinance_snapshot_extended_hours(snap, sym, ticker)  # DALTON-HOOK(extended-hours-quotes)
     except Exception:
         logger.warning("yfinance.snapshot.failed | symbol=%s", sym, exc_info=True)
