@@ -238,13 +238,21 @@ class WorkerFakeDB:
                 worker_id = str(params["worker_id"])
                 candidates = []
                 for r in db.removals.values():
-                    if not (not r["runtime_stopped"] or not r["supabase_synced"] or not r["coverage_unbound"]):
+                    if not (
+                        not r["runtime_stopped"]
+                        or not r["supabase_synced"]
+                        or not r["coverage_unbound"]
+                        or not r["coverage_restored"]
+                    ):
                         continue
                     if r["mode"] not in supported_modes or r["phase"] not in supported_phases:
                         continue
                     if not (
                         r["phase"] in ("sealed", "trashed")
-                        or (r["phase"] == "restored" and not r["supabase_synced"])
+                        or (
+                            r["phase"] == "restored"
+                            and (not r["supabase_synced"] or not r["coverage_restored"])
+                        )
                     ):
                         continue
                     if r["next_retry_at"] > db.now:
@@ -305,6 +313,8 @@ class WorkerFakeDB:
                     r["runtime_stopped"] = bool(params["runtime_stopped"])
                 if params["coverage_unbound"] is not None:
                     r["coverage_unbound"] = bool(params["coverage_unbound"])
+                if params.get("coverage_restored") is not None:
+                    r["coverage_restored"] = bool(params["coverage_restored"])
                 if params["supabase_synced"] is not None:
                     r["supabase_synced"] = bool(params["supabase_synced"])
                 if params["summary_patch"] is not None:
@@ -318,7 +328,11 @@ class WorkerFakeDB:
                     and r["supabase_synced"]
                     and r["coverage_restored"]
                 )
-                restored_done = r["phase"] == "restored" and r["supabase_synced"]
+                restored_done = (
+                    r["phase"] == "restored"
+                    and r["supabase_synced"]
+                    and r["coverage_restored"]
+                )
                 if all_sealed_or_trashed_done:
                     r["step"] = "done"
                     if r["settled_at"] is None:
@@ -1242,14 +1256,14 @@ async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
         coverage_unbound=False,
         supabase_synced=False,
     )
-    r_restored_cov = fake_db.add_removal(
+    r_restored_done = fake_db.add_removal(
         mode="trash_30d",
         phase="restored",
         step="done",
         runtime_stopped=True,
         coverage_unbound=True,
         supabase_synced=True,
-        coverage_restored=False,
+        coverage_restored=True,
     )
     # All three flags True even if step='pending_ops' -> NOT claimed (no fallback branch)
     r_all_true = fake_db.add_removal(
@@ -1262,7 +1276,7 @@ async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
     )
 
     assert await worker.process_one() is None
-    for r in (r_transfer, r_purging, r_restored_cov, r_all_true):
+    for r in (r_transfer, r_purging, r_restored_done, r_all_true):
         assert fake_db.removals[r["removal_id"]]["attempt_gen"] == 0
 
 

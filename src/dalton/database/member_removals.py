@@ -1,4 +1,4 @@
-"""Raw psycopg3 SQL queries for ``dalton_member_removals`` (Lane 245 Step 1a / 2b)."""
+"""Raw psycopg3 SQL queries for ``dalton_member_removals`` (Lane 245 Step 1a / 2b / 2c)."""
 
 from __future__ import annotations
 
@@ -388,6 +388,128 @@ async def get_member_removal_by_id(
             return _normalize_row(await cur.fetchone())
 
 
+async def get_latest_member_removal(
+    user_id: str,
+    *,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Return the most recent ``dalton_member_removals`` row for ``user_id`` (any phase)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return None
+    async with get_db_connection(conn) as c:
+        async with c.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT {_LEDGER_COLS}
+                FROM dalton_member_removals
+                WHERE target_user_id = %s
+                ORDER BY removed_at DESC, removal_id DESC
+                LIMIT 1
+                """,
+                (uid,),
+            )
+            return _normalize_row(await cur.fetchone())
+
+
+async def transition_member_removal_to_restored(
+    *,
+    target_user_id: str,
+    actor_user_id: str,
+    supabase_synced: bool,
+    conn: Any,
+) -> dict[str, Any] | None:
+    """Atomically transition a ``sealed`` or unexpired ``trashed`` row to ``restored``.
+
+    Increments ``attempt_gen``, clears any active worker lease, sets
+    ``runtime_stopped = TRUE`` and ``coverage_unbound = TRUE``, sets
+    ``coverage_restored = FALSE`` iff ``summary_json['unbound_coverage_units']``
+    is a non-empty JSON array, clears old removal-phase ``todo_state`` backoffs,
+    and returns the updated row (or ``None`` if no restorable row matched).
+    """
+    uid = str(target_user_id or "").strip()
+    actor = str(actor_user_id or "").strip()
+    if not uid or not actor:
+        return None
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""
+            UPDATE dalton_member_removals
+            SET phase = 'restored',
+                step = 'done',
+                attempt_gen = attempt_gen + 1,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                runtime_stopped = TRUE,
+                coverage_unbound = TRUE,
+                coverage_restored = CASE
+                    WHEN jsonb_typeof(summary_json->'unbound_coverage_units') = 'array'
+                     AND jsonb_array_length(summary_json->'unbound_coverage_units') > 0
+                    THEN FALSE
+                    ELSE TRUE
+                END,
+                supabase_synced = %(supabase_synced)s,
+                restored_by_user_id = %(actor_user_id)s,
+                restored_at = clock_timestamp(),
+                settled_at = clock_timestamp(),
+                attempt_count = 0,
+                last_error = NULL,
+                summary_json = COALESCE(summary_json, '{{}}'::jsonb) - 'todo_state',
+                next_retry_at = clock_timestamp(),
+                updated_at = clock_timestamp()
+            WHERE target_user_id = %(target_user_id)s
+              AND (
+                  phase = 'sealed'
+                  OR (phase = 'trashed' AND purge_after > clock_timestamp())
+              )
+            RETURNING {_LEDGER_COLS}
+            """,
+            {
+                "target_user_id": uid,
+                "actor_user_id": actor,
+                "supabase_synced": bool(supabase_synced),
+            },
+        )
+        return _normalize_row(await cur.fetchone())
+
+
+async def commit_coverage_restored_without_lease(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    conn: Any,
+) -> dict[str, Any] | None:
+    """Fenced immediate post-restore commit of ``coverage_restored = TRUE`` before worker claim.
+
+    Checks ``removal_id``, ``attempt_gen``, ``phase = 'restored'``,
+    ``NOT coverage_restored``, and absence of an active worker lease so a
+    concurrent worker claim (which bumps ``attempt_gen`` and holds a lease)
+    causes this commit to return ``None`` and roll back cleanly.
+    """
+    rid = str(removal_id or "").strip()
+    if not rid:
+        return None
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""
+            UPDATE dalton_member_removals
+            SET coverage_restored = TRUE,
+                updated_at = clock_timestamp()
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(expected_attempt_gen)s
+              AND phase = 'restored'
+              AND NOT coverage_restored
+              AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+            RETURNING {_LEDGER_COLS}
+            """,
+            {
+                "removal_id": rid,
+                "expected_attempt_gen": int(expected_attempt_gen),
+            },
+        )
+        return _normalize_row(await cur.fetchone())
+
+
 async def claim_next_member_removal(
     *,
     worker_id: str,
@@ -399,9 +521,8 @@ async def claim_next_member_removal(
     """Atomically claim one due ``dalton_member_removals`` row, incrementing ``attempt_gen``.
 
     Only claims rows matching ``supported_modes`` and ``supported_phases`` with pending
-    Step 2b work (so older workers never steal ``transfer_to_admin``, ``purging``, or
-    Step 2c ``coverage_restored`` rows). Uses ``FOR UPDATE SKIP LOCKED`` so concurrent
-    workers never claim the same row.
+    Step 2b/2c work (so older workers never steal ``transfer_to_admin`` or ``purging``
+    rows). Uses ``FOR UPDATE SKIP LOCKED`` so concurrent workers never claim the same row.
     """
     wid = str(worker_id or "").strip()
     if not wid:
@@ -428,12 +549,16 @@ async def claim_next_member_removal(
                           NOT runtime_stopped
                           OR NOT supabase_synced
                           OR NOT coverage_unbound
+                          OR NOT coverage_restored
                       )
                       AND phase = ANY(%(supported_phases)s::text[])
                       AND mode = ANY(%(supported_modes)s::text[])
                       AND (
                           phase IN ('sealed', 'trashed')
-                          OR (phase = 'restored' AND NOT supabase_synced)
+                          OR (
+                              phase = 'restored'
+                              AND (NOT supabase_synced OR NOT coverage_restored)
+                          )
                       )
                       AND next_retry_at <= clock_timestamp()
                       AND (
@@ -504,6 +629,7 @@ async def commit_member_removal_todo(
     expected_step: str,
     runtime_stopped: bool | None = None,
     coverage_unbound: bool | None = None,
+    coverage_restored: bool | None = None,
     supabase_synced: bool | None = None,
     summary_patch: Mapping[str, Any] | None = None,
     lease_seconds: int = 120,
@@ -514,7 +640,8 @@ async def commit_member_removal_todo(
     When all durable todos for a ``sealed`` / ``trashed`` row are satisfied, atomically
     advances ``step = 'done'``, stamps ``settled_at``, resets ``attempt_count = 0``, and
     releases the lease in the same SQL statement. When ``phase = 'restored'`` finishes
-    ``supabase_synced = TRUE``, releases the lease cleanly. Returns ``None`` if fenced out.
+    both ``supabase_synced = TRUE`` and ``coverage_restored = TRUE``, releases the lease
+    cleanly. Returns ``None`` if fenced out.
     """
     rid = str(removal_id or "").strip()
     if not rid:
@@ -529,6 +656,7 @@ async def commit_member_removal_todo(
                 UPDATE dalton_member_removals
                 SET runtime_stopped = COALESCE(%(runtime_stopped)s::boolean, runtime_stopped),
                     coverage_unbound = COALESCE(%(coverage_unbound)s::boolean, coverage_unbound),
+                    coverage_restored = COALESCE(%(coverage_restored)s::boolean, coverage_restored),
                     supabase_synced = COALESCE(%(supabase_synced)s::boolean, supabase_synced),
                     summary_json = CASE
                         WHEN %(summary_patch)s::jsonb IS NOT NULL
@@ -540,7 +668,7 @@ async def commit_member_removal_todo(
                          AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
                          AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
                          AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
-                         AND coverage_restored
+                         AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         THEN 'done'
                         ELSE step
                     END,
@@ -549,7 +677,7 @@ async def commit_member_removal_todo(
                          AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
                          AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
                          AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
-                         AND coverage_restored
+                         AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         THEN COALESCE(settled_at, clock_timestamp())
                         ELSE settled_at
                     END,
@@ -559,10 +687,11 @@ async def commit_member_removal_todo(
                             AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
                             AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
-                            AND coverage_restored
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         ) OR (
                             phase = 'restored'
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         )
                         THEN NULL
                         ELSE lease_owner
@@ -573,10 +702,11 @@ async def commit_member_removal_todo(
                             AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
                             AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
-                            AND coverage_restored
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         ) OR (
                             phase = 'restored'
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         )
                         THEN NULL
                         ELSE clock_timestamp() + make_interval(secs => %(lease_seconds)s)
@@ -587,10 +717,11 @@ async def commit_member_removal_todo(
                             AND COALESCE(%(runtime_stopped)s::boolean, runtime_stopped)
                             AND COALESCE(%(coverage_unbound)s::boolean, coverage_unbound)
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
-                            AND coverage_restored
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         ) OR (
                             phase = 'restored'
                             AND COALESCE(%(supabase_synced)s::boolean, supabase_synced)
+                            AND COALESCE(%(coverage_restored)s::boolean, coverage_restored)
                         )
                         THEN 0
                         ELSE attempt_count
@@ -612,6 +743,7 @@ async def commit_member_removal_todo(
                     "expected_step": str(expected_step),
                     "runtime_stopped": runtime_stopped,
                     "coverage_unbound": coverage_unbound,
+                    "coverage_restored": coverage_restored,
                     "supabase_synced": supabase_synced,
                     "summary_patch": patch_payload,
                     "lease_seconds": lease_s,
