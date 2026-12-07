@@ -820,9 +820,12 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
         from src.dalton.llm.credential_health import (
             classify_account_ban_403,
             record_account_ban,
+            schedule_background_health_task,
             send_model_unavailable_alert,
         )
 
+        if getattr(exc, "_dalton_credential_health_recorded", False):
+            return
         ban_code = classify_account_ban_403(exc)
         # Muse's only observed account-level 403 is the client attestation refusal.
         if ban_code == "client_attestation_denied":
@@ -835,30 +838,44 @@ class ChatMuseOpenAI(ChatCodexOpenAI):
             model_name = str(
                 getattr(self, "model_name", None) or getattr(self, "model", None) or ""
             )
-            marked = await record_account_ban(
-                user_id=uid,
-                cred_user_id=cred_uid,
-                provider=MUSE_PROVIDER,
-                error_code=ban_code,
-                api_key=api_key,
-                model_name=model_name,
-            )
-            if marked:
-                await send_model_unavailable_alert(
-                    kind="account_ban",
-                    user_id=uid,
-                    cred_user_id=cred_uid,
-                    provider=MUSE_PROVIDER,
-                    model_name=model_name,
-                    reason_code=ban_code,
-                    credential_id=_muse_key_fp(api_key),
-                )
-            else:
-                logger.warning(
-                    "[muse_client] Muse 403 %s did not update credential row; skipping ops alert (model=%s)",
-                    ban_code,
-                    model_name,
-                )
+            try:
+                setattr(exc, "_dalton_credential_health_recorded", True)
+            except Exception:
+                pass
+
+            async def _record_and_alert_muse_ban() -> None:
+                try:
+                    marked = await record_account_ban(
+                        user_id=uid,
+                        cred_user_id=cred_uid,
+                        provider=MUSE_PROVIDER,
+                        error_code=ban_code,
+                        api_key=api_key,
+                        model_name=model_name,
+                    )
+                    if marked:
+                        await send_model_unavailable_alert(
+                            kind="account_ban",
+                            user_id=uid,
+                            cred_user_id=cred_uid,
+                            provider=MUSE_PROVIDER,
+                            model_name=model_name,
+                            reason_code=ban_code,
+                            credential_id=_muse_key_fp(api_key),
+                        )
+                    else:
+                        logger.warning(
+                            "[muse_client] Muse 403 %s did not update credential row; skipping ops alert (model=%s)",
+                            ban_code,
+                            model_name,
+                        )
+                except Exception as err:
+                    logger.warning(
+                        "[muse_client] Muse 403 background health record failed (%s)",
+                        type(err).__name__,
+                    )
+
+            schedule_background_health_task(_record_and_alert_muse_ban())
 
     def _generate(
         self,

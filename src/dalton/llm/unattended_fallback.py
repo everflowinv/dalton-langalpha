@@ -67,7 +67,15 @@ class SubscriptionAvailability:
     """Structured availability status for a subscription model."""
 
     available: bool
-    kind: Literal["auth_unavailable", "quota_cooldown", "rate_limit_cooldown"] | None = None
+    kind: (
+        Literal[
+            "auth_unavailable",
+            "capacity_unavailable",
+            "quota_cooldown",
+            "rate_limit_cooldown",
+        ]
+        | None
+    ) = None
     refusal_code: str | None = None
     provider: str | None = None
     reset_at: datetime | None = None
@@ -85,6 +93,7 @@ class FallbackAdmissionResult:
     reason: str | None = None
     billing: str = "oauth"
     route: RouteFingerprint | None = None
+    capacity_cooled: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +462,7 @@ async def inspect_subscription_availability(
     prefs: Mapping[str, Any] | None = None,
     ignore_custom_models: bool = False,
     include_any_cooldown: bool = False,
+    include_capacity_cooldown: bool = False,
     now: datetime | None = None,
 ) -> SubscriptionAvailability:
     """Probe OAuth authorization health and Redis cooldown state for ``(user_id, model_name)``.
@@ -461,8 +471,11 @@ async def inspect_subscription_availability(
     When ``include_any_cooldown=False`` (default, used for primary switch-trigger checks),
     plain 429 / ``rate_limited`` / unstructured Redis entries return ``available=True``
     (matching ``is_quota_or_auth_switch_trigger``). When ``include_any_cooldown=True``
-    (used when evaluating fallback candidates), any active cooldown record marks the
-    candidate unavailable so cooled-down models are skipped.
+    (used when evaluating fallback candidates), any active quota/rate-limit cooldown record
+    marks the candidate unavailable so cooled-down models are skipped.
+    When ``include_capacity_cooldown=True`` (unattended callers only) and the provider is
+    ``antigravity-oauth``, also reads ``dalton:capacity_unavailable:*`` after hard auth and
+    quota checks.
     """
     now_dt = now or datetime.now(timezone.utc)
     now_ts = now_dt.timestamp()
@@ -548,97 +561,130 @@ async def inspect_subscription_availability(
             account_id=resolved_account_id,
         )
 
-    if not cooldown_key:
-        return SubscriptionAvailability(
-            available=True,
-            provider=provider,
-            cooldown_key=None,
-            model_name=mk,
-        )
+    # 3. Read structured quota/rate-limit cooldown record from Redis.
+    if cooldown_key:
+        data: Any = None
+        try:
+            from src.utils.cache.redis_cache import get_cache_client
 
-    # 3. Read structured cooldown record from Redis.
-    try:
-        from src.utils.cache.redis_cache import get_cache_client
-
-        data = await get_cache_client().get(cooldown_key)
-    except Exception:
-        logger.debug(
-            "[UNATTENDED_FALLBACK] Redis cooldown probe unavailable for key=%s; failing open",
-            cooldown_key,
-        )
-        return SubscriptionAvailability(
-            available=True,
-            provider=provider,
-            cooldown_key=cooldown_key,
-            model_name=mk,
-        )
-
-    if not isinstance(data, Mapping):
-        return SubscriptionAvailability(
-            available=True,
-            provider=provider,
-            cooldown_key=cooldown_key,
-            model_name=mk,
-        )
-
-    expires_at_raw = data.get("expires_at")
-    if isinstance(expires_at_raw, (int, float)) and float(expires_at_raw) <= now_ts:
-        return SubscriptionAvailability(
-            available=True,
-            provider=provider,
-            cooldown_key=cooldown_key,
-            model_name=mk,
-        )
-
-    refusal_raw = data.get("refusal")
-    refusal_code: str | None = None
-    if isinstance(refusal_raw, Mapping):
-        raw_reason = refusal_raw.get("reason")
-        if isinstance(raw_reason, str) and raw_reason.strip():
-            refusal_code = raw_reason.strip()
-    # Only surface provider-reported recovery times in notices; never expose
-    # internal cooldown deadlines (`expires_at`) as a provider ETA.
-    # Records written before `provider_reset_at` existed carry only `refusal.until`, which a
-    # merge with a longer internal cooldown may have overwritten, so they show no ETA at all.
-    reset_at: datetime | None = None
-    if "provider_reset_at" in data:
-        reset_at = _parse_iso_or_epoch(data.get("provider_reset_at"))
-
-    # Primary switch-trigger checks strictly require a structured terminal quota/auth refusal
-    # reason (same judgment as is_quota_or_auth_switch_trigger): plain 429 / rate_limited /
-    # unstructured records do not trigger switching. Candidate checks (include_any_cooldown=True)
-    # treat any active cooldown record as unavailable so cooled-down candidates are skipped.
-    if refusal_code not in QUOTA_OR_AUTH_REASONS:
-        if include_any_cooldown:
-            return SubscriptionAvailability(
-                available=False,
-                kind="rate_limit_cooldown",
-                refusal_code=refusal_code or "rate_limited",
-                provider=provider,
-                reset_at=reset_at,
-                cooldown_key=cooldown_key,
-                model_name=mk,
+            data = await get_cache_client().get(cooldown_key)
+        except Exception:
+            logger.debug(
+                "[UNATTENDED_FALLBACK] Redis cooldown probe unavailable for key=%s; failing open",
+                cooldown_key,
             )
-        return SubscriptionAvailability(
-            available=True,
-            provider=provider,
-            cooldown_key=cooldown_key,
-            model_name=mk,
-        )
+            data = None
+
+        if isinstance(data, Mapping):
+            expires_at_raw = data.get("expires_at")
+            is_expired = isinstance(expires_at_raw, (int, float)) and float(expires_at_raw) <= now_ts
+            if not is_expired:
+                refusal_raw = data.get("refusal")
+                refusal_code: str | None = None
+                if isinstance(refusal_raw, Mapping):
+                    raw_reason = refusal_raw.get("reason")
+                    if isinstance(raw_reason, str) and raw_reason.strip():
+                        refusal_code = raw_reason.strip()
+                # Only surface provider-reported recovery times in notices; never expose
+                # internal cooldown deadlines (`expires_at`) as a provider ETA.
+                # Records written before `provider_reset_at` existed carry only `refusal.until`, which a
+                # merge with a longer internal cooldown may have overwritten, so they show no ETA at all.
+                reset_at: datetime | None = None
+                if "provider_reset_at" in data:
+                    reset_at = _parse_iso_or_epoch(data.get("provider_reset_at"))
+
+                # Primary switch-trigger checks strictly require a structured terminal quota/auth refusal
+                # reason (same judgment as is_quota_or_auth_switch_trigger): plain 429 / rate_limited /
+                # unstructured records do not trigger switching. Candidate checks (include_any_cooldown=True)
+                # treat any active cooldown record as unavailable so cooled-down candidates are skipped.
+                if refusal_code not in QUOTA_OR_AUTH_REASONS:
+                    if include_any_cooldown:
+                        return SubscriptionAvailability(
+                            available=False,
+                            kind="rate_limit_cooldown",
+                            refusal_code=refusal_code or "rate_limited",
+                            provider=provider,
+                            reset_at=reset_at,
+                            cooldown_key=cooldown_key,
+                            model_name=mk,
+                        )
+                else:
+                    return SubscriptionAvailability(
+                        available=False,
+                        kind="quota_cooldown",
+                        refusal_code=refusal_code,
+                        provider=provider,
+                        reset_at=reset_at,
+                        cooldown_key=cooldown_key,
+                        message=format_unattended_quota_notice(
+                            "subscription_quota_exhausted",
+                            model_name=mk,
+                            reset_at=reset_at,
+                            now=now_dt,
+                        ),
+                        model_name=mk,
+                    )
+
+    # 4. Short-term capacity cooldown (dalton:capacity_unavailable:*): unattended & Antigravity only.
+    if include_capacity_cooldown:
+        from src.dalton.llm.antigravity_series import ANTIGRAVITY_PROVIDER
+
+        if provider == ANTIGRAVITY_PROVIDER:
+            cap_user_id = str(user_id or "").strip()
+            cap_cred_id = resolved_credential_id
+            if client is not None and (not cap_user_id or not cap_cred_id):
+                try:
+                    from src.dalton.llm.oauth_refresh import oauth_rebuild_spec
+
+                    spec = oauth_rebuild_spec(client)
+                    if spec is not None:
+                        if not cap_user_id and spec.user_id:
+                            cap_user_id = str(spec.user_id).strip()
+                        if not cap_cred_id:
+                            cap_cred_id = (spec.credential_id or "").strip()
+                            if not cap_cred_id:
+                                acct = (spec.account_id or "").strip()
+                                if acct and not acct.startswith("muse-api-key"):
+                                    cap_cred_id = acct
+                except Exception:
+                    pass
+            if cap_user_id:
+                try:
+                    from src.dalton.llm.credential_health import read_capacity_unavailable_cooldown
+                    from src.utils.cache.redis_cache import get_cache_client
+
+                    cap_key, cap_data = await read_capacity_unavailable_cooldown(
+                        user_id=cap_user_id,
+                        provider=provider,
+                        model_name=mk,
+                        credential_id=cap_cred_id,
+                        now_ts=now_ts,
+                        cache=get_cache_client(),
+                    )
+                    if cap_data is not None:
+                        cap_reason = str(cap_data.get("reason") or "capacity_exhausted_503").strip()
+                        return SubscriptionAvailability(
+                            available=False,
+                            kind="capacity_unavailable",
+                            refusal_code=cap_reason or "capacity_exhausted_503",
+                            provider=provider,
+                            reset_at=None,
+                            cooldown_key=cap_key,
+                            message=format_unattended_quota_notice(
+                                "subscription_capacity_unavailable", model_name=mk
+                            ),
+                            model_name=mk,
+                        )
+                except Exception:
+                    logger.debug(
+                        "[UNATTENDED_FALLBACK] Capacity cooldown probe unavailable for model=%s; failing open",
+                        mk,
+                    )
 
     return SubscriptionAvailability(
-        available=False,
-        kind="quota_cooldown",
-        refusal_code=refusal_code,
+        available=True,
         provider=provider,
-        reset_at=reset_at,
         cooldown_key=cooldown_key,
-        message=format_unattended_quota_notice(
-            "subscription_quota_exhausted",
-            model_name=mk,
-            reset_at=reset_at,
-            now=now_dt,
-        ),
         model_name=mk,
     )
 
@@ -913,6 +959,7 @@ async def acquire_fallback_candidate_live(
     require_policy_fn: Any = None,
     availability_fn: Any = None,
     resolve_route_fn: Any = None,
+    include_capacity_cooldown: bool = False,
 ) -> FallbackAdmissionResult:
     """Re-verify a ``$0`` admin-whitelisted subscription candidate before pre-dispatch selection.
 
@@ -1047,16 +1094,32 @@ async def acquire_fallback_candidate_live(
             route=live_route,
         )
 
-    # Gate 4: Live OAuth subscription availability probe (skip candidates in any active cooldown)
+    # Gate 4: Live OAuth subscription availability probe (skip candidates in any active hard
+    # cooldown; capacity_unavailable stays admitted with capacity_cooled=True so callers
+    # deprioritize it behind healthy candidates without dropping it into cash fallback).
     _avail_fn = availability_fn or inspect_subscription_availability
+    avail_kwargs: dict[str, Any] = {
+        "prefs": prefs or None,
+        "ignore_custom_models": True,
+        "include_any_cooldown": True,
+    }
+    if include_capacity_cooldown:
+        avail_kwargs["include_capacity_cooldown"] = True
     avail = await _avail_fn(
         subj,
         mk,
-        prefs=prefs or None,
-        ignore_custom_models=True,
-        include_any_cooldown=True,
+        **avail_kwargs,
     )
     if not avail.available:
+        if avail.kind == "capacity_unavailable":
+            return FallbackAdmissionResult(
+                admitted=True,
+                model_name=mk,
+                reason=avail.refusal_code or avail.kind,
+                billing=billing,
+                route=live_route,
+                capacity_cooled=True,
+            )
         return FallbackAdmissionResult(
             admitted=False,
             model_name=mk,
@@ -1070,6 +1133,7 @@ async def acquire_fallback_candidate_live(
         model_name=mk,
         billing=billing,
         route=live_route,
+        capacity_cooled=False,
     )
 
 
@@ -1097,12 +1161,21 @@ def _extract_record_reset_at(record: Mapping[str, Any]) -> datetime | None:
 
 def _normalize_notice_kind(
     value: Any,
-) -> Literal["oauth_auth_unavailable", "subscription_quota_exhausted"] | None:
+) -> (
+    Literal[
+        "oauth_auth_unavailable",
+        "subscription_capacity_unavailable",
+        "subscription_quota_exhausted",
+    ]
+    | None
+):
     if not isinstance(value, str):
         return None
     norm = value.strip()
     if norm in ("oauth_auth_unavailable", "auth_unavailable"):
         return "oauth_auth_unavailable"
+    if norm in ("subscription_capacity_unavailable", "capacity_unavailable"):
+        return "subscription_capacity_unavailable"
     if norm in ("subscription_quota_exhausted", "quota_cooldown"):
         return "subscription_quota_exhausted"
     return None
@@ -1110,7 +1183,11 @@ def _normalize_notice_kind(
 
 def _resolve_record_notice_kind(
     record: Mapping[str, Any] | None,
-) -> Literal["oauth_auth_unavailable", "subscription_quota_exhausted"]:
+) -> Literal[
+    "oauth_auth_unavailable",
+    "subscription_capacity_unavailable",
+    "subscription_quota_exhausted",
+]:
     """Resolve notice category from a fallback record.
 
     Prefers the persisted ``notice_kind`` determined at probe/switch time so
@@ -1154,6 +1231,10 @@ def format_unattended_quota_notice(
         if fallback_model:
             return f"{label} 的登录授权已失效，本次已改用 {fallback_model}；请到设置里重新连接授权。"
         return f"{label} 的登录授权已失效，需要到设置里重新连接授权后才能继续运行。"
+    if kind in ("subscription_capacity_unavailable", "capacity_unavailable"):
+        if fallback_model:
+            return f"{label} 订阅模型暂时没有容量，本次已改用 {fallback_model}。"
+        return f"{label} 订阅模型暂时没有容量，请稍后重试或切换可用模型。"
     now_utc = _ensure_utc(now) if now is not None else _utc_now()
     reset_utc = _ensure_utc(reset_at) if reset_at is not None else None
     # A provider reset time that has already passed is not an "expected recovery" time.
@@ -1217,6 +1298,8 @@ def format_channel_quota_fallback_notice(
     fb_label = _resolve_model_display_name(fallback_model)
     if kind == "oauth_auth_unavailable":
         return f"（注：{orig_label} 订阅授权暂不可用，本条由 {fb_label} 代答）"
+    if kind in ("subscription_capacity_unavailable", "capacity_unavailable"):
+        return f"（注：{orig_label} 订阅模型暂时没有容量，本条由 {fb_label} 代答）"
     now_utc = _ensure_utc(now) if now is not None else _utc_now()
     reset_utc = _ensure_utc(reset_at) if reset_at is not None else None
     # A provider reset time that has already passed is not an "expected recovery" time.
@@ -1436,6 +1519,12 @@ class ChannelTurnQuotaFallbackController:
             "oauth_auth_unavailable",
         ):
             return "oauth_auth_unavailable"
+        if reason in (
+            "capacity_exhausted_503",
+            "capacity_unavailable",
+            "subscription_capacity_unavailable",
+        ):
+            return "subscription_capacity_unavailable"
         return "subscription_quota_exhausted"
 
     def current_notice(
