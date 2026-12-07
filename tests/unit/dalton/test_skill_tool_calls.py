@@ -258,6 +258,25 @@ def build_tool_signature_registry(*, is_automation_turn: bool = False) -> dict[s
         ("dalton_community", object.__new__(community_connector_mod.CommunityConnector).list_tools()),
         ("dalton_discord_history", [rb._DISCORD_ONLY_STATIC_TOOL]),
     ]
+    wxmp_connector_path = (
+        REPO_ROOT
+        / "scripts"
+        / "dalton"
+        / "research_runtime"
+        / "extra_plugins"
+        / "dalton-wechat-mp"
+        / "connector.py"
+    )
+    if wxmp_connector_path.is_file():
+        wxmp_spec = importlib.util.spec_from_file_location(
+            "_skill_tool_calls_wechat_mp_connector", wxmp_connector_path
+        )
+        if wxmp_spec is not None and wxmp_spec.loader is not None:
+            wxmp_mod = importlib.util.module_from_spec(wxmp_spec)
+            wxmp_spec.loader.exec_module(wxmp_mod)
+            split_connectors.append(
+                ("dalton_wechat_mp", object.__new__(wxmp_mod.WechatMpConnector).list_tools())
+            )
     for server_name, tool_specs in split_connectors:
         for spec in tool_specs:
             t_name = str(spec.get("name") or "").strip()

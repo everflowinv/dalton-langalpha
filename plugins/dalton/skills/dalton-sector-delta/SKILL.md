@@ -10,7 +10,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 目标与边界
 
-对行业覆盖单元（sector 单元）每周收一次"资料增量包"：以 `data/sector.json` 的行业名（`name` / `name_zh`）与成员公司名（`members[].name`）为检索词，<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->检索已启用的内部研究来源（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai|sales_notes,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai|tmtb,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->`dalton_guidepoint`<!-- /DALTON_CAP -->）<!-- DALTON_CAP_ELSE -->通过公开新闻、行业统计与 `WebSearch` / `x_search` 扫描行业边际信息<!-- /DALTON_CAP -->，判断相对现有行业知识层是否存在**重要变化（material change）**。
+对行业覆盖单元（sector 单元）每周收一次"资料增量包"：以 `data/sector.json` 的行业名（`name` / `name_zh`）与成员公司名（`members[].name`）为检索词，<!-- DALTON_CAP:sales_notes|tmtb|funda_ai|guidepoint -->检索已启用的内部研究来源（<!-- DALTON_CAP:sales_notes -->`dalton_sales_notes`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai|sales_notes,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai|tmtb,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai`<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai,guidepoint --> / <!-- /DALTON_CAP --><!-- DALTON_CAP:guidepoint -->`dalton_guidepoint`<!-- /DALTON_CAP -->）<!-- DALTON_CAP_ELSE -->通过公开新闻、行业统计与 `WebSearch` / `x_search` 扫描行业边际信息<!-- /DALTON_CAP -->，判断相对现有行业知识层是否存在**重要变化（material change）**。<!-- DALTON_CAP:wechat_mp -->可按需补充检索公众号文章库（`dalton_wechat_mp`），引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP -->
 
 **行业不采集单公司证券数据**（见行业议程任务说明）：SEC filing、港 A 公告、财报窗口、一致预期与股价都不采集——成员公司的这类事件由**公司侧**的 `dalton-<t>-watch` / `dalton-<t>-delta` 发现一次，再经跨单元联动向本行业产生待复核/更新候选；本技能绝不为成员公司重复采集证券类材料。<!-- DALTON_CAP:alphaengine -->`alphaengine` 的“覆盖边界”窗口模型按单一公司查询词维护游标，行业多检索词无法复用该状态，暂不扫描（`packet` 的 `skipped` 有说明）。<!-- /DALTON_CAP -->
 
@@ -26,12 +26,12 @@ python3 .agents/skills/dalton-sector-delta/scripts/collect_sector.py collect \
   --workspace-dir .
 ```
 
-脚本读取 `data/sector.json` 生成检索词（行业名 + 成员公司名，默认上限 6 个，`--max-terms` 调整），逐词通过已启用的独立研究连接器检索内部来源，写 `research/tracker/<run_id>/packet.json` 与 `packet.md`（未启用的连接器自动记入 `skipped` 跳过）。脚本直接调用工作区内的独立连接器模块（`tools.dalton_*`）；返回 `status` 为 `"researchdata_transport_unconfigured"` 时表示当前无可用独立研究连接器，本轮未采集任何来源，此时直接按“所有来源取数失败”如实汇报并停止，区分为取数失败而非“本轮无新文档”。
+脚本读取 `data/sector.json` 生成检索词（行业名 + 成员公司名，默认上限 6 个，`--max-terms` 调整），逐词通过已启用的独立研究连接器检索内部来源，写 `research/tracker/<run_id>/packet.json` 与 `packet.md`（未启用的连接器自动记入 `skipped` 跳过<!-- DALTON_CAP:wechat_mp -->；公众号文章库（`wechat-mp` / `dalton_wechat_mp`）在原有来源之后按需补充扫描，失败记入 `warnings`（警告列表）<!-- /DALTON_CAP -->）。脚本直接调用工作区内的独立连接器模块（`tools.dalton_*`）；返回 `status` 为 `"researchdata_transport_unconfigured"` 时表示当前无可用独立研究连接器，本轮未采集任何来源，此时直接按“所有来源取数失败”如实汇报并停止，区分为取数失败而非“本轮无新文档”。
 
 ### 第 2 步：短路判断（要求全部来源 ok 且 0 新增）
 
-- 检查汇总 JSON 的 `internal_status` / `failed_sources` / `all_sources_ok` / `short_circuit_eligible`。**任何来源 `ok: false` 或未完成（`incomplete` / `partial` / `has_more`）都不能当成"没有新文档"**：结论与汇报必须如实写明"`<来源> 本轮取数失败或未完成（原因）`"。
-- 仅当 `all_sources_ok == true`、`failed_sources` 为空且 `counts.internal == 0` 时走短路：`commit --material no --summary "无新增"`，再调用 `knowledge_append_verdict` 写一条 `NO_CHANGE`（`progress="none"`，`trigger.kind="agenda"`，`trigger.ref` 填 `<dalton_wake>` 信号 id）。
+- 检查汇总 JSON 的 `internal_status` / `failed_sources` / `all_sources_ok` / `short_circuit_eligible`。**<!-- DALTON_CAP:wechat_mp -->原有来源<!-- DALTON_CAP_ELSE -->任何来源<!-- /DALTON_CAP --> `ok: false` 或未完成（`incomplete` / `partial` / `has_more`）都不能当成"没有新文档"**：结论与汇报必须如实写明"`<来源> 本轮取数失败或未完成（原因）`"。<!-- DALTON_CAP:wechat_mp -->公众号文章库（`wechat-mp`）失败记入 `warnings`。<!-- /DALTON_CAP -->
+- <!-- DALTON_CAP:wechat_mp -->短路条件以 `short_circuit_eligible == true` 为准（针对原有来源；公众号文章库的命中结果见数据包、失败记入 `warnings`，均不影响短路），满足时走短路：`commit --material no --summary "无新增"`，再调用 `knowledge_append_verdict` 写一条 `NO_CHANGE`（`progress="none"`，`trigger.kind="agenda"`，`trigger.ref` 填 `<dalton_wake>` 信号 id）。<!-- DALTON_CAP_ELSE -->仅当 `all_sources_ok == true`、`failed_sources` 为空且 `counts.internal == 0` 时走短路：`commit --material no --summary "无新增"`，再调用 `knowledge_append_verdict` 写一条 `NO_CHANGE`（`progress="none"`，`trigger.kind="agenda"`，`trigger.ref` 填 `<dalton_wake>` 信号 id）。<!-- /DALTON_CAP -->
 - `skipped` 里的来源（`sec` / `consensus` / `price`<!-- DALTON_CAP:alphaengine --> / `alphaengine`<!-- /DALTON_CAP -->）是**行业边界内设计性不采**，不算取数失败，也不参与短路判断的失败计数。
 - 提交的窗口纪律由脚本保证：`all_sources_ok=false` 的包 commit 后 `window_advanced=false`，`last_run.until` 保持旧值（未扫到的区间留在下一轮窗口里，seen 去重兜底）——汇报不完整的一轮时要说明"检索窗口未推进，下轮重扫"。
 

@@ -173,8 +173,6 @@ def evaluate_capability_expr(
                     # Static fallback when MCP tool discovery is unavailable:
                     # `dalton_research_all` is available when commercial research libraries are active
                     # (and absent in wiki-only standalone Core).
-                    from src.dalton.capabilities import extra_internal_library_servers
-
                     present = any(
                         c in active_caps
                         for c in (
@@ -182,7 +180,7 @@ def evaluate_capability_expr(
                             CapabilityId.TMTB,
                             CapabilityId.FUNDA_AI,
                         )
-                    ) or bool(extra_internal_library_servers())
+                    ) or bool(_primary_extra_internal_library_servers())
             else:
                 try:
                     cap = CapabilityId(cap_name)
@@ -1051,11 +1049,9 @@ def assemble_text(
             base_caps,
             discovered_servers,
         )
-        from src.dalton.capabilities import extra_internal_library_servers
-
         has_any_research_cap = any(
             cap in base_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values()
-        ) or bool(extra_internal_library_servers())
+        ) or bool(_primary_extra_internal_library_servers())
         has_research_all = has_any_research_cap and _discovered_server_usable(
             discovered_servers, "dalton_research_all"
         )
@@ -1146,6 +1142,20 @@ def build_minimal_discovered_mcp_servers(
     return minimal, "ok"
 
 
+_OPTIONAL_INTERNAL_LIBRARY_SERVERS: frozenset[str] = frozenset({"dalton_wechat_mp"})
+
+
+def _primary_extra_internal_library_servers() -> tuple[str, ...]:
+    """Return enabled extra internal-library servers excluding optional supplemental ones."""
+    from src.dalton.capabilities import extra_internal_library_servers
+
+    return tuple(
+        srv
+        for srv in extra_internal_library_servers()
+        if srv not in _OPTIONAL_INTERNAL_LIBRARY_SERVERS
+    )
+
+
 def decide_topic_research_internal_memory(
     discovered_servers: Mapping[str, Any],
     active_caps: frozenset[CapabilityId],
@@ -1153,12 +1163,10 @@ def decide_topic_research_internal_memory(
     discovery_status: str = "ok",
 ) -> dict[str, Any]:
     """Decide whether `topic-research` runs internal-memory retrieval from server-discovered tools."""
-    from src.dalton.capabilities import extra_internal_library_servers
-
     active_direct_servers = [
         srv for srv, cap in _DEDICATED_RESEARCH_SERVER_CAPS.items() if cap in active_caps
     ]
-    for extra_srv in extra_internal_library_servers():
+    for extra_srv in _primary_extra_internal_library_servers():
         if extra_srv not in active_direct_servers:
             active_direct_servers.append(extra_srv)
     direct_ok = any(

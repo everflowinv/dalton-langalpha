@@ -48,7 +48,9 @@ AE_MAX_BACKLOG_DAYS = 5
 X_SEARCH_COUNT = 40
 X_TIMELINE_COUNT = 20
 FIRST_LOOKBACK_DAYS = 3
-KEYWORD_ROUTES = ("tmtb", "sales-notes", "funda-ai")
+KEYWORD_ROUTES = ("tmtb", "sales-notes", "funda-ai", "wechat-mp")
+OPTIONAL_INTERNAL_ROUTES: tuple[str, ...] = ("wechat-mp",)
+OPTIONAL_INTERNAL_ROUTE_SET: frozenset[str] = frozenset(OPTIONAL_INTERNAL_ROUTES)
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _RUN_STAMP_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$")
@@ -1494,12 +1496,20 @@ def _internal_since(last_run: dict[str, Any], global_since: str) -> str:
 
 
 def _internal_needs_retry(internal: dict[str, Any]) -> bool:
-    if internal.get("pending"):
-        return True
+    pending = internal.get("pending") or {}
+    if isinstance(pending, dict):
+        for info in pending.values():
+            route = str((info or {}).get("route") or "") if isinstance(info, dict) else ""
+            if route not in OPTIONAL_INTERNAL_ROUTE_SET:
+                return True
     status = internal.get("status") or {}
     if not isinstance(status, dict):
-        return bool(internal.get("pending"))
-    for row in status.values():
+        return False
+    for route, row in status.items():
+        if str(route) in OPTIONAL_INTERNAL_ROUTE_SET:
+            continue
+        if isinstance(row, dict) and row.get("optional") is True:
+            continue
         if isinstance(row, dict) and (row.get("ok") is False or row.get("incomplete")):
             return True
     return False
@@ -1686,6 +1696,7 @@ INTERNAL_ROUTE_SERVERS: dict[str, str] = {
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
+    "wechat-mp": "dalton_wechat_mp",
 }
 
 
@@ -1820,8 +1831,26 @@ def _source_enabled(cfg: dict[str, Any], name: str) -> bool:
 def _effective_internal_routes(cfg: dict[str, Any]) -> list[str]:
     sources = cfg.get("sources")
     if isinstance(sources, dict) and isinstance(sources.get("internal_routes"), list):
-        return [str(r) for r in sources["internal_routes"]]
+        return [str(r) for r in sources["internal_routes"] if str(r) not in OPTIONAL_INTERNAL_ROUTE_SET]
     return []
+
+
+def _effective_optional_internal_routes(cfg: dict[str, Any]) -> list[str]:
+    core_routes = _effective_internal_routes(cfg)
+    if not core_routes:
+        return []
+    raw_disabled = cfg.get("_dalton_cap_disabled_internal_routes")
+    disabled_set = {str(r) for r in raw_disabled} if isinstance(raw_disabled, list) else set()
+    explicit_opt: list[str] = []
+    sources = cfg.get("sources")
+    if isinstance(sources, dict) and isinstance(sources.get("internal_routes"), list):
+        explicit_opt = [
+            str(r)
+            for r in sources["internal_routes"]
+            if str(r) in OPTIONAL_INTERNAL_ROUTE_SET and str(r) not in disabled_set
+        ]
+    resolved = [r for r in _g._resolve_optional_internal_routes() if r not in disabled_set]
+    return list(dict.fromkeys([*explicit_opt, *resolved]))
 
 
 def _has_capability_skipped_internal_routes(cfg: dict[str, Any] | None = None) -> bool:
@@ -1908,8 +1937,8 @@ def collect_internal(
     workspace: Path,
     run_dir: Path,
 ) -> dict[str, Any]:
-    effective_routes = _effective_internal_routes(cfg)
-    if not effective_routes:
+    core_routes = _effective_internal_routes(cfg)
+    if not core_routes:
         return {"status": {}, "new": {}, "irrelevant": {}, "pending": {}, "withheld": {}}
     pat = _aliases_pattern(cfg)
     excluded = {str(item) for item in cfg.get("excluded_documents") or []}
@@ -1917,12 +1946,13 @@ def collect_internal(
     limit = int(cfg.get("internal_limit") or 60)
     cap = int(cfg.get("internal_read_cap_per_route") or 12)
     min_hits = int(cfg.get("wiki_min_alias_hits") or 2)
+
     found: dict[str, dict[str, Any]] = {}
     status: dict[str, Any] = {}
     stop_reads = False
 
-    for route in effective_routes:
-        route = str(route)
+    # 原有核心来源：完整按原顺序检索与读取，不受可选来源影响。
+    for route in core_routes:
         if route == "company-wiki":
             fetched = _fetch_pages("dalton_company_wiki.list", lambda cursor: _wiki_args(since, cursor), MAX_INTERNAL_PAGES)
             operation = "list"
@@ -2047,6 +2077,7 @@ def collect_internal(
         atomic_write_text(workspace, target, header + excerpt_text)
         info["excerpt_file"] = relative.as_posix()
         new[doc_id] = info
+
     return {
         "status": status,
         "new": new,
@@ -2054,6 +2085,153 @@ def collect_internal(
         "pending": pending,
         "withheld": withheld,
     }
+
+
+def collect_optional_wechat_mp(
+    cfg: dict[str, Any],
+    since: str,
+    until: str,
+    seen: set[str],
+    workspace: Path,
+    run_dir: Path,
+    *,
+    internal: dict[str, Any],
+    ae_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """在原有内部库、AlphaEngine、SEC、X 全部完成后按需检索与读取可选来源（wechat-mp）。
+
+    先与本轮 AlphaEngine 新文档及历史 alphaengine: 记录去重，再读取正文（重复项不消耗公众号读取额度）。
+    """
+    optional_routes = _effective_optional_internal_routes(cfg)
+    if not optional_routes:
+        return internal
+    pat = _aliases_pattern(cfg)
+    excluded = {str(item) for item in cfg.get("excluded_documents") or []}
+    query = _research_query(cfg)
+    limit = int(cfg.get("internal_limit") or 60)
+    cap = int(cfg.get("internal_read_cap_per_route") or 12)
+
+    status = internal.setdefault("status", {})
+    new = internal.setdefault("new", {})
+    irrelevant = internal.setdefault("irrelevant", {})
+
+    seen_ae_ids = _g._collect_seen_ae_doc_ids(seen)
+    ae_new_map = (ae_data or {}).get("new") if isinstance(ae_data, dict) else {}
+    ae_new_ids = {
+        ae_id
+        for did, info in (ae_new_map or {}).items()
+        if (ae_id := _g._extract_ae_doc_id_from_doc(str(did), info if isinstance(info, dict) else None))
+    }
+    opt_found_ae_ids: set[str] = set()
+    opt_found: dict[str, dict[str, Any]] = {}
+
+    for route in optional_routes:
+        if route not in KEYWORD_ROUTES:
+            continue
+        server_name = INTERNAL_ROUTE_SERVERS[route]
+        fetched = _fetch_pages(
+            f"{server_name}.search",
+            lambda cursor, route=route: _keyword_args(route, query, since, until, limit, cursor),
+            MAX_INTERNAL_PAGES,
+        )
+        returned = len(fetched["items"])
+        st_row: dict[str, Any] = {
+            "operation": "keyword-search",
+            "optional": True,
+            "ok": bool(fetched["request_ok"]),
+            "status": fetched["status"],
+            "returned": returned,
+            "pages": fetched["pages"],
+            "incomplete": fetched["incomplete"],
+            "error": fetched["error"],
+            "warnings": list(fetched.get("warnings") or []),
+            "limit": limit,
+            "read_cap": cap,
+            "request": fetched["request"],
+            "pending_reads": [],
+        }
+        if not fetched["request_ok"] or fetched["incomplete"]:
+            st_row["warning"] = f"可选来源 {route} 取数失败或未完成：{fetched['error'] or fetched['status']}"
+        status[route] = st_row
+        if not fetched["request_ok"]:
+            continue
+        for row in fetched["items"]:
+            doc_id = str(row.get("document_id") or "")
+            if not doc_id or doc_id.startswith("image:") or doc_id in seen or doc_id in new or doc_id in opt_found:
+                continue
+            ae_raw = _g._extract_ae_doc_id_from_doc(doc_id, row)
+            if ae_raw and (ae_raw in seen_ae_ids or ae_raw in ae_new_ids or ae_raw in opt_found_ae_ids):
+                continue
+            location = row.get("location")
+            if doc_id in excluded or (location is not None and str(location) in excluded):
+                continue
+            entry_info: dict[str, Any] = {
+                "route": route,
+                "title": row.get("title"),
+                "date": row.get("date"),
+                "indexed_at": row.get("indexed_at"),
+                "from": row.get("original_source"),
+                "location": location,
+                "score": row.get("keyword_hits") or 0,
+                "owned": False,
+                "queries": ["alias-keyword"],
+            }
+            if ae_raw:
+                entry_info["canonical_id"] = f"alphaengine:{ae_raw}"
+                opt_found_ae_ids.add(ae_raw)
+            opt_found[doc_id] = entry_info
+
+    opt_counts: dict[str, int] = {}
+    opt_stop_reads = False
+    opt_ordered = sorted(
+        opt_found.items(),
+        key=lambda kv: (1 if kv[1].get("owned") else 0, kv[1].get("score") or 0, kv[1].get("date") or ""),
+        reverse=True,
+    )
+    for doc_id, info in opt_ordered:
+        route = str(info["route"])
+        opt_counts[route] = opt_counts.get(route, 0) + 1
+        if opt_counts[route] > cap:
+            status[route]["incomplete"] = True
+            status[route]["status"] = "incomplete"
+            if not status[route].get("error"):
+                status[route]["error"] = "超过单来源全文读取上限，本轮未读完条目记警告跳过"
+            if not status[route].get("warning"):
+                status[route]["warning"] = f"可选来源 {route} 超过全文读取上限"
+            continue
+        if opt_stop_reads:
+            status[route]["incomplete"] = True
+            status[route]["status"] = "incomplete"
+            continue
+        read = read_document(doc_id)
+        info["chars"] = len(read["text"])
+        info["read_pages"] = read["pages"]
+        if not read["ok"]:
+            status[route]["incomplete"] = True
+            status[route]["status"] = "incomplete"
+            status[route]["error"] = status[route].get("error") or read["error"]
+            status[route]["warning"] = f"可选来源 {route} 读取失败：{status[route]['error']}"
+            if read["quota"]:
+                opt_stop_reads = True
+            continue
+        text = read["text"]
+        hits = len(pat.findall(text))
+        info["alias_hits"] = hits
+        excerpt_text = excerpt(text, pat) if text else ""
+        info["excerpt"] = excerpt_text
+        info["excerpt_chars"] = len(excerpt_text)
+        info["analyzed"] = True
+        if not pat.search(text):
+            irrelevant[doc_id] = info
+            continue
+        relative = Path("research") / "tracker" / run_dir.name / "excerpts" / f"{_safe_doc_name(doc_id)}.txt"
+        target = ensure_relative(workspace, relative)
+        header = f"{doc_id} | {info.get('date')} | {info.get('title')} | {info.get('from')}\n\n"
+        atomic_write_text(workspace, target, header + excerpt_text)
+        info["excerpt_file"] = relative.as_posix()
+        new[doc_id] = info
+
+    return internal
 
 
 def _has_ae_state(last_run: dict[str, Any]) -> bool:
@@ -3316,6 +3494,8 @@ def failed_sources(
     for route, row in (internal.get("status") or {}).items():
         if not isinstance(row, dict):
             continue
+        if str(route) in OPTIONAL_INTERNAL_ROUTE_SET or row.get("optional") is True:
+            continue
         if not row.get("ok", False) or row.get("incomplete"):
             failures.append({"source": str(route), "error": str(row.get("error") or row.get("status") or "incomplete")})
     for row in ae.get("status") or []:
@@ -3394,6 +3574,21 @@ def _previous_snapshot(
     return loaded if isinstance(loaded, dict) else None
 
 
+def optional_source_warnings(internal: dict[str, Any]) -> list[dict[str, str]]:
+    warnings: list[dict[str, str]] = []
+    for route, row in (internal.get("status") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        if str(route) not in OPTIONAL_INTERNAL_ROUTE_SET and row.get("optional") is not True:
+            continue
+        if not row.get("ok", False) or row.get("incomplete"):
+            warnings.append({
+                "source": str(route),
+                "warning": str(row.get("error") or row.get("status") or "incomplete"),
+            })
+    return warnings
+
+
 def render_packet_md(pk: dict[str, Any]) -> str:
     has_data_status = isinstance(pk.get("data_status"), dict)
     lines = [
@@ -3411,6 +3606,11 @@ def render_packet_md(pk: dict[str, Any]) -> str:
         lines.append("- 取数失败或未完成：")
         for item in failures:
             lines.append(f"  - {item.get('source')}：{item.get('error')}")
+    opt_warnings = pk.get("warnings") or []
+    if opt_warnings:
+        lines.append("- 可选来源警告（仅作提示）：")
+        for item in opt_warnings:
+            lines.append(f"  - {item.get('source')}：{item.get('warning')}")
     lines.extend(["", "## 自动触发项"])
     lines.extend([f"- {flag}" for flag in pk.get("auto_flags") or []] or ["- 无"])
     cons = pk.get("consensus") or {}
@@ -3610,6 +3810,7 @@ def _summary(
         "until": packet.get("until"),
         "short_circuit_eligible": False,
         "failed_sources": packet.get("failed_sources") or [],
+        **({"warnings": packet.get("warnings")} if packet.get("warnings") else {}),
         "packet_json": (Path("research") / "tracker" / run_id / "packet.json").as_posix(),
         "packet_md": (Path("research") / "tracker" / run_id / "packet.md").as_posix(),
         "snapshot_file": packet.get("snapshot_file"),
@@ -3761,6 +3962,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 "metrics_note": "",
                 "note": "",
             }
+        # 可选来源（wechat-mp）在全部原有来源（核心内部库、AlphaEngine、SEC、X）完成后再检索与读回，
+        # 先做同轮 AlphaEngine 去重，重复条目不消耗公众号读取额度。
+        if internal_ran:
+            collect_optional_wechat_mp(
+                cfg,
+                internal_since,
+                until,
+                seen,
+                workspace,
+                run_dir,
+                internal=internal,
+                ae_data=ae,
+            )
         thr = map_thresholds(cfg.get("thresholds"))
         raw_extra = cfg.get("extra_consensus_flags")
         extra_flags = raw_extra if isinstance(raw_extra, list) else []
@@ -3778,6 +3992,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             require_valid_periods=not legacy_verbatim,
         )
         failures = failed_sources(internal, ae, sec, xdata, consensus, legacy_verbatim=legacy_verbatim)
+        opt_warnings = optional_source_warnings(internal)
         news_enabled = _source_enabled(cfg, "news")
         prev_internal_retry = _coerce_retry_since(last_run.get("internal_retry_since"))
         if not internal_ran:
@@ -3815,6 +4030,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 "requires_original_fetch": news_enabled,
             },
             "failed_sources": failures,
+            **({"warnings": opt_warnings} if opt_warnings else {}),
             "short_circuit_eligible": False,
             "collected_at": collected_at,
             "internal_since": internal_since,

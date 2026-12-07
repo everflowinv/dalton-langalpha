@@ -42,7 +42,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 按 [`references/retrieval.md`](references/retrieval.md) <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai -->必须分别检索已启用的内部研究库入口（<!-- DALTON_CAP:alphaengine -->**AlphaEngine**<!-- /DALTON_CAP --><!-- DALTON_CAP:alphaengine,sales_notes|alphaengine,tmtb|alphaengine,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**sales-notes**<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb|sales_notes,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**TMTB**<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,funda_ai -->、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**FUNDA AI**<!-- /DALTON_CAP -->；每个入口按公司名和 ticker 分别查）<!-- DALTON_CAP_ELSE -->通过 `WebSearch`、工作区历史笔记及公开市场/研究渠道，按公司名和 ticker 分别检索财报前瞻、一致预期修正与高频跟踪数据<!-- /DALTON_CAP -->：
 
-- **检索关键词**：`bogey`、`whisper`、`hurdle`、`investor expectations`、`into the print`、`买方预期`、`业绩门槛`、`渠道跟踪`，以及与该公司业务直接相关的高频指标（`sell-through`、`bookings`、`shipments`、`traffic`、`价格`、`排产`）。
+<!-- DALTON_CAP:wechat_mp -->- **公众号文章库（`dalton_wechat_mp`，按需补充）**：可按公司名与股票代码补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。
+<!-- /DALTON_CAP -->- **检索关键词**：`bogey`、`whisper`、`hurdle`、`investor expectations`、`into the print`、`买方预期`、`业绩门槛`、`渠道跟踪`，以及与该公司业务直接相关的高频指标（`sell-through`、`bookings`、`shipments`、`traffic`、`价格`、`排产`）。
 - **真实门槛五分（严禁混同；完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §5）**：区分公司指引、卖方一致预期（`street_estimate`）、具名机构预测、明确的买方门槛（Buyside Bogey / Whisper）与本稿判断五类身份；**只有来源明确引用投资者调研或买方预期时才可标为 buyside bogey**；sales 本人的预测不是买方共识；sales 转述必须写“某机构 sales 转述买方预期”；“大家都想看 beat”只作定性描述，不补造数字；若四处均未查到有来源的买方数字门槛，必须明确写“**本轮未找到有来源的买方数字门槛**”。
 - **数字与高频数据记录规范**：
   - 每个数字必须记录：`指标、期间、币种/单位、GAAP/non-GAAP 或业务口径、原始日期、说话人、原文短摘`。
@@ -51,7 +52,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### Step 3：优先级 2 —— 业绩看法与关注点
 
-复用已读材料并补查**单公司前瞻、行业/板块前瞻（不要求标题含公司名，进正文/表格/附图查公司与别名）<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->、sales 邮件、TMTB、FUNDA AI<!-- DALTON_CAP_ELSE -->及公开机构评论<!-- /DALTON_CAP -->**：
+复用已读材料并补查**单公司前瞻、行业/板块前瞻（不要求标题含公司名，进正文/表格/附图查公司与别名）<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->、sales 邮件、TMTB、FUNDA AI<!-- DALTON_CAP_ELSE -->及公开机构评论<!-- /DALTON_CAP -->**：<!-- DALTON_CAP:wechat_mp -->可按需补充检索公众号文章库（`dalton_wechat_mp`），引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP -->
 
 - **拆分短期与中期门槛**：严格区分“本季业绩 beat 不 beat”与“下季/全年指引及长期叙事的门槛”。
 - **区分市场焦点与本稿重点**：分别写清“市场最关注什么”和“本稿认为最决定预期差的变量是什么”，不把本稿判断伪装成市场共识。

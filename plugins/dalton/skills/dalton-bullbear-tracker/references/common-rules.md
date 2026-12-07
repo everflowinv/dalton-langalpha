@@ -6,6 +6,7 @@
 
 <!-- DALTON_CAP:batch4_connectors -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）、AlphaEngine（`dalton_alphaengine`）和 SEC 公告（`dalton_sec`）调用对应的独立连接器。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
 <!-- DALTON_CAP_ELSE -->网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
+<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->公众号文章库（`dalton_wechat_mp`）作为可选来源，在全部原有来源之后按需补充采集，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。
 <!-- /DALTON_CAP -->
 ## 工作底稿要保住的内容
 
@@ -29,7 +30,7 @@
 ## 每轮必读的材料
 
 1. 完整读 `research/tracker/thesis.md`。
-2. 完整读本轮 `packet.md`，再逐个读其中列出的摘录文件（excerpts）。内部研究材料没有新增时，仍然完成本节的新闻、X 和待核实线索检查。
+2. 完整读本轮 `packet.md`，再逐个读其中列出的摘录文件（excerpts）。内部研究材料没有新增时，仍然完成本节的新闻、X 和待核实线索检查。<!-- DALTON_CAP:wechat_mp -->采集脚本已在原有来源之后按需补充采集公众号文章库（`dalton_wechat_mp`），失败记入 `warnings`（警告列表）。<!-- /DALTON_CAP -->
 3. AlphaEngine 新文档先看摘要。只挑带新数字的读全文。新数字的范围、全文篇数上限和停止错误码按本公司规则。全文调用保留完整 `doc_id`，包括 `_inst_` 等后缀，不转成整数，不截断。全文额度和同周期其他跟踪共用。遇到本公司规则列出的停止条件时停止读全文，只用摘要，并在本轮更新里注明。
 4. SEC 新公告按本公司规则核对 8-K 条目号（item）、99.1 新闻稿附件、10-Q 关键词和融资文件。8-K 先看条目号（item）。财报 8-K 列出最新一份的附件，再读 99.1 新闻稿。融资文件同样读附件。
 5. 新闻摘要和 X 上的消息类帖子（券商动作、公司数字）只当线索。券商评级或目标价变化，要在 AlphaEngine、卖方邮件（sales notes）或可打开的新闻原文里找到第二个来源，才写成事实。只有单一来源时写明「据 X 帖」或「据 MarketBeat」这类归属。核原文用 WebFetch。页面 403、挑战页或打不开时换一个来源；仍打不开就按单一来源处理。
