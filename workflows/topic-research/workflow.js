@@ -97,7 +97,8 @@ const _runInternalBranch =
 const _internalServersPrompt = _usableDirectInternalServers.length
   ? _usableDirectInternalServers.map((n) => (n === 'dalton_company_wiki' ? `${n}（只读）` : n)).join('、')
   : _INTERNAL_DIRECT_SERVERS.map((n) => (n === 'dalton_company_wiki' ? `${n}（只读）` : n)).join('、')
-/* /DALTON_CAP *//* DALTON_CAP:guidepoint */const _isUsableGuidepointServer = (cfg) => {
+/* DALTON_CAP:wechat_mp */const _wechatMpUsable = _isUsableInternalServer(_discoveredServers, 'dalton_wechat_mp')
+/* /DALTON_CAP *//* /DALTON_CAP *//* DALTON_CAP:guidepoint */const _isUsableGuidepointServer = (cfg) => {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false
   const entry = cfg.dalton_guidepoint
   if (!entry || typeof entry !== 'object') return false
@@ -131,8 +132,8 @@ const _runGuidepointBranch =
         () =>
           agent(
             _fedInternalFallback
-              ? `${base} 阶段 2 内部记忆检索：通过跨库研究连接器 dalton_research_all 检索内部研究库（只读），中英文结合，写 ${R}/internal-memory.md。`
-              : `${base} 阶段 2 内部记忆检索：检索已启用的研究连接器（${_internalServersPrompt}${_fedInternalUsable ? '，或 dalton_research_all 跨库检索' : ''}），中英文结合，写 ${R}/internal-memory.md。`,
+              ? `${base} 阶段 2 内部记忆检索：通过跨库研究连接器 dalton_research_all 检索内部研究库（只读），中英文结合，写 ${R}/internal-memory.md。/* DALTON_CAP:wechat_mp */${_wechatMpUsable ? '可按需补充检索公众号文章库（dalton_wechat_mp），引用与来源口径见 .agents/skills/dalton-conventions/references/evidence-and-sources.md。' : ''}/* /DALTON_CAP */`
+              : `${base} 阶段 2 内部记忆检索：检索已启用的研究连接器（${_internalServersPrompt}${_fedInternalUsable ? '，或 dalton_research_all 跨库检索' : ''}），中英文结合，写 ${R}/internal-memory.md。/* DALTON_CAP:wechat_mp */${_wechatMpUsable ? '可按需补充检索公众号文章库（dalton_wechat_mp），引用与来源口径见 .agents/skills/dalton-conventions/references/evidence-and-sources.md。' : ''}/* /DALTON_CAP */`,
             { agentType: 'dalton-evidence', label: '内部记忆', phase: '分簇取证', schema: OUT }
           ),
       ]

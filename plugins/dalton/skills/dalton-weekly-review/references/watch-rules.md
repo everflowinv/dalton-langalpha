@@ -42,7 +42,8 @@
     2. 窗口相对同组超额超过 **$\pm 10.0$ 个百分点**；
     3. 异常日当天确实发生了**财报发布、业绩指引更新或主流券商评级调整**，需要读取卖方解读。
   - 若遇到 AlphaEngine 配额耗尽或未登录，立即停止并在“口径与缺口”中注明。<!-- DALTON_CAP_ELSE -->- **公开卖方点评深读（按需补充）**：
-  - 对前面几步仍未解释、窗口相对同组超额超过 **$\pm 10.0$ 个百分点**，或发生**财报发布、业绩指引更新、主流券商评级调整**的标的，调用 `WebSearch` 与 `web_fetch` 精读公开机构点评全文。<!-- /DALTON_CAP -->
+  - 对前面几步仍未解释、窗口相对同组超额超过 **$\pm 10.0$ 个百分点**，或发生**财报发布、业绩指引更新、主流券商评级调整**的标的，调用 `WebSearch` 与 `web_fetch` 精读公开机构点评全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
+- **公众号文章库（`dalton_wechat_mp`，按需补充）**：完成上述原有来源检索后，可调用 `dalton_wechat_mp.search` 补充检索异动线索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP -->
 
 ---
 

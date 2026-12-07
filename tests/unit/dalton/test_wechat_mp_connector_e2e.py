@@ -576,11 +576,18 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
             ) in md
             assert "公众号文章库联搜" in md
 
-            # Internal memory decision recognizes dalton_wechat_mp
+            # Only dalton_wechat_mp (optional supplemental source) does NOT trigger topic-research internal-memory branch
             assert decide_topic_research_internal_memory(
                 {"dalton_wechat_mp": {"enabled": True, "tools": ["search", "read", "list"]}},
                 frozenset(),
-            ) == {"run": True, "mode": "direct", "discovery_status": "ok"}
+            ) == {"run": False, "mode": "skip", "discovery_status": "ok"}
+            assert decide_topic_research_internal_memory(
+                {
+                    "dalton_wechat_mp": {"enabled": True, "tools": ["search", "read", "list"]},
+                    "dalton_research_all": {"enabled": True, "tools": ["search"]},
+                },
+                frozenset(),
+            ) == {"run": False, "mode": "skip", "discovery_status": "ok"}
 
             # 10. Health probe over real ASGI HTTP transport calls /mcp/wechat-mp list(limit=1)
             probed: list[tuple[str, str, dict[str, Any]]] = []

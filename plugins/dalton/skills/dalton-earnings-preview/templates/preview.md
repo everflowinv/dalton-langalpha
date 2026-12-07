@@ -116,7 +116,8 @@
 | AlphaEngine | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 篇} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->
 | sales-notes | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 封} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->
 | TMTB | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 篇} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->
-| FUNDA AI | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 篇} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai -->
+| FUNDA AI | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 篇} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
+| 公众号文章库（`dalton_wechat_mp`，按需） | {按需查询词与时间窗口} | {N 篇} | {YYYY-MM-DD} | {按需补充 / 未查 / 状态说明} |<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai -->
 | SEC / 公司 IR 与电话会 | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 份} | {YYYY-MM-DD} | {状态说明} |
 | 一致预期与公开卖方摘要 | {公司名 + Ticker，YYYY-MM-DD 至 YYYY-MM-DD} | {N 篇} | {YYYY-MM-DD} | {状态说明} |<!-- /DALTON_CAP -->
 | 行业前瞻 | {行业词 + earnings preview，窗口} | {N 篇} | {YYYY-MM-DD} | {状态说明} |
@@ -124,5 +125,5 @@
 
 ## 引用
 
-[引用1]: evidence:E-20261023-01 （{来源类型}｜{机构／作者身份}｜《{标题}》｜{YYYY-MM-DD}｜{<!-- DALTON_CAP:alphaengine -->doc_id / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->mail:ID / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->tmtb:ID / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->funda:ID / <!-- /DALTON_CAP -->SEC accession / 公开来源 URL}，{章节／页码／图片 ID}）
+[引用1]: evidence:E-20261023-01 （{来源类型}｜{机构／作者身份}｜《{标题}》｜{YYYY-MM-DD}｜{<!-- DALTON_CAP:alphaengine -->doc_id / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->mail:ID / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->tmtb:ID / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->funda:ID / <!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->wxmp:ID / <!-- /DALTON_CAP -->SEC accession / 公开来源 URL}，{章节／页码／图片 ID}）
 [引用2]: model:model/META-model-v01.xlsx!DCF!C12 （本方模型｜{模型版本与工作表单元格说明}｜{YYYY-MM-DD}｜model/{TICKER}-model-v01.xlsx）

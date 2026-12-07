@@ -44,7 +44,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 检索工作区既有研究文档，并用 `WebSearch` 按以下三组关键词分别检索公开研究、行业评论与市场报道（时间窗默认最近 92 天）：
      1. 公司名 / 股票代码
      2. 核心产品或核心业务名
-     3. `"capex"` / `"费用"` / `"指引"` / `"预测"`<!-- /DALTON_CAP -->
+     3. `"capex"` / `"费用"` / `"指引"` / `"预测"`<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
+   - **公众号文章库（`dalton_wechat_mp`，按需补充）**：可按上述关键词调用 `dalton_wechat_mp.search` 补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP -->
 
 <!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:alphaengine -->4. **AlphaEngine 卖方研报与机构会议检索**
    - 中英文 query 各搜一次（`dalton_alphaengine.search_library(query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。

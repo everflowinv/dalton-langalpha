@@ -49,16 +49,20 @@ THESIS_DELTA_COLLECT = (
 )
 
 SECTOR_ROUTES = ("sales-notes", "tmtb", "funda-ai", "guidepoint")
+OPTIONAL_SECTOR_ROUTES: tuple[str, ...] = ("wechat-mp",)
+OPTIONAL_SECTOR_ROUTE_SET: frozenset[str] = frozenset(OPTIONAL_SECTOR_ROUTES)
 SECTOR_ROUTE_SERVERS: dict[str, str] = {
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
     "funda-ai": "dalton_funda_ai",
+    "wechat-mp": "dalton_wechat_mp",
     "guidepoint": "dalton_guidepoint",
 }
 SECTOR_ROUTE_DEFAULT_TOOLS: dict[str, str] = {
     "sales-notes": "search",
     "tmtb": "search",
     "funda-ai": "search",
+    "wechat-mp": "search",
     "guidepoint": "search_library",
 }
 SKIPPED_SOURCES = [
@@ -110,6 +114,9 @@ _extract_route_items_with_page_info = _base._extract_route_items_with_page_info
 _extract_route_warnings_and_status = _base._extract_route_warnings_and_status
 _is_source_status_incomplete = _base._is_source_status_incomplete
 _normalize_guidepoint_doc_id = _base._normalize_guidepoint_doc_id
+_extract_ae_doc_id_from_doc = _base._extract_ae_doc_id_from_doc
+_collect_seen_ae_doc_ids = _base._collect_seen_ae_doc_ids
+_resolve_optional_internal_routes = _base._resolve_optional_internal_routes
 
 
 def sector_tracker_paths(workspace_dir: Path) -> dict[str, Path]:
@@ -205,6 +212,10 @@ def resolve_enabled_sector_routes(
                 disabled,
                 "工作区未启用任何行业研究独立连接器（dalton_sales_notes / dalton_tmtb / dalton_funda_ai / dalton_guidepoint）",
             )
+        if tuple(routes) == SECTOR_ROUTES:
+            for opt_route in _resolve_optional_internal_routes():
+                if opt_route not in enabled:
+                    enabled.append(opt_route)
         return enabled, disabled, ""
 
     # Fallback when mcp_client_config.json is absent: probe importable sandbox wrappers directly
@@ -262,108 +273,131 @@ def collect_sector_sources(
     `has_more=true` 等未扫完信号让该次查询记 `incomplete`，来源聚合
     `ok=false`，最终 `all_sources_ok=false`、不允许短路成"无新增"。
     """
-    active_routes = tuple(routes) if routes is not None else SECTOR_ROUTES
+    active_routes = (
+        tuple(routes)
+        if routes is not None
+        else (*SECTOR_ROUTES, *tuple(r for r in _resolve_optional_internal_routes() if r not in SECTOR_ROUTES))
+    )
     new_docs: dict[str, dict[str, Any]] = {}
     status: dict[str, dict[str, Any]] = {}
     # (doc_id, qa 键)：同一访谈被第二个检索词再次返回时，问答只留一份
     gp_qa_seen: set[tuple[str, str]] = set()
+    seen_ae_ids = _collect_seen_ae_doc_ids(seen)
+    collected_ae_ids: set[str] = set()
 
-    for term in terms:
-        meta = _term_meta(term)
-        for route in active_routes:
-            tool_name, req_args = build_internal_route_request(route, meta, since, until)
-            st_key = f"{route}:{term}"
-            res = call_bridge_jsonrpc(tool_name, req_args)
-            data = res.get("data") if isinstance(res.get("data"), dict) else {}
-            items, page_info = _extract_route_items_with_page_info(data)
-            ok = bool(res.get("ok", False))
-            err_msg = res.get("error") or data.get("error")
-            status_val, warnings = _extract_route_warnings_and_status(res, data)
-            incomplete = bool(
-                _is_source_status_incomplete(
-                    {
-                        "status": status_val,
-                        "has_more": bool(page_info.get("has_more")),
-                    }
+    core_active = tuple(r for r in active_routes if r not in OPTIONAL_SECTOR_ROUTE_SET)
+    opt_active = tuple(r for r in active_routes if r in OPTIONAL_SECTOR_ROUTE_SET)
+
+    def _run_route_pass(route_batch: tuple[str, ...]) -> None:
+        for term in terms:
+            meta = _term_meta(term)
+            for route in route_batch:
+                tool_name, req_args = build_internal_route_request(route, meta, since, until)
+                st_key = f"{route}:{term}"
+                res = call_bridge_jsonrpc(tool_name, req_args)
+                data = res.get("data") if isinstance(res.get("data"), dict) else {}
+                items, page_info = _extract_route_items_with_page_info(data)
+                ok = bool(res.get("ok", False))
+                err_msg = res.get("error") or data.get("error")
+                status_val, warnings = _extract_route_warnings_and_status(res, data)
+                incomplete = bool(
+                    _is_source_status_incomplete(
+                        {
+                            "status": status_val,
+                            "has_more": bool(page_info.get("has_more")),
+                        }
+                    )
                 )
-            )
-            status[st_key] = {
-                "ok": ok,
-                "returned": len(items),
-                "status": status_val,
-                "incomplete": incomplete,
-                **({"has_more": True} if page_info.get("has_more") else {}),
-                **({"warnings": warnings} if warnings else {}),
-                **({"error": err_msg} if err_msg else {}),
-            }
-            if not ok:
-                continue
-            for r in items:
-                if route == "guidepoint":
-                    did = _normalize_guidepoint_doc_id(r)
-                    if not did or did in seen:
-                        continue
-                    item_date = str(
-                        r.get("date")
-                        or r.get("published_at")
-                        or r.get("publish_date")
-                        or r.get("created_at")
-                        or ""
-                    ).strip()
-                    date_prefix = item_date[:10]
-                    if _DATE_RE.match(date_prefix) and (
-                        date_prefix < since or date_prefix > until
-                    ):
-                        continue
-                    qa_pair: dict[str, Any] = {
-                        k: r[k] for k in ("question", "answer", "context") if r.get(k) not in (None, "")
-                    }
-                    # 同一访谈的多条问答并进同一文档；不同检索词命中同一
-                    # 文档也只保留一条、合并 matched_terms，重复返回的问答
-                    # 按（文档 + 问答键）去重（codex r2 #3）。
-                    entry = new_docs.get(did)
-                    if entry is None:
-                        entry = new_docs[did] = {
-                            "route": "guidepoint",
+                status[st_key] = {
+                    "ok": ok,
+                    "returned": len(items),
+                    "status": status_val,
+                    "incomplete": incomplete,
+                    **({"has_more": True} if page_info.get("has_more") else {}),
+                    **({"warnings": warnings} if warnings else {}),
+                    **({"error": err_msg} if err_msg else {}),
+                }
+                if not ok:
+                    continue
+                for r in items:
+                    if route == "guidepoint":
+                        did = _normalize_guidepoint_doc_id(r)
+                        if not did or did in seen:
+                            continue
+                        item_date = str(
+                            r.get("date")
+                            or r.get("published_at")
+                            or r.get("publish_date")
+                            or r.get("created_at")
+                            or ""
+                        ).strip()
+                        date_prefix = item_date[:10]
+                        if _DATE_RE.match(date_prefix) and (
+                            date_prefix < since or date_prefix > until
+                        ):
+                            continue
+                        qa_pair: dict[str, Any] = {
+                            k: r[k] for k in ("question", "answer", "context") if r.get(k) not in (None, "")
+                        }
+                        # 同一访谈的多条问答并进同一文档；不同检索词命中同一
+                        # 文档也只保留一条、合并 matched_terms，重复返回的问答
+                        # 按（文档 + 问答键）去重（codex r2 #3）。
+                        entry = new_docs.get(did)
+                        if entry is None:
+                            entry = new_docs[did] = {
+                                "route": "guidepoint",
+                                "term": term,
+                                "matched_terms": [term],
+                                "title": r.get("transcript_name") or r.get("title") or r.get("headline"),
+                                "date": date_prefix or item_date or None,
+                                "from": r.get("original_source") or r.get("source") or "Guidepoint",
+                                "snippet": str(r.get("snippet") or r.get("summary") or "")[:600],
+                                "qa": [],
+                            }
+                        else:
+                            if term not in entry["matched_terms"]:
+                                entry["matched_terms"].append(term)
+                        if qa_pair:
+                            raw_id = str(r.get("id") or r.get("transcript_id") or r.get("document_id") or "").strip()
+                            qa_key = raw_id or json.dumps(qa_pair, ensure_ascii=False, sort_keys=True)
+                            if (did, qa_key) not in gp_qa_seen:
+                                gp_qa_seen.add((did, qa_key))
+                                entry["qa"].append(qa_pair)
+                    else:
+                        did = r.get("document_id")
+                        if not did or str(did).startswith("image:") or did in seen or did in new_docs:
+                            continue
+                        ae_raw = _extract_ae_doc_id_from_doc(str(did), r) if route == "wechat-mp" else None
+                        if ae_raw and (ae_raw in seen_ae_ids or ae_raw in collected_ae_ids):
+                            continue
+                        doc_entry: dict[str, Any] = {
+                            "route": route,
                             "term": term,
                             "matched_terms": [term],
-                            "title": r.get("transcript_name") or r.get("title") or r.get("headline"),
-                            "date": date_prefix or item_date or None,
-                            "from": r.get("original_source") or r.get("source") or "Guidepoint",
-                            "snippet": str(r.get("snippet") or r.get("summary") or "")[:600],
-                            "qa": [],
+                            "title": r.get("title"),
+                            "date": r.get("date"),
+                            "from": r.get("original_source"),
+                            "snippet": (r.get("snippet") or "")[:600],
                         }
-                    else:
-                        if term not in entry["matched_terms"]:
-                            entry["matched_terms"].append(term)
-                    if qa_pair:
-                        raw_id = str(r.get("id") or r.get("transcript_id") or r.get("document_id") or "").strip()
-                        qa_key = raw_id or json.dumps(qa_pair, ensure_ascii=False, sort_keys=True)
-                        if (did, qa_key) not in gp_qa_seen:
-                            gp_qa_seen.add((did, qa_key))
-                            entry["qa"].append(qa_pair)
-                else:
-                    did = r.get("document_id")
-                    if not did or str(did).startswith("image:") or did in seen or did in new_docs:
-                        continue
-                    new_docs[did] = {
-                        "route": route,
-                        "term": term,
-                        "matched_terms": [term],
-                        "title": r.get("title"),
-                        "date": r.get("date"),
-                        "from": r.get("original_source"),
-                        "snippet": (r.get("snippet") or "")[:600],
-                    }
+                        if ae_raw:
+                            doc_entry["canonical_id"] = f"alphaengine:{ae_raw}"
+                            collected_ae_ids.add(ae_raw)
+                        new_docs[did] = doc_entry
+
+    _run_route_pass(core_active)
+    if opt_active:
+        _run_route_pass(opt_active)
 
     per_route_status: dict[str, Any] = {}
     for st_key, st in status.items():
         route = st_key.split(":", 1)[0]
+        is_optional = route in OPTIONAL_SECTOR_ROUTE_SET
         agg = per_route_status.setdefault(
             route,
             {
                 "ok": True,
                 "complete": True,
+                **({"optional": True} if is_optional else {}),
                 "queries": 0,
                 "failed": 0,
                 "incomplete_queries": 0,
@@ -389,31 +423,49 @@ def collect_sector_sources(
     return packet_frag, status
 
 
+def _describe_route_failure(route: str, agg: dict[str, Any]) -> dict[str, str]:
+    detail = agg.get("detail") or {}
+    failed_terms = [k for k, st in detail.items() if not st.get("ok", False) and not st.get("incomplete")]
+    incomplete_terms = [k for k, st in detail.items() if st.get("incomplete")]
+    reasons: list[str] = []
+    if failed_terms:
+        first_err = ""
+        for k in failed_terms:
+            first_err = str((detail[k].get("error")) or (detail[k].get("status")) or "")
+            if first_err:
+                break
+        reasons.append(f"{len(failed_terms)}/{agg.get('queries')} 个检索词失败：{first_err}")
+    if incomplete_terms:
+        reasons.append(f"{len(incomplete_terms)}/{agg.get('queries')} 个检索词未扫完（partial/has_more）")
+    return {"source": route, "error": "；".join(reasons) or "未完成"}
+
+
 def summarize_sector_failures(per_route_status: dict[str, Any]) -> list[dict[str, str]]:
-    """汇总 ok=false 或未完成的来源（含检索词级明细），供短路门禁使用。
+    """汇总核心来源中 ok=false 或未完成的条目（含检索词级明细），供短路门禁使用。
 
     未完成（partial / has_more / incomplete）与取数失败同级：都不能当成
-    "没有新文档"（codex r2 #2）。
+    "没有新文档"（codex r2 #2）。可选来源（如 wechat-mp）失败只记警告，不进此列表。
     """
     failures: list[dict[str, str]] = []
     for route, agg in per_route_status.items():
+        if route in OPTIONAL_SECTOR_ROUTE_SET or agg.get("optional") is True:
+            continue
         if agg.get("ok", False):
             continue
-        detail = agg.get("detail") or {}
-        failed_terms = [k for k, st in detail.items() if not st.get("ok", False) and not st.get("incomplete")]
-        incomplete_terms = [k for k, st in detail.items() if st.get("incomplete")]
-        reasons: list[str] = []
-        if failed_terms:
-            first_err = ""
-            for k in failed_terms:
-                first_err = str((detail[k].get("error")) or (detail[k].get("status")) or "")
-                if first_err:
-                    break
-            reasons.append(f"{len(failed_terms)}/{agg.get('queries')} 个检索词失败：{first_err}")
-        if incomplete_terms:
-            reasons.append(f"{len(incomplete_terms)}/{agg.get('queries')} 个检索词未扫完（partial/has_more）")
-        failures.append({"source": route, "error": "；".join(reasons) or "未完成"})
+        failures.append(_describe_route_failure(route, agg))
     return failures
+
+
+def summarize_sector_warnings(per_route_status: dict[str, Any]) -> list[dict[str, str]]:
+    """汇总可选来源（如 wechat-mp）的取数失败或未完成警告，不影响全部失败判断。"""
+    warnings: list[dict[str, str]] = []
+    for route, agg in per_route_status.items():
+        if route not in OPTIONAL_SECTOR_ROUTE_SET and agg.get("optional") is not True:
+            continue
+        if agg.get("ok", False):
+            continue
+        warnings.append(_describe_route_failure(route, agg))
+    return warnings
 
 
 def render_packet_md(packet: dict[str, Any]) -> str:
@@ -435,6 +487,11 @@ def render_packet_md(packet: dict[str, Any]) -> str:
         lines.append("- 取数失败/未完成（不能当作无新文档）：")
         for f in failures:
             lines.append(f"  - {f['source']}：{f['error']}")
+    opt_warnings = packet.get("warnings") or []
+    if opt_warnings:
+        lines.append("- 可选来源警告（仅作提示）：")
+        for w in opt_warnings:
+            lines.append(f"  - {w['source']}：{w['error']}")
     new_docs = (packet.get("internal") or {}).get("new") or {}
     if new_docs:
         lines += ["", "## 新文档", ""]
@@ -541,8 +598,18 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     packet_frag, _ = collect_sector_sources(terms, since, until, seen, routes=enabled_routes)
     failed_sources = summarize_sector_failures(packet_frag["status"])
-    all_sources_ok = len(failed_sources) == 0
-    short_circuit_eligible = all_sources_ok and len(packet_frag["new"]) == 0
+    opt_warnings = summarize_sector_warnings(packet_frag["status"])
+    has_core_route = any(r not in OPTIONAL_SECTOR_ROUTE_SET for r in packet_frag["status"])
+    all_sources_ok = has_core_route and len(failed_sources) == 0
+    core_new_count = sum(
+        1
+        for did, info in (packet_frag["new"] or {}).items()
+        if not (
+            str(did).startswith("wxmp:")
+            or (isinstance(info, dict) and str(info.get("route") or "") in OPTIONAL_SECTOR_ROUTE_SET)
+        )
+    )
+    short_circuit_eligible = all_sources_ok and core_new_count == 0
 
     sector_name = str(sector_doc.get("name_zh") or sector_doc.get("name") or "").strip()
     all_skipped = [*SKIPPED_SOURCES, *disabled_route_entries]
@@ -557,6 +624,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "enabled_routes": enabled_routes,
         "all_sources_ok": all_sources_ok,
         "failed_sources": failed_sources,
+        **({"warnings": opt_warnings} if opt_warnings else {}),
         "short_circuit_eligible": short_circuit_eligible,
         "internal_status": packet_frag["status"],
         "internal": packet_frag,
@@ -579,6 +647,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "terms": terms,
         "enabled_routes": enabled_routes,
         "failed_sources": failed_sources,
+        **({"warnings": opt_warnings} if opt_warnings else {}),
         "short_circuit_eligible": short_circuit_eligible,
         "packet_json": str(pkt_json_path.relative_to(ws_dir)),
         "packet_md": str(pkt_md_path.relative_to(ws_dir)),

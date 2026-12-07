@@ -64,7 +64,10 @@
 <!-- DALTON_CAP_ELSE -->### 5. 雪球讨论<!-- DALTON_CAP:researchdata_bridge -->（`community(route="xueqiu")`）<!-- /DALTON_CAP -->
 - 对港股、A 股、中概股及中文社区关注度高的核心标的，<!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.community(route="xueqiu", operation="posts", ticker=..., pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`）或 `researchdata.community(route="xueqiu", operation="search", query=f"{公司名/TICKER}", pages=1)` 获取窗口内讨论；对高价值长帖调用 `operation="post"` 读取全文；<!-- DALTON_CAP_ELSE -->使用 `WebSearch` 与 `web_fetch` 检索雪球及中文投资社区在窗口内的深度分析帖与财报拆解，并读取高价值长帖正文；<!-- /DALTON_CAP -->
 <!-- /DALTON_CAP -->- 区分中文 KOL 基本面分析与散户情绪，只引用带发帖日期（`created_at`）和原帖链接（`url`）的帖子，且必须能与公告、行情或其他独立来源相互印证。
-
+<!-- DALTON_CAP:wechat_mp -->
+### 可选来源：公众号文章库（`dalton_wechat_mp`，按需补充）
+- 完成上述原有来源检索后，可调用 `dalton_wechat_mp.search` / `dalton_wechat_mp.read` 补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。
+<!-- /DALTON_CAP -->
 ---
 
 ## 三、每家 Core 公司必须回答的七个问题（输出至 `core-<TICKER>.md`）

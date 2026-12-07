@@ -9,8 +9,8 @@
 ### 1. 证据笔记必留字段
 
 边查边把已采用的原文短摘和上下文写入 `research/<D>-preview-<季度>/evidence-notes.md`。每条证据记录必须保留以下 12 项字段：
-1. **来源入口**：<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all --><!-- DALTON_CAP:alphaengine -->`alphaengine` / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes` / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb` / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai` / <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->`dalton_research_all` / <!-- /DALTON_CAP -->`estimates` / `sec`<!-- DALTON_CAP_ELSE -->`dalton_sec` / `estimates` / `WebSearch`<!-- /DALTON_CAP -->（及公开社媒 `x_api.search_posts`）
-2. **原始 ID / URL**：如 <!-- DALTON_CAP:alphaengine -->`doc_id`、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`mail:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`tmtb:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`funda:<ID>`、<!-- /DALTON_CAP -->SEC accession 或原帖 URL
+1. **来源入口**：<!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai|research_all --><!-- DALTON_CAP:alphaengine -->`alphaengine` / <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes` / <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb` / <!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`dalton_funda_ai` / <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all -->`dalton_research_all` / <!-- /DALTON_CAP -->`estimates` / `sec`<!-- DALTON_CAP_ELSE -->`dalton_sec` / `estimates` / `WebSearch`<!-- /DALTON_CAP -->（及公开社媒 `x_api.search_posts`<!-- DALTON_CAP:wechat_mp -->；可选补充 `dalton_wechat_mp`<!-- /DALTON_CAP -->）
+2. **原始 ID / URL**：如 <!-- DALTON_CAP:alphaengine -->`doc_id`、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`mail:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`tmtb:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->`funda:<ID>`、<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->`wxmp:<ID>`、<!-- /DALTON_CAP -->SEC accession 或原帖 URL
 3. **文件标题**
 4. **作者与真实身份**：区分买方原话、机构 sales 转述买方、机构 sales 个人观点、卖方分析师、独立研究作者<!-- DALTON_CAP:tmtb|funda_ai -->（FUNDA AI / TMTB）<!-- /DALTON_CAP -->、公司管理层
 5. **发布日期与时间戳**（必须 `<= as-of` 冻结时刻）
@@ -26,7 +26,7 @@
 
 ### 2. 检索覆盖记录表
 
-在报告末尾“来源与覆盖”章节逐项列出 <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai --><!-- DALTON_CAP:alphaengine -->**`AlphaEngine`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**`sales-notes`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**`TMTB`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**`FUNDA AI`**、<!-- /DALTON_CAP -->**`行业前瞻`、`X`** 各通道<!-- DALTON_CAP_ELSE -->**`SEC / 公司 IR`、`一致预期`、`公开卖方与行业前瞻`、`X`** 各通道<!-- /DALTON_CAP -->的覆盖状态：
+在报告末尾“来源与覆盖”章节逐项列出 <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|funda_ai --><!-- DALTON_CAP:alphaengine -->**`AlphaEngine`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->**`sales-notes`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->**`TMTB`**、<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->**`FUNDA AI`**、<!-- /DALTON_CAP -->**`行业前瞻`、`X`** 各通道<!-- DALTON_CAP_ELSE -->**`SEC / 公司 IR`、`一致预期`、`公开卖方与行业前瞻`、`X`** 各通道<!-- /DALTON_CAP -->的覆盖状态<!-- DALTON_CAP:wechat_mp -->（按需补充检索公众号文章库时一并登记 `dalton_wechat_mp`，标为「按需」）<!-- /DALTON_CAP -->：
 - 查询词与时间窗口（`start` 至 `end`）
 - 实际精读篇数
 - 命中的最新文档日期
@@ -87,6 +87,17 @@ dalton_funda_ai.read(
     document="<返回的 funda:ID>",
 )
 
+<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp --># 公众号文章库（按需补充检索）
+dalton_wechat_mp.search(
+    query="<公司名或代码>",
+    start="<起日 YYYY-MM-DD>",
+    end="<止日 YYYY-MM-DD>",
+    limit=20,
+)
+dalton_wechat_mp.read(
+    document="<返回的 wxmp:ID>",
+)
+
 <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all --># 跨库研究检索（仅启用跨库研究连接器时使用）
 dalton_research_all.search(
     query="<公司名或代码>",
@@ -105,16 +116,18 @@ dalton_estimates.consensus(ticker="<TICKER>")
 
 ### 各入口使用要点
 
-- **公司名与 Ticker 双查**：已启用的研究入口均须用“公司名（含常用中英文别名）”与“Ticker”分别检索，避免漏召回。<!-- DALTON_CAP:alphaengine -->
+- **公司名与 Ticker 双查**：已启用的<!-- DALTON_CAP:wechat_mp -->原有<!-- /DALTON_CAP -->研究入口均须用“公司名（含常用中英文别名）”与“Ticker”分别检索，避免漏召回<!-- DALTON_CAP:wechat_mp -->；公众号文章库（`dalton_wechat_mp`）按需补充<!-- /DALTON_CAP -->。<!-- DALTON_CAP:alphaengine -->
 - **AlphaEngine**：有关键词检索时保持 `sort="relevance"`（无关键词浏览时默认 `sort="newest"`），时间范围放在 `start/end`；需要按来源过滤（`source_names`/`source_ids`）时先调 `dalton_alphaengine.list_filters(filter_type="sources", params={"query": ...})` 核实合法机构名，按行业过滤（文档搜索用 `industry_names`，录制任务才用 `industry_ids`）时先调 `dalton_alphaengine.list_filters(filter_type="industries")`，按二级分类过滤（`type_ids`）时调 `dalton_alphaengine.list_filters(filter_type="document_types", params={"document_code": ...})`（注意无参 `list_filters()` 仅返回友好 `categories`，切勿将其当作来源或行业词典）。注意 `Sector Specialist Commentary`、`TECH SKETCH`、`Special Situations Daily` 等销售台评论可能归在研报分类下，必须读正文核对作者属于 sales/trading 还是 research analyst。<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->
 - **Sales Notes**：默认查原始邮件（排除 TMTB）；`layer="digest"` 仅作定位索引，引用前必须用 `dalton_sales_notes.read` 回读原始邮件 `mail:<ID>` 核实上下文与说话人身份。<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->
 - **TMTB**：本地库代表已入库覆盖<!-- DALTON_CAP:alphaengine -->；若需补充最新几天的 TMTB，可在 AlphaEngine 中指定 `source_names: ["TMT Breakout"]` 补查，相同文档与本地缓存去重，不重复计票<!-- /DALTON_CAP -->。非 TMT 行业公司若无覆盖如实标注即可，不强凑材料。<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->
-- **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
+- **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
+- **公众号文章库（`dalton_wechat_mp`，按需补充）**：在原有来源之外作为可选来源补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
 - **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
 
 1. **监管披露与公司 IR（`dalton_sec` / `WebSearch`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
 2. **卖方一致预期与历史财报反应（`estimates`）**：使用公开行情与一致预期工具（如 `yf_fundamentals`、`get_earnings_history`）获取一致预期快照并落盘到 `data/consensus/`。
-3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
+3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- DALTON_CAP:wechat_mp -->
+4. **公众号文章库（`dalton_wechat_mp`，按需补充）**：可调用 `dalton_wechat_mp.search` / `dalton_wechat_mp.read` 补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
 
 ---
 
@@ -222,6 +235,17 @@ dalton_funda_ai.read(
     document="<返回的 funda:ID>",
 )
 
+<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp --># 公众号文章库（按需补充检索）
+dalton_wechat_mp.search(
+    query="<公司名或代码>",
+    start="<起日 YYYY-MM-DD>",
+    end="<止日 YYYY-MM-DD>",
+    limit=20,
+)
+dalton_wechat_mp.read(
+    document="<返回的 wxmp:ID>",
+)
+
 <!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,!funda_ai,research_all --># 跨库研究检索（仅启用跨库研究连接器时使用）
 dalton_research_all.search(
     query="<公司名或代码>",
@@ -240,16 +264,18 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 
 ### 各入口使用要点
 
-- **公司名与 Ticker 双查**：已启用的研究入口均须用“公司名（含常用中英文别名）”与“Ticker”分别检索，避免漏召回。<!-- DALTON_CAP:alphaengine -->
+- **公司名与 Ticker 双查**：已启用的<!-- DALTON_CAP:wechat_mp -->原有<!-- /DALTON_CAP -->研究入口均须用“公司名（含常用中英文别名）”与“Ticker”分别检索，避免漏召回<!-- DALTON_CAP:wechat_mp -->；公众号文章库（`dalton_wechat_mp`）按需补充<!-- /DALTON_CAP -->。<!-- DALTON_CAP:alphaengine -->
 - **AlphaEngine**：有关键词检索时保持 `sort="relevance"`（无关键词浏览时默认 `sort="newest"`），时间范围放在 `start/end`；需要按来源过滤（`source_names`/`source_ids`）时先调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "sources", "query": ...})` 核实合法机构名，按行业过滤（文档搜索用 `industry_names`，录制任务才用 `industry_ids`）时先调 `operation="list_filters", params={"filter_type": "industries"}`，按二级分类过滤（`type_ids`）时调 `operation="list_filters", params={"filter_type": "document_types", "document_code": ...}`（注意无参 `list_filters()` 仅返回友好 `categories`，切勿将其当作来源或行业词典）。注意 `Sector Specialist Commentary`、`TECH SKETCH`、`Special Situations Daily` 等销售台评论可能归在研报分类下，必须读正文核对作者属于 sales/trading 还是 research analyst。<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->
 - **Sales Notes**：默认查原始邮件（排除 TMTB）；`layer="digest"` 仅作定位索引，引用前必须用 `dalton_sales_notes.read` 回读原始邮件 `mail:<ID>` 核实上下文与说话人身份。<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->
 - **TMTB**：本地库代表已入库覆盖<!-- DALTON_CAP:alphaengine -->；若需补充最新几天的 TMTB，可在 AlphaEngine 中指定 `source_names: ["TMT Breakout"]` 补查，相同文档与本地缓存去重，不重复计票<!-- /DALTON_CAP -->。非 TMT 行业公司若无覆盖如实标注即可，不强凑材料。<!-- /DALTON_CAP --><!-- DALTON_CAP:funda_ai -->
-- **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
+- **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
+- **公众号文章库（`dalton_wechat_mp`，按需补充）**：在原有来源之外作为可选来源补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP --><!-- DALTON_CAP:research_all -->
 - **跨库检索辅助**：`dalton_research_all.search(query=..., params={"sources": [...]})` 可用于补充交叉召回；**各已启用入口仍须分别检索并核对覆盖**。<!-- /DALTON_CAP --><!-- DALTON_CAP_ELSE -->## 二、公开研究与一致预期检索入口
 
 1. **监管披露与公司 IR（`dalton_sec` / `WebSearch`）**：美股使用 `dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读取上季财报与最新指引原文；港股与 A 股使用 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯及公司 IR 官网。
 2. **卖方一致预期与历史财报反应（`estimates`）**：使用公开行情与一致预期工具（如 `yf_fundamentals`、`get_earnings_history`）获取一致预期快照并落盘到 `data/consensus/`。
-3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- /DALTON_CAP -->
+3. **卖方前瞻、行业前瞻与高频跟踪（`WebSearch` / `web_fetch`）**：按“公司名（含常用中英文别名）”与“Ticker”分别检索主流卖方前瞻摘要、行业前瞻、公开电话会纪要及高频行业跟踪数据，优先回溯原始正文核实。<!-- DALTON_CAP:wechat_mp -->
+4. **公众号文章库（`dalton_wechat_mp`，按需补充）**：可调用 `dalton_wechat_mp.search` / `dalton_wechat_mp.read` 补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP --><!-- /DALTON_CAP -->
 
 ---
 

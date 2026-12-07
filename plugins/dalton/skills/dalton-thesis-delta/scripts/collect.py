@@ -67,6 +67,8 @@ DEFAULT_SEC_FORMS = [
 ]
 
 INTERNAL_ROUTES = ["company-wiki", "guidepoint", "funda-ai", "sales-notes", "tmtb"]
+OPTIONAL_INTERNAL_ROUTES: tuple[str, ...] = ("wechat-mp",)
+OPTIONAL_INTERNAL_ROUTE_SET: frozenset[str] = frozenset(OPTIONAL_INTERNAL_ROUTES)
 ALL_INTERNAL_SOURCES = [*INTERNAL_ROUTES, "alphaengine"]
 MIGRATED_ROUTE_TO_SERVER: dict[str, str] = {
     "company-wiki": "dalton_company_wiki",
@@ -74,8 +76,10 @@ MIGRATED_ROUTE_TO_SERVER: dict[str, str] = {
     "funda-ai": "dalton_funda_ai",
     "sales-notes": "dalton_sales_notes",
     "tmtb": "dalton_tmtb",
+    "wechat-mp": "dalton_wechat_mp",
     "all": "dalton_research_all",
 }
+OPTIONAL_SEARCH_TOOL_PARAMS: tuple[str, ...] = ("query", "start", "end", "limit", "params")
 _GP_LIBRARY_TS_RE = re.compile(r"library_ts:([A-Za-z0-9-]+)")
 
 # 一致预期快照里可比对的四个相对期间键。同名键在不同快照里可能指向不同真实期间
@@ -232,6 +236,65 @@ def _enabled_internal_routes(skill_cfg: dict[str, Any] | None = None) -> list[st
             skipped = {str(r).strip() for r in raw_skipped if str(r).strip()}
             routes = [r for r in routes if r not in skipped]
     return routes
+
+
+def _resolve_optional_internal_routes(skill_cfg: dict[str, Any] | None = None) -> list[str]:
+    """Return optional internal routes (e.g. ``wechat-mp``) only when mounted and usable."""
+    cfg = _load_skill_default_thresholds() if skill_cfg is None else skill_cfg
+    skipped: set[str] = set()
+    if isinstance(cfg, dict) and isinstance(cfg.get("_skip_internal_routes"), list):
+        skipped = {str(r).strip() for r in cfg["_skip_internal_routes"] if str(r).strip()}
+    ct = _load_connector_transport_helper()
+    servers_cfg: dict[str, Any] | None = None
+    if ct is not None and hasattr(ct, "load_mcp_servers_config"):
+        servers_cfg, _ = ct.load_mcp_servers_config()
+    can_check = ct is not None and hasattr(ct, "server_supports_tool") and servers_cfg is not None
+    active: list[str] = []
+    for route in OPTIONAL_INTERNAL_ROUTES:
+        if route in skipped:
+            continue
+        srv = MIGRATED_ROUTE_TO_SERVER.get(route)
+        if not srv or not can_check:
+            continue
+        if ct.server_supports_tool(
+            srv,
+            "search",
+            required_params=OPTIONAL_SEARCH_TOOL_PARAMS,
+            servers_cfg=servers_cfg,
+        ):
+            active.append(route)
+    return active
+
+
+def _extract_ae_doc_id_from_doc(doc_id: str, item: dict[str, Any] | None = None) -> str | None:
+    """Extract canonical AlphaEngine doc_id shared across ``alphaengine:<id>`` and ``wxmp:<id>``."""
+    if isinstance(item, dict):
+        for key in ("original_document_id", "doc_id"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                for pref in ("alphaengine:", "wxmp:"):
+                    if val.startswith(pref):
+                        val = val[len(pref) :].strip()
+                if val:
+                    return val
+        canon = str(item.get("canonical_id") or "").strip()
+        if canon.startswith("alphaengine:") and canon[len("alphaengine:") :].strip():
+            return canon[len("alphaengine:") :].strip()
+    s = str(doc_id or "").strip()
+    for pref in ("wxmp:", "alphaengine:"):
+        if s.startswith(pref) and s[len(pref) :].strip():
+            return s[len(pref) :].strip()
+    return None
+
+
+def _collect_seen_ae_doc_ids(seen: set[str]) -> set[str]:
+    """Collect normalized AlphaEngine doc_ids already present in ``seen`` (only ``alphaengine:`` entries)."""
+    out: set[str] = set()
+    for raw in seen:
+        s = str(raw or "").strip()
+        if s.startswith("alphaengine:") and s[len("alphaengine:") :].strip():
+            out.add(s[len("alphaengine:") :].strip())
+    return out
 
 
 def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
@@ -646,7 +709,6 @@ def resolve_researchdata_transport() -> dict[str, Any]:
         "dalton_sales_notes",
         "dalton_tmtb",
         "dalton_funda_ai",
-        "dalton_research_all",
         "dalton_sec",
         "dalton_macro",
         "dalton_estimates",
@@ -655,6 +717,8 @@ def resolve_researchdata_transport() -> dict[str, Any]:
         "dalton_community",
         "dalton_office",
     }
+    if _enabled_internal_routes():
+        dedicated_servers.add("dalton_research_all")
     try:
         import mcp_client as mcp_client_module  # type: ignore
     except Exception:  # noqa: BLE001
@@ -1176,7 +1240,7 @@ def build_internal_route_request(
                 "params": ae_params,
             },
         )
-    if route in ("sales-notes", "tmtb", "funda-ai"):
+    if route in ("sales-notes", "tmtb", "funda-ai", "wechat-mp"):
         server_name = MIGRATED_ROUTE_TO_SERVER[route]
         return (
             f"{server_name}.search",
@@ -1419,6 +1483,8 @@ def summarize_source_failures(
         for route, st in int_status.items():
             if not isinstance(st, dict):
                 continue
+            if str(route) in OPTIONAL_INTERNAL_ROUTE_SET or st.get("optional") is True:
+                continue
             if not st.get("ok", False) or _is_source_status_incomplete(st):
                 reason = str(
                     st.get("error")
@@ -1481,6 +1547,31 @@ def summarize_source_failures(
     return failures
 
 
+def summarize_optional_source_warnings(
+    internal_data: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """汇总可选来源（如 wechat-mp）的失败或未完成警告，不计入 failed_sources。"""
+    warnings: list[dict[str, str]] = []
+    int_status = (internal_data or {}).get("status") or {}
+    if not isinstance(int_status, dict):
+        return warnings
+    for route, st in int_status.items():
+        if not isinstance(st, dict):
+            continue
+        if str(route) not in OPTIONAL_INTERNAL_ROUTE_SET and st.get("optional") is not True:
+            continue
+        if not st.get("ok", False) or _is_source_status_incomplete(st):
+            reason = str(
+                st.get("error")
+                or st.get("incomplete_reason")
+                or ("未完成" if _is_source_status_incomplete(st) else "")
+                or st.get("status")
+                or "unknown_error"
+            )
+            warnings.append({"source": str(route), "warning": reason})
+    return warnings
+
+
 def _has_ae_skipped_backlog(
     internal_data: dict[str, Any] | None,
     ae_data: dict[str, Any] | None,
@@ -1523,8 +1614,16 @@ def can_short_circuit(
         return False
     if auto_flags:
         return False
+    core_internal_new = sum(
+        1
+        for did, info in ((internal_data or {}).get("new") or {}).items()
+        if not (
+            str(did).startswith("wxmp:")
+            or (isinstance(info, dict) and str(info.get("route") or "") in OPTIONAL_INTERNAL_ROUTE_SET)
+        )
+    )
     total_new = (
-        len((internal_data or {}).get("new") or {})
+        core_internal_new
         + len((ae_data or {}).get("new") or {})
         + len((sec_data or {}).get("new") or {})
     )
@@ -2371,6 +2470,73 @@ def _collect_alphaengine_window(
     return items, ae_status_entry
 
 
+def collect_optional_wechat_mp(
+    meta: dict[str, Any],
+    since: str,
+    until: str,
+    seen: set[str],
+    *,
+    internal_data: dict[str, Any],
+    ae_data: dict[str, Any] | None = None,
+) -> None:
+    """在全部原有来源之后按需检索可选来源（wechat-mp），同轮去重并保留 AlphaEngine。"""
+    if not _enabled_internal_routes():
+        return
+    opt_routes = _resolve_optional_internal_routes()
+    if not opt_routes:
+        return
+
+    internal_status = internal_data.setdefault("status", {})
+    internal_new = internal_data.setdefault("new", {})
+    seen_ae_ids = _collect_seen_ae_doc_ids(seen)
+    ae_new_map = (ae_data or {}).get("new") if isinstance(ae_data, dict) else {}
+    ae_new_ids = {
+        ae_id
+        for did, info in (ae_new_map or {}).items()
+        if (ae_id := _extract_ae_doc_id_from_doc(str(did), info if isinstance(info, dict) else None))
+    }
+    collected_wxmp_ae_ids: set[str] = set()
+
+    for route in opt_routes:
+        tool_name, req_args = build_internal_route_request(route, meta, since, until)
+        res = call_bridge_jsonrpc(tool_name, req_args)
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        items = _extract_route_items(data)
+        ok = bool(res.get("ok", False))
+        err_msg = res.get("error") or data.get("error")
+        status_val, _route_warnings = _extract_route_warnings_and_status(res, data)
+        st_entry: dict[str, Any] = {
+            "ok": ok,
+            "returned": len(items),
+            "status": status_val,
+            "optional": True,
+            **({"error": err_msg} if err_msg else {}),
+        }
+        if not ok:
+            st_entry["warning"] = f"可选来源 {route} 取数失败：{err_msg or status_val or 'unknown_error'}"
+        internal_status[route] = st_entry
+        if not ok:
+            continue
+        for r in items:
+            did = r.get("document_id")
+            if not did or str(did).startswith("image:") or did in seen or did in internal_new:
+                continue
+            ae_raw = _extract_ae_doc_id_from_doc(str(did), r)
+            if ae_raw and (ae_raw in seen_ae_ids or ae_raw in ae_new_ids or ae_raw in collected_wxmp_ae_ids):
+                continue
+            doc_entry: dict[str, Any] = {
+                "route": route,
+                "title": r.get("title"),
+                "date": r.get("date"),
+                "from": r.get("original_source"),
+                "snippet": (r.get("snippet") or "")[:600],
+            }
+            if ae_raw:
+                doc_entry["canonical_id"] = f"alphaengine:{ae_raw}"
+                collected_wxmp_ae_ids.add(ae_raw)
+            internal_new[did] = doc_entry
+
+
 def collect_internal_and_ae(
     meta: dict[str, Any],
     since: str,
@@ -2379,6 +2545,8 @@ def collect_internal_and_ae(
     skip_ae: bool = False,
     ae_covered_until: str | None = None,
     ae_resume: dict[str, Any] | None = None,
+    *,
+    run_optional: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """采集六个内部研究来源（company-wiki, guidepoint, funda-ai, sales-notes, tmtb, alphaengine）新增文档。
 
@@ -2563,7 +2731,18 @@ def collect_internal_and_ae(
                 "snippet": (r.get("snippet") or "")[:800],
             }
 
-    return {"status": internal_status, "new": internal_new}, {"status": ae_status, "new": ae_new}
+    internal_data = {"status": internal_status, "new": internal_new}
+    ae_data = {"status": ae_status, "new": ae_new}
+    if run_optional:
+        collect_optional_wechat_mp(
+            meta,
+            since,
+            until,
+            seen,
+            internal_data=internal_data,
+            ae_data=ae_data,
+        )
+    return internal_data, ae_data
 
 
 def collect_sec_filings(meta: dict[str, Any], since: str, seen: set[str]) -> dict[str, Any]:
@@ -2717,6 +2896,12 @@ def render_packet_md(pk: dict[str, Any]) -> str:
             st = int_status.get(r_name)
             if isinstance(st, dict) and not st.get("ok", False):
                 lines.append(f"- ⚠️ **{r_name} 本轮取数失败（{st.get('error') or st.get('status') or 'unknown_error'}）**")
+        for r_name in OPTIONAL_INTERNAL_ROUTES:
+            st = int_status.get(r_name)
+            if isinstance(st, dict) and not st.get("ok", False):
+                lines.append(
+                    f"- ⚠️ **可选来源 {r_name} 本轮取数失败（{st.get('error') or st.get('status') or 'unknown_error'}），仅作警告**"
+                )
         gp_st = int_status.get("guidepoint")
         if isinstance(gp_st, dict) and gp_st.get("ok", False) and gp_st.get("returned", 0) == 0:
             lines.append("- **Guidepoint（摘录检索，非全量）**：本轮检索未命中")
@@ -3030,8 +3215,17 @@ def cmd_collect(args: argparse.Namespace) -> int:
         skip_ae=args.no_ae,
         ae_covered_until=ae_covered_until,
         ae_resume=ae_resume_prev,
+        run_optional=False,
     )
     sec_data = collect_sec_filings(meta, since, seen)
+    collect_optional_wechat_mp(
+        meta,
+        since,
+        until,
+        seen,
+        internal_data=internal_data,
+        ae_data=ae_data,
+    )
 
     # 3. 计算一致预期变化与自动触发提示
     deltas, auto_flags = compute_consensus_deltas(
@@ -3042,6 +3236,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     )
 
     failed_sources = summarize_source_failures(internal_data, ae_data, sec_data, cons)
+    optional_warnings = summarize_optional_source_warnings(internal_data)
     all_sources_ok = len(failed_sources) == 0
     short_circuit_eligible = can_short_circuit(
         auto_flags=auto_flags,
@@ -3071,6 +3266,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "auto_flags": auto_flags,
         "all_sources_ok": all_sources_ok,
         "failed_sources": failed_sources,
+        **({"warnings": optional_warnings} if optional_warnings else {}),
         "short_circuit_eligible": short_circuit_eligible,
         # AE 覆盖边界状态：ran=false（--no-ae / 未推进任何日期的失败或旧缓存轮）时
         # ae_state 带回迁移后的原覆盖边界（不写入跳过积压、不存 cursor），由 commit
@@ -3092,6 +3288,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "ok": all_sources_ok,
         "all_sources_ok": all_sources_ok,
         "failed_sources": failed_sources,
+        **({"warnings": optional_warnings} if optional_warnings else {}),
         "short_circuit_eligible": short_circuit_eligible,
         "ticker": ticker,
         "run_id": run_id,
