@@ -298,7 +298,11 @@ async def test_host_run_rejects_t34_drift_and_mirror_before_launch(
         cfg.data_tasks_data_root = root
         root.mkdir()
         bridge = rb.ResearchDataBridge(cfg)
-        return await bridge.handle_data_task_host_run(body)
+        assert bridge.acquire_host_runner_owner_lock()[0]
+        try:
+            return await bridge.handle_data_task_host_run(body)
+        finally:
+            bridge.release_host_runner_owner_lock()
 
     cases = (
         {"command_argv": ["python", "-c", "print(1)"]},
@@ -350,8 +354,12 @@ async def test_host_run_accepts_t34_and_points_workspace_at_data_copy(
     cfg = rb.BridgeConfig()
     cfg.data_tasks_data_root = root
     bridge = rb.ResearchDataBridge(cfg)
-    with pytest.raises(RuntimeError, match="stop-after-launch"):
-        await bridge.handle_data_task_host_run(_host_body("run-t34-accept"))
+    assert bridge.acquire_host_runner_owner_lock()[0]
+    try:
+        with pytest.raises(RuntimeError, match="stop-after-launch"):
+            await bridge.handle_data_task_host_run(_host_body("run-t34-accept"))
+    finally:
+        bridge.release_host_runner_owner_lock()
     assert len(launched) == 1
     args, kwargs = launched[0]
     blob = next(arg for arg in args if isinstance(arg, str) and '"mode"' in arg)

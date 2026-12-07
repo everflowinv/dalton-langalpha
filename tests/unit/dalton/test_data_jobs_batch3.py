@@ -1244,6 +1244,7 @@ async def test_host_run_rejects_non_manifest_command_before_launch(
     cfg.data_tasks_data_root = tmp_path / "openclaw-data"
     cfg.data_tasks_data_root.mkdir()
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     launched: list[object] = []
 
     async def _boom(*args, **kwargs):
@@ -1289,7 +1290,11 @@ async def test_host_mirror_is_limited_to_bbg_jobs(
         cfg.data_tasks_data_root = root
         root.mkdir()
         bridge = rb.ResearchDataBridge(cfg)
-        return await bridge.handle_data_task_host_run(body)
+        assert bridge.acquire_host_runner_owner_lock()[0]
+        try:
+            return await bridge.handle_data_task_host_run(body)
+        finally:
+            bridge.release_host_runner_owner_lock()
 
     rejected = (
         ("gs-pb-weekly-rundown", {"host_mode": "mirror"}),

@@ -1552,6 +1552,7 @@ async def test_host_bridge_t58_missing_key_preserves_diagnostic_detail(
     cfg.data_tasks_data_root = tmp_path / "openclaw-data"
     cfg.data_tasks_data_root.mkdir(parents=True)
     bridge = rb.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
 
     manifest_entry = rb._load_host_job_manifest().by_job_key()["gs-pb-weekly-rundown"]
     status, body = await bridge.handle_data_task_host_run(

@@ -2539,6 +2539,7 @@ async def test_bridge_host_run_state_file_0600_generation_fence_host_kill_and_st
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _wrapped_create_subproc)
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(
         bridge_mod._list_host_processes_ps, side_effect=_ps_for_bridge
     )
@@ -2666,7 +2667,9 @@ async def test_bridge_host_run_state_file_0600_generation_fence_host_kill_and_st
         },
     )
 
+    bridge.release_host_runner_owner_lock()
     bridge2 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge2.acquire_host_runner_owner_lock()[0]
     bridge2._host_ps_list_fn = create_autospec(
         bridge_mod._list_host_processes_ps, side_effect=_ps_for_bridge
     )
@@ -3222,6 +3225,7 @@ async def test_bridge_mirror_mode_production_path_refreshes_no_output_timeout(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _wrapped_create_subproc)
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = _make_live_ps_autospec(bridge_mod, tracked_procs)
 
     # Wait deadline is timeout - 60 = 62.2 - 60 = 2.2s, while no_output_timeout is 1.2s (< 2.2s!).
@@ -3506,6 +3510,7 @@ async def test_process_identity_lstart_mismatch_not_killed_and_child_cmd_prevent
     # 1. Reused pgid (recorded lstart != current leader lstart, even when reused by OpenClaw's bbg_remote_refresh.sh):
     #    Must NOT call os.killpg, and must remove the stale record from the state file.
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._write_host_runner_state_file_sync(
         max_seen_generation=10,
         active_runs={
@@ -3649,6 +3654,7 @@ async def test_corrupt_state_file_archives_fence_lost_scans_stops_and_recovers_o
         return [r for r in all_scan_rows if r[1] in alive_pgids]
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(
         bridge_mod._list_host_processes_ps,
         side_effect=_ps_scan_side_effect,
@@ -3907,6 +3913,7 @@ async def test_leader_exited_with_child_remaining_is_not_treated_as_stopped_and_
     cfg.host_task_sigterm_grace_s = 0.06
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._write_host_runner_state_file_sync(
         max_seen_generation=10,
         active_runs={
@@ -4021,6 +4028,7 @@ async def test_fence_lost_persisted_to_disk_blocks_host_run_and_rescans_on_resta
 
     # First bridge startup: creates marker file (0600), archives corrupt file, scans, persists fence_lost=True
     bridge1 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge1.acquire_host_runner_owner_lock()[0]
     bridge1._host_ps_list_fn = create_autospec(bridge_mod._list_host_processes_ps, side_effect=_ps_fn)
     rec1 = await bridge1.recover_host_runner_state_on_startup()
     assert rec1["fence_lost"] is True
@@ -4042,7 +4050,9 @@ async def test_fence_lost_persisted_to_disk_blocks_host_run_and_rescans_on_resta
     # Second bridge instance restarts -> sees marker file, stays in fence_lost and re-scans!
     killpg_calls.clear()
     allow_exit[0] = True
+    bridge1.release_host_runner_owner_lock()
     bridge2 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge2.acquire_host_runner_owner_lock()[0]
     bridge2._host_ps_list_fn = create_autospec(bridge_mod._list_host_processes_ps, side_effect=_ps_fn)
     rec2 = await bridge2.recover_host_runner_state_on_startup()
     assert rec2["fence_lost"] is True
@@ -4117,6 +4127,7 @@ async def test_fence_lost_retry_rechecks_identity_and_skips_reused_non_dalton_pg
     cfg.data_tasks_data_root.mkdir(parents=True, exist_ok=True)
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._write_fence_lost_marker_file_sync(reason="corrupt_state_file")
     bridge._write_host_runner_state_file_sync(
         fence_lost=True,
@@ -4197,6 +4208,7 @@ async def test_fence_lost_survives_bridge_exit_after_rename_before_new_state_wri
 
     # Simulate bridge1 crashing inside `_write_host_runner_state_file_sync` right after marker creation + archive rename
     bridge1 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge1.acquire_host_runner_owner_lock()[0]
     monkeypatch.setattr(
         bridge1,
         "_write_host_runner_state_file_sync",
@@ -4220,7 +4232,9 @@ async def test_fence_lost_survives_bridge_exit_after_rename_before_new_state_wri
             return [(8401, 8401, "Sat Nov  7 12:20:00 2026", f"python3 {bridge_mod.HOST_TASK_GATE_FLAG}")]
         return []
 
+    bridge1.release_host_runner_owner_lock()
     bridge2 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge2.acquire_host_runner_owner_lock()[0]
     bridge2._host_ps_list_fn = create_autospec(bridge_mod._list_host_processes_ps, side_effect=_ps_fn)
     rec2 = await bridge2.recover_host_runner_state_on_startup()
     assert rec2["fence_lost"] is True
@@ -4248,7 +4262,9 @@ async def test_fence_lost_survives_bridge_exit_after_rename_before_new_state_wri
         json.dumps({"fence_lost": False, "max_seen_generation": 99, "pgids": [], "active_runs": []}),
         encoding="utf-8",
     )
+    bridge2.release_host_runner_owner_lock()
     bridge3 = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge3.acquire_host_runner_owner_lock()[0]
     bridge3._host_ps_list_fn = create_autospec(bridge_mod._list_host_processes_ps, return_value=[])
     rec3 = await bridge3.recover_host_runner_state_on_startup()
     assert rec3["fence_lost"] is True
@@ -4281,6 +4297,7 @@ async def test_fence_lost_marker_write_failure_preserves_corrupt_state_file_and_
     state_file.write_text(corrupt_raw, encoding="utf-8")
 
     bridge = bridge_mod.ResearchDataBridge(cfg)
+    assert bridge.acquire_host_runner_owner_lock()[0]
     bridge._host_ps_list_fn = create_autospec(bridge_mod._list_host_processes_ps, return_value=[])
     monkeypatch.setattr(
         bridge,

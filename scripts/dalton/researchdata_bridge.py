@@ -91,6 +91,7 @@ from research_runtime.host_runner import (  # noqa: E402,F401
     HOST_TASK_STATE_FILENAME,
     HostCommandRejected,
     HostRunnerMixin,
+    HostRunnerOwnerLock,
     HostSecretRedactor,
     _HOST_OUTBOX_CLEANUP_EXTRA_DIRS,
     _HOST_OUTBOX_STAGING_PREFIX,
@@ -1132,7 +1133,9 @@ def _read_env_file_dict(path: Path) -> dict[str, str]:
     return out
 
 
-_ENV_FILE_NO_OS_EXPORT_KEYS = frozenset({"DALTON_RESEARCH_CODE", "DALTON_RESEARCH_HOME"})
+_ENV_FILE_NO_OS_EXPORT_KEYS = frozenset(
+    {"DALTON_RESEARCH_CODE", "DALTON_RESEARCH_HOME", "DALTON_HOST_RUNNER_URL"}
+)
 
 
 def _import_dalton_capabilities() -> Any | None:
@@ -1146,6 +1149,16 @@ def _import_dalton_capabilities() -> Any | None:
         return importlib.import_module("src.dalton.capabilities")
     except Exception:
         return None
+
+
+def _import_dalton_config_env() -> Any:
+    """Import shared ``src.dalton.config_env`` (no secondary fallback parser)."""
+    import importlib
+
+    repo_root = str(_SCRIPT_DIR.parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return importlib.import_module("src.dalton.config_env")
 
 
 def _load_env_file(path: Path) -> None:
@@ -1233,20 +1246,41 @@ def resolve_bridge_env_file_path(
     return Path(os.path.abspath(str(candidate)))
 
 
+def _has_non_empty_host_runner_url(raw_url: str) -> bool:
+    """Return True when ``DALTON_HOST_RUNNER_URL`` is non-empty (excluding unexpanded ``${...}``)."""
+    cleaned = str(raw_url or "").strip()
+    return bool(cleaned and not (cleaned.startswith("${") and cleaned.endswith("}")))
+
+
+def _read_repo_env_host_runner_url(environ: Mapping[str, str] | None = None) -> str:
+    """Read ``DALTON_HOST_RUNNER_URL`` from process env or shared repo ``.env`` via ``src.dalton.config_env`` (never service env file)."""
+    env = os.environ if environ is None else environ
+    if "DALTON_HOST_RUNNER_URL" in env:
+        raw = str(env.get("DALTON_HOST_RUNNER_URL") or "").strip()
+        return raw if _has_non_empty_host_runner_url(raw) else ""
+
+    cfg_env_mod = _import_dalton_config_env()
+    merged: dict[str, str] = dict(env)
+    cfg_env_mod.load_shared_dotenv(None, environ=merged)
+    raw = str(merged.get("DALTON_HOST_RUNNER_URL") or "").strip()
+    return raw if _has_non_empty_host_runner_url(raw) else ""
+
+
 class BridgeConfig:
     def __init__(self) -> None:
-        env_path = resolve_bridge_env_file_path(environ=os.environ)
+        pre_service_env = dict(os.environ)
+        env_path = resolve_bridge_env_file_path(environ=pre_service_env)
         self.env_path: Path = env_path
         caps_mod = _import_dalton_capabilities()
         if caps_mod is not None:
             merged_cap_env = caps_mod.load_deployment_capability_env(
                 repo_env_file=None,
                 service_env_file=env_path,
-                environ=os.environ,
+                environ=pre_service_env,
             )
             self.capability_env: dict[str, str] = dict(merged_cap_env)
         else:
-            self.capability_env = dict(os.environ)
+            self.capability_env = dict(pre_service_env)
         _load_env_file(env_path)
         env_file_vals = _read_env_file_dict(env_path)
         resolved_env = {**env_file_vals, **os.environ}
@@ -1666,6 +1700,8 @@ class BridgeConfig:
         ).resolve()
         self.host_task_sigterm_grace_s: float = 5.0
         self.host_task_mirror_poll_interval_s: float = 15.0
+        self.host_task_close_drain_timeout_s: float = 30.0
+        self.host_runner_url: str = _read_repo_env_host_runner_url(pre_service_env)
         self.test_mode: bool = os.environ.get("DALTON_BRIDGE_TEST_MODE", "0").strip().lower() in (
             "1",
             "true",
@@ -7774,6 +7810,10 @@ class ResearchDataBridge(HostRunnerMixin):
         self._last_ae_fanout_limit_clamped: list[int] | None = None
         # DALTON-HOOK(data-jobs): host data-task runner state & lock (§2.3 item 3)
         self._init_host_runner_state()
+        self._host_runner_owner_lock: HostRunnerOwnerLock | None = None
+        self._host_runner_disabled_reason: str | None = None
+        self._host_runner_ownership_handed_off: bool = False
+        self._host_runner_state_write_guard = threading.Lock()
         self._discord_http: Any = None
         self._gcal_http: Any = None
         self._research_host_http: Any = None
@@ -11687,7 +11727,8 @@ class ResearchDataBridge(HostRunnerMixin):
             await asyncio.gather(*tasks_by_id.values(), return_exceptions=True)
 
     async def close(self) -> None:
-        """Stop AlphaEngine admission, drain management ops & write threads, shut down ASR, and release locks."""
+        """Drain and release host-task runner lock first, then AlphaEngine, ASR, and metrics."""
+        await self._drain_and_release_host_runner_owner_lock()
         lock_mod = _load_alphaengine_lock_module()
 
         def _stop_ae_admission() -> None:
@@ -23175,6 +23216,227 @@ class ResearchDataBridge(HostRunnerMixin):
     def _cleanup_stale_host_outbox_staging_dirs_hook(self) -> int:
         return _cleanup_stale_host_outbox_staging_dirs()
 
+    def is_host_tasks_migrated_to_daemon(self) -> bool:
+        """Return True when ``DALTON_HOST_RUNNER_URL`` is non-empty in process env or shared repo ``.env``."""
+        if "DALTON_HOST_RUNNER_URL" in os.environ:
+            raw_url = os.environ["DALTON_HOST_RUNNER_URL"]
+        else:
+            raw_url = str(getattr(self.cfg, "host_runner_url", "") or "")
+        return _has_non_empty_host_runner_url(raw_url)
+
+    def has_host_runner_owner_lock(self) -> bool:
+        """Return True iff this bridge instance currently holds ``.dalton-host-runner.owner.lock``."""
+        lock = getattr(self, "_host_runner_owner_lock", None)
+        return bool(lock is not None and lock.is_held)
+
+    def host_tasks_unavailable_response(self) -> tuple[int, dict[str, Any]] | None:
+        """Return a 503 payload when built-in host tasks are yielded, disabled, or lack the owner lock."""
+        if self.is_host_tasks_migrated_to_daemon():
+            return 503, {"ok": False, "error": "host_tasks_migrated_to_daemon"}
+        reason = getattr(self, "_host_runner_disabled_reason", None)
+        if reason:
+            return 503, {"ok": False, "error": reason}
+        if not self.has_host_runner_owner_lock():
+            return 503, {"ok": False, "error": "owner_lock_not_held"}
+        return None
+
+    def _can_write_host_runner_state_file(self) -> bool:
+        """Return True iff this bridge currently holds the owner lock and has not handed off ownership."""
+        return self.has_host_runner_owner_lock() and not bool(
+            getattr(self, "_host_runner_ownership_handed_off", False)
+        )
+
+    def _write_host_runner_state_file_sync(
+        self,
+        *,
+        max_seen_generation: int | None = None,
+        active_runs: dict[int, dict[str, Any]] | None = None,
+        fence_lost: bool | None = None,
+    ) -> bool:
+        """Persist state file only while owner lock is held and ownership has not been handed off."""
+        with self._host_runner_state_write_guard:
+            if not self._can_write_host_runner_state_file():
+                logger.warning(
+                    "Skipping host runner state file write after ownership handoff/lock release "
+                    "(handed_off=%s, lock_held=%s)",
+                    bool(getattr(self, "_host_runner_ownership_handed_off", False)),
+                    self.has_host_runner_owner_lock(),
+                )
+                return False
+            return super()._write_host_runner_state_file_sync(
+                max_seen_generation=max_seen_generation,
+                active_runs=active_runs,
+                fence_lost=fence_lost,
+            )
+
+    def _archive_corrupt_host_runner_state_file_sync(self) -> bool:
+        with self._host_runner_state_write_guard:
+            if not self._can_write_host_runner_state_file():
+                logger.warning(
+                    "Skipping corrupt host runner state file archive after ownership handoff/lock release "
+                    "(handed_off=%s, lock_held=%s)",
+                    bool(getattr(self, "_host_runner_ownership_handed_off", False)),
+                    self.has_host_runner_owner_lock(),
+                )
+                return False
+            return super()._archive_corrupt_host_runner_state_file_sync()
+
+    def _write_fence_lost_marker_file_sync(self, *, reason: str = "corrupt_state_file") -> None:
+        with self._host_runner_state_write_guard:
+            if not self._can_write_host_runner_state_file():
+                logger.warning(
+                    "Skipping host runner fence_lost marker write after ownership handoff/lock release"
+                )
+                return
+            super()._write_fence_lost_marker_file_sync(reason=reason)
+
+    def _remove_fence_lost_marker_file_sync(self) -> None:
+        with self._host_runner_state_write_guard:
+            if not self._can_write_host_runner_state_file():
+                logger.warning(
+                    "Skipping host runner fence_lost marker removal after ownership handoff/lock release"
+                )
+                return
+            super()._remove_fence_lost_marker_file_sync()
+
+    def acquire_host_runner_owner_lock(self) -> tuple[bool, str | None]:
+        """Acquire ``<data_root>/.dalton-host-runner.owner.lock`` non-blocking; return ``(acquired, error)``."""
+        data_root = Path(self.cfg.data_tasks_data_root).expanduser().resolve()
+        lock = getattr(self, "_host_runner_owner_lock", None)
+        if lock is not None and lock.is_held and lock.data_root == data_root:
+            with self._host_runner_state_write_guard:
+                self._host_runner_ownership_handed_off = False
+                self._host_runner_disabled_reason = None
+            return True, None
+        if lock is not None:
+            lock.release()
+            self._host_runner_owner_lock = None
+        new_lock = HostRunnerOwnerLock(
+            data_root,
+            service_name="com.dalton.researchdata-bridge",
+        )
+        try:
+            new_lock.acquire(timeout_s=0.0)
+        except Exception as exc:
+            self._host_runner_owner_lock = None
+            self._host_runner_disabled_reason = "owner_lock_not_held"
+            logger.warning(
+                "Host runner owner lock acquisition failed (%s); disabling built-in "
+                "/internal/data-tasks/* routes and skipping recovery (bridge stays alive "
+                "for channel routes): %s",
+                type(exc).__name__,
+                exc,
+            )
+            return False, f"{type(exc).__name__}: {exc}"
+        with self._host_runner_state_write_guard:
+            self._host_runner_owner_lock = new_lock
+            self._host_runner_ownership_handed_off = False
+            self._host_runner_disabled_reason = None
+        return True, None
+
+    def release_host_runner_owner_lock(self) -> None:
+        """Mark ownership handed off and release ``<data_root>/.dalton-host-runner.owner.lock`` if held."""
+        with self._host_runner_state_write_guard:
+            lock = getattr(self, "_host_runner_owner_lock", None)
+            self._host_runner_ownership_handed_off = True
+            self._host_runner_owner_lock = None
+            if lock is not None:
+                lock.release()
+
+    async def _drain_and_release_host_runner_owner_lock(self) -> None:
+        """Stop new host task intake, wait up to timeout for in-flight tasks/writes to finish, then release lock."""
+        self._host_runner_draining = True
+        if not getattr(self, "_host_runner_disabled_reason", None):
+            self._host_runner_disabled_reason = "service_draining"
+        if not self.has_host_runner_owner_lock():
+            self.release_host_runner_owner_lock()
+            return
+
+        timeout_s = max(
+            0.0,
+            float(getattr(self.cfg, "host_task_close_drain_timeout_s", 30.0) or 0.0),
+        )
+        deadline = time.monotonic() + timeout_s
+        timed_out = False
+        try:
+            first_attempt = True
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0 and not first_attempt:
+                    timed_out = True
+                    break
+                wait_budget = max(0.0, remaining)
+                first_attempt = False
+                try:
+                    await asyncio.wait_for(self._host_runner_lock.acquire(), timeout=wait_budget)
+                except TimeoutError:
+                    timed_out = True
+                    break
+                try:
+                    if (
+                        int(getattr(self, "_host_inflight_runs", 0)) == 0
+                        and not getattr(self, "_host_running_procs", None)
+                    ):
+                        break
+                finally:
+                    self._host_runner_lock.release()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                await asyncio.sleep(min(0.05, remaining))
+
+            if timed_out:
+                logger.warning(
+                    "Timed out after %.2fs waiting for in-flight host tasks to finish before "
+                    "releasing owner lock (inflight=%d, running_procs=%d); releasing lock anyway",
+                    timeout_s,
+                    int(getattr(self, "_host_inflight_runs", 0)),
+                    len(getattr(self, "_host_running_procs", {}) or {}),
+                )
+        finally:
+            self.release_host_runner_owner_lock()
+
+    async def initialize_host_runner_on_startup(self) -> dict[str, Any]:
+        """Yield built-in host tasks when migrated, else acquire ``HostRunnerOwnerLock`` before recovery."""
+        if self.is_host_tasks_migrated_to_daemon():
+            self._host_runner_disabled_reason = "host_tasks_migrated_to_daemon"
+            logger.info(
+                "Bridge built-in host tasks disabled (DALTON_HOST_RUNNER_URL is set); "
+                "skipping owner lock and recovery"
+            )
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "host_tasks_migrated_to_daemon",
+                "owner_lock_held": False,
+            }
+
+        acquired, err = self.acquire_host_runner_owner_lock()
+        if not acquired:
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": "owner_lock_not_held",
+                "owner_lock_held": False,
+                "error": err or "owner_lock_not_held",
+            }
+
+        rec = await self.recover_host_runner_state_on_startup()
+        return {**rec, "owner_lock_held": True}
+
+    async def handle_data_task_host_run(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blocked = self.host_tasks_unavailable_response()
+        if blocked is not None:
+            return blocked
+        return await super().handle_data_task_host_run(body)
+
+    async def handle_data_task_host_kill(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blocked = self.host_tasks_unavailable_response()
+        if blocked is not None:
+            return blocked
+        return await super().handle_data_task_host_kill(body)
+
     async def handle_ai_finance_prepare(
         self,
         body: dict[str, Any],
@@ -29117,6 +29379,12 @@ async def _handle_client(
 
         # Route 9: POST /internal/data-tasks/host-run and POST /internal/data-tasks/host-kill
         # DALTON-HOOK(data-jobs): host data task execution behind the admin token gate (§2.3 item 3)
+        if path.startswith("/internal/data-tasks/"):
+            disabled_err = bridge.host_tasks_unavailable_response()
+            if disabled_err is not None:
+                code, payload = disabled_err
+                await _send_http(writer, code, "Service Unavailable", payload)
+                return
         if path in ("/internal/data-tasks/host-run", "/internal/data-tasks/host-kill"):
             if method != "POST":
                 await _send_http(
@@ -29140,6 +29408,7 @@ async def _handle_client(
                 403: "Forbidden",
                 409: "Conflict",
                 500: "Internal Server Error",
+                503: "Service Unavailable",
             }.get(code, "Bad Gateway")
             await _send_http(writer, code, status_label, payload)
             return
@@ -29196,7 +29465,9 @@ async def main() -> None:
     t0_host = time.monotonic()
     host_detail = ""
     try:
-        await bridge.recover_host_runner_state_on_startup()
+        host_rec = await bridge.initialize_host_runner_on_startup()
+        if host_rec.get("skipped"):
+            host_detail = f"skipped={host_rec.get('reason') or 'unknown'}"
     except Exception as exc:
         host_detail = f"error={type(exc).__name__}"
         logger.warning("Startup host data-task runner recovery warning: %s", type(exc).__name__)
