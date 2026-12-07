@@ -788,7 +788,14 @@ def _split_oversized_section(
         return [{"title": sec_title, "content": []}]
 
     def make_sec(part_index: int, lines: list[str]) -> dict[str, Any]:
-        eff_title = sec_title if not sec_title or part_index == 0 else f"{sec_title}（续）"
+        if not sec_title or part_index == 0:
+            eff_title = sec_title
+        else:
+            # Keep a trailing "（折叠）" marker last so continuation parts stay collapsed.
+            m = COLLAPSIBLE_SUFFIX_RE.search(sec_title)
+            eff_title = (
+                f"{sec_title[: m.start()].rstrip()}（续）{m.group(0)}" if m else f"{sec_title}（续）"
+            )
         return {"title": eff_title, "content": lines}
 
     def fits_single(part_index: int, text: str) -> bool:

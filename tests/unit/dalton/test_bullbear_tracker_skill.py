@@ -2827,3 +2827,20 @@ def test_bullbear_presubmit_card_rejection_and_skipped_target_rules() -> None:
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert "不必再查 `status`" in skill
     assert "服务端未保存报告" in skill
+
+
+def test_split_collapsible_section_keeps_continuations_collapsed() -> None:
+    body = "\n\n".join(f"第 {i} 段：" + "长尾风险说明。" * 20 for i in range(12))
+
+    def fits(sections: list[dict]) -> bool:
+        return sum(len("\n".join(sec["content"])) for sec in sections) <= 400
+
+    parts = RENDER._split_oversized_section("长期风险（折叠）", body, fits_fn=fits)
+    assert len(parts) > 1
+    assert parts[0]["title"] == "长期风险（折叠）"
+    for part in parts[1:]:
+        assert part["title"] == "长期风险（续）（折叠）"
+        assert RENDER.COLLAPSIBLE_SUFFIX_RE.search(part["title"])
+
+    plain = RENDER._split_oversized_section("核心结论", body, fits_fn=fits)
+    assert [p["title"] for p in plain[1:]] == ["核心结论（续）"] * (len(plain) - 1)
