@@ -103,7 +103,15 @@ async def require_deployment_admin_session(
                 "session_auth_required",
                 "Interactive web session authentication is required.",
             )
-        await require_catalog_admin_async(user_id)
+        try:
+            await require_catalog_admin_async(user_id)
+        except HTTPException as exc:
+            if exc.status_code == 403 and not isinstance(exc.detail, dict):
+                raise _forbid(
+                    "admin_required",
+                    str(exc.detail or "Administrator privileges are required."),
+                ) from exc
+            raise
         await admit_caller(request, user_id)
         return user_id
 

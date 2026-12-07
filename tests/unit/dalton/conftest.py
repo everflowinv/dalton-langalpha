@@ -219,6 +219,14 @@ def _empty_member_removal_ledger_by_default(
                     return_value=(set(), set()),
                 ),
             )
+            mp.setattr(
+                member_removals_db,
+                "list_active_member_removals",
+                create_autospec(
+                    member_removals_db.list_active_member_removals,
+                    return_value=[],
+                ),
+            )
             from contextlib import asynccontextmanager as _acm
 
             @_acm

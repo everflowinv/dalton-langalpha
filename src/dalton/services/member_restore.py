@@ -35,6 +35,7 @@ transaction with the same deadlock-free lock order as Phase 1 removal
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -100,7 +101,31 @@ def _as_utc(value: Any) -> datetime | None:
 
 def _conflict_for_unrestorable_ledger(
     latest_row: Mapping[str, Any] | None,
+    *,
+    expected_removal_id: str | None = None,
 ) -> MemberRestoreConflictError:
+    if expected_removal_id is not None:
+        if latest_row is None:
+            return MemberRestoreConflictError(
+                "Member removal record has changed",
+                reason="record_changed",
+            )
+        latest_id = str(latest_row.get("removal_id") or "").strip()
+        phase = str(latest_row.get("phase") or "").strip().lower()
+        if latest_id != expected_removal_id:
+            return MemberRestoreConflictError(
+                "Member removal record has changed",
+                reason="record_changed",
+            )
+        if phase in ("trashed", "purging", "purged"):
+            return MemberRestoreConflictError(
+                "Member retention window has expired and can no longer be restored",
+                reason="expired",
+            )
+        return MemberRestoreConflictError(
+            "Member removal record has changed",
+            reason="record_changed",
+        )
     if latest_row is None:
         return MemberRestoreConflictError(
             "Member has no removal record eligible for restore",
@@ -386,9 +411,14 @@ async def restore_member(
     target_user_id: str,
     actor_user_id: str,
     *,
+    expected_removal_id: str | None = None,
     client_ip: str | None = None,
 ) -> dict[str, Any]:
     """Restore a ``sealed`` or unexpired ``trashed`` member back to active status.
+
+    When ``expected_removal_id`` is provided, matches that exact ``removal_id`` in
+    the atomic ``UPDATE`` and raises :class:`MemberRestoreConflictError` with
+    ``reason='record_changed'`` if the record was already restored or superseded.
 
     Returns the updated ``dalton_member_removals`` row as a dict.
     Raises HTTP 403 if ``actor_user_id`` is not an active admin, or
@@ -401,6 +431,18 @@ async def restore_member(
         raise HTTPException(status_code=403, detail="Administrator privileges required")
     if not target_uid or is_company_system_user(target_uid):
         raise HTTPException(status_code=400, detail="Valid target_user_id is required")
+
+    normalized_removal_id: str | None = None
+    if expected_removal_id is not None:
+        raw_rid = str(expected_removal_id).strip()
+        if raw_rid:
+            try:
+                normalized_removal_id = str(uuid.UUID(raw_rid))
+            except ValueError as exc:
+                raise MemberRestoreConflictError(
+                    "Member removal record has changed",
+                    reason="record_changed",
+                ) from exc
 
     supabase_synced_on_restore = get_dalton_auth_mode() != "supabase"
     restored_row: dict[str, Any]
@@ -453,13 +495,17 @@ async def restore_member(
                     target_user_id=target_uid,
                     actor_user_id=actor_uid,
                     supabase_synced=supabase_synced_on_restore,
+                    expected_removal_id=normalized_removal_id,
                     conn=conn,
                 )
                 if updated_ledger is None:
                     latest = await member_removals_db.get_latest_member_removal(
                         target_uid, conn=conn
                     )
-                    raise _conflict_for_unrestorable_ledger(latest)
+                    raise _conflict_for_unrestorable_ledger(
+                        latest,
+                        expected_removal_id=normalized_removal_id,
+                    )
 
                 restored_row = updated_ledger
                 previous_tier = str(restored_row.get("previous_tier") or "").strip().lower()
