@@ -545,29 +545,29 @@ def test_researchdata_bridge_test_delay_try_except_and_test_mode(monkeypatch: py
 async def test_dalton_startup_config_error_vs_transient_db_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """J3 §3.1: RolePolicyError (via PTC_CONFIG_FILE) and missing migration raise DaltonStartupConfigError; transient DB error does not."""
+    """J3 §3.1: RolePolicyError (via LANGALPHA_CONFIG_FILE) and missing migration raise DaltonStartupConfigError; transient DB error does not."""
     from src.dalton.llm import role_policy as rp_mod
 
     assert issubclass(RolePolicyError, DaltonStartupConfigError)
 
-    # 0. Bad assist role via PTC_CONFIG_FILE raises RolePolicyError (which is a DaltonStartupConfigError)
+    # 0. Bad assist role via LANGALPHA_CONFIG_FILE raises RolePolicyError (which is a DaltonStartupConfigError)
     bad_cfg_file = tmp_path / "agent_config.yaml"
     bad_cfg_file.write_text(
         "llm:\n  name: claude-opus-5-5-oauth\n  assist: muse-spark-1.3-contributor-oauth\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("PTC_CONFIG_FILE", str(bad_cfg_file))
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(bad_cfg_file))
     with pytest.raises(RolePolicyError, match="muse-spark-1.3-contributor-oauth"):
         rp_mod.enforce_role_policy_on_startup()
 
-    # Also verify base + agent_config.dalton.yaml overlay merge when PTC_CONFIG_FILE points to base file
+    # Also verify base + agent_config.dalton.yaml overlay merge when LANGALPHA_CONFIG_FILE points to base file
     bad_cfg_file.write_text("llm:\n  name: claude-opus-5-5-oauth\n", encoding="utf-8")
     overlay_file = tmp_path / "agent_config.dalton.yaml"
     overlay_file.write_text("llm:\n  assist: muse-spark-1.3-contributor-oauth\n", encoding="utf-8")
     monkeypatch.setenv("APP_ENV", "dalton")
     with pytest.raises(RolePolicyError, match="muse-spark-1.3-contributor-oauth"):
         rp_mod.enforce_role_policy_on_startup()
-    monkeypatch.delenv("PTC_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("LANGALPHA_CONFIG_FILE", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
 
     # 1. Missing migration (psycopg.errors.UndefinedTable) raises DaltonStartupConfigError

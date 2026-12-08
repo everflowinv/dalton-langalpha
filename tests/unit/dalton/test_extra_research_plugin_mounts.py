@@ -255,6 +255,7 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DALTON_PLUGIN_ACME_NOTES_ENABLED",
         "DALTON_PLUGIN_BETA_NOTES_ENABLED",
         "DALTON_CAP_COMPANY_WIKI",
+        "LANGALPHA_CONFIG_FILE",
         "PTC_CONFIG_FILE",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -1136,7 +1137,7 @@ class TestResearchHostStartupBindingHTTP:
             "      call_timeout_s: 625\n",
             encoding="utf-8",
         )
-        monkeypatch.setenv("PTC_CONFIG_FILE", str(agent_cfg_path))
+        monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(agent_cfg_path))
         monkeypatch.setenv("APP_ENV", "core")
         monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_root))
         monkeypatch.setenv("DALTON_PLUGIN_ACME_NOTES_ENABLED", "1")

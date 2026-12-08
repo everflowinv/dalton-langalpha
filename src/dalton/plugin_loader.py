@@ -95,7 +95,7 @@ def builtin_bundled_mcp_server_names() -> frozenset[str]:
 def _find_agent_config_path(environ: Mapping[str, str] | None = None) -> Path | None:
     """Locate ``agent_config.yaml`` following ``harness.config.file_utils`` search order."""
     env = os.environ if environ is None else environ
-    env_path = str(env.get("PTC_CONFIG_FILE") or "").strip()
+    env_path = str(env.get("LANGALPHA_CONFIG_FILE") or "").strip()
     if env_path:
         candidate = Path(env_path).expanduser()
         if candidate.is_file():

@@ -54,6 +54,11 @@ class StagedOutbox(Protocol):
     def emit(self) -> None:
         """Tell the live stream what was stored; only after the commit."""
 
+    # DALTON-HOOK(channel-chart-snapshot): generic accessor for staged layer payloads across outbox implementations
+    def layer_bodies(self) -> Sequence[Any]:
+        """Staged layer payloads for snapshot registration and rendering."""
+        ...
+
 
 class CommandOutboxTaker(Protocol):
     async def stage(self, outbox: Outbox, workspace_id: str | None) -> StagedOutbox | None:
@@ -76,3 +81,13 @@ async def stage(outbox: Outbox, workspace_id: str | None) -> StagedOutbox | None
     if taker is None:
         return None
     return await taker.stage(outbox, workspace_id)
+
+
+# DALTON-HOOK(channel-chart-snapshot): read staged layer payloads through StagedOutbox without naming pack types
+def extract_layer_bodies(outbox: StagedOutbox | None) -> Sequence[Any]:
+    if outbox is None:
+        return ()
+    getter = getattr(outbox, "layer_bodies", None)
+    if callable(getter):
+        return getter() or ()
+    return ()

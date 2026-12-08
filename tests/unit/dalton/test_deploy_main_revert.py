@@ -11,7 +11,13 @@ _WATCHDOG_SCRIPT = _REPO_ROOT / "scripts/dalton/ops/prod/watchdog.sh"
 _OPS_LOCK_SCRIPT = _REPO_ROOT / "scripts/dalton/ops/prod/_ops_lock.sh"
 
 
-def _init_temp_repo(tmp_path: Path, *, with_migration_change: bool = True) -> tuple[Path, str, str]:
+def _init_temp_repo(
+    tmp_path: Path,
+    *,
+    with_migration_change: bool = True,
+    base_finance_rev: str | None = None,
+    next_finance_rev: str | None = None,
+) -> tuple[Path, str, str]:
     repo = tmp_path / "repo"
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -25,6 +31,11 @@ def _init_temp_repo(tmp_path: Path, *, with_migration_change: bool = True) -> tu
     (repo / "migrations/versions/146_baseline.py").write_text(
         "revision = '146'\ndown_revision = None\n"
     )
+    if base_finance_rev is not None:
+        (repo / "src/packs/finance/migrations/versions").mkdir(parents=True)
+        (repo / f"src/packs/finance/migrations/versions/{base_finance_rev}_base.py").write_text(
+            f"revision = '{base_finance_rev}'\ndown_revision = None\n"
+        )
     (repo / "web").mkdir()
     (repo / "scripts/dalton").mkdir(parents=True)
     (repo / "file.txt").write_text("v1\n")
@@ -38,6 +49,12 @@ def _init_temp_repo(tmp_path: Path, *, with_migration_change: bool = True) -> tu
         )
         (repo / "migrations/versions/147_next.py").write_text(
             "revision = '147'\ndown_revision = '146'\n"
+        )
+    if next_finance_rev is not None:
+        (repo / "src/packs/finance/migrations/versions").mkdir(parents=True, exist_ok=True)
+        down_expr = repr(base_finance_rev) if base_finance_rev is not None else "None"
+        (repo / f"src/packs/finance/migrations/versions/{next_finance_rev}_next.py").write_text(
+            f"revision = '{next_finance_rev}'\ndown_revision = {down_expr}\n"
         )
     (repo / "file.txt").write_text("v2\n")
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
@@ -715,7 +732,9 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
     # Case 1: readable recorded and current versions (both changed)
     case1 = tmp_path / "readable"
     case1.mkdir()
-    repo1, pre_ff1, head1 = _init_temp_repo(case1, with_migration_change=True)
+    repo1, pre_ff1, head1 = _init_temp_repo(
+        case1, with_migration_change=True, next_finance_rev="0001"
+    )
     res1, trace1, docker1 = _run_revert_with_fake_docker(
         repo1,
         case1,
@@ -1414,4 +1433,120 @@ def test_revert_deploy_manual_instructions_when_neither_pre_ff_nor_target_matche
         < out.index('target_migration_heads "$RESET_SHA"')
         < out.index('git reset --keep "$RESET_SHA"')
     )
+
+
+def test_finance_chain_revert_recommendation_and_downgrade_target(tmp_path: Path) -> None:
+    """Finance chain participates in revert recommendation, auto-revert guard, and downgrade target."""
+    # Case 1: Pre-deploy finance=0001, target=0002, live DB migrated to 0002 -> recommends TARGET,
+    # and manual downgrade command targets recorded pre-deploy revision 0001 (NOT base).
+    c1 = tmp_path / "fin_0001_to_0002"
+    c1.mkdir()
+    repo1, pre_ff1, head1 = _init_temp_repo(
+        c1,
+        with_migration_change=False,
+        base_finance_rev="0001",
+        next_finance_rev="0002",
+    )
+    res1, _, _ = _run_revert_with_fake_docker(
+        repo1,
+        c1,
+        pre_ff=pre_ff1,
+        migrating_deploy="1",
+        backend_touched="1",
+        pre_ff_dalton_rev="d040",
+        pre_ff_upstream_rev="146",
+        pre_ff_finance_rev="0001",
+        cur_dalton_out="d040\n",
+        cur_upstream_out="146\n",
+        cur_finance_reg_out="alembic_version_finance\n",
+        cur_finance_out="0002\n",
+    )
+    assert res1.returncode != 0
+    assert f"PRE_FF ({pre_ff1}) 迁移链 head: dalton=d040, upstream=146, finance=0001" in res1.stdout
+    assert f"TARGET ({head1}) 迁移链 head: dalton=d040, upstream=146, finance=0002" in res1.stdout
+    assert f"RESET_SHA={head1}" in res1.stdout
+    assert "python -m src.packs.migrate downgrade finance 0001" in res1.stdout
+    assert "python -m src.packs.migrate downgrade finance base" not in res1.stdout
+
+    # Case 2: Dalton & upstream match TARGET, but DB finance is still at 0001 while TARGET has 0002 ->
+    # recommends PRE_FF (which matches all 3 chains), not TARGET.
+    c2 = tmp_path / "fin_not_applied_yet"
+    c2.mkdir()
+    repo2, pre_ff2, head2 = _init_temp_repo(
+        c2,
+        with_migration_change=False,
+        base_finance_rev="0001",
+        next_finance_rev="0002",
+    )
+    res2, _, _ = _run_revert_with_fake_docker(
+        repo2,
+        c2,
+        pre_ff=pre_ff2,
+        migrating_deploy="1",
+        backend_touched="1",
+        pre_ff_dalton_rev="d040",
+        pre_ff_upstream_rev="146",
+        pre_ff_finance_rev="0001",
+        cur_dalton_out="d040\n",
+        cur_upstream_out="146\n",
+        cur_finance_reg_out="alembic_version_finance\n",
+        cur_finance_out="0001\n",
+    )
+    assert res2.returncode != 0
+    assert f"RESET_SHA={pre_ff2}" in res2.stdout
+
+    # Case 3: DB finance is unreadable ("") while finance chain exists -> recommends neither commit,
+    # and downgrade command prints <部署前Finance版本> placeholder rather than base.
+    c3 = tmp_path / "fin_unreadable"
+    c3.mkdir()
+    repo3, pre_ff3, _head3 = _init_temp_repo(
+        c3,
+        with_migration_change=False,
+        base_finance_rev="0001",
+        next_finance_rev="0002",
+    )
+    res3, _, _ = _run_revert_with_fake_docker(
+        repo3,
+        c3,
+        pre_ff=pre_ff3,
+        migrating_deploy="1",
+        backend_touched="1",
+        pre_ff_dalton_rev="d040",
+        pre_ff_upstream_rev="146",
+        pre_ff_finance_rev="",
+        cur_dalton_out="d040\n",
+        cur_upstream_out="146\n",
+        finance_rc=1,
+    )
+    assert res3.returncode != 0
+    assert "RESET_SHA=<已核对一致的提交>" in res3.stdout
+    assert "python -m src.packs.migrate downgrade finance <部署前Finance版本>" in res3.stdout
+
+    # Case 4: Auto-revert with MIGRATING_DEPLOY=0 is blocked when PRE_FF_FINANCE_REV != PRE_FF finance head.
+    c4 = tmp_path / "fin_blocks_auto_revert"
+    c4.mkdir()
+    repo4, pre_ff4, head4 = _init_temp_repo(
+        c4,
+        with_migration_change=False,
+        base_finance_rev="0001",
+        next_finance_rev=None,
+    )
+    res4, _, _ = _run_revert_with_fake_docker(
+        repo4,
+        c4,
+        pre_ff=pre_ff4,
+        migrating_deploy="0",
+        backend_touched="0",
+        pre_ff_dalton_rev="d040",
+        pre_ff_upstream_rev="146",
+        pre_ff_finance_rev="未建",
+        cur_dalton_out="d040\n",
+        cur_upstream_out="146\n",
+        cur_finance_reg_out="\n",
+    )
+    assert res4.returncode != 0
+    assert "AUTO-REVERT ABORTED" in res4.stdout
+    assert subprocess.check_output(["git", "-C", str(repo4), "rev-parse", "HEAD"], text=True).strip() == head4
+    assert "python -m src.packs.migrate downgrade finance base" in res4.stdout
+
 

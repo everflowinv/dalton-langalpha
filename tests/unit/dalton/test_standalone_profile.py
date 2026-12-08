@@ -65,6 +65,7 @@ def _set_profile_env(
     monkeypatch.delenv("DALTON_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_TIMEZONE", raising=False)
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+    monkeypatch.delenv("LANGALPHA_CONFIG_FILE", raising=False)
     monkeypatch.delenv("PTC_CONFIG_FILE", raising=False)
     _clear_all_caches()
 

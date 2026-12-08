@@ -248,11 +248,16 @@ async def _assemble_skills(
     user_id: str,
     include_disabled: bool,
     workspace_id: str | None,
+    *,
+    # DALTON-HOOK(team-sharing): filter platform skills' MCP audience by the actual visitor while reading owner's skill settings
+    audience_user_id: str | None = None,
 ) -> dict:
     """The merged listing for one scope: platform + user tier, plus — inside a
     workspace — that workspace's rows shadowing same-named user skills and its
     disables of inherited ones."""
-    platform = await _offered_platform_skills(user_id)
+    platform = await _offered_platform_skills(
+        audience_user_id if audience_user_id is not None else user_id
+    )
     disabled_builtins = await get_disabled_builtin_skills(user_id)
     overrides = await get_skill_command_overrides(user_id)
     bundles = await _bundle_state(user_id)
@@ -433,7 +438,12 @@ async def get_skills(
         # No attribution here: the bundle a skill came from is only meaningful
         # next to the switch that turns it off, and this view has no account.
         return {"skills": [_platform_info(s) for s in await _offered_platform_skills(None)]}
-    return await _assemble_skills(read_user_id, include_disabled, workspace_id)
+    return await _assemble_skills(
+        read_user_id,
+        include_disabled,
+        workspace_id,
+        audience_user_id=user_id,  # DALTON-HOOK(team-sharing)
+    )
 
 
 @router.get("/limits", response_model=SkillLimitsResponse)

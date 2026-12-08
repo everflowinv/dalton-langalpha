@@ -441,8 +441,11 @@ async def finalize(
             if store is not None:
                 await _store_outbox(conn, row, outbox, store)
                 # DALTON-HOOK(channel-chart-snapshot): persist pending DM chart snapshots in the same finalize tx
-                if row.get("outbox_layers") and outbox is not None and getattr(outbox, "rows", None):
-                    await _register_pending_command_chart_snapshots(conn, row, outbox)
+                if row.get("outbox_layers") and outbox is not None:
+                    get_layers = getattr(outbox, "layer_bodies", None)
+                    layer_bodies = get_layers() if callable(get_layers) else ()
+                    if layer_bodies:
+                        await _register_pending_command_chart_snapshots(conn, row, layer_bodies)
             if oom_kill_on is not None:
                 await _count_oom_kill(conn, oom_kill_on, command_id)
             if outcome.report != "none":
@@ -484,7 +487,7 @@ async def _store_outbox(
 
 
 async def _register_pending_command_chart_snapshots(
-    conn, row: Dict[str, Any], outbox: Any
+    conn, row: Dict[str, Any], bodies: Any
 ) -> None:
     """DALTON-HOOK(channel-chart-snapshot): record status='pending' chart snapshots in the
     same finalize transaction (isolated in a savepoint so snapshot metadata issues never abort
@@ -508,7 +511,7 @@ async def _register_pending_command_chart_snapshots(
                 thread_id=str(thread_id),
                 run_id=str(run_id),
                 user_id=str(row.get("user_id") or "") or None,
-                bodies=outbox.rows,
+                bodies=bodies,
                 command_id=str(row.get("command_id") or "") or None,
             )
             if pending:

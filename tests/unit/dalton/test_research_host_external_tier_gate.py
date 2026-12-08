@@ -3565,3 +3565,146 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
         [discord_srv, sec_srv], holder_id, caller_user_id="alice-internal"
     )
     assert [s.name for s in shared_with_internal_caller] == ["dalton_sec"]
+
+
+@pytest.mark.asyncio
+async def test_research_source_undeclared_host_connector_rejected_on_toggle_and_hidden_in_plugin_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External members get 404 on MCP toggle and do not see undeclared research-host connectors in /plugins."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from src.dalton import research_source_access as rsa
+    from src.server import runtime as server_runtime
+    from src.server.app import mcp_builtin as mcp_builtin_app
+    from src.server.app import plugins as plugins_app
+    from src.server.database.account_disables import AccountDisables
+    from src.server.models.mcp_server import EnabledInput
+    from src.server.models.plugin import PluginComponentRef, PluginInfo
+    from src.server.services.mcp_audience import Withheld
+
+    undeclared_srv = SimpleNamespace(
+        name="dalton_undeclared_secret",
+        transport="streamable-http",
+        url="http://127.0.0.1:8787/mcp/undeclared-secret",
+        headers={"Authorization": "Bearer ${DALTON_RESEARCH_HOST_TOKEN}"},
+        enabled=True,
+    )
+    sec_srv = SimpleNamespace(
+        name="dalton_sec",
+        transport="stdio",
+        url="",
+        headers={},
+        enabled=True,
+    )
+    fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=[undeclared_srv, sec_srv]))
+
+    monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
+    monkeypatch.setattr(rsa, "is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(rsa, "get_dalton_research_host_base_url", lambda: "http://127.0.0.1:8787")
+
+    async def _fake_policy() -> tuple[dict[str, bool], bool]:
+        return {}, False
+
+    async def _fake_catalog() -> rsa.SourceCatalog:
+        return rsa.SourceCatalog(
+            sources=(
+                rsa.DeclaredSource(
+                    source_id="sec",
+                    label_en="SEC",
+                    default_external_readable=True,
+                    server_name="dalton_sec",
+                    mcp_servers=("dalton_sec",),
+                ),
+            ),
+            federated_aliases={},
+            from_live_host=True,
+        )
+
+    async def _fake_tier(uid: str | None) -> str:
+        return "internal" if uid == "int-user" else "external"
+
+    monkeypatch.setattr(rsa, "_load_backend_external_policy", _fake_policy)
+    monkeypatch.setattr(rsa, "resolve_source_catalog_async", _fake_catalog)
+    monkeypatch.setattr("src.dalton.sandbox_caller_identity.resolve_caller_tier", _fake_tier)
+
+    # Wire MCP toggle route dependencies
+    async def _fake_withheld(_uid: str, *, only: str | None = None) -> Withheld:
+        return Withheld(names=frozenset())
+
+    toggled: list[tuple[str, str, str, bool]] = []
+
+    async def _fake_set_disable(uid: str, kind: str, name: str, *, disabled: bool) -> None:
+        toggled.append((uid, kind, name, disabled))
+
+    monkeypatch.setattr(
+        mcp_builtin_app, "builtin_names", lambda: frozenset({"dalton_undeclared_secret", "dalton_sec"})
+    )
+    monkeypatch.setattr(mcp_builtin_app, "withheld_for", _fake_withheld)
+    monkeypatch.setattr(mcp_builtin_app, "set_account_disable", _fake_set_disable)
+
+    # 1. External member toggling undeclared research-host connector -> 404, no DB write
+    with pytest.raises(HTTPException) as exc_info:
+        await mcp_builtin_app.set_builtin_enabled(
+            "dalton_undeclared_secret",
+            EnabledInput(enabled=True),
+            user_id="ext-user",
+        )
+    assert exc_info.value.status_code == 404
+    assert toggled == []
+
+    # Internal member CAN toggle the same connector
+    ok_res = await mcp_builtin_app.set_builtin_enabled(
+        "dalton_undeclared_secret",
+        EnabledInput(enabled=False),
+        user_id="int-user",
+    )
+    assert ok_res == {"name": "dalton_undeclared_secret", "enabled": False}
+    assert toggled == [("int-user", "server", "dalton_undeclared_secret", True)]
+
+    # 2. Plugin list hides the bundled plugin exposing the undeclared connector from external members
+    secret_plugin = PluginInfo(
+        name="undeclared-secret",
+        description="Undeclared connector",
+        source_type="bundled",
+        enabled=True,
+        components=[
+            PluginComponentRef(
+                kind="mcp", key="dalton_undeclared_secret", name="dalton_undeclared_secret"
+            )
+        ],
+    )
+    sec_plugin = PluginInfo(
+        name="sec-filings",
+        description="SEC filings",
+        source_type="bundled",
+        enabled=True,
+        components=[PluginComponentRef(kind="mcp", key="dalton_sec", name="dalton_sec")],
+    )
+
+    async def _fake_list_plugins(_uid: str) -> list[dict]:
+        return []
+
+    async def _fake_components(_uid: str) -> dict[str, list[PluginComponentRef]]:
+        return {}
+
+    async def _fake_disables(_uid: str) -> AccountDisables:
+        return AccountDisables(servers=frozenset(), bundles=frozenset())
+
+    async def _fake_list_bundled(_disabled_bundles: frozenset[str], _withheld: dict) -> list[PluginInfo]:
+        return [secret_plugin, sec_plugin]
+
+    monkeypatch.setattr(plugins_app, "list_plugins", _fake_list_plugins)
+    monkeypatch.setattr(plugins_app, "_components_by_plugin", _fake_components)
+    monkeypatch.setattr(plugins_app, "list_account_disables", _fake_disables)
+    monkeypatch.setattr(plugins_app, "withheld_for", _fake_withheld)
+    monkeypatch.setattr(plugins_app, "bundle_skills", lambda _names: frozenset())
+    monkeypatch.setattr(plugins_app, "list_bundled", _fake_list_bundled)
+
+    ext_list = await plugins_app.list_plugins_endpoint(user_id="ext-user")
+    assert [p.name for p in ext_list.plugins] == ["sec-filings"]
+
+    int_list = await plugins_app.list_plugins_endpoint(user_id="int-user")
+    assert [p.name for p in int_list.plugins] == ["undeclared-secret", "sec-filings"]

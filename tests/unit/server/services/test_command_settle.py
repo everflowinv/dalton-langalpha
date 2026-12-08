@@ -202,3 +202,176 @@ def test_only_an_exit_137_names_a_sandbox_to_count_against():
     assert s.oom_kill_on(computer, 1) is None
     assert s.oom_kill_on(computer, None) is None
     assert s.oom_kill_on({**computer, "provider_ref": None}, 137) is None
+
+
+# DALTON-HOOK(channel-chart-snapshot): real StagedLayers reaches both finalize registration and settle render
+@pytest.mark.pack("finance")
+@pytest.mark.asyncio
+async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypatch):
+    import json
+    from contextlib import asynccontextmanager
+    from unittest.mock import create_autospec
+
+    from harness.core.sandbox.jobs.protocol import Outbox
+    from libs.chartkit.tests.samples import sample
+    from src.dalton import channel_chart_snapshots as ccs
+    from src.dalton.capabilities import CapabilityId
+    from src.packs.finance.command_outbox import ChartLayerOutbox, StagedLayers
+    from src.packs.finance.database import chart_annotation as chart_db
+    from src.server.database import pool as db_pool
+    from src.server.database.runs import command_runs as cr_db
+    from src.server.services.commands import outbox as job_outbox
+
+    class _CursorProto:
+        async def __aenter__(self): ...
+        async def __aexit__(self, *args): ...
+        async def execute(self, *args, **kwargs): ...
+        async def fetchone(self): ...
+
+    class _TxProto:
+        async def __aenter__(self): ...
+        async def __aexit__(self, *args): ...
+
+    class _ConnProto:
+        def cursor(self, *args, **kwargs): ...
+        def transaction(self): ...
+
+    class _RuntimeProto:
+        exec: object
+
+    staged = await ChartLayerOutbox().stage(Outbox((json.dumps(sample("intraday")),)), "ws-1")
+    assert isinstance(staged, StagedLayers)
+    expected_bodies = staged.layer_bodies()
+    assert len(expected_bodies) == 1
+    assert expected_bodies == staged.command_outbox.rows == staged.staged.bodies
+
+    finalized_row = {
+        "command_id": "bg-000000000099",
+        "conversation_thread_id": "thread-1",
+        "run_id": "run-1",
+        "workspace_id": "ws-1",
+        "user_id": "user-1",
+        "tool": "execute_code",
+        "description": "plot chart",
+        "status": "completed",
+        "exit_code": 0,
+        "failure_reason": None,
+        "stopped_by": None,
+        "outbox_report": staged.report,
+        "outbox_layers": list(staged.entries),
+        "job_ref": s.jobs.JobRef(
+            command_id="bg-000000000099",
+            state_dir="/tmp/state",
+            log_path="/tmp/job-1.log",
+            trace_path="/tmp/job-1.trace",
+            log_relpath=".agents/threads/t/commands/bg-000000000099.log",
+        ).to_dict(),
+    }
+
+    cur = create_autospec(_CursorProto, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+    cur.fetchone.return_value = dict(finalized_row)
+
+    tx = create_autospec(_TxProto, instance=True)
+    tx.__aenter__.return_value = tx
+    tx.__aexit__.return_value = None
+
+    conn = create_autospec(_ConnProto, instance=True)
+    conn.cursor.return_value = cur
+    conn.transaction.return_value = tx
+
+    @asynccontextmanager
+    async def _fake_db_conn():
+        yield conn
+
+    inserted_rows: list[object] = []
+
+    async def _fake_encode(rows):
+        return list(rows)
+
+    async def _fake_insert(c, rows):
+        inserted_rows.extend(rows)
+
+    async def _fake_enqueue(*args, **kwargs):
+        return None
+
+    pending_entry = [{"snapshot_id": "snap-1", "chart_id": "SPY:5min"}]
+    register_calls: list[dict] = []
+
+    async def _fake_register(c, **kwargs):
+        register_calls.append(kwargs)
+        return list(pending_entry)
+
+    monkeypatch.setattr(db_pool, "get_db_connection", _fake_db_conn)
+    monkeypatch.setattr(chart_db, "encode_layers", _fake_encode)
+    monkeypatch.setattr(chart_db, "insert_layers", _fake_insert)
+    monkeypatch.setattr(cr_db, "_enqueue_report_back_job", _fake_enqueue)
+    monkeypatch.setattr(ccs, "register_pending_chart_snapshots_in_tx", _fake_register)
+    monkeypatch.setattr(
+        "src.dalton.capabilities.has_capability",
+        lambda cap: cap is CapabilityId.CHANNEL_GATEWAY,
+    )
+
+    ended = await cr_db.finalize(
+        {"command_id": "bg-000000000099", "stopped_by": None},
+        Outcome("completed", exit_code=0),
+        tail="",
+        outbox=staged,
+    )
+    assert ended is not None
+    assert len(inserted_rows) == 1
+    assert len(register_calls) == 1
+    assert register_calls[0]["bodies"] == expected_bodies
+    assert register_calls[0]["thread_id"] == "thread-1"
+    assert register_calls[0]["run_id"] == "run-1"
+    assert register_calls[0]["command_id"] == "bg-000000000099"
+    assert ended["_pending_chart_snapshots"] == pending_entry
+
+    # Now verify settle() extracts the exact same bodies via StagedOutbox and schedules render.
+    render_calls: list[dict] = []
+
+    def _fake_schedule_render(**kwargs):
+        render_calls.append(kwargs)
+
+    async def _fake_read_job_end(exec_client, ref, *, trace=False):
+        return None, Outbox((json.dumps(sample("intraday")),))
+
+    async def _fake_stage(outbox_obj, ws_id):
+        return staged
+
+    async def _fake_finalize(*args, **kwargs):
+        assert kwargs["outbox"] is staged
+        return ended
+
+    async def _fake_discard(*args, **kwargs):
+        return None
+
+    async def _fake_mirror(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(s.jobs, "read_job_end", _fake_read_job_end)
+    monkeypatch.setattr(job_outbox, "stage", _fake_stage)
+    monkeypatch.setattr(cr_db, "finalize", _fake_finalize)
+    monkeypatch.setattr(s.jobs, "discard_jobs", _fake_discard)
+    monkeypatch.setattr(s, "_nudge_hook_drainer", lambda: None)
+    monkeypatch.setattr(s, "mirror_after_end", _fake_mirror)
+    monkeypatch.setattr(ccs, "schedule_chart_snapshots_render", _fake_schedule_render)
+    monkeypatch.setattr("langgraph.config.get_stream_writer", lambda: (lambda _evt: None))
+
+    runtime = create_autospec(_RuntimeProto, instance=True)
+    runtime.exec = object()
+    settled = await s.settle(
+        finalized_row,
+        Outcome("completed", exit_code=0),
+        _state(exit_code=0),
+        runtime,
+        {"kind": "docker", "provider_ref": "sbx-1"},
+    )
+    assert settled is ended
+    assert len(render_calls) == 1
+    assert render_calls[0]["bodies"] == expected_bodies
+    assert render_calls[0]["registered_entries"] == pending_entry
+    assert render_calls[0]["thread_id"] == "thread-1"
+    assert render_calls[0]["run_id"] == "run-1"
+    assert render_calls[0]["user_id"] == "user-1"

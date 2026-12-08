@@ -2159,29 +2159,29 @@ class TestStep2Round2Fixes:
         assert parsed["hits"] == []
         assert len(parsed["consumers"]) == len(storage_refs.STARTUP_MAIN_BUCKET_PROBES)
 
-    def test_fix8_ptc_config_file_selected_and_env_vars_expanded(
+    def test_fix8_langalpha_config_file_selected_and_env_vars_expanded(
         self, tmp_path: Any
     ) -> None:
-        # Custom YAML pointed to by PTC_CONFIG_FILE with NO storage section:
+        # Custom YAML pointed to by LANGALPHA_CONFIG_FILE with NO storage section:
         # must NOT fall back to repo root agent_config.yaml (which sets provider: s3).
         no_storage_yaml = tmp_path / "custom_agent.yaml"
         no_storage_yaml.write_text("llm:\n  name: test-model\n", encoding="utf-8")
 
         resolved_off = storage_config.resolve(
             env={
-                "PTC_CONFIG_FILE": str(no_storage_yaml),
+                "LANGALPHA_CONFIG_FILE": str(no_storage_yaml),
                 "STORAGE_BUCKET_NAME": "dalton-main",
             }
         )
         assert resolved_off.provider == "none"
         assert resolved_off.is_storage_enabled is False
 
-        # Env var expansion (${VAR} and $VAR) in PTC_CONFIG_FILE
+        # Env var expansion (${VAR} and $VAR) in LANGALPHA_CONFIG_FILE
         env_yaml = tmp_path / "env_agent.yaml"
         env_yaml.write_text("storage:\n  provider: ${CUSTOM_STORE_PROV}\n", encoding="utf-8")
         resolved_on = storage_config.resolve(
             env={
-                "PTC_CONFIG_FILE": str(env_yaml),
+                "LANGALPHA_CONFIG_FILE": str(env_yaml),
                 "CUSTOM_STORE_PROV": "s3",
                 "STORAGE_BUCKET_NAME": "dalton-main",
             }
@@ -2193,13 +2193,32 @@ class TestStep2Round2Fixes:
         simple_yaml.write_text("storage:\n  provider: $CUSTOM_STORE_PROV\n", encoding="utf-8")
         resolved_simple = storage_config.resolve(
             env={
-                "PTC_CONFIG_FILE": str(simple_yaml),
+                "LANGALPHA_CONFIG_FILE": str(simple_yaml),
                 "CUSTOM_STORE_PROV": "s3",
                 "STORAGE_BUCKET_NAME": "dalton-main",
             }
         )
         assert resolved_simple.provider == "s3"
         assert resolved_simple.is_storage_enabled is True
+
+        # Legacy PTC_CONFIG_FILE is ignored by Dalton config readers; LANGALPHA_CONFIG_FILE is required.
+        from scripts.dalton import bridge_subprocess_env
+        from scripts.standalone import storage_config as standalone_sc
+        from src.dalton import plugin_loader
+        from src.dalton.conversations import render as conv_render
+
+        assert plugin_loader._find_agent_config_path({"LANGALPHA_CONFIG_FILE": str(no_storage_yaml)}) == no_storage_yaml
+        assert plugin_loader._find_agent_config_path({"PTC_CONFIG_FILE": str(no_storage_yaml)}) != no_storage_yaml
+        assert standalone_sc.resolve_yaml_storage_provider(tmp_path, {"LANGALPHA_CONFIG_FILE": str(simple_yaml)}) == (
+            "$custom_store_prov",
+            True,
+        )
+        assert standalone_sc.resolve_yaml_storage_provider(tmp_path, {"PTC_CONFIG_FILE": str(simple_yaml)}) == (
+            None,
+            False,
+        )
+        assert "LANGALPHA_CONFIG_FILE" in conv_render._WORKSPACE_RENDER_ENV_KEYS
+        assert "LANGALPHA_CONFIG_FILE" in bridge_subprocess_env.ARCHIVE_WORKSPACE_RUNTIME_KEYS
 
 
 # ---------------------------------------------------------------------------

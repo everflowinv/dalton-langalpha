@@ -86,6 +86,8 @@ _START_DEADLINE_S = 30 * 60
 # stop sat 14 h on one, holding the machine lock). The stop then fails into
 # the reconcile, which leaves the machine as its provider has it.
 _STOP_BACKUP_DEADLINE_S = 15 * 60
+# DALTON-HOOK(stop-backup-attach): baseline value of upstream's 15m backup ceiling
+_DEFAULT_STOP_BACKUP_DEADLINE_S = _STOP_BACKUP_DEADLINE_S
 # The whole stop under its heartbeat: the backup, the provider stop (which
 # the provider bounds, up to six minutes for an E2B pause) and the reconcile
 # after a failure. Past it the stop unwinds, its heartbeat lapses, and the
@@ -99,6 +101,22 @@ _STOP_HEARTBEAT_GRACE_S = 5 * 60
 # An archive moves the whole disk to the provider's storage and has no bound
 # of its own, so its heartbeat gets a generous ceiling rather than none.
 _ARCHIVE_HEARTBEAT_MAX_S = 60 * 60
+
+
+def _effective_stop_backup_deadline_s() -> float:
+    """DALTON-HOOK(stop-backup-attach): keep outer backup timeout >= Dalton's configured backup budget."""
+    from src.dalton.services.stop_backup import get_stop_backup_outer_deadline_s
+
+    return get_stop_backup_outer_deadline_s(
+        _STOP_BACKUP_DEADLINE_S,
+        baseline_deadline_s=_DEFAULT_STOP_BACKUP_DEADLINE_S,
+    )
+
+
+def _effective_stop_deadline_s() -> float:
+    """DALTON-HOOK(stop-backup-attach): extend whole-stop deadline when Dalton's backup budget exceeds 15m."""
+    extra = max(0.0, _effective_stop_backup_deadline_s() - _STOP_BACKUP_DEADLINE_S)
+    return _STOP_DEADLINE_S + extra
 
 
 class _MachineLeftRunning(Exception):
@@ -1948,11 +1966,13 @@ class SessionLifecycleMixin:
             # Cancel discovery before teardown to prevent dead-sandbox probes and
             # orphan schemas.
             self._cancel_mcp_discovery(computer_id)
+            # DALTON-HOOK(stop-backup-attach): scale stop deadline & heartbeat when Dalton backup budget exceeds 15m
+            stop_deadline_s = _effective_stop_deadline_s()
             async with computer_stop_heartbeat(
-                computer_id, max_hold_s=_STOP_DEADLINE_S + _STOP_HEARTBEAT_GRACE_S
+                computer_id, max_hold_s=stop_deadline_s + _STOP_HEARTBEAT_GRACE_S
             ):
                 try:
-                    async with asyncio.timeout(_STOP_DEADLINE_S):
+                    async with asyncio.timeout(stop_deadline_s):
                         # And an asset sync still running beside a turn that
                         # has ended, so the backup reads a disk nothing here
                         # is writing. One this worker cannot cancel is given
@@ -2002,7 +2022,7 @@ class SessionLifecycleMixin:
                 # DALTON-HOOK(stop-backup-attach): delegate stop backup (temporary attach, deadline, timing, logging) to Dalton service
                 from src.dalton.services.stop_backup import run_stop_backup
 
-                async with asyncio.timeout(_STOP_BACKUP_DEADLINE_S):
+                async with asyncio.timeout(_effective_stop_backup_deadline_s()):
                     backup_outcome = await run_stop_backup(
                         self,
                         binding,

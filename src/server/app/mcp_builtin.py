@@ -131,8 +131,11 @@ async def set_builtin_enabled(
     await _require_offered(name, user_id)
     # DALTON-HOOK(research-source-access): reject toggles for research builtins hidden from external users
     from src.dalton.research_source_access import is_builtin_mcp_server_hidden_for_user
+    from src.server import runtime
 
-    if await is_builtin_mcp_server_hidden_for_user(name, user_id):
+    if await is_builtin_mcp_server_hidden_for_user(
+        name, user_id, agent_config=runtime.agent_config
+    ):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
     await set_account_disable(user_id, "server", name, disabled=not body.enabled)
     return {"name": name, "enabled": body.enabled}
@@ -163,8 +166,11 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
         filter_mcp_registry_for_caller,
         is_builtin_mcp_server_hidden_for_user,
     )
+    from src.server import runtime
 
-    if await is_builtin_mcp_server_hidden_for_user(name, user_id):
+    if await is_builtin_mcp_server_hidden_for_user(
+        name, user_id, agent_config=runtime.agent_config
+    ):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
     from harness.core.mcp_registry import get_global_registry
 

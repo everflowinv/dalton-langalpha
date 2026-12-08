@@ -52,6 +52,10 @@ class StagedLayers:
     def emit(self) -> None:
         self.staged.emit()
 
+    # DALTON-HOOK(channel-chart-snapshot): expose staged (ref, body) layers via StagedOutbox contract
+    def layer_bodies(self) -> Sequence[Any]:
+        return self.command_outbox.rows
+
 
 class ChartLayerOutbox:
     async def stage(self, outbox: Outbox, workspace_id: str | None) -> StagedLayers | None:

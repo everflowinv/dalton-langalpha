@@ -254,9 +254,7 @@ async def settle(
     if staged is not None and ended.get("outbox_layers"):
         staged.emit()
         # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
-        staged_bodies = getattr(staged, "bodies", None) or getattr(
-            getattr(staged, "staged", None), "bodies", None
-        )
+        staged_bodies = job_outbox.extract_layer_bodies(staged)
         if ended.get("_pending_chart_snapshots") and staged_bodies:
             try:
                 from src.dalton.channel_chart_snapshots import (

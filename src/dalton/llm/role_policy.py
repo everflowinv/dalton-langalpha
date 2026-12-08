@@ -1017,16 +1017,16 @@ def _load_default_agent_config() -> dict[str, Any]:
 
     profile = resolve_profile()
 
-    explicit_env_path = os.getenv("PTC_CONFIG_FILE", "").strip()
+    explicit_env_path = os.getenv("LANGALPHA_CONFIG_FILE", "").strip()
     if explicit_env_path and not Path(explicit_env_path).is_file():
         raise DaltonStartupConfigError(
-            f"PTC_CONFIG_FILE={explicit_env_path!r} does not exist or is not a file."
+            f"LANGALPHA_CONFIG_FILE={explicit_env_path!r} does not exist or is not a file."
         )
 
     cfg_path = find_config_file(
         AGENT_CONFIG_FILE,
         search_paths=[REPO_ROOT],
-        env_var="PTC_CONFIG_FILE",
+        env_var="LANGALPHA_CONFIG_FILE",
     )
     if cfg_path is None:
         raise DaltonStartupConfigError(

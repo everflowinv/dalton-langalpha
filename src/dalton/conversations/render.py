@@ -1345,6 +1345,7 @@ _WORKSPACE_RENDER_ENV_KEYS: frozenset[str] = frozenset(
         "DAYTONA_API_KEY",
         "DAYTONA_SERVER_URL",
         "E2B_API_KEY",
+        "LANGALPHA_CONFIG_FILE",
         "PTC_CONFIG_FILE",
     }
 )

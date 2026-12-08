@@ -333,6 +333,35 @@ def _log_stop_backup_outcome(
         )
 
 
+_STOP_BACKUP_OUTER_SLACK_S = 5.0
+
+
+def get_stop_backup_outer_deadline_s(
+    outer_deadline_s: float,
+    *,
+    baseline_deadline_s: float | None = None,
+) -> float:
+    """Return an outer backup timeout that never truncates Dalton's configured backup timeout.
+
+    ``run_stop_backup`` enforces ``total_timeout_s`` internally and then uses
+    ``close_timeout_s`` to close any temporary provider, so the outer safety timeout
+    is kept at least ``total_timeout_s + close_timeout_s`` plus a small slack whenever
+    Dalton is configured above the baseline ceiling.
+    """
+    dalton_budget = (
+        get_stop_backup_total_timeout_s()
+        + get_stop_backup_close_timeout_s()
+        + _STOP_BACKUP_OUTER_SLACK_S
+    )
+    if (
+        baseline_deadline_s is not None
+        and outer_deadline_s < baseline_deadline_s
+        and dalton_budget <= baseline_deadline_s
+    ):
+        return float(outer_deadline_s)
+    return max(float(outer_deadline_s), dalton_budget)
+
+
 async def run_stop_backup(
     manager: Any,
     binding: Any,

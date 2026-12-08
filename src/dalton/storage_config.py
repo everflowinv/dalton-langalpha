@@ -129,13 +129,13 @@ def _find_project_root(start_path: Path | None = None) -> Path | None:
 def _find_agent_config_path(*, env: Mapping[str, str] | None = None) -> Path | None:
     """Follow ``harness.config.file_utils.load_agent_config`` discovery order.
 
-    1. ``PTC_CONFIG_FILE`` (when set and exists)
+    1. ``LANGALPHA_CONFIG_FILE`` (when set and exists)
     2. ``CWD/agent_config.yaml``
     3. ``<git project root>/agent_config.yaml`` (falling back to ``REPO_ROOT``)
     4. ``~/.ptc-agent/agent_config.yaml``
     """
     em = _env_map(env)
-    env_path = em.get("PTC_CONFIG_FILE")
+    env_path = em.get("LANGALPHA_CONFIG_FILE")
     if env_path:
         candidate = Path(env_path)
         if candidate.exists():
@@ -167,7 +167,7 @@ def _load_agent_storage_section(
     """Read the merged ``storage`` mapping from ``agent_config.yaml`` (+ profile overlay).
 
     Matches ``harness.config.file_utils.load_agent_config`` file selection
-    (``PTC_CONFIG_FILE`` first), sibling overlay merging, and ``$VAR`` / ``${VAR}``
+    (``LANGALPHA_CONFIG_FILE`` first), sibling overlay merging, and ``$VAR`` / ``${VAR}``
     environment variable expansion.
     """
     em = _env_map(env)

@@ -269,6 +269,7 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
     )
     # DALTON-HOOK(research-source-access): hide bundled research plugins that are not readable by external members
     from src.dalton.research_source_access import filter_bundled_plugins_for_user
+    from src.server import runtime
 
     bundled_plugins = await filter_bundled_plugins_for_user(
         await list_bundled(
@@ -276,6 +277,7 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
             {"mcp": gone_without.names, "skill": bundle_skills(gone_without.names)},
         ),
         user_id,
+        agent_config=runtime.agent_config,
     )
     # Bundles ship with the app rather than being installed, so they lead the
     # list and are not counted against the user's slots.
