@@ -1,28 +1,22 @@
-"""Thread CRUD: list, get, update, delete, external-id stamp, market watch."""
+"""Thread CRUD: list, get, update, delete, external-id stamp."""
 
 import asyncio
-from datetime import datetime, timezone
-from typing import Literal, Optional
-from uuid import UUID
+from typing import Optional
 
 
 from fastapi import HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
-from src.server.database.market_targets import cancel_targets, list_thread_targets
-from src.server.services.features import user_feature_enabled
-from src.server.models.automation import MarketType
-from src.server.services.market_targets.changes import targets_changed
-from src.server.services.market_targets.listing import watch_spelling
+import src.packs as packs
 from src.server.services.wakeups import cancel as wakeups_cancel
 from src.server.services.commands.control import (
     delete_thread_ending_commands,
     request_running_stops,
 )
 from src.server.services.llm.thread_model import require_selectable_model
-from src.server.services.thread_lifecycle import project_lifecycle
-from src.server.services.thread_lifecycle_feed import (
+from src.server.contracts.thread_lifecycle import project_lifecycle
+from src.server.services.thread_feed import (
     publish_thread_archived,
     publish_thread_deleted,
     publish_thread_model,  # DALTON-HOOK(model-picker-races)
@@ -50,7 +44,6 @@ from src.server.utils.api import (
     CurrentUserId,
     StampThreadAuth,
 )
-from src.utils.market_watch import get_watchlist
 from src.server.models.conversation import (
     WorkspaceThreadListItem,
     WorkspaceThreadsListResponse,
@@ -495,6 +488,7 @@ async def mark_thread_seen(
     return ThreadSeenResponse(**result)
 
 
+<<<<<<< HEAD
 class MarketWatchTarget(BaseModel):
     target_id: str
     symbol: str
@@ -606,6 +600,8 @@ async def _authorize_thread_write(thread_id: str, user_id: str):
     # --- DALTON-HOOK(colleague-dispatch): end ---
 
 
+=======
+>>>>>>> upstream/main
 @router.delete("/{thread_id}", response_model=ThreadDeleteResponse)
 async def delete_thread_endpoint(
     thread_id: str, principal: WorkspaceDeletePrincipal, request: Request
@@ -615,7 +611,7 @@ async def delete_thread_endpoint(
 
     Permanently deletes the thread and all associated data due to CASCADE constraints.
     """
-    from src.server.database.order_attempts import refuse_attempts_on_thread_delete
+    from src.server.services import pending_work
     from src.server.services.thread_mutation import (
         MutationConflict,
         MutationUnavailable,
@@ -647,9 +643,9 @@ async def delete_thread_endpoint(
             await delete_thread_ending_commands(
                 thread_id,
                 # Before the delete and on its session: nothing is left that
-                # could answer or spend an order still waiting in this thread,
-                # and a refusal outliving a failed delete fails closed.
-                before_delete=lambda conn: refuse_attempts_on_thread_delete(
+                # could answer or spend work still waiting in this thread, and
+                # a refusal outliving a failed delete fails closed.
+                before_delete=lambda conn: pending_work.thread_deleted(
                     thread_id, conn=conn
                 ),
             )
@@ -658,16 +654,17 @@ async def delete_thread_endpoint(
         except MutationUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e))
 
-        # Invalidate existence cache + the thread's market-watch list, so a
-        # recreated thread id can't inherit the old symbols within the TTL.
+        # Invalidate existence cache + what the packs keep per thread, so a
+        # recreated thread id can't inherit them within the TTL.
         from src.server.database.conversation import thread_exists_key
         from src.utils.cache.redis_cache import get_cache_client
-        from src.utils.market_watch import watch_key
 
         cache = get_cache_client()
         if cache.enabled and cache.client:
             try:
-                await cache.client.delete(thread_exists_key(thread_id), watch_key(thread_id))
+                await cache.client.delete(
+                    thread_exists_key(thread_id), *packs.thread_cache_keys(thread_id)
+                )
             except Exception:
                 pass
 

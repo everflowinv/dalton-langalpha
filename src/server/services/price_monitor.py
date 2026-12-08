@@ -166,15 +166,15 @@ def _wakeup_as_target(row: Dict[str, Any]) -> Dict[str, Any]:
 
 async def _armed_rows(thread_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Armed targets and price wakeups, of every thread or of *thread_ids*."""
-    from src.server.database import market_targets as targets_db
-    from src.server.database.wakeups import read as wakeups_read
+    from src.packs.finance.wakeups import fire as wakeups_fire
+    from src.packs.finance.database import market_targets as targets_db
 
     if thread_ids is None:
         targets = await targets_db.list_armed_targets()
-        wakeups = await wakeups_read.list_armed_price_wakeups()
+        wakeups = await wakeups_fire.list_armed_price_wakeups()
     else:
         targets = await targets_db.list_armed_targets(thread_ids=thread_ids)
-        wakeups = await wakeups_read.list_armed_price_wakeups(thread_ids)
+        wakeups = await wakeups_fire.list_armed_price_wakeups(thread_ids)
     return [*targets, *(_wakeup_as_target(row) for row in wakeups)]
 
 
@@ -201,9 +201,9 @@ def _nudge_hook_drainer() -> None:
     """Post-commit hint that a notice was enqueued; the drainer's poll in
     every worker is what delivers it, so a failed nudge is not an error."""
     try:
-        from src.server.services.hook_outbox import HookOutboxDrainer
+        from src.server.ports.outbox import nudge
 
-        HookOutboxDrainer.get_instance().nudge()
+        nudge()
     except Exception:
         logger.debug("[PriceMonitor] hook drainer nudge failed", exc_info=True)
 
@@ -1025,7 +1025,7 @@ class PriceMonitorService:
     async def _claim_wakeups(
         self, targets: List[Dict[str, Any]], price: float, traded_at: Optional[datetime]
     ) -> None:
-        from src.server.database.wakeups import fire as wakeups_fire
+        from src.packs.finance.wakeups import fire as wakeups_fire
 
         wakeup_ids = [target["target_id"] for target in targets]
         try:
@@ -1052,7 +1052,7 @@ class PriceMonitorService:
     async def _claim_targets(
         self, targets: List[Dict[str, Any]], price: float, traded_at: Optional[datetime]
     ) -> None:
-        from src.server.database import market_targets as targets_db
+        from src.packs.finance.database import market_targets as targets_db
 
         target_ids = [target["target_id"] for target in targets]
         try:
@@ -1145,7 +1145,7 @@ class PriceMonitorService:
         message only delays a change until the timed reload re-reads the table.
         """
         from src.server.services.market_targets.signals import TARGETS_CHANGED_CHANNEL
-        from src.server.services.workspace_status_pubsub import get_shared_pubsub_client
+        from src.utils.cache.pubsub_pool import get_shared_pubsub_client
 
         while not self._shutdown_event.is_set():
             pubsub = None
@@ -1202,6 +1202,7 @@ class PriceMonitorService:
             await self._sweep_targets()
 
     async def _sweep_targets(self) -> None:
+<<<<<<< HEAD
         from src.server.database import market_targets as targets_db
         from src.server.database.backend_drain import is_backend_draining
 
@@ -1209,6 +1210,9 @@ class PriceMonitorService:
         if await is_backend_draining(ignore_closed_pool=True):
             logger.info("[PriceMonitor] Backend is draining; skipping target warning sweep")
             return
+=======
+        from src.packs.finance.database import market_targets as targets_db
+>>>>>>> upstream/main
 
         try:
             warned = 0

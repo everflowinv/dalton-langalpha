@@ -10,6 +10,7 @@ import {
 import { SearchField } from './aria-search-field';
 import { ComposerPopover, MENU_ROW, usePickToDraft } from './chat-input.composerPopover';
 import { getModelDisplayName } from './chat-input.helpers';
+import { NoticeHeader, type ComposerNotice } from './chat-input.notices';
 import { cn } from '@/lib/utils';
 import { llmProviderArt } from '@/lib/providerArt';
 import { isClaudeCodeModel } from '@/lib/claudeCode';
@@ -17,6 +18,7 @@ import { CheckNowFor } from '@/components/modelAccess/PlanCheck';
 import { PickerPlanMeter, type PickerMeter } from '@/components/modelAccess/PlanUsage';
 import type { CheckTarget } from '@/components/modelAccess/usePlanCheck';
 import { isImeComposing } from '@/lib/ime';
+import { focusIsLost } from '@/lib/inputModality';
 import { favoriteSections, type ModelConnection, type ModelGroup } from '@/lib/modelGroups';
 import { isSubscription, subscriptionPayer, type Payer } from '@/lib/modelPayer';
 import { usePayerLabel } from '@/hooks/usePayerLabel';
@@ -142,7 +144,7 @@ export function ModelPicker({
   triggerRef, isOpen, onOpenChange, direction, container, draftRef, onPick, onManage, notice, tuning, disabled = false, ...list
 }: ModelListProps & {
   /** A warning about the next send on the current model, heading the picker. */
-  notice?: ReactNode;
+  notice?: ComposerNotice | null;
   triggerRef: RefObject<HTMLButtonElement | null>;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
@@ -169,6 +171,17 @@ export function ModelPicker({
     pickToDraft();
     onOpenChange(false);
   };
+  const searchRef = useRef<HTMLInputElement>(null);
+  // A warning that goes while the picker is open, or gives way to another,
+  // takes the focus on its buttons with it: back to the search the list's
+  // keys run from.
+  const noticeKey = notice?.key ?? null;
+  const lastNoticeKey = useRef(noticeKey);
+  useEffect(() => {
+    const changed = lastNoticeKey.current !== null && noticeKey !== lastNoticeKey.current;
+    lastNoticeKey.current = noticeKey;
+    if (changed && isOpen && focusIsLost()) searchRef.current?.focus();
+  }, [isOpen, noticeKey]);
   return (
     <ComposerPopover
       triggerRef={triggerRef}
@@ -184,11 +197,20 @@ export function ModelPicker({
       // Tall enough for the longest pane; a short window still caps it.
       className={cn('h-[23rem]', wide ? 'w-[37rem]' : 'w-96')}
     >
-      {notice}
+      {notice && (
+        <NoticeHeader
+          notice={notice}
+          onClose={() => onOpenChange(false)}
+          // Hiding hands focus to the search too, even where the other
+          // window's warning takes the row with a Hide a second Enter would press.
+          onHide={() => searchRef.current?.focus()}
+        />
+      )}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
           <ModelList
             {...list}
+            searchRef={searchRef}
             onPick={(model) => {
               const status = list.rowStatus(model, Date.now());
               if ('unavailable' in status) {
@@ -368,10 +390,20 @@ function viewOf({
  *  the brand's payer start over on each opening. */
 // DALTON-HOOK(antigravity-series): wire selectableSeries & customModels into ModelList
 function ModelList({
+<<<<<<< HEAD
   selectedModel, metadata, payers, groups, favorites, recent, onToggleFavorite, onToggleFavoriteMany,
   seriesCatalog, selectableSeries, rawMetadata, customModels, rowStatus, planMeter, onPick, onManage,
   taskCostBaseline,
 }: ModelListProps & { onPick: (model: string) => void; onManage: () => void }) {
+=======
+  selectedModel, metadata, payers, groups, favorites, recent, onToggleFavorite, rowStatus, planMeter, onPick, onManage,
+  taskCostBaseline, searchRef: inputRef,
+}: ModelListProps & {
+  onPick: (model: string) => void;
+  onManage: () => void;
+  searchRef: RefObject<HTMLInputElement | null>;
+}) {
+>>>>>>> upstream/main
   const { t } = useTranslation();
   const isMobile = useIsMobile(); // DALTON-HOOK(mobile-web)
   const costLabel = useCostMarksLabel(taskCostBaseline, metadata);
@@ -386,7 +418,6 @@ function ModelList({
   const [connectionTab, setConnectionTab] = useState<string | null>(null);
   const { contains } = useFilter({ sensitivity: 'base' });
   const listId = useId();
-  const inputRef = useRef<HTMLInputElement>(null);
   const firstRowRef = useRef<HTMLDivElement | null>(null);
   const currentRowRef = useRef<HTMLDivElement | null>(null);
   const { attach: attachRail, style: railFade } = useFadeAtEnd<HTMLDivElement>();

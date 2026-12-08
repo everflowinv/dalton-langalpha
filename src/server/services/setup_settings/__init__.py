@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Vendor keys and the sandbox choice a self-hosted deployment sets in the app.
 
 They live in one encrypted table and reach existing code as environment values,
@@ -71,3 +72,6 @@ async def stop() -> None:
     from src.server.services.setup_settings.follow import stop_following
 
     await stop_following()
+=======
+"""Vendor keys and the sandbox choice a self-hosted deployment sets in the app."""
+>>>>>>> upstream/main

@@ -1,11 +1,12 @@
 """
-FastAPI application setup, initialization, and middleware configuration.
+The FastAPI application, built at import.
 
-This module contains:
-- Application lifespan management (startup/shutdown)
-- Global state initialization (agent_config, workspace_manager, checkpointer)
-- Middleware setup (CORS, request ID)
-- Router registration
+The app's parts sit beside this module, and it puts them together in the order
+the app needs them:
+- lifespan.py: what starts before the server serves and stops after
+- middleware.py: the middleware and the preview proxy around it
+- errors.py: the exception handlers
+- routes.py: the routers, the packs' after the server's own parts'
 """
 
 # ============================================================================
@@ -16,7 +17,6 @@ This module contains:
 # async code runs to avoid "ProactorEventLoop" errors when opening connection pools.
 import sys
 import asyncio
-import gc
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -24,70 +24,34 @@ if sys.platform == "win32":
 # ============================================================================
 # Imports and Global Variables
 # ============================================================================
-import importlib
 import logging
 import os
-import re
-import signal
 import certifi
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
-from uuid import uuid4
+from fastapi import FastAPI
 
-from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.exception_handlers import http_exception_handler
-from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from starlette.middleware.gzip import GZipMiddleware
-
-from ptc_agent.core.sandbox.livefs_runtime.protocol import PREFIX as LIVEFS_PREFIX
-from ptc_agent.core.sandbox.platform_secrets import PlatformSecretError
-from ptc_agent.core.sandbox.providers.ssh_errors import SSHConnectError
-from src.server.services.computer_errors import NeedsComputer
-from ptc_agent.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
-from src.server.app.logos import LOGOS_PREFIX, router as logos_router
-from src.server.preview_proxy import install_preview_proxy
-from src.config.logging_config import configure_logging
-from src.config.settings import (
-    get_allowed_origins,
-    is_brokerage_marks_warm_on_startup_enabled,
-)
-from src.observability import init_otel, init_otel_runtime, shutdown_otel_runtime
-from src.observability.private_query import drop_span_query
-from src.server.services.runs.executor import LocalRunExecutor
-from src.server.services import activity
-from src.server.services.policy import PolicyDenied
-from src.server.services.cli_calls import CliCallRecorder
-from src.server.services.membership import MembershipReadScope
-from src.server.utils.request_client import RequestClientMiddleware
-from src.server.services.background_registry_store import BackgroundRegistryStore
-from src.server.utils.api import caller_of
-from src.server.utils.api import find_malformed_route_ids  # TEMP (malformed-id-diag)
-from src.config.env import RenamedSettingError
-from src.server.services.preview_base import (
-    PreviewProxyConfigurationError,
-    check_preview_proxy_config,
-    preview_proxy_requirements,
-)
-from src.server.utils.pg_sanitize import drop_non_finite
-from src.server.utils.error_sanitization import (
-    COMPUTER_UNREACHABLE_HEADER,
-    sandbox_failure_http,
-    single_line,
-)
+from src.server.agent_runtime import install_agent_runtime
+from src.server.services.automations.lifecycle import trigger_types as automation_trigger_types
+from src.server.database.runs.alerts import table as outbox_alert_table
+from src.server.services.artifacts.anchors import registry as comment_anchor_registry
+from src.server.services.connector_families import registry as connector_family_registry
+from src.server.services.profile_files import profile_files as profile_file_table
+from src.tools.wakeups.kinds import registry as wakeup_registry
+from src.tools.wakeups.schedule import kinds as wakeup_kinds
+from src.server.app.middleware import exempt_from_gzip, install_middleware
+from src.server.app.errors import install_exception_handlers
+from src.server.app.lifespan import lifespan, load_server_parts
+from src.observability import init_otel
+from src.observability.otel import FASTAPI_INSTRUMENT_KWARGS
 
 # Phase 1: install fork-safe class-level instrumentor patches BEFORE FastAPI(...)
 # is constructed. FastAPIInstrumentor patches the FastAPI class — must run
 # before any instance exists. No providers, no daemon threads here.
 #
-# Phase 2 (init_otel_runtime) runs in the lifespan startup below, AFTER any
+# Phase 2 (init_otel_runtime) runs in the lifespan startup (lifespan.py), AFTER any
 # fork performed by uvicorn --workers N. Daemon threads inside BatchSpanProcessor
 # / PeriodicExportingMetricReader do not survive fork(), so they must be
 # created per-worker.
@@ -98,6 +62,7 @@ _otel_enabled = init_otel()
 
 logger = logging.getLogger(__name__)
 
+<<<<<<< HEAD
 
 INTERNAL_SERVER_ERROR_DETAIL = "Internal Server Error"
 
@@ -1700,6 +1665,8 @@ async def _lifespan(app: FastAPI):
     logger.info("Application shutdown complete")
 
 
+=======
+>>>>>>> upstream/main
 # ============================================================================
 # FastAPI App Initialization and Middleware Setup
 # ============================================================================
@@ -1716,11 +1683,30 @@ if _otel_enabled:
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-        FastAPIInstrumentor.instrument_app(app, server_request_hook=drop_span_query)
+        FastAPIInstrumentor.instrument_app(app, **FASTAPI_INSTRUMENT_KWARGS)
     except Exception as _otel_exc:  # noqa: BLE001
         logger.warning("FastAPIInstrumentor.instrument_app failed: %s", _otel_exc)
 
+#: What the server's own domains and each loaded pack add to the server.
+_builtin_parts, _pack_parts = load_server_parts()
+# And to every agent this process builds, with the server as their host.
+install_agent_runtime()
+# The kinds the packs add, read now so one that clashes with a base kind
+# stops the start rather than the first wakeup or automation, and a pack whose
+# wakeup handlers do not match its kinds stops it before the first sweep; the
+# connector families likewise, so two packs claiming one stops it before the
+# first save, and the comment anchor kinds before the first comment sent; the
+# outbox alerts before the first statement on one; the profile files before
+# the first read of the folder.
+wakeup_kinds()
+wakeup_registry()
+automation_trigger_types()
+connector_family_registry()
+comment_anchor_registry()
+outbox_alert_table()
+profile_file_table()
 
+<<<<<<< HEAD
 class RequestIDMiddleware:
     """Add request ID for tracing without using BaseHTTPMiddleware"""
 
@@ -2066,83 +2052,19 @@ async def _needs_computer_handler(request: Request, exc: NeedsComputer) -> JSONR
 
 app.add_exception_handler(NeedsComputer, _needs_computer_handler)
 
+=======
+install_middleware(app)
+install_exception_handlers(app)
+>>>>>>> upstream/main
 
 # ============================================================================
 # Router Registration
 # ============================================================================
-# Import routers
-from src.server.app.threads import router as threads_router
-from src.server.app.sessions import router as sessions_router
-from src.server.app.utilities import health_router
-from src.server.app.computers import router as computers_router
-from src.server.app.computers_ssh import router as computers_ssh_router
-from src.server.app.computers_browser import router as computers_browser_router
-from src.server.app.workspaces import router as workspaces_router
-from src.server.app.home import router as home_router
-from src.server.app.workspace_files import router as workspace_files_router
-from src.server.app.workspace_files import wsfiles_router
-from src.server.app.attachments import router as attachments_router
-from src.server.app.workspace_sandbox import router as workspace_sandbox_router
-from src.server.app.workspace_browser import router as workspace_browser_router
-from src.server.app.chart_annotations import router as chart_annotations_router
-from src.server.app.artifact_frames import frame_router as artifact_frame_router
-from src.server.app.artifacts import router as artifacts_router
-from src.server.app.artifacts import workspace_router as artifact_records_router
-from src.server.app.workspace_sandbox import preview_redirect_router
-from src.server.app.market_data import router as market_data_router
-from src.server.app.bars import router as bars_router
-from src.server.app.user_events import router as user_events_router
-from src.server.app.cli_approvals import router as cli_approvals_router
-from src.server.app.vendor_terms import router as vendor_terms_router
-from src.server.app.users import router as users_router
-from src.server.app.reports import router as reports_router
-from src.server.app.trading_permission import router as trading_permission_router
-from src.server.app.push_devices import router as push_devices_router
-from src.server.app.features import router as features_router
-from src.server.app.claude_code import router as claude_code_router
-from src.server.app.claude_code_computers import router as claude_code_computers_router
-from src.server.app.watchlist import router as watchlist_router
-from src.server.app.portfolio import router as portfolio_router
-from src.server.app.news import router as news_router
-from src.server.app.calendar import router as calendar_router
-from src.server.app.sec_proxy import router as sec_proxy_router
-from src.server.app.api_keys import router as api_keys_router
-from src.server.app.automations import router as automations_router
-from src.server.app.insights import router as insights_router
-from src.server.app.oauth import OAuthRefusal, router as oauth_router
-from src.server.app.orders import router as orders_router
-from src.server.app.activity import router as activity_router
-from src.server.app.org_library import router as org_library_router
-from src.server.app.drive import router as drive_router
-from src.server.app.drive_memo import router as drive_memo_router
-from src.server.app.shared_workspaces import router as shared_workspaces_router
-from src.server.app.public import router as public_router
-from src.server.app.share_links import (
-    owner_router as share_link_owner_router,
-    router as share_links_router,
-)
-from src.server.app.skills import router as skills_router
-from src.server.app.subagents import router as subagents_router
-from src.server.app.skills import workspace_router as workspace_skills_router
-from src.server.app.memo import router as memo_router
-from src.server.app.memory import router as memory_router
-from src.server.app.workflows import include_workflow_router
-from src.server.app.egress_relay import router as egress_relay_router
-from src.server.app.livefs import router as livefs_router
-from src.server.app.drive_mount import router as drive_mount_router
-from src.server.app.mcp_catalog import router as mcp_catalog_router
-from src.server.app.mcp_brokerages import router as mcp_brokerages_router
-from src.server.app.mcp_builtin import router as mcp_builtin_router
-from src.server.app.mcp_org_connectors import router as mcp_org_connectors_router
-from src.server.app.mcp_icons import router as mcp_icons_router
-from src.server.app.mcp_oauth import router as mcp_oauth_router
-from src.server.app.plugins import router as plugins_router
-from src.server.app.marketplace import router as marketplace_router
-from src.server.app.user_vault import router as user_vault_router
-from src.server.app.mcp_servers import router as mcp_servers_router
-from src.server.app.search import router as search_router
-from src.server.app.web_dist import serve_web_dist
+# The routers' modules load here, once the app, its middleware and its
+# exception handlers exist.
+from src.server.app.routes import include_routers
 
+<<<<<<< HEAD
 # The LangAlpha Data WS proxy, only when LANGALPHA_DATA_URL is set
 from src.config.settings import LANGALPHA_DATA_ENABLED
 
@@ -2376,3 +2298,6 @@ app.include_router(
 
 # Last, and only ever reached by a request no route above matched.
 serve_web_dist(app)
+=======
+exempt_from_gzip(include_routers(app, _builtin_parts, _pack_parts))
+>>>>>>> upstream/main

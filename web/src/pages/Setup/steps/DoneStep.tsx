@@ -12,9 +12,14 @@ import { modelPrefs } from '@/lib/modelPreferences';
 import { useModelSlotCopy } from '@/components/model/useModelSlotCopy';
 import { useWelcomeOffer } from '@/pages/Onboarding/welcome/useWelcomeOffer';
 import { readSetupReturn, returnFromSetup } from '@/lib/setupReturn';
+<<<<<<< HEAD
 // DALTON-HOOK(dalton-setup): show team-configured provider label only when team sharing has available models
 import { isDaltonBuild } from '@/config/brand';
 import { useDaltonTeamModels } from '../answers/useTeamModels';
+=======
+import { openingPathFor } from '@/lib/appRoutes';
+import { useServerPacks } from '@/hooks/useServerPacks';
+>>>>>>> upstream/main
 
 // ---------------------------------------------------------------------------
 // DoneStep — confirmation screen
@@ -22,6 +27,7 @@ import { useDaltonTeamModels } from '../answers/useTeamModels';
 
 export default function DoneStep() {
   const navigate = useNavigate();
+  const opening = openingPathFor(useServerPacks());
   const { preferences } = usePreferences();
   const { apiKeys } = useApiKeys();
   const { t } = useTranslation();
@@ -34,12 +40,12 @@ export default function DoneStep() {
   // A connection sends the user back the moment it works, so a return that
   // reaches this screen came another way (an invitation code, or skipping
   // ahead past the providers already connected). It still wins over the
-  // dashboard. This screen doesn't know which provider, so it names none.
+  // opening page. This screen doesn't know which provider, so it names none.
   const [hasReturn] = useState(() => readSetupReturn() !== null);
 
   const handlePrimary = () => {
     if (hasReturn && returnFromSetup()) return;
-    navigate('/dashboard', { replace: true });
+    navigate(opening, { replace: true });
   };
 
   // ---------------------------------------------------------------------------

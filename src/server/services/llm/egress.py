@@ -39,13 +39,19 @@ import httpx2
 import openai
 from fastapi import HTTPException
 
+<<<<<<< HEAD
 from src.llms.llm import CONNECTION_PARAM_KEYS, ENDPOINT_PARAM_KEYS, LLM, param_levels
 from src.server.utils.egress_guard import (
+=======
+from src.llms.llm import CONNECTION_PARAM_KEYS, ENDPOINT_PARAM_KEYS, param_levels
+from src.utils.egress_guard import (
+>>>>>>> upstream/main
     EgressBlockedError,
     EgressResolutionError,
     resolve_public_ips,
     resolve_public_ips_sync,
 )
+from src.utils.hosts import canonical_host
 
 # DALTON-HOOK(team-model-catalog): track unmodified LLM.get_model_config so operator endpoint checks avoid sync DB I/O
 _DEFAULT_GET_MODEL_CONFIG_FUNC = LLM.get_model_config.__func__
@@ -253,7 +259,8 @@ async def endpoint_refusal(url: str, *, require_resolution: bool = True) -> str 
         return NOT_HTTP
     if parts.scheme not in ("http", "https") or not host:
         return NOT_HTTP
-    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
+    name = canonical_host(host) or host
+    if name == "localhost" or name.endswith(".localhost"):
         return PRIVATE_ADDRESS
     if not require_resolution and _CHECK_RESOLVER.full() and not _is_address(host):
         return None

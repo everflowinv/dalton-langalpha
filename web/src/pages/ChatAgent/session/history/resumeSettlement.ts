@@ -262,11 +262,16 @@ export function applyHistoryToolResult({ event, assistantMessageId, pairState, p
     );
   }
 
+<<<<<<< HEAD
   // Resolve pending create_workspace, start_question, ptc_agent, or secretary action interrupt from tool_call_result
   const settled = settleProposalFromResult(pending, event.tool_call_id as string | undefined, event, setMessages);
   // DALTON-HOOK(cos-settings-tools): finalize submitting workspace/secretary cards already marked by hitl_interrupt_ids
   if (!settled && event.tool_call_id) {
     setMessages((prev) => settleLiveProposalFromResult(prev, event.tool_call_id as string, event));
   }
+=======
+  // Resolve pending create_workspace, start_question, hand-off or secretary action interrupt from tool_call_result
+  settleProposalFromResult(pending, event.tool_call_id as string | undefined, event, setMessages);
+>>>>>>> upstream/main
 }
 

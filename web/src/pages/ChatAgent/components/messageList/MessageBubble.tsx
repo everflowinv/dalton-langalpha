@@ -15,9 +15,10 @@ import { ReportFailure } from '@/components/ui/error-banner';
 import { isReportable } from '@/lib/upstreamFailure';
 import { SentMessageBody } from './SentMessageBody';
 import type { StructuredError } from '@/utils/rateLimitError';
-import { countDedupedSources, type CreditPauseState, type MessageProvenance, type UserMessage, type PendingToolCallChunk, type ProvenanceRecord, type PTCAgentProposalState, type SubagentTaskRecord, type ToolApprovalState, type TurnStop, type WidgetDraft } from '@/types/chat';
+import { countDedupedSources, type CreditPauseState, type MessageProvenance, type UserMessage, type PendingToolCallChunk, type ProvenanceRecord, type AnalystProposalState, type SubagentTaskRecord, type ToolApprovalState, type TurnStop, type WidgetDraft } from '@/types/chat';
 import { TextShimmer } from '@/components/ui/text-shimmer';
-import { AttachmentCard, InlineSelectionCards, InlineWidgetDeck } from './attachments';
+import { AttachmentCard, InlineWidgetDeck } from './attachments';
+import { PackUserDecks } from './packUserDecks';
 import type { AttachmentData, WidgetChipShape } from './attachments';
 import { MessageContentSegments } from './MessageContentSegments';
 import { OverflowCollapse } from './OverflowCollapse';
@@ -195,8 +196,6 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
   const hasAttachments = isUser && attachments && attachments.length > 0;
   const widgetSnapshots = message.widgetSnapshots as WidgetChipShape[] | undefined;
   const hasWidgetSnapshots = isUser && widgetSnapshots && widgetSnapshots.length > 0;
-  const chartSelections = message.chartSelections as UserMessage['chartSelections'];
-  const hasChartSelections = isUser && chartSelections && chartSelections.length > 0;
   const provenance = isUser ? (message.provenance as MessageProvenance | undefined) : undefined;
   const shared = useSharedBubble(message as UserMessage, turnIndex);
   // Another member's message in a shared workspace's thread, drawn at the
@@ -633,7 +632,7 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
         isTurnTail={isTurnTail}
         endsReply={endsReply}
         isSubagentView={isSubagentView}
-        ptcAgentProposals={(message.ptcAgentProposals as Record<string, PTCAgentProposalState>) || EMPTY_OBJ}
+        analystProposals={(message.analystProposals as Record<string, AnalystProposalState>) || EMPTY_OBJ}
         secretaryActionProposals={(message.secretaryActionProposals as Record<string, Record<string, unknown>>) || EMPTY_OBJ}
         // DALTON-HOOK(watchlist): pass personal watchlist confirmation proposals to MessageContentSegments
         watchlistProposals={(message.watchlistProposals as Record<string, Record<string, unknown>>) || EMPTY_OBJ}
@@ -891,6 +890,7 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
           <InlineWidgetDeck snapshots={widgetSnapshots!} />
         )}
 
+<<<<<<< HEAD
         {/* Chart selection cards -- the regions / price levels the user picked
             on the chart and attached to this send. Read-only summary. */}
         {hasChartSelections && (
@@ -910,6 +910,11 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
               : (message.queueError as StructuredError).message}
           </div>
         )}
+=======
+        {/* What a pack draws of what this send carried for it (the regions
+            and price levels picked on a chart). Read-only. */}
+        {isUser && <PackUserDecks message={message as UserMessage} />}
+>>>>>>> upstream/main
         </>
         )}
 

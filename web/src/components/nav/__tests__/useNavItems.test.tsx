@@ -74,11 +74,17 @@ beforeEach(() => {
 });
 
 describe('the primary nav', () => {
+<<<<<<< HEAD
   it('draws every non-orders item by default when isDaltonBuild is false', () => {
     const defaultItems = NAV_ITEMS.filter(
       (item) => item.requires !== 'orders' && item.requires !== 'org_library' && item.requires !== 'drive',
     ).map((item) => item.key);
     expect(keys()).toEqual(defaultItems);
+=======
+  it('draws every ungated item whatever the gate answers', () => {
+    const ungated = NAV_ITEMS.filter((item) => !item.requires && !item.gate).map((item) => item.key);
+    expect(keys()).toEqual(ungated);
+>>>>>>> upstream/main
     servers = [httpCatalogServer({ url: MOOMOO.url, oauth_status: 'connected' })];
     expect(keys()).toEqual(expect.arrayContaining(defaultItems));
   });

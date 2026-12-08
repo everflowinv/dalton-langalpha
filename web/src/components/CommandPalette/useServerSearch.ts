@@ -152,6 +152,7 @@ export function useSearchPages(
 
 // DALTON-HOOK(global-search): document/ticker previews do not request conversation turn preview
 const previewKey = (target: PreviewTarget | undefined) =>
+<<<<<<< HEAD
   !target || target.kind === 'ticker' || target.kind === 'document'
     ? ''
     : target.kind === 'turn'
@@ -261,6 +262,9 @@ export function useDaltonDocumentSearch(
     failure,
   };
 }
+=======
+  !target || target.kind === 'pack' ? '' : target.kind === 'turn' ? `${target.threadId}#${target.turnIndex}` : target.threadId;
+>>>>>>> upstream/main
 
 /** The turn (or a thread's latest exchange) behind the selected row, read once the selection rests. */
 export function useSearchPreview(target: PreviewTarget | undefined) {

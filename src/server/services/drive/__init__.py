@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """The Drive: a server-held file tree per space, read and written by people
 and their agents. A memo keeps every version with who made it and why; any
 other file keeps the copy from before its last save, for a while.
@@ -750,3 +751,6 @@ async def restore_version(
     async with changing(space) as tx:
         return await tx.restore_version(entry_id, seq, actor, note_of(note))
 
+=======
+"""The Drive, a server-held file tree per space."""
+>>>>>>> upstream/main

@@ -25,6 +25,7 @@ import { useArchiveThreadConfirm } from '@/pages/ChatAgent/components/threadArch
 import { useTeamWorkspaces } from '@/pages/ChatAgent/components/dalton/TeamSharing'; // DALTON-HOOK(colleague-dispatch)
 import { archiveThreadRow, pinThreadRow, renameThreadRow } from '@/pages/ChatAgent/hooks/threadRowMutations';
 import { useRemoveThread } from '@/pages/ChatAgent/hooks/useRemoveThread';
+<<<<<<< HEAD
 import { buildMarketViewUrl } from '@/pages/MarketView/utils/marketRoute';
 // DALTON-HOOK(colleague-dispatch): palette checks workspace permissions before offering new-thread actions
 import {
@@ -32,6 +33,8 @@ import {
   useNavAccessContext,
 } from '@/pages/ChatAgent/components/NavigationRows';
 import type { Workspace } from '@/types/api';
+=======
+>>>>>>> upstream/main
 import { fileHref, type Names, type NewWork, type ThreadRef, type Verbs } from './rows';
 
 /**
@@ -311,9 +314,13 @@ export function useVerbs(archiveThread: Verbs['archiveThread']): Verbs {
         navigate(fileHref(workspaceId, path), { state: { workspaceName: label(byId.get(workspaceId)) || undefined } });
       }
     },
+<<<<<<< HEAD
     // DALTON-HOOK(global-search): open Dalton memo and workspace file-content hits
     openDocument: (doc) => navigateToDaltonDocument(doc, { homeWorkspaceId, navigate, queryClient }),
     openChart: (symbol) => navigate(buildMarketViewUrl({ symbol })),
+=======
+    go: (path) => navigate(path),
+>>>>>>> upstream/main
     copy: (text) =>
       void copyText(text).then(
         () => toast({ title: t('common.copied') }),

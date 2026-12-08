@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
+<<<<<<< HEAD
 from src.server.database.workspace import get_workspace
 from src.server.services.workspace_manager import WorkspaceManager
 from src.tools.secretary.chief_of_staff import (
@@ -22,6 +23,10 @@ from src.tools.secretary.chief_of_staff import (
     delegate_to_analyst,
 )
 from src.tools.secretary.tools import hitl_confirm
+=======
+from src.tools.secretary._commands import HANDOFF_INTERRUPT_TYPE
+from src.tools.secretary.chief_of_staff import CHIEF_OF_STAFF_TOOLS, delegate_to_analyst
+>>>>>>> upstream/main
 
 USER_ID = "user-1"
 HOME_ID = "33333333-3333-3333-3333-333333333333"
@@ -230,8 +235,14 @@ async def test_the_hand_off_card_names_the_model_the_call_named(model):
         )
 
     kind, payload = confirm.call_args.args
-    assert kind == "ptc_agent"
+    assert kind == HANDOFF_INTERRUPT_TYPE
     assert payload["model"] == model
+
+
+def test_the_hand_off_cards_type_keeps_its_spelling():
+    """Clients match this value exactly to draw the approval card, so a build
+    that spelled it another way would send them a card they do not know."""
+    assert HANDOFF_INTERRUPT_TYPE == "ptc_agent"
 
 
 def test_the_hand_off_is_the_chief_of_staffs_only_tool():

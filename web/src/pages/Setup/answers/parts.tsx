@@ -20,7 +20,7 @@ import { useChangeAnswers } from './flow';
 import { effectiveModelsAnswer, type SetupAnswers } from './setupSteps';
 
 /** The answers' tags, in this deployment's words: self-hosted names the
- *  server's models and computers rather than LangAlpha's, and in the desktop
+ *  server's models and computers rather than the product's, and in the desktop
  *  app the server is the reader's own computer. */
 // DALTON-HOOK(dalton-setup): normalize legacy model answers and use teamModels tag in Dalton
 function answerTags(

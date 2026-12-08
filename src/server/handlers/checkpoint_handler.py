@@ -28,6 +28,7 @@ from src.server.utils.checkpoint_helpers import (
     interrupt_records,  # DALTON-HOOK(cos-settings-tools)
     newest_checkpoint,  # DALTON-HOOK(team-model-catalog)
     turn_base_checkpoint_id,
+    waiting_interrupt_ids,
 )
 from src.server.utils.pg_sanitize import normalize_uuid
 from src.server.models.chat import ChatRequest
@@ -715,10 +716,16 @@ async def settle_resume_request(
     after this check is caught at START, which refuses the answer if a run
     started after the horizon; read first, so no fork can fall between the
     check and the horizon.
+
+    An answer to a card no longer waiting is refused the same way: a report's
+    turn set it aside, or the user's own message went past it, and resumed
+    it would run nothing. The client reloads the chat, which shows the card
+    settled.
     """
     branch = await threads_read.get_thread_branch_read(thread_id)
     checkpointer = get_checkpointer()
     stale = await turn_base_checkpoint_id(checkpointer, thread_id) is not None
+<<<<<<< HEAD
     newest = None
     if not stale and (request.checkpoint_id or request.hitl_response):
         # DALTON-HOOK(cos-settings-tools): load newest checkpoint only when checkpoint_id or hitl_response needs it
@@ -732,6 +739,17 @@ async def settle_resume_request(
             maybe_newest = checkpointer.aget_tuple(build_checkpoint_config(thread_id))
             if inspect.isawaitable(maybe_newest):
                 newest = await maybe_newest
+=======
+    if not stale and request.checkpoint_id:
+        newest = await checkpointer.aget_tuple(build_checkpoint_config(thread_id))
+        stale = (
+            newest is None
+            or newest.config["configurable"]["checkpoint_id"] != request.checkpoint_id
+        )
+    if not stale:
+        waiting = await waiting_interrupt_ids(checkpointer, thread_id, None)
+        stale = not set(request.hitl_response or ()) <= waiting
+>>>>>>> upstream/main
     if stale:
         raise HTTPException(status_code=409, detail=stale_fork_detail())
     # --- DALTON-HOOK(cos-settings-tools): begin ---

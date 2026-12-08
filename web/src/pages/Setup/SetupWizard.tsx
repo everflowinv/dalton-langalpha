@@ -24,6 +24,8 @@ import { isDaltonBuild } from '@/config/brand';
 import { useIsPresent } from '@/lib/framer';
 import React from 'react';
 import { withCopy } from '@/i18n';
+import { openingPathFor } from '@/lib/appRoutes';
+import { useServerPacks } from '@/hooks/useServerPacks';
 
 const MethodStep = React.lazy(() => import('./steps/MethodStep'));
 const ProviderStep = React.lazy(() => import('./steps/ProviderStep'));
@@ -122,6 +124,7 @@ export default function SetupWizard() {
   const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
+  const opening = openingPathFor(useServerPacks());
   const { hasAny: hasProvider } = useConfiguredProviders();
   const { user } = useUser();
   const hasPlatformAccess = (user?.access_tier ?? -1) >= 0;
@@ -184,7 +187,7 @@ export default function SetupWizard() {
       return;
     }
     skipSetup();
-    navigate('/dashboard');
+    navigate(opening);
   };
 
   return (

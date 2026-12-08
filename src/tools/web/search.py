@@ -11,7 +11,7 @@ from src.dalton.web_search_spec import (  # DALTON-HOOK(web-search-gemini)
     resolve_registered_search_provider as _dalton_resolve_registered_search_provider,  # DALTON-HOOK(web-search-gemini)
 )
 from src.observability import TOOL_PROVIDER
-from src.tools.decorators import create_logged_tool
+from src.utils.tracking.tool_usage import create_logged_tool
 from src.tools.web.manifest import (
     CAPABILITY_SEARCH,
     providers_with_capability,

@@ -17,9 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from ptc_agent.core.sandbox._shared import _internal_package_uploads
-from ptc_agent.core.sandbox.browser_runtime import install, protocol
-from ptc_agent.core.sandbox.toolset_runtime import cli, converge, units
+from harness.core.sandbox._shared import _internal_package_uploads
+from harness.core.sandbox.browser_runtime import install, protocol
+from harness.core.sandbox.toolset_runtime import cli, converge, units
 
 _ROOT = Path(__file__).resolve().parents[4]
 _PACKAGE = Path(units.__file__).parent
@@ -557,16 +557,46 @@ def test_a_second_name_left_over_is_never_put_back_over_a_working_link(box, monk
     assert os.readlink(name) == "/new/one"
 
 
-@pytest.mark.parametrize(("revisions", "reason"), [((), "no-target"), (("1200", "1300"), "several-targets")])
-def test_a_link_that_does_not_match_exactly_one_path_fails(box, revisions, reason):
+def test_a_link_that_matches_nothing_fails(box):
     (box.base / "ms-playwright").mkdir()
-    table = box.write(box.chrome(revisions))
+    table = box.write(box.chrome(()))
 
     _, answer = box.converge()
 
-    assert answer["units"] == {"chrome-for-testing": f"failed:{reason}"}
+    assert answer["units"] == {"chrome-for-testing": "failed:no-target"}
     assert not os.path.lexists(table.units[0]["expose"][0])
     assert box.versions("chrome-for-testing") == set()
+
+
+def test_a_link_that_matches_several_revisions_takes_the_newest(box):
+    """Images built while the npm and Python Playwright pins differed carry
+    two Chromium revisions; each used to fail the unit on every converge. The
+    revision is compared as a number, so 999 is older than 1200."""
+    unit = box.chrome(("999", "1300", "1200"))
+    # An older revision of the other folder spelling, as Playwright laid out
+    # Chromium before Chrome for Testing.
+    older = box.base / "ms-playwright" / "chromium-1100" / "chrome-linux" / "chrome"
+    older.parent.mkdir(parents=True)
+    older.write_text("1100")
+    box.write(unit)
+
+    code, answer = box.converge("--strict")
+
+    assert (code, answer["units"]) == (0, {"chrome-for-testing": "installed"})
+    assert Path(unit["expose"][0]).read_text() == "1300"
+    assert box.converge()[1]["units"] == {"chrome-for-testing": "current"}
+
+
+def test_a_link_an_image_made_to_the_newest_revision_is_adopted(box):
+    unit = box.chrome(("1200", "1300"))
+    newest = box.base / "ms-playwright" / "chromium-1300" / "chrome-linux64" / "chrome"
+    link = Path(unit["expose"][0])
+    link.parent.mkdir(parents=True)
+    link.symlink_to(newest)
+    box.write(unit)
+
+    assert box.converge()[1]["units"] == {"chrome-for-testing": "adopted"}
+    assert os.readlink(link) == str(newest)
 
 
 def test_a_regular_file_an_old_image_left_is_replaced_by_the_link(box):
@@ -1313,11 +1343,15 @@ def test_the_set_version_follows_the_revision_the_order_and_every_unit_but_not_k
 #: Every table that has shipped, by revision. A change to the table takes a
 #: new revision and a new line here; an existing line never changes, since a
 #: machine that took a revision refuses any table numbered below it.
+<<<<<<< HEAD
 _SHIPPED = {
     1: "7980d11cd0ddf85c",
     # DALTON-HOOK(sandbox-gridcraft): revision 2 adds gridcraft-cli tar_binary unit.
     2: "e8d9b3f9bf0b0d00",
 }
+=======
+_SHIPPED = {1: "7980d11cd0ddf85c", 2: "3963570cfb817ca4"}
+>>>>>>> upstream/main
 
 
 def test_every_change_to_the_shipped_table_raises_its_revision():
@@ -1373,7 +1407,7 @@ def test_the_runtime_ships_beside_the_browsers():
 
 
 def test_the_browser_looks_for_the_policy_where_the_table_puts_it():
-    from ptc_agent.core.sandbox.browser_runtime import protocol
+    from harness.core.sandbox.browser_runtime import protocol
 
     (policy,) = (u for u in units.load().units if u["name"] == "chrome-policy")
     assert policy["expose"] == [protocol.CHROME_POLICY_FILE]

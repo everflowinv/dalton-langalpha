@@ -7,11 +7,13 @@ import types
 
 import pytest
 
-from ptc_agent.agent.middleware.skills import SkillsMiddleware
-from ptc_agent.agent.middleware.skills.registry import build_effective_skill_registry
+from harness.agent.middleware.skills import SkillsMiddleware
+from harness.agent.middleware.skills.registry import build_effective_skill_registry
 from src.server.handlers.chat.request_prep import turn_skill_names
-from src.server.services.user_skills import shared_computer_withheld
+from tests.unit.packs.deployment import runs
+from src.server.services.user_skills import computer_withheld_skills
 
+<<<<<<< HEAD
 # DALTON-HOOK(skills-registry): include dalton-portfolio-diagnosis & enable upstream research skills
 OWN_DATA = {"portfolio-diagnosis", "dalton-portfolio-diagnosis", "dashboard-page", "onboarding", "x-api"}
 
@@ -25,18 +27,33 @@ def _enable_upstream_research_skills(monkeypatch):
     skills_needing_own_data.cache_clear()
     yield
     skills_needing_own_data.cache_clear()
+=======
+_FINANCE = runs("finance")
+# Declared by the bundles every deployment reads, finance's own bundle adding
+# portfolio-diagnosis where finance runs.
+OWN_DATA = {"dashboard-page", "onboarding", "x-api"} | (
+    {"portfolio-diagnosis"} if _FINANCE else set()
+)
+# The ones the registry knows: all finance's skills, so none without it.
+REGISTERED = {"portfolio-diagnosis", "dashboard-page", "onboarding"} if _FINANCE else set()
+>>>>>>> upstream/main
 
 
-def test_bundles_declare_the_skills_that_need_own_data():
-    assert shared_computer_withheld("shared-0000") == OWN_DATA
-    assert shared_computer_withheld("b7000000") == frozenset()
+@pytest.mark.asyncio
+async def test_bundles_declare_the_skills_that_need_own_data():
+    assert await computer_withheld_skills("shared-0000") == OWN_DATA
+    assert await computer_withheld_skills("b7000000") == frozenset()
 
 
 def test_registry_and_slash_commands_leave_them_out():
     personal = build_effective_skill_registry()
     shared = build_effective_skill_registry(withheld=OWN_DATA)
     registered = OWN_DATA & set(personal)
+<<<<<<< HEAD
     assert registered == {"portfolio-diagnosis", "dalton-portfolio-diagnosis", "dashboard-page", "onboarding"}
+=======
+    assert registered == REGISTERED
+>>>>>>> upstream/main
     assert set(personal) - set(shared) == registered
     # A skill that requires one still stays; only the withheld one goes.
     assert "interactive-dashboard" in shared
@@ -93,13 +110,14 @@ async def test_a_shared_workspaces_computer_is_not_given_them(monkeypatch):
     assert person["disabled_skills"] == frozenset({"pdf"})
 
 
-def test_a_shared_workspaces_computer_goes_without_a_per_user_account_bundles_skills(
+@pytest.mark.asyncio
+async def test_a_shared_workspaces_computer_goes_without_a_per_user_account_bundles_skills(
     monkeypatch,
 ):
     """The skills shipped beside a built-in the holder goes without teach only
     that server, so the computer is not given them either."""
-    from ptc_agent.config.core import MCPConfig, MCPServerConfig
-    from src.server.app import setup
+    from harness.config.core import MCPConfig, MCPServerConfig
+    from src.server import runtime
 
     firecrawl = MCPServerConfig(
         name="firecrawl",
@@ -108,8 +126,8 @@ def test_a_shared_workspaces_computer_goes_without_a_per_user_account_bundles_sk
         auth="firecrawl_account",
     )
     monkeypatch.setattr(
-        setup, "agent_config", types.SimpleNamespace(mcp=MCPConfig(servers=[firecrawl]))
+        runtime, "agent_config", types.SimpleNamespace(mcp=MCPConfig(servers=[firecrawl]))
     )
 
-    assert shared_computer_withheld("shared-0000") == OWN_DATA | {"data-catalog"}
-    assert shared_computer_withheld("b7000000") == frozenset()
+    assert await computer_withheld_skills("shared-0000") == OWN_DATA | {"data-catalog"}
+    assert await computer_withheld_skills("b7000000") == frozenset()

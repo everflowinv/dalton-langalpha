@@ -7,6 +7,7 @@ import type { EditDraftStore } from '../../hooks/utils/editDrafts';
 import type { WidgetPrompts } from '../../utils/widgetPrompt';
 import type { ModelOptions } from './types';
 import type { ArtifactCommentOpeners, ArtifactCommentRef } from '../artifactComments/artifactCommentReply';
+import { packCommentOpeners } from '../artifactComments/commentTargets';
 
 type Action<K extends keyof MessageActions> = NonNullable<MessageActions[K]>;
 
@@ -34,10 +35,10 @@ export interface MessageActionSources {
   onRevealMessage: Action<'onRevealMessage'>;
   onOpenSources?: Action<'onOpenSources'>;
   onToolCallDetailClick: Action<'onToolCallDetailClick'>;
-  onOpenChart?: Action<'onOpenChart'>;
-  /** One opener for every kind, a file's in the panel, a chart's in its tab
-   *  and a Drive file's in the Drive tab, or openers by kind that are already
-   *  identity-stable. */
+  onOpenPackTab?: Action<'onOpenPackTab'>;
+  /** One opener for every kind, a file's in the panel, a pack's kind's in its
+   *  tab (a chart's) and a Drive file's in the Drive tab, or openers by kind
+   *  that are already identity-stable. */
   onOpenArtifactComment: ((comment: ArtifactCommentRef) => void) | ArtifactCommentOpeners | undefined;
   onOpenSubagentTask: Action<'onOpenSubagentTask'>;
   onOpenDispatcher?: Action<'onOpenDispatcher'>;
@@ -47,8 +48,8 @@ export interface MessageActionSources {
   onRejectCreateWorkspace: Action<'onRejectCreateWorkspace'>;
   onApproveStartQuestion: Action<'onApproveStartQuestion'>;
   onRejectStartQuestion: Action<'onRejectStartQuestion'>;
-  onApprovePTCAgent: Action<'onApprovePTCAgent'>;
-  onRejectPTCAgent: Action<'onRejectPTCAgent'>;
+  onApproveAnalyst: Action<'onApproveAnalyst'>;
+  onRejectAnalyst: Action<'onRejectAnalyst'>;
   onApproveSecretaryAction: Action<'onApproveSecretaryAction'>;
   onRejectSecretaryAction: Action<'onRejectSecretaryAction'>;
   // DALTON-HOOK(watchlist): optional watchlist confirmation handlers
@@ -114,7 +115,7 @@ export function useMessageActionBundles(src: MessageActionSources): {
   const task = useStableActions({ onSendNow: onSendTaskMessageNow });
   const openComment = stable.onOpenArtifactComment;
   const openArtifactComment = useMemo(
-    () => (openComment ? { file: openComment, chart: openComment, drive: openComment } : undefined),
+    () => (openComment ? { file: openComment, ...packCommentOpeners(openComment), drive: openComment } : undefined),
     [openComment],
   );
   const commentOpeners = typeof onOpenArtifactComment === 'function' ? openArtifactComment : onOpenArtifactComment;
@@ -166,9 +167,15 @@ export function useMessageActionBundles(src: MessageActionSources): {
     ...(publishAllowed ? { onPublishFile: stable.onPublishFile } : {}), // DALTON-HOOK(external-share-guard)
     downloadKeyFor: stable.downloadKeyFor,
     onToolCallDetailClick: stable.onToolCallDetailClick,
+<<<<<<< HEAD
     onOpenChart: stable.onOpenChart,
     ...(!readOnly ? { onSendNow: task.onSendNow } : {}), // DALTON-HOOK(team-sharing)
   }), [stable, task, publishAllowed, readOnly]);
+=======
+    onOpenPackTab: stable.onOpenPackTab,
+    onSendNow: task.onSendNow,
+  }), [stable, task]);
+>>>>>>> upstream/main
 
   return { messageActions, subagentMessageActions };
 }

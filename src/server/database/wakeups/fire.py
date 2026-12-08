@@ -1,7 +1,7 @@
-"""Firing wakeups (the sweep, the price monitor, order reconciliation) and
-stamping their notices delivered."""
+"""Firing the timer wakeups, closing what a pack's kinds left past their
+window, and stamping notices delivered. A pack's own fires enqueue their
+notices through ``enqueue_notices``."""
 
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from psycopg.rows import dict_row
@@ -10,24 +10,16 @@ from src.server.database.pool import get_db_connection
 from src.server.database.runs.outbox import enqueue_hooks
 from src.server.database.wakeups.contract import (
     HOOK_TYPE,
-    WAKEUP_COLUMNS,
-    WAKEUP_OWED_SQL,
     Notice,
     cols,
     is_uuid,
     normalize,
     notice_job,
-    pending_sql,
-    uuids,
+    owed_sql,
 )
-from src.server.services.brokerage_orders.models import TERMINAL_STATUSES
-
-# The order states a wakeup reports as its end; a fill short of one is
-# reported too, as ``partial``.
-_ORDER_ENDS = ", ".join(f"'{status}'" for status in TERMINAL_STATUSES)
 
 
-async def _enqueue(conn, notices: List[Tuple[Dict[str, Any], Notice, int]]) -> None:
+async def enqueue_notices(conn, notices: List[Tuple[Dict[str, Any], Notice, int]]) -> None:
     """Enqueue each row's notice in the order the rows were set, so notices
     that come due together reach the thread in that order: each insert is
     dated by the clock, not by the transaction."""
@@ -111,21 +103,17 @@ async def _fire_due_batch(limit: int) -> List[Dict[str, Any]]:
                     (limit,),
                 )
                 rows = await cur.fetchall()
-                await _enqueue(conn, [(r, "fire", r["seq"]) for r in rows if r["fired"]])
+                await enqueue_notices(conn, [(r, "fire", r["seq"]) for r in rows if r["fired"]])
                 return [normalize(r) for r in rows]
 
 
-async def fire_price_wakeups(
-    wakeup_ids: Sequence[str],
-    price: float,
-    *,
-    printed_at: Optional[datetime] = None,
-) -> List[Dict[str, Any]]:
-    """Claim the price wakeups one print met and enqueue their notices, all
-    in one transaction; the fired rows. One missing from them is no longer
-    armed: another worker won it, or it was cancelled or lapsed since the
-    monitor loaded it.
+async def expire_due_wakeups(kinds: Sequence[str]) -> int:
+    """Close the armed wakeups of ``kinds`` (the pack kinds, which alone have
+    a window) whose window has passed; how many it closed. No notice: the
+    kind told the agent when it would stop watching, and reminded it where
+    it reminds.
 
+<<<<<<< HEAD
     ``printed_at``, when the price traded, is the fire's time, since a
     delayed feed prints well before the claim, but never later than the
     claim, so a source whose clock runs ahead cannot date a fire in the
@@ -290,15 +278,26 @@ async def expire_due_wakeups() -> int:
 
     Locked in id order, as every fire and cancel locks, so a sweep closing
     several never deadlocks with one of them holding some of the same."""
+=======
+    ``kinds`` are spliced into the statement, so each is an identifier
+    (``src.tools.wakeups.kinds`` refuses any other). Locked in id order, as
+    every fire and cancel locks, so a sweep closing several never deadlocks
+    with one of them holding some of the same."""
+    if not kinds:
+        return 0
+    if not all(kind.isidentifier() for kind in kinds):
+        raise ValueError(f"wakeup kinds must be identifiers: {list(kinds)}")
+    listed = ", ".join(f"'{kind}'" for kind in kinds)
+>>>>>>> upstream/main
     async with get_db_connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                """
+                f"""
                 UPDATE wakeups
                 SET status = 'expired', updated_at = NOW()
                 WHERE wakeup_id IN (
                     SELECT wakeup_id FROM wakeups
-                    WHERE status = 'armed' AND kind IN ('price', 'order')
+                    WHERE status = 'armed' AND kind IN ({listed})
                       AND expires_at <= NOW()
                     ORDER BY wakeup_id
                     FOR UPDATE
@@ -315,7 +314,7 @@ async def job_owed(job_id: str) -> bool:
         async with conn.cursor() as cur:
             await cur.execute(
                 f"""
-                SELECT {WAKEUP_OWED_SQL} FROM hook_outbox o
+                SELECT {owed_sql()} FROM hook_outbox o
                 WHERE o.hook_outbox_id = %s AND o.hook_type = %s
                 """,
                 (str(job_id), HOOK_TYPE),

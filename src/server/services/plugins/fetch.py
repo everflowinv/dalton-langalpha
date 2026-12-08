@@ -32,7 +32,7 @@ from src.server.services.mcp_oauth.http import (
 )
 from src.server.services.plugins.errors import PluginFatal
 from src.server.services.plugins.paths import split_member
-from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
+from src.utils.egress_guard import EgressBlockedError, pin_public_url
 
 logger = logging.getLogger(__name__)  # DALTON-HOOK(deployment-credentials): safe fetch-boundary logger
 install_http_log_sanitizers()  # DALTON-HOOK(deployment-credentials): ensure HTTP client logs strip query/fragment even before configure_logging()

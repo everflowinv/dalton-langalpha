@@ -4,6 +4,7 @@
  * dock badge and dock menu. Pure, so the rules are pinned apart from the
  * timers and the bridge.
  */
+import { BRAND_NAME } from '@/config/brand';
 import type { QueryClient } from '@tanstack/react-query';
 import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(ui-unify)
 import type { AttentionThread, DesktopNotification, DesktopNotificationKind } from '@/lib/desktop';
@@ -64,7 +65,11 @@ export function threadPath(threadId: string): string {
 }
 
 /** The server words every notification; this is only for one it sent without a title. */
+<<<<<<< HEAD
 const FALLBACK_TITLE = BRAND_NAME; // DALTON-HOOK(ui-unify)
+=======
+const FALLBACK_TITLE = BRAND_NAME;
+>>>>>>> upstream/main
 
 /**
  * One per thread (the id is the thread's), so a background run's start is

@@ -20,7 +20,11 @@ import type {
   WaitReason,
 } from '@/types/automation';
 import { buildRateLimitError, type PageLinkSpec } from '@/utils/rateLimitError';
+<<<<<<< HEAD
 import { resolveExecutionDelivery } from './delivery'; // DALTON-HOOK(execution-delivery-status)
+=======
+import { listens } from './triggerKinds';
+>>>>>>> upstream/main
 
 export function isRunLive(status: ExecutionStatus): boolean {
   return status === 'running' || status === 'pending';
@@ -30,14 +34,14 @@ export function isRunFailed(status: ExecutionStatus): boolean {
   return status === 'failed' || status === 'timeout';
 }
 
-/** Held until the turn running in its thread ends. A price automation reads
- *  `executing` meanwhile, so the execution row decides. */
+/** Held until the turn running in its thread ends. An automation a pack's
+ *  trigger fired reads `executing` meanwhile, so the execution row decides. */
 export function isAutomationWaiting(a: Automation): boolean {
   return a.last_execution?.status === 'waiting';
 }
 
-/** Price automations flip to `executing`; cron and once runs only show on the
- *  execution row, so both have to be read. */
+/** An automation a pack's trigger fired flips to `executing`; cron and once
+ *  runs only show on the execution row, so both have to be read. */
 export function isAutomationRunning(a: Automation): boolean {
   if (isAutomationWaiting(a)) return false;
   return a.status === 'executing' || (!!a.last_execution && isRunLive(a.last_execution.status));
@@ -95,8 +99,8 @@ export function needsAttention(a: Automation): boolean {
 /**
  * Why an automation wants a person, which decides what it is called and what
  * it offers. A rejected key and a run of failures both switch it off, so
- * either is resumed. A usage limit, the LangAlpha plan's, the Claude plan's or
- * another subscription's, never switches it off: a schedule carries on and a one-shot price alert
+ * either is resumed. A usage limit, the app plan's, the Claude plan's or
+ * another subscription's, never switches it off: a schedule carries on and a one-shot alert
  * ends, and the reader gets the choice any failed run gets, another try, or a
  * pause while there is still one to pause.
  */
@@ -131,14 +135,14 @@ function isKeyRejected(a: Automation): boolean {
 }
 
 /** Next due by the clock: what the rail lists under "Up next" and the header
- *  counts as scheduled. A paused or price automation is not. */
+ *  counts as scheduled. A paused automation is not, nor one that listens. */
 export function isUpcoming(a: Automation): boolean {
-  return a.status === 'active' && !!a.next_run_at && a.trigger_type !== 'price';
+  return a.status === 'active' && !!a.next_run_at && !listens(a.trigger_type);
 }
 
-/** A price automation still listening, mid-run included. */
+/** An automation that listens (`TriggerKindEntry.listens`), still at it, mid-run included. */
 export function isWatching(a: Automation): boolean {
-  return a.trigger_type === 'price' && (a.status === 'active' || a.status === 'executing');
+  return listens(a.trigger_type) && (a.status === 'active' || a.status === 'executing');
 }
 
 /** Nothing left to fire by itself: completed, or a one-time automation left
@@ -191,9 +195,13 @@ export function automationCensus(automations: readonly Automation[]): Automation
 export function automationGroup(a: Automation): AutomationGroup {
   if (needsAttention(a)) return 'attention';
   if (hasEnded(a)) return 'finished';
+<<<<<<< HEAD
   // DALTON-HOOK(automations-ux): separate paused/off tasks from active scheduled/watching groups
   if (!isAutomationRunning(a) && (a.status === 'paused' || a.status === 'disabled')) return 'paused';
   return a.trigger_type === 'price' ? 'watching' : 'scheduled';
+=======
+  return listens(a.trigger_type) ? 'watching' : 'scheduled';
+>>>>>>> upstream/main
 }
 
 /** Everything an automation's glyph and label can say. */
@@ -214,7 +222,7 @@ export function automationState(a: Automation): AutomationState {
   if (a.status === 'paused') return 'paused';
   if (a.status === 'disabled') return 'off';
   if (hasEnded(a)) return 'finished';
-  return a.trigger_type === 'price' ? 'watching' : 'scheduled';
+  return listens(a.trigger_type) ? 'watching' : 'scheduled';
 }
 
 export interface StatusUi {
@@ -340,7 +348,7 @@ export function lastRunAt(a: Automation): string | null {
  * What a row says at its far end, by the same rule on every list: a state
  * the glyph alone would leave unnamed, else the next run for a schedule, the
  * distance to the trigger for a watch (`reading`, which only a caller holding
- * quotes can word; `at` is the fallback), else when it last ran.
+ * the live readings can word; `at` is the fallback), else when it last ran.
  */
 export type RowTrailing =
   | { kind: 'state'; labelKey: string }

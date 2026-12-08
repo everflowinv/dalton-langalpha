@@ -1,5 +1,6 @@
 # The Drive
 
+<<<<<<< HEAD
 <!-- DALTON-HOOK(drive-guidance): name the active overlay config files, startup guard, and gate: none since Settings has no Experiments page -->
 To turn the Drive on, an administrator edits the overlay file for the deployment's `APP_ENV` (`config.dalton.yaml` when `APP_ENV=dalton`, `config.core.yaml` when `APP_ENV=core`):
 
@@ -7,6 +8,9 @@ To turn the Drive on, an administrator edits the overlay file for the deployment
 2. Keep colleague access (`colleague_sharing` / `colleague_dispatch`) and computer CLI tokens (`computer_cli_tokens`) off before restarting; when either is on, startup turns the Drive off.
 
 The Drive is active for you when your prompt includes a `<drive_system>` section. Outside that case, or in a shared workspace, a call targeting `.agents/drive` reports unavailable; share the administrator steps above and keep the file in the workspace until the Drive is active.
+=======
+You have the Drive when your prompt has a `<drive_system>` section. Without one, as in a shared workspace, a call naming `.agents/drive` is refused as not available: keep the file in the workspace.
+>>>>>>> upstream/main
 
 ## What it is
 

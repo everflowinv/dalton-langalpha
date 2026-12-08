@@ -1,11 +1,18 @@
+<<<<<<< HEAD
 import { bind, type Command, flagList, GLOBAL, parseFor, select, synopsis } from "./commands/command.js";
 import { availableCommands } from "./commands/index.js";
+=======
+import { bind, type Command, listed, parseFor, select, synopsis } from "./commands/command.js";
+import { COMMANDS } from "./commands/index.js";
+>>>>>>> upstream/main
 import { resolveCredential } from "./credentials.js";
 import { CliError, Exit } from "./errors.js";
+import { commandHelp, commandLines, help } from "./help.js";
 import { Api, VERSION } from "./http.js";
 import { printable } from "./output.js";
 import { CLI_NAME } from "./name.js";
 
+<<<<<<< HEAD
 // A synopsis this long or shorter keeps its summary on the same line.
 const COLUMN = 44;
 
@@ -45,13 +52,19 @@ function commandHelp(c: Command): string {
   return `Usage: ${CLI_NAME} ${synopsis(c)}\n\n${c.summary}\n${options}\nGlobal options:\n${flagList(GLOBAL)}\n`;
 }
 
+=======
+>>>>>>> upstream/main
 /** No command matched: help when asked or when a group's commands are wanted. */
 function unmatched(commands: readonly Command[], words: readonly string[], asked: boolean): number {
   if (words.length === 0 || words[0] === "help") {
     process.stdout.write(help(commands));
     return words.length || asked ? Exit.ok : Exit.usage;
   }
+<<<<<<< HEAD
   const group = commands.filter((c) => c.words[0] === words[0]);
+=======
+  const group = listed(COMMANDS).filter((c) => c.words[0] === words[0]);
+>>>>>>> upstream/main
   asked ||= words.includes("--help") || words.includes("-h");
   if (group.length && (words.length === 1 || words[1]!.startsWith("-"))) {
     (asked ? process.stdout : process.stderr).write(`${commandLines(group)}\n`);
@@ -83,7 +96,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     }
     const args = bind(command, parsed);
     const api = new Api(resolveCredential({ server: args.str("server"), token: args.str("token") }));
-    return (await command.run({ api, args, json })) ?? Exit.ok;
+    return (await command.run({ api, args, json, argv: selection.passed })) ?? Exit.ok;
   } catch (e) {
     const err = e instanceof CliError ? e : new CliError(e instanceof Error ? e.message : String(e));
     if (json) {

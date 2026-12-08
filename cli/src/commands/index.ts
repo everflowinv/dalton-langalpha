@@ -1,3 +1,4 @@
+import { apps } from "./apps.js";
 import { auth } from "./auth.js";
 import { automations } from "./automations.js";
 import type { Command } from "./command.js";
@@ -9,6 +10,7 @@ import { skills } from "./skills.js";
 import { threads } from "./threads.js";
 import { workspaces } from "./workspaces.js";
 
+<<<<<<< HEAD
 export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...models];
 
 const DRIVE_COMMANDS = new Set<Command>(drive);
@@ -35,3 +37,6 @@ export function availableCommands(env: NodeJS.ProcessEnv = process.env): readonl
     return true;
   });
 }
+=======
+export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...models, ...apps];
+>>>>>>> upstream/main

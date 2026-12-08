@@ -1078,6 +1078,7 @@ export function useThreadModel({
     });
     // A turn can change what its next call sends ahead of the messages.
     void queryClient.invalidateQueries({ queryKey: queryKeys.threads.context(liveThreadId) });
+<<<<<<< HEAD
     if (saving) {
       deferredCheckRef.current = { id, consumedPick, repatchExpected, turnAdmitted, preRereadThread };
       return;
@@ -1106,6 +1107,12 @@ export function useThreadModel({
       pendingCheck.preRereadThread,
     );
   }, [fieldsSaving, liveThreadId, isLoading, turnEndCheck]);
+=======
+    // Its usage rows are written as it settles. Read here rather than by the
+    // bar under the composer, which is gone while the composer is docked.
+    void queryClient.invalidateQueries({ queryKey: queryKeys.threads.usage(liveThreadId) });
+  }, [isLoading, liveThreadId, queryClient]);
+>>>>>>> upstream/main
 
   const dismissOffer = useCallback(() => {
     setDismissed(true);

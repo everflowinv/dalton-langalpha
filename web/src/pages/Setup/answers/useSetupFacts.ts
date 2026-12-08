@@ -28,9 +28,15 @@ import { isPlatformMode } from '@/config/hostMode';
 import { isDaltonBuild } from '@/config/brand';
 import type { SetupStatus } from '@/api/setup';
 import { useSetupStatus } from '@/hooks/useServerSetup';
+<<<<<<< HEAD
 import { isDaltonSetupProviderAllowed } from '@/config/daltonSetup';
 import { useDaltonTeamModelsAvailable } from './useTeamModelsAvailable';
 import { effectiveModelsAnswer, isDaltonEverflowCuratedEmpty, nextSetupPath, nextSetupStep, readAnswers, resolveDaltonCuratedProviders, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
+=======
+import { useServerPacks } from '@/hooks/useServerPacks';
+import { afterSetupPathFor } from './afterSetup';
+import { nextSetupPath, nextSetupStep, readAnswers, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
+>>>>>>> upstream/main
 
 /**
  * The server's own step, from its setup status: owed while it says the step is,
@@ -55,6 +61,7 @@ export const homeMachine = (computers: readonly Computer[]): Computer | null =>
 
 export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: number | false } = {}) {
   const { progress, isLoading: progressLoading, isError: progressFailed, refetch: refetchProgress } = useOnboardingProgress({ refetchInterval });
+<<<<<<< HEAD
   // DALTON-HOOK(dalton-setup): read entry-safe Dalton team-model availability while setup runs on answers
   const rawAnswers = readAnswers(progress);
   const running = !!rawAnswers && !progress?.setup_completed_at;
@@ -64,6 +71,11 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
   const answers = rawAnswers
     ? { ...rawAnswers, models: effectiveModelsAnswer(rawAnswers.models, team.available) }
     : null;
+=======
+  const answers = readAnswers(progress);
+  const afterSetup = afterSetupPathFor(useServerPacks());
+  const running = !!answers && !progress?.setup_completed_at;
+>>>>>>> upstream/main
   const ownAnswer = answers?.runsOn === 'own_computer';
   const computers = useComputers({ enabled: running });
   const deployment = useSetupStatus({ enabled: running && !isDaltonBuild });
@@ -175,7 +187,7 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
     // DALTON-HOOK(team-model-catalog): pass teamModelsEmpty so /setup/model stays on the rail when curated models are empty
     rail: answers ? setupRail(answers, server, team.available, teamModelsEmpty) : [],
     next,
-    /** Where setup goes from here, /welcome once it is done; null while unknown. */
-    nextPath: next ? nextSetupPath(next) : null,
+    /** Where setup goes from here, what follows it once it is done; null while unknown. */
+    nextPath: next === null ? null : next === 'done' ? afterSetup : nextSetupPath(next),
   };
 }

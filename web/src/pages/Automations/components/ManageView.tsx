@@ -10,7 +10,7 @@ import { useScrollMemory } from '@/lib/scrollMemory';
 import { cn } from '@/lib/utils'; // DALTON-HOOK(automations-ux)
 import type { AutomationRead } from '@/types/automation'; // DALTON-HOOK(automations-ux)
 import { useScrollReveal } from '../hooks/useScrollReveal';
-import type { WatchedReading } from '../hooks/useWatchedReadings';
+import type { TriggerReading } from '@/packs/slots/automations';
 import { PANE_CROSSFADE } from '../utils/motion';
 import { configVersionOf, isCompanyTask, isDeletedTask, isScriptTask, type ManageTask } from '../utils/taskKind';
 import AutomationInlineForm, { type AutomationInlineFormProps } from './AutomationInlineForm';
@@ -43,11 +43,16 @@ export type ManageSelection =
 
 // DALTON-HOOK(company-automations): scope groups, the current detail version, and permission callbacks for the open task.
 interface ManageViewProps {
+<<<<<<< HEAD
   pages: ScopePage[];
   // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items and cap indicator
   attentionTasks?: AutomationRead[];
   attentionTruncated?: boolean;
   readings: Map<string, WatchedReading>;
+=======
+  groups: OrderedGroup[];
+  readings: ReadonlyMap<string, TriggerReading>;
+>>>>>>> upstream/main
   selection: ManageSelection;
   /** Company writes use the open detail's version, never a list row's. */
   writeVersion: number | null;

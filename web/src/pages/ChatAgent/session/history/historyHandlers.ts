@@ -15,11 +15,12 @@ import { deliveredEntryRow, failedSteerRow, steeringDeliveredEntries } from '../
 import { readHomeFallback } from '../stream/turnPlacement';
 import type { ArtifactCommentsShown, ReportSource } from '@/types/api';
 import { isDeliveredNotice, isDeliveredSteer, type DeliveredSteer } from '@/types/sse';
-import type { SubagentTaskRecord, TextSegment, TurnStop } from '@/types/chat';
+import type { NotificationMessage, SubagentTaskRecord, TextSegment, TurnStop } from '@/types/chat';
 import type { MessageRecord, SetMessages, ToolCallRecord, ToolCallResultRecord, HtmlWidgetData } from '../../hooks/utils/types';
 import type { PairState } from '../types';
 import type { StructuredError } from '@/utils/rateLimitError';
-import { wakeTurnOpener } from '../wakeupEvents';
+import { wakeTurnOpener, type WakeQuery } from '../wakeupEvents';
+import { historyQueryKind } from './queryTypes';
 import { openerMatchText, readArtifactCommentsShown } from '../../components/artifactComments/artifactCommentSend';
 // DALTON-HOOK(chat-large-upload): normalize persisted attachment metadata on replayed turns
 import { normalizeAttachments } from '../../hooks/utils/messageHelpers';
@@ -150,6 +151,8 @@ function refusedBefore(m: MessageRecord, turn: number): boolean {
  * hidden when the row names nothing (an older row, or a share's replay). A
  * price alert or a wakeup that woke the agent is written for the model too,
  * and heads its turn as its row, which still draws when it names nothing.
+ * A type this build does not know is written for the model as well, so its
+ * row is a fixed label with the text behind the expander.
  */
 function turnOpenerRow(
   event: HistoryEvent,
@@ -164,15 +167,23 @@ function turnOpenerRow(
   // second replay would silently double the visible history.
   const id = `history-user-${pairIndex}`;
   const timestamp = event.timestamp ? new Date(event.timestamp) : new Date();
-  const wake = event.query_type === 'market_target' || event.query_type === 'wakeup'
-    ? wakeTurnOpener(pairIndex, event.metadata, timestamp, event.query_type)
+  const kind = historyQueryKind(event.query_type);
+  const wake = kind === 'wake'
+    ? wakeTurnOpener(pairIndex, event.metadata, timestamp, event.query_type as WakeQuery)
     : null;
   if (wake) return { ...wake, isHistory: true };
+  if (kind === 'notice') {
+    const notice: NotificationMessage = {
+      id: `history-notice-${pairIndex}`, role: 'notification', variant: 'info',
+      content: '', labelKey: 'chat.automatedNotice', timestamp, isHistory: true,
+    };
+    return text ? { ...notice, detail: text, detailKind: 'message' } : notice;
+  }
   // In a shared workspace the replay names who each turn is for. A row that
   // draws its own label (a report, another agent's message) keeps that as
   // data, not a caption: it is what says whose turns a rewrite would replace.
   const sender = readSender(event.sender);
-  if (event.query_type === 'system') {
+  if (kind === 'report') {
     const source = event.metadata?.report_source;
     return source ? reportRow(source, {
       id, timestamp, isHistory: true, turnIndex: pairIndex,

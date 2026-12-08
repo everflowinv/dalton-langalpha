@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
-import { chartIdFor } from '@/lib/bars/chartId';
 import type { CommentAsk } from '../viewers/html/comments/useCommentUi';
+import { packTabKind } from './tabKinds';
 import type { PanelTarget } from './types';
 import type { FileTabsApi } from './useFileTabs';
 import type { PreviewsApi } from './usePreviews';
@@ -17,12 +17,16 @@ interface PanelTargetArgs {
   setTreeOpen: (open: boolean) => void;
   setScopeDir: (dir: string | null) => void;
   /** Called with the ask's `seq` for a kind consumed on arrival (`ONE_SHOT_KINDS`);
-   *  a memory or memo target is cleared by its tab's body instead, once it has the entry. */
+   *  a memory target is cleared by its tab's body instead, once it has the entry. */
   onTargetHandled?: (seq?: number) => void;
+<<<<<<< HEAD
   // DALTON-HOOK(team-sharing): suppress preview sandbox startup and personal memo in colleague mirror mode
   onTargetMemoHandled?: (seq?: number) => void;
   teamReadOnly?: boolean;
   /** A file or chart ask that names a comment: its comment layer shows it once its pin is placed. */
+=======
+  /** A file ask that names a comment, or a pack's whose kind brings one forward: its comment layer shows it once its pin is placed. */
+>>>>>>> upstream/main
   onCommentFocus?: (ask: CommentAsk) => void;
   /** The person has a Drive; without one a Drive ask opens nothing. Null
    *  while that is still being read, which holds a Drive ask until it is known. */
@@ -80,11 +84,15 @@ export function usePanelTarget({
         previews.open(target);
         onTargetHandled?.(target.seq);
         return;
-      case 'chart': {
-        cancelPending();
-        tabs.openChart(target);
-        const chart = target.comment ? chartIdFor(target.symbol, target.timeframe) : null;
-        if (chart && target.comment) onCommentFocus?.({ kind: 'chart', path: chart, commentId: target.comment });
+      case 'pack': {
+        // An ask of a kind this build does not carry opens nothing.
+        const kind = packTabKind(target.packKind);
+        if (kind) {
+          cancelPending();
+          tabs.openTab(target.packKind, target.ask);
+          const focus = kind.focusOf?.(target.ask);
+          if (focus) onCommentFocus?.(focus);
+        }
         onTargetHandled?.(target.seq);
         return;
       }
@@ -121,12 +129,13 @@ export function usePanelTarget({
         tabs.openBrowser({ focus: target.front });
         onTargetHandled?.(target.seq);
         return;
-      // The entry a memory or memo target names is read by the tab's body,
-      // which clears the target once its list has resolved and selected it.
+      // The entry a memory target names is read by the tab's body, which
+      // clears the target once its list has resolved and selected it.
       case 'memory':
         cancelPending();
         tabs.openMemory();
         return;
+<<<<<<< HEAD
       case 'memo':
         // DALTON-HOOK(team-sharing): do not open viewer's personal MemoPanel in colleague mirror mode
         if (teamReadOnly) {
@@ -137,6 +146,8 @@ export function usePanelTarget({
         cancelPending();
         tabs.openMemo();
         return;
+=======
+>>>>>>> upstream/main
       default:
         return target satisfies never;
     }

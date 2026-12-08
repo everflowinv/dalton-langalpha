@@ -8,6 +8,7 @@
 
 import { tickerImpactRows, type NewsSentiment } from '../../utils/tickerImpact';
 
+<<<<<<< HEAD
 // DALTON-HOOK(extended-hours-quotes): Share roundQuote2 and formatSignedPct2 from deriveQuoteDisplay so exports match screen formatting.
 import { formatSignedPct2, roundQuote2 } from '@/lib/dalton/quotes/deriveQuoteDisplay';
 
@@ -38,6 +39,8 @@ export function wrapWidgetContext(
   return `${head}\n${body}\n</widget-context>`;
 }
 
+=======
+>>>>>>> upstream/main
 // ---------------------------------------------------------------------------
 // OHLCV (chart widgets)
 // ---------------------------------------------------------------------------

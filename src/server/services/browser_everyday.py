@@ -15,9 +15,14 @@ from typing import Any, Literal, Union
 
 from pydantic import BaseModel, NonNegativeInt, TypeAdapter, ValidationError
 
+<<<<<<< HEAD
 from ptc_agent.core.sandbox.browser_runtime.protocol import BringRefusal
 from ptc_agent.core.sandbox.providers import provider_class
 from src.config.features import is_feature_enabled_system  # DALTON-HOOK(browser-kill-switch)
+=======
+from harness.core.sandbox.browser_runtime.protocol import BringRefusal
+from harness.core.sandbox.providers import provider_class
+>>>>>>> upstream/main
 from src.server.models.computer import (
     BrowserSigninBringResponse,
     BrowserSigninRefusal,

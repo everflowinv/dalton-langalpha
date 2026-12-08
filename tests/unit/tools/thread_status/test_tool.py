@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 
-from ptc_agent.agent.limits import is_pending_read
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.limits import is_pending_read
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
 )
 from src.server.services.commands.control import StopResult

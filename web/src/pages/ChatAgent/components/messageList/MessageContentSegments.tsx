@@ -2,7 +2,6 @@ import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, memo
 import ActivityBlock from '../ActivityBlock';
 import type { ActivityItem } from './activityTypes';
 import { INLINE_ARTIFACT_MAP, openCardTarget } from '../charts/InlineArtifactCards';
-import { InlineChartLayerCard } from '../charts/InlineChartLayerCard';
 import { PILL_ROW_CLASS } from '../charts/pillArtifacts';
 import type { OpenFileHandler } from '../../utils/fileLocation';
 import UserQuestionCard from '../UserQuestionCard';
@@ -21,7 +20,7 @@ import AnalystHandoffRun, { type AnalystHandoffMember } from './AnalystHandoffRu
 import { ArtifactCommentReplyLines, type CommentReplyMember } from '../artifactComments/ArtifactCommentReplyLine';
 import { WORKFLOW_TASK_TYPE } from '../../session/subagents/workflowRunState';
 import { SubagentStopNotices } from '../SubagentStopNotice';
-import type { CreditPauseState, PendingToolCallChunk, PTCAgentProposalState, SubagentTaskRecord, ToolApprovalState, WidgetDraft } from '@/types/chat';
+import type { CreditPauseState, PendingToolCallChunk, AnalystProposalState, SubagentTaskRecord, ToolApprovalState, WidgetDraft } from '@/types/chat';
 import TextMessageContent from '../TextMessageContent';
 import { visibleParagraphPrefix } from '@/lib/paragraphGate';
 import { useTranscriptDisplay } from '@/lib/transcriptDisplay';
@@ -38,10 +37,12 @@ import { useWorkspaceFolders } from '../../contexts/WorkspaceContext';
 import { CapturedImagesContext } from '../../contexts/CapturedImagesContext';
 import { FoldPanel } from './FoldPanel';
 import { CardArrivals, type ArrivingCard } from './CardArrivals';
+import { CardBoundary, CardFallbackRow } from './CardBoundary';
 import { useMotionSafe } from '@/lib/reducedMotion';
 import { useProseReport } from './proseTyping';
 import { projectContent, blockIsProcess, blockVisible, replyStartKey, streamingTextBlockIndex, type ContentProjection } from './contentProjection';
 import { EMPTY_OBJ } from './types';
+import { packBlockKind } from './blockKinds';
 import type { ContentSegmentRecord, FoldState, SubagentInfo, ToolCallProcessRecord } from './types';
 import type {
   CreateWorkspaceRenderBlock,
@@ -49,7 +50,7 @@ import type {
   HtmlWidgetRenderBlock,
   NotificationRenderBlock,
   PastPlanRenderBlock,
-  PTCAgentRenderBlock,
+  AnalystRenderBlock,
   RenderBlock,
   SecretaryActionRenderBlock,
   WatchlistProposalRenderBlock, // DALTON-HOOK(watchlist)
@@ -59,6 +60,7 @@ import type {
   ToolApprovalRenderBlock,
   UserQuestionRenderBlock,
 } from './buildRenderBlocks';
+import { toolActivity } from './buildRenderBlocks';
 
 // --- MessageContentSegments ---
 
@@ -87,7 +89,7 @@ interface MessageContentSegmentsProps {
   /** A shared workspace's turn another member sent: its questions and
    *  approvals are theirs to answer, so they draw without actions. */
   othersPause?: boolean;
-  ptcAgentProposals?: Record<string, PTCAgentProposalState>;
+  analystProposals?: Record<string, AnalystProposalState>;
   secretaryActionProposals?: Record<string, Record<string, unknown>>;
   // DALTON-HOOK(watchlist): personal watchlist confirmation proposals
   watchlistProposals?: Record<string, Record<string, unknown>>;
@@ -125,8 +127,13 @@ interface TextBlockProps {
  *  did. Nothing is held past the turn either: the hold only applies while the
  *  message streams, so a settle or an error releases it. */
 const HOLDS_FOR_PROSE = new Set<RenderBlock['type']>([
-  'activity', 'subagent_task', 'html_widget', 'compact_artifact', 'chart_layers', 'notification',
+  'activity', 'subagent_task', 'html_widget', 'compact_artifact', 'notification',
 ]);
+
+/** Whether a block waits for the prose above it: a pack's kind says for its own. */
+function holdsForProse(block: RenderBlock): boolean {
+  return block.type === 'pack' ? packBlockKind(block.kind)?.holdsForProse === true : HOLDS_FOR_PROSE.has(block.type);
+}
 
 type RunKind = 'pill' | 'line' | 'subagent' | 'analyst';
 
@@ -182,15 +189,19 @@ function TextBlock({ block, isStreaming, isSubagentView, isReplyStart, onOpenFil
   return block.segment.capturedImages ? <CapturedImagesContext.Provider value={block.segment.capturedImages}>{body}</CapturedImagesContext.Provider> : body;
 }
 
+<<<<<<< HEAD
 export const MessageContentSegments = memo(function MessageContentSegments({ segments, contentProjection, reasoningProcesses, toolCallProcesses, subagentTasks, userQuestions = EMPTY_OBJ, workspaceProposals = EMPTY_OBJ, questionProposals = EMPTY_OBJ, pendingToolCallChunks = EMPTY_OBJ, widgetDrafts = EMPTY_OBJ, isStreaming, fold = 'unfolded', isTurnTail = false, endsReply = isTurnTail, isSubagentView = false, readOnly = false, othersPause = false, ptcAgentProposals = EMPTY_OBJ, secretaryActionProposals = EMPTY_OBJ, watchlistProposals = EMPTY_OBJ, creditPauses = EMPTY_OBJ, toolApprovals = EMPTY_OBJ, htmlWidgetProcesses = EMPTY_OBJ, dispatcherContext, messageId, taskThreadId = null }: MessageContentSegmentsProps): React.ReactElement {
+=======
+export const MessageContentSegments = memo(function MessageContentSegments({ segments, contentProjection, reasoningProcesses, toolCallProcesses, subagentTasks, userQuestions = EMPTY_OBJ, workspaceProposals = EMPTY_OBJ, questionProposals = EMPTY_OBJ, pendingToolCallChunks = EMPTY_OBJ, widgetDrafts = EMPTY_OBJ, isStreaming, fold = 'unfolded', isTurnTail = false, endsReply = isTurnTail, isSubagentView = false, readOnly = false, othersPause = false, analystProposals = EMPTY_OBJ, secretaryActionProposals = EMPTY_OBJ, creditPauses = EMPTY_OBJ, toolApprovals = EMPTY_OBJ, htmlWidgetProcesses = EMPTY_OBJ, dispatcherContext, messageId, taskThreadId = null }: MessageContentSegmentsProps): React.ReactElement {
+>>>>>>> upstream/main
   const { turnDisplay } = useTranscriptDisplay();
   const motionSafe = useMotionSafe();
   const {
-    onOpenSubagentTask: openSubagentTask, onOpenFile, onToolCallDetailClick, onOpenChart,
+    onOpenSubagentTask: openSubagentTask, onOpenFile, onToolCallDetailClick, onOpenPackTab,
     onAnswerQuestion, onSkipQuestion,
     onApproveCreateWorkspace, onRejectCreateWorkspace,
     onApproveStartQuestion, onRejectStartQuestion,
-    onApprovePTCAgent, onRejectPTCAgent,
+    onApproveAnalyst, onRejectAnalyst,
     onApproveSecretaryAction, onRejectSecretaryAction,
     onApproveWatchlistAction, onRejectWatchlistAction, // DALTON-HOOK(watchlist)
     onResumeCreditPause,
@@ -235,7 +246,7 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
     const next = projectContent({
       segments: skip ? segments.slice(skip) : segments,
       reasoningProcesses, toolCallProcesses, isStreaming, isSubagentView, pendingToolCallChunks, widgetDrafts, now, root,
-      cardedCharts: contentProjection?.cardedCharts,
+      leftToReports: contentProjection?.leftToReports,
     }, contentProjection);
     return (next.skipSegments ?? 0) === skip ? next : { ...next, skipSegments: skip };
   }, [contentProjection, segments, reasoningProcesses, toolCallProcesses, isStreaming, isSubagentView, pendingToolCallChunks, widgetDrafts, now, root]);
@@ -294,15 +305,15 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
       // "revealed" mounted the card beneath it only to take it away again.
       // The report lands before that commit paints, so the wait costs nothing.
       if (b.type === 'text') waiting = revealed[b.key] !== true;
-      else heldForProse[i] = waiting && HOLDS_FOR_PROSE.has(b.type);
+      else heldForProse[i] = waiting && holdsForProse(b);
     }
   }
 
   // Whether this viewer answers the turn's pauses: never on a read-only
   // surface, nor on another member's turn, whose cards draw without actions.
   const answers = !readOnly && !othersPause;
-  const proposalOf = (block: PTCAgentRenderBlock): PTCAgentProposalState | undefined =>
-    block.proposal ?? ptcAgentProposals[block.segment.proposalId!];
+  const proposalOf = (block: AnalystRenderBlock): AnalystProposalState | undefined =>
+    block.proposal ?? analystProposals[block.segment.proposalId!];
 
   /** Blocks drawn as one row or group with their like neighbours. */
   const runKind = (block: RenderBlock): RunKind | null => {
@@ -315,8 +326,12 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
       // A workflow run has a card of its own and breaks a run of spawns.
       return id && subagentTasks[id]?.type !== WORKFLOW_TASK_TYPE ? 'subagent' : null;
     }
+<<<<<<< HEAD
     // DALTON-HOOK(team-sharing): render analyst handoff rows/cards in read-only mode
     if (block.type === 'ptc_agent') return proposalOf(block) ? 'analyst' : null;
+=======
+    if (block.type === 'delegate_to_analyst') return !readOnly && proposalOf(block) ? 'analyst' : null;
+>>>>>>> upstream/main
     return null;
   };
 
@@ -408,7 +423,7 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
               liveReasoningOpen={turnDisplay === 'verbose'}
               onToolCallClick={onToolCallDetailClick ? onActivityToolClick : undefined}
               onOpenFile={onOpenFile}
-              onOpenChart={onOpenChart}
+              onOpenPackTab={onOpenPackTab}
             />
           );
         }
@@ -423,21 +438,32 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
               data-card-arrival={card.kind === 'call' ? block.key : undefined}
               data-card-join={joinsAbove[blockIdx] ? '' : undefined}
             >
-              <Card
-                artifact={artifact}
-                toolArgs={block.proc.toolCall?.args}
-                onClick={() => openCardTarget(artifact, onOpenChart, () => onToolCallDetailClick?.(toolCallId))}
-              />
+              <CardBoundary
+                resetKey={toolCallId}
+                fallback={(
+                  <CardFallbackRow
+                    item={toolActivity(block.proc, toolCallId, block.proc.isFailed ? 'failed' : 'completed', root)}
+                    onClick={() => onToolCallDetailClick?.(toolCallId)}
+                  />
+                )}
+              >
+                <Card
+                  artifact={artifact}
+                  toolArgs={block.proc.toolCall?.args}
+                  onClick={() => openCardTarget(artifact, onOpenPackTab, () => onToolCallDetailClick?.(toolCallId))}
+                />
+              </CardBoundary>
             </div>
           );
         }
 
-        if (block.type === 'chart_layers') {
-          return (
+        if (block.type === 'pack') {
+          const Block = packBlockKind(block.kind)?.Block;
+          return Block ? (
             <div key={block.key}>
-              <InlineChartLayerCard card={block.card} />
+              <Block card={block.card} />
             </div>
-          );
+          ) : null;
         }
 
         if (block.type === 'notification') {
@@ -713,16 +739,21 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
               );
             } else if (kind === 'analyst') {
               const members: AnalystHandoffMember[] = run.map((idx) => {
-                const b = renderBlocks[idx] as PTCAgentRenderBlock;
+                const b = renderBlocks[idx] as AnalystRenderBlock;
                 return { key: b.key, proposal: proposalOf(b)!, proposalId: b.segment.proposalId! };
               });
               content = (
                 <AnalystHandoffRun
                   key={firstKey}
                   members={members}
+<<<<<<< HEAD
                   // DALTON-HOOK(team-sharing): render analyst handoff without action buttons in read-only mode
                   onApprove={!readOnly && answers ? onApprovePTCAgent : undefined}
                   onReject={!readOnly && answers ? onRejectPTCAgent : undefined}
+=======
+                  onApprove={answers ? onApproveAnalyst : undefined}
+                  onReject={answers ? onRejectAnalyst : undefined}
+>>>>>>> upstream/main
                   dispatcherContext={dispatcherContext}
                 />
               );

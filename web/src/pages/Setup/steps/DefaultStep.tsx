@@ -48,7 +48,7 @@ import { AnswersStrip, PickCard, RowButton, StepError, StepLoadFailed, StepLoadi
 import { effectiveModelsAnswer, SETUP_STEP_PATHS, type ModelsAnswer } from '../answers/setupSteps';
 import { useDaltonTeamModels, type DaltonTeamModelsState } from '../answers/useTeamModels';
 import { ProgressList, ProgressStep } from '../answers/ProgressSteps';
-import { withCopy } from '@/i18n';
+import { WELCOME } from '@/pages/Onboarding/registry/welcome';
 
 /**
  * The models every conversation and its Background work run on, from what the
@@ -343,8 +343,12 @@ function DefaultForm({
   // Every step checks the form is still up: leaving setup mid-way (Back,
   // Exit) ends the run, and no later write or navigation lands for it.
   const setUp = async () => {
+<<<<<<< HEAD
     if (!primary && isDaltonBuild) return;
     void withCopy(() => import('@/pages/Onboarding/welcome/Welcome'), ['dashboard', 'filePanel', 'mcp', 'plugins'])();
+=======
+    void WELCOME?.load();
+>>>>>>> upstream/main
     setPhase('models');
     if (primary) {
       const auto = background === BACKGROUND_AUTO;

@@ -1,3 +1,4 @@
+import { BRAND_NAME } from '@/config/brand';
 import React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
@@ -7,11 +8,15 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { BrandMark } from '@/components/brand/BrandMark'; // DALTON-HOOK(brand-name)
 import { BRAND_MARK } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { APP_ENTRY_PATH, isPlatformMode } from '@/config/hostMode';
+<<<<<<< HEAD
 import { isDaltonAuth } from '@/config/daltonAuth'; // DALTON-HOOK(dalton-auth): offer sign-in on private share links when Dalton auth is enabled
 // Named for the ink, not the theme: logo.svg is drawn in white for a dark page,
 // logo-dark.svg in near-black for a light one.
 import logoOnDark from '../../assets/img/logo.svg';
 import logoOnLight from '../../assets/img/logo-dark.svg';
+=======
+import { logoOnDark, logoOnLight } from '@/config/brandAssets';
+>>>>>>> upstream/main
 
 interface ShareUnavailableProps {
   /** `unavailable` is the uniform 404; `membersOnly` a signed-out visitor of a
@@ -51,7 +56,11 @@ export default function ShareUnavailable({ variant = 'unavailable', onRetry }: S
       className="flex flex-col items-center justify-center min-h-screen gap-4 px-4 text-center"
       style={{ backgroundColor: 'var(--color-bg-page)' }}
     >
+<<<<<<< HEAD
       {BRAND_MARK === 'everflow' ? <BrandMark className="h-8 w-8 opacity-60" /> : <img src={logo} alt="LangAlpha" className="h-8 opacity-60" />} {/* DALTON-HOOK(brand-name) */}
+=======
+      <img src={logo} alt={BRAND_NAME} className="h-8 opacity-60" />
+>>>>>>> upstream/main
       <h1 className="text-lg font-semibold title-font" style={{ color: 'var(--color-text-primary)' }}>
         {variant === 'failed' ? t('shareLink.loadFailedTitle')
           : variant === 'paused' ? t('shareLink.pausedTitle')

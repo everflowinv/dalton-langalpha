@@ -248,8 +248,13 @@
       "serverComputerDesc": "Keeps working when your computer is off.",
       "thisComputer": "On this computer",
       "thisComputerDesc": "Runs while this computer is awake and {{brand}} is open.",
+<<<<<<< HEAD
       "hostedPitch": "Need it working while your computer is off? The hosted version runs it in the cloud, with nothing to set up.",
       "hostedApp": "Get the hosted app",
+=======
+      "hostedPitch": "Need it working while your computer is off? LangAlpha.ai runs it in the cloud, with nothing to set up.",
+      "hostedApp": "Get the LangAlpha.ai app",
+>>>>>>> upstream/main
       "hostedCompare": "Hosted or self-hosted?",
       "homeStays": "Home stays on this Mac. Move it in Settings.",
       "own": "On your own computer",
@@ -274,12 +279,16 @@
       "onlineNote": "Home lives on the computer you connect, and your turns run there, so it needs to be on and online while they run.",
       "onlineNoteNamed": "Home lives on {{name}}, and your turns run there, so it needs to be on and online while they run.",
       "noBackupNote": "Without backup, this computer can't be your primary computer, so Home and new workspaces go on a cloud computer.",
+<<<<<<< HEAD
       "macUpdateApp": "Update the {{brand}} app to pair this Mac.",
       "cloudReadyTitle": "Use the deployment's cloud computer",
       "cloudReadyLead": "Your team uses a managed cloud computer for your tasks, so no local computer setup is needed.",
       "cloudReadyRow": "Managed cloud computer",
       "cloudReadyDetail": "Provided by your deployment and ready to use.",
       "advancedSsh": "Advanced: connect your own computer over SSH"
+=======
+      "macUpdateApp": "Update the {{brand}} app to pair this Mac."
+>>>>>>> upstream/main
     },
     "ssh": {
       "title": "Add a computer over SSH",
@@ -322,9 +331,13 @@
         "onlyBackground": "Your only model that can run background work.",
         "deploymentBackground": "The background default for {{brand}}'s models.",
         "claudeCodeBackground": "Claude Code runs conversations only, so background work runs on {{model}}.",
+<<<<<<< HEAD
         "claudeCodeCreditsBackground": "Claude Code runs conversations only, so background work runs on {{model}}, a {{brand}} model that uses your credits.",
         "daltonRecommended": "Recommended default model for research conversations.",
         "daltonRecommendedBackground": "Recommended model for background tasks."
+=======
+        "claudeCodeCreditsBackground": "Claude Code runs conversations only, so background work runs on {{model}}, a {{brand}} model that uses your credits."
+>>>>>>> upstream/main
       },
       "settingUp": {
         "title": "Setting you up",

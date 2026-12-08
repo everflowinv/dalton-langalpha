@@ -3,21 +3,21 @@
 The settings live in ``other_preference``, which the agent cannot write. New
 workspaces are made with ``la``, whose approval reads its setting itself
 (``cli_approval``). The hand-off's is read when the model proposes the call
-and recorded against that call in the thread state, never when the tool runs:
-a tool that paused re-runs from the top on resume, so a setting changed while
-its card was pending would otherwise skip an answer the user already gave,
-and a hand-off they declined would run.
+and recorded against that call in the thread state, never when the tool runs
+(``harness.agent.middleware.preapproval``), so a hand-off the user declined
+while its card was pending does not run.
 """
 
 import logging
+<<<<<<< HEAD
 import re
 from typing import Annotated, Any
+=======
+from typing import Any
+>>>>>>> upstream/main
 
-from langchain.agents.middleware import AgentMiddleware, AgentState
-from langchain.agents.middleware.types import PrivateStateAttr
-from typing_extensions import NotRequired
-
-from ptc_agent.agent.pending_calls import pending_calls
+from harness.agent.middleware.preapproval import PreapprovalMiddleware
+from harness.agent.pending_calls import pending_calls
 from src.tools.secretary._commands import HANDOFF_TOOL_NAME
 
 logger = logging.getLogger(__name__)
@@ -662,6 +662,7 @@ async def standing_approval(user_id: str, key: str) -> bool:
     return other.get(key) is True
 
 
+<<<<<<< HEAD
 def _settings_for(call: dict[str, Any]) -> str | None:
     """The setting that, granted, lets ``call`` run without its card."""
     args = call.get("args")
@@ -708,8 +709,12 @@ class StandingApprovalState(AgentState):
 
 class StandingApprovalMiddleware(AgentMiddleware):
     """Records which of a model call's tool calls need no approval card."""
+=======
+class StandingApprovalMiddleware(PreapprovalMiddleware):
+    """Records which of a model call's hand-offs need no approval card."""
+>>>>>>> upstream/main
 
-    state_schema = StandingApprovalState
+    held_tools = frozenset({HANDOFF_TOOL_NAME})
 
     def __init__(self, user_id: str | None) -> None:
         super().__init__()
@@ -719,6 +724,7 @@ class StandingApprovalMiddleware(AgentMiddleware):
         if not self._user_id:
             return None
         _, calls = pending_calls(state.get("messages") or [])
+<<<<<<< HEAD
         wanted = {
             call["id"]: needed
             for call in calls
@@ -751,6 +757,10 @@ class StandingApprovalMiddleware(AgentMiddleware):
             and call.get("id")
         }
         if not wanted and not archive_calls and not watchlist_calls and not company_task_calls:
+=======
+        handoffs = [call["id"] for call in calls if call.get("name") in self.held_tools]
+        if not handoffs:
+>>>>>>> upstream/main
             return None
         granted = await _granted(self._user_id) if wanted else set()
         # DALTON-HOOK(workspace-duplicate-guard): the duplicate check reads the proposed call
@@ -822,6 +832,7 @@ class StandingApprovalMiddleware(AgentMiddleware):
         return update or None
         # --- DALTON-HOOK(cos-settings-tools): end ---
 
+<<<<<<< HEAD
 
 def preapproved(state: dict[str, Any], tool_call_id: str) -> bool:
     """Whether this call was approved in advance when the model proposed it."""
@@ -841,3 +852,5 @@ def approval_snapshot(
     snap = snapshots.get(tool_call_id)
     return dict(snap) if isinstance(snap, dict) else None
 # --- DALTON-HOOK(cos-settings-tools): end ---
+=======
+>>>>>>> upstream/main

@@ -12,7 +12,16 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+<<<<<<< HEAD
 # DALTON-HOOK(hide-trading): database trading_permission helpers unused since endpoint is locked to NO_TRADING
+=======
+from src.packs.finance.database.trading_permission import (
+    get_trading_permission_row,
+    set_trading_permission,
+)
+from src.server.services import activity
+from src.server.services.activity import Action
+>>>>>>> upstream/main
 from src.server.services.trading_permission import (
     DEFAULT_TRADING_PERMISSION,
     TRADING_AGREEMENT_VERSION,

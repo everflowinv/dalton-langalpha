@@ -536,7 +536,7 @@ ALLOWED_HOOKS=(
   # in unlocked _restamp_dirs (src/server/services/persistence/restore.py).
   "by4-relay-staging-guard"
   # Sync plugin-local sec_issuer_map.json beside dalton_sec_mcp_server.py in core sandboxes
-  # (manifest hashing, upload batch, and prune allowlist in src/ptc_agent/core/sandbox/assets.py).
+  # (manifest hashing, upload batch, and prune allowlist in src/harness/core/sandbox/assets.py).
   "sec-issuer-map"
   # Frontend fix bundle 4 (BU4): the Drive guidance an operator and a user read.
   # langalpha-doc drive.md names the administrator's deployment switch
@@ -847,10 +847,10 @@ AUDIT_EXEMPT_FILES = {
     # Lane 239 (Modeling v2 P1b): pure JSON toolset table carrying the pinned
     # gridcraft-cli tar_binary unit (paired with DALTON-HOOK(sandbox-gridcraft)
     # in units.py and converge.py).
-    "src/ptc_agent/core/sandbox/toolset_runtime/units.json",
+    "src/harness/core/sandbox/toolset_runtime/units.json",
     # Lane 260 (Deployment credentials Step 4g): pure JSON bundled plugin manifests
     # declaring deployment_blueprints (paired with DALTON-HOOK(deployment-credentials)
-    # in src/ptc_agent/config/core.py and src/ptc_agent/config/plugins.py).
+    # in src/harness/config/core.py and src/harness/config/plugins.py).
     "plugins/langalpha_market_data/plugin.json",
     "plugins/firecrawl/plugin.json",
 }

@@ -19,8 +19,9 @@ import {
   useEarningsCalendarQuery,
 } from '../../components/dalton/UserEarningsCalendar';
 import { registerWidget } from '../framework/WidgetRegistry';
-import { useWidgetContextExport } from '../framework/contextSnapshot';
-import { serializeRowsToMarkdown, wrapWidgetContext } from '../framework/snapshotSerializers';
+import { useWidgetContextExport } from '@/lib/chatContext/contextSnapshot';
+import { serializeRowsToMarkdown } from '../framework/snapshotSerializers';
+import { wrapWidgetContext } from '@/lib/chatContext/wrapWidgetContext';
 import { EarningsConfigSchema } from '../framework/configSchemas';
 import { RowAttachButton } from '../../components/RowAttachButton';
 import { WidgetCardMeta } from '../framework/widgetCardSlots';

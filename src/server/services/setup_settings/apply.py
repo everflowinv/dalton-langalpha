@@ -16,14 +16,14 @@ import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from ptc_agent.config.core import KindsInReach, kind_availability
+import src.packs as packs
+from harness.config.core import KindsInReach, kind_availability
 from src.server.database.deployment_settings import (
     add_deployment_setting,
     read_deployment_settings,
     write_deployment_settings,
 )
 from src.server.services.setup_settings.catalog import (
-    FMP_KEY,
     PROVIDER_SETTING,
     SANDBOX_KEYS,
     SANDBOX_NAMESPACES,
@@ -65,7 +65,7 @@ async def in_reach_of(rows: Mapping[str, str]) -> KindsInReach | None:
 
 
 def _platform_secrets_declared() -> bool:
-    from ptc_agent.config.file_utils import load_agent_config
+    from harness.config.file_utils import load_agent_config
 
     return bool((load_agent_config().get("sandbox") or {}).get("platform_secrets"))
 
@@ -101,21 +101,10 @@ async def _read_rows() -> tuple[dict[str, str], object | None]:
     return rows, None
 
 
-async def _reset_market_data() -> None:
-    """Providers chosen and clients built before the key changed hold the old one."""
-    from src.data_client.fmp import replace_fmp_client
-    from src.data_client.registry import reset_data_providers
-
-    # The client first: a chain built between the two holds the old one, and
-    # the reset drops that chain.
-    await replace_fmp_client()
-    await reset_data_providers()
-
-
 def _current_config():
-    from src.server.app import setup
+    from src.server import runtime
 
-    return setup.agent_config
+    return runtime.agent_config
 
 
 async def _rebuild_config(config, rows: Mapping[str, str], changed: set[str]) -> None:
@@ -126,12 +115,10 @@ async def _rebuild_config(config, rows: Mapping[str, str], changed: set[str]) ->
     refresh or none of it, and what was built before keeps its copy: the
     sessions open now, and the cached clients dropped below.
     """
-    from ptc_agent.config.file_utils import clear_config_cache, load_agent_config
-    from ptc_agent.config.utils import (
-        create_mcp_config,
-        create_sandbox_config,
-        default_search_api,
-    )
+    from harness.config import ConfigRefused
+    from harness.config.file_utils import clear_config_cache, load_agent_config
+    from harness.config.utils import create_mcp_config, create_sandbox_config
+    from src.server.agent_runtime.part import default_engine
     from src.server.services.egress.platform_accounts import (
         disable_unreachable_platform_servers,
     )
@@ -142,21 +129,34 @@ async def _rebuild_config(config, rows: Mapping[str, str], changed: set[str]) ->
     config_data = load_agent_config()
     in_reach = await in_reach_of(rows)
 
+<<<<<<< HEAD
     # DALTON-HOOK(deployment-credentials): preserve Dalton autodetect=False sandbox policy on rebuild
     from src.server.services.setup_settings import autodetect_sandbox
 
     sandbox = create_sandbox_config(config_data, autodetect=autodetect_sandbox(), in_reach=in_reach)
     search_api = default_search_api(config_data)
+=======
+    sandbox = create_sandbox_config(config_data, autodetect=True, in_reach=in_reach)
+    search_api = default_engine(config_data)
+>>>>>>> upstream/main
     mcp = config_mcp_before = config.mcp
     if changed and config_data.get("mcp"):
-        # As at boot, a server no call could reach is turned off.
-        staged = config.model_copy(update={"mcp": create_mcp_config(config_data["mcp"])})
-        disable_unreachable_platform_servers(staged)
-        mcp = staged.mcp
+        try:
+            built = create_mcp_config(config_data["mcp"])
+        except ConfigRefused as e:
+            # The file changed under a running worker into something this
+            # build does not have: the worker serves on with the servers it
+            # has, and the rest of the refresh still applies.
+            logger.error("[SETUP] MCP servers left as they were: %s", e)
+        else:
+            # As at boot, a server no call could reach is turned off.
+            staged = config.model_copy(update={"mcp": built})
+            disable_unreachable_platform_servers(staged)
+            mcp = staged.mcp
     config.sandbox, config.mcp, config.search_api = sandbox, mcp, search_api
     if mcp is not config_mcp_before:
         # Sessions borrow the registry frozen at boot, not this config.
-        from ptc_agent.core.mcp_registry import follow_config
+        from harness.core.mcp_registry import follow_config
 
         await follow_config(config.to_core_config())
 
@@ -172,6 +172,7 @@ async def refresh() -> dict[str, str]:
     """Read the table and apply it to this worker. Returns the rows."""
     global _unapplied
     async with _lock:
+<<<<<<< HEAD
         # DALTON-HOOK(deployment-credentials): wrap full refresh (including snapshot read) so persistent DB read failures keep worker heartbeat alive
         from src.dalton.deployment_credentials import hooks as dalton_hooks
         dalton_state = None
@@ -193,6 +194,17 @@ async def refresh() -> dict[str, str]:
             # DALTON-HOOK(deployment-credentials): report failed worker refresh heartbeat before re-raising
             await dalton_hooks.report_dalton_refresh_failed(dalton_state)
             raise
+=======
+        rows = await _read_rows()
+        changed = export(rows) | _unapplied
+        _unapplied = changed
+        if changed:
+            # What a pack built with the old values, such as a data client.
+            await packs.settings_changed(frozenset(changed))
+        config = _current_config()
+        if config is not None:
+            await _rebuild_config(config, rows, changed)
+>>>>>>> upstream/main
         _unapplied = set()
         return rows
 
@@ -207,6 +219,7 @@ async def load_at_boot() -> ConfigReading:
     autodetect = autodetect_sandbox()
     try:
         async with _lock:
+<<<<<<< HEAD
             rows, dalton_state = await _read_rows()
             exported = export(rows)
             # DALTON-HOOK(deployment-credentials): commit boot snapshot, sync SEC identity env, and invoke boot-loaded hook
@@ -218,6 +231,11 @@ async def load_at_boot() -> ConfigReading:
             await report_dalton_boot_applied(dalton_state)
             if exported or sec_changed:
                 from ptc_agent.config.file_utils import clear_config_cache
+=======
+            rows = await _read_rows()
+            if export(rows):
+                from harness.config.file_utils import clear_config_cache
+>>>>>>> upstream/main
 
                 # Reading the rows loaded the config, expanding ``${VAR}``
                 # before these were in the environment.

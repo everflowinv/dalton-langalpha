@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { FolderOpen, FolderPlus, Layers, Moon, Settings, Sparkles, SquarePen, Sun, Timer, Wand2 } from 'lucide-react';
 import { useOpenCreateWorkspace } from '@/components/CreateWorkspaceHost';
@@ -8,12 +7,11 @@ import { isDaltonAuth } from '@/config/daltonAuth'; // DALTON-HOOK(colleague-dis
 import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
 import { useAppearance } from '@/hooks/useAppearance';
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
+import { useServerPacks } from '@/hooks/useServerPacks';
 import { useSkills } from '@/hooks/useSkills';
 import { useWorkspaceLabel } from '@/hooks/useWorkspaceLabel';
 import { isDesktopShell } from '@/lib/desktop';
 import { isHomeWorkspace } from '@/lib/homeWorkspace';
-import { readRecentTickers } from '@/lib/recentTickers';
-import { useStorageUser } from '@/lib/userStorage';
 import type { SkillInfo } from '@/pages/ChatAgent/utils/api/skills';
 // DALTON-HOOK(colleague-dispatch): palette reads the sidebar's workspace permissions
 import { resolveNavWorkspacePermissions } from '@/pages/ChatAgent/components/NavigationRows';
@@ -33,8 +31,8 @@ import type { PaletteItem } from './types';
 
 /**
  * What the palette finds in the browser, as rows: the user's workspaces, the
- * skills of where new work goes, the app's pages, settings and actions, and
- * the tickers opened lately. Every keystroke matches these at once.
+ * skills of where new work goes, and the app's pages, settings and actions.
+ * Every keystroke matches these at once.
  */
 // DALTON-HOOK(dialog-focus-return): accept the palette's return-focus callback for modal actions
 export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null) {
@@ -47,6 +45,7 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
   const { pickTheme } = useAppearance();
   const reportSaveFailure = useSaveFailureToast();
   const features = useFeatures().data;
+  const offered = useServerPacks();
   const openCreateWorkspace = useOpenCreateWorkspace();
   // DALTON-HOOK(colleague-dispatch): palette search and new-thread actions follow the sidebar's workspace permissions
   // DALTON-HOOK(external-share-guard): an isolated external member does not see colleague workspaces
@@ -57,11 +56,6 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
   const { data: workspacesData } = useAllWorkspaces({ sortBy: 'activity', includeHome: true });
   // The skills of the place a picked skill's thread runs in, Home's included.
   const { data: skills = [] } = useSkills({ workspaceId: newWork.workspaceId ?? null });
-  // Reread when the signed-in user changes under an open palette (a sign-in
-  // in another tab): the storage is theirs, the last list was not.
-  const storageUser = useStorageUser();
-  const [recent, setRecent] = useState(() => ({ user: storageUser, tickers: readRecentTickers() }));
-  if (recent.user !== storageUser) setRecent({ user: storageUser, tickers: readRecentTickers() });
 
   const workspaceRow = (ws: Workspace): PaletteItem => {
     const name = label(ws);
@@ -134,6 +128,7 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
   // nothing the rail shows, and those pages are found in its place.
   const portalNav = usePortalHost()?.nav ?? null;
   const portalListed = portalNav !== null;
+<<<<<<< HEAD
   // DALTON-HOOK(settings-section): same card visibility as the settings rail
   // DALTON-HOOK(hide-trading): trading settings stay out through sectionShown
   const settings = searchableSettings(
@@ -142,6 +137,10 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
     (key) => isFeatureEnabled(features, key),
   )
     .filter((entry) => sectionOffered(entry.section, portalListed, daltonVisibility))
+=======
+  const settings = searchableSettings(isDesktopShell(), (key) => isFeatureEnabled(features, key), offered)
+    .filter((entry) => sectionOffered(entry.section, portalListed, offered))
+>>>>>>> upstream/main
     .map((entry): PaletteItem => {
     const section = SECTIONS[entry.section];
     return {
@@ -231,7 +230,6 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
     pages,
     settings: [...settings, ...portalPages],
     actions,
-    recentTickers: recent.tickers,
   };
 }
 

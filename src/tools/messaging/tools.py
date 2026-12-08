@@ -27,15 +27,16 @@ from src.dalton.notify.channel_transport import GATEWAY_DELIVERY_READ_TIMEOUT_S 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 
-from ptc_agent.agent.roles import AgentRole
-from ptc_agent.agent.tools.computer_reach import (
+from harness.agent.roles import AgentRole
+from harness.agent.tools.computer_reach import (
     Attached,
     ComputerReach,
     ComputerUnreachable,
 )
+from harness.agent.tools.turn_tool import input_schema
 from src.config import env
+from src.config.settings import channel_gateway_configured
 from src.server.services.shared_workspaces.access import shared_org_of
-from src.tools.turn_tool import input_schema
 
 try:
     from langchain.tools import InjectedToolCallId
@@ -66,6 +67,7 @@ def _service_token() -> str:
     return os.getenv("INTERNAL_SERVICE_TOKEN", "")
 
 
+<<<<<<< HEAD
 def messaging_enabled() -> bool:
     """Whether a gateway is configured to deliver through.
 
@@ -77,6 +79,8 @@ def messaging_enabled() -> bool:
     return bool(env.CHANNEL_GATEWAY_URL and _service_token().strip() and is_messaging_gateway_allowed())
 
 
+=======
+>>>>>>> upstream/main
 _shared_client: httpx.AsyncClient | None = None
 
 
@@ -388,7 +392,7 @@ async def gateway_request(
     )
 
 
-async def _call(
+async def gateway_call(
     method: str,
     path: str,
     *,
@@ -397,6 +401,9 @@ async def _call(
     params: dict[str, Any] | None = None,
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """``gateway_request`` for a call whose only answer is a 200 JSON object:
+    any other answer is a ``GatewayError`` saying whether the request may
+    have been acted on."""
     answer = await gateway_request(
         method, path, user_id=user_id, timeout=timeout, params=params, body=body
     )
@@ -817,7 +824,7 @@ async def _send(
                     body["channel_fallback_notice_key"] = _notice_key
                     _deferred_notice_key = _notice_key
     try:
-        data = await _call(
+        data = await gateway_call(
             "POST",
             "/agent/send",
             user_id=turn["user_id"],
@@ -984,7 +991,7 @@ async def _list_message_targets(config: RunnableConfig) -> str:
         if value
     }
     try:
-        data = await _call(
+        data = await gateway_call(
             "GET",
             "/agent/targets",
             user_id=turn["user_id"],
@@ -1034,7 +1041,7 @@ def build_messaging_tools(
     names, since it reads every workspace. ``computers`` is given when the
     user has several: the Chief of Staff's files may then be on any.
     """
-    if not messaging_enabled():
+    if not channel_gateway_configured():
         return []
     if role == "chief_of_staff":
         return [_send_from_home(computers), _LIST_MESSAGE_TARGETS]

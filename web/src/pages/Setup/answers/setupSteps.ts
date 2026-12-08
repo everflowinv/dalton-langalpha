@@ -10,10 +10,13 @@
  * deployment's own models), then the default model.
  */
 import type { OnboardingModels, OnboardingProgress, OnboardingProgressPatch, OnboardingRunsOn, OnboardingSetupStep } from '@/api/onboarding';
+<<<<<<< HEAD
 // DALTON-HOOK(dalton-setup): Dalton builds never require the Claude Code model step and only advance from /setup/model on curated-candidate subscriptions
 // DALTON-HOOK(team-model-catalog): keep Everflow empty-curated check pure (no daltonSetup/api/client import) so node-env tests can load setupSteps and gate
 import { isDaltonBuild } from '@/config/brand';
 import { WELCOME_PATH } from '@/pages/Onboarding/welcome/paths';
+=======
+>>>>>>> upstream/main
 
 /** Providers whose OAuth subscription can supply at least one model in `DALTON_SETUP_CANDIDATES`. */
 export const DALTON_CURATED_PROVIDERS: ReadonlySet<string> = new Set([
@@ -92,9 +95,9 @@ export const SETUP_STEP_PATHS: Readonly<Record<SetupStep, string>> = {
   default: '/setup/default',
 };
 
-/** The page a resume goes to: the step's own, or /welcome once setup is done. */
-export function nextSetupPath(next: SetupStep | 'done'): string {
-  return next === 'done' ? WELCOME_PATH : SETUP_STEP_PATHS[next];
+/** The page a resume goes to: the step's own. Once setup is done it goes to `AFTER_SETUP_PATH` (afterSetup.ts). */
+export function nextSetupPath(next: SetupStep): string {
+  return SETUP_STEP_PATHS[next];
 }
 
 /** Both answers, or null while either is missing. */

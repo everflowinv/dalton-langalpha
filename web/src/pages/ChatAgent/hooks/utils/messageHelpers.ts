@@ -14,7 +14,7 @@ import type {
 // DALTON-HOOK(chat-large-upload): Attachment type for normalized user and steered attachments
 import type { Attachment } from '@/types/sse';
 import type { ArtifactCommentsShown } from '@/types/api';
-import type { WidgetContextSnapshot } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
+import type { WidgetContextSnapshot } from '@/lib/chatContext/contextSnapshot';
 import type { AttachmentMeta } from '../../utils/fileUpload';
 
 // Re-export types for consumers

@@ -69,7 +69,7 @@ interface RemoveComputerDialogProps {
   /**
    * `removeKey` is the box's state, and false where the box is not shown.
    * `workspaceIds` are the workspaces the dialog named, to delete first.
-   * `deleteFiles` takes LangAlpha's files off a machine the user brought.
+   * `deleteFiles` takes the app's files off a machine the user brought.
    * `homeTo` is the computer Home moves to first, for a primary.
    */
   onConfirm: (removeKey: boolean, workspaceIds: string[], deleteFiles: boolean, homeTo: string | null) => void;
@@ -170,7 +170,10 @@ function RemoveComputerDialog({
       <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
         {filesKeptIn
           ? deleteFiles
+<<<<<<< HEAD
             // DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy
+=======
+>>>>>>> upstream/main
             ? t('computer.removeBodyOwnMachineDelete', 'We stop using this machine and delete what {{brand}} put there.')
             : t(
                 'computer.removeBodyOwnMachine',
@@ -255,7 +258,10 @@ function RemoveComputerDialog({
           style={{ color: 'var(--color-text-primary)' }}
         >
           <span className="flex min-w-0 flex-col gap-0.5 break-words">
+<<<<<<< HEAD
             {/* DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy */}
+=======
+>>>>>>> upstream/main
             <span>{t('computer.alsoDeleteFiles', "Also delete {{brand}}'s files from this machine")}</span>
             <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
               {t(

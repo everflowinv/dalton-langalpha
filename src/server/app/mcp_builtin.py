@@ -3,7 +3,11 @@
 A builtin is not a catalog row: it is this build's own configuration,
 discovered once at startup and identical for every user. What IS per-user is
 whether it is switched on, which is why these routes sit beside the catalog
-rather than inside it, and why the catalog's wire shape stays untouched.
+rather than inside it, and why the catalog's wire shape stays untouched; and
+whether the user is offered it at all (``mcp_audience``): one they go without
+is not listed, and each route here by its name answers as for a name that
+is no built-in. The name stays reserved, so routes elsewhere that take any
+server's name still know it.
 
 Endpoints (user-scoped):
 - GET   /api/v1/mcp/builtin-servers
@@ -13,6 +17,7 @@ Endpoints (user-scoped):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, HTTPException
@@ -27,6 +32,7 @@ from src.server.models.mcp_server import (
     BuiltinServerList,
     EnabledInput,
 )
+from src.server.services.mcp_audience import withheld_for
 from src.server.services.mcp_config import builtin_names
 from src.server.services.plugins.bundled import component_owners, server_icon_source
 from src.server.services.plugins.icons import component_mark
@@ -35,6 +41,13 @@ from src.server.utils.api import CurrentUserId, handle_api_exceptions
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/mcp", tags=["MCP Catalog"])
+
+
+async def _require_offered(name: str, user_id: str) -> None:
+    """404 for a name that is no builtin, and for one the user goes
+    without, which is answered the same."""
+    if name not in builtin_names() or name in (await withheld_for(user_id, only=name)).names:
+        raise HTTPException(status_code=404, detail="Unknown builtin server")
 
 
 @router.get("/builtin-servers")
@@ -48,17 +61,19 @@ async def list_builtin_servers(
     not rows, and the catalog wire shape stays untouched. ``all_scopes`` adds
     each builtin's per-workspace disable-markers for the "active in" checklist.
     """
-    from src.server.app import setup
+    from src.server import runtime
 
-    if setup.agent_config is None:
+    if runtime.agent_config is None:
         # Startup race: report an empty list rather than 500.
         return BuiltinServerList(servers=[])
-    from ptc_agent.core.mcp_registry import get_global_registry
+    from harness.core.mcp_registry import get_global_registry
 
     # Provenance, not state: a server whose bundle is off keeps its own
     # enabled flag and travels with ``plugin_enabled=False``, the same way a
     # catalog row explains a plugin holding it down. Both kinds, one read.
-    disables = await list_account_disables(user_id)
+    disables, withheld = await asyncio.gather(
+        list_account_disables(user_id), withheld_for(user_id)
+    )
     owners = component_owners().servers
     registry = get_global_registry()
     connectors = registry.connectors if registry else {}
@@ -75,7 +90,13 @@ async def list_builtin_servers(
         user_id,
     )
     servers = []
+<<<<<<< HEAD
     for s in visible_builtins:
+=======
+    for s in runtime.agent_config.mcp.servers:
+        if not getattr(s, "enabled", True) or s.name in withheld.names:
+            continue
+>>>>>>> upstream/main
         connector = connectors.get(s.name)
         owner = owners.get(s.name)
         servers.append(
@@ -109,6 +130,7 @@ async def set_builtin_enabled(
     """Account-wide toggle for a builtin. Applies to every workspace of the
     user, and no workspace marker can re-enable it. The DB layer fans the
     ``mcp_config_version`` bump out in the same transaction."""
+<<<<<<< HEAD
     if name not in builtin_names():
         raise HTTPException(status_code=404, detail="Unknown builtin server")
     # DALTON-HOOK(research-source-access): reject toggles for research builtins hidden from external users
@@ -116,6 +138,9 @@ async def set_builtin_enabled(
 
     if await is_builtin_mcp_server_hidden_for_user(name, user_id):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
+=======
+    await _require_offered(name, user_id)
+>>>>>>> upstream/main
     await set_account_disable(user_id, "server", name, disabled=not body.enabled)
     return {"name": name, "enabled": body.enabled}
 
@@ -139,6 +164,7 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
     empty tool list would state as fact something only this process believes;
     the caller is told the difference and says so.
     """
+<<<<<<< HEAD
     if name not in builtin_names():
         raise HTTPException(status_code=404, detail="Unknown builtin server")
     # DALTON-HOOK(research-source-access): reject hidden builtins & sanitize federated tool descriptions for external users
@@ -150,6 +176,10 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
     if await is_builtin_mcp_server_hidden_for_user(name, user_id):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
     from ptc_agent.core.mcp_registry import get_global_registry
+=======
+    await _require_offered(name, user_id)
+    from harness.core.mcp_registry import get_global_registry
+>>>>>>> upstream/main
 
     registry = get_global_registry()
     effective_registry, _was_filtered = await filter_mcp_registry_for_caller(

@@ -145,13 +145,13 @@ export function McpServers() {
       toast({
         variant: 'destructive',
         title: t('plugins:servers.toggleFailed'),
-        description: formatApiErrorDetail(err),
+        description: formatApiErrorDetail(err, t),
       }),
     onDeleteError: (err) =>
       toast({
         variant: 'destructive',
         title: t('plugins:servers.deleteFailed'),
-        description: formatApiErrorDetail(err),
+        description: formatApiErrorDetail(err, t),
       }),
     pendingFor: (server, editing) =>
       editing
@@ -246,7 +246,7 @@ export function McpServers() {
       toast({
         variant: 'destructive',
         title: t('plugins:servers.toggleFailed'),
-        description: formatApiErrorDetail(err),
+        description: formatApiErrorDetail(err, t),
       });
     } finally {
       setBuiltinTogglingName(null);

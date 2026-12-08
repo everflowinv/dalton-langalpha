@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Assemble a thread's replay for the replay endpoint.
 
 Produces the live wire's ``{"event": type, "data": dict}`` stream, sourcing
@@ -744,3 +745,6 @@ async def _stored_lines(
                 )
         stale.append((ti, anchor))
     return out, stale
+=======
+"""A thread's replay for the replay endpoint."""
+>>>>>>> upstream/main

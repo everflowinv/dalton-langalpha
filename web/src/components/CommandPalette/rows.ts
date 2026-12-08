@@ -1,6 +1,5 @@
 import {
   Archive,
-  ChartCandlestick,
   Copy,
   ExternalLink,
   FileText,
@@ -10,7 +9,6 @@ import {
   PencilLine,
   Pin,
   PinOff,
-  Search,
   Sparkles,
   // DALTON-HOOK(global-search): icon for personal memo search hits
   StickyNote,
@@ -22,7 +20,6 @@ import type { GlobalSearchDocumentItem } from '@/lib/dalton/searchApi';
 import { fileGlyph } from '@/pages/ChatAgent/components/filePanel/fileMeta';
 import { sentMessageWords, threadName } from '@/pages/ChatAgent/components/messageList/sentMessage';
 import type { Thread } from '@/types/api';
-import { buildMarketViewUrl } from '@/pages/MarketView/utils/marketRoute';
 import type { PaletteAction, PaletteItem, Place } from './types';
 
 type T = (key: string, options?: Record<string, unknown>) => string;
@@ -58,9 +55,14 @@ export interface Verbs extends Names {
   /** A new thread in the workspace (where new work goes when unset), its composer holding a draft. */
   newThread: (workspaceId: string | undefined, draft?: { message?: string; commands?: SlashCommand[] }) => void;
   openFile: (workspaceId: string, path: string) => void;
+<<<<<<< HEAD
   // DALTON-HOOK(global-search): open Dalton memo or workspace file-content hit in target workspace
   openDocument?: (doc: GlobalSearchDocumentItem) => void;
   openChart: (symbol: string) => void;
+=======
+  /** An app path, as a link to it would open it. */
+  go: (path: string) => void;
+>>>>>>> upstream/main
   copy: (text: string) => void;
   /** Opens an app path in a new tab, a page tab with tabs on; null where none can open (useOpenInNewTab). */
   openInNewTab: ((path: string) => void) | null;
@@ -298,6 +300,7 @@ export function fileRow(hit: SearchFileHit, v: Verbs): PaletteItem {
   };
 }
 
+<<<<<<< HEAD
 /**
  * DALTON-HOOK(global-search): Convert Python Unicode code-point highlight spans
  * into UTF-16 code-unit ranges expected by `Highlighted`.
@@ -436,6 +439,8 @@ export function tickerRow(symbol: string, name: string, meta: string | undefined
   };
 }
 
+=======
+>>>>>>> upstream/main
 /**
  * What ⌘↵ (and the Ask row) hands to the agent: `text`, to where new work
  * goes, or in a place's scope to that place's agent, still unsent (a new

@@ -21,9 +21,8 @@ Two code paths:
   (``llm_client`` is None → ``create_llm`` fallback). It is the seam a future
   deduction hook will read.
 
-Memo metadata generation is the first caller; thread titles, follow-up
-suggestions, hint messages, and the insight-service fallback are the
-anticipated next callers. The interface accepts both structured
+Its callers include thread titles, the insight service, and MCP server
+descriptions. The interface accepts both structured
 (``response_schema=Type[BaseModel]``) and free-form (``response_schema=None``)
 modes; ``return_token_usage`` is plumbed through so a single billing hook
 can land here later.
@@ -36,9 +35,14 @@ from typing import Any, Literal, Type, TypeVar
 
 from pydantic import BaseModel
 
+<<<<<<< HEAD
 from ptc_agent.config.agent import CredentialSource
 # DALTON-HOOK(complete-parse-failure-billing): mark collector active before credential/config resolution.
 from src.llms.api_call import make_api_call, mark_api_call_tracking_active
+=======
+from harness.config.agent import CredentialSource
+from src.llms.api_call import make_api_call
+>>>>>>> upstream/main
 from src.llms.llm import create_llm
 # DALTON-HOOK(background-effort-low): default system Background-slot calls to low effort.
 from .config import background_default_effort, resolve_llm_config, slot_model

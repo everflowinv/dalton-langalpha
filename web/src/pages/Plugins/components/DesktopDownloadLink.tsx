@@ -7,6 +7,8 @@ import { RowNote } from './RowNote';
 
 /**
  * Where to get the desktop app, beside a sentence saying a connection needs it.
+ * A product with no download page links nothing: the words of a sentence stay
+ * as plain text, and a link standing alone is left out.
  *
  * The click stops at the link because the brokerage row it sits in opens its
  * detail on a click anywhere in its text.
@@ -23,6 +25,7 @@ export function DesktopDownloadLink({
   // DALTON-HOOK(help): render nothing when DESKTOP_DOWNLOAD_URL is null in Dalton builds
   if (!DESKTOP_DOWNLOAD_URL) return null;
   const full = t('plugins:oauth.desktopDownloadFull');
+  if (!DESKTOP_DOWNLOAD_URL) return children ?? null;
   return (
     <a
       href={DESKTOP_DOWNLOAD_URL}

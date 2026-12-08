@@ -1,7 +1,6 @@
 import type { ComponentType } from 'react';
 import {
   Bot,
-  CandlestickChart,
   CircleUser,
   Cpu,
   Database, // DALTON-HOOK(research-source-access)
@@ -9,7 +8,11 @@ import {
   KeyRound, // DALTON-HOOK(deployment-credentials)
   Layers,
   MessageSquare,
+<<<<<<< HEAD
   PieChart,
+=======
+  Palette,
+>>>>>>> upstream/main
   Plug,
   Server,
   ServerCog,
@@ -17,8 +20,12 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+<<<<<<< HEAD
 import { BRAND_NAME, isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { isDaltonAuth } from '@/config/daltonAuth'; // DALTON-HOOK(settings-reorg)
+=======
+import settingsMetaParts from 'virtual:packs/settingsMeta';
+>>>>>>> upstream/main
 import { isPlatformMode } from '@/config/hostMode';
 // DALTON-HOOK(standalone-core): capability-aware section & search gating
 import {
@@ -27,6 +34,7 @@ import {
   type CapabilityRequirement,
 } from '@/hooks/useCapabilities';
 import { canDesktopSettings } from '@/lib/desktop';
+<<<<<<< HEAD
 import { TRADING_PERMISSION_ANCHOR } from '@/lib/tradingPermission';
 // DALTON-HOOK(settings-section): shared visibility context and predicates from Dalton card modules
 // DALTON-HOOK(team-memory-toggle): Home Team Memory user-level switch setting entry
@@ -41,8 +49,14 @@ import { canShowDaltonMembersCard } from './panels/dalton/DaltonMembersCard'; //
 import { canShowDaltonFeishuScopesCard } from './panels/dalton/FeishuReadScopesCard';
 import { canShowDaltonWeixinBindCard } from './panels/dalton/weixinVisibility'; // DALTON-HOOK(weixin-multi-account)
 import { buildDeploymentCredentialsSearchKeywords } from './panels/dalton/deploymentCredentialsVisibility'; // DALTON-HOOK(deployment-credentials)
+=======
+>>>>>>> upstream/main
 import { readPortalPage } from '@/components/AccountPortal/portalPaths';
+import { KeyOwners, mergeSlot, type Placed } from '@/packs/merge';
+import { BASE_OWNER, PackClash } from '@/packs/types';
+import { BUILD_PACKS, ownerOffered, type OfferedPacks } from '@/packs/offered';
 
+<<<<<<< HEAD
 /** Discord channels card & search visibility: requires verified admin tier and channel_discord capability. */
 export function canShowDaltonDiscordChannelsCard(
   ctx?: DaltonSettingVisibilityContext | null,
@@ -83,6 +97,8 @@ export {
 
 export type SettingsTierRequirement = 'internal' | 'admin';
 
+=======
+>>>>>>> upstream/main
 export interface SectionMeta {
   labelKey: string;
   /** What the section holds, in a line under its title. */
@@ -110,6 +126,7 @@ export interface SectionMeta {
 
 // DALTON-HOOK(settings-reorg): Personal vs Team Management groups & minTier section metadata
 /**
+<<<<<<< HEAD
  * Reorganized Settings sections split into Personal and Team Management groups.
  * Legacy `?tab=` params (`appearance`, `desktop`, `agent`, `artifacts`, `plan`, `dalton`, etc.)
  * are redirected via `LEGACY_SECTIONS`, and legacy `#anchor` targets via `LEGACY_ANCHORS`.
@@ -120,10 +137,27 @@ export const SECTIONS = {
   preferences: { labelKey: 'settings:section.preferences', descKey: 'settings:sectionDesc.preferences', icon: PieChart },
   general: { labelKey: 'settings:section.general', descKey: 'settings:sectionDesc.general', icon: SlidersHorizontal },
   chat: { labelKey: 'settings:section.chat', descKey: 'settings:sectionDesc.chat', icon: MessageSquare },
+=======
+ * The Settings page's own sections, keyed by the `?tab=` values links already
+ * carry: `model` kept its name when the page was regrouped, so every link
+ * written before still lands.
+ */
+const BASE_SECTIONS = {
+  account: { labelKey: 'settings:section.account', descKey: 'settings:definition.account', icon: CircleUser },
+  plan: { labelKey: 'settings:section.plan', descKey: 'settings:definition.plan', icon: CreditCard, platformOnly: true, portalPage: '/billing' },
+  general: { labelKey: 'settings:section.general', descKey: 'settings:definition.general', icon: SlidersHorizontal },
+  appearance: { labelKey: 'settings:section.appearance', descKey: 'settings:definition.appearance', icon: Palette },
+  chat: { labelKey: 'settings:section.chat', descKey: 'settings:definition.chat', icon: MessageSquare },
+  // An HTML file's glyph everywhere else in the app (`fileKindIcon('page')`).
+  artifacts: { labelKey: 'settings:section.artifacts', descKey: 'settings:definition.artifacts', icon: Globe },
+  desktop: { labelKey: 'settings:section.desktop', descKey: 'settings:definition.desktop', icon: AppWindow, desktopOnly: true },
+  agent: { labelKey: 'settings:section.agent', descKey: 'settings:definition.agent', icon: Bot },
+>>>>>>> upstream/main
   // The glyph the workspace gallery's computer menu names them by.
   computers: { labelKey: 'settings:section.computers', descKey: 'settings:definition.computers', icon: Server },
   model: { labelKey: 'settings:section.model', descKey: 'settings:sectionDesc.model', icon: Cpu },
   server: { labelKey: 'settings:section.server', descKey: 'settings:definition.server', icon: ServerCog, selfHostedOnly: true },
+<<<<<<< HEAD
   budget: { labelKey: 'settings:section.budget', descKey: 'settings:sectionDesc.budget', icon: Wallet },
   // DALTON-HOOK(personal-integrations): non-platform Dalton builds render native Integrations; hosted platform portal replaces it when listed
   integrations: { labelKey: 'settings:section.integrations', descKey: 'settings:sectionDesc.integrations', icon: Plug, portalPage: '/integrations' },
@@ -139,18 +173,98 @@ export const SECTIONS = {
   deploymentCredentials: { labelKey: 'settings:section.deploymentCredentials', descKey: 'settings:sectionDesc.deploymentCredentials', icon: KeyRound, minTier: 'admin' },
   // Upstream stubs retained as permanently hidden sections
   trading: { labelKey: 'settings:section.trading', descKey: 'settings:definition.trading', icon: CandlestickChart },
+=======
+  integrations: { labelKey: 'settings:section.integrations', descKey: 'settings:definition.integrations', icon: Plug, platformOnly: true, portalPage: '/integrations' },
+>>>>>>> upstream/main
   experiments: { labelKey: 'settings:section.experiments', descKey: 'settings:definition.experiments', icon: FlaskConical },
 } satisfies Record<string, SectionMeta>;
 
-export type Section = keyof typeof SECTIONS;
+export type BaseSection = keyof typeof BASE_SECTIONS;
+
+/** A section base draws, or one a pack's `settingsMeta` adds. */
+export type Section = BaseSection | (string & {});
+
+export function isBaseSection(section: Section): section is BaseSection {
+  return Object.hasOwn(BASE_SECTIONS, section);
+}
+
+export type SettingsGroupId = 'account' | 'app' | 'agent' | 'labs';
+
+interface SettingsGroup<S extends Section = Section> {
+  id: SettingsGroupId;
+  labelKey: string;
+  sections: readonly S[];
+  /** Where the account portal's pages for the account itself join the
+   *  group, and the portal's other groups follow it. */
+  portalAfter?: S;
+  /** Base's own place for them, where a pack moved them after a section of its own. */
+  basePortalAfter?: S;
+}
+
+/** The rail's groups as base draws them. */
+const BASE_GROUPS = [
+  { id: 'account', labelKey: 'settings:group.account', sections: ['account', 'plan'], portalAfter: 'account' },
+  { id: 'app', labelKey: 'settings:group.app', sections: ['general', 'appearance', 'chat', 'artifacts', 'desktop'] },
+  { id: 'agent', labelKey: 'settings:group.agent', sections: ['agent', 'computers', 'model', 'server', 'integrations'] },
+  { id: 'labs', labelKey: 'settings:group.labs', sections: ['experiments'] },
+] as const satisfies readonly SettingsGroup<BaseSection>[];
+
+/**
+ * Each selected pack's sections placed in their groups, with the pack that
+ * adds each. A pack may move the account portal's pages after a section of
+ * its own, once per group.
+ */
+function mergeSections() {
+  const owners = new KeyOwners('settings sections');
+  const sectionOwners = new Map<string, string>();
+  for (const id of Object.keys(BASE_SECTIONS)) owners.claim(id, BASE_OWNER);
+  const meta: Record<string, SectionMeta> = {};
+  const placed = new Map<SettingsGroupId, Placed<string>[]>();
+  const portalAnchors = new Map<SettingsGroupId, { pack: string; section: string }>();
+  for (const { pack, part } of settingsMetaParts) {
+    for (const [id, { group, place, portalAnchor, ...sectionMeta }] of Object.entries(part.sections ?? {})) {
+      owners.claim(id, pack);
+      const base = BASE_GROUPS.find((g) => g.id === group);
+      if (!base) throw new PackClash(`settings sections: ${pack} puts "${id}" in the group "${group}", which nothing holds`);
+      if (portalAnchor) {
+        const prior = portalAnchors.get(group);
+        if (!('portalAfter' in base)) throw new PackClash(`settings sections: ${pack} puts the portal's pages after "${id}", but the ${group} group takes none`);
+        if (prior) throw new PackClash(`settings sections: the portal's place in the ${group} group is claimed by ${prior.pack} and by ${pack}`);
+        portalAnchors.set(group, { pack, section: id });
+      }
+      meta[id] = sectionMeta;
+      sectionOwners.set(id, pack);
+      placed.set(group, [...(placed.get(group) ?? []), { pack, place, entry: id }]);
+    }
+  }
+  const groups: readonly SettingsGroup[] = BASE_GROUPS.map((group): SettingsGroup => ({
+    id: group.id,
+    labelKey: group.labelKey,
+    sections: mergeSlot(`settings sections in ${group.id}`, group.sections, placed.get(group.id) ?? [], (id) => id),
+    portalAfter: portalAnchors.get(group.id)?.section ?? ('portalAfter' in group ? group.portalAfter : undefined),
+    basePortalAfter: 'portalAfter' in group ? group.portalAfter : undefined,
+  }));
+  const all: Record<string, SectionMeta> = { ...BASE_SECTIONS, ...meta };
+  // In drawn order, as the rail and the palette list them.
+  const sections = Object.fromEntries(groups.flatMap((group) => group.sections.map((id) => [id, all[id]])));
+  return { groups, sections, sectionOwners };
+}
+
+const merged = mergeSections();
+
+export const SECTIONS: typeof BASE_SECTIONS & Readonly<Record<Section, SectionMeta>> =
+  merged.sections as typeof BASE_SECTIONS & Readonly<Record<Section, SectionMeta>>;
+
+/** The pack that adds each section base does not draw. */
+export const PACK_SECTION_OWNERS: ReadonlyMap<string, string> = merged.sectionOwners;
 
 /** The portal page that replaces the section once the portal has listed its
  *  pages, for a section that is only a way out to the portal. */
 export function portalPageFor(section: Section): string | undefined {
-  const meta: SectionMeta = SECTIONS[section];
-  return meta.portalPage;
+  return SECTIONS[section].portalPage;
 }
 
+<<<<<<< HEAD
 /** Whether `callerTier` satisfies `minTier`. Fails closed on null/undefined/error. */
 export function tierSatisfies(
   callerTier: string | null | undefined,
@@ -180,6 +294,12 @@ export function sectionShown(
   // DALTON-HOOK(research-source-access): hide in hosted platform mode; admin-only via minTier
   if (section === 'dataSourceAccess' && isPlatformMode) return false;
   const meta: SectionMeta = SECTIONS[section];
+=======
+/** Whether this build draws the section, with these packs offered (a pack's section only while its pack is). */
+export function sectionShown(section: Section, offered: OfferedPacks = BUILD_PACKS): boolean {
+  const meta = SECTIONS[section];
+  if (!ownerOffered(PACK_SECTION_OWNERS.get(section), offered)) return false;
+>>>>>>> upstream/main
   if (meta.desktopOnly && !canDesktopSettings()) return false;
   if (meta.selfHostedOnly && isPlatformMode) return false;
   if (meta.platformOnly && !isPlatformMode) return false;
@@ -218,16 +338,22 @@ export function sectionShown(
 
 /** Whether the section is offered in Settings' rail, its search and the
  *  command palette: not one the portal's pages replace once they are listed. */
+<<<<<<< HEAD
 export function sectionOffered(
   section: Section,
   portalListed: boolean,
   ctx?: DaltonSettingVisibilityContext | null,
 ): boolean {
   return sectionShown(section, ctx) && !(portalListed && portalPageFor(section) !== undefined);
+=======
+export function sectionOffered(section: Section, portalListed: boolean, offered: OfferedPacks = BUILD_PACKS): boolean {
+  return sectionShown(section, offered) && !(portalListed && portalPageFor(section) !== undefined);
+>>>>>>> upstream/main
 }
 
 /** The rail's groups. `portalAfter` is where the account portal's pages for
  *  the account itself join the group, and the portal's other groups follow it. */
+<<<<<<< HEAD
 export const GROUPS: readonly { labelKey: string; sections: readonly Section[]; portalAfter?: Section }[] = [
   {
     labelKey: 'settings:group.personal',
@@ -241,6 +367,22 @@ export const GROUPS: readonly { labelKey: string; sections: readonly Section[]; 
     sections: ['teamModels', 'teamMembers', 'teamChannels', 'dataSourceAccess', 'deploymentCredentials'],
   },
 ];
+=======
+export const GROUPS: readonly SettingsGroup[] = merged.groups;
+
+/**
+ * Where in `shown`, the group's sections the rail draws, the portal's pages
+ * go: after the section a pack anchors them to, after base's own anchor when
+ * that one is not drawn (its pack not offered), else last.
+ */
+export function portalIndex(group: SettingsGroup, shown: readonly Section[]): number {
+  for (const anchor of [group.portalAfter, group.basePortalAfter]) {
+    const at = anchor === undefined ? -1 : shown.indexOf(anchor);
+    if (at >= 0) return at + 1;
+  }
+  return shown.length;
+}
+>>>>>>> upstream/main
 
 export interface SettingEntry {
   section: Section;
@@ -262,15 +404,25 @@ export interface SettingEntry {
   visibleWhen?: (ctx?: DaltonSettingVisibilityContext | null) => boolean;
 }
 
-export const SETTINGS = {
+interface BaseSettingEntry extends SettingEntry {
+  section: BaseSection;
+}
+
+const BASE_SETTINGS = {
   photo: { section: 'account', anchor: 'photo', labelKey: 'settings:photo', descKey: 'settings:photoDesc' },
   name: { section: 'account', anchor: 'name', labelKey: 'common.name', descKey: 'settings:nameDesc' },
   email: { section: 'account', anchor: 'email', labelKey: 'common.email', descKey: 'settings:emailCannotBeChanged' },
   logout: { section: 'account', anchor: 'sign-out', labelKey: 'account.logout', descKey: 'settings:logoutDesc' },
+<<<<<<< HEAD
 
   investingAnswers: { section: 'preferences', anchor: 'investing-profile', labelKey: 'settings:investingAnswers', descKey: 'settings:preferencesDesc' },
   resetPreferences: { section: 'preferences', anchor: 'reset-preferences', labelKey: 'settings:resetPreferences', descKey: 'settings:resetPreferencesDesc' },
 
+=======
+  plan: { section: 'plan', anchor: 'plan', labelKey: 'settings:planUsage.plan', descKey: 'settings:planUsage.planDesc' },
+  usage: { section: 'plan', anchor: 'usage', labelKey: 'settings:planUsage.usage', descKey: 'settings:planUsage.usageDesc' },
+  billing: { section: 'plan', anchor: 'billing', labelKey: 'settings:planUsage.billing', descKey: 'settings:planUsage.billingDesc' },
+>>>>>>> upstream/main
   language: { section: 'general', anchor: 'language', labelKey: 'settings:locale', descKey: 'settings:localeDesc' },
   timezone: { section: 'general', anchor: 'timezone', labelKey: 'settings:timezone', descKey: 'settings:timezoneDesc' },
   linkTarget: { section: 'general', anchor: 'link-target', labelKey: 'settings:shareLinkOpen', descKey: 'settings:shareLinkOpenDesc', desktopOnly: true },
@@ -299,6 +451,7 @@ export const SETTINGS = {
   replyScroll: { section: 'chat', anchor: 'reply-scroll', labelKey: 'settings:replyScroll', descKey: 'settings:replyScrollDesc' },
   composerTray: { section: 'chat', anchor: 'composer-tray', labelKey: 'settings:composerTray', descKey: 'settings:composerTrayDesc' },
   voiceInput: { section: 'chat', anchor: 'voice-input', labelKey: 'settings:voiceInput', descKey: 'settings:voiceInputDesc' },
+<<<<<<< HEAD
   // DALTON-HOOK(settings-section): bilingual search keywords for artifacts & output settings
   commentDestination: { section: 'chat', anchor: 'comment-destination', labelKey: 'settings:artifacts.destination', descKey: 'settings:artifacts.destinationDesc', keywords: '评论去向 comment destination' },
   commentEnter: { section: 'chat', anchor: 'comment-enter', labelKey: 'settings:artifacts.enter', descKey: 'settings:artifacts.enterDesc', keywords: '评论 回车 comment enter' },
@@ -315,6 +468,29 @@ export const SETTINGS = {
   // DALTON-HOOK(team-memory-toggle): Home Team Memory user-level setting entry
   // DALTON-HOOK(standalone-core): gate Home Team Memory on conversation_archive
   daltonHomeTeamMemory: { section: 'chat', anchor: 'dalton-home-team-memory', labelKey: 'settings:dalton.homeTeamMemoryLabel', descKey: 'settings:dalton.homeTeamMemoryDesc', keywords: '团队记忆 团队历史研究记录 对话记录 team memory conversation archive', capability: 'conversation_archive', visibleWhen: canShowDaltonHomeTeamMemoryCard },
+=======
+  commentDestination: { section: 'artifacts', anchor: 'comment-destination', labelKey: 'settings:artifacts.destination', descKey: 'settings:artifacts.destinationDesc' },
+  commentEnter: { section: 'artifacts', anchor: 'comment-enter', labelKey: 'settings:artifacts.enter', descKey: 'settings:artifacts.enterDesc' },
+  artifactAnswers: { section: 'artifacts', anchor: 'artifact-answers', labelKey: 'settings:artifacts.answers', descKey: 'settings:artifacts.answersDesc' },
+  notifyTurn: { section: 'desktop', anchor: 'notify-turn', labelKey: 'settings:desktop.notifyTurn', descKey: 'settings:desktop.notifyTurnDesc', alsoKeys: ['settings:desktop.notificationsGroup'] },
+  notifyNeedsInput: { section: 'desktop', anchor: 'notify-needs-input', labelKey: 'settings:desktop.notifyNeedsInput', descKey: 'settings:desktop.notifyNeedsInputDesc', alsoKeys: ['settings:desktop.notificationsGroup'] },
+  notifyWakeup: { section: 'desktop', anchor: 'notify-wakeup', labelKey: 'settings:desktop.notifyWakeup', descKey: 'settings:desktop.notifyWakeupDesc', alsoKeys: ['settings:desktop.notificationsGroup'] },
+  notifyAutomation: { section: 'desktop', anchor: 'notify-automation', labelKey: 'settings:desktop.notifyAutomation', descKey: 'settings:desktop.notifyAutomationDesc', alsoKeys: ['settings:desktop.notificationsGroup'] },
+  // The badge row under it is drawn only where the shell draws a badge.
+  notifyStarted: { section: 'desktop', anchor: 'notify-started', labelKey: 'settings:desktop.notifyStarted', descKey: 'settings:desktop.notifyStartedDesc', alsoKeys: ['settings:desktop.notificationsGroup', 'settings:desktop.badge'] },
+  // The rows under it are drawn only where the platform can do them.
+  menubarIcon: { section: 'desktop', anchor: 'menubar-icon', labelKey: 'settings:desktop.menubarIcon', descKey: 'settings:desktop.menubarIconDesc', alsoKeys: ['settings:desktop.shortcut', 'settings:desktop.keepRunning', 'settings:desktop.openAtLogin'] },
+  // Drawn while the icon is on, which it is by default.
+  panelSections: { section: 'desktop', anchor: 'panel-sections', labelKey: 'settings:desktop.panelSections', descKey: 'settings:desktop.panelSectionsDesc', alsoKeys: ['settings:desktop.panelGroup'] },
+  outputFormat: { section: 'agent', anchor: 'output-format', labelKey: 'settings:outputFormat', descKey: 'settings:outputFormatDesc' },
+  researchDepth: { section: 'agent', anchor: 'research-depth', labelKey: 'settings:researchDepth', descKey: 'settings:researchDepthDesc' },
+  reachingOut: { section: 'agent', anchor: 'reaching-out', labelKey: 'settings:reachingOut', descKey: 'settings:reachingOutDesc' },
+  subagents: { section: 'agent', anchor: 'subagents', labelKey: 'settings:subagentsDefault', descKey: 'settings:subagentsDefaultDesc' },
+  ownContext: { section: 'agent', anchor: 'own-context', labelKey: 'settings:ownContext', descKey: 'settings:ownContextDesc', feature: 'shared_workspaces_member_context' },
+  approveHandoffs: { section: 'agent', anchor: 'approve-handoffs', labelKey: 'settings:autoApproveHandoffs', descKey: 'settings:autoApproveHandoffsDesc' },
+  approveWorkspaces: { section: 'agent', anchor: 'approve-workspaces', labelKey: 'settings:autoApproveWorkspaceCreation', descKey: 'settings:autoApproveWorkspaceCreationDesc' },
+  searchProvider: { section: 'agent', anchor: 'search-provider', labelKey: 'settings:searchProvider', descKey: 'settings:searchProviderDesc', alsoKeys: ['settings:searchDepth'] },
+>>>>>>> upstream/main
   // A machine's own settings are in the Computers panel each row opens, so
   // the list is what a search for one of them lands on.
   computers: {
@@ -344,6 +520,7 @@ export const SETTINGS = {
   agentLocation: { section: 'server', anchor: 'agent-location', labelKey: 'settings:server.location', descKey: 'settings:server.locationDesc' },
   marketDataKeys: { section: 'server', anchor: 'market-data', labelKey: 'setup:services.marketData', descKey: 'settings:server.marketDataDesc' },
   webSearchKeys: { section: 'server', anchor: 'web-search', labelKey: 'setup:services.webSearch', descKey: 'settings:server.webSearchDesc' },
+<<<<<<< HEAD
   // DALTON-HOOK(settings-section): register Dalton model routing under Personal -> Models advanced disclosure
   daltonRouting: { section: 'model', anchor: 'dalton-routing', labelKey: 'settings:modelTuning.daltonHeading', descKey: 'settings:dalton.routingDesc', advanced: true, keywords: '后台任务模型 模型路由 核验 审校 复核 model routing audit reviewer assist' },
   daltonAuditModel: { section: 'model', anchor: 'dalton-audit-model', labelKey: 'settings:modelTuning.daltonAuditModel', descKey: 'settings:modelTuning.daltonAuditModelDesc', advanced: true, keywords: '数据核验模型 审计模型 figure audit model' },
@@ -408,8 +585,44 @@ export const SETTINGS = {
   daltonDeploymentCredentials: { section: 'deploymentCredentials', anchor: 'dalton-deployment-credentials', labelKey: 'settings:dalton.deploymentCredentialsLabel', descKey: 'settings:dalton.deploymentCredentialsDesc', keywords: '集成凭据 部署凭据 OAuth Google 日历 邮箱 搜索 数据源 SEC FMP Tavily Serper Exa Bocha Parallel Firecrawl 沙箱 Daytona E2B 品牌 时区 插件市场 APNs integration credentials calendar email search sandbox marketplace timezone brand' },
 
   tradingPermission: { section: 'trading', anchor: TRADING_PERMISSION_ANCHOR, labelKey: 'settings:tradingPermission.title', descKey: 'settings:tradingPermission.desc' },
+=======
+  chatApps: { section: 'integrations', anchor: 'chat-apps', labelKey: 'settings:integrations.chatApps', descKey: 'settings:integrations.chatAppsDesc' },
+  connectedApps: { section: 'integrations', anchor: 'connected-apps', labelKey: 'settings:integrations.connectedApps', descKey: 'settings:integrations.connectedAppsDesc' },
+>>>>>>> upstream/main
   experiments: { section: 'experiments', anchor: 'experiments', labelKey: 'settings:experiments', descKey: 'settings:experimentsIntro' },
-} satisfies Record<string, SettingEntry>;
+} satisfies Record<string, BaseSettingEntry>;
+
+/**
+ * Base's settings and each selected pack's, in the order the command palette
+ * lists them. Throws on an id or anchor two owners claim, and on a pack's
+ * setting in a section nothing draws.
+ */
+function mergeSettings(): { settings: Readonly<Record<string, SettingEntry>>; owners: ReadonlyMap<string, string> } {
+  const anchors = new KeyOwners('setting anchors');
+  const owners = new Map<string, string>();
+  for (const entry of Object.values(BASE_SETTINGS)) anchors.claim(entry.anchor, BASE_OWNER);
+  const placed: Placed<[string, SettingEntry]>[] = [];
+  for (const { pack, part } of settingsMetaParts) {
+    for (const [id, { place, ...entry }] of Object.entries(part.settings ?? {})) {
+      if (!Object.hasOwn(SECTIONS, entry.section)) {
+        throw new PackClash(`searchable settings: ${pack} puts "${id}" in the section "${entry.section}", which nothing holds`);
+      }
+      anchors.claim(entry.anchor, pack);
+      owners.set(entry.anchor, pack);
+      placed.push({ pack, place, entry: [id, entry] });
+    }
+  }
+  const settings = Object.fromEntries(mergeSlot<[string, SettingEntry]>('searchable settings', Object.entries(BASE_SETTINGS), placed, ([id]) => id));
+  return { settings, owners };
+}
+
+const mergedSettings = mergeSettings();
+
+export const SETTINGS: typeof BASE_SETTINGS & Readonly<Record<string, SettingEntry>> =
+  mergedSettings.settings as typeof BASE_SETTINGS & Readonly<Record<string, SettingEntry>>;
+
+/** The pack that adds each setting base does not hold, by anchor. */
+const SETTING_OWNERS = mergedSettings.owners;
 
 const ENTRIES: readonly SettingEntry[] = Object.values(SETTINGS);
 
@@ -447,20 +660,26 @@ export function settingAt(hash: string): SettingEntry | undefined {
   return undefined;
 }
 
-/** Every setting the search can find on this surface. */
+/** Every setting the search can find on this surface, with these packs offered. */
 export function searchableSettings(
   desktop: boolean,
   ctx?: DaltonSettingVisibilityContext | null,
   featureOn: (key: string) => boolean = () => true,
+  offered: OfferedPacks = BUILD_PACKS,
 ): SettingEntry[] {
   // DALTON-HOOK(standalone-core): exclude settings whose required capability is disabled
   return ENTRIES.filter(
     (entry) =>
       (desktop || !entry.desktopOnly) &&
       (!entry.feature || featureOn(entry.feature)) &&
+<<<<<<< HEAD
       sectionShown(entry.section, ctx) &&
       hasRequiredCapability(ctx?.capabilities, entry.capability) &&
       (!entry.visibleWhen || entry.visibleWhen(ctx)),
+=======
+      ownerOffered(SETTING_OWNERS.get(entry.anchor), offered) &&
+      sectionShown(entry.section, offered),
+>>>>>>> upstream/main
   );
 }
 
@@ -602,9 +821,15 @@ export function settingSearchText(
 }
 
 function asSection(param: string | null): Section | null {
+<<<<<<< HEAD
   if (!param) return null;
   if (Object.hasOwn(LEGACY_SECTIONS, param)) return LEGACY_SECTIONS[param];
   return Object.hasOwn(SECTIONS, param) ? (param as Section) : null;
+=======
+  // The page before the regroup called the profile tab `userInfo`.
+  if (param === 'userInfo') return 'account';
+  return param !== null && Object.hasOwn(SECTIONS, param) ? param : null;
+>>>>>>> upstream/main
 }
 
 /** Resolve the section named by URL without checking tier visibility (used to show pending skeleton vs deny notice). */
@@ -618,6 +843,7 @@ export function resolveRequestedSection(params: URLSearchParams, hash: string): 
  * The section the URL names. A hash naming a setting wins over the tab, so a
  * link written when that setting lived elsewhere still opens on it when shown.
  */
+<<<<<<< HEAD
 export function readSection(
   params: URLSearchParams,
   hash: string,
@@ -629,6 +855,10 @@ export function readSection(
       (s): s is Section => Boolean(s && sectionShown(s, ctx)),
     ) ?? 'account'
   );
+=======
+export function readSection(params: URLSearchParams, hash: string, offered: OfferedPacks = BUILD_PACKS): Section {
+  return [settingAt(hash)?.section, asSection(params.get('tab'))].find((s) => s && sectionShown(s, offered)) ?? 'account';
+>>>>>>> upstream/main
 }
 
 /**
@@ -647,9 +877,17 @@ export function readSettingsView(
   params: URLSearchParams,
   hash: string,
   portalHere: boolean,
+<<<<<<< HEAD
   ctx?: DaltonSettingVisibilityContext | null,
 ): SettingsView {
   const page = readPortalPage(params);
   if (page !== null) return portalHere ? { kind: 'portal', page } : { kind: 'away', page };
   return { kind: 'section', section: readSection(params, hash, ctx) };
+=======
+  offered: OfferedPacks = BUILD_PACKS,
+): SettingsView {
+  const page = readPortalPage(params);
+  if (page !== null) return portalHere ? { kind: 'portal', page } : { kind: 'away', page };
+  return { kind: 'section', section: readSection(params, hash, offered) };
+>>>>>>> upstream/main
 }

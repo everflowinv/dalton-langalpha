@@ -208,9 +208,7 @@
     }
   },
   "sidebar": {
-    "dashboard": "Dashboard",
     "chatAgent": "Chat Agent",
-    "marketView": "Market View",
     "automations": "Automations",
     "settings": "Settings",
     "help": "Help",
@@ -230,7 +228,6 @@
     "expand": "Show sidebar",
     "resize": "Resize sidebar",
     "plugins": "Plugins",
-    "orders": "Orders",
     "menu": "Menu",
     "library": "Library",
     "drive": "Drive",
@@ -393,8 +390,8 @@
     "cosTryAsking": "Try asking",
     "cosAllThreads": "All threads",
     "cosStarter1": "What have my Analysts been working on this week?",
-    "cosStarter2": "Set up a workspace to track semiconductor breadth",
-    "cosStarter3": "What moved in my watchlist today, and why?",
+    "cosStarter2": "Set up a workspace for a new project",
+    "cosStarter3": "What did my automations find today?",
     "createWorkspace": "Create Workspace",
     "failedLoadWorkspaces": "Failed to load workspaces. Please refresh the page.",
     "failedDeleteWorkspace": "Failed to delete workspace. Please try again.",
@@ -1044,6 +1041,7 @@
     "sharedInWorkspace": "Shared in this workspace",
     "sharedOn": "Shared {{date}}",
     "stop": "Stop",
+<<<<<<< HEAD
     "signInForChart": "Sign in to open the live chart.",
     "statusLoadFailed": "Couldn't load the sharing settings.",
     "confirmingIdentity": "Confirming account permissions…",
@@ -1075,6 +1073,9 @@
     "previewVisitorView": "Preview visitor view",
     "previewMemberView": "Preview member view",
     "downloadNotPermitted": "Downloads are turned off for this share."
+=======
+    "statusLoadFailed": "Couldn't load the sharing settings."
+>>>>>>> upstream/main
   },
   "shareLink": {
     "title": "Share {{file}}",
@@ -1115,6 +1116,73 @@
     "pausedBody": "This page is waiting for its owner to confirm recent updates. Please try again later."
   },
   "chat": {
+    "statusBar": {
+      "computer": "Computer: {{name}}",
+      "computerPanel": "This thread's computer",
+      "computerNote": "This thread's commands, files and browser run here.",
+      "computerDetails": "Details",
+      "usage": "What this thread has used",
+      "tokens": "{{amount}} tokens",
+      "starting": "Starting workspace",
+      "restoring": "Restoring from storage"
+    },
+    "usagePanel": {
+      "tokens": "tokens",
+      "cacheHit": "{{percent}} cache hit",
+      "runningNote": "The turn under way is added once it ends.",
+      "loading": "Loading usage",
+      "failed": "Couldn't read this thread's usage.",
+      "parts": {
+        "cached": "Cached",
+        "cache_write": "Cache write",
+        "input": "Input",
+        "output": "Output"
+      },
+      "paidBy": "Paid by",
+      "estimate": "≈ {{amount}}",
+      "estimateNote": "Billed by your provider. ≈ is the API list price.",
+      "charged": "Charged",
+      "spent": "Spent",
+      "listValue": "Est. API value",
+      "credits": "{{amount}} credits",
+      "spentAmount": "{{amount}} spent",
+      "chargedAmount": "{{amount}} charged",
+      "view": "Usage view",
+      "breakdown": "Breakdown",
+      "subagents": "Subagents",
+      "empty": "Nothing used yet.",
+      "subagent": "Subagent",
+      "sections": {
+        "credits": "{{brand}} credits",
+        "serverKey": "Server keys",
+        "ownKeys": "Your keys",
+        "plans": "Your plans",
+        "members": "Other members",
+        "tools": "Web search and fetch"
+      },
+      "payers": {
+        "oauth": "Your plan",
+        "mixed": "Several payers"
+      },
+      "web": "Web",
+      "models": "Models",
+      "calls_one": "{{amount}} call",
+      "calls_other": "{{amount}} calls",
+      "toolKinds": {
+        "search": "Web searches",
+        "pages": "Pages read",
+        "images": "Image searches",
+        "research": "Research runs",
+        "other": "Other"
+      },
+      "dataTools": {
+        "alexandria_library_read": "Data catalog reads",
+        "firecrawl_scrape": "Scrapes",
+        "firecrawl_search": "Searches",
+        "firecrawl_crawl": "Crawls",
+        "firecrawl_map": "Site maps"
+      }
+    },
     "contextPanel": {
       "trigger": "Context window, {{percent}} used",
       "triggerDue": "Context window, {{percent}} used. Earlier messages will be summarized before your next one.",
@@ -1123,12 +1191,8 @@
       "title": "Context",
       "used": "{{used}} / {{threshold}} used ({{percent}})",
       "compacted": "Compacted · counted at the next reply",
+      "lastCached": "Read from cache, last reply",
       "compactAt": "Compact at",
-      "thread": "This thread",
-      "input": "Input",
-      "output": "Output",
-      "cacheHitRate": "Cache hit rate",
-      "lastCall": "last call {{percent}}",
       "counting": "Counting context",
       "computerStopped": "Breakdown is available while the computer is running.",
       "parts": {
@@ -1590,7 +1654,7 @@
       "starting": "Workflow starting…",
       "noProgress": "No recorded progress for this run."
     },
-    "ptcCard": {
+    "analystCard": {
       "handOffTo": "Hand off to the analyst <ws>in {{name}}</ws>",
       "handOffToAnalyst": "Hand off to the analyst",
       "onModel": "On {{model}}",
@@ -1632,33 +1696,6 @@
       "summaryUnfinished": "{{count}} reported back, work unfinished",
       "finishedUnfinished": "Reported back, background work unfinished"
     },
-    "marketWatch": {
-      "live": "Live",
-      "watching": "Watching {{symbols}}",
-      "chipTitle": "Live prices for the tickers the agent is watching",
-      "chipTitleUpdated": "Live prices for watched tickers — updated {{time}}",
-      "chipAction": "Open live market watch",
-      "panelTitle": "Market watch",
-      "panelUpdated": "Updated {{time}}",
-      "panelWaiting": "Live prices appear here while the agent is working.",
-      "panelEmpty": "No tickers are being watched.",
-      "pctFromClose": "{{move}} from previous close",
-      "pctFromPrice": "{{move}} from {{price}}",
-      "pctFromSet": "{{move}} from when it was set"
-    },
-    "marketAlert": {
-      "crossedAbove": "{{symbol}} crossed above {{level}}",
-      "crossedBelow": "{{symbol}} crossed below {{level}}",
-      "movedFromClose": "{{symbol}} moved {{move}} from previous close",
-      "movedFromSet": "{{symbol}} moved {{move}} since the target was set",
-      "pricedAt": "{{price}} at {{time}}",
-      "at": "at {{time}}",
-      "expiring": "{{symbol}} {{condition}} target expires at {{time}}",
-      "expiringSoon": "{{symbol}} {{condition}} target expires soon",
-      "woke": "Price alert woke the agent: {{alert}}",
-      "wokeGeneric": "Price alert woke the agent",
-      "generic": "Price alert"
-    },
     "wakeups": {
       "chipShort_one": "{{time}}",
       "chipShort_other": "{{count}} · {{time}}",
@@ -1668,10 +1705,6 @@
       "panelTitle": "Wakeups",
       "panelEmpty": "No wakeups in this thread.",
       "cancel": "Cancel",
-      "distance": "last trade {{price}} · {{away}} to go",
-      "distanceToTarget": "goes off at {{target}} · last trade {{price}} · {{away}} to go",
-      "distanceReached": "last trade {{price}} · at its level",
-      "away": "{{away}} away",
       "cancelAll": "Cancel all",
       "cancelling": "Cancelling…",
       "cancelLabel": "Cancel the wakeup {{label}}",
@@ -1681,7 +1714,6 @@
       "labelAt": "At {{time}}",
       "labelRepeat": "{{schedule}}",
       "labelRepeatZone": "{{schedule}} · {{zone}} time",
-      "labelOrder": "Order fills or ends · {{order}}",
       "stateNext": "Next {{time}}",
       "stateProgress": "{{done}} of {{total}} · next {{time}}",
       "stateLapses": "Pending · lapses {{when}}",
@@ -1695,13 +1727,8 @@
       "stateExpired": "Expired",
       "stateCancelled": "Cancelled",
       "woke": "Woke the agent: {{labels}}",
-      "wokeOrder": "Order update woke the agent: {{label}}",
       "arrived": "Wakeup: {{label}}",
       "check": "Check {{n}} of {{total}}",
-      "orderFilled": "{{order}} filled at {{price}}",
-      "orderPartial": "{{order}}: {{filled}} of {{qty}} filled",
-      "orderCancelled": "{{order}} cancelled",
-      "orderRejected": "{{order}} rejected",
       "quiet_one": "1 check · nothing new · {{time}}",
       "quiet_other": "{{count}} checks · nothing new · last {{time}}",
       "quietEntry": "{{time}} · {{labels}} · {{status}}",
@@ -1719,13 +1746,7 @@
       "summaryCancelled_one": "cancelled 1",
       "summaryCancelled_other": "cancelled {{count}}",
       "summaryCancelledAll": "cancelled all",
-      "summaryEnded": "ended the check",
-      "orderPartialCancelled": "{{order}}: {{filled}} of {{qty}} filled, then cancelled",
-      "orderFailed": "{{order}} failed",
-      "orderPartialExpired": "{{order}}: {{filled}} of {{qty}} filled, then expired",
-      "orderExpired": "{{order}} expired",
-      "orderConfirmed": "{{order}} confirmed at the broker",
-      "orderHandedOff": "{{order}} left the broker's instruction list"
+      "summaryEnded": "ended the check"
     },
     "missingWorkspaceOrThread": "Missing workspace or thread information",
     "accessDeniedTitle": "You don't have access to this conversation",
@@ -1749,7 +1770,6 @@
     "skip": "Skip",
     "workspaceStarting": "Starting workspace...",
     "workspaceRestoring": "Restoring workspace from storage, this usually takes about 60 seconds...",
-    "workspaceStateHelp": "Why is this taking a while?",
     "workspaceStateStartingTitle": "Starting your sandbox",
     "workspaceStateStartingBody": "Your sandbox is being reconnected. It typically takes a few seconds. Your files and conversation history are preserved.",
     "workspaceStateArchivedTitle": "Restoring from cold storage",
@@ -1830,6 +1850,9 @@
     "hideSummary": "Hide summary",
     "viewBrief": "View brief",
     "hideBrief": "Hide brief",
+    "viewFullText": "View full text",
+    "hideFullText": "Hide full text",
+    "automatedNotice": "Automated notice",
     "offloadedArgsNotification": "Tool arguments offloaded · {{count}} tools",
     "offloadedReadsNotification": "Stale read results offloaded · {{count}} reads",
     "offloadedNotification": "Context offloaded · {{args}} tool args, {{reads}} reads",
@@ -1962,20 +1985,6 @@
     "a11y": {
       "toolCallCompleted": "completed",
       "toolCallFailed": "failed"
-    },
-    "chartLayerCard": {
-      "name": "{{symbol}} {{interval}} layers",
-      "showMore": "Show more",
-      "showLess": "Show less",
-      "open": "Open chart",
-      "openAria": "{{name}}. Open chart with these layers.",
-      "openAriaPricesOnly": "{{name}}. Open chart.",
-      "chipJumpTitle": "Switch the chart to {{symbol}} · {{timeframe}} to show these layers",
-      "chipShownTitle": "Shown on the chart",
-      "chipViewCount_one": "View {{count}} layer on chart",
-      "chipViewCount_other": "View {{count}} layers on chart",
-      "chipShownCount_one": "{{count}} layer on chart",
-      "chipShownCount_other": "{{count}} layers on chart"
     },
     "duration": {
       "subSecond": "<1s",
@@ -2189,6 +2198,10 @@
       "imageFailed": "Couldn't add the image",
       "addToMessage": "Add to message"
     },
+    "preview": {
+      "empty": "(empty)",
+      "noContent": "(no preview content)"
+    },
     "addToContext": "Add to context",
     "addLinesToContext": "Add L{{start}}-{{end}} to context",
     "addLineToContext": "Add L{{line}} to context",
@@ -2197,18 +2210,7 @@
     "pastedText": "Pasted text",
     "chartInPanel": "Chart in panel",
     "pastedLines_one": "Pasted text · {{count}} line",
-    "pastedLines_other": "Pasted text · {{count}} lines",
-    "addToMemo": "Add to memo",
-    "syncWithMemo": "Sync with memo",
-    "memoAdding": "Adding \"{{name}}\" to memo",
-    "memoUploading": "Uploading…",
-    "memoAddSuccess": "Added \"{{name}}\" to memo",
-    "memoUpdateSuccess": "Synced \"{{name}}\" to latest",
-    "memoGenerating": "Generating description…",
-    "viewInMemo": "View in memo",
-    "memoAddError": "Failed to add to memo",
-    "memoUnsupportedType": "Memo only accepts .md, .txt, .csv, .json, or .pdf files.",
-    "inMemo": "In memo"
+    "pastedLines_other": "Pasted text · {{count}} lines"
   },
   "excelViewer": {
     "parsing": "Parsing spreadsheet…",
@@ -2311,24 +2313,12 @@
       "dismiss": "Hide guide",
       "progress": "{{done}} of {{total}} done",
       "tasks": {
-        "dashboard": {
-          "title": "Explore the dashboard",
-          "desc": "Watchlist, portfolio, and news on one live page."
-        },
-        "market": {
-          "title": "Check live markets",
-          "desc": "Streaming charts for any symbol."
-        },
-        "profile": {
-          "title": "Set up your investing profile",
-          "desc": "Risk, markets, style, and how the agent works with you."
-        },
         "createWorkspace": {
           "title": "Create a workspace"
         },
         "firstChat": {
           "title": "Run your first analysis",
-          "desc": "Ask about any ticker, sector, or filing."
+          "desc": "Ask a question, or hand the agent a task."
         },
         "models": {
           "title": "Choose your models",
@@ -2344,14 +2334,12 @@
         },
         "integrations": {
           "title": "Connect a chat app",
+<<<<<<< HEAD
           "desc": "Talk to the research assistant from Slack, Telegram, iMessage, and more."
+=======
+          "desc": "Talk to {{brand}} from Slack, Telegram, iMessage, and more."
+>>>>>>> upstream/main
         }
-      }
-    },
-    "announce": {
-      "dashCustom": {
-        "modalTitle": "Customizable dashboard",
-        "modalBody": "Click the pencil on your dashboard to rearrange, resize, and add widgets, then attach any of them to chat."
       }
     },
     "whatsNew": {
@@ -2367,6 +2355,7 @@
       "reset": "Reset onboarding",
       "resetDone": "Onboarding reset. Tips and the guide start fresh."
     },
+<<<<<<< HEAD
     "kickoff": {
       "threadTitle": "Getting started",
       "noBrokerage": "Let's set up my profile.",
@@ -2378,15 +2367,11 @@
       "startButton": "Start setup",
       "skipButton": "Go straight to workspace"
     },
+=======
+>>>>>>> upstream/main
     "welcome": {
-      "skip": "Skip",
-      "cancel": "Cancel",
-      "continue": "Continue",
-      "save": "Save",
-      "optional": "Optional",
-      "saveFailed": "Couldn't save your investing profile. Try again.",
-      "loadFailed": "Couldn't load your investing profile.",
       "entry": "Set up investing profile",
+<<<<<<< HEAD
       "edit": "Edit investing profile",
       "chat": {
         "greeting": "Hi {{name}}.",
@@ -2575,6 +2560,8 @@
           "materials": "Materials"
         }
       },
+=======
+>>>>>>> upstream/main
       "agent": {
         "depth": {
           "light": {
@@ -2590,22 +2577,6 @@
             "desc": "Data and evidence checked before every answer. Takes longer and uses more credits."
           }
         },
-        "deliverableTitle": "What should an answer usually look like?",
-        "deliverable": {
-          "text": {
-            "title": "Text in the chat",
-            "desc": "A written answer, with tables where they help."
-          },
-          "markdown": {
-            "title": "Summary with a file",
-            "desc": "The full findings in a Markdown file, with the highlights in the reply."
-          },
-          "visual": {
-            "title": "Charts and reports",
-            "desc": "Interactive charts in the chat for a quick look, or a styled HTML report for long research. Takes longer and uses more credits."
-          }
-        },
-        "proactivityTitle": "When should I reach out to you?",
         "proactivity": {
           "proactive": {
             "title": "Regularly",
@@ -2613,44 +2584,13 @@
           },
           "when_needed": {
             "title": "When it matters",
-            "desc": "Only when something needs your attention, like a big move in a holding."
+            "desc": "Only when something needs your attention, like a result you were waiting for."
           },
           "on_request": {
             "title": "Only when asked",
             "desc": "No briefings or alerts unless you ask for them."
           }
         }
-      },
-      "start": {
-        "submit": "Start",
-        "waiting": "Loading {{brokerage}}…",
-        "failed": "Couldn't open the chat. Try again."
-      },
-      "holdings": {
-        "ticker": "Ticker",
-        "quantity": "Quantity",
-        "currency": "Currency",
-        "currencyPlaceholder": "e.g. BRL",
-        "remove": "Remove {{symbol}}",
-        "failed": "Couldn't add {{symbol}}.",
-        "search": "Search by name or ticker",
-        "noResults": "No matches for “{{query}}”",
-        "toHoldings": "Add to holdings",
-        "toWatchlist": "Add to watchlist",
-        "holdingsTitle": "Holdings",
-        "watchlistTitle": "Watchlist",
-        "watchlistRemove": "Remove {{symbol}} from the watchlist",
-        "watchlistFailed": "Couldn't add {{symbol}} to the watchlist."
-      },
-      "shots": {
-        "prompt": "Add screenshots of your positions or watchlist",
-        "hint": "Drop, paste or choose up to {{max}} images",
-        "add": "Add a screenshot",
-        "remove": "Remove {{name}}",
-        "tooMany": "Up to {{max}} screenshots; the rest were left out.",
-        "notImage": "{{name}} isn't a PNG, JPEG, WebP or GIF image.",
-        "unreadable": "{{name}} couldn't be read.",
-        "uploadFailed": "{{name}} couldn't be uploaded. Try adding it again."
       }
     },
     "chatApps": {
@@ -2694,7 +2634,7 @@
       "defaultModel": "Default model",
       "defaultModelDesc": "Runs every conversation, in one workspace or across all of them.",
       "backgroundModel": "Background model",
-      "backgroundModelDesc": "Runs background work: thread titles, reading web pages and summarizing memos.",
+      "backgroundModelDesc": "Runs background work: thread titles and reading web pages.",
       "backgroundPlaceholder": "Select background model...",
       "defaultsToBackground": "Defaults to the background model",
       "backgroundSameAsDefault": "Same as Default model",
@@ -3399,6 +3339,7 @@
       "seven_day_overage_included": "7d Fable"
     },
     "near": "You've used {{percent}}% of your Claude plan's {{window}} limit. It resets at {{time}}.",
+    "hideNearing": "Hide until reset",
     "limitDetail": "{{short}} limit used up, resets {{time}}",
     "limitReached": "Limit reached",
     "pending": "Plan usage shows after the next Claude Code turn",
@@ -3436,8 +3377,8 @@
   "palette": {
     "copyFailed": "Couldn't copy to the clipboard",
     "title": "Search and commands",
-    "label": "Search threads, files, tickers, settings, or ask anything",
-    "placeholder": "Search threads, files, tickers, settings, or ask anything",
+    "label": "Search threads, files, settings, or ask anything",
+    "placeholder": "Search threads, files, settings, or ask anything",
     "untitledThread": "Untitled thread",
     "analystIn": "Analyst in {{workspace}}",
     "askTitle": "Ask “{{query}}”",
@@ -3447,12 +3388,12 @@
       "actions": "Actions",
       "topHit": "Top hit",
       "threads": "Threads",
-      "tickers": "Tickers",
       "workspaces": "Workspaces",
       "skills": "Skills",
       "places": "Pages and settings",
       "ask": "Ask",
       "turns": "In conversations",
+<<<<<<< HEAD
       "ticker": "Ticker",
       "threadsOn": "Your threads on {{symbol}}",
       "files": "Files",
@@ -3464,14 +3405,18 @@
       "page": "Page",
       "chart": "Chart",
       "memo": "Memo"
+=======
+      "files": "Files"
+    },
+    "kind": {
+      "workspace": "Workspace",
+      "page": "Page"
+>>>>>>> upstream/main
     },
     "do": {
       "open": "Open",
       "openInNewTab": "Open in new tab",
       "copyLink": "Copy link",
-      "openChart": "Open chart",
-      "newThreadAbout": "New thread about {{symbol}}",
-      "copySymbol": "Copy symbol",
       "newThreadIn": "New thread in {{workspace}}",
       "openInPlugins": "Open in Plugins",
       "useSkill": "Use in new thread",
@@ -3483,7 +3428,6 @@
       "actions": "Actions",
       "openAtTurn": "Open at this turn",
       "openThread": "Open thread",
-      "threadsMentioning": "Threads mentioning {{symbol}}",
       "searchIn": "Search in",
       "copyPath": "Copy path"
     },
@@ -3503,7 +3447,6 @@
     "search": "Commands & jump",
     "inThisThread": "{{agent}}, in this thread",
     "you": "You",
-    "narrowPlaceholder": "Narrow your threads on {{symbol}}",
     "busy": "Too many searches at once. Try again in a moment.",
     "searchFailed": "Couldn't search your conversations.",
     "kindFailed": {
@@ -3522,19 +3465,16 @@
     },
     "preview": {
       "missing": "Nothing to preview yet.",
-      "failed": "Couldn't load the preview.",
-      "today": "Today"
+      "failed": "Couldn't load the preview."
     },
     "scope": {
       "label": "Search in {{scope}}",
       "leave": "Stop searching here",
       "workspacePlaceholder": "Search threads and files here, or ask directly",
       "threadPlaceholder": "Search this thread, or write to it",
-      "tickersHint": "Type a symbol or company name.",
       "threadHint": "Search in this thread",
       "noThreads": "No threads here yet.",
       "kinds": {
-        "tickers": "Tickers",
         "files": "Files",
         "threads": "Threads",
         "turns": "Conversations",
@@ -3542,7 +3482,6 @@
         "actions": "Actions"
       },
       "placeholders": {
-        "tickers": "Search tickers by symbol or company",
         "files": "Search files by name or path",
         "threads": "Search thread titles",
         "turns": "Search what was said in your conversations",
@@ -3567,7 +3506,6 @@
     },
     "prefixes": {
       "label": "Type one of these first to search one kind:",
-      "tickers": "tickers",
       "files": "files",
       "threads": "threads",
       "turns": "conversations",
@@ -3627,7 +3565,6 @@
       "submit": "Submit report",
       "categories": {
         "incorrectData": "Incorrect data or numbers",
-        "wrongTicker": "Wrong ticker or company",
         "outdated": "Outdated information",
         "flawedAnalysis": "Flawed analysis",
         "missingRisks": "Missing risk factors",
@@ -3668,12 +3605,6 @@
     "notNow": "Not now",
     "saveFailed": "Couldn't save that choice. Try again.",
     "scope": {
-      "quotes": "market prices",
-      "watchlists": "watchlists",
-      "news": "news",
-      "brief": "daily brief",
-      "earnings": "earnings calendar",
-      "portfolio": "portfolio",
       "threads": "recent threads"
     }
   },
@@ -3748,6 +3679,7 @@
   "menubar": {
     "open": "Open {{brand}}",
     "settings": "Desktop app settings",
+<<<<<<< HEAD
     "market": {
       "title": "Market",
       "open": "Market open",
@@ -3779,6 +3711,8 @@
       "empty": "Your watchlist is empty.",
       "add": "Add symbols in {{brand}}"
     },
+=======
+>>>>>>> upstream/main
     "agent": {
       "title": "Agent",
       "running": "Running",
@@ -3790,17 +3724,12 @@
     },
     "signedOut": {
       "title": "Sign in to {{brand}}",
+<<<<<<< HEAD
       "body": "The market, your portfolio and your agent's work show here once you're signed in.",
+=======
+      "body": "Your agent's work shows here once you're signed in.",
+>>>>>>> upstream/main
       "action": "Sign in"
-    },
-    "tray": {
-      "portfolio": "Port"
-    },
-    "feed": {
-      "offline": "Offline",
-      "overdue": "Not updating",
-      "updated": "Updated {{time}}",
-      "more": "+{{count}} more"
     }
   },
   "marketIndex": {
@@ -3951,9 +3880,6 @@
       "cantBeUsed": "Can't be used.",
       "heldBody": "{{who}} doesn't allow work on a machine you bring. Its workspaces and their files stay."
     },
-    "trading": {
-      "off": "{{who}} doesn't allow trading. The agent can't place or change live orders for this account."
-    },
     "features": {
       "on": "On",
       "off": "Off",
@@ -4037,7 +3963,7 @@
       "title": "New shared workspace",
       "description": "A workspace on its own cloud computer for people in {{organization}}. Each person's turns use their own seat and rules.",
       "name": "Name",
-      "namePlaceholder": "Q4 earnings review",
+      "namePlaceholder": "Q4 planning",
       "purpose": "What it's for",
       "everyoneBody": "Anyone in the organization can open it and work in it.",
       "people": "People",
@@ -4925,7 +4851,7 @@
     "label": "Open pages",
     "newTab": "New tab",
     "close": "Close {{title}}",
-    "untitled": "LangAlpha",
+    "untitled": "{{brand}}",
     "full": "{{count}} tabs are open. Close one to open another."
   },
   "accountPortal": {

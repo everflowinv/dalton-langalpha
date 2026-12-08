@@ -23,8 +23,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute  # DALTON-HOOK(drive-kill-switch)
 from pydantic import BaseModel, ValidationError
 
-from ptc_agent.core.sandbox.livefs_mount import CallContext
-from ptc_agent.core.sandbox.livefs_runtime.drive_protocol import (
+from harness.core.sandbox.livefs_mount import CallContext
+from harness.core.sandbox.livefs_runtime.drive_protocol import (
     ACTION_PREFIX,
     FEED_WAIT_S,
     PROCESS_HEADER,
@@ -34,16 +34,21 @@ from ptc_agent.core.sandbox.livefs_runtime.drive_protocol import (
     WireEntry,
     encode_frame,
 )
+<<<<<<< HEAD
 from ptc_agent.core.sandbox.livefs_runtime.protocol import CALL_HEADER, PREFIX
 from src.config.features import is_feature_enabled_system  # DALTON-HOOK(drive-kill-switch)
+=======
+from harness.core.sandbox.livefs_runtime.protocol import CALL_HEADER, PREFIX
+>>>>>>> upstream/main
 from src.server.app.drive_http import byte_range, etag_of, receive
 from src.server.app.mount_calls import caller, mutation
 from src.server.database.computer import get_computer
 from src.server.models.drive import UploadIn, UploadSignIn
-from src.server.services import drive
+from src.server.services.drive import service as drive
 from src.server.database.drive import aside
 from src.server.services.drive.errors import http_status
-from src.server.services.drive import Actor, DriveBusy, DriveError, Entry, Space, memo, uploads
+from src.server.services.drive import memo, uploads
+from src.server.services.drive.service import Actor, DriveBusy, DriveError, Entry, Space
 from src.server.services.livefs import drive_notices, outcomes
 from src.server.services.livefs.tokens import DRIVE, LivefsIdentity
 from src.server.services.persistence.transfer import kind_pulls_from_store

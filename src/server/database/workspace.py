@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from psycopg.rows import dict_row
 
-from ptc_agent.core.sandbox.runtime import SandboxTransientError
+from harness.core.sandbox.runtime import SandboxTransientError
 from src.server.database.computer import (
     COMPUTER_STATUSES,
     get_computer,
@@ -36,7 +36,9 @@ from src.server.database.sql_fences import (
     FENCE_LIVE_WORKSPACE,
     FENCE_NOT_DELETED,
     FENCE_TAKES_WORKSPACES,
+    StartClaim,
     shadowed_write,
+    start_claim_fence,
     workspace_move_fences,
 )
 from src.server.database.user_lock import lock_user_writes
@@ -59,7 +61,7 @@ from src.server.database.workspace_names import (
     workspace_folder_name,
     workspace_name_key,
 )
-from src.server.services.workspace_status_pubsub import publish_status_change
+from src.server.ports.workspace_status_pubsub import publish_status_change
 from src.server.utils.pg_sanitize import normalize_uuid
 
 logger = logging.getLogger(__name__)
@@ -1530,12 +1532,15 @@ async def update_workspace_status(
     status: str,
     *,
     expected_computer_always_on: Optional[bool] = None,
+    start_claim: Optional[StartClaim] = None,
     conn=None,
 ) -> Optional[Dict[str, Any]]:
     """Only the provider-ref CAS may change the durable sandbox binding.
 
     Deleted rows retain sandbox_id; the tombstone guard prevents a racing reaper
-    from reviving and handing out that sandbox.
+    from reviving and handing out that sandbox. A start promoting its machine
+    passes its ``start_claim``, as ``update_computer_status`` takes it, and the
+    workspace is then written only with its computer.
     """
     try:
         now = datetime.now(timezone.utc)
@@ -1549,22 +1554,29 @@ async def update_workspace_status(
                 if status == "running"
                 else ""
             )
-            always_on_guard = (
+            claim_clause = "" if status == "starting" else ", start_claim_id = NULL"
+            computer_guard = (
                 "\n                  AND c.is_always_on = %(expected_always_on)s"
                 if expected_computer_always_on is not None
                 else ""
             )
+            if start_claim is not None:
+                computer_guard += f"\n                  AND {start_claim_fence('c')}"
+            # A guarded machine write that missed leaves its projects alone.
             shadow_guard = (
                 "\n                  AND (SELECT count(*) FROM comp) > 0"
-                if expected_computer_always_on is not None
+                if computer_guard
                 else ""
             )
             query = shadowed_write(
                 authority="workspace",
-                computer_set=f"status = %(status)s{stopped_at_clause}{running_clause}",
+                computer_set=(
+                    f"status = %(status)s{stopped_at_clause}{running_clause}"
+                    f"{claim_clause}"
+                ),
                 workspace_set=f"status = %(status)s{stopped_at_clause}",
                 workspace_fence=FENCE_NOT_DELETED,
-                computer_guard=always_on_guard,
+                computer_guard=computer_guard,
                 workspace_guard=shadow_guard,
                 computer_returning="c.computer_id AS mirrored_computer_id",
                 workspace_returning=_WS_COLS,
@@ -1584,6 +1596,7 @@ async def update_workspace_status(
             "now": now,
             "workspace_id": workspace_id,
             "expected_always_on": expected_computer_always_on,
+            "start_claim": start_claim,
         }
 
         async with _ws_cursor(conn) as cur:

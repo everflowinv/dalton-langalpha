@@ -1,9 +1,13 @@
 import type React from 'react';
 import { useTranslation } from 'react-i18next';
+<<<<<<< HEAD
 import { Clock, Info } from 'lucide-react';
 import { HoverCard, HoverCardTrigger, HoverCardContent } from '@/components/ui/hover-card';
 // DALTON-HOOK(mobile-web): use tap-friendly Popover instead of HoverCard for sandbox info on mobile
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
+=======
+import { Clock } from 'lucide-react';
+>>>>>>> upstream/main
 import { Loader } from '@/components/ui/loader';
 import { AnimatePresence, motion, useReducedMotion } from '@/lib/framer';
 import { DURATION, EASE_COLLAPSE, TWEEN } from '@/lib/motion';
@@ -34,8 +38,8 @@ interface TranscriptStatusProps {
   modelStatus: ModelStatus | null;
   isLoading: boolean;
   retired: RetiredModel | null;
-  /** What the turn waits on, its workspace's start merged with the warm
-   *  the page itself watches. */
+  /** What the turn waits on. Its computer's start is not said here: the
+   *  computer's button under the composer says it. */
   turnStatus: TurnStatus;
   /** The model the thread runs, which a hand-off's wait names. */
   model: string | null;
@@ -76,7 +80,7 @@ export function TranscriptStatus({
   modelStatus,
   isLoading,
   retired,
-  turnStatus: { workspaceStarting, turnHeld, cliQueue },
+  turnStatus: { turnHeld, cliQueue },
   model,
   compaction,
   queuedSend,
@@ -92,9 +96,6 @@ export function TranscriptStatus({
     lines.push({ key: 'model', node: <ModelStatusPill modelStatus={modelStatus} isLoading={isLoading} /> });
   }
   if (retired) lines.push({ key: 'retired', node: <RetiredModelNotice {...retired} /> });
-  if (workspaceStarting) {
-    lines.push({ key: 'workspace', node: <WorkspaceStartingLine archived={workspaceStarting === 'archived'} /> });
-  }
   if (turnHeld !== null && turnHeld !== 'compact') {
     lines.push({ key: 'turnHeld', node: <TurnHeldLine reason={turnHeld} model={model} /> });
   }
@@ -178,6 +179,7 @@ function TurnHeldLine({ reason, model }: { reason: string; model: string | null 
     </StatusLine>
   );
 }
+<<<<<<< HEAD
 
 function WorkspaceStartingLine({ archived }: { archived: boolean }): React.ReactElement {
   const { t } = useTranslation();
@@ -230,3 +232,5 @@ function WorkspaceStartingLine({ archived }: { archived: boolean }): React.React
     </StatusLine>
   );
 }
+=======
+>>>>>>> upstream/main
