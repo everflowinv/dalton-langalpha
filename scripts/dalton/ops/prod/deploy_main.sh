@@ -330,7 +330,10 @@ _query_optional_alembic_version_table() {
   raw=$(_psql_query_with_retry "SELECT version_num FROM ${table}") || return 1
   raw="${raw%:ok}"
   if [ -z "${raw%$'\n'}" ]; then
-    printf 'base'
+    # An empty version table (finance chain downgraded to base) holds no applied
+    # revision, the same as a table never created; report both alike so a commit
+    # without the chain still matches after a rollback.
+    printf '未建'
     return 0
   fi
   rev=$(parse_strict_migration_version "$raw" "$chain") || return 1
@@ -9696,6 +9699,12 @@ run_deploy_main() {
     DEPLOY_BACKUP_ID=""
     DEPLOY_BACKUP_PATH=""
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
+    # A parent script from before the finance chain hands over no finance version;
+    # the backend has not been touched yet, so the live read is still pre-deploy.
+    if [ -z "${PRE_FF_FINANCE_REV:-}" ]; then
+      PRE_FF_FINANCE_REV=$(get_finance_alembic_version || true)
+      echo "pre-deploy finance migration (read after hand-off): ${PRE_FF_FINANCE_REV:-未能读取}"
+    fi
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
       exit 1

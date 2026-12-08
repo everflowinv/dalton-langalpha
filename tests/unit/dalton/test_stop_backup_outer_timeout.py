@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 
+from unittest.mock import create_autospec
+
 import pytest
 
 from src.dalton.services import stop_backup
@@ -104,10 +106,16 @@ async def test_finish_claimed_stop_lets_dalton_stop_backup_handle_its_own_timeou
     monkeypatch.setattr(_lifecycle, "_STOP_BACKUP_DEADLINE_S", 0.05)
     monkeypatch.setattr(_lifecycle, "_DEFAULT_STOP_BACKUP_DEADLINE_S", 0.05)
     monkeypatch.setattr(stop_backup, "_STOP_BACKUP_OUTER_SLACK_S", 0.1)
-    monkeypatch.setattr(stop_backup, "attach_stop_backup_session", _fake_attach)
+    monkeypatch.setattr(
+        stop_backup,
+        "attach_stop_backup_session",
+        create_autospec(stop_backup.attach_stop_backup_session, side_effect=_fake_attach),
+    )
     monkeypatch.setenv("DALTON_STOP_BACKUP_TOTAL_TIMEOUT_S", "0.15")
     monkeypatch.setenv("DALTON_STOP_BACKUP_CLOSE_TIMEOUT_S", "0.05")
-    monkeypatch.setattr(_lifecycle, "note_stop_phases", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        _lifecycle, "note_stop_phases", create_autospec(_lifecycle.note_stop_phases, return_value=None)
+    )
 
     manager = _Manager()
     result = await asyncio.wait_for(

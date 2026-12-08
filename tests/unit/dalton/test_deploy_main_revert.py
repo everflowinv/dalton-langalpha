@@ -379,7 +379,7 @@ def test_get_finance_alembic_version_handles_absent_empty_present_and_error(tmp_
         ("absent", "\n", "", 0, 0, "未建"),
         ("present", "alembic_version_finance\n", "0001\n", 0, 0, "0001"),
         ("schema_qualified", "public.alembic_version_finance\n", "0002\n", 0, 0, "0002"),
-        ("empty_after_downgrade", "alembic_version_finance\n", "", 0, 0, "base"),
+        ("empty_after_downgrade", "alembic_version_finance\n", "", 0, 0, "未建"),
         ("db_error", "", "", 1, 1, ""),
     ):
         case_dir = tmp_path / case_name

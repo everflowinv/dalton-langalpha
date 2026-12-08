@@ -11,7 +11,7 @@ Verifies against the live HTTP backend (`http://127.0.0.1:8000`) under `realrun-
 3. Calls PM-exclusive route (`POST /api/v1/dalton/knowledge/{ws}/thesis/import`) as `realrun-pm-a` (in `pm_user_ids` -> 200)
    and `realrun-user-b` (not in `pm_user_ids` -> 403).
 4. Verifies startup fail-fast (`RolePolicyError` / `DaltonStartupConfigError`) by launching a real backend child process
-   (`uvicorn src.server.app:app`) with a temporary config file (`PTC_CONFIG_FILE`) setting
+   (`uvicorn src.server.app:app`) with a temporary config file (`LANGALPHA_CONFIG_FILE`) setting
    `llm.assist: muse-cli-gateway/muse-spark-1.3-contributor`, asserting non-zero exit code and startup error log.
 5. Restores `realrun-pm-a`'s original budget and BYOK API keys configuration via `_restore_budget_state` and `_restore_api_keys_state`, and deletes temporary workspaces in `finally`.
 """
@@ -89,7 +89,7 @@ def _verify_startup_fail_fast() -> dict[str, Any]:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT)
         env["DALTON_BUDGET_GATE"] = "1"
-        env["PTC_CONFIG_FILE"] = str(bad_cfg_path)
+        env["LANGALPHA_CONFIG_FILE"] = str(bad_cfg_path)
         env["PYTHONUNBUFFERED"] = "1"
 
         proc = subprocess.Popen(
@@ -763,14 +763,14 @@ def main() -> int:
                 f"calls={journal_totals.get('total_calls')}, fresh={journal_totals.get('fresh_calls')}, cash_usd=${float(journal_totals.get('cash_usd', 0.0)):.6f}",
             ),
             (
-                "真实后端子进程启动拒绝校验 (`PTC_CONFIG_FILE` 设 `assist=muse-spark-1.3-contributor`)",
+                "真实后端子进程启动拒绝校验 (`LANGALPHA_CONFIG_FILE` 设 `assist=muse-spark-1.3-contributor`)",
                 f"failed_fast={startup_fail_check['failed_fast']} (exit_code={startup_fail_check['exit_code']})",
             ),
             ("运行后状态恢复", byok_evidence["restoration_summary"]),
         ],
         notes=[
             f"所有 {len(enumerated_routes)} 条 `/api/v1/dalton/*` 路由均从运行中后端的 `GET /openapi.json` 动态枚举并在 `{pm_user}` / `{other_user}` 下逐一调用，断言 `uncalled_routes == []`，全程不触碰 `local-dev-user`。",
-            "启动即拒验证通过 `subprocess.Popen([sys.executable, '-m', 'uvicorn', 'src.server.app:app', ...])` 配合临时配置文件 `PTC_CONFIG_FILE` 在真实子进程中执行，等待进程自行退出并断言 `exit_code > 0`（非信号终止）且输出包含 `RolePolicyError`。",
+            "启动即拒验证通过 `subprocess.Popen([sys.executable, '-m', 'uvicorn', 'src.server.app:app', ...])` 配合临时配置文件 `LANGALPHA_CONFIG_FILE` 在真实子进程中执行，等待进程自行退出并断言 `exit_code > 0`（非信号终止）且输出包含 `RolePolicyError`。",
         ],
         record=args.record,
     )

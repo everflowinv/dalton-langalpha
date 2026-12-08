@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -83,17 +84,25 @@ async def test_colleague_workspace_skills_reads_owner_config_and_filters_audienc
         {"name": "owner-disabled-skill", "description": "Disabled by owner", "command": None, "tool_count": 0},
     ]
 
+    from src.dalton import sharing
+
     monkeypatch.setattr(
-        "src.dalton.sharing.require_workspace_access", _fake_require_workspace_access
+        sharing,
+        "require_workspace_access",
+        create_autospec(sharing.require_workspace_access, side_effect=_fake_require_workspace_access),
     )
-    monkeypatch.setattr(skills_app, "withheld_skills", _fake_withheld_skills)
-    monkeypatch.setattr(skills_app, "list_skills", lambda: list(platform_entries))
-    monkeypatch.setattr(skills_app, "get_disabled_builtin_skills", _fake_disabled_builtins)
-    monkeypatch.setattr(skills_app, "get_skill_command_overrides", _fake_overrides)
-    monkeypatch.setattr(skills_app, "_bundle_state", _fake_bundle_state)
-    monkeypatch.setattr(skills_app, "list_workspace_skill_disables", _fake_ws_disables)
-    monkeypatch.setattr(skills_app, "list_user_skills", _fake_list_user_skills)
-    monkeypatch.setattr(skills_app, "list_enabled_user_skills", _fake_list_enabled_user_skills)
+    monkeypatch.setattr(skills_app, "withheld_skills", create_autospec(skills_app.withheld_skills, side_effect=_fake_withheld_skills))
+    monkeypatch.setattr(
+        skills_app,
+        "list_skills",
+        create_autospec(skills_app.list_skills, side_effect=lambda *a, **k: list(platform_entries)),
+    )
+    monkeypatch.setattr(skills_app, "get_disabled_builtin_skills", create_autospec(skills_app.get_disabled_builtin_skills, side_effect=_fake_disabled_builtins))
+    monkeypatch.setattr(skills_app, "get_skill_command_overrides", create_autospec(skills_app.get_skill_command_overrides, side_effect=_fake_overrides))
+    monkeypatch.setattr(skills_app, "_bundle_state", create_autospec(skills_app._bundle_state, side_effect=_fake_bundle_state))
+    monkeypatch.setattr(skills_app, "list_workspace_skill_disables", create_autospec(skills_app.list_workspace_skill_disables, side_effect=_fake_ws_disables))
+    monkeypatch.setattr(skills_app, "list_user_skills", create_autospec(skills_app.list_user_skills, side_effect=_fake_list_user_skills))
+    monkeypatch.setattr(skills_app, "list_enabled_user_skills", create_autospec(skills_app.list_enabled_user_skills, side_effect=_fake_list_enabled_user_skills))
 
     # 1. Enabled-only listing: visitor audience hides internal-only-skill; owner disables hide owner-disabled-skill
     enabled_res = await skills_app.get_skills(
