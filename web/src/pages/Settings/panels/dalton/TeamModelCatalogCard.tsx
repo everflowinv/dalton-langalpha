@@ -326,9 +326,19 @@ export function TeamModelCatalogCard() {
     return <DaltonStatusBadge tone={priceSourceBadgeTone(kind)} label={t(priceSourceLabelKey(kind))} />;
   };
 
+  const pricingByKey = useMemo(() => {
+    const map = new Map<string, TeamCatalogModelItem['pricing']>();
+    for (const m of data?.models ?? []) map.set(m.model_key, m.pricing);
+    return map;
+  }, [data?.models]);
+
   const renderPricingText = (model: TeamCatalogModelItem) => {
     const isSub = model.dalton_meta?.billing === 'subscription';
-    const card = isSub ? model.dalton_meta?.notional_pricing : model.pricing;
+    // A subscription model may price itself by reference to its API twin (notional_ref), as billing does.
+    const ref = model.dalton_meta?.notional_ref;
+    const card = isSub
+      ? (model.dalton_meta?.notional_pricing ?? (ref ? pricingByKey.get(ref) : undefined))
+      : model.pricing;
     if (!card || (card.input == null && card.output == null)) {
       return isSub
         ? t('settings:dalton.teamCatalog.subscriptionNotionalUnset')

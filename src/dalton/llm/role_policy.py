@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +18,8 @@ from src.dalton.profile import (
     resolve_profile,
 )
 from src.dalton.settings import get_disabled_providers
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 LATEST_NATIVE_SMOKE_PATH = REPO_ROOT / "var" / "dalton" / "smoke" / "latest_native.json"
@@ -828,7 +831,17 @@ async def explain_model_availability(
     user_id = str(user_id).strip()
     from src.llms.llm import ModelConfig
 
-    mc = ModelConfig()
+    # Read the team catalog's compiled models, so catalog additions and hides reach
+    # every availability answer; a bare ModelConfig() holds only the manifest and overlay.
+    mc = None
+    try:
+        from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+
+        mc = (await get_compiled_catalog_async()).model_config
+    except Exception as exc:
+        logger.warning("explain_model_availability: team catalog unavailable, using manifest: %s", exc)
+    if mc is None:
+        mc = ModelConfig()
     llm_cfg = mc.llm_config or {}
     flat_providers = mc.flat_providers or {}
     disabled = get_disabled_providers()

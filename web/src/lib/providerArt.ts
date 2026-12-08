@@ -25,6 +25,7 @@ import iconLmStudio from '@/assets/providers/lmstudio.svg';
 import iconVllm from '@/assets/providers/vllm.svg';
 import iconXai from '@/assets/providers/xai.svg';
 import iconOpencode from '@/assets/providers/opencode.svg';
+import iconMeta from '@/assets/providers/meta.svg'; // DALTON-HOOK(native-oauth-ui)
 
 /*
  * Each mark is the vendor's glyph without the app-icon tile it often sits on,
@@ -51,9 +52,10 @@ const LLM_PROVIDER_ART: Record<string, BrandArt> = {
   'codex-oauth': OPENAI,
   anthropic: ANTHROPIC,
   'claude-oauth': ANTHROPIC,
-  // DALTON-HOOK(native-oauth-ui): P0N.3 Dalton provider brand icons. Muse has
-  // no icon asset and falls back to its initials; xai-oauth wears xAI's mark.
+  // DALTON-HOOK(native-oauth-ui): P0N.3 Dalton provider brand icons. Muse wears
+  // Meta's mark; xai-oauth wears xAI's mark.
   'antigravity-oauth': mark(iconGemini, false, 'Gemini'),
+  'muse-oauth': mark(iconMeta, true, 'Muse'),
   'xai-oauth': XAI,
   'claude-code': mark(iconClaude, false, 'Claude'),
   gemini: mark(iconGemini, false, 'Gemini'),

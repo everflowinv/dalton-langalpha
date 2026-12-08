@@ -384,6 +384,26 @@ describe('TeamModelCatalogCard', () => {
     expect(await screen.findByTestId('retired-row-old-legacy-model')).toBeInTheDocument();
   });
 
+  it('shows a subscription model priced by reference with the referenced model rates', async () => {
+    const base = makeOverview();
+    const gpt = base.models[0];
+    const sub = {
+      ...gpt,
+      model_key: 'gpt-5-oauth',
+      provider: 'codex-oauth',
+      display_name: 'GPT-5 (subscription)',
+      pricing: null,
+      pricing_meta: null,
+      dalton_meta: { family: 'openai-gpt', billing: 'subscription' as const, tool_calling: true, notional_ref: 'gpt-5' },
+    };
+    h.fetchTeamModelCatalog.mockResolvedValue(makeOverview({ models: [...base.models, sub] }));
+    renderCard();
+
+    const row = await screen.findByTestId('catalog-model-row-gpt-5-oauth');
+    expect(row.textContent).toContain('$2.5 / $10');
+    expect(row.textContent).not.toContain('待设名义价');
+  });
+
   it('copies defaults from sibling model on provider select, runs test call, and creates a new model', async () => {
     renderCard();
     await waitFor(() => expect(screen.getByTestId('catalog-model-row-gpt-5')).toBeInTheDocument());
