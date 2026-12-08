@@ -188,9 +188,9 @@ def parse_mappings(from_models: list[str], to_models: list[str]) -> dict[str, st
 
 def validate_target_models(mappings: dict[str, str]) -> None:
     """Ensure every ``--to`` key resolves in the merged model catalog."""
-    from src.llms.llm import ModelConfig
+    from src.llms.llm import LLM
 
-    catalog = ModelConfig().llm_config or {}
+    catalog = LLM.get_model_config().llm_config or {}
     missing = sorted({dst for dst in mappings.values() if dst not in catalog})
     if missing:
         raise ValueError(f"Target model(s) missing from merged catalog: {', '.join(missing)}")

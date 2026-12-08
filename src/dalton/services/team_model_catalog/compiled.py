@@ -1061,6 +1061,14 @@ def get_cached_compiled_catalog_no_io() -> CompiledCatalog | None:
     return fallback
 
 
+def get_in_memory_compiled_catalog() -> CompiledCatalog:
+    """Return the worker's in-memory ``CompiledCatalog`` with zero DB I/O."""
+    compiled = get_cached_compiled_catalog_no_io()
+    if compiled is None:
+        compiled = get_compiled_catalog_sync(allow_db=False)
+    return compiled
+
+
 def get_compiled_catalog_sync(
     *,
     force_reload: bool = False,

@@ -180,8 +180,12 @@ def test_registry_frontmatter_and_skill_refs() -> None:
     for cfg in JSON_CONFIG_FILES:
         assert (SCRIPTS_DIR / cfg).is_file()
         assert f"scripts/{cfg}" in skill_md
-    dalton_paths = (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8")
-    assert f"plugins/dalton/skills/{SKILL_NAME}/" in dalton_paths
+    dalton_prefixes = [
+        line.strip()
+        for line in (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(f"plugins/dalton/skills/{SKILL_NAME}/".startswith(p) for p in dalton_prefixes)
     assert not (SKILL_DIR / "run.sh").exists()
 
 
