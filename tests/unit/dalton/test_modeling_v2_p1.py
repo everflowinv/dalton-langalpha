@@ -1362,7 +1362,7 @@ async def test_p1_followup_3a_workflow_quota_cooldown_retries_once_on_subscripti
                 side_effect=_fake_avail,
             ),
             patch(
-                "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+                "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
                 autospec=True,
                 return_value=None,
             ),
@@ -2418,7 +2418,7 @@ async def test_p1_r2_item7_paid_model_skipped_and_single_switch_shared_between_p
             side_effect=_fake_avail,
         ),
         patch(
-            "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+            "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
             autospec=True,
             return_value=None,
         ),
@@ -3694,7 +3694,7 @@ async def test_p1_r3_zero_dollar_pool_rejects_custom_shadow_and_out_of_pool_vari
     (1) a user custom paid model shadowing the same whitelisted model name;
     (2) an Antigravity effort-mapped variant outside the $0 whitelist."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from harness.agent.middleware import model_resilience
+    from src.dalton.llm import model_resilience_dalton
     from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
@@ -3716,9 +3716,9 @@ async def test_p1_r3_zero_dollar_pool_rejects_custom_shadow_and_out_of_pool_vari
         lambda name: name in allowed,
     )
     monkeypatch.setattr(
-        model_resilience,
+        model_resilience_dalton,
         "check_oauth_quota_cooldown",
-        create_autospec(model_resilience.check_oauth_quota_cooldown, return_value=None),
+        create_autospec(model_resilience_dalton.check_oauth_quota_cooldown, return_value=None),
     )
 
     async def _always_admit(**kw: Any) -> uf.FallbackAdmissionResult:
@@ -4469,7 +4469,7 @@ async def test_p1_r4_quota_fallback_real_factory_fields_and_same_client_object(
       and off-manifest `provider_route`;
     - Passes the EXACT SAME client object to admission availability check and returns it for dispatch."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from harness.agent.middleware import model_resilience
+    from src.dalton.llm import model_resilience_dalton
     from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
@@ -4488,9 +4488,9 @@ async def test_p1_r4_quota_fallback_real_factory_fields_and_same_client_object(
     monkeypatch.setattr(uf, "resolve_unattended_fallback_chain", lambda **_kw: list(allowed))
     monkeypatch.setattr(uf, "is_verified_system_subscription_model", lambda name: name in allowed)
     monkeypatch.setattr(
-        model_resilience,
+        model_resilience_dalton,
         "check_oauth_quota_cooldown",
-        create_autospec(model_resilience.check_oauth_quota_cooldown, return_value=None),
+        create_autospec(model_resilience_dalton.check_oauth_quota_cooldown, return_value=None),
     )
 
     def _mk_client(meta: dict[str, Any]) -> Any:

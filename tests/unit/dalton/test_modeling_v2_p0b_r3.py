@@ -1309,7 +1309,7 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
             )
 
             mp.setattr(
-                "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+                "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
                 AsyncMock(return_value=None),
             )
             graph_on_called: list[str] = []
