@@ -43,7 +43,7 @@ from src.dalton.credentials import (  # DALTON-HOOK(team-credentials): record cr
     is_team_credential_sharing_enabled,
 )
 from src.dalton.database.provider_events import record_provider_event, sanitize_error_text
-from src.dalton.llm.overlay import load_dalton_meta, load_overlay_data
+from src.dalton.llm.overlay import load_dalton_meta
 from src.dalton.settings import get_dalton_settings
 from src.server.database.pool import get_db_connection
 
@@ -421,7 +421,7 @@ def compute_call_costs_detailed(
         )
     )
     if is_sub:
-        idx = build_notional_price_index(overlay_loader=load_overlay_data)
+        idx = build_notional_price_index()
         card = resolve_notional_card(
             model_key,
             pricing_model_id=pricing_model_id,
