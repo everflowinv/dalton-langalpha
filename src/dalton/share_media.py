@@ -2440,7 +2440,7 @@ async def resolve_thread_media_bindings(
             att_owner_ids=allowed_owners,
         )
 
-    # 1b. Private-mode attachment object_key references (public_bucket_urls=false)
+    # 1b. Private-mode attachment object_key references
     for att_okey in registry.attachment_object_keys:
         if not _is_safe_object_key(att_okey):
             continue

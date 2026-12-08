@@ -134,20 +134,11 @@ publish:
   audit_total_timeout_s: 1800
   approval_ttl_hours: 168
   max_file_bytes: 20971520
-  consensus_providers:
-    - "estimates:"
-    - "yf_analysis"
 
 autonomy:
   enabled: true
-  min_wake_usd: 0.50
-  event_reserve_ratio: 0.2
   preflight_timeout_s: 45
   data_health_timeout_s: 600
-  backoff:
-    base_hours: 24
-    max_days: 30
-  vendor_quota_alert_ratio: 0.8
   unattended_cash_fallback_enabled: false
   unattended_cash_fallback_models: []
 
@@ -179,7 +170,6 @@ channels:
 # 工作区文件对象存储写入回退与排除规则（§1.1 第 3 点、§4）。
 # 注意：非空的排除配置会让已镜像的匹配行在下次同步时被删除，首批保持为空。
 workspace_files:
-  public_bucket_urls: false
   write_inline_only: false
   exclude_dir_names: []
   exclude_rel_dirs: []

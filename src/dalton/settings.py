@@ -152,16 +152,6 @@ class DaltonPublishConfig(BaseModel):
     prompt_version: str = "audit_v1"
     approval_ttl_hours: int = Field(default=168, gt=0)
     max_file_bytes: int = Field(default=20_971_520, gt=0)
-    consensus_providers: list[str] = Field(
-        default_factory=lambda: ["estimates:", "yf_analysis"]
-    )
-
-
-class DaltonBackoffConfig(BaseModel):
-    """Time-based backoff parameters (PK.18)."""
-
-    base_hours: float = Field(default=24.0, gt=0)
-    max_days: float = Field(default=30.0, gt=0)
 
 
 class DaltonAutonomyConfig(BaseModel):
@@ -169,9 +159,6 @@ class DaltonAutonomyConfig(BaseModel):
 
     enabled: bool = True
     timezone: str = "Asia/Shanghai"
-    min_wake_usd: float = Field(default=0.50, ge=0)
-    reserve_for_events_usd: float = Field(default=5.00, ge=0)
-    event_reserve_ratio: float = Field(default=0.2, ge=0, le=1.0)
     # Probe-phase budget. A finished run then triages historical filings with a
     # fresh wait of this same length, so one preflight can take about twice
     # preflight_timeout_s.
@@ -183,26 +170,8 @@ class DaltonAutonomyConfig(BaseModel):
     # budget, and any early return do not reset it.
     preflight_timeout_streak: int = Field(default=3, ge=1)
     data_health_timeout_s: float = Field(default=600.0, gt=0)
-    backoff: DaltonBackoffConfig = Field(default_factory=DaltonBackoffConfig)
-    vendor_quota_alert_ratio: float = Field(default=0.8, gt=0, le=1.0)
     unattended_cash_fallback_enabled: bool = False
     unattended_cash_fallback_models: list[str] = Field(default_factory=list)
-    est_cost_by_kind: dict[str, float] = Field(
-        default_factory=lambda: {
-            "initial_coverage": 4.50,
-            "full_coverage": 12.00,
-            "earnings_preview": 2.50,
-            "earnings_flash": 1.20,
-            "earnings_deep": 6.00,
-            "filing_review": 1.50,
-            "thesis_delta": 1.00,
-            "stock_move": 1.20,
-            "bullbear": 2.50,
-            "topic_research": 5.00,
-            "weekly_review": 4.00,
-            "question_followup": 1.50,
-        }
-    )
 
 
 class DaltonConversationsConfig(BaseModel):
@@ -452,7 +421,6 @@ class DaltonConfig(BaseModel):
 
     enabled: bool = True
     pm_user_ids: list[str] = Field(default_factory=lambda: [LOCAL_DEV_USER_ID])
-    configured_pm_user_ids: list[str] = Field(default_factory=list)
     timezone: str = "Asia/Shanghai"
     credentials: DaltonCredentialsConfig = Field(default_factory=DaltonCredentialsConfig)
     colleague_dispatch: DaltonColleagueDispatchConfig = Field(

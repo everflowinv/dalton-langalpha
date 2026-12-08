@@ -2,24 +2,18 @@
 
 Covers:
 1. Browser external-link containment (``DALTON-HOOK(storage-private-bucket-urls)``):
-   - ``workspace_files.public_bucket_urls`` defaults to ``False`` in both
-     ``dalton.yaml`` and ``dalton.core.yaml`` and supports live env/YAML override.
    - ``download_link.py`` (``_sign``, ``mirror_download_link``, ``live_download_link``):
-     returns ``None`` when ``public_bucket_urls=False`` (even if
-     ``STORAGE_BROWSER_ENDPOINT_URL`` is configured) so ``/files/download-url``
-     issues a 60s ``dl_token``; preserves existing behavior when
-     ``public_bucket_urls=True``.
+     always returns ``None`` (even if ``STORAGE_BROWSER_ENDPOINT_URL`` is
+     configured) so ``/files/download-url`` issues a 60s ``dl_token``.
    - ``src/harness/agent/middleware/image_capture.py`` (``capture_sandbox_images``
-     and ``ImageCaptureMiddleware._arecord``): emits zero direct bucket URLs when
-     ``public_bucket_urls=False`` so frontend loads images via backend proxy;
-     preserves AU1 ``private-media/response-images/`` capture when ``True``.
+     and ``ImageCaptureMiddleware._arecord``): uploads private snapshots under
+     ``private-media/response-images/`` and records internal key refs rewritten
+     by AU1 controlled media routes.
    - ``src/server/services/persistence/image_capture.py`` (``capture_images``):
-     returns ``{}`` immediately without acquiring folder hold when
-     ``public_bucket_urls=False``; preserves existing delegation when ``True``.
+     delegates to capture private snapshots with internal key refs.
    - ``src/server/utils/multimodal_context.py`` (``build_attachment_metadata``):
-     omits ``url`` for staged objects and skips upload + ``url`` for inline
-     attachments when ``public_bucket_urls=False``; preserves AU1
-     ``private-media/attachments/`` upload and ``url`` when ``True``.
+     stores AU1-verifiable ``object_key`` (and ``attachment_id`` for staged
+     uploads) without direct bucket ``url``s.
 2. Dual-profile ``Caddyfile`` (``deploy/dalton/Caddyfile`` and
    ``deploy/standalone/Caddyfile``):
    - Read-only ``GET``/``HEAD`` proxy for ``/storage/avatars/*`` (excluding bare
@@ -71,10 +65,8 @@ from uvicorn.logging import AccessFormatter
 from harness.agent.middleware import image_capture as mw_ic
 from harness.core.paths import SandboxLayout
 from src.dalton import download_ticket as dl_ticket_mod
-from src.dalton import private_bucket_urls as pbu_mod
 from src.dalton import share_media as sm_mod
 from src.dalton import storage_bucket_rules as sbr_mod
-from src.dalton import storage_config
 from src.dalton import storage_refs as srefs_mod
 from src.dalton import streaming_redactor as sr_mod
 from src.dalton import workspace_file_stream as wfs_mod
@@ -97,7 +89,6 @@ from src.server.services.persistence.resolve import (
     SERVE_MAX_BYTES,
     FileBytesUnavailable,
 )
-from src.server.services.persistence.transfer import ScanEntry
 from src.server.services.served_paths import ShareScope
 from src.server.services.workspace_file_containment import FileTooLargeToServe
 from src.server.utils import multimodal_context as mm_mod
@@ -173,86 +164,15 @@ def _make_live_digest_sandbox(
 
 
 # ---------------------------------------------------------------------------
-# 1. Config: workspace_files.public_bucket_urls
-# ---------------------------------------------------------------------------
-
-
-class TestPublicBucketUrlsConfig:
-    def test_yaml_defaults_false_in_both_profiles(self) -> None:
-        raw_everflow = yaml.safe_load(
-            storage_config.DALTON_YAML_PATH.read_text(encoding="utf-8")
-        )
-        raw_core = yaml.safe_load(
-            storage_config.DALTON_CORE_YAML_PATH.read_text(encoding="utf-8")
-        )
-        assert raw_everflow["workspace_files"]["public_bucket_urls"] is False
-        assert raw_core["workspace_files"]["public_bucket_urls"] is False
-        assert storage_config.is_wsfiles_public_bucket_urls(env={}) is False
-        assert (
-            storage_config.is_wsfiles_public_bucket_urls(
-                env={"DALTON_PROFILE": "core"}
-            )
-            is False
-        )
-
-    @pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", "on", " True "])
-    def test_env_truthy_values(self, raw: str) -> None:
-        assert (
-            storage_config.is_wsfiles_public_bucket_urls(
-                env={"DALTON_WSFILES_PUBLIC_BUCKET_URLS": raw}
-            )
-            is True
-        )
-
-    @pytest.mark.parametrize("raw", ["0", "false", "FALSE", "no", "off", " False "])
-    def test_env_falsy_values(self, raw: str) -> None:
-        assert (
-            storage_config.is_wsfiles_public_bucket_urls(
-                env={"DALTON_WSFILES_PUBLIC_BUCKET_URLS": raw}
-            )
-            is False
-        )
-
-    def test_invalid_env_logs_warning_and_returns_false(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level("WARNING"):
-            val = storage_config.is_wsfiles_public_bucket_urls(
-                env={"DALTON_WSFILES_PUBLIC_BUCKET_URLS": "maybe"}
-            )
-        assert val is False
-        assert "DALTON_WSFILES_PUBLIC_BUCKET_URLS" in caplog.text
-
-    def test_yaml_override_and_live_reread(self) -> None:
-        loader_stub = create_autospec(
-            storage_config._load_dalton_workspace_files_raw,
-            spec_set=True,
-            return_value={"public_bucket_urls": True},
-        )
-        with patch.object(
-            storage_config, "_load_dalton_workspace_files_raw", loader_stub
-        ):
-            assert storage_config.is_wsfiles_public_bucket_urls(env={}) is True
-            assert (
-                storage_config.is_wsfiles_public_bucket_urls(
-                    env={"DALTON_WSFILES_PUBLIC_BUCKET_URLS": "0"}
-                )
-                is False
-            )
-        assert pbu_mod.is_public_bucket_urls_enabled(env={}) is False
-
-
-# ---------------------------------------------------------------------------
 # 2. Browser external-link containment: download_link.py
 # ---------------------------------------------------------------------------
 
 
 class TestDownloadLinkPrivateBucketContainment:
     @pytest.mark.asyncio
-    async def test_sign_returns_none_when_public_bucket_urls_false_even_with_browser_endpoint(
+    async def test_sign_returns_none_even_with_browser_endpoint(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "https://s3.browser.example")
         mock_signed = create_autospec(
             download_link.get_signed_url,
@@ -270,7 +190,6 @@ class TestDownloadLinkPrivateBucketContainment:
     ) -> None:
         from src.dalton import download_ticket
 
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "https://s3.browser.example")
         monkeypatch.setenv("JWT_SIGNING_SECRET", "s" * 40)
 
@@ -328,62 +247,6 @@ class TestDownloadLinkPrivateBucketContainment:
         assert claims.workspace_id == "ws-1"
         assert claims.path == "big.bin"
 
-    @pytest.mark.asyncio
-    async def test_download_link_preserves_existing_behavior_when_public_bucket_urls_true(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
-        monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "https://s3.browser.example")
-
-        ws = {"workspace_id": "ws-1", "user_id": "u-1"}
-        mock_enabled = create_autospec(
-            download_link.is_storage_enabled, spec_set=True, return_value=True
-        )
-        mock_signed = create_autospec(
-            download_link.get_signed_url,
-            spec_set=True,
-            return_value="https://s3.browser.example/signed-url",
-        )
-        mock_locator = create_autospec(
-            download_link.get_file_locator,
-            spec_set=True,
-            return_value={"blob_sha256": "c" * 64, "file_name": "big.bin"},
-        )
-        entry = ScanEntry("big.bin", "file", 20 << 20, 1, 0o644, "d" * 64, None, True)
-        mock_hash = create_autospec(
-            download_link.hash_one_file, spec_set=True, return_value=entry
-        )
-        mock_cap = create_autospec(
-            download_link.scan_cap_bytes, spec_set=True, return_value=None
-        )
-        mock_persist = create_autospec(
-            download_link._persist_blobs,
-            spec_set=True,
-            return_value=([{"file_path": "big.bin"}], []),
-        )
-
-        with (
-            patch.object(download_link, "is_storage_enabled", mock_enabled),
-            patch.object(download_link, "get_signed_url", mock_signed),
-            patch.object(download_link, "get_file_locator", mock_locator),
-            patch.object(download_link, "hash_one_file", mock_hash),
-            patch.object(download_link, "scan_cap_bytes", mock_cap),
-            patch.object(download_link, "_persist_blobs", mock_persist),
-        ):
-            mirror_url = await download_link.mirror_download_link(ws, "big.bin")
-            live_url = await download_link.live_download_link(
-                ws, create_autospec(_SandboxSpec, instance=True), "big.bin", layout=SandboxLayout()
-            )
-
-        assert mirror_url == "https://s3.browser.example/signed-url"
-        assert live_url == "https://s3.browser.example/signed-url"
-        assert mock_signed.call_count == 2
-
-        # When browser endpoint is unset, Step 2 gate still returns None even with public_bucket_urls=true.
-        monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "")
-        with patch.object(download_link, "get_signed_url", mock_signed):
-            assert await download_link._sign("u-1", "c" * 64, "big.bin") is None
-
 
 # ---------------------------------------------------------------------------
 # 3. Browser external-link containment: middleware & persistence image_capture
@@ -395,7 +258,6 @@ class TestImageCapturePrivateBucketContainment:
     async def test_middleware_preserves_private_snapshots_for_tmp_and_workspace_and_serves_via_au1(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         monkeypatch.setenv("DALTON_MEDIA_SIGNING_SECRET", "m" * 40)
 
         tmp_png = b"\x89PNG\r\n\x1a\ntmp-chart-snapshot"
@@ -423,11 +285,6 @@ class TestImageCapturePrivateBucketContainment:
         mock_upload = create_autospec(
             mw_ic.upload_bytes, spec_set=True, side_effect=_fake_upload
         )
-        mock_pub = create_autospec(
-            mw_ic.get_public_url,
-            spec_set=True,
-            side_effect=lambda k: f"https://cdn.test/{k}",
-        )
 
         mw = mw_ic.ImageCaptureMiddleware(session=SimpleNamespace(sandbox=sandbox))
         msg = AIMessage(
@@ -441,7 +298,6 @@ class TestImageCapturePrivateBucketContainment:
         with (
             patch.object(mw_ic, "is_storage_enabled", mock_enabled),
             patch.object(mw_ic, "upload_bytes", mock_upload),
-            patch.object(mw_ic, "get_public_url", mock_pub),
             patch.object(mw_ic.ImageCaptureMiddleware, "_thread_id", return_value="t-1"),
         ):
             out = await mw.awrap_model_call(None, _handler)
@@ -457,7 +313,6 @@ class TestImageCapturePrivateBucketContainment:
         for ref in recorded.values():
             assert not ref.startswith("http")
             assert "/storage/" not in ref
-        mock_pub.assert_not_called()
 
         # Backup reconciliation recognizes private-mode response-image refs.
         assert srefs_mod.is_main_bucket_response_image_url(expected_tmp_key, env={}) is True
@@ -587,7 +442,6 @@ class TestImageCapturePrivateBucketContainment:
         different captured snapshots (v1 only in images_by_message, v2 in both
         images and images_by_message) must both register and serve their exact bytes.
         """
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         monkeypatch.setenv("DALTON_MEDIA_SIGNING_SECRET", "m" * 40)
 
         png_v1 = b"\x89PNG\r\n\x1a\nchart-version-one-bytes"
@@ -729,49 +583,8 @@ class TestImageCapturePrivateBucketContainment:
         assert r_pub_2.headers.get("cache-control") == "no-store"
 
     @pytest.mark.asyncio
-    async def test_middleware_preserves_au1_private_media_capture_when_true(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
-        sandbox = create_autospec(_SandboxSpec, instance=True)
-        sandbox.normalize_path.return_value = "/home/workspace/charts/rev.png"
-        sandbox.adownload_file_bytes.return_value = PNG
-
-        mock_enabled = create_autospec(
-            mw_ic.is_storage_enabled, spec_set=True, return_value=True
-        )
-        mock_upload = create_autospec(
-            mw_ic.upload_bytes, spec_set=True, return_value=True
-        )
-        mock_pub = create_autospec(
-            mw_ic.get_public_url,
-            spec_set=True,
-            side_effect=lambda k: f"https://cdn.test/{k}",
-        )
-
-        mw = mw_ic.ImageCaptureMiddleware(session=SimpleNamespace(sandbox=sandbox))
-        msg = AIMessage(content="See ![rev](charts/rev.png)", id="ai-1")
-
-        async def _handler(_req):
-            return ModelResponse(result=[msg])
-
-        with (
-            patch.object(mw_ic, "is_storage_enabled", mock_enabled),
-            patch.object(mw_ic, "upload_bytes", mock_upload),
-            patch.object(mw_ic, "get_public_url", mock_pub),
-            patch.object(mw_ic.ImageCaptureMiddleware, "_thread_id", return_value="t-1"),
-        ):
-            out = await mw.awrap_model_call(None, _handler)
-
-        expected_key = f"private-media/response-images/t-1/{PNG_SHA16}/rev.png"
-        assert mw_ic.recorded_images(out.result[0]) == {
-            "charts/rev.png": f"https://cdn.test/{expected_key}"
-        }
-        mock_upload.assert_called_once_with(expected_key, PNG, "image/png")
-
-    @pytest.mark.asyncio
-    async def test_persistence_capture_images_preserves_snapshots_in_both_modes(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_persistence_capture_images_preserves_private_snapshots(
+        self,
     ) -> None:
         sandbox = create_autospec(_SandboxSpec, instance=True)
         mock_enabled = create_autospec(
@@ -781,24 +594,14 @@ class TestImageCapturePrivateBucketContainment:
         mock_cap = create_autospec(
             persist_ic.capture_sandbox_images,
             spec_set=True,
-            side_effect=lambda _sb, _paths, _tid, project=None: (
-                {"charts/a.png": f"https://cdn.test/{private_key}"}
-                if pbu_mod.is_public_bucket_urls_enabled()
-                else {"charts/a.png": private_key}
-            ),
+            return_value={"charts/a.png": private_key},
         )
         mock_held = create_autospec(
             persist_ic._capture_from_held_folder,
             spec_set=True,
-            side_effect=lambda _sb, _paths, _tid, _ws: (
-                {"charts/a.png": f"https://cdn.test/{private_key}"}
-                if pbu_mod.is_public_bucket_urls_enabled()
-                else {"charts/a.png": private_key}
-            ),
+            return_value={"charts/a.png": private_key},
         )
 
-        # public_bucket_urls=False -> still delegates to capture private snapshots (zero direct URLs)
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         with (
             patch.object(persist_ic, "is_storage_enabled", mock_enabled),
             patch.object(persist_ic, "capture_sandbox_images", mock_cap),
@@ -815,26 +618,6 @@ class TestImageCapturePrivateBucketContainment:
         assert mock_cap.await_count == 1
         assert mock_held.await_count == 1
 
-        # public_bucket_urls=True -> existing direct-URL delegation preserved
-        monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
-        with (
-            patch.object(persist_ic, "is_storage_enabled", mock_enabled),
-            patch.object(persist_ic, "capture_sandbox_images", mock_cap),
-            patch.object(persist_ic, "_capture_from_held_folder", mock_held),
-        ):
-            res_direct_on = await persist_ic.capture_images(
-                {"charts/a.png"}, sandbox, thread_id="t-1"
-            )
-            res_held_on = await persist_ic.capture_images(
-                {"charts/a.png"}, sandbox, thread_id="t-1", workspace_id="ws-1"
-            )
-        assert res_direct_on["charts/a.png"].startswith(
-            "https://cdn.test/private-media/response-images/t-1/"
-        )
-        assert res_held_on["charts/a.png"].startswith(
-            "https://cdn.test/private-media/response-images/t-1/"
-        )
-
 
 # ---------------------------------------------------------------------------
 # 4. Browser external-link containment: multimodal_context.py
@@ -846,7 +629,6 @@ class TestMultimodalContextPrivateBucketContainment:
     async def test_private_mode_stores_object_key_and_replay_thumbnails_are_readable_via_au1(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", raising=False)
         monkeypatch.setenv("DALTON_MEDIA_SIGNING_SECRET", "m" * 40)
 
         inline_bytes = b"\x89PNG\r\n\x1a\ninline-thumb-bytes"
@@ -1026,65 +808,6 @@ class TestMultimodalContextPrivateBucketContainment:
         assert pub_staged.status_code == 200 and pub_staged.content == staged_bytes
         assert owner_inline.headers.get("content-type", "").startswith("image/png")
         assert pub_staged.headers.get("cache-control") == "no-store"
-
-    @pytest.mark.asyncio
-    async def test_emits_au1_private_media_urls_when_public_bucket_urls_true(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
-
-        inline_att = mm_mod.inline_attachment(
-            MultimodalContext(
-                type="image",
-                data="data:image/png;base64,YWJj",
-                description="chart",
-            )
-        )
-        assert inline_att is not None
-        async def _load_staged() -> bytes | None:
-            return PNG
-
-        staged_att = TurnAttachment(
-            name="report.png",
-            mime_type="image/png",
-            size=42,
-            source=StoredSource(
-                attachment_id="att-1",
-                object_key="private-media/attachments/att-1/report.png",
-                load=_load_staged,
-            ),
-        )
-
-        mock_enabled = create_autospec(
-            mm_mod.is_storage_enabled, spec_set=True, return_value=True
-        )
-        mock_upload = create_autospec(
-            mm_mod.upload_bytes, spec_set=True, return_value=True
-        )
-        mock_pub = create_autospec(
-            mm_mod.get_public_url,
-            spec_set=True,
-            side_effect=lambda k: f"https://cdn.test/{k}",
-        )
-
-        with (
-            patch.object(mm_mod, "is_storage_enabled", mock_enabled),
-            patch.object(mm_mod, "upload_bytes", mock_upload),
-            patch.object(mm_mod, "get_public_url", mock_pub),
-        ):
-            meta = await mm_mod.build_attachment_metadata(
-                TurnAttachments([inline_att, staged_att]), thread_id="t-42"
-            )
-
-        assert meta[0]["url"].startswith(
-            "https://cdn.test/private-media/attachments/t-42/"
-        )
-        assert meta[0]["url"].endswith("/chart.png")
-        assert (
-            meta[1]["url"]
-            == "https://cdn.test/private-media/attachments/att-1/report.png"
-        )
-        mock_upload.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
