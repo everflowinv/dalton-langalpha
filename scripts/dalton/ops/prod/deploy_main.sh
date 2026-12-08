@@ -240,6 +240,10 @@ _is_valid_upstream_rev() {
   [[ "${1:-}" =~ ^([0-9]{1,6}|[0-9a-fA-F]{8,40})$ ]]
 }
 
+_is_valid_finance_rev() {
+  [[ "${1:-}" =~ ^[0-9]{4,}$ ]]
+}
+
 parse_strict_migration_version() {
   local raw="${1-}" chain="${2:-}"
   local candidate=""
@@ -261,6 +265,9 @@ parse_strict_migration_version() {
     upstream)
       _is_valid_upstream_rev "$candidate" || return 1
       ;;
+    finance)
+      _is_valid_finance_rev "$candidate" || return 1
+      ;;
     *)
       return 1
       ;;
@@ -268,9 +275,9 @@ parse_strict_migration_version() {
   printf '%s' "$candidate"
 }
 
-_query_alembic_version_table() {
-  local table="$1" chain="$2"
-  local raw="" psql_rc=0 rev="" attempt=0 max_attempts=3
+_psql_query_with_retry() {
+  local sql="$1"
+  local raw="" psql_rc=0 attempt=0 max_attempts=3
   local retry_delay="${DALTON_ALEMBIC_QUERY_RETRY_DELAY_S:-1}"
   local query_timeout="${DALTON_ALEMBIC_QUERY_TIMEOUT_S:-10}"
   local statement_timeout_ms=$((query_timeout * 1000))
@@ -280,19 +287,52 @@ _query_alembic_version_table() {
     raw=$(
       perl -e 'my $t = shift; alarm $t; exec @ARGV' "$query_timeout" \
         docker exec -e "PGOPTIONS=-c statement_timeout=${statement_timeout_ms}" dalton-langalpha-postgres-1 \
-        psql -U postgres -d postgres -Atc "SELECT version_num FROM ${table}" 2>/dev/null
+        psql -U postgres -d postgres -Atc "$sql" 2>/dev/null
       printf ':%d' "$?"
     )
     psql_rc="${raw##*:}"
     raw="${raw%:*}"
     if [ "$psql_rc" = "0" ]; then
-      break
+      # Suffix preserves trailing newlines across command substitution.
+      printf '%s:ok' "$raw"
+      return 0
     fi
     if [ "$attempt" -lt "$max_attempts" ]; then
       sleep "$retry_delay"
     fi
   done
-  [ "$psql_rc" = "0" ] || return 1
+  return 1
+}
+
+_query_alembic_version_table() {
+  local table="$1" chain="$2"
+  local raw="" rev=""
+  raw=$(_psql_query_with_retry "SELECT version_num FROM ${table}") || return 1
+  raw="${raw%:ok}"
+  rev=$(parse_strict_migration_version "$raw" "$chain") || return 1
+  printf '%s' "$rev"
+}
+
+_query_optional_alembic_version_table() {
+  local table="$1" chain="$2"
+  local reg="" raw="" rev=""
+  reg=$(_psql_query_with_retry "SELECT to_regclass('${table}')") || return 1
+  reg="${reg%:ok}"
+  reg="${reg%$'\n'}"
+  if [ -z "$reg" ]; then
+    printf '未建'
+    return 0
+  fi
+  case "$reg" in
+    "$table"|*."$table") ;;
+    *) return 1 ;;
+  esac
+  raw=$(_psql_query_with_retry "SELECT version_num FROM ${table}") || return 1
+  raw="${raw%:ok}"
+  if [ -z "${raw%$'\n'}" ]; then
+    printf 'base'
+    return 0
+  fi
   rev=$(parse_strict_migration_version "$raw" "$chain") || return 1
   printf '%s' "$rev"
 }
@@ -303,6 +343,10 @@ get_dalton_alembic_version() {
 
 get_upstream_alembic_version() {
   _query_alembic_version_table "alembic_version" "upstream"
+}
+
+get_finance_alembic_version() {
+  _query_optional_alembic_version_table "alembic_version_finance" "finance"
 }
 
 health() { curl -sf -m3 --noproxy '*' http://127.0.0.1:8000/health >/dev/null; }
@@ -1367,9 +1411,10 @@ _reject_if_pending_backend_image_state_exists() {
 人工恢复步骤（在部署检出根目录执行: cd ${REPO_ROOT}）：
 1. 核对当前代码提交：
      git rev-parse HEAD
-2. 核对数据库两条 Alembic 迁移链版本（Dalton 链与上游链）：
+2. 核对数据库三条 Alembic 迁移链版本（Dalton 链、上游链与 finance pack 链）：
      docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version_dalton"
      docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version"
+     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version_finance"   # 表不存在时表示未建，不属异常
 3. 核对当前 ${image_ref}、回退标签与候选标签指向的镜像：
      docker image inspect --format '{{.Id}} {{.RepoTags}}' "${image_ref}" "${st_rb}" "${st_cand}"
 4. 按核对结果二选一恢复镜像标签并重建 backend 与 crawler：
@@ -6533,6 +6578,7 @@ PRE_FF="${PRE_FF:-}"
 TARGET="${TARGET:-}"
 PRE_FF_DALTON_REV="${PRE_FF_DALTON_REV:-}"
 PRE_FF_UPSTREAM_REV="${PRE_FF_UPSTREAM_REV:-}"
+PRE_FF_FINANCE_REV="${PRE_FF_FINANCE_REV:-}"
 MIGRATING_DEPLOY="${MIGRATING_DEPLOY:-0}"
 BACKEND_TOUCHED="${BACKEND_TOUCHED:-0}"
 CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
@@ -6598,7 +6644,7 @@ ACTIVE_STEP_OUT_FILE=""
 ACTIVE_SLEEP_PID=""
 
 _print_manual_revert_instructions() {
-  local cur_head="$1" cur_dalton_rev="$2" cur_upstream_rev="$3"
+  local cur_head="$1" cur_dalton_rev="$2" cur_upstream_rev="$3" cur_finance_rev="${4:-}"
   local target_ref="${TARGET:-$cur_head}"
   local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream=""
   local target_heads="" target_dalton="" target_upstream=""
@@ -6694,6 +6740,7 @@ _print_manual_revert_instructions() {
   fi
   echo "  Dalton 链 (alembic_version_dalton): 部署前=${PRE_FF_DALTON_REV:-未能读取}, 刚才读到=${cur_dalton_rev:-未能读取}"
   echo "  上游链   (alembic_version):        部署前=${PRE_FF_UPSTREAM_REV:-未能读取}, 刚才读到=${cur_upstream_rev:-未能读取}"
+  echo "  Finance 链 (alembic_version_finance): 部署前=${PRE_FF_FINANCE_REV:-未能读取}, 刚才读到=${cur_finance_rev:-未能读取}"
   echo "  PRE_FF (${PRE_FF:-未知}) 迁移链 head: dalton=${pre_ff_dalton:-未能解析}, upstream=${pre_ff_upstream:-未能解析}"
   echo "  TARGET (${target_ref:-未知}) 迁移链 head: dalton=${target_dalton:-未能解析}, upstream=${target_upstream:-未能解析}"
   echo "  推荐复位目标: ${recommended_label}"
@@ -6701,6 +6748,7 @@ _print_manual_revert_instructions() {
     echo "  【重要】PRE_FF 与 TARGET 均不满足“两条链 head 都等于当前数据库版本”：先不要重启后端！请先逐条核对数据库版本与候选提交，确认要部署哪个提交后再继续："
     echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
     echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
+    echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_finance\"   # 表不存在时表示未建，不属异常"
     if [ -n "${PRE_FF:-}" ]; then
       echo "     DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_migration_heads ${PRE_FF}'"
     fi
@@ -6742,6 +6790,7 @@ _print_manual_revert_instructions() {
   echo "     bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert   # 停写后的当前库快照（以本次标准输出 ok ... verified=true 为准并记下其 ID，退出非 0 即停止）"
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
+  echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_finance\"   # 表不存在时表示未建，不属异常"
   if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
     echo "   如需在隔离容器内核查或恢复到部署前状态，请使用部署前的 ${DEPLOY_BACKUP_ID}（用于恢复到部署前；pre-revert 是停写后的当前库快照；详见 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md）："
     echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\""
@@ -6757,8 +6806,9 @@ _print_manual_revert_instructions() {
   echo "6. 【方案 B】仅对读数高于部署前版本且决定回退迁移的链执行降级（在维护容器里用当前新代码的迁移文件；后端已停，不用 docker exec）。"
   echo "   降级会执行沿途每个迁移的 downgrade()，可能删除新版本已写入的表或列：先逐个阅读这些 downgrade()，需要保留的数据先导出，再执行："
   echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run alembic -c src/dalton/alembic.ini downgrade ${PRE_FF_DALTON_REV:-<部署前Dalton版本>}\""
-  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run alembic -c alembic.ini downgrade ${PRE_FF_UPSTREAM_REV:-<部署前上游版本>}\""
-  echo "   降级后再读一次两条链的版本，必须等于目标版本；不等就停下，切勿复位代码。"
+  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run python -m src.packs.migrate downgrade finance base\""
+  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run python -m src.packs.migrate downgrade base ${PRE_FF_UPSTREAM_REV:-<部署前上游版本>}\""
+  echo "   降级后再读一次三条链的版本（finance 链降到 base 后表为空属正常），Dalton 链与上游链必须等于目标版本；不等就停下，切勿复位代码。"
   echo "   降级后，执行 RESET_SHA=<两条链 head 等于降级后数据库版本的提交>（通常是 PRE_FF），跳过 7a，只执行 7b 核对，一致后再执行第 8 步。"
   echo "7a.【方案 B】未执行第 6 步降级时，设定复位提交（执行过第 6 步的，按第 6 步末尾设定，跳过本步）："
   echo "     RESET_SHA=${reset_target}"
@@ -6881,7 +6931,7 @@ _can_auto_revert_to_pre_ff() {
 # otherwise it aborts automatic code reset and prints manual instructions.
 revert_deploy() {
   local need_post_health=0 post_ok=1 cur_head gw_dir="" rel_dir="" revert_expected_build=""
-  local cur_dalton_rev="" cur_upstream_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
+  local cur_dalton_rev="" cur_upstream_rev="" cur_finance_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
   local uv_sync_ok=1 research_host_restart_skipped=0 bridge_restart_skipped=0 research_host_undrain_failed=0 host_task_daemon_restart_skipped=0 host_task_daemon_undrain_failed=0
   local -a failed_steps=()
 
@@ -6998,7 +7048,8 @@ revert_deploy() {
     cur_head=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
     cur_dalton_rev=$(get_dalton_alembic_version || true)
     cur_upstream_rev=$(get_upstream_alembic_version || true)
-    _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev"
+    cur_finance_rev=$(get_finance_alembic_version || true)
+    _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev" "$cur_finance_rev"
     return 1
   fi
 
@@ -9331,12 +9382,13 @@ _drain_backend_before_restart() {
 }
 
 _stop_on_reexec_handshake_failure() {
-  local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev=""
+  local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev="" cur_finance_rev=""
   echo "ERROR: ${msg}; stopping without executing target deploy_main.sh (services and frontend untouched)" >&2
   cur_head=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
   cur_dalton_rev=$(get_dalton_alembic_version || true)
   cur_upstream_rev=$(get_upstream_alembic_version || true)
-  _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev"
+  cur_finance_rev=$(get_finance_alembic_version || true)
+  _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev" "$cur_finance_rev"
   release_deploy_lock || true
   trap - INT TERM
   return 1
@@ -9486,7 +9538,8 @@ run_deploy_main() {
     fi
     PRE_FF_DALTON_REV=$(get_dalton_alembic_version || true)
     PRE_FF_UPSTREAM_REV=$(get_upstream_alembic_version || true)
-    echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}"
+    PRE_FF_FINANCE_REV=$(get_finance_alembic_version || true)
+    echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}, finance=${PRE_FF_FINANCE_REV:-未能读取}"
     if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
       echo "pre-deploy migrations: DB version unreadable; treating as migrating deploy (fresh backup required, no auto-revert)"
     fi

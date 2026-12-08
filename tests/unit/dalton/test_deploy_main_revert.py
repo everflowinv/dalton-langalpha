@@ -55,15 +55,22 @@ def _make_fake_docker(
     upstream_rc: int = 0,
     fail_dalton_until_attempt: int = 0,
     sleep_dalton_s: float = 0,
+    finance_reg_out: str = "\n",
+    finance_out: str = "",
+    finance_rc: int = 0,
 ) -> tuple[Path, Path]:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(exist_ok=True)
     trace = tmp_path / "docker.trace"
     dalton_file = tmp_path / "dalton_out"
     upstream_file = tmp_path / "upstream_out"
+    finance_reg_file = tmp_path / "finance_reg_out"
+    finance_file = tmp_path / "finance_out"
     attempt_file = tmp_path / "dalton_attempt"
     dalton_file.write_text(dalton_out)
     upstream_file.write_text(upstream_out)
+    finance_reg_file.write_text(finance_reg_out)
+    finance_file.write_text(finance_out)
     attempt_file.write_text("0")
 
     (fake_bin / "docker").write_text(
@@ -95,6 +102,12 @@ case "$1" in
       fi
       cat "{dalton_file}"
       exit {dalton_rc}
+    elif echo "$*" | grep -q "to_regclass('alembic_version_finance')"; then
+      cat "{finance_reg_file}"
+      exit {finance_rc}
+    elif echo "$*" | grep -q "alembic_version_finance"; then
+      cat "{finance_file}"
+      exit {finance_rc}
     elif echo "$*" | grep -q "alembic_version"; then
       cat "{upstream_file}"
       exit {upstream_rc}
@@ -126,10 +139,14 @@ def _run_revert_with_fake_docker(
     bridge_touched: str = "0",
     pre_ff_dalton_rev: str = "d040",
     pre_ff_upstream_rev: str = "146",
+    pre_ff_finance_rev: str = "未建",
     cur_dalton_out: str = "d040\n",
     cur_upstream_out: str = "146\n",
+    cur_finance_reg_out: str = "\n",
+    cur_finance_out: str = "",
     dalton_rc: int = 0,
     upstream_rc: int = 0,
+    finance_rc: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     fake_bin, docker_trace = _make_fake_docker(
         tmp_path,
@@ -137,6 +154,9 @@ def _run_revert_with_fake_docker(
         upstream_out=cur_upstream_out,
         dalton_rc=dalton_rc,
         upstream_rc=upstream_rc,
+        finance_reg_out=cur_finance_reg_out,
+        finance_out=cur_finance_out,
+        finance_rc=finance_rc,
     )
     trace_log = tmp_path / "revert.trace"
     script = f"""
@@ -150,6 +170,7 @@ cd "{repo}"
 PRE_FF="{pre_ff}"
 PRE_FF_DALTON_REV="{pre_ff_dalton_rev}"
 PRE_FF_UPSTREAM_REV="{pre_ff_upstream_rev}"
+PRE_FF_FINANCE_REV="{pre_ff_finance_rev}"
 MIGRATING_DEPLOY="{migrating_deploy}"
 BACKEND_TOUCHED="{backend_touched}"
 CRAWLER_TOUCHED="{crawler_touched}"
@@ -205,6 +226,9 @@ parse_strict_migration_version {raw_expr} "{chain}"
         ("'999'", "upstream", "999"),
         ("'abc12345'", "upstream", "abc12345"),
         ("'deadbeef'", "upstream", "deadbeef"),
+        ("'0001'", "finance", "0001"),
+        ("$'0001\\n'", "finance", "0001"),
+        ("'10000'", "finance", "10000"),
     ]:
         res = _run_parse(raw_expr, chain)
         assert res.returncode == 0, f"expected valid for {raw_expr}: {res.stdout} {res.stderr}"
@@ -231,6 +255,9 @@ parse_strict_migration_version {raw_expr} "{chain}"
         ("'d04'", "dalton"),
         ("'1234567'", "upstream"),
         ("'gggggggg'", "upstream"),
+        ("'146'", "finance"),
+        ("'d040'", "finance"),
+        ("$'0001\\n0002\\n'", "finance"),
         ("'d*'", "dalton"),
         ("'*'", "upstream"),
         ("'../d040'", "dalton"),
@@ -326,6 +353,60 @@ get_dalton_alembic_version
     assert res_to.returncode != 0
     assert res_to.stdout == ""
     assert len([c for c in trace_to.read_text().splitlines() if "alembic_version_dalton" in c]) == 3
+
+
+def test_get_finance_alembic_version_handles_absent_empty_present_and_error(tmp_path: Path) -> None:
+    repo, _pre_ff, _head = _init_temp_repo(tmp_path)
+
+    for case_name, reg_out, val_out, rc, expect_rc, expect_out in (
+        ("absent", "\n", "", 0, 0, "未建"),
+        ("present", "alembic_version_finance\n", "0001\n", 0, 0, "0001"),
+        ("schema_qualified", "public.alembic_version_finance\n", "0002\n", 0, 0, "0002"),
+        ("empty_after_downgrade", "alembic_version_finance\n", "", 0, 0, "base"),
+        ("db_error", "", "", 1, 1, ""),
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        fake_bin, _ = _make_fake_docker(
+            case_dir,
+            finance_reg_out=reg_out,
+            finance_out=val_out,
+            finance_rc=rc,
+        )
+        script = f"""
+set -uo pipefail
+export PATH="{fake_bin}:/bin:/usr/bin"
+DALTON_DEPLOY_LIB_ONLY=1
+DALTON_REPO_ROOT="{repo}"
+DALTON_ALEMBIC_QUERY_RETRY_DELAY_S=0
+source "{_DEPLOY_SCRIPT}"
+get_finance_alembic_version
+"""
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        assert res.returncode == expect_rc, f"{case_name}: rc={res.returncode} stderr={res.stderr}"
+        assert res.stdout == expect_out, f"{case_name}: stdout={res.stdout!r}"
+
+
+def test_migration_entrypoint_scripts_run_pack_migrate_before_dalton_and_locks_do_not_conflict() -> None:
+    """Entrypoint scripts must invoke `python -m src.packs.migrate upgrade` before Dalton's chain."""
+    from src.packs import migrate as pack_migrate
+
+    docker_ep = (_REPO_ROOT / "scripts/dalton/docker_entrypoint_dalton.sh").read_text(encoding="utf-8")
+    assert "uv run python -m src.packs.migrate upgrade" in docker_ep
+    assert "uv run alembic upgrade head" not in docker_ep
+    assert docker_ep.index("uv run python -m src.packs.migrate upgrade") < docker_ep.index(
+        "uv run alembic -c src/dalton/alembic.ini upgrade head"
+    )
+
+    standalone_mig = (_REPO_ROOT / "scripts/standalone/migrate.sh").read_text(encoding="utf-8")
+    assert '["uv", "run", "--no-sync", "python", "-m", "src.packs.migrate", "upgrade"]' in standalone_mig
+    assert '["uv", "run", "--no-sync", "alembic", "upgrade", "head"]' not in standalone_mig
+    assert standalone_mig.index('"src.packs.migrate"') < standalone_mig.index(
+        '["uv", "run", "--no-sync", "alembic", "-c", dalton_ini, "upgrade", "head"]'
+    )
+    # migrate.sh uses a fixed integer advisory lock key; src.packs.migrate hashes a string key.
+    assert "LOCK_KEY = 724109845123456789" in standalone_mig
+    assert isinstance(pack_migrate.LOCK_KEY, str) and pack_migrate.LOCK_KEY == "langalpha.migrate"
 
 
 def test_run_deploy_main_continues_when_pre_deploy_versions_unreadable(tmp_path: Path) -> None:
@@ -648,6 +729,9 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
         pre_ff_upstream_rev="146",
         cur_dalton_out="d041\n",
         cur_upstream_out="147\n",
+        pre_ff_finance_rev="未建",
+        cur_finance_reg_out="alembic_version_finance\n",
+        cur_finance_out="0001\n",
     )
     assert res1.returncode != 0
     assert subprocess.check_output(["git", "-C", str(repo1), "rev-parse", "HEAD"], text=True).strip() == head1
@@ -665,6 +749,7 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
     assert "backend_touched=1, crawler_touched=1, edge_touched=0, bridge_touched=1" in out1
     assert "部署前=d040, 刚才读到=d041" in out1
     assert "部署前=146, 刚才读到=147" in out1
+    assert "Finance 链 (alembic_version_finance): 部署前=未建, 刚才读到=0001" in out1
     assert f"PRE_FF ({pre_ff1}) 迁移链 head: dalton=d040, upstream=146" in out1
     assert f"TARGET ({head1}) 迁移链 head: dalton=d041, upstream=147" in out1
     # Recommended reset target is TARGET (head1) because its two heads match current DB (d041/147);
@@ -691,6 +776,7 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
     assert "docker compose config backend" in out1
     assert "SELECT version_num FROM alembic_version_dalton" in out1
     assert "SELECT version_num FROM alembic_version" in out1
+    assert "SELECT version_num FROM alembic_version_finance" in out1
     assert "pg_incremental_backup.sh --incremental --tag pre-revert" in out1
     assert "verified=true" in out1
     assert "tail -n 3 ~/Library/Logs/dalton-pg-basebackup.log" not in out1
@@ -706,7 +792,13 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
     assert "crawler:8100/health" in out1
     assert "check_public_edge.sh" in out1
     assert "src/dalton/alembic.ini downgrade d040" in out1
-    assert "alembic.ini downgrade 146" in out1
+    assert "python -m src.packs.migrate downgrade finance base" in out1
+    assert "python -m src.packs.migrate downgrade base 146" in out1
+    assert (
+        out1.index("src/dalton/alembic.ini downgrade d040")
+        < out1.index("python -m src.packs.migrate downgrade finance base")
+        < out1.index("python -m src.packs.migrate downgrade base 146")
+    )
 
     # Case 2: unreadable pre-deploy and current versions -> still aborts without reset, shows "未能读取" & recovery hint
     case2 = tmp_path / "unreadable"
@@ -720,10 +812,12 @@ def test_revert_deploy_aborts_without_reset_when_backend_touched_with_migration(
         backend_touched="1",
         pre_ff_dalton_rev="",
         pre_ff_upstream_rev="",
+        pre_ff_finance_rev="",
         cur_dalton_out="",
         cur_upstream_out="",
         dalton_rc=1,
         upstream_rc=1,
+        finance_rc=1,
     )
     assert res2.returncode != 0
     assert subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip() == head2
