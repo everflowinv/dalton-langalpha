@@ -2485,10 +2485,28 @@ def run_checks(
                     and math.isfinite(float(raw_v_pct))
                     and abs(float(raw_v_pct)) > 1.5
                 ):
-                    disp_pct = _format_percent_display(float(raw_v_pct), cell_nf_pct)
-                    optional_notices.append(
-                        f"`{sh_name}!{cu}`：请核对单位：百分比格式单元格的值显示为 {disp_pct}（原值 {float(raw_v_pct):g}）"
-                    )
+                    pct_col_s, pct_row_i = coordinate_from_string(cu)
+                    untouched_peer_vals: list[float] = []
+                    all_peer_vals: list[float] = []
+                    for oc, om in c_cols.items():
+                        if oc.upper() == pct_col_s.upper() or om.get("kind") not in ("annual", "quarter"):
+                            continue
+                        peer_coord = f"{oc}{pct_row_i}".upper()
+                        pc = c_cells.get(peer_coord)
+                        if not pc:
+                            continue
+                        pv = pc.get("cached_value")
+                        if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(float(pv)):
+                            f_pv = float(pv)
+                            all_peer_vals.append(f_pv)
+                            if peer_coord not in sh_touched_c05:
+                                untouched_peer_vals.append(f_pv)
+                    peer_vals_check = untouched_peer_vals if untouched_peer_vals else all_peer_vals
+                    if not peer_vals_check or all(abs(v) < 1.0 for v in peer_vals_check):
+                        disp_pct = _format_percent_display(float(raw_v_pct), cell_nf_pct)
+                        optional_notices.append(
+                            f"`{sh_name}!{cu}`：请核对单位：百分比格式单元格的值显示为 {disp_pct}（原值 {float(raw_v_pct):g}）"
+                        )
             if cc.get("has_comment") and cu not in b_comment_coords:
                 _add_finding(
                     findings, "C05", "actionable",
