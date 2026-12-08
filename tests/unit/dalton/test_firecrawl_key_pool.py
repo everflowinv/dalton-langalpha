@@ -21,7 +21,6 @@ def _clean_firecrawl_state(monkeypatch: pytest.MonkeyPatch) -> None:
         if dc_catalog.is_firecrawl_pool_key(k):
             monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     dc_snapshot.reset_active_snapshot_for_test()
     yield
     dc_snapshot.reset_active_snapshot_for_test()

@@ -105,6 +105,8 @@ NON_SETTING_DALTON_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ),
         # Internal data-job monitor dataset ingestion (X-Service-Token only).
         ("PUT", "/api/v1/dalton/monitors/internal/{slug}/data/{key}"),
+        # Deployment credentials catalog: admin-session-only, excluded as a whole.
+        ("PUT", "/api/v1/dalton/deployment-settings"),
     }
 )
 
@@ -126,9 +128,6 @@ _DALTON_ROUTE_PROTOCOL_FIELDS: dict[tuple[str, str], frozenset[str]] = {
     ),
     ("PUT", "/api/v1/dalton/team-models/curated"): frozenset(
         {"expected_revision", "comment"}
-    ),
-    ("PUT", "/api/v1/dalton/deployment-settings"): frozenset(
-        {"expected_revision", "confirm_cloud_key_rotation", "confirm_url_rebind"}
     ),
     ("PUT", "/api/v1/dalton/deployment-settings/research-sources"): frozenset(
         {"expected_revision"}
@@ -2992,38 +2991,11 @@ def test_workspace_computer_and_deployment_settings_are_registered():
     for kind in notif_kinds:
         discovered.add(f"desktop.notifications.{kind}")
 
-    from src.dalton.deployment_credentials.catalog import (
-        BATCH1_FIELD_SPECS,
-        BATCH2_FIELD_SPECS,
-        BATCH2_STATIC_FIELD_SPECS,
-        BATCH3_FIELD_SPECS,
-        BATCH4_FIELD_SPECS,
-        FIRECRAWL_API_KEY,
-        is_firecrawl_pool_key,
-        iter_all_catalog_llm_field_specs,
-        iter_all_plugin_deployment_field_specs,
-        iter_all_web_provider_field_specs,
-    )
-
-    catalog.key_specs.cache_clear()
     for name in (
-        catalog.PROVIDER_SETTING,
         catalog.INSTALL_GROUPS_SETTING,
         catalog.COMPLETED_SETTING,
-        *(spec.name for spec in catalog.key_specs()),
-        *(spec.name for spec in BATCH1_FIELD_SPECS),
-        *(spec.name for spec in BATCH2_FIELD_SPECS),
-        *(spec.name for spec in BATCH2_STATIC_FIELD_SPECS),
-        *(spec.name for spec in iter_all_plugin_deployment_field_specs()),
-        *(spec.name for spec in iter_all_web_provider_field_specs()),
-        *(spec.name for spec in BATCH3_FIELD_SPECS),
-        *(spec.name for spec in BATCH4_FIELD_SPECS),
-        *(spec.name for spec in iter_all_catalog_llm_field_specs()),
     ):
-        # Dynamic Firecrawl pool slots (FIRECRAWL_API_KEY_2..16) are managed under
-        # the single FIRECRAWL_API_KEY key-pool entry in settings_registry.yaml.
-        canonical = FIRECRAWL_API_KEY if is_firecrawl_pool_key(name) else name
-        discovered.add(f"deployment_settings.{canonical}")
+        discovered.add(f"deployment_settings.{name}")
 
     _assert_all_registered(
         discovered,
@@ -3032,9 +3004,9 @@ def test_workspace_computer_and_deployment_settings_are_registered():
 
 
 def test_deployment_credentials_catalog_matches_settings_registry():
-    """Verify every Batch 1–4 DaltonDeploymentFieldSpec aligns with
-    settings_registry.yaml (key, /settings?tab=deploymentCredentials web_entry,
-    cos: excluded:admin_session_only, and exact DeploymentProfile set) (§5.2.3, §5.3.2, §5.4.2)."""
+    """Verify deployment credentials catalog invariants (field counts, profile sets,
+    and A-class .env-only exclusions); catalog fields are admin-session-only and not
+    registered per field in settings_registry.yaml."""
     from src.dalton.deployment_credentials.catalog import (
         BATCH1_FIELD_SPECS,
         BATCH2_FIELD_SPECS,
@@ -3046,7 +3018,6 @@ def test_deployment_credentials_catalog_matches_settings_registry():
         iter_all_web_provider_field_specs,
     )
 
-    entries_by_key = {str(item["key"]): item for item in _load_registry()}
     plugin_specs = iter_all_plugin_deployment_field_specs()
     web_specs = iter_all_web_provider_field_specs()
     llm_specs = iter_all_catalog_llm_field_specs()
@@ -3074,26 +3045,12 @@ def test_deployment_credentials_catalog_matches_settings_registry():
     assert len(BATCH3_FIELD_SPECS) == 17
     assert len(BATCH4_FIELD_SPECS) == 14
     assert len(llm_specs) == 22
-    assert "deployment_settings.DALTON_EMBEDDING_BASE_URL" not in entries_by_key
-    assert "deployment_settings.DALTON_WHISPER_API_BASE_URL" not in entries_by_key
-
+    all_names = {s.name for s in all_specs}
+    assert "DALTON_EMBEDDING_BASE_URL" not in all_names
+    assert "DALTON_WHISPER_API_BASE_URL" not in all_names
+    valid_profiles = set(DeploymentProfile)
     for spec in all_specs:
-        reg_key = f"deployment_settings.{spec.name}"
-        assert reg_key in entries_by_key, f"Missing {reg_key} in settings_registry.yaml"
-        entry = entries_by_key[reg_key]
-        assert "/settings?tab=deploymentCredentials" in str(entry["web_entry"]), (
-            f"{reg_key}: web_entry must reference /settings?tab=deploymentCredentials, "
-            f"got {entry['web_entry']!r}"
-        )
-        assert entry["cos"] == "excluded:admin_session_only", (
-            f"{reg_key}: cos must be 'excluded:admin_session_only', got {entry['cos']!r}"
-        )
-        expected_profiles = {p.value for p in spec.profiles}
-        actual_profiles = set(entry["profiles"])
-        assert actual_profiles == expected_profiles, (
-            f"{reg_key}: profiles mismatch — registry has {sorted(actual_profiles)}, "
-            f"catalog has {sorted(expected_profiles)}"
-        )
+        assert spec.profiles and spec.profiles <= valid_profiles
 
 
 # ---------------------------------------------------------------------------

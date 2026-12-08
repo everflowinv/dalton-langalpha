@@ -10,7 +10,6 @@ from unittest.mock import create_autospec
 import httpx
 import pytest
 
-from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
 from src.data_client import fmp as fmp_pkg
 from src.data_client.fmp import fmp_client as fmp_mod
@@ -42,7 +41,6 @@ class _InMemoryQuotaRedis:
 def _reset_fmp_and_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FMP_API_KEY", raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     dc_snapshot.reset_active_snapshot_for_test()
     fmp_pkg._fmp_client = None
     yield

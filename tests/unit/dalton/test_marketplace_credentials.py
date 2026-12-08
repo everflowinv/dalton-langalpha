@@ -14,7 +14,6 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
 from src.server.services.plugins import fetch as plugin_fetch
 from src.server.services.plugins import marketplace as plugin_marketplace
@@ -48,7 +47,6 @@ def _clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     dc_snapshot.reset_active_snapshot_for_test()
     yield
     dc_snapshot.reset_active_snapshot_for_test()

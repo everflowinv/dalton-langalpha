@@ -1628,7 +1628,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     labelEn: string,
     inputKind: DeploymentSettingField['input_kind'] = 'boolean',
     requiresRestart: DeploymentSettingField['requires_restart'] = 'none',
-    batch = 3,
     defaultEffectiveValue = false,
   ): DeploymentSettingField => ({
     name,
@@ -1641,7 +1640,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     input_kind: inputKind,
     requires_restart: requiresRestart,
     test_kind: null,
-    batch,
     configured: false,
     source: 'unset',
     readonly: false,
@@ -1657,7 +1655,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     labelEn: string,
     inputKind: DeploymentSettingField['input_kind'] = 'boolean',
     requiresRestart: DeploymentSettingField['requires_restart'] = 'none',
-    batch = 3,
   ): DeploymentSettingField =>
     findField(fields, name) ??
     makeDraftSubordinateField(
@@ -1667,7 +1664,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       labelEn,
       inputKind,
       requiresRestart,
-      batch,
       section === 'channels' ? resolveChannelSubordinateSavedState(name, false) : false,
     );
 
@@ -4221,7 +4217,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                         'Enable Cross-Workspace Agent Dispatch',
                         'boolean',
                         'none',
-                        2,
                       )
                     : findField(fields, key);
                 if (!field) return null;
@@ -4870,7 +4865,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                         fallbackLabel[key]?.[1] ?? key,
                         'boolean',
                         'gateway_hint',
-                        3,
                       );
                   if (!field) return null;
                   const label = isZh ? field.label_zh : field.label_en;
@@ -5531,7 +5525,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                             adapterFallback[key]?.[1] ?? key,
                             'boolean',
                             'gateway_hint',
-                            3,
                           );
                           const label = isZh ? field.label_zh : field.label_en;
                           const checked = Boolean(field.effective_value);
@@ -5624,7 +5617,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                           fbFallback[key]?.[1] ?? key,
                           'boolean',
                           'gateway_hint',
-                          3,
                         );
                         const label = isZh ? field.label_zh : field.label_en;
                         const checked = Boolean(field.effective_value);

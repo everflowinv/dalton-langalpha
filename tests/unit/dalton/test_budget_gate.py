@@ -9,7 +9,6 @@ import pytest
 
 from src.dalton import settings as dalton_settings
 from src.dalton.budget import service as budget_service
-from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials import hooks as dc_hooks
 from src.server.services.setup_settings import environment as setup_env
 
@@ -28,7 +27,6 @@ def test_budget_gate_boolean_one_toggle_and_export(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(dalton_settings, "HOST_MODE", "oss")
     assert dalton_settings.is_budget_gate_enabled() is False
 
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {})
     setup_env.export({"DALTON_BUDGET_GATE": "1"})
     assert dalton_settings.is_budget_gate_enabled() is True

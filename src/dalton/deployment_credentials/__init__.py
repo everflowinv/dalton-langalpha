@@ -7,7 +7,6 @@ Firecrawl key pool, plugin marketplace, and APNs push.
 
 from __future__ import annotations
 
-from src.dalton.deployment_credentials.catalog import DEFAULT_MAX_BATCH
 from src.dalton.deployment_credentials.snapshot import (
     CredentialGroupResult,
     CredentialSnapshot,
@@ -31,7 +30,6 @@ __all__ = [
     "CredentialGroupResult",
     "CredentialSnapshot",
     "CredentialSource",
-    "DEFAULT_MAX_BATCH",
     "FirecrawlKeyPoolSnapshot",
     "MarketplaceCredentialSnapshot",
     "build_channel_gateway_runtime_credentials",

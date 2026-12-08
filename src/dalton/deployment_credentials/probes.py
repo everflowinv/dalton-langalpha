@@ -236,17 +236,9 @@ def _resolve_probe_target_spec(
     target: ProbeTarget,
     profile: DeploymentProfile,
 ) -> DaltonDeploymentFieldSpec:
-    """Enforce shared ``DEFAULT_MAX_BATCH`` and known-target allowlist on probes (§2.1, §3.1)."""
-    if (
-        dc_catalog.DEFAULT_MAX_BATCH < 4
-        and isinstance(target, str)
-        and target.endswith("_llm")
-    ):
-        raise DeploymentSettingValidationError(
-            [{"setting_name": "_unknown", "reason": "unknown_setting"}]
-        )
+    """Enforce known-target allowlist on probes (§2.1, §3.1)."""
     group_spec = get_credential_group_spec(target)
-    if group_spec is None or group_spec.batch > dc_catalog.DEFAULT_MAX_BATCH:
+    if group_spec is None:
         raise DeploymentSettingValidationError(
             [{"setting_name": "_unknown", "reason": "unknown_setting"}]
         )
@@ -266,8 +258,8 @@ def _validate_capability_drafts(
     """Validate optional unsaved ``DALTON_CAP_*`` boolean drafts for probe owner checks.
 
     Only allowlisted ``DALTON_CAP_*`` boolean fields registered for ``profile``
-    (at ``batch <= DEFAULT_MAX_BATCH``) are accepted; draft toggles are evaluated
-    in memory and never persisted to PostgreSQL.
+    are accepted; draft toggles are evaluated in memory and never persisted to
+    PostgreSQL.
     """
     if not capability_drafts:
         return {}
@@ -340,7 +332,6 @@ async def _resolve_existing_group_values(
         at_start=at_start,
         saved_rows={},
         revision=0,
-        honor_batch_gate=False,
     )
     if env_state.source == "env":
         return dict(env_state.raw_values)
@@ -355,7 +346,6 @@ async def _resolve_existing_group_values(
         at_start=at_start,
         saved_rows=saved_rows,
         revision=current_revision,
-        honor_batch_gate=False,
     )
     if saved_state.source == "saved":
         if require_revision_on_saved and expected_revision is None:
@@ -2074,7 +2064,6 @@ async def _collect_single_snapshot_env(
             at_start=at_start,
             saved_rows=saved_rows,
             revision=current_revision,
-            honor_batch_gate=False,
         )
         if state.source == "env":
             existing_env.update(state.raw_values)
@@ -2443,10 +2432,10 @@ async def run_credential_probe(
 ) -> ProbeResult:
     """Resolve effective or draft credentials for ``target`` and run its real-endpoint probe.
 
-    Enforces ``DEFAULT_MAX_BATCH`` and ``profile`` visibility gates, saved-secret
-    ``expected_revision`` fencing, and a single end-to-end deadline
-    (``PROBE_TOTAL_TIMEOUT_SECONDS``). Optional ``capability_drafts`` are overlaid
-    in memory for owner evaluation only and never persisted.
+    Enforces ``profile`` visibility gates, saved-secret ``expected_revision``
+    fencing, and a single end-to-end deadline (``PROBE_TOTAL_TIMEOUT_SECONDS``).
+    Optional ``capability_drafts`` are overlaid in memory for owner evaluation
+    only and never persisted.
     """
     active_profile = resolve_profile() if profile is None else profile
     _loaded_catalog, catalog_available = (
@@ -2467,9 +2456,7 @@ async def run_credential_probe(
     if format_error is not None:
         return format_error
 
-    group_spec = get_credential_group_spec(target)
-    assert group_spec is not None
-    require_rev = group_spec.batch >= 2
+    require_rev = target not in ("google_oauth", "feishu_app")
 
     try:
         async with asyncio.timeout(PROBE_TOTAL_TIMEOUT_SECONDS):

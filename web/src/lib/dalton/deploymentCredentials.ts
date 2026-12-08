@@ -70,7 +70,6 @@ export interface DeploymentSettingField {
   input_kind: DeploymentFieldInputKind;
   requires_restart: DeploymentRestartKind | string;
   test_kind: string | null;
-  batch: number;
   owner?: DeploymentFieldOwner;
   owner_enabled?: boolean;
   configured: boolean;

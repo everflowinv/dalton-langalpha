@@ -2178,7 +2178,6 @@ def test_batch2_server_only_isolation_platform_secrets_and_fmp_boundary(
     fc_secret = "fc-secret-deployment-token-1234567890"
     fmp_secret = "fmp-sandbox-visible-key-1234567890"
     monkeypatch.setattr(setup_env, "_at_start", {})
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     dc_snapshot.set_active_snapshot(
         dc_snapshot.build_snapshot(
             1,

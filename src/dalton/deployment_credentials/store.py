@@ -491,13 +491,10 @@ async def _decrypt_rows_in_transaction(
 async def read_settings_snapshot_detailed(
     *,
     conn: Any = None,
-    filter_active_batch: bool = True,
 ) -> tuple[int, dict[str, str], dict[str, datetime]]:
     """Read ``(revision, decrypted_values, updated_at_by_name)`` in one REPEATABLE READ snapshot.
 
-    When ``filter_active_batch`` is True (default), restricts returned rows to
-    ``allowed_db_setting_names()`` (``batch <= DEFAULT_MAX_BATCH``) so higher-batch
-    DB rows remain silent when ``DEFAULT_MAX_BATCH`` is held at an earlier batch.
+    Restricts returned rows to ``allowed_db_setting_names()``.
     """
 
     async def _run(db_conn: Any) -> tuple[int, dict[str, str], dict[str, datetime]]:
@@ -516,12 +513,12 @@ async def read_settings_snapshot_detailed(
                     "SELECT name, updated_at FROM deployment_settings ORDER BY name"
                 )
                 name_rows = await cur.fetchall()
-                allowed = allowed_db_setting_names() if filter_active_batch else None
+                allowed = allowed_db_setting_names()
                 names: list[str] = []
                 updated_at_map: dict[str, datetime] = {}
                 for r in name_rows or ():
                     key = str(_col(r, 0, "name"))
-                    if allowed is not None and key not in allowed:
+                    if key not in allowed:
                         continue
                     ts = _col(r, 1, "updated_at")
                     names.append(key)
@@ -655,11 +652,7 @@ def _build_merged_env_for_validation(
     # Reuse alias-normalized env values for alias-bearing groups (e.g. GOOGLE_API_KEY ->
     # GEMINI_API_KEY, DALTON_TRANSCRIPTION_ENABLED -> DALTON_CAP_TRANSCRIPTION) so
     # transactional validation infers the exact same provider/flags as runtime.
-    alias_groups: tuple[str, ...] = (
-        ("gemini_llm", "transcription")
-        if dc_catalog.DEFAULT_MAX_BATCH >= 4
-        else ("transcription",)
-    )
+    alias_groups: tuple[str, ...] = ("gemini_llm", "transcription")
     alias_env_values: dict[str, str] = {}
     for alias_group in alias_groups:
         if locked_env_key_for_group(alias_group, at_start) is not None:
@@ -947,7 +940,7 @@ def _validate_and_normalize_changes(
     normalized: dict[str, str | None] = {}
 
     for name, raw in changes.items():
-        if dc_catalog.DEFAULT_MAX_BATCH >= 2 and is_firecrawl_pool_key(name):
+        if is_firecrawl_pool_key(name):
             errors.append(
                 {
                     "setting_name": FIRECRAWL_API_KEY,
@@ -992,7 +985,7 @@ def _validate_key_pools_shape(
 
     errors: list[dict[str, str]] = []
     for pool_name in key_pools:
-        if pool_name != "firecrawl_keys" or dc_catalog.DEFAULT_MAX_BATCH < 2:
+        if pool_name != "firecrawl_keys":
             errors.append({"setting_name": "_unknown", "reason": "unknown_setting"})
     if errors:
         raise DeploymentSettingValidationError(errors)
