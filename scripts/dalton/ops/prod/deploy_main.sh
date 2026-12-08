@@ -7762,7 +7762,7 @@ _resolve_deploy_python() {
 # migration directory before backup/ff and again right before backend restart.
 check_clean_migration_dirs() {
   local raw="" dirty="" line="" status="" path="" unquoted="" nl=$'\n'
-  if ! raw=$(git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions); then
+  if ! raw=$(git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions src/packs/finance/migrations/versions); then
     echo "ERROR: failed to inspect migration directories via git status, abort" >&2
     return 1
   fi

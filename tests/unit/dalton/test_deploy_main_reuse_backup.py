@@ -1173,8 +1173,20 @@ def test_check_clean_migration_dirs_catches_gitignored_files_and_excludes_only_p
     assert not launchctl_trace.exists()
     assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v1
 
-    # 2. Removing the ignored .py file and leaving __pycache__/ + *.pyc must be allowed
     ignored_py.unlink()
+
+    # 1b. An untracked finance pack migration is caught the same way
+    finance_dir = repo / "src/packs/finance/migrations/versions"
+    finance_dir.mkdir(parents=True, exist_ok=True)
+    finance_py = finance_dir / "0002_extra.py"
+    finance_py.write_text("revision = '0002'\ndown_revision = '0001'\n")
+    res_finance = _run_deploy(ctx, tmp_path, args="--reuse-backup-minutes 60")
+    assert res_finance.returncode != 0
+    assert "0002_extra.py" in res_finance.stderr
+    assert not launchctl_trace.exists()
+    finance_py.unlink()
+
+    # 2. Removing the ignored .py file and leaving __pycache__/ + *.pyc must be allowed
     pycache = repo / "src/dalton/migrations/versions/__pycache__"
     pycache.mkdir()
     (pycache / "d040_base.cpython-312.pyc").write_bytes(b"bytecode")
