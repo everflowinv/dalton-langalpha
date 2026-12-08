@@ -14,7 +14,7 @@ Dalton 靠**双形态配置叠加 + 能力注册表 + 目录隔离 + Hook 标记
   - YAML 映射按层级合并，列表则整体替换（例如 `config.dalton.yaml` / `config.core.yaml` 里的 `market_data.providers` 会完整换掉上游默认链）。
 - **能力注册表（`src/dalton/capabilities.py`）**：集中登记全部 `CapabilityId` 能力（研究连接器、渠道网关与飞书/Discord/微信、语音转写、对话归档、数据任务、基金自动化、同事共享、个人日历与邮箱、上游研究技能包、远程 MCP 网关等），声明每项能力在 Everflow 与核心形态下的默认值与依赖关系，按 `DALTON_CAP_<NAME>` 环境变量、网页部署设置（`deployment_settings`）与配置文件解析生效状态。路由（`require_capability_dep`）、后台循环（`BACKGROUND_LOOP_REGISTRY`）、工具挂载、技能与工作流条件组装（`src/dalton/content_assembly.py`）和前端显隐（`web/src/hooks/useCapabilities.ts`）统一以此为准。
 - **目录所有权（`scripts/dalton/dalton_paths.txt`）**：登记所有 Dalton 独占的文件和目录，包括 `src/dalton/`、`plugins/dalton/`、`plugins/dalton_sec/`、`plugins/dalton_macro/`、`plugins/dalton_company_wiki/`、`plugins/dalton_research_all/`、`plugins/dalton_data/`、`plugins/dalton_discord_history/`、`scripts/dalton/`、`scripts/standalone/`、`config/dalton/`、`deploy/dalton/`、`deploy/standalone/`、`docs/dalton/`、`web/src/pages/Settings/panels/dalton/`、`web/src/components/dalton/` 等。独占路径内无需标 `DALTON-HOOK`。
-- **上游文件挂载（`DALTON-HOOK`）**：改到非独占上游文件时，必须在改动行上下 ±25 行内标上 `# DALTON-HOOK(<id>)`（前端用 JS/TS 注释，Jinja2 用模板注释），且 `<id>` 已登记在 `scripts/dalton/check_hooks.sh` 的 `ALLOWED_HOOKS` 中；同时严禁修改上游受保护模型清单与根目录基础配置。
+- **上游文件挂载（`DALTON-HOOK`）**：改到非独占上游文件时，必须在改动行上下 ±25 行内标上 `# DALTON-HOOK(<名字>)`（前端用 JS/TS 注释，Jinja2 用模板注释）即可，核心防御钩子见 `scripts/dalton/check_hooks.sh` 的 `P0_REQUIRED_HOOKS`；同时严禁修改上游受保护模型清单与根目录基础配置。
 
 ## 2. 模块地图（`src/dalton/*`）
 

@@ -193,9 +193,13 @@ def test_registry_report_profile_paths_and_skill_tree() -> None:
     assert SKILL_NAME in builtin_skills()
     assert PROFILE in REPORT_PROFILES
 
-    dalton_paths = (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8")
-    assert f"plugins/dalton/skills/{SKILL_NAME}/" in dalton_paths
-    assert "tests/unit/dalton/test_richard_coverage_weekly.py" in dalton_paths
+    dalton_prefixes = [
+        line.strip()
+        for line in (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(f"plugins/dalton/skills/{SKILL_NAME}/".startswith(p) for p in dalton_prefixes)
+    assert any("tests/unit/dalton/test_richard_coverage_weekly.py".startswith(p) for p in dalton_prefixes)
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     assert skill_md.startswith("---\n")
