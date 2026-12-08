@@ -1215,6 +1215,61 @@ def expected_pane_splits(
     return xs, ys
 
 
+def _normalize_modified_sheet_views(
+    xlsx_path: Path,
+    modified_sheets: set[str],
+    base_fp: dict[str, Any],
+    coord_map: dict[str, Any],
+) -> None:
+    """Keep only expected freeze splits on modified sheets and scroll view near recent quarter.
+
+    Untouched sheets are never modified. Uses surgical XML patching so formulas,
+    cached values, drawings, and styles remain verbatim.
+    """
+    if not modified_sheets:
+        return
+    infos, payload = model_xlsx_hooks._read_package(xlsx_path)
+    sheet_parts = model_xlsx_hooks._sheet_parts(payload)
+    changed = False
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+    try:
+        for sh_name in sorted(modified_sheets):
+            part = sheet_parts.get(sh_name)
+            if not part or part not in payload or sh_name not in wb.sheetnames:
+                continue
+            ws = wb[sh_name]
+            b_sh = (base_fp.get("sheets") or {}).get(sh_name)
+            if b_sh is not None:
+                b_pane = b_sh.get("freeze_panes") or {}
+                exp_x, exp_y = expected_pane_splits(
+                    coord_map,
+                    sh_name,
+                    int(b_pane.get("x_split") or 0),
+                    int(b_pane.get("y_split") or 0),
+                )
+            else:
+                exp_x, exp_y = model_style.read_freeze_splits(ws)
+            if exp_x <= 0 and exp_y <= 0:
+                continue
+            tl_cell, act_cell = model_style.compute_view_scroll_cells(ws, exp_x, exp_y)
+            sh_root = etree.fromstring(payload[part], _XML)
+            if model_style.patch_sheet_view_xml(sh_root, exp_x, exp_y, tl_cell, act_cell):
+                payload[part] = etree.tostring(
+                    sh_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
+                changed = True
+    finally:
+        wb.close()
+
+    if changed:
+        tmp = xlsx_path.with_name(xlsx_path.name + ".view.tmp")
+        with zipfile.ZipFile(tmp, "w") as zout:
+            for info in infos:
+                zout.writestr(info, payload[info.filename], compress_type=info.compress_type)
+        os.replace(tmp, xlsx_path)
+
+
 def _extend_cf_sqref_for_appended_cols(xlsx_path: Path, sheet_name: str, added_cols: list[str]) -> None:
     """Extend standard ``<conditionalFormatting sqref>`` ranges when columns are appended at right (§8.8 #3)."""
     if not added_cols:
@@ -2341,7 +2396,16 @@ def _apply_edit_plan_core(
                 needs_openpyxl_save = True
 
             if edit.get("style_from"):
-                _clone_cell_style(ws[str(edit["style_from"]).upper()], cell)
+                src_cell = ws[str(edit["style_from"]).upper()]
+                _clone_cell_style(src_cell, cell)
+                hdr_r_sh = header_row_new.get(sh, 1)
+                if (
+                    col_s.upper() == "A"
+                    and src_cell.column == 1
+                    and model_style.is_section_header_row(ws, src_cell.row, header_row=hdr_r_sh)
+                    and model_style.is_section_header_row(ws, row_i, header_row=hdr_r_sh)
+                ):
+                    model_style.fill_section_row(ws, row_i, src_cell=cell, skip_col=1)
                 needs_openpyxl_save = True
             elif edit.get("style_role"):
                 model_style.apply_cell_style(
@@ -2470,7 +2534,7 @@ def _apply_edit_plan_core(
                         hdr_c.alignment = openpyxl.styles.Alignment(horizontal="left", vertical="center")
                         ws_rm.column_dimensions[get_column_letter(h_idx)].width = h_width
                         touched_cells.setdefault(rm_name, set()).add(f"{get_column_letter(h_idx)}1")
-                    ws_rm.freeze_panes = "A2"
+                    model_style.set_freeze_panes(ws_rm, freeze_cell="A2")
                     next_r = 2
                 else:
                     ws_rm = wb[rm_name]
@@ -2523,6 +2587,9 @@ def _apply_edit_plan_core(
     # Extend conditionalFormatting sqref for any appended rightmost period cols (§8.8 #3)
     for sh, cols in added_period_cols.items():
         _extend_cf_sqref_for_appended_cols(editing_tmp, sh, cols)
+
+    # Preserve only freeze lines on modified sheets and position viewport near most recent quarter
+    _normalize_modified_sheet_views(editing_tmp, modified_sheets, fp, coord_map)
 
     coord_map["touched_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_cells.items()) if cs}
     coord_map["touched_formula_cells"] = {sh: sorted(cs) for sh, cs in sorted(touched_formulas.items()) if cs}

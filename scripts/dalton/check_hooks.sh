@@ -723,6 +723,10 @@ ALLOWED_HOOKS=(
   # contract/catalog/prompt/bundle differences in upstream structural tests.
   "sync17-layers"
   "sync17-contract"
+  # Lane 300: honor worksheet column widths (approx px = round(width * 7 + 5), min 16px,
+  # default sheet width or 64px) and hidden columns in the web Excel preview viewer, with
+  # fixed-layout ellipsis truncation and full text on hover/formula bar.
+  "excel-preview-widths"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

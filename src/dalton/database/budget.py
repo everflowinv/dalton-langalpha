@@ -314,7 +314,7 @@ _HAS_PTC_USAGE_EXISTS_SQL = """EXISTS (
     SELECT 1
     FROM conversation_usages pcu
     WHERE pcu.conversation_response_id = cr.conversation_response_id
-      AND pcu.msg_type = 'ptc'
+      AND pcu.msg_type IN ('ptc', 'agent')
       AND pcu.token_usage IS NOT NULL
       AND jsonb_typeof(pcu.token_usage::jsonb -> 'per_call_costs') = 'array'
       AND jsonb_array_length(pcu.token_usage::jsonb -> 'per_call_costs') > 0
@@ -570,7 +570,7 @@ async def reconcile_reservations_sql(
                     COUNT(cu.conversation_usage_id) AS usage_rows,
                     COALESCE(
                         BOOL_OR(
-                            cu.msg_type = 'ptc'
+                            cu.msg_type IN ('ptc', 'agent')
                             AND cu.token_usage IS NOT NULL
                             AND jsonb_typeof(cu.token_usage::jsonb -> 'per_call_costs') = 'array'
                             AND jsonb_array_length(cu.token_usage::jsonb -> 'per_call_costs') > 0
@@ -682,7 +682,7 @@ async def reconcile_reservations_sql(
                     COUNT(cu.conversation_usage_id) AS usage_rows,
                     COALESCE(
                         BOOL_OR(
-                            cu.msg_type = 'ptc'
+                            cu.msg_type IN ('ptc', 'agent')
                             AND cu.token_usage IS NOT NULL
                             AND jsonb_typeof(cu.token_usage::jsonb -> 'per_call_costs') = 'array'
                             AND jsonb_array_length(cu.token_usage::jsonb -> 'per_call_costs') > 0

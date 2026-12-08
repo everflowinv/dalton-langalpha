@@ -233,3 +233,74 @@ describe('parseWorkbook on formulas whose cached result is falsy', () => {
     expect(draft.uncalculated).toBe(1);
   });
 });
+
+// DALTON-HOOK(excel-preview-widths): verify column width conversion, defaults, and hidden flags
+describe('parseWorkbook column widths and hidden columns', () => {
+  it('reads explicit column widths, hidden flags, and defaults', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 2.2;
+    ws.getColumn(2).width = 1.0;
+    ws.getColumn(3).width = 9.5;
+    ws.getColumn(3).hidden = true;
+    ws.getColumn(4).width = 28;
+    ws.getCell('A1').value = 'a';
+    ws.getCell('B1').value = 'b';
+    ws.getCell('C1').value = 100;
+    ws.getCell('D1').value = 'Total Revenue';
+    ws.getCell('E1').value = 200; // no explicit width
+
+    const [sheet] = await parseWorkbook((await wb.xlsx.writeBuffer()) as ArrayBuffer, 'en-US');
+    expect(sheet.columns).toEqual([
+      { widthPx: 20, hidden: false, hasCustomWidth: true },
+      { widthPx: 16, hidden: false, hasCustomWidth: true },
+      { widthPx: 72, hidden: true, hasCustomWidth: true },
+      { widthPx: 201, hidden: false, hasCustomWidth: true },
+      { widthPx: 64, hidden: false, hasCustomWidth: false },
+    ]);
+  });
+
+  it('uses sheet defaultColWidth when set and falls back to 64px otherwise', async () => {
+    const wb = new ExcelJS.Workbook();
+    const wsCustom = wb.addWorksheet('CustomDefault', { properties: { defaultColWidth: 12 } });
+    wsCustom.getCell('A1').value = 'x';
+    const wsPlain = wb.addWorksheet('PlainDefault');
+    wsPlain.getCell('A1').value = 'y';
+
+    const [custom, plain] = await parseWorkbook((await wb.xlsx.writeBuffer()) as ArrayBuffer, 'en-US');
+    expect(custom.columns?.[0]).toEqual({ widthPx: 89, hidden: false, hasCustomWidth: false });
+    expect(plain.columns?.[0]).toEqual({ widthPx: 64, hidden: false, hasCustomWidth: false });
+  });
+
+  // DALTON-HOOK(excel-preview-widths): filter hidden columns before 200-col cap & ignore outline-only col width=9 fallback
+  it('filters hidden columns before applying MAX_PREVIEW_COLS and keeps original column indices', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Wide');
+    // 25 leading hidden columns + 190 visible columns = 215 total cols (all 190 visible cols fit within 200 cap)
+    for (let c = 1; c <= 215; c++) {
+      ws.getCell(1, c).value = c;
+      if (c <= 25) ws.getColumn(c).hidden = true;
+    }
+    const [sheet] = await parseWorkbook((await wb.xlsx.writeBuffer()) as ArrayBuffer, 'en-US');
+    expect(sheet.colCount).toBe(215);
+    expect(sheet.visibleColCount).toBe(190);
+    expect(sheet.totalVisibleCols).toBe(190);
+    expect(sheet.rows[0][214].text).toBe('215');
+  });
+
+  it('uses default width for outline-only <col> without an explicit width attribute', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Outlined', { properties: { defaultColWidth: 12 } });
+    ws.getColumn(1).width = 15;
+    ws.getCell('A1').value = 1;
+    ws.getCell('B1').value = 2;
+    const raw = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const zip = await JSZip.loadAsync(raw);
+    const xml = (await zip.file('xl/worksheets/sheet1.xml')!.async('string'))
+      .replace('</cols>', '<col min="2" max="2" outlineLevel="1"/></cols>');
+    zip.file('xl/worksheets/sheet1.xml', xml);
+    const [sheet] = await parseWorkbook(await zip.generateAsync({ type: 'arraybuffer' }), 'en-US');
+    expect(sheet.columns?.[0]).toEqual({ widthPx: 110, hidden: false, hasCustomWidth: true });
+    expect(sheet.columns?.[1]).toEqual({ widthPx: 89, hidden: false, hasCustomWidth: false });
+  });
+});

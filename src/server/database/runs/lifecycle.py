@@ -974,7 +974,7 @@ async def finalize_run(
                                   SELECT 1
                                   FROM conversation_usages cu
                                   WHERE cu.conversation_response_id = %s
-                                    AND cu.msg_type = 'ptc'
+                                    AND cu.msg_type IN ('ptc', 'agent')
                                     AND cu.token_usage IS NOT NULL
                                     AND jsonb_typeof(cu.token_usage::jsonb -> 'per_call_costs') = 'array'
                                     AND jsonb_array_length(cu.token_usage::jsonb -> 'per_call_costs') > 0
