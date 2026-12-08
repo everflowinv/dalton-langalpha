@@ -449,6 +449,13 @@ def _format_image_bind_warning(res: dict[str, Any], *, part: int) -> str:
     return f"第 {part} 段正文已写入飞书，但图片绑定失败（无需重发该段），请人工补图"
 
 
+def _format_post_insert_warning(res: dict[str, Any], *, part: int) -> str:
+    detail = str(res.get("message") or res.get("detail") or "").strip()
+    if detail:
+        return f"第 {part} 段正文已写入，请打开文档核对（无需重发该段；{detail}）"
+    return f"第 {part} 段正文已写入，请打开文档核对（无需重发该段）"
+
+
 def _merge_warnings(*warnings: Any) -> Any:
     items = [w for w in warnings if w not in (None, "", [], {})]
     if not items:
@@ -503,8 +510,10 @@ async def _append_chunks_sequentially(
             markdown=str(chunk["content"]),
             filesystem_backend=filesystem_backend,
         )
-        is_img_fail = str(append_res.get("error") or "").strip().lower() == "image_bind_failed"
-        if not append_res.get("ok") and not is_img_fail:
+        append_err_code = str(append_res.get("error") or "").strip().lower()
+        is_img_fail = append_err_code == "image_bind_failed"
+        is_post_insert_fail = append_err_code == "post_insert_failed"
+        if not append_res.get("ok") and not is_img_fail and not is_post_insert_fail:
             if _is_uncertain_write_error(append_res):
                 return (
                     False,
@@ -542,6 +551,8 @@ async def _append_chunks_sequentially(
         exp_url = None if exp_id else exp_url
         if is_img_fail:
             warnings.append(_format_image_bind_warning(append_res, part=part_num))
+        elif is_post_insert_fail:
+            warnings.append(_format_post_insert_warning(append_res, part=part_num))
         elif append_res.get("warning"):
             warnings.append(append_res.get("warning"))
         appended_parts.append(part_num)
@@ -1027,13 +1038,16 @@ async def _handle_publish_doc_locked(
     doc_id = str(create_res.get("document_id") or "").strip()
     doc_url = _derive_feishu_doc_url(create_res)
     node_token = str(create_res.get("node_token") or "") or _extract_wiki_node_token(doc_url)
-    is_create_img_fail = str(create_res.get("error") or "").strip().lower() == "image_bind_failed"
+    create_err_code = str(create_res.get("error") or "").strip().lower()
+    is_create_img_fail = create_err_code == "image_bind_failed"
+    is_create_post_insert_fail = create_err_code == "post_insert_failed"
     create_warning = _merge_warnings(
         create_res.get("warning"),
         _format_image_bind_warning(create_res, part=first_part) if is_create_img_fail else None,
+        _format_post_insert_warning(create_res, part=first_part) if is_create_post_insert_fail else None,
     )
 
-    if (create_res.get("ok") is True or is_create_img_fail) and (doc_id or doc_url):
+    if (create_res.get("ok") is True or is_create_img_fail or is_create_post_insert_fail) and (doc_id or doc_url):
         saved = save_doc(
             root,
             safe_vid,

@@ -386,7 +386,7 @@ async def test_bridge_failure_maps_to_error_payload(monkeypatch: pytest.MonkeyPa
         await create_feishu_tools()[0].ainvoke({"token": "tok"}, config=_config(ADMIN_USER_ID))
     )
     assert payload["ok"] is False and payload["error"] == "bridge_unreachable"
-    assert "宿主机" in payload["message"]
+    assert "渠道网关" in payload["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +401,11 @@ async def test_post_bridge_feishu_unwraps_structured_502_body(monkeypatch: pytes
 
     import src.dalton.feishu as feishu_client_mod
     from src.dalton.feishu import FeishuBridgeError, post_bridge_feishu
+
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
+    monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true")
+    monkeypatch.setenv("CHANNEL_GATEWAY_URL", "http://gateway.invalid:8962")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "tok-test")
 
     real_client_cls = httpx.AsyncClient
 

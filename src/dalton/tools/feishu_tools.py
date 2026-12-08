@@ -27,7 +27,7 @@ from src.dalton.feishu import (
     post_bridge_feishu,
 )
 from src.dalton.notify.card_normalize import normalize_feishu_markdown_inline_code
-from src.dalton.settings import get_dalton_invite_email_domain
+from src.dalton.settings import get_dalton_invite_email_domain, get_feishu_doc_grant_chat_id
 from src.dalton.tools.conversation_tools import _extract_caller_identity
 
 logger = logging.getLogger(__name__)
@@ -87,10 +87,11 @@ async def _bridge(route: str, body: dict[str, Any]) -> dict[str, Any] | str:
             url = str(exc.payload.get("url") or "")
             doc_id = str(exc.payload.get("document_id") or "")
             detail = str(exc.payload.get("detail") or "").strip()
+            outcome = str(exc.payload.get("outcome") or "").strip()
             if route == "doc/append":
                 lead = (
                     "追加请求结果未知，可能已经写入；请先打开文档检查，不要直接重试"
-                    if str(exc.payload.get("outcome") or "") == "unknown"
+                    if outcome.lower() == "unknown"
                     else "追加内容没有写入，原文档未改变"
                 )
                 msg = (
@@ -98,6 +99,16 @@ async def _bridge(route: str, body: dict[str, Any]) -> dict[str, Any] | str:
                     if detail
                     else f"{lead}，文档地址：{url}"
                 )
+            elif outcome.lower() == "unknown":
+                lead = "文档已创建，正文可能已部分写入，请先打开文档核对，不要重新创建"
+                if detail and url:
+                    msg = f"{lead}（{detail}），文档地址：{url}"
+                elif url:
+                    msg = f"{lead}，文档地址：{url}"
+                elif detail:
+                    msg = f"{lead}（{detail}；document_id={doc_id}）。"
+                else:
+                    msg = f"{lead}（document_id={doc_id}）。"
             else:
                 msg = (
                     f"文档已创建但正文没写进去，请到 {url} 手动处理。"
@@ -111,7 +122,6 @@ async def _bridge(route: str, body: dict[str, Any]) -> dict[str, Any] | str:
                 "document_id": doc_id,
                 "url": url,
             }
-            outcome = str(exc.payload.get("outcome") or "").strip()
             if outcome:
                 err_payload["outcome"] = outcome
             if detail:
@@ -129,6 +139,8 @@ async def _bridge(route: str, body: dict[str, Any]) -> dict[str, Any] | str:
                     **({"node_token": exc.payload["node_token"]} if exc.payload.get("node_token") else {}),
                 }
             )
+        if exc.error_code == "post_insert_failed":
+            return _post_insert_failed_payload(exc.payload)
         bridge_message = str(exc.payload.get("message") or "").strip()
         described = describe_feishu_error(exc.error_code)
         extra_fields: dict[str, Any] = {}
@@ -226,6 +238,31 @@ def _image_bind_failed_payload(res: dict[str, Any]) -> str:
     return _dump(payload)
 
 
+def _post_insert_failed_payload(res: dict[str, Any]) -> str:
+    """Keep the created doc's id/url when body insert succeeded but post-insert readback failed."""
+    url = str(res.get("url") or "").strip()
+    default_msg = (
+        f"正文已写入，请打开文档核对，不要重新创建。文档地址：{url}"
+        if url
+        else "正文已写入，请打开文档核对，不要重新创建。"
+    )
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": "post_insert_failed",
+        "message": str(res.get("message") or "").strip() or default_msg,
+        "document_id": str(res.get("document_id") or ""),
+    }
+    if url:
+        payload["url"] = url
+    if res.get("node_token"):
+        payload["node_token"] = str(res["node_token"])
+    if res.get("space_id"):
+        payload["space_id"] = str(res["space_id"])
+    if res.get("detail"):
+        payload["detail"] = str(res["detail"])
+    return _dump(payload)
+
+
 async def _external_read_allowed(token: str) -> tuple[str | None, dict[str, Any]]:
     """External-member gate: return ``(None, node)`` when allowed, ``(denial, None)`` otherwise.
 
@@ -300,6 +337,8 @@ def _normalize_bridge_write_failure(res: dict[str, Any] | str) -> dict[str, Any]
         return {"ok": False, "error": "bridge_error", "message": describe_feishu_error("bridge_error")}
     if str(res.get("error") or "") == "image_bind_failed":
         return json.loads(_image_bind_failed_payload(res))
+    if str(res.get("error") or "") == "post_insert_failed":
+        return json.loads(_post_insert_failed_payload(res))
     err_code = str(res.get("error") or "bridge_error")
     payload: dict[str, Any] = {
         "ok": False,
@@ -347,6 +386,9 @@ async def create_feishu_doc_on_server(
     grant_open_id = await _caller_feishu_open_id(user_id)
     if grant_open_id:
         body["grant_open_id"] = grant_open_id
+    grant_chat_id = get_feishu_doc_grant_chat_id()
+    if grant_chat_id:
+        body["grant_chat_id"] = grant_chat_id
     res = await _bridge("doc/create", body)
     if _bridge_failed(res):
         return _normalize_bridge_write_failure(res)

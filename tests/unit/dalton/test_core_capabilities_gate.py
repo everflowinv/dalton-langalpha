@@ -387,8 +387,11 @@ class TestCapabilityRegistry:
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setenv("DALTON_HOST_PLATFORM", "macos")
 
-        bridge_children = (
+        gateway_children = (
             CapabilityId.FEISHU_DOCS,
+            CapabilityId.CHANNEL_FEISHU,
+            CapabilityId.CHANNEL_DISCORD,
+            CapabilityId.CHANNEL_WEIXIN,
         )
         decoupled_research_caps = (
             CapabilityId.GUIDEPOINT,
@@ -401,8 +404,7 @@ class TestCapabilityRegistry:
             CapabilityId.CN_HK,
             CapabilityId.COMMUNITY_SOURCES,
         )
-        for child in bridge_children:
-            monkeypatch.setenv(CAPABILITY_SPECS[child].env_var, "true")
+        monkeypatch.setenv(CAPABILITY_SPECS[CapabilityId.FEISHU_DOCS].env_var, "true")
         monkeypatch.setattr(
             svc_transcriptions,
             "is_transcription_storage_configured",
@@ -431,12 +433,12 @@ class TestCapabilityRegistry:
             {CapabilityId.TRANSCRIPTION, CapabilityId.COMPANY_WIKI, CapabilityId.UPSTREAM_RESEARCH_SKILLS}
         )
 
+        # FEISHU_DOCS is decoupled from RESEARCHDATA_BRIDGE and now depends on CHANNEL_GATEWAY.
         monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
         caps = effective_capabilities()
         assert CapabilityId.RESEARCHDATA_BRIDGE in caps
         assert CapabilityId.TRANSCRIPTION in caps
-        for child in bridge_children:
-            assert child in caps
+        assert CapabilityId.FEISHU_DOCS not in caps
 
         monkeypatch.setattr(
             svc_transcriptions,
@@ -448,22 +450,16 @@ class TestCapabilityRegistry:
         )
         caps_no_storage = effective_capabilities()
         assert CapabilityId.TRANSCRIPTION not in caps_no_storage
-        assert CapabilityId.FEISHU_DOCS in caps_no_storage
+        assert CapabilityId.FEISHU_DOCS not in caps_no_storage
 
-        for ch in (
-            CapabilityId.CHANNEL_FEISHU,
-            CapabilityId.CHANNEL_DISCORD,
-            CapabilityId.CHANNEL_WEIXIN,
-        ):
+        for ch in gateway_children:
             monkeypatch.setenv(CAPABILITY_SPECS[ch].env_var, "true")
-        assert has_capability(CapabilityId.CHANNEL_FEISHU) is False
-        assert has_capability(CapabilityId.CHANNEL_DISCORD) is False
-        assert has_capability(CapabilityId.CHANNEL_WEIXIN) is False
+        for ch in gateway_children:
+            assert has_capability(ch) is False
 
         monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
-        assert has_capability(CapabilityId.CHANNEL_FEISHU) is True
-        assert has_capability(CapabilityId.CHANNEL_DISCORD) is True
-        assert has_capability(CapabilityId.CHANNEL_WEIXIN) is True
+        for ch in gateway_children:
+            assert has_capability(ch) is True
 
     def test_fingerprint_is_stable_and_sensitive_without_mutable_cache(
         self,

@@ -3318,8 +3318,10 @@ async def test_feishu_post_send_errors_mark_outcome_unknown_vs_connect_error(
     from src.dalton import feishu as feishu_client_mod
     from src.dalton.feishu import FeishuBridgeError, post_bridge_feishu
 
-    monkeypatch.setenv("DALTON_BRIDGE_BASE_URL", "http://bridge.invalid:9111")
-    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "tok-test")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
+    monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true")
+    monkeypatch.setenv("CHANNEL_GATEWAY_URL", "http://gateway.invalid:8962")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "tok-test")
     real_client_cls = httpx.AsyncClient
 
     def _mock_transport(handler):
@@ -3510,8 +3512,10 @@ async def test_publish_doc_x1_feishu_network_error_is_uncertain_not_deterministi
     from src.dalton.feishu import FeishuBridgeError
     from src.dalton.tools import feishu_tools as ft
 
-    monkeypatch.setattr(feishu_mod, "get_dalton_bridge_base_url", lambda: "http://bridge.invalid")
-    monkeypatch.setattr(feishu_mod, "get_dalton_bridge_admin_token", lambda: "tok_test")
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
+    monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true")
+    monkeypatch.setattr(feishu_mod, "get_dalton_channel_gateway_url", lambda: "http://gateway.invalid:8962")
+    monkeypatch.setattr(feishu_mod, "get_internal_service_token", lambda: "tok_test")
 
     class _FakeAsyncClient:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -3700,6 +3704,133 @@ async def test_publish_doc_x2_image_bind_failed_records_chunk_and_warns(
     )
     assert "image_bind_failed" in skill_text
     assert "人工补图" in skill_text
+
+
+@pytest.mark.asyncio
+async def test_publish_doc_post_insert_failed_preserves_doc_and_progress_without_abandoning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`post_insert_failed` (HTTP 200) means body insert succeeded: preserve doc & progress,
+    never abandon or clear progress, and emit a check-doc warning on both create and append."""
+    from src.dalton.tools import feishu_tools as ft
+
+    store, pwt, data_root = _setup_podcast_tool_env(tmp_path, monkeypatch)
+    long_zh = "\n\n".join(
+        f"第 {i} 段：正文回读失败（post_insert_failed）时保留文档与进度验证。" * 45
+        for i in range(1, 35)
+    ) + "\n"
+    _write_host_episode(store, data_root, "vid_pi_create_multi", include_summary=True, zh_body=long_zh)
+    _write_host_episode(store, data_root, "vid_pi_create_single", include_summary=True, zh_body="短正文回读失败验证。\n")
+    _write_host_episode(store, data_root, "vid_pi_append", include_summary=True, zh_body=long_zh)
+
+    fake_bridge = create_autospec(ft.post_bridge_feishu, spec_set=True)
+    monkeypatch.setattr(ft, "post_bridge_feishu", fake_bridge)
+    _, write_tool = pwt.create_podcast_weekly_tools()
+
+    # 1. Multi-part doc/create returns HTTP 200 ok:false post_insert_failed -> saves part 1,
+    #    continues tail appends, does NOT abandon doc or clear progress.
+    create_calls = 0
+
+    async def _bridge_create_post_insert(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal create_calls
+        if route == "doc/create":
+            create_calls += 1
+            return {
+                "ok": False,
+                "error": "post_insert_failed",
+                "document_id": "dox_pi_cre_multi",
+                "url": "https://feishu.cn/docx/dox_pi_cre_multi",
+                "detail": "feishu_network_error: readback timeout",
+                "message": "正文已写入，但文档回读失败（feishu_network_error），只需打开文档核对，不要重新创建。",
+            }
+        if route == "doc/append":
+            return {"ok": True, "document_id": "dox_pi_cre_multi"}
+        raise AssertionError(f"Unexpected route: {route}")
+
+    fake_bridge.side_effect = _bridge_create_post_insert
+    res_multi = json.loads(
+        await write_tool.ainvoke(
+            {"action": "publish_doc", "video_id": "vid_pi_create_multi"},
+            config=_tool_config("usr_internal"),
+        )
+    )
+    assert res_multi["ok"] is True
+    assert create_calls == 1
+    assert res_multi["document_id"] == "dox_pi_cre_multi"
+    assert res_multi["total_parts"] >= 2
+    assert res_multi["appended_parts"] == list(range(2, res_multi["total_parts"] + 1))
+    assert "正文已写入，请打开文档核对" in str(res_multi.get("warning") or "")
+    assert "abandoned_documents" not in res_multi
+    doc_multi = store.read_json_dict(store.doc_record_path(data_root, "vid_pi_create_multi"))
+    assert doc_multi["document_id"] == "dox_pi_cre_multi"
+    assert doc_multi["body_status"] == "complete"
+    assert doc_multi["completed_parts"] == list(range(1, res_multi["total_parts"] + 1))
+    assert not doc_multi.get("abandoned_documents")
+
+    # 2. Single-part doc/create returns HTTP 200 ok:false post_insert_failed -> preserves doc & progress
+    async def _bridge_create_single_post_insert(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert route == "doc/create"
+        return {
+            "ok": False,
+            "error": "post_insert_failed",
+            "document_id": "dox_pi_cre_single",
+            "url": "https://feishu.cn/docx/dox_pi_cre_single",
+            "detail": "feishu_http_502",
+        }
+
+    fake_bridge.side_effect = _bridge_create_single_post_insert
+    res_single = json.loads(
+        await write_tool.ainvoke(
+            {"action": "publish_doc", "video_id": "vid_pi_create_single"},
+            config=_tool_config("usr_internal"),
+        )
+    )
+    assert res_single["ok"] is True
+    assert res_single["document_id"] == "dox_pi_cre_single"
+    assert "正文已写入，请打开文档核对" in str(res_single.get("warning") or "")
+    doc_single = store.read_json_dict(store.doc_record_path(data_root, "vid_pi_create_single"))
+    assert doc_single["document_id"] == "dox_pi_cre_single"
+    assert doc_single["body_status"] == "complete"
+    assert doc_single["completed_parts"] == [1]
+    assert not doc_single.get("abandoned_documents")
+
+    # 3. doc/append returns HTTP 200 ok:false post_insert_failed -> marks part completed, warns, never abandons
+    append_calls: list[dict[str, Any]] = []
+
+    async def _bridge_append_post_insert(route: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if route == "doc/create":
+            return {"ok": True, "document_id": "dox_pi_app", "url": "https://feishu.cn/docx/dox_pi_app"}
+        if route == "doc/append":
+            append_calls.append(dict(payload))
+            if len(append_calls) == 1:
+                return {
+                    "ok": False,
+                    "error": "post_insert_failed",
+                    "document_id": "dox_pi_app",
+                    "url": "https://feishu.cn/docx/dox_pi_app",
+                    "detail": "feishu_http_502",
+                }
+            return {"ok": True, "document_id": "dox_pi_app"}
+        raise AssertionError(f"Unexpected route: {route}")
+
+    fake_bridge.side_effect = _bridge_append_post_insert
+    res_app = json.loads(
+        await write_tool.ainvoke(
+            {"action": "publish_doc", "video_id": "vid_pi_append"},
+            config=_tool_config("usr_internal"),
+        )
+    )
+    assert res_app["ok"] is True
+    assert res_app["document_id"] == "dox_pi_app"
+    assert len(append_calls) == res_app["total_parts"] - 1
+    assert res_app["appended_parts"] == list(range(2, res_app["total_parts"] + 1))
+    assert "正文已写入，请打开文档核对" in str(res_app.get("warning") or "")
+    doc_app = store.read_json_dict(store.doc_record_path(data_root, "vid_pi_append"))
+    assert doc_app["document_id"] == "dox_pi_app"
+    assert doc_app["body_status"] == "complete"
+    assert doc_app["completed_parts"] == list(range(1, res_app["total_parts"] + 1))
+    assert not doc_app.get("abandoned_documents")
 
 
 @pytest.mark.asyncio

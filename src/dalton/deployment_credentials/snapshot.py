@@ -888,8 +888,9 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     }
 
     feishu_cap = CapabilityId.CHANNEL_FEISHU in caps
+    feishu_creds_cap = feishu_cap or (CapabilityId.FEISHU_DOCS in caps)
     feishu_group = get_credential_group("feishu_app")
-    feishu_ready = bool(feishu_cap and feishu_group.ready)
+    feishu_ready = bool(feishu_creds_cap and feishu_group.ready)
     feishu_payload = {
         "enabled": bool(
             feishu_cap

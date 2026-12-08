@@ -491,7 +491,7 @@ class TestSkillCapabilityInterceptionAndPrune:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _clean_env(monkeypatch, app_env="core")
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
+        monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
         monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
         assert skill_reg_mod.get_skill("dalton-tmeet-weekly-minutes") is None
 
