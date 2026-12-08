@@ -78,9 +78,11 @@ def ensure_provider_enabled(provider: str, parent_provider: str | None = None) -
     parent_norm = (parent_provider or "").strip().lower()
     if not parent_norm:
         try:
-            from src.llms.llm import LLM
+            from src.dalton.services.team_model_catalog.compiled import (
+                get_in_memory_compiled_catalog,
+            )
 
-            mc = LLM._model_config
+            mc = get_in_memory_compiled_catalog().model_config
             if mc is not None:
                 parent_norm = (mc.get_parent_provider(provider) or "").strip().lower()
         except Exception:

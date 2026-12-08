@@ -178,13 +178,15 @@ async def get_providers_status(*, user_id: str) -> dict[str, Any]:
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.llms.llm import ModelConfig
+    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
 
-    mc = ModelConfig()
-    llm_cfg = mc.llm_config or {}
-    flat_providers = mc.flat_providers or {}
+    compiled = await get_compiled_catalog_async()
+    mc = compiled.model_config
+    llm_cfg = (mc.llm_config if mc is not None else None) or {}
+    flat_providers = (mc.flat_providers if mc is not None else None) or {}
     disabled = get_disabled_providers()
-    meta_map = load_dalton_meta()
+    compiled_meta = getattr(compiled, "dalton_meta", None)
+    meta_map = compiled_meta if isinstance(compiled_meta, dict) else load_dalton_meta()
 
     model_to_provider: dict[str, str] = {}
     provider_models: dict[str, list[str]] = {}
@@ -192,7 +194,8 @@ async def get_providers_status(*, user_id: str) -> dict[str, Any]:
         if isinstance(m, dict):
             p = str(m.get("provider") or "")
             model_to_provider[k] = p
-            provider_models.setdefault(p, []).append(k)
+            if m.get("visible") is not False:
+                provider_models.setdefault(p, []).append(k)
 
     role_assignments = _load_role_model_assignments()
     roles_by_provider: dict[str, list[dict[str, str]]] = {}
@@ -239,7 +242,11 @@ async def get_providers_status(*, user_id: str) -> dict[str, Any]:
         "xai",
         "deepseek",
     ]
-    for p in list(roles_by_provider.keys()) + list(byok_providers):
+    catalog_variant_providers = list((getattr(compiled, "provider_variants", None) or {}).keys())
+    for p, pinfo in flat_providers.items():
+        if isinstance(pinfo, dict) and pinfo.get("catalog_defined") and p not in catalog_variant_providers:
+            catalog_variant_providers.append(p)
+    for p in list(roles_by_provider.keys()) + list(byok_providers) + catalog_variant_providers:
         if p and p not in candidate_providers and p in flat_providers:
             candidate_providers.append(p)
 
@@ -413,6 +420,19 @@ async def get_providers_status(*, user_id: str) -> dict[str, Any]:
                     }
             except Exception:
                 credential_info = {"source": "oauth", "connected": False}
+        elif pinfo.get("catalog_defined"):
+            from src.dalton.services.team_model_catalog.transport import (
+                has_valid_catalog_variant_binding_async,
+            )
+
+            configured = await has_valid_catalog_variant_binding_async(
+                prov, prov_info=pinfo
+            )
+            credential_info = {
+                "source": "catalog_variant" if configured else "none",
+                "has_env": False,
+                "has_byok": False,
+            }
         else:
             env_key = str(pinfo.get("env_key") or f"{prov.upper().replace('-', '_')}_API_KEY")
             has_env = bool(env_key and os.environ.get(env_key, "").strip())
@@ -539,7 +559,7 @@ def _pick_probe_model(
         meta = meta_map.get(m) or {}
         if not meta.get("forbidden_for_roles"):
             return m
-    return models[0] if models else preferred
+    return models[0] if models else None
 
 
 class _ProbeLLMService:
@@ -590,13 +610,19 @@ async def probe_provider(
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.llms.llm import ModelConfig
+    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
 
-    mc = ModelConfig()
-    llm_cfg = mc.llm_config or {}
-    meta_map = load_dalton_meta()
+    compiled = await get_compiled_catalog_async()
+    mc = compiled.model_config
+    llm_cfg = (mc.llm_config if mc is not None else None) or {}
+    compiled_meta = getattr(compiled, "dalton_meta", None)
+    meta_map = compiled_meta if isinstance(compiled_meta, dict) else load_dalton_meta()
     prov_models = [
-        k for k, v in llm_cfg.items() if isinstance(v, dict) and v.get("provider") == provider
+        k
+        for k, v in llm_cfg.items()
+        if isinstance(v, dict)
+        and v.get("provider") == provider
+        and v.get("visible") is not False
     ]
     selected_model = model or model_key or _pick_probe_model(provider, prov_models, meta_map)
     if not selected_model:
