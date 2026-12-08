@@ -469,7 +469,7 @@ def test_two_process_background_command_settle_pending_then_ready_delivery(
             "user_id": USER_ID,
             "outbox_layers": list(outbox.layers or []),
         }
-        await cr_db._register_pending_command_chart_snapshots(proc_a_conn, cmd_row, outbox)
+        await cr_db._register_pending_command_chart_snapshots(proc_a_conn, cmd_row, outbox.rows)
         assert cmd_row.get("_pending_chart_snapshots")
 
         # Process B (different connection, serving report_back turn REPORT_RUN_ID) polls status -> sees pending
