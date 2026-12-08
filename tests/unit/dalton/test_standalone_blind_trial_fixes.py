@@ -302,6 +302,7 @@ class TestReleaseTarballGate:
             "scripts/dalton/configure_minio.sh",
             "scripts/dalton/log_redaction.py",
             "scripts/dalton/sql/personal_integrations_restore_reset.sql",
+            "scripts/dalton/monitor_feeds/market_holidays.json",
             "scripts/standalone/init.sh",
             "web/package.json",
             "docs-site/package.json",

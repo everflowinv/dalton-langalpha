@@ -634,6 +634,7 @@
 5. **改名前的旧配置名（只读兼容）**：`EGRESS_RELAY_BASE_URL`（现名 `SERVER_SANDBOX_URL`，见 §1 表）。后端启动时把旧名的值当作新名使用并记录弃用警告，新旧两名同时设置且值不同时拒绝启动；`scripts/standalone/init.sh` 先尝试改名迁移，迁移跳过而旧名仍有值时，不写入新名的默认值。
 6. **第三方模型 SDK 默认回退键**：`ZAI_API_BASE`（`src/llms/vendor/langchain_zai/chat_models.py:185`，智谱适配层 SDK 字段缺省回退键，运行期基础地址由模型目录显式传入）。
 7. **上游 sync17（#934）新增产品链接与首页路径构建期变量（Dalton 构建不读取或由自有逻辑接管）**：`VITE_DOCS_URL`、`VITE_DOWNLOAD_URL`（`web/src/config/supportLinks.ts`，`isDaltonBuild` 下固定走自托管 `/help` 且无桌面下载页）、`VITE_OPENING`（`web/src/lib/appRoutes.ts`，多 pack 产品首页路由覆写，Dalton 保持默认路由）。
+8. **补充休市表路径覆写**：`DALTON_MONITOR_HOLIDAYS_PATH`（`src/dalton/market_calendar.py`，默认读仓库内 `scripts/dalton/monitor_feeds/market_holidays.json`，生产与核心安装都不设，供本机调试指向别的表）。
 
 ---
 
