@@ -774,8 +774,21 @@ def test_model_check_classifies_gridcraft_mismatches_by_round_scope(
 ) -> None:
     ws = tmp_path / "ws_mm"
     rdir = ws / "research" / "2026-12-06-model-TEST"
+    base = ws / "model" / "TEST-model-v00.xlsx"
+    base_sha = _create_small_model(base)
     cand = ws / "model" / "TEST-model-v01.xlsx"
-    sha = _create_small_model(cand)
+    _create_small_model(cand)
+    wb_c = openpyxl.load_workbook(cand, data_only=False)
+    wb_c["Model - TEST"]["G2"] = "=F2*1.06"
+    wb_c["README & Changelog"]["A3"] = "v02"
+    wb_c["README & Changelog"]["D3"] = "Updated 4Q26E growth"
+    wb_c.save(cand)
+    wb_c.close()
+    _inject_cached_values(
+        cand,
+        {"Model - TEST": {"F2": "110.0", "G2": "116.6", "F3": "27.5", "G3": "29.15"}},
+    )
+    sha = model_fingerprint.file_sha256(cand)
     _write_matching_consensus(rdir, cand, sha)
 
     cm_path = rdir / "model_dump" / "coord_map.json"
@@ -783,8 +796,8 @@ def test_model_check_classifies_gridcraft_mismatches_by_round_scope(
         json.dumps(
             {
                 "engine": "gridcraft",
-                "baseline_path": str(cand),
-                "baseline_sha256": sha,
+                "baseline_path": str(base),
+                "baseline_sha256": base_sha,
                 "candidate_sha256": sha,
                 "ops": [],
                 "touched_cells": {"Model - TEST": ["G2"]},
@@ -858,7 +871,7 @@ def test_model_check_classifies_gridcraft_mismatches_by_round_scope(
     res = model_check.run_checks(
         candidate_path=cand,
         ticker="TEST",
-        baseline_path=cand,
+        baseline_path=base,
         coord_map=json.loads(cm_path.read_text(encoding="utf-8")),
     )
     assert res["independent_verify"] is True

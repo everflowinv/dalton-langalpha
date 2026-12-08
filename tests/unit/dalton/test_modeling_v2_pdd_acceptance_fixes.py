@@ -247,6 +247,7 @@ def test_item2_existing_unlabeled_sheet_basis_matching_and_diff_guard(
                 "metric": "每股收益",
                 "consensus": 4.5,
                 "share_basis": "ordinary",
+                "eps_type": "diluted",
                 "house_formula": "='Model - PDD'!B4",  # mismatched ADS formula on ordinary row
             },
             {
@@ -254,6 +255,7 @@ def test_item2_existing_unlabeled_sheet_basis_matching_and_diff_guard(
                 "metric": "每股收益",
                 "consensus": 17.5,
                 "share_basis": "ads",
+                "eps_type": "diluted",
             },
         ],
     }

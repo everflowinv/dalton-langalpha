@@ -12,7 +12,7 @@ Rules enforced:
   ``<R>/model_dump/consensus-diff.json`` + ``<R>/model_dump/consensus-diff.md``.
 
 Usage:
-    python3 model_consensus.py write-snapshot --model <model.xlsx> --consensus <consensus.json> [--sheet "vs Consensus"]
+    python3 model_consensus.py write-snapshot --model <model.xlsx> --ticker <TICKER> --consensus <consensus.json> [--sheet "vs Consensus"]
     python3 model_consensus.py diff --model <model.xlsx> --ticker <TICKER> --research-dir <R> [--consensus <consensus.json>] [--thresholds <json>]
 
 Standalone script (stdlib + openpyxl + lxml only).
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -485,6 +486,48 @@ def _infer_house_formula_share_basis(
     return next(iter(resolved)) if len(resolved) == 1 else None
 
 
+def _infer_house_formula_eps_dilution(
+    wb: openpyxl.Workbook,
+    current_sheet: str,
+    formula: Any,
+) -> str | None:
+    """Infer explicit EPS dilution ('basic' / 'diluted') of a House formula target cell."""
+    if not isinstance(formula, str):
+        return None
+    expr = formula.strip()
+    if not expr.startswith("="):
+        return None
+    expr_no_quotes = re.sub(r"'(?:''|[^'])*'", "", expr[1:])
+    if "/" in expr_no_quotes or "*" in expr_no_quotes:
+        return None
+    refs = model_fingerprint.extract_formula_refs(expr, current_sheet)
+    if not refs:
+        return None
+    sheet_by_lower = {s.lower(): s for s in wb.sheetnames}
+    resolved: set[str] = set()
+    for ref_sh, ref_coord in refs:
+        actual_sh = ref_sh if ref_sh in wb.sheetnames else sheet_by_lower.get(ref_sh.lower())
+        if not actual_sh:
+            return None
+        m_row = _CELL_ROW_RE.match(ref_coord.strip())
+        if not m_row:
+            return None
+        r_num = int(m_row.group(1))
+        ws_ref = wb[actual_sh]
+        lbl_parts = [
+            str(ws_ref.cell(r_num, c).value).strip()
+            for c in range(1, min(4, ws_ref.max_column + 1))
+            if isinstance(ws_ref.cell(r_num, c).value, str)
+            and ws_ref.cell(r_num, c).value.strip()
+            and not ws_ref.cell(r_num, c).value.strip().startswith("=")
+        ]
+        dil = _detect_eps_dilution(" ".join(lbl_parts))
+        if dil not in ("basic", "diluted"):
+            return None
+        resolved.add(dil)
+    return next(iter(resolved)) if len(resolved) == 1 else None
+
+
 def _infer_workbook_model_share_basis(wb: openpyxl.Workbook) -> str | None:
     """Infer unique EPS share basis declared on Model sheets, or None if absent/mixed."""
     bases: set[str] = set()
@@ -541,10 +584,591 @@ def _find_workspace_root_for_model(mpath: Path) -> Path | None:
     return None
 
 
+_REL_PERIOD_RE = re.compile(r"^([+-]?\d+)([qy])$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+
+
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _fiscal_yq_for_date(year: int, month: int, fy_end_month: int) -> tuple[int, int]:
+    fy_end = fy_end_month if 1 <= fy_end_month <= 12 else 12
+    fy = year if month <= fy_end else (year + 1)
+    offset = (month - fy_end - 1) % 12
+    fq = offset // 3 + 1
+    return fy, fq
+
+
+def _parse_iso_ym(text: Any) -> tuple[int, int] | None:
+    if not isinstance(text, str):
+        return None
+    m = _ISO_DATE_RE.search(text.strip())
+    if not m:
+        return None
+    y, mo = int(m.group(1)), int(m.group(2))
+    if 1900 <= y <= 2200 and 1 <= mo <= 12:
+        return y, mo
+    return None
+
+
+def _resolve_estimate_period(
+    raw_period: str,
+    row: dict[str, Any],
+    *,
+    fy_end_month: int,
+    anchor_end_ym: tuple[int, int] | None = None,
+) -> tuple[str, bool, str | None]:
+    """Resolve a period key to an absolute fiscal period label without guessing from fetch date.
+
+    Returns ``(period_label, period_unverified, warning_msg)``.
+    - Explicit absolute labels (e.g. ``4Q26E``, ``2026E``) pass through verified.
+    - Relative keys (``0q``, ``+1q``, ``0y``, ``+1y``) resolve deterministically from the row's
+      explicit ``period_end``/``endDate``/``end_date`` (or an explicit absolute period field on
+      the row, or an explicit ``0q``/``0y`` anchor ``period_end`` in the same table).
+    - Relative keys lacking an explicit period end/label are preserved verbatim and flagged as
+      unverified (missing evidence) rather than guessed from ``fetched_at``.
+    """
+    p = str(raw_period or "").strip()
+    m = _REL_PERIOD_RE.fullmatch(p)
+    if not m:
+        return p, False, None
+    offset = int(m.group(1))
+    unit = m.group(2).lower()
+
+    for abs_k in ("fiscal_period", "period_label", "calendar_period"):
+        abs_v = row.get(abs_k)
+        if isinstance(abs_v, str) and abs_v.strip() and not _REL_PERIOD_RE.fullmatch(abs_v.strip()):
+            return abs_v.strip(), False, None
+
+    end_ym = _parse_iso_ym(row.get("period_end") or row.get("endDate") or row.get("end_date"))
+    if end_ym is not None:
+        fy, fq = _fiscal_yq_for_date(end_ym[0], end_ym[1], fy_end_month)
+        return (f"{fq}Q{fy % 100:02d}E" if unit == "q" else f"{fy}E"), False, None
+
+    if anchor_end_ym is not None:
+        base_fy, base_fq = _fiscal_yq_for_date(anchor_end_ym[0], anchor_end_ym[1], fy_end_month)
+        if unit == "q":
+            total_q = (base_fy * 4 + (base_fq - 1)) + offset
+            fy, q0 = divmod(total_q, 4)
+            return f"{q0 + 1}Q{fy % 100:02d}E", False, None
+        return f"{base_fy + offset}E", False, None
+
+    return (
+        p,
+        True,
+        f"relative period {p!r} lacks explicit period_end/endDate; fiscal period alignment unverified",
+    )
+
+
+def _table_zero_anchor_ym(rows: list[tuple[str, dict[str, Any]]], unit: str) -> tuple[int, int] | None:
+    target_key = f"0{unit.lower()}"
+    for raw_p, row in rows:
+        if str(raw_p).strip().lower() == target_key:
+            ym = _parse_iso_ym(row.get("period_end") or row.get("endDate") or row.get("end_date"))
+            if ym is not None:
+                return ym
+    return None
+
+
+def _iter_estimate_rows(table: Any) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(table, dict):
+        if "error" in table and len(table) <= 2:
+            return []
+        for k, v in table.items():
+            if str(k) == "error" or not isinstance(v, dict):
+                continue
+            out.append((str(k), v))
+    elif isinstance(table, list):
+        for v in table:
+            if not isinstance(v, dict):
+                continue
+            pk = v.get("period") or v.get("index") or v.get("fiscal_period") or ""
+            if pk:
+                out.append((str(pk), v))
+    return out
+
+
+def _align_monetary_scale(
+    item_obj: dict[str, Any],
+    c_basis: dict[str, Any],
+    mkey: str,
+    cat: str,
+    cons_raw: float,
+    model_basis: dict[str, Any],
+    *,
+    house_val: float | None = None,
+) -> tuple[float, float, list[str]]:
+    """Shared monetary unit-scale alignment used by both ``write-snapshot`` and ``diff``.
+
+    Scale comes strictly from explicit file/row declarations (``unit_scale``, ``unit``,
+    ``unit_text``, ``scale``; row-level overrides top-level ``basis``). Any monetary item
+    without an explicit declaration keeps its raw value and emits a missing-evidence warning.
+    """
+    _ = house_val
+    warns: list[str] = []
+    if not _is_monetary_amount_metric(mkey, cat):
+        return cons_raw, 1.0, warns
+
+    row_b: dict[str, Any] = {}
+    if isinstance(item_obj.get("basis"), dict):
+        row_b.update(item_obj["basis"])
+    for dim_k in ("unit_scale", "unit", "unit_text", "scale"):
+        if item_obj.get(dim_k) is not None:
+            row_b[dim_k] = item_obj[dim_k]
+
+    m_scale_raw = model_basis.get("unit_scale")
+    m_scale: float | None = float(m_scale_raw) if m_scale_raw is not None else None
+    row_has_scale = any(row_b.get(k) is not None for k in ("unit_scale", "unit", "unit_text", "scale"))
+    scale_src = row_b if row_has_scale else c_basis
+    c_sc, c_sc_exp = _parse_consensus_unit_scale(
+        scale_src.get("unit_scale"),
+        scale_src.get("unit") or scale_src.get("unit_text") or scale_src.get("scale"),
+    )
+    if c_sc_exp:
+        if c_sc is None:
+            warns.append(
+                f"unit_scale unrecognized: consensus={scale_src.get('unit_scale') or scale_src.get('unit') or scale_src.get('unit_text')!r}"
+            )
+            return cons_raw, 1.0, warns
+        if m_scale is None:
+            warns.append(
+                f"unit_scale incomparable: model unit_text missing/unrecognized ({model_basis.get('unit_text')!r}) while consensus scale={c_sc:g}"
+            )
+            return cons_raw, 1.0, warns
+        scale_factor = c_sc / m_scale
+        return cons_raw * scale_factor, scale_factor, warns
+
+    warns.append(
+        "unit_scale undeclared: monetary estimate item lacks explicit unit_scale/unit/unit_text declaration"
+    )
+    return cons_raw, 1.0, warns
+
+
+def _select_target_model_sheet(fp: dict[str, Any], ticker: str | None) -> str | None:
+    """Shared target Model worksheet selector used by both ``write-snapshot`` and ``diff``."""
+    tk = str(ticker or "").strip().upper()
+    entries = fp.get("sheet_order") or []
+    if tk:
+        for s_entry in entries:
+            name = str(s_entry.get("name") or "")
+            tag = s_entry.get("company_tag")
+            if name.lower().startswith("model") and tag is not None and str(tag).strip().upper() == tk:
+                return name
+        for s_entry in entries:
+            name = str(s_entry.get("name") or "")
+            tag = s_entry.get("company_tag")
+            if name.lower().startswith("model") and tag is None:
+                return name
+    for s_entry in entries:
+        name = str(s_entry.get("name") or "")
+        if name.lower().startswith("model"):
+            return name
+    return None
+
+
+def _evaluate_consensus_item_alignment(
+    item: dict[str, Any],
+    *,
+    c_basis: dict[str, Any],
+    model_basis: dict[str, Any],
+    house_map: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Unified per-item validation & alignment shared by ``write-snapshot`` and ``diff``."""
+    period = str(item.get("period") or "").strip()
+    metric_lbl = str(item.get("metric") or item.get("label") or "").strip()
+    segment_lbl = str(item.get("segment") or "").strip() or None
+    mkey = _normalize_metric_key(metric_lbl, segment=segment_lbl)
+    cons_raw_f = float(item["consensus"])
+    cat = _metric_category(mkey, item.get("category"))
+    is_eps = _is_eps_metric(mkey, metric_lbl)
+    row_unit, eps_sb = _format_item_unit(mkey, cat, metric_lbl, item, c_basis, model_basis)
+    eps_unit_zh = "每 ADS" if eps_sb == "ads" else ("每股" if eps_sb == "ordinary" else None)
+    display_metric = (
+        f"{segment_lbl} {metric_lbl}"
+        if (segment_lbl and segment_lbl.lower() not in metric_lbl.lower())
+        else metric_lbl
+    )
+    if is_eps and eps_unit_zh:
+        display_metric = _format_eps_metric_with_unit(display_metric, eps_unit_zh)
+
+    p_up = period.upper()
+    p_parsed = model_fingerprint.parse_period_header(period) or {}
+    p_norm = str(p_parsed.get("normalized") or p_up).upper()
+    p_kind = str(p_parsed.get("kind") or ("quarter" if "Q" in p_up else "annual"))
+
+    # Period verification: must be a verified absolute fiscal period matching a model column
+    period_warns: list[str] = []
+    if item.get("_period_unverified"):
+        period_warns.append(
+            str(
+                item.get("_period_warning")
+                or f"relative period {period!r} lacks explicit period_end/endDate; period alignment unverified"
+            )
+        )
+    elif p_parsed.get("kind") not in ("annual", "quarter"):
+        period_warns.append(f"period {period!r} is not a recognized absolute fiscal period")
+    else:
+        model_periods: set[str] = set(model_basis.get("model_periods") or ())
+        if p_up not in model_periods and p_norm not in model_periods:
+            period_warns.append(
+                f"period {period!r} does not match any period column on model sheet {model_basis.get('target_sheet')!r}"
+            )
+
+    eps_dilution: str | None = _detect_eps_dilution(metric_lbl, item, c_basis) if is_eps else None
+    eps_matched_exact_row = False
+    eps_dimension_warnings: list[str] = []
+    h_entry: dict[str, Any] | None = None
+    if is_eps:
+        if eps_dilution not in ("basic", "diluted"):
+            if eps_dilution == "both":
+                eps_dimension_warnings.append(
+                    f"eps dilution basis ambiguous ('both') for {period} ({metric_lbl!r}): single basic or diluted basis required"
+                )
+            else:
+                eps_dimension_warnings.append(
+                    f"eps dilution basis unspecified for {period} ({metric_lbl!r}): basic/diluted required"
+                )
+        if eps_sb not in ("ads", "ordinary"):
+            eps_dimension_warnings.append(
+                f"eps share basis unspecified for {period} ({metric_lbl!r}): ordinary/ads required"
+            )
+        if not eps_dimension_warnings and not period_warns:
+            eps_lookup_key = f"basic_eps_{eps_sb}" if eps_dilution == "basic" else f"diluted_eps_{eps_sb}"
+            h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
+        eps_matched_exact_row = h_entry is not None
+    elif not period_warns:
+        h_entry = house_map.get((p_up, mkey)) or house_map.get((p_norm, mkey))
+
+    house_val = (
+        float(item["house"])
+        if item.get("house") is not None
+        else (h_entry["value"] if h_entry else None)
+    )
+    house_cell = f"{h_entry['sheet']}!{h_entry['cell']}" if h_entry else None
+    house_margin = (
+        item.get("house_margin")
+        if item.get("house_margin") is not None
+        else (h_entry.get("margin") if h_entry else None)
+    )
+
+    # 5-dimension basis check + monetary unit-scale check
+    item_for_basis = dict(item)
+    if is_eps and eps_sb and item_for_basis.get("share_basis") is None:
+        item_for_basis["share_basis"] = eps_sb
+    item_b = dict(c_basis)
+    if isinstance(item_for_basis.get("basis"), dict):
+        item_b.update(item_for_basis["basis"])
+    for dim_k in (
+        "fiscal_year_end_month",
+        "currency",
+        "accounting_basis",
+        "share_basis",
+        "reflects_latest_earnings",
+        "unit_scale",
+        "unit",
+        "unit_text",
+        "scale",
+    ):
+        if item_for_basis.get(dim_k) is not None:
+            item_b[dim_k] = item_for_basis[dim_k]
+
+    item_warns: list[str] = list(period_warns)
+    for dim, m_v in (
+        ("fiscal_year_end_month", model_basis.get("fiscal_year_end_month")),
+        ("currency", model_basis.get("currency")),
+        ("accounting_basis", model_basis.get("accounting_basis")),
+        ("share_basis", model_basis.get("share_basis")),
+    ):
+        c_v = item_b.get(dim)
+        if c_v is not None and m_v is not None and str(c_v).upper() != str(m_v).upper():
+            item_warns.append(f"{dim} mismatch: model={m_v!r} vs consensus={c_v!r}")
+    if item_b.get("reflects_latest_earnings") is False:
+        item_warns.append("consensus snapshot does not yet reflect the latest earnings release")
+
+    cons_aligned, scale_factor, scale_warns = _align_monetary_scale(
+        item_for_basis, c_basis, mkey, cat, cons_raw_f, model_basis, house_val=house_val
+    )
+    item_warns.extend(scale_warns)
+
+    if is_eps:
+        if eps_dimension_warnings:
+            item_warns.extend(eps_dimension_warnings)
+        elif eps_sb in ("ads", "ordinary"):
+            if eps_matched_exact_row:
+                item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
+            elif item.get("house") is not None:
+                item_sb_explicit = bool(
+                    item.get("share_basis")
+                    or (isinstance(item.get("basis"), dict) and item["basis"].get("share_basis"))
+                    or _detect_explicit_share_basis_text(
+                        str(item.get("unit") or item.get("unit_text") or metric_lbl)
+                    )
+                )
+                if item_sb_explicit:
+                    item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
+            elif not period_warns:
+                dil_desc = eps_dilution or "unspecified"
+                item_warns.append(
+                    f"eps basis missing in workbook: no matching ({dil_desc}, {eps_sb}) EPS row for {period}"
+                )
+        else:
+            item_warns.append(f"eps share basis unspecified for {period}")
+
+    return {
+        "period": period,
+        "p_up": p_up,
+        "p_norm": p_norm,
+        "p_kind": p_kind,
+        "metric_lbl": metric_lbl,
+        "segment_lbl": segment_lbl,
+        "display_metric": display_metric,
+        "mkey": mkey,
+        "cat": cat,
+        "is_eps": is_eps,
+        "row_unit": row_unit,
+        "eps_sb": eps_sb,
+        "eps_dilution": eps_dilution,
+        "h_entry": h_entry,
+        "house_val": house_val,
+        "house_cell": house_cell,
+        "house_margin": house_margin,
+        "cons_raw": cons_raw_f,
+        "cons_aligned": cons_aligned,
+        "scale_factor": scale_factor,
+        "basis_aligned": len(item_warns) == 0,
+        "basis_warnings": item_warns,
+    }
+
+
+def _normalize_consensus_payload(
+    raw_data: dict[str, Any] | None,
+    *,
+    fy_end_month: int = 12,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Normalize canonical ``items``/``estimates`` lists and structured estimate-table snapshots.
+
+    Accepts either top-level ``items``/``estimates``, or structured ``revenue_estimate(s)`` /
+    ``earnings_estimate(s)`` tables (optionally nested inside a ``data`` envelope).
+    Returns ``(normalized_payload, empty_reason, empty_detail)`` where ``empty_reason`` is
+    ``None`` when usable items exist, or ``"source_error"`` / ``"source_empty"`` when the
+    provided source payload yielded zero usable estimate items.
+    """
+    if not isinstance(raw_data, dict):
+        return {}, "source_empty", "一致预期输入内容为空"
+
+    inner = raw_data
+    has_direct_fields = any(
+        k in raw_data
+        for k in (
+            "items",
+            "estimates",
+            "revenue_estimate",
+            "revenue_estimates",
+            "earnings_estimate",
+            "earnings_estimates",
+        )
+    )
+    if not has_direct_fields and isinstance(raw_data.get("data"), dict):
+        inner = raw_data["data"]
+
+    meta = inner.get("_meta") if isinstance(inner.get("_meta"), dict) else (
+        raw_data.get("_meta") if isinstance(raw_data.get("_meta"), dict) else {}
+    )
+    src_label = str(
+        inner.get("source_type")
+        or inner.get("source")
+        or raw_data.get("source_type")
+        or raw_data.get("source")
+        or meta.get("source")
+        or "Market Consensus"
+    ).strip()
+    as_of = (
+        inner.get("as_of_date")
+        or inner.get("fetched_at")
+        or raw_data.get("as_of_date")
+        or raw_data.get("fetched_at")
+        or meta.get("fetched_at")
+    )
+
+    direct_items = inner.get("items") or inner.get("estimates")
+    if isinstance(direct_items, list) and len(direct_items) > 0:
+        norm_direct: list[dict[str, Any]] = []
+        for raw_item in direct_items:
+            if not isinstance(raw_item, dict):
+                continue
+            item_copy = dict(raw_item)
+            raw_p = str(item_copy.get("period") or "").strip()
+            resolved_p, p_unverified, p_warn = _resolve_estimate_period(
+                raw_p, item_copy, fy_end_month=fy_end_month
+            )
+            item_copy["period"] = resolved_p
+            if p_unverified:
+                item_copy["_period_unverified"] = True
+                if p_warn:
+                    item_copy["_period_warning"] = p_warn
+            norm_direct.append(item_copy)
+        if norm_direct:
+            merged = dict(inner)
+            merged["items"] = norm_direct
+            merged.setdefault("source_type", src_label)
+            if as_of and not merged.get("as_of_date") and not merged.get("fetched_at"):
+                merged["as_of_date"] = as_of
+            if isinstance(raw_data.get("basis"), dict) and not isinstance(merged.get("basis"), dict):
+                merged["basis"] = dict(raw_data["basis"])
+            return merged, None, None
+
+    # Convert structured revenue_estimate(s) / earnings_estimate(s) tables into canonical items
+    c_basis = dict(inner.get("basis") or raw_data.get("basis") or {})
+    default_currency = c_basis.get("currency") or inner.get("currency") or raw_data.get("currency")
+    extracted: list[dict[str, Any]] = []
+
+    rev_tbl = inner.get("revenue_estimate")
+    if not rev_tbl:
+        rev_tbl = inner.get("revenue_estimates")
+    rev_rows = _iter_estimate_rows(rev_tbl)
+    rev_q_anchor = _table_zero_anchor_ym(rev_rows, "q")
+    rev_y_anchor = _table_zero_anchor_ym(rev_rows, "y")
+    for raw_p, row in rev_rows:
+        avg_val = None
+        for vk in ("avg", "mean", "consensus", "estimate", "value"):
+            avg_val = _finite_number(row.get(vk))
+            if avg_val is not None:
+                break
+        if avg_val is None:
+            continue
+        m_rel = _REL_PERIOD_RE.fullmatch(str(raw_p or "").strip())
+        tbl_anchor = (
+            (rev_q_anchor if m_rel.group(2).lower() == "q" else rev_y_anchor)
+            if m_rel
+            else None
+        )
+        period, p_unverified, p_warn = _resolve_estimate_period(
+            raw_p, row, fy_end_month=fy_end_month, anchor_end_ym=tbl_anchor
+        )
+        item_obj: dict[str, Any] = {
+            "period": period,
+            "metric": "Total Revenue",
+            "consensus": avg_val,
+            "category": "revenue",
+            "source_type": src_label,
+        }
+        if p_unverified:
+            item_obj["_period_unverified"] = True
+            if p_warn:
+                item_obj["_period_warning"] = p_warn
+        row_curr = row.get("currency") or default_currency
+        if row_curr:
+            item_obj["currency"] = str(row_curr).strip()
+        if isinstance(row.get("basis"), dict):
+            item_obj["basis"] = dict(row["basis"])
+        for extra_k in ("low", "high", "numberOfAnalysts", "unit_scale", "unit", "unit_text", "scale", "rationale"):
+            if row.get(extra_k) is not None and extra_k not in item_obj:
+                item_obj[extra_k] = row[extra_k]
+        extracted.append(item_obj)
+
+    eps_tbl = inner.get("earnings_estimate")
+    if not eps_tbl:
+        eps_tbl = inner.get("earnings_estimates")
+    eps_rows = _iter_estimate_rows(eps_tbl)
+    eps_q_anchor = _table_zero_anchor_ym(eps_rows, "q")
+    eps_y_anchor = _table_zero_anchor_ym(eps_rows, "y")
+    for raw_p, row in eps_rows:
+        avg_val = None
+        for vk in ("avg", "mean", "consensus", "estimate", "value"):
+            avg_val = _finite_number(row.get(vk))
+            if avg_val is not None:
+                break
+        if avg_val is None:
+            continue
+        m_rel = _REL_PERIOD_RE.fullmatch(str(raw_p or "").strip())
+        tbl_anchor = (
+            (eps_q_anchor if m_rel.group(2).lower() == "q" else eps_y_anchor)
+            if m_rel
+            else None
+        )
+        period, p_unverified, p_warn = _resolve_estimate_period(
+            raw_p, row, fy_end_month=fy_end_month, anchor_end_ym=tbl_anchor
+        )
+        # Never assume Diluted EPS when dilution/eps_type is undeclared; preserve basic cleanly
+        declared_dil = _detect_eps_dilution("", row, c_basis)
+        if declared_dil == "basic":
+            eps_metric_lbl = "Basic EPS"
+        elif declared_dil == "diluted":
+            eps_metric_lbl = "Diluted EPS"
+        else:
+            eps_metric_lbl = "EPS"
+        item_obj = {
+            "period": period,
+            "metric": eps_metric_lbl,
+            "consensus": avg_val,
+            "category": "profit_eps",
+            "source_type": src_label,
+        }
+        if p_unverified:
+            item_obj["_period_unverified"] = True
+            if p_warn:
+                item_obj["_period_warning"] = p_warn
+        row_curr = row.get("currency") or default_currency
+        if row_curr:
+            item_obj["currency"] = str(row_curr).strip()
+        if isinstance(row.get("basis"), dict):
+            item_obj["basis"] = dict(row["basis"])
+        for extra_k in ("low", "high", "numberOfAnalysts", "share_basis", "dilution", "eps_type", "unit", "unit_text", "rationale"):
+            if row.get(extra_k) is not None and extra_k not in item_obj:
+                item_obj[extra_k] = row[extra_k]
+        extracted.append(item_obj)
+
+    if extracted:
+        norm = dict(inner)
+        norm["items"] = extracted
+        norm.setdefault("source_type", src_label)
+        if as_of and not norm.get("as_of_date"):
+            norm["as_of_date"] = as_of
+        if c_basis:
+            norm["basis"] = c_basis
+        return norm, None, None
+
+    # No usable estimate items found in provided payload -> diagnose source_error vs source_empty
+    errors: list[str] = []
+    for cand_err in (raw_data.get("error"), inner.get("error")):
+        if isinstance(cand_err, str) and cand_err.strip():
+            errors.append(cand_err.strip())
+    for tbl_name in ("revenue_estimate", "revenue_estimates", "earnings_estimate", "earnings_estimates"):
+        tbl_val = inner.get(tbl_name)
+        if isinstance(tbl_val, dict) and isinstance(tbl_val.get("error"), str) and tbl_val["error"].strip():
+            errors.append(f"{tbl_name}: {tbl_val['error'].strip()}")
+    fs = inner.get("field_status") if isinstance(inner.get("field_status"), dict) else (
+        raw_data.get("field_status") if isinstance(raw_data.get("field_status"), dict) else {}
+    )
+    fs_keys = ("revenue_estimate", "earnings_estimate", "revenue_estimates", "earnings_estimates")
+    fs_parts = [f"{k}={fs[k]}" for k in fs_keys if k in fs]
+    is_err = (
+        raw_data.get("ok") is False
+        or inner.get("ok") is False
+        or bool(errors)
+        or any(str(fs.get(k) or "").lower() == "error" for k in fs_keys)
+    )
+    if is_err:
+        err_txt = "; ".join(dict.fromkeys(errors)) if errors else (", ".join(fs_parts) or "source error")
+        return {}, "source_error", f"来源：{src_label}；{err_txt}"
+    detail_parts = [f"来源：{src_label}"]
+    if fs_parts:
+        detail_parts.append(", ".join(fs_parts))
+    else:
+        detail_parts.append("有效预测项为 0")
+    return {}, "source_empty", "；".join(detail_parts)
+
+
 def write_consensus_snapshot(
     *,
     model_path: str | Path,
     consensus_data: dict[str, Any],
+    ticker: str | None = None,
     sheet_name: str = "vs Consensus",
     coord_map_path: str | Path | None = None,
     run_id: str | None = None,
@@ -570,6 +1194,22 @@ def write_consensus_snapshot(
             "snapshots must reside in an isolated consensus sheet/zone."
         )
 
+    snap_ticker = str(ticker or "").strip()
+    if not snap_ticker and isinstance(consensus_data, dict):
+        snap_ticker = str(
+            consensus_data.get("ticker")
+            or (consensus_data.get("data") or {}).get("ticker")
+            or (consensus_data.get("_meta") or {}).get("ticker")
+            or ""
+        ).strip()
+    house_map_snap, model_basis_snap = _extract_house_values_from_model(mpath, snap_ticker)
+    model_basis_snap.pop("sheet_rationales", None)
+    snap_fy_end = int(model_basis_snap.get("fiscal_year_end_month") or 12)
+
+    if isinstance(consensus_data, dict):
+        norm_tmp, _, _ = _normalize_consensus_payload(consensus_data, fy_end_month=snap_fy_end)
+        if norm_tmp:
+            consensus_data = norm_tmp
     items = list(consensus_data.get("items") or consensus_data.get("estimates") or [])
     source_type = str(consensus_data.get("source_type") or consensus_data.get("source") or "Market Consensus")
     as_of_date = str(
@@ -756,18 +1396,18 @@ def write_consensus_snapshot(
                 cons_val = item.get("consensus")
                 if not period or not metric_label or cons_val is None:
                     continue
-                display_metric = (
-                    f"{segment_label} {metric_label}"
-                    if (segment_label and segment_label.lower() not in metric_label.lower())
-                    else metric_label
+                eval_res = _evaluate_consensus_item_alignment(
+                    item,
+                    c_basis=c_basis,
+                    model_basis=model_basis_snap,
+                    house_map=house_map_snap,
                 )
-                mkey = _normalize_metric_key(metric_label, segment=segment_label)
-                is_eps_item = _is_eps_metric(mkey, metric_label)
-                eps_sb: str | None = None
-                if is_eps_item:
-                    eps_sb, eps_unit_zh = _detect_eps_share_basis(metric_label, item, c_basis, {})
-                    if eps_unit_zh:
-                        display_metric = _format_eps_metric_with_unit(display_metric, eps_unit_zh)
+                display_metric = eval_res["display_metric"]
+                is_eps_item = bool(eval_res["is_eps"])
+                eps_sb = eval_res["eps_sb"]
+                eps_dilution = eval_res["eps_dilution"]
+                item_missing_evidence = not eval_res["basis_aligned"]
+                item_warns = eval_res["basis_warnings"]
                 lookup_mkey = _consensus_metric_key(display_metric, segment=segment_label, share_basis=eps_sb)
                 # Never fall back from a basis-qualified EPS key (::ads / ::ordinary) to an unlabeled row.
                 found_entry = row_lookup.get((period.upper(), lookup_mkey))
@@ -791,6 +1431,15 @@ def write_consensus_snapshot(
                 ap_col, am_col, ah_col, ac_col, ad_col, as_col, adt_col, arat_col = _layout_cols(active_lay)
                 is_new_row = False
                 eps_mismatch_note: str | None = None
+                if item_missing_evidence:
+                    if any("unit_scale" in w for w in item_warns):
+                        eps_mismatch_note = "口径不同：金额量级未对齐，保留原值待核实"
+                    elif any("period" in w for w in item_warns):
+                        eps_mismatch_note = "口径不同：期间无法对齐模型列，待核实"
+                    elif any("dilution" in w for w in item_warns):
+                        eps_mismatch_note = "口径不同：EPS 稀释口径未声明，待核实"
+                    else:
+                        eps_mismatch_note = f"口径不同：{item_warns[0]}"
                 if row_idx is None:
                     is_new_row = True
                     if use_isolated:
@@ -811,15 +1460,29 @@ def write_consensus_snapshot(
                         hc_ref = f"{get_column_letter(int(ah_col))}{row_idx}"
                         touched_coords.append(hc_ref)
                         touched_formula_coords.append(hc_ref)
-                    allow_diff_formula = True
+                    allow_diff_formula = not item_missing_evidence
                     if is_eps_item:
                         if house_formula_str is not None:
                             house_sb = _infer_house_formula_share_basis(wb, target_sh, house_formula_str)
-                            if house_sb in ("ads", "ordinary") and eps_sb == house_sb:
+                            house_dil = _infer_house_formula_eps_dilution(wb, target_sh, house_formula_str)
+                            dil_ok = (
+                                eps_dilution in ("basic", "diluted")
+                                and house_dil in ("basic", "diluted")
+                                and house_dil == eps_dilution
+                            )
+                            if (
+                                house_sb in ("ads", "ordinary")
+                                and eps_sb == house_sb
+                                and dil_ok
+                                and not item_missing_evidence
+                            ):
                                 allow_diff_formula = True
                             else:
                                 allow_diff_formula = False
-                                eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
+                                if not (house_sb in ("ads", "ordinary") and eps_sb == house_sb):
+                                    eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
+                                elif not dil_ok and eps_mismatch_note is None:
+                                    eps_mismatch_note = "口径不同：EPS 稀释口径未对齐，待核实"
                         else:
                             allow_diff_formula = False
                             if (
@@ -847,43 +1510,61 @@ def write_consensus_snapshot(
                         isolated_lookup[(period.upper(), lookup_mkey)] = row_idx
                     else:
                         row_lookup[(period.upper(), lookup_mkey)] = (active_lay, row_idx)
-                elif is_eps_item:
-                    # Rewrite matched existing row's metric cell to carry the explicit basis label.
-                    if eps_sb in ("ads", "ordinary"):
-                        cur_m = ws.cell(row_idx, am_col).value
-                        if (
-                            not (isinstance(cur_m, str) and cur_m.strip().startswith("="))
-                            and str(cur_m or "").strip() != display_metric
-                        ):
-                            ws.cell(row_idx, am_col, display_metric)
-                            touched_coords.append(f"{get_column_letter(am_col)}{row_idx}")
-                    # Compute/keep diff ONLY when the House formula share basis matches external consensus.
-                    cur_house = ws.cell(row_idx, int(ah_col)).value if ah_col is not None else None
-                    has_house_formula = isinstance(cur_house, str) and cur_house.strip().startswith("=")
-                    if has_house_formula:
-                        house_sb = _infer_house_formula_share_basis(wb, target_sh, cur_house)
-                        if not (house_sb in ("ads", "ordinary") and eps_sb == house_sb):
+                else:
+                    if item_missing_evidence and ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
+                        ws.cell(row_idx, int(ad_col)).value = None
+                        touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
+                    if is_eps_item:
+                        # Rewrite matched existing row's metric cell to carry the explicit basis label.
+                        if eps_sb in ("ads", "ordinary"):
+                            cur_m = ws.cell(row_idx, am_col).value
+                            if (
+                                not (isinstance(cur_m, str) and cur_m.strip().startswith("="))
+                                and str(cur_m or "").strip() != display_metric
+                            ):
+                                ws.cell(row_idx, am_col, display_metric)
+                                touched_coords.append(f"{get_column_letter(am_col)}{row_idx}")
+                        # Compute/keep diff ONLY when House share basis and EPS dilution both match external consensus.
+                        cur_house = ws.cell(row_idx, int(ah_col)).value if ah_col is not None else None
+                        has_house_formula = isinstance(cur_house, str) and cur_house.strip().startswith("=")
+                        if has_house_formula:
+                            house_sb = _infer_house_formula_share_basis(wb, target_sh, cur_house)
+                            house_dil = _infer_house_formula_eps_dilution(wb, target_sh, cur_house)
+                            dil_ok = (
+                                eps_dilution in ("basic", "diluted")
+                                and house_dil in ("basic", "diluted")
+                                and house_dil == eps_dilution
+                            )
+                            if (
+                                not (house_sb in ("ads", "ordinary") and eps_sb == house_sb)
+                                or not dil_ok
+                                or item_missing_evidence
+                            ):
+                                if ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
+                                    ws.cell(row_idx, int(ad_col)).value = None
+                                    touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
+                                if not (house_sb in ("ads", "ordinary") and eps_sb == house_sb):
+                                    eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
+                                elif not dil_ok and eps_mismatch_note is None:
+                                    eps_mismatch_note = "口径不同：EPS 稀释口径未对齐，待核实"
+                        else:
                             if ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
                                 ws.cell(row_idx, int(ad_col)).value = None
                                 touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
-                            eps_mismatch_note = _format_eps_basis_mismatch_note(house_sb, eps_sb)
-                    else:
-                        if ad_col is not None and ws.cell(row_idx, int(ad_col)).value is not None:
-                            ws.cell(row_idx, int(ad_col)).value = None
-                            touched_coords.append(f"{get_column_letter(int(ad_col))}{row_idx}")
-                        if cur_house is not None:
-                            eps_mismatch_note = _format_eps_basis_mismatch_note(None, eps_sb)
-                        elif (
-                            model_eps_sb in ("ads", "ordinary")
-                            and eps_sb in ("ads", "ordinary")
-                            and model_eps_sb != eps_sb
-                        ):
-                            eps_mismatch_note = _format_eps_basis_mismatch_note(
-                                model_eps_sb, eps_sb, from_model=True
-                            )
+                            if cur_house is not None and eps_mismatch_note is None:
+                                eps_mismatch_note = _format_eps_basis_mismatch_note(None, eps_sb)
+                            elif (
+                                model_eps_sb in ("ads", "ordinary")
+                                and eps_sb in ("ads", "ordinary")
+                                and model_eps_sb != eps_sb
+                            ):
+                                eps_mismatch_note = _format_eps_basis_mismatch_note(
+                                    model_eps_sb, eps_sb, from_model=True
+                                )
 
+                written_cons_val = float(eval_res["cons_raw"]) if item_missing_evidence else float(eval_res["cons_aligned"])
                 cons_coord = f"{get_column_letter(ac_col)}{row_idx}"
-                snap_cell = ws.cell(row_idx, ac_col, float(cons_val))
+                snap_cell = ws.cell(row_idx, ac_col, written_cons_val)
                 model_style.apply_cell_style(snap_cell, "external_input")
                 written_coords.append(cons_coord)
                 touched_coords.append(cons_coord)
@@ -927,7 +1608,7 @@ def write_consensus_snapshot(
                                 "diff_coord": d_coord,
                                 "house_coord": f"{get_column_letter(int(ah_col))}{row_idx}" if ah_col is not None else None,
                                 "cons_coord": cons_coord,
-                                "cons_val": float(cons_val),
+                                "cons_val": written_cons_val,
                                 "is_new_row": is_new_row,
                             }
                         )
@@ -1174,24 +1855,14 @@ def _extract_house_values_from_model(
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, Any]]:
     """Read House cached values and reporting basis from ``model_path`` (read-only)."""
     fp = model_fingerprint.build_fingerprint(model_path, ticker=ticker)
-    tk = ticker.strip().upper()
 
-    # Locate target company's Model sheet
-    target_sheet: str | None = None
-    for s_entry in fp.get("sheet_order") or []:
-        name = s_entry["name"]
-        tag = s_entry.get("company_tag")
-        if name.lower().startswith("model") and (tag is None or str(tag).upper() == tk):
-            target_sheet = name
-            break
-    if target_sheet is None:
-        for s_entry in fp.get("sheet_order") or []:
-            if s_entry["name"].lower().startswith("model"):
-                target_sheet = s_entry["name"]
-                break
+    # Locate target company's Model sheet via shared selector
+    target_sheet = _select_target_model_sheet(fp, ticker)
 
     house_map: dict[tuple[str, str], dict[str, Any]] = {}
     model_basis: dict[str, Any] = {
+        "target_sheet": target_sheet,
+        "model_periods": set(),
         "fiscal_year_end_month": 12,
         "unit_text": None,
         "unit_scale": None,
@@ -1299,6 +1970,8 @@ def _extract_house_values_from_model(
                 continue
             raw_p = str(cinfo.get("raw") or "").strip().upper()
             norm_p = str(cinfo.get("normalized") or raw_p).upper()
+            model_basis["model_periods"].add(raw_p)
+            model_basis["model_periods"].add(norm_p)
             rev_row = anchor_rows.get("total_revenue")
             rev_val = None
             if rev_row:
@@ -1569,25 +2242,33 @@ def compute_consensus_diff(
 
     data = consensus_data
     cpath_str: str | None = None
+    source_provided = consensus_data is not None
     if data is None and consensus_path is not None:
         cp = Path(consensus_path).expanduser().resolve()
         cpath_str = str(cp)
         if cp.is_file():
+            source_provided = True
             data = json.loads(cp.read_text(encoding="utf-8"))
 
     json_out = dump_dir / "consensus-diff.json"
     md_out = dump_dir / "consensus-diff.md"
 
-    if not data or not (data.get("items") or data.get("estimates")):
+    if not source_provided or data is None:
+        warn_msg = (
+            f"未找到一致预期文件 {cpath_str}（未运行一致预期比对）"
+            if cpath_str
+            else "未提供一致预期输入文件（未运行一致预期比对）"
+        )
         report: dict[str, Any] = {
             "schema_version": 1,
             "status": "missing_evidence",
+            "empty_reason": "not_run",
             "ticker": ticker.strip().upper(),
             "model_path": str(mpath),
             "model_sha256": model_sha,
             "consensus_source": cpath_str,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "basis_alignment": {"aligned": False, "warnings": ["No consensus data available"]},
+            "basis_alignment": {"aligned": False, "warnings": [warn_msg]},
             "thresholds": eff_thresholds,
             "items": [],
             "exceeds_count": 0,
@@ -1598,13 +2279,54 @@ def compute_consensus_diff(
             f"# Consensus Diff ({ticker.upper()})\n\n"
             f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)\n"
             f"- **model_sha256**: `{model_sha}`\n"
-            "- Status: `missing_evidence` (no public consensus data available)\n",
+            f"- **Status**: `missing_evidence`（未运行一致预期比对：`not_run`，{warn_msg}）\n",
             encoding="utf-8",
         )
         return report
 
     house_map, model_basis = _extract_house_values_from_model(mpath, ticker)
     sheet_rats = model_basis.pop("sheet_rationales", {})
+
+    norm_data, empty_reason, empty_detail = _normalize_consensus_payload(
+        data,
+        fy_end_month=int(model_basis.get("fiscal_year_end_month") or 12),
+    )
+    if empty_reason is not None or not (norm_data.get("items") or norm_data.get("estimates")):
+        eff_empty_reason = empty_reason or "source_empty"
+        eff_detail = empty_detail or "有效预测项为 0"
+        warn_msg = (
+            f"一致预期来源返回异常/为空（{eff_detail}），已运行比对但无可用数据"
+            if eff_empty_reason == "source_error"
+            else f"一致预期来源返回为空（{eff_detail}），已运行比对但无可用数据"
+        )
+        report = {
+            "schema_version": 1,
+            "status": "missing_evidence",
+            "empty_reason": eff_empty_reason,
+            "empty_detail": eff_detail,
+            "ticker": ticker.strip().upper(),
+            "model_path": str(mpath),
+            "model_sha256": model_sha,
+            "consensus_source": cpath_str or (data.get("source") if isinstance(data, dict) else None),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "basis_alignment": {"aligned": False, "warnings": [warn_msg]},
+            "thresholds": eff_thresholds,
+            "items": [],
+            "exceeds_count": 0,
+            "missing_rationale_count": 0,
+        }
+        json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        status_zh = "来源返回错误" if eff_empty_reason == "source_error" else "来源返回为空"
+        md_out.write_text(
+            f"# Consensus Diff ({ticker.upper()})\n\n"
+            f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)\n"
+            f"- **model_sha256**: `{model_sha}`\n"
+            f"- **Status**: `missing_evidence`（{status_zh}：`{eff_empty_reason}`，{eff_detail}；已运行比对，与未跑比对区分）\n",
+            encoding="utf-8",
+        )
+        return report
+
+    data = norm_data
 
     # 5-dimension basis alignment check (§5.2 item 3)
     c_basis = data.get("basis") or {}
@@ -1661,180 +2383,40 @@ def compute_consensus_diff(
     missing_rationale_count = 0
     unaligned_count = 0
 
-    def _item_basis_and_scale(
-        item_obj: dict[str, Any],
-        mkey: str,
-        cat: str,
-        house_val: float | None,
-        cons_raw: float,
-    ) -> tuple[list[str], float, float]:
-        item_b = dict(c_basis)
-        if isinstance(item_obj.get("basis"), dict):
-            item_b.update(item_obj["basis"])
-        for dim_k in (
-            "fiscal_year_end_month",
-            "currency",
-            "accounting_basis",
-            "share_basis",
-            "reflects_latest_earnings",
-            "unit_scale",
-            "unit",
-            "unit_text",
-            "scale",
-        ):
-            if item_obj.get(dim_k) is not None:
-                item_b[dim_k] = item_obj[dim_k]
-        warns: list[str] = []
-        for dim, m_v in (
-            ("fiscal_year_end_month", model_basis.get("fiscal_year_end_month")),
-            ("currency", model_basis.get("currency")),
-            ("accounting_basis", model_basis.get("accounting_basis")),
-            ("share_basis", model_basis.get("share_basis")),
-        ):
-            c_v = item_b.get(dim)
-            if c_v is not None and m_v is not None and str(c_v).upper() != str(m_v).upper():
-                warns.append(f"{dim} mismatch: model={m_v!r} vs consensus={c_v!r}")
-        if item_b.get("reflects_latest_earnings") is False:
-            warns.append("consensus snapshot does not yet reflect the latest earnings release")
-
-        scale_factor = 1.0
-        cons_aligned = cons_raw
-        if _is_monetary_amount_metric(mkey, cat):
-            c_sc, c_sc_exp = _parse_consensus_unit_scale(
-                item_b.get("unit_scale"),
-                item_b.get("unit") or item_b.get("unit_text") or item_b.get("scale"),
-            )
-            if c_sc_exp:
-                if c_sc is None:
-                    warns.append(
-                        f"unit_scale unrecognized: consensus={item_b.get('unit_scale') or item_b.get('unit') or item_b.get('unit_text')!r}"
-                    )
-                elif m_scale is None:
-                    warns.append(
-                        f"unit_scale incomparable: model unit_text missing/unrecognized ({model_basis.get('unit_text')!r}) while consensus scale={c_sc:g}"
-                    )
-                else:
-                    scale_factor = c_sc / m_scale
-                    cons_aligned = cons_raw * scale_factor
-            else:
-                # Undeclared consensus unit scale: guard against 100x+ magnitude mismatch (e.g. raw RMB vs RMB MM / 亿元)
-                if (
-                    house_val is not None
-                    and abs(house_val) > 1e-9
-                    and abs(cons_raw) > 1e-9
-                    and m_scale is not None
-                    and abs(m_scale - 1.0) > 1e-9
-                ):
-                    mag_ratio = abs(cons_raw / house_val)
-                    if mag_ratio >= 100.0 or mag_ratio <= 0.01:
-                        warns.append(
-                            f"unit_scale undeclared/incomparable: model={house_val} (unit_scale={m_scale:g}) vs consensus={cons_raw} (ratio={mag_ratio:.4g})"
-                        )
-        return warns, cons_aligned, scale_factor
-
     for item in raw_items:
-        period = str(item.get("period") or "").strip()
-        metric_lbl = str(item.get("metric") or item.get("label") or "").strip()
-        segment_lbl = str(item.get("segment") or "").strip() or None
-        mkey = _normalize_metric_key(metric_lbl, segment=segment_lbl)
         cons_val = item.get("consensus")
         if cons_val is None:
             continue
-        cons_raw_f = float(cons_val)
-        cat = _metric_category(mkey, item.get("category"))
-        is_eps = _is_eps_metric(mkey, metric_lbl)
-        row_unit, eps_sb = _format_item_unit(mkey, cat, metric_lbl, item, c_basis, model_basis)
-        eps_unit_zh = "每 ADS" if eps_sb == "ads" else ("每股" if eps_sb == "ordinary" else None)
-        display_metric = (
-            _format_eps_metric_with_unit(metric_lbl, eps_unit_zh)
-            if (is_eps and eps_unit_zh)
-            else metric_lbl
+        eval_res = _evaluate_consensus_item_alignment(
+            item,
+            c_basis=c_basis,
+            model_basis=model_basis,
+            house_map=house_map,
         )
-
-        p_up = period.upper()
-        p_parsed = model_fingerprint.parse_period_header(period) or {}
-        p_norm = p_parsed.get("normalized", p_up).upper()
-        p_kind = str(p_parsed.get("kind") or ("quarter" if "Q" in p_up else "annual"))
-
-        eps_dilution: str | None = _detect_eps_dilution(metric_lbl, item, c_basis) if is_eps else None
-        eps_lookup_key = mkey
-        eps_matched_exact_row = False
-        eps_dimension_warnings: list[str] = []
-        if is_eps:
-            # Strict 2D EPS matching (Codex R2 #12 / R3 #18): require explicit, unambiguous
-            # evidence on BOTH (single basic vs diluted — never "both") AND (ordinary vs ADS)
-            # before computing diff (even when explicit item["house"] is supplied); never guess!
-            if eps_dilution not in ("basic", "diluted"):
-                h_entry = None
-                if eps_dilution == "both":
-                    eps_dimension_warnings.append(
-                        f"eps dilution basis ambiguous ('both') for {period} ({metric_lbl!r}): single basic or diluted basis required"
-                    )
-                else:
-                    eps_dimension_warnings.append(
-                        f"eps dilution basis unspecified for {period} ({metric_lbl!r}): basic/diluted required"
-                    )
-            if eps_sb not in ("ads", "ordinary"):
-                h_entry = None
-                eps_dimension_warnings.append(
-                    f"eps share basis unspecified for {period} ({metric_lbl!r}): ordinary/ads required"
-                )
-            if not eps_dimension_warnings:
-                if eps_dilution == "basic":
-                    eps_lookup_key = f"basic_eps_{eps_sb}"
-                    h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
-                else:
-                    eps_lookup_key = f"diluted_eps_{eps_sb}"
-                    h_entry = house_map.get((p_up, eps_lookup_key)) or house_map.get((p_norm, eps_lookup_key))
-            eps_matched_exact_row = h_entry is not None
-        else:
-            h_entry = house_map.get((p_up, mkey)) or house_map.get((p_norm, mkey))
-
-        house_val = float(item["house"]) if item.get("house") is not None else (
-            h_entry["value"] if h_entry else None
-        )
-        house_cell = f"{h_entry['sheet']}!{h_entry['cell']}" if h_entry else None
-        house_margin = item.get("house_margin") if item.get("house_margin") is not None else (
-            h_entry.get("margin") if h_entry else None
-        )
-
-        # For EPS items, require matching BOTH (basic vs diluted) AND (ordinary vs ADS) dimensions
-        # regardless of whether house comes from workbook or item["house"]; otherwise record missing_evidence.
-        item_for_basis = dict(item)
-        if is_eps and eps_sb and item_for_basis.get("share_basis") is None:
-            item_for_basis["share_basis"] = eps_sb
-        item_warns, cons_f, scale_factor = _item_basis_and_scale(item_for_basis, mkey, cat, house_val, cons_raw_f)
-        if is_eps:
-            if eps_dimension_warnings:
-                item_warns.extend(eps_dimension_warnings)
-            elif eps_sb in ("ads", "ordinary"):
-                if eps_matched_exact_row:
-                    # Workbook contains a dedicated row matching BOTH dilution and share_basis
-                    item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
-                elif item.get("house") is not None:
-                    # Explicit item-level house & consensus supplied in the same declared share_basis
-                    item_sb_explicit = bool(
-                        item.get("share_basis")
-                        or (isinstance(item.get("basis"), dict) and item["basis"].get("share_basis"))
-                        or _detect_explicit_share_basis_text(
-                            str(item.get("unit") or item.get("unit_text") or metric_lbl)
-                        )
-                    )
-                    if item_sb_explicit:
-                        item_warns = [w for w in item_warns if not w.startswith("share_basis mismatch")]
-                else:
-                    dil_desc = eps_dilution or "unspecified"
-                    item_warns.append(
-                        f"eps basis missing in workbook: no matching ({dil_desc}, {eps_sb}) EPS row for {period}"
-                    )
-            else:
-                item_warns.append(f"eps share basis unspecified for {period}")
+        period = eval_res["period"]
+        p_up = eval_res["p_up"]
+        p_norm = eval_res["p_norm"]
+        p_kind = eval_res["p_kind"]
+        segment_lbl = eval_res["segment_lbl"]
+        display_metric = eval_res["display_metric"]
+        mkey = eval_res["mkey"]
+        cat = eval_res["cat"]
+        row_unit = eval_res["row_unit"]
+        eps_sb = eval_res["eps_sb"]
+        eps_dilution = eval_res["eps_dilution"]
+        h_entry = eval_res["h_entry"]
+        house_val = eval_res["house_val"]
+        house_cell = eval_res["house_cell"]
+        house_margin = eval_res["house_margin"]
+        cons_raw_f = eval_res["cons_raw"]
+        cons_f = eval_res["cons_aligned"]
+        scale_factor = eval_res["scale_factor"]
+        item_warns = eval_res["basis_warnings"]
+        item_aligned = eval_res["basis_aligned"]
 
         cons_margin = item.get("consensus_margin")
         if cons_margin is None and h_entry and h_entry.get("revenue") and mkey in ("operating_income", "net_income"):
             cons_margin = cons_f / h_entry["revenue"]
-
-        item_aligned = len(item_warns) == 0
 
         # Codex R3 #5 / R4 #3: when reporting/currency/unit_scale basis is unaligned, record missing_evidence
         # and do NOT feed unaligned raw numbers into threshold / missing-rationale judgment!
@@ -1983,9 +2565,21 @@ def compute_consensus_diff(
     if eps_basis_split:
         for r in diff_rows:
             sb = r.get("share_basis")
-            dil = r.get("eps_dilution") or "diluted"
-            dil_prefix = "basic" if dil == "basic" else "diluted"
-            dil_label = "Basic" if dil == "basic" else "Diluted"
+            if sb not in ("ads", "ordinary"):
+                continue
+            dil = r.get("eps_dilution")
+            if dil == "basic":
+                dil_prefix, dil_label = "basic", "Basic"
+            elif dil == "diluted":
+                dil_prefix, dil_label = "diluted", "Diluted"
+            else:
+                if sb == "ads":
+                    r["metric_key"] = "eps_ads_unspecified"
+                    r["metric"] = _format_eps_metric_with_unit("EPADS（口径待核实）", "每 ADS")
+                else:
+                    r["metric_key"] = "eps_ordinary_unspecified"
+                    r["metric"] = _format_eps_metric_with_unit("EPS（口径待核实）", "每股")
+                continue
             if sb == "ads":
                 r["metric_key"] = f"{dil_prefix}_eps_ads"
                 r["metric"] = _format_eps_metric_with_unit(f"{dil_label} EPADS", "每 ADS")
@@ -2057,6 +2651,9 @@ def compute_consensus_diff(
             d_s = "N/A"
             flag = "EXCEEDS" if row["exceeds_threshold"] else "OK"
         rat_s = row["rationale"] or ("*(missing rationale)*" if row["missing_rationale"] else "-")
+        if not row["rationale"] and row.get("status") == "missing_evidence" and row.get("basis_warnings"):
+            # Say why the item is unverified where the analyst reads the table.
+            rat_s = "; ".join(str(w) for w in row["basis_warnings"]).replace("|", "/")
         lines.append(
             f"| {row['period']} | {row['metric']} | {u_s} | {h_s} | {c_s} | {d_s} | {row['threshold']} | {flag} | {rat_s} |"
         )
@@ -2070,6 +2667,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_snap = sub.add_parser("write-snapshot", help="Write consensus snapshot ONLY to isolated consensus sheet")
     p_snap.add_argument("--model", required=True)
+    p_snap.add_argument("--ticker", default=None, help="Target company ticker for selecting the Model sheet in multi-company workbooks")
     p_snap.add_argument("--consensus", required=True)
     p_snap.add_argument("--sheet", default="vs Consensus")
     p_snap.add_argument("--coord-map", default=None, help="Optional coord_map.json to register written cells")
@@ -2091,6 +2689,7 @@ def main(argv: list[str] | None = None) -> int:
             res = write_consensus_snapshot(
                 model_path=args.model,
                 consensus_data=cdata,
+                ticker=args.ticker,
                 sheet_name=args.sheet,
                 coord_map_path=args.coord_map,
                 run_id=args.run_id,
