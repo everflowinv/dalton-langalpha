@@ -149,6 +149,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -s /app/.venv/bin/python /opt/homebrew/bin/python3.14
 
 COPY src/ src/
+# The project, editable, now that its packages are here (as deploy/Dockerfile.backend does):
+# an install made before them records no package folders and leaves `harness` unimportable.
+RUN uv pip install --no-deps --editable . \
+    && uv run python -c "from importlib.util import find_spec as f; assert f('harness') and f('ptc_agent')"
 # compose bind-mounts ./libs/chartkit, which hides the render page copied into it, so a
 # second copy sits outside the mount (same as deploy/Dockerfile.dev).
 COPY --from=chart-render /chart-render/ libs/chartkit/chartkit/render/
