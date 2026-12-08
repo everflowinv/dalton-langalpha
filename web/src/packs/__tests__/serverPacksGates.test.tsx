@@ -66,10 +66,11 @@ describe('a pack gate on a server that does not run its pack', () => {
     expect(sent.urls.filter((url) => PACK_REQUESTS.test(url))).toEqual([]);
   });
 
-  it('asks for both where the server runs finance', async () => {
+  // DALTON-HOOK(hide-trading): finance shell gate keeps orders=false without querying orders/brokerages in Dalton
+  it('never asks for orders or brokerages even where the server runs finance', async () => {
     const result = await mountGates(['finance']);
     await waitFor(() => expect(result.current.finance?.orders).toBe(false));
-    expect(sent.urls).toEqual(expect.arrayContaining(['/api/v1/mcp/brokerages', '/api/v1/mcp/servers']));
-    expect(sent.urls.some((url) => url.startsWith('/api/v1/orders'))).toBe(true);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(sent.urls.filter((url) => PACK_REQUESTS.test(url))).toEqual([]);
   });
 });

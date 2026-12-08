@@ -1,8 +1,7 @@
 import { useMemo } from 'react';
 import { ChartCandlestick, LayoutDashboard, Receipt } from 'lucide-react';
 import { withCopy } from '@/i18n';
-import { useOrdersVisible } from '@/hooks/useOrdersVisible';
-import { useSettledServerPacks } from '@/hooks/useServerPacks';
+// DALTON-HOOK(hide-trading): omit useOrdersVisible/useSettledServerPacks since orders gate is disabled in Dalton
 import { draftKeys } from '@/lib/composerDrafts';
 import { SAVED_DASHBOARDS_KEY } from '@/lib/dashboards/saved';
 import { clearAllMarketThreadsForWorkspace } from '@/pages/MarketView/utils/threadPersistence';
@@ -16,8 +15,8 @@ import { LOADING_WALL } from '../shell/loadingWall';
  * routes otherwise.
  */
 function useFinanceGates(): PackGates {
-  const orders = useOrdersVisible(useSettledServerPacks()?.has('finance') === true);
-  return useMemo(() => ({ orders }), [orders]);
+  // DALTON-HOOK(hide-trading): do not call useOrdersVisible() (never query brokerages/orders) and keep orders gate false in Dalton
+  return useMemo(() => ({ orders: false }), []);
 }
 
 const shell: ShellPart = {
