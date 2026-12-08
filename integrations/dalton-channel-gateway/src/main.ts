@@ -19,6 +19,7 @@ import {
   type GatewayStartupMode,
   loadConfig,
 } from "./config.js";
+import { FeishuOpenApiService } from "./feishu-openapi/read-routes.js";
 import { createGatewayApp, type GatewayApp } from "./server.js";
 import {
   createSubsystemLogger,
@@ -133,6 +134,7 @@ export interface PrepareGatewayRuntimeOptions {
   adapterOverrides?: {
     feishu?: Partial<FeishuChannelAdapterOptions>;
   };
+  feishuOpenApi?: FeishuOpenApiService;
 }
 
 export interface PreparedGatewayRuntime {
@@ -254,10 +256,25 @@ export async function prepareGatewayRuntime(
     },
   });
 
+  const feishuOpenApi =
+    options.feishuOpenApi ??
+    new FeishuOpenApiService({
+      getCredentials: () => ({
+        appId: (
+          feishuVaultOverrides?.appId ?? config.channels.feishu.appId
+        ).trim(),
+        appSecret: (
+          feishuVaultOverrides?.appSecret ?? config.channels.feishu.appSecret
+        ).trim(),
+      }),
+      logger,
+    });
+
   const app = createGatewayApp({
     config,
     backend,
     adapters,
+    feishuOpenApi,
     fetchImpl: options.fetchImpl,
     onLeaseLost: options.onLeaseLost,
     onBackendRecoveredExit: options.onBackendRecoveredExit,

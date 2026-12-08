@@ -24,6 +24,12 @@ import {
   DiscordHistoryMcpHandler,
 } from "./discord-history-mcp.js";
 import {
+  FEISHU_READ_BODY_MAX_BYTES,
+  FEISHU_READ_BODY_TIMEOUT_MS,
+  FeishuOpenApiService,
+  isFeishuReadOnlyRoute,
+} from "./feishu-openapi/read-routes.js";
+import {
   createBackendOpsAlertTargetsFetcher,
   handleOpsAlert,
   handleOpsAlertTest,
@@ -61,6 +67,7 @@ export interface GatewayApp {
   readonly adapters: ReadonlyMap<ChannelPlatform, ChannelAdapter>;
   readonly deliveryService: DeliveryService;
   readonly dataTaskNotifications: DataTaskNotificationService;
+  readonly feishuOpenApi: FeishuOpenApiService;
   readonly agentRoutes: AgentRoutesHandler;
   readonly orchestrator: ChannelGatewayOrchestrator;
   readonly leaseManager?: GatewayLeaseManager;
@@ -80,6 +87,93 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   return JSON.parse(raw) as T;
 }
 
+async function readBoundedJsonObject(
+  req: IncomingMessage,
+  options: { maxBytes: number; timeoutMs: number },
+): Promise<
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; status: number; error: string }
+> {
+  const rawContentLength = req.headers?.["content-length"];
+  const declaredLen =
+    typeof rawContentLength === "string"
+      ? Number.parseInt(rawContentLength, 10)
+      : Number.NaN;
+  if (Number.isFinite(declaredLen) && declaredLen > options.maxBytes) {
+    return { ok: false, status: 413, error: "payload_too_large" };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const readPromise = (async (): Promise<
+      | { ok: true; raw: string }
+      | { ok: false; status: number; error: string }
+    > => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      for await (const rawChunk of req) {
+        const chunk = Buffer.isBuffer(rawChunk)
+          ? rawChunk
+          : Buffer.from(rawChunk);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > options.maxBytes) {
+          return { ok: false, status: 413, error: "payload_too_large" };
+        }
+        chunks.push(chunk);
+      }
+      return {
+        ok: true,
+        raw: Buffer.concat(chunks, totalBytes).toString("utf8"),
+      };
+    })();
+
+    const timeoutPromise = new Promise<{
+      ok: false;
+      status: number;
+      error: string;
+    }>((resolveTimeout) => {
+      timer = setTimeout(() => {
+        resolveTimeout({
+          ok: false,
+          status: 408,
+          error: "request_timeout",
+        });
+      }, options.timeoutMs);
+      timer.unref?.();
+    });
+
+    const outcome = await Promise.race([readPromise, timeoutPromise]);
+    if (!outcome.ok) {
+      void readPromise.catch(() => undefined);
+      return outcome;
+    }
+    const trimmed = outcome.raw.trim();
+    if (!trimmed) {
+      return { ok: true, body: {} };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return { ok: false, status: 400, error: "invalid_json" };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function sendJson(
   res: ServerResponse,
   statusCode: number,
@@ -91,6 +185,35 @@ function sendJson(
     "Content-Length": Buffer.byteLength(body, "utf8"),
   });
   res.end(body);
+}
+
+function sendJsonAndClose(
+  req: IncomingMessage,
+  res: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+): void {
+  const body = JSON.stringify(payload);
+  let destroyed = false;
+  const destroyReq = (): void => {
+    if (destroyed) {
+      return;
+    }
+    destroyed = true;
+    if (typeof req.destroy === "function") {
+      req.destroy();
+    }
+  };
+  res.once?.("finish", destroyReq);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body, "utf8"),
+    Connection: "close",
+  });
+  res.end(body, destroyReq);
+  if (!res.socket && res.writableEnded) {
+    destroyReq();
+  }
 }
 
 function sanitizePublicQrUrl(rawUrl: unknown): string | undefined {
@@ -316,6 +439,8 @@ export function createGatewayApp(options: {
   busyThreadMaxWaitMs?: number;
   nowFn?: () => number;
   fetchImpl?: typeof fetch;
+  feishuOpenApi?: FeishuOpenApiService;
+  feishuReadBodyTimeoutMs?: number;
   discordHistorySleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   leaseManager?: GatewayLeaseManager;
   enableLease?: boolean;
@@ -380,6 +505,14 @@ export function createGatewayApp(options: {
     backend,
     dataTaskNotifications,
   );
+  const feishuOpenApi =
+    options.feishuOpenApi ??
+    new FeishuOpenApiService({
+      getCredentials: () => ({
+        appId: config.channels.feishu.appId,
+        appSecret: config.channels.feishu.appSecret,
+      }),
+    });
   const serverLogger = createSubsystemLogger("gateway-server");
   let alertsOnlyDegraded = false;
   const sendOpsPlainText = createOpsAlertSender({
@@ -855,14 +988,16 @@ export function createGatewayApp(options: {
       }
 
       // Round 3 Decision #11: While acquiring deployment lease / completing startup recovery,
-      // allow read-only `GET /agent/*` inspection routes (plus `/health` & `/internal/ops-alerts`)
-      // to respond normally; only block write & iLink routes with 503 `gateway_starting`.
+      // allow read-only `GET /agent/*` inspection routes (plus `/health`, `/internal/ops-alerts`,
+      // and read-only `/internal/feishu/*` routes) to respond normally; only block write & iLink
+      // routes with 503 `gateway_starting`.
       const isReadOnlyStartupRoute =
-        method === "GET" &&
-        (pathname === "/agent/targets" ||
-          pathname === "/agent/settings" ||
-          pathname === "/agent/settings/available" ||
-          pathname === "/agent/automation-targets");
+        (method === "GET" &&
+          (pathname === "/agent/targets" ||
+            pathname === "/agent/settings" ||
+            pathname === "/agent/settings/available" ||
+            pathname === "/agent/automation-targets")) ||
+        (method === "POST" && isFeishuReadOnlyRoute(pathname));
       if (shouldUseLease && !leaseReady && !isReadOnlyStartupRoute) {
         sendJson(res, 503, {
           ok: false,
@@ -870,6 +1005,36 @@ export function createGatewayApp(options: {
           detail: "Gateway is acquiring deployment lease; retry shortly.",
         });
         return;
+      }
+
+      if (method === "POST" && isFeishuReadOnlyRoute(pathname)) {
+        const parsedBody = await readBoundedJsonObject(req, {
+          maxBytes: FEISHU_READ_BODY_MAX_BYTES,
+          timeoutMs:
+            options.feishuReadBodyTimeoutMs ?? FEISHU_READ_BODY_TIMEOUT_MS,
+        });
+        if (!parsedBody.ok) {
+          if (parsedBody.status === 408) {
+            sendJsonAndClose(req, res, 408, {
+              ok: false,
+              error: parsedBody.error,
+            });
+          } else {
+            sendJson(res, parsedBody.status, {
+              ok: false,
+              error: parsedBody.error,
+            });
+          }
+          return;
+        }
+        const result = await feishuOpenApi.handleReadRoute(
+          pathname,
+          parsedBody.body,
+        );
+        if (result) {
+          sendJson(res, result.status, result.data);
+          return;
+        }
       }
 
       if (method === "POST" && pathname === "/internal/data-task-notifications") {
@@ -1234,6 +1399,7 @@ export function createGatewayApp(options: {
     adapters,
     deliveryService,
     dataTaskNotifications,
+    feishuOpenApi,
     agentRoutes,
     orchestrator,
     leaseManager,
