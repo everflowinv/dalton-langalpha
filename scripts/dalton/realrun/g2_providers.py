@@ -90,6 +90,7 @@ def _verify_startup_fail_fast() -> dict[str, Any]:
         env["PYTHONPATH"] = str(REPO_ROOT)
         env["DALTON_BUDGET_GATE"] = "1"
         env["LANGALPHA_CONFIG_FILE"] = str(bad_cfg_path)
+        env["PTC_CONFIG_FILE"] = ""  # the old name, set at all, is refused before the role policy runs
         env["PYTHONUNBUFFERED"] = "1"
 
         proc = subprocess.Popen(

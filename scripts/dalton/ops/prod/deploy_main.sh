@@ -7758,8 +7758,8 @@ _resolve_deploy_python() {
   printf '%s' "$py"
 }
 
-# Reject untracked, ignored (except __pycache__/ and *.pyc), modified, or staged files in either
-# migration directory before backup/ff and again right before backend restart.
+# Reject untracked, ignored (except __pycache__/ and *.pyc), modified, or staged files in any
+# migration directory (upstream, Dalton, finance pack) before backup/ff and again right before backend restart.
 check_clean_migration_dirs() {
   local raw="" dirty="" line="" status="" path="" unquoted="" nl=$'\n'
   if ! raw=$(git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions src/packs/finance/migrations/versions); then
