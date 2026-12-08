@@ -1373,14 +1373,14 @@ async def test_r2_end_to_end_real_research_host_image_read_returns_mcp_image_blo
     rt.wiki_store.ensure_images_schema()
     with sqlite3.connect(rt.wiki_store.images_db) as conn:
         conn.execute(
-            "INSERT INTO assets (sha, path, preview_path, width, height, mime, size_bytes, created_at) "
+            "INSERT INTO assets (sha, path, preview_path, mime, width, height, bytes, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (sha, orig_rel, prev_rel, 800, 600, "image/jpeg", len(img_bytes), "2026-11-28T00:00:00+00:00"),
+            (sha, orig_rel, prev_rel, "image/jpeg", 800, 600, len(img_bytes), "2026-11-28T00:00:00+00:00"),
         )
         conn.execute(
-            "INSERT INTO refs (id, asset_sha, source, doc_key, title, date, metadata, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (1, sha, "company-wiki", "wiki:1", "NVDA Chart", "2026-11-28", "{}", "2026-11-28T00:00:00+00:00"),
+            "INSERT INTO refs (id, source, doc_key, locator, asset_sha, title, date, metadata, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "company-wiki", "wiki:1", "original", sha, "NVDA Chart", "2026-11-28", "{}", "2026-11-28T00:00:00+00:00"),
         )
         conn.commit()
 

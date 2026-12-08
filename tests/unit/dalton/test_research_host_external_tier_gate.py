@@ -608,14 +608,14 @@ async def test_federated_skips_internal_only_sources_for_external_and_keeps_all_
             rt.wiki_store.ensure_images_schema()
             with sqlite3.connect(rt.wiki_store.images_db) as conn:
                 conn.execute(
-                    "INSERT INTO assets (sha, path, preview_path, width, height, mime, size_bytes, created_at) "
+                    "INSERT INTO assets (sha, path, preview_path, mime, width, height, bytes, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (sha, rel_img, rel_img, 100, 100, "image/jpeg", len(img_bytes), "2026-12-01T00:00:00Z"),
+                    (sha, rel_img, rel_img, "image/jpeg", 100, 100, len(img_bytes), "2026-12-01T00:00:00Z"),
                 )
                 conn.execute(
-                    "INSERT INTO refs (id, asset_sha, source, doc_key, title, date, metadata, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (1, sha, "company-wiki", "wiki:1", "Wiki Chart", "2026-12-01", "{}", "2026-12-01T00:00:00Z"),
+                    "INSERT INTO refs (id, source, doc_key, locator, asset_sha, title, date, metadata, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (1, "company-wiki", "wiki:1", "original", sha, "Wiki Chart", "2026-12-01", "{}", "2026-12-01T00:00:00Z"),
                 )
                 conn.commit()
             code, rpc, payload = await _mcp_call(

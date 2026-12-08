@@ -277,6 +277,7 @@ class ResearchHostRuntime:
             config.data_root,
             audit_file=config.wiki_audit_file,
             code_root=config.code_root,
+            post_ingest_hooks=self.registry.wiki_post_ingest_hooks,
         )
         self.draining: bool = False
         self.in_flight: int = 0
