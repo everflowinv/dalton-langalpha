@@ -1,0 +1,851 @@
+{
+ "_declared_sources": [
+  {
+   "document_id": "sec:UBER:0001543151-26-000015",
+   "identifier": "sec:UBER:0001543151-26-000015",
+   "route": "dalton_sec",
+   "source_type": "sec_filing",
+   "identity": "filing",
+   "detail": "filing",
+   "tier": 1,
+   "publisher": "SEC EDGAR",
+   "provider": "dalton_sec:SEC EDGAR",
+   "title": "UBER 10-K (period 2025-12-31)",
+   "as_of": "2026-02-13",
+   "as_of_basis": "filed",
+   "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315126000015/0001543151-26-000015-index.htm",
+   "private": false,
+   "independent": true
+  },
+  {
+   "document_id": "sec:UBER:0001543151-25-000033",
+   "identifier": "sec:UBER:0001543151-25-000033",
+   "route": "dalton_sec",
+   "source_type": "sec_filing",
+   "identity": "filing",
+   "detail": "filing",
+   "tier": 1,
+   "publisher": "SEC EDGAR",
+   "provider": "dalton_sec:SEC EDGAR",
+   "title": "UBER 10-Q (period 2025-09-30)",
+   "as_of": "2025-11-04",
+   "as_of_basis": "filed",
+   "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315125000033/0001543151-25-000033-index.htm",
+   "private": false,
+   "independent": true
+  }
+ ],
+ "_sources": [
+  {
+   "document_id": "sec:UBER:0001543151-26-000015",
+   "identifier": "sec:UBER:0001543151-26-000015",
+   "route": "dalton_sec",
+   "source_type": "sec_filing",
+   "identity": "filing",
+   "detail": "filing",
+   "tier": 1,
+   "publisher": "SEC EDGAR",
+   "provider": "dalton_sec:SEC EDGAR",
+   "title": "UBER 10-K (period 2025-12-31)",
+   "as_of": "2026-02-13",
+   "as_of_basis": "filed",
+   "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315126000015/0001543151-26-000015-index.htm",
+   "private": false,
+   "independent": true
+  },
+  {
+   "document_id": "sec:UBER:0001543151-25-000033",
+   "identifier": "sec:UBER:0001543151-25-000033",
+   "route": "dalton_sec",
+   "source_type": "sec_filing",
+   "identity": "filing",
+   "detail": "filing",
+   "tier": 1,
+   "publisher": "SEC EDGAR",
+   "provider": "dalton_sec:SEC EDGAR",
+   "title": "UBER 10-Q (period 2025-09-30)",
+   "as_of": "2025-11-04",
+   "as_of_basis": "filed",
+   "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315125000033/0001543151-25-000033-index.htm",
+   "private": false,
+   "independent": true
+  }
+ ],
+ "symbol": "UBER",
+ "count": 1,
+ "data": [
+  {
+   "_declared_sources": [
+    {
+     "document_id": "sec:UBER:0001543151-26-000015",
+     "identifier": "sec:UBER:0001543151-26-000015",
+     "route": "dalton_sec",
+     "source_type": "sec_filing",
+     "identity": "filing",
+     "detail": "filing",
+     "tier": 1,
+     "publisher": "SEC EDGAR",
+     "provider": "dalton_sec:SEC EDGAR",
+     "title": "UBER 10-K (period 2025-12-31)",
+     "as_of": "2026-02-13",
+     "as_of_basis": "filed",
+     "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315126000015/0001543151-26-000015-index.htm",
+     "private": false,
+     "independent": true
+    },
+    {
+     "document_id": "sec:UBER:0001543151-25-000033",
+     "identifier": "sec:UBER:0001543151-25-000033",
+     "route": "dalton_sec",
+     "source_type": "sec_filing",
+     "identity": "filing",
+     "detail": "filing",
+     "tier": 1,
+     "publisher": "SEC EDGAR",
+     "provider": "dalton_sec:SEC EDGAR",
+     "title": "UBER 10-Q (period 2025-09-30)",
+     "as_of": "2025-11-04",
+     "as_of_basis": "filed",
+     "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315125000033/0001543151-25-000033-index.htm",
+     "private": false,
+     "independent": true
+    }
+   ],
+   "_sources": [
+    {
+     "document_id": "sec:UBER:0001543151-26-000015",
+     "identifier": "sec:UBER:0001543151-26-000015",
+     "route": "dalton_sec",
+     "source_type": "sec_filing",
+     "identity": "filing",
+     "detail": "filing",
+     "tier": 1,
+     "publisher": "SEC EDGAR",
+     "provider": "dalton_sec:SEC EDGAR",
+     "title": "UBER 10-K (period 2025-12-31)",
+     "as_of": "2026-02-13",
+     "as_of_basis": "filed",
+     "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315126000015/0001543151-26-000015-index.htm",
+     "private": false,
+     "independent": true
+    },
+    {
+     "document_id": "sec:UBER:0001543151-25-000033",
+     "identifier": "sec:UBER:0001543151-25-000033",
+     "route": "dalton_sec",
+     "source_type": "sec_filing",
+     "identity": "filing",
+     "detail": "filing",
+     "tier": 1,
+     "publisher": "SEC EDGAR",
+     "provider": "dalton_sec:SEC EDGAR",
+     "title": "UBER 10-Q (period 2025-09-30)",
+     "as_of": "2025-11-04",
+     "as_of_basis": "filed",
+     "url": "https://www.sec.gov/Archives/edgar/data/1543151/000154315125000033/0001543151-25-000033-index.htm",
+     "private": false,
+     "independent": true
+    }
+   ],
+   "ticker": "UBER",
+   "cik": "0001543151",
+   "entity_name": "UBER TECHNOLOGIES, INC.",
+   "fiscal_year_end_month": 12,
+   "period_requested": "2025Q4",
+   "restatement_mode": "as_reported",
+   "as_of": null,
+   "concepts": {
+    "Revenues": {
+     "status": "ok",
+     "requested_concept": "Revenues",
+     "resolved_concept": "us-gaap:Revenues",
+     "label": "Revenues",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 14366000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 52017000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 37651000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 14366000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 52017000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 37651000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:Revenues"
+      }
+     ]
+    },
+    "RevenueFromContractWithCustomerExcludingAssessedTax": {
+     "status": "ok",
+     "requested_concept": "RevenueFromContractWithCustomerExcludingAssessedTax",
+     "resolved_concept": "us-gaap:Revenues",
+     "label": "Revenues",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 14366000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 52017000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 37651000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 14366000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 52017000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 37651000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:Revenues"
+      }
+     ]
+    },
+    "CostOfRevenue": {
+     "status": "not_found",
+     "requested_concept": "CostOfRevenue",
+     "error": "Concept 'CostOfRevenue' not found in SEC XBRL facts for UBER.",
+     "suggestions": [
+      "Revenues",
+      "CostsAndExpenses"
+     ]
+    },
+    "OperatingIncomeLoss": {
+     "status": "ok",
+     "requested_concept": "OperatingIncomeLoss",
+     "resolved_concept": "us-gaap:OperatingIncomeLoss",
+     "label": "Operating Income (Loss)",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 1774000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 5565000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 3791000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 1774000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 5565000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 3791000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:OperatingIncomeLoss"
+      }
+     ]
+    },
+    "NetIncomeLoss": {
+     "status": "ok",
+     "requested_concept": "NetIncomeLoss",
+     "resolved_concept": "us-gaap:NetIncomeLoss",
+     "label": "Net Income (Loss) Attributable to Parent",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 296000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 10053000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 9757000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 296000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 10053000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 9757000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:NetIncomeLoss"
+      }
+     ]
+    },
+    "EarningsPerShareDiluted": {
+     "status": "empty_period",
+     "requested_concept": "EarningsPerShareDiluted",
+     "resolved_concept": "us-gaap:EarningsPerShareDiluted",
+     "label": "Earnings Per Share, Diluted",
+     "period_requested": "2025Q4",
+     "facts": []
+    },
+    "EarningsPerShareBasic": {
+     "status": "empty_period",
+     "requested_concept": "EarningsPerShareBasic",
+     "resolved_concept": "us-gaap:EarningsPerShareBasic",
+     "label": "Earnings Per Share, Basic",
+     "period_requested": "2025Q4",
+     "facts": []
+    },
+    "WeightedAverageNumberOfDilutedSharesOutstanding": {
+     "status": "ok",
+     "requested_concept": "WeightedAverageNumberOfDilutedSharesOutstanding",
+     "resolved_concept": "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+     "label": "Weighted Average Number of Shares Outstanding, Diluted",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": -4604000,
+     "unit": "shares",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 2119689000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 2124293000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": -4604000,
+       "unit": "shares",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 2119689000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 2124293000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding"
+      }
+     ]
+    },
+    "NetCashProvidedByUsedInOperatingActivities": {
+     "status": "ok",
+     "requested_concept": "NetCashProvidedByUsedInOperatingActivities",
+     "resolved_concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+     "label": "Net Cash Provided by (Used in) Operating Activities",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 2883000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 10099000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 7216000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 2883000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 10099000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 7216000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities"
+      }
+     ]
+    },
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "status": "ok",
+     "requested_concept": "CashAndCashEquivalentsAtCarryingValue",
+     "resolved_concept": "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 7105000000,
+     "unit": "USD",
+     "start": null,
+     "end": "2025-12-31",
+     "duration_days": null,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": false,
+     "derivation_method": null,
+     "components": null,
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 7105000000,
+       "unit": "USD",
+       "start": null,
+       "end": "2025-12-31",
+       "duration_days": null,
+       "kind": "instant",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "raw_fy": 2025,
+       "raw_fp": "FY",
+       "frame": null,
+       "derived": false,
+       "restatement_mode": "as_reported",
+       "restated_in_later_filing": false,
+       "concept": "us-gaap:CashAndCashEquivalentsAtCarryingValue"
+      }
+     ],
+     "restated_in_later_filing": false
+    },
+    "ResearchAndDevelopmentExpense": {
+     "status": "ok",
+     "requested_concept": "ResearchAndDevelopmentExpense",
+     "resolved_concept": "us-gaap:ResearchAndDevelopmentExpense",
+     "label": "Research and Development Expense",
+     "period_requested": "2025Q4",
+     "calendar_period": "2025Q4",
+     "fiscal_period": "FY2025Q4",
+     "val": 885000000,
+     "unit": "USD",
+     "start": "2025-09-30",
+     "end": "2025-12-31",
+     "duration_days": 92,
+     "form": "10-K",
+     "filed": "2026-02-13",
+     "accession_no": "0001543151-26-000015",
+     "derived": true,
+     "derivation_method": "FY_minus_9M",
+     "components": [
+      {
+       "period": "FY2025",
+       "val": 3402000000,
+       "start": "2025-01-01",
+       "end": "2025-12-31",
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015"
+      },
+      {
+       "period": "FY20259M",
+       "val": 2517000000,
+       "start": "2025-01-01",
+       "end": "2025-09-30",
+       "form": "10-Q",
+       "filed": "2025-11-04",
+       "accession_no": "0001543151-25-000033"
+      }
+     ],
+     "restatement_mode": "as_reported",
+     "restated": false,
+     "facts": [
+      {
+       "val": 885000000,
+       "unit": "USD",
+       "start": "2025-09-30",
+       "end": "2025-12-31",
+       "duration_days": 92,
+       "kind": "1q",
+       "eff_year": 2025,
+       "eff_month": 12,
+       "calendar_period": "2025Q4",
+       "fiscal_period": "FY2025Q4",
+       "cal_year": 2025,
+       "cal_q": 4,
+       "fy_year": 2025,
+       "fy_q": 4,
+       "form": "10-K",
+       "filed": "2026-02-13",
+       "accession_no": "0001543151-26-000015",
+       "restatement_mode": "as_reported",
+       "derived": true,
+       "derivation_method": "FY_minus_9M",
+       "components": [
+        {
+         "period": "FY2025",
+         "val": 3402000000,
+         "start": "2025-01-01",
+         "end": "2025-12-31",
+         "form": "10-K",
+         "filed": "2026-02-13",
+         "accession_no": "0001543151-26-000015"
+        },
+        {
+         "period": "FY20259M",
+         "val": 2517000000,
+         "start": "2025-01-01",
+         "end": "2025-09-30",
+         "form": "10-Q",
+         "filed": "2025-11-04",
+         "accession_no": "0001543151-25-000033"
+        }
+       ],
+       "concept": "us-gaap:ResearchAndDevelopmentExpense"
+      }
+     ]
+    },
+    "SellingGeneralAndAdministrativeExpense": {
+     "status": "not_found",
+     "requested_concept": "SellingGeneralAndAdministrativeExpense",
+     "error": "Concept 'SellingGeneralAndAdministrativeExpense' not found in SEC XBRL facts for UBER.",
+     "suggestions": [
+      "GeneralAndAdministrativeExpense",
+      "SellingAndMarketingExpense",
+      "InterestExpense"
+     ]
+    }
+   }
+  }
+ ],
+ "source": "dalton_sec",
+ "period": "2025Q4"
+}
