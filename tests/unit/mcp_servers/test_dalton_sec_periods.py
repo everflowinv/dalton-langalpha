@@ -273,3 +273,211 @@ class TestTrailingAndConceptErrors:
         assert expanded[0].detail == "filing"
         assert expanded[0].provider == "dalton_sec:SEC EDGAR"
         assert "0001628280-25-036791" in expanded[0].identifier
+
+
+def _make_synthetic_facts() -> dict[str, Any]:
+    """Build synthetic companyfacts for fictional ticker ACME covering additive & non-additive concepts."""
+
+    def _row(
+        start: str,
+        end: str,
+        val: int | float,
+        form: str,
+        filed: str,
+        accn: str,
+        fp: str,
+    ) -> dict[str, Any]:
+        return {
+            "start": start,
+            "end": end,
+            "val": val,
+            "accn": accn,
+            "fy": 2025,
+            "fp": fp,
+            "form": form,
+            "filed": filed,
+        }
+
+    return {
+        "cik": 999001,
+        "entityName": "Acme Synthetic Corp",
+        "facts": {
+            "us-gaap": {
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "label": "Weighted Average Number of Diluted Shares Outstanding",
+                    "units": {
+                        "shares": [
+                            _row("2025-01-01", "2025-03-31", 2_120_000_000, "10-Q", "2025-05-01", "0000999001-25-000010", "Q1"),
+                            _row("2025-01-01", "2025-06-30", 2_110_000_000, "10-Q", "2025-08-01", "0000999001-25-000020", "Q2"),
+                            _row("2025-07-01", "2025-09-30", 2_090_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-09-30", 2_100_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 2_095_396_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "CommonStockSharesOutstanding": {
+                    "label": "Common Stock Shares Outstanding",
+                    "units": {
+                        "shares": [
+                            _row("2025-01-01", "2025-09-30", 1_500_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 1_490_000_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "EarningsPerShareDiluted": {
+                    "label": "Earnings Per Share, Diluted",
+                    "units": {
+                        "USD/shares": [
+                            _row("2025-07-01", "2025-09-30", 1.25, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-09-30", 3.50, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 4.90, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "CustomPerShareMetric": {
+                    "label": "Custom Per Share Metric",
+                    "units": {
+                        "USD": [
+                            _row("2025-01-01", "2025-09-30", 10.0, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 12.0, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "CustomWeightedAverageNumberUnits": {
+                    "label": "Custom Weighted Average Number Units",
+                    "units": {
+                        "pure": [
+                            _row("2025-01-01", "2025-09-30", 500_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 495_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "Revenues": {
+                    "label": "Revenues",
+                    "units": {
+                        "USD": [
+                            _row("2025-01-01", "2025-09-30", 30_000_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 42_500_000_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "ResearchAndDevelopmentExpense": {
+                    "label": "Research and Development Expense",
+                    "units": {
+                        "USD": [
+                            _row("2025-01-01", "2025-09-30", 4_200_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 5_800_000_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "label": "Operating Cash Flow",
+                    "units": {
+                        "USD": [
+                            _row("2025-01-01", "2025-09-30", 6_100_000_000, "10-Q", "2025-11-01", "0000999001-25-000030", "Q3"),
+                            _row("2025-01-01", "2025-12-31", 8_900_000_000, "10-K", "2026-02-15", "0000999001-26-000004", "FY"),
+                        ]
+                    },
+                },
+            }
+        },
+    }
+
+
+class TestNonAdditiveQuarterDerivationGuard:
+    """Share counts and per-share metrics must never be derived via YTD subtraction."""
+
+    @pytest.mark.parametrize("period", ["2025Q4", "FY2025Q4"])
+    def test_non_additive_concepts_are_not_derived_for_missing_q4(self, period: str) -> None:
+        facts_json = _make_synthetic_facts()
+        non_additive = [
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "CommonStockSharesOutstanding",
+            "EarningsPerShareDiluted",
+            "CustomPerShareMetric",
+            "CustomWeightedAverageNumberUnits",
+        ]
+        res = ds.normalize_company_facts(
+            facts_json,
+            ticker="ACME",
+            concepts=non_additive,
+            period=period,
+            fiscal_year_end_month=12,
+        )
+        for name in non_additive:
+            entry = res["concepts"][name]
+            assert entry["status"] == "empty_period", f"{name} should not be derived"
+            assert entry["facts"] == []
+            assert "val" not in entry
+
+    def test_non_additive_q2_h1_minus_q1_is_also_blocked(self) -> None:
+        facts_json = _make_synthetic_facts()
+        res = ds.normalize_company_facts(
+            facts_json,
+            ticker="ACME",
+            concepts=["WeightedAverageNumberOfDilutedSharesOutstanding"],
+            period="2025Q2",
+            fiscal_year_end_month=12,
+        )
+        entry = res["concepts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        assert entry["status"] == "empty_period"
+        assert entry["facts"] == []
+
+    def test_direct_1q_and_trailing_do_not_synthesize_non_additive_quarters(self) -> None:
+        facts_json = _make_synthetic_facts()
+        q3 = ds.normalize_company_facts(
+            facts_json,
+            ticker="ACME",
+            concepts=["WeightedAverageNumberOfDilutedSharesOutstanding", "EarningsPerShareDiluted"],
+            period="2025Q3",
+            fiscal_year_end_month=12,
+        )
+        assert q3["concepts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]["status"] == "ok"
+        assert q3["concepts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]["val"] == 2_090_000_000
+        assert q3["concepts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]["derived"] is False
+        assert q3["concepts"]["EarningsPerShareDiluted"]["status"] == "ok"
+        assert q3["concepts"]["EarningsPerShareDiluted"]["val"] == 1.25
+        assert q3["concepts"]["EarningsPerShareDiluted"]["derived"] is False
+
+        trailing = ds.normalize_company_facts(
+            facts_json,
+            ticker="ACME",
+            concepts=["WeightedAverageNumberOfDilutedSharesOutstanding"],
+            period="trailing:4q",
+            fiscal_year_end_month=12,
+        )
+        shares_series = trailing["concepts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        assert shares_series["status"] == "ok"
+        assert [f["calendar_period"] for f in shares_series["facts"]] == ["2025Q1", "2025Q3"]
+        assert all(f["derived"] is False for f in shares_series["facts"])
+
+    def test_additive_monetary_flows_still_derive_q4(self) -> None:
+        facts_json = _make_synthetic_facts()
+        res = ds.normalize_company_facts(
+            facts_json,
+            ticker="ACME",
+            concepts=[
+                "Revenues",
+                "ResearchAndDevelopmentExpense",
+                "NetCashProvidedByUsedInOperatingActivities",
+            ],
+            period="2025Q4",
+            fiscal_year_end_month=12,
+        )
+        expected = {
+            "Revenues": 12_500_000_000,
+            "ResearchAndDevelopmentExpense": 1_600_000_000,
+            "NetCashProvidedByUsedInOperatingActivities": 2_800_000_000,
+        }
+        for concept, val in expected.items():
+            entry = res["concepts"][concept]
+            assert entry["status"] == "ok"
+            assert entry["derived"] is True
+            assert entry["derivation_method"] == "FY_minus_9M"
+            assert entry["val"] == val
+
+
+def test_per_basic_and_per_diluted_share_names_are_non_additive() -> None:
+    assert ds._is_non_additive_fact("USD", "IncomeLossFromContinuingOperationsPerBasicShare")
+    assert ds._is_non_additive_fact("pure", "IncomeLossFromContinuingOperationsPerDilutedShare")
+    assert not ds._is_non_additive_fact("USD", "AllocatedShareBasedCompensationExpense")
