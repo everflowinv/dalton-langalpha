@@ -33,6 +33,7 @@ from src.dalton.services.user_integrations_oauth import (
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_mail_ingest_backend,
+    get_dalton_research_admin_token,
     get_feishu_public_mailbox_id,
     get_market_digest_owner_user_id,
 )
@@ -147,17 +148,21 @@ def _b64url_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode((cleaned + pad).encode("ascii"))
 
 
+def _resolve_mail_exchange_admin_token() -> str:
+    return (get_dalton_research_admin_token() or get_dalton_bridge_admin_token()).strip()
+
+
 def sign_mail_exchange_handle(
     payload: Mapping[str, Any],
     *,
     admin_token: str | None = None,
 ) -> str:
     """Sign a short-lived ``mail_exchange_handle`` with HKDF-derived HMAC-SHA256 (§4.1(2) item 2)."""
-    secret = (admin_token if admin_token is not None else get_dalton_bridge_admin_token()).strip()
+    secret = (admin_token if admin_token is not None else _resolve_mail_exchange_admin_token()).strip()
     if not secret:
         raise MailExchangeError(
             "bridge_not_configured",
-            "DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
+            "DALTON_RESEARCH_ADMIN_TOKEN / DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
             status_code=503,
         )
     subkey = _derive_hkdf_sha256_subkey(secret)
@@ -177,11 +182,22 @@ def verify_mail_exchange_handle(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Verify signature, expiry, and required claims of ``mail_exchange_handle``."""
-    secret = (admin_token if admin_token is not None else get_dalton_bridge_admin_token()).strip()
-    if not secret:
+    secrets_to_try: list[str] = []
+    if admin_token is not None:
+        explicit_secret = admin_token.strip()
+        if explicit_secret:
+            secrets_to_try.append(explicit_secret)
+    else:
+        research_secret = get_dalton_research_admin_token().strip()
+        bridge_secret = get_dalton_bridge_admin_token().strip()
+        if research_secret:
+            secrets_to_try.append(research_secret)
+        if bridge_secret and bridge_secret not in secrets_to_try:
+            secrets_to_try.append(bridge_secret)
+    if not secrets_to_try:
         raise MailExchangeError(
             "bridge_not_configured",
-            "DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
+            "DALTON_RESEARCH_ADMIN_TOKEN / DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
             status_code=503,
         )
     raw = str(token or "").strip()
@@ -193,8 +209,6 @@ def verify_mail_exchange_handle(
             status_code=401,
         )
     body_b64, sig_b64 = parts
-    subkey = _derive_hkdf_sha256_subkey(secret)
-    expected_sig = hmac.new(subkey, body_b64.encode("ascii"), hashlib.sha256).digest()
     try:
         actual_sig = _b64url_decode(sig_b64)
     except Exception:
@@ -203,7 +217,14 @@ def verify_mail_exchange_handle(
             "Invalid mail_exchange_handle signature encoding.",
             status_code=401,
         ) from None
-    if not hmac.compare_digest(expected_sig, actual_sig):
+    sig_matched = False
+    for secret in secrets_to_try:
+        subkey = _derive_hkdf_sha256_subkey(secret)
+        expected_sig = hmac.new(subkey, body_b64.encode("ascii"), hashlib.sha256).digest()
+        if hmac.compare_digest(expected_sig, actual_sig):
+            sig_matched = True
+            break
+    if not sig_matched:
         raise MailExchangeError(
             "invalid_mail_exchange_handle",
             "Invalid mail_exchange_handle signature.",

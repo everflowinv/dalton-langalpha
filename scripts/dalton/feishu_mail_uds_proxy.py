@@ -149,6 +149,7 @@ class FeishuMailReadOnlyUdsProxy:
         execution_id: str = "",
         backend_base_url: str = "",
         admin_token: str = "",
+        admin_token_header: str = "",
         feishu_base_url: str = FEISHU_MAIL_V1_BASE,
         http_json_fn: Callable[..., tuple[int, dict[str, Any]]] | None = None,
         http_bytes_fn: Callable[..., tuple[int, bytes]] | None = None,
@@ -166,6 +167,7 @@ class FeishuMailReadOnlyUdsProxy:
 
         self._backend_base_url = str(backend_base_url or "").strip().rstrip("/")
         self._admin_token = str(admin_token or "").strip()
+        self._admin_token_header = str(admin_token_header or "").strip()
         self._feishu_base_url = str(feishu_base_url or FEISHU_MAIL_V1_BASE).rstrip("/")
         self._http_json = http_json_fn or _default_http_json
         self._http_bytes = http_bytes_fn or _default_http_bytes
@@ -376,15 +378,22 @@ class FeishuMailReadOnlyUdsProxy:
                 return 403, {"ok": False, "code": "integration_epoch_revoked"}
             handle = self._handle
             admin_tok = self._admin_token
+            admin_hdr = self._admin_token_header
             base_url = self._backend_base_url
             seen_epoch = self._user_auth_epoch
             seen_gen = self._user_token_gen
         if not base_url or not admin_tok or not handle:
             return 503, {"ok": False, "code": "mail_token_exchange_unconfigured"}
         url = f"{base_url}{_MAIL_TOKEN_EXCHANGE_PATH}"
+        if not admin_hdr:
+            research_tok = os.environ.get("DALTON_RESEARCH_ADMIN_TOKEN", "").strip()
+            if research_tok and hmac.compare_digest(admin_tok, research_tok):
+                admin_hdr = "X-Dalton-Research-Admin-Token"
+            else:
+                admin_hdr = "X-Dalton-Bridge-Token"
         headers = {
             "Content-Type": "application/json",
-            "X-Dalton-Bridge-Token": admin_tok,
+            admin_hdr: admin_tok,
             "Authorization": f"Bearer {admin_tok}",
         }
         body: dict[str, Any] = {

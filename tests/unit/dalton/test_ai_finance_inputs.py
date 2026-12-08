@@ -36,9 +36,8 @@ from src.dalton.access_tiers import is_internal_or_admin  # noqa: E402
 from src.dalton.database import ai_finance as ai_finance_db  # noqa: E402
 from src.dalton.database.automation_reports import lock_report_execution  # noqa: E402
 from src.dalton.settings import (  # noqa: E402
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
     get_ai_finance_owner_user_id,
+    resolve_fund_automation_internal_target,
 )
 from src.dalton.tools import ai_finance_inputs_tools as tools  # noqa: E402
 
@@ -219,13 +218,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, handler: Any) -> SimpleNamespace:
     )
     monkeypatch.setattr(
         tools,
-        "get_dalton_bridge_admin_token",
-        create_autospec(get_dalton_bridge_admin_token, return_value=ADMIN_TOKEN),
-    )
-    monkeypatch.setattr(
-        tools,
-        "get_dalton_bridge_base_url",
-        create_autospec(get_dalton_bridge_base_url, return_value="http://bridge.invalid"),
+        "resolve_fund_automation_internal_target",
+        create_autospec(
+            resolve_fund_automation_internal_target,
+            return_value=("http://bridge.invalid", ADMIN_TOKEN, "X-Dalton-Bridge-Token"),
+        ),
     )
     monkeypatch.setattr(tools.httpx, "AsyncClient", factory)
     prepare_tool, read_tool = tools.create_ai_finance_inputs_tools()

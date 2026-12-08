@@ -33,9 +33,8 @@ from src.dalton.data_jobs.notification_payloads import (
 from src.dalton.database.automation_reports import automation_report_content_sha256
 from src.dalton.database.market_digest import authorize_market_digest_execution
 from src.dalton.settings import (
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
     get_market_digest_owner_user_id,
+    resolve_fund_automation_internal_target,
 )
 from src.dalton.tools.automation_report_tools import (
     _server_identity,
@@ -466,16 +465,17 @@ async def _post(
         return _Http("error", "request_too_large")
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+    if not has_capability(CapabilityId.FUND_AUTOMATIONS):
         return _Http("error", "capability_disabled")
-    base = get_dalton_bridge_base_url().strip().rstrip("/")
-    token = get_dalton_bridge_admin_token().strip()
+    base, token, token_header = resolve_fund_automation_internal_target()
+    base = base.strip().rstrip("/")
+    token = token.strip()
     if not token or not base.startswith(("http://", "https://")):
         return _Http("error", "bridge_not_configured")
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
-        "X-Dalton-Bridge-Token": token,
+        token_header: token,
     }
     url = f"{base}/internal/market-digest/output/{route}"
     try:

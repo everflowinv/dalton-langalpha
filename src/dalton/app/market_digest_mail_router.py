@@ -26,7 +26,10 @@ from src.dalton.integrations.market_digest_mail import (
     MailExchangeError,
     exchange_market_digest_mail_token,
 )
-from src.dalton.settings import get_dalton_bridge_admin_token
+from src.dalton.settings import (
+    get_dalton_bridge_admin_token,
+    get_dalton_research_admin_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,27 +64,48 @@ def get_router_feishu_oauth_client() -> Any:
     return None
 
 
+def _token_matches(presented: str, expected: str) -> bool:
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
 def _verify_bridge_token(request: Request) -> None:
-    expected = get_dalton_bridge_admin_token()
-    if not expected:
+    research_expected = get_dalton_research_admin_token()
+    bridge_expected = get_dalton_bridge_admin_token()
+    if not research_expected and not bridge_expected:
         raise HTTPException(
             status_code=503,
             detail={
                 "code": "bridge_not_configured",
-                "message": "DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
+                "message": "DALTON_RESEARCH_ADMIN_TOKEN and DALTON_BRIDGE_ADMIN_TOKEN are not configured.",
             },
         )
-    provided = (request.headers.get("X-Dalton-Bridge-Token") or "").strip()
-    if not provided:
-        auth = (request.headers.get("Authorization") or "").strip()
-        if auth.lower().startswith("bearer "):
-            provided = auth[7:].strip()
-    if not provided or not hmac.compare_digest(provided, expected):
+    research_hdr = (request.headers.get("X-Dalton-Research-Admin-Token") or "").strip()
+    bridge_hdr = (request.headers.get("X-Dalton-Bridge-Token") or "").strip()
+    bearer = ""
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        bearer = auth[7:].strip()
+
+    research_ok = False
+    if research_expected:
+        candidate = research_hdr or ("" if bridge_hdr else bearer)
+        if _token_matches(candidate, research_expected):
+            research_ok = True
+
+    bridge_ok = False
+    if bridge_expected:
+        candidate = bridge_hdr or ("" if research_hdr else bearer)
+        if _token_matches(candidate, bridge_expected):
+            bridge_ok = True
+
+    if not (research_ok or bridge_ok):
         raise HTTPException(
             status_code=401,
             detail={
                 "code": "invalid_bridge_token",
-                "message": "Missing or invalid X-Dalton-Bridge-Token.",
+                "message": "Missing or invalid research/bridge admin token.",
             },
         )
 

@@ -2068,9 +2068,16 @@ def get_dalton_discord_bridge_mcp_url(
 def get_dalton_research_host_base_url(host: str | None = None) -> str:
     """Return ``dalton-research-host`` base URL, or ``""`` when disabled or unconfigured in Everflow."""
     from urllib.parse import urlparse, urlunparse
-    from src.dalton.capabilities import has_any_research_connector_capability
+    from src.dalton.capabilities import (
+        CapabilityId,
+        has_any_research_connector_capability,
+        has_capability,
+    )
 
-    if not has_any_research_connector_capability():
+    if not (
+        has_any_research_connector_capability()
+        or has_capability(CapabilityId.FUND_AUTOMATIONS)
+    ):
         return ""
     profile = resolve_profile()
     in_docker = os.path.exists("/.dockerenv")
@@ -2115,6 +2122,38 @@ def get_dalton_research_host_base_url(host: str | None = None) -> str:
         if parsed_def.scheme and parsed_def.hostname:
             return f"{parsed_def.scheme}://{parsed_def.hostname}:{port}"
     return default_url.rstrip("/")
+
+
+def resolve_fund_automation_internal_target(host: str | None = None) -> tuple[str, str, str]:
+    """Return ``(base_url, admin_token, token_header)`` for fund-automation internal routes.
+
+    - Non-Everflow profiles (e.g. ``DeploymentProfile.CORE``) always target
+      ``dalton-research-host`` with ``DALTON_RESEARCH_ADMIN_TOKEN`` and
+      ``X-Dalton-Research-Admin-Token``.
+    - Under ``DeploymentProfile.EVERFLOW``, targets ``dalton-research-host`` when
+      ``DALTON_RESEARCH_HOST_URL`` is explicitly configured or
+      ``CapabilityId.RESEARCHDATA_BRIDGE`` is disabled.
+    - Otherwise (Everflow legacy compatibility while ``RESEARCHDATA_BRIDGE`` is enabled
+      and no explicit research host URL is configured): falls back to the legacy bridge
+      with ``DALTON_BRIDGE_ADMIN_TOKEN`` and ``X-Dalton-Bridge-Token``.
+    """
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    if (
+        has_explicit_research_host_url()
+        or resolve_profile() is not DeploymentProfile.EVERFLOW
+        or not has_capability(CapabilityId.RESEARCHDATA_BRIDGE)
+    ):
+        return (
+            get_dalton_research_host_base_url(host=host).strip().rstrip("/"),
+            get_dalton_research_admin_token().strip(),
+            "X-Dalton-Research-Admin-Token",
+        )
+    return (
+        get_dalton_bridge_base_url(host=host).strip().rstrip("/"),
+        get_dalton_bridge_admin_token().strip(),
+        "X-Dalton-Bridge-Token",
+    )
 
 
 def get_dalton_transcription_service_url(host: str | None = None) -> str:
