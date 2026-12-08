@@ -338,26 +338,10 @@ export function MonitorsList(): React.ReactElement {
                                   {t(`monitors:visibility.${item.visibility}`)}
                                 </TagBadge>
                               )}
-                              {canDelete && (
-                                <button
-                                  type="button"
-                                  data-testid={`monitor-card-delete-${item.slug}`}
-                                  onClick={() => setDeleteTarget(item)}
-                                  title={t('monitors:deleteDialog.deleteAria', {
-                                    title: item.title,
-                                  })}
-                                  aria-label={t('monitors:deleteDialog.deleteAria', {
-                                    title: item.title,
-                                  })}
-                                  className="monitor-card-remove relative z-10"
-                                >
-                                  <X size={12} />
-                                </button>
-                              )}
                             </div>
                           </div>
 
-                          <div className="flex flex-col gap-1">
+                          <div className={canDelete ? 'flex flex-col gap-1 pr-6' : 'flex flex-col gap-1'}>
                             <MetaText>{t('monitors:ownerLabel', { owner: ownerLabel })}</MetaText>
                             <MetaText>{t('monitors:pageUpdatedAt', { time: pageTime })}</MetaText>
                             {dataTime && (
@@ -378,6 +362,22 @@ export function MonitorsList(): React.ReactElement {
                               </span>
                             )}
                           </div>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              data-testid={`monitor-card-delete-${item.slug}`}
+                              onClick={() => setDeleteTarget(item)}
+                              title={t('monitors:deleteDialog.deleteAria', {
+                                title: item.title,
+                              })}
+                              aria-label={t('monitors:deleteDialog.deleteAria', {
+                                title: item.title,
+                              })}
+                              className="monitor-card-remove"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
                         </div>
                       );
                     })}
