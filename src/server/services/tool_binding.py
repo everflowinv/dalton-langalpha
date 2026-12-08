@@ -49,7 +49,6 @@ from src.server.services import connector_families
 from src.server.services.connector_families import (
     ALL_BINDINGS,
     BINDINGS,
-    _ORDER_TOOLS,  # DALTON-HOOK(hide-trading)
     Binding,
     Curated,
     GovernedAction,
@@ -226,18 +225,30 @@ def inputs_from_row(row: Mapping[str, object] | None) -> BindingInputs:
 #: argument, None included, reaches the scheme as given.
 _DEFAULT_LEVEL: object = object()
 
-# DALTON-HOOK(hide-trading): all order/cancel tool names across shipped brokerages (_ORDER_TOOLS)
-ALL_ORDER_TOOL_NAMES: frozenset[str] = frozenset(
-    fold_tool_name(t) for tools in _ORDER_TOOLS.values() for t in tools
-)
+def _all_order_tool_names() -> frozenset[str]:
+    """Folded names of all governed order/cancel tools across declared connector families."""
+    # DALTON-HOOK(hide-trading): derive order/cancel tools from connector_families curations instead of removed _ORDER_TOOLS
+    return frozenset(
+        fold_tool_name(t)
+        for member, family in connector_families.registry().families.items()
+        if (curation := family.curation(member)) is not None
+        for t in curation.actions
+    )
+
+
+def __getattr__(name: str) -> object:
+    # DALTON-HOOK(hide-trading): lazy ALL_ORDER_TOOL_NAMES export to avoid import-time pack registry cycle
+    if name == "ALL_ORDER_TOOL_NAMES":
+        return _all_order_tool_names()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def is_order_tool(vendor: str | None, tool: str) -> bool:
-    """Return True if ``tool`` is an order/cancel tool in ``_ORDER_TOOLS``."""
+    """Return True if ``tool`` is a governed order/cancel tool."""
     # DALTON-HOOK(hide-trading): identify any brokerage order/cancel tool so it is never bound
     return (
-        order_tool(vendor, tool) is not None
-        or fold_tool_name(tool) in ALL_ORDER_TOOL_NAMES
+        connector_families.governed_action(vendor, tool) is not None
+        or fold_tool_name(tool) in _all_order_tool_names()
     )
 
 

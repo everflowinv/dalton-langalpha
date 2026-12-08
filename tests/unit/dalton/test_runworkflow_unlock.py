@@ -15,7 +15,7 @@ from langgraph.types import Command
 
 from harness.agent.middleware.skills.middleware import SkillsMiddleware
 from harness.agent.middleware.skills.registry import (
-    SKILL_REGISTRY,
+    builtin_skills,
     get_skill_registry,
     resolve_disabled_skills,
 )
@@ -44,7 +44,7 @@ def _visible_tools(middleware: SkillsMiddleware, loaded: list[str]) -> list[str]
 
 @pytest.mark.parametrize("name", WORKFLOW_SKILLS)
 def test_workflow_skill_requires_run_workflow(name):
-    assert "run-workflow" in SKILL_REGISTRY[name].requires
+    assert "run-workflow" in builtin_skills()[name].requires
 
 
 @pytest.mark.parametrize("name", WORKFLOW_SKILLS)

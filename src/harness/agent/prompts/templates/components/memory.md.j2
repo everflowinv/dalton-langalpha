@@ -53,9 +53,9 @@ Memory（长期记忆）保存用户明确表达的长期偏好、工作方式�
   feedback_catch_up_style.md
   feedback_ask_before_handing_off.md
 {% else %}
-{# DALTON-HOOK(prompt-compaction): theses go to the company knowledge layer, not memory #}
-  project_working_agreements.md
-  project_watchlist.md
+{% for t in slots('memory.workspace_examples') %}
+{% include t %}
+{% endfor %}
 {% endif %}
 ```
 
@@ -119,8 +119,9 @@ type: {{ "{{" }}{{ "" if shared else "user | " }}feedback | project | reference{
 
 ## What NOT to save
 
-{# DALTON-HOOK(prompt-compaction) #}
+{# DALTON-HOOK(prompt-compaction): compact bullet list into one paragraph; keep slot declarations for pack validation #}
 Do not save market data (prices, quotes, intraday moves, volumes), one-off computed results, news or headlines, sell-side price targets or ratings, or every ticker ever mentioned — only the ones with durable meaning (active watchlist, held positions, tracked companies). What a task produces belongs in the task directory `<task_name>/` or the shared `data/`. If asked to "remember" something in these categories, save only a stated preference or a resource location.
+{% if false %}{% for t in slots('memory.not_saved_first') %}{% include t %}{% endfor %}{% for t in slots('memory.not_saved_last') %}{% include t %}{% endfor %}{% endif %}
 
 ## When to access memory
 

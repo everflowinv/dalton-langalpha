@@ -13,10 +13,8 @@ from src.dalton.knowledge import reconcile as knowledge_reconcile
 from src.dalton.knowledge import service as knowledge_service
 from src.dalton.migrations.versions import d020_colleague_dispatch_threads as d020
 from harness.agent import filesystem_routes
-from harness.agent.backends import StoreBackend
 from harness.agent.backends.sandbox import SandboxBackend
 from harness.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
-from harness.core.paths import MEMO_USER_DIR
 from src.server.services.brokerage_capabilities import CapabilityGroup
 from src.server.services.egress import direct_tools
 from src.server.services.egress.relay_jwt import MintedJwt
@@ -32,7 +30,6 @@ def test_filesystem_backend_uses_workspace_owner_id_for_store_namespaces() -> No
     gates = filesystem_routes.IdentityGates(
         user_memory=True,
         workspace_memory=True,
-        memo=True,
         user_data=True,
         workflow=True,
         workflow_fs=True,
@@ -56,14 +53,6 @@ def test_filesystem_backend_uses_workspace_owner_id_for_store_namespaces() -> No
         "ws-owner-b",
         "memory",
     )
-    memo_routes = [
-        r
-        for r in getattr(composite, "_routes", [])
-        if isinstance(r, StoreBackend) and r.root_prefix == f"/home/daytona/{MEMO_USER_DIR}/"
-    ]
-    assert len(memo_routes) == 1
-    assert memo_routes[0]._namespace_factory() == ("u-owner-b", "memos")
-    assert memo_routes[0]._read_only is True
     user_data_routes = [
         r for r in getattr(composite, "_routes", []) if hasattr(r, "_user_id")
     ]
@@ -828,7 +817,6 @@ async def test_phase1_c3_cross_user_automations_backend_read_only_and_unit_file_
         gates=IdentityGates(
             user_memory=False,
             workspace_memory=False,
-            memo=False,
             user_data=True,
             workflow=False,
             workflow_fs=False,

@@ -109,18 +109,19 @@ DALTON_MANDATE_LINE = (
 
 
 def _dalton_dependents() -> list[str]:
-    return sorted(name for name, s in SKILL_REGISTRY.items() if DALTON_LAYER in s.requires)
+    return sorted(name for name, s in builtin_skills().items() if DALTON_LAYER in s.requires)
 
 
 def _shipped_dalton_dependents() -> list[str]:
-    from ptc_agent.config.plugins import bundled_skill_dirs
+    from harness.config.plugins import bundled_skill_dirs
 
+    skills = builtin_skills()
     found = set()
     for root in bundled_skill_dirs():
         for skill_dir in root.iterdir():
             if not skill_dir.is_dir() or skill_dir.name in (DALTON_LAYER, ""):
                 continue
-            if skill_dir.name not in SKILL_REGISTRY:
+            if skill_dir.name not in skills:
                 continue
             for path in skill_dir.rglob("*.md"):
                 if f".agents/skills/{DALTON_LAYER}/" in path.read_text(encoding="utf-8"):
@@ -131,9 +132,10 @@ def _shipped_dalton_dependents() -> list[str]:
 
 @pytest.mark.parametrize("name", _shipped_dalton_dependents())
 def test_skill_that_reads_dalton_layer_declares_it(name, shipped_skill_md):
-    assert DALTON_LAYER in SKILL_REGISTRY[name].requires
+    skills = builtin_skills()
+    assert DALTON_LAYER in skills[name].requires
     # DALTON-HOOK(skills-registry): Dalton skills depend only on dalton-conventions (self-contained)
-    assert LAYER not in SKILL_REGISTRY[name].requires
+    assert LAYER not in skills[name].requires
     # Verify the mandate line appears within the first 12 lines of the SKILL.md body
     raw = shipped_skill_md(name).read_text(encoding="utf-8")
     parts = raw.split("---", 2)

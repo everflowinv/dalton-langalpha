@@ -101,4 +101,5 @@ End your turn after a hand-off without waiting or polling: tell the user who is 
 
 {# DALTON-HOOK(dispatch-delivery): after a successful hand-off, files are checked before the user is told the work is done. Incomplete, stopped, or failed analyst hand-offs follow delegate_to_analyst report-back guidance without recomputing here. #}
 收到结束通知并读取线程结果（`agent_output`）后，打开交付文件，确认文件存在、可读且包含要求的内容，再向用户报告结论，而不是线程原文。针对 `delegate_to_analyst` 派发：交付不完整（结果为空、文件缺失或不可读）时保持任务未完成状态并说明缺口，待交付齐备后再宣布完成；运行被停止或失败时按回报原因处理——用户主动停止的，报告当前状态并等待指示；其余按回报通知中的恢复说明处理（例如通知说明系统会续跑时按其指引等待或跟进），后续补做与重算仍交由目标工作区分析师完成。
-{# DALTON-HOOK(prompt-compaction): scenario table removed from both lean and detailed modes #}
+{# DALTON-HOOK(prompt-compaction): scenario table removed from both lean and detailed modes; keep slot declaration for pack validation #}
+{% if false %}{% for t in slots('chief_of_staff.examples') %}{% include t %}{% endfor %}{% endif %}

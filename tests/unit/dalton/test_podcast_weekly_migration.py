@@ -51,7 +51,7 @@ from src.dalton.data_jobs.runner_wrapper import resolve_task_payload_source
 from src.dalton.database.automation_reports import REPORT_PROFILES
 from src.dalton.llm.complete import DaltonCompleteResult, dalton_complete
 from src.dalton.settings import get_dalton_config
-from harness.agent.middleware.skills.registry import SKILL_REGISTRY
+from harness.agent.middleware.skills.registry import builtin_skills
 from harness.agent.middleware.skills.dalton_registry import (
     DALTON_SKILL_DEFINITIONS,
     _DALTON_SKILL_SPECS,
@@ -669,7 +669,7 @@ def test_dalton_podcast_weekly_skill_contract_and_safety() -> None:
     assert ("dalton-podcast-weekly", None, ()) in _DALTON_SKILL_SPECS
     assert len(_DALTON_SKILL_SPECS) == 61
     assert "dalton-podcast-weekly" in DALTON_SKILL_DEFINITIONS
-    assert "dalton-podcast-weekly" in SKILL_REGISTRY
+    assert "dalton-podcast-weekly" in builtin_skills()
     assert "podcast-weekly" in REPORT_PROFILES
 
     # Zero recipient IDs anywhere in skill tree

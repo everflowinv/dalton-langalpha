@@ -17,7 +17,7 @@ from harness.agent.agent import AgentBuilder
 from src.server.services.agent_build import build_agent_graph_with_session
 from harness.agent.middleware.runtime_context.epoch import Workspace
 from harness.agent.prompts.loader import PromptLoader
-from harness.agent.subagents.builtins import BUILTIN_SUBAGENTS
+from harness.agent.subagents.builtins import builtin_subagents
 from harness.agent.subagents.compiler import SubagentCompiler
 from harness.agent.subagents.merge import (
     BaseSubagent,
@@ -50,7 +50,7 @@ def _dalton_subagent_definitions() -> dict[str, object]:
         base_subagents(sub_cfg), sub_cfg.enabled, plugin_bases
     )
     resolved = merge_subagents(bases, offered, ())
-    return {**BUILTIN_SUBAGENTS, **resolved.definitions}
+    return {**builtin_subagents(), **resolved.definitions}
 
 
 @pytest.mark.asyncio

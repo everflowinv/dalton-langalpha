@@ -39,7 +39,7 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.server.agent_files.drive import DriveAbsent, DriveRefused, DriveRoute
+from src.server.agent_files.drive import DriveRefused, DriveRoute, NothingHere
 from harness.agent.filesystem_routes import (
     IdentityGates,
     build_filesystem_backend,
@@ -267,12 +267,11 @@ async def test_drive_route_blocks_cross_user_caller_when_drive_enabled():
 
 
 def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_drive_enabled():
-    """With gates.drive=True, cross-user turns mount DriveAbsent rather than owner's DriveRoute."""
+    """With gates.drive=True, cross-user turns mount NothingHere rather than owner's DriveRoute."""
     sb = _StubSandboxBackend()
     gates = IdentityGates(
         user_memory=False,
         workspace_memory=False,
-        memo=False,
         user_data=False,
         workflow=False,
         workflow_fs=False,
@@ -290,7 +289,7 @@ def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_dr
         workspace_owner_id=OWNER,
         call=CallContext(workspace_id="ws-1", caller_user_id=COLLEAGUE),
     )
-    assert isinstance(colleague_fs.route_for(SECRET_PATH), DriveAbsent)
+    assert isinstance(colleague_fs.route_for(SECRET_PATH), NothingHere)
 
     call_only_cross_fs, _ = build_filesystem_backend(
         backend=sb,
@@ -300,7 +299,7 @@ def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_dr
         workspace_id="ws-1",
         call=CallContext(workspace_id="ws-1", caller_user_id=COLLEAGUE),
     )
-    assert isinstance(call_only_cross_fs.route_for(SECRET_PATH), DriveAbsent)
+    assert isinstance(call_only_cross_fs.route_for(SECRET_PATH), NothingHere)
 
     owner_fs, _ = build_filesystem_backend(
         backend=sb,
