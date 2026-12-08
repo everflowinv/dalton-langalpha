@@ -14,8 +14,16 @@ RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
 RUN pnpm install --frozen-lockfile
 COPY web/chart-render.html web/vite.chart-render.config.js web/postcss.config.js web/tsconfig*.json ./
 COPY web/scripts/react-plugins.ts scripts/react-plugins.ts
+COPY web/scripts/vite-plugins/ scripts/vite-plugins/
 COPY web/src/ src/
 RUN CHART_RENDER_OUT_DIR=/chart-render pnpm run build:chart-render
+
+# The widget render page the backend runs a ShowWidget widget in, to tell the agent what it
+# drew (src/server/services/widget_render.py), built on the chart page's stage as
+# deploy/Dockerfile.backend does. Without it the tool result carries no render.
+FROM chart-render AS widget-render
+COPY web/widget-render.html web/vite.widget-render.config.js ./
+RUN WIDGET_RENDER_OUT_DIR=/widget-render pnpm run build:widget-render
 
 FROM python:3.13-slim
 
@@ -141,10 +149,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -s /app/.venv/bin/python /opt/homebrew/bin/python3.14
 
 COPY src/ src/
+# The project, editable, now that its packages are here (as deploy/Dockerfile.backend does):
+# an install made before them records no package folders and leaves `harness` unimportable.
+RUN uv pip install --no-deps --editable . \
+    && uv run python -c "from importlib.util import find_spec as f; assert f('harness') and f('ptc_agent')"
 # compose bind-mounts ./libs/chartkit, which hides the render page copied into it, so a
 # second copy sits outside the mount (same as deploy/Dockerfile.dev).
 COPY --from=chart-render /chart-render/ libs/chartkit/chartkit/render/
 COPY --from=chart-render /chart-render/ /opt/chart-render/
+COPY --from=widget-render /widget-render/ src/server/services/widget_render_page/
 ENV CHARTKIT_RENDER_DIR=/opt/chart-render
 COPY server.py .
 COPY scripts/ scripts/

@@ -138,7 +138,8 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
   When pyproject.toml, uv.lock, scripts/dalton/Dockerfile.dalton, or Dockerfile build inputs
   (libs/*/pyproject.toml, web/package.json, web/pnpm-lock.yaml, web/pnpm-workspace.yaml,
   web/patches/, web/chart-render.html, web/vite.chart-render.config.js, web/postcss.config.js,
-  web/tsconfig*.json, web/scripts/react-plugins.ts) change between PRE_FF and TARGET,
+  web/tsconfig*.json, web/scripts/react-plugins.ts, web/scripts/vite-plugins/, web/widget-render.html,
+  web/vite.widget-render.config.js) change between PRE_FF and TARGET,
   persists PRE_FF/TARGET/candidate tag/started time in <lock-dir>/deploy_pending_image.state
   BEFORE fast-forwarding, tags dalton-langalpha-backend:rollback-<PRE_FF[:12]>, builds
   candidate image dalton-langalpha-backend:candidate-<TARGET[:12]> sequentially via
@@ -1690,6 +1691,9 @@ _backend_image_inputs_changed() {
     web/postcss.config.js \
     'web/tsconfig*.json' \
     web/scripts/react-plugins.ts \
+    web/scripts/vite-plugins/ \
+    web/widget-render.html \
+    web/vite.widget-render.config.js \
     2>/dev/null || rc=$?
   if [ "$rc" -eq 1 ]; then
     return 0
