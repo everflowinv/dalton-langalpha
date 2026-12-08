@@ -23430,6 +23430,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - `period` 与模型表头写法一致（如 `FY2026E`、`4Q26E`）；`basis.unit_scale` 写本文件金额的量级（百万元填 `1000000`，原币单位填 `1`），单项不同的在该项里写 `unit_scale`。
   - EPS 写明 `eps_type`（稀释 `diluted` 或基本 `basic`）和 `share_basis`（每股 `ordinary`，每 ADS `ads`）。
   - 期间或量级写不清的项，脚本标为「缺证据」并跳过阈值判断；差异报告里把原因写进「差异说明」。
+- **确认模型单位声明**：模型单位待确认时，先运行 `python3 .agents/skills/dalton-model/scripts/model_basis.py show --model <候选模型路径> --ticker <TICKER>` 查看表头文字与收入行量级证据，按证据用 `model_basis.py declare --workspace <工作区> --ticker <TICKER> --sheet <工作表> --currency <币种> --unit-scale <量级>` 声明后再比对。
 
 ## 2. 写入独立快照区并生成差异表
 
