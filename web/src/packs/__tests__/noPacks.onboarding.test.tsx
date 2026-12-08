@@ -108,7 +108,8 @@ describe('onboarding with no pack', () => {
     ]);
     render(withProvider('/chat'));
     await act(async () => {});
-    expect(screen.getByTestId('tasks').textContent).toBe('createWorkspace,firstChat,models,desktopApp');
+    // DALTON-HOOK(onboarding-tasks): Dalton does not ship the desktop app, so desktopApp is filtered out of DEPLOYED_TASKS
+    expect(screen.getByTestId('tasks').textContent).toBe('createWorkspace,firstChat,models');
   });
 
   it('keeps the chat and automations intros, and a thread intro with no chart step', () => {

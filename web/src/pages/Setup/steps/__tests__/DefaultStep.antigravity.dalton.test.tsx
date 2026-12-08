@@ -118,7 +118,7 @@ vi.mock('@/config/brand', () => ({
   APP_TAGLINE: '',
   isBetaBuild: false,
 }));
-vi.mock('@/pages/Onboarding/welcome/Welcome', () => ({ default: () => null }));
+vi.mock('@/packs/finance/welcome/Welcome', () => ({ default: () => null }));
 vi.mock('@/hooks/useHomeWorkspace', () => ({
   homeWorkspaceQuery: () => ({ queryKey: ['home'], queryFn: h.home }),
 }));

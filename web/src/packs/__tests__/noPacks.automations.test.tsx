@@ -150,7 +150,7 @@ describe('a price automation, with no pack', () => {
     const confirm = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
     const buttons = within(confirm).getAllByRole('button', { name: new RegExp(label('automation:moveToRecycle')) });
     fireEvent.click(buttons[buttons.length - 1]);
-    await waitFor(() => expect(api.deleteAutomation).toHaveBeenCalledWith('auto-p'));
+    await waitFor(() => expect(api.deleteAutomation).toHaveBeenCalledWith('auto-p', 1));
   });
 
   it('resumes once paused', async () => {
