@@ -5969,7 +5969,6 @@ async def test_discord_channel_lookup_reads_from_discord_bot_credential_group(
 ) -> None:
     """Discord channel lookup reads DALTON_DISCORD_BOT_TOKEN via get_credential_group('discord_bot')."""
     from src.dalton.database import data_task_notifications as dtn_db
-    from src.dalton.deployment_credentials import catalog as dc_catalog
     from src.dalton.deployment_credentials.snapshot import (
         build_snapshot,
         reset_active_snapshot_for_test,
@@ -5977,7 +5976,6 @@ async def test_discord_channel_lookup_reads_from_discord_bot_credential_group(
     )
     from src.server.services.setup_settings import environment as setup_env
 
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
     monkeypatch.delenv("DALTON_DISCORD_BOT_TOKEN", raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
     reset_active_snapshot_for_test()

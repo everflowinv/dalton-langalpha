@@ -20,7 +20,6 @@ from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials.catalog import (
     APNS_BUNDLE_IDS_KEY,
     APNS_KEY_ID_KEY,
@@ -464,12 +463,7 @@ def resolve_firecrawl_key_pool(
             env_exceeds_web_limit=False,
         )
 
-    if saved_rows_override is not None:
-        saved_map = saved_rows_override
-    elif dc_catalog.DEFAULT_MAX_BATCH >= 2:
-        saved_map = snap.values
-    else:
-        saved_map = _EMPTY_MAPPING
+    saved_map = saved_rows_override if saved_rows_override is not None else snap.values
 
     dedup_keys = []
     dedup_slot_keys = []
@@ -577,7 +571,6 @@ def resolve_credential_group_state(
     at_start: Mapping[str, str],
     saved_rows: Mapping[str, str],
     revision: int = 0,
-    honor_batch_gate: bool = True,
 ) -> CredentialGroupResolution:
     """Resolve one credential group from ``at_start`` and ``saved_rows`` using ``env > saved > unset``.
 
@@ -615,8 +608,7 @@ def resolve_credential_group_state(
             raw_values=MappingProxyType(raw_env),
         )
 
-    batch_allowed = (not honor_batch_gate) or (spec.batch <= dc_catalog.DEFAULT_MAX_BATCH)
-    if batch_allowed and any(key in saved_rows for key in spec.keys):
+    if any(key in saved_rows for key in spec.keys):
         raw_saved = {key: saved_rows[key] for key in spec.keys if key in saved_rows}
         ready, values = _evaluate_group_from_mapping(
             spec.keys,
@@ -653,16 +645,14 @@ def _evaluate_non_vault_source(
     snap: CredentialSnapshot,
     at_start: Mapping[str, str],
     lock_keys: tuple[str, ...] | None = None,
-    group_batch: int = 1,
 ) -> CredentialGroupResult | None:
     """Resolve ``env`` or ``saved`` source for a group; return ``None`` when neither owns it."""
-    _ = (keys, pair_required, lock_keys, group_batch)
+    _ = (keys, pair_required, lock_keys)
     resolved = resolve_credential_group_state(
         group_name,
         at_start=at_start,
         saved_rows=snap.values,
         revision=snap.revision,
-        honor_batch_gate=True,
     )
     if resolved.source == "unset":
         return None
@@ -706,7 +696,6 @@ def get_credential_group(group_name: str) -> CredentialGroupResult:
         snap=snap,
         at_start=at_start,
         lock_keys=spec.lock_keys,
-        group_batch=spec.batch,
     )
     if resolved is not None:
         return resolved
@@ -793,14 +782,13 @@ def feishu_app_ready() -> bool:
 def _resolve_snapshot_scalar(
     name: str,
     *,
-    batch: int,
     snap: CredentialSnapshot,
     at_start: Mapping[str, str],
 ) -> str | None:
     env_val = _non_empty_trimmed(at_start, name)
     if env_val:
         return env_val
-    if batch <= dc_catalog.DEFAULT_MAX_BATCH and name in snap.values:
+    if name in snap.values:
         return snap.values[name].strip()
     return None
 
@@ -809,11 +797,10 @@ def _resolve_snapshot_bool(
     name: str,
     *,
     default: bool,
-    batch: int,
     snap: CredentialSnapshot,
     at_start: Mapping[str, str],
 ) -> bool:
-    raw = _resolve_snapshot_scalar(name, batch=batch, snap=snap, at_start=at_start)
+    raw = _resolve_snapshot_scalar(name, snap=snap, at_start=at_start)
     if raw is None or raw == "":
         return default
     return raw.lower() in ("1", "true", "yes", "on")
@@ -823,9 +810,8 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     """Assemble the startup runtime-credentials payload for ``dalton-channel-gateway`` (§5.3.1).
 
     Reads exclusively from the active worker snapshot + startup env (honoring
-    ``DEFAULT_MAX_BATCH`` and ``env > saved > unset`` precedence). Credential
-    fields return empty strings when a group is unconfigured or its channel
-    capability is disabled.
+    ``env > saved > unset`` precedence). Credential fields return empty strings
+    when a group is unconfigured or its channel capability is disabled.
     """
     from src.dalton.capabilities import CapabilityId, effective_capabilities
 
@@ -833,7 +819,7 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     at_start = _startup_env()
 
     eff_env: dict[str, str] = dict(os.environ)
-    for spec in get_field_specs(max_batch=dc_catalog.DEFAULT_MAX_BATCH):
+    for spec in get_field_specs():
         env_raw = _non_empty_trimmed(at_start, spec.name)
         if env_raw:
             eff_env[spec.name] = env_raw
@@ -843,7 +829,7 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     caps = effective_capabilities(environ=eff_env)
 
     web_base_raw = (
-        _resolve_snapshot_scalar(WEB_BASE_URL_KEY, batch=3, snap=snap, at_start=at_start)
+        _resolve_snapshot_scalar(WEB_BASE_URL_KEY, snap=snap, at_start=at_start)
         or get_dalton_public_app_url()
         or ""
     )
@@ -858,7 +844,6 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
         "enabled": _resolve_snapshot_bool(
             DALTON_STATUS_FEEDBACK_ENABLED_KEY,
             default=True,
-            batch=3,
             snap=snap,
             at_start=at_start,
         ),
@@ -866,21 +851,18 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
             "feishu": _resolve_snapshot_bool(
                 DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
                 default=True,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             ),
             "discord": _resolve_snapshot_bool(
                 DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
                 default=True,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             ),
             "weixin": _resolve_snapshot_bool(
                 DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
                 default=True,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             ),
@@ -897,7 +879,6 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
             and _resolve_snapshot_bool(
                 DALTON_FEISHU_ENABLED_KEY,
                 default=False,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             )
@@ -917,7 +898,6 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
             and _resolve_snapshot_bool(
                 DALTON_DISCORD_ENABLED_KEY,
                 default=False,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             )
@@ -941,7 +921,6 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
             and _resolve_snapshot_bool(
                 DALTON_WEIXIN_ENABLED_KEY,
                 default=False,
-                batch=3,
                 snap=snap,
                 at_start=at_start,
             )

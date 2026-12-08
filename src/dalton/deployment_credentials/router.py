@@ -289,7 +289,6 @@ def _resolve_field_view(
             "input_kind": spec.input_kind,
             "requires_restart": spec.requires_restart,
             "test_kind": spec.test_kind,
-            "batch": spec.batch,
             "owner": serialize_field_owner(spec.owner),
             "owner_enabled": owner_enabled,
             "configured": pool.slot_count > 0,
@@ -318,7 +317,6 @@ def _resolve_field_view(
             at_start=at_start,
             saved_rows=saved_rows,
             revision=revision,
-            honor_batch_gate=False,
         )
         source = group_state.source
         locked_key = group_state.locked_env_key
@@ -368,7 +366,6 @@ def _resolve_field_view(
         "input_kind": spec.input_kind,
         "requires_restart": spec.requires_restart,
         "test_kind": spec.test_kind,
-        "batch": spec.batch,
         "owner": serialize_field_owner(spec.owner),
         "owner_enabled": owner_enabled,
         "configured": configured,
@@ -449,54 +446,51 @@ async def get_deployment_settings_endpoint(
             "google_redirect_uri_reason": google_reason,
         }
 
-        if dc_catalog.DEFAULT_MAX_BATCH >= 2:
-            content["required_cloud_providers"] = list(
-                compute_required_cloud_providers(current_env)
-            )
-            content["existing_cloud_computer_counts"] = (
-                await read_existing_cloud_computer_counts()
-            )
-            try:
-                content["search_routing"] = resolve_deployment_search_routing(
-                    profile=profile,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to resolve deployment search routing (web providers manifest unavailable): %s",
-                    exc,
-                )
-                content["search_routing"] = {
-                    "configured_search_api": None,
-                    "primary_provider": None,
-                    "primary_display_name": None,
-                    "providers": {},
-                }
-
-        if dc_catalog.DEFAULT_MAX_BATCH >= 3:
-            env_with_gateway_on = dict(current_env)
-            env_with_gateway_on[dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY] = "true"
-            channel_sub_states: dict[str, bool] = {}
-            for spec in get_field_specs(profile=profile, include_llm=False):
-                if (
-                    spec.section == "channels"
-                    and spec.input_kind in ("boolean", "boolean_one")
-                    and spec.name != dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY
-                ):
-                    channel_sub_states[spec.name] = resolve_runtime_boolean_setting(
-                        spec.name,
-                        input_kind=spec.input_kind,
-                        profile=profile,
-                        environ=env_with_gateway_on,
-                    )
-            if channel_sub_states:
-                content["channel_subordinate_switch_states"] = channel_sub_states
-
-        if dc_catalog.DEFAULT_MAX_BATCH >= 4:
-            content["model_catalog_available"] = catalog_available
-            content["whisper_worker_eligible"] = dc_catalog.is_whisper_worker_eligible(
-                current_env,
+        content["required_cloud_providers"] = list(
+            compute_required_cloud_providers(current_env)
+        )
+        content["existing_cloud_computer_counts"] = (
+            await read_existing_cloud_computer_counts()
+        )
+        try:
+            content["search_routing"] = resolve_deployment_search_routing(
                 profile=profile,
             )
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve deployment search routing (web providers manifest unavailable): %s",
+                exc,
+            )
+            content["search_routing"] = {
+                "configured_search_api": None,
+                "primary_provider": None,
+                "primary_display_name": None,
+                "providers": {},
+            }
+
+        env_with_gateway_on = dict(current_env)
+        env_with_gateway_on[dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY] = "true"
+        channel_sub_states: dict[str, bool] = {}
+        for spec in get_field_specs(profile=profile, include_llm=False):
+            if (
+                spec.section == "channels"
+                and spec.input_kind in ("boolean", "boolean_one")
+                and spec.name != dc_catalog.DALTON_CAP_CHANNEL_GATEWAY_KEY
+            ):
+                channel_sub_states[spec.name] = resolve_runtime_boolean_setting(
+                    spec.name,
+                    input_kind=spec.input_kind,
+                    profile=profile,
+                    environ=env_with_gateway_on,
+                )
+        if channel_sub_states:
+            content["channel_subordinate_switch_states"] = channel_sub_states
+
+        content["model_catalog_available"] = catalog_available
+        content["whisper_worker_eligible"] = dc_catalog.is_whisper_worker_eligible(
+            current_env,
+            profile=profile,
+        )
 
     return JSONResponse(
         status_code=200,

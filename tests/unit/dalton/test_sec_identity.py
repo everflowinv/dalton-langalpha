@@ -13,7 +13,6 @@ import pytest
 
 from src.dalton import sec_identity
 from src.dalton.data_jobs import task_config
-from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials import hooks as dc_hooks
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
 from src.server.services.setup_settings import environment as setup_env
@@ -66,7 +65,6 @@ def test_sec_identity_four_alias_precedence_and_neutral_default(
 def test_sec_identity_snapshot_update_and_clear_take_effect_immediately_without_sticky_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {})
 
     # 1. Save in DB snapshot -> resolve + sync_sec_identity_env updates both os.environ keys
@@ -124,7 +122,6 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     from src.dalton.autonomy.probes import sec as sec_probe
     from src.server.app import sec_proxy
 
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {})
     dc_snapshot.set_active_snapshot(
         dc_snapshot.build_snapshot(4, {"SEC_USER_AGENT": "UnifiedCo sec@unified-research.dev"})
@@ -246,7 +243,6 @@ def test_sec_identity_shared_header_validation_rejects_control_and_non_ascii_in_
     )
 
     # Backend Dalton path routes through get_credential_group("sec_identity") and matches its validation
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {"EDGAR_IDENTITY": "Bad\r\nHeader a@b.com"})
     group = dc_snapshot.get_credential_group("sec_identity")
     assert group.source == "env"
@@ -314,7 +310,6 @@ def test_sec_identity_rejects_leading_trailing_control_nbsp_and_control_only_inp
     )
 
     # Runtime backend resolution also rejects trailing newline / control-only env values
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(setup_env, "_at_start", {"SEC_USER_AGENT": "Acme contact@example.com\n"})
     grp = dc_snapshot.get_credential_group("sec_identity")
     assert grp.source == "env" and grp.ready is False
@@ -350,7 +345,6 @@ async def test_sec_identity_placeholder_cleanup_across_snapshot_sync_refresh_and
     assert sec_identity.resolve_sec_user_agent() == (sec_identity.DEFAULT_SEC_USER_AGENT, False)
 
     # Dalton startup snapshot containing placeholders must NOT lock sec_identity or write placeholders back.
-    monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
     monkeypatch.setattr(
         setup_env,
         "_at_start",

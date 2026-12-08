@@ -835,52 +835,24 @@ class TestDaltonDeploymentSettingsHooks:
         await apply._rebuild_config(cfg, {}, set())
         assert captured == [False]
 
-    def test_default_max_batch_gates_batch2_projection_and_rollback_silence(
+    def test_dalton_catalog_projection_and_effective_values(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from src.dalton.deployment_credentials import catalog as dc_catalog
-
-        # DALTON-HOOK(deployment-credentials): Step 4d opens Batch 4 by default; verify Batch 1 gating, Batch 2 projection,
-        # and rollback 2 -> 1 silence.
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
+        # All Dalton deployment fields + FIRECRAWL_API_KEY_2..16 project into key_specs(),
+        # SANDBOX_PROVIDER stays in PROVIDER_SETTING (never duplicated in key_specs()), and rows apply.
         key_specs.cache_clear()
-        names_b1 = {s.name for s in key_specs()}
-        assert "FIRECRAWL_API_KEY_2" not in names_b1
-        assert "BRAND_NAME" not in names_b1
-        assert "SANDBOX_PROVIDER" not in names_b1
+        names = {s.name for s in key_specs()}
+        assert "FIRECRAWL_API_KEY_2" in names
+        assert "FIRECRAWL_API_KEY_16" in names
+        assert "BRAND_NAME" in names
+        assert "SANDBOX_PROVIDER" not in names
 
         monkeypatch.setattr(environment, "_at_start", {})
-        eff_b1 = environment.effective_values(
+        eff = environment.effective_values(
             {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
         )
-        assert eff_b1.get("FMP_API_KEY") is None
-        assert eff_b1.get("FIRECRAWL_API_KEY_2") is None
-
-        # Enable Batch 2: all Batch 2 fields + FIRECRAWL_API_KEY_2..16 project into key_specs(),
-        # SANDBOX_PROVIDER stays in PROVIDER_SETTING (never duplicated in key_specs()), and rows apply.
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
-        key_specs.cache_clear()
-        names_b2 = {s.name for s in key_specs()}
-        assert "FIRECRAWL_API_KEY_2" in names_b2
-        assert "FIRECRAWL_API_KEY_16" in names_b2
-        assert "BRAND_NAME" in names_b2
-        assert "SANDBOX_PROVIDER" not in names_b2
-
-        eff_b2 = environment.effective_values(
-            {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
-        )
-        assert eff_b2["FMP_API_KEY"] == "fmp-saved-0001"
-        assert eff_b2["FIRECRAWL_API_KEY_2"] == "fc-saved-0002"
-
-        # Rollback DEFAULT_MAX_BATCH 2 -> 1 silences persisted Batch 2 rows again
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
-        key_specs.cache_clear()
-        eff_rb = environment.effective_values(
-            {"FMP_API_KEY": "fmp-saved-0001", "FIRECRAWL_API_KEY_2": "fc-saved-0002"}
-        )
-        assert eff_rb.get("FMP_API_KEY") is None
-        assert eff_rb.get("FIRECRAWL_API_KEY_2") is None
+        assert eff["FMP_API_KEY"] == "fmp-saved-0001"
+        assert eff["FIRECRAWL_API_KEY_2"] == "fc-saved-0002"
 
     @pytest.mark.asyncio
     async def test_refresh_syncs_sec_identity_before_rebuild_config(
@@ -890,10 +862,8 @@ class TestDaltonDeploymentSettingsHooks:
         from unittest.mock import create_autospec
 
         from harness.config.core import MCPConfig, SandboxConfig
-        from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import hooks, store
 
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
         key_specs.cache_clear()
         for k in ("SEC_USER_AGENT", "EDGAR_IDENTITY", "DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT"):
             monkeypatch.delenv(k, raising=False)
@@ -938,9 +908,6 @@ class TestDaltonDeploymentSettingsHooks:
     def test_apns_private_key_path_locks_entire_apns_group(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from src.dalton.deployment_credentials import catalog as dc_catalog
-
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
         key_specs.cache_clear()
         monkeypatch.setattr(
             environment,
@@ -1041,56 +1008,51 @@ class TestDaltonDeploymentSettingsHooks:
             create_autospec(dc_store.get_encryption_key, return_value="test-enc-key"),
         )
 
-        # Verify across BOTH DEFAULT_MAX_BATCH=1 and DEFAULT_MAX_BATCH=2
-        for batch_level in (1, 2):
-            monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", batch_level)
-            key_specs.cache_clear()
-            for ns_key in ("DAYTONA_SECRET_NAMESPACE", "E2B_SECRET_NAMESPACE"):
-                monkeypatch.delenv(ns_key, raising=False)
-                assert ns_key not in dc_catalog.writable_field_names()
-                assert dc_catalog.get_field_spec(ns_key) is None
+        key_specs.cache_clear()
+        for ns_key in ("DAYTONA_SECRET_NAMESPACE", "E2B_SECRET_NAMESPACE"):
+            monkeypatch.delenv(ns_key, raising=False)
+            assert ns_key not in dc_catalog.writable_field_names()
+            assert dc_catalog.get_field_spec(ns_key) is None
 
-            rev, snap_rows, _ts = await dc_store.read_settings_snapshot_detailed(conn=_FakeConn())
-            assert rev == 4
-            assert snap_rows["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
-            assert snap_rows["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
-            if batch_level == 1:
-                assert "BRAND_NAME" not in snap_rows
+        rev, snap_rows, _ts = await dc_store.read_settings_snapshot_detailed(conn=_FakeConn())
+        assert rev == 4
+        assert snap_rows["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
+        assert snap_rows["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
 
-            environment.export(snap_rows)
-            assert os.environ["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
-            assert os.environ["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
+        environment.export(snap_rows)
+        assert os.environ["DAYTONA_SECRET_NAMESPACE"] == "dalton-prod-daytona"
+        assert os.environ["E2B_SECRET_NAMESPACE"] == "dalton-prod-e2b"
 
-            sandbox_cfg = create_sandbox_config(
-                {
-                    "sandbox": {
-                        "provider": "daytona",
-                        "offered_providers": ["daytona", "e2b"],
-                        "platform_secrets": [
-                            {
-                                "source_env_var": "FMP_API_KEY",
-                                "sandbox_env_var": "FMP_API_KEY",
-                                "name_suffix": "fmp_key",
-                                "description": "FMP market data key",
-                                "hosts": ["financialmodelingprep.com"],
-                            }
-                        ],
-                    }
-                },
-                autodetect=False,
-            )
-            assert sandbox_cfg.daytona.secret_namespace == "dalton-prod-daytona"
-            assert sandbox_cfg.e2b.secret_namespace == "dalton-prod-e2b"
-            core_cfg = CoreConfig(
-                sandbox=sandbox_cfg,
-                security=SecurityConfig(),
-                mcp=MCPConfig(),
-                logging=LoggingConfig(),
-                filesystem=FilesystemConfig(),
-            )
-            # Ensure platform_secrets resolution succeeds for both Daytona and E2B
-            assert isinstance(sandbox_cfg.platform_secrets[0], PlatformSecretDefinition)
-            daytona_secrets = resolve_platform_secrets(core_cfg, kind="daytona")
-            e2b_secrets = resolve_platform_secrets(core_cfg, kind="e2b")
-            assert len(daytona_secrets) == 1 and daytona_secrets[0].name.startswith("dalton-prod-daytona-")
-            assert len(e2b_secrets) == 1 and e2b_secrets[0].name.startswith("dalton-prod-e2b-")
+        sandbox_cfg = create_sandbox_config(
+            {
+                "sandbox": {
+                    "provider": "daytona",
+                    "offered_providers": ["daytona", "e2b"],
+                    "platform_secrets": [
+                        {
+                            "source_env_var": "FMP_API_KEY",
+                            "sandbox_env_var": "FMP_API_KEY",
+                            "name_suffix": "fmp_key",
+                            "description": "FMP market data key",
+                            "hosts": ["financialmodelingprep.com"],
+                        }
+                    ],
+                }
+            },
+            autodetect=False,
+        )
+        assert sandbox_cfg.daytona.secret_namespace == "dalton-prod-daytona"
+        assert sandbox_cfg.e2b.secret_namespace == "dalton-prod-e2b"
+        core_cfg = CoreConfig(
+            sandbox=sandbox_cfg,
+            security=SecurityConfig(),
+            mcp=MCPConfig(),
+            logging=LoggingConfig(),
+            filesystem=FilesystemConfig(),
+        )
+        # Ensure platform_secrets resolution succeeds for both Daytona and E2B
+        assert isinstance(sandbox_cfg.platform_secrets[0], PlatformSecretDefinition)
+        daytona_secrets = resolve_platform_secrets(core_cfg, kind="daytona")
+        e2b_secrets = resolve_platform_secrets(core_cfg, kind="e2b")
+        assert len(daytona_secrets) == 1 and daytona_secrets[0].name.startswith("dalton-prod-daytona-")
+        assert len(e2b_secrets) == 1 and e2b_secrets[0].name.startswith("dalton-prod-e2b-")

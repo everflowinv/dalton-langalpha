@@ -559,8 +559,9 @@ class TestReadWriteValidationAndConflicts:
             assert data0["feishu_events_url"] == f"https://research.example.com{FEISHU_INTEGRATION_EVENTS_PATH}"
             assert data0["google_redirect_uri_eligible"] is True
             assert data0["google_redirect_uri_reason"] is None
-            assert len([f for f in data0["fields"] if f["batch"] == 1]) == 10
-            # Everflow with DEFAULT_MAX_BATCH == 4:
+            b1_names = {s.name for s in dc_catalog.BATCH1_FIELD_SPECS}
+            assert len([f for f in data0["fields"] if f["name"] in b1_names]) == 10
+            # Everflow:
             # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
             # + 1 transcription cap = 75
@@ -767,7 +768,6 @@ class TestReadWriteValidationAndConflicts:
             secret=False,
             credential_group=None,
             input_kind="boolean",
-            batch=1,
         )
         monkeypatch.setattr(dc_catalog, "_ACTIVE_FIELD_SPECS", (*BATCH1_FIELD_SPECS, temp_bool))
         fake_db = _FakeEncryptedStore()
@@ -1933,7 +1933,7 @@ class TestDeploymentCredentialProbes:
 
 
 class TestBatch2DeploymentCredentials:
-    """Comprehensive Step 2a tests covering Batch 2 catalog, DEFAULT_MAX_BATCH gating,
+    """Comprehensive Step 2a tests covering Batch 2 catalog,
     Firecrawl key pool, cloud sandbox validation, plugin marketplace URL/rebind rules,
     colleague dispatch capability prerequisite, APNs PEM validation, and all 10 probes.
     """
@@ -1942,7 +1942,6 @@ class TestBatch2DeploymentCredentials:
         self,
         monkeypatch: pytest.MonkeyPatch,
         *,
-        max_batch: int = 2,
         profile: str = "core",
         rows: dict[str, str] | None = None,
         revision: int = 1,
@@ -1950,7 +1949,6 @@ class TestBatch2DeploymentCredentials:
         yaml_sandbox: dict[str, Any] | None = None,
         env_at_start: dict[str, str] | None = None,
     ) -> tuple[TestClient, _FakeEncryptedStore]:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", max_batch)
         monkeypatch.setenv("DALTON_PROFILE", profile)
         if env_at_start is not None:
             monkeypatch.setattr(setup_env, "_at_start", dict(env_at_start))
@@ -2021,16 +2019,11 @@ class TestBatch2DeploymentCredentials:
         )
         return mock_client
 
-    @pytest.mark.parametrize("max_batch", [1, 2])
-    def test_default_max_batch_gating_profile_filtering_and_rollback_silence(
-        self, monkeypatch: pytest.MonkeyPatch, max_batch: int
+    def test_profile_filtering_core_vs_everflow(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Verify production default constant is switched to 4 in Step 4d
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=max_batch,
             profile="core",
             rows={
                 "FMP_API_KEY": "test-fmp-saved-0001",
@@ -2043,83 +2036,47 @@ class TestBatch2DeploymentCredentials:
         body = res.json()
         field_names = {f["name"] for f in body["fields"]}
 
-        if max_batch == 1:
-            # Core profile: all 10 B1 fields stay visible (6 credentials + 4 personal connector switches).
-            assert len(field_names) == 10
-            assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
-            assert "DALTON_CAP_GOOGLE_GMAIL" in field_names
-            assert "DALTON_CAP_FEISHU_CALENDAR" in field_names
-            assert "DALTON_CAP_FEISHU_MAIL" in field_names
-            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
-            assert "DALTON_FEISHU_APP_ID" in field_names
-            assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
-            assert "FMP_API_KEY" not in field_names
-            assert "BRAND_NAME" not in field_names
-            # Writing a Batch 2 field is rejected when DEFAULT_MAX_BATCH == 1
-            put_res = client.put(
-                ENDPOINT,
-                json={"expected_revision": 1, "values": {"BRAND_NAME": "NewCo"}},
-            )
-            assert put_res.status_code == 422
-            # Probing a Batch 2 target is rejected when DEFAULT_MAX_BATCH == 1
-            probe_res = client.post(
-                f"{ENDPOINT}/test",
-                json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-0001"}},
-            )
-            assert probe_res.status_code == 422
-        else:
-            # Core profile: 10 B1 (6 credentials + 4 personal connector switches) + 25 B2
-            # (includes DALTON_INVITE_EMAIL_DOMAIN, omits DALTON_COLLEAGUE_DISPATCH_ENABLED while
-            # COLLEAGUE_SHARING is off since DALTON_CAP_COLLEAGUE_SHARING is on this page) = 35
-            assert len(field_names) == 35
-            assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
-            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
-            assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
-            assert "FMP_API_KEY" in field_names
-            assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
-            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
+        # Core profile includes Core-only DALTON_INVITE_EMAIL_DOMAIN and omits
+        # DALTON_COLLEAGUE_DISPATCH_ENABLED while COLLEAGUE_SHARING is off.
+        assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
+        assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
+        assert "FMP_API_KEY" in field_names
+        assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
 
-            # Everflow profile hides Core-only DALTON_INVITE_EMAIL_DOMAIN (10 B1 + 25 B2 = 35 fields)
-            monkeypatch.setenv("DALTON_PROFILE", "everflow")
-            monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-            monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
-            from tests.unit.dalton.conftest import wire_db_roster_doubles
+        # Everflow profile hides Core-only DALTON_INVITE_EMAIL_DOMAIN
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
 
-            wire_db_roster_doubles(
-                monkeypatch,
-                roles_by_id={"pm-admin-1": "admin"},
-                holder_user_id="pm-admin-1",
-                patch_members_db=False,
-            )
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={"pm-admin-1": "admin"},
+            holder_user_id="pm-admin-1",
+            patch_members_db=False,
+        )
 
-            class _SupaUser:
-                def __init__(self, uid: str) -> None:
-                    self.user_id = uid
+        class _SupaUser:
+            def __init__(self, uid: str) -> None:
+                self.user_id = uid
 
-            monkeypatch.setattr(
-                dc_auth,
-                "verify_dalton_bearer",
-                create_autospec(
-                    dalton_auth.verify_dalton_bearer,
-                    return_value=_SupaUser("pm-admin-1"),
-                ),
-            )
-            res_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer supa-jwt"})
-            assert res_ef.status_code == 200
-            ef_names = {f["name"] for f in res_ef.json()["fields"]}
-            assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
-            assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
-            assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
-            assert len(ef_names) == 35
-
-            # Rollback 2 -> 1 silences persisted Batch 2 rows in read_settings_snapshot() too
-            monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 1)
-            import asyncio
-
-            _, snap_rows = asyncio.run(dc_store.read_settings_snapshot())
-            assert "FMP_API_KEY" not in snap_rows
-            assert "BRAND_NAME" not in snap_rows
-            assert snap_rows.get("DALTON_GOOGLE_OAUTH_CLIENT_ID") == "g-id.apps.googleusercontent.com"
+        monkeypatch.setattr(
+            dc_auth,
+            "verify_dalton_bearer",
+            create_autospec(
+                dalton_auth.verify_dalton_bearer,
+                return_value=_SupaUser("pm-admin-1"),
+            ),
+        )
+        res_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer supa-jwt"})
+        assert res_ef.status_code == 200
+        ef_names = {f["name"] for f in res_ef.json()["fields"]}
+        assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
+        assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
+        assert len(ef_names) == 75
 
     def test_batch2_local_validators_and_apns_pem_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2127,7 +2084,7 @@ class TestBatch2DeploymentCredentials:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-        client, fake_store = self._setup_batch2_env(monkeypatch, max_batch=2, profile="core")
+        client, fake_store = self._setup_batch2_env(monkeypatch, profile="core")
 
         # 1. SEC_USER_AGENT requires organization + email
         assert (
@@ -2261,7 +2218,6 @@ class TestBatch2DeploymentCredentials:
 
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "FIRECRAWL_API_KEY": "fc-saved-slot1-0001",
                 "FIRECRAWL_API_KEY_2": "fc-saved-slot2-0002",
@@ -2396,7 +2352,6 @@ class TestBatch2DeploymentCredentials:
         #    clearing E2B_API_KEY must still be refused (422 active_sandbox_provider_key_required)!
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={"SANDBOX_PROVIDER": "docker", "E2B_API_KEY": "e2b-saved-key-0001"},
             revision=2,
             cloud_computers={},
@@ -2432,7 +2387,6 @@ class TestBatch2DeploymentCredentials:
         # 3. Existing cloud computers > 0 rotating E2B_API_KEY -> 409 without confirm, 200 with confirm
         client2, fake_store2 = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={"SANDBOX_PROVIDER": "e2b", "E2B_API_KEY": "e2b-old-key-0001"},
             revision=3,
             cloud_computers={"e2b": 2},
@@ -2467,7 +2421,6 @@ class TestBatch2DeploymentCredentials:
     ) -> None:
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "PLUGIN_MARKETPLACE_URL": "https://github.com/acme/plugins",
                 "PLUGIN_MARKETPLACE_TOKEN": "ghp_old_marketplace_token_0001",
@@ -2552,7 +2505,7 @@ class TestBatch2DeploymentCredentials:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Under core profile, COLLEAGUE_SHARING defaults to False -> PUT refused
-        client, _ = self._setup_batch2_env(monkeypatch, max_batch=2, profile="core")
+        client, _ = self._setup_batch2_env(monkeypatch, profile="core")
         res = client.put(
             ENDPOINT,
             json={
@@ -2589,7 +2542,7 @@ class TestBatch2DeploymentCredentials:
         import httpx
         from contextlib import asynccontextmanager
 
-        client, _ = self._setup_batch2_env(monkeypatch, max_batch=2, profile="core")
+        client, _ = self._setup_batch2_env(monkeypatch, profile="core")
 
         # 1. FMP: non-empty list ok, empty list invalid, 200 Limit Reach rate_limited, 401 invalid
         self._patch_probe_http_client(
@@ -2729,7 +2682,6 @@ class TestBatch2DeploymentCredentials:
         secret_env_url = "https://admin:supersecret@github.com/acme/plugins"
         client_env, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             env_at_start={"PLUGIN_MARKETPLACE_URL": secret_env_url},
         )
         res_env = client_env.get(ENDPOINT)
@@ -2748,7 +2700,6 @@ class TestBatch2DeploymentCredentials:
         secret_db_url = "https://github.com/acme/plugins?sig=legacy_secret_sig_001"
         client_db, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={"PLUGIN_MARKETPLACE_URL": secret_db_url},
             env_at_start={},
         )
@@ -2770,7 +2721,6 @@ class TestBatch2DeploymentCredentials:
         # saved E2B_API_KEY must still be rejected with 422 active_sandbox_provider_key_required.
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={"SANDBOX_PROVIDER": "docker", "E2B_API_KEY": "e2b-only-saved-key-0001"},
             revision=2,
             cloud_computers={},
@@ -2792,7 +2742,7 @@ class TestBatch2DeploymentCredentials:
     def test_sec_user_agent_put_rejects_non_ascii_and_control_characters(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        client, _ = self._setup_batch2_env(monkeypatch, max_batch=2, revision=1)
+        client, _ = self._setup_batch2_env(monkeypatch, revision=1)
 
         r_cn = client.put(
             ENDPOINT,
@@ -2822,7 +2772,7 @@ class TestBatch2DeploymentCredentials:
         # 1. Pool was concurrently cleared (revision bumped from 4 -> 5, rows empty):
         #    probing with stale expected_revision=4 must return 409 revision_conflict (not 200).
         client_cleared, _ = self._setup_batch2_env(
-            monkeypatch, max_batch=2, rows={}, revision=5
+            monkeypatch, rows={}, revision=5
         )
         res_409 = client_cleared.post(
             f"{ENDPOINT}/test",
@@ -2838,7 +2788,6 @@ class TestBatch2DeploymentCredentials:
         #    GET slot 2, probe slot 2, and PUT keep_slot=2 must all map to the deduplicated slot 2 ("fc-unique-0002").
         client_dup, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "FIRECRAWL_API_KEY": "fc-dup-0001",
                 "FIRECRAWL_API_KEY_2": "fc-dup-0001",
@@ -2898,7 +2847,6 @@ class TestBatch2DeploymentCredentials:
     ) -> None:
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "PLUGIN_MARKETPLACE_URL": "https://github.com/acme/plugins",
                 "PLUGIN_MARKETPLACE_TOKEN": "ghp_existing_private_token_0001",
@@ -3011,7 +2959,7 @@ class TestBatch2DeploymentCredentials:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """PUT passes raw SEC_USER_AGENT into the shared validator before stripping plain spaces."""
-        client, _store = self._setup_batch2_env(monkeypatch, max_batch=2, rows={}, revision=1)
+        client, _store = self._setup_batch2_env(monkeypatch, rows={}, revision=1)
 
         def _err_map(resp: Any) -> dict[str, str]:
             body = resp.json()
@@ -3071,7 +3019,6 @@ class TestBatch2DeploymentCredentials:
         """Invalid DNS hostnames and non-GitHub-repo URL+token combos are rejected identically by PUT (merged config) and probe."""
         client, _store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={"PLUGIN_MARKETPLACE_URL": "https://gitlab.com/acme/plugins"},
             revision=3,
         )
@@ -3246,7 +3193,6 @@ class TestBatch2DeploymentCredentials:
         """Startup SEC alias holding only CR/LF, TAB, or NBSP locks SEC_USER_AGENT on BOTH GET and PUT."""
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             revision=3,
             env_at_start={env_key: raw_val},
         )
@@ -3411,7 +3357,6 @@ class TestBatch2DeploymentCredentials:
         """Concurrent [A,B,C] -> [B,C,D] rejects stale keep_slot bound to old revision with 409."""
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "FIRECRAWL_API_KEY": "fc-key-A-0001",
                 "FIRECRAWL_API_KEY_2": "fc-key-B-0002",
@@ -3498,7 +3443,6 @@ class TestBatch2DeploymentCredentials:
         """keep_slot without source_revision or with source_revision=null is rejected and leaves pool unchanged."""
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             rows={
                 "FIRECRAWL_API_KEY": "fc-key-B-0002",
                 "FIRECRAWL_API_KEY_2": "fc-key-C-0003",
@@ -3564,7 +3508,6 @@ class TestBatch2DeploymentCredentials:
         monkeypatch.setenv("EXA_API_KEY", "exa-test-key-0001")
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={
                 "BOCHA_API_KEY": "bocha-test-key-0001",
@@ -3612,7 +3555,6 @@ class TestBatch2DeploymentCredentials:
         )
         client_pending, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={"BOCHA_API_KEY": "bocha-pending-apply-0001"},
             revision=3,
@@ -3640,7 +3582,6 @@ class TestBatch2DeploymentCredentials:
         )
         client_ef, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="everflow",
             rows={},
             revision=0,
@@ -3668,7 +3609,6 @@ class TestBatch2DeploymentCredentials:
         """Any substantive cloud key write (including .env -> web first write) requires confirmation when cloud computers exist."""
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={"SANDBOX_PROVIDER": "docker"},
             revision=4,
@@ -3751,7 +3691,6 @@ class TestBatch2DeploymentCredentials:
         monkeypatch.setattr(dalton_settings, "HOST_MODE", "oss")
         client_core, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={},
             revision=0,
@@ -3766,7 +3705,6 @@ class TestBatch2DeploymentCredentials:
         # 2. Everflow profile defaults (all unset)
         client_ef, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="everflow",
             rows={},
             revision=0,
@@ -3782,7 +3720,6 @@ class TestBatch2DeploymentCredentials:
         monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "")
         client_empty_env, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             env_at_start={
                 "DALTON_ARTIFACT_PUBLISHING_ENABLED": "",
@@ -3807,7 +3744,6 @@ class TestBatch2DeploymentCredentials:
             monkeypatch.setenv(k, v)
         client_env, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             env_at_start=env_truthy,
             rows={},
@@ -3831,7 +3767,6 @@ class TestBatch2DeploymentCredentials:
             monkeypatch.delenv(key, raising=False)
         client_unapplied, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="everflow",
             env_at_start={},
             rows={"DALTON_ARTIFACT_PUBLISHING_ENABLED": "true", "DALTON_BUDGET_GATE": "1"},
@@ -3850,7 +3785,6 @@ class TestBatch2DeploymentCredentials:
 
         client, fake_store = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={},
             revision=0,
@@ -3949,7 +3883,6 @@ class TestBatch2DeploymentCredentials:
 
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={"BRAND_NAME": "AcmeCore"},
             revision=1,
@@ -4033,7 +3966,6 @@ class TestBatch2DeploymentCredentials:
         monkeypatch.setenv("GEMINI_API_KEY", "gemini-padded-test-key-0001")
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="everflow",
             rows={},
             revision=0,
@@ -4137,7 +4069,6 @@ class TestBatch2DeploymentCredentials:
         clock["now"] = 1250.0
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={"BRAND_NAME": "AcmeCore"},
             revision=1,
@@ -4167,7 +4098,6 @@ class TestBatch2DeploymentCredentials:
 
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={"BRAND_NAME": "AcmeCore"},
             revision=1,
@@ -4256,7 +4186,6 @@ class TestBatch2DeploymentCredentials:
         # Worker B handles PUT and applies rev 1 locally without error
         client, _ = self._setup_batch2_env(
             monkeypatch,
-            max_batch=2,
             profile="core",
             rows={},
             revision=0,
@@ -4320,55 +4249,9 @@ class TestBatch3Step3aDeploymentCredentials:
         )
         return mock_client
 
-    def test_default_max_batch_2_gates_batch3_fields_and_discord_probe(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Step 4d opens Batch 4 by default; verify rollback to DEFAULT_MAX_BATCH == 2 gates Batch 3.
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 2)
-        key_specs.cache_clear()
-        monkeypatch.setenv("DALTON_PROFILE", "everflow")
-        fake_db = _FakeEncryptedStore(revision=0)
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        _patch_local_admin(monkeypatch)
-        client = _make_client()
-
-        # GET omits all 17 Batch 3 fields while DEFAULT_MAX_BATCH == 2
-        g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
-        assert g.status_code == 200
-        names = {f["name"] for f in g.json()["fields"]}
-        assert "DALTON_DISCORD_BOT_TOKEN" not in names
-        assert "DALTON_CAP_CHANNEL_GATEWAY" not in names
-        assert "WEB_BASE_URL" not in names
-
-        # PUT rejects Batch 3 fields as unknown_setting
-        p = client.put(
-            ENDPOINT,
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "expected_revision": 0,
-                "values": {"DALTON_DISCORD_BOT_TOKEN": "test-secret-not-real-disc-0001"},
-            },
-        )
-        assert p.status_code == 422
-        assert p.json()["errors"] == [{"setting_name": "_unknown", "reason": "unknown_setting"}]
-
-        # POST /test rejects target="discord_bot" while DEFAULT_MAX_BATCH == 2
-        t = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "target": "discord_bot",
-                "values": {"DALTON_DISCORD_BOT_TOKEN": "test-secret-not-real-disc-0001"},
-            },
-        )
-        assert t.status_code == 422
-        assert t.json()["errors"] == [{"setting_name": "_unknown", "reason": "unknown_setting"}]
-
     def test_batch3_everflow_only_profile_gate_and_field_validations(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(revision=0)
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
@@ -4385,7 +4268,7 @@ class TestBatch3Step3aDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # Core profile hides all 17 Batch 3 fields even when DEFAULT_MAX_BATCH == 3
+        # Core profile hides all 17 Batch 3 fields in Core profile
         monkeypatch.setenv("DALTON_PROFILE", "core")
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
@@ -4546,8 +4429,6 @@ class TestBatch3Step3aDeploymentCredentials:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import httpx
-
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(
@@ -4674,7 +4555,6 @@ class TestBatch3Step3aDeploymentCredentials:
         from src.dalton.app.router import router as dalton_router
 
         svc_token = "test-service-token-runtime-creds-0123456789"
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         monkeypatch.setenv("DALTON_ENABLED", "1")
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_token)
@@ -4781,7 +4661,7 @@ class TestBatch3Step3aDeploymentCredentials:
 
 
 class TestBatch4Step4cDeploymentCredentials:
-    """Step 4c contract tests: DEFAULT_MAX_BATCH=3 gate, 38 B6 fields + 2 compat aliases,
+    """Step 4c contract tests: 38 B6 fields + 2 compat aliases,
     secret isolation sets, profile scoping (5 Whisper items CORE-only, transcription cap both),
     store.py validation (egress policy, endpoint-change key guard, embedding, Whisper isolation,
     transcription prereqs), and probes.py (official-only llm_provider, embedding, whisper_asr)
@@ -4858,14 +4738,11 @@ class TestBatch4Step4cDeploymentCredentials:
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
         monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "minio-secret")
 
-    def test_default_max_batch_stays_3_gates_batch4_and_expands_secret_isolation(
+    def test_batch4_catalog_counts_and_secret_isolation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.dalton import settings as dalton_settings
 
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-        assert dc_catalog.OWNER_FILTER_MIN_BATCH == 1
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
         assert len(dc_catalog.BATCH4_FIELD_SPECS) == 14
         all_llm_specs = dc_catalog.iter_all_catalog_llm_field_specs()
         active_llm_specs = dc_catalog.iter_active_llm_field_specs(env_view={})
@@ -4895,48 +4772,9 @@ class TestBatch4Step4cDeploymentCredentials:
         assert "FMP_API_KEY" not in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
         assert "FMP_API_KEY" not in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
 
-        # While DEFAULT_MAX_BATCH == 3, GET / PUT / POST /test hide and reject Batch 4.
-        monkeypatch.setenv("DALTON_PROFILE", "core")
-        key_specs.cache_clear()
-        fake_db = _FakeEncryptedStore(revision=0)
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        _patch_local_admin(monkeypatch)
-        client = _make_client()
-
-        g = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
-        assert g.status_code == 200
-        names = {f["name"] for f in g.json()["fields"]}
-        assert names.isdisjoint(b4_spec_names)
-
-        put_res = client.put(
-            ENDPOINT,
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "expected_revision": 0,
-                "values": {"OPENAI_API_KEY": "sk-gated-secret-0001"},
-            },
-        )
-        assert put_res.status_code == 422
-        assert put_res.json()["errors"] == [
-            {"setting_name": "_unknown", "reason": "unknown_setting"}
-        ]
-        assert "sk-gated-secret-0001" not in put_res.text
-
-        for target in ("openai_llm", "embedding", "whisper_asr"):
-            probe_res = client.post(
-                f"{ENDPOINT}/test",
-                headers={"Authorization": "Bearer local-jwt"},
-                json={"target": target},
-            )
-            assert probe_res.status_code == 422
-            assert probe_res.json()["errors"] == [
-                {"setting_name": "_unknown", "reason": "unknown_setting"}
-            ]
-
     def test_batch4_profile_visibility_and_two_env_lock_aliases(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         key_specs.cache_clear()
         fake_db = _FakeEncryptedStore(revision=0)
         monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
@@ -4961,13 +4799,14 @@ class TestBatch4Step4cDeploymentCredentials:
         }
         active_llm_keys = {s.name for s in dc_catalog.iter_active_llm_field_specs(env_view={})}
         static_b4_keys = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS}
+        all_b4_keys = static_b4_keys | {s.name for s in dc_catalog.iter_all_catalog_llm_field_specs()}
 
         # Everflow exposes 13 active LLM + 2 switches + 8 embedding (CONVERSATION_ARCHIVE on) = 23 fields;
         # hides 4 Whisper keys (TRANSCRIPTION off + RESEARCHDATA_BRIDGE on) and 9 zero-model LLM keys.
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200
-        ef_fields = {f["name"]: f for f in g_ef.json()["fields"] if f["batch"] == 4}
+        ef_fields = {f["name"]: f for f in g_ef.json()["fields"] if f["name"] in all_b4_keys}
         assert set(ef_fields.keys()) == (static_b4_keys - whisper_keys) | active_llm_keys
         assert "DALTON_CAP_TRANSCRIPTION" in ef_fields
         assert ef_fields.keys().isdisjoint(whisper_keys)
@@ -5007,7 +4846,7 @@ class TestBatch4Step4cDeploymentCredentials:
         g_core_no_archive = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core_no_archive.status_code == 200
         core_no_archive_fields = {
-            f["name"]: f for f in g_core_no_archive.json()["fields"] if f["batch"] == 4
+            f["name"]: f for f in g_core_no_archive.json()["fields"] if f["name"] in all_b4_keys
         }
         assert set(core_no_archive_fields.keys()) == (static_b4_keys - embedding_keys) | active_llm_keys
 
@@ -5018,7 +4857,7 @@ class TestBatch4Step4cDeploymentCredentials:
         )
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
-        core_fields = {f["name"]: f for f in g_core.json()["fields"] if f["batch"] == 4}
+        core_fields = {f["name"]: f for f in g_core.json()["fields"] if f["name"] in all_b4_keys}
         assert set(core_fields.keys()) == static_b4_keys | active_llm_keys
         assert "OPENAI_BASE_URL" not in core_fields
         assert "ANTHROPIC_BASE_URL" not in core_fields
@@ -5073,7 +4912,6 @@ class TestBatch4Step4cDeploymentCredentials:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         self._patch_public_dns(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5244,7 +5082,6 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5427,7 +5264,6 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5536,7 +5372,6 @@ class TestBatch4Step4cDeploymentCredentials:
 
         self._patch_public_dns(monkeypatch)
         self._enable_core_asr_storage(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5663,7 +5498,6 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5738,7 +5572,6 @@ class TestBatch4Step4cDeploymentCredentials:
 
         self._patch_public_dns(monkeypatch)
         self._enable_core_asr_storage(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -5888,7 +5721,6 @@ class TestBatch4Step4cDeploymentCredentials:
 
         self._patch_public_dns(monkeypatch)
         self._enable_core_asr_storage(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -6108,7 +5940,6 @@ class TestBatch4Step4cDeploymentCredentials:
         import httpx
 
         self._patch_public_dns(monkeypatch)
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("DALTON_OPERATOR_LLM_ENDPOINTS", raising=False)
@@ -6251,7 +6082,6 @@ class TestStep4cPrimeOwnerGating:
     def test_single_request_enable_and_fill_and_owner_disabled_422(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setenv("CHANNEL_GATEWAY_URL", "https://gw.example.com")
@@ -6348,7 +6178,6 @@ class TestStep4cPrimeOwnerGating:
     def test_disabling_capability_retains_db_row_pauses_runtime_export_and_keeps_redaction(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setattr(setup_env, "_at_start", {})
@@ -6419,7 +6248,6 @@ class TestStep4cPrimeOwnerGating:
     def test_dynamic_llm_derivation_disabled_providers_and_everflow_whisper_override(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setattr(setup_env, "_at_start", {})
@@ -6506,8 +6334,6 @@ class TestStep4cPrimeOwnerGating:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Step 4d enables Batch 1–3 owner filtering: disabling Discord hides fields & pauses export while retaining DB rows."""
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-        assert dc_catalog.OWNER_FILTER_MIN_BATCH == 1
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setattr(setup_env, "_at_start", {})
@@ -6644,8 +6470,6 @@ class TestStep4cPrimeOwnerGating:
     ) -> None:
         """Disabling Gemini pauses GOOGLE_API_KEY export while retaining _at_start for group read, redaction, and re-enable."""
         import os
-
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -6683,80 +6507,6 @@ class TestStep4cPrimeOwnerGating:
         setup_env.export({})
         assert os.environ.get("GOOGLE_API_KEY") == legacy_google_key
 
-    def test_batch3_get_put_and_export_do_not_call_get_model_config(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """When rolled back to Batch 3, GET / PUT / export never call LLM.get_model_config or touch the model catalog."""
-        from src.dalton.database import team_model_catalog as tmc_db
-        from src.dalton.deployment_credentials import router as dc_router
-        from src.llms.llm import LLM
-
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 3)
-        monkeypatch.setenv("DALTON_PROFILE", "core")
-        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
-        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-        key_specs.cache_clear()
-
-        def _forbid(*args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("Batch 3 request/export path must not touch LLM.get_model_config()")
-
-        monkeypatch.setattr(LLM, "get_model_config", _forbid)
-        monkeypatch.setattr(dc_catalog, "get_in_memory_model_config", _forbid)
-        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", _forbid)
-
-        fake_db = _FakeEncryptedStore(revision=1, rows={"TAVILY_API_KEY": "tvly-batch3-no-mc-0001"})
-        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
-        _patch_local_admin(monkeypatch)
-        monkeypatch.setattr(setup_env, "_at_start", {})
-
-        async def _no_counts() -> dict[str, int]:
-            return {"daytona": 0, "e2b": 0}
-
-        monkeypatch.setattr(dc_router, "read_existing_cloud_computer_counts", _no_counts)
-        monkeypatch.setattr(
-            setup_apply,
-            "refresh",
-            create_autospec(_ORIG_SETUP_REFRESH, return_value=True),
-        )
-        monkeypatch.setattr(
-            setup_follow,
-            "publish_changed",
-            create_autospec(_ORIG_PUBLISH_CHANGED, return_value=None),
-        )
-
-        client = _make_client()
-
-        # 1. GET succeeds without touching model catalog.
-        r_get = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
-        assert r_get.status_code == 200
-        assert any(f["name"] == "TAVILY_API_KEY" for f in r_get.json()["fields"])
-
-        # 2. PUT succeeds without touching model catalog.
-        r_put = client.put(
-            ENDPOINT,
-            headers={"Authorization": "Bearer local-jwt"},
-            json={
-                "expected_revision": 1,
-                "values": {"TAVILY_API_KEY": "tvly-batch3-no-mc-0002"},
-            },
-        )
-        assert r_put.status_code == 200
-        assert r_put.json()["revision"] == 2
-
-        # 3. Runtime effective_values() and export() succeed without touching model catalog.
-        eff = setup_env.effective_values(fake_db.rows)
-        assert eff.get("TAVILY_API_KEY") == "tvly-batch3-no-mc-0002"
-        setup_env.export(fake_db.rows)
-
-        # 4. Probing a Batch 4 LLM target in Batch 3 rejects with 422 without touching model catalog.
-        r_probe = client.post(
-            f"{ENDPOINT}/test",
-            headers={"Authorization": "Bearer local-jwt"},
-            json={"target": "openai_llm", "values": {"OPENAI_API_KEY": "sk-test-0001"}},
-        )
-        assert r_probe.status_code == 422
-
     def test_batch4_uses_in_memory_cached_catalog_without_db_and_updates_on_refresh(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -6768,8 +6518,6 @@ class TestStep4cPrimeOwnerGating:
         from src.dalton.deployment_credentials import router as dc_router
         from src.dalton.services.team_model_catalog import compiled as tmc_compiled
         from src.llms.llm import ModelConfig
-
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -6886,7 +6634,6 @@ class TestStep4cPrimeOwnerGating:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Batch 2 write contract: turning off COLLEAGUE_SHARING alone while dispatch is active returns 422."""
-        assert dc_catalog.DEFAULT_MAX_BATCH == 4
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         key_specs.cache_clear()
 
@@ -7541,8 +7288,6 @@ class TestStep4cPrimeOwnerGating:
     ) -> None:
         """Review item 5: GEMINI_API_KEY / GOOGLE_API_KEY (and OPENAI_API_KEY) remain exported while active embeddings use that provider."""
         import os
-
-        monkeypatch.setattr(dc_catalog, "DEFAULT_MAX_BATCH", 4)
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         key_specs.cache_clear()

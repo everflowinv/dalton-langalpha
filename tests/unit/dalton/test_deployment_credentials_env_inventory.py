@@ -444,10 +444,14 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         "DALTON_TRANSCRIPTION_ENABLED",
     }
     assert b4_catalog_names & b4_aliases == set()
+    b4_group_names = {
+        *(spec.credential_group for spec in BATCH4_FIELD_SPECS if spec.credential_group),
+        *(spec.credential_group for spec in all_llm_specs if spec.credential_group),
+    }
     b4_group_lock_keys = {
         key
-        for grp in iter_credential_group_specs().values()
-        if grp.batch == 4
+        for group_name, grp in iter_credential_group_specs().items()
+        if group_name in b4_group_names
         for key in grp.lock_keys
     }
     assert b4_aliases.issubset(b4_group_lock_keys), (
