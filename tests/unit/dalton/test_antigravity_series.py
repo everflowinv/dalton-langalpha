@@ -916,9 +916,10 @@ class TestResolveCatalogModelDisplay:
             model_config=mc,
             only_when_catalog_lacks_visible_name=True,
         ) == ("antigravity-oauth", "high", "Gemini 4 Hydrogen")
+        # Muse entries now carry their own display_name in the catalog, so admission mode leaves it to the frontend
         assert resolve_catalog_model_display(
             "muse-spark-1.3-oauth",
             provider="muse-oauth",
             model_config=mc,
             only_when_catalog_lacks_visible_name=True,
-        ) == ("muse-oauth", None, "Muse Spark 1.3")
+        ) == ("muse-oauth", None, None)
