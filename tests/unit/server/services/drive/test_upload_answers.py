@@ -25,6 +25,16 @@ from src.server.services.drive.service import DriveError
 from src.server.services.livefs.tokens import LivefsIdentity
 
 
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
+
+
 def test_a_path_with_a_lone_surrogate_is_refused_as_a_path():
     with pytest.raises(DriveError) as refused:
         normalize("notes/\ud800.md")

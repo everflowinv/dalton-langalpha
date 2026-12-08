@@ -2878,16 +2878,29 @@ def drive_disabled_reasons() -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def is_drive_blocked_by_dalton() -> bool:
-    """Return True when active Dalton switches require Drive to stay off."""
+def is_drive_blocked_by_dalton(*, explicit_enable: bool = True) -> bool:
+    """Return True when Dalton requires Drive to stay off.
+
+    When ``explicit_enable`` is False (no explicit ``features.drive.enabled: true``
+    override in infrastructure config), Drive stays off by default whenever Dalton
+    is enabled (both Everflow and Core profiles). When ``explicit_enable`` is True,
+    Drive is still forced off if any blocking Dalton switch is active.
+    """
+    from src.dalton.settings import is_dalton_enabled
+
+    if not is_dalton_enabled():
+        return False
+    if not explicit_enable:
+        return True
     return bool(drive_disabled_reasons())
 
 
 def check_drive_startup_guard(log: logging.Logger) -> bool:
     """Log an error at startup if ``features.drive.enabled`` is refused by Dalton.
 
-    Returns ``True`` when Drive was configured enabled and forced off by active
-    colleague access or ``computer_cli_tokens``; returns ``False`` otherwise.
+    Returns ``True`` when Drive was explicitly configured enabled and forced off
+    by active colleague access or ``computer_cli_tokens``; returns ``False``
+    otherwise.
     """
     from src.config import features as feature_catalog
 
@@ -2895,11 +2908,7 @@ def check_drive_startup_guard(log: logging.Logger) -> bool:
     if spec is None:
         return False
     override = feature_catalog.get_infrastructure_config().features.get("drive")
-    configured_enabled = (
-        override.enabled
-        if override is not None and override.enabled is not None
-        else spec.enabled
-    )
+    configured_enabled = override is not None and override.enabled is True
     if not configured_enabled:
         return False
     reasons = drive_disabled_reasons()

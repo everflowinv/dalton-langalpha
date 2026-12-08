@@ -1140,7 +1140,11 @@ async def astream_agent_workflow(
         )
         # A person's former memos are filed into their Drive wherever it is
         # reached: here for their agent, at the Drive's page for them.
-        _fire_and_forget(former_memos.settle(user_id, runtime.store), name="former_memos")
+        # DALTON-HOOK(drive-kill-switch): skip former_memos settlement when Drive is off at deployment level
+        from src.config.features import is_feature_enabled_system as _is_feature_enabled_system
+
+        if _is_feature_enabled_system("drive"):
+            _fire_and_forget(former_memos.settle(user_id, runtime.store), name="former_memos")
 
         registry_store = BackgroundRegistryStore.get_instance()
         background_registry = await registry_store.get_or_create_registry(thread_id)

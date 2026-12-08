@@ -216,7 +216,7 @@ def test_drive_disabled_by_default_in_dalton_and_core_configs(monkeypatch):
         if key == "drive":
             return SystemFlag(
                 enabled=False,
-                gate=feature_catalog.FeatureGate.OPT_IN,
+                gate=feature_catalog.FeatureGate.NONE,
                 min_tier=None,
             )
         return real_system_flag(key)
@@ -224,6 +224,79 @@ def test_drive_disabled_by_default_in_dalton_and_core_configs(monkeypatch):
     monkeypatch.setattr(feature_catalog, "system_flag", _disabled_drive)
     resolved = effective_flags({"drive": True})
     assert resolved["drive"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dalton_profile", "app_env"),
+    [
+        ("everflow", ""),
+        ("everflow", "dalton"),
+        ("core", ""),
+        ("core", "core"),
+    ],
+)
+async def test_drive_off_by_default_in_everflow_and_core_profiles(
+    monkeypatch, dalton_profile: str, app_env: str
+):
+    """Under both DALTON_PROFILE=everflow and core (with or without APP_ENV),
+    Drive stays off across system flag, effective flags, Drive service, agent
+    file routes, and Drive HTTP/mount routers."""
+    from src.config import core as config_core
+    from src.dalton.settings import _clear_dalton_config_caches
+
+    monkeypatch.setenv("DALTON_PROFILE", dalton_profile)
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.delenv("DALTON_ENABLED", raising=False)
+    monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
+    config_core.clear_config_cache()
+    _clear_dalton_config_caches()
+
+    try:
+        assert is_feature_enabled_system("drive") is False
+        assert effective_flags(None)["drive"] is False
+        assert effective_flags({"drive": True})["drive"] is False
+
+        # Upstream Drive service reads per-user feature state -> False.
+        monkeypatch.setattr(
+            "src.server.services.features._get_overrides",
+            AsyncMock(return_value={"drive": True}),
+        )
+        assert await drive_service_mod.enabled(OWNER) is False
+
+        # Agent file routing binds NothingHere (not DriveRoute) when Drive is off.
+        sb = _StubSandboxBackend()
+        gates = IdentityGates(
+            user_memory=False,
+            workspace_memory=False,
+            user_data=False,
+            workflow=False,
+            workflow_fs=False,
+            workflow_tool=False,
+            channels=False,
+            drive=effective_flags(None)["drive"],
+        )
+        fs, _ = build_filesystem_backend(
+            backend=sb,
+            gates=gates,
+            store=None,
+            user_id=OWNER,
+            workspace_id="ws-1",
+            workspace_owner_id=OWNER,
+            call=CallContext(workspace_id="ws-1", caller_user_id=OWNER),
+        )
+        assert isinstance(fs.route_for(SECRET_PATH), NothingHere)
+
+        # Drive REST and LiveFS mount routes return 404 before auth/param checks.
+        app = FastAPI()
+        app.include_router(drive_app.router)
+        app.include_router(drive_mount_app.router)
+        client = TestClient(app)
+        assert client.get("/api/v1/drive/spaces").status_code == 404
+        assert client.get("/api/v1/livefs/drive/manifest").status_code == 404
+    finally:
+        config_core.clear_config_cache()
+        _clear_dalton_config_caches()
 
 
 @pytest.mark.asyncio

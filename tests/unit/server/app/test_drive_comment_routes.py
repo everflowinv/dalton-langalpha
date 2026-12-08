@@ -26,6 +26,16 @@ _ENTRY = "00000000-0000-0000-0000-0000000000d0"
 _PAGE = b"<!doctype html><html><head><title>t</title></head><body>hi</body></html>"
 
 
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
+
+
 @pytest_asyncio.fixture
 async def client():
     app = create_test_app(drive_routes.router)

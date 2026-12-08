@@ -17,6 +17,16 @@ THEIRS = Space("22222222-2222-4222-8222-222222222222", "personal", "user-2", NOW
 READS = "src.server.services.drive.service.reads"
 
 
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
+
+
 @pytest.mark.asyncio
 async def test_personal_names_the_callers_own_space():
     with patch(f"{READS}.personal_space", AsyncMock(return_value=MINE)) as made:
