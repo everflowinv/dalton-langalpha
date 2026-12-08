@@ -46,6 +46,7 @@ fi
 import json
 import os
 import secrets
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -154,6 +155,50 @@ if cutover_state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.
     assert rh_health.get("ok") is True, f"research-host healthz failed: {rh_health}"
     assert rh_health.get("draining") is not True, f"research-host is draining: {rh_health}"
     print(f"[0a-host] GET {research_host_url}/healthz OK: draining={rh_health.get('draining')}")
+
+# 0a-daemon. Optional host-task-daemon (:8952) /healthz check when loaded in launchd
+try:
+    _htd_loaded = (
+        subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/com.dalton.host-task-daemon"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        ).returncode
+        == 0
+    )
+except (FileNotFoundError, OSError, subprocess.SubprocessError):
+    _htd_loaded = False
+
+if _htd_loaded:
+    _daemon_port = int(merged_env.get("DALTON_HOST_TASK_DAEMON_PORT") or "8952")
+    _daemon_url = f"http://127.0.0.1:{_daemon_port}"
+    with urllib.request.urlopen(f"{_daemon_url}/healthz", timeout=10) as htd_resp:
+        htd_health = json.loads(htd_resp.read().decode("utf-8"))
+    assert isinstance(htd_health, dict), f"host-task-daemon healthz invalid: {htd_health}"
+    assert htd_health.get("ok") is True, f"host-task-daemon healthz ok!=true: {htd_health}"
+    assert htd_health.get("owner_lock_held") is True, (
+        f"host-task-daemon healthz owner_lock_held!=true: {htd_health}"
+    )
+    assert htd_health.get("draining") is False, (
+        f"host-task-daemon healthz draining!=false: {htd_health}"
+    )
+    assert htd_health.get("fence_lost") is False, (
+        f"host-task-daemon healthz fence_lost!=false: {htd_health}"
+    )
+    print(
+        f"[0a-daemon] GET {_daemon_url}/healthz OK: "
+        f"owner_lock_held={htd_health.get('owner_lock_held')} "
+        f"draining={htd_health.get('draining')} "
+        f"fence_lost={htd_health.get('fence_lost')} "
+        f"active_runs={htd_health.get('active_runs')}"
+    )
+else:
+    print(
+        "[0a-daemon] com.dalton.host-task-daemon is not loaded in launchd; "
+        "skipping host-task-daemon /healthz check"
+    )
 
 # 0b. Bad token -> 401 (matches researchdata_bridge.py _is_valid_mcp_token rejection)
 bad_req = urllib.request.Request(

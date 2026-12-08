@@ -163,6 +163,9 @@ echo "$(date '+%F %T') ok  32.0M {incr_bdir} id={incr_id} kind=incremental tag=d
     (fake_bin / "launchctl").write_text(
         f"""#!/bin/bash
 echo "launchctl:$*" >> "{events_trace}"
+if [ "$1" = "print" ] && echo "$*" | grep -q "com.dalton.host-task-daemon"; then
+  exit 113
+fi
 if [ "$1" = "list" ]; then
   if [ "{1 if bridge_mode else 0}" = "1" ]; then
     echo "123 0 com.dalton.researchdata-bridge"

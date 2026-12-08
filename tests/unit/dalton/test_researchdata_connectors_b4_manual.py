@@ -2295,16 +2295,27 @@ def test_check_bridge_sh_staged_assertions_offline(tmp_path: Path, mode: str) ->
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
+    fake_lctl_bin = tmp_path / "fake_launchctl_bin"
+    fake_lctl_bin.mkdir(exist_ok=True)
+    fake_lctl = fake_lctl_bin / "launchctl"
+    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.chmod(0o755)
     urlopen_double = create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen)
     orig_argv = sys.argv
     orig_urlopen = urllib.request.urlopen
+    orig_path = os.environ.get("PATH")
     try:
+        os.environ["PATH"] = f"{fake_lctl_bin}:{orig_path or ''}"
         urllib.request.urlopen = urlopen_double
         sys.argv = ["check_bridge.py", str(env_file), str(host_env_file), str(REPO_ROOT), mode]
         exec(compile(py_code, "check_bridge.sh", "exec"), {"__name__": "__main__"})
     finally:
         urllib.request.urlopen = orig_urlopen
         sys.argv = orig_argv
+        if orig_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = orig_path
 
     if mode == "full":
         assert "http://127.0.0.1:8951/mcp/alphaengine" not in seen_urls
@@ -4537,6 +4548,12 @@ def test_check_bridge_sh_forward_migrated_requires_admin_tokens_and_prints_alpha
         )
 
     fake_open = create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen)
+    fake_lctl_bin = tmp_path / "fake_launchctl_bin"
+    fake_lctl_bin.mkdir(exist_ok=True)
+    fake_lctl = fake_lctl_bin / "launchctl"
+    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_lctl_bin}:{os.environ.get('PATH', '')}")
     monkeypatch.setattr(urllib.request, "urlopen", fake_open)
     monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
@@ -5932,10 +5949,16 @@ def test_check_bridge_sh_b3b_steady_inline_comment_precedence_and_docker_ps_fail
                     )
         raise AssertionError(f"unexpected url in b3b_steady check_bridge.sh: {url}")
 
+    fake_lctl_bin = tmp_path / "fake_launchctl_bin"
+    fake_lctl_bin.mkdir(exist_ok=True)
+    fake_lctl = fake_lctl_bin / "launchctl"
+    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.chmod(0o755)
     buf = io.StringIO()
     with monkeypatch.context() as mp:
         for k in ("DALTON_BATCH4_CONNECTORS_ENABLED", "DALTON_BRIDGE_MCP_MODE", "APP_ENV", "DALTON_PROFILE"):
             mp.delenv(k, raising=False)
+        mp.setenv("PATH", f"{fake_lctl_bin}:{os.environ.get('PATH', '')}")
         mp.setattr(urllib.request, "urlopen", _fake_urlopen)
         mp.setattr(sys, "stdout", buf)
         # Empty 4th arg = argument-less invocation

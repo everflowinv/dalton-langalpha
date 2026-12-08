@@ -1448,6 +1448,14 @@ async def test_check_bridge_sh_allows_bridge_community_routes_and_reaches_wiki_a
                 }
             )
 
+        import os as _os
+
+        fake_lctl_bin = tmp_path / "fake_launchctl_bin"
+        fake_lctl_bin.mkdir(exist_ok=True)
+        fake_lctl = fake_lctl_bin / "launchctl"
+        fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+        fake_lctl.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_lctl_bin}:{_os.environ.get('PATH', '')}")
         monkeypatch.setattr(
             urllib.request,
             "urlopen",

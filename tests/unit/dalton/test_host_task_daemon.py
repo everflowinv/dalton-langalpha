@@ -2099,3 +2099,163 @@ def test_bridge_repo_env_host_runner_url_propagates_config_env_import_error(
     )
     with pytest.raises(ModuleNotFoundError):
         bridge_mod._read_repo_env_host_runner_url({})
+
+
+@pytest.mark.asyncio
+async def test_daemon_admin_undrain_auth_clears_draining_and_resumes_intake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /admin/undrain requires admin token, clears draining state (even after 409 drain timeout
+    or while an in-flight drain is waiting), and restores host-run intake without restarting."""
+    data_root = tmp_path / "undrain-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    started_flag = tmp_path / "undrain-started.flag"
+    release_flag = tmp_path / "undrain-release.flag"
+    _make_bbg_script(
+        data_root,
+        f'touch "{started_flag}"\n'
+        f'while [ ! -f "{release_flag}" ]; do sleep 0.05; done\n'
+        'echo \'{"ok": true, "finished": true}\'',
+    )
+
+    cfg = daemon_mod.HostTaskDaemonConfig(
+        host="127.0.0.1",
+        port=0,
+        data_tasks_data_root=data_root,
+        research_home=tmp_path / "research-home",
+        repo_python=Path(sys.executable),
+        admin_token="undrain-admin-secret",
+        mcp_token="undrain-mcp-nonadmin",
+        host_task_sigterm_grace_s=0.2,
+    )
+    rt = daemon_mod.HostTaskDaemonRuntime(cfg)
+    await rt.start()
+    try:
+        assert rt.manager is not None
+        _attach_live_ps_autospec(rt.manager, monkeypatch)
+        admin_hdrs = {"Authorization": "Bearer undrain-admin-secret"}
+
+        # Auth & method guards on /admin/undrain
+        c401, _ = await _drive_daemon_http(rt, "POST", "/admin/undrain")
+        assert c401 == 401
+        c403, _ = await _drive_daemon_http(
+            rt,
+            "POST",
+            "/admin/undrain",
+            headers={"Authorization": "Bearer undrain-mcp-nonadmin"},
+        )
+        assert c403 == 403
+        c405, _ = await _drive_daemon_http(rt, "GET", "/admin/undrain", headers=admin_hdrs)
+        assert c405 == 405
+
+        # Start an active host task so drain times out with 409
+        run_task = asyncio.create_task(
+            _drive_daemon_http(
+                rt,
+                "POST",
+                "/internal/data-tasks/host-run",
+                headers=admin_hdrs,
+                body={
+                    "generation": 20,
+                    "run_id": "undrain-run-1",
+                    "job_key": "bbg-data-pull-asia",
+                    "host_mode": "run",
+                    "timeout": 20,
+                    "no_output_timeout": 20,
+                },
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while not started_flag.exists():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.05)
+
+        to_code, to_body = await _drive_daemon_http(
+            rt,
+            "POST",
+            "/admin/drain",
+            headers=admin_hdrs,
+            body={"timeout": 0.1},
+        )
+        assert to_code == 409
+        assert to_body["draining"] is True
+
+        # While draining, new host-run is rejected with 503 service_draining
+        rej_code, rej_body = await _drive_daemon_http(
+            rt,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers=admin_hdrs,
+            body={
+                "generation": 21,
+                "run_id": "undrain-run-blocked",
+                "job_key": "bbg-data-pull-asia",
+                "host_mode": "run",
+                "timeout": 10,
+                "no_output_timeout": 10,
+            },
+        )
+        assert rej_code == 503
+        assert rej_body.get("error") == "service_draining"
+
+        # Start a longer in-flight drain and immediately cancel it with POST /admin/undrain
+        slow_drain_task = asyncio.create_task(
+            _drive_daemon_http(
+                rt,
+                "POST",
+                "/admin/drain",
+                headers=admin_hdrs,
+                body={"timeout": 5.0},
+            )
+        )
+        await asyncio.sleep(0.1)
+
+        ud_code, ud_body = await _drive_daemon_http(
+            rt,
+            "POST",
+            "/admin/undrain",
+            headers=admin_hdrs,
+        )
+        assert ud_code == 200
+        assert ud_body["ok"] is True
+        assert ud_body["status"] == "active"
+        assert ud_body["draining"] is False
+        assert ud_body["owner_lock_held"] is True
+
+        slow_code, slow_body = await asyncio.wait_for(slow_drain_task, timeout=5.0)
+        assert slow_code == 409
+        assert slow_body["error"] == "drain_cancelled"
+
+        # /healthz confirms daemon is healthy and accepting again
+        hz_code, hz_body = await _drive_daemon_http(rt, "GET", "/healthz")
+        assert hz_code == 200
+        assert hz_body["ok"] is True
+        assert hz_body["draining"] is False
+        assert hz_body["owner_lock_held"] is True
+
+        # Release the first task and verify a brand-new host-run succeeds after undrain
+        release_flag.write_text("go\n", encoding="utf-8")
+        r1_code, r1_body = await asyncio.wait_for(run_task, timeout=10.0)
+        assert r1_code == 200
+        assert r1_body["ok"] is True
+
+        r2_code, r2_body = await _drive_daemon_http(
+            rt,
+            "POST",
+            "/internal/data-tasks/host-run",
+            headers=admin_hdrs,
+            body={
+                "generation": 22,
+                "run_id": "undrain-run-2",
+                "job_key": "bbg-data-pull-asia",
+                "host_mode": "run",
+                "timeout": 10,
+                "no_output_timeout": 10,
+            },
+        )
+        assert r2_code == 200
+        assert r2_body["ok"] is True
+    finally:
+        release_flag.write_text("go\n", encoding="utf-8")
+        await rt.close()

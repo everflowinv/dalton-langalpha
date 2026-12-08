@@ -19,7 +19,8 @@
 #             kickstart + new-PID check, :8951/healthz matching pinned owner), com.dalton.alphaengine-mcp
 #             (:8950: kickstart + read-only /mcp tools/list when loaded), then com.dalton.researchdata-bridge
 #             (:8960: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req,
-#             120s budget), then re-check backend idle before backend restart/health.
+#             120s budget), and com.dalton.host-task-daemon (:8952: -B --self-test, drain, kickstart,
+#             :8952/healthz when loaded), then re-check backend idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
 #             before backend restart, atomically switch .deploy-current (symlinking dist
 #             and node_modules), verify import, kickstart com.dalton.channel-gateway,
@@ -44,6 +45,12 @@ LAUNCH_AGENTS_DIR="${DALTON_LAUNCH_AGENTS_DIR:-${HOME:-/tmp}/Library/LaunchAgent
 BRIDGE_PLIST_FILE="${DALTON_BRIDGE_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.researchdata-bridge.plist}"
 RESEARCH_HOST_PLIST_FILE="${DALTON_RESEARCH_HOST_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.research-host.plist}"
 RESEARCH_HOST_ENV_FILE="${DALTON_RESEARCH_HOST_ENV_FILE:-${HOME:-/tmp}/.config/dalton/research-host.env}"
+HOST_TASK_DAEMON_PLIST_FILE="${DALTON_HOST_TASK_DAEMON_PLIST_FILE:-${LAUNCH_AGENTS_DIR}/com.dalton.host-task-daemon.plist}"
+HOST_TASK_DAEMON_ENV_FILE="${DALTON_HOST_TASK_DAEMON_ENV_FILE:-${HOME:-/tmp}/.config/dalton/host-task-daemon.env}"
+HOST_TASK_DAEMON_PORT="${DALTON_HOST_TASK_DAEMON_PORT:-8952}"
+HOST_TASK_DAEMON_DRAIN_TIMEOUT="${DALTON_HOST_TASK_DAEMON_DRAIN_TIMEOUT:-60}"
+HOST_TASK_DAEMON_WAIT_TIMEOUT="${DALTON_HOST_TASK_DAEMON_WAIT_TIMEOUT:-30}"
+HOST_TASK_DAEMON_POLL_INTERVAL="${DALTON_HOST_TASK_DAEMON_POLL_INTERVAL:-1}"
 BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
 BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-300}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
@@ -169,10 +176,11 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
                             research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
-                            loaded in launchd: kickstart + read-only /mcp tools/list check), and
+                            loaded in launchd: kickstart + read-only /mcp tools/list check),
                             com.dalton.researchdata-bridge (kickstart + /healthz with 35s/req, 120s total budget
-                            requiring ok:true and initialized server_version), then re-check backend idle before
-                            touching backend.
+                            requiring ok:true and initialized server_version), and com.dalton.host-task-daemon
+                            (:8952, when loaded in launchd: -B --self-test + /admin/drain + kickstart + /healthz),
+                            then re-check backend idle before touching backend.
   --research-host           Update com.dalton.research-host (self-test, pin expected Guidepoint ownership, drain,
                             kickstart with confirmed new-PID check, /healthz, then re-check backend idle before
                             touching backend).
@@ -3350,6 +3358,15 @@ _on_deploy_interrupt_signal() {
       echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" >&2
     fi
   fi
+  if [ "${HOST_TASK_DAEMON_DRAINED:-0}" = "1" ] && [ "${HOST_TASK_DAEMON_RESTARTED:-0}" = "0" ]; then
+    if undrain_host_task_daemon; then
+      echo "host-task-daemon restored to accepting requests after SIG${sig}" >&2
+    else
+      echo "ERROR: failed to confirm host-task-daemon accepting requests after SIG${sig}; run manually:" >&2
+      echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_host_task_daemon'" >&2
+      echo "     curl -fsS -m5 http://127.0.0.1:${HOST_TASK_DAEMON_PORT}/healthz" >&2
+    fi
+  fi
   if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
     _stop_backend_drain || true
   fi
@@ -4289,6 +4306,10 @@ _is_research_host_loaded() {
   _is_launchd_service_loaded "com.dalton.research-host"
 }
 
+_is_host_task_daemon_loaded() {
+  _is_launchd_service_loaded "com.dalton.host-task-daemon"
+}
+
 _get_launchd_service_pid() {
   local label="${1:-}" pid=""
   [ -n "$label" ] || return 1
@@ -4436,12 +4457,12 @@ _service_uses_repo_venv() {
   if [ -z "$py" ]; then
     return 0
   fi
-  "$py" -B - "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$service" <<'PY'
+  "$py" -B - "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$HOST_TASK_DAEMON_PLIST_FILE" "$service" <<'PY'
 import os
 import plistlib
 import sys
 
-repo_root, bridge_plist, host_plist, service = sys.argv[1:5]
+repo_root, bridge_plist, host_plist, daemon_plist, service = sys.argv[1:6]
 default_py = os.path.join(repo_root, ".venv", "bin", "python")
 repo_venv_abs = os.path.abspath(os.path.join(repo_root, ".venv"))
 repo_venv_real = os.path.join(os.path.realpath(repo_root), ".venv")
@@ -4499,6 +4520,8 @@ if service == "bridge":
     targets = [(bridge_plist, os.path.join(repo_root, "scripts", "dalton", "research_runtime"))]
 elif service == "research_host":
     targets = [(host_plist, repo_root)]
+elif service == "host_task_daemon":
+    targets = [(daemon_plist, repo_root)]
 else:
     targets = [
         (bridge_plist, os.path.join(repo_root, "scripts", "dalton", "research_runtime")),
@@ -4528,7 +4551,7 @@ _run_host_service_self_test() {
     echo "ERROR: ${service} pre-deploy self-test failed: deploy python not found" >&2
     return 1
   }
-  "$py" -B - "$service" "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$RESEARCH_HOST_ENV_FILE" "$SELF_TEST_TIMEOUT_S" <<'PY' || rc=$?
+  "$py" -B - "$service" "$REPO_ROOT" "$BRIDGE_PLIST_FILE" "$RESEARCH_HOST_PLIST_FILE" "$RESEARCH_HOST_ENV_FILE" "$SELF_TEST_TIMEOUT_S" "$HOST_TASK_DAEMON_PLIST_FILE" "$HOST_TASK_DAEMON_ENV_FILE" <<'PY' || rc=$?
 import importlib
 import importlib.util
 import os
@@ -4540,7 +4563,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-service, repo_root, bridge_plist, host_plist, host_env_file, timeout_raw = sys.argv[1:7]
+service, repo_root, bridge_plist, host_plist, host_env_file, timeout_raw, daemon_plist, daemon_env_file = sys.argv[1:9]
 try:
     timeout_s = max(1.0, float(timeout_raw))
 except ValueError:
@@ -4564,6 +4587,15 @@ elif service == "research_host":
         host_env_file,
         "--repo-env-file",
         os.path.join(repo_root, ".env"),
+    ]
+    default_workdir = repo_root
+elif service == "host_task_daemon":
+    label = "host-task-daemon"
+    plist_path = daemon_plist
+    default_args = [
+        os.path.join(repo_root, "scripts", "dalton", "ops", "prod", "host_task_daemon.py"),
+        "--env-file",
+        daemon_env_file,
     ]
     default_workdir = repo_root
 else:
@@ -4598,6 +4630,11 @@ if plist_path and os.path.isfile(plist_path):
                 raw_workdir = wd.strip()
     except Exception:
         pass
+
+if service == "host_task_daemon" and not any(
+    tok == "--env-file" or tok.startswith("--env-file=") for tok in cmd_args
+):
+    cmd_args.extend(["--env-file", daemon_env_file])
 
 if "--self-test" not in cmd_args:
     cmd_args.append("--self-test")
@@ -4822,6 +4859,25 @@ def collect_secret_literals() -> list[str]:
                 for k, v in parsed_repo.items():
                     accum.setdefault(k, v)
                 _add_secrets_from_mapping(found, parsed_repo)
+        elif service == "host_task_daemon":
+            raw_candidates = [
+                arg_env_file,
+                child_env.get("DALTON_HOST_TASK_DAEMON_ENV_FILE", ""),
+                daemon_env_file,
+                os.path.join(repo_root, ".env"),
+            ]
+            seen_paths: set[str] = set()
+            accum_env: dict[str, str] = dict(child_env)
+            for cand in raw_candidates:
+                ep = _resolve_service_path(cand, workdir, effective_home)
+                if not ep or ep in seen_paths or not os.path.isfile(ep):
+                    continue
+                seen_paths.add(ep)
+                _add_secrets_from_mapping(found, _parse_bridge_kv_file(ep))
+                parsed = _parse_dotenv_file(ep, accum_env)
+                for k, v in parsed.items():
+                    accum_env.setdefault(k, v)
+                _add_secrets_from_mapping(found, parsed)
         else:
             # research_host loads shared repo .env + host env via load_shared_and_host_env (dotenv).
             eff_host_raw = (
@@ -4966,6 +5022,10 @@ run_bridge_self_test() {
 
 run_research_host_self_test() {
   _run_host_service_self_test "research_host"
+}
+
+run_host_task_daemon_self_test() {
+  _run_host_service_self_test "host_task_daemon"
 }
 
 _read_research_host_admin_token() {
@@ -5917,10 +5977,343 @@ wait_alphaengine_mcp_health() {
   return 1
 }
 
+_validate_host_task_daemon_timeouts() {
+  if ! [[ "${HOST_TASK_DAEMON_DRAIN_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid HOST_TASK_DAEMON_DRAIN_TIMEOUT='${HOST_TASK_DAEMON_DRAIN_TIMEOUT:-}'; using default 60" >&2
+    HOST_TASK_DAEMON_DRAIN_TIMEOUT=60
+  fi
+  if ! [[ "${HOST_TASK_DAEMON_WAIT_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid HOST_TASK_DAEMON_WAIT_TIMEOUT='${HOST_TASK_DAEMON_WAIT_TIMEOUT:-}'; using default 30" >&2
+    HOST_TASK_DAEMON_WAIT_TIMEOUT=30
+  fi
+  if ! [[ "${HOST_TASK_DAEMON_POLL_INTERVAL:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WARN: invalid HOST_TASK_DAEMON_POLL_INTERVAL='${HOST_TASK_DAEMON_POLL_INTERVAL:-}'; using default 1" >&2
+    HOST_TASK_DAEMON_POLL_INTERVAL=1
+  fi
+}
+
+_resolve_host_task_daemon_env_file() {
+  local py=""
+  py=$(_resolve_deploy_python 2>/dev/null || true)
+  if [ -z "$py" ]; then
+    printf '%s' "${HOST_TASK_DAEMON_ENV_FILE:-${HOME:-/tmp}/.config/dalton/host-task-daemon.env}"
+    return 0
+  fi
+  "$py" -B - "$REPO_ROOT" "$HOST_TASK_DAEMON_PLIST_FILE" "${HOST_TASK_DAEMON_ENV_FILE:-${HOME:-/tmp}/.config/dalton/host-task-daemon.env}" <<'PY'
+import os
+import plistlib
+import sys
+
+repo_root, plist_path, default_env_file = sys.argv[1:4]
+prog_args: list[str] = []
+plist_env: dict[str, str] = {}
+raw_workdir = repo_root
+
+if plist_path and os.path.isfile(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            prog = data.get("ProgramArguments")
+            if isinstance(prog, list) and all(isinstance(x, str) for x in prog):
+                prog_args = list(prog[1:])
+            env_dict = data.get("EnvironmentVariables")
+            if isinstance(env_dict, dict):
+                for k, v in env_dict.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        plist_env[k] = v
+            wd = data.get("WorkingDirectory")
+            if isinstance(wd, str) and wd.strip():
+                raw_workdir = wd.strip()
+    except Exception:
+        pass
+
+effective_home = str(plist_env.get("HOME") or os.environ.get("HOME") or "").strip()
+
+def _resolve_path(raw: str, wd: str, eff_home: str) -> str:
+    p = str(raw or "").strip()
+    if not p:
+        return ""
+    if p == "~":
+        p = eff_home or os.path.expanduser("~")
+    elif p.startswith("~/"):
+        p = os.path.join(eff_home or os.path.expanduser("~"), p[2:])
+    elif p.startswith("~"):
+        p = os.path.expanduser(p)
+    if not os.path.isabs(p):
+        p = os.path.join(wd, p)
+    return os.path.abspath(p)
+
+workdir = _resolve_path(raw_workdir, repo_root, effective_home)
+
+arg_env = ""
+for idx, tok in enumerate(prog_args):
+    if tok == "--env-file" and idx + 1 < len(prog_args):
+        arg_env = prog_args[idx + 1].strip()
+        break
+    if tok.startswith("--env-file="):
+        arg_env = tok[len("--env-file="):].strip()
+        break
+
+chosen = arg_env or default_env_file
+sys.stdout.write(_resolve_path(chosen, workdir, effective_home) if chosen else default_env_file)
+PY
+}
+
+_read_host_task_daemon_admin_token() {
+  local _xtrace_was_on=0 rc=0 py="" resolved_env_file=""
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  py=$(_resolve_deploy_python 2>/dev/null || true)
+  if [ -z "$py" ]; then
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  resolved_env_file=$(_resolve_host_task_daemon_env_file)
+  "$py" -B - "$resolved_env_file" <<'PY' || rc=$?
+import os
+import sys
+
+env_path = os.path.expanduser(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else ""
+vals: dict[str, str] = {}
+if env_path and os.path.isfile(env_path):
+    try:
+        with open(env_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                elif " #" in val:
+                    val = val.split(" #", 1)[0].strip()
+                if key:
+                    vals[key] = val
+    except OSError:
+        pass
+
+token = (
+    vals.get("DALTON_HOST_TASK_ADMIN_TOKEN", "").strip()
+    or vals.get("DALTON_BRIDGE_ADMIN_TOKEN", "").strip()
+)
+if token:
+    sys.stdout.write(token)
+    sys.exit(0)
+sys.exit(1)
+PY
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  return "$rc"
+}
+
+_host_task_daemon_drain_body_drained() {
+  local body="${1:-}" py=""
+  [ -n "$body" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+active_runs = data.get("active_runs")
+active_pgids = data.get("active_pgids")
+runs_zero = isinstance(active_runs, int) and not isinstance(active_runs, bool) and active_runs == 0
+pgids_empty = (active_pgids is None) or (isinstance(active_pgids, list) and len(active_pgids) == 0)
+ok = (data.get("ok") is True) and runs_zero and pgids_empty
+sys.exit(0 if ok else 1)
+' <<< "$body" 2>/dev/null
+}
+
+_host_task_daemon_undrain_body_active() {
+  local body="${1:-}" py=""
+  [ -n "$body" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+ok = (data.get("ok") is True) and (data.get("draining") is False)
+sys.exit(0 if ok else 1)
+' <<< "$body" 2>/dev/null
+}
+
+drain_host_task_daemon() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local timeout="${1:-$HOST_TASK_DAEMON_DRAIN_TIMEOUT}"
+  if ! [[ "$timeout" =~ ^[1-9][0-9]*$ ]]; then
+    timeout=60
+  fi
+  local token="" raw_resp="" body="" http_code="" rc=0 post_max_time=0 resolved_env_file=""
+  resolved_env_file=$(_resolve_host_task_daemon_env_file)
+  if ! token=$(_read_host_task_daemon_admin_token); then
+    echo "ERROR: cannot read DALTON_HOST_TASK_ADMIN_TOKEN or DALTON_BRIDGE_ADMIN_TOKEN from ${resolved_env_file}" >&2
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  HOST_TASK_DAEMON_DRAINED=1
+  post_max_time=$(( timeout + 5 ))
+  if [ "$post_max_time" -lt 5 ] 2>/dev/null; then
+    post_max_time=5
+  fi
+  rc=0
+  raw_resp=$(curl -q -sS --max-time "$post_max_time" --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d "{\"timeout\":${timeout}}" "http://127.0.0.1:${HOST_TASK_DAEMON_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  token=""
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: host-task-daemon POST /admin/drain failed (exit=${rc})" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    echo "ERROR: host-task-daemon POST /admin/drain returned HTTP ${http_code} (unauthorized)" >&2
+    HOST_TASK_DAEMON_DRAINED=0
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if [ "$http_code" = "409" ]; then
+    echo "ERROR: host-task-daemon drain timed out after ${timeout}s (HTTP 409 drain_timeout)" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if [ "$http_code" != "200" ]; then
+    echo "ERROR: host-task-daemon POST /admin/drain returned HTTP ${http_code:-unknown}" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  if _host_task_daemon_drain_body_drained "$body"; then
+    echo "host-task-daemon drained (active_runs=0)"
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 0
+  fi
+  echo "ERROR: host-task-daemon POST /admin/drain returned HTTP 200 without confirming drained state" >&2
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  return 1
+}
+
+undrain_host_task_daemon() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local token="" raw_resp="" body="" http_code="" rc=0
+  if ! token=$(_read_host_task_daemon_admin_token); then
+    echo "WARN: cannot read admin token to undrain host-task-daemon" >&2
+    token=""
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  rc=0
+  raw_resp=$(curl -q -sS --max-time 5 --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d '{}' "http://127.0.0.1:${HOST_TASK_DAEMON_PORT}/admin/undrain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  token=""
+  if [ "$rc" -ne 0 ]; then
+    echo "WARN: host-task-daemon POST /admin/undrain failed (exit=${rc})" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" != "200" ] || ! _host_task_daemon_undrain_body_active "$body"; then
+    echo "WARN: host-task-daemon POST /admin/undrain did not confirm active state (http=${http_code:-unknown})" >&2
+    if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+    return 1
+  fi
+  HOST_TASK_DAEMON_DRAINED=0
+  echo "host-task-daemon undrained and accepting requests"
+  if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
+  return 0
+}
+
+_host_task_daemon_health_body_ok() {
+  local body="${1:-}" py=""
+  [ -n "$body" ] || return 1
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+ok = (
+    data.get("ok") is True
+    and data.get("owner_lock_held") is True
+    and data.get("draining") is False
+    and data.get("fence_lost") is False
+)
+sys.exit(0 if ok else 1)
+' <<< "$body" 2>/dev/null
+}
+
+wait_host_task_daemon_health() {
+  local timeout="${1:-$HOST_TASK_DAEMON_WAIT_TIMEOUT}"
+  local ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0 body="" rc=0
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    max_time=5
+    if [ "$remaining" -lt "$max_time" ] 2>/dev/null; then
+      max_time="$remaining"
+    fi
+    if [ "$max_time" -lt 1 ] 2>/dev/null; then
+      max_time=1
+    fi
+    rc=0
+    body=$(curl -q -sf --max-time "$max_time" --noproxy '*' "http://127.0.0.1:${HOST_TASK_DAEMON_PORT}/healthz" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ] && _host_task_daemon_health_body_ok "$body"; then
+      ok=1
+      break
+    fi
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    sleep_s="${HOST_TASK_DAEMON_POLL_INTERVAL}"
+    if [ "$sleep_s" -gt 0 ] 2>/dev/null; then
+      if [ "$remaining" -lt "$sleep_s" ]; then
+        sleep_s="$remaining"
+      fi
+      sleep "$sleep_s"
+    fi
+  done
+  if [ "$ok" = "1" ]; then
+    echo "host-task-daemon health ok"
+    return 0
+  fi
+  echo "host-task-daemon health: failed (not ready within ${timeout}s)"
+  return 1
+}
+
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, host_task_daemon_touched=${HOST_TASK_DAEMON_TOUCHED}, host_task_daemon_skipped=${HOST_TASK_DAEMON_SKIPPED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
@@ -5953,7 +6346,7 @@ _print_backup_restore_hint() {
 
 _print_research_services_revert_manual_instructions() {
   local cur_head="${1:-unknown}" failed_summary="${2:-unknown}"
-  local host_skipped="${3:-0}" bridge_skipped="${4:-0}" undrain_failed="${5:-0}"
+  local host_skipped="${3:-0}" bridge_skipped="${4:-0}" undrain_failed="${5:-0}" daemon_skipped="${6:-0}" daemon_undrain_failed="${7:-0}"
   local skipped_list=""
   if [ "$host_skipped" = "1" ]; then
     skipped_list="com.dalton.research-host"
@@ -5963,6 +6356,13 @@ _print_research_services_revert_manual_instructions() {
       skipped_list="${skipped_list}, com.dalton.researchdata-bridge"
     else
       skipped_list="com.dalton.researchdata-bridge"
+    fi
+  fi
+  if [ "$daemon_skipped" = "1" ]; then
+    if [ -n "$skipped_list" ]; then
+      skipped_list="${skipped_list}, com.dalton.host-task-daemon"
+    else
+      skipped_list="com.dalton.host-task-daemon"
     fi
   fi
   _format_deploy_record "$cur_head"
@@ -5999,6 +6399,10 @@ _print_research_services_revert_manual_instructions() {
   if [ "$BRIDGE_TOUCHED" = "1" ] || [ "$bridge_skipped" = "1" ]; then
     echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.researchdata-bridge"
     echo "     curl -fsS -m${BRIDGE_HEALTH_REQUEST_TIMEOUT:-35} http://127.0.0.1:${BRIDGE_PORT}/healthz"
+  fi
+  if [ "$HOST_TASK_DAEMON_TOUCHED" = "1" ] || [ "$HOST_TASK_DAEMON_RESTARTED" = "1" ] || [ "$daemon_skipped" = "1" ] || [ "$daemon_undrain_failed" = "1" ]; then
+    echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.host-task-daemon"
+    echo "     curl -fsS -m5 http://127.0.0.1:${HOST_TASK_DAEMON_PORT}/healthz"
   fi
   echo "     curl -fsS -m3 http://127.0.0.1:8000/health"
 }
@@ -6135,6 +6539,10 @@ CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
 EDGE_TOUCHED="${EDGE_TOUCHED:-0}"
 BRIDGE_TOUCHED="${BRIDGE_TOUCHED:-0}"
 ALPHAENGINE_MCP_TOUCHED="${ALPHAENGINE_MCP_TOUCHED:-0}"
+HOST_TASK_DAEMON_TOUCHED="${HOST_TASK_DAEMON_TOUCHED:-0}"
+HOST_TASK_DAEMON_DRAINED="${HOST_TASK_DAEMON_DRAINED:-0}"
+HOST_TASK_DAEMON_RESTARTED="${HOST_TASK_DAEMON_RESTARTED:-0}"
+HOST_TASK_DAEMON_SKIPPED="${HOST_TASK_DAEMON_SKIPPED:-0}"
 RESEARCH_HOST_TOUCHED="${RESEARCH_HOST_TOUCHED:-0}"
 RESEARCH_HOST_DRAINED="${RESEARCH_HOST_DRAINED:-0}"
 RESEARCH_HOST_RESTARTED="${RESEARCH_HOST_RESTARTED:-0}"
@@ -6395,6 +6803,7 @@ _print_manual_revert_instructions() {
   echo "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.dalton.monitor-feeds.plist"
   echo "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.dalton.research-host.plist   # 若已启用研究宿主，先拉起并确认 :${RESEARCH_HOST_PORT}/healthz"
   echo "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.dalton.researchdata-bridge.plist"
+  echo "     launchctl kickstart -k gui/\$(id -u)/com.dalton.host-task-daemon   # 若已启用宿主数据任务守护进程，重启并确认 :${HOST_TASK_DAEMON_PORT}/healthz"
   echo "     launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.dalton.channel-gateway.plist"
   echo "     ok=0; for i in \$(seq 1 60); do curl -fsS -m3 http://127.0.0.1:8000/health >/dev/null && { ok=1; break; }; sleep 5; done; [ \$ok = 1 ] && echo backend ok || echo 'BACKEND NOT HEALTHY'"
   echo "     ok=0; for i in \$(seq 1 20); do docker exec dalton-langalpha-backend-1 sh -c 'curl -fsS -m5 http://crawler:8100/health' >/dev/null 2>&1 && { ok=1; break; }; sleep 3; done; [ \$ok = 1 ] && echo crawler ok || echo 'CRAWLER NOT HEALTHY'"
@@ -6473,7 +6882,7 @@ _can_auto_revert_to_pre_ff() {
 revert_deploy() {
   local need_post_health=0 post_ok=1 cur_head gw_dir="" rel_dir="" revert_expected_build=""
   local cur_dalton_rev="" cur_upstream_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
-  local uv_sync_ok=1 research_host_restart_skipped=0 bridge_restart_skipped=0 research_host_undrain_failed=0
+  local uv_sync_ok=1 research_host_restart_skipped=0 bridge_restart_skipped=0 research_host_undrain_failed=0 host_task_daemon_restart_skipped=0 host_task_daemon_undrain_failed=0
   local -a failed_steps=()
 
   gw_dir=$(_gateway_dir)
@@ -6539,6 +6948,13 @@ revert_deploy() {
       research_host_undrain_failed=1
       post_ok=0
       failed_steps+=("research_host_undrain")
+    fi
+  fi
+  if [ "${HOST_TASK_DAEMON_DRAINED:-0}" = "1" ] && [ "${HOST_TASK_DAEMON_RESTARTED:-0}" = "0" ]; then
+    if ! undrain_host_task_daemon; then
+      host_task_daemon_undrain_failed=1
+      post_ok=0
+      failed_steps+=("host_task_daemon_undrain")
     fi
   fi
   if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
@@ -6728,6 +7144,29 @@ revert_deploy() {
       fi
     fi
   fi
+  if [ "$HOST_TASK_DAEMON_RESTARTED" = "1" ]; then
+    if [ "$uv_sync_ok" != "1" ]; then
+      echo "WARN: skipping host-task-daemon revert restart because host .venv re-sync failed"
+      post_ok=0
+      host_task_daemon_restart_skipped=1
+      failed_steps+=("host_task_daemon_revert_skipped_uv_sync")
+    else
+      echo "$(date '+%T') reverting host-task-daemon"
+      if launchctl kickstart -k "gui/$(id -u)/com.dalton.host-task-daemon" >/dev/null 2>&1; then
+        if wait_host_task_daemon_health; then
+          echo "POST-REVERT CHECK: host-task-daemon health OK"
+        else
+          echo "POST-REVERT CHECK: host-task-daemon health FAILED"
+          post_ok=0
+          failed_steps+=("host_task_daemon_health")
+        fi
+      else
+        echo "WARN: host-task-daemon revert kickstart failed"
+        post_ok=0
+        failed_steps+=("host_task_daemon_revert")
+      fi
+    fi
+  fi
   if [ "$IMAGE_REBUILT" = "1" ] && { [ "$BACKEND_TOUCHED" = "1" ] || [ "$CRAWLER_TOUCHED" = "1" ]; }; then
     echo "$(date '+%T') restoring backend image tag ${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG} from ${IMAGE_ROLLBACK_TAG}"
     if _restore_backend_image_tag; then
@@ -6869,8 +7308,8 @@ revert_deploy() {
     return 0
   else
     echo "POST-REVERT REPORT: FAILED (failed steps: ${failed_steps[*]})"
-    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ]; then
-      _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed"
+    if [ "$RESEARCH_HOST_TOUCHED" = "1" ] || [ "$BRIDGE_TOUCHED" = "1" ] || [ "$ALPHAENGINE_MCP_TOUCHED" = "1" ] || [ "$HOST_TASK_DAEMON_TOUCHED" = "1" ] || [ "$HOST_TASK_DAEMON_RESTARTED" = "1" ] || [ "$research_host_restart_skipped" = "1" ] || [ "$bridge_restart_skipped" = "1" ] || [ "$research_host_undrain_failed" = "1" ] || [ "$host_task_daemon_restart_skipped" = "1" ] || [ "$host_task_daemon_undrain_failed" = "1" ]; then
+      _print_research_services_revert_manual_instructions "$cur_head" "${failed_steps[*]}" "$research_host_restart_skipped" "$bridge_restart_skipped" "$research_host_undrain_failed" "$host_task_daemon_restart_skipped" "$host_task_daemon_undrain_failed"
     else
       _format_deploy_record "$cur_head"
       _print_backup_restore_hint
@@ -8961,6 +9400,10 @@ run_deploy_main() {
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
     ALPHAENGINE_MCP_TOUCHED=0
+    HOST_TASK_DAEMON_TOUCHED=0
+    HOST_TASK_DAEMON_DRAINED=0
+    HOST_TASK_DAEMON_RESTARTED=0
+    HOST_TASK_DAEMON_SKIPPED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -9116,6 +9559,10 @@ run_deploy_main() {
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
     ALPHAENGINE_MCP_TOUCHED=0
+    HOST_TASK_DAEMON_TOUCHED=0
+    HOST_TASK_DAEMON_DRAINED=0
+    HOST_TASK_DAEMON_RESTARTED=0
+    HOST_TASK_DAEMON_SKIPPED=0
     RESEARCH_HOST_TOUCHED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
@@ -9411,7 +9858,7 @@ run_deploy_main() {
   fi
   # Host jobs (conversation archive) and host research services run on this checkout's .venv, not
   # the container: keep it on the lockfile, and fail/revert when --bridge or self-test uses .venv.
-  local uv_sync_out="" uv_sync_rc=0 research_host_loaded=0
+  local uv_sync_out="" uv_sync_rc=0 research_host_loaded=0 host_task_daemon_loaded=0
   uv_sync_out=$(uv sync --frozen -q 2>&1) || uv_sync_rc=$?
   if [ -n "$uv_sync_out" ]; then
     printf '%s\n' "$uv_sync_out" | tail -2
@@ -9451,6 +9898,21 @@ run_deploy_main() {
     else
       research_host_loaded=0
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
+    fi
+  fi
+  if [ "$BRIDGE" = "1" ]; then
+    if _is_host_task_daemon_loaded; then
+      host_task_daemon_loaded=1
+      _validate_host_task_daemon_timeouts
+      if ! run_host_task_daemon_self_test; then
+        echo "ERROR: host-task-daemon pre-deploy self-test failed: reverting (backend not restarted)" >&2
+        revert_deploy
+        release_deploy_lock || true
+        exit 1
+      fi
+    else
+      host_task_daemon_loaded=0
+      echo "host-task-daemon (com.dalton.host-task-daemon) is not loaded in launchd; skipping self-test and restart"
     fi
   fi
   rel_dir=$(_frontend_releases_dir)
@@ -9739,6 +10201,34 @@ run_deploy_main() {
         exit 1
       fi
       launchctl list | grep researchdata-bridge || true
+      if [ "$host_task_daemon_loaded" = "1" ]; then
+        echo "$(date '+%T') draining and restarting host-task-daemon"
+        if ! drain_host_task_daemon; then
+          if ! undrain_host_task_daemon; then
+            echo "WARN: host-task-daemon undrain did not confirm active state; check :${HOST_TASK_DAEMON_PORT}/healthz" >&2
+          fi
+          HOST_TASK_DAEMON_TOUCHED=0
+          HOST_TASK_DAEMON_SKIPPED=1
+          echo "WARN: 宿主数据任务守护进程有任务在跑，本次不重启，仍运行旧代码"
+        else
+          if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.host-task-daemon"; then
+            echo "ERROR: host-task-daemon kickstart failed: reverting" >&2
+            revert_deploy
+            release_deploy_lock || true
+            exit 1
+          fi
+          HOST_TASK_DAEMON_TOUCHED=1
+          HOST_TASK_DAEMON_RESTARTED=1
+          HOST_TASK_DAEMON_DRAINED=0
+          if ! wait_host_task_daemon_health; then
+            echo "ERROR: host-task-daemon health check failed: reverting" >&2
+            revert_deploy
+            release_deploy_lock || true
+            exit 1
+          fi
+          launchctl list | grep host-task-daemon || true
+        fi
+      fi
     fi
     if [ "$WAIT_FULL_IDLE" = "1" ] && { [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; }; then
       # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend
