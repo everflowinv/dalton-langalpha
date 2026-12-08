@@ -1153,7 +1153,7 @@ async def test_running_conversation_reads_new_tier_on_next_tool_call(
         / "server"
         / "handlers"
         / "chat"
-        / "ptc_run.py"
+        / "agent_run.py"
     ).read_text(encoding="utf-8")
     assert "_turn_caller_tier" not in ptc_run_src
 

@@ -10,14 +10,10 @@ const h = vi.hoisted(() => ({
   saves: [] as Array<{ resolve: () => void; reject: (e: Error) => void }>,
 }));
 
-// DALTON-HOOK(settings-reorg): GeneralPanel embeds AppearancePanel and DesktopPanel; keep original Dashboard api exports and stub appearance/features hooks
-vi.mock('@/pages/Dashboard/utils/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/pages/Dashboard/utils/api')>();
-  return {
-    ...actual,
-    updateCurrentUser: () => new Promise<void>((resolve, reject) => { h.saves.push({ resolve, reject }); }),
-  };
-});
+vi.mock('@/api/user', () => ({
+  updateCurrentUser: () => new Promise<void>((resolve, reject) => { h.saves.push({ resolve, reject }); }),
+}));
+// DALTON-HOOK(settings-reorg): GeneralPanel embeds AppearancePanel and DesktopPanel; stub appearance/features hooks
 vi.mock('@/hooks/useAppearance', () => ({
   useAppearance: () => ({
     cardStyle: 'balanced' as const,

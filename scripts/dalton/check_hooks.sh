@@ -536,7 +536,7 @@ ALLOWED_HOOKS=(
   # in unlocked _restamp_dirs (src/server/services/persistence/restore.py).
   "by4-relay-staging-guard"
   # Sync plugin-local sec_issuer_map.json beside dalton_sec_mcp_server.py in core sandboxes
-  # (manifest hashing, upload batch, and prune allowlist in src/ptc_agent/core/sandbox/assets.py).
+  # (manifest hashing, upload batch, and prune allowlist in src/harness/core/sandbox/assets.py).
   "sec-issuer-map"
   # Frontend fix bundle 4 (BU4): the Drive guidance an operator and a user read.
   # langalpha-doc drive.md names the administrator's deployment switch
@@ -719,6 +719,10 @@ ALLOWED_HOOKS=(
   # Lane 276: ignore unknown keys in bundled plugin extensions["ai.langalpha"]
   # ServerMeta with a debug log instead of rejecting the server during rolling deploys.
   "plugin-meta-tolerant"
+  # sync17: ratcheted allowlists for Dalton's intentional layer crossings and
+  # contract/catalog/prompt/bundle differences in upstream structural tests.
+  "sync17-layers"
+  "sync17-contract"
   # Lane 300: honor worksheet column widths (approx px = round(width * 7 + 5), min 16px,
   # default sheet width or 64px) and hidden columns in the web Excel preview viewer, with
   # fixed-layout ellipsis truncation and full text on hover/formula bar.
@@ -828,16 +832,14 @@ AUDIT_EXEMPT_FILES = {
     # JSON carries no inline markers; Dalton keys and copy overrides live in these 10 namespaces.
     "web/src/locales/automation/en-US.json",
     "web/src/locales/automation/zh-CN.json",
-    "web/src/locales/customDashboard/en-US.json",
-    "web/src/locales/customDashboard/zh-CN.json",
-    "web/src/locales/dashboard/en-US.json",
-    "web/src/locales/dashboard/zh-CN.json",
+    "web/src/packs/finance/locales/customDashboard/en-US.json",
+    "web/src/packs/finance/locales/customDashboard/zh-CN.json",
+    "web/src/packs/finance/locales/dashboard/en-US.json",
+    "web/src/packs/finance/locales/dashboard/zh-CN.json",
     "web/src/locales/filePanel/en-US.json",
     "web/src/locales/filePanel/zh-CN.json",
-    "web/src/locales/marketView/en-US.json",
-    "web/src/locales/marketView/zh-CN.json",
-    "web/src/locales/memoPanel/en-US.json",
-    "web/src/locales/memoPanel/zh-CN.json",
+    "web/src/packs/finance/locales/marketView/en-US.json",
+    "web/src/packs/finance/locales/marketView/zh-CN.json",
     "web/src/locales/plugins/en-US.json",
     "web/src/locales/plugins/zh-CN.json",
     "web/src/locales/publish/en-US.json",
@@ -851,10 +853,10 @@ AUDIT_EXEMPT_FILES = {
     # Lane 239 (Modeling v2 P1b): pure JSON toolset table carrying the pinned
     # gridcraft-cli tar_binary unit (paired with DALTON-HOOK(sandbox-gridcraft)
     # in units.py and converge.py).
-    "src/ptc_agent/core/sandbox/toolset_runtime/units.json",
+    "src/harness/core/sandbox/toolset_runtime/units.json",
     # Lane 260 (Deployment credentials Step 4g): pure JSON bundled plugin manifests
     # declaring deployment_blueprints (paired with DALTON-HOOK(deployment-credentials)
-    # in src/ptc_agent/config/core.py and src/ptc_agent/config/plugins.py).
+    # in src/harness/config/core.py and src/harness/config/plugins.py).
     "plugins/langalpha_market_data/plugin.json",
     "plugins/firecrawl/plugin.json",
 }

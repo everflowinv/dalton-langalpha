@@ -84,4 +84,27 @@ describe('unified deliverableProjection for collapsed view and copy (R4 #6)', ()
     expect(collapsedText).toBe('前半段结论后半段结论');
     expect(assistantText(msg)).toBe('前半段结论后半段结论');
   });
+
+  it('keeps the text leading into a delegate_to_analyst hand-off card', () => {
+    const msg = {
+      id: 'a-delegate',
+      role: 'assistant',
+      content: '',
+      contentType: 'text',
+      contentSegments: [
+        { type: 'text', content: '这件事交给 NVDA 工作区的分析师处理。', order: 1, messageId: 'm-1' },
+        { type: 'delegate_to_analyst', order: 2 },
+      ],
+      reasoningProcesses: {},
+      toolCallProcesses: {},
+    } as unknown as MessageRecord;
+
+    const projection = projectMessageContent(msg);
+    const collapsedTexts = projection.blocks
+      .filter((b) => b.type === 'text' && blockVisible(projection, b, 'collapsed', true))
+      .map((b) => (b.type === 'text' ? b.segment.content : ''));
+
+    expect(collapsedTexts).toEqual(['这件事交给 NVDA 工作区的分析师处理。']);
+    expect(assistantText(msg)).toBe('这件事交给 NVDA 工作区的分析师处理。');
+  });
 });

@@ -239,11 +239,11 @@ def resolve_yaml_storage_provider(
     work_dir: Path | None,
     env_map: dict[str, str],
 ) -> tuple[str | None, bool]:
-    """Return `(storage.provider, yaml_found)` mirroring `src/ptc_agent/config/file_utils.py`."""
+    """Return `(storage.provider, yaml_found)` mirroring `src/harness/config/file_utils.py`."""
     base_path: Path | None = None
-    ptc_cfg = _strip(env_map.get("PTC_CONFIG_FILE"))
-    if ptc_cfg:
-        cand = Path(ptc_cfg)
+    cfg_path = _strip(env_map.get("LANGALPHA_CONFIG_FILE"))
+    if cfg_path:
+        cand = Path(cfg_path)
         if not cand.is_absolute() and work_dir is not None:
             cand = work_dir / cand
         if cand.is_file():

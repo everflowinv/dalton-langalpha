@@ -128,7 +128,7 @@ def _response(payload: dict):
 
 
 def test_skill_frontmatter_and_registry() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         DALTON_SKILL_DEFINITIONS,
     )
@@ -1067,14 +1067,14 @@ def test_humanoid_empty_section_does_not_skip_other_labels() -> None:
 
 @pytest.mark.asyncio
 async def test_bullbear_renderer_stays_when_a_dependent_is_enabled(tmp_path: Path) -> None:
-    from ptc_agent.agent.middleware.skills.registry import (
-        SKILL_REGISTRY,
+    from harness.agent.middleware.skills.registry import (
+        builtin_skills,
         resolve_disabled_skills,
     )
-    from ptc_agent.core.sandbox.assets import _collect_local_skill_names
+    from harness.core.sandbox.assets import _collect_local_skill_names
 
     layer = "dalton-bullbear-tracker"
-    dependents = {name for name, skill in SKILL_REGISTRY.items() if layer in skill.requires}
+    dependents = {name for name, skill in builtin_skills().items() if layer in skill.requires}
     assert set(SKILL_NAMES) <= dependents
     assert layer not in resolve_disabled_skills({layer})
     assert resolve_disabled_skills({layer, *dependents}) == frozenset({layer, *dependents})

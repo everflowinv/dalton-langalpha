@@ -30,9 +30,9 @@ import uuid
 
 from fastapi import HTTPException
 
-from ptc_agent.core.paths import WorkspaceLayout, lexical_path
-from ptc_agent.core.project_context import ProjectContext, current_project
-from ptc_agent.core.sandbox.retry import RetryPolicy
+from harness.core.paths import WorkspaceLayout, lexical_path
+from harness.core.project_context import ProjectContext, current_project
+from harness.core.sandbox.retry import RetryPolicy
 from src.dalton import chat_upload_storage as storage
 from src.dalton.database import chat_uploads as db
 from src.dalton.profile import is_core_profile
@@ -3900,11 +3900,9 @@ async def materialize_steered_chat_uploads(
     user_id = str(payload.get("user_id") or "").strip()
 
     from src.dalton.sharing import ColleagueAccessRevokedError
-    from src.server.services.workspace_layout import (
-        WorkspaceFolderMoving,
-        WorkspaceLayoutUnavailable,
-        resolve_project_context,
-    )
+    from src.server.database.workspace_folders import WorkspaceFolderMoving
+    from src.server.ports.workspace_layout import WorkspaceLayoutUnavailable
+    from src.server.services.thread_agent import resolve_project_context
     from src.server.services.workspace_manager import WorkspaceManager
     from src.server.utils.multimodal_context import build_file_reminder
 

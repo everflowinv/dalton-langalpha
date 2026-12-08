@@ -67,6 +67,7 @@ BUILD_TOOL_RESULTS = {
     "required": "- {path}: required.",
     "generic": "- {path}: {message}.",
     "cron_too_long": "- cron: at most 120 characters.",
+    "kind_unsettable": "- {kind}: this server can't set this kind of wakeup; set a timer instead.",
     "watch_ended": "- order {id}: it has already ended ({status}), so there is nothing to wait for.",
     "watch_failed": "- order {id}: reading it from the brokerage failed; try again, or set a timer to check on it.",
     "watch_no_connection": "- order {id}: no brokerage connection is named {brokerage}; name it as its tools are named.",
@@ -218,7 +219,22 @@ SCHEDULE_WAKEUP_DOC_NO_TRADING = (
     "Returns:\n"
     "    What is pending afterwards: each wakeup's id (for cancel; the user knows it by its label), what it waits for, and when it next fires and stops or lapses.\n"
     "\n"
-    "A wakeup that fires while you are working arrives in this turn; otherwise it starts a new turn here with no user message. When that turn finds nothing the user needs to hear, end it with quiet instead of replying. Cancel your own wakeups once their goal is met."
+    "A wakeup that fires while you are working arrives in this turn; otherwise it starts a new turn here with no user message. When that turn finds nothing the user needs to hear, end it with quiet instead of replying. Cancel your own wakeups once their goal is met, such as an entry taken."
 )
 
 TRIGGER_MODEL_DOC_NO_TRADING = "Set exactly one of at, cron, price."
+
+# The same strings on a server that runs no pack, where only the base kinds
+# (at, cron) can be set.
+BASE_KINDS_ONLY = {
+    "description_first": "Come back to this conversation later, or when something happens, to carry "
+    "on a task whose next step you already know: at a time or on a repeating schedule. Call with no "
+    "arguments to see what is pending.",
+    "description_last": "A wakeup that fires while you are working arrives in this turn; otherwise "
+    "it starts a new turn here with no user message. When that turn finds nothing the user needs to "
+    "hear, end it with quiet instead of replying. Cancel your own wakeups once their goal is met.",
+    "trigger_model_doc": "Set exactly one of at, cron.",
+    "refused_one_of": "- set exactly one of at, cron.",
+    "trigger_not_object": "- each trigger is an object with one of at, cron.",
+    "unknown_field_other": "- {key}: not a field; a trigger takes label, at, cron, until, timezone.",
+}

@@ -21,7 +21,7 @@ from lxml import etree
 import openpyxl
 import pytest
 
-from ptc_agent.core.sandbox.toolset_runtime import converge, units
+from harness.core.sandbox.toolset_runtime import converge, units
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL_SCRIPTS_DIR = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-model" / "scripts"
@@ -162,7 +162,7 @@ def _write_matching_consensus(rdir: Path, cand: Path, sha: str) -> None:
 
 def test_shipped_units_json_pins_gridcraft_cli_tar_binary() -> None:
     table = units.load()
-    assert table.revision == 2
+    assert table.revision >= 2  # revision rises with every table change; this test pins gridcraft only
     by_name = {u["name"]: u for u in table.units}
     assert "gridcraft-cli" in by_name
     gc = by_name["gridcraft-cli"]

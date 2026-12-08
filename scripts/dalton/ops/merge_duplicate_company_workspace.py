@@ -97,12 +97,11 @@ from src.server.database.pool import (  # noqa: E402
     get_db_connection_string,
 )
 from src.server.database.runs.lifecycle import workspace_has_live_runs  # noqa: E402
-from src.server.database.runs.outbox import (  # noqa: E402
+from src.server.database.runs.alerts import table as alert_table  # noqa: E402
+from src.server.database.runs.outbox import revive_dead_cleanup_jobs  # noqa: E402
+from src.server.database.runs.outbox_alerts import (  # noqa: E402
     _ALERT_REVIVALS_SQL,
-    _REVIVED_OWED_SQL,
-    _REVIVED_TYPES_SQL,
     revive_dead_alerts,
-    revive_dead_cleanup_jobs,
 )
 from src.server.database.wakeups.contract import (  # noqa: E402
     WAKEUP_OWED_SQL,
@@ -370,6 +369,7 @@ def _resolve_content_ticker_rewrite(
 
 def _unfinished_outbox_status_sql(alias: str = "o") -> str:
     """SQL predicate for non-terminal hook_outbox rows per outbox.py."""
+    alerts = alert_table()
     return (
         f"(\n"
         f"    {alias}.status IN ('pending', 'claimed', 'deferred')\n"
@@ -377,11 +377,11 @@ def _unfinished_outbox_status_sql(alias: str = "o") -> str:
         f"        {alias}.status = 'dead'\n"
         f"        AND (\n"
         f"            (\n"
-        f"                {alias}.hook_type IN {_REVIVED_TYPES_SQL}\n"
+        f"                {alias}.hook_type IN {alerts.revived_types_sql}\n"
         f"                AND COALESCE({alias}.completed_at, {alias}.created_at)\n"
         f"                    > NOW() - make_interval(secs => {DEAD_ALERT_RETRY_WINDOW_SECONDS}::float)\n"
         f"                AND {_ALERT_REVIVALS_SQL} < {DEAD_ALERT_MAX_REVIVALS}\n"
-        f"                AND {_REVIVED_OWED_SQL}\n"
+        f"                AND {alerts.revived_owed_sql}\n"
         f"            )\n"
         f"            OR (\n"
         f"                {alias}.hook_type = 'watch_clear'\n"
@@ -726,7 +726,7 @@ class MergeDb:
                             o.status IN ('pending', 'claimed', 'deferred')
                             OR (
                                 o.status = 'dead'
-                                AND o.hook_type IN {_REVIVED_TYPES_SQL}
+                                AND o.hook_type IN {alert_table().revived_types_sql}
                                 AND COALESCE(o.completed_at, o.created_at)
                                     > NOW() - make_interval(secs => {DEAD_ALERT_RETRY_WINDOW_SECONDS}::float)
                                 AND {_ALERT_REVIVALS_SQL} < {DEAD_ALERT_MAX_REVIVALS}
@@ -827,7 +827,7 @@ class MergeDb:
                       AND COALESCE(o.completed_at, o.created_at)
                           > NOW() - make_interval(secs => {DEAD_ALERT_RETRY_WINDOW_SECONDS}::float)
                       AND {_ALERT_REVIVALS_SQL} < {DEAD_ALERT_MAX_REVIVALS}
-                      AND {_REVIVED_OWED_SQL}
+                      AND {alert_table().revived_owed_sql}
                   )
               )
             ORDER BY c.ended_at ASC NULLS LAST, c.started_at ASC, c.command_id ASC

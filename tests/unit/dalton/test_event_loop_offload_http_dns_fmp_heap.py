@@ -27,8 +27,8 @@ async def test_dns_async_paths_offload_getaddrinfo_off_event_loop(
 ) -> None:
     """Every async DNS helper runs socket.getaddrinfo off the event loop thread."""
     from src.dalton.services.team_model_catalog import transport as catalog_transport
-    from src.server.utils import egress_guard
-    from src.tools.web.inhouse import guard as inhouse_guard
+    from src.utils import egress_guard
+    from src.utils import guarded_fetch as inhouse_guard
 
     loop_tid = threading.get_ident()
     observed: list[tuple[str, int]] = []
@@ -214,7 +214,7 @@ async def test_http_sandbox_assets_manifest_and_transfer_offload_read_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.ptc_agent.core.sandbox import assets
+    from harness.core.sandbox import assets
     from src.server.services import home_handback_transfer
     from src.server.services.persistence import transfer
 
@@ -241,6 +241,9 @@ async def test_http_sandbox_assets_manifest_and_transfer_offload_read_bytes(
         runtime = SimpleNamespace(upload_file=object())
 
         async def _runtime_call(self, _fn: Any, data: bytes, path: str, **_kw: Any) -> None:
+            uploaded.append((data, path))
+
+        async def _upload_call(self, data: bytes, path: str, **_kw: Any) -> None:
             uploaded.append((data, path))
 
     await transfer._upload_runtime(_FakeSandbox())

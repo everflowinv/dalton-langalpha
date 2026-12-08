@@ -179,8 +179,8 @@ def test_parse_sheet_retags_tiers_and_reports_unmapped(tmp_path: Path) -> None:
 
 
 def test_registry_report_profile_paths_and_skill_tree() -> None:
-    from ptc_agent.agent.middleware.skills.registry import SKILL_REGISTRY
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.registry import builtin_skills
+    from harness.agent.middleware.skills.dalton_registry import (
         DALTON_SKILL_DEFINITIONS,
         _DALTON_SKILL_SPECS,
         read_skill_description,
@@ -190,7 +190,7 @@ def test_registry_report_profile_paths_and_skill_tree() -> None:
     assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
     assert len(_DALTON_SKILL_SPECS) == 61
     assert SKILL_NAME in DALTON_SKILL_DEFINITIONS
-    assert SKILL_NAME in SKILL_REGISTRY
+    assert SKILL_NAME in builtin_skills()
     assert PROFILE in REPORT_PROFILES
 
     dalton_paths = (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8")

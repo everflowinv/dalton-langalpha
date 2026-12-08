@@ -14,7 +14,7 @@ import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import ConfirmDialog from '@/components/ui/confirm-dialog';
 import {
   fetchDaltonMembers,
   removeDaltonMember,

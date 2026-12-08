@@ -14,7 +14,7 @@ import psycopg
 import pytest
 from fastapi import HTTPException, Request, UploadFile
 
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.sandbox.sandbox import Sandbox
 from src.config import settings as app_settings
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app import router as dalton_router
@@ -821,7 +821,7 @@ class TestWebChannelEndpoints:
                 "/home/workspace/NVDA_Deep_Dive/.agents/memory/secret.md",
             ]
 
-        fake_sandbox = create_autospec(PTCSandbox, instance=True)
+        fake_sandbox = create_autospec(Sandbox, instance=True)
         fake_sandbox.is_ready.return_value = True
         fake_sandbox.validate_path.return_value = True
         fake_sandbox.virtualize_path.side_effect = lambda p, project=None: p.replace(
@@ -1286,7 +1286,7 @@ class TestWebChannelEndpoints:
 
         # 6. Background pull (_pull_once) enforces write permission, acquires owner sandbox,
         # and rejects symlinks resolving to system paths for non-owners.
-        fake_sandbox = create_autospec(PTCSandbox, instance=True)
+        fake_sandbox = create_autospec(Sandbox, instance=True)
         fake_sandbox.is_ready.return_value = True
         fake_sandbox.validate_path.return_value = True
         fake_sandbox.virtualize_path.side_effect = lambda p, project=None: p.replace(
@@ -1307,7 +1307,7 @@ class TestWebChannelEndpoints:
                 side_effect=_fake_pull_acquire,
             ),
         )
-        from src.server.services.workspace_layout import layout_from_binding
+        from src.server.ports.workspace_layout import layout_from_binding
 
         monkeypatch.setattr(
             ws_upload_pull,
@@ -1536,7 +1536,6 @@ class TestChiefOfStaffChannel:
             workspace_total=1,
             threads=[],
             runs=[],
-            holdings=[],
             home_id="ws-home",
             zone=ZoneInfo("UTC"),
             today=now.date(),
@@ -1677,7 +1676,7 @@ class TestChiefOfStaffChannel:
                 "/home/workspace/NVDA_Deep_Dive/.agents/memory/secret.md",
             ]
 
-        fake_cos_sandbox = create_autospec(PTCSandbox, instance=True)
+        fake_cos_sandbox = create_autospec(Sandbox, instance=True)
         fake_cos_sandbox.validate_path.return_value = True
         fake_cos_sandbox.virtualize_path.side_effect = (
             lambda p, project=None: p.replace("/home/workspace/NVDA_Deep_Dive/", "")

@@ -28,7 +28,9 @@ import { isPlatformMode } from '@/config/hostMode';
 import { isDaltonBuild } from '@/config/brand';
 import type { SetupStatus } from '@/api/setup';
 import { useSetupStatus } from '@/hooks/useServerSetup';
+import { useServerPacks } from '@/hooks/useServerPacks';
 import { isDaltonSetupProviderAllowed } from '@/config/daltonSetup';
+import { afterSetupPathFor } from './afterSetup';
 import { useDaltonTeamModelsAvailable } from './useTeamModelsAvailable';
 import { effectiveModelsAnswer, isDaltonEverflowCuratedEmpty, nextSetupPath, nextSetupStep, readAnswers, resolveDaltonCuratedProviders, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
 
@@ -57,6 +59,7 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
   const { progress, isLoading: progressLoading, isError: progressFailed, refetch: refetchProgress } = useOnboardingProgress({ refetchInterval });
   // DALTON-HOOK(dalton-setup): read entry-safe Dalton team-model availability while setup runs on answers
   const rawAnswers = readAnswers(progress);
+  const afterSetup = afterSetupPathFor(useServerPacks());
   const running = !!rawAnswers && !progress?.setup_completed_at;
   const { providers, byokEnabled, isLoading: providersLoading, unread: providersUnread } = useConfiguredProviders({ enabled: running });
   const { policy } = useAccount();
@@ -175,7 +178,7 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
     // DALTON-HOOK(team-model-catalog): pass teamModelsEmpty so /setup/model stays on the rail when curated models are empty
     rail: answers ? setupRail(answers, server, team.available, teamModelsEmpty) : [],
     next,
-    /** Where setup goes from here, /welcome once it is done; null while unknown. */
-    nextPath: next ? nextSetupPath(next) : null,
+    /** Where setup goes from here, what follows it once it is done; null while unknown. */
+    nextPath: next === null ? null : next === 'done' ? afterSetup : nextSetupPath(next),
   };
 }

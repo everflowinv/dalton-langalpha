@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.sandbox import SandboxBackend
 from src.dalton.workflows.as_of import (
     adopt_resumed_as_of,
     apply_as_of_default,
@@ -156,7 +156,7 @@ def test_launch_injection_is_wired_into_run_workflow() -> None:
     the args.json snapshot — the run record must carry the effective params."""
     from pathlib import Path
 
-    import ptc_agent.agent.middleware.background_subagent.workflow.tool as tool_module
+    import harness.agent.middleware.background_subagent.workflow.tool as tool_module
 
     source = Path(tool_module.__file__).read_text(encoding="utf-8")
     assert "DALTON-HOOK(workflow-as-of-default)" in source

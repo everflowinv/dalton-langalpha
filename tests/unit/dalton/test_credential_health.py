@@ -873,7 +873,7 @@ async def test_resilience_middleware_403_ban_and_503_exhausted_record_and_alert_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from langchain.agents.middleware.types import ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
     from src.dalton.llm.oauth_refresh import token_digest
 
     # 1) Account-ban 403 triggers record_account_ban + send_model_unavailable_alert once
@@ -982,7 +982,7 @@ async def test_resilience_middleware_ordinary_403_and_single_503_do_not_trigger(
 ) -> None:
     from langchain.agents.middleware.types import ModelResponse
     from langchain_core.messages import AIMessage
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
     from src.dalton.llm.providers.antigravity.client import ChatAntigravity
 
     async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
@@ -1106,7 +1106,7 @@ async def test_resilience_middleware_recording_failure_does_not_affect_original_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from langchain.agents.middleware.types import ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
     async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
         return None
@@ -1168,7 +1168,7 @@ async def test_resilience_middleware_sync_path_schedules_background_task_without
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from langchain.agents.middleware.types import ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
     ag_client = _make_antigravity_oauth_double()
     ban_exc = AntigravityApiError(
@@ -1218,7 +1218,7 @@ async def test_antigravity_403_marks_shared_holder_row_and_next_automation_switc
     from types import SimpleNamespace
 
     from langchain.agents.middleware.types import ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
     from src.dalton import settings as dalton_settings_mod
     from src.dalton.llm import unattended_fallback as uf
     from src.dalton.llm.oauth_refresh import token_digest
@@ -1469,7 +1469,7 @@ async def test_resilience_middleware_slow_or_cancelled_alert_does_not_delay_or_r
 ) -> None:
     """Off-critical-path background task: slow/hanging or cancelled alert never delays or replaces 403/503."""
     from langchain.agents.middleware.types import ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
     async def _fake_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
         return None

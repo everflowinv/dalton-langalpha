@@ -715,7 +715,7 @@ def get_connector_providers_summary() -> dict[str, dict[str, Any]]:
     )
     from src.dalton.deployment_credentials.snapshot import get_credential_group
     from src.dalton.settings import get_dalton_public_app_url
-    from src.server.database.encryption import encryption_configured
+    from src.config.encryption import encryption_configured
 
     public_url = get_dalton_public_app_url().strip()
     enc_ok = bool(encryption_configured())
@@ -2320,7 +2320,7 @@ def start_mcp_builtin_reconnect_task(
     Called from ``src/server/app/setup.py`` via a single ``DALTON-HOOK(standalone-core)``
     delegation line so startup gating, filtered target hand-off, and logging live in Dalton.
     """
-    from ptc_agent.core.mcp_registry import get_global_registry, reconnect_builtin_remote
+    from harness.core.mcp_registry import get_global_registry, reconnect_builtin_remote
 
     booted_registry = get_global_registry()
     if booted_registry is None:
@@ -2497,6 +2497,8 @@ BACKGROUND_LOOP_REGISTRY: Mapping[str, CapabilityId | None] = MappingProxyType(
         "restart_drain": CORE_CAPABILITY,
         "TurnCancelListener": CORE_CAPABILITY,
         "RedisBackgroundSingletons": CORE_CAPABILITY,
+        "BrowserMemorySampler": CORE_CAPABILITY,
+        "SandboxFeishuVaultScrubber": CORE_CAPABILITY,
         "MarketDataFeed": CORE_CAPABILITY,
         "AutomationScheduler": CORE_CAPABILITY,
         "PriceMonitorService": CORE_CAPABILITY,
@@ -2876,28 +2878,37 @@ def drive_disabled_reasons() -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def is_drive_blocked_by_dalton() -> bool:
-    """Return True when active Dalton switches require Drive to stay off."""
+def is_drive_blocked_by_dalton(*, explicit_enable: bool = True) -> bool:
+    """Return True when Dalton requires Drive to stay off.
+
+    When ``explicit_enable`` is False (no explicit ``features.drive.enabled: true``
+    override in infrastructure config), Drive stays off by default whenever Dalton
+    is enabled (both Everflow and Core profiles). When ``explicit_enable`` is True,
+    Drive is still forced off if any blocking Dalton switch is active.
+    """
+    from src.dalton.settings import is_dalton_enabled
+
+    if not is_dalton_enabled():
+        return False
+    if not explicit_enable:
+        return True
     return bool(drive_disabled_reasons())
 
 
 def check_drive_startup_guard(log: logging.Logger) -> bool:
     """Log an error at startup if ``features.drive.enabled`` is refused by Dalton.
 
-    Returns ``True`` when Drive was configured enabled and forced off by active
-    colleague access or ``computer_cli_tokens``; returns ``False`` otherwise.
+    Returns ``True`` when Drive was explicitly configured enabled and forced off
+    by active colleague access or ``computer_cli_tokens``; returns ``False``
+    otherwise.
     """
     from src.config import features as feature_catalog
 
-    spec = feature_catalog.FEATURES.get("drive")
+    spec = feature_catalog.feature_catalog().get("drive")
     if spec is None:
         return False
     override = feature_catalog.get_infrastructure_config().features.get("drive")
-    configured_enabled = (
-        override.enabled
-        if override is not None and override.enabled is not None
-        else spec.enabled
-    )
+    configured_enabled = override is not None and override.enabled is True
     if not configured_enabled:
         return False
     reasons = drive_disabled_reasons()

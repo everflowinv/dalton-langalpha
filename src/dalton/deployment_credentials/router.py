@@ -64,7 +64,7 @@ from src.dalton.settings import (
     resolve_runtime_boolean_setting,
 )
 from src.dalton.web_search_spec import resolve_deployment_search_routing
-from src.server.database.encryption import encryption_configured
+from src.config.encryption import encryption_configured
 from src.server.services.setup_settings import apply as setup_apply
 from src.server.services.setup_settings import environment as setup_env
 

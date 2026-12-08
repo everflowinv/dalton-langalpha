@@ -22,8 +22,8 @@ from starlette.requests import Request
 from src.dalton.app import router as dalton_router
 from src.dalton.sandbox_caller_identity import bound_caller, caller_env
 from src.dalton.services import report_delivery as rd_svc
-from src.ptc_agent.core.sandbox import execution as sandbox_exec
-from src.ptc_agent.core.sandbox.jobs import JobContext, JobRef
+from harness.core.sandbox import execution as sandbox_exec
+from harness.core.sandbox.jobs.runner import JobContext, JobRef
 from src.server.auth import computer_token_core as core_tok
 from src.server.dependencies import principal as principal_dep
 from src.server.handlers.chat.request_prep import build_graph_config

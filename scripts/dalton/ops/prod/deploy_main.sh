@@ -240,6 +240,10 @@ _is_valid_upstream_rev() {
   [[ "${1:-}" =~ ^([0-9]{1,6}|[0-9a-fA-F]{8,40})$ ]]
 }
 
+_is_valid_finance_rev() {
+  [[ "${1:-}" =~ ^[0-9]{4,}$ ]]
+}
+
 parse_strict_migration_version() {
   local raw="${1-}" chain="${2:-}"
   local candidate=""
@@ -261,6 +265,9 @@ parse_strict_migration_version() {
     upstream)
       _is_valid_upstream_rev "$candidate" || return 1
       ;;
+    finance)
+      _is_valid_finance_rev "$candidate" || return 1
+      ;;
     *)
       return 1
       ;;
@@ -268,9 +275,9 @@ parse_strict_migration_version() {
   printf '%s' "$candidate"
 }
 
-_query_alembic_version_table() {
-  local table="$1" chain="$2"
-  local raw="" psql_rc=0 rev="" attempt=0 max_attempts=3
+_psql_query_with_retry() {
+  local sql="$1"
+  local raw="" psql_rc=0 attempt=0 max_attempts=3
   local retry_delay="${DALTON_ALEMBIC_QUERY_RETRY_DELAY_S:-1}"
   local query_timeout="${DALTON_ALEMBIC_QUERY_TIMEOUT_S:-10}"
   local statement_timeout_ms=$((query_timeout * 1000))
@@ -280,19 +287,55 @@ _query_alembic_version_table() {
     raw=$(
       perl -e 'my $t = shift; alarm $t; exec @ARGV' "$query_timeout" \
         docker exec -e "PGOPTIONS=-c statement_timeout=${statement_timeout_ms}" dalton-langalpha-postgres-1 \
-        psql -U postgres -d postgres -Atc "SELECT version_num FROM ${table}" 2>/dev/null
+        psql -U postgres -d postgres -Atc "$sql" 2>/dev/null
       printf ':%d' "$?"
     )
     psql_rc="${raw##*:}"
     raw="${raw%:*}"
     if [ "$psql_rc" = "0" ]; then
-      break
+      # Suffix preserves trailing newlines across command substitution.
+      printf '%s:ok' "$raw"
+      return 0
     fi
     if [ "$attempt" -lt "$max_attempts" ]; then
       sleep "$retry_delay"
     fi
   done
-  [ "$psql_rc" = "0" ] || return 1
+  return 1
+}
+
+_query_alembic_version_table() {
+  local table="$1" chain="$2"
+  local raw="" rev=""
+  raw=$(_psql_query_with_retry "SELECT version_num FROM ${table}") || return 1
+  raw="${raw%:ok}"
+  rev=$(parse_strict_migration_version "$raw" "$chain") || return 1
+  printf '%s' "$rev"
+}
+
+_query_optional_alembic_version_table() {
+  local table="$1" chain="$2"
+  local reg="" raw="" rev=""
+  reg=$(_psql_query_with_retry "SELECT to_regclass('${table}')") || return 1
+  reg="${reg%:ok}"
+  reg="${reg%$'\n'}"
+  if [ -z "$reg" ]; then
+    printf '未建'
+    return 0
+  fi
+  case "$reg" in
+    "$table"|*."$table") ;;
+    *) return 1 ;;
+  esac
+  raw=$(_psql_query_with_retry "SELECT version_num FROM ${table}") || return 1
+  raw="${raw%:ok}"
+  if [ -z "${raw%$'\n'}" ]; then
+    # An empty version table (finance chain downgraded to base) holds no applied
+    # revision, the same as a table never created; report both alike so a commit
+    # without the chain still matches after a rollback.
+    printf '未建'
+    return 0
+  fi
   rev=$(parse_strict_migration_version "$raw" "$chain") || return 1
   printf '%s' "$rev"
 }
@@ -303,6 +346,10 @@ get_dalton_alembic_version() {
 
 get_upstream_alembic_version() {
   _query_alembic_version_table "alembic_version" "upstream"
+}
+
+get_finance_alembic_version() {
+  _query_optional_alembic_version_table "alembic_version_finance" "finance"
 }
 
 health() { curl -sf -m3 --noproxy '*' http://127.0.0.1:8000/health >/dev/null; }
@@ -1367,9 +1414,10 @@ _reject_if_pending_backend_image_state_exists() {
 人工恢复步骤（在部署检出根目录执行: cd ${REPO_ROOT}）：
 1. 核对当前代码提交：
      git rev-parse HEAD
-2. 核对数据库两条 Alembic 迁移链版本（Dalton 链与上游链）：
+2. 核对数据库三条 Alembic 迁移链版本（Dalton 链、上游链与 finance pack 链）：
      docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version_dalton"
      docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version"
+     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc "SELECT version_num FROM alembic_version_finance"   # 表不存在时表示未建，不属异常
 3. 核对当前 ${image_ref}、回退标签与候选标签指向的镜像：
      docker image inspect --format '{{.Id}} {{.RepoTags}}' "${image_ref}" "${st_rb}" "${st_cand}"
 4. 按核对结果二选一恢复镜像标签并重建 backend 与 crawler：
@@ -6533,6 +6581,7 @@ PRE_FF="${PRE_FF:-}"
 TARGET="${TARGET:-}"
 PRE_FF_DALTON_REV="${PRE_FF_DALTON_REV:-}"
 PRE_FF_UPSTREAM_REV="${PRE_FF_UPSTREAM_REV:-}"
+PRE_FF_FINANCE_REV="${PRE_FF_FINANCE_REV:-}"
 MIGRATING_DEPLOY="${MIGRATING_DEPLOY:-0}"
 BACKEND_TOUCHED="${BACKEND_TOUCHED:-0}"
 CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
@@ -6598,66 +6647,84 @@ ACTIVE_STEP_OUT_FILE=""
 ACTIVE_SLEEP_PID=""
 
 _print_manual_revert_instructions() {
-  local cur_head="$1" cur_dalton_rev="$2" cur_upstream_rev="$3"
+  local cur_head="$1" cur_dalton_rev="$2" cur_upstream_rev="$3" cur_finance_rev="${4:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream=""
-  local target_heads="" target_dalton="" target_upstream=""
+  local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream="" pre_ff_finance=""
+  local target_heads="" target_dalton="" target_upstream="" target_finance=""
+  local has_finance_chain=0 finance_cur_ok=1
   local db_readable=0 pre_ff_matches=0 target_matches=0
   local reason="" recommended_commit="" recommended_label="" reset_target=""
+  local finance_downgrade_target=""
   local actual_gw_tree="" pending_note=""
 
   if [ -n "${PRE_FF:-}" ]; then
     if pre_ff_heads=$(target_migration_heads "$PRE_FF" 2>/dev/null); then
       IFS=' ' read -r pre_ff_dalton pre_ff_upstream <<<"$pre_ff_heads"
     fi
+    pre_ff_finance=$(target_finance_migration_head "$PRE_FF" 2>/dev/null || true)
   fi
   if [ -n "$target_ref" ] && [ "$target_ref" != "unknown" ]; then
     if target_heads=$(target_migration_heads "$target_ref" 2>/dev/null); then
       IFS=' ' read -r target_dalton target_upstream <<<"$target_heads"
     fi
+    target_finance=$(target_finance_migration_head "$target_ref" 2>/dev/null || true)
   fi
 
-  if [ -n "$cur_dalton_rev" ] && [ -n "$cur_upstream_rev" ]; then
+  if { [ -n "$pre_ff_finance" ] && [ "$pre_ff_finance" != "未建" ]; } \
+    || { [ -n "$target_finance" ] && [ "$target_finance" != "未建" ]; }; then
+    has_finance_chain=1
+  fi
+  if [ "$has_finance_chain" = "1" ] && [ -z "$cur_finance_rev" ]; then
+    finance_cur_ok=0
+  fi
+
+  if [ -n "$cur_dalton_rev" ] && [ -n "$cur_upstream_rev" ] && [ "$finance_cur_ok" = "1" ]; then
     db_readable=1
-    if [ -n "$pre_ff_dalton" ] && [ -n "$pre_ff_upstream" ] \
-      && [ "$pre_ff_dalton" = "$cur_dalton_rev" ] && [ "$pre_ff_upstream" = "$cur_upstream_rev" ]; then
+    if [ -n "$pre_ff_dalton" ] && [ -n "$pre_ff_upstream" ] && [ -n "$pre_ff_finance" ] \
+      && [ "$pre_ff_dalton" = "$cur_dalton_rev" ] && [ "$pre_ff_upstream" = "$cur_upstream_rev" ] \
+      && { [ "$pre_ff_finance" = "$cur_finance_rev" ] || { [ "$has_finance_chain" = "0" ] && [ "$pre_ff_finance" = "未建" ] && [ -z "$cur_finance_rev" ]; }; }; then
       pre_ff_matches=1
     fi
-    if [ -n "$target_dalton" ] && [ -n "$target_upstream" ] \
-      && [ "$target_dalton" = "$cur_dalton_rev" ] && [ "$target_upstream" = "$cur_upstream_rev" ]; then
+    if [ -n "$target_dalton" ] && [ -n "$target_upstream" ] && [ -n "$target_finance" ] \
+      && [ "$target_dalton" = "$cur_dalton_rev" ] && [ "$target_upstream" = "$cur_upstream_rev" ] \
+      && { [ "$target_finance" = "$cur_finance_rev" ] || { [ "$has_finance_chain" = "0" ] && [ "$target_finance" = "未建" ] && [ -z "$cur_finance_rev" ]; }; }; then
       target_matches=1
     fi
   fi
 
-  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ] || [ "$db_readable" = "0" ]; then
+  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ] \
+    || { [ "$has_finance_chain" = "1" ] && [ -z "${PRE_FF_FINANCE_REV:-}" ]; } \
+    || [ "$db_readable" = "0" ]; then
     reason="数据库迁移版本读不到（部署前或当前版本未能读取），无法确认是否存在待执行迁移；后端可能已经或将会执行迁移。"
   elif [ "$MIGRATING_DEPLOY" = "1" ]; then
-    if [ "$cur_dalton_rev" != "$PRE_FF_DALTON_REV" ] || [ "$cur_upstream_rev" != "$PRE_FF_UPSTREAM_REV" ]; then
-      reason="本次发布已执行数据库迁移（数据库版本从 ${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV} 变为 ${cur_dalton_rev}/${cur_upstream_rev}）；后端可能已经或将会执行迁移。"
-    elif [ -n "$target_dalton" ] && [ -n "$target_upstream" ] \
-      && { [ "$target_dalton" != "$cur_dalton_rev" ] || [ "$target_upstream" != "$cur_upstream_rev" ]; }; then
-      reason="本次发布包含待执行数据库迁移（数据库=${cur_dalton_rev}/${cur_upstream_rev}，TARGET=${target_dalton}/${target_upstream}）；后端可能已经或将会执行迁移。"
+    if [ "$cur_dalton_rev" != "$PRE_FF_DALTON_REV" ] || [ "$cur_upstream_rev" != "$PRE_FF_UPSTREAM_REV" ] \
+      || { [ "$has_finance_chain" = "1" ] && [ "$cur_finance_rev" != "$PRE_FF_FINANCE_REV" ]; }; then
+      reason="本次发布已执行数据库迁移（数据库版本从 ${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV}/${PRE_FF_FINANCE_REV:-未建} 变为 ${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}）；后端可能已经或将会执行迁移。"
+    elif [ -n "$target_dalton" ] && [ -n "$target_upstream" ] && [ -n "$target_finance" ] \
+      && { [ "$target_dalton" != "$cur_dalton_rev" ] || [ "$target_upstream" != "$cur_upstream_rev" ] \
+        || { [ "$has_finance_chain" = "1" ] && [ "$target_finance" != "$cur_finance_rev" ]; }; }; then
+      reason="本次发布包含待执行数据库迁移（数据库=${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}，TARGET=${target_dalton}/${target_upstream}/${target_finance}）；后端可能已经或将会执行迁移。"
     else
       reason="本次发布按含数据库迁移处理（快进后校验或迁移判定失败）；后端可能已经或将会执行迁移。"
     fi
-  elif [ -z "$pre_ff_dalton" ] || [ -z "$pre_ff_upstream" ]; then
+  elif [ -z "$pre_ff_dalton" ] || [ -z "$pre_ff_upstream" ] || [ -z "$pre_ff_finance" ]; then
     reason="回退目标 PRE_FF 的迁移版本未能解析（版本读不到），无法确认回退到 PRE_FF 是否安全。"
   else
-    reason="回退目标 PRE_FF 的迁移版本与数据库不一致（PRE_FF=${pre_ff_dalton}/${pre_ff_upstream}，数据库=${cur_dalton_rev}/${cur_upstream_rev}），直接回到 PRE_FF 会引入未执行的迁移或与数据库失配。"
+    reason="回退目标 PRE_FF 的迁移版本与数据库不一致（PRE_FF=${pre_ff_dalton}/${pre_ff_upstream}/${pre_ff_finance}，数据库=${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}），直接回到 PRE_FF 会引入未执行的迁移或与数据库失配。"
   fi
 
   if [ "$pre_ff_matches" = "1" ] && [ "$target_matches" = "1" ]; then
     recommended_commit="$PRE_FF"
-    recommended_label="PRE_FF (${PRE_FF})（PRE_FF 与 TARGET 的两条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}）"
+    recommended_label="PRE_FF (${PRE_FF})（PRE_FF 与 TARGET 的三条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}）"
   elif [ "$pre_ff_matches" = "1" ]; then
     recommended_commit="$PRE_FF"
-    recommended_label="PRE_FF (${PRE_FF})（两条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}）"
+    recommended_label="PRE_FF (${PRE_FF})（三条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}）"
   elif [ "$target_matches" = "1" ]; then
     recommended_commit="$target_ref"
-    recommended_label="TARGET (${target_ref})（两条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}；PRE_FF 与当前数据库不一致）"
+    recommended_label="TARGET (${target_ref})（三条链 head 均等于当前数据库版本 ${cur_dalton_rev}/${cur_upstream_rev}/${cur_finance_rev:-未建}；PRE_FF 与当前数据库不一致）"
   else
     recommended_commit=""
-    recommended_label="无（PRE_FF 与 TARGET 均未满足“两条链 head 都等于数据库版本”；先不要重启后端）"
+    recommended_label="无（PRE_FF 与 TARGET 均未满足“三条链 head 都等于数据库版本”；先不要重启后端）"
   fi
   reset_target="${recommended_commit:-<已核对一致的提交>}"
 
@@ -6694,18 +6761,22 @@ _print_manual_revert_instructions() {
   fi
   echo "  Dalton 链 (alembic_version_dalton): 部署前=${PRE_FF_DALTON_REV:-未能读取}, 刚才读到=${cur_dalton_rev:-未能读取}"
   echo "  上游链   (alembic_version):        部署前=${PRE_FF_UPSTREAM_REV:-未能读取}, 刚才读到=${cur_upstream_rev:-未能读取}"
-  echo "  PRE_FF (${PRE_FF:-未知}) 迁移链 head: dalton=${pre_ff_dalton:-未能解析}, upstream=${pre_ff_upstream:-未能解析}"
-  echo "  TARGET (${target_ref:-未知}) 迁移链 head: dalton=${target_dalton:-未能解析}, upstream=${target_upstream:-未能解析}"
+  echo "  Finance 链 (alembic_version_finance): 部署前=${PRE_FF_FINANCE_REV:-未能读取}, 刚才读到=${cur_finance_rev:-未能读取}"
+  echo "  PRE_FF (${PRE_FF:-未知}) 迁移链 head: dalton=${pre_ff_dalton:-未能解析}, upstream=${pre_ff_upstream:-未能解析}, finance=${pre_ff_finance:-未能解析}"
+  echo "  TARGET (${target_ref:-未知}) 迁移链 head: dalton=${target_dalton:-未能解析}, upstream=${target_upstream:-未能解析}, finance=${target_finance:-未能解析}"
   echo "  推荐复位目标: ${recommended_label}"
   if [ -z "$recommended_commit" ]; then
-    echo "  【重要】PRE_FF 与 TARGET 均不满足“两条链 head 都等于当前数据库版本”：先不要重启后端！请先逐条核对数据库版本与候选提交，确认要部署哪个提交后再继续："
+    echo "  【重要】PRE_FF 与 TARGET 均不满足“三条链 head 都等于当前数据库版本”：先不要重启后端！请先逐条核对数据库版本与候选提交，确认要部署哪个提交后再继续："
     echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
     echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
+    echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_finance\"   # 表不存在时表示未建，不属异常"
     if [ -n "${PRE_FF:-}" ]; then
       echo "     DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_migration_heads ${PRE_FF}'"
+      echo "     DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_finance_migration_head ${PRE_FF}'"
     fi
     if [ -n "$target_ref" ] && [ "$target_ref" != "unknown" ]; then
       echo "     DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_migration_heads ${target_ref}'"
+      echo "     DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_finance_migration_head ${target_ref}'"
     fi
     echo "     git log --oneline -n 10"
   fi
@@ -6742,32 +6813,42 @@ _print_manual_revert_instructions() {
   echo "     bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag pre-revert   # 停写后的当前库快照（以本次标准输出 ok ... verified=true 为准并记下其 ID，退出非 0 即停止）"
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_dalton\""
   echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version\""
+  echo "     docker exec dalton-langalpha-postgres-1 psql -U postgres -d postgres -Atc \"SELECT version_num FROM alembic_version_finance\"   # 表不存在时表示未建，不属异常"
   if [ -n "${DEPLOY_BACKUP_ID:-}" ]; then
     echo "   如需在隔离容器内核查或恢复到部署前状态，请使用部署前的 ${DEPLOY_BACKUP_ID}（用于恢复到部署前；pre-revert 是停写后的当前库快照；详见 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md）："
     echo "     bash scripts/dalton/ops/prod/pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\""
-    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
-      echo "   部署前版本未能读取：用部署前的备份 ${DEPLOY_BACKUP_ID}（上方 pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\" 启临时容器）核实两条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ] || { [ "$has_finance_chain" = "1" ] && [ -z "$PRE_FF_FINANCE_REV" ]; }; then
+      echo "   部署前版本未能读取：用部署前的备份 ${DEPLOY_BACKUP_ID}（上方 pg_incremental_restore.sh --target ${DEPLOY_BACKUP_ID} --backup-dir \"${backup_root}\" 启临时容器）核实三条链的版本后再决定降级目标；不要仅凭 git 文件推断。"
     fi
   else
     echo "   注意：本次部署未记录部署前物理还原点 ID（无可用的部署前物理恢复命令）；如需处理停写后的当前库快照，请按 scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md 使用上方 pre-revert 标准输出记录的 ID。"
-    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
-      echo "   部署前版本未能读取且未记录部署前物理还原点 ID：请先在备份目录 ${backup_root} 中人工核实部署前的备份并启临时容器确认两条链版本后再决定降级目标；不要仅凭 git 文件推断。"
+    if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ] || { [ "$has_finance_chain" = "1" ] && [ -z "$PRE_FF_FINANCE_REV" ]; }; then
+      echo "   部署前版本未能读取且未记录部署前物理还原点 ID：请先在备份目录 ${backup_root} 中人工核实部署前的备份并启临时容器确认三条链版本后再决定降级目标；不要仅凭 git 文件推断。"
     fi
+  fi
+  if [ "${PRE_FF_FINANCE_REV:-}" = "未建" ] || [ "${PRE_FF_FINANCE_REV:-}" = "base" ]; then
+    finance_downgrade_target="base"
+  elif [ -n "${PRE_FF_FINANCE_REV:-}" ]; then
+    finance_downgrade_target="$PRE_FF_FINANCE_REV"
+  else
+    finance_downgrade_target="<部署前Finance版本>"
   fi
   echo "6. 【方案 B】仅对读数高于部署前版本且决定回退迁移的链执行降级（在维护容器里用当前新代码的迁移文件；后端已停，不用 docker exec）。"
   echo "   降级会执行沿途每个迁移的 downgrade()，可能删除新版本已写入的表或列：先逐个阅读这些 downgrade()，需要保留的数据先导出，再执行："
   echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run alembic -c src/dalton/alembic.ini downgrade ${PRE_FF_DALTON_REV:-<部署前Dalton版本>}\""
-  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run alembic -c alembic.ini downgrade ${PRE_FF_UPSTREAM_REV:-<部署前上游版本>}\""
-  echo "   降级后再读一次两条链的版本，必须等于目标版本；不等就停下，切勿复位代码。"
-  echo "   降级后，执行 RESET_SHA=<两条链 head 等于降级后数据库版本的提交>（通常是 PRE_FF），跳过 7a，只执行 7b 核对，一致后再执行第 8 步。"
+  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run python -m src.packs.migrate downgrade finance ${finance_downgrade_target}\""
+  echo "     docker compose run --rm --no-deps --entrypoint \"\" backend sh -c \"cd /app && uv run python -m src.packs.migrate downgrade base ${PRE_FF_UPSTREAM_REV:-<部署前上游版本>}\""
+  echo "   降级后再读一次三条链的版本（finance 链降到 base 后表为空属正常），三条链必须等于目标版本；不等就停下，切勿复位代码。"
+  echo "   降级后，执行 RESET_SHA=<三条链 head 等于降级后数据库版本的提交>（通常是 PRE_FF），跳过 7a，只执行 7b 核对，一致后再执行第 8 步。"
   echo "7a.【方案 B】未执行第 6 步降级时，设定复位提交（执行过第 6 步的，按第 6 步末尾设定，跳过本步）："
   echo "     RESET_SHA=${reset_target}"
-  echo "7b.【方案 B】打印 RESET_SHA 的两条链 head，与当前数据库版本（第 6 步降级后以降级后的读数为准，否则用第 5 步）比对一致后再继续（不等就停下，先不要重启后端）："
+  echo "7b.【方案 B】打印 RESET_SHA 的三条链 head，与当前数据库版本（第 6 步降级后以降级后的读数为准，否则用第 5 步）比对一致后再继续（不等就停下，先不要重启后端）："
   echo "     DALTON_DEPLOY_LIB_ONLY=1 RESET_SHA=\"\$RESET_SHA\" bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_migration_heads \"\$RESET_SHA\"'"
+  echo "     DALTON_DEPLOY_LIB_ONLY=1 RESET_SHA=\"\$RESET_SHA\" bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && target_finance_migration_head \"\$RESET_SHA\"'"
   if [ -n "$recommended_commit" ] && [ -n "${PRE_FF:-}" ] && [ "$recommended_commit" != "$PRE_FF" ]; then
     echo "   如第 6 步已将数据库降级回部署前版本，执行 RESET_SHA=${PRE_FF}，只执行 7b 核对，一致后再执行第 8 步。"
   elif [ -z "$recommended_commit" ]; then
-    echo "   请把 RESET_SHA 设为两条链 head 均等于数据库版本的提交（替换 <已核对一致的提交>）；确认一致前先不要重启后端。"
+    echo "   请把 RESET_SHA 设为三条链 head 均等于数据库版本的提交（替换 <已核对一致的提交>）；确认一致前先不要重启后端。"
   fi
   echo "8. 【方案 B】确认 7b 比对一致后，先将当前部署脚本备份到 /tmp/dalton_deploy_main.sh（防止复位到较早的 RESET_SHA 后工作区脚本尚无前端/网关辅助函数），再复位代码、切换或重建前端版本目录、处理渠道网关产物，并强制重建容器（后端仍处于停止状态才执行）："
   echo "     cp scripts/dalton/ops/prod/deploy_main.sh /tmp/dalton_deploy_main.sh && git reset --keep \"\$RESET_SHA\" && (cd web && pnpm install --frozen-lockfile)"
@@ -6819,8 +6900,8 @@ _print_manual_revert_instructions() {
 # 2) (non-image-pre-container path) the deploy had no pending migrations (MIGRATING_DEPLOY=0)
 #    and PRE_FF's two migration heads both equal the pre-deploy DB revisions.
 _can_auto_revert_to_pre_ff() {
-  local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream=""
-  local live_dalton="" live_upstream="" actual_latest_id=""
+  local pre_ff_heads="" pre_ff_dalton="" pre_ff_upstream="" pre_ff_finance="" target_finance=""
+  local live_dalton="" live_upstream="" live_finance="" actual_latest_id="" has_finance_chain=0
   [ -n "${PRE_FF:-}" ] || return 1
   if [ "${IMAGE_PROMOTING_REACHED:-0}" = "1" ] && [ "${IMAGE_REBUILT:-0}" = "0" ]; then
     actual_latest_id=$(_get_docker_image_id "${BACKEND_IMAGE_REPO}:${BACKEND_IMAGE_TAG}" || true)
@@ -6835,6 +6916,15 @@ _can_auto_revert_to_pre_ff() {
     echo "WARN: auto-revert blocked: failed to resolve migration heads for PRE_FF=${PRE_FF}" >&2
     return 1
   fi
+  if ! pre_ff_finance=$(target_finance_migration_head "$PRE_FF"); then
+    echo "WARN: auto-revert blocked: failed to resolve finance migration head for PRE_FF=${PRE_FF}" >&2
+    return 1
+  fi
+  if [ "$pre_ff_finance" != "未建" ]; then
+    has_finance_chain=1
+  elif [ -n "${TARGET:-}" ] && target_finance=$(target_finance_migration_head "$TARGET" 2>/dev/null) && [ "$target_finance" != "未建" ]; then
+    has_finance_chain=1
+  fi
   IFS=' ' read -r pre_ff_dalton pre_ff_upstream <<<"$pre_ff_heads"
   if [ "${IMAGE_PRE_CONTAINER_FAILURE:-0}" = "1" ]; then
     if [ "${IMAGE_PROMOTING_REACHED:-0}" != "0" ] || [ "${IMAGE_IMPORT_CLEANUP_UNCERTAIN:-0}" != "0" ] || [ "${BACKEND_TOUCHED:-0}" != "0" ] || [ "${CRAWLER_TOUCHED:-0}" != "0" ] || [ "${EDGE_TOUCHED:-0}" != "0" ] || [ "${IMAGE_REBUILT:-0}" != "0" ]; then
@@ -6848,24 +6938,33 @@ _can_auto_revert_to_pre_ff() {
     fi
     live_dalton=$(get_dalton_alembic_version || true)
     live_upstream=$(get_upstream_alembic_version || true)
-    if [ -z "$live_dalton" ] || [ -z "$live_upstream" ]; then
-      echo "WARN: auto-revert blocked after image build/check failure: live DB migration versions unreadable (dalton=${live_dalton:-未能读取}, upstream=${live_upstream:-未能读取}); preserving pending image state file" >&2
+    live_finance=$(get_finance_alembic_version || true)
+    if [ -z "$live_dalton" ] || [ -z "$live_upstream" ] || { [ "$has_finance_chain" = "1" ] && [ -z "$live_finance" ]; }; then
+      echo "WARN: auto-revert blocked after image build/check failure: live DB migration versions unreadable (dalton=${live_dalton:-未能读取}, upstream=${live_upstream:-未能读取}, finance=${live_finance:-未能读取}); preserving pending image state file" >&2
       return 1
     fi
-    if [ "$live_dalton" != "$pre_ff_dalton" ] || [ "$live_upstream" != "$pre_ff_upstream" ]; then
-      echo "WARN: auto-revert blocked after image build/check failure: live DB revisions (${live_dalton}/${live_upstream}) differ from PRE_FF heads (${pre_ff_dalton}/${pre_ff_upstream}); preserving pending image state file" >&2
+    if [ "$live_dalton" != "$pre_ff_dalton" ] || [ "$live_upstream" != "$pre_ff_upstream" ] \
+      || { [ "$has_finance_chain" = "1" ] && [ "$live_finance" != "$pre_ff_finance" ]; } \
+      || { [ "$has_finance_chain" = "0" ] && [ -n "$live_finance" ] && [ "$live_finance" != "$pre_ff_finance" ]; }; then
+      echo "WARN: auto-revert blocked after image build/check failure: live DB revisions (${live_dalton}/${live_upstream}/${live_finance:-未建}) differ from PRE_FF heads (${pre_ff_dalton}/${pre_ff_upstream}/${pre_ff_finance}); preserving pending image state file" >&2
       return 1
     fi
-    echo "pre-container image failure: both DB migration chains confirmed at PRE_FF (${live_dalton}/${live_upstream}), :latest still matches pre-build ID, and containers untouched; reverting code to ${PRE_FF}"
+    if [ "$has_finance_chain" = "1" ]; then
+      echo "pre-container image failure: all DB migration chains confirmed at PRE_FF (${live_dalton}/${live_upstream}/${live_finance}), :latest still matches pre-build ID, and containers untouched; reverting code to ${PRE_FF}"
+    else
+      echo "pre-container image failure: both DB migration chains confirmed at PRE_FF (${live_dalton}/${live_upstream}), :latest still matches pre-build ID, and containers untouched; reverting code to ${PRE_FF}"
+    fi
     return 0
   fi
   if [ "$MIGRATING_DEPLOY" = "0" ]; then
-    if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ]; then
-      echo "WARN: auto-revert blocked: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取})" >&2
+    if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ] || { [ "$has_finance_chain" = "1" ] && [ -z "${PRE_FF_FINANCE_REV:-}" ]; }; then
+      echo "WARN: auto-revert blocked: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}, finance=${PRE_FF_FINANCE_REV:-未能读取})" >&2
       return 1
     fi
-    if [ "$PRE_FF_DALTON_REV" != "$pre_ff_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$pre_ff_upstream" ]; then
-      echo "WARN: auto-revert blocked: PRE_FF (${PRE_FF}) heads (${pre_ff_dalton}/${pre_ff_upstream}) differ from pre-deploy DB revisions (${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV})" >&2
+    if [ "$PRE_FF_DALTON_REV" != "$pre_ff_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$pre_ff_upstream" ] \
+      || { [ "$has_finance_chain" = "1" ] && [ "$PRE_FF_FINANCE_REV" != "$pre_ff_finance" ]; } \
+      || { [ "$has_finance_chain" = "0" ] && [ -n "${PRE_FF_FINANCE_REV:-}" ] && [ "$PRE_FF_FINANCE_REV" != "$pre_ff_finance" ]; }; then
+      echo "WARN: auto-revert blocked: PRE_FF (${PRE_FF}) heads (${pre_ff_dalton}/${pre_ff_upstream}/${pre_ff_finance}) differ from pre-deploy DB revisions (${PRE_FF_DALTON_REV}/${PRE_FF_UPSTREAM_REV}/${PRE_FF_FINANCE_REV:-未建})" >&2
       return 1
     fi
     return 0
@@ -6881,7 +6980,7 @@ _can_auto_revert_to_pre_ff() {
 # otherwise it aborts automatic code reset and prints manual instructions.
 revert_deploy() {
   local need_post_health=0 post_ok=1 cur_head gw_dir="" rel_dir="" revert_expected_build=""
-  local cur_dalton_rev="" cur_upstream_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
+  local cur_dalton_rev="" cur_upstream_rev="" cur_finance_rev="" fe_was_switched="${FRONTEND_SWITCHED:-0}"
   local uv_sync_ok=1 research_host_restart_skipped=0 bridge_restart_skipped=0 research_host_undrain_failed=0 host_task_daemon_restart_skipped=0 host_task_daemon_undrain_failed=0
   local -a failed_steps=()
 
@@ -6998,7 +7097,8 @@ revert_deploy() {
     cur_head=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
     cur_dalton_rev=$(get_dalton_alembic_version || true)
     cur_upstream_rev=$(get_upstream_alembic_version || true)
-    _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev"
+    cur_finance_rev=$(get_finance_alembic_version || true)
+    _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev" "$cur_finance_rev"
     return 1
   fi
 
@@ -7658,11 +7758,11 @@ _resolve_deploy_python() {
   printf '%s' "$py"
 }
 
-# Reject untracked, ignored (except __pycache__/ and *.pyc), modified, or staged files in either
-# migration directory before backup/ff and again right before backend restart.
+# Reject untracked, ignored (except __pycache__/ and *.pyc), modified, or staged files in any
+# migration directory (upstream, Dalton, finance pack) before backup/ff and again right before backend restart.
 check_clean_migration_dirs() {
   local raw="" dirty="" line="" status="" path="" unquoted="" nl=$'\n'
-  if ! raw=$(git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions); then
+  if ! raw=$(git status --porcelain --untracked-files=all --ignored -- migrations/versions src/dalton/migrations/versions src/packs/finance/migrations/versions); then
     echo "ERROR: failed to inspect migration directories via git status, abort" >&2
     return 1
   fi
@@ -7899,35 +7999,247 @@ print(f"{result[0]} {result[1]}")
 PY
 }
 
-# True when pre-deploy DB revisions for both chains already match the unique heads in $1.
-# Returns 1 (pending migrations) when either DB revision is unreadable or differs.
-no_pending_migrations() {
-  local commit="${1:-}" heads="" target_dalton="" target_upstream=""
-  [ -n "$commit" ] || return 1
-  heads=$(target_migration_heads "$commit") || return 1
-  IFS=' ' read -r target_dalton target_upstream <<<"$heads"
-  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ]; then
-    echo "WARN: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}); assuming pending migrations" >&2
+# Print the unique finance pack migration head for git commit $1 (or "未建" when $1 has no
+# migration files under src/packs/finance/migrations/versions).
+target_finance_migration_head() {
+  local commit="${1:-}" py=""
+  if [ -z "$commit" ]; then
+    echo "ERROR: target_finance_migration_head requires a git commit/ref" >&2
     return 1
   fi
-  [ "$PRE_FF_DALTON_REV" = "$target_dalton" ] && [ "$PRE_FF_UPSTREAM_REV" = "$target_upstream" ]
+  if ! git rev-parse --verify "${commit}^{commit}" >/dev/null 2>&1; then
+    echo "ERROR: target_finance_migration_head: invalid git commit '${commit}'" >&2
+    return 1
+  fi
+  py=$(_resolve_deploy_python) || return 1
+  "$py" - "$commit" <<'PY'
+import ast
+import subprocess
+import sys
+
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+commit = sys.argv[1]
+directory = "src/packs/finance/migrations/versions"
+
+
+def _extract_rev_and_down(src: str, path: str):
+    try:
+        tree = ast.parse(src, filename=path)
+    except SyntaxError as exc:
+        raise RuntimeError(f"syntax error in {path}: {exc}") from exc
+
+    rev = None
+    down = None
+    has_rev = False
+    has_down = False
+    for node in tree.body:
+        names = []
+        value_node = None
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            names = [node.target.id]
+            value_node = node.value
+
+        if "revision" in names:
+            has_rev = True
+            try:
+                rev = ast.literal_eval(value_node)
+            except Exception as exc:
+                raise RuntimeError(f"cannot evaluate revision in {path}: {exc}") from exc
+        if "down_revision" in names:
+            has_down = True
+            try:
+                down = ast.literal_eval(value_node)
+            except Exception as exc:
+                raise RuntimeError(f"cannot evaluate down_revision in {path}: {exc}") from exc
+
+    if not has_rev or not isinstance(rev, str) or not rev or any(ch.isspace() for ch in rev):
+        raise RuntimeError(f"missing or invalid revision in {path}: {rev!r}")
+    if not has_down:
+        raise RuntimeError(f"missing down_revision in {path}")
+
+    parents = []
+    if down is None:
+        pass
+    elif isinstance(down, str):
+        if not down:
+            raise RuntimeError(f"empty down_revision in {path}")
+        parents.append(down)
+    elif isinstance(down, (tuple, list)):
+        if not down:
+            raise RuntimeError(f"empty down_revision in {path}")
+        for item in down:
+            if not isinstance(item, str) or not item:
+                raise RuntimeError(f"invalid down_revision entry in {path}: {down!r}")
+            parents.append(item)
+    else:
+        raise RuntimeError(f"invalid down_revision in {path}: {down!r}")
+
+    return rev, parents
+
+
+def _finance_head() -> str:
+    proc = subprocess.run(
+        ["git", "ls-tree", "-z", commit, f"{directory}/"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git ls-tree failed for {commit}:{directory}: {proc.stderr.strip()}")
+
+    paths = []
+    for entry in proc.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2 or parts[1] != "blob":
+            continue
+        basename = path.rsplit("/", 1)[-1]
+        if not basename.endswith(".py") or basename.startswith(("__init__", ".#")):
+            continue
+        paths.append(path)
+
+    if not paths:
+        return "未建"
+
+    revs = {}
+    rev_downs = {}
+    parents = set()
+    for path in sorted(paths):
+        try:
+            show = subprocess.run(
+                ["git", "show", f"{commit}:{path}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"cannot decode {commit}:{path} as UTF-8: {exc}") from exc
+        if show.returncode != 0:
+            raise RuntimeError(f"git show failed for {commit}:{path}: {show.stderr.strip()}")
+        rev, down_list = _extract_rev_and_down(show.stdout, path)
+        if rev in revs:
+            raise RuntimeError(f"duplicate revision {rev!r} in finance chain ({revs[rev]} and {path})")
+        revs[rev] = path
+        rev_downs[rev] = down_list
+        parents.update(down_list)
+
+    missing = sorted(parents - set(revs))
+    if missing:
+        details = ", ".join(
+            f"{m} (referenced by {', '.join(sorted(revs[r] for r, ds in rev_downs.items() if m in ds))})"
+            for m in missing
+        )
+        raise RuntimeError(f"finance chain ({directory}) in {commit} has missing down_revision(s): {details}")
+
+    heads = sorted(set(revs) - parents)
+    if len(heads) != 1:
+        raise RuntimeError(
+            f"finance chain ({directory}) in {commit} expected 1 head, found {len(heads)}: {', '.join(heads) or 'none'}"
+        )
+
+    head = heads[0]
+    state = {}
+    stack = [(head, 0)]
+    while stack:
+        node, idx = stack[-1]
+        if idx == 0:
+            state[node] = 1
+        downs = rev_downs[node]
+        if idx < len(downs):
+            stack[-1] = (node, idx + 1)
+            parent = downs[idx]
+            pstate = state.get(parent, 0)
+            if pstate == 1:
+                raise RuntimeError(
+                    f"finance chain ({directory}) in {commit} has incomplete migration graph (图不完整): cycle involving {node} -> {parent}"
+                )
+            if pstate == 0:
+                stack.append((parent, 0))
+        else:
+            state[node] = 2
+            stack.pop()
+
+    unreachable = sorted(set(revs) - set(state))
+    if unreachable:
+        details = ", ".join(f"{r} ({revs[r]})" for r in unreachable)
+        raise RuntimeError(
+            f"finance chain ({directory}) in {commit} has incomplete migration graph (图不完整): unreachable revision(s): {details}"
+        )
+
+    roots = sorted(r for r, ds in rev_downs.items() if not ds)
+    if len(roots) != 1:
+        details = ", ".join(f"{r} ({revs[r]})" for r in roots) or "none"
+        raise RuntimeError(
+            f"finance chain ({directory}) in {commit} expected 1 root (down_revision = None), found {len(roots)}: {details}"
+        )
+
+    return head
+
+
+try:
+    print(_finance_head())
+except RuntimeError as exc:
+    print(f"ERROR: target_finance_migration_head: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# True when pre-deploy DB revisions for dalton, upstream, and finance chains already match
+# the unique heads in $1 (absent finance migration directory in $1 maps to "未建").
+# Returns 1 (pending migrations) when any required DB revision is unreadable or differs.
+no_pending_migrations() {
+  local commit="${1:-}" heads="" target_dalton="" target_upstream="" target_finance=""
+  [ -n "$commit" ] || return 1
+  heads=$(target_migration_heads "$commit") || return 1
+  target_finance=$(target_finance_migration_head "$commit") || return 1
+  IFS=' ' read -r target_dalton target_upstream <<<"$heads"
+  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ] \
+    || { [ "$target_finance" != "未建" ] && [ -z "${PRE_FF_FINANCE_REV:-}" ]; }; then
+    echo "WARN: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}, finance=${PRE_FF_FINANCE_REV:-未能读取}); assuming pending migrations" >&2
+    return 1
+  fi
+  if [ "$PRE_FF_DALTON_REV" != "$target_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$target_upstream" ]; then
+    return 1
+  fi
+  if [ "$target_finance" != "未建" ]; then
+    [ "$PRE_FF_FINANCE_REV" = "$target_finance" ]
+  else
+    [ -z "${PRE_FF_FINANCE_REV:-}" ] || [ "$PRE_FF_FINANCE_REV" = "未建" ]
+  fi
 }
 
 # Compare pre-deploy DB revisions against HEAD (or $1) migration heads to set MIGRATING_DEPLOY.
 # Unreadable DB revisions are treated as migrating (MIGRATING_DEPLOY=1).
 compute_migrating_deploy() {
-  local commit="${1:-HEAD}" heads="" target_dalton="" target_upstream=""
+  local commit="${1:-HEAD}" heads="" target_dalton="" target_upstream="" target_finance=""
   if ! heads=$(target_migration_heads "$commit"); then
     MIGRATING_DEPLOY=1
     return 1
   fi
+  if ! target_finance=$(target_finance_migration_head "$commit"); then
+    MIGRATING_DEPLOY=1
+    return 1
+  fi
   IFS=' ' read -r target_dalton target_upstream <<<"$heads"
-  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ]; then
-    echo "WARN: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}); treating as migrating deploy" >&2
+  if [ -z "${PRE_FF_DALTON_REV:-}" ] || [ -z "${PRE_FF_UPSTREAM_REV:-}" ] \
+    || { [ "$target_finance" != "未建" ] && [ -z "${PRE_FF_FINANCE_REV:-}" ]; }; then
+    echo "WARN: pre-deploy DB version unreadable (dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}, finance=${PRE_FF_FINANCE_REV:-未能读取}); treating as migrating deploy" >&2
     MIGRATING_DEPLOY=1
     return 0
   fi
-  if [ "$PRE_FF_DALTON_REV" != "$target_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$target_upstream" ]; then
+  if [ "$PRE_FF_DALTON_REV" != "$target_dalton" ] || [ "$PRE_FF_UPSTREAM_REV" != "$target_upstream" ] \
+    || { [ "$target_finance" != "未建" ] && [ "$PRE_FF_FINANCE_REV" != "$target_finance" ]; } \
+    || { [ "$target_finance" = "未建" ] && [ -n "${PRE_FF_FINANCE_REV:-}" ] && [ "$PRE_FF_FINANCE_REV" != "未建" ]; }; then
     MIGRATING_DEPLOY=1
   else
     MIGRATING_DEPLOY=0
@@ -8530,6 +8842,7 @@ _write_deploy_reexec_state() {
     printf 'TARGET=%s\n' "${TARGET:-}"
     printf 'PRE_FF_DALTON_REV=%s\n' "${PRE_FF_DALTON_REV:-}"
     printf 'PRE_FF_UPSTREAM_REV=%s\n' "${PRE_FF_UPSTREAM_REV:-}"
+    printf 'PRE_FF_FINANCE_REV=%s\n' "${PRE_FF_FINANCE_REV:-}"
     printf 'DEPLOY_TARGET_HEADS=%s\n' "${DEPLOY_TARGET_HEADS:-}"
     printf 'DEPLOY_BACKUP_STATUS=%s\n' "${DEPLOY_BACKUP_STATUS:-}"
     if [ -n "${DEPLOY_BACKUP_KIND:-}" ]; then
@@ -8581,6 +8894,7 @@ _load_deploy_reexec_state() {
       TARGET) TARGET="$val" ;;
       PRE_FF_DALTON_REV) PRE_FF_DALTON_REV="$val" ;;
       PRE_FF_UPSTREAM_REV) PRE_FF_UPSTREAM_REV="$val" ;;
+      PRE_FF_FINANCE_REV) PRE_FF_FINANCE_REV="$val" ;;
       DEPLOY_TARGET_HEADS) DEPLOY_TARGET_HEADS="$val" ;;
       DEPLOY_BACKUP_STATUS) DEPLOY_BACKUP_STATUS="$val" ;;
       DEPLOY_BACKUP_KIND) DEPLOY_BACKUP_KIND="$val" ;;
@@ -9331,12 +9645,13 @@ _drain_backend_before_restart() {
 }
 
 _stop_on_reexec_handshake_failure() {
-  local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev=""
+  local msg="${1:-re-exec handshake failed}" cur_head="" cur_dalton_rev="" cur_upstream_rev="" cur_finance_rev=""
   echo "ERROR: ${msg}; stopping without executing target deploy_main.sh (services and frontend untouched)" >&2
   cur_head=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
   cur_dalton_rev=$(get_dalton_alembic_version || true)
   cur_upstream_rev=$(get_upstream_alembic_version || true)
-  _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev"
+  cur_finance_rev=$(get_finance_alembic_version || true)
+  _print_manual_revert_instructions "$cur_head" "$cur_dalton_rev" "$cur_upstream_rev" "$cur_finance_rev"
   release_deploy_lock || true
   trap - INT TERM
   return 1
@@ -9384,6 +9699,12 @@ run_deploy_main() {
     DEPLOY_BACKUP_ID=""
     DEPLOY_BACKUP_PATH=""
     _load_deploy_reexec_state "$DALTON_DEPLOY_STATE_FILE" || exit 1
+    # A parent script from before the finance chain hands over no finance version;
+    # the backend has not been touched yet, so the live read is still pre-deploy.
+    if [ -z "${PRE_FF_FINANCE_REV:-}" ]; then
+      PRE_FF_FINANCE_REV=$(get_finance_alembic_version || true)
+      echo "pre-deploy finance migration (read after hand-off): ${PRE_FF_FINANCE_REV:-未能读取}"
+    fi
     if [ "$DALTON_DEPLOY_REEXECED" != "$TARGET" ]; then
       echo "ERROR: DALTON_DEPLOY_REEXECED (${DALTON_DEPLOY_REEXECED}) does not match state TARGET (${TARGET})" >&2
       exit 1
@@ -9486,7 +9807,8 @@ run_deploy_main() {
     fi
     PRE_FF_DALTON_REV=$(get_dalton_alembic_version || true)
     PRE_FF_UPSTREAM_REV=$(get_upstream_alembic_version || true)
-    echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}"
+    PRE_FF_FINANCE_REV=$(get_finance_alembic_version || true)
+    echo "pre-deploy migrations: dalton=${PRE_FF_DALTON_REV:-未能读取}, upstream=${PRE_FF_UPSTREAM_REV:-未能读取}, finance=${PRE_FF_FINANCE_REV:-未能读取}"
     if [ -z "$PRE_FF_DALTON_REV" ] || [ -z "$PRE_FF_UPSTREAM_REV" ]; then
       echo "pre-deploy migrations: DB version unreadable; treating as migrating deploy (fresh backup required, no auto-revert)"
     fi

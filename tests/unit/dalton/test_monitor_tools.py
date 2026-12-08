@@ -17,8 +17,8 @@ from unittest.mock import create_autospec
 import pytest
 from fastapi import HTTPException
 
-from ptc_agent.agent.prompts import guidance_template_vars, init_loader
-from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
+from harness.agent.prompts import guidance_template_vars, init_loader
+from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
 from src.dalton import tools as dalton_tools_pkg
 from src.dalton.monitors import db as monitor_db, service as monitor_service
 from src.dalton.monitors.models import (

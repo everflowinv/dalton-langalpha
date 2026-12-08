@@ -23,7 +23,7 @@ from src.dalton.settings import (
     is_dalton_budget_gate_enabled,
     is_dalton_enabled,
 )
-from src.ptc_agent.agent.middleware.credit_gate import CreditGateState, CreditLease
+from harness.agent.middleware.credit_gate import CreditGateState, CreditLease
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)

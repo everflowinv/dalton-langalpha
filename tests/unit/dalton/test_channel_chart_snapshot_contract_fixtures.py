@@ -29,7 +29,7 @@ from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.server.app.threads import messaging as threads_messaging
 from src.server.database.conversation.replay_rows import ThreadRows
-from src.server.services.history.replay import ReplayPage
+from src.server.services.history.replay.pages import ReplayPage
 from src.server.services.runs import stream_writer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -475,7 +475,6 @@ def generate_batch2_contract_fixtures(
     # Replay route
     from src.dalton.colleague_outbound_guard import OUTBOUND_BLOCKED_METADATA_KEY
     from src.server.dependencies.principal import ReadUserId
-    from src.server.services.history import replay as history_replay
     from src.server.services.history import snapshot as history_snapshot
 
     fake_rows = ThreadRows(
@@ -516,18 +515,20 @@ def generate_batch2_contract_fixtures(
         "get_replay_thread_data",
         create_autospec(threads_messaging.get_replay_thread_data, return_value=fake_rows),
     )
+    from src.server.services.history.replay import pages as history_replay_pages
+
     monkeypatch.setattr(
-        history_replay,
+        history_replay_pages,
         "read_replay_page",
         create_autospec(
-            history_replay.read_replay_page,
+            history_replay_pages.read_replay_page,
             return_value=(ReplayPage(lines=[], first_turn_index=1, has_more=False), "cold"),
         ),
     )
     monkeypatch.setattr(
-        history_replay,
+        history_replay_pages,
         "finish_lines",
-        create_autospec(history_replay.finish_lines, return_value=None),
+        create_autospec(history_replay_pages.finish_lines, return_value=None),
     )
     monkeypatch.setattr(
         history_snapshot,

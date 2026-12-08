@@ -33,7 +33,7 @@ Everything below is relative to it, and so is every path you write.
 | `.agents/tools/docs/<server>/` | One `.md` per MCP tool (read only) |
 | `.agents/skills/<name>/` | Skills available here (read only unless you are installing one) |
 | `.agents/memory/` | This workspace's long-term memory |
-| `.agents/user/` | User profile, memory and memos; follows the user everywhere (memos read only) |
+| `.agents/user/` | User profile and memory; follows the user everywhere |
 
 Data and charts go in their subdirectories, never as loose files. The working directory itself holds only `agent.md`, `data/` and the task directories; a task file never sits loose here.
 

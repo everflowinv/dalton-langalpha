@@ -93,7 +93,6 @@ function ReinstallDialog({ computer, onClose, onSubmit, busy, error }: Reinstall
       description: failure?.owner
         ? t(
             'computer.reinstall.takeBackOwned',
-            // DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy
             'Keep using {{folder}}. Another computer works in it now, possibly one from another {{brand}} account or server. That computer stops working on this machine. The files in the folder stay.',
             { folder: root },
           )

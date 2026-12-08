@@ -646,7 +646,7 @@ def checkpoint_value_has_captured_images(
 ) -> bool:
     """Return True iff a deserialized ``messages`` checkpoint value has ``AIMessage.response_metadata.captured_images``.
 
-    Matches ``ptc_agent.agent.middleware.image_capture.recorded_images`` and
+    Matches ``harness.agent.middleware.image_capture.recorded_images`` and
     ``replay.turn.project_turn`` / ``replay.run_lane._run_items``: inspects ONLY
     ``AIMessage.response_metadata["captured_images"]`` (never message text).
     """
@@ -1314,7 +1314,7 @@ STRICT_MAIN_BUCKET_CONSUMERS: tuple[StrictConsumerSpec, ...] = (
             "AND COALESCE(value -> 'binary_ref' ->> 'key', '') <> ''"
         ),
         where_summary="full-table batched scan: store memo namespaces with non-empty binary_ref.key",
-        source_ref="migrations/versions/001_initial_schema.py:535-549; src/ptc_agent/agent/backends/langgraph_store.py:175-176; src/server/app/memo.py:566-575",
+        source_ref="migrations/versions/001_initial_schema.py:535-549; src/harness/agent/backends/langgraph_store.py:175-176; src/server/app/memo.py:566-575",
     ),
     StrictConsumerSpec(
         name="response_images_turns",
@@ -1357,7 +1357,7 @@ STRICT_MAIN_BUCKET_CONSUMERS: tuple[StrictConsumerSpec, ...] = (
         ),
         source_ref=(
             "migrations/versions/065_replay_facts.py:25-28; src/server/services/history/replay/facts.py:48-49,181; "
-            "src/server/services/history/replay/legacy.py:97-99,217-237; src/ptc_agent/agent/middleware/image_capture.py:88-91"
+            "src/server/services/history/replay/legacy.py:97-99,217-237; src/harness/agent/middleware/image_capture.py:88-91"
         ),
     ),
     StrictConsumerSpec(
@@ -1385,7 +1385,7 @@ STRICT_MAIN_BUCKET_CONSUMERS: tuple[StrictConsumerSpec, ...] = (
             "full-table batched scan: subagent_runs replay_facts->'images' structurally verified "
             "against site/main-bucket origin and response-images/ object path prefix"
         ),
-        source_ref="migrations/versions/065_replay_facts.py:29-31; src/server/services/history/replay/facts.py:64-65; src/ptc_agent/agent/middleware/image_capture.py:88-91",
+        source_ref="migrations/versions/065_replay_facts.py:29-31; src/server/services/history/replay/facts.py:64-65; src/harness/agent/middleware/image_capture.py:88-91",
     ),
     _build_batched_bool_spec(
         name="chat_attachment_history",
@@ -1426,9 +1426,9 @@ STRICT_MAIN_BUCKET_CONSUMERS: tuple[StrictConsumerSpec, ...] = (
             "and legacy image_capture UI records"
         ),
         source_ref=(
-            "src/ptc_agent/agent/tools/show_widget.py:272-305; src/server/services/history/projector.py:495-516; "
+            "src/tools/widgets/show_widget.py:272-305; src/server/services/history/projector.py:495-516; "
             "src/server/services/history/replay/widgets.py:19-39; src/server/services/history/replay/turn.py:31,148-155,232-240; "
-            "src/server/services/history/replay/run_lane.py:142-144; src/ptc_agent/agent/middleware/image_capture.py:52-62"
+            "src/server/services/history/replay/run_lane.py:142-144; src/harness/agent/middleware/image_capture.py:52-62"
         ),
     ),
     StrictConsumerSpec(
@@ -1443,9 +1443,9 @@ STRICT_MAIN_BUCKET_CONSUMERS: tuple[StrictConsumerSpec, ...] = (
             "and legacy image_capture UI records"
         ),
         source_ref=(
-            "src/server/database/thread_fork.py:14-16; src/ptc_agent/agent/tools/show_widget.py:272-305; "
+            "src/server/database/thread_fork.py:14-16; src/tools/widgets/show_widget.py:272-305; "
             "src/server/services/history/projector.py:495-516; src/server/services/history/replay/turn.py:31,148-155,232-240; "
-            "src/server/services/history/replay/run_lane.py:142-144; src/ptc_agent/agent/middleware/image_capture.py:52-62"
+            "src/server/services/history/replay/run_lane.py:142-144; src/harness/agent/middleware/image_capture.py:52-62"
         ),
     ),
     # --- Avatars: recorded object key = hit; URL-shape-only = suspected warning (17) ---

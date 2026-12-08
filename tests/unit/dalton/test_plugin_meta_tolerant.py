@@ -13,7 +13,7 @@ import json
 import logging
 from pathlib import Path
 
-from ptc_agent.config import plugins as bundles
+from harness.config import plugins as bundles
 from src.server.services.plugins.mcp import validate_mcp_document
 
 
@@ -63,7 +63,7 @@ def test_plugin_meta_ignores_unknown_extension_keys_and_logs_debug(
         },
     )
 
-    with caplog.at_level(logging.DEBUG, logger="ptc_agent.config.plugins"):
+    with caplog.at_level(logging.DEBUG, logger="harness.config.plugins"):
         servers = bundles.bundled_mcp_servers()
 
     assert [s.name for s in servers] == ["alpha"]
@@ -192,7 +192,7 @@ def test_plugin_meta_rejects_auth_server_when_tools_typo_leaves_allowlist_missin
         },
     )
 
-    with caplog.at_level(logging.DEBUG, logger="ptc_agent.config.plugins"):
+    with caplog.at_level(logging.DEBUG, logger="harness.config.plugins"):
         servers = bundles.bundled_mcp_servers()
 
     assert [s.name for s in servers] == ["valid_auth", "plain_extra"]

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Standalone Core one-shot database migration runner.
 #
-# Serializes concurrent runs via a PostgreSQL session advisory lock, then runs:
-#   1. Upstream migrations (`alembic upgrade head`)
+# Serializes concurrent runs via a PostgreSQL session advisory lock
+# (LOCK_KEY=724109845123456789, distinct from src.packs.migrate's
+# hashtextextended('langalpha.migrate', 0) lock so nested runs never self-lock), then runs:
+#   1. Upstream base & pack migrations (`python -m src.packs.migrate upgrade`)
 #   2. Dalton migrations (`alembic -c src/dalton/alembic.ini upgrade head`)
 #
-# Re-running is idempotent; exits 0 when both migration chains are at head.
+# Re-running is idempotent; exits 0 when all migration chains are at head.
 set -euo pipefail
 
 DB_HOST="${DB_HOST:-postgres}"
@@ -58,7 +60,10 @@ with psycopg.connect(**conninfo, autocommit=True) as conn:
                 break
             time.sleep(1)
     try:
-        run_step("Running upstream database migrations", ["uv", "run", "--no-sync", "alembic", "upgrade", "head"])
+        run_step(
+            "Running upstream and pack database migrations",
+            ["uv", "run", "--no-sync", "python", "-m", "src.packs.migrate", "upgrade"],
+        )
         dalton_ini = "src/dalton/alembic.ini"
         if not os.path.isfile(dalton_ini):
             print(
@@ -78,6 +83,6 @@ with psycopg.connect(**conninfo, autocommit=True) as conn:
         except Exception:
             pass
 
-print("[migrate] Both migration chains are at head.", flush=True)
+print("[migrate] All migration chains are at head.", flush=True)
 sys.exit(0)
 PY

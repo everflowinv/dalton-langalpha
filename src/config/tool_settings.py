@@ -9,7 +9,7 @@ import logging
 import re
 from typing import Any
 
-from ptc_agent.config.file_utils import _deep_merge, _read_yaml
+from harness.config.file_utils import _deep_merge, _read_yaml
 from src.config.core import AGENT_CONFIG_FILE, find_config_file, load_agent_config
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ def _raw_yaml_uses_env_var(key_path: str) -> bool:
     if _get_agent_config_dict is not load_agent_config:
         return False
     try:
-        path = find_config_file(AGENT_CONFIG_FILE, env_var="PTC_CONFIG_FILE")
+        path = find_config_file(AGENT_CONFIG_FILE, env_var="LANGALPHA_CONFIG_FILE")
         if path is None or not path.is_file():
             return False
         raw = _read_yaml(path)

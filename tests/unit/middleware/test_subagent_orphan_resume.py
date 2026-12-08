@@ -23,18 +23,18 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from langchain_core.messages import ToolMessage
 
-from ptc_agent.agent.middleware.background_subagent import task_actions
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent import task_actions
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.subagent import (
+from harness.agent.middleware.background_subagent.subagent import (
     run_on_by_type,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.steering import SteeringMiddleware, TaskResume, _resume_call
+from harness.agent.middleware.steering import SteeringMiddleware, TaskResume, _resume_call
 from src.server.services.report_back.steer import SteeredReportInbox
 from src.utils.stream_coalescing import DeltaCoalescer, StreamFrame
 

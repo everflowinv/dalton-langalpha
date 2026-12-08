@@ -1078,6 +1078,10 @@ export function useThreadModel({
     });
     // A turn can change what its next call sends ahead of the messages.
     void queryClient.invalidateQueries({ queryKey: queryKeys.threads.context(liveThreadId) });
+    // Its usage rows are written as it settles. Read here rather than by the
+    // bar under the composer, which is gone while the composer is docked.
+    void queryClient.invalidateQueries({ queryKey: queryKeys.threads.usage(liveThreadId) });
+    // DALTON-HOOK(ui-model-pick): defer turn-end reread check while another thread field saves
     if (saving) {
       deferredCheckRef.current = { id, consumedPick, repatchExpected, turnAdmitted, preRereadThread };
       return;

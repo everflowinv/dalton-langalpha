@@ -376,17 +376,17 @@ async def notify_admins_watchlist_owner_rebind(
         return result
 
     try:
-        from src.dalton.notify.dispatch import (
-            list_user_dm_identities,
-            resolve_notify_targets,
-            send_dalton_gateway_notice,
+        from src.dalton.llm.model_prefs import resolve_dalton_notify_targets
+        from src.dalton.notify.dispatch import send_dalton_gateway_notice
+        from src.dalton.services.report_delivery import (
+            _resolve_admin_target_map,
+            list_caller_dm_identities,
         )
-        from src.dalton.services.report_delivery import _resolve_admin_target_map
 
         per_admin_targets = await _resolve_admin_target_map(
             result["admin_user_ids"],
-            resolve_targets_fn=resolve_notify_targets,
-            list_dm_identities_fn=list_user_dm_identities,
+            resolve_targets_fn=resolve_dalton_notify_targets,
+            list_dm_identities_fn=list_caller_dm_identities,
         )
         eff_send = gateway_send_fn or send_dalton_gateway_notice
         sent_targets: list[str] = []
@@ -434,8 +434,8 @@ async def _resolve_workspace_sandbox_backend(
     conn: Any = None,
 ) -> Any:
     """Resolve a ``SandboxBackend`` for the task's dedicated non-Home workspace."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.paths import SandboxLayout
     from src.server.database.workspace import get_workspace
     from src.server.services.workspace_manager import WorkspaceManager
 

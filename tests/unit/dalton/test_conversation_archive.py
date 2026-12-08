@@ -11,7 +11,7 @@ from unittest.mock import create_autospec
 import pytest
 
 from deepagents.backends.protocol import ExecuteResponse
-from ptc_agent.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.sandbox import SandboxBackend
 from scripts.dalton import researchdata_bridge as bridge_mod
 from src.dalton.conversations import render as render_mod
 from src.dalton.conversations import search as search_mod

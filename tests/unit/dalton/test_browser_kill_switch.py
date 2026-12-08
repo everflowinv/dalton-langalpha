@@ -30,17 +30,16 @@ from unittest.mock import create_autospec
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.agent.middleware.skills.registry import get_skill_registry
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox._shared import (
+from harness.agent.middleware.skills.registry import get_skill_registry
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox._shared import (
     _internal_package_files,
     _internal_package_uploads,
 )
-from ptc_agent.core.sandbox.browser_runtime import protocol
-from ptc_agent.core.sandbox.providers import provider_class
-from ptc_agent.core.sandbox.providers.docker import DockerProvider
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
+from harness.core.sandbox.browser_runtime import protocol
+from harness.core.sandbox.providers import provider_class
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
 from src.config.core import clear_config_cache
 from src.config.features import (
     default_feature_enabled,
@@ -128,7 +127,7 @@ def _computer(kind: str = "docker", quality: object = "sharp", **extra_config: o
 def _sandbox_double(*, installs_browser: bool = False):
     runtime = create_autospec(SandboxRuntime, instance=True)
     runtime.exec.return_value = ExecResult(stdout=json.dumps({"done": True}), stderr="", exit_code=0)
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.sandbox_id = "sb-dalton-off"
     sandbox.runtime = runtime
     sandbox.layout = SandboxLayout("/home/workspace")
@@ -241,6 +240,7 @@ async def test_browser_routes_and_view_helpers_unavailable_under_dalton_overlay(
     expected_unavailable = {
         "state": "unavailable",
         "url": None,
+        "video_url": None,
         "expires_in": None,
         "local_url": None,
         "native": False,
@@ -479,7 +479,7 @@ async def test_docker_provider_ensure_image_passes_install_browser_buildarg(
 
         import aiodocker
         import aiodocker.images
-        from ptc_agent.core.sandbox.providers._docker_image import ensure_image
+        from harness.core.sandbox.providers._docker_image import ensure_image
 
         mock_images = create_autospec(aiodocker.images.DockerImages, instance=True)
         mock_images.inspect.side_effect = Exception("missing image")

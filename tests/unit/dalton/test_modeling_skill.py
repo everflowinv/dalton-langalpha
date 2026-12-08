@@ -127,8 +127,8 @@ def _inject_cached_errors_and_ext_parts(
 
 
 def test_dalton_model_registration_core_and_everflow(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
-    from ptc_agent.agent.middleware.skills import registry as reg_mod
+    from harness.agent.middleware.skills import dalton_registry as dr_mod
+    from harness.agent.middleware.skills import registry as reg_mod
 
     assert ("dalton-model", "dalton-model", ("dalton-conventions",)) in dr_mod._DALTON_SKILL_SPECS
     assert dr_mod.DALTON_SKILL_CAPABILITY_MAP["dalton-model"] is CORE_CAPABILITY
@@ -154,19 +154,19 @@ async def test_dalton_model_stays_enabled_when_dependents_are_enabled(tmp_path: 
     """Modeling Batch 2 r2 (#2): dalton-full-coverage and dalton-earnings-deep
     declare `dalton-model` in `requires`, so disabling `dalton-model` alone
     keeps it synced in the sandbox while either dependent stays enabled."""
-    from ptc_agent.agent.middleware.skills.dalton_registry import DALTON_SKILL_DEFINITIONS
-    from ptc_agent.agent.middleware.skills.registry import (
-        SKILL_REGISTRY,
+    from harness.agent.middleware.skills.dalton_registry import DALTON_SKILL_DEFINITIONS
+    from harness.agent.middleware.skills.registry import (
+        builtin_skills,
         resolve_disabled_skills,
     )
-    from ptc_agent.core.sandbox.assets import _collect_local_skill_names
+    from harness.core.sandbox.assets import _collect_local_skill_names
 
     layer = "dalton-model"
     expected_dependents = {"dalton-full-coverage", "dalton-earnings-deep"}
     for dep in expected_dependents:
         assert layer in DALTON_SKILL_DEFINITIONS[dep].requires
 
-    dependents = {name for name, skill in SKILL_REGISTRY.items() if layer in skill.requires}
+    dependents = {name for name, skill in builtin_skills().items() if layer in skill.requires}
     assert expected_dependents <= dependents
     assert layer not in resolve_disabled_skills({layer})
     assert resolve_disabled_skills({layer, *dependents}) == frozenset({layer, *dependents})

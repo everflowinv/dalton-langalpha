@@ -51,8 +51,8 @@ vi.mock('@/hooks/useCallerIdentity', () => ({
   }),
 }));
 
-vi.mock('@/pages/Dashboard/utils/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/pages/Dashboard/utils/api')>();
+vi.mock('@/api/user', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/user')>();
   return {
     ...actual,
     getCurrentUser: vi.fn<typeof actual.getCurrentUser>(),
@@ -108,7 +108,7 @@ vi.mock('../api', async (importOriginal) => {
   };
 });
 
-import { getCurrentUser } from '@/pages/Dashboard/utils/api';
+import { getCurrentUser } from '@/api/user';
 import {
   getMonitorDetail,
   getPublicMonitorDetail,

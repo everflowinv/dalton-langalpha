@@ -24,10 +24,10 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from langchain_core.tools import BaseTool
 
-from ptc_agent import config as ptc_config_mod
-from ptc_agent.config.core import CoreConfig, MCPConfig, MCPServerConfig
-from ptc_agent.core import mcp_registry as mcp_registry_mod
-from ptc_agent.core.mcp_registry import MCPRegistry
+from harness import config as ptc_config_mod
+from harness.config.core import CoreConfig, MCPConfig, MCPServerConfig
+from harness.core import mcp_registry as mcp_registry_mod
+from harness.core.mcp_registry import MCPRegistry
 from src.config import env as app_env_mod
 from src.config.core import clear_config_cache
 from src.dalton import access_tiers as access_tiers_mod
@@ -93,6 +93,8 @@ DEPLOYMENT_CREDENTIALS_ROUTER_PATH = (
     REPO_ROOT / "src" / "dalton" / "deployment_credentials" / "router.py"
 )
 SETUP_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "setup.py"
+LIFESPAN_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "lifespan.py"
+FINANCE_PACK_PY_PATH = REPO_ROOT / "src" / "packs" / "finance" / "pack.py"
 EVERFLOW_MANIFEST_PATH = (
     REPO_ROOT / "tests" / "unit" / "dalton" / "snapshots" / "everflow" / "app_env_dalton" / "manifest.json"
 )
@@ -1240,8 +1242,7 @@ class TestDaltonRoutesRegistrationGate:
 
 
 def _scan_setup_py_background_loops_full() -> list[tuple[int, str]]:
-    """AST-scan ALL of ``src/server/app/setup.py`` (inside & outside ``lifespan``) without deduplicating."""
-    tree = ast.parse(SETUP_PY_PATH.read_text(encoding="utf-8"))
+    """AST-scan background loop launches across ``lifespan.py`` and ``packs/finance/pack.py`` without deduplicating."""
     found: list[tuple[int, str]] = []
     alias_map = {
         "scanner": "RecoveryScanner",
@@ -1254,37 +1255,47 @@ def _scan_setup_py_background_loops_full() -> list[tuple[int, str]]:
         "provenance_gc": "ProvenanceGCService",
         "setup_settings": "SetupSettings",
     }
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "create_task":
-            task_name: str | None = None
-            for kw in node.keywords:
-                if (
-                    kw.arg == "name"
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                ):
-                    task_name = kw.value.value
-            found.append((node.lineno, task_name or f"<unnamed_task@L{node.lineno}>"))
-        elif isinstance(node.func, ast.Name) and node.func.id == "start_sweeper":
-            found.append((node.lineno, "IdleCompactionSweeper"))
-        elif isinstance(node.func, ast.Name) and node.func.id == "start_mcp_builtin_reconnect_task":
-            found.append((node.lineno, "mcp-builtin-reconnect"))
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "start":
-            target = node.func.value
-            if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
-                if isinstance(target.func.value, ast.Name):
-                    found.append((node.lineno, target.func.value.id))
-                else:
-                    found.append((node.lineno, ast.unparse(target.func.value)))
-            elif isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
-                if target.func.id == "_background_singleton":
-                    found.append((node.lineno, "RedisBackgroundSingletons"))
-                else:
-                    found.append((node.lineno, target.func.id))
-            elif isinstance(target, ast.Name):
-                found.append((node.lineno, alias_map.get(target.id, f"{target.id}@L{node.lineno}")))
+    for path in (LIFESPAN_PY_PATH, FINANCE_PACK_PY_PATH):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "_enter_services"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "_builtin_parts"
+            ):
+                found.append((node.lineno, "RedisBackgroundSingletons"))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "create_task":
+                task_name: str | None = None
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        task_name = kw.value.value
+                found.append((node.lineno, task_name or f"<unnamed_task@L{node.lineno}>"))
+            elif isinstance(node.func, ast.Name) and node.func.id == "start_sweeper":
+                found.append((node.lineno, "IdleCompactionSweeper"))
+            elif isinstance(node.func, ast.Name) and node.func.id == "start_mcp_builtin_reconnect_task":
+                found.append((node.lineno, "mcp-builtin-reconnect"))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "start":
+                target = node.func.value
+                if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
+                    if isinstance(target.func.value, ast.Name):
+                        found.append((node.lineno, target.func.value.id))
+                    else:
+                        found.append((node.lineno, ast.unparse(target.func.value)))
+                elif isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
+                    if target.func.id == "_background_singleton":
+                        found.append((node.lineno, "RedisBackgroundSingletons"))
+                    else:
+                        found.append((node.lineno, target.func.id))
+                elif isinstance(target, ast.Name):
+                    found.append((node.lineno, alias_map.get(target.id, f"{target.id}@L{node.lineno}")))
     return sorted(found)
 
 
@@ -1310,8 +1321,8 @@ class TestSetupBackgroundLoopsGate:
         stale = sorted(registered - discovered_names)
         assert not stale, f"Stale entry(ies) in BACKGROUND_LOOP_REGISTRY: {', '.join(stale)}"
 
-        # Cross-check setup.py startup guards against capability-gated loop registrations
-        setup_source = SETUP_PY_PATH.read_text(encoding="utf-8")
+        # Cross-check lifespan.py startup guards against capability-gated loop registrations
+        setup_source = LIFESPAN_PY_PATH.read_text(encoding="utf-8")
         assert "if is_transcription_reconciliation_enabled():" in setup_source
         assert "if is_data_jobs_scheduler_enabled():" in setup_source
         assert "start_mcp_builtin_reconnect_task(logger)" in setup_source
@@ -1376,10 +1387,11 @@ class TestSetupBackgroundLoopsGate:
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
         fake_reg.failed_builtin_remote = {"researchdata", "firecrawl"}
+        fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
 
-        async def _fake_reconnect_one(cfg: MCPServerConfig) -> None:
+        async def _fake_reconnect_one(cfg: MCPServerConfig, *_args: Any, **_kwargs: Any) -> None:
             reconnected.append(cfg.name)
 
         monkeypatch.setattr(
@@ -1442,10 +1454,11 @@ class TestSetupBackgroundLoopsGate:
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
         fake_reg.failed_builtin_remote = {"custom remote ", "researchdata"}
+        fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
 
-        async def _fake_reconnect_one(cfg: MCPServerConfig) -> None:
+        async def _fake_reconnect_one(cfg: MCPServerConfig, *_args: Any, **_kwargs: Any) -> None:
             reconnected.append(cfg.name)
 
         monkeypatch.setattr(
@@ -1567,11 +1580,41 @@ class TestSetupBackgroundLoopsGate:
                 return_value=True,
             ),
         )
+        from src.config import settings as config_settings_mod
+        from src.server.app import lifespan as lifespan_mod
+        from src.server.services import idle_compaction as idle_compaction_mod
+        from src.server.services import pack_migrations as pack_migrations_mod
+        from src.server.services.runs import fence_presence as fence_presence_mod
+
+        monkeypatch.setattr(idle_compaction_mod, "STOP_GRACE", 0.0)
         monkeypatch.setattr(
-            server_setup_mod,
+            pack_migrations_mod,
+            "check_migrations",
+            create_autospec(
+                pack_migrations_mod.check_migrations,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            lifespan_mod,
+            "_open_fence",
+            create_autospec(lifespan_mod._open_fence, return_value=False),
+        )
+        monkeypatch.setattr(
+            fence_presence_mod,
+            "claim",
+            create_autospec(fence_presence_mod.claim, return_value=None),
+        )
+        monkeypatch.setattr(
+            fence_presence_mod,
+            "release",
+            create_autospec(fence_presence_mod.release, return_value=None),
+        )
+        monkeypatch.setattr(
+            config_settings_mod,
             "is_brokerage_marks_warm_on_startup_enabled",
             create_autospec(
-                server_setup_mod.is_brokerage_marks_warm_on_startup_enabled,
+                config_settings_mod.is_brokerage_marks_warm_on_startup_enabled,
                 return_value=False,
             ),
         )
@@ -1592,6 +1635,7 @@ class TestSetupBackgroundLoopsGate:
                 coro.close()
             fake_task = create_autospec(asyncio.Task, instance=True)
             fake_task.get_name.return_value = name or ""
+            fake_task.done.return_value = True
             return fake_task
 
         monkeypatch.setattr(
@@ -2650,7 +2694,7 @@ class TestBundledPluginsAndMcpRegistrationGate:
         app_env: str,
         dalton_profile: str | None,
     ) -> None:
-        from ptc_agent.config.plugins import bundled_mcp_servers, bundles
+        from harness.config.plugins import bundled_mcp_servers, bundles
         from src.server.services.plugins.bundled import bundled_names, component_owners
 
         _clean_cap_env(monkeypatch, app_env=app_env, dalton_profile=dalton_profile)
@@ -2704,7 +2748,7 @@ _B3_PROPRIETARY_BLACKLIST: tuple[str, ...] = (
 
 class TestBatch3BackendTextAndSkillGates:
     def test_all_dalton_skills_and_sources_yaml_explicitly_classified(self) -> None:
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.data_map import builder as dm_builder
 
         disk_skills = {
@@ -2725,10 +2769,10 @@ class TestBatch3BackendTextAndSkillGates:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.backends.automations import render_automations_readme
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
-        from ptc_agent.agent.middleware.skills import registry as skill_reg_mod
-        from ptc_agent.agent.prompts.loader import PromptLoader, reset_loader
+        from src.server.agent_files.automations import render_automations_readme
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import registry as skill_reg_mod
+        from harness.agent.prompts.loader import PromptLoader, reset_loader
         from src.dalton.data_map import builder as dm_builder
 
         _clean_cap_env(monkeypatch, app_env="core")
@@ -2760,8 +2804,8 @@ class TestBatch3BackendTextAndSkillGates:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.capabilities import effective_capabilities
         from src.dalton.content_assembly import read_assembled_text
 
@@ -2805,7 +2849,7 @@ class TestBatch3BackendTextAndSkillGates:
                     json.loads(assembled)
 
     def test_zero_everflowinv_domain_in_code_scripts_and_core_surfaces(self) -> None:
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.content_assembly import read_assembled_text
 
         domain_re = re.compile(r"everflowinv\.com", re.IGNORECASE)
@@ -3099,18 +3143,18 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             UPSTREAM_RESEARCH_BUNDLE_SKILLS,
             UPSTREAM_RESEARCH_GATED_SKILLS,
         )
-        from ptc_agent.agent.middleware.skills.registry import (
+        from harness.agent.middleware.skills.registry import (
             get_command_to_skill_map,
             get_skill,
             get_skill_registry,
             list_skills,
             skills_outside_sandbox,
         )
-        from ptc_agent.config.plugins import bundled_skill_dirs, bundles
+        from harness.config.plugins import bundled_skill_dirs, bundles
         from src.dalton.capabilities import (
             is_bundled_plugin_enabled_by_capability,
             is_upstream_research_skills_enabled,
@@ -3164,18 +3208,18 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             SUPERSEDED_UPSTREAM_SKILLS,
             UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
         )
-        from ptc_agent.agent.middleware.skills.registry import (
+        from harness.agent.middleware.skills.registry import (
             get_command_to_skill_map,
             get_skill,
             get_skill_registry,
             list_skills,
             skills_outside_sandbox,
         )
-        from ptc_agent.config.plugins import bundles
+        from harness.config.plugins import bundles
         from src.dalton.capabilities import (
             effective_capabilities,
             is_bundled_plugin_enabled_by_capability,
@@ -3223,7 +3267,7 @@ class TestUpstreamResearchSkillsGate:
 
         # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
         # bundle loader, and registry all agree upstream research skills stay enabled
-        from ptc_agent.config.plugins import bundled_skill_dirs
+        from harness.config.plugins import bundled_skill_dirs
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_ENABLED", "false")
@@ -3251,8 +3295,8 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        import ptc_agent.agent.middleware.skills.registry as reg_mod
-        from ptc_agent.agent.middleware.skills.content import SkillRequest, build_skill_content
+        import harness.agent.middleware.skills.registry as reg_mod
+        from harness.agent.middleware.skills.content import SkillRequest, build_skill_content
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setattr(reg_mod, "is_feature_enabled_system", lambda key: key == "market_watch")
@@ -3280,15 +3324,15 @@ class TestUpstreamResearchSkillsGate:
         import subprocess
         from types import SimpleNamespace
 
-        from ptc_agent.agent.middleware.skills.lock import LOCK_FILE_VERSION
-        from ptc_agent.config.plugins import bundled_skill_dirs
-        from ptc_agent.core.paths import SandboxLayout
-        from ptc_agent.core.sandbox.assets import (
+        from harness.agent.middleware.skills.lock import LOCK_FILE_VERSION
+        from harness.config.plugins import bundled_skill_dirs
+        from harness.core.paths import SandboxLayout
+        from harness.core.sandbox.assets import (
             _collect_local_skill_names,
             _prune_remote_skills,
             _upload_skills,
         )
-        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+        from harness.core.sandbox.sandbox import Sandbox
 
         _clean_cap_env(monkeypatch, app_env="dalton")
 
@@ -3306,7 +3350,7 @@ class TestUpstreamResearchSkillsGate:
         def _make_shell_sandbox(work_dir: Path) -> tuple[Any, Path]:
             skills_dir = Path(SandboxLayout(str(work_dir)).skills)
             skills_dir.mkdir(parents=True, exist_ok=True)
-            sandbox = create_autospec(PTCSandbox, instance=True)
+            sandbox = create_autospec(Sandbox, instance=True)
             sandbox._work_dir = str(work_dir)
             sandbox.layout = SandboxLayout(str(work_dir))
             sandbox.mcp_registry = None
@@ -3351,8 +3395,16 @@ class TestUpstreamResearchSkillsGate:
             async def _runtime_call(fn: Any, *args: Any, retry_policy: Any = None, **kwargs: Any) -> Any:
                 return await fn(*args, **kwargs)
 
+            async def _exec_call(command: str, *args: Any, **kwargs: Any) -> Any:
+                return await sandbox.runtime.exec(command, *args, **kwargs)
+
+            async def _upload_call(content: bytes, dest_path: str, **_kwargs: Any) -> None:
+                await sandbox.runtime.upload_file(content, dest_path)
+
             sandbox.als_directory.side_effect = _als_directory
             sandbox._runtime_call.side_effect = _runtime_call
+            sandbox._exec_call.side_effect = _exec_call
+            sandbox._upload_call.side_effect = _upload_call
             return sandbox, skills_dir
 
         # 2. Missing or unreadable/empty lock (None / {}) -> all hidden skill dirs preserved untouched
@@ -3485,8 +3537,8 @@ class TestUpstreamResearchSkillsGate:
     ) -> None:
         from unittest.mock import patch
 
-        import ptc_agent.core.sandbox.assets as assets_mod
-        from ptc_agent.config.core import (
+        import harness.core.sandbox.assets as assets_mod
+        from harness.config.core import (
             CoreConfig,
             DaytonaConfig,
             FilesystemConfig,
@@ -3495,10 +3547,10 @@ class TestUpstreamResearchSkillsGate:
             SandboxConfig,
             SecurityConfig,
         )
-        from ptc_agent.core.project_context import ProjectContext
-        from ptc_agent.core.sandbox.migration import CURRENT_LAYOUT_VERSION
-        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-        from ptc_agent.core.sandbox.runtime import SandboxRuntime
+        from harness.core.project_context import ProjectContext
+        from harness.core.sandbox.migration import CURRENT_LAYOUT_VERSION
+        from harness.core.sandbox.sandbox import Sandbox
+        from harness.core.sandbox.runtime import SandboxRuntime
         from tests.unit.core.sandbox.fake_provider import fake_provider
 
         _clean_cap_env(monkeypatch, app_env="dalton")
@@ -3511,10 +3563,10 @@ class TestUpstreamResearchSkillsGate:
             filesystem=FilesystemConfig(),
         )
         with patch(
-            "ptc_agent.core.sandbox.ptc_sandbox.create_provider",
+            "harness.core.sandbox.sandbox.create_provider",
             return_value=fake_provider(),
         ):
-            sandbox = PTCSandbox(config=config)
+            sandbox = Sandbox(config=config)
         sandbox._work_dir = "/home/workspace"
         sandbox.mcp_registry = (
             create_autospec(sandbox.mcp_registry, instance=True)
@@ -3556,7 +3608,7 @@ class TestUpstreamResearchSkillsGate:
         run_migrations = create_autospec(
             assets_mod.run_layout_migrations, return_value=CURRENT_LAYOUT_VERSION
         )
-        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+        with patch("harness.core.sandbox.assets.run_layout_migrations", run_migrations):
             result = await sandbox.sync_sandbox_assets(
                 reusing_sandbox=True,
                 project=project,
@@ -3571,7 +3623,7 @@ class TestUpstreamResearchSkillsGate:
         # Attempt 2: prune succeeds on retry -> manifest is written cleanly without prune_failures
         sandbox._write_unified_manifest.reset_mock()
         sandbox._prune_remote_skills.return_value = set()
-        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+        with patch("harness.core.sandbox.assets.run_layout_migrations", run_migrations):
             await sandbox.sync_sandbox_assets(
                 reusing_sandbox=True,
                 project=project,

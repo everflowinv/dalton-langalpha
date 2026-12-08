@@ -11,9 +11,10 @@ field it is about, so an automation's file can point at that field.
 
 import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass  # DALTON-HOOK(company-automations): shared prepared-update value for personal and company tasks
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, Final, Optional
 from uuid import UUID
 
@@ -21,9 +22,11 @@ import httpx
 from fastapi import HTTPException
 
 from src.config import settings
+from src.config.settings import channel_gateway_configured
 from src.llms.claude_code import is_claude_code_model
 from src.llms.llm import get_configured_llm_models
 from src.llms.preferences import custom_model_names
+from src.packs import PackError, automation_triggers, stored_name_problem
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
 from src.server.database import conversation as conversation_db
@@ -40,6 +43,7 @@ from src.server.database.workspace import (
 from src.server.models.automation import (
     AutomationCreate,
     AutomationUpdate,
+    SCHEDULE_FIELD,
     DeliveryConfig,
     delivery_overflow,
     on_clock,
@@ -66,6 +70,64 @@ class AutomationRefusal(ValueError):
     def __init__(self, message: str, *, field: str | None = None) -> None:
         super().__init__(message)
         self.field = field
+
+
+#: The trigger types the automation scheduler fires itself; a pack adds the
+#: ones its own services fire.
+BASE_TRIGGER_TYPES: Final = ("cron", "once")
+
+#: ``automations.trigger_type`` is VARCHAR(20).
+TRIGGER_TYPE_WIDTH: Final = 20
+
+
+def trigger_types() -> tuple[str, ...]:
+    """The trigger types this deployment fires: the base ones, then the
+    loaded packs'. The server reads it at boot, so a pack type nothing here
+    can store stops the start."""
+    return _trigger_types(automation_triggers())
+
+
+@lru_cache(maxsize=8)
+def _trigger_types(added: tuple[str, ...]) -> tuple[str, ...]:
+    # Keyed on what the packs declare, as ``schedule.kinds`` is.
+    for kind in added:
+        if (problem := stored_name_problem(kind, TRIGGER_TYPE_WIDTH)) is not None:
+            raise PackError(f"a part declares the automation trigger type {kind!r}, {problem}")
+        if kind in BASE_TRIGGER_TYPES:
+            raise PackError(
+                f"a part declares the automation trigger type {kind!r}, which is a base type"
+            )
+        if kind not in SCHEDULE_FIELD:
+            raise PackError(
+                f"a part declares the automation trigger type {kind!r}, which automations have no "
+                "schedule field for"
+            )
+    return (*BASE_TRIGGER_TYPES, *added)
+
+
+def trigger_refusal(kind: str) -> AutomationRefusal | None:
+    """Why an automation cannot be set to fire on ``kind`` here, or None.
+
+    A row of a type nothing here fires is kept as it is and never runs on
+    its own, so only a write that would arm one is refused: a create, an
+    edit to its trigger, a resume.
+    """
+    if kind in trigger_types():
+        return None
+    return AutomationRefusal(
+        f"trigger_type '{kind}' is not available on this server", field="trigger_type"
+    )
+
+
+def trigger_edit_refusal(
+    kind: str | None, changed: Collection[str]
+) -> AutomationRefusal | None:
+    """Why an edit setting the fields ``changed`` names cannot be saved to a
+    row whose trigger is ``kind``, or None: only one that rewrites the
+    trigger's schedule arms it again, so only that one is refused."""
+    if SCHEDULE_FIELD.get(kind) not in changed:
+        return None
+    return trigger_refusal(kind)
 
 
 class DeliveryRefused(AutomationRefusal):
@@ -573,7 +635,7 @@ def delivery_warning(methods: Sequence[str] | None) -> str | None:
     """What to tell whoever gave an automation a channel the server can't
     post to yet. With a messaging service, a run's agent sends the results
     itself."""
-    if not methods or settings.AUTOMATION_WEBHOOK_URL or messaging.messaging_enabled():
+    if not methods or settings.AUTOMATION_WEBHOOK_URL or channel_gateway_configured():
         return None
     return (
         "Delivery was saved, but AUTOMATION_WEBHOOK_URL is not configured, so runs "
@@ -594,7 +656,7 @@ def checks_entry(method: str) -> bool:
     """Whether saving ``method`` anew asks the messaging service about it: a
     chat always, and with a service, an app too, which it refuses while the
     user hasn't linked that app."""
-    return names_chat(method) or messaging.messaging_enabled()
+    return names_chat(method) or channel_gateway_configured()
 
 
 async def _check_chat(user_id: str, address: str) -> tuple[str | None, str | None]:
@@ -642,7 +704,7 @@ async def check_delivery(
     fresh = [m for m in dict.fromkeys(methods) if checks_entry(m) and m not in stored]
     if not fresh:
         return list(dict.fromkeys(methods))
-    if not messaging.messaging_enabled():
+    if not channel_gateway_configured():
         raise DeliveryRefused(
             [
                 (
@@ -681,8 +743,9 @@ async def create_automation(
     ``delivery_checked``.
 
     Raises:
-        AutomationRefusal: no workspace, a pinned thread in another workspace,
-            or a model the user can't run
+        AutomationRefusal: a trigger type this server does not fire, no
+            workspace, a pinned thread in another workspace, or a model the
+            user can't run
         DeliveryRefused: a delivery chat that can't be used
         TargetRefused: a workspace or thread that isn't the user's
     """
@@ -693,6 +756,8 @@ async def create_automation(
     if is_company_system_user(user_id):
         raise ValueError("Company automations cannot be created via personal lifecycle")
 
+    if (refusal := trigger_refusal(data.trigger_type)) is not None:
+        raise refusal
     # A price trigger has no next_run_at: the price monitor fires it.
     next_run_at = (
         AutomationScheduler.calculate_first_run(data.cron_expression, data.timezone)
@@ -911,14 +976,25 @@ async def prepare_owned_automation_update(
     ``user_id`` is the row owner used for workspace, thread, and model checks.
     This does not authorize the caller, write the row, or reclassify scope.
     Returns None when that owner has no active row.
+
+    Raises:
+        ValidationError: A field AutomationUpdate refuses, such as a schedule
+            field of another kind than the stored one
+        AutomationRefusal: An edit to a trigger of a type this server does
+            not fire, a write naming no workspace, a new pin or a move that
+            leaves the pinned thread in another workspace, or a model the
+            user can't run
+        DeliveryRefused: a delivery chat not already saved that can't be used
+        TargetRefused: a workspace or thread that isn't the user's
     """
     current = await _current(automation_id, user_id, conn, current)
     if not current:
         return None
 
-    update = AutomationUpdate.model_validate(
-        fields, context={"trigger_type": current["trigger_type"]}
-    )
+    kind = current["trigger_type"]
+    update = AutomationUpdate.model_validate(fields, context={"trigger_type": kind})
+    if (refusal := trigger_edit_refusal(kind, update.model_fields_set)) is not None:
+        raise refusal
     # DALTON-HOOK(company-automations): strip expected_config_version from database update kwargs
     update_kwargs = update.model_dump(
         exclude_unset=True, exclude={"trigger_type", "expected_config_version"}
@@ -1294,7 +1370,8 @@ def _replaced_by_tracker_refusal(row: Any) -> AutomationRefusal | None:
 
 def resume_refusal(current: Dict[str, Any]) -> AutomationRefusal | None:
     """Why ``current`` cannot be resumed, or None: only a paused or disabled
-    row, and a paused one-time row only while its time is still ahead."""
+    row of a type this server fires, and a paused one-time row only while
+    its time is still ahead."""
     if (replaced := _replaced_by_tracker_refusal(current)) is not None:
         return replaced
     if current["status"] not in ("paused", "disabled"):
@@ -1303,6 +1380,8 @@ def resume_refusal(current: Dict[str, Any]) -> AutomationRefusal | None:
             f"(must be 'paused' or 'disabled')",
             field="status",
         )
+    if (refusal := trigger_refusal(current["trigger_type"])) is not None:
+        return refusal
     # DALTON-HOOK(watchlist): resolve saved once_schedule_at when Dalton once pause cleared next_run_at
     from src.dalton.watchlist.pause_guards import resolve_paused_once_schedule_at
 

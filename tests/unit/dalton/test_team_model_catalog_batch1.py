@@ -83,13 +83,13 @@ from src.dalton.services.team_model_catalog.validation import (
 )
 from src.llms.llm import LLM
 from src.llms.pricing_utils import find_model_pricing
-from src.ptc_agent.agent.middleware.file_operations.multimodal_strip import (
+from harness.agent.middleware.file_operations.multimodal_strip import (
     MultimodalStripMiddleware,
 )
 from src.server.services.llm.byok import byok_candidates, key_fits
 from src.server.services.llm.custom_catalog import refuse_custom_model_endpoints
 from src.server.services.llm.egress import is_operator_endpoint
-from src.server.utils.egress_guard import EgressBlockedError
+from src.utils.egress_guard import EgressBlockedError
 from src.utils.tracking.core import PricingResolver
 
 
@@ -3286,7 +3286,7 @@ class TestR4Fixes:
     def test_r4_7_subagent_settings_and_platform_key_configured_use_variant_binding_no_500(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ptc_agent.agent.subagents.merge import BaseSubagent
+        from harness.agent.subagents.merge import BaseSubagent
         from src.dalton.database import team_model_catalog as tmc_db
         from src.llms.llm import LLM, platform_key_configured
         from src.server.app import subagents as subagents_router
@@ -3361,7 +3361,7 @@ class TestR4Fixes:
         # SubagentContext.model_has_key & GET /subagents list endpoint succeed (200) after saving variant model
         from datetime import datetime, timezone
 
-        from ptc_agent.agent.subagents.definition import SubagentDefinition
+        from harness.agent.subagents.definition import SubagentDefinition
 
         async def _always_allow(_tier: int) -> bool:
             return True
@@ -3755,7 +3755,7 @@ class TestR5Fixes:
     ) -> None:
         from types import SimpleNamespace
 
-        from ptc_agent.config import LLMConfig
+        from harness.config import LLMConfig
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
         from src.dalton.services.team_model_catalog.constants import (
@@ -3865,8 +3865,8 @@ class TestR5Fixes:
 
         from langchain_core.messages import ToolMessage
 
-        from ptc_agent.agent.middleware.background_subagent import task_actions
-        from ptc_agent.config.agent import TaskAsk
+        from harness.agent.middleware.background_subagent import task_actions
+        from harness.config.agent import TaskAsk
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
@@ -5315,7 +5315,7 @@ class TestR7Fixes:
         import copy
         from types import SimpleNamespace
 
-        from ptc_agent.config import LLMConfig
+        from harness.config import LLMConfig
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
@@ -5587,7 +5587,7 @@ class TestR7Fixes:
         import inspect
 
         from src.server.app.threads import messaging
-        from src.server.handlers.chat import ptc_run
+        from src.server.handlers.chat import agent_run as ptc_run
         from src.server.services import automation_executor
         from src.server.services.llm import config as llm_config_mod
 
@@ -5607,7 +5607,7 @@ class TestR7Fixes:
         assert "await verify_resume_route(" in cfg_src
         assert cfg_src.index("await verify_resume_route(") < cfg_src.index("await resolve_clients(")
 
-        ptc_src = inspect.getsource(ptc_run.astream_ptc_workflow)
+        ptc_src = inspect.getsource(ptc_run.astream_agent_workflow)
         assert "resume_verify_scope" in ptc_src
 
         auto_src = inspect.getsource(automation_executor.AutomationExecutor._run_turn)
@@ -5620,8 +5620,8 @@ class TestR7Fixes:
 
         from langchain_core.messages import ToolMessage
 
-        from ptc_agent.agent.middleware.background_subagent import task_actions
-        from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+        from harness.agent.middleware.background_subagent import task_actions
+        from harness.config.agent import TaskAsk, TaskModelRefused
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
@@ -6305,9 +6305,9 @@ class TestR8Fixes:
 
         from langchain_core.messages import ToolMessage
 
-        from ptc_agent.agent.middleware.background_subagent import task_actions
-        from ptc_agent.agent.middleware.background_subagent.subagent import run_on_by_type
-        from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+        from harness.agent.middleware.background_subagent import task_actions
+        from harness.agent.middleware.background_subagent.subagent import run_on_by_type
+        from harness.config.agent import TaskAsk, TaskModelRefused
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.snapshot import (
             _extract_primary_model_key_from_run,
@@ -6921,8 +6921,8 @@ class TestR8Fixes:
 
         from langchain_core.messages import ToolMessage
 
-        from ptc_agent.agent.middleware.background_subagent import task_actions
-        from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+        from harness.agent.middleware.background_subagent import task_actions
+        from harness.config.agent import TaskAsk, TaskModelRefused
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
@@ -7203,7 +7203,7 @@ class TestR8Fixes:
             verify_resume_route,
         )
         from src.dalton import sharing as sharing_mod
-        from src.server.app import setup as setup_mod
+        from src.server import runtime as runtime_mod
         from src.server.app.threads import messaging
         from src.server.database.conversation import queries as queries_db
         from src.server.database.runs import lifecycle as tl_db
@@ -7282,7 +7282,7 @@ class TestR8Fixes:
             "get_query_at_turn",
             create_autospec(
                 queries_db.get_query_at_turn,
-                return_value={"content": "retry raw input", "type": "user", "metadata": {}},
+                return_value={"content": "retry raw input", "type": "initial", "metadata": {}},
             ),
         )
 
@@ -7368,7 +7368,7 @@ class TestR8Fixes:
                 side_effect=lambda _tid, r, _uid, **_kw: r,
             ),
         )
-        monkeypatch.setattr(setup_mod, "agent_config", object(), raising=False)
+        monkeypatch.setattr(runtime_mod, "agent_config", object(), raising=False)
         monkeypatch.setattr(
             sharing_mod,
             "resolve_colleague_turn_admission",
@@ -7581,8 +7581,8 @@ class TestR11Fixes:
 
         from langchain_core.messages import ToolMessage
 
-        from ptc_agent.agent.middleware.background_subagent import task_actions
-        from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+        from harness.agent.middleware.background_subagent import task_actions
+        from harness.config.agent import TaskAsk, TaskModelRefused
         from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog import snapshot as snap_mod
@@ -8088,16 +8088,16 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
     ) -> None:
         from types import SimpleNamespace
 
-        from ptc_agent.agent.middleware.background_subagent.middleware import (
+        from harness.agent.middleware.background_subagent.middleware import (
             BackgroundSubagentMiddleware,
         )
-        from ptc_agent.agent.middleware.background_subagent.registry import (
+        from harness.agent.middleware.background_subagent.registry import (
             BackgroundTaskRegistry,
         )
-        from ptc_agent.agent.middleware.background_subagent.subagent import (
+        from harness.agent.middleware.background_subagent.subagent import (
             run_on_by_type,
         )
-        from ptc_agent.config.agent import RunOn, TaskAsk, TaskModel
+        from harness.config.agent import RunOn, TaskAsk, TaskModel
         from src.dalton.services.team_model_catalog import compiled as compiled_mod
         from src.dalton.services.team_model_catalog.compiled import cache_compiled_catalog
         from src.dalton.services.team_model_catalog.constants import (

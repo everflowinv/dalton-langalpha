@@ -25,7 +25,7 @@ from src.dalton.notify.dispatch import (  # noqa: E402
     classify_automation_for_notify,
 )
 from src.dalton.settings import get_dalton_frontend_url  # noqa: E402
-from src.server.app import setup  # noqa: E402
+from src.server import runtime  # noqa: E402
 import src.server.services.automation_excerpt as _excerpt_mod  # noqa: E402
 from src.server.services.automation_excerpt import read_run_answer  # noqa: E402
 from src.server.services.history.reader import CheckpointHistoryReader  # noqa: E402
@@ -91,7 +91,7 @@ async def _load_from_db(
 
     pool = get_or_create_pool()
     await pool.open()
-    prev_checkpointer = setup.checkpointer
+    prev_checkpointer = runtime.checkpointer
     checkpointer: Any = None
     try:
         checkpointer = get_checkpointer(
@@ -103,7 +103,7 @@ async def _load_from_db(
             db_password=os.getenv("DB_PASSWORD", "postgres"),
         )
         await open_checkpointer_pool(checkpointer)
-        setup.checkpointer = checkpointer
+        runtime.checkpointer = checkpointer
         CheckpointHistoryReader.reset_instance()
 
         async with get_db_connection() as conn:
@@ -162,7 +162,7 @@ async def _load_from_db(
         return verdict_word, resolved_text, thread_id
     finally:
         CheckpointHistoryReader.reset_instance()
-        setup.checkpointer = prev_checkpointer
+        runtime.checkpointer = prev_checkpointer
         if checkpointer is not None:
             await close_checkpointer_pool(checkpointer)
         await pool.close()

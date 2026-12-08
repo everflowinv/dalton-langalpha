@@ -19,8 +19,8 @@ import pytest
 import redis.asyncio as aioredis
 from deepagents.backends.protocol import FileDownloadResponse
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.core.sandbox.jobs import Ended, Failed, JobHandle, JobRef, Running
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.core.sandbox.jobs.runner import Ended, Failed, JobHandle, JobRef, Running
 from src.dalton.database import wiki_ingests as db_wiki_ingests
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import wiki_tools

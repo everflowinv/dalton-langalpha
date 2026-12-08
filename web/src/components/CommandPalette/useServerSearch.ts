@@ -152,7 +152,7 @@ export function useSearchPages(
 
 // DALTON-HOOK(global-search): document/ticker previews do not request conversation turn preview
 const previewKey = (target: PreviewTarget | undefined) =>
-  !target || target.kind === 'ticker' || target.kind === 'document'
+  !target || target.kind === 'pack' || target.kind === 'document'
     ? ''
     : target.kind === 'turn'
       ? `${target.threadId}#${target.turnIndex}`

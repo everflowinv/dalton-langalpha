@@ -9,13 +9,14 @@ expressions below and review the diff like a prompt edit.
 import json
 from pathlib import Path
 
+import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from src.tools.wakeups.models import ScheduleWakeupArgs
 from src.tools.wakeups.tool import build_schedule_wakeup_tool
 from src.tools.wakeups.wording import (  # DALTON-HOOK(hide-trading)
-    SCHEDULE_WAKEUP_DOC_NO_TRADING,
-    TRIGGER_MODEL_DOC_NO_TRADING,
+    schedule_wakeup_doc,
+    trigger_model_doc,
 )
 
 SNAPSHOT = json.loads((Path(__file__).parent / "schema_snapshot.json").read_text())
@@ -25,6 +26,9 @@ def test_the_args_model_schema_is_the_snapshot():
     assert ScheduleWakeupArgs.model_json_schema() == SNAPSHOT["ScheduleWakeupArgs"]
 
 
+# The tool offers the kinds the session's packs fire; this snapshot is the
+# finance build's. The base build's is pinned in ``test_kinds.py``.
+@pytest.mark.pack("finance")
 def test_the_tool_as_the_model_sees_it_is_the_snapshot():
     # name, description and parameters, after the tool node's injected
     # arguments (state, tool_call_id) are left out.
@@ -40,10 +44,10 @@ def test_the_tool_as_the_model_sees_it_is_the_snapshot():
 
     seen = convert_to_openai_tool(build_schedule_wakeup_tool())
     assert seen["function"]["name"] == "schedule_wakeup"
-    assert seen["function"]["description"] == SCHEDULE_WAKEUP_DOC_NO_TRADING
+    assert seen["function"]["description"] == schedule_wakeup_doc(("at", "cron", "price"))
     assert "order" not in seen["function"]["description"].lower()
     trigger_item = seen["function"]["parameters"]["properties"]["triggers"]["anyOf"][0]["items"]
-    assert trigger_item["description"] == TRIGGER_MODEL_DOC_NO_TRADING
+    assert trigger_item["description"] == trigger_model_doc(("at", "cron", "price"))
     assert "order" not in trigger_item["properties"]
     assert "brokerage" not in json.dumps(seen).lower()
     assert build_schedule_wakeup_tool(watch_elsewhere=True).watch_elsewhere is False

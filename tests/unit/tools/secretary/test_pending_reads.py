@@ -13,7 +13,7 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.agent.limits import is_pending_read
+from harness.agent.limits import is_pending_read
 from src.server.database.conversation.threads_read import get_threads_for_user
 from src.server.services.thread_output import ThreadOutput, extract_text_from_thread
 from src.tools.secretary.chief_of_staff import (

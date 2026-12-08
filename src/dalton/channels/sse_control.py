@@ -33,7 +33,7 @@ from src.dalton.history_phase import (
     split_content_blocks_by_phase,
 )
 from src.llms.content_utils import extract_content_with_type
-from src.server.utils.content_normalizer import normalize_text_content
+from src.llms.content_normalizer import normalize_text_content
 from src.server.utils.text_phase import block_phase
 
 #: Marker stamped on synthetic exhausted notice AIMessages for cross-path dedup.

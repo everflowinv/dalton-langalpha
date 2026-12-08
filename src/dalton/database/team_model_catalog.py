@@ -25,7 +25,7 @@ from src.dalton.services.team_model_catalog.constants import (
     empty_catalog_payload,
     make_key_fingerprint,
 )
-from src.server.database.encryption import get_encryption_key as _get_encryption_key
+from src.config.encryption import get_encryption_key as _get_encryption_key
 from src.server.database.pool import get_db_connection, get_db_connection_string
 from src.server.utils.pg_sanitize import SafeJson
 

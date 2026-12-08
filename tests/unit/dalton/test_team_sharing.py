@@ -56,8 +56,8 @@ from src.server.services.workspace_file_containment import (
     ContainedSlice,
     FileTooLargeToServe,
 )
-from src.ptc_agent.core.sandbox import PTCSandbox
-from ptc_agent.core.sandbox.file_version import FileStamp
+from harness.core.sandbox import Sandbox
+from harness.core.sandbox.file_version import FileStamp
 
 TEAM_EMAILS = (
     "richard.lu@dalton.test,chao.yu@dalton.test,"
@@ -749,16 +749,16 @@ class TestReadEndpointsAllowColleagues:
             ),
         )
         from src.server.database.runs import lifecycle as tl_db
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
         from src.server.services import thread_status as ts_mod
         from src.server.services.report_back.handoff import status as rb_status_mod
 
         runtime_status_spy = create_autospec(ts_mod.read_thread_runtime_status)
         report_back_spy = create_autospec(rb_status_mod.read_report_back_slice)
-        pending_steers_spy = create_autospec(outbox_db.list_pending_steers)
+        pending_steers_spy = create_autospec(steers_db.list_pending_steers)
         monkeypatch.setattr(ts_mod, "read_thread_runtime_status", runtime_status_spy)
         monkeypatch.setattr(rb_status_mod, "read_report_back_slice", report_back_spy)
-        monkeypatch.setattr(outbox_db, "list_pending_steers", pending_steers_spy)
+        monkeypatch.setattr(steers_db, "list_pending_steers", pending_steers_spy)
         monkeypatch.setattr(
             tl_db,
             "get_latest_attempt",
@@ -1205,7 +1205,7 @@ class TestWriteEndpointsRejectColleagues:
             threads_messaging, "get_thread_auth_meta", auth_meta_mock
         )
         monkeypatch.setattr(
-            threads_messaging.setup, "agent_config", object(), raising=False
+            threads_messaging.runtime, "agent_config", object(), raising=False
         )
         with pytest.raises(HTTPException) as exc_route_new:
             await threads_messaging.send_new_thread_message(
@@ -1741,7 +1741,7 @@ class TestRangeDownloadPermissionMatrix:
         monkeypatch.setattr(ws_files_crud, "_warm_range_response", warm_spy)
         monkeypatch.setattr(ws_files_crud, "_live_range_response", live_spy)
 
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.validate_path = lambda _p: True
 
         @asynccontextmanager
@@ -2021,7 +2021,7 @@ class TestRwColleagueFileDownloads:
                 return_value="/home/workspace/NVDA_Deep_Dive",
             ),
         )
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.validate_path = lambda _p: True
 
         @asynccontextmanager
@@ -2412,7 +2412,7 @@ class TestRwColleagueLargeFileStreams:
                 ws_files_shared.owner_work_dir, return_value=self._WORK_DIR
             ),
         )
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.validate_path = lambda _p: True
 
         @asynccontextmanager
@@ -2618,7 +2618,7 @@ class TestRwColleagueRangeBlockedPaths:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         ws = _sample_workspace(user_id="u-richard", status="running")
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         monkeypatch.setattr(
             ws_files_shared,
             "owner_work_dir",
@@ -2665,7 +2665,7 @@ class TestRwColleagueRangeBlockedPaths:
         is swallowed by design (the route then answers from the acquisition,
         which raises it), so the warm answer here must be nothing at all."""
         ws = _sample_workspace(user_id="u-richard", status="running")
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.validate_path = lambda _p: True
         monkeypatch.setattr(
             ws_files_shared,
@@ -2730,7 +2730,7 @@ class TestRwColleagueRangeBlockedPaths:
             "warm_sandbox",
             create_autospec(ws_files_crud.warm_sandbox, return_value=None),
         )
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.validate_path = lambda _p: True
 
         @asynccontextmanager

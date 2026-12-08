@@ -27,9 +27,9 @@ from src.dalton.sharing import (
     upsert_user_cos_sharing,
     verify_server_tail_turn,
 )
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.agent.agent import AgentBuilder
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -37,10 +37,10 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox import PTCSandbox
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.paths import SandboxLayout, WorkspaceLayout
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox import Sandbox
 from src.server.app.threads import messaging as threads_messaging
 from src.server.dependencies.principal import Principal
 from src.server.database import user as user_db
@@ -636,8 +636,8 @@ def test_tail_turn_no_new_work_trims_spawning_tools_and_preserves_readers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """tail_turn_no_new_work=True keeps TaskOutput/ThreadStatus and disables Task/RunWorkflow/schedule_wakeup/hand_off."""
-    import ptc_agent.agent.agent as agent_mod
-    from ptc_agent.agent.middleware.compaction import compact as compact_mod
+    import harness.agent.agent as agent_mod
+    from harness.agent.middleware.compaction import compact as compact_mod
 
     llm = GenericFakeChatModel(messages=iter([]))
     monkeypatch.setattr(
@@ -673,8 +673,8 @@ def test_tail_turn_no_new_work_trims_spawning_tools_and_preserves_readers(
         mcp=MCPConfig(),
         filesystem=FilesystemConfig(enable_path_validation=False),
     )
-    ptc = PTCAgent(cfg)
-    sandbox = create_autospec(PTCSandbox(cfg.to_core_config()), instance=True)
+    ptc = AgentBuilder(cfg)
+    sandbox = create_autospec(Sandbox(cfg.to_core_config()), instance=True)
     sandbox.config = cfg.to_core_config()
     sandbox.working_dir = "/home/daytona"
     sandbox.layout = SandboxLayout("/home/daytona")
@@ -688,7 +688,7 @@ def test_tail_turn_no_new_work_trims_spawning_tools_and_preserves_readers(
     store = create_autospec(BaseStore, instance=True)
     project = ProjectContext(workspace_id="ws-b", dir_name="ws-b")
 
-    ptc.create_agent(
+    ptc.build(
         sandbox=sandbox,
         mcp_registry=mcp_registry,
         llm=llm,
@@ -707,7 +707,7 @@ def test_tail_turn_no_new_work_trims_spawning_tools_and_preserves_readers(
     assert "ThreadStatus" in normal_tools
     assert "SubAgentMiddleware" in normal_mw
 
-    ptc.create_agent(
+    ptc.build(
         sandbox=sandbox,
         mcp_registry=mcp_registry,
         llm=llm,
@@ -1306,8 +1306,10 @@ async def test_revoked_cos_wakeup_terminated_in_delivery_and_excluded_from_subse
     )
     monkeypatch.setattr(wakeup_cancel_mod, "end_wakeup", mock_end_wakeup)
 
-    mock_exhaust_alert = create_autospec(outbox_db.exhaust_alert, return_value=True)
-    monkeypatch.setattr(outbox_db, "exhaust_alert", mock_exhaust_alert)
+    from src.server.database.runs import outbox_alerts as outbox_alerts_db
+
+    mock_exhaust_alert = create_autospec(outbox_alerts_db.exhaust_alert, return_value=True)
+    monkeypatch.setattr(outbox_alerts_db, "exhaust_alert", mock_exhaust_alert)
     monkeypatch.setattr(
         outbox_db,
         "extend_job_lease",
@@ -1819,8 +1821,8 @@ async def test_revocation_between_entry_and_start_lock_rechecks_tail_turn_and_tr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When B revokes access after HTTP entry check and before START lock_run_workspace, a subagent completion report-back is admitted as a tail turn with tools trimmed, while an ordinary new message is rejected."""
-    import ptc_agent.agent.agent as agent_mod
-    from ptc_agent.agent.middleware.compaction import compact as compact_mod
+    import harness.agent.agent as agent_mod
+    from harness.agent.middleware.compaction import compact as compact_mod
     from src.server.services import turn_runtime
 
     thread_id = str(uuid4())
@@ -1976,8 +1978,8 @@ async def test_revocation_between_entry_and_start_lock_rechecks_tail_turn_and_tr
         mcp=MCPConfig(),
         filesystem=FilesystemConfig(enable_path_validation=False),
     )
-    ptc = PTCAgent(cfg)
-    sandbox = create_autospec(PTCSandbox(cfg.to_core_config()), instance=True)
+    ptc = AgentBuilder(cfg)
+    sandbox = create_autospec(Sandbox(cfg.to_core_config()), instance=True)
     sandbox.config = cfg.to_core_config()
     sandbox.working_dir = "/home/daytona"
     sandbox.layout = SandboxLayout("/home/daytona")
@@ -1991,7 +1993,7 @@ async def test_revocation_between_entry_and_start_lock_rechecks_tail_turn_and_tr
     store = create_autospec(BaseStore, instance=True)
     project = ProjectContext(workspace_id="ws-b", dir_name="ws-b")
 
-    ptc.create_agent(
+    ptc.build(
         sandbox=sandbox,
         mcp_registry=mcp_registry,
         llm=llm,

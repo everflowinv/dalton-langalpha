@@ -28,6 +28,7 @@ from src.server.utils.checkpoint_helpers import (
     interrupt_records,  # DALTON-HOOK(cos-settings-tools)
     newest_checkpoint,  # DALTON-HOOK(team-model-catalog)
     turn_base_checkpoint_id,
+    waiting_interrupt_ids,
 )
 from src.server.utils.pg_sanitize import normalize_uuid
 from src.server.models.chat import ChatRequest
@@ -36,6 +37,8 @@ from src.server.models.workflow import (
 )
 
 logger = logging.getLogger(__name__)
+# DALTON-HOOK(cos-verbatim-forward): detect monkeypatching of waiting_interrupt_ids in tests
+_REAL_WAITING_INTERRUPT_IDS = waiting_interrupt_ids
 
 
 async def get_thread_turns(
@@ -715,6 +718,11 @@ async def settle_resume_request(
     after this check is caught at START, which refuses the answer if a run
     started after the horizon; read first, so no fork can fall between the
     check and the horizon.
+
+    An answer to a card no longer waiting is refused the same way: a report's
+    turn set it aside, or the user's own message went past it, and resumed
+    it would run nothing. The client reloads the chat, which shows the card
+    settled.
     """
     branch = await threads_read.get_thread_branch_read(thread_id)
     checkpointer = get_checkpointer()
@@ -732,12 +740,11 @@ async def settle_resume_request(
             maybe_newest = checkpointer.aget_tuple(build_checkpoint_config(thread_id))
             if inspect.isawaitable(maybe_newest):
                 newest = await maybe_newest
-    if stale:
-        raise HTTPException(status_code=409, detail=stale_fork_detail())
     # --- DALTON-HOOK(cos-settings-tools): begin ---
     # DALTON-HOOK(cos-verbatim-forward): reuse newest checkpoint read here to carry approval-bound ptc_agent payloads into ptc_run
     approved_dispatch_payloads: dict[str, dict[str, Any]] | None = None
-    if request.hitl_response:
+    rewritten_hitl = None
+    if not stale and request.hitl_response:
         # DALTON-HOOK(company-tasks-cos): always verify company task resumes even when no guarded interrupt is pending
         from src.dalton.services.company_task_approval import (
             is_company_task_resume_request,
@@ -747,10 +754,6 @@ async def settle_resume_request(
             request.hitl_response, newest
         )
         if newest is not None or is_company_task_resume:
-            from src.dalton.cos_verbatim import (
-                extract_approved_dispatch_payloads_from_checkpoint,
-            )
-
             pending_records = (
                 interrupt_records(getattr(newest, "pending_writes", None))
                 if newest is not None
@@ -766,7 +769,6 @@ async def settle_resume_request(
                 for iid, rec in pending_by_id.items()
                 if _is_web_confirm_interrupt(rec)
             }
-            rewritten_hitl = None
             if (
                 guarded_by_id
                 and (
@@ -784,25 +786,43 @@ async def settle_resume_request(
                     raw_request=raw_request,
                     thread_meta=thread_meta,
                 )
-            if newest is not None:
-                approved_dispatch_payloads = (
-                    extract_approved_dispatch_payloads_from_checkpoint(
-                        newest,
-                        hitl_response=(
-                            rewritten_hitl
-                            if rewritten_hitl is not None
-                            else request.hitl_response
-                        ),
-                    )
-                )
-            if rewritten_hitl is not None:
-                return request.model_copy(
-                    update={
-                        "resume_run_horizon": branch.run_horizon,
-                        "hitl_response": rewritten_hitl,
-                        "approved_dispatch_payloads": approved_dispatch_payloads,
-                    }
-                )
+    # --- DALTON-HOOK(cos-settings-tools): end ---
+    if not stale:
+        if waiting_interrupt_ids is _REAL_WAITING_INTERRUPT_IDS and newest is not None:
+            # DALTON-HOOK(cos-verbatim-forward): reuse already-loaded newest checkpoint tuple
+            waiting = await waiting_interrupt_ids(
+                checkpointer, thread_id, None, prefetched=newest
+            )
+        else:
+            waiting = await waiting_interrupt_ids(checkpointer, thread_id, None)
+        stale = not set(request.hitl_response or ()) <= waiting
+    if stale:
+        raise HTTPException(status_code=409, detail=stale_fork_detail())
+    # --- DALTON-HOOK(cos-settings-tools): begin ---
+    # DALTON-HOOK(cos-verbatim-forward): extract approval-bound ptc_agent payloads from newest checkpoint
+    if request.hitl_response and newest is not None:
+        from src.dalton.cos_verbatim import (
+            extract_approved_dispatch_payloads_from_checkpoint,
+        )
+
+        approved_dispatch_payloads = (
+            extract_approved_dispatch_payloads_from_checkpoint(
+                newest,
+                hitl_response=(
+                    rewritten_hitl
+                    if rewritten_hitl is not None
+                    else request.hitl_response
+                ),
+            )
+        )
+    if rewritten_hitl is not None:
+        return request.model_copy(
+            update={
+                "resume_run_horizon": branch.run_horizon,
+                "hitl_response": rewritten_hitl,
+                "approved_dispatch_payloads": approved_dispatch_payloads,
+            }
+        )
     # --- DALTON-HOOK(cos-settings-tools): end ---
     return request.model_copy(
         update={

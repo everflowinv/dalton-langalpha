@@ -17,7 +17,7 @@ from typing import Any
 
 import structlog
 
-from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelRefused
+from harness.config.agent import TaskAsk, TaskModel, TaskModelRefused
 from src.dalton.llm.unattended_fallback import QUOTA_OR_AUTH_REASONS
 from src.dalton.workflows.modeling_probe import classify_workflow_error
 from src.llms.model_identity import api_model_id, catalog_model
@@ -40,7 +40,7 @@ QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
 
 def _is_unattended_cash_active(unattended_turn: bool = False) -> bool:
     """Return True iff the cash fallback switch is ON and the turn is confirmed unattended."""
-    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from harness.agent.middleware.credit_gate import current_credit_gate
     from src.dalton.settings import is_unattended_cash_fallback_enabled
 
     if not is_unattended_cash_fallback_enabled():
@@ -186,7 +186,7 @@ async def _try_subagent_cash_fallback(
     """
     from collections.abc import Mapping
 
-    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from harness.agent.middleware.credit_gate import current_credit_gate
     from src.dalton.llm.unattended_cash_fallback import (
         maybe_send_daily_admin_cash_fallback_notice,
         reserve_unattended_cash_fallback,
@@ -374,7 +374,7 @@ async def resolve_subscription_pool_fallback(
     and ``acquire_fallback_candidate_live``). Every candidate MUST belong to the resolved
     ``$0`` subscription pool and pass the same admission gate (paid models are never chosen).
     """
-    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
     from src.dalton.llm.unattended_fallback import (
         acquire_fallback_candidate_live,
         inspect_subscription_availability,
@@ -727,7 +727,7 @@ async def resolve_subagent_quota_fallback(
     Returns ``(fallback_task_model, "")`` on success, or ``(None, error_message)``
     when the cooldown is not eligible for fallback or no usable fallback is available.
     """
-    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
 
     unattended_cash_active = _is_unattended_cash_active(unattended_turn)
     if not is_quota_fallback_eligible(

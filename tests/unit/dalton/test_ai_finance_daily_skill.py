@@ -51,7 +51,7 @@ HEADINGS = (
 
 
 def test_daily_skill_is_registered_from_frontmatter() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         DALTON_SKILL_DEFINITIONS,
         _DALTON_SKILL_SPECS,
     )

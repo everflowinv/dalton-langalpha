@@ -11,7 +11,7 @@ import pytest
 from unittest.mock import AsyncMock, create_autospec, patch
 
 # DALTON-HOOK(chat-large-upload): owner status reads durable failed steers.
-from src.server.database.runs.outbox import list_failed_steers_for_status
+from src.server.database.runs.steers import list_failed_steers_for_status
 
 STATUS_MOD = "src.server.services.report_back.handoff.status"
 
@@ -66,12 +66,12 @@ async def test_status_full_path_threads_is_shared(threads_client):
         patch("src.server.database.conversation.get_thread_auth_meta", meta),
         patch("src.server.services.thread_status.read_thread_runtime_status", full),
         patch(
-            "src.server.database.runs.outbox.list_pending_steers",
+            "src.server.database.runs.steers.list_pending_steers",
             pending,
             create=True,
         ),
         patch(
-            "src.server.database.runs.outbox.list_failed_steers_for_status",
+            "src.server.database.runs.steers.list_failed_steers_for_status",
             failed,
         ),
     ):

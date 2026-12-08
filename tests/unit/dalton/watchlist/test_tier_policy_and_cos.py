@@ -19,7 +19,7 @@ from src.dalton.tools.coverage_tools import build_coverage_tools
 from src.dalton.watchlist import policies as policies_mod
 from src.dalton.watchlist import reconciler as reconciler_mod
 from src.dalton.watchlist import service as service_mod
-from src.ptc_agent.agent.prompts import loader as prompt_loader_mod
+from harness.agent.prompts import loader as prompt_loader_mod
 from src.server.handlers import checkpoint_handler
 from src.server.utils.api import get_current_user_id
 from src.tools.secretary import approvals as approvals_mod

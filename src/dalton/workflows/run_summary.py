@@ -12,7 +12,7 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from ptc_agent.core.paths import WorkspaceLayout
+from harness.core.paths import WorkspaceLayout
 
 WORKFLOW_RUNS_SUMMARY_DIR = f"{WorkspaceLayout.AGENTS_DIR}/workflow-runs"
 REVIEWER_SUBAGENT_TYPES: frozenset[str] = frozenset(

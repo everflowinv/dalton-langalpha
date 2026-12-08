@@ -14,7 +14,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.sandbox.sandbox import Sandbox
 import src.server.database.workspace as ws_db
 from src.tools.secretary import tools as secretary_tools
 from src.tools.secretary.tools import workspace_file_write_cos
@@ -76,7 +76,7 @@ def _install(
         ),
     )
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.awrite_file_text.return_value = True
     sandbox.als_directory.return_value = [
         {"name": d, "path": f"/root/{ws_row.get('dir_name')}/{d}", "is_dir": True}

@@ -86,7 +86,7 @@ HandoffStatusProps & { glyph?: boolean; unfinished?: boolean }) {
   // DALTON-HOOK(handoff-report-quiescence): a report that says background
   // work is still open never words the run as finished work.
   const plain = phase === 'finished' && unfinished
-    ? t('chat.ptcCard.finishedUnfinished')
+    ? t('chat.analystCard.finishedUnfinished')
     : t(look.labelKey);
   const words = phase === 'finished' && unfinished
     ? plain
@@ -126,9 +126,9 @@ export function HandoffAnnouncement({
     <StatusSpeech
       id={id}
       words={unfinishedNow
-        ? t('chat.ptcCard.finishedUnfinished')
+        ? t('chat.analystCard.finishedUnfinished')
         : phaseWords(phase, startedAt, finishedAt, t)}
-      label={unfinishedNow ? t('chat.ptcCard.finishedUnfinished') : t(HANDOFF_PHASES[phase].labelKey)}
+      label={unfinishedNow ? t('chat.analystCard.finishedUnfinished') : t(HANDOFF_PHASES[phase].labelKey)}
       read={read}
       live={live}
     />
@@ -187,7 +187,7 @@ export function HandoffAction({
         onClick={onSeeReport}
         className={cn(ACTION, 'relative z-10 shrink-0 cursor-pointer whitespace-nowrap rounded-sm underline-offset-2 hover:underline')}
       >
-        {t('chat.ptcCard.seeReport')}
+        {t('chat.analystCard.seeReport')}
       </button>
     );
   }
@@ -198,7 +198,7 @@ export function HandoffAction({
       aria-hidden
       className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-full border border-(--color-border-default) bg-(--color-bg-card) px-[11px] text-xs font-medium text-(--color-text-primary)"
     >
-      {t('chat.ptcCard.answer')}
+      {t('chat.analystCard.answer')}
     </span>
   );
 }

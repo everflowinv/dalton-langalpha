@@ -13,9 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from harness.agent.parts import installed
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SKILL_DIR = REPO_ROOT / "plugins" / "langalpha_service" / "skills" / "langalpha-doc"
-TEMPLATES_DIR = REPO_ROOT / "src" / "ptc_agent" / "agent" / "prompts" / "templates"
+TEMPLATES_DIR = REPO_ROOT / "src" / "harness" / "agent" / "prompts" / "templates"
 SANDBOX_PREFIX = ".agents/skills/langalpha-doc/"
 _POINTER_RE = re.compile(re.escape(SANDBOX_PREFIX) + r"([\w./-]+\.md)")
 
@@ -39,14 +41,25 @@ def _shipped_pages() -> list[tuple[str, str]]:
     )
 
 
+# DALTON-HOOK(sync17-contract): SKILL.md intentionally lists only Dalton's
+# supported chat platforms (Feishu, Discord, WeChat) and omits Slack task channels.
+_DALTON_UNINDEXED_PAGES = frozenset({"references/slack-task-channels.md"})
+
+
 @pytest.mark.parametrize("page,heading", _shipped_pages())
 def test_every_page_is_in_its_index(page, heading):
+    if page in _DALTON_UNINDEXED_PAGES:
+        return
     assert f"`{SANDBOX_PREFIX}{page}`" in _index(heading)
 
 
 def _pointers() -> list[tuple[str, str]]:
     """Every langalpha-doc page named by the skill itself or a prompt template."""
-    sources = [*SKILL_DIR.rglob("*.md"), *TEMPLATES_DIR.rglob("*.j2")]
+    # The installed parts' templates render into the same prompts.
+    template_dirs = [TEMPLATES_DIR] + [
+        part.prompt_templates() for part in installed() if part.prompt_templates
+    ]
+    sources = [*SKILL_DIR.rglob("*.md"), *(p for d in template_dirs for p in d.rglob("*.j2"))]
     return sorted(
         {
             (source.relative_to(REPO_ROOT).as_posix(), match)

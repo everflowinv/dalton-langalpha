@@ -29,8 +29,8 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 from uuid import UUID
 
 import pytest
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -38,12 +38,12 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.project_context import ProjectContext
+from harness.core.project_context import ProjectContext
 
 from src.dalton.database import llm_journal
 
 HANDLER = "src.server.handlers.thread_maintenance"
-ASK = "ptc_agent.agent.middleware.compaction.ask_between_turns"
+ASK = "harness.agent.middleware.compaction.ask_between_turns"
 THREAD_META = "src.server.database.conversation.get_thread_auth_meta"
 WORKSPACE_ROW = "src.server.database.workspace.get_workspace"
 THREAD_MODEL = "src.server.services.llm.thread_model"
@@ -131,8 +131,8 @@ def _stub_thread_agent():
 def _compaction():
     from langchain_core.messages import HumanMessage
 
-    from ptc_agent.agent.middleware.compaction import Compaction
-    from ptc_agent.agent.middleware.compaction.summarize import Summary
+    from harness.agent.middleware.compaction import Compaction
+    from harness.agent.middleware.compaction.summarize import Summary
 
     event = {"cutoff_index": 1, "summary_message": HumanMessage("ok", id="s"), "file_path": None}
     return Compaction(event, Summary("ok", "model", []), 2, [])
@@ -221,14 +221,14 @@ def journal_writes():
         yield claimed, settled
 
 
-COMPACT_MESSAGES = "ptc_agent.agent.middleware.compaction.compact_messages"
+COMPACT_MESSAGES = "harness.agent.middleware.compaction.compact_messages"
 
 
 async def _compact_by_the_user(base_config, billing_type: str = "platform"):
     from src.server.handlers.thread_maintenance import trigger_compaction
 
     with (
-        patch("src.server.app.setup.agent_config", base_config),
+        patch("src.server.runtime.agent_config", base_config),
         patch(f"{HANDLER}._thread_agent", new=_stub_thread_agent()),
         patch(ASK, new=_spending(billing_type)),
         patch(
@@ -287,7 +287,7 @@ async def test_a_manual_compact_is_counted_once_by_the_budget_ledger(
     await _compact_by_the_user(base_config, billing_type="platform")
     first, second = (UUID(r["conversation_response_id"]) for r in usage_rows)
     assert first != second
-    assert {r["msg_type"] for r in usage_rows} == {"ptc"}
+    assert {r["msg_type"] for r in usage_rows} == {"agent"}
 
 
 @pytest.mark.asyncio
@@ -356,7 +356,7 @@ async def test_no_operation_no_row_and_no_journal_noise(base_config, usage_rows,
         raise ValueError("Cannot determine valid cutoff point for compaction")
 
     with (
-        patch("src.server.app.setup.agent_config", base_config),
+        patch("src.server.runtime.agent_config", base_config),
         patch(f"{HANDLER}._thread_agent", new=_stub_thread_agent()),
         patch(ASK, new=AsyncMock(side_effect=_refuse)),
         pytest.raises(HTTPException) as caught,

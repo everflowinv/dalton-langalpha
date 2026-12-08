@@ -53,7 +53,7 @@ export let isCoreProfileBuild: boolean = getIsCoreProfileBuild();
 
 /**
  * Resolved from runtime capabilities / public-config with `VITE_BRAND_NAME` build-time fallback
- * (defaults to `'Dalton'` in core profile builds, `'LangAlpha'` otherwise).
+ * (defaults to `'Dalton'` in core profile builds, the default product name otherwise).
  */
 export let BRAND_NAME: string = getBrandName();
 

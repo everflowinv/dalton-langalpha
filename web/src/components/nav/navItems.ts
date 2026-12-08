@@ -1,5 +1,7 @@
-import { Blocks, ChartCandlestick, HardDrive, LayoutDashboard, LibraryBig, MessagesSquare, Monitor, Settings, SquarePen, Timer } from 'lucide-react'; // DALTON-HOOK(monitors)
+import { Blocks, HardDrive, LibraryBig, MessagesSquare, Monitor, Settings, SquarePen, Timer } from 'lucide-react'; // DALTON-HOOK(monitors)
 import type { LucideIcon } from 'lucide-react';
+import shellParts from 'virtual:packs/shell';
+import { mergeSlot } from '@/packs/merge';
 import { RESUME_CHAT } from '@/pages/ChatAgent/hooks/utils/chatSessionRestore';
 
 export interface NavItem {
@@ -19,14 +21,17 @@ export interface NavItem {
    * Never a route guard: the route stays reachable by URL, and the page it
    * leads to is the one that explains an empty answer.
    */
-  requires?: 'orders' | 'market' | 'dashboard' | 'org_library' | 'drive'; // DALTON-HOOK(dalton-nav)
+  requires?: 'org_library' | 'drive';
+  /** The pack that adds the item, which is drawn only while the server runs it. */
+  pack?: string;
+  /** A pack's own condition for drawing the item, answered by that pack's `useGates`. */
+  gate?: { pack: string; name: string };
+  /** The draft this page's own composer keeps, which the item points at while you are elsewhere. */
+  draftKey?: string;
 }
 
-// Single source of truth for primary navigation (rail + mobile tab bar).
-export const NAV_ITEMS: NavItem[] = [
-  { key: '/dashboard', icon: LayoutDashboard, labelKey: 'sidebar.dashboard', match: 'exact-or-sub', requires: 'dashboard' }, // DALTON-HOOK(dalton-nav)
+const BASE_NAV_ITEMS: NavItem[] = [
   { key: '/chat', icon: MessagesSquare, labelKey: 'sidebar.chatAgent', match: 'prefix', state: RESUME_CHAT },
-  { key: '/market', icon: ChartCandlestick, labelKey: 'sidebar.marketView', match: 'exact-or-sub', requires: 'market' }, // DALTON-HOOK(dalton-nav)
   { key: '/automations', icon: Timer, labelKey: 'sidebar.automations', match: 'exact-or-sub' },
   { key: '/monitors', icon: Monitor, labelKey: 'sidebar.monitors', match: 'exact-or-sub' }, // DALTON-HOOK(monitors)
   { key: '/drive', icon: HardDrive, labelKey: 'sidebar.drive', match: 'exact-or-sub', requires: 'drive' },
@@ -34,6 +39,21 @@ export const NAV_ITEMS: NavItem[] = [
   // DALTON-HOOK(hide-trading): remove '/orders' from primary navigation
   { key: '/plugins', icon: Blocks, labelKey: 'sidebar.plugins', match: 'exact-or-sub' },
 ];
+
+// Single source of truth for primary navigation (rail + mobile tab bar).
+export const NAV_ITEMS: NavItem[] = mergeSlot(
+  'nav items',
+  BASE_NAV_ITEMS,
+  shellParts.flatMap(({ pack, part }) =>
+    // DALTON-HOOK(hide-trading): remove '/orders' from primary navigation
+    (part.nav ?? []).filter((item) => item.key !== '/orders').map(({ place, gate, ...item }) => ({
+      pack,
+      place,
+      entry: gate ? { ...item, pack, gate: { pack, name: gate } } : { ...item, pack },
+    })),
+  ),
+  (item) => item.key,
+);
 
 // Settings only appears in the mobile tab bar (desktop reaches it via AccountMenu).
 export const SETTINGS_ITEM: NavItem = {

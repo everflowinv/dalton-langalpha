@@ -33,7 +33,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 
-from ptc_agent.agent.limits import pending_read
+from harness.agent.limits import pending_read
 from src.dalton.access_tiers import classify_owner_tier, get_user_tier, is_internal_tier
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.colleague_outbound_guard import (

@@ -91,7 +91,7 @@ async def dalton_db_pool(
             yield owned
 
     for name, module in list(sys.modules.items()):
-        if name.startswith(("src.", "ptc_agent.")) and (
+        if name.startswith(("src.", "harness.")) and (
             getattr(module, "get_db_connection", None) is patched_get_db_connection
         ):
             monkeypatch.setattr(module, "get_db_connection", _live_get_db_connection)

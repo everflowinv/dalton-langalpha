@@ -20,7 +20,7 @@ import logging
 from collections.abc import Collection
 from dataclasses import dataclass
 
-from src.server.contracts.turn_kinds import NOTIFICATION_QUERY_TYPES
+from src.server.contracts.turn_kinds import is_notification_type
 from src.server.database.search import index as db
 from src.server.utils.pg_sanitize import strip_pg_nul_str
 from src.utils.concurrency import CoalescingRunner
@@ -77,7 +77,17 @@ async def index_turns(
         {s.response_id: s.turn_index for s in sources},
         schedule_claims_pass=False,
     )
-    written = await write_guarded_search_turns(db.write_turns, thread_id, sources, read, purge_state, read_at, _clean, NOTIFICATION_QUERY_TYPES)
+    # DALTON-HOOK(personal-integrations): pass guarded search write through purge fence using upstream is_notification_type
+    written = await write_guarded_search_turns(
+        db.write_turns,
+        thread_id,
+        sources,
+        read,
+        purge_state,
+        read_at,
+        _clean,
+        frozenset(s.query_type for s in sources if is_notification_type(s.query_type)),
+    )
     return Indexed(written, len(read.unread))
 
 

@@ -26,12 +26,12 @@ if str(SCRIPTS_DALTON) not in sys.path:
 import alphaengine_search_cache as ae_cache  # noqa: E402
 import alphaengine_usage_report as usage_report  # noqa: E402
 import researchdata_bridge as rb  # noqa: E402
-from ptc_agent.agent.backends.sandbox import SandboxBackend  # noqa: E402
-from ptc_agent.agent.tools.bash import create_execute_bash_tool  # noqa: E402
-from ptc_agent.core.sandbox import PTCSandbox, mcp_client_runtime as mcr  # noqa: E402
-from ptc_agent.core.sandbox.jobs import Ended, JobHandle, JobOutcome  # noqa: E402
-from ptc_agent.core.sandbox.supervisor_runtime import daemon as sup_daemon  # noqa: E402
-from ptc_agent.core.sandbox.supervisor_runtime import protocol as sup_proto  # noqa: E402
+from harness.agent.backends.sandbox import SandboxBackend  # noqa: E402
+from harness.agent.tools.bash import create_execute_bash_tool  # noqa: E402
+from harness.core.sandbox import Sandbox, mcp_client_runtime as mcr  # noqa: E402
+from harness.core.sandbox.jobs.runner import Ended, JobHandle, JobOutcome  # noqa: E402
+from harness.core.sandbox.supervisor_runtime import daemon as sup_daemon  # noqa: E402
+from harness.core.sandbox.supervisor_runtime import protocol as sup_proto  # noqa: E402
 from src.dalton.sandbox_caller_identity import caller_env  # noqa: E402
 
 
@@ -1148,7 +1148,7 @@ async def test_bash_tool_binds_caller_identity(tmp_path: Path, monkeypatch: pyte
     backend.provider = "daytona"
     backend.channel = "default"
     backend.working_dir = str(tmp_path)
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.call_filer = None
     backend.sandbox = sandbox
     backend.config_folder.return_value = None

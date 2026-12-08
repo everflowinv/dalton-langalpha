@@ -17,7 +17,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 import pytest
 
-from ptc_agent.config.agent import CredentialSource
+from harness.config.agent import CredentialSource
 from src.dalton.budget import service as budget_svc
 from src.dalton.database import budget as budget_db
 from src.dalton.database import llm_journal as journal_db

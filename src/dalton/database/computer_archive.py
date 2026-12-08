@@ -267,13 +267,13 @@ async def claim_computer_for_archive(
     Lock order matches ``claim_workspace_move`` and ``commit_workspace_move``:
     ``computers`` (FOR UPDATE) -> ``workspaces ORDER BY workspace_id`` (FOR UPDATE).
     """
-    from ptc_agent.core.sandbox.providers import provider_supports_archive
+    from harness.core.sandbox.providers import provider_supports_archive
     from src.server.database import computer as computer_db
     from src.server.database.workspace_folders import (
         computer_command_running,
         computer_run_in_progress,
     )
-    from src.server.services.computer_errors import (
+    from src.server.contracts.computer_errors import (
         ArchiveScopeChangedError,
         ArchiveUnsupportedError,
         ComputerArchivingError,

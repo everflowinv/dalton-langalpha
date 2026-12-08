@@ -69,6 +69,7 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DALTON_RESEARCH_HOST_ENV_FILE",
         "DALTON_REPO_ENV_FILE",
         "GEMINI_API_KEY",
+        "LANGALPHA_CONFIG_FILE",
         "PTC_CONFIG_FILE",
     ):
         monkeypatch.delenv(key, raising=False)

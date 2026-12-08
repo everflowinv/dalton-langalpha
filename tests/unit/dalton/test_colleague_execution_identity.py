@@ -12,12 +12,9 @@ from sqlalchemy.engine import Connection, Result
 from src.dalton.knowledge import reconcile as knowledge_reconcile
 from src.dalton.knowledge import service as knowledge_service
 from src.dalton.migrations.versions import d020_colleague_dispatch_threads as d020
-from ptc_agent.agent import filesystem_routes
-from ptc_agent.agent.backends import StoreBackend
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
-from ptc_agent.core.paths import MEMO_USER_DIR
-from src.server.services.brokerage_capabilities import CapabilityGroup
+from harness.agent import filesystem_routes
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
 from src.server.services.egress import direct_tools
 from src.server.services.egress.relay_jwt import MintedJwt
 from src.server.services.mcp_tool_split import DirectServerTools, DirectTool
@@ -32,7 +29,6 @@ def test_filesystem_backend_uses_workspace_owner_id_for_store_namespaces() -> No
     gates = filesystem_routes.IdentityGates(
         user_memory=True,
         workspace_memory=True,
-        memo=True,
         user_data=True,
         workflow=True,
         workflow_fs=True,
@@ -56,14 +52,6 @@ def test_filesystem_backend_uses_workspace_owner_id_for_store_namespaces() -> No
         "ws-owner-b",
         "memory",
     )
-    memo_routes = [
-        r
-        for r in getattr(composite, "_routes", [])
-        if isinstance(r, StoreBackend) and r.root_prefix == f"/home/daytona/{MEMO_USER_DIR}/"
-    ]
-    assert len(memo_routes) == 1
-    assert memo_routes[0]._namespace_factory() == ("u-owner-b", "memos")
-    assert memo_routes[0]._read_only is True
     user_data_routes = [
         r for r in getattr(composite, "_routes", []) if hasattr(r, "_user_id")
     ]
@@ -119,16 +107,13 @@ async def test_resolve_direct_mcp_tools_uses_owner_and_strips_trading_on_colleag
         ),
     )
 
-    trading_group = create_autospec(CapabilityGroup, instance=True)
-    trading_group.key = "trading"
-
     monkeypatch.setattr(
-        direct_tools,
-        "group_for_tool",
+        direct_tools.connector_families,
+        "group_of_tool",
         create_autospec(
-            direct_tools.group_for_tool,
+            direct_tools.connector_families.group_of_tool,
             side_effect=lambda vendor, tool_name: (
-                trading_group if tool_name == "account_positions" else None
+                "trading" if tool_name == "account_positions" else None
             ),
         ),
     )
@@ -458,9 +443,10 @@ async def test_agent_inputs_and_budget_attribution_keep_caller_for_billing_and_o
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AgentInputs.read uses workspace_owner_id=B for direct MCP while keeping user_id=A for caller/budget."""
-    from ptc_agent.core.project_context import ProjectContext
-    from ptc_agent.core.session import Session
-    from src.server.services import thread_agent, workspace_layout
+    from harness.core.project_context import ProjectContext
+    from harness.core.session import Session
+    from src.server.services import thread_agent
+    from src.server.services import thread_agent as workspace_layout
     from src.server.services.computer_manager._types import WorkspaceToolView
     from src.server.services.egress.direct_tools import DirectMCPBinding
     from src.server.services.workspace_manager import WorkspaceManager
@@ -473,6 +459,7 @@ async def test_agent_inputs_and_budget_attribution_keep_caller_for_billing_and_o
     wm = create_autospec(WorkspaceManager, instance=True)
     view = create_autospec(WorkspaceToolView, instance=True)
     view.trading_rule = None
+    view.turn_profile = {}
     wm.tool_view.return_value = view
     monkeypatch.setattr(
         WorkspaceManager,
@@ -555,14 +542,14 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from langgraph.pregel import Pregel
     from langgraph.types import StateSnapshot
-    from ptc_agent.agent.graph import build_ptc_graph_with_session
-    from ptc_agent.config.agent import AgentConfig
-    from ptc_agent.core.project_context import ProjectContext
-    from ptc_agent.core.session import Session
-    from src.server.app import setup as app_setup
+    from src.server.services.agent_build import build_agent_graph_with_session
+    from harness.config.agent import AgentConfig
+    from harness.core.project_context import ProjectContext
+    from harness.core.session import Session
+    from src.server import runtime as app_runtime
     from src.server.database import conversation as qr_db, user as user_db
     from src.server.handlers import thread_maintenance
-    from src.server.services import workspace_layout
+    from src.server.services import thread_agent as workspace_layout
     from src.server.services.computer_manager._types import WorkspaceToolView
     from src.server.services.egress.direct_tools import DirectMCPBinding
     from src.server.services.llm import thread_model
@@ -601,6 +588,7 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
     wm.get_session_for_workspace.side_effect = _fake_get_session
     view = create_autospec(WorkspaceToolView, instance=True)
     view.trading_rule = None
+    view.turn_profile = {}
     wm.tool_view.return_value = view
     monkeypatch.setattr(
         WorkspaceManager,
@@ -677,8 +665,8 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
         return fake_graph
 
     monkeypatch.setattr(
-        "ptc_agent.agent.graph.build_ptc_graph_with_session",
-        create_autospec(build_ptc_graph_with_session, side_effect=_fake_build_graph),
+        "src.server.services.agent_build.build_agent_graph_with_session",
+        create_autospec(build_agent_graph_with_session, side_effect=_fake_build_graph),
     )
     monkeypatch.setattr(
         thread_maintenance,
@@ -690,7 +678,7 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
 
     model_user_calls: list[str] = []
     fake_cfg = create_autospec(AgentConfig, instance=True)
-    monkeypatch.setattr(app_setup, "agent_config", fake_cfg, raising=False)
+    monkeypatch.setattr(app_runtime, "agent_config", fake_cfg, raising=False)
     monkeypatch.setattr(
         thread_maintenance,
         "thread_route",
@@ -807,11 +795,11 @@ async def test_phase1_c3_cross_user_automations_backend_read_only_and_unit_file_
     """C3 Option 2: cross-user shared workspaces disable AutomationsBackend direct writes
     and direct AutomationFile commits refuse managed tasks by non-lead users."""
     from unittest.mock import create_autospec
-    from ptc_agent.agent.backends.automations import AutomationsBackend
-    from ptc_agent.agent.backends.db_json_route import UserDataValidationError
-    from ptc_agent.agent.backends.langgraph_store import ReadOnlyStoreError
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.filesystem_routes import IdentityGates, build_filesystem_backend
+    from src.server.agent_files.automations import AutomationsBackend
+    from src.server.agent_files.db_json_route import UserDataValidationError
+    from harness.agent.backends.langgraph_store import ReadOnlyStoreError
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.filesystem_routes import IdentityGates, build_filesystem_backend
     from src.dalton import settings as dalton_settings
     from src.dalton.database import coverage_units as cu_db
     from src.server.models.automation import AutomationCreate
@@ -827,7 +815,6 @@ async def test_phase1_c3_cross_user_automations_backend_read_only_and_unit_file_
         gates=IdentityGates(
             user_memory=False,
             workspace_memory=False,
-            memo=False,
             user_data=True,
             workflow=False,
             workflow_fs=False,
@@ -924,9 +911,9 @@ async def test_round4_item7_file_prelock_runs_before_file_lock_in_save_delete_re
     from contextlib import asynccontextmanager
     from unittest.mock import create_autospec
 
-    from ptc_agent.agent.backends.automations import AutomationsBackend
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.sandbox.livefs_mount import CallContext
+    from src.server.agent_files.automations import AutomationsBackend
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.sandbox.livefs_mount import CallContext
     from src.dalton import settings as dalton_settings
     from src.dalton.database import coverage_units as cu_db
     from src.server.database import automation as auto_db
@@ -2102,7 +2089,7 @@ async def test_round9_item3_kept_guards_and_replaced_by_tracker_protection(
     from unittest.mock import create_autospec
 
     from fastapi import HTTPException
-    from ptc_agent.agent.backends.db_json_route import ReadOnlyStoreError
+    from src.server.agent_files.db_json_route import ReadOnlyStoreError
     from src.dalton import settings as dalton_settings
     from src.dalton.app import router as dalton_router
     from src.dalton.autonomy import schedule as sched_mod

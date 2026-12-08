@@ -12,8 +12,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langgraph.config import get_config
 
-from ptc_agent.agent.middleware.tool import empty_call_retry
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.tool import empty_call_retry
+from harness.agent.middleware.tool.empty_call_retry import (
     _EMPTY_REPLY_NOTICE,
     EmptyToolCallRetryMiddleware,
 )

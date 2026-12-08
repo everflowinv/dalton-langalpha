@@ -362,7 +362,7 @@ describe('deep-link preservation across login', () => {
       }),
     );
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
+    qc.setQueryData(queryKeys.features.list(), { features: [{ key: 'page_tabs', enabled: true }] });
 
     renderAppAt(APP_ENTRY_PATH, true, { queryClient: qc });
 
@@ -380,7 +380,7 @@ describe('deep-link preservation across login', () => {
       }),
     );
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
+    qc.setQueryData(queryKeys.features.list(), { features: [{ key: 'page_tabs', enabled: true }] });
 
     const deepLink = '/chat/t/11111111-2222-3333-4444-555555555555?file=results%2Freport.md';
     renderAppAt(`${APP_ENTRY_PATH}?redirect=${encodeURIComponent(deepLink)}`, true, { queryClient: qc });
@@ -403,7 +403,7 @@ describe('deep-link preservation across login', () => {
       }),
     );
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(queryKeys.features.list(), [{ key: 'page_tabs', enabled: true }]);
+    qc.setQueryData(queryKeys.features.list(), { features: [{ key: 'page_tabs', enabled: true }] });
 
     renderAppAt(APP_ENTRY_PATH, true, { queryClient: qc });
 

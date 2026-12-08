@@ -21,7 +21,7 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from ptc_agent.agent.backends.db_json_route import (
+from src.server.agent_files.db_json_route import (
     DbJsonFile,
     Plan,
     ReadUnavailable,
@@ -29,7 +29,7 @@ from ptc_agent.agent.backends.db_json_route import (
     StaleVersion,
     UserDataValidationError,
 )
-from ptc_agent.core.sandbox.livefs_mount import CallContext
+from harness.core.sandbox.livefs_mount import CallContext
 # DALTON-HOOK(colleague-dispatch): colleague writable workspace resolution for channel settings
 from src.dalton import sharing as dalton_sharing
 from src.dalton.settings import is_colleague_dispatch_enabled

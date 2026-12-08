@@ -1608,7 +1608,7 @@ async def test_preflight_rejects_non_paused_automation_and_unsettled_executions(
 
 @pytest.mark.asyncio
 async def test_dry_run_prints_retained_research_counts_on_dup(capsys: Any) -> None:
-    from ptc_agent.agent.backends.langgraph_store import workspace_memory_namespace
+    from harness.agent.backends.langgraph_store import workspace_memory_namespace
 
     assert mod._workspace_memory_prefix("cy.user", DUP_WS) == ".".join(
         workspace_memory_namespace("cy.user", DUP_WS)

@@ -1,13 +1,13 @@
 import { ChevronsRight } from 'lucide-react';
 import type { SearchKind, SearchResponse } from '@/api/search';
 import { matchRank, matchSpans, matchesAllWords } from '@/lib/textMatch';
-import type { PaletteGroup, PaletteItem } from './types';
+import type { Kind, PaletteGroup, PaletteItem } from './types';
 
 type T = (key: string) => string;
 
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
-/** An item a search found, and how well: lower is better, below zero the exact ticker typed. */
+/** An item a search found, and how well: lower is better, below zero the match the query names exactly (a ticker typed). */
 export interface Hit {
   item: PaletteItem;
   rank: number;
@@ -98,6 +98,14 @@ export function serverGroup(kind: SearchKind, items: PaletteItem[], more: boolea
   return { id: kind, label: t(`palette.group.${kind}`), open: { kind, via: 'drill' }, items: more ? [...items, showAllRow(kind, t)] : items };
 }
 
+/** A pack's kind's matches in a view of everything, with its group's header. */
+export interface KindHits {
+  kind: Kind;
+  label: string;
+  /** In the kind's own order, the match the query names exactly (if found) ranked below zero. */
+  hits: Hit[];
+}
+
 export interface Found {
   threads: Hit[];
   /** Conversation matches, in the server's order. */
@@ -107,8 +115,8 @@ export interface Found {
   // DALTON-HOOK(global-search): Dalton personal memo and file-content hits shown after upstream files
   memos?: PaletteItem[];
   fileContent?: PaletteItem[];
-  /** In the symbol search's order, the exact symbol typed (if found) ranked below zero. */
-  tickers: Hit[];
+  /** Each pack's kind, in the order their prefixes are listed. */
+  kinds: KindHits[];
   workspaces: Hit[];
   skills: Hit[];
   places: Hit[];
@@ -117,13 +125,15 @@ export interface Found {
 
 /**
  * What a search shows, in groups. The top hit is a workspace, skill, page or
- * action whose name starts with the query, then the exact ticker typed, then a
- * thread whose title starts with it. A short word reads as a ticker too ("dcf"
- * is a fund), so a ticker leads only when nothing of the app's own is called
- * that; a thread named after a ticker ("NVDA Q3 preview") still yields to the
- * chart. Tickers found by company name ("dark" finds Darktrace) come after the
- * app's own matches: they arrive a beat later, and landing above would take
- * the first row from what the reader was about to pick. Conversation matches
+ * action whose name starts with the query, then the match a pack's kind says
+ * the query names exactly (a ticker typed), then a thread whose title starts
+ * with it. A short word can name a kind's match too ("dcf" is a fund), so
+ * one leads only when nothing of the app's own is called that; a thread
+ * named after it ("NVDA Q3 preview") still yields to it. A kind with such a
+ * match has its group follow the files; one without, whose matches are found
+ * some other way ("dark" finds Darktrace by its name), comes after the app's
+ * own matches: they arrive a beat later, and landing above would take the
+ * first row from what the reader was about to pick. Conversation matches
  * follow the threads, and files the conversations; a file is never the top
  * hit, since it arrives with the server's answer. A server group holding more
  * than it shows (`more`) ends with its Show all row.
@@ -136,12 +146,13 @@ export function arrangeSearch(
   const named = [found.workspaces, found.skills, found.places, found.actions]
     .map((hits) => hits[0])
     .find((hit) => hit?.rank === 0);
-  const exactTicker = found.tickers.find((hit) => hit.rank < 0);
-  const top = named ?? exactTicker ?? (found.threads[0]?.rank === 0 ? found.threads[0] : undefined);
+  const kinds = found.kinds.map((kind) => ({ ...kind, exact: kind.hits.find((hit) => hit.rank < 0) }));
+  const exact = kinds.find((kind) => kind.exact)?.exact;
+  const top = named ?? exact ?? (found.threads[0]?.rank === 0 ? found.threads[0] : undefined);
 
   const rest = (hits: Hit[]) => hits.filter((hit) => hit !== top).map((hit) => hit.item);
   const group = (id: string, label: string, hits: Hit[]): PaletteGroup => ({ id, label, items: rest(hits) });
-  const tickers = group('tickers', t('palette.group.tickers'), found.tickers);
+  const kindGroups = (exactOnes: boolean) => kinds.filter((kind) => !!kind.exact === exactOnes).map((kind) => group(kind.kind, kind.label, kind.hits));
   // DALTON-HOOK(global-search): place Memos and File content (with "Show all" when truncated) right after Files
   const memosGroup = daltonDocGroup('memos', found.memos ?? [], !!more.memos, t);
   const fileContentGroup = daltonDocGroup('fileContent', found.fileContent ?? [], !!more.fileContent, t);
@@ -150,12 +161,12 @@ export function arrangeSearch(
     ...(['threads', 'turns', 'files'] as const).map((kind) => serverGroup(kind, rest(found[kind]), found[kind].length > 0 && more[kind], t)),
     memosGroup,
     fileContentGroup,
-    ...(exactTicker ? [tickers] : []),
+    ...kindGroups(true),
     group('workspaces', t('palette.group.workspaces'), found.workspaces),
     group('skills', t('palette.group.skills'), found.skills),
     group('places', t('palette.group.places'), found.places),
     group('actions', t('palette.group.actions'), found.actions),
-    ...(exactTicker ? [] : [tickers]),
+    ...kindGroups(false),
   ].filter((g) => g.items.length > 0);
 }
 

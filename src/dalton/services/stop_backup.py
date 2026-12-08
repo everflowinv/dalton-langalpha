@@ -4,7 +4,7 @@ When ``_finish_claimed_stop`` runs on a worker that does not hold a cached
 session for the computer (multi-worker routing, process restart, or retired
 idle session), upstream ``backup_project_files(strict=False)`` skips every
 workspace on the computer. This module attaches a short-lived, running-only,
-no-reconnect ``PTCSandbox``/``Session`` handle for the stop-time backup, enforces
+no-reconnect ``Sandbox``/``Session`` handle for the stop-time backup, enforces
 a shared wall-clock deadline across the whole stop-backup pass, reserves an
 independent short budget for releasing the provider/sandbox client, and falls
 back cleanly while surfacing completed/unfinished (or unknown) workspace counts.
@@ -21,10 +21,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from ptc_agent.core.sandbox.attach_only import attach_only
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import RuntimeState
-from ptc_agent.core.session import Session
+from harness.core.sandbox.attach_only import attach_only
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import RuntimeState
+from harness.core.session import Session
 
 from src.dalton.settings import (
     get_stop_backup_attach_timeout_s,
@@ -160,7 +160,7 @@ async def attach_stop_backup_session(
         else get_stop_backup_close_timeout_s()
     )
     provider: Any = None
-    sandbox: PTCSandbox | None = None
+    sandbox: Sandbox | None = None
     session: Session | None = None
 
     try:
@@ -192,7 +192,7 @@ async def attach_stop_backup_session(
                 to_close, provider = provider, None
                 await _safe_close_provider(to_close, timeout_s=effective_close_timeout)
             else:
-                sandbox = PTCSandbox(
+                sandbox = Sandbox(
                     core_config,
                     None,
                     resource_tier=binding.resource_tier,
@@ -331,6 +331,35 @@ def _log_stop_backup_outcome(
             outcome.skipped,
             outcome.duration_ms,
         )
+
+
+_STOP_BACKUP_OUTER_SLACK_S = 5.0
+
+
+def get_stop_backup_outer_deadline_s(
+    outer_deadline_s: float,
+    *,
+    baseline_deadline_s: float | None = None,
+) -> float:
+    """Return an outer backup timeout that never truncates Dalton's configured backup timeout.
+
+    ``run_stop_backup`` enforces ``total_timeout_s`` internally and then uses
+    ``close_timeout_s`` to close any temporary provider, so the outer safety timeout
+    is kept at least ``total_timeout_s + close_timeout_s`` plus a small slack whenever
+    Dalton is configured above the baseline ceiling.
+    """
+    dalton_budget = (
+        get_stop_backup_total_timeout_s()
+        + get_stop_backup_close_timeout_s()
+        + _STOP_BACKUP_OUTER_SLACK_S
+    )
+    if (
+        baseline_deadline_s is not None
+        and outer_deadline_s < baseline_deadline_s
+        and dalton_budget <= baseline_deadline_s
+    ):
+        return float(outer_deadline_s)
+    return max(float(outer_deadline_s), dalton_budget)
 
 
 async def run_stop_backup(

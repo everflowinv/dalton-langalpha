@@ -1337,7 +1337,7 @@ async def _backend_read_bytes(backend: Any, rel_path: str) -> bytes | None:
         except Exception as exc:
             logger.debug("adownload_file_bytes_capped failed for %s: %s", norm, exc)
 
-    # 3. Direct PTCSandbox underlying binary download if exposed on backend.sandbox
+    # 3. Direct Sandbox underlying binary download if exposed on backend.sandbox
     inner_sandbox = getattr(backend, "sandbox", None)
     inner_dl = getattr(inner_sandbox, "adownload_file_bytes", None) if inner_sandbox is not None else None
     if callable(inner_dl):

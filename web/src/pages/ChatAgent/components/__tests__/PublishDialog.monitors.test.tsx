@@ -194,8 +194,8 @@ vi.mock('@/pages/ChatAgent/utils/api/artifacts', async (importOriginal) => {
   };
 });
 
-vi.mock('@/pages/Dashboard/utils/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/pages/Dashboard/utils/api')>();
+vi.mock('@/api/user', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/user')>();
   return {
     ...actual,
     getCurrentUser: vi.fn<typeof actual.getCurrentUser>(),
@@ -218,7 +218,7 @@ vi.mock('@/pages/Monitors/api', async (importOriginal) => {
   };
 });
 
-import { getCurrentUser } from '@/pages/Dashboard/utils/api';
+import { getCurrentUser } from '@/api/user';
 import { getWorkspace } from '@/pages/ChatAgent/utils/api';
 import {
   ensureArtifact,

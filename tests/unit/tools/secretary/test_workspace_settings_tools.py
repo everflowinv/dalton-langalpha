@@ -334,7 +334,7 @@ def test_manage_workspaces_docstring_and_cos_prompt_cover_update_and_delete():
 
     prompt_path = (
         Path(__file__).resolve().parents[4]
-        / "src/ptc_agent/agent/prompts/templates/components/chief_of_staff.md.j2"
+        / "src/harness/agent/prompts/templates/components/chief_of_staff.md.j2"
     )
     text = prompt_path.read_text(encoding="utf-8")
     section = text.split("## Choosing the workspace", 1)[1].split("## After a hand-off", 1)[0]

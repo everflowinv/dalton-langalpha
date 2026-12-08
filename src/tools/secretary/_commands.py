@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 # DALTON-HOOK(computer-cli-tokens-off): retain server-side CoS command helpers.
 __all__ = [
+    "HANDOFF_INTERRUPT_TYPE",
     "HANDOFF_TOOL_NAME",
     "InjectedToolCallId",
     "decline_command",
@@ -37,6 +38,9 @@ __all__ = [
 
 #: The one Chief of Staff tool left, and the one that puts a card to the user.
 HANDOFF_TOOL_NAME = "delegate_to_analyst"
+
+#: The type of the hand-off's approval request. Clients match it by exact value.
+HANDOFF_INTERRUPT_TYPE = "ptc_agent"
 
 
 def hitl_confirm(
@@ -69,7 +73,6 @@ def hitl_confirm(
 #: The tools that put a card to the user through ``hitl_confirm``, by the
 #: actions that do (None for every action).
 _CARDS: dict[str, frozenset[str] | None] = {
-    "delegate_to_analyst": None,
     # DALTON-HOOK(cos-settings-tools): register archive confirmation card
     "manage_workspaces": frozenset({"create", "delete", "archive"}),
     "manage_threads": frozenset({"delete"}),
@@ -119,7 +122,7 @@ def decline_routing_command(
     A bare decline read to the model as leave to do the work itself, though
     the user declined where it would go, not that it should be done here.
     """
-    from src.server.models.chat import rejection_feedback
+    from harness.agent.wire import rejection_feedback
 
     decisions = response.get("decisions") or [{}]
     feedback = rejection_feedback(decisions[0].get("message"))
@@ -138,7 +141,7 @@ def decline_handoff_command(response: dict, tool_call_id: str) -> Command:
     A bare decline read to the model as leave to do the work itself, though
     the user declined where it would go, not that it should be done here.
     """
-    from src.server.models.chat import rejection_feedback
+    from harness.agent.wire import rejection_feedback
 
     decisions = response.get("decisions") or [{}]
     feedback = rejection_feedback(decisions[0].get("message"))

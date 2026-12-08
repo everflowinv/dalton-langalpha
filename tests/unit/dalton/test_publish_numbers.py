@@ -713,11 +713,11 @@ async def test_p0j_j2_assist_fallback_unified_and_role_policy_family_check(
     with pytest.raises(RolePolicyError, match="assist_fallback"):
         enforce_role_policy_on_startup(base_role_cfg)
 
-    # Corrupt YAML in PTC_CONFIG_FILE must raise DaltonStartupConfigError (never silently return {})
+    # Corrupt YAML in LANGALPHA_CONFIG_FILE must raise DaltonStartupConfigError (never silently return {})
     monkeypatch.delenv("DALTON_ASSIST_FALLBACK_MODEL", raising=False)
     bad_yaml = tmp_path / "bad_agent_config.yaml"
     bad_yaml.write_text(":::invalid_yaml\n  - [unclosed", encoding="utf-8")
-    monkeypatch.setenv("PTC_CONFIG_FILE", str(bad_yaml))
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(bad_yaml))
     with pytest.raises(DaltonStartupConfigError):
         enforce_role_policy_on_startup()
 

@@ -1028,7 +1028,7 @@ describe('ChatInput large file uploads (up to 200 MiB)', () => {
       latestRunIdRef: { current: 'run-turn-2' },
       latestRunEpochRef: { current: 1 },
       steeringAtOrderRef: { current: null },
-      pendingPTCBackfillRef: { current: new Map() },
+      pendingAnalystBackfillRef: { current: new Map() },
       threadIdRef: { current: 'thread-1' },
       lastEventIdRef: { current: null },
       renderedInterruptIdsRef: { current: new Set() },

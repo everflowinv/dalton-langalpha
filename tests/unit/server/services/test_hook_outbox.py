@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import pytest
 
 from src.server.contracts.status import TERMINAL_STATUSES
+from src.server.database.runs import steers as steers_db
 from src.server.database.runs.outbox import (
     build_finalize_jobs,
     build_finalize_jobs_from_run_row,
@@ -20,6 +21,7 @@ from src.server.services.report_back.handoff import core
 from src.server.services.report_back.handoff import executor as handoff_executor
 from src.server.services.report_back import subagent as task_report_back
 from src.server.services.report_back.handoff.pointer import ClearOutcome
+from src.server.ports import outbox as outbox_port
 from src.server.services import hook_outbox
 from src.server.services.hook_outbox import HookOutboxDrainer
 
@@ -111,11 +113,12 @@ _RELEASES_ITS_PAIR = {
 
 
 class TestBuildFinalizeJobs:
-    def test_completed_ptc_gets_burst_release_and_report_back(self):
+    def test_a_completed_analyst_run_gets_burst_release_and_report_back(self):
         jobs = _jobs("completed")
         assert _types(jobs) == ["burst_release", "report_back", "user_feed"]
         rb = next(j for j in jobs if j.hook_type == "report_back")
         assert rb.payload == {
+            "analyst_thread_id": "ptc-1",
             "ptc_thread_id": "ptc-1",
             "dispatch_gen": None,
             "final_status": "completed",
@@ -126,7 +129,7 @@ class TestBuildFinalizeJobs:
 
     def test_origin_dispatcher_thread_keys_the_whole_lifecycle_chain(self):
         """One ordering rule: every report-back-lifecycle job keys on the
-        WATCHING Chief of Staff thread, so N dispatched PTCs reporting into one
+        WATCHING Chief of Staff thread, so N dispatched analysts reporting into one
         such thread serialize strictly across competing drainers."""
         for status, hook in [
             ("completed", "report_back"),
@@ -138,15 +141,15 @@ class TestBuildFinalizeJobs:
             job = next(j for j in jobs if j.hook_type == hook)
             assert job.ordering_key == "cos-9", (status, hook)
 
-    def test_interrupted_ptc_gets_needs_input_wake(self):
+    def test_an_interrupted_analyst_run_gets_needs_input_wake(self):
         jobs = _jobs("interrupted")
         assert _types(jobs) == ["burst_release", "needs_input_wake", "user_feed"]
         wake = next(j for j in jobs if j.hook_type == "needs_input_wake")
-        assert wake.payload == {"ptc_thread_id": "ptc-1"}
+        assert wake.payload == {"analyst_thread_id": "ptc-1", "ptc_thread_id": "ptc-1"}
         assert wake.ordering_key == "ptc-1"
 
     @pytest.mark.parametrize("status", ["error", "cancelled"])
-    def test_a_stopped_or_failed_ptc_run_reports_back_how_it_ended(self, status):
+    def test_a_stopped_or_failed_analyst_run_reports_back_how_it_ended(self, status):
         """The watching thread promised the user a report; a stop or a
         failure is delivered like a result, and the summary's own completion
         releases the pair, so nothing tears it down here."""
@@ -154,6 +157,7 @@ class TestBuildFinalizeJobs:
         assert _types(jobs) == ["burst_release", "report_back", "user_feed"]
         rb = next(j for j in jobs if j.hook_type == "report_back")
         assert rb.payload == {
+            "analyst_thread_id": "ptc-1",
             "ptc_thread_id": "ptc-1",
             "dispatch_gen": "gen-3",
             "final_status": status,
@@ -172,14 +176,14 @@ class TestBuildFinalizeJobs:
                 },
             ),
             (
-                {"thread_id": "home-1", "report_back_ptc_thread_id": "ptc-9"},
+                {"thread_id": "home-1", "report_back_analyst_thread_id": "ptc-9"},
                 _RELEASES_ITS_PAIR,
             ),
         ],
-        ids=["dispatched_ptc", "summary_on_home"],
+        ids=["dispatched_analyst", "summary_on_home"],
     )
     def test_the_runs_role_decides_what_it_owes(self, role, owed):
-        """A dispatched PTC run reports however it ends and wakes its watcher
+        """A dispatched analyst's run reports however it ends and wakes its watcher
         when it asks the user something. A summary run is the report-back
         itself, so it only releases its pair once over: if it owed another
         report, a failing summary would report on itself."""
@@ -195,11 +199,12 @@ class TestBuildFinalizeJobs:
         jobs = _jobs(
             status,
             thread_id="home-1",
-            report_back_ptc_thread_id="ptc-9",
+            report_back_analyst_thread_id="ptc-9",
             origin_dispatch_gen="gen-3",
         )
         (wc,) = [j for j in jobs if j.hook_type == "watch_clear"]
         assert wc.payload == {
+            "analyst_thread_id": "ptc-9",
             "ptc_thread_id": "ptc-9",
             "user_id": "u-1",
             "error_wake": status != "completed",
@@ -263,7 +268,7 @@ class TestBuildFinalizeJobs:
                 "conversation_response_id": "run-7",
                 "conversation_thread_id": "ptc-7",
                 "metadata": {
-                    "msg_type": "ptc",
+                    "msg_type": "agent",
                     "user_id": "u-7",
                     "burst_slot_id": "slot-7",
                     "origin_home_thread_id": "cos-7",
@@ -273,10 +278,31 @@ class TestBuildFinalizeJobs:
         jobs = factory("error")
         assert _types(jobs) == ["burst_release", "report_back", "user_feed"]
         rb = next(j for j in jobs if j.hook_type == "report_back")
-        assert rb.payload["ptc_thread_id"] == "ptc-7"
+        assert rb.payload["analyst_thread_id"] == rb.payload["ptc_thread_id"] == "ptc-7"
         assert rb.payload["final_status"] == "error"
         # START-stamped origin routes the chain to the watching Chief of Staff thread.
         assert rb.ordering_key == "cos-7"
+
+    @pytest.mark.parametrize(
+        "stamped",
+        [
+            {"report_back_analyst_thread_id": "ptc-9"},
+            {"report_back_ptc_thread_id": "ptc-9"},
+        ],
+        ids=["this_build", "earlier_build"],
+    )
+    def test_a_summary_run_releases_its_pair_under_either_metadata_name(self, stamped):
+        """A run started by the build before this one names its analyst only
+        under the earlier key, and either build may finalize either's run."""
+        factory = build_finalize_jobs_from_run_row(
+            {
+                "conversation_response_id": "run-8",
+                "conversation_thread_id": "home-1",
+                "metadata": {"msg_type": "agent", "user_id": "u-1", **stamped},
+            }
+        )
+        (wc,) = [j for j in factory("completed") if j.hook_type == "watch_clear"]
+        assert wc.payload["analyst_thread_id"] == wc.payload["ptc_thread_id"] == "ptc-9"
 
     def test_an_automation_turn_settles_its_firing_on_every_terminal(self):
         """The firing ends as its run did, whichever worker finalized it. A
@@ -286,7 +312,7 @@ class TestBuildFinalizeJobs:
             "conversation_response_id": "run-7",
             "conversation_thread_id": "home-7",
             "metadata": {
-                "msg_type": "ptc",
+                "msg_type": "agent",
                 "user_id": "u-7",
                 "workspace_id": "ws-7",
                 "automation_execution_id": "exec-7",
@@ -318,14 +344,14 @@ class TestBuildFinalizeJobs:
 def _cache_with_origin(origin, marker=None):
     """Fake cache keyed like the executor reads it: the ptc-1 origin blob and
     (optionally) the ptc-1 admission marker; everything else reads None."""
-    from src.server.services.report_back.handoff.keys import ptc_origin_key
+    from src.server.contracts.handoff_keys import origin_key
 
     cache = MagicMock()
     cache.enabled = True
     cache.client = MagicMock()
     cache.client.publish = AsyncMock()
     values = {
-        ptc_origin_key("ptc-1"): origin,
+        origin_key("ptc-1"): origin,
         "workflow:status:ptc-1": marker,
     }
     cache.get_strict = AsyncMock(side_effect=lambda key: values.get(key))
@@ -345,9 +371,16 @@ def _guard(owned: bool = True):
 
 class TestExecWatchClear:
     @pytest.mark.asyncio
-    async def test_clears_via_origin_and_wakes_on_error(self):
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+    @pytest.mark.parametrize(
+        "named",
+        [{"analyst_thread_id": "ptc-1"}, {"ptc_thread_id": "ptc-1"}],
+        ids=["this_build", "earlier_build"],
+    )
+    async def test_clears_via_origin_and_wakes_on_error(self, named):
+        """A row the build before this one enqueued names the analyst only
+        under the earlier key."""
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             thread_wake_key,
         )
 
@@ -362,12 +395,12 @@ class TestExecWatchClear:
             await core._exec_watch_clear(
                 _job(
                     hook_type="watch_clear",
-                    payload={"ptc_thread_id": "ptc-1", "user_id": "u-1", "error_wake": True},
+                    payload={**named, "user_id": "u-1", "error_wake": True},
                     ordering_key="cos-1",
                 )
             )
 
-        cache.get_strict.assert_awaited_once_with(ptc_origin_key("ptc-1"))
+        cache.get_strict.assert_awaited_once_with(origin_key("ptc-1"))
         mock_clear.assert_awaited_once_with(
             cache, "ptc-1", "cos-1", user_id="u-1", expected_gen=None,
             refuse_if_pointer=False,
@@ -397,7 +430,7 @@ class TestExecWatchClear:
             await core._exec_watch_clear(
                 _job(
                     hook_type="watch_clear",
-                    payload={"ptc_thread_id": "ptc-1", "user_id": "u-1", "error_wake": True},
+                    payload={**_analyst("ptc-1"), "user_id": "u-1", "error_wake": True},
                     ordering_key="ptc-1",
                 )
             )
@@ -405,7 +438,7 @@ class TestExecWatchClear:
             "job-1",
             attempts=1,
             ordering_key="cos-1",
-            max_attempts=hook_outbox.MAX_ATTEMPTS,
+            max_attempts=outbox_port.MAX_ATTEMPTS,
         )
         mock_clear.assert_not_called()
         cache.client.publish.assert_not_awaited()
@@ -431,7 +464,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": True,
                         "dispatch_gen": "g-1",
@@ -463,7 +496,7 @@ class TestExecWatchClear:
             await core._exec_watch_clear(
                 _job(
                     hook_type="watch_clear",
-                    payload={"ptc_thread_id": "ptc-1", "user_id": "u-1", "error_wake": True},
+                    payload={**_analyst("ptc-1"), "user_id": "u-1", "error_wake": True},
                     ordering_key="ptc-1",
                 )
             )
@@ -496,7 +529,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": True,
                         "dispatch_gen": "g-OLD",
@@ -520,7 +553,7 @@ class TestExecWatchClear:
         failure signal — the pair's client-facing state is durably resolved
         (and the phantom receipted) BEFORE the wake goes out, even though
         the teardown stays fenced."""
-        from src.server.services.report_back.handoff.keys import thread_wake_key
+        from src.server.contracts.handoff_keys import thread_wake_key
 
         cache = _cache_with_origin(
             {"home_thread_id": "cos-1", "user_id": "u-1", "dispatch_gen": "g-PHANTOM"},
@@ -540,7 +573,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": True,
                         "dispatch_gen": "g-OLD",
@@ -583,7 +616,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": True,
                         "dispatch_gen": "g-OLD",
@@ -617,7 +650,7 @@ class TestExecWatchClear:
                     _job(
                         hook_type="watch_clear",
                         payload={
-                            "ptc_thread_id": "ptc-1",
+                            **_analyst("ptc-1"),
                             "user_id": "u-1",
                             "error_wake": True,
                             "dispatch_gen": "g-OLD",
@@ -643,7 +676,7 @@ class TestExecWatchClear:
             await core._exec_watch_clear(
                 _job(
                     hook_type="watch_clear",
-                    payload={"ptc_thread_id": "ptc-1", "user_id": "u-1", "error_wake": False},
+                    payload={**_analyst("ptc-1"), "user_id": "u-1", "error_wake": False},
                     ordering_key="cos-1",
                 )
             )
@@ -674,7 +707,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": False,
                         "dispatch_gen": "g-OLD",
@@ -711,7 +744,7 @@ class TestExecWatchClear:
                 _job(
                     hook_type="watch_clear",
                     payload={
-                        "ptc_thread_id": "ptc-1",
+                        **_analyst("ptc-1"),
                         "user_id": "u-1",
                         "error_wake": False,
                         "dispatch_gen": "g-OLD",
@@ -742,7 +775,7 @@ class TestExecWatchClear:
             await core._exec_watch_clear(
                 _job(
                     hook_type="watch_clear",
-                    payload={"ptc_thread_id": "cos-1", "user_id": "u-1", "error_wake": True},
+                    payload={**_analyst("cos-1"), "user_id": "u-1", "error_wake": True},
                 )
             )
         mock_clear.assert_not_called()
@@ -764,7 +797,7 @@ class TestExecWatchClear:
                 await core._exec_watch_clear(
                     _job(
                         hook_type="watch_clear",
-                        payload={"ptc_thread_id": "ptc-1", "error_wake": True},
+                        payload={**_analyst("ptc-1"), "error_wake": True},
                         ordering_key="cos-1",
                     )
                 )
@@ -783,14 +816,14 @@ class TestExecWatchClear:
                 await core._exec_watch_clear(
                     _job(
                         hook_type="watch_clear",
-                        payload={"ptc_thread_id": "ptc-1", "error_wake": True},
+                        payload={**_analyst("ptc-1"), "error_wake": True},
                     )
                 )
             with pytest.raises(ConnectionError):
                 await core._exec_needs_input_wake(
                     _job(
                         hook_type="needs_input_wake",
-                        payload={"ptc_thread_id": "ptc-1"},
+                        payload={**_analyst("ptc-1")},
                     )
                 )
 
@@ -814,10 +847,10 @@ class TestExecWatchClear:
             outbox_db, "nack_outbox_job", AsyncMock(return_value="pending")
         ) as nack:
             await drainer._execute(
-                _job(hook_type="watch_clear", payload={"ptc_thread_id": "ptc-1"})
+                _job(hook_type="watch_clear", payload={**_analyst("ptc-1")})
             )
             await drainer._execute(
-                _job(hook_type="needs_input_wake", payload={"ptc_thread_id": "ptc-1"})
+                _job(hook_type="needs_input_wake", payload={**_analyst("ptc-1")})
             )
         assert nack.await_count == 2
         ack.assert_not_awaited()
@@ -836,7 +869,7 @@ class TestExecReportBack:
             f"{EXECUTOR_MOD}.execute_report_back",
             AsyncMock(),
         ) as exec_rb:
-            job = _job(hook_type="report_back", payload={"ptc_thread_id": "ptc-1"})
+            job = _job(hook_type="report_back", payload={**_analyst("ptc-1")})
             await core._exec_handoff_report_back(job)
         exec_rb.assert_awaited_once_with(job)
 
@@ -844,6 +877,11 @@ class TestExecReportBack:
 # ---------------------------------------------------------------------------
 # Drainer execute: ack on success, nack on failure, unknown type nacked
 # ---------------------------------------------------------------------------
+
+
+def _analyst(thread_id):
+    """The analyst's thread as this build's enqueue writes it, under both names."""
+    return {"analyst_thread_id": thread_id, "ptc_thread_id": thread_id}
 
 
 def _job(hook_type="burst_release", payload=None, ordering_key=None):
@@ -864,7 +902,7 @@ class TestDrainerExecute:
 
         drainer = HookOutboxDrainer()
         with patch.dict(
-            hook_outbox._EXECUTORS, {"burst_release": AsyncMock()}
+            outbox_port._EXECUTORS, {"burst_release": AsyncMock()}
         ), patch.object(outbox_db, "ack_outbox_job", AsyncMock()) as ack, patch.object(
             outbox_db, "nack_outbox_job", AsyncMock()
         ) as nack:
@@ -879,14 +917,14 @@ class TestDrainerExecute:
 
         drainer = HookOutboxDrainer()
         with patch.dict(
-            hook_outbox._EXECUTORS,
+            outbox_port._EXECUTORS,
             {"burst_release": AsyncMock(side_effect=RuntimeError("boom"))},
         ), patch.object(outbox_db, "ack_outbox_job", AsyncMock()) as ack, patch.object(
             outbox_db, "nack_outbox_job", AsyncMock(return_value="pending")
         ) as nack:
             await drainer._execute(_job())
         nack.assert_awaited_once_with(
-            "job-1", attempts=1, max_attempts=hook_outbox.MAX_ATTEMPTS
+            "job-1", attempts=1, max_attempts=outbox_port.MAX_ATTEMPTS
         )
         ack.assert_not_awaited()
 
@@ -912,9 +950,9 @@ class TestDrainerExecute:
         job = _job(hook_type="steer", payload={"target": "task", "sender": "user"})
         closed, exhausted = AsyncMock(), AsyncMock()
         with patch.dict(
-            hook_outbox._EXECUTORS, {"steer": AsyncMock(side_effect=RuntimeError("boom"))}
-        ), patch.dict(hook_outbox._CLOSE_FOLLOWUPS, {"steer": closed}), patch.dict(
-            hook_outbox._EXHAUST_FOLLOWUPS, {"steer": exhausted}
+            outbox_port._EXECUTORS, {"steer": AsyncMock(side_effect=RuntimeError("boom"))}
+        ), patch.dict(outbox_port._CLOSE_FOLLOWUPS, {"steer": closed}), patch.dict(
+            outbox_port._EXHAUST_FOLLOWUPS, {"steer": exhausted}
         ), patch.object(
             outbox_db, "nack_outbox_job", AsyncMock(return_value="exhausted")
         ), patch.object(hook_outbox.logger, "error") as error:
@@ -930,9 +968,9 @@ class TestDrainerExecute:
         from src.server.database.runs import outbox as outbox_db
 
         drainer = HookOutboxDrainer()
-        job = {**_job(hook_type="market_target"), "attempts": hook_outbox.MAX_ATTEMPTS}
+        job = {**_job(hook_type="market_target"), "attempts": outbox_port.MAX_ATTEMPTS}
         with patch.dict(
-            hook_outbox._EXECUTORS,
+            outbox_port._EXECUTORS,
             {"market_target": AsyncMock(side_effect=RuntimeError("boom"))},
         ), patch.object(
             outbox_db, "nack_outbox_job", AsyncMock(return_value="exhausted")
@@ -947,7 +985,7 @@ class TestDrainerExecute:
         from src.server.services.report_back import steer_executor
 
         steer_executor.register_outbox_executors()
-        assert hook_outbox._EXHAUST_FOLLOWUPS["steer"] is steer_executor._on_exhausted
+        assert outbox_port._EXHAUST_FOLLOWUPS["steer"] is steer_executor._on_exhausted
 
     # Dead-letter compensation is inserted ATOMICALLY inside
     # nack_outbox_job / park_exhausted_jobs (data-modifying CTE) — there is
@@ -962,12 +1000,24 @@ class TestDrainerExecute:
 # ---------------------------------------------------------------------------
 
 
+def test_a_nudge_reaches_this_processs_drainer(monkeypatch):
+    """Every domain nudges through the port, so the drainer binds its wake
+    there when it is made; a nudge with no drainer in the process wakes
+    nothing and raises nothing."""
+    monkeypatch.setattr(outbox_port, "_wake", None)
+    outbox_port.nudge()  # no drainer made: nothing to wake, nothing raised
+    drainer = HookOutboxDrainer()
+    assert not drainer._nudge.is_set()
+    outbox_port.nudge()
+    assert drainer._nudge.is_set()
+
+
 class TestExecutorRegistry:
     def test_same_function_is_idempotent(self):
         core.register_outbox_executors()
         core.register_outbox_executors()
         assert (
-            hook_outbox._EXECUTORS["watch_clear"]
+            outbox_port._EXECUTORS["watch_clear"]
             is core._exec_watch_clear
         )
 
@@ -976,7 +1026,7 @@ class TestExecutorRegistry:
             pass
 
         with pytest.raises(ValueError, match="report_back"):
-            hook_outbox.register_hook_executor("report_back", rogue)
+            outbox_port.register_hook_executor("report_back", rogue)
 
     @pytest.mark.asyncio
     async def test_ack_followup_runs_after_successful_ack(self):
@@ -988,7 +1038,7 @@ class TestExecutorRegistry:
         job = _job(hook_type="task_report_back", payload={"thread_id": "t-1"})
         wake_cache = MagicMock()
         with patch.dict(
-            hook_outbox._EXECUTORS, {"task_report_back": AsyncMock()}
+            outbox_port._EXECUTORS, {"task_report_back": AsyncMock()}
         ), patch.object(
             outbox_db, "ack_outbox_job", AsyncMock()
         ) as ack, patch(
@@ -1008,13 +1058,13 @@ class TestExecutorRegistry:
         drainer = HookOutboxDrainer()
         job = _job(hook_type="task_report_back", payload={"thread_id": "t-1"})
         with patch.dict(
-            hook_outbox._EXECUTORS, {"task_report_back": AsyncMock()}
+            outbox_port._EXECUTORS, {"task_report_back": AsyncMock()}
         ), patch.object(
             outbox_db, "ack_outbox_job", AsyncMock()
         ) as ack, patch.object(
             outbox_db, "nack_outbox_job", AsyncMock()
         ) as nack, patch.dict(
-            hook_outbox._CLOSE_FOLLOWUPS,
+            outbox_port._CLOSE_FOLLOWUPS,
             {"task_report_back": AsyncMock(side_effect=RuntimeError("boom"))},
         ):
             await drainer._execute(job)
@@ -1032,12 +1082,12 @@ class TestExecutorRegistry:
         job = _job(hook_type="task_report_back", payload={"thread_id": "t-1"})
         followup = AsyncMock()
         with patch.dict(
-            hook_outbox._EXECUTORS,
+            outbox_port._EXECUTORS,
             {"task_report_back": AsyncMock(side_effect=RuntimeError("boom"))},
         ), patch.object(
             outbox_db, "nack_outbox_job", AsyncMock(return_value=nacked_to)
         ), patch.dict(
-            hook_outbox._CLOSE_FOLLOWUPS, {"task_report_back": followup}
+            outbox_port._CLOSE_FOLLOWUPS, {"task_report_back": followup}
         ):
             await drainer._execute(job)
         assert followup.await_count == (1 if followed_up else 0)
@@ -1093,10 +1143,10 @@ class TestHandoffKeepOnResumable:
         user_id: str = "u-1",
         dispatch_gen: str = "gen-1",
     ):
-        from src.server.services.report_back.handoff.keys import (
+        from src.server.contracts.handoff_keys import (
             ORIGIN_KIND,
             ORIGIN_THREAD_FIELD,
-            ptc_origin_key,
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -1111,7 +1161,7 @@ class TestHandoffKeepOnResumable:
             "dispatch_gen": dispatch_gen,
             "ptc_workspace_id": "ws-dash",
         }
-        cache.kv[ptc_origin_key(ptc_tid)] = origin
+        cache.kv[origin_key(ptc_tid)] = origin
         cache.client.sets[watch_key(dispatcher_tid)] = {ptc_tid}
         cache.client.sets[user_pending_key(user_id)] = {ptc_tid}
         cache.client.sismember = _awaitable_fn(cache.client.sismember)
@@ -1129,8 +1179,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1188,7 +1238,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         find_by_key_mock = create_autospec(
             tl_db.find_run_by_request_key, return_value=None
@@ -1216,7 +1266,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             job_0 = {
@@ -1237,7 +1287,7 @@ class TestHandoffKeepOnResumable:
             msg_0 = post_calls[0]["body"]["messages"][0]["content"]
             assert "failed before it finished" in msg_0
             assert "运行被中断，系统会续跑，完成后会再回报" in msg_0
-            origin_after_r0 = cache.kv[ptc_origin_key("ptc-dash")]
+            origin_after_r0 = cache.kv[origin_key("ptc-dash")]
             assert origin_after_r0["awaiting_resume"]["analyst_run_id"] == "ptc-run-0"
             assert origin_after_r0["awaiting_resume"]["dispatch_gen"] == "gen-1"
             assert isinstance(origin_after_r0["awaiting_resume"]["marked_at"], float)
@@ -1264,7 +1314,7 @@ class TestHandoffKeepOnResumable:
             )
             assert get_latest_mock.await_count == latest_calls_before_clear
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # Round 1: resumed analyst run's report_back revokes awaiting_resume and wakes Home.
             job_1 = {
@@ -1281,7 +1331,7 @@ class TestHandoffKeepOnResumable:
             }
             await core._exec_handoff_report_back(job_1)
 
-            assert "awaiting_resume" not in cache.kv[ptc_origin_key("ptc-dash")]
+            assert "awaiting_resume" not in cache.kv[origin_key("ptc-dash")]
             assert len(post_calls) == 2
             msg_1 = post_calls[1]["body"]["messages"][0]["content"]
             assert "has completed." in msg_1
@@ -1310,7 +1360,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume is stamped on ptc_origin
     # BEFORE POST, so finalize watch_clear in any order and post-POST retry preserve the pair
@@ -1326,8 +1376,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor, pointer
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1354,7 +1404,7 @@ class TestHandoffKeepOnResumable:
             nonlocal post_count
             post_count += 1
             # Verify awaiting_resume is ALREADY on ptc_origin at the moment POST runs.
-            origin_during_post = cache.kv[ptc_origin_key("ptc-dash")]
+            origin_during_post = cache.kv[origin_key("ptc-dash")]
             if post_count == 1:
                 assert (
                     origin_during_post["awaiting_resume"]["analyst_run_id"]
@@ -1422,7 +1472,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1464,7 +1514,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -1493,7 +1543,7 @@ class TestHandoffKeepOnResumable:
                 )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
             assert (
-                cache.kv[ptc_origin_key("ptc-dash")][pointer.AWAITING_RESUME_FIELD][
+                cache.kv[origin_key("ptc-dash")][pointer.AWAITING_RESUME_FIELD][
                     "analyst_run_id"
                 ]
                 == "ptc-run-0"
@@ -1536,7 +1586,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Codex #1 — POST succeeds, finalize inserts
     # unmarked {rb_run_id}:watch_clear, report_back exhausts retries to dead_clear, and
@@ -1552,8 +1602,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1616,7 +1666,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1658,7 +1708,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -1666,7 +1716,7 @@ class TestHandoffKeepOnResumable:
             await drainer._execute(job_dead)
             nack_mock.assert_awaited_once()
             assert (
-                cache.kv[ptc_origin_key("ptc-dash")]["awaiting_resume"][
+                cache.kv[origin_key("ptc-dash")]["awaiting_resume"][
                     "analyst_run_id"
                 ]
                 == "ptc-run-0"
@@ -1689,7 +1739,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # 2) Unmarked {rb_run_id}:watch_clear from summary finalize executes later
             await core._exec_watch_clear(
@@ -1708,7 +1758,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # 3) Resumed run ptc-run-1 reports back, revokes awaiting_resume, and clears
             await core._exec_handoff_report_back(
@@ -1744,7 +1794,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Codex #2 — summary terminal-wait timeout
     # (_await_run_terminal) and drop/cap skip clearing while awaiting_resume is active
@@ -1760,9 +1810,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            PTC_ORIGIN_TTL,
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            ORIGIN_TTL,
+            origin_key,
             rb_done_key,
             rb_run_key,
             watch_key,
@@ -1822,7 +1872,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1846,7 +1896,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             await core._exec_handoff_report_back(
@@ -1865,8 +1915,8 @@ class TestHandoffKeepOnResumable:
             )
             # Neither _await_run_terminal timeout nor drop/cap cleared the pair!
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
-            assert cache.client.ttls[ptc_origin_key("ptc-dash")] == PTC_ORIGIN_TTL
+            assert origin_key("ptc-dash") in cache.kv
+            assert cache.client.ttls[origin_key("ptc-dash")] == ORIGIN_TTL
             if mode == "timeout":
                 # DALTON-HOOK(handoff-keep-on-resumable): timeout does NOT release
                 # the still-running summary turn's pointer or record it as drained;
@@ -1898,7 +1948,7 @@ class TestHandoffKeepOnResumable:
                 assert "ptc-dash" in cache.client.sets.get(
                     watch_key("cos-home"), set()
                 )
-                assert ptc_origin_key("ptc-dash") in cache.kv
+                assert origin_key("ptc-dash") in cache.kv
 
             # Resumed run completes -> revokes awaiting_resume -> final clear succeeds
             await core._exec_handoff_report_back(
@@ -1933,9 +1983,9 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
-    # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume expires after 24h (PTC_ORIGIN_TTL)
+    # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume expires after 24h (ORIGIN_TTL)
     @pytest.mark.asyncio
     async def test_expired_awaiting_resume_marker_clears_handoff_as_usual(self):
         import time
@@ -1945,9 +1995,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import pointer
-        from src.server.services.report_back.handoff.keys import (
-            PTC_ORIGIN_TTL,
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            ORIGIN_TTL,
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1958,7 +2008,7 @@ class TestHandoffKeepOnResumable:
             "ptc-dash",
             analyst_run_id="ptc-run-0",
             expected_gen="gen-1",
-            marked_at=time.time() - PTC_ORIGIN_TTL - 10,
+            marked_at=time.time() - ORIGIN_TTL - 10,
         )
         get_cache_mock = create_autospec(
             redis_cache.get_cache_client, return_value=cache
@@ -2001,7 +2051,7 @@ class TestHandoffKeepOnResumable:
             )
         get_run_mock.assert_not_awaited()
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): non-resumable failure + user retry
     # delivered via real _exec_handoff_report_back writes no awaiting_resume and clears as usual
@@ -2016,8 +2066,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2066,7 +2116,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -2094,7 +2144,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             job_err = {
@@ -2115,7 +2165,7 @@ class TestHandoffKeepOnResumable:
             msg = post_calls[0]["body"]["messages"][0]["content"]
             assert "failed before it finished" in msg
             assert "运行被中断" not in msg
-            assert "awaiting_resume" not in cache.kv[ptc_origin_key("ptc-dash")]
+            assert "awaiting_resume" not in cache.kv[origin_key("ptc-dash")]
 
             await core._exec_watch_clear(
                 {
@@ -2133,7 +2183,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): cancelled / user stop clears as usual
     @pytest.mark.asyncio
@@ -2168,8 +2218,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2215,7 +2265,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): closed DB pool raises for drainer nack
     @pytest.mark.asyncio
@@ -2224,8 +2274,8 @@ class TestHandoffKeepOnResumable:
 
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2239,7 +2289,7 @@ class TestHandoffKeepOnResumable:
             return_value={"conversation_response_id": "cos-idle", "status": "completed"},
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         get_run_mock = create_autospec(
             tl_db.get_run,
@@ -2257,7 +2307,7 @@ class TestHandoffKeepOnResumable:
         with (
             patch.object(redis_cache, "get_cache_client", get_cache_mock),
             patch.object(tl_db, "get_latest_attempt", get_latest_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(tl_db, "get_run", get_run_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -2280,13 +2330,13 @@ class TestHandoffKeepOnResumable:
         nack_mock.assert_awaited_once()
         ack_mock.assert_not_awaited()
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") in cache.kv
+        assert origin_key("ptc-dash") in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): NotOwed exit logs INFO with context
     @pytest.mark.asyncio
     async def test_not_owed_exit_logs_info(self, caplog):
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import watch_key
+        from src.server.contracts.handoff_keys import watch_key
 
         cache = self._seeded_cache()
         cache.client.sets[watch_key("cos-home")].clear()
@@ -2328,9 +2378,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import pointer, reserve
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
-            ptc_teardown_tombstone_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
+            teardown_tombstone_key,
             user_pending_key,
             watch_key,
         )
@@ -2383,7 +2433,7 @@ class TestHandoffKeepOnResumable:
             ) as slot:
                 assert slot.error is None
                 # RESERVE_LUA preserved awaiting_resume on the new generation's origin
-                origin_mid = cache.kv[ptc_origin_key("ptc-dash")]
+                origin_mid = cache.kv[origin_key("ptc-dash")]
                 assert origin_mid["dispatch_gen"] == slot.dispatch_gen
                 assert (
                     origin_mid["awaiting_resume"]["analyst_run_id"]
@@ -2409,7 +2459,7 @@ class TestHandoffKeepOnResumable:
                 )
                 # Tombstone was recorded by the gen fence, and orphan resolve was suppressed
                 assert "gen-1" in cache.client.sets.get(
-                    ptc_teardown_tombstone_key("ptc-dash"), set()
+                    teardown_tombstone_key("ptc-dash"), set()
                 )
                 assert "ptc-dash" in cache.client.sets.get(
                     watch_key("cos-home"), set()
@@ -2419,14 +2469,14 @@ class TestHandoffKeepOnResumable:
         # After rollback: pair and awaiting_resume marker are both preserved!
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
         assert "ptc-dash" in cache.client.sets.get(user_pending_key("u-1"), set())
-        restored_origin = cache.kv.get(ptc_origin_key("ptc-dash"))
+        restored_origin = cache.kv.get(origin_key("ptc-dash"))
         assert isinstance(restored_origin, dict)
         assert restored_origin["dispatch_gen"] == "gen-1"
         assert (
             restored_origin["awaiting_resume"]["analyst_run_id"] == "ptc-run-0"
         )
         assert (
-            ptc_teardown_tombstone_key("ptc-dash") not in cache.client.sets
+            teardown_tombstone_key("ptc-dash") not in cache.client.sets
         )
 
     # DALTON-HOOK(handoff-keep-on-resumable): Round 5 #4a — strict GET raises -> no teardown
@@ -2435,8 +2485,8 @@ class TestHandoffKeepOnResumable:
         from unittest.mock import create_autospec
 
         from src.server.services.report_back.handoff import pointer
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -2464,7 +2514,7 @@ class TestHandoffKeepOnResumable:
         eval_spy.assert_not_awaited()
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
         assert "ptc-dash" in cache.client.sets.get(user_pending_key("u-1"), set())
-        assert ptc_origin_key("ptc-dash") in cache.kv
+        assert origin_key("ptc-dash") in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Round 5 #4b — another worker stamps
     # awaiting_resume after Python pre-read and right before Lua eval -> script refuses
@@ -2476,8 +2526,8 @@ class TestHandoffKeepOnResumable:
 
         from src.server.database.runs import lifecycle as tl_db
         from src.server.services.report_back.handoff import pointer, reserve
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -2489,7 +2539,7 @@ class TestHandoffKeepOnResumable:
         # another worker stamps awaiting_resume right before GATED_TEARDOWN_LUA runs.
         async def _get_strict_then_rival_marks(key: str):
             val = await real_get_strict(key)
-            if key == ptc_origin_key("ptc-dash"):
+            if key == origin_key("ptc-dash"):
                 assert "awaiting_resume" not in val
                 await pointer.mark_awaiting_resume(
                     cache,
@@ -2565,7 +2615,7 @@ class TestHandoffKeepOnResumable:
                 expected_gen="gen-1",
             )
         assert outcome_after_cancel.cleared is True
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
         assert "ptc-dash" not in cache.client.sets.get(
             watch_key("cos-home"), set()
         )
@@ -2578,7 +2628,6 @@ class TestHandoffKeepOnResumable:
 
         from src.dalton.database import runs as dalton_runs_db
         from src.server.database.runs import lifecycle as tl_db
-        from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import executor
 
         runs_by_id = {
@@ -2641,7 +2690,7 @@ class TestHandoffKeepOnResumable:
             dalton_runs_db.get_previous_run_on_thread, side_effect=_fake_prev
         )
         taken_mock = create_autospec(
-            outbox_db.list_taken_hand_offs, return_value=[]
+            steers_db.list_taken_hand_offs, return_value=[]
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -2651,7 +2700,7 @@ class TestHandoffKeepOnResumable:
             return executor.OwedAnalystReport(
                 origin={"ptc_workspace_id": "ws-dash"},
                 dispatcher_thread_id="cos-home",
-                ptc_thread_id="ptc-dash",
+                analyst_thread_id="ptc-dash",
                 final_status=final_status,
                 run_id=run_id,
             )
@@ -2662,7 +2711,7 @@ class TestHandoffKeepOnResumable:
             patch.object(
                 dalton_runs_db, "get_previous_run_on_thread", prev_mock
             ),
-            patch.object(outbox_db, "list_taken_hand_offs", taken_mock),
+            patch.object(steers_db, "list_taken_hand_offs", taken_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             # 1) Interim resumable failure: resumable is True
@@ -2730,6 +2779,7 @@ class TestDrainerQuotas:
         import asyncio
 
         from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import outbox_alerts as outbox_alerts_db
 
         due = [_job(hook_type="market_target") for _ in range(12)]
         due += [_job(hook_type="steer") for _ in range(4)]
@@ -2755,9 +2805,9 @@ class TestDrainerQuotas:
         ), patch.object(
             outbox_db, "revive_dead_cleanup_jobs", AsyncMock(return_value=[])
         ), patch.object(
-            outbox_db, "revive_dead_alerts", AsyncMock(return_value=[])
+            outbox_alerts_db, "revive_dead_alerts", AsyncMock(return_value=[])
         ), patch.object(
-            outbox_db, "close_unowed_waiting_alerts", AsyncMock(return_value=[])
+            outbox_alerts_db, "close_unowed_waiting_alerts", AsyncMock(return_value=[])
         ), patch.object(
             outbox_db, "purge_terminal_jobs", AsyncMock(return_value=0)
         ), patch.object(
@@ -2781,8 +2831,18 @@ class TestAlertSweeps:
 
     @staticmethod
     def _sweeps(**overrides):
+        from src.server.database.runs import notification_parking as parking_db
         from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import outbox_alerts as outbox_alerts_db
 
+        homes = {
+            "revive_dead_alerts": outbox_alerts_db,
+            "close_unowed_waiting_alerts": outbox_alerts_db,
+            "release_for_reachable_computers": parking_db,
+            "close_for_lost_computers": parking_db,
+            "close_stale_parked_reports": parking_db,
+            "release_reports_behind_idle_cards": parking_db,
+        }
         mocks = {
             "park_exhausted_jobs": AsyncMock(return_value=[]),
             "revive_dead_cleanup_jobs": AsyncMock(return_value=[]),
@@ -2790,13 +2850,18 @@ class TestAlertSweeps:
             "close_unowed_waiting_alerts": AsyncMock(return_value=[]),
             "release_for_reachable_computers": AsyncMock(return_value=[]),
             "close_for_lost_computers": AsyncMock(return_value=[]),
+            "close_stale_parked_reports": AsyncMock(return_value=[]),
+            "release_reports_behind_idle_cards": AsyncMock(return_value=[]),
             "purge_terminal_jobs": AsyncMock(return_value=0),
             "claim_outbox_jobs": AsyncMock(return_value=[]),
             **overrides,
         }
         purge_sources = AsyncMock(return_value=0)
         return mocks, [
-            *(patch.object(outbox_db, name, m) for name, m in mocks.items()),
+            *(
+                patch.object(homes.get(name, outbox_db), name, m)
+                for name, m in mocks.items()
+            ),
             patch("src.server.database.relayed_sources.purge_expired", purge_sources),
         ]
 
@@ -2879,6 +2944,29 @@ class TestAlertSweeps:
         mocks["close_for_lost_computers"].assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_a_report_parked_for_a_turn_that_never_ends_is_closed(self):
+        """A report parked behind a credit pause nobody tops up would head its
+        thread's chain for good: the sweep closes it once a minute, and its
+        type's close followup runs as for a dead one."""
+        import contextlib
+
+        drainer = HookOutboxDrainer()
+        closed = {"hook_outbox_id": "t-1", "hook_type": "task_report_back"}
+        followup = AsyncMock()
+        mocks, patches = self._sweeps(
+            close_stale_parked_reports=AsyncMock(return_value=[closed]),
+        )
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(
+                patch.dict(hook_outbox._CLOSE_FOLLOWUPS, {"task_report_back": followup})
+            )
+            await self._passes(drainer, 3)
+        mocks["close_stale_parked_reports"].assert_awaited_once()
+        followup.assert_awaited_once_with(closed)
+
+    @pytest.mark.asyncio
     async def test_the_close_runs_on_a_shorter_clock_than_the_revive(self):
         """A dead alert must stay dead ten minutes before it qualifies, so
         the revive runs every ten minutes; the close keeps its minute."""
@@ -2934,7 +3022,7 @@ class TestAlertSweeps:
             "hook_outbox_id": "a-1",
             "hook_type": "market_target",
             "status": "pending",
-            "attempts": hook_outbox.MAX_ATTEMPTS,
+            "attempts": outbox_port.MAX_ATTEMPTS,
             "payload": {"exhausted": True},
         }
         _, patches = self._sweeps(park_exhausted_jobs=AsyncMock(return_value=[held]))

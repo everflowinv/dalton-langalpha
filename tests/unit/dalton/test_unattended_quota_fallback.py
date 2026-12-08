@@ -55,7 +55,7 @@ from src.dalton.services.team_model_catalog.snapshot import (
 )
 from src.dalton.settings import is_unattended_quota_fallback_enabled
 from src.llms.provider_errors import ProviderRefusal
-from src.ptc_agent.agent.middleware.model_resilience import (
+from harness.agent.middleware.model_resilience import (
     _RemoteQuotaExhaustedError,
     quota_redis_key,
 )
@@ -2951,7 +2951,7 @@ async def test_internal_llm_complete_cancel_before_and_after_upstream_send(
     fake_llm_service = create_autospec(LLMService, instance=True)
     fake_llm_service.complete.return_value = ("recovered-after-cancel", {"input_tokens": 10, "output_tokens": 5})
 
-    from ptc_agent import config as ptc_cfg_mod
+    from harness import config as ptc_cfg_mod
     from src.server.services.llm import service as llm_svc_mod
 
     monkeypatch.setattr(
@@ -3046,7 +3046,7 @@ async def test_internal_llm_complete_enforces_cash_budget_and_records_per_call_d
     from src.dalton.llm import complete as complete_mod
     from src.llms.llm import LLM as LLMFactory
     from src.server.services.llm.service import LLMService
-    from ptc_agent import config as ptc_cfg_mod
+    from harness import config as ptc_cfg_mod
     from src.server.services.llm import service as llm_svc_mod
 
     monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
@@ -3265,7 +3265,7 @@ async def test_internal_llm_complete_cancel_after_provider_success_before_done_w
     `failed`). Covers primary success, fallback success, pending cancel right before
     writeback, timeout during shielded writeback, and DB error during shielded writeback."""
     import asyncio
-    from ptc_agent import config as ptc_cfg_mod
+    from harness import config as ptc_cfg_mod
     from src.dalton import access_tiers
     from src.dalton.app import internal_llm_router
     from src.dalton.llm import complete as complete_mod
@@ -4122,7 +4122,7 @@ async def test_primary_needs_reauth_with_only_capacity_cooled_backup_uses_backup
     instead of falling through to pay-as-you-go cash fallback."""
     import json
 
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
     from src.dalton.llm import credential_health as ch
@@ -4604,7 +4604,7 @@ async def test_subagent_pool_primary_capacity_cooled_still_uses_sole_capacity_co
 ) -> None:
     """When primary probe returns capacity_unavailable and only capacity-cooled backups remain,
     unattended subagent subscription pool still picks that backup (no error, no cash fallback)."""
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
     from src.dalton.llm import subagent_quota_fallback as sqf

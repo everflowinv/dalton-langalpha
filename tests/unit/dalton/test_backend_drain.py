@@ -20,7 +20,7 @@ from src.dalton.migrations.versions import d066_backend_drain as d066_mod
 from src.dalton.services import automation_recycle
 from src.server.database import automation as auto_db
 from src.server.database import backend_drain as drain_db
-from src.server.database import market_targets as mt_db
+from src.packs.finance.database import market_targets as mt_db
 from src.server.database.runs import outbox as outbox_db
 from src.server.database.wakeups import fire as wakeup_fire_db
 from src.server.models.automation import (
@@ -471,17 +471,19 @@ async def test_wakeup_sweeper_captures_order_wakeups_while_pausing_slots_lapses_
     ) -> bool:
         return drain_flag["active"]
 
+    from src.packs.finance.wakeups import fire as finance_wakeup_fire_db
+
     fire_due_mock = create_autospec(wakeup_fire_db.fire_due_slots, return_value=[])
-    lapses_mock = create_autospec(wakeup_fire_db.claim_due_lapses, return_value=[])
+    lapses_mock = create_autospec(finance_wakeup_fire_db.claim_due_lapses, return_value=[])
     expire_mock = create_autospec(wakeup_fire_db.expire_due_wakeups, return_value=0)
-    orders_mock = create_autospec(wakeup_fire_db.fire_order_wakeups, return_value=[{"wakeup_id": "w1"}])
+    orders_mock = create_autospec(finance_wakeup_fire_db.fire_order_wakeups, return_value=[{"wakeup_id": "w1"}])
 
     with (
         patch.object(drain_db, "is_backend_draining", create_autospec(drain_db.is_backend_draining, side_effect=_fake_draining)),
         patch.object(wakeup_fire_db, "fire_due_slots", fire_due_mock),
-        patch.object(wakeup_fire_db, "claim_due_lapses", lapses_mock),
+        patch.object(finance_wakeup_fire_db, "claim_due_lapses", lapses_mock),
         patch.object(wakeup_fire_db, "expire_due_wakeups", expire_mock),
-        patch.object(wakeup_fire_db, "fire_order_wakeups", orders_mock),
+        patch.object(finance_wakeup_fire_db, "fire_order_wakeups", orders_mock),
     ):
         counts_drain = await sweeper.sweep_once()
         # Timer slots, lapses, and expiry stay paused during drain; order fills are still captured into outbox
@@ -659,7 +661,7 @@ async def test_clear_expired_drain_scopes_lock_and_update_to_own_slot_and_preser
 
 
 def test_setup_lifespan_clears_expired_drain_before_starting_scheduler() -> None:
-    setup_src = (REPO_ROOT / "src" / "server" / "app" / "setup.py").read_text(encoding="utf-8")
+    setup_src = (REPO_ROOT / "src" / "server" / "app" / "lifespan.py").read_text(encoding="utf-8")
     idx_clear = setup_src.index("await clear_expired_drain(clear_restarting=False)")
     idx_sched = setup_src.index("await automation_scheduler.start()")
     assert idx_clear < idx_sched

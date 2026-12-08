@@ -1173,8 +1173,20 @@ def test_check_clean_migration_dirs_catches_gitignored_files_and_excludes_only_p
     assert not launchctl_trace.exists()
     assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v1
 
-    # 2. Removing the ignored .py file and leaving __pycache__/ + *.pyc must be allowed
     ignored_py.unlink()
+
+    # 1b. An untracked finance pack migration is caught the same way
+    finance_dir = repo / "src/packs/finance/migrations/versions"
+    finance_dir.mkdir(parents=True, exist_ok=True)
+    finance_py = finance_dir / "0002_extra.py"
+    finance_py.write_text("revision = '0002'\ndown_revision = '0001'\n")
+    res_finance = _run_deploy(ctx, tmp_path, args="--reuse-backup-minutes 60")
+    assert res_finance.returncode != 0
+    assert "0002_extra.py" in res_finance.stderr
+    assert not launchctl_trace.exists()
+    finance_py.unlink()
+
+    # 2. Removing the ignored .py file and leaving __pycache__/ + *.pyc must be allowed
     pycache = repo / "src/dalton/migrations/versions/__pycache__"
     pycache.mkdir()
     (pycache / "d040_base.cpython-312.pyc").write_bytes(b"bytecode")
@@ -2161,3 +2173,104 @@ exit 0
     ev_text_fail = events_fail.read_text(encoding="utf-8") if events_fail.exists() else ""
     assert "restart dalton-langalpha-backend-1" not in ev_text_fail
     assert "compose up" not in ev_text_fail
+
+
+def test_finance_chain_pending_migrations_and_reexec_state_handoff(tmp_path: Path) -> None:
+    """Finance chain is checked by no_pending_migrations/compute_migrating_deploy and handed off across re-exec."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "config", "user.email", "t@example.com"], check=True)
+    subprocess.run([*git, "config", "user.name", "Test"], check=True)
+    (repo / "src/dalton/migrations/versions").mkdir(parents=True)
+    (repo / "migrations/versions").mkdir(parents=True)
+    (repo / "src/dalton/migrations/versions/d040_base.py").write_text(
+        "revision = 'd040'\ndown_revision = None\n"
+    )
+    (repo / "migrations/versions/146_base.py").write_text(
+        "revision = '146'\ndown_revision = None\n"
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "v1 no finance"], check=True)
+    v1_no_fin = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    (repo / "src/packs/finance/migrations/versions").mkdir(parents=True)
+    (repo / "src/packs/finance/migrations/versions/0001_adopt.py").write_text(
+        "revision = '0001'\ndown_revision = None\n"
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "v2 finance 0001"], check=True)
+    v2_fin1 = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    (repo / "src/packs/finance/migrations/versions/0002_next.py").write_text(
+        "revision = '0002'\ndown_revision = '0001'\n"
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "v3 finance 0002"], check=True)
+    v3_fin2 = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    # target_finance_migration_head returns 未建 when absent, revision when present, and validates repo HEAD
+    assert _run(f'target_finance_migration_head "{v1_no_fin}"', cwd=repo).stdout.strip() == "未建"
+    assert _run(f'target_finance_migration_head "{v2_fin1}"', cwd=repo).stdout.strip() == "0001"
+    assert _run(f'target_finance_migration_head "{v3_fin2}"', cwd=repo).stdout.strip() == "0002"
+    real_fin = _run("target_finance_migration_head HEAD", cwd=_REPO_ROOT)
+    assert real_fin.returncode == 0, real_fin.stderr
+    assert real_fin.stdout.strip().isdigit()
+
+    # no_pending_migrations includes finance chain
+    assert (
+        _run(
+            f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV=未建 no_pending_migrations "{v2_fin1}"',
+            cwd=repo,
+        ).returncode
+        == 1
+    )
+    assert (
+        _run(
+            f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV=0001 no_pending_migrations "{v2_fin1}"',
+            cwd=repo,
+        ).returncode
+        == 0
+    )
+    assert (
+        _run(
+            f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV=0001 no_pending_migrations "{v3_fin2}"',
+            cwd=repo,
+        ).returncode
+        == 1
+    )
+    unreadable_fin = _run(
+        f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV="" no_pending_migrations "{v2_fin1}"',
+        cwd=repo,
+    )
+    assert unreadable_fin.returncode == 1
+    assert "unreadable" in unreadable_fin.stderr
+
+    # compute_migrating_deploy reflects finance chain differences
+    res_mig = _run(
+        f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV=0001 compute_migrating_deploy "{v3_fin2}" && printf "%s" "$MIGRATING_DEPLOY"',
+        cwd=repo,
+    )
+    assert res_mig.returncode == 0 and res_mig.stdout == "1"
+    res_same = _run(
+        f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV=0002 compute_migrating_deploy "{v3_fin2}" && printf "%s" "$MIGRATING_DEPLOY"',
+        cwd=repo,
+    )
+    assert res_same.returncode == 0 and res_same.stdout == "0"
+
+    # Re-exec state write/load preserves PRE_FF_FINANCE_REV (both 0001 and 未建)
+    for fin_val in ("0001", "未建"):
+        state_path = tmp_path / f"reexec_{fin_val}.state"
+        rw = _run(
+            f'DEPLOY_FF_DONE=1 PRE_FF="{v1_no_fin}" TARGET="{v2_fin1}" '
+            f'PRE_FF_DALTON_REV=d040 PRE_FF_UPSTREAM_REV=146 PRE_FF_FINANCE_REV="{fin_val}" '
+            f'DEPLOY_TARGET_HEADS="d040 146" _write_deploy_reexec_state "{state_path}" && '
+            f'PRE_FF_FINANCE_REV="" && _load_deploy_reexec_state "{state_path}" && '
+            f'printf "%s" "$PRE_FF_FINANCE_REV"',
+            cwd=repo,
+        )
+        assert rw.returncode == 0, rw.stderr
+        assert rw.stdout == fin_val
+        assert f"PRE_FF_FINANCE_REV={fin_val}" in state_path.read_text(encoding="utf-8")
+

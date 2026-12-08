@@ -1289,7 +1289,7 @@ def workflow_run_script_snapshot(thread_id: str, task_id: str) -> str:
     Every launch snapshots the exact script it runs into the run directory,
     so this file is the byte-exact source an inline run's resume must re-pass.
     """
-    from ptc_agent.core.paths import WorkspaceLayout
+    from harness.core.paths import WorkspaceLayout
 
     return "/".join(
         (

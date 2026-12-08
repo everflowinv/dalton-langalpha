@@ -38,7 +38,7 @@ from src.dalton.profile import DeploymentProfile
 from src.observability.private_query import AccessLogQueryFilter, drop_span_query
 from src.server.auth import oauth_resource
 from src.server.dependencies.principal import Principal, require_scopes
-from src.server.utils import egress_guard
+from src.utils import egress_guard
 from src.server.utils.api import get_current_user_id
 from src.utils.cache.redis_cache import RedisCacheClient
 

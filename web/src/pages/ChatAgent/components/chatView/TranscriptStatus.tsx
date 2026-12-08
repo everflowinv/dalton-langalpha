@@ -1,13 +1,9 @@
 import type React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Clock, Info } from 'lucide-react';
-import { HoverCard, HoverCardTrigger, HoverCardContent } from '@/components/ui/hover-card';
-// DALTON-HOOK(mobile-web): use tap-friendly Popover instead of HoverCard for sandbox info on mobile
-import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
+import { Clock } from 'lucide-react';
 import { Loader } from '@/components/ui/loader';
 import { AnimatePresence, motion, useReducedMotion } from '@/lib/framer';
 import { DURATION, EASE_COLLAPSE, TWEEN } from '@/lib/motion';
-import { useIsMobile } from '@/hooks/useIsMobile'; // DALTON-HOOK(mobile-web)
 import { useModelName } from '@/hooks/useModelName';
 import type { ModelStatus, TurnStatus } from '../../session/types';
 import type { RetiredModel } from '../../hooks/useThreadModel';
@@ -34,8 +30,8 @@ interface TranscriptStatusProps {
   modelStatus: ModelStatus | null;
   isLoading: boolean;
   retired: RetiredModel | null;
-  /** What the turn waits on, its workspace's start merged with the warm
-   *  the page itself watches. */
+  /** What the turn waits on. Its computer's start is not said here: the
+   *  computer's button under the composer says it. */
   turnStatus: TurnStatus;
   /** The model the thread runs, which a hand-off's wait names. */
   model: string | null;
@@ -76,7 +72,7 @@ export function TranscriptStatus({
   modelStatus,
   isLoading,
   retired,
-  turnStatus: { workspaceStarting, turnHeld, cliQueue },
+  turnStatus: { turnHeld, cliQueue },
   model,
   compaction,
   queuedSend,
@@ -92,9 +88,6 @@ export function TranscriptStatus({
     lines.push({ key: 'model', node: <ModelStatusPill modelStatus={modelStatus} isLoading={isLoading} /> });
   }
   if (retired) lines.push({ key: 'retired', node: <RetiredModelNotice {...retired} /> });
-  if (workspaceStarting) {
-    lines.push({ key: 'workspace', node: <WorkspaceStartingLine archived={workspaceStarting === 'archived'} /> });
-  }
   if (turnHeld !== null && turnHeld !== 'compact') {
     lines.push({ key: 'turnHeld', node: <TurnHeldLine reason={turnHeld} model={model} /> });
   }
@@ -175,58 +168,6 @@ function TurnHeldLine({ reason, model }: { reason: string; model: string | null 
   return (
     <StatusLine glyph={<Loader size={12} className="text-(--color-accent-primary)" />}>
       {text}
-    </StatusLine>
-  );
-}
-
-function WorkspaceStartingLine({ archived }: { archived: boolean }): React.ReactElement {
-  const { t } = useTranslation();
-  const isMobile = useIsMobile(); // DALTON-HOOK(mobile-web)
-  const trigger = (
-    <button
-      type="button"
-      aria-label={t('chat.workspaceStateHelp')}
-      // DALTON-HOOK(mobile-web): expand coarse-pointer touch target on sandbox info icon
-      className="tap-target inline-flex items-center justify-center rounded-full p-0.5 hover:opacity-80 focus:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
-      style={{ color: 'var(--color-text-quaternary)' }}
-    >
-      <Info className="h-3 w-3" />
-    </button>
-  );
-  const body = (
-    <>
-      <div className="font-medium mb-1" style={{ color: 'var(--color-text-primary)' }}>
-        {t(archived ? 'chat.workspaceStateArchivedTitle' : 'chat.workspaceStateStartingTitle')}
-      </div>
-      <p style={{ color: 'var(--color-text-secondary)' }}>
-        {t(archived ? 'chat.workspaceStateArchivedBody' : 'chat.workspaceStateStartingBody')}
-      </p>
-      {archived && (
-        <p className="mt-2" style={{ color: 'var(--color-text-tertiary)' }}>
-          {t('chat.workspaceStateArchivedFootnote')}
-        </p>
-      )}
-    </>
-  );
-  return (
-    <StatusLine live={false} glyph={<Loader size={12} className="text-(--color-accent-primary)" />}>
-      <span>{t(archived ? 'chat.workspaceRestoring' : 'chat.workspaceStarting')}</span>
-      {/* DALTON-HOOK(mobile-web): use click/tap Popover on mobile; keep HoverCard on desktop */}
-      {isMobile ? (
-        <Popover>
-          <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-          <PopoverContent side="top" align="start" className="w-80 max-w-[calc(100vw-2rem)] text-xs leading-relaxed">
-            {body}
-          </PopoverContent>
-        </Popover>
-      ) : (
-        <HoverCard openDelay={150} closeDelay={100}>
-          <HoverCardTrigger asChild>{trigger}</HoverCardTrigger>
-          <HoverCardContent side="top" align="start" className="w-80 text-xs leading-relaxed">
-            {body}
-          </HoverCardContent>
-        </HoverCard>
-      )}
     </StatusLine>
   );
 }

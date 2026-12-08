@@ -51,7 +51,7 @@ from src.dalton.services import automation_thread_model as auto_tm_mod
 from src.dalton.services.team_model_catalog.snapshot import RouteFingerprint
 from src.dalton.settings import is_channel_quota_fallback_enabled
 from src.llms.provider_errors import ProviderRefusal
-from src.ptc_agent.agent.middleware.model_resilience import (
+from harness.agent.middleware.model_resilience import (
     ModelResilienceMiddleware,
     _RemoteQuotaExhaustedError,
 )
@@ -2606,7 +2606,7 @@ async def test_quota_429_without_reset_time_redis_roundtrip_pre_dispatch_omits_e
     omits recovery time from the notice (while explicit provider reset time IS shown).
     """
     from src.dalton.llm import oauth_refresh as oauth_refresh_mod
-    from src.ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
         quota_redis_key,
     )
@@ -2876,7 +2876,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
 
     # 1. Default 10s budget: verify `_call` receives <=10s read timeout (never 240s `_SEND_TIMEOUT`)
     seen_timeouts: list[tuple[str | None, httpx.Timeout]] = []
-    orig_call = messaging_tools_mod._call
+    orig_call = messaging_tools_mod.gateway_call
     orig_lookup = messaging_tools_mod._lookup_notice_delivery_status
 
     async def _recording_call(
@@ -2898,7 +2898,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
 
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_recording_call),
     )
     res_default = await send_tool.ainvoke(
@@ -2946,7 +2946,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
     monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_spy)
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_hanging_notice_call),
     )
 
@@ -3007,7 +3007,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
     )
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_unknown_then_body_call),
     )
 
@@ -3033,7 +3033,7 @@ async def test_quota_429_empty_or_unparseable_retry_after_persists_null_provider
     while retaining the internal 10-minute default cooldown (`expires_at` / `ttl_s`).
     """
     from src.dalton.llm import oauth_refresh as oauth_refresh_mod
-    from src.ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
         quota_redis_key,
     )
@@ -3230,7 +3230,7 @@ def test_out_of_range_reset_value_is_unparseable_not_fatal() -> None:
     OverflowError and break the 429 cooldown path; it is treated as unparseable."""
     import time
 
-    from src.ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
     now = time.time()
     assert ModelResilienceMiddleware._parse_provider_reset_value(1e30, now) is None
@@ -3248,7 +3248,7 @@ async def test_legacy_expires_at_only_record_omits_eta_in_mid_turn_channel_fallb
     fallback notices omit recovery time instead of surfacing `expires_at` as an ETA."""
     from src.dalton.llm import oauth_refresh as oauth_refresh_mod
     from src.llms import provider_errors as pe_mod
-    from src.ptc_agent.agent.middleware.model_resilience import quota_redis_key
+    from harness.agent.middleware.model_resilience import quota_redis_key
     from src.utils.cache import redis_cache as redis_cache_mod
 
     monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
@@ -3408,7 +3408,7 @@ async def test_plan_limit_with_null_provider_reset_extended_by_longer_rate_limit
 
     from src.dalton.llm import oauth_refresh as oauth_refresh_mod
     from src.llms import provider_errors as pe_mod
-    from src.ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
         _UPSERT_QUOTA_COOLDOWN_LUA,
         quota_redis_key,

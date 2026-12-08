@@ -1591,7 +1591,7 @@ async def test_reference_source_plugin_subagents_bundled_and_installed(monkeypat
     import pathlib
     from types import SimpleNamespace
 
-    import ptc_agent.config.plugins as plugins_mod
+    import harness.config.plugins as plugins_mod
     import src.dalton.services.model_references as mr
 
     agents_dir = tmp_path / "dalton" / "agents"
@@ -1628,7 +1628,7 @@ async def test_reference_source_plugin_subagents_read_failure_raises(monkeypatch
     import pathlib
     from types import SimpleNamespace
 
-    import ptc_agent.config.plugins as plugins_mod
+    import harness.config.plugins as plugins_mod
     import src.dalton.services.model_references as mr
 
     agents_dir = tmp_path / "dalton" / "agents"

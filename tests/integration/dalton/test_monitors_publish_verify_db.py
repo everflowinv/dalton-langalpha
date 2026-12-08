@@ -152,7 +152,7 @@ def bind_db_pool(migrated_monitor_dsn: str, monkeypatch: pytest.MonkeyPatch) -> 
 
     orig_gdc = db_pool_mod.get_db_connection
     for name, module in list(sys.modules.items()):
-        if name.startswith(("src.", "ptc_agent.")) and (
+        if name.startswith(("src.", "harness.")) and (
             getattr(module, "get_db_connection", None) is orig_gdc
         ):
             monkeypatch.setattr(module, "get_db_connection", _real_get_db_connection)
@@ -1302,7 +1302,7 @@ async def _conn_ctx(conn=None):
 
 orig_gdc = db_pool_mod.get_db_connection
 for n, m in list(sys.modules.items()):
-    if n.startswith(("src.", "ptc_agent.")) and getattr(m, "get_db_connection", None) is orig_gdc:
+    if n.startswith(("src.", "harness.")) and getattr(m, "get_db_connection", None) is orig_gdc:
         setattr(m, "get_db_connection", _conn_ctx)
 db_pool_mod.get_db_connection = _conn_ctx
 

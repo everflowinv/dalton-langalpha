@@ -19,9 +19,20 @@ from src.server.services.drive.errors import http_status
 from src.server.dependencies.principal import Principal
 from src.server.database.drive.keys import normalize
 from src.server.models.drive import UploadIn
-from src.server.services import drive
-from src.server.services.drive import DriveError, uploads
+from src.server.services.drive import service as drive
+from src.server.services.drive import uploads
+from src.server.services.drive.service import DriveError
 from src.server.services.livefs.tokens import LivefsIdentity
+
+
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
 
 
 def test_a_path_with_a_lone_surrogate_is_refused_as_a_path():

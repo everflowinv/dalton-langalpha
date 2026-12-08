@@ -350,7 +350,7 @@ vi.mock('@/hooks/useSetupGate', () => ({
   skipSetup: vi.fn(),
 }));
 
-vi.mock('@/pages/Onboarding/welcome/Welcome', () => ({
+vi.mock('@/packs/finance/welcome/Welcome', () => ({
   default: () => null,
 }));
 

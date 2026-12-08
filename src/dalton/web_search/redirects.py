@@ -23,7 +23,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from src.tools.web.inhouse.guard import BlockedAddressError, GuardedAsyncTransport
+from src.utils.guarded_fetch import BlockedAddressError, GuardedAsyncTransport
 
 logger = logging.getLogger(__name__)
 

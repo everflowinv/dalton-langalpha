@@ -40,7 +40,7 @@ from src.dalton.watchlist.task_owner import (
 from src.server.database.home_workspace import get_home_workspace_id, is_reserved_row
 from src.server.services.automation_scheduler import AutomationScheduler
 from src.server.services.automations import lifecycle
-from src.server.services.computer_errors import NeedsComputer
+from src.server.contracts.computer_errors import NeedsComputer
 
 logger = logging.getLogger(__name__)
 

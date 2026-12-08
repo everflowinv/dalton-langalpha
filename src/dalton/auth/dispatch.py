@@ -937,7 +937,7 @@ def verify_oss_local_owner(scope: Mapping[str, Any] | None) -> None:
 
     reject_mcp_pat_bearer(scope)
     if not is_trusted_oss_local_owner(scope):
-        raise HTTPException(status_code=401, detail=owner_requests.REFUSAL)
+        raise HTTPException(status_code=401, detail=owner_requests.refusal())
 
 
 async def verify_oss_websocket_owner(websocket: WebSocket) -> None:
@@ -947,7 +947,7 @@ async def verify_oss_websocket_owner(websocket: WebSocket) -> None:
 
     if is_trusted_oss_local_owner(websocket.scope):
         return
-    reason = owner_requests.REFUSAL
+    reason = owner_requests.refusal()
     extensions = websocket.scope.get("extensions") if isinstance(websocket.scope, Mapping) else None
     if (
         isinstance(extensions, Mapping)

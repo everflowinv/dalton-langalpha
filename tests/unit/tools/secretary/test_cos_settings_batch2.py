@@ -20,7 +20,7 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from ptc_agent.config.core import SandboxConfig
+from harness.config.core import SandboxConfig
 from src.dalton.coverage.dedup import (
     find_existing_company_workspace as _REAL_FIND_EXISTING_COMPANY_WORKSPACE,
     recheck_company_workspace_before_create as _REAL_RECHECK_COMPANY_WORKSPACE,
@@ -39,7 +39,7 @@ from src.server.database.workspace import (
     get_workspaces_for_user,
     lock_user_writes as _REAL_LOCK_USER_WRITES,
 )
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ApprovalScopeChangedError,
     ComputerArchivingError,
     ComputerNotFoundError,
@@ -869,7 +869,7 @@ def test_cos_prompt_and_docstring_cover_computer_and_confirmation_flow() -> None
 
     prompt_path = (
         Path(__file__).resolve().parents[4]
-        / "src/ptc_agent/agent/prompts/templates/components/chief_of_staff.md.j2"
+        / "src/harness/agent/prompts/templates/components/chief_of_staff.md.j2"
     )
     text = prompt_path.read_text(encoding="utf-8")
     section = text.split("## Choosing the workspace", 1)[1].split("## After a hand-off", 1)[0]
@@ -3500,24 +3500,26 @@ async def test_claude_code_create_workspace_persists_snapshot_pauses_and_resumes
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.types import Command
 
-    from ptc_agent.agent.claude_code.agent import claude_code_graph, waits_for_user
-    from ptc_agent.agent.claude_code.compaction import NO_RULES
-    from ptc_agent.agent.claude_code.launcher import LocalLauncher
-    from ptc_agent.agent.claude_code.mid_turn import BeforeTool
-    from ptc_agent.agent.claude_code.runtime import TURN_KEY
-    from ptc_agent.agent.claude_code.tools_bridge import Deferred, ToolResults
+    from harness.agent.claude_code.agent import claude_code_graph, waits_for_user
+    from harness.agent.claude_code.compaction import NO_RULES
+    from harness.agent.claude_code.launcher import LocalLauncher
+    from harness.agent.claude_code.mid_turn import BeforeTool
+    from harness.agent.claude_code.runtime import TURN_KEY
+    from harness.agent.claude_code.tools_bridge import Deferred, ToolResults
     from src.dalton.coverage.dedup import CompanyDedupRecheckSnapshot
     from src.llms.claude_code import ClaudeTurnFailed
     from src.llms.llm import create_llm
     from src.tools.secretary.approvals import approval_snapshot, preapproved
 
     # 1. waits_for_user + BeforeTool defer manage_workspaces(action="create"),
-    # while leaving non-card actions (list) un-deferred.
-    waits = waits_for_user(frozenset())
+    # while leaving non-card actions (list) un-deferred; delegate_to_analyst is
+    # held only when StandingApprovalMiddleware.held_tools is passed (Chief of Staff).
+    waits = waits_for_user(StandingApprovalMiddleware.held_tools)
     assert waits("manage_workspaces", {"action": "create", "name": "NVDA"}) is True
     assert waits("manage_workspaces", {"action": "delete", "workspace_id": "ws-1"}) is True
     assert waits("manage_workspaces", {"action": "list"}) is False
     assert waits("delegate_to_analyst", {"question": "q"}) is True
+    assert waits_for_user(frozenset())("delegate_to_analyst", {"question": "q"}) is False
 
     results = ToolResults(lambda _msg: False)
     before = BeforeTool(results, waits)

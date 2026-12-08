@@ -29,17 +29,17 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent import (
+from harness.agent.middleware.background_subagent import (
     run_executor,
     subagent as subagent_mod,
     tail_drain,
 )
 from src.config.models import WorkflowOrchestrationConfig
 from src.dalton.subagent_slots import SubagentSlotLease
-from src.ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
 )
-from src.ptc_agent.agent.middleware.background_subagent.task import BackgroundTask
+from harness.agent.middleware.background_subagent.task import BackgroundTask
 from src.server.services import background_registry_store
 from src.server.services.runs import coordinator, executor, subagent_collection
 from src.server.services.writer_guard import GuardSessionLost, WriterGuard

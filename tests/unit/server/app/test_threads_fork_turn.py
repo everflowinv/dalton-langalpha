@@ -35,7 +35,7 @@ async def _post(body):
     workflow = MagicMock(return_value=_empty_async_gen())
     with (
         _stub_downstream(owner_id=CALLER),
-        patch("src.server.handlers.chat.astream_ptc_workflow", workflow),
+        patch("src.server.handlers.chat.astream_agent_workflow", workflow),
     ):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -282,6 +282,7 @@ async def test_an_unstarted_regenerate_runs_as_the_turn_its_row_stored(
 
 
 _TURN_BASE = "src.server.handlers.checkpoint_handler.turn_base_checkpoint_id"
+_WAITING = "src.server.handlers.checkpoint_handler.waiting_interrupt_ids"
 # DALTON-HOOK(team-model-catalog): real signature for the resume owner lookup double.
 from unittest.mock import create_autospec  # noqa: E402
 from src.server.handlers.checkpoint_handler import (  # noqa: E402
@@ -323,6 +324,7 @@ async def test_an_answer_on_the_threads_branch_resumes():
     with (
         patch(_BRANCH_READ, AsyncMock(return_value=_branch_read(7))),
         patch(_TURN_BASE, AsyncMock(return_value=None)),
+        patch(_WAITING, AsyncMock(return_value={"pause"})),
         patch("src.server.handlers.checkpoint_handler.get_checkpointer"),
         # DALTON-HOOK(team-model-catalog): the resume route check reads the checkpoint's owning run.
         patch(
@@ -342,6 +344,24 @@ async def test_an_answer_on_the_threads_branch_resumes():
     assert request.resume_run_horizon == 7
 
 
+
+@pytest.mark.asyncio
+async def test_an_answer_to_a_card_no_longer_waiting_starts_nothing():
+    """A report's turn set the card aside, or a message went past it: the
+    answer would resume a pause no longer there, so it is refused like a
+    fork's."""
+    with (
+        patch(_BRANCH_READ, AsyncMock(return_value=_branch_read(7))),
+        patch(_TURN_BASE, AsyncMock(return_value=None)),
+        patch(_WAITING, AsyncMock(return_value={"another-card"})),
+        patch("src.server.handlers.checkpoint_handler.get_checkpointer"),
+    ):
+        resp, workflow = await _post(_ANSWER)
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "stale_fork"
+    workflow.assert_not_called()
+
 _FIND_KEY = "src.server.database.runs.lifecycle.find_run_by_request_key"
 _KEY = "8c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5"
 _FIRST_COPY = "2e4f6a8b-0c1d-4e2f-8a3b-5c6d7e8f9a0b"
@@ -354,7 +374,7 @@ def _refused(body):
     # No copy of the send went in as a steer.
     stack.enter_context(
         patch(
-            "src.server.database.runs.outbox.get_steer_job",
+            "src.server.database.runs.steers.get_steer_job",
             AsyncMock(return_value=None),
         )
     )

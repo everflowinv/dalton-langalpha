@@ -151,7 +151,7 @@ async def _expire_stored_token(spec: OAuthRebuildSpec) -> None:
     (revoked early, or a lifetime shorter than the one recorded).
     """
     from src.dalton.credentials import credential_user_id
-    from src.server.database.encryption import get_encryption_key
+    from src.config.encryption import get_encryption_key
     from src.server.database.pool import get_db_connection
 
     # Conditional on the stored token still being the refused one: if another worker

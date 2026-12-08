@@ -51,7 +51,7 @@ from src.dalton.coverage.dedup import (
 )
 from src.dalton.coverage.identity import SOURCE_HISTORICAL_DUPLICATE
 from src.dalton.llm.complete import DaltonCompleteResult, dalton_complete
-from src.ptc_agent.agent.prompts import get_loader
+from harness.agent.prompts import get_loader
 from src.server.database.home_workspace import (
     HOME_STAND_IN_KEY,
     get_home_stand_in_id,
@@ -2437,8 +2437,8 @@ async def test_uuid_redaction_fixed_4_columns_cleanup_external_cred_error_and_pr
 async def test_internal_caller_ignores_byok_base_url_and_uses_server_credentials_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.credentials as cred_mod
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
@@ -2679,8 +2679,8 @@ async def test_internal_caller_ignores_byok_base_url_and_uses_server_credentials
 async def test_external_caller_uses_team_shared_credentials_and_own_candidates_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.credentials as cred_mod
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
@@ -3574,8 +3574,8 @@ async def test_personal_assist_model_preferences_do_not_affect_dedup_models(
 async def test_external_caller_follows_normal_chat_platform_fallback_when_sharing_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.settings as settings_mod
@@ -3729,8 +3729,8 @@ async def test_external_caller_follows_normal_chat_platform_fallback_when_sharin
 async def test_glm_coding_plan_works_with_deployment_key_when_sharing_off_and_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.settings as settings_mod
@@ -3936,8 +3936,8 @@ async def test_dedup_parse_retry_exhaustion_debug_log_omits_candidate_names(
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.runnables import Runnable
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.settings as settings_mod
@@ -4049,8 +4049,8 @@ async def test_deployment_key_journal_leaves_credential_holder_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import psycopg
-    import ptc_agent.config as ptc_cfg_mod
-    from ptc_agent.config.agent import LLMConfig
+    import harness.config as ptc_cfg_mod
+    from harness.config.agent import LLMConfig
     import src.dalton.database.llm_journal as journal_db
     import src.dalton.llm.complete as complete_mod
     import src.dalton.llm.model_prefs as model_prefs_mod
@@ -5312,7 +5312,7 @@ async def test_dedup_ignores_holder_and_external_custom_models_with_same_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R9 #3: Dedup passes ignore_custom_models=True and resolves built-in provider even if holder shadows model name."""
-    from ptc_agent.config.agent import CredentialSource, LLMConfig
+    from harness.config.agent import CredentialSource, LLMConfig
     from src.llms.llm import LLM as LLMFactory
     from src.server.services.llm import clients as llm_clients
     from src.server.services.llm import config as llm_config
@@ -5461,7 +5461,7 @@ async def test_dedup_ignores_holder_and_external_custom_models_with_same_name(
     assert create_llm_spy.call_count == 1
 
     # Through LLMService.complete(..., ignore_custom_models=True) -> also uses built-in catalog!
-    from ptc_agent.config import load_from_files
+    from harness.config import load_from_files
 
     agent_cfg = (await load_from_files()).model_copy(
         update={"llm": LLMConfig(name=builtin_model, background=builtin_model)}

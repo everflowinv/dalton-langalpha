@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from ptc_agent.core.paths import WorkspaceLayout
+from harness.core.paths import WorkspaceLayout
 from src.server.database.computer import DEFAULT_ROOT_DIR, get_computer_for_workspace
 # DALTON-HOOK(bringup-owner-check): the placement row the per-step owner
 # check reads, before any restore, prune or transcript sync.
@@ -28,7 +28,7 @@ from src.server.services.livefs import cache
 from src.server.services.persistence import restore
 from src.server.services.persistence.file import FilePersistenceService
 from src.server.services.persistence.transfer import DEFERRED_MARKER
-from src.server.services.workspace_layout import held_workspace_layout
+from src.server.services.computer_manager._folder_hold import held_workspace_layout
 
 if TYPE_CHECKING:
     from src.server.database.conversation import ThreadPrefixes

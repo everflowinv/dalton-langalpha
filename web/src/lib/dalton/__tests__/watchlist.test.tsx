@@ -1673,7 +1673,7 @@ describe('watchlist pending-only subset polling', () => {
         latestRunEpochRef: { current: 1 },
         currentMessageRef: { current: 'a1' },
         threadIdRef: { current: 'thread-wl-1' },
-        pendingPTCBackfillRef: { current: new Map() },
+        pendingAnalystBackfillRef: { current: new Map() },
         appliedWatchlistToolCallIdsRef,
       };
       const deps = {

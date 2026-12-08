@@ -26,7 +26,7 @@ from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 from psycopg.rows import dict_row
 
-from ptc_agent.core.sandbox.runtime import STREAM_CHUNK_BYTES
+from harness.core.sandbox.runtime import STREAM_CHUNK_BYTES
 from src.dalton.streaming_redactor import StreamingSecretRedactor
 from src.server.app.workspace_files._shared import (
     RANGE_MAX_BYTES,
@@ -83,7 +83,7 @@ def _live_file_digest_command(
     """Build a read-only shell probe that resolves containment, checks stat
     stability before/after hashing, and prints canonical path, stat line, and SHA-256.
     """
-    from ptc_agent.core.sandbox.file_version import version_line
+    from harness.core.sandbox.file_version import version_line
     from src.server.services.workspace_file_containment import (
         READ_CONTAINMENT,
         READ_MISSING,
@@ -164,7 +164,7 @@ async def read_live_file_version(
     hashing, missing runtime, or any exec/parse error so a stale mirror is never
     served when the live version cannot be verified.
     """
-    from ptc_agent.core.sandbox.file_version import line_size
+    from harness.core.sandbox.file_version import line_size
     from src.server.services.workspace_file_containment import (
         _addresses_project,
         is_within,
@@ -234,9 +234,9 @@ async def attach_online_sandbox_readonly(
     sandbox. Yields ``None`` when the sandbox cannot be reached or is not running,
     and always closes the temporary provider/sandbox handle on exit.
     """
-    from ptc_agent.core.sandbox.attach_only import attach_only
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.sandbox.runtime import RuntimeState
+    from harness.core.sandbox.attach_only import attach_only
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.sandbox.runtime import RuntimeState
     from src.server.services.computer_manager._types import ComputerBinding
     from src.server.services.workspace_manager import WorkspaceManager
 
@@ -304,7 +304,7 @@ async def attach_online_sandbox_readonly(
                 p_close, provider = provider, None
                 await _safe_close(p_close)
             else:
-                sandbox = PTCSandbox(
+                sandbox = Sandbox(
                     core_config,
                     None,
                     resource_tier=workspace.get("resource_tier"),

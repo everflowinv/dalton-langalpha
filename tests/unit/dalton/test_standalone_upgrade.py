@@ -5909,7 +5909,7 @@ def test_standalone_init_fresh_install_omits_web_settings_marks_defaults_and_com
     """
     import yaml
 
-    from ptc_agent.config.utils import resolve_sandbox_provider
+    from harness.config.utils import resolve_sandbox_provider
 
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()

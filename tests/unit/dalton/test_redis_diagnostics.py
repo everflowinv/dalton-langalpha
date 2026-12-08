@@ -17,8 +17,8 @@ import redis.asyncio as redis_async
 import redis.exceptions as redis_exceptions
 
 from src.dalton.observability import redis_diagnostics as rd
-from src.ptc_agent.agent.middleware.background_subagent.registry import BackgroundTask
-from src.ptc_agent.agent.middleware.background_subagent.redis_stream import (
+from harness.agent.middleware.background_subagent.registry import BackgroundTask
+from harness.agent.middleware.background_subagent.redis_stream import (
     _open_spill_circuit,
     _spill_one_locked,
 )

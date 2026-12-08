@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
-from ptc_agent.agent.transcript.classify import is_run_boundary_message
+from harness.agent.transcript.classify import is_run_boundary_message
 from src.server.database.conversation.replay_rows import ThreadRows
 from src.server.services.history import projector
 from src.server.services.history import task_status

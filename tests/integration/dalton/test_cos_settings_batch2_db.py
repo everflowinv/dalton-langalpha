@@ -22,7 +22,7 @@ import pytest
 import pytest_asyncio
 from psycopg_pool import AsyncConnectionPool
 
-from ptc_agent.config.core import SandboxConfig
+from harness.config.core import SandboxConfig
 import src.server.database as _database_pkg
 from src.server.database import computer as computer_db
 from src.server.database import computer_names as computer_names_db
@@ -40,7 +40,7 @@ from src.server.database.computer import (
 )
 from src.server.database.session_lock import close_shared_lock_session
 from src.server.database.user import create_user
-from src.server.services.computer_errors import ApprovalScopeChangedError
+from src.server.contracts.computer_errors import ApprovalScopeChangedError
 from src.server.services.computer_manager import ComputerManager
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -99,7 +99,7 @@ async def b2_live_pool(
         *(
             module
             for name, module in list(sys.modules.items())
-            if name.startswith(("src.", "ptc_agent."))
+            if name.startswith(("src.", "harness."))
             and getattr(module, "get_db_connection", None) is orig_gdc
         ),
     }

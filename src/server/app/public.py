@@ -67,7 +67,7 @@ from src.server.services.artifacts.snapshot import (
 from src.server.services.preview_base import artifact_base
 from src.server.services.preview_links import signed_url_expires_at
 from src.server.utils.api import PageViewer, Viewer, get_viewer  # DALTON-HOOK(external-share-guard)
-from src.server.utils.error_sanitization import single_line
+from src.utils.error_text import single_line
 from src.server.services.share_redaction import ShareRedaction
 
 logger = logging.getLogger(__name__)

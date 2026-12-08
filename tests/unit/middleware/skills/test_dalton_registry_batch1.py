@@ -11,10 +11,10 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import HumanMessage
 
-from ptc_agent.agent.middleware.skills.discovery import SkillMetadata
-from ptc_agent.agent.middleware.skills.middleware import SkillsMiddleware
-from ptc_agent.agent.middleware.skills.registry import (
-    SKILL_REGISTRY,
+from harness.agent.middleware.skills.discovery import SkillMetadata
+from harness.agent.middleware.skills.middleware import SkillsMiddleware
+from harness.agent.middleware.skills.registry import (
+    builtin_skills,
     get_skill_registry,
     list_skills,
     skills_outside_sandbox,
@@ -38,8 +38,9 @@ EXPECTED_REQUIRES = {
 
 @pytest.mark.parametrize("name", THREE_SKILLS)
 def test_registered_as_platform_skills(name: str) -> None:
-    assert name in SKILL_REGISTRY
-    skill = SKILL_REGISTRY[name]
+    skills = builtin_skills()
+    assert name in skills
+    skill = skills[name]
     assert skill.origin == "platform"
     assert skill.hidden is False
     assert skill.command is None
@@ -52,9 +53,10 @@ def test_registered_as_platform_skills(name: str) -> None:
 
 
 def test_requires_are_registered_names() -> None:
+    skills = builtin_skills()
     for name in THREE_SKILLS:
-        for dep in SKILL_REGISTRY[name].requires:
-            assert dep in SKILL_REGISTRY, f"{name} requires unknown skill {dep}"
+        for dep in skills[name].requires:
+            assert dep in skills, f"{name} requires unknown skill {dep}"
 
 
 @pytest.mark.asyncio
@@ -65,7 +67,7 @@ async def test_filesystem_discovery_no_longer_claims_the_three(
     the registry owns them, so the discovery filter drops them: they never
     reach state, and the manifest lists them in the platform group while a
     genuinely unregistered skill lands in the untrusted "Your skills" group."""
-    from ptc_agent.agent.middleware.skills import middleware as mw_mod
+    from harness.agent.middleware.skills import middleware as mw_mod
 
     def _meta(name: str) -> SkillMetadata:
         return SkillMetadata(
@@ -112,7 +114,7 @@ def test_manifest_lists_three_as_platform_entries() -> None:
 
 
 def test_registry_spec_tuple_matches_definitions() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         build_dalton_skill_definitions,
     )

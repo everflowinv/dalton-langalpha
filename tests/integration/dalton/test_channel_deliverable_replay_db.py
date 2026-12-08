@@ -19,8 +19,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, StateGraph
 from psycopg.rows import dict_row
 
-from ptc_agent.agent.middleware.plan_close_out import CLOSE_OUT_KEY
-from ptc_agent.agent.state import DeltaAgentState
+from harness.agent.middleware.plan_close_out import CLOSE_OUT_KEY
+from harness.agent.state import DeltaAgentState
 from src.dalton.channels.deliverable_text import (
     AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY,
     CHANNEL_SEND_FAILED_AFTER_TOOLS_NOTICE,

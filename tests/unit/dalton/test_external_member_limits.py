@@ -2237,9 +2237,9 @@ class TestCosForeignWorkspaceThreadIsolation:
             create_autospec(activity_mod.list_settled_since, return_value=[]),
         )
         monkeypatch.setattr(
-            activity_mod,
-            "get_user_portfolio",
-            create_autospec(activity_mod.get_user_portfolio, return_value=[]),
+            activity_mod.user_data_parts,
+            "activity_sections",
+            create_autospec(activity_mod.user_data_parts.activity_sections, return_value=[]),
         )
         # The roster the graph build reads reaches read_activity as its
         # `computers` argument now, which renders an empty placement here:

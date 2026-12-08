@@ -73,7 +73,7 @@ from src.dalton.settings import (
     has_explicit_research_host_url,
     is_dalton_enabled,
 )
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import (
     get_db_connection,
     get_or_create_pool,
@@ -1326,7 +1326,7 @@ def sanitize_federated_tools_for_external(
                 copied["inputSchema"] = input_schema
             return copied
         if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
-            from ptc_agent.core.mcp_schema import MCPToolInfo
+            from harness.core.mcp_schema import MCPToolInfo
 
             return MCPToolInfo(
                 name=tool.name,
@@ -1443,6 +1443,47 @@ def _declared_server_indexes(
     return declared_servers, by_id
 
 
+def _get_runtime_agent_config() -> Any:
+    """Return the server process's loaded runtime ``agent_config``."""
+    from src.server import runtime as server_runtime
+
+    return getattr(server_runtime, "agent_config", None)
+
+
+async def _collect_external_hidden_mcp_server_names(
+    *,
+    servers: Sequence[Any] | None = None,
+    agent_config: Any = None,
+) -> tuple[set[str], set[str], dict[str, DeclaredSource], dict[str, bool], bool]:
+    """Compute external-hidden built-in MCP servers from one runtime config and policy."""
+    overrides, fail_closed_all = await _load_backend_external_policy()
+    catalog = await resolve_source_catalog_async()
+    hidden_servers = set(
+        get_external_unreadable_mcp_server_names(
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+            catalog=catalog,
+        )
+    )
+    hidden_servers.update(_INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS)
+    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    if servers is None:
+        cfg = agent_config if agent_config is not None else _get_runtime_agent_config()
+        servers = getattr(getattr(cfg, "mcp", None), "servers", ()) or ()
+    for srv in servers:
+        if _is_undeclared_research_host_server_hidden(
+            srv,
+            declared_server_names=declared_servers,
+            declared_by_id=declared_by_id,
+            overrides=overrides,
+            fail_closed_all=fail_closed_all,
+        ):
+            s_name = getattr(srv, "name", "")
+            if s_name:
+                hidden_servers.add(s_name)
+    return hidden_servers, declared_servers, declared_by_id, overrides, fail_closed_all
+
+
 async def filter_builtin_mcp_servers_for_user(
     servers: Sequence[Any],
     user_id: str | None,
@@ -1498,17 +1539,13 @@ async def filter_builtin_mcp_servers_for_user(
             for s in server_list
         ]
 
-    overrides, fail_closed_all = await _load_backend_external_policy()
-    catalog = await resolve_source_catalog_async()
-    hidden_servers = (
-        get_external_unreadable_mcp_server_names(
-            overrides=overrides,
-            fail_closed_all=fail_closed_all,
-            catalog=catalog,
-        )
-        | _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
-    )
-    declared_servers, declared_by_id = _declared_server_indexes(catalog)
+    (
+        hidden_servers,
+        declared_servers,
+        declared_by_id,
+        overrides,
+        fail_closed_all,
+    ) = await _collect_external_hidden_mcp_server_names(servers=server_list)
     kept: list[Any] = []
     for s in server_list:
         srv_name = getattr(s, "name", None)
@@ -1529,6 +1566,8 @@ async def filter_builtin_mcp_servers_for_user(
 async def is_builtin_mcp_server_hidden_for_user(
     server_name: str,
     user_id: str | None,
+    *,
+    agent_config: Any = None,
 ) -> bool:
     """Return True when ``server_name`` must be hidden from ``user_id``."""
     if not server_name or not is_dalton_enabled():
@@ -1538,42 +1577,17 @@ async def is_builtin_mcp_server_hidden_for_user(
     tier = await resolve_caller_tier(user_id)
     if tier in ("admin", "internal"):
         return False
-    overrides, fail_closed_all = await _load_backend_external_policy()
-    catalog = await resolve_source_catalog_async()
-    hidden_servers = (
-        get_external_unreadable_mcp_server_names(
-            overrides=overrides,
-            fail_closed_all=fail_closed_all,
-            catalog=catalog,
-        )
-        | _INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS
+    hidden_servers, *_ = await _collect_external_hidden_mcp_server_names(
+        agent_config=agent_config
     )
-    if server_name in hidden_servers:
-        return True
-    declared_servers, declared_by_id = _declared_server_indexes(catalog)
-    if server_name not in declared_servers:
-        try:
-            from src.server.app import setup as server_setup
-
-            cfg = getattr(server_setup, "agent_config", None)
-            cfg_servers = getattr(getattr(cfg, "mcp", None), "servers", ()) or ()
-            for srv in cfg_servers:
-                if getattr(srv, "name", None) == server_name:
-                    return _is_undeclared_research_host_server_hidden(
-                        srv,
-                        declared_server_names=declared_servers,
-                        declared_by_id=declared_by_id,
-                        overrides=overrides,
-                        fail_closed_all=fail_closed_all,
-                    )
-        except Exception:
-            pass
-    return False
+    return server_name in hidden_servers
 
 
 async def filter_bundled_plugins_for_user(
     plugins: Sequence[Any],
     user_id: str | None,
+    *,
+    agent_config: Any = None,
 ) -> list[Any]:
     """Hide bundled research plugins whose MCP servers are all unreadable by external users."""
     plugin_list = list(plugins)
@@ -1586,34 +1600,9 @@ async def filter_bundled_plugins_for_user(
     if tier in ("admin", "internal"):
         return plugin_list
 
-    overrides, fail_closed_all = await _load_backend_external_policy()
-    catalog = await resolve_source_catalog_async()
-    hidden_servers = set(
-        get_external_unreadable_mcp_server_names(
-            overrides=overrides,
-            fail_closed_all=fail_closed_all,
-            catalog=catalog,
-        )
+    hidden_servers, *_ = await _collect_external_hidden_mcp_server_names(
+        agent_config=agent_config
     )
-    hidden_servers.update(_INTERNAL_ONLY_EXTERNAL_HIDDEN_MCP_SERVERS)
-    declared_servers, declared_by_id = _declared_server_indexes(catalog)
-    try:
-        from src.server.app import setup as server_setup
-
-        cfg = getattr(server_setup, "agent_config", None)
-        for srv in getattr(getattr(cfg, "mcp", None), "servers", ()) or ():
-            if _is_undeclared_research_host_server_hidden(
-                srv,
-                declared_server_names=declared_servers,
-                declared_by_id=declared_by_id,
-                overrides=overrides,
-                fail_closed_all=fail_closed_all,
-            ):
-                s_name = getattr(srv, "name", "")
-                if s_name:
-                    hidden_servers.add(s_name)
-    except Exception:
-        pass
     if not hidden_servers and not _INTERNAL_ONLY_EXTERNAL_HIDDEN_BUNDLED_PLUGINS:
         return plugin_list
 

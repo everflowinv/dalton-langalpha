@@ -18,6 +18,7 @@ const ASKS_USER = new Set([
   'create_workspace',
   'start_question',
   'ptc_agent',
+  'delegate_to_analyst',
   'delete_workspace',
   'stop_workspace',
   'delete_thread',

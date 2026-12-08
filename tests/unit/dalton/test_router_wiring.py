@@ -96,7 +96,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     import src.server.database.pool as pool_mod
     import src.server.database.workspace as ws_db
     import src.server.services.llm.clients as llm_clients_mod
-    from ptc_agent.config.agent import CredentialSource
+    from harness.config.agent import CredentialSource
     from src.server.services.llm.user_models import ModelSource
 
     for mod in (
@@ -373,7 +373,7 @@ def test_probe_provider_executes_via_dalton_complete_and_checks_pong(
     """P0H §4 P1/P2/Low #6: probe endpoint resolves client with real signature, runs via dalton_complete, and requires PONG."""
     import src.dalton.llm.complete as complete_mod
     import src.server.services.llm.clients as llm_clients_mod
-    from ptc_agent.config.agent import CredentialSource
+    from harness.config.agent import CredentialSource
     from src.server.services.llm.user_models import ModelSource
 
     # 1. PONG reply -> ok=True, journal recorded via complete_journal_done

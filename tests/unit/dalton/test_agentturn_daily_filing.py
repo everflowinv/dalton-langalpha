@@ -275,7 +275,7 @@ def test_card_matches_historical_sample() -> None:
 
 
 def test_frontmatter_registry_and_profile() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         DALTON_SKILL_DEFINITIONS,
     )

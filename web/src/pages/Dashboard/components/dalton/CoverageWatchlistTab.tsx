@@ -34,7 +34,7 @@ import {
   type WatchlistPreviewResponse,
   type WatchlistTier,
 } from '@/lib/dalton/watchlist';
-import { TermChange } from '@/pages/ChatAgent/components/charts/TermCard';
+import { TermChange } from '@/packs/finance/chat/TermMarks';
 import { ExtendedHours, formatExtendedQuotePrice } from '@/components/dalton/ExtendedHours';
 import {
   buildCoverageRowsForCompanies,

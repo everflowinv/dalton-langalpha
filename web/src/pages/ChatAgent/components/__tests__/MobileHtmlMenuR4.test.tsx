@@ -6,7 +6,7 @@ import { queryKeys } from '@/lib/queryKeys';
 import type { Artifact, ArtifactComment, ArtifactStatus, ArtifactVersion } from '@/types/api';
 import FileHeaderActions from '../FileHeaderActions';
 import { ArtifactCrumbs } from '../filePanel/ArtifactCrumbs';
-import { PinPageButton } from '../filePanel/PinPageButton';
+import { PinPageButton } from '@/packs/finance/dashboards/PinPageButton';
 import { CommentTools } from '../viewers/html/comments/CommentTools';
 
 const mediaState = vi.hoisted(() => ({ mobile: true }));

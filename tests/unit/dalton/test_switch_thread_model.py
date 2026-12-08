@@ -12,9 +12,9 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import HumanMessage
 
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.agent.agent import AgentBuilder
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -423,7 +423,7 @@ def test_switch_thread_model_only_on_main_agent_not_subagents():
 
     def capture_create_agent(model: Any, **kw: Any) -> Any:
         main_calls.append(kw)
-        graph = create_autospec(PTCAgent, instance=True)
+        graph = create_autospec(AgentBuilder, instance=True)
         graph.with_config = create_autospec(lambda *_a, **_kw: graph)
         return graph
 
@@ -439,13 +439,13 @@ def test_switch_thread_model_only_on_main_agent_not_subagents():
         mcp=MCPConfig(),
         filesystem=FilesystemConfig(),
     )
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.paths import SandboxLayout
-    from ptc_agent.core.sandbox import PTCSandbox
-    from ptc_agent.core.sandbox.asset_gate import AssetGate
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.paths import SandboxLayout
+    from harness.core.sandbox import Sandbox
+    from harness.core.sandbox.asset_gate import AssetGate
 
     fake_llm = GenericFakeChatModel(messages=iter([]))
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.assets = AssetGate()
     sandbox.config = config
     sandbox.sandbox_id = "sb-1"
@@ -463,13 +463,13 @@ def test_switch_thread_model_only_on_main_agent_not_subagents():
     with (
         patch.object(AgentConfig, "get_llm_client", return_value=fake_llm),
         patch(
-            "ptc_agent.agent.middleware.compaction.compact.create_llm",
+            "harness.agent.middleware.compaction.compact.create_llm",
             return_value=fake_llm,
         ),
-        patch("ptc_agent.agent.agent.create_agent", side_effect=capture_create_agent),
-        patch("ptc_agent.agent.agent.task_middleware", side_effect=capture_task_middleware),
+        patch("harness.agent.agent.create_agent", side_effect=capture_create_agent),
+        patch("harness.agent.agent.task_middleware", side_effect=capture_task_middleware),
     ):
-        PTCAgent(config).create_agent(
+        AgentBuilder(config).build(
             llm=fake_llm,
             thread_id=THREAD_ID,
             sandbox=sandbox,
@@ -923,8 +923,8 @@ async def test_request_prep_reads_pending_model_handoff_from_thread_metadata():
 async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending_handoff_exists():
     from types import SimpleNamespace
 
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -932,7 +932,7 @@ async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending
         SandboxConfig,
         SecurityConfig,
     )
-    from src.server.handlers.chat import ptc_run
+    from src.server.handlers.chat import agent_run as ptc_run
     from src.server.handlers.chat.request_prep import (
         DISPATCH_STARTED_MARKER,
         PriorThread,
@@ -960,7 +960,7 @@ async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending
     identity = TurnIdentity(USER_ID, USER_ID, USER_ID)
 
     with (
-        patch.object(ptc_run, "setup") as mock_setup,
+        patch.object(ptc_run, "runtime") as mock_setup,
         patch.object(ptc_run, "ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=prior)),
         patch.object(ptc_run.carry, "prior_attempt", create_autospec(ptc_run.carry.prior_attempt, return_value=ptc_run.carry.PriorAttempt(latest=None, retried=None))),
         patch.object(ptc_run, "wait_or_steer", create_autospec(ptc_run.wait_or_steer, return_value=(True, None))),
@@ -977,7 +977,7 @@ async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending
     ):
         mock_setup.agent_config = cfg
         wm_cls.get_instance.return_value = wm
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=req,
             thread_id=THREAD_ID,
             run_id="r-1",
@@ -1960,8 +1960,8 @@ async def test_stored_thread_model_beats_a_one_off_running_model_as_handoff_sour
 async def test_retry_of_automation_turn_is_refused_by_tool():
     from types import SimpleNamespace
 
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -1969,7 +1969,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
         SandboxConfig,
         SecurityConfig,
     )
-    from src.server.handlers.chat import ptc_run
+    from src.server.handlers.chat import agent_run as ptc_run
     from src.server.handlers.chat.request_prep import PriorThread
     from src.server.models.chat import ChatRequest
     from src.server.services.shared_workspaces.turn import TurnIdentity
@@ -2048,7 +2048,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
 
     from contextlib import ExitStack
 
-    mock_setup = SimpleNamespace(agent_config=cfg)
+    mock_setup = SimpleNamespace(agent_config=cfg, store=None)
     wm_cls = create_autospec(ptc_run.WorkspaceManager)
     wm_cls.get_instance.return_value = wm
     reg_cls = create_autospec(ptc_run.BackgroundRegistryStore)
@@ -2059,7 +2059,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
 
     acq_mock = create_autospec(ptc_run.acquire_session, side_effect=_fake_acq)
     patches = (
-        patch.object(ptc_run, "setup", mock_setup),
+        patch.object(ptc_run, "runtime", mock_setup),
         patch.object(ptc_run, "ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=prior_thread)),
         patch.object(ptc_run.carry, "prior_attempt", create_autospec(ptc_run.carry.prior_attempt, return_value=ptc_run.carry.PriorAttempt(latest=retried_run, retried=retried_run))),
         patch.object(ptc_run, "wait_or_steer", create_autospec(ptc_run.wait_or_steer, return_value=(True, None))),
@@ -2077,14 +2077,14 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
         patch.object(ptc_run, "build_run_credit_gate", return_value=None),
         patch.object(ptc_run, "apply_fetch_override", return_value=None),
         patch.object(ptc_run, "update_workspace_activity", create_autospec(ptc_run.update_workspace_activity, return_value=None)),
-        patch.object(ptc_run, "build_ptc_graph_with_session", create_autospec(ptc_run.build_ptc_graph_with_session, return_value=object())),
+        patch.object(ptc_run, "build_agent_graph_with_session", create_autospec(ptc_run.build_agent_graph_with_session, return_value=object())),
         patch.object(ptc_run, "turn_start_checkpoint_id", create_autospec(ptc_run.turn_start_checkpoint_id, return_value=None)),
         patch.object(ptc_run, "build_graph_config", side_effect=_capture_build),
         patch.object(ptc_run, "WorkspaceManager", wm_cls),
         patch.object(ptc_run, "BackgroundRegistryStore", reg_cls),
         patch("src.server.services.user_skills.skills_delivery_signature", return_value="sig"),
         patch("src.server.services.thread_agent.AgentInputs.read", side_effect=_fake_inputs_read),
-        patch("src.server.services.egress.direct_tools.order_ledger_for_turn", return_value=None),
+        patch("src.packs.finance.pack.order_ledger_for_turn", return_value=None),
         patch("src.server.services.wakeups.cancel_notice.ThreadCancelNotices"),
         patch.object(ptc_run, "acquire_session", acq_mock),
     )
@@ -2097,7 +2097,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
         for p in patches[5:]:
             stack.enter_context(p)
 
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=req,
             thread_id=THREAD_ID,
             run_id="run-retry-1",

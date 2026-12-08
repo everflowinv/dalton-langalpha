@@ -7,7 +7,7 @@ import { waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestQueryClient, renderHookWithProviders } from '@/test/utils';
 import { queryKeys } from '@/lib/queryKeys';
-import type { ChartCommentsHost } from '@/pages/ChatAgent/components/viewers/comments/chart/ChartComments';
+import type { ChartCommentsHost } from '@/packs/finance/chartComments/ChartComments';
 import { useChartComments } from '../useChartComments';
 
 const mockApiGet = vi.hoisted(() => vi.fn());

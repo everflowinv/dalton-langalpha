@@ -21,8 +21,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from ptc_agent.core import project_context as _project_context
-from ptc_agent.core.sandbox.retry import RetryPolicy
+from harness.core import project_context as _project_context
+from harness.core.sandbox.retry import RetryPolicy
 
 logger = logging.getLogger(__name__)
 

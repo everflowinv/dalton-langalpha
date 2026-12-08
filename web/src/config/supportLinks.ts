@@ -46,17 +46,32 @@ export function getPrivacyUrl(): string | null {
 
 export let SUPPORT_EMAIL: string | null = getSupportEmail();
 
-// DALTON-HOOK(help): Dalton builds omit the desktop download and point docs to self-hosted /help
-/** Where to get the desktop app. Null in Dalton builds where no desktop client is offered. */
-export const DESKTOP_DOWNLOAD_URL: string | null = isDaltonBuild ? null : 'https://langalpha.ai/download';
+/**
+ * A product page from its variable: the product's default where the build
+ * sets none, and none where the variable is set and empty, which is how a
+ * product without that page says so (`scripts/product-env.mjs`).
+ */
+function productPage(value: string | undefined, fallback: string): string | null {
+  return value === undefined ? fallback : value.trim() || null;
+}
 
-/** The documentation site: getting started, self-hosting, the CLI and the concepts behind the app. */
-export const DOCS_URL: string = isDaltonBuild ? '/help' : 'https://docs.langalpha.ai';
+// DALTON-HOOK(help): Dalton builds omit the desktop download and point docs to self-hosted /help
+/** Where to get the desktop app, from `VITE_DOWNLOAD_URL`, or null for a product with no download page (and in Dalton builds). */
+export const DESKTOP_DOWNLOAD_URL: string | null = isDaltonBuild
+  ? null
+  : productPage(import.meta.env.VITE_DOWNLOAD_URL, 'https://langalpha.ai/download');
+
+/** The documentation site, from `VITE_DOCS_URL`, or null for a product with none (self-hosted /help in Dalton builds). */
+export const DOCS_URL: string | null = isDaltonBuild
+  ? '/help'
+  : productPage(import.meta.env.VITE_DOCS_URL, 'https://docs.langalpha.ai');
 
 /** The docs page that weighs the hosted platform against a self-hosted install. */
 // DALTON-HOOK(brand-name): upstream's own docs page; Dalton's /help has no such page and the
 // Setup step that links it hides that pitch in Dalton builds, so the link never points at /help.
-export const HOSTED_OR_SELF_HOSTED_URL = 'https://docs.langalpha.ai/get-started/hosted-or-self-hosted/';
+export const HOSTED_OR_SELF_HOSTED_URL: string | null = isDaltonBuild
+  ? 'https://docs.langalpha.ai/get-started/hosted-or-self-hosted/'
+  : DOCS_URL && `${DOCS_URL}/get-started/hosted-or-self-hosted/`;
 
 /** The portal's support page, where the contact channels live behind sign-in. Null unless the build sets
  *  `VITE_SUPPORT_CONTACT_ENABLED=true` in platform mode, so the Help menu offers it only where a channel is open. */

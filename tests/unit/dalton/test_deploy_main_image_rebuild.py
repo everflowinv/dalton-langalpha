@@ -985,6 +985,7 @@ def test_pending_state_file_at_startup_refuses_deploy_without_touching_anything(
     assert "git rev-parse HEAD" in res.stderr
     assert "alembic_version_dalton" in res.stderr
     assert "alembic_version" in res.stderr
+    assert "alembic_version_finance" in res.stderr
     assert "docker compose -f docker-compose.yml -f docker-compose.dalton.yml up -d --no-deps --force-recreate backend crawler" in res.stderr
     assert f'rm -f "{state_file}"' in res.stderr
     # Touches nothing: HEAD unchanged, state file preserved, no git/docker/wait_backend_idle events

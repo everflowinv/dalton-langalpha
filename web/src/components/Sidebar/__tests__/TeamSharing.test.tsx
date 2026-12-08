@@ -161,7 +161,7 @@ const STABLE_CHAT_HELPERS = vi.hoisted(() => ({
   handleRejectCreateWorkspace: vi.fn(() => Promise.resolve()),
   handleApproveStartQuestion: vi.fn(() => Promise.resolve()),
   handleRejectStartQuestion: vi.fn(() => Promise.resolve()),
-  handleRejectPTCAgent: vi.fn(() => Promise.resolve()),
+  handleRejectAnalyst: vi.fn(() => Promise.resolve()),
   handleApproveSecretaryAction: vi.fn(() => Promise.resolve()),
   handleRejectSecretaryAction: vi.fn(() => Promise.resolve()),
   // DALTON-HOOK(watchlist): watchlist confirmation mock handlers
@@ -236,8 +236,8 @@ vi.mock('@/pages/ChatAgent/hooks/useChatMessages', () => ({
     handleRejectCreateWorkspace: STABLE_CHAT_HELPERS.handleRejectCreateWorkspace,
     handleApproveStartQuestion: STABLE_CHAT_HELPERS.handleApproveStartQuestion,
     handleRejectStartQuestion: STABLE_CHAT_HELPERS.handleRejectStartQuestion,
-    handleApprovePTCAgent: mockApprovePTCAgent,
-    handleRejectPTCAgent: STABLE_CHAT_HELPERS.handleRejectPTCAgent,
+    handleApproveAnalyst: mockApprovePTCAgent,
+    handleRejectAnalyst: STABLE_CHAT_HELPERS.handleRejectAnalyst,
     handleApproveSecretaryAction: STABLE_CHAT_HELPERS.handleApproveSecretaryAction,
     handleRejectSecretaryAction: STABLE_CHAT_HELPERS.handleRejectSecretaryAction,
     // DALTON-HOOK(watchlist): expose mock watchlist confirmation handlers
@@ -1031,46 +1031,30 @@ describe('Dalton Team Sharing', () => {
     expect(mockApiPost).not.toHaveBeenCalled();
   });
 
-  it('blocks personal MemoPanel and hides Add to Memo in colleague teamReadOnly mode and while ownership is loading', async () => {
-    const openMemoTab = vi.fn();
-    const onTargetMemoHandled = vi.fn();
+  it('blocks personal Drive target and hides Add to Memo in colleague teamReadOnly mode and while ownership is loading', async () => {
+    const openDriveTab = vi.fn();
+    const onTargetHandled = vi.fn();
 
-    // 1. Target routing (usePanelTarget) ignores memo target in teamReadOnly mode
+    // 1. Target routing (usePanelTarget) ignores personal Drive target in teamReadOnly mode
     renderHookWithProviders(() =>
       usePanelTarget({
-        target: { kind: 'memo', key: 'memo.md', seq: 2 },
-        tabs: { openMemo: openMemoTab } as any,
+        target: { kind: 'drive', loc: { file: 'memo.md' }, seq: 2 },
+        tabs: { openDrive: openDriveTab } as any,
         previews: {} as any,
         openFileRef: vi.fn() as any,
         cancelPending: vi.fn(),
         clearSearch: vi.fn(),
         setTreeOpen: vi.fn(),
         setScopeDir: vi.fn(),
-        onTargetMemoHandled,
+        onTargetHandled,
         teamReadOnly: true,
         drive: false,
       }),
     );
-    expect(openMemoTab).not.toHaveBeenCalled();
-    expect(onTargetMemoHandled).toHaveBeenCalledWith(2);
+    expect(openDriveTab).not.toHaveBeenCalled();
+    expect(onTargetHandled).toHaveBeenCalledWith(2);
 
-    // 2. StoreTab renders unavailable notice instead of viewer's MemoPanel when teamReadOnly is true
-    const onStoreMemoHandled = vi.fn();
-    const { unmount: unmountStore } = renderWithProviders(
-      <StoreTab
-        kind="memo"
-        workspaceId="ws-richard-1"
-        target={{ kind: 'memo', key: 'memo.md', seq: 3 }}
-        onTargetMemoHandled={onStoreMemoHandled}
-        onOpenFile={null}
-        teamReadOnly={true}
-      />,
-    );
-    expect(screen.getByTestId('team-memo-unavailable')).toHaveTextContent('同事的备忘录不可查看');
-    expect(onStoreMemoHandled).toHaveBeenCalledWith(3);
-    unmountStore();
-
-    // 3. File right-click context menu hides "Add to Memo" in colleague teamReadOnly mode
+    // 2. File right-click context menu hides "Add to Memo" in colleague teamReadOnly mode
     const { unmount: unmountPanel } = renderWithProviders(
       <FilePanel
         workspaceId="ws-richard-1"
@@ -1146,7 +1130,7 @@ describe('Dalton Team Sharing', () => {
             { type: 'text', content: 'Please review the following items:', order: 0 },
             { type: 'user_question', questionId: 'q-1', order: 1 },
             { type: 'create_workspace', proposalId: 'cw-1', order: 2 },
-            { type: 'ptc_agent', proposalId: 'ptc-1', order: 3 },
+            { type: 'delegate_to_analyst', proposalId: 'ptc-1', order: 3 },
           ],
           userQuestions: {
             'q-1': {
@@ -1165,10 +1149,10 @@ describe('Dalton Team Sharing', () => {
               status: 'pending',
             },
           },
-          ptcAgentProposals: {
+          analystProposals: {
             'ptc-1': {
               interruptId: 'int-ptc-1',
-              action_type: 'ptc_agent',
+              action_type: 'delegate_to_analyst',
               workspace_name: 'AMD Competitor Study',
               question: 'Build AMD DCF model',
               report_back: true,

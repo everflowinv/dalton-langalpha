@@ -1186,8 +1186,8 @@ async def internal_thread_run_replay_endpoint(
     from src.server.database.conversation.replay_rows import get_replay_thread_data
     from src.server.database.pool import DATABASE_UNAVAILABLE
     from src.server.database.shared_workspaces import is_holder
-    from src.server.services.history.replay import (
-        CheckpointReplayUnavailable,
+    from src.server.services.history.replay.errors import CheckpointReplayUnavailable
+    from src.server.services.history.replay.pages import (
         finish_lines,
         read_replay_page,
     )

@@ -853,7 +853,7 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
 ) -> None:
     """When Dalton is disabled, the full `/api/v1/models` response must match the exact
     pre-Batch-3 (`f0e5497ba`) response shape without calling `annotate_model_metadata_price_source`."""
-    from ptc_agent.config.agent import COMPACTION_PROFILES
+    from harness.config.agent import COMPACTION_PROFILES
     from src.config.settings import get_prompt_guidance_default
     from src.dalton.llm.model_prefs import get_dalton_system_defaults
     from src.dalton.llm.role_policy import annotate_model_metadata_tool_calling
@@ -863,7 +863,7 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
     from src.llms.gateway_names import gateway_index
     from src.llms.llm import get_configured_llm_models
     from src.llms.task_costs import task_cost_baseline
-    from src.server.app import setup as setup_mod
+    from src.server import runtime as runtime_mod
     from src.server.services.llm.config import system_default_models
     from src.server.services.llm.provider_catalog import (
         build_key_candidates,
@@ -896,8 +896,8 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
     cfg = compiled.model_config
     models_by_provider = get_configured_llm_models(model_config=cfg)
     llm_cfg = (
-        setup_mod.agent_config.llm
-        if setup_mod.agent_config and setup_mod.agent_config.llm
+        runtime_mod.agent_config.llm
+        if runtime_mod.agent_config and runtime_mod.agent_config.llm
         else None
     )
     search_providers = {

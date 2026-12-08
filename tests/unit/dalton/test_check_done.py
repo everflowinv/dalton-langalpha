@@ -26,7 +26,7 @@ from unittest.mock import create_autospec
 import psycopg
 import pytest
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.sandbox import SandboxBackend
 # coverage.models must load before database.coverage: that order initializes
 # the src.dalton.coverage package first and sidesteps its import cycle
 # (service.py reads attributes off the partially-initialized db module).
@@ -6358,7 +6358,7 @@ async def test_full_coverage_workflow_run_satisfies_check_done(
     (single writer, two memo language rounds, no revision this run), the
     driver-side records are written the way the real driver would, and
     dalton_check_done reports done over exactly those artifacts."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -6369,7 +6369,7 @@ async def test_full_coverage_workflow_run_satisfies_check_done(
     spec_host.agent.side_effect = host.agent
     spec_host.phase.side_effect = host.phase
     spec_host.log.side_effect = host.log
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 

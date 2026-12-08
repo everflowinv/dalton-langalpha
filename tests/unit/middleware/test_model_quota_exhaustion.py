@@ -13,7 +13,7 @@ import asyncio
 
 import pytest
 
-from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
 GROK_402_MESSAGE = (
     "Error code: 402 - {'error': 'Grok Build usage balance exhausted'}"
@@ -399,7 +399,7 @@ def test_the_lane_key_is_stable_across_model_node_executions():
     reads ``model:<uuid>``, a subagent's ``task:<id>|model:<uuid>``."""
     from langgraph.constants import NS_SEP
 
-    from ptc_agent.agent.middleware.model_resilience import _stable_lane
+    from harness.agent.middleware.model_resilience import _stable_lane
 
     assert NS_SEP == "|"  # the composition the shapes below are written in
 
@@ -436,7 +436,7 @@ async def test_one_fallback_notice_for_a_whole_main_agent_run(events, monkeypatc
     from langchain_core.outputs import ChatGeneration, ChatResult
     from langgraph.checkpoint.memory import InMemorySaver
 
-    from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+    from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 
     class GrokRefuses(BaseChatModel):
         """The model the run is configured on: every call is the
@@ -627,7 +627,7 @@ async def test_quota_exhaustion_shared_via_redis_across_instances_and_recovers_a
     from langchain.agents.middleware.types import ModelResponse
     from langchain_core.messages import AIMessage
 
-    from ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
     )
     from src.dalton.llm.oauth_refresh import OAuthRebuildSpec, tag_oauth_client
@@ -777,15 +777,15 @@ async def test_oauth_account_switch_uses_distinct_redis_key_and_pre_dispatch_blo
     from typing import Any
     from unittest.mock import create_autospec
     from langchain_core.messages import ToolMessage
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.task_actions import (
+    from harness.agent.middleware.background_subagent.task_actions import (
         handle_task_action,
     )
-    from ptc_agent.agent.middleware.background_subagent import dispatch as bg_dispatch
-    from ptc_agent.agent.middleware.background_subagent.spawn import SpawnError
-    from ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.background_subagent import dispatch as bg_dispatch
+    from harness.agent.middleware.background_subagent.spawn import SpawnError
+    from harness.agent.middleware.model_resilience import (
         check_oauth_quota_cooldown,
         quota_redis_key,
     )
@@ -860,7 +860,7 @@ async def test_oauth_account_switch_uses_distinct_redis_key_and_pre_dispatch_blo
     )
     # Force current clock before 2026-11-21T08:30Z
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: datetime(2026, 11, 21, 7, 0, tzinfo=timezone.utc).timestamp(),
     )
 
@@ -1062,7 +1062,7 @@ async def test_antigravity_vendor_cooldown_shared_with_oauth_billing_and_isolate
     from langchain.agents.middleware.types import ModelResponse
     from langchain_core.messages import AIMessage
 
-    from ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         RESILIENCE_TRACE_ATTR,
         check_oauth_quota_cooldown,
         quota_redis_key,
@@ -1219,7 +1219,7 @@ async def test_all_skipped_cooldown_classified_as_upstream_plan_limit_with_reset
     from datetime import datetime, timezone
     from types import SimpleNamespace
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.server.services.runs.stream_errors import (
         error_event_data,
         failure_kind,
@@ -1230,7 +1230,7 @@ async def test_all_skipped_cooldown_classified_as_upstream_plan_limit_with_reset
     fixed_now = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc).timestamp()
     expires_at = datetime(2026, 11, 21, 8, 30, tzinfo=timezone.utc).timestamp()
     expected_until = datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat()
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: fixed_now)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: fixed_now)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     google_key = "dalton:quota_exhausted:u1:antigravity-oauth:vendor:google:cred-a"
@@ -1332,13 +1332,13 @@ async def test_codex_plan_limit_cooldown_preserves_plan_tier_window_and_reset(
     import httpx
     import openai
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.server.services.runs.stream_errors import error_event_data, model_call_failure
 
     fixed_now = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc).timestamp()
     reset_epoch = int(datetime(2026, 11, 21, 9, 45, tzinfo=timezone.utc).timestamp())
     expected_until = datetime.fromtimestamp(reset_epoch, tz=timezone.utc).isoformat()
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: fixed_now)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: fixed_now)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     store: dict[str, dict] = {}
@@ -1442,11 +1442,11 @@ async def test_plain_retry_after_429_cooldown_keeps_rate_limited_classification(
     import httpx
     import openai
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.server.services.runs.stream_errors import error_event_data
 
     fixed_now = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: fixed_now)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: fixed_now)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     store: dict[str, dict] = {}
@@ -1521,7 +1521,7 @@ async def test_codex_relative_resets_in_seconds_freezes_absolute_until_across_ti
     import httpx
     import openai
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.llms import provider_errors as pe_mod
     from src.server.services.runs.stream_errors import error_event_data
 
@@ -1535,11 +1535,11 @@ async def test_codex_relative_resets_in_seconds_freezes_absolute_until_across_ti
 
     monkeypatch.setattr(pe_mod, "datetime", _FrozenDateTime)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: clock["dt"].timestamp(),
     )
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.monotonic",
+        "harness.agent.middleware.model_resilience.time.monotonic",
         lambda: clock["mono"],
     )
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
@@ -1630,11 +1630,11 @@ async def test_gemini_per_minute_quota_phrase_429_stays_rate_limited_on_first_an
     from datetime import datetime, timezone
     from types import SimpleNamespace
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.server.services.runs.stream_errors import error_event_data
 
     fixed_now = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: fixed_now)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: fixed_now)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     store: dict[str, dict] = {}
@@ -1707,10 +1707,10 @@ async def test_pre_dispatch_cooldown_message_respects_recorded_rate_limited_reas
     import httpx
     import openai
 
-    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
 
     fixed_now = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: fixed_now)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: fixed_now)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     store: dict[str, dict] = {}
@@ -1758,7 +1758,7 @@ async def test_codex_resets_in_seconds_only_writes_local_and_redis_cooldown_with
     import httpx
     import openai
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.llms import provider_errors as pe_mod
     from src.server.services.runs.stream_errors import error_event_data
     from src.utils.cache.redis_cache import RedisCacheClient
@@ -1773,11 +1773,11 @@ async def test_codex_resets_in_seconds_only_writes_local_and_redis_cooldown_with
 
     monkeypatch.setattr(pe_mod, "datetime", _FrozenDateTime)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: clock["dt"].timestamp(),
     )
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.monotonic",
+        "harness.agent.middleware.model_resilience.time.monotonic",
         lambda: clock["mono"],
     )
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
@@ -1896,7 +1896,7 @@ async def test_antigravity_vendor_cooldown_team_sharing_and_custom_same_name_iso
     from langchain.agents.middleware.types import ModelResponse
     from langchain_core.messages import AIMessage
 
-    from ptc_agent.agent.middleware.model_resilience import quota_redis_key
+    from harness.agent.middleware.model_resilience import quota_redis_key
 
     store: dict[str, dict] = {}
     cache = _make_memory_redis_cache(store)
@@ -2185,7 +2185,7 @@ async def test_401_oauth_rebuild_preserves_original_suffixed_model_name(
     """Vendor cooldown never alters OAuthRebuildSpec.model_name; 401 refresh rebuilds the exact tier."""
     from unittest.mock import create_autospec
 
-    from ptc_agent.agent.middleware.model_resilience import quota_redis_key
+    from harness.agent.middleware.model_resilience import quota_redis_key
     from src.dalton.llm import oauth_refresh
     from src.dalton.llm.oauth_refresh import (
         OAuthRebuildSpec,
@@ -2259,11 +2259,11 @@ async def test_cooldown_write_does_not_shorten_or_downgrade_active_redis_record(
 
     monkeypatch.setattr(pe_mod, "datetime", _FrozenDateTime)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: clock["dt"].timestamp(),
     )
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.monotonic",
+        "harness.agent.middleware.model_resilience.time.monotonic",
         lambda: clock["mono"],
     )
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
@@ -2376,12 +2376,12 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     import httpx
     import openai
 
-    from ptc_agent.agent.middleware.model_resilience import (
+    from harness.agent.middleware.model_resilience import (
         _UPSERT_QUOTA_COOLDOWN_LUA,
         check_oauth_quota_cooldown,
         format_quota_cooldown_message,
     )
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.llms import provider_errors as pe_mod
     from src.server.services.runs.stream_errors import error_event_data, plan_limit_detail
     from src.utils.cache.redis_cache import RedisCacheClient
@@ -2399,11 +2399,11 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
 
     monkeypatch.setattr(pe_mod, "datetime", _FrozenDateTime)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: clock["dt"].timestamp(),
     )
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.monotonic",
+        "harness.agent.middleware.model_resilience.time.monotonic",
         lambda: clock["mono"],
     )
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
@@ -2575,7 +2575,7 @@ async def test_codex_resets_in_seconds_and_retry_after_disagreement_uses_later_f
     import httpx
     import openai
 
-    from ptc_agent.config.agent import CredentialPayer
+    from harness.config.agent import CredentialPayer
     from src.llms import provider_errors as pe_mod
     from src.server.services.runs.stream_errors import error_event_data
     from src.utils.cache.redis_cache import RedisCacheClient
@@ -2590,11 +2590,11 @@ async def test_codex_resets_in_seconds_and_retry_after_disagreement_uses_later_f
 
     monkeypatch.setattr(pe_mod, "datetime", _FrozenDateTime)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.time",
+        "harness.agent.middleware.model_resilience.time.time",
         lambda: clock["dt"].timestamp(),
     )
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.model_resilience.time.monotonic",
+        "harness.agent.middleware.model_resilience.time.monotonic",
         lambda: clock["mono"],
     )
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)

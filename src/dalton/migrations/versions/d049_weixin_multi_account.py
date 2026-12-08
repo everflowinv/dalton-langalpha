@@ -549,7 +549,7 @@ def upgrade() -> None:
     ).scalar_one()
 
     if int(unfinished_media_cnt or 0) > 0:
-        from src.server.database.encryption import get_encryption_key
+        from src.config.encryption import get_encryption_key
 
         enc_key = get_encryption_key()
         bind.execute(

@@ -31,7 +31,7 @@ from src.llms.pricing_utils import calculate_total_cost, find_model_pricing
 from src.llms.task_costs import task_cost
 from src.utils.tracking.core import calculate_cost_from_per_call_records
 from tests.unit.llms.test_request_lock import _request_of, capture
-from tests.unit.ptc_agent.agent.prefix_stability import (
+from tests.unit.harness.agent.prefix_stability import (
     BINDING_BETA,
     Wire,
     all_breaks,

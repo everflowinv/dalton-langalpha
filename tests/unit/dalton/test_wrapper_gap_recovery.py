@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
-from ptc_agent.config.core import (
+from harness.config.core import (
     CoreConfig,
     DaytonaConfig,
     FilesystemConfig,
@@ -29,17 +29,18 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox import assets, jobs
-from ptc_agent.core.sandbox import execution as execution_mod
-from ptc_agent.core.sandbox.execution import _WRAPPER_IMPORT_HINT
-from ptc_agent.core.sandbox.runtime import (
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox import assets
+from harness.core.sandbox.jobs import runner as jobs_runner
+from harness.core.sandbox import execution as execution_mod
+from harness.core.sandbox.execution import _WRAPPER_IMPORT_HINT
+from harness.core.sandbox.runtime import (
     ExecResult,
     SandboxRuntime,
     SandboxTransientError,
 )
 from tests.unit.core.sandbox.fake_provider import fake_provider
-from tests.unit.ptc_agent.agent.job_fakes import outcome
+from tests.unit.harness.agent.job_fakes import outcome
 
 DIR = "msft-a1b2"
 WORKSPACE = "ws-msft"
@@ -51,7 +52,7 @@ TOOLS = {
 
 
 def _make_sandbox():
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.core.sandbox.sandbox import Sandbox
 
     config = CoreConfig(
         sandbox=SandboxConfig(daytona=DaytonaConfig(api_key="test-key")),
@@ -61,10 +62,10 @@ def _make_sandbox():
         filesystem=FilesystemConfig(),
     )
     with patch(
-        "ptc_agent.core.sandbox.ptc_sandbox.create_provider",
+        "harness.core.sandbox.sandbox.create_provider",
         return_value=fake_provider(),
     ):
-        sandbox = PTCSandbox(config=config)
+        sandbox = Sandbox(config=config)
     sandbox.mcp_registry = MagicMock()
     sandbox.mcp_registry.get_all_tools = MagicMock(return_value=TOOLS)
     return sandbox
@@ -128,7 +129,7 @@ async def _settled_sync(
             sandbox._runtime_call,
             return_value=ExecResult(stdout=probe, stderr="", exit_code=0),
         )
-    with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", AsyncMock()):
+    with patch("harness.core.sandbox.assets.run_layout_migrations", AsyncMock()):
         return await sandbox.sync_sandbox_assets(
             reusing_sandbox=True,
             project=ProjectContext(WORKSPACE, DIR),
@@ -305,7 +306,7 @@ _INSTALL_RECORD: dict = {"value": ""}
 def sandbox_with_runtime():
     """A sandbox a code run can be started on.
 
-    The same shape ``test_turn_cwd`` builds: a real PTCSandbox with a
+    The same shape ``test_turn_cwd`` builds: a real Sandbox with a
     spec'd runtime whose calls pass through. Defined here rather than
     imported so the fixture's binding never shadows the parameter that
     requests it (F811).
@@ -371,7 +372,7 @@ class TestWrapperImportHint:
             raised="tools.researchdata",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.researchdata import list_filings", wait_s=60
             )
@@ -401,7 +402,7 @@ class TestWrapperImportHint:
             raised="tools.researchdata",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.researchdata import list_filings", wait_s=60
             )
@@ -426,7 +427,7 @@ class TestWrapperImportHint:
             raised="tools.websearch",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.websearch import search", wait_s=60
             )
@@ -445,7 +446,7 @@ class TestWrapperImportHint:
             raised="tools.researchdata",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.researchdata import list_filings", wait_s=60
             )
@@ -464,7 +465,7 @@ class TestWrapperImportHint:
             raised="tools.research_data",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.research_data import list_filings", wait_s=60
             )
@@ -484,7 +485,7 @@ class TestWrapperImportHint:
             raised="tools.researchdata.foo",
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=True)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job(
                 "from tools.researchdata.foo import bar", wait_s=60
             )
@@ -500,7 +501,7 @@ class TestWrapperImportHint:
             outcome(exit_code=1, output=_tb("realpkg")), raised="realpkg"
         )
         sandbox_with_runtime._install_package = AsyncMock(return_value=False)
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job("import realpkg", wait_s=60)
 
         assert _WRAPPER_IMPORT_HINT not in result.output
@@ -510,7 +511,7 @@ class TestWrapperImportHint:
         self, sandbox_with_runtime
     ):
         failed = outcome(exit_code=1, output=_tb("anything"))
-        with patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+        with patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
             result = await sandbox_with_runtime.start_code_job("import x", wait_s=60)
 
         assert _WRAPPER_IMPORT_HINT not in result.output
@@ -528,7 +529,7 @@ async def test_a_failure_that_is_not_a_wrapper_import_reads_nothing(sandbox_with
     sandbox_with_runtime._install_package = AsyncMock(return_value=True)
     with patch.object(
         execution_mod, "_installed_wrapper_servers", AsyncMock(return_value=frozenset())
-    ) as reader, patch.object(jobs, "run_job", new=AsyncMock(return_value=failed)):
+    ) as reader, patch.object(jobs_runner, "run_job", new=AsyncMock(return_value=failed)):
         result = await sandbox_with_runtime.start_code_job(
             "import tools.researchdata.foo", wait_s=60
         )

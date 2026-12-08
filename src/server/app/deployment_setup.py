@@ -1,6 +1,6 @@
 """The setup step of a self-hosted deployment.
 
-Mounted only on an open-source server (``setup_settings.self_hosted``): a hosted
+Mounted only on an open-source server (``setup_settings.lifecycle.self_hosted``): a hosted
 server's keys and sandbox provider are its operator's, set in its environment,
 and no user of it may change them.
 """
@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from src.server.database.encryption import encryption_configured
+from src.config.encryption import encryption_configured
 from src.server.models.setup_settings import (
     SaveKeysRequest,
     SaveSandboxRequest,

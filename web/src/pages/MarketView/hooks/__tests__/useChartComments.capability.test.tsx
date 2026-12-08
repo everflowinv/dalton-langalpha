@@ -5,7 +5,7 @@
  */
 import { renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChartCommentsHost } from '@/pages/ChatAgent/components/viewers/comments/chart/ChartComments';
+import type { ChartCommentsHost } from '@/packs/finance/chartComments/ChartComments';
 import { useChartComments } from '../useChartComments';
 
 const state = vi.hoisted(() => ({

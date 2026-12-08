@@ -1178,7 +1178,7 @@ def test_standalone_release_excludes_dalton_richard_earnings() -> None:
 def test_cos_tool_and_prompt_gate_industry_weekly_radar_on_everflow_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ptc_agent.agent.prompts import PromptLoader
+    from harness.agent.prompts import PromptLoader
     from src.dalton import capabilities as caps_mod
     from src.dalton.tools.coverage_tools import build_coverage_tools
 

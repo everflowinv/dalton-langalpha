@@ -173,7 +173,7 @@ async def test_r6_langsmith_tracing_disables_calendar_readiness_blocks_oauth_and
     # Make all OAuth credentials, public URL, and encryption ready so ONLY LangSmith tracing decides readiness.
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.example.com")
     monkeypatch.setattr(
-        "src.server.database.encryption.encryption_configured",
+        "src.config.encryption.encryption_configured",
         lambda: True,
     )
     monkeypatch.setattr(

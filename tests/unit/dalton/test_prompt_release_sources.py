@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ptc_agent.agent.prompts import release
+from harness.agent.prompts import release
 
 
 def _data_map_sources() -> set[Path]:
@@ -29,11 +29,11 @@ def test_the_data_map_render_inputs_are_registered_sources() -> None:
     assert {"__init__.py", "builder.py", "health.py", "sources.yaml"} <= names
 
     # Every listed source exists and the digest computes over the union.
-    release.source_digest.cache_clear()
+    release._source_digest.cache_clear()
     try:
         assert release.source_digest()
     finally:
-        release.source_digest.cache_clear()
+        release._source_digest.cache_clear()
 
 
 def test_the_runtime_regenerated_overlay_is_not_a_prompt_source() -> None:
@@ -52,7 +52,7 @@ def test_the_bundle_files_beyond_code_are_registered_sources() -> None:
     names = {p.name for p in sources}
     assert {"dalton-reviewer.md", "dalton-evidence.md"} <= names
 
-    from ptc_agent.config.plugins import BUNDLES_DIR
+    from harness.config.plugins import BUNDLES_DIR
 
     for pattern in ("*/agents/*.md", "*/plugin.json", "*/mcp.json"):
         listed = {p.resolve() for p in BUNDLES_DIR.glob(pattern)}
@@ -74,17 +74,17 @@ def test_a_reviewer_description_edit_changes_the_digest() -> None:
     (desc_line,) = [ln for ln in text.splitlines() if ln.startswith("description:")]
     probed = text.replace(desc_line, desc_line + " (sync3 B5 r2 digest probe)", 1)
 
-    release.source_digest.cache_clear()
+    release._source_digest.cache_clear()
     try:
         before = release.source_digest()
         try:
             plan.write_text(probed, encoding="utf-8")
-            release.source_digest.cache_clear()
+            release._source_digest.cache_clear()
             assert release.source_digest() != before
         finally:
             plan.write_text(text, encoding="utf-8")
     finally:
-        release.source_digest.cache_clear()
+        release._source_digest.cache_clear()
 
 
 def test_sources_yaml_content_changes_the_digest() -> None:
@@ -95,15 +95,15 @@ def test_sources_yaml_content_changes_the_digest() -> None:
         for p in release._sources()
         if p.name == "sources.yaml" and "data_map" in p.parts
     )
-    release.source_digest.cache_clear()
+    release._source_digest.cache_clear()
     try:
         before = release.source_digest()
         original = yaml_path.read_bytes()
         try:
             yaml_path.write_bytes(original + b"\n# sync3 B5 digest probe\n")
-            release.source_digest.cache_clear()
+            release._source_digest.cache_clear()
             assert release.source_digest() != before
         finally:
             yaml_path.write_bytes(original)
     finally:
-        release.source_digest.cache_clear()
+        release._source_digest.cache_clear()

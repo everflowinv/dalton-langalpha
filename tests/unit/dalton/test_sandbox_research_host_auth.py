@@ -14,9 +14,9 @@ import pytest
 def test_item3_research_host_builtin_http_carries_bearer_header_to_sandbox_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ptc_agent.config.core import MCPServerConfig
-    from ptc_agent.core.sandbox import assets as assets_mod
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.config.core import MCPServerConfig
+    from harness.core.sandbox import assets as assets_mod
+    from harness.core.tool_generator import ToolFunctionGenerator
 
     rh_token = "rh-sandbox-token-item3-999"
     admin_token = "rh-admin-secret-never-ship-888"
@@ -88,7 +88,7 @@ def test_item3_research_host_builtin_http_carries_bearer_header_to_sandbox_runti
 
 def test_only_research_host_sandbox_token_ships_to_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     """Vendor keys and bridge tokens on built-in HTTP servers stay host-side."""
-    from ptc_agent.core.tool_generator import _sandbox_research_host_headers
+    from harness.core.tool_generator import _sandbox_research_host_headers
 
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "rh-sandbox-readonly-token")
     assert _sandbox_research_host_headers({"Authorization": "Bearer rh-sandbox-readonly-token"}) == {

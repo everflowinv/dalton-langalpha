@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTask
+from harness.agent.middleware.background_subagent.registry import BackgroundTask
 from src.server.services.runs.subagent_usage import persist_subagent_usage
 
 USAGE_MODULE = "src.server.services.persistence.usage"

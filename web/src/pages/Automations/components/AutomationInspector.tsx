@@ -22,7 +22,7 @@ import { useAutomationPlace } from '../hooks/useAutomationPlace';
 import { useDeliveryOptions } from '../hooks/useDeliveryOptions';
 import { useExecutions } from '../hooks/useExecutions';
 import { useOpenThread } from '../hooks/useOpenThread';
-import type { WatchedReading } from '../hooks/useWatchedReadings';
+import type { TriggerReading } from '@/packs/slots/automations';
 import { useWorkspaceOptions, workspaceNameOf } from '../hooks/useWorkspaceOptions';
 import {
   type DeliveryNames,
@@ -36,13 +36,11 @@ import {
   formatDeliveryFailureReason,
   matchAttemptForTarget,
 } from '../utils/delivery';
-import { distanceLabel } from '../utils/price';
 import { scheduleSentence } from '../utils/schedule';
 import { attentionLinks, automationActions, automationStatusUi, describeRun } from '../utils/status';
 import { isDeletedTask, isForbiddenError } from '../utils/taskKind';
 import { DeletedMeta, ModificationHistory, RecordTabs, RollbackDialog } from './ModificationHistory';
 import { formatDateTimeShort, formatDuration } from '../utils/time';
-import { PriceMeter } from './PriceMeter';
 import { RunReport } from './RunReport';
 import { StatusGlyph } from './StatusMark';
 // DALTON-HOOK(dalton-notify): render per-automation push notification settings in detail inspector
@@ -57,7 +55,8 @@ const INSTRUCTION_FOLD_LINES = 10;
 // DALTON-HOOK(company-automations): company agents hide run, dismiss, and skip. Pause uses the detail version. Delete moves the task to the recycle bin.
 interface AutomationInspectorProps {
   automation: Automation;
-  reading: WatchedReading | undefined;
+  /** Where it stands now, for a pack's type that reads one. */
+  reading: TriggerReading | undefined;
   /** The run a link or a history row opened; null reports the newest. */
   runId: string | null;
   onOpenRun: (runId: string) => void;
@@ -197,10 +196,10 @@ export default function AutomationInspector({
       {a.description && <p className="automation-inspector-desc">{a.description}</p>}
       <p className="automation-inspector-schedule">{scheduleSentence(a, t, locale, now)}</p>
 
-      {reading?.reading && (
+      {reading?.meter && (
         <div className="automation-inspector-meter">
-          <div className="automation-mono automation-inspector-reading mb-1">{distanceLabel(reading.reading, t, locale)}</div>
-          <PriceMeter reading={reading.reading} symbol={reading.symbol} />
+          <div className="automation-mono automation-inspector-reading mb-1">{reading.distance}</div>
+          {reading.meter}
         </div>
       )}
 

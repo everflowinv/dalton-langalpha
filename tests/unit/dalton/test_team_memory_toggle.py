@@ -13,15 +13,15 @@ from fastapi import HTTPException
 import psycopg
 import pytest
 
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.agent.graph import build_ptc_graph_with_session
-from ptc_agent.agent.middleware.runtime_context.epoch import Workspace
-from ptc_agent.agent.prompts.loader import PromptLoader
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox.asset_gate import AssetGate
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.session import Session
+from harness.agent.agent import AgentBuilder
+from src.server.services.agent_build import build_agent_graph_with_session
+from harness.agent.middleware.runtime_context.epoch import Workspace
+from harness.agent.prompts.loader import PromptLoader
+from harness.config.agent import AgentConfig
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox.asset_gate import AssetGate
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.session import Session
 from src.config import settings as app_settings
 from src.dalton import access_tiers as dalton_tiers
 from src.dalton import sharing as dalton_sharing
@@ -576,15 +576,15 @@ async def test_colleague_turn_in_enabled_workspace_uses_workspace_setting(
         ),
     )
 
-    import ptc_agent.agent.graph as graph_mod
+    import src.server.services.agent_build as graph_mod
     import src.server.database.user_vault_secrets as vault_db
 
-    fake_agent = create_autospec(PTCAgent, instance=True)
-    fake_agent.create_agent.return_value = "BUILT_GRAPH"
+    fake_agent = create_autospec(AgentBuilder, instance=True)
+    fake_agent.build.return_value = "BUILT_GRAPH"
     monkeypatch.setattr(
         graph_mod,
-        "PTCAgent",
-        create_autospec(PTCAgent, return_value=fake_agent),
+        "AgentBuilder",
+        create_autospec(AgentBuilder, return_value=fake_agent),
     )
     monkeypatch.setattr(
         graph_mod,
@@ -608,14 +608,14 @@ async def test_colleague_turn_in_enabled_workspace_uses_workspace_setting(
     )
 
     fake_session = create_autospec(Session, instance=True)
-    fake_session.sandbox = create_autospec(PTCSandbox, instance=True)
+    fake_session.sandbox = create_autospec(Sandbox, instance=True)
     fake_session.sandbox.vault_secrets = {}
     fake_session.mcp_registry = object()
     fake_session.mcp_tool_summary = "SUMMARY"
     fake_config = create_autospec(AgentConfig, instance=True)
     fake_config.search_api = "openclaw"
 
-    await build_ptc_graph_with_session(
+    await build_agent_graph_with_session(
         session=fake_session,
         config=fake_config,
         user_id="u-chao",
@@ -624,7 +624,7 @@ async def test_colleague_turn_in_enabled_workspace_uses_workspace_setting(
         role="analyst",
     )
 
-    call_kwargs = fake_agent.create_agent.call_args.kwargs
+    call_kwargs = fake_agent.build.call_args.kwargs
     assert call_kwargs.get("team_memory_enabled") is True
     assert call_kwargs.get("user_tier") == "internal"
     assert "**1542**" in map_builder.resolve_prompt_data_map()
@@ -827,9 +827,9 @@ async def test_codex_round_trip_preserves_prefix_and_appends_runtime_messages(
     from langchain_openai.chat_models.base import BaseChatOpenAI
     from langgraph.checkpoint.memory import InMemorySaver
 
-    from ptc_agent.agent.main_state import MainAgentState
-    from ptc_agent.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.main_state import MainAgentState
+    from harness.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_TEXT,
         TEAM_MEMORY_ROW_KIND,
@@ -837,11 +837,11 @@ async def test_codex_round_trip_preserves_prefix_and_appends_runtime_messages(
         TurnContextMiddleware,
         runtime_update_from_message,
     )
-    from ptc_agent.agent.middleware.runtime_context.frozen_prompt import (
+    from harness.agent.middleware.runtime_context.frozen_prompt import (
         STATE_SYSTEM_PIN,
         SystemPinMiddleware,
     )
-    from ptc_agent.agent.middleware.tool_surface import ToolSurfaceMiddleware
+    from harness.agent.middleware.tool_surface import ToolSurfaceMiddleware
     from src.llms.llm import create_llm
 
     @tool
@@ -1012,12 +1012,12 @@ async def test_codex_off_to_on_uses_additional_tools_and_off_refuses_tool_call(
     from langchain_core.tools import tool
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
 
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_TEXT,
         TurnContextMiddleware,
     )
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_SURFACE_KEY,
         ToolSurfaceMiddleware,
     )
@@ -1130,8 +1130,8 @@ async def test_team_memory_notice_reappended_after_compaction_and_legacy_pin() -
     row stays out of summarization and baseline drift counts."""
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from ptc_agent.agent.middleware.compaction.summary_request import _summarizable
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.middleware.compaction.summary_request import _summarizable
+    from harness.agent.middleware.runtime_context import (
         NON_CHANGE_ROW_KINDS,
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_TEXT,
@@ -1140,13 +1140,13 @@ async def test_team_memory_notice_reappended_after_compaction_and_legacy_pin() -
         render_update_row,
         runtime_update_from_message,
     )
-    from ptc_agent.agent.middleware.runtime_context.baseline import _retained_change_rows
-    from ptc_agent.agent.middleware.runtime_context.durable import (
+    from harness.agent.middleware.runtime_context.baseline import _retained_change_rows
+    from harness.agent.middleware.runtime_context.durable import (
         DurableUpdate,
         build_update_message,
     )
-    from ptc_agent.agent.middleware.runtime_context.frozen_prompt import STATE_SYSTEM_PIN
-    from ptc_agent.agent.prompts import guidance_template_vars, init_loader
+    from harness.agent.middleware.runtime_context.frozen_prompt import STATE_SYSTEM_PIN
+    from harness.agent.prompts import guidance_template_vars, init_loader
 
     assert TEAM_MEMORY_ROW_KIND in NON_CHANGE_ROW_KINDS
     now = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
@@ -1320,18 +1320,18 @@ async def test_conversation_search_tool_rechecks_team_memory_toggle_at_execution
 def test_ptc_agent_passes_conversation_search_enabled_to_turn_context_middleware(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PTCAgent.create_agent passes the effective conversation_search_enabled
+    """AgentBuilder.create_agent passes the effective conversation_search_enabled
     into TurnContextMiddleware while keeping ToolSurfaceMiddleware and
     SystemPinMiddleware unmodified."""
     from unittest.mock import patch
 
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
-    from ptc_agent.agent.middleware.runtime_context import TurnContextMiddleware
-    from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.agent.middleware.runtime_context import TurnContextMiddleware
+    from harness.core.paths import SandboxLayout, WorkspaceLayout
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -1354,11 +1354,11 @@ def test_ptc_agent_passes_conversation_search_enabled_to_turn_context_middleware
 
         def _fake_create_agent(_model: Any, **kwargs: Any) -> Any:
             captured.append(kwargs)
-            g = create_autospec(PTCAgent, instance=True)
+            g = create_autospec(AgentBuilder, instance=True)
             g.with_config = lambda *_a, **_kw: g
             return g
 
-        fake_sandbox = create_autospec(PTCSandbox, instance=True)
+        fake_sandbox = create_autospec(Sandbox, instance=True)
         fake_sandbox.assets = AssetGate()
         fake_sandbox.config = cfg
         fake_sandbox.working_dir = "/home/workspace"
@@ -1376,12 +1376,12 @@ def test_ptc_agent_passes_conversation_search_enabled_to_turn_context_middleware
         with (
             patch.object(AgentConfig, "get_llm_client", return_value=llm),
             patch(
-                "ptc_agent.agent.middleware.compaction.compact.create_llm",
+                "harness.agent.middleware.compaction.compact.create_llm",
                 return_value=llm,
             ),
-            patch("ptc_agent.agent.agent.create_agent", side_effect=_fake_create_agent),
+            patch("harness.agent.agent.create_agent", side_effect=_fake_create_agent),
         ):
-            PTCAgent(cfg).create_agent(
+            AgentBuilder(cfg).build(
                 llm=llm,
                 thread_id="t-wiring",
                 sandbox=fake_sandbox,
@@ -1424,8 +1424,8 @@ def _build_ptc_agent_kwargs(
 ) -> dict[str, Any]:
     from unittest.mock import patch
 
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -1433,8 +1433,8 @@ def _build_ptc_agent_kwargs(
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.paths import SandboxLayout, WorkspaceLayout
 
     cfg = AgentConfig(
         llm=LLMConfig(name="test-model"),
@@ -1448,11 +1448,11 @@ def _build_ptc_agent_kwargs(
 
     def _fake_create_agent(_model: Any, **kwargs: Any) -> Any:
         captured.append(kwargs)
-        g = create_autospec(PTCAgent, instance=True)
+        g = create_autospec(AgentBuilder, instance=True)
         g.with_config = lambda *_a, **_kw: g
         return g
 
-    fake_sandbox = create_autospec(PTCSandbox, instance=True)
+    fake_sandbox = create_autospec(Sandbox, instance=True)
     fake_sandbox.assets = AssetGate()
     fake_sandbox.config = cfg
     fake_sandbox.working_dir = "/home/workspace"
@@ -1470,12 +1470,12 @@ def _build_ptc_agent_kwargs(
     with (
         patch.object(AgentConfig, "get_llm_client", return_value=model),
         patch(
-            "ptc_agent.agent.middleware.compaction.compact.create_llm",
+            "harness.agent.middleware.compaction.compact.create_llm",
             return_value=model,
         ),
-        patch("ptc_agent.agent.agent.create_agent", side_effect=_fake_create_agent),
+        patch("harness.agent.agent.create_agent", side_effect=_fake_create_agent),
     ):
-        PTCAgent(cfg).create_agent(
+        AgentBuilder(cfg).build(
             llm=model,
             thread_id="t-real-build",
             sandbox=fake_sandbox,
@@ -1505,9 +1505,9 @@ async def test_gpt62_and_codex_toggle_and_post_deploy_first_turn_preserve_system
     from langchain_openai.chat_models.base import BaseChatOpenAI
     from langgraph.checkpoint.memory import InMemorySaver
 
-    from ptc_agent.agent.main_state import MainAgentState
-    from ptc_agent.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.main_state import MainAgentState
+    from harness.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_MARKER,
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_MARKER,
@@ -1515,12 +1515,12 @@ async def test_gpt62_and_codex_toggle_and_post_deploy_first_turn_preserve_system
         RowCarrierMiddleware,
         TurnContextMiddleware,
     )
-    from ptc_agent.agent.middleware.runtime_context.frozen_prompt import (
+    from harness.agent.middleware.runtime_context.frozen_prompt import (
         STATE_SYSTEM_PIN,
         SystemPinMiddleware,
     )
-    from ptc_agent.agent.middleware.tool_surface import ToolSurfaceMiddleware
-    from ptc_agent.agent.prompts import release
+    from harness.agent.middleware.tool_surface import ToolSurfaceMiddleware
+    from harness.agent.prompts import release
     from src.llms.llm import create_llm
 
     cached_md = _sample_cached_data_map_markdown()
@@ -1679,12 +1679,12 @@ def test_toggle_before_compaction_threshold_does_not_trigger_at_turn_start(
 
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-    from ptc_agent.agent.middleware.compaction.rebuild import TurnStartRebuilds
-    from ptc_agent.agent.middleware.runtime_context.frozen_prompt import (
+    from harness.agent.middleware.compaction.rebuild import TurnStartRebuilds
+    from harness.agent.middleware.runtime_context.frozen_prompt import (
         STATE_SYSTEM_PIN,
         due,
     )
-    from ptc_agent.agent.prompts import release
+    from harness.agent.prompts import release
     from src.llms.llm import create_llm
 
     cached_md = _sample_cached_data_map_markdown()
@@ -1756,15 +1756,15 @@ async def test_team_memory_notice_reappended_after_compaction_and_window_trim() 
     turn re-emits the current toggle notice because visible history lacks one."""
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from ptc_agent.agent.middleware.compaction.window import trim as window_trim
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.middleware.compaction.window import trim as window_trim
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_MARKER,
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ROW_KIND,
         TurnContextMiddleware,
         runtime_update_from_message,
     )
-    from ptc_agent.agent.transcript.identity import Window
+    from harness.agent.transcript.identity import Window
 
     now = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
 
@@ -1867,9 +1867,9 @@ async def test_claude_code_static_prompt_tools_and_runtime_notices(
 
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from ptc_agent.agent.claude_code.agent import ClaudeCodeGraph
-    from ptc_agent.agent.claude_code.runtime import turn_prompt
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.claude_code.agent import ClaudeCodeGraph
+    from harness.agent.claude_code.runtime import turn_prompt
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_MARKER,
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_MARKER,
@@ -1878,8 +1878,8 @@ async def test_claude_code_static_prompt_tools_and_runtime_notices(
         TurnContextMiddleware,
         runtime_update_from_message,
     )
-    from ptc_agent.config.agent import Admitted, AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.config.agent import Admitted, AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -1887,8 +1887,8 @@ async def test_claude_code_static_prompt_tools_and_runtime_notices(
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.paths import SandboxLayout, WorkspaceLayout
     from src.llms.llm import create_llm
 
     cached_md = _sample_cached_data_map_markdown()
@@ -1918,7 +1918,7 @@ async def test_claude_code_static_prompt_tools_and_runtime_notices(
         )
 
         def _build_claude_graph(team_memory_enabled: bool) -> ClaudeCodeGraph:
-            fake_sandbox = create_autospec(PTCSandbox, instance=True)
+            fake_sandbox = create_autospec(Sandbox, instance=True)
             fake_sandbox.assets = AssetGate()
             fake_sandbox.config = cfg
             fake_sandbox.working_dir = "/home/workspace"
@@ -1935,11 +1935,11 @@ async def test_claude_code_static_prompt_tools_and_runtime_notices(
             with (
                 patch.object(AgentConfig, "get_llm_client", return_value=claude_target),
                 patch(
-                    "ptc_agent.agent.middleware.compaction.compact.create_llm",
+                    "harness.agent.middleware.compaction.compact.create_llm",
                     return_value=claude_target,
                 ),
             ):
-                return PTCAgent(cfg).create_agent(
+                return AgentBuilder(cfg).build(
                     llm=claude_target,
                     thread_id="t-claude-toggle",
                     sandbox=fake_sandbox,
@@ -2084,10 +2084,10 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
 
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
-    from ptc_agent.agent.subagents.builtins import BUILTIN_SUBAGENTS
-    from ptc_agent.agent.subagents.compiler import SubagentCompiler
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.agent.subagents.builtins import builtin_subagents
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -2095,8 +2095,8 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.paths import SandboxLayout, WorkspaceLayout
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
     from src.dalton.tools import conversation_tools as conv_tools_mod
 
@@ -2153,7 +2153,7 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
         assert "团队记忆可用时（以本轮运行时说明为准）" not in tool_guide_standalone
 
         # 2) SubagentCompiler with non-empty MCP registry (so tool_guide IS rendered)
-        from ptc_agent.core.mcp_schema import MCPToolInfo
+        from harness.core.mcp_schema import MCPToolInfo
 
         fake_tool = MCPToolInfo(
             name="get_stock_history",
@@ -2180,8 +2180,9 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
             current_time="2026-11-21 10:00 UTC",
             thread_id="t-sub",
         )
+        subagents = builtin_subagents()
         for sub_name in ("general-purpose", "data-prep", "equity-analyst", "report-builder"):
-            compiled = compiler.compile(BUILTIN_SUBAGENTS[sub_name])
+            compiled = compiler.compile(subagents[sub_name])
             assert "<tool_guide>" in compiled["system_prompt"]
             assert "conversation_search" not in compiled["system_prompt"]
             assert "归档统计：" not in compiled["system_prompt"]
@@ -2189,7 +2190,7 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
     finally:
         map_builder.set_turn_data_map(None)
 
-    # 3) Company tier tool mount + runtime refusal + build_ptc_graph_with_session
+    # 3) Company tier tool mount + runtime refusal + build_agent_graph_with_session
     assert "conversation_search" not in {
         t.name
         for t in build_dalton_tools("analyst", user_tier="company", team_memory_enabled=True)
@@ -2209,18 +2210,18 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
     assert company_refused["ok"] is False
     assert company_refused["error"] == "external_member_forbidden"
 
-    # 4) PTCAgent.create_agent end-to-end check for external/company vs internal main & subagents
+    # 4) AgentBuilder.create_agent end-to-end check for external/company vs internal main & subagents
     llm = GenericFakeChatModel(messages=iter([]))
 
     def _build_full(user_tier: str, team_memory_enabled: bool) -> dict[str, Any]:
-        from ptc_agent.agent.agent import create_subagents as orig_create_subagents
+        from harness.agent.agent import create_subagents as orig_create_subagents
 
         captured: list[dict[str, Any]] = []
         captured_subagents: list[dict[str, Any]] = []
 
         def _fake_create_agent(_model: Any, **kwargs: Any) -> Any:
             captured.append(kwargs)
-            g = create_autospec(PTCAgent, instance=True)
+            g = create_autospec(AgentBuilder, instance=True)
             g.with_config = lambda *_a, **_kw: g
             return g
 
@@ -2229,7 +2230,7 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
             captured_subagents.extend(specs)
             return specs
 
-        fake_sandbox = create_autospec(PTCSandbox, instance=True)
+        fake_sandbox = create_autospec(Sandbox, instance=True)
         fake_sandbox.assets = AssetGate()
         fake_sandbox.config = cfg
         fake_sandbox.working_dir = "/home/workspace"
@@ -2243,16 +2244,16 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
         with (
             patch.object(AgentConfig, "get_llm_client", return_value=llm),
             patch(
-                "ptc_agent.agent.middleware.compaction.compact.create_llm",
+                "harness.agent.middleware.compaction.compact.create_llm",
                 return_value=llm,
             ),
-            patch("ptc_agent.agent.agent.create_agent", side_effect=_fake_create_agent),
+            patch("harness.agent.agent.create_agent", side_effect=_fake_create_agent),
             patch(
-                "ptc_agent.agent.agent.create_subagents",
+                "harness.agent.agent.create_subagents",
                 side_effect=_capture_create_subagents,
             ),
         ):
-            PTCAgent(cfg).create_agent(
+            AgentBuilder(cfg).build(
                 llm=llm,
                 thread_id="t-tier",
                 sandbox=fake_sandbox,
@@ -2305,9 +2306,9 @@ async def test_in_turn_compaction_reemits_team_memory_notice_before_next_model_c
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
 
-    from ptc_agent.agent.middleware.compaction.middleware import CompactionMiddleware
-    from ptc_agent.agent.middleware.compaction.compact import Summarizer
-    from ptc_agent.agent.middleware.runtime_context import (
+    from harness.agent.middleware.compaction.middleware import CompactionMiddleware
+    from harness.agent.middleware.compaction.compact import Summarizer
+    from harness.agent.middleware.runtime_context import (
         TEAM_MEMORY_OFF_MARKER,
         TEAM_MEMORY_OFF_TEXT,
         TEAM_MEMORY_ON_MARKER,
@@ -2435,13 +2436,13 @@ async def test_pre_deploy_off_thread_withholds_additional_tools_until_enabled(
     from langchain_core.tools import tool
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_SURFACE_KEY,
         ToolSurfaceMiddleware,
         is_tool_change_message,
     )
     from src.llms.llm import create_llm
-    from tests.unit.ptc_agent.agent.prefix_stability import anthropic_model
+    from tests.unit.harness.agent.prefix_stability import anthropic_model
 
     @tool
     def search_data(query: str) -> str:
@@ -2565,7 +2566,7 @@ async def test_pre_deploy_off_thread_compaction_keeps_conversation_search_out_un
     from langchain_core.tools import tool
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_SURFACE_KEY,
         ToolSurfaceMiddleware,
         _as_responses_tool,
@@ -2573,7 +2574,7 @@ async def test_pre_deploy_off_thread_compaction_keeps_conversation_search_out_un
     )
     from src.llms.llm import create_llm
     from src.llms.provider_compaction import SIDECAR_KEY
-    from tests.unit.ptc_agent.agent.prefix_stability import anthropic_model
+    from tests.unit.harness.agent.prefix_stability import anthropic_model
 
     @tool
     def search_data(query: str) -> str:
@@ -2734,13 +2735,13 @@ async def test_post_deploy_thread_with_stored_conversation_search_keeps_it_acros
     from langchain_core.tools import tool
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_SURFACE_KEY,
         ToolSurfaceMiddleware,
         _as_responses_tool,
     )
     from src.llms.llm import create_llm
-    from tests.unit.ptc_agent.agent.prefix_stability import anthropic_model
+    from tests.unit.harness.agent.prefix_stability import anthropic_model
 
     @tool
     def search_data(query: str) -> str:
@@ -2860,7 +2861,7 @@ async def test_compaction_replayed_tool_addition_excluded_when_team_memory_off(
     from langchain_core.tools import tool
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_CHANGE_SOURCE,
         TOOL_SURFACE_KEY,
         TOOL_WIRE_KEY,
@@ -2871,7 +2872,7 @@ async def test_compaction_replayed_tool_addition_excluded_when_team_memory_off(
     from src.llms.llm import create_llm
     from src.llms.operator_channel import INLINE_TOOLS_BETA
     from src.llms.provider_compaction import SIDECAR_KEY
-    from tests.unit.ptc_agent.agent.prefix_stability import anthropic_model
+    from tests.unit.harness.agent.prefix_stability import anthropic_model
 
     @tool
     def search_data(query: str) -> str:
@@ -3081,13 +3082,13 @@ async def test_anthropic_deferred_stored_conversation_search_stays_deferred_with
     from langchain_core.messages import AIMessage, HumanMessage
     from langchain_core.tools import tool
 
-    from ptc_agent.agent.middleware.tool_surface import (
+    from harness.agent.middleware.tool_surface import (
         TOOL_SURFACE_KEY,
         ToolSurfaceMiddleware,
         is_tool_change_message,
     )
     from src.llms.provider_compaction import SIDECAR_KEY
-    from tests.unit.ptc_agent.agent.prefix_stability import anthropic_model
+    from tests.unit.harness.agent.prefix_stability import anthropic_model
 
     @tool
     def search_data(query: str) -> str:

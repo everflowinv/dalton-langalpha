@@ -130,7 +130,7 @@ def test_wrapper_rejects_mcp_error_flag_through_the_real_settle_chain(
     """isError=true 的应答走运行时真实解包链（_settle_reply → _unwrap_mcp_content
     → _is_error_result）：解包值里没有任何错误标志，is_error 是唯一判据，
     collect 判失败并保留值里的错误文本。"""
-    from src.ptc_agent.core.sandbox import mcp_client_runtime
+    from harness.core.sandbox import mcp_client_runtime
 
     collect_mod = _load_collect_module()
     monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
@@ -179,7 +179,7 @@ def test_transport_prefers_the_flag_preserving_entry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """运行时带 call_mcp_tool_with_error_flag 时，传输路选它而不是值通道。"""
-    from src.ptc_agent.core.sandbox import mcp_client_runtime
+    from harness.core.sandbox import mcp_client_runtime
 
     collect_mod = _load_collect_module()
     monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)

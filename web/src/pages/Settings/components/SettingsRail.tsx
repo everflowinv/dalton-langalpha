@@ -11,6 +11,8 @@ import { useDaltonCoverageUnits } from '@/lib/dalton/coverage'; // DALTON-HOOK(s
 import { useWeixinExternalVisibility } from '../panels/dalton/useWeixinVisibility'; // DALTON-HOOK(weixin-multi-account)
 import { isDesktopShell } from '@/lib/desktop';
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
+import { useServerPacks } from '@/hooks/useServerPacks';
+import type { OfferedPacks } from '@/packs/offered';
 import { isImeComposing } from '@/lib/ime';
 import { matchesAllWords, queryWords } from '@/lib/textMatch';
 // DALTON-HOOK(settings-section): filter searchable Dalton settings by live card visibility
@@ -19,7 +21,7 @@ import {
   type DaltonSettingVisibilityContext,
 } from '../panels/dalton/DaltonCosSharingCard';
 // DALTON-HOOK(standalone-core): import capability-aware settingLabelKey for rendered search titles
-import { GROUPS, SECTIONS, searchableSettings, sectionOffered, settingLabelKey, settingSearchText, type SettingEntry, type SettingsView } from '../sections';
+import { GROUPS, SECTIONS, portalIndex, searchableSettings, sectionOffered, settingLabelKey, settingSearchText, type SettingEntry, type SettingsView } from '../sections';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { usePortalHost } from '@/components/AccountPortal/PortalHost';
 import { activePortalPath, portalSettingsPath } from '@/components/AccountPortal/portalPaths';
@@ -78,13 +80,14 @@ const portalLink = (item: PortalNavItem): RailLink => ({
 function railGroups(
   t: (key: string) => string,
   nav: PortalNavGroup[] | null,
-  ctx?: DaltonSettingVisibilityContext | null,
+  ctx: DaltonSettingVisibilityContext | null | undefined,
+  offered: OfferedPacks,
 ): RailGroup[] {
   const personal = nav?.find((group) => group.label === null)?.items.map(portalLink) ?? [];
   const named = nav?.filter((group) => group.label !== null) ?? [];
   return GROUPS.flatMap((group) => {
-    // DALTON-HOOK(settings-reorg): pass daltonVisibility to sectionOffered for tier, capability & coverage filtering
-    const sections = group.sections.filter((s) => sectionOffered(s, nav !== null, ctx));
+    // DALTON-HOOK(settings-reorg): pass daltonVisibility and offered packs to sectionOffered for tier, capability & coverage filtering
+    const sections = group.sections.filter((s) => sectionOffered(s, nav !== null, ctx, offered));
     const links = sections.map((section): RailLink => ({
       id: `section:${section}`,
       to: `/settings?tab=${section}`,
@@ -95,7 +98,7 @@ function railGroups(
       // DALTON-HOOK(hide-experiments): omit empty groups when all their sections are hidden
       return links.length > 0 ? [{ key: group.labelKey, label: t(group.labelKey), links }] : [];
     }
-    links.splice(sections.indexOf(group.portalAfter) + 1 || links.length, 0, ...personal);
+    links.splice(portalIndex(group, sections), 0, ...personal);
     return [
       ...(links.length > 0 ? [{ key: group.labelKey, label: t(group.labelKey), links }] : []),
       ...named.map((g, i) => ({ key: `portal:${i}:${g.label}`, label: g.label ?? '', links: g.items.map(portalLink) })),
@@ -190,15 +193,16 @@ export function SettingsRail({ view }: { view: Exclude<SettingsView, { kind: 'aw
   // DALTON-HOOK(settings-section): filter searchable settings by card-level permissions and feature flags
   const daltonVisibility = useDaltonSettingsVisibility();
   const features = useFeatures().data;
+  const offered = useServerPacks();
   // The portal's pages are found here too, as they replace Settings' own
   // Plan and Integrations once listed.
   const results = useMemo((): SearchResult[] => [
-    ...searchableSettings(isDesktopShell(), daltonVisibility, (key) => isFeatureEnabled(features, key))
-      .filter((entry) => sectionOffered(entry.section, nav !== null, daltonVisibility))
+    ...searchableSettings(isDesktopShell(), daltonVisibility, (key) => isFeatureEnabled(features, key), offered)
+      .filter((entry) => sectionOffered(entry.section, nav !== null, daltonVisibility, offered))
       .map((entry): SearchResult => ({ kind: 'setting', entry })),
     ...portalSearchPages(nav).map((page): SearchResult => ({ kind: 'portal', page })),
-  ], [daltonVisibility, features, nav]);
-  const groups = railGroups(t, nav, daltonVisibility);
+  ], [daltonVisibility, features, nav, offered]);
+  const groups = railGroups(t, nav, daltonVisibility, offered);
   const currentId = currentLinkId(view, nav);
   const words = queryWords(query);
   const matches = words.length === 0

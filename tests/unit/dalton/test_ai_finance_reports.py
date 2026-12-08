@@ -594,7 +594,7 @@ def test_renderer_imports_from_a_neutral_cwd(tmp_path: Path) -> None:
         "title = card['header']['title']['content']\n"
         "assert title.endswith('2099-01-15'), title\n"
         "assert card['schema'] == '2.0'\n"
-        "assert not any(name.startswith(('src.', 'ptc_agent', 'structlog')) for name in sys.modules)\n"
+        "assert not any(name.startswith(('src.', 'harness', 'ptc_agent', 'structlog')) for name in sys.modules)\n"
     )
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)

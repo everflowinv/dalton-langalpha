@@ -41,7 +41,7 @@ def _make_backend_autospec(
 ) -> Any:
     """Build an autospec of the REAL ``SandboxBackend`` interface (no fabricated methods)."""
     from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     spec = create_autospec(SandboxBackend, instance=True)
     spec.workspace_dir = str(root)
@@ -459,12 +459,12 @@ async def test_p1_workflow_audit_fail_fixed_in_one_round_and_first_audit_timeout
     """§7.2 #2: Stage 4 FAIL triggers fix round 1 and converges to pass;
     first-time Stage 4 timeout (model-audit.json never created) delivers as
     delivered_with_open_issues and passes model_check.py verify-done."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -1003,8 +1003,8 @@ def test_p1_toolless_model_reviewer_compiles_with_empty_tools_and_excluded_from_
 ) -> None:
     """§7.2 #3: dalton-model-reviewer.md parses cleanly without warnings, compiles to
     tools == [], and apply_role_models.py refuses to pin a static model: onto it."""
-    from ptc_agent.agent.subagents.compiler import SubagentCompiler
-    from ptc_agent.agent.subagents.merge import plugin_definition
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.agent.subagents.merge import plugin_definition
     from scripts.dalton import apply_role_models
     from src.server.services.plugins.agents import read_agent
 
@@ -1049,10 +1049,10 @@ async def test_p1_driver_attach_files_injection_controlled_truncation_and_missin
     """§7.2 #3 & §8.6: validate_dispatch validates attachFiles; _inject_attached_files reads
     read-only files, marks missing files, preserves model-review-pack.md, truncates oversized
     files 70%/30% with explicit Chinese truncation notice, and stays within max_prompt_chars."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         _inject_attached_files,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.validation import (
+    from harness.agent.middleware.background_subagent.workflow.validation import (
         DispatchValidationError,
         check_prompt_cap,
         compose_child_prompt,
@@ -1170,8 +1170,8 @@ async def test_p1_cross_family_model_selection_and_core_single_family_fallback(
     """§7.2 #3 & lead decision: pick reviewer from a different family than the ACTUAL
     modeling subagent's effective model; under single-family DALTON_PROFILE=core,
     pick another model in the same family and record '未能异族审查' without blocking."""
-    from ptc_agent.agent.subagents.definition import SubagentDefinition
-    from ptc_agent.agent.subagents.merge import ResolvedSubagents
+    from harness.agent.subagents.definition import SubagentDefinition
+    from harness.agent.subagents.merge import ResolvedSubagents
     from src.server.services.llm.subagents import resolve_cross_family_model_reviewer
 
     def _make_roster(gp_model: str | None) -> ResolvedSubagents:
@@ -1234,18 +1234,18 @@ async def test_p1_followup_3a_workflow_quota_cooldown_retries_once_on_subscripti
     """3a: When a workflow subagent hits subscription quota cooldown, WorkflowDriver
     picks the next usable model from the authorized $0 subscription pool and retries ONCE;
     if the retry also fails, it stops retrying and returns None for main-session fallback."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
-    from ptc_agent.config.agent import TaskModel
+    from harness.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from harness.config.agent import TaskModel
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.llm.unattended_fallback import (
         FallbackAdmissionResult,
@@ -1362,7 +1362,7 @@ async def test_p1_followup_3a_workflow_quota_cooldown_retries_once_on_subscripti
                 side_effect=_fake_avail,
             ),
             patch(
-                "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+                "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
                 autospec=True,
                 return_value=None,
             ),
@@ -1546,7 +1546,7 @@ async def test_p1_r2_item1_sandbox_backend_adownload_files_and_write_failure_val
     (never relying on local host Path fallback when remote backend exists) and validates
     report write results (returning ok=False when awrite_text fails, or succeeding via aupload_files)."""
     from deepagents.backends.protocol import FileDownloadResponse
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.tools.model_audit_tools import run_check_model_numbers
 
     monkeypatch.setenv("DALTON_PROFILE", "core")
@@ -1851,12 +1851,12 @@ async def test_p1_r2_item3_capability_gated_p1_stages_preserve_p0_fix_loop(
     """Item 3: When check_model_numbers is not mounted and dalton-model-reviewer is not compiled,
     modeling_stages.js enables only ['check', 'consensus'], skips Stage 4 & 5 completely, and runs
     the P0 fix loop identically to P0-b."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -2248,8 +2248,8 @@ async def test_p1_r2_item5_runtime_actual_writer_model_and_next_verified_candida
         to the NEXT verified-available cross-family candidate;
     (2) Single-family fallback skips unavailable models and picks another verified-available model
         from the same family."""
-    from ptc_agent.agent.subagents.definition import SubagentDefinition
-    from ptc_agent.agent.subagents.merge import ResolvedSubagents
+    from harness.agent.subagents.definition import SubagentDefinition
+    from harness.agent.subagents.merge import ResolvedSubagents
     from src.server.services.llm.subagents import resolve_cross_family_model_reviewer
 
     def _make_roster(gp_model: str) -> ResolvedSubagents:
@@ -2304,8 +2304,8 @@ def test_p1_r2_item6_user_override_enabling_tools_on_reviewer_stays_zero_tools()
     """Item 6: Even when a user override (or custom shadow) enables bash/execute_code/filesystem
     on dalton-model-reviewer, merge_subagents AND SubagentCompiler.compile (both normal dispatch
     and compile_on fallback rebuild) strictly enforce tools == []."""
-    from ptc_agent.agent.subagents.compiler import SubagentCompiler
-    from ptc_agent.agent.subagents.merge import BaseSubagent, merge_subagents, plugin_definition
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.agent.subagents.merge import BaseSubagent, merge_subagents, plugin_definition
     from src.server.services.plugins.agents import read_agent
 
     agent_md = REPO_ROOT / "plugins" / "dalton" / "agents" / "dalton-model-reviewer.md"
@@ -2356,17 +2356,17 @@ async def test_p1_r2_item7_paid_model_skipped_and_single_switch_shared_between_p
     (1) Paid model in mw.fallback_models is rejected by $0 subscription-pool gate; only $0 pool model is chosen;
     (2) When pre-dispatch already switched once (task.quota_fallback_used=True) and the switched child
         hits quota exhaustion again at runtime, WorkflowDriver MUST NOT perform a second model switch."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from harness.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.llm.subagent_quota_fallback import resolve_subagent_quota_fallback
     from src.dalton.llm.unattended_fallback import (
@@ -2418,7 +2418,7 @@ async def test_p1_r2_item7_paid_model_skipped_and_single_switch_shared_between_p
             side_effect=_fake_avail,
         ),
         patch(
-            "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+            "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
             autospec=True,
             return_value=None,
         ),
@@ -2614,7 +2614,7 @@ async def test_p1_r2_item10_single_read_hash_and_stale_report_excluded_from_revi
     (1) _inject_attached_files reads each file ONCE (single aread_text call) so SHA-256 and
         truncated body come from the exact same read;
     (2) verify_review_attachments excludes stale model-audit.md belonging to a prior candidate SHA."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         _inject_attached_files,
     )
     from src.config.models import WorkflowOrchestrationConfig
@@ -3504,21 +3504,21 @@ async def test_p1_r3_resume_preserves_actual_models_and_schema_retry_keeps_pool_
     """Codex R2 #7 (resume restores actual writer/reviewer model & preserves unknown on legacy journal)
     and Grok R2 #6 (schema retry stays on selected $0 pool model with allow_quota_fallback=False)."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
         _ChildRun,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
-    from ptc_agent.config.agent import TaskModel
+    from harness.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from harness.config.agent import TaskModel
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows.journal import WorkflowJournal
 
@@ -3694,11 +3694,11 @@ async def test_p1_r3_zero_dollar_pool_rejects_custom_shadow_and_out_of_pool_vari
     (1) a user custom paid model shadowing the same whitelisted model name;
     (2) an Antigravity effort-mapped variant outside the $0 whitelist."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from ptc_agent.agent.middleware import model_resilience
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware import model_resilience
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.config.agent import TaskModel
+    from harness.config.agent import TaskModel
     from src.dalton.llm import subagent_quota_fallback as sqf
     from src.dalton.llm import unattended_fallback as uf
     from src.server.services.llm.task_model import TaskModelGate
@@ -3789,7 +3789,7 @@ async def test_p1_r3_attachment_strict_candidate_sha_and_eps_and_cleanup_guards(
     """Codex R2 #11 (attachment strict candidate SHA + driver single-read verification),
     Codex R2 #12 + Grok word-boundary (EPS 2D never guesses ordinary/diluted),
     Codex R2 #13 (cleanup strictly requires regular candidate + run_id + output_path + 64-hex SHA)."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import _inject_attached_files
+    from harness.agent.middleware.background_subagent.workflow.driver import _inject_attached_files
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows.modeling_probe import probe_model_candidate
 
@@ -3927,12 +3927,12 @@ async def test_p1_r4_hint_only_possible_mismatch_no_remodel_in_remaining_and_rev
     """R4 Item 1: POSSIBLE_MISMATCH never triggers the fix loop (fix_rounds == 0),
     is injected read-only via model-audit.md into dalton-model-reviewer, and appears
     in remaining-issues.md with cell, cited source, model value, source value, and excerpt."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -4469,11 +4469,11 @@ async def test_p1_r4_quota_fallback_real_factory_fields_and_same_client_object(
       and off-manifest `provider_route`;
     - Passes the EXACT SAME client object to admission availability check and returns it for dispatch."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from ptc_agent.agent.middleware import model_resilience
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware import model_resilience
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.config.agent import TaskModel
+    from harness.config.agent import TaskModel
     from src.dalton.llm import subagent_quota_fallback as sqf
     from src.dalton.llm import unattended_fallback as uf
     from src.server.services.llm.task_model import TaskModelGate
@@ -4586,21 +4586,21 @@ async def test_p1_r4_reviewer_sha_bound_timed_out_writer_single_draft_sha_and_re
     - Replaying dalton-model-reviewer recomputes family from current SHA's writer instead of copying stale meta;
     - Single digest_paths read for review_draft shared across injection & journal;
     - verify_done requires full 64-hex model_sha256 field & matching file digest on model-review-pack.md."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow import driver as drv_mod
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow import driver as drv_mod
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
         _ChildRun,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from harness.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows.journal import WorkflowJournal
 
@@ -5091,10 +5091,10 @@ async def test_p1_r5_item2_attachment_preserves_diff_details_and_verify_done_che
        truncates ONLY other sections/rows, and names the truncated parts in the attachment;
     2) verify-done requires an injected model-review-pack.md record with exists=True and
        injected_sha256 matching the on-disk review pack digest."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         _inject_attached_files,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.validation import (
+    from harness.agent.middleware.background_subagent.workflow.validation import (
         check_prompt_cap,
         compose_child_prompt,
     )

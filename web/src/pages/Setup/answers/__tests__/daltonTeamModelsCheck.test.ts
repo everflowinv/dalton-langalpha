@@ -23,7 +23,7 @@ vi.mock('@/api/model', () => ({
   getProviderAvailableModels: h.getProviderAvailableModels,
 }));
 
-vi.mock('@/pages/Dashboard/utils/api', () => ({
+vi.mock('@/api/user', () => ({
   getPreferences: h.getPreferences,
 }));
 

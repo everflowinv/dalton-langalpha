@@ -9,7 +9,7 @@ Each entry is captured in a **fresh isolated subprocess**
 variables, disabled ``.env`` auto-loading, empty ``HOME`` (never reads
 ``~/.ptc-agent/skills``), deterministic offline data-map token estimation
 (``max(1, len(md) // 2)`` — zero dependency on ``tiktoken`` vocabulary cache),
-and the real production graph builder ``build_ptc_graph_with_session`` (with
+and the real production graph builder ``build_agent_graph_with_session`` (with
 ``research_writing_enabled=True``, ``tool_summary=None`` against fixed
 ``MCPToolInfo`` definitions, a fixed PostgreSQL cached data-map record, and a
 directly-bound MCP tool).

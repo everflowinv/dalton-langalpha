@@ -408,11 +408,11 @@ async def test_stage2b_and_fix_timeout_reprobe_and_accept_abs_path(
       and matches fallback ledger hash.
     - Uncontrolled disk mutation during Stage 2b (unmatched receipt/coord_map) -> failUnusable.
     """
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -1215,13 +1215,13 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
     - Automatic fallback is enabled in Everflow and Standalone Core (`DALTON_ENABLED=1`),
       and disabled when Dalton is disabled (`DALTON_ENABLED=0`)."""
     from langchain_core.messages import ToolMessage
-    from ptc_agent.agent.middleware.background_subagent import dispatch, task_actions
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent import dispatch, task_actions
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
         TaskRunRefused,
     )
-    from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
-    from ptc_agent.config.agent import TaskAsk, TaskModel
+    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from harness.config.agent import TaskAsk, TaskModel
     from src.dalton.llm.subagent_quota_fallback import (
         QUOTA_FALLBACK_REASONS,
         is_quota_fallback_eligible,
@@ -1309,7 +1309,7 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
             )
 
             mp.setattr(
-                "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+                "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
                 AsyncMock(return_value=None),
             )
             graph_on_called: list[str] = []

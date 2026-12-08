@@ -1,0 +1,14 @@
+{% if finance_enabled %}
+
+## Financial Tools (Direct)
+
+When a financial tool and an MCP function share a name, the tool is the callable one; reach for the MCP version only when you need the raw result inside Python.
+
+{# DALTON-HOOK(prompt-compaction): report the price time the tool returned; reuse data that is already fresh enough; drop verbose direct tool table. #}
+Reuse data you already have when it is fresh enough for the task.
+
+报告工具实际返回的价格时间和交易时段。
+{% if market_watch_enabled %}
+`watch_market` starts or stops a live price watch (`action="watch"` / `"unwatch"`). Prices then arrive as `<market-watch>` updates. It is not a callable fetch.
+{% endif %}
+{% endif %}

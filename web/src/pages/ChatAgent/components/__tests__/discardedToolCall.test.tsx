@@ -84,7 +84,7 @@ function setupStream() {
     threadIdRef: { current: 'thread-1' },
     threadId: 'thread-1',
     setThreadId: vi.fn(),
-    pendingPTCBackfillRef: { current: new Map() },
+    pendingAnalystBackfillRef: { current: new Map() },
     subagentHistory: { toolCalls: new Map() },
     t: (k: string) => k,
   };

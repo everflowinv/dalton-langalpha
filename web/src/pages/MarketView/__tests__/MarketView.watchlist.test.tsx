@@ -400,8 +400,8 @@ vi.mock('@/pages/ChatAgent/utils/api', async (importActual) => ({
 import { SidebarRevealContext } from '@/components/Sidebar/sidebarRevealContext';
 import { useToolbarItems } from '@/components/ui/chat-input.toolbar';
 import type { Workspace as ComposerWorkspace } from '@/components/ui/chat-input.types';
-import { InlineChartLayerCard } from '@/pages/ChatAgent/components/charts/InlineChartLayerCard';
-import { ChartSurfaceContext } from '@/pages/ChatAgent/contexts/ChartSurfaceContext';
+import { InlineChartLayerCard } from '@/packs/finance/chat/InlineChartLayerCard';
+import { ChartSurfaceContext } from '@/packs/finance/chat/ChartSurfaceContext';
 import MarketView from '../MarketView';
 import { useMarketThreadRoute } from '../hooks/useMarketThreadRoute';
 import { resetLayerViewForTesting } from '../stores/layerViewStore';

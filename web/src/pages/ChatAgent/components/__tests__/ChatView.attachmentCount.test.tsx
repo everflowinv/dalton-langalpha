@@ -58,7 +58,7 @@ import { THREAD_ID, WORKSPACE_ID, chatInput, chatState, mountChatView, resetChat
 import ChatView from '../ChatView';
 import { MAX_FILES } from '@/components/ui/chat-input.helpers';
 import type { ComposerSend, ReadyAttachment } from '@/components/ui/chat-input.types';
-import type { WidgetContextSnapshot } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
+import type { WidgetContextSnapshot } from '@/lib/chatContext/contextSnapshot';
 
 type OnSend = (send: ComposerSend) => boolean | void;
 

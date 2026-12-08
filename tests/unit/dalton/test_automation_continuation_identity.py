@@ -18,7 +18,7 @@ from src.dalton.database import automation_reports as reports_db
 from src.dalton.tools import automation_report_tools as report_tools
 from src.server.database import automation_executions as exec_db
 from src.server.database.runs import lifecycle as tl_db
-from src.server.handlers.chat import ptc_run, request_prep
+from src.server.handlers.chat import agent_run as ptc_run, request_prep
 from src.server.models.chat import ChatRequest, CommandReport, TaskReport
 from src.server.services import automation_delivery, automation_settlement, user_skills
 from src.server.services.automation_settlement import (
@@ -31,7 +31,7 @@ from src.server.services.automation_settlement import (
     settle_thread_execution_if_idle,
     take_over_firing,
 )
-from src.server.services.egress.direct_tools import order_ledger_for_turn
+from src.packs.finance.pack import order_ledger_for_turn
 from src.server.services.report_back import command as command_rb
 from src.server.services.report_back import subagent as subagent_rb
 from src.server.services.report_back.handoff import carry
@@ -40,13 +40,13 @@ from src.server.services.thread_agent import AgentInputs
 from src.server.services.turn_runtime import TurnRoute
 from src.server.services.wakeups import cancel_notice
 from src.server.services.workspace_manager import WorkspaceManager
-from ptc_agent.core.session import Session
+from harness.core.session import Session
 
 _REAL_GET_LATEST_ATTEMPT = tl_db.get_latest_attempt
 _REAL_GET_RUN = tl_db.get_run
 
 _SETTLE_MOD = "src.server.services.automation_settlement"
-_PTC = "src.server.handlers.chat.ptc_run"
+_PTC = "src.server.handlers.chat.agent_run"
 
 _USER = "user-1"
 _WORKSPACE = "22222222-2222-4222-8222-222222222222"
@@ -201,7 +201,8 @@ async def _run_ptc_through_graph_config(
             tool_exposure_mode="ptc",
             enabled_tools=None,
             subagents=SimpleNamespace(enabled=False),
-        )
+        ),
+        store=None,
     )
     run_handle = SimpleNamespace(
         turn_index=2,
@@ -225,7 +226,7 @@ async def _run_ptc_through_graph_config(
         return run_handle
 
     patches = [
-        patch(f"{_PTC}.setup", setup_mock),
+        patch(f"{_PTC}.runtime", setup_mock),
         patch(f"{_PTC}.WorkspaceManager", ws_manager_cls),
         patch(f"{_PTC}.BackgroundRegistryStore", registry_store_cls),
         patch(f"{_PTC}.ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=request_prep.PriorThread())),
@@ -243,7 +244,7 @@ async def _run_ptc_through_graph_config(
         patch(f"{_PTC}.build_run_credit_gate", create_autospec(ptc_run.build_run_credit_gate, return_value=None)),
         patch(f"{_PTC}.apply_fetch_override", create_autospec(ptc_run.apply_fetch_override, return_value=None)),
         patch(f"{_PTC}.update_workspace_activity", create_autospec(ptc_run.update_workspace_activity, return_value=None)),
-        patch(f"{_PTC}.build_ptc_graph_with_session", create_autospec(ptc_run.build_ptc_graph_with_session, return_value=object())),
+        patch(f"{_PTC}.build_agent_graph_with_session", create_autospec(ptc_run.build_agent_graph_with_session, return_value=object())),
         patch(f"{_PTC}.turn_start_checkpoint_id", create_autospec(ptc_run.turn_start_checkpoint_id, return_value=None)),
         patch(
             f"{_PTC}._fire_and_forget",
@@ -270,13 +271,13 @@ async def _run_ptc_through_graph_config(
         patch.object(automation_delivery, "turn_metadata", create_autospec(automation_delivery.turn_metadata, return_value={})),
         patch.object(user_skills, "skills_delivery_signature", create_autospec(user_skills.skills_delivery_signature, return_value="sig")),
         patch("src.server.services.thread_agent.AgentInputs.read", create_autospec(AgentInputs.read, return_value=inputs_mock)),
-        patch("src.server.services.egress.direct_tools.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
+        patch("src.packs.finance.pack.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
         patch.object(cancel_notice, "ThreadCancelNotices", create_autospec(cancel_notice.ThreadCancelNotices)),
     ]
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=request,
             thread_id=_THREAD,
             run_id=run_id,
@@ -1060,7 +1061,8 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
         registry_store_cls = create_autospec(ptc_run.BackgroundRegistryStore)
         registry_store_cls.get_instance.return_value = registry_store_instance
         setup_mock = SimpleNamespace(
-            agent_config=SimpleNamespace(tool_exposure_mode="ptc", enabled_tools=None, subagents=SimpleNamespace(enabled=False))
+            agent_config=SimpleNamespace(tool_exposure_mode="ptc", enabled_tools=None, subagents=SimpleNamespace(enabled=False)),
+            store=None,
         )
         inputs_mock = create_autospec(AgentInputs, instance=True)
         inputs_mock.project = SimpleNamespace(workspace_root="/tmp/ws")
@@ -1084,7 +1086,7 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
 
         with ExitStack() as stack:
             for p in (
-                patch(f"{_PTC}.setup", setup_mock),
+                patch(f"{_PTC}.runtime", setup_mock),
                 patch(f"{_PTC}.WorkspaceManager", ws_manager_cls),
                 patch(f"{_PTC}.BackgroundRegistryStore", registry_store_cls),
                 patch(f"{_PTC}.ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=request_prep.PriorThread())),
@@ -1101,7 +1103,7 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
                 patch(f"{_PTC}.build_run_credit_gate", create_autospec(ptc_run.build_run_credit_gate, return_value=None)),
                 patch(f"{_PTC}.apply_fetch_override", create_autospec(ptc_run.apply_fetch_override, return_value=None)),
                 patch(f"{_PTC}.update_workspace_activity", create_autospec(ptc_run.update_workspace_activity, return_value=None)),
-                patch(f"{_PTC}.build_ptc_graph_with_session", create_autospec(ptc_run.build_ptc_graph_with_session, return_value=object())),
+                patch(f"{_PTC}.build_agent_graph_with_session", create_autospec(ptc_run.build_agent_graph_with_session, return_value=object())),
                 patch(f"{_PTC}.turn_start_checkpoint_id", create_autospec(ptc_run.turn_start_checkpoint_id, return_value=None)),
                 patch(f"{_PTC}._fire_and_forget", create_autospec(ptc_run._fire_and_forget, side_effect=lambda c, **_kw: c.close() if hasattr(c, "close") else None)),
                 patch(f"{_PTC}.build_graph_config", create_autospec(ptc_run.build_graph_config, side_effect=_capture_cfg)),
@@ -1121,11 +1123,11 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
                 patch.object(automation_delivery, "turn_metadata", create_autospec(automation_delivery.turn_metadata, return_value={})),
                 patch.object(user_skills, "skills_delivery_signature", create_autospec(user_skills.skills_delivery_signature, return_value="sig")),
                 patch("src.server.services.thread_agent.AgentInputs.read", create_autospec(AgentInputs.read, return_value=inputs_mock)),
-                patch("src.server.services.egress.direct_tools.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
+                patch("src.packs.finance.pack.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
                 patch.object(cancel_notice, "ThreadCancelNotices", create_autospec(cancel_notice.ThreadCancelNotices)),
             ):
                 stack.enter_context(p)
-            gen = ptc_run.astream_ptc_workflow(
+            gen = ptc_run.astream_agent_workflow(
                 request=request,
                 thread_id=_THREAD,
                 run_id=_RUN_2,

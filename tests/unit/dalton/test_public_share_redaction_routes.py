@@ -44,7 +44,7 @@ from src.server.app import share_access
 from src.server.app.threads import messaging as messaging_app
 from src.server.auth import jwt_bearer, owner_requests, ws_auth
 from src.server.services import activity as activity_svc
-from src.server.services.history.replay import ReplayPage
+from src.server.services.history.replay.pages import ReplayPage
 from src.server.utils import api as api_utils
 
 
@@ -584,7 +584,7 @@ async def test_singleflight_coalesces_concurrent_cold_reads_and_isolates_waiter_
         await gate.wait()
         return ReplayPage(lines=[], first_turn_index=0, has_more=False), "checkpoint"
 
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
 
     read_spy = create_autospec(replay_mod.read_replay_page, side_effect=_slow_read)
     warm_spy = create_autospec(
@@ -746,7 +746,7 @@ async def test_ops_script_verify_and_warm(monkeypatch: pytest.MonkeyPatch) -> No
     import psycopg
     from src.server.database import pool as db_pool
     from src.server.database.conversation import replay_rows as replay_rows_mod
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
 
     shared_tid_cold = str(uuid.uuid4())
     shared_tid_warm = str(uuid.uuid4())
@@ -834,7 +834,7 @@ async def test_summarize_thread_share_redaction_db_only_zero_io(
     from contextlib import asynccontextmanager
     from src.server.database import pool as db_pool
     from src.server.services.history import reader as reader_mod
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.utils import storage as storage_mod
 
     query_rows = [
@@ -1518,7 +1518,7 @@ async def test_nested_thinking_real_cold_projection_then_cached_public_sse(
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from src.server.database.conversation import replay_rows as replay_rows_mod
     from src.server.database.conversation import turn_slices as slices_db
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history import slices as slices_mod
     from src.server.services.history.reader import CheckpointHistoryReader, TurnAnchor
 
@@ -2213,14 +2213,14 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
 ) -> None:
     """Codex Med #8: App pool & checkpointer lifecycles are independent on both open failure and close failure."""
     from psycopg_pool import AsyncConnectionPool
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.database import pool as db_pool
     from src.server.utils import checkpointer as cp_mod
 
     conv_pool = create_autospec(AsyncConnectionPool, instance=True)
     conv_pool.closed = True
     monkeypatch.setattr(db_pool, "get_or_create_pool", lambda: conv_pool)
-    monkeypatch.setattr(setup, "checkpointer", None)
+    monkeypatch.setattr(runtime, "checkpointer", None)
 
     # 1. Checkpointer open failure MUST close the already-opened app pool
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -2239,7 +2239,7 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
 
     # 2. Checkpointer close failure MUST NOT skip closing app pool
     conv_pool.close.reset_mock()
-    monkeypatch.setattr(setup, "checkpointer", fake_cp)
+    monkeypatch.setattr(runtime, "checkpointer", fake_cp)
     monkeypatch.setattr(
         cp_mod,
         "close_checkpointer_pool",
@@ -2248,7 +2248,7 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
     with pytest.raises(RuntimeError, match="cp close boom"):
         await ops_script._close_cli_pools(conv_pool, fake_cp, True, True)
     conv_pool.close.assert_awaited_once()
-    assert setup.checkpointer is None
+    assert runtime.checkpointer is None
 
 
 # =============================================================================
@@ -2266,7 +2266,7 @@ async def test_r4_thinking_spans_mismatched_code_cross_phase_and_unclosed_cold_t
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from src.server.database.conversation import replay_rows as replay_rows_mod
     from src.server.database.conversation import turn_slices as slices_db
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history import slices as slices_mod
     from src.server.services.history.reader import CheckpointHistoryReader, TurnAnchor
 
@@ -2557,7 +2557,7 @@ async def test_r4_replay_media_prod_sql_row_shapes_owner_rich_colleague_and_fail
     from src.server.database import chat_attachments as att_db
     from src.server.database import pool as db_pool
     from src.server.database.conversation import replay_rows as replay_rows_mod
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history.replay.lines import line_of
 
     tid = str(uuid.uuid4())
@@ -3211,10 +3211,10 @@ async def test_r4_warm_shared_slices_persist_failed_and_cancel_cleanup(
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     import psycopg
     from psycopg_pool import AsyncConnectionPool
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.database import pool as db_pool
     from src.server.database.conversation import replay_rows as replay_rows_mod
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.utils import checkpointer as cp_mod
 
     # 1. CancelledError while opening checkpointer MUST close already-opened app pool
@@ -3225,7 +3225,7 @@ async def test_r4_warm_shared_slices_persist_failed_and_cancel_cleanup(
         "get_or_create_pool",
         create_autospec(db_pool.get_or_create_pool, return_value=conv_pool),
     )
-    monkeypatch.setattr(setup, "checkpointer", None)
+    monkeypatch.setattr(runtime, "checkpointer", None)
     fake_cp = create_autospec(AsyncPostgresSaver, instance=True)
     monkeypatch.setattr(
         cp_mod,
@@ -3315,7 +3315,7 @@ async def test_r5_cross_phase_prefix_and_blockquote_fence_thinking_absent_across
     from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
     from src.server.database.conversation import replay_rows as replay_rows_mod
     from src.server.database.conversation import turn_slices as slices_db
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history import slices as slices_mod
     from src.server.services.history.reader import CheckpointHistoryReader, TurnAnchor
     from src.server.services.history.replay import lines as replay_lines

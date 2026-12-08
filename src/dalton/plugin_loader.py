@@ -1,6 +1,6 @@
 """Dalton plugin bundle discovery, env expansion, and partial-override helpers.
 
-Keeps upstream ``src/ptc_agent/config/plugins.py`` and ``src/ptc_agent/config/utils.py``
+Keeps upstream ``src/harness/config/plugins.py`` and ``src/harness/config/utils.py``
 limited to thin single-line ``DALTON-HOOK(standalone-core)`` delegation calls.
 """
 
@@ -93,9 +93,9 @@ def builtin_bundled_mcp_server_names() -> frozenset[str]:
 
 
 def _find_agent_config_path(environ: Mapping[str, str] | None = None) -> Path | None:
-    """Locate ``agent_config.yaml`` following ``ptc_agent.config.file_utils`` search order."""
+    """Locate ``agent_config.yaml`` following ``harness.config.file_utils`` search order."""
     env = os.environ if environ is None else environ
-    env_path = str(env.get("PTC_CONFIG_FILE") or "").strip()
+    env_path = str(env.get("LANGALPHA_CONFIG_FILE") or "").strip()
     if env_path:
         candidate = Path(env_path).expanduser()
         if candidate.is_file():
@@ -516,7 +516,7 @@ def expand_bundled_server_value(
                 return match.group(0)
 
             value = re.sub(r"\$\{([^}]+)\}", _sub, value)
-        from ptc_agent.config.file_utils import substitute_env_vars
+        from harness.config.file_utils import substitute_env_vars
 
         return substitute_env_vars(value)
     if isinstance(value, list):

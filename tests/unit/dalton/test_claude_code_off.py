@@ -19,8 +19,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import DaytonaConfig, FilesystemConfig, LoggingConfig, MCPConfig, SandboxConfig, SecurityConfig
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import DaytonaConfig, FilesystemConfig, LoggingConfig, MCPConfig, SandboxConfig, SecurityConfig
 from src.config.core import clear_config_cache
 from src.llms import claude_code
 from src.llms.llm import ModelConfig, get_configured_llm_models

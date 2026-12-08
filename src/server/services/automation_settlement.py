@@ -31,6 +31,7 @@ from src.observability import automation_executions, safe_add
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
 from src.server.database.pool import get_db_connection
+from src.server.database.runs import notification_parking as parking_db
 from src.server.database.runs import outbox as outbox_db
 from src.server.models.automation import ExecutionStatus, FailureReason, SkipReason
 from src.server.services import automation_delivery
@@ -49,7 +50,7 @@ from src.server.services.automation_outcomes import (
     run_failure_message,
     schedule_action,
 )
-from src.server.services.thread_lifecycle_feed import publish_automation_wait
+from src.server.ports.thread_lifecycle_feed import build_lifecycle_event, publish_user_event
 from src.server.services.webhook_client import WebhookClient
 
 logger = logging.getLogger(__name__)
@@ -673,6 +674,30 @@ async def _after_settling(
     )
 
 
+async def publish_automation_wait(
+    *,
+    user_id: Optional[str],
+    thread_id: str,
+    automation_execution_id: str,
+    waiting: bool,
+) -> None:
+    """An automation firing joined (``waiting``) or left its thread's line.
+
+    The one event that carries ``automation_execution_id``: a chat open on the
+    thread shows or clears its notice for that firing rather than polling, and
+    the skip it offers names it. Advisory like the other thread events: the
+    chat reads the line again on load.
+    """
+    if waiting:
+        event = build_lifecycle_event(type="automation_waiting", thread_id=thread_id)
+    else:
+        event = build_lifecycle_event(
+            type="automation_waiting_ended", thread_id=thread_id
+        )
+    event["automation_execution_id"] = automation_execution_id
+    await publish_user_event(user_id, event)
+
+
 async def _record_delivery(execution_id: str, delivery_result: list) -> None:
     try:
         await exec_db.record_delivery(execution_id, delivery_result)
@@ -730,7 +755,7 @@ async def _leave_finish(
         return False
     try:
         async with conn.transaction():
-            await outbox_db.enqueue_compensation_job(
+            await parking_db.enqueue_compensation_job(
                 run_id=run_id,
                 thread_id=thread_id,
                 hook_type=FINISH_HOOK,
@@ -761,9 +786,9 @@ def _nudge_drainer() -> None:
     """Wake this process's drainer for the job just written. Only a hint:
     the drainer's poll, on this worker or any other, finds the job anyway."""
     try:
-        from src.server.services.hook_outbox import HookOutboxDrainer
+        from src.server.ports.outbox import nudge
 
-        HookOutboxDrainer.get_instance().nudge()
+        nudge()
     except Exception as e:
         logger.warning(f"[AUTOMATION_SETTLE] Nudging the hook outbox drainer failed: {e}")
 
@@ -861,7 +886,7 @@ async def _finish_held_run(job: Dict[str, Any]) -> None:
     can't be written raises too, and the next attempt asks the same finish
     again.
     """
-    from src.server.services.hook_outbox import MAX_ATTEMPTS
+    from src.server.ports.outbox import MAX_ATTEMPTS
 
     payload = job.get("payload") or {}
     execution_id = payload["execution_id"]
@@ -1447,8 +1472,16 @@ async def settle_abandoned(
 
 async def _settle_finished_run(job: Dict[str, Any]) -> None:
     """The ``automation_settle`` outbox job: settle the firing whose turn
-    the finalized run was, as the run ended."""
-    from src.server.services.hook_outbox import MAX_ATTEMPTS
+    the finalized run was, as the run ended.
+
+    Exactly once however often it runs: ``settle`` ends the execution row
+    under its lock only from an unsettled status, so a retry, a reclaimed
+    lease or the sweep getting there first finds it settled and sends
+    nothing. A failure raises, for the drainer to retry, and so does a held
+    run's failed answer read until the job's last attempt, which settles
+    without the answer rather than leave the firing running.
+    """
+    from src.server.ports.outbox import MAX_ATTEMPTS
 
     payload = job.get("payload") or {}
     # DALTON-HOOK(company-automations): a deleted parent still settles.
@@ -1538,7 +1571,7 @@ async def settle_thread_execution_if_idle(thread_id: str) -> Optional[Outcome]:
 def register_outbox_executors() -> None:
     """Bind the automation_settle and automation_finish executors. Must run
     before the drainer starts."""
-    from src.server.services.hook_outbox import register_hook_executor
+    from src.server.ports.outbox import register_hook_executor
 
     register_hook_executor("automation_settle", _settle_finished_run)
     register_hook_executor(FINISH_HOOK, _finish_held_run)

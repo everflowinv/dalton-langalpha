@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { OverlayPortal } from '@/components/ui/overlay-portal';
 // DALTON-HOOK(mobile-web): CheckSquare icon for directory select-files action
-import { CheckSquare, Download, FolderOpen, PanelRight, RefreshCw, ScrollText, TextSelect } from 'lucide-react';
+import { CheckSquare, Download, FolderOpen, HardDrive, PanelRight, TextSelect } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ContextMenuData } from './types';
 import { downloadLabel, type DownloadState } from '../../utils/downloadNotice';
@@ -9,11 +9,11 @@ import { downloadLabel, type DownloadState } from '../../utils/downloadNotice';
 // DALTON-HOOK(mobile-web): add directory menu actions (expand/collapse, select folder files, download folder files)
 export type FileMenuAction =
   | 'add-context'
-  | 'add-to-memo'
   | 'open'
   | 'open-new-tab'
   | 'download'
   | 'download-many'
+  | 'save-to-drive'
   | 'toggle-dir'
   | 'select-dir'
   | 'download-dir';
@@ -26,12 +26,12 @@ interface FileContextMenuProps {
   /** Dismissed without choosing: Escape. An outside click is the owner's to notice. */
   onClose: () => void;
   canAddContext: boolean;
-  /** Null where this file cannot go in the memo store at all. */
-  memoState: 'absent' | 'present' | null;
   canDownload: boolean;
   // DALTON-HOOK(mobile-web): allow directory menu to enter multi-select mode when panel is writable, and mark overlays belonging to the active mobile full-screen FilePanel
   canSelectDir?: boolean;
   mobileOverlay?: boolean;
+  /** A copy of the file can go in the reader's Drive. */
+  canSaveToDrive: boolean;
   /** This file's save is still being prepared, so Download would only join it. */
   downloadState?: DownloadState;
   /** How many files a bulk save would cover, counting only a selection this file is in. */
@@ -62,7 +62,7 @@ const items = (menu: HTMLElement) => Array.from(menu.querySelectorAll<HTMLElemen
 // DALTON-HOOK(mobile-web): accept stable menu id (aria-controls), canSelectDir for folder-row menus, and mobileOverlay for per-panel z-index scoping
 export function FileContextMenu({
   id = 'file-panel-context-menu',
-  menu, onAction, onClose, canAddContext, memoState, canDownload, canSelectDir = false, mobileOverlay = false, downloadState = 'idle', selectedCount,
+  menu, onAction, onClose, canAddContext, canDownload, canSaveToDrive, canSelectDir = false, mobileOverlay = false, downloadState = 'idle', selectedCount,
 }: FileContextMenuProps): React.ReactElement {
   const { t } = useTranslation();
   const { ref, pos } = useClampedPosition(menu.x, menu.y);
@@ -151,8 +151,6 @@ export function FileContextMenu({
         ) : (
           <>
             {canAddContext && item('add-context', <TextSelect {...ICON} />, t('context.addToContext'))}
-            {memoState === 'present' && item('add-to-memo', <RefreshCw {...ICON} />, t('context.syncWithMemo'))}
-            {memoState === 'absent' && item('add-to-memo', <ScrollText {...ICON} />, t('context.addToMemo'))}
             {item('open', <FolderOpen {...ICON} />, t('context.openFile'))}
             {item('open-new-tab', <PanelRight {...ICON} />, t('filePanel:openInNewTab'))}
             {canDownload && item(
@@ -163,6 +161,7 @@ export function FileContextMenu({
             )}
             {canDownload && selectedCount > 1
               && item('download-many', <Download {...ICON} />, t('filePanel:downloadCount', { count: selectedCount }))}
+            {canSaveToDrive && item('save-to-drive', <HardDrive {...ICON} />, t('filePanel:saveToDrive'))}
           </>
         )}
       </div>

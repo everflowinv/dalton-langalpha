@@ -23,7 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 import pytest
 
-from ptc_agent.agent.transcript.render import render_segment
+from harness.agent.transcript.render import render_segment
 from src.dalton.capabilities import CapabilityId
 from src.dalton.database import user_integrations as db_mod
 from src.dalton.database.user_integrations import (
@@ -962,7 +962,7 @@ async def test_personal_thread_outbound_gates_send_message_and_delegate_to_analy
 
     # 3. End-to-end hook in src/tools/messaging/tools.py:_send refuses BEFORE gateway HTTP call
     call_mock = AsyncMock()
-    monkeypatch.setattr(messaging_tools_mod, "_call", call_mock)
+    monkeypatch.setattr(messaging_tools_mod, "gateway_call", call_mock)
     monkeypatch.setattr(
         guard_mod,
         "check_personal_thread_send_allowed",

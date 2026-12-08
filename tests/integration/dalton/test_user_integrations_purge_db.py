@@ -43,7 +43,7 @@ from psycopg_pool import AsyncConnectionPool
 import pytest
 import pytest_asyncio
 
-from ptc_agent.agent.middleware.compaction.utils import (
+from harness.agent.middleware.compaction.utils import (
     COMPACTION_SUMMARY_KEY,
     SIDECAR_KEY,
     SummarySpan,
@@ -108,7 +108,7 @@ from src.server.services.forks import materialize as forks_materialize
 from src.server.services.forks import service as forks_svc
 from src.server.services.forks.model import BeforeTurn, ForkRefused, ForkRequest, ThroughTurn
 from src.server.services.history import reader as history_reader
-from src.server.services.history import replay as replay_mod
+from src.server.services.history.replay import pages as replay_mod
 from src.server.services.search import index as search_svc
 from src.server.utils import checkpoint_helpers as cp_helpers
 from src.utils import storage as storage_mod
@@ -185,7 +185,7 @@ async def _open_wired_live_pool(
     holders = {
         module
         for name, module in list(sys.modules.items())
-        if name.startswith(("src.", "ptc_agent."))
+        if name.startswith(("src.", "harness."))
         and getattr(module, "get_db_connection", None) is _pool_gdc
     }
     from src.dalton.conversations import render as conv_render_mod

@@ -21,7 +21,7 @@ from src.dalton.database.budget import (
     resolve_effective_task_cap,
 )
 from src.dalton.settings import get_dalton_settings
-from src.ptc_agent.agent.middleware.credit_gate import LeaseVerdict
+from harness.agent.middleware.credit_gate import LeaseVerdict
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import credit_ledger
 

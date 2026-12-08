@@ -39,7 +39,7 @@ if str(SCRIPTS_DALTON) not in sys.path:
 import bridge_subprocess_env as bse  # noqa: E402
 import researchdata_bridge as rb  # noqa: E402
 from src.dalton.feishu import describe_feishu_error  # noqa: E402
-from ptc_agent.config.plugins import bundled_mcp_servers  # noqa: E402
+from harness.config.plugins import bundled_mcp_servers  # noqa: E402
 
 INSTALL_SH = SCRIPTS_DALTON / "install_bridge.sh"
 RUNTIME_WIKI_RUN_SH = SCRIPTS_DALTON / "research_runtime" / "skills" / "company-wiki" / "run.sh"

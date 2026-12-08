@@ -14,13 +14,13 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.core.sandbox.providers import (
+from harness.core.sandbox.providers import (
     ARCHIVABLE_KINDS,
     PROVIDER_KINDS,
     provider_supports_archive,
 )
-from ptc_agent.core.sandbox.providers.ssh_errors import SSHConnectError
-from ptc_agent.core.sandbox.runtime import (
+from harness.core.sandbox.providers.ssh_errors import SSHConnectError
+from harness.core.sandbox.runtime import (
     RuntimeState,
     SandboxFailureKind,
     SandboxGoneError,
@@ -32,7 +32,7 @@ from src.server.database import workspace_move as move_db
 from src.server.database.sql_fences import FENCE_TAKES_WORKSPACES, takes_a_workspace_sql
 from src.server.database.workspace_move import MoveRefused
 from src.server.dependencies.principal import Principal, get_principal
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ArchiveProviderError,
     ArchiveScopeChangedError,
     ArchiveUnsupportedError,
@@ -85,11 +85,11 @@ def _computer_row(
 
 
 def test_archivable_kinds_matches_runtime_classes():
-    from ptc_agent.core.sandbox.providers.daytona_runtime import DaytonaRuntime
-    from ptc_agent.core.sandbox.providers.docker import DockerRuntime
-    from ptc_agent.core.sandbox.providers.e2b_runtime import E2BRuntime
-    from ptc_agent.core.sandbox.providers.local_runtime import LocalRuntime
-    from ptc_agent.core.sandbox.providers.ssh_runtime import SSHRuntime
+    from harness.core.sandbox.providers.daytona_runtime import DaytonaRuntime
+    from harness.core.sandbox.providers.docker import DockerRuntime
+    from harness.core.sandbox.providers.e2b_runtime import E2BRuntime
+    from harness.core.sandbox.providers.local_runtime import LocalRuntime
+    from harness.core.sandbox.providers.ssh_runtime import SSHRuntime
 
     runtime_by_kind = {
         "daytona": DaytonaRuntime,
@@ -493,7 +493,7 @@ async def test_reconcile_archiving_computer_preserves_while_archiving_and_clears
 @pytest.mark.asyncio
 async def test_startup_recovery_skips_when_stop_heartbeat_present(monkeypatch):
     from src.dalton.services import archive_lifecycle
-    from src.server.services import workspace_manager as wm_mod
+    from src.server.services.computer_manager import _machines
 
     wm = object.__new__(WorkspaceManager)
     stuck_row = _computer_row(status="stopping", config={"archiving": True})
@@ -507,7 +507,7 @@ async def test_startup_recovery_skips_when_stop_heartbeat_present(monkeypatch):
     shadow_mock = create_autospec(computer_db.update_computer_status)
     monkeypatch.setattr(archive_lifecycle, "get_archiving_computers_by_status", list_mock)
     monkeypatch.setattr(archive_lifecycle, "reset_abandoned_archiving_computer", reset_mock)
-    monkeypatch.setattr(wm_mod, "update_computer_status", shadow_mock)
+    monkeypatch.setattr(_machines, "update_computer_status", shadow_mock)
 
     # 1. Live heartbeat -> skip writeback completely.
     hb_mock = create_autospec(
@@ -530,7 +530,7 @@ async def test_startup_recovery_resets_only_abandoned_archiving_computer_without
     monkeypatch,
 ):
     from src.dalton.services import archive_lifecycle
-    from src.server.services import workspace_manager as wm_mod
+    from src.server.services.computer_manager import _machines
 
     wm = object.__new__(WorkspaceManager)
     old_ts = datetime.now(timezone.utc) - timedelta(seconds=60)
@@ -557,7 +557,7 @@ async def test_startup_recovery_resets_only_abandoned_archiving_computer_without
     )
     monkeypatch.setattr(archive_lifecycle, "get_archiving_computers_by_status", list_mock)
     monkeypatch.setattr(archive_lifecycle, "reset_abandoned_archiving_computer", reset_mock)
-    monkeypatch.setattr(wm_mod, "update_computer_status", shadow_mock)
+    monkeypatch.setattr(_machines, "update_computer_status", shadow_mock)
     monkeypatch.setattr(archive_lifecycle, "computer_stop_heartbeat_present", hb_mock)
 
     count = await wm.recover_archiving_computers_on_startup()
@@ -1277,7 +1277,7 @@ async def test_daytona_get_maps_404_to_sandbox_gone_and_reconcile_clears_fence(
 ):
     from daytona import DaytonaNotFoundError
     from daytona._async.daytona import AsyncDaytona
-    from ptc_agent.core.sandbox.providers.daytona import DaytonaProvider
+    from harness.core.sandbox.providers.daytona import DaytonaProvider
     from src.server.services.computer_manager import _machines
 
     provider = DaytonaProvider.__new__(DaytonaProvider)
@@ -1332,7 +1332,7 @@ async def test_daytona_get_preserves_transient_error_for_retry_and_keeps_fence(
 ):
     from daytona import DaytonaError
     from daytona._async.daytona import AsyncDaytona
-    from ptc_agent.core.sandbox.providers.daytona import DaytonaProvider
+    from harness.core.sandbox.providers.daytona import DaytonaProvider
     from src.server.services.computer_manager import _machines
 
     provider = DaytonaProvider.__new__(DaytonaProvider)
@@ -1645,7 +1645,7 @@ async def test_reconcile_stopping_computer_sanitizes_raw_exception_before_real_t
         InMemorySpanExporter,
     )
 
-    from ptc_agent.core.sandbox.providers.daytona import DaytonaProvider
+    from harness.core.sandbox.providers.daytona import DaytonaProvider
     from src.observability import tracing as tracing_mod
     from src.server.services import workspace_manager as wm_mod
     from src.server.services.computer_manager import _lifecycle
@@ -1759,7 +1759,7 @@ async def test_archive_machine_real_daytona_sdk_sanitizes_all_exported_spans(
         InMemorySpanExporter,
     )
 
-    from ptc_agent.core.sandbox.providers.daytona_runtime import DaytonaRuntime
+    from harness.core.sandbox.providers.daytona_runtime import DaytonaRuntime
     from src.observability import tracing as tracing_mod
     from src.server.services.computer_manager import _lifecycle
 
@@ -1869,7 +1869,7 @@ async def test_archive_machine_daytona_sdk_post_submit_refresh_404_succeeds_and_
         InMemorySpanExporter,
     )
 
-    from ptc_agent.core.sandbox.providers.daytona_runtime import DaytonaRuntime
+    from harness.core.sandbox.providers.daytona_runtime import DaytonaRuntime
     from src.observability import tracing as tracing_mod
     from src.server.services.computer_manager import _lifecycle
 
@@ -2009,7 +2009,7 @@ async def test_docker_normal_stop_reconcile_failure_preserves_original_error_and
 
     from src.observability import tracing as tracing_mod
     from src.server.app import computers as computers_app
-    from src.server.app import setup as setup_app
+    from src.server.app import errors as errors_app
     from src.server.app import workspaces as workspaces_app
     from src.server.services.computer_manager import _lifecycle
     from src.server.services.computer_manager._types import ComputerBinding
@@ -2105,9 +2105,9 @@ async def test_docker_normal_stop_reconcile_failure_preserves_original_error_and
     )
 
     app = FastAPI()
-    app.add_exception_handler(SandboxGoneError, setup_app._sandbox_failure_handler)
-    app.add_exception_handler(SandboxTransientError, setup_app._sandbox_failure_handler)
-    app.add_exception_handler(SSHConnectError, setup_app._sandbox_failure_handler)
+    app.add_exception_handler(SandboxGoneError, errors_app._sandbox_failure_handler)
+    app.add_exception_handler(SandboxTransientError, errors_app._sandbox_failure_handler)
+    app.add_exception_handler(SSHConnectError, errors_app._sandbox_failure_handler)
     app.include_router(computers_app.router)
     app.include_router(workspaces_app.router)
     principal = Principal(user_id=USER_ID, auth="session", scopes=frozenset({"*"}))
@@ -2270,8 +2270,8 @@ async def test_await_stop_and_retry_and_failed_stop_reconcile_suppress_daytona_r
         InMemorySpanExporter,
     )
 
-    from ptc_agent.core.sandbox.providers.daytona import DaytonaProvider
-    from ptc_agent.core.session import Session
+    from harness.core.sandbox.providers.daytona import DaytonaProvider
+    from harness.core.session import Session
     from src.observability import tracing as tracing_mod
     from src.server.services.computer_manager import _lifecycle
     from src.server.services.computer_manager._types import ComputerBinding

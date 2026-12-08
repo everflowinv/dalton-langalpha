@@ -872,7 +872,7 @@ async def test_r10_a2_sheet_only_model_ref_and_space_in_sheet_name(
     from src.dalton.publish.match import parse_model_spec, retrieve_candidate_sources
     from src.dalton.publish.numbers import extract_figures, parse_footnotes
     from src.dalton.publish.service import _load_referenced_model_cells
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     xlsx_bytes = _build_minimal_xlsx_bytes(
         {
@@ -1558,7 +1558,7 @@ async def test_r11_e10_workbook_scan_comparable_companies_and_local_entity_recal
        when both appear in the same multi-company sentence with a broken `prov:` citation."""
     from src.dalton.publish.match import retrieve_candidate_sources
     from src.dalton.publish.service import _load_referenced_model_cells
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     xlsx_bytes = _build_minimal_xlsx_bytes(
         {

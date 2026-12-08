@@ -6,6 +6,7 @@
  * titlebar on the macOS desktop shell: it carries the drag and clears the
  * window buttons (see `.wizard-topbar` in wizard.css).
  */
+import { BRAND_MARK, BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react';
 import { Check } from 'lucide-react';
 import { LanguageToggle } from '@/components/LanguageToggle';
@@ -15,10 +16,8 @@ import { AnimatePresence, motion, useIsPresent, useReducedMotion, type Variants 
 import { DURATION, EASE_REVEAL, SPRING_INDICATOR, TWEEN } from '@/lib/motion';
 import { useTheme } from '@/contexts/ThemeContext';
 import { cn } from '@/lib/utils';
-import logoLight from '@/assets/img/logo.svg';
-import logoDark from '@/assets/img/logo-dark.svg';
+import { logoOnDark, logoOnLight } from '@/config/brandAssets';
 // DALTON-HOOK(brand-name): the shared flow shell carries the build's brand
-import { BRAND_MARK, BRAND_NAME } from '@/config/brand';
 import { BrandMark } from '@/components/brand/BrandMark';
 import './wizard.css';
 
@@ -107,7 +106,7 @@ export function WizardShell({ progress, exit, footer, stepKey, stepIndex, childr
  */
 export function WizardTopBar({ progress, exit }: { progress?: ReactNode; exit?: ReactNode }) {
   const { theme } = useTheme();
-  const logo = theme === 'light' ? logoDark : logoLight;
+  const logo = theme === 'light' ? logoOnLight : logoOnDark;
   return (
     <header
       data-chrome="drag"

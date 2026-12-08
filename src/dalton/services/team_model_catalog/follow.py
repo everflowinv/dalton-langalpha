@@ -127,7 +127,7 @@ async def _listen(client: Any) -> None:
 
 async def run_catalog_follow_loop() -> None:
     """Subscribe to ``dalton:team_model_catalog:changed`` with 60s DB poll fallback."""
-    from src.server.services.workspace_status_pubsub import get_shared_pubsub_client
+    from src.utils.cache.pubsub_pool import get_shared_pubsub_client
 
     while True:
         try:

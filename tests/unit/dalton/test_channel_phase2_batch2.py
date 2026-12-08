@@ -36,9 +36,9 @@ from chartkit import _renderer as ck_renderer
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from ptc_agent.core.sandbox.jobs import JobState
-from ptc_agent.core.sandbox.jobs.protocol import Outbox
-from ptc_agent.core.sandbox.runtime import SandboxRuntime
+from harness.core.sandbox.jobs.protocol import JobState
+from harness.core.sandbox.jobs.protocol import Outbox
+from harness.core.sandbox.runtime import SandboxRuntime
 from src.dalton import channel_chart_snapshots as ccs
 from src.dalton import channel_snapshot_storage as css
 from src.dalton import chat_upload_storage as cus
@@ -469,7 +469,7 @@ def test_two_process_background_command_settle_pending_then_ready_delivery(
             "user_id": USER_ID,
             "outbox_layers": list(outbox.layers or []),
         }
-        await cr_db._register_pending_command_chart_snapshots(proc_a_conn, cmd_row, outbox)
+        await cr_db._register_pending_command_chart_snapshots(proc_a_conn, cmd_row, outbox.rows)
         assert cmd_row.get("_pending_chart_snapshots")
 
         # Process B (different connection, serving report_back turn REPORT_RUN_ID) polls status -> sees pending
@@ -665,9 +665,9 @@ def test_sync_publish_and_settle_survive_render_errors(
     monkeypatch.setattr("src.server.database.pool.get_db_connection", _open_shared_conn)
     monkeypatch.setattr(ccs, "get_db_connection", _open_shared_conn)
     monkeypatch.setattr(
-        "src.server.database.chart_annotation.insert_layers",
+        "src.packs.finance.database.chart_annotation.insert_layers",
         create_autospec(
-            __import__("src.server.database.chart_annotation", fromlist=["insert_layers"]).insert_layers,
+            __import__("src.packs.finance.database.chart_annotation", fromlist=["insert_layers"]).insert_layers,
             return_value=None,
         ),
     )
@@ -1524,7 +1524,7 @@ def test_show_widget_persists_widget_id_and_projector_preserves_it_on_replay(
     import langgraph.config
     from langchain_core.messages import AIMessage, ToolMessage
 
-    from ptc_agent.agent.tools.show_widget import create_show_widget_tool
+    from src.tools.widgets.show_widget import create_show_widget_tool
 
     emitted: list[dict[str, Any]] = []
 
@@ -2245,7 +2245,6 @@ def test_run_end_chart_payload_returns_unknown_outbound_blocked_on_missing_or_mi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """get_run_end_chart_payload returns outbound_blocked=None when run is missing or thread mismatches, and finalization preserves unknown."""
-    from src.server.database.runs import outbox as runs_outbox_db
     from src.server.services.runs import finalization as runs_finalization
 
     _enable_channels_env(monkeypatch)
@@ -2283,10 +2282,12 @@ def test_run_end_chart_payload_returns_unknown_outbound_blocked_on_missing_or_mi
     assert mismatch_res["chart_snapshots"] == []
 
     # 4. finalization.assemble_finalize_artifacts MUST NOT coerce None into False
+    from src.server.database.runs import steers as runs_steers_db
+
     monkeypatch.setattr(
-        runs_outbox_db,
+        runs_steers_db,
         "list_delivered_steers",
-        create_autospec(runs_outbox_db.list_delivered_steers, return_value=[]),
+        create_autospec(runs_steers_db.list_delivered_steers, return_value=[]),
     )
     fin_meta: dict[str, Any] = {"user_id": USER_ID, "workspace_id": WORKSPACE_ID}
     asyncio.run(
@@ -2329,7 +2330,7 @@ def test_bw2_internal_thread_run_replay_endpoint_ownership_and_direct_run_lookup
     from src.server.services import account as account_mod
     from src.server.services import membership as membership_mod
     from src.server.services.account_contract import Account, Org
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history.replay.lines import Line
     from src.server.utils import api as api_mod
 

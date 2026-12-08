@@ -243,7 +243,6 @@ function PairingView({
     >
       <p style={labelStyle}>
         {pairing.localOnly
-          // DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy
           ? t('computer.ssh.pairIntroLocal', 'Run this in a terminal on the computer running {{brand}}, as the user the agent should work as. To add another machine, set it up by hand.')
           : reconnecting
             ? t('computer.reconnect.pairIntro', 'Run this on the machine, as {{username}}:', { username: reconnecting.username })

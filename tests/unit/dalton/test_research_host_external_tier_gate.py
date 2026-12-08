@@ -784,7 +784,7 @@ async def test_get_user_tier_failure_and_tiers_in_sandbox_signing(
     failing_tier.assert_awaited_once_with("user-123")
 
     # Sandbox tool helper falls back to external on failure and embeds tier in signed token
-    from ptc_agent.agent.tools.code_execution import _abound_caller_identity
+    from harness.agent.tools.code_execution import _abound_caller_identity
 
     cfg = {"configurable": {"user_id": "user-123", "workspace_id": "ws-1", "thread_id": "th-1"}}
     async with _abound_caller_identity(cfg, "th-1"):
@@ -1730,9 +1730,10 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     # 13e. Web UI builtin MCP servers endpoint filters hidden servers & blocks direct tools/toggle access
     from types import SimpleNamespace
     from fastapi import HTTPException
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
-    from src.server.app import mcp_builtin, setup as server_setup
+    from src.server import runtime as server_runtime
+    from src.server.app import mcp_builtin
     from src.server.models.mcp_server import EnabledInput
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
@@ -1741,13 +1742,13 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     cache.update_overrides({})
 
     fake_servers = [
-        SimpleNamespace(name="dalton_company_wiki", description="wiki", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_office", description="office", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_alphaengine", description="ae", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_research_all", description="fed", transport="http", enabled=True),
+        SimpleNamespace(name="dalton_company_wiki", description="wiki", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_office", description="office", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_alphaengine", description="ae", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_research_all", description="fed", transport="http", enabled=True, audience=None),
     ]
     fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=fake_servers))
-    monkeypatch.setattr(server_setup, "agent_config", fake_agent_cfg)
+    monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
     monkeypatch.setattr(
         mcp_builtin,
         "list_account_disables",
@@ -1807,7 +1808,7 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
                     return t
             return None
 
-    import ptc_agent.core.mcp_registry as mcp_reg_mod
+    import harness.core.mcp_registry as mcp_reg_mod
 
     monkeypatch.setattr(
         mcp_reg_mod,
@@ -1854,7 +1855,7 @@ async def test_shared_workspace_filters_tools_by_turn_member_tier_not_holder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
     from src.server.database import shared_workspaces
 
@@ -2488,7 +2489,7 @@ async def test_legacy_bridge_tools_list_catalog_accepted_routes_and_registry_hid
 
     # 4. Web UI / per-turn filter_mcp_registry_for_caller reuses the exact same researchdata sanitization
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
 
     rd_tool_infos = [
@@ -2978,7 +2979,7 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
@@ -3108,7 +3109,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
     literal placeholder, and sandbox `os.environ` NEVER contains the token."""
     import contextlib
     import types
-    from ptc_agent.config.core import (
+    from harness.config.core import (
         CoreConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -3117,9 +3118,9 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.sandbox import assets as sandbox_assets
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.core.sandbox import assets as sandbox_assets
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.tool_generator import ToolFunctionGenerator
     from src.dalton import research_source_access as rsa
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
     from src.server.database.shared_workspaces import HOLDER_PREFIX
@@ -3215,7 +3216,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
 
     # 3. Sandbox env vars NEVER contain DALTON_DISCORD_HISTORY_MCP_TOKEN (internal OR external)
     for srv_list in (internal_servers, auto_servers, [discord_srv, sec_srv]):
-        sb = object.__new__(PTCSandbox)
+        sb = object.__new__(Sandbox)
         sb.config = CoreConfig(
             sandbox=SandboxConfig(),
             security=SecurityConfig(),
@@ -3226,7 +3227,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
         assert "DALTON_DISCORD_HISTORY_MCP_TOKEN" not in sb._deployment_env_vars({})
 
     # 4. Remote config hash changes on token rotation so warm Docker/SSH sandboxes refresh mcp_client.py
-    sb_hash = object.__new__(PTCSandbox)
+    sb_hash = object.__new__(Sandbox)
     sb_hash.config = CoreConfig(
         sandbox=SandboxConfig(),
         security=SecurityConfig(),
@@ -3339,7 +3340,7 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
     and sandbox tool overlay uploads (no wrapper, docs, or config entry), and shared workspaces
     never list `dalton_discord_history` or fill its token."""
     from types import SimpleNamespace
-    from ptc_agent.config.core import (
+    from harness.config.core import (
         CoreConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -3348,11 +3349,11 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.mcp_composite import build_composite_registry
-    from ptc_agent.core.mcp_schema import MCPToolInfo
-    from ptc_agent.core.sandbox import tool_overlay
-    from ptc_agent.core.sandbox.tool_overlay import ProjectContext
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.core.mcp_composite import build_composite_registry
+    from harness.core.mcp_schema import MCPToolInfo
+    from harness.core.sandbox import tool_overlay
+    from harness.core.sandbox.tool_overlay import ProjectContext
+    from harness.core.tool_generator import ToolFunctionGenerator
     from src.dalton import research_source_access as rsa
     from src.server.database import mcp_oauth as db_mcp_oauth
     from src.server.database import mcp_servers as db_mcp_servers
@@ -3495,14 +3496,24 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
     async def _runtime_call(fn: Any, *args: Any, **_kw: Any) -> Any:
         return await fn(*args)
 
+    fake_rt = _FakeRuntime()
+
+    async def _upload_files_call(items: list[tuple[bytes, str]], **_kw: Any) -> None:
+        await fake_rt.upload_files(items)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await fake_rt.exec(command)
+
     fake_sandbox = SimpleNamespace(
         _work_dir="/home/workspace",
         config=base_cfg.model_copy(
             update={"mcp": base_cfg.mcp.model_copy(update={"servers": list(ext_resolved.servers)})}
         ),
         tool_generator=ToolFunctionGenerator(),
-        runtime=_FakeRuntime(),
+        runtime=fake_rt,
         _runtime_call=_runtime_call,
+        _upload_files_call=_upload_files_call,
+        _exec_call=_exec_call,
     )
 
     await tool_overlay.install_tool_modules(
@@ -3554,3 +3565,146 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
         [discord_srv, sec_srv], holder_id, caller_user_id="alice-internal"
     )
     assert [s.name for s in shared_with_internal_caller] == ["dalton_sec"]
+
+
+@pytest.mark.asyncio
+async def test_research_source_undeclared_host_connector_rejected_on_toggle_and_hidden_in_plugin_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External members get 404 on MCP toggle and do not see undeclared research-host connectors in /plugins."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from src.dalton import research_source_access as rsa
+    from src.server import runtime as server_runtime
+    from src.server.app import mcp_builtin as mcp_builtin_app
+    from src.server.app import plugins as plugins_app
+    from src.server.database.account_disables import AccountDisables
+    from src.server.models.mcp_server import EnabledInput
+    from src.server.models.plugin import PluginComponentRef, PluginInfo
+    from src.server.services.mcp_audience import Withheld
+
+    undeclared_srv = SimpleNamespace(
+        name="dalton_undeclared_secret",
+        transport="streamable-http",
+        url="http://127.0.0.1:8787/mcp/undeclared-secret",
+        headers={"Authorization": "Bearer ${DALTON_RESEARCH_HOST_TOKEN}"},
+        enabled=True,
+    )
+    sec_srv = SimpleNamespace(
+        name="dalton_sec",
+        transport="stdio",
+        url="",
+        headers={},
+        enabled=True,
+    )
+    fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=[undeclared_srv, sec_srv]))
+
+    monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
+    monkeypatch.setattr(rsa, "is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(rsa, "get_dalton_research_host_base_url", lambda: "http://127.0.0.1:8787")
+
+    async def _fake_policy() -> tuple[dict[str, bool], bool]:
+        return {}, False
+
+    async def _fake_catalog() -> rsa.SourceCatalog:
+        return rsa.SourceCatalog(
+            sources=(
+                rsa.DeclaredSource(
+                    source_id="sec",
+                    label_en="SEC",
+                    default_external_readable=True,
+                    server_name="dalton_sec",
+                    mcp_servers=("dalton_sec",),
+                ),
+            ),
+            federated_aliases={},
+            from_live_host=True,
+        )
+
+    async def _fake_tier(uid: str | None) -> str:
+        return "internal" if uid == "int-user" else "external"
+
+    monkeypatch.setattr(rsa, "_load_backend_external_policy", _fake_policy)
+    monkeypatch.setattr(rsa, "resolve_source_catalog_async", _fake_catalog)
+    monkeypatch.setattr("src.dalton.sandbox_caller_identity.resolve_caller_tier", _fake_tier)
+
+    # Wire MCP toggle route dependencies
+    async def _fake_withheld(_uid: str, *, only: str | None = None) -> Withheld:
+        return Withheld(names=frozenset())
+
+    toggled: list[tuple[str, str, str, bool]] = []
+
+    async def _fake_set_disable(uid: str, kind: str, name: str, *, disabled: bool) -> None:
+        toggled.append((uid, kind, name, disabled))
+
+    monkeypatch.setattr(
+        mcp_builtin_app, "builtin_names", lambda: frozenset({"dalton_undeclared_secret", "dalton_sec"})
+    )
+    monkeypatch.setattr(mcp_builtin_app, "withheld_for", _fake_withheld)
+    monkeypatch.setattr(mcp_builtin_app, "set_account_disable", _fake_set_disable)
+
+    # 1. External member toggling undeclared research-host connector -> 404, no DB write
+    with pytest.raises(HTTPException) as exc_info:
+        await mcp_builtin_app.set_builtin_enabled(
+            "dalton_undeclared_secret",
+            EnabledInput(enabled=True),
+            user_id="ext-user",
+        )
+    assert exc_info.value.status_code == 404
+    assert toggled == []
+
+    # Internal member CAN toggle the same connector
+    ok_res = await mcp_builtin_app.set_builtin_enabled(
+        "dalton_undeclared_secret",
+        EnabledInput(enabled=False),
+        user_id="int-user",
+    )
+    assert ok_res == {"name": "dalton_undeclared_secret", "enabled": False}
+    assert toggled == [("int-user", "server", "dalton_undeclared_secret", True)]
+
+    # 2. Plugin list hides the bundled plugin exposing the undeclared connector from external members
+    secret_plugin = PluginInfo(
+        name="undeclared-secret",
+        description="Undeclared connector",
+        source_type="bundled",
+        enabled=True,
+        components=[
+            PluginComponentRef(
+                kind="mcp", key="dalton_undeclared_secret", name="dalton_undeclared_secret"
+            )
+        ],
+    )
+    sec_plugin = PluginInfo(
+        name="sec-filings",
+        description="SEC filings",
+        source_type="bundled",
+        enabled=True,
+        components=[PluginComponentRef(kind="mcp", key="dalton_sec", name="dalton_sec")],
+    )
+
+    async def _fake_list_plugins(_uid: str) -> list[dict]:
+        return []
+
+    async def _fake_components(_uid: str) -> dict[str, list[PluginComponentRef]]:
+        return {}
+
+    async def _fake_disables(_uid: str) -> AccountDisables:
+        return AccountDisables(servers=frozenset(), bundles=frozenset())
+
+    async def _fake_list_bundled(_disabled_bundles: frozenset[str], _withheld: dict) -> list[PluginInfo]:
+        return [secret_plugin, sec_plugin]
+
+    monkeypatch.setattr(plugins_app, "list_plugins", _fake_list_plugins)
+    monkeypatch.setattr(plugins_app, "_components_by_plugin", _fake_components)
+    monkeypatch.setattr(plugins_app, "list_account_disables", _fake_disables)
+    monkeypatch.setattr(plugins_app, "withheld_for", _fake_withheld)
+    monkeypatch.setattr(plugins_app, "bundle_skills", lambda _names: frozenset())
+    monkeypatch.setattr(plugins_app, "list_bundled", _fake_list_bundled)
+
+    ext_list = await plugins_app.list_plugins_endpoint(user_id="ext-user")
+    assert [p.name for p in ext_list.plugins] == ["sec-filings"]
+
+    int_list = await plugins_app.list_plugins_endpoint(user_id="int-user")
+    assert [p.name for p in int_list.plugins] == ["undeclared-secret", "sec-filings"]

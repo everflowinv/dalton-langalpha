@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any  # DALTON-HOOK(deployment-credentials)
 
-from ptc_agent.config.core import KEYED_KINDS, DaytonaConfig, E2BConfig
+from harness.config.core import KEYED_KINDS, DaytonaConfig, E2BConfig
 from src.tools.web.manifest import CAPABILITY_SEARCH, get_web_providers
 
 #: The saved sandbox choice, exported under the name config already reads.

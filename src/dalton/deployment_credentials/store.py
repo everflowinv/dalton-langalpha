@@ -114,7 +114,7 @@ from src.dalton.sec_identity import validate_sec_user_agent_value
 from src.dalton.transcription_service.whisper_worker import (
     is_official_openai_whisper_base_url,
 )
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.server.services.setup_settings import environment as setup_env
 
@@ -584,8 +584,8 @@ def _build_candidate_sandbox_config(
     config_data: dict[str, Any] | None = None,
 ) -> Any:
     """Build a runtime-equivalent ``SandboxConfig`` against an explicit candidate ``merged_env``."""
-    from ptc_agent.config.file_utils import load_agent_config
-    from ptc_agent.config.utils import create_sandbox_config
+    from harness.config.file_utils import load_agent_config
+    from harness.config.utils import create_sandbox_config
 
     cfg = load_agent_config() if config_data is None else config_data
     return create_sandbox_config(cfg, autodetect=False, environ=merged_env)
@@ -616,7 +616,7 @@ def _missing_cloud_provider_key_errors(
     config_data: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Run the runtime ``CredentialedSandboxConfig.require_api_key()`` check on all creatable cloud providers."""
-    from ptc_agent.config.core import CredentialedSandboxConfig
+    from harness.config.core import CredentialedSandboxConfig
 
     sandbox = _build_candidate_sandbox_config(merged_env, config_data=config_data)
     errors: list[dict[str, str]] = []
@@ -1489,7 +1489,7 @@ async def write_settings(
                     E2B_API_KEY,
                 } & set(normalized.keys())
                 if sandbox_keys_touched:
-                    from ptc_agent.config.file_utils import load_agent_config
+                    from harness.config.file_utils import load_agent_config
 
                     agent_cfg = load_agent_config()
                     missing_cloud_errors = _missing_cloud_provider_key_errors(

@@ -1,0 +1,272 @@
+"""The product's name in backend source, the twin of the web's
+``brandLiterals.test.ts``.
+
+A deployment names its product in ``config.yaml`` (``src/config/product.py``),
+so a string that shows the name to a person, or sends it to a third party as
+ours, reads ``get_product().name``. Every ``LangAlpha`` left under ``src/``,
+``plugins/``, ``cli/src/`` and ``examples/packs/`` is listed below by file,
+a kept one by its exact line and one waiting by its count, compared both
+ways, so a new one fails and one taken out has to come off its row.
+
+In Python only string literals count: comments, docstrings and other bare
+string statements are prose for developers and are not read. A function's
+docstring counts where someone else reads it: a decorated function's (a tool,
+an MCP tool, a route's API description) and every function's in ``src/tools/``
+and an MCP server module. A whole-line ``#`` comment in a shell or Perl script
+is prose too. Every other file counts every occurrence.
+Only files git tracks are read, so build output on disk is not.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCOPE = ("src", "plugins", "cli/src", "examples/packs")
+
+_DATA_SERVICE = '"LangAlpha Data", a data service\'s own name'
+_NOT_CONFIGURED = "{} data needs LangAlpha Data, which is not configured on this deployment."
+
+#: Spellings that never follow the product's name, each with why: every line
+#: holding the name (of a string literal, in Python), stripped, once per time it
+#: says the name.
+KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
+    "src/config/product.py": (
+        ("LangAlpha", "You are LangAlpha Agent, created by Ginlix AI."),
+        "the default name and first sentence themselves",
+    ),
+    "src/data_client/ginlix_data/cn_source.py": (("LangAlpha Data served",), _DATA_SERVICE),
+    "src/data_client/ginlix_data/mcp_client.py": (
+        (
+            "LangAlpha Data client not initialized",
+            "LangAlpha Data client not configured",
+            *[_NOT_CONFIGURED.format("Options")] * 3,
+            _NOT_CONFIGURED.format("Short"),
+            "LangAlpha Data error (",
+        ),
+        _DATA_SERVICE,
+    ),
+    "src/packs/finance/pack.py": (
+        (
+            "The shared upstream sockets to LangAlpha Data.",
+            "LangAlpha Data WS proxy disabled (LANGALPHA_DATA_URL not set)",
+            "LangAlpha Data WS proxy enabled",
+        ),
+        _DATA_SERVICE,
+    ),
+    "plugins/langalpha_market_data/options_mcp_server.py": (
+        ("LangAlpha Data request failed", *[_NOT_CONFIGURED.format("Options")] * 3),
+        _DATA_SERVICE,
+    ),
+    "plugins/langalpha_market_data/price_data_mcp_server.py": (
+        (_NOT_CONFIGURED.format("Short"), "LangAlpha Data request failed"),
+        _DATA_SERVICE,
+    ),
+    "src/harness/core/sandbox/browser_runtime/desktop_host.py": (
+        ("LangAlpha.setChoices", "LangAlpha.eraseSignins"),
+        "DevTools methods the desktop app answers by these names",
+    ),
+    "src/harness/core/sandbox/providers/local.py": (
+        ("``~/LangAlpha``, or the next numbered one a computer could take.", "LangAlpha"),
+        "the ~/LangAlpha folder, stored as a computer's root",
+    ),
+    "src/llms/manifest/providers.json": (
+        ('"User-Agent": "LangAlpha/1.0"',) * 3,
+        "a User-Agent the vendor may allow-list",
+    ),
+    "src/tools/web/inhouse/extractors/base.py": (
+        ("Mozilla/5.0 (compatible; LangAlpha/1.0)",),
+        "the crawler's User-Agent, which sites see and may filter on",
+    ),
+}
+
+#: Literals not yet read from the product, each waiting on the owner: skill
+#: text and plugin authors change LangAlpha's shipped skill bytes, a route's
+#: docstring is its published API description, and the CLI is another binary.
+#: This table only shrinks; a new literal reads ``get_product().name`` instead.
+WAITING: dict[str, int] = {
+    # The dashboard-page skill's description, which mirrors its SKILL.md.
+    "src/packs/finance/skills.py": 2,
+    # Plugin authors and descriptions, shown on the Plugins page. The
+    # lower-case langalpha.ai homepage and author URLs beside them wait on
+    # the same decision.
+    "plugins/alternative_data/plugin.json": 1,
+    "plugins/firecrawl/plugin.json": 1,
+    "plugins/langalpha_deliverables/plugin.json": 1,
+    "plugins/langalpha_market_data/plugin.json": 2,
+    "plugins/langalpha_research/plugin.json": 1,
+    "plugins/langalpha_service/plugin.json": 1,
+    "plugins/yfinance/plugin.json": 1,
+    # Skill text, and the scripts skills run.
+    "plugins/alternative_data/skills/x-api/TROUBLESHOOTING.md": 1,
+    "plugins/langalpha_deliverables/skills/dashboard-page/SKILL.md": 10,
+    "plugins/langalpha_deliverables/skills/dashboard-page/references/dashboard-kit.md": 9,
+    "plugins/langalpha_deliverables/skills/dashboard-page/references/kit.js": 12,
+    "plugins/langalpha_deliverables/skills/docx/SKILL.md": 2,
+    "plugins/langalpha_deliverables/skills/docx/scripts/comments.py": 2,
+    "plugins/langalpha_deliverables/skills/docx/scripts/redline.py": 1,
+    "plugins/langalpha_deliverables/skills/interactive-dashboard/SKILL.md": 5,
+    "plugins/langalpha_deliverables/skills/xlsx/SKILL.md": 5,
+    "plugins/langalpha_service/skills/langalpha-doc/SKILL.md": 1,
+    "plugins/langalpha_service/skills/langalpha-doc/references/plugins.md": 1,
+    # Route docstrings, which are the API's published descriptions.
+    "src/server/app/computers.py": 1,
+    "src/server/app/computers_ssh.py": 1,
+    # The la CLI.
+    "cli/src/commands/command.ts": 1,
+    "cli/src/commands/computers.ts": 1,
+    "cli/src/commands/models.ts": 1,
+    "cli/src/commands/threads.ts": 1,
+    "cli/src/help.ts": 1,
+    "cli/src/http.ts": 1,
+    "cli/src/login.ts": 1,
+    "cli/src/turn.ts": 1,
+}
+
+# DALTON-HOOK(sync17-layers): Dalton-owned files and the CLI help line that
+# intentionally mention LangAlpha as the upstream base or User-Agent.
+_DALTON_BRAND_KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
+    "cli/src/main.ts": (
+        ("return `langalpha ${VERSION}: LangAlpha from the command line",),
+        "CLI header string in Dalton's main.ts",
+    ),
+    "plugins/dalton/skills/dalton-earnings-calendar/references/classification.md": (
+        ("- 数据接口：`FMP`、`yfinance`、LangAlpha 自带 `get_earnings_calendar`",),
+        "Dalton skill doc naming upstream data tool",
+    ),
+    "plugins/dalton/skills/dalton-earnings-calendar/references/reconciliation.md": (
+        ("本地台账 `check` 返回 `recorded: true` 只证明台账 JSON 已写，**不能证明 LangAlpha 自动任务真实存在且时间正确**。必须逐个读回各公司工作区的自动任务文件（挂载路径或经接口读回），对每条 `confirmed` 且 `workspace.status=active` 的公司核验：",),
+        "Dalton skill doc naming upstream automation runtime",
+    ),
+    "plugins/dalton/skills/dalton-init-company/SKILL.md": (
+        (
+            "| `agent.md` 恰好为 LangAlpha 默认种子模板内容 | 视为未修改，直接覆盖为 Dalton 模板 | `written` |",
+            "├── agent.md                     # 注入上下文（含 PK.6 托管块标记与 LangAlpha 种子小节）",
+        ),
+        "Dalton skill doc describing upstream seed template",
+    ),
+    "plugins/dalton_data/README.md": (
+        ("Provides Dalton investment research MCP servers for LangAlpha (configured in `plugins/dalton_data/mcp.json` and `plugins/dalton_data/plugin.json`, with Dalton runtime overrides in `agent_config.dalton.yaml`):",),
+        "Dalton plugin package README",
+    ),
+    "plugins/dalton_sec/README.md": (
+        ("Standalone Apache-2.0 Agent Plugins 1.0.0 package providing public SEC EDGAR XBRL facts and filing discovery for LangAlpha / Dalton (enabled in both Standalone Core and Everflow deployments).",),
+        "Dalton plugin package README",
+    ),
+    "src/dalton/dalton.yaml": (
+        ("# Dalton on LangAlpha behavioral defaults (P0.1, P0.8, PK §0.5, P0N.1, P0N.5, P0G)",),
+        "Dalton config header comment",
+    ),
+    "src/dalton/llm/providers/antigravity/oauth.py": (
+        (
+            "</p><p>You can close this tab and return to LangAlpha.</p></body></html>",
+            "A newer sign-in is in progress. Start again from LangAlpha.",
+            "Please restart the connection from LangAlpha.",
+            "Please try again from LangAlpha.",
+            "This sign-in was cancelled or replaced. Start again from LangAlpha.",
+        ),
+        "Dalton Antigravity OAuth callback messages",
+    ),
+    "src/dalton/web_search/redirects.py": (
+        ("Mozilla/5.0 (compatible; LangAlpha/1.0)",),
+        "crawler User-Agent matching upstream extractors/base.py",
+    ),
+}
+
+# The name as a word: ``LangAlphaHelper_`` and ``goToLangAlpha`` are identifiers.
+NAME = re.compile(r"(?<![A-Za-z0-9_])LangAlpha(?![A-Za-z0-9_])")
+TEST_CODE = re.compile(r"(^|/)(__tests__|tests?)/|(^|/)test_[^/]*\.py$|\.test\.[jt]sx?$")
+HASH_COMMENTED = frozenset({".sh", ".pl"})
+#: Python files whose every function docstring someone other than a
+#: developer reads: a tool's description, an MCP tool's.
+READ_DOCSTRINGS = re.compile(r"^src/tools/|^plugins/.*_mcp_server\.py$")
+
+
+def _python_literals(text: str, rel: str) -> list[str]:
+    tree = ast.parse(text)
+    read = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and (node.decorator_list or READ_DOCSTRINGS.search(rel))
+            and node.body
+            and isinstance(first := node.body[0], ast.Expr)
+            and isinstance(first.value, ast.Constant)
+        ):
+            read.add(id(first.value))
+    prose = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and id(node.value) not in read
+    }
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose
+    ]
+
+
+def _carriers(path: Path, rel: str) -> list[str]:
+    """Each line holding the name, of a string literal in Python and of the
+    file elsewhere, stripped, once per time it says it."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return []
+    if path.suffix == ".py":
+        lines = [line for literal in _python_literals(text, rel) for line in literal.splitlines()]
+    else:
+        lines = text.splitlines()
+        if path.suffix in HASH_COMMENTED:
+            lines = [line for line in lines if not line.lstrip().startswith("#")]
+    return [line.strip() for line in lines for _ in NAME.findall(line)]
+
+
+def _found() -> dict[str, list[str]]:
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", *SCOPE],
+        cwd=ROOT, capture_output=True, check=True, text=True,
+    ).stdout.split("\0")
+    found: dict[str, list[str]] = {}
+    for rel in sorted(filter(None, tracked)):
+        path = ROOT / rel
+        if TEST_CODE.search(rel) or not path.is_file():
+            continue
+        if carriers := _carriers(path, rel):
+            found[rel] = carriers
+    return found
+
+
+def test_a_file_is_kept_or_waiting_not_both():
+    assert set(KEEPS) & set(WAITING) == set()
+
+
+def test_the_name_is_only_the_literals_listed_at_the_counts_listed():
+    found = _found()
+    keeps = {**KEEPS, **_DALTON_BRAND_KEEPS}  # DALTON-HOOK(sync17-layers)
+
+    def listed(file: str) -> Counter[str]:
+        return Counter(keeps[file][0]) if file in keeps else Counter()
+
+    waiting = sorted(
+        f"{file}: {len(found.get(file, []))} (listed {WAITING[file]})"
+        for file in WAITING
+        if len(found.get(file, [])) != WAITING[file]
+    )
+    added = sorted(
+        f"{file}: {literal!r}"
+        for file in set(found) - set(WAITING)
+        for literal in Counter(found[file]) - listed(file)
+    )
+    removed = sorted(
+        f"{file}: {literal!r}"
+        for file in keeps
+        for literal in listed(file) - Counter(found.get(file, []))
+    )
+    assert added == [], "new LangAlpha literals: read get_product().name from src.config.product"
+    assert removed == [], "kept literals no longer there: take them off KEEPS"
+    assert waiting == [], "a WAITING count moved: a new literal reads get_product().name, one taken out comes off"

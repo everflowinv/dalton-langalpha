@@ -239,11 +239,11 @@ async def test_deterministic_candidate_probe_adopts_v02_after_402_without_llm_di
     """When stage2a writes v02 + matching publish receipt and then dies on 402 balance
     exhausted, WorkflowDriver's deterministic probeModelCandidate verifies v02 on disk
     with ZERO LLM subagent dispatches for '核验候选落盘' and adopts it cleanly."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import (
@@ -417,11 +417,11 @@ async def test_failure_reason_reports_quota_exhausted_not_timeout_when_no_candid
 ) -> None:
     """When stage2a fails on 402 balance exhausted without writing v02, failure_reason
     must classify as quota_exhausted ('额度耗尽'), NOT '候选核验超时'."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import (
@@ -516,12 +516,12 @@ async def test_subagent_dispatch_falls_back_when_primary_in_quota_cooldown(
     """When grok-4.7-oauth is in Redis cooldown, dispatch_background_subagent switches to the
     next non-cooled-down model in fallback_models via task_models + graph_on, skipping
     cooled-down/refused candidates; when all fallbacks fail, raises SpawnError clearly."""
-    from ptc_agent.agent.middleware.background_subagent import dispatch as dispatch_mod
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent import dispatch as dispatch_mod
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.spawn import SpawnError
-    from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelRefused, TaskModelResolver
+    from harness.agent.middleware.background_subagent.spawn import SpawnError
+    from harness.config.agent import TaskAsk, TaskModel, TaskModelRefused, TaskModelResolver
     from src.dalton.llm.oauth_refresh import OAuthRebuildSpec, tag_oauth_client
     from src.utils.cache.redis_cache import RedisCacheClient
 
@@ -567,7 +567,7 @@ async def test_subagent_dispatch_falls_back_when_primary_in_quota_cooldown(
     fake_cache = create_autospec(RedisCacheClient, instance=True)
     fake_cache.get.side_effect = lambda key: store.get(key)
     monkeypatch.setattr("src.utils.cache.redis_cache.get_cache_client", lambda: fake_cache)
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: 1_800_000_000.0)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     resolver = create_autospec(TaskModelResolver, instance=True)
@@ -1105,11 +1105,11 @@ async def test_task_init_falls_back_on_default_model_cooldown_but_respects_expli
     """Task tool init falls back when the subagent's default model is in quota cooldown,
     but refuses cleanly when the caller explicitly pinned the cooled-down model."""
     from langchain_core.messages import ToolMessage
-    from ptc_agent.agent.middleware.background_subagent import task_actions
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent import task_actions
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelResolver
+    from harness.config.agent import TaskAsk, TaskModel, TaskModelResolver
     from src.dalton.llm.oauth_refresh import OAuthRebuildSpec, tag_oauth_client
     from src.utils.cache.redis_cache import RedisCacheClient
 
@@ -1148,7 +1148,7 @@ async def test_task_init_falls_back_on_default_model_cooldown_but_respects_expli
     fake_cache = create_autospec(RedisCacheClient, instance=True)
     fake_cache.get.side_effect = lambda key: store.get(key)
     monkeypatch.setattr("src.utils.cache.redis_cache.get_cache_client", lambda: fake_cache)
-    monkeypatch.setattr("ptc_agent.agent.middleware.model_resilience.time.time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr("harness.agent.middleware.model_resilience.time.time", lambda: 1_800_000_000.0)
     monkeypatch.setattr("src.dalton.credentials.get_team_credential_holder_id", lambda: None)
 
     resolver = create_autospec(TaskModelResolver, instance=True)

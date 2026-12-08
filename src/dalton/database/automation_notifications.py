@@ -948,7 +948,7 @@ async def authorize_and_claim_automation_notify_delivery(
                         evaluate_weixin_member_access,
                         get_user_tier,
                     )
-                    from src.server.database.encryption import get_encryption_key
+                    from src.config.encryption import get_encryption_key
 
                     roster = await check_team_member_status_live(
                         owner_user_id, conn=owned

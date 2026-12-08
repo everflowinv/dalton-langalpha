@@ -2,7 +2,7 @@
 
 Running capture inside a fresh subprocess guarantees that:
 - Host ``.env`` files are never loaded (``dotenv.load_dotenv`` is disabled
-  before any ``src.*`` / ``ptc_agent.*`` import).
+  before any ``src.*`` / ``harness.*`` import).
 - Host shell env vars such as ``DALTON_TRANSCRIPTION_ENABLED`` or
   ``AUTH_USER_ID`` cannot leak into import-time singletons
   (``DALTON_SKILL_DEFINITIONS``, ``LOCAL_DEV_USER_ID``).
@@ -43,55 +43,55 @@ from langchain.agents import create_agent as langchain_create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.tools import BaseTool
 
-from ptc_agent.agent import agent as agent_mod
-from ptc_agent.agent import graph as graph_mod
-from ptc_agent.agent.agent import task_middleware as real_task_middleware
-from ptc_agent.agent.insight_graph import (
+from harness.agent import agent as agent_mod
+from src.server.services import agent_build as graph_mod
+from harness.agent.agent import task_middleware as real_task_middleware
+from src.packs.finance.insight_graph import (
     INSIGHT_RESEARCH_PROMPT,
     build_insight_graph,
     insight_tools,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+from harness.agent.middleware.background_subagent.workflow.prebuilt import (
     PrebuiltWorkflowRegistry,
     read_assembled_workflow_file,
 )
-from ptc_agent.agent.middleware.compaction import compact as compact_mod
-from ptc_agent.agent.middleware.direct_mcp import METADATA_KEY, DirectToolSet
-from ptc_agent.agent.middleware.runtime_context.baseline import (
+from harness.agent.middleware.compaction import compact as compact_mod
+from harness.agent.middleware.direct_mcp import METADATA_KEY, DirectToolSet
+from harness.agent.middleware.runtime_context.baseline import (
     BaselineContextMiddleware,
 )
-from ptc_agent.agent.middleware.runtime_context.epoch import Workspace
-from ptc_agent.agent.middleware.runtime_context.harness_blocks import (
+from harness.agent.middleware.runtime_context.epoch import Workspace
+from harness.agent.middleware.runtime_context.harness_blocks import (
     HARNESS_BLOCKS,
     MCP_SERVERS_BLOCK,
 )
-from ptc_agent.agent.middleware.runtime_context.templates import render_template
-from ptc_agent.agent.middleware.skills.content import (
+from harness.agent.middleware.runtime_context.templates import render_template
+from harness.agent.middleware.skills.content import (
     load_skill_content,
     read_assembled_skill_file,
     resolve_skill_dir,
 )
-from ptc_agent.agent.middleware.skills.dalton_registry import (
+from harness.agent.middleware.skills.dalton_registry import (
     DALTON_SKILL_DEFINITIONS,
     DALTON_SKILLS_DIR,
 )
-from ptc_agent.agent.middleware.skills.registry import (
+from harness.agent.middleware.skills.registry import (
     get_skill_registry,
     list_skills,
     skills_outside_sandbox,
 )
-from ptc_agent.agent.prompts.loader import init_loader, reset_loader
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.config.file_utils import load_yaml_config
-from ptc_agent.config.loaders import load_from_dict
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.mcp_schema import MCPToolInfo
-from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox.asset_gate import AssetGate
-from ptc_agent.core.sandbox.livefs_mount import MountHandle
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.session import Session
+from harness.agent.prompts.loader import init_loader, reset_loader
+from harness.config.agent import AgentConfig
+from harness.config.file_utils import load_yaml_config
+from harness.config.loaders import load_from_dict
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.mcp_schema import MCPToolInfo
+from harness.core.paths import SandboxLayout, WorkspaceLayout
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox.asset_gate import AssetGate
+from harness.core.sandbox.livefs_mount import MountHandle
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.session import Session
 from src.config.core import clear_config_cache, load_infrastructure_config
 from src.dalton import access_tiers, sharing
 from src.dalton.data_map import (
@@ -275,7 +275,7 @@ async def _capture_production_graph_surface(
     role: str,
     cached_data_map_md: str,
 ) -> dict[str, Any]:
-    """Build agent through production ``build_ptc_graph_with_session`` and capture outputs."""
+    """Build agent through production ``build_agent_graph_with_session`` and capture outputs."""
     fake_llm = GenericFakeChatModel(messages=iter([]))
     captured_main: list[dict[str, Any]] = []
     captured_subagents: list[list[dict[str, Any]]] = []
@@ -293,7 +293,7 @@ async def _capture_production_graph_surface(
     core_cfg = config.to_core_config()
     real_mcp_tools = await _load_real_mcp_tools(config)
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.assets = AssetGate()
     sandbox.config = core_cfg
     sandbox.working_dir = FIXED_SANDBOX_ROOT
@@ -393,7 +393,7 @@ async def _capture_production_graph_surface(
         )
 
         set_turn_data_map(None)
-        await graph_mod.build_ptc_graph_with_session(
+        await graph_mod.build_agent_graph_with_session(
             session=session,
             config=config,
             user_id=FIXED_USER_ID,
@@ -458,7 +458,7 @@ async def _capture_production_graph_surface(
 
 def _capture_insight_surface(config: AgentConfig) -> dict[str, Any]:
     """Capture Market Insight tools and system prompt for Everflow parity."""
-    from ptc_agent.agent import insight_graph as insight_mod
+    from src.packs.finance import insight_graph as insight_mod
 
     fake_llm = GenericFakeChatModel(messages=iter([]))
     captured: list[dict[str, Any]] = []
@@ -574,8 +574,8 @@ def _assemble_langalpha_doc_fulltext() -> str:
 
 def _capture_dalton_evidence_body() -> str:
     """Load and compile bundled ``dalton-evidence`` via real plugin loader + compiler."""
-    from ptc_agent.agent.subagents.compiler import SubagentCompiler
-    from ptc_agent.agent.subagents.merge import plugin_definition
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.agent.subagents.merge import plugin_definition
     from src.server.services.plugins.bundled import bundled_agent_plans
     from src.server.services.subagents.view import render_base_body
 
@@ -673,6 +673,9 @@ def _collect_agent_config_switches(config: AgentConfig) -> dict[str, Any]:
 
 
 async def run_capture(app_env: str) -> dict[str, Any]:
+    from src.server.agent_runtime import install_agent_runtime
+
+    install_agent_runtime()
     clear_config_cache()
     get_dalton_config.cache_clear()
     get_web_providers.cache_clear()

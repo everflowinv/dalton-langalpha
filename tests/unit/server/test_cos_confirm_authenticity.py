@@ -23,7 +23,7 @@ from src.server.database.conversation import senders, threads_read
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.dependencies.principal import Principal, get_principal
 from src.server.handlers import checkpoint_handler
-from src.server.handlers.chat.ptc_run import astream_ptc_workflow
+from src.server.handlers.chat.agent_run import astream_agent_workflow
 from src.server.handlers.checkpoint_handler import settle_resume_request
 from src.server.models.chat import ChatRequest, HITLDecision, HITLResponse
 from src.server.services.computer_manager import ComputerManager
@@ -449,11 +449,11 @@ async def test_route_rejects_service_caller_combining_fork_and_hitl_response(
         user_id=OWNER_ID, auth="service"
     )
     workflow = create_autospec(
-        astream_ptc_workflow, return_value=_empty_async_gen()
+        astream_agent_workflow, return_value=_empty_async_gen()
     )
     with (
         _stub_downstream(owner_id=OWNER_ID, ws_owner=OWNER_ID),
-        patch("src.server.handlers.chat.astream_ptc_workflow", workflow),
+        patch("src.server.handlers.chat.astream_agent_workflow", workflow),
     ):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -490,11 +490,11 @@ async def test_route_enforces_web_session_for_create_workspace_confirm(
         user_id=OWNER_ID, auth="service"
     )
     workflow_svc = create_autospec(
-        astream_ptc_workflow, return_value=_empty_async_gen()
+        astream_agent_workflow, return_value=_empty_async_gen()
     )
     with (
         _stub_downstream(owner_id=OWNER_ID, ws_owner=OWNER_ID),
-        patch("src.server.handlers.chat.astream_ptc_workflow", workflow_svc),
+        patch("src.server.handlers.chat.astream_agent_workflow", workflow_svc),
     ):
         async with AsyncClient(
             transport=ASGITransport(app=app_svc), base_url="http://test"
@@ -519,13 +519,13 @@ async def test_route_enforces_web_session_for_create_workspace_confirm(
         user_id=OWNER_ID, auth="session"
     )
     workflow_web = create_autospec(
-        astream_ptc_workflow, return_value=_empty_async_gen()
+        astream_agent_workflow, return_value=_empty_async_gen()
     )
     from src.server.database.runs import lifecycle as _lifecycle
 
     with (
         _stub_downstream(owner_id=OWNER_ID, ws_owner=OWNER_ID),
-        patch("src.server.handlers.chat.astream_ptc_workflow", workflow_web),
+        patch("src.server.handlers.chat.astream_agent_workflow", workflow_web),
         # DALTON-HOOK(team-model-catalog): the resume route check reads the checkpoint's owning run.
         patch.object(
             checkpoint_handler,
@@ -562,13 +562,13 @@ async def test_first_cos_message_without_primary_binds_home_and_reaches_session_
     """Regression for Round 3 Decision 1: a user with no primary computer yet
     sending their first Chief of Staff message runs through real messaging.py ->
     route.bind -> ensure_home_bound -> ensure_primary_computer -> real
-    astream_ptc_workflow -> acquire_session -> resolve_binding ->
+    astream_agent_workflow -> acquire_session -> resolve_binding ->
     get_session_for_workspace without failing with WorkspaceNotOnComputer."""
     from contextlib import ExitStack
 
-    from ptc_agent.config.core import SandboxConfig
+    from harness.config.core import SandboxConfig
     from src.server.database import workspace as ws_db
-    from src.server.handlers.chat import ptc_run
+    from src.server.handlers.chat import agent_run as ptc_run
     from src.server.handlers.chat.request_prep import PriorThread
     from src.server.services import home_placement
     from src.server.services.background_registry_store import BackgroundRegistryStore
@@ -577,7 +577,7 @@ async def test_first_cos_message_without_primary_binds_home_and_reaches_session_
     from src.server.services.runs.coordinator import RunHandle
     from src.server.services.shared_workspaces import turn as sw_turn
     from src.server.services.workspace_manager import WorkspaceManager
-    from src.tools.decorators import ToolUsageTracker
+    from src.utils.tracking.tool_usage import ToolUsageTracker
     from src.utils.tracking import TokenTrackingManager
 
     home_id = get_home_workspace_id(OWNER_ID)
@@ -669,7 +669,7 @@ async def test_first_cos_message_without_primary_binds_home_and_reaches_session_
         if inspect.iscoroutine(coro):
             coro.close()
 
-    ptc = "src.server.handlers.chat.ptc_run"
+    ptc = "src.server.handlers.chat.agent_run"
     patches = (
         _stub_downstream(owner_id=None, ws_owner=OWNER_ID),
         patch(
@@ -747,8 +747,8 @@ async def test_first_cos_message_without_primary_binds_home_and_reaches_session_
             "src.server.services.home_placement.home_back_notice",
             create_autospec(home_placement.home_back_notice, return_value=None),
         ),
-        # Keep real astream_ptc_workflow (undo _stub_downstream's replacement).
-        patch("src.server.handlers.chat.astream_ptc_workflow", astream_ptc_workflow),
+        # Keep real astream_agent_workflow (undo _stub_downstream's replacement).
+        patch("src.server.handlers.chat.astream_agent_workflow", astream_agent_workflow),
         patch(
             f"{ptc}.carry.prior_attempt",
             new=create_autospec(

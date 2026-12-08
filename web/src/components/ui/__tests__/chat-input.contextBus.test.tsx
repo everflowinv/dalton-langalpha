@@ -7,8 +7,11 @@ import i18n from '@/i18n'; // DALTON-HOOK(chat-attachment-count)
 import ChatInput, { type ChatInputHandle } from '../chat-input';
 import { MAX_FILES } from '../chat-input.helpers';
 import { ChatInputRegistry, ContextBus } from '@/lib/contextBus';
-import type { WidgetContextSnapshot } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
-import { __resetWidgetContextRegistryForTests, useWidgetContextExport } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
+import {
+  __resetWidgetContextRegistryForTests,
+  useWidgetContextExport,
+  type WidgetContextSnapshot,
+} from '@/lib/chatContext/contextSnapshot';
 import { WidgetFrame } from '@/pages/Dashboard/widgets/framework/WidgetFrame';
 import type { WidgetDefinition } from '@/pages/Dashboard/widgets/types';
 

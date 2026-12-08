@@ -21,33 +21,33 @@ from langgraph.constants import CONF
 from psycopg import AsyncConnection, AsyncCursor
 from yfinance.scrapers.quote import FastInfo
 
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.background_subagent.task_actions import (
+from harness.agent.middleware.background_subagent.task_actions import (
     _handle_resume,
 )
-from ptc_agent.agent.middleware.background_subagent.tools import (
+from harness.agent.middleware.background_subagent.tools import (
     _compose_missing_reply,
     _settled_text,
 )
-from ptc_agent.agent.middleware.model_resilience import (
+from harness.agent.middleware.model_resilience import (
     ModelResilienceMiddleware,
     _AttemptRecord,
 )
-from ptc_agent.agent.subagents.compiler import SubagentCompiler
-from ptc_agent.agent.subagents.definition import SubagentDefinition
-from ptc_agent.agent.subagents.merge import ResolvedSubagents, plugin_definition
-from ptc_agent.config.agent import SubagentsConfig
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox import mcp_setup
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
+from harness.agent.subagents.compiler import SubagentCompiler
+from harness.agent.subagents.definition import SubagentDefinition
+from harness.agent.subagents.merge import ResolvedSubagents, plugin_definition
+from harness.config.agent import SubagentsConfig
+from harness.core.paths import WorkspaceLayout
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox import mcp_setup
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
 from src.config.models import (
     NewsPollConfig,
     NewsPollFeedConfig,
@@ -218,7 +218,7 @@ async def test_task_resume_on_workflow_redirects_to_run_workflow_resume() -> Non
 
     handler = create_autospec(_noop_handler)
 
-    from ptc_agent.config.agent import TaskAsk
+    from harness.config.agent import TaskAsk
 
     msg = await _handle_resume(
         mw,
@@ -535,7 +535,7 @@ def test_model_fallback_emits_warning_log_with_reason_and_scrubs_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_emit_fallback logs a WARNING with from_model, to_model, status_code, error_type, and sanitized error, and includes error_type in UI props."""
-    import ptc_agent.agent.middleware.model_resilience as mr_mod
+    import harness.agent.middleware.model_resilience as mr_mod
     import structlog
 
     # Patch a fresh proxy, not the module's own: reading .warning on the real
@@ -600,7 +600,7 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_install_dependencies, _install_package, and install_sandbox_packages use --system, local workspace folders/modules are skipped, and probe failure skips auto-install."""
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     runtime = create_autospec(SandboxRuntime, instance=True)
     sandbox.runtime = runtime
     sandbox.layout = SimpleNamespace(root="/home/workspace")
@@ -616,7 +616,11 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
             return ExecResult(exit_code=0, stdout="local_helper\n", stderr="")
         return ExecResult(exit_code=0, stdout="", stderr="")
 
+    async def _exec_call(cmd: str, *_args: Any, **_kwargs: Any) -> ExecResult:
+        return await _runtime_call(None, cmd)
+
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
     # 1. missing_import reads only the RAISED_FILE record's own name, takes its
     # base package, and nothing a run printed can name one: a forged
@@ -653,6 +657,7 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     assert warn_spy.call_count == 2
 
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
     # 3. _install_package and _install_dependencies pass --system
     commands.clear()
@@ -694,8 +699,8 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     # missing import installs it and runs again — unless the name is a local
     # workspace folder, or the local probe could not say, in which case nothing
     # is installed and the failed outcome is returned as it stands.
-    from ptc_agent.core.sandbox import execution as sandbox_execution
-    from ptc_agent.core.sandbox.jobs import Ended, JobHandle, JobRef
+    from harness.core.sandbox import execution as sandbox_execution
+    from harness.core.sandbox.jobs.runner import Ended, JobHandle, JobRef
 
     def _code_run(raised: str | None, *, exit_code: int) -> Ended:
         """One ended code run as the retry loop reads it: the module its own
@@ -767,6 +772,7 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     assert not any("uv pip install" in c for c in commands)
 
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
 
 # ---------------------------------------------------------------------------
@@ -1167,7 +1173,7 @@ async def test_b12_zero_budget_blocks_fallback_on_main_and_subagent(
     from decimal import Decimal
     from fastapi import HTTPException
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+    from harness.agent.middleware.credit_gate import current_credit_gate
     import src.dalton.budget.gate as budget_gate_mod
 
     # 1. Pre-turn admission: enforce_local_admission rejects when available == 0
@@ -1327,7 +1333,7 @@ async def test_b12_zero_budget_blocks_fallback_on_main_and_subagent(
 async def test_b12_saved_empty_fallback_list_never_falls_back_to_system_defaults() -> None:
     """When a user saves an empty fallback list [], it stays [] and does not fall back to system defaults."""
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs
+    from harness.agent.middleware.model_resilience import build_fallback_pairs
     from src.server.services.llm.availability import drop_dead_models
     from src.server.services.llm.clients import _resolve_fallback_clients
     from src.server.services.llm.config import select_model

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ptc_agent.agent.middleware.skills.dalton_registry import (
+from harness.agent.middleware.skills.dalton_registry import (
     _DALTON_SKILL_SPECS,
     DALTON_SKILL_CAPABILITY_MAP,
     DALTON_SKILLS_DIR,

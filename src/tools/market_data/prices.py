@@ -26,7 +26,7 @@ from src.data_client.freshness import Freshness, FreshnessLabel, measure_bars, m
 from src.data_client.market_data_provider import symbol_market  # DALTON-HOOK(stock-move-upgrade)
 from src.data_client.normalize import listing_currency, series_in_progress, series_lineage
 from src.data_client.ginlix_data.directory import display_names
-from src.utils.market_hours import interval_seconds  # DALTON-HOOK(stock-move-upgrade)
+from src.packs.finance.market_hours import interval_seconds  # DALTON-HOOK(stock-move-upgrade)
 from market_protocol import AssetClass, PriceTreatment, market_of  # DALTON-HOOK(stock-move-upgrade)
 from market_protocol.calendars import get_calendar  # DALTON-HOOK(stock-move-upgrade)
 from src.observability import stamp_tool_provider

@@ -15,8 +15,8 @@ from httpx import ASGITransport, AsyncClient
 from src.server.app import drive as drive_routes
 from src.server.database.artifacts.comments import CommentCounts
 from src.server.preview_proxy.page_bridge import bridge_for
-from src.server.services import drive
-from src.server.services.drive import Content, DriveError
+from src.server.services.drive import service as drive
+from src.server.services.drive.service import Content, DriveError
 from src.server.utils.api import get_current_user_id
 from tests.conftest import create_test_app
 
@@ -24,6 +24,16 @@ _AT = datetime(2026, 11, 27, tzinfo=timezone.utc)
 
 _ENTRY = "00000000-0000-0000-0000-0000000000d0"
 _PAGE = b"<!doctype html><html><head><title>t</title></head><body>hi</body></html>"
+
+
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
 
 
 @pytest_asyncio.fixture

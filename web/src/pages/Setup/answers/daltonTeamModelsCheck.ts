@@ -23,7 +23,7 @@ import { payerResolver, type Payer } from '@/lib/modelPayer';
 import { modelPrefs } from '@/lib/modelPreferences';
 import { indexCatalog, ownProviderNames } from '@/lib/providerCatalog';
 import { queryKeys } from '@/lib/queryKeys';
-import { getPreferences } from '@/pages/Dashboard/utils/api';
+import { getPreferences } from '@/api/user';
 import type { CustomModelEntry } from '@/components/model/types';
 import type { AccountPolicy, UserPreferences } from '@/types/api';
 import type { PlatformModelsResponse } from '@/types/platform';

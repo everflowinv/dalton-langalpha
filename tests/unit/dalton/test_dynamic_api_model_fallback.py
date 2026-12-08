@@ -32,8 +32,8 @@ import pytest
 import yaml
 from fastapi import HTTPException
 
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -41,8 +41,8 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.config.file_utils import clear_config_cache, load_yaml_config
-from ptc_agent.config.loaders import load_from_dict
+from harness.config.file_utils import clear_config_cache, load_yaml_config
+from harness.config.loaders import load_from_dict
 from src.config.models import PolicyLayer
 from src.dalton import credentials as cred_mod
 from src.dalton.llm import unattended_cash_fallback as ucf_mod

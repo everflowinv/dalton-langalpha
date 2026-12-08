@@ -4,7 +4,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
+from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 from src.dalton.llm import oauth_refresh
 from src.dalton.llm.oauth_refresh import (
     OAuthRebuildSpec,
@@ -367,7 +367,7 @@ async def test_429_falls_back_with_sanitized_warning_on_main_and_subagent(
     events, resolver, monkeypatch
 ):
     """P0-5: 429 falls back immediately without OAuth refresh; fallback log and UI event sanitize secrets and carry error_type on both main agent and subagent."""
-    import ptc_agent.agent.middleware.model_resilience as mr_mod
+    import harness.agent.middleware.model_resilience as mr_mod
     import structlog
 
     # Patch a fresh proxy, not the module's own: reading .warning on the real

@@ -187,7 +187,7 @@ export interface StreamRuntime {
   latestRunIdRef: Ref<string | null>;
   latestRunEpochRef: Ref<number>;
   steeringAtOrderRef: Ref<number | null>;
-  pendingPTCBackfillRef: Ref<Map<string, string>>;
+  pendingAnalystBackfillRef: Ref<Map<string, string>>;
   // DALTON-HOOK(watchlist): applied (run, tool_call_id) keys so reconnected backlog applies once per turn
   appliedWatchlistToolCallIdsRef?: Ref<Set<string>>;
   // stable containers, ref-current reads — shared with other lanes

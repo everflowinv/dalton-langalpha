@@ -79,7 +79,7 @@ describe('ChatView floating composer safe-area classes (Mobile P2)', () => {
 
     const composerWrapper = container.querySelector('.absolute.inset-x-0.bottom-0.pointer-events-none');
     expect(composerWrapper).not.toBeNull();
-    expect(composerWrapper!.className).toContain('pb-[max(0.75rem,env(safe-area-inset-bottom))]');
+    expect(composerWrapper!.className).toContain('pb-[max(0.5rem,env(safe-area-inset-bottom))]');
     expect(composerWrapper!.className).toContain('px-3');
     expect(composerWrapper!.className).toContain('pt-3');
   });
@@ -95,7 +95,9 @@ describe('ChatView floating composer safe-area classes (Mobile P2)', () => {
 
     const composerWrapper = container.querySelector('.absolute.inset-x-0.bottom-0.pointer-events-none');
     expect(composerWrapper).not.toBeNull();
-    expect(composerWrapper!.className).toContain('p-4');
+    expect(composerWrapper!.className).toContain('px-4');
+    expect(composerWrapper!.className).toContain('pt-4');
+    expect(composerWrapper!.className).toContain('pb-2');
     expect(composerWrapper!.className).not.toContain('safe-area-inset-bottom');
   });
 });

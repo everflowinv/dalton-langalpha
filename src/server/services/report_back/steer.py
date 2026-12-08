@@ -30,13 +30,14 @@ turn carries that run's delivery stamp, which a steer cannot), and anything
 whose eligibility cannot be read right now. A task report nothing is owed for
 any more is closed without a word, as the executor would drop it.
 
-A market-watch target's notice (``market_target``) takes the same road, as
-an alert the reader is shown as its own row (``market_targets/inline.py``),
-and so does a wakeup's (``wakeup``, ``wakeups/inline.py``), and a background
+A wakeup's notice (``wakeup``, ``wakeups/inline.py``) takes the same road,
+as an alert the reader is shown as its own row, and so does a background
 command's held for the thread's next turn (``command_notice``), which is
 never posted: a turn's ending only drops its hold, for the turn after to
-take it in. Every close of one it was read for stamps the notice delivered
-first, as it does a background command's (``command_runs.result_delivered_at``).
+take it in, and so does each alert a running pack declares
+(``database.runs.alerts``), through its own offer and stamp. Every close of
+one it was read for stamps the notice delivered first, as it does a
+background command's (``command_runs.result_delivered_at``).
 One whose own wake turn was admitted is not left to its executor: it is
 stamped to that turn and closed. Each is read once more after the hold, so
 one that stopped being owed in between (delivered elsewhere, or a wakeup a
@@ -47,14 +48,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 # DALTON-HOOK(chat-large-upload): type annotations for steered upload materialization and metadata
 from typing import Any
 
-from ptc_agent.agent.middleware.steering import ALL_KINDS, SteeredReport
-from ptc_agent.agent.transcript.sender import MEMBER_SENDER_KEY, MemberSender
-from src.server.services.market_targets import inline as market_inline
+from harness.agent.middleware.steering import ALL_KINDS, SteeredReport
+from harness.agent.transcript.sender import MEMBER_SENDER_KEY, MemberSender
+from src.server.contracts.handoff_keys import ANALYST_THREAD_FIELD, analyst_thread_of
+from src.server.database.runs.alerts import table as alert_table
 from src.server.services.report_back import command as command_rb
 from src.server.services.report_back.notify_turn import NotOwed, ReportPipeline
 from src.server.services.wakeups import inline as wakeup_inline
@@ -65,17 +67,16 @@ logger = logging.getLogger(__name__)
 # for the next.
 _REPORTS_PER_READ = 10
 
-# Each alert type's two steps on this road, by hook type: what its job
-# offers a live turn, and the delivery stamp ahead of the confirm. Resolved
-# at call time, so a patched module attribute is the one called.
+# Each base alert type's two steps on this road, by hook type: what its job
+# offers a live turn, and the delivery stamp ahead of the confirm; a pack's
+# alert brings its own (``OutboxAlert.offer``, ``.stamp``). Resolved at call
+# time, so a patched module attribute is the one called.
 _ALERT_OFFERS = {
-    "market_target": lambda job: market_inline.market_alert_offer(job),
     "wakeup": lambda job: wakeup_inline.wakeup_offer(job),
     # It has no executor and no turn of its own, so this is its only way in.
     "command_notice": lambda job: _command_offer(job, own_turn=False),
 }
 _NOTICE_STAMPS = {
-    "market_target": lambda jobs, run_id: market_inline.stamp_held_alerts(jobs, run_id),
     "wakeup": lambda jobs, run_id: wakeup_inline.stamp_held_wakeups(jobs, run_id),
     "command_report_back": lambda jobs, run_id: command_rb.stamp_seen(jobs),
     "command_notice": lambda jobs, run_id: command_rb.stamp_seen(jobs),
@@ -88,8 +89,10 @@ _GROUP_BLOCKS = {
 
 
 class SteeredReportInbox:
-    """The server's report inbox for a thread's live turns. Never raises: a
-    failed read or write leaves the reports to their executors."""
+    """The server's report inbox for a thread's live turns. What a turn takes
+    and confirms never raises: a failed read or write leaves the reports to
+    their executors. The reads a waiting run asks who sent what raise, and
+    the run counts a failed one as nothing waiting."""
 
     # The runs it read reports for last, by when it began each read. Kept no
     # longer than a run's live calls need it, and only by this worker's run
@@ -131,6 +134,23 @@ class SteeredReportInbox:
         while len(self._reports_read_at) > self._READS_KEPT:
             self._reports_read_at.pop(next(iter(self._reports_read_at)))
 
+    async def pending_steer_senders(
+        self, thread_id: str, run_id: str | None
+    ) -> list[str]:
+        """Who sent the thread steers waiting that ``run_id`` would take in."""
+        from src.server.database.runs import steers as steers_db
+
+        return await steers_db.pending_steer_senders(thread_id, run_id)
+
+    async def steerable_alert_senders(
+        self, thread_id: str, senders: Mapping[str, str]
+    ) -> set[str]:
+        """Which of ``senders`` have a notice parked for the thread's live
+        turn, each named by the alert type it stands for."""
+        from src.server.database.runs import report_holds as report_holds_db
+
+        return set(await report_holds_db.steerable_alert_senders(thread_id, senders))
+
     def render_group(self, kind: str, contents: list[str]) -> str:
         """The one block the reports of ``kind`` one model call takes in read as."""
         return _GROUP_BLOCKS[kind](contents)
@@ -149,7 +169,7 @@ class SteeredReportInbox:
         left; a run that has read none here watches its steers (and task
         steers to resume) alone. With ``now_only``, only a steer sent with
         Send now counts. A failed read is nothing."""
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
 
         read_at, read_id = (
             self._reports_read_at.get(run_id, (None, None))
@@ -160,7 +180,7 @@ class SteeredReportInbox:
         if "steer" not in kinds and not resumes and read_at is None:
             return False
         try:
-            return await outbox_db.run_inbox_arrived(
+            return await steers_db.run_inbox_arrived(
                 thread_id,
                 run_id,
                 steers="steer" in kinds,
@@ -178,12 +198,12 @@ class SteeredReportInbox:
             return False
 
     async def _take_reports(self, thread_id: str, run_id: str) -> list[SteeredReport]:
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import report_holds as report_holds_db
 
         # A second early, for the server's clock against the database's.
         began = datetime.now(UTC) - timedelta(seconds=1)
         try:
-            jobs = await outbox_db.list_steerable_report_jobs(
+            jobs = await report_holds_db.list_steerable_report_jobs(
                 thread_id, limit=_REPORTS_PER_READ
             )
         except Exception:
@@ -217,7 +237,7 @@ class SteeredReportInbox:
         held: set[str] = set()
         try:
             held = set(
-                await outbox_db.hold_steered_report_jobs(
+                await report_holds_db.hold_steered_report_jobs(
                     [r.job_id for r in offers], run_id=run_id
                 )
             )
@@ -234,7 +254,7 @@ class SteeredReportInbox:
         )
         closed: list[str] = []
         try:
-            closed = await outbox_db.close_unowed_report_jobs(unowed)
+            closed = await report_holds_db.close_unowed_report_jobs(unowed)
         except Exception:
             logger.warning(
                 f"[REPORT_STEER] Closing reports owed nothing on {thread_id} failed",
@@ -265,7 +285,7 @@ class SteeredReportInbox:
         report as its own turn), never loses it. So does a failed delivery
         stamp: the rows stay held, for the turn's ending to stamp and confirm
         against its checkpoint."""
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
 
         try:
             await _stamp_held_notices(job_ids, run_id)
@@ -277,7 +297,7 @@ class SteeredReportInbox:
             )
             return
         try:
-            closed = await outbox_db.confirm_jobs(job_ids, owner=("run", run_id))
+            closed = await steers_db.confirm_jobs(job_ids, owner=("run", run_id))
         except Exception:
             logger.warning(
                 f"[REPORT_STEER] Confirming rows {job_ids} for run {run_id} failed",
@@ -307,16 +327,16 @@ class SteeredReportInbox:
         """Hold the steers waiting for ``task_run_id``, oldest first:
         ``[{job_id, content, input_id, sender}]``, with the member who wrote
         one in a shared workspace (``MEMBER_SENDER_KEY``)."""
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
 
         try:
-            jobs = await outbox_db.list_takeable_jobs(
+            jobs = await steers_db.list_takeable_jobs(
                 thread_id, ["steer"], target="task", task_id=task_id
             )
             if not jobs:
                 return []
             held = set(
-                await outbox_db.hold_jobs(
+                await steers_db.hold_jobs(
                     [str(job["hook_outbox_id"]) for job in jobs],
                     owner=("task", task_run_id),
                 )
@@ -334,10 +354,10 @@ class SteeredReportInbox:
     ) -> bool:
         """Whether a steer ``take_task`` would hold for ``task_run_id`` waits,
         with ``now_only`` one sent with Send now. A failed read is nothing."""
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
 
         try:
-            return await outbox_db.task_steer_arrived(
+            return await steers_db.task_steer_arrived(
                 thread_id, task_id, task_run_id, now_only=now_only
             )
         except Exception:
@@ -348,10 +368,10 @@ class SteeredReportInbox:
             return False
 
     async def confirm_task(self, task_run_id: str, job_ids: list[str]) -> None:
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
 
         try:
-            await outbox_db.confirm_jobs(job_ids, owner=("task", task_run_id))
+            await steers_db.confirm_jobs(job_ids, owner=("task", task_run_id))
         except Exception:
             logger.warning(
                 f"[TASK_STEER] Confirming {job_ids} for task run {task_run_id} "
@@ -456,12 +476,12 @@ async def _take_steers(
 ) -> list[SteeredReport]:
     """Hold the thread steers no live agent holds, oldest first. A failed
     read or hold leaves them parked for the next call or the run's end."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import steers as steers_db
 
     try:
         # Unbounded ahead of the input: a steer past a page would otherwise
         # be read after the newer input it was sent before.
-        jobs = await outbox_db.list_takeable_jobs(
+        jobs = await steers_db.list_takeable_jobs(
             thread_id, ["steer"], run_id=run_id, limit=None if ahead_only else 50
         )
         if ahead_only:
@@ -469,7 +489,7 @@ async def _take_steers(
         if not jobs:
             return []
         held = set(
-            await outbox_db.hold_jobs(
+            await steers_db.hold_jobs(
                 [str(job["hook_outbox_id"]) for job in jobs], owner=("run", run_id)
             )
         )
@@ -494,7 +514,7 @@ async def _take_steers(
         reminder = ""
         attachments: list[dict[str, Any]] | None = None
         if payload.get("chat_uploads"):
-            if not await outbox_db.is_job_held_by(job_id, owner=owner):
+            if not await steers_db.is_job_held_by(job_id, owner=owner):
                 continue
             try:
                 reminder, attachments = await materialize_steered_chat_uploads(
@@ -511,7 +531,7 @@ async def _take_steers(
                     exc.message,
                 )
                 try:
-                    await outbox_db.fail_held_steer_job(
+                    await steers_db.fail_held_steer_job(
                         job_id,
                         owner=owner,
                         error_code=exc.code,
@@ -533,7 +553,7 @@ async def _take_steers(
                     exc_info=True,
                 )
                 try:
-                    await outbox_db.release_jobs([job_id], owner=owner)
+                    await steers_db.release_jobs([job_id], owner=owner)
                 except Exception:
                     logger.warning(
                         "[REPORT_STEER] Releasing steer %s after transient attachment failure errored",
@@ -541,7 +561,7 @@ async def _take_steers(
                          exc_info=True,
                     )
                 continue
-            if not await outbox_db.is_job_held_by(job_id, owner=owner):
+            if not await steers_db.is_job_held_by(job_id, owner=owner):
                 continue
         steers.append(
             _steer_offer(
@@ -613,13 +633,15 @@ async def _overtaken_since_read(held: list[dict], run_id: str) -> set[str]:
     starts after delivery. A read that fails leaves the report to its
     executor, as ``_decide`` does; a failed release leaves it held for no
     message, which the run's finalize releases."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import report_holds as report_holds_db
     from src.server.services.report_back.handoff.executor import overtaking_run
 
     async def overtaken(job: dict) -> bool:
         try:
-            ptc_thread_id = (job.get("payload") or {})["ptc_thread_id"]
-            return await overtaking_run(job.get("run_id"), ptc_thread_id) is not None
+            analyst_thread_id = analyst_thread_of(job.get("payload") or {})
+            if not analyst_thread_id:
+                raise KeyError(ANALYST_THREAD_FIELD)
+            return await overtaking_run(job.get("run_id"), analyst_thread_id) is not None
         except Exception:
             logger.warning(
                 f"[REPORT_STEER] Re-reading report job {job['hook_outbox_id']} "
@@ -635,7 +657,7 @@ async def _overtaken_since_read(held: list[dict], run_id: str) -> set[str]:
     ]
     if given_back:
         try:
-            await outbox_db.release_steered_report_jobs(given_back, run_id=run_id)
+            await report_holds_db.release_steered_report_jobs(given_back, run_id=run_id)
         except Exception:
             logger.warning(
                 f"[REPORT_STEER] Releasing overtaken reports {given_back} failed",
@@ -651,15 +673,14 @@ async def _alerts_settled_since_read(held: list[dict], run_id: str) -> set[str]:
     delete). A cancel the user makes is decided against the hold itself
     (the notice is too late once held), so it never reaches here. A failed
     read leaves them held, to be shown as read."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import report_holds as report_holds_db
 
-    alerts = [
-        str(job["hook_outbox_id"]) for job in held if job["hook_type"] in _ALERT_OFFERS
-    ]
+    types = alert_table().alerts
+    alerts = [str(job["hook_outbox_id"]) for job in held if job["hook_type"] in types]
     if not alerts:
         return set()
     try:
-        closed = set(await outbox_db.close_unowed_held_alerts(alerts, run_id))
+        closed = set(await report_holds_db.close_unowed_held_alerts(alerts, run_id))
     except Exception:
         logger.warning(
             f"[REPORT_STEER] Re-reading held alerts {alerts} failed",
@@ -679,14 +700,24 @@ async def _stamp_held_notices(job_ids: list[str], run_id: str) -> None:
     the confirm that closes them, each by its own type: the alerts, and the
     background commands' ends. Raises when the read fails, or a stamp its
     type will not close without."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import report_holds as report_holds_db
 
     by_type: dict[str, list[dict]] = {}
-    for job in await outbox_db.held_notice_jobs(job_ids, run_id):
-        if job["hook_type"] in _NOTICE_STAMPS:
+    for job in await report_holds_db.held_notice_jobs(job_ids, run_id):
+        if _notice_stamp(job["hook_type"]) is not None:
             by_type.setdefault(job["hook_type"], []).append(job)
     for hook_type, jobs in by_type.items():
-        await _NOTICE_STAMPS[hook_type](jobs, run_id)
+        await _notice_stamp(hook_type)(jobs, run_id)
+
+
+def _notice_stamp(hook_type: str):
+    """The delivery stamp of a notice of ``hook_type``: the base's, or the
+    one its pack's alert brings; None for a type with none."""
+    stamp = _NOTICE_STAMPS.get(hook_type)
+    if stamp is None:
+        alert = alert_table().alerts.get(hook_type)
+        stamp = alert.stamp if alert is not None else None
+    return stamp
 
 
 async def _decide(job: dict, thread_id: str) -> SteeredReport | NotOwed | None:
@@ -700,6 +731,13 @@ async def _decide(job: dict, thread_id: str) -> SteeredReport | NotOwed | None:
         offer = _ALERT_OFFERS.get(job["hook_type"])
         if offer is not None:
             return await offer(job)
+        table = alert_table()
+        alert = table.alerts.get(job["hook_type"])
+        if alert is not None:
+            # A pack's alert that no turn here can take in is its executor's.
+            if job["hook_type"] not in table.running or alert.offer is None:
+                return None
+            return await alert.offer(job)
         return await _analyst_offer(job, thread_id)
     except Exception:
         logger.warning(
@@ -770,16 +808,16 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     # Its summary run already started (the executor recovers the job from
     # there), or a newer run took the report over (the executor drops it).
     if await summary_started(
-        cache, owed.dispatcher_thread_id, owed.ptc_thread_id, analyst_request_key(job_id)
+        cache, owed.dispatcher_thread_id, owed.analyst_thread_id, analyst_request_key(job_id)
     ):
         return None
-    if await overtaking_run(job.get("run_id"), owed.ptc_thread_id):
+    if await overtaking_run(job.get("run_id"), owed.analyst_thread_id):
         return None
     # A hand-off from this thread still waits on the analyst's: the run that
     # reads it reports back instead (the executor waits it out).
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import steers as steers_db
 
-    if await outbox_db.has_live_hand_off(owed.ptc_thread_id, owed.dispatcher_thread_id):
+    if await steers_db.has_live_hand_off(owed.analyst_thread_id, owed.dispatcher_thread_id):
         return None
     # DALTON-HOOK(handoff-report-quiescence): a live turn must not take a
     # premature "completed" in as a steer either — the executor's hold and
@@ -790,7 +828,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     )
 
     if owed.final_status == "completed" and not await analyst_thread_quiescent(
-        owed.ptc_thread_id
+        owed.analyst_thread_id
     ):
         return None
     # DALTON-HOOK(handoff-keep-on-resumable): stamp awaiting_resume on the
@@ -805,7 +843,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     if resumable:
         if not await pointer.mark_awaiting_resume(
             cache,
-            owed.ptc_thread_id,
+            owed.analyst_thread_id,
             analyst_run_id=str(analyst_run_id or ""),
             expected_gen=dispatch_gen,
         ):
@@ -816,7 +854,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     ):
         await pointer.clear_awaiting_resume(
             cache,
-            owed.ptc_thread_id,
+            owed.analyst_thread_id,
             expected_gen=dispatch_gen,
         )
         owed.origin.pop(pointer.AWAITING_RESUME_FIELD, None)
@@ -839,21 +877,15 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
 # what the thread already shows.
 # ---------------------------------------------------------------------------
 
-# How long a stop waits for the run it stopped to end before reading what that
-# ending gave back. The ending settles the rows in the same transaction that
-# ends the run.
-RUN_SETTLE_WAIT_S = 10.0
-_RUN_SETTLE_POLL_S = 0.5
-
 
 async def confirm_checkpointed_holds(thread_id: str, run_id: str) -> list[str]:
     """Close as delivered the rows ``run_id`` holds whose steering message
     reached its checkpoint, ahead of its finalize settling the rest. Never
     raises: a row left held is settled as unread, as before."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import steers as steers_db
 
     try:
-        held = await outbox_db.list_held_jobs(thread_id, owner=("run", run_id))
+        held = await steers_db.list_held_jobs(thread_id, owner=("run", run_id))
         if not held:
             return []
         from src.server.services.history.reader import CheckpointHistoryReader
@@ -875,10 +907,10 @@ async def confirm_checkpointed_task_holds(
 ) -> list[str]:
     """``confirm_checkpointed_holds`` for a task run, read from its task's
     checkpoint namespace."""
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import steers as steers_db
 
     try:
-        held = await outbox_db.list_held_jobs(
+        held = await steers_db.list_held_jobs(
             thread_id, owner=("task", task_run_id), task_id=task_id
         )
         if not held:
@@ -899,8 +931,8 @@ async def confirm_checkpointed_task_holds(
 
 
 async def _confirm_found(held: list[str], state, owner: tuple[str, str]) -> list[str]:
-    from ptc_agent.agent.middleware.steering import checkpointed_holds
-    from src.server.database.runs import outbox as outbox_db
+    from harness.agent.middleware.steering import checkpointed_holds
+    from src.server.database.runs import steers as steers_db
 
     messages = ((getattr(state, "values", None) or {}) if state else {}).get(
         "messages"
@@ -911,35 +943,13 @@ async def _confirm_found(held: list[str], state, owner: tuple[str, str]) -> list
         return []
     if owner[0] == "run":
         await _stamp_held_notices(ids, owner[1])
-    closed = await outbox_db.confirm_jobs(ids, owner=owner)
+    closed = await steers_db.confirm_jobs(ids, owner=owner)
     if closed:
         logger.info(
             f"[REPORT_STEER] {owner[0]} {owner[1]} ended holding "
             f"{len(closed)} checkpointed row(s); confirmed them"
         )
     return closed
-
-
-async def wait_run_settled(run_id: str, *, task: bool = False) -> bool:
-    """Wait up to ``RUN_SETTLE_WAIT_S`` for a run (or a task run) to leave
-    ``in_progress``; False if it has not."""
-    from src.server.database.runs import lifecycle as tl_db
-    from src.server.database.runs import subagent_runs as sr_db
-
-    async def status() -> str | None:
-        if task:
-            return ((await sr_db.get_task_run(run_id)) or {}).get("status")
-        return (await tl_db.get_run_statuses([run_id])).get(run_id)
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + RUN_SETTLE_WAIT_S
-    while True:
-        current = await status()
-        if current is not None and current != "in_progress":
-            return True
-        if loop.time() >= deadline:
-            return False
-        await asyncio.sleep(_RUN_SETTLE_POLL_S)
 
 
 def _taken(job: dict) -> dict:

@@ -36,7 +36,7 @@ from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.oauth_tokens import has_any_oauth_token
 from src.server.database.runs import lifecycle as tl_db_mod
 from src.server.dependencies.usage_limits import enforce_credit_limit
-from src.server.handlers.chat import astream_ptc_workflow
+from src.server.handlers.chat import astream_agent_workflow
 from src.server.services import automation_delivery as delivery_mod
 from src.server.services import automation_executor as exec_mod
 from src.server.services import automation_settlement as settle_mod
@@ -45,7 +45,7 @@ from src.server.services import ssh_computers
 from src.server.services.automation_executor import AutomationExecutor
 from src.server.services.automation_outcomes import Outcome
 from src.server.services.automation_scheduler import AutomationScheduler
-from src.server.services.thread_lifecycle_feed import publish_automation_wait
+from src.server.services.automation_settlement import publish_automation_wait
 from src.server.services.webhook_client import WebhookClient
 from src.server.services.workspace_manager import WorkspaceManager
 from src.server.services.writer_guard import WriterGuardUnavailable
@@ -299,7 +299,7 @@ def _bind_executor_mocks(
         side_effect=lambda aid, uid: dict(automation),
     )
     credit_mock = create_autospec(enforce_credit_limit, side_effect=credit_side_effect)
-    astream_mock = create_autospec(astream_ptc_workflow, side_effect=_astream)
+    astream_mock = create_autospec(astream_agent_workflow, side_effect=_astream)
     settle_mock = create_autospec(
         settle_mod.settle,
         side_effect=settle_side_effect if settle_side_effect is not None else (lambda *a, **kw: True),
@@ -355,7 +355,7 @@ def _bind_executor_mocks(
         patch.object(exec_mod, "publish_automation_wait", new=create_autospec(publish_automation_wait, return_value=None)),
         patch.object(tl_db_mod, "get_run", new=get_run_mock),
         patch.object(tl_db_mod, "get_latest_attempt", new=create_autospec(tl_db_mod.get_latest_attempt, return_value=None)),
-        patch("src.server.handlers.chat.astream_ptc_workflow", new=astream_mock),
+        patch("src.server.handlers.chat.astream_agent_workflow", new=astream_mock),
         patch.object(delivery_mod, "start_run", new=start_run_mock),
         patch.object(cr, "_revoke_prior_channel_registration", new=revoke_mock),
         patch.object(cr, "_persist_delivery_meta", new=persist_meta_mock),

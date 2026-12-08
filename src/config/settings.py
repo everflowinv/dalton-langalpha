@@ -3,7 +3,7 @@ Centralized configuration access.
 
 Credentials come from environment variables (.env). Infrastructure settings
 come from config.yaml via InfrastructureConfig. Agent/tool settings come from
-agent_config.yaml via AgentConfig (ptc_agent.config).
+agent_config.yaml via AgentConfig (harness.config).
 """
 
 import logging
@@ -52,6 +52,23 @@ def background_dispatch_requires_token() -> bool:
     if (override := background_dispatch_requires_token_override()) is not None:
         return override
     return HOST_MODE != "oss" and not os.environ.get("INTERNAL_SERVICE_TOKEN", "").strip()
+
+
+def channel_gateway_configured() -> bool:
+    """Whether a channel gateway is configured to deliver through: its URL and
+    the service token it is called with.
+
+    Read per call, so what depends on it follows the deployment's
+    configuration rather than anything a request says.
+    """
+    from src.config import env
+    from src.dalton.capabilities import is_messaging_gateway_allowed  # DALTON-HOOK(standalone-core)
+
+    return bool(
+        env.CHANNEL_GATEWAY_URL
+        and os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+        and is_messaging_gateway_allowed()
+    )
 
 
 # =============================================================================
@@ -427,16 +444,6 @@ def get_cli_approval_max_pending() -> int:
 
 def get_redis_ttl_market_watch() -> int:
     return get_infrastructure_config().redis.ttl.market_watch
-
-
-def get_redis_ttl_memo_metadata_inflight() -> int:
-    """Cross-worker visibility key TTL for in-flight memo metadata tasks (seconds)."""
-    return get_infrastructure_config().redis.ttl.memo_metadata_inflight
-
-
-def get_redis_ttl_memo_metadata_cancel() -> int:
-    """Cooperative cross-worker memo metadata cancel flag TTL (seconds)."""
-    return get_infrastructure_config().redis.ttl.memo_metadata_cancel
 
 
 # Fallback TTLs matching config.yaml defaults (interval_seconds × 1.5)

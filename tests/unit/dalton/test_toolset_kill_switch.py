@@ -16,10 +16,10 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
-from ptc_agent.core.sandbox.toolset_runtime import cli, converge, units
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
+from harness.core.sandbox.toolset_runtime import cli, converge, units
 from src.server.database import computer as computer_db
 from src.server.services import browser_settings, browser_view, toolset
 from src.server.services.computer_manager import ComputerManager
@@ -42,11 +42,11 @@ def _sandbox_double(
     *,
     serves_toolset: bool = True,
     exec_result: ExecResult | None = None,
-) -> tuple[PTCSandbox, SandboxRuntime]:
+) -> tuple[Sandbox, SandboxRuntime]:
     runtime = create_autospec(SandboxRuntime, instance=True)
     if exec_result is not None:
         runtime.exec_as_root.return_value = exec_result
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.serves_toolset = serves_toolset
     sandbox.sandbox_id = "sb-1"
     sandbox.runtime = runtime

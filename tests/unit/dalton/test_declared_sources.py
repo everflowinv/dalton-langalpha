@@ -19,7 +19,7 @@ if str(SCRIPTS_DALTON) not in sys.path:
 
 import researchdata_bridge as rb  # noqa: E402
 import source_identity  # noqa: E402
-from ptc_agent.agent.middleware.provenance.middleware import ProvenanceMiddleware  # noqa: E402
+from harness.agent.middleware.provenance.middleware import ProvenanceMiddleware  # noqa: E402
 from src.dalton.provenance.declared_sources import expand_declared_sources  # noqa: E402
 
 
@@ -1226,12 +1226,14 @@ class TestDaltonSkillRegistrySingleSource:
     def test_all_dalton_skills_match_skill_md_frontmatter(self) -> None:
         import yaml
 
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             DALTON_SKILL_DEFINITIONS,
             DALTON_SKILLS_DIR,
             _DALTON_SKILL_SPECS,
         )
-        from ptc_agent.agent.middleware.skills.registry import SKILL_REGISTRY
+        from harness.agent.middleware.skills.registry import builtin_skills
+
+        skills = builtin_skills()
 
         assert len(_DALTON_SKILL_SPECS) == 61
         assert len(DALTON_SKILL_DEFINITIONS) == 61
@@ -1247,24 +1249,24 @@ class TestDaltonSkillRegistrySingleSource:
 
             assert expected_desc, f"Empty description in {skill_md}"
             assert skill_def.description == expected_desc
-            assert SKILL_REGISTRY[name].description == expected_desc
+            assert skills[name].description == expected_desc
             assert "触发词" not in expected_desc, f"{name} still has trigger keyword list"
             assert len(expected_desc) <= 120, f"{name} description exceeds 120 chars: {len(expected_desc)}"
 
     def test_dalton_onboarding_skill_and_interview_entry(self) -> None:
-        from ptc_agent.agent.middleware.skills.content import (
+        from harness.agent.middleware.skills.content import (
             SkillRequest,
             build_skill_content,
             load_skill_content,
         )
-        from ptc_agent.agent.middleware.skills.registry import (
-            SKILL_REGISTRY,
+        from harness.agent.middleware.skills.registry import (
+            builtin_skills,
             get_command_to_skill_map,
             list_skills,
             skills_outside_sandbox,
         )
 
-        skill = SKILL_REGISTRY["dalton-onboarding"]
+        skill = builtin_skills()["dalton-onboarding"]
         assert skill.hidden is True
         assert skill.command is None
         assert skill.requires == ()
@@ -1319,7 +1321,7 @@ class TestDaltonSkillRegistrySingleSource:
         assert "pending.finalizeSend(result === true);" in chat_drafts
 
     def test_missing_skill_md_raises_at_load(self, tmp_path: Path) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             build_dalton_skill_definitions,
             read_skill_description,
         )
@@ -1331,7 +1333,7 @@ class TestDaltonSkillRegistrySingleSource:
             build_dalton_skill_definitions(skills_dir=tmp_path)
 
     def test_missing_or_empty_description_raises_at_load(self, tmp_path: Path) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import read_skill_description
+        from harness.agent.middleware.skills.dalton_registry import read_skill_description
 
         skill_dir = tmp_path / "dalton-broken"
         skill_dir.mkdir(parents=True)
@@ -4331,7 +4333,7 @@ class TestBridgeResearchParamsAndTranscriptGuards:
     async def test_ptc_tool_function_generator_wrapper_accepts_aliases_and_returns_normalized_params(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ptc_agent.core.tool_generator import ToolFunctionGenerator
+        from harness.core.tool_generator import ToolFunctionGenerator
 
         bridge = _make_bridge(tmp_path, monkeypatch)
         forwarded_args: list[dict[str, Any]] = []
@@ -4480,7 +4482,7 @@ class TestBridgeResearchParamsAndTranscriptGuards:
             ), f"{t['name']} suffix swallowed into Returns"
 
         # Generate Python wrapper module via ToolFunctionGenerator and execute it with aliases
-        from ptc_agent.core.mcp_registry import MCPToolInfo
+        from harness.core.mcp_registry import MCPToolInfo
 
         tool_infos = [
             MCPToolInfo(

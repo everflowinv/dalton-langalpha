@@ -11,9 +11,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ptc_agent.config import core
-from ptc_agent.config.core import KindsInReach, kind_availability
-from ptc_agent.config.utils import create_sandbox_config
+from harness.config import core
+from harness.config.core import KindsInReach, kind_availability
+from harness.config.utils import create_sandbox_config
 from src.server.app import deployment_setup, web_dist
 from src.server.services.setup_settings import apply, environment, step
 from src.server.services.setup_settings.catalog import key_names, key_specs
@@ -338,7 +338,7 @@ class TestRefresh:
             yield
 
     def _config(self):
-        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from harness.config.core import MCPConfig, SandboxConfig
 
         return MagicMock(
             sandbox=SandboxConfig(provider="docker"),
@@ -355,7 +355,7 @@ class TestRefresh:
             patch.object(apply, "read_deployment_settings", AsyncMock(return_value=rows)),
             patch.object(apply, "_current_config", return_value=config),
             patch(
-                "ptc_agent.config.file_utils.load_agent_config",
+                "harness.config.file_utils.load_agent_config",
                 return_value={"sandbox": {}, "search_api": "tavily"},
             ),
         ):
@@ -364,6 +364,26 @@ class TestRefresh:
         assert config.sandbox.provider == "e2b"
         assert config.sandbox.e2b.api_key == "e2b-key"
         assert config.sandbox.offered_providers == ("e2b",)
+
+    async def test_a_refused_mcp_section_keeps_the_servers_the_worker_has(self, caplog):
+        config = self._config()
+        old_mcp = config.mcp
+        with (
+            patch.object(apply, "read_deployment_settings", AsyncMock(return_value={"TAVILY_API_KEY": "t"})),
+            patch.object(apply, "_current_config", return_value=config),
+            patch(
+                "harness.config.file_utils.load_agent_config",
+                return_value={
+                    "sandbox": {},
+                    "search_api": "tavily",
+                    "mcp": {"tool_discovery_enabled": True, "relay": True},
+                },
+            ),
+            caplog.at_level("ERROR", logger=apply.logger.name),
+        ):
+            await apply.refresh()
+        assert config.mcp is old_mcp
+        assert "mcp.relay is not an MCP setting" in caplog.text
 
     async def test_a_refresh_that_failed_partway_is_finished_by_the_next(self):
         rebuild = AsyncMock(side_effect=[RuntimeError("bad config"), None])
@@ -381,7 +401,7 @@ class TestRefresh:
     async def test_boot_drops_the_config_read_before_the_saved_keys(self):
         """Reading the rows loads the config to look for platform secrets, so
         its ``${VAR}`` expansions predate the export."""
-        from ptc_agent.config import file_utils
+        from harness.config import file_utils
 
         file_utils._config_cache["stale-test-entry"] = {}
         rows = {"TAVILY_API_KEY": "t"}
@@ -404,7 +424,7 @@ class TestSelfHostedOnly:
         import subprocess
         import sys
 
-        from src.server.services import setup_settings
+        from src.server.services.setup_settings import lifecycle as setup_settings
 
         assert setup_settings.self_hosted()
         with patch("src.config.settings.HOST_MODE", "platform"):
@@ -442,7 +462,7 @@ class TestSelfHostedOnly:
 
     @pytest.mark.asyncio
     async def test_a_hosted_server_reads_no_saved_settings(self):
-        from src.server.services import setup_settings
+        from src.server.services.setup_settings import lifecycle as setup_settings
 
         load = AsyncMock()
         with (
@@ -560,7 +580,7 @@ class TestDaltonDeploymentSettingsHooks:
     def test_setup_routes_stay_closed_while_loads_saved_settings_and_autodetect_false_hold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from src.server.services import setup_settings
+        from src.server.services.setup_settings import lifecycle as setup_settings
 
         monkeypatch.setenv("HOST_MODE", "oss")
         assert setup_settings.self_hosted() is False
@@ -786,8 +806,8 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from unittest.mock import create_autospec
 
-        from ptc_agent.config import utils as ptc_utils
-        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from harness.config import utils as ptc_utils
+        from harness.config.core import MCPConfig, SandboxConfig
 
         captured: list[bool] = []
         orig_create = ptc_utils.create_sandbox_config
@@ -802,7 +822,7 @@ class TestDaltonDeploymentSettingsHooks:
             create_autospec(orig_create, side_effect=_spy_create),
         )
         monkeypatch.setattr(
-            "ptc_agent.config.file_utils.load_agent_config",
+            "harness.config.file_utils.load_agent_config",
             lambda: {"sandbox": {}, "search_api": "tavily"},
         )
         from types import SimpleNamespace
@@ -869,7 +889,7 @@ class TestDaltonDeploymentSettingsHooks:
         from types import SimpleNamespace
         from unittest.mock import create_autospec
 
-        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from harness.config.core import MCPConfig, SandboxConfig
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import hooks, store
 
@@ -950,7 +970,7 @@ class TestDaltonDeploymentSettingsHooks:
         from typing import Any
         from unittest.mock import create_autospec
 
-        from ptc_agent.config.core import (
+        from harness.config.core import (
             CoreConfig,
             FilesystemConfig,
             LoggingConfig,
@@ -958,7 +978,7 @@ class TestDaltonDeploymentSettingsHooks:
             PlatformSecretDefinition,
             SecurityConfig,
         )
-        from ptc_agent.core.sandbox.platform_secrets import resolve_platform_secrets
+        from harness.core.sandbox.platform_secrets import resolve_platform_secrets
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import store as dc_store
 

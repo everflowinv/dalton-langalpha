@@ -9,9 +9,8 @@ import { useNow } from '@/hooks/useNow';
 import { relativeTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import type { Automation, AutomationRead } from '@/types/automation';
-import type { WatchedReading } from '../hooks/useWatchedReadings';
+import type { TriggerReading } from '@/packs/slots/automations';
 import { useOrderedGroups } from '../hooks/useOrderedGroups';
-import { distanceLabel } from '../utils/price';
 import { scheduleLine } from '../utils/schedule';
 import {
   automationGroup,
@@ -67,7 +66,7 @@ interface ManageScopesProps {
   attentionTasks?: AutomationRead[];
   /** True when the server truncated any scope's Needs attention result at the 300-item cap. */
   attentionTruncated?: boolean;
-  readings: Map<string, WatchedReading>;
+  readings: ReadonlyMap<string, TriggerReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   keyboardNav?: boolean;
@@ -382,7 +381,7 @@ export function ManageScopes({
 
 function formatAgentTrailing(
   task: Automation,
-  readings: Map<string, WatchedReading>,
+  readings: ReadonlyMap<string, TriggerReading>,
   t: ReturnType<typeof useTranslation>['t'],
   locale: string,
   now: number,
@@ -394,7 +393,7 @@ function formatAgentTrailing(
     case 'state':
       return t(row.labelKey);
     case 'reading':
-      return distanceLabel(readings.get(task.automation_id)?.reading ?? null, t, locale);
+      return readings.get(task.automation_id)?.distance ?? '';
     default:
       return relativeTime(row.at, locale, now);
   }
@@ -407,7 +406,7 @@ function AttentionPinnedRows({
   onSelect,
 }: {
   tasks: AutomationRead[];
-  readings: Map<string, WatchedReading>;
+  readings: ReadonlyMap<string, TriggerReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
 }) {
@@ -517,7 +516,7 @@ function CompanyTaskRow({
   onSelect,
 }: {
   task: AutomationRead;
-  readings: Map<string, WatchedReading>;
+  readings: ReadonlyMap<string, TriggerReading>;
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
@@ -584,7 +583,7 @@ function CompanyRows({
   expandFolded = false,
 }: {
   tasks: AutomationRead[];
-  readings: Map<string, WatchedReading>;
+  readings: ReadonlyMap<string, TriggerReading>;
   selectedId: string | null;
   onSelect: (id: string) => void;
   expandFolded?: boolean;

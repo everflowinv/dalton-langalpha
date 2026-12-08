@@ -26,16 +26,16 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from ptc_agent.agent.middleware.compaction.utils import (
+from harness.agent.middleware.compaction.utils import (
     compacted_skills,
     skill_reload_note,
 )
-from ptc_agent.agent.middleware.skills.content import (
+from harness.agent.middleware.skills.content import (
     load_skill_content,
     skill_bodies,
 )
-from ptc_agent.agent.middleware.skills.middleware import SkillsMiddleware
-from ptc_agent.agent.middleware.skills.registry import get_skill, skills_outside_sandbox
+from harness.agent.middleware.skills.middleware import SkillsMiddleware
+from harness.agent.middleware.skills.registry import get_skill, skills_outside_sandbox
 
 #: The instruction the onboarding kickoff rides (`daltonInterviewKickoff`,
 #: web/src/pages/Onboarding/dalton/interview.tsx).
@@ -203,7 +203,7 @@ async def test_a_live_body_is_not_pasted_twice_only_the_instruction_refreshes():
 def test_a_fresh_threads_kickoff_gets_the_whole_body_again():
     """Where the thread has never loaded the skill, the same kickoff inlines
     the full protocol from the host's copy."""
-    from ptc_agent.agent.middleware.skills.content import SkillRequest, build_skill_content
+    from harness.agent.middleware.skills.content import SkillRequest, build_skill_content
 
     fresh = build_skill_content(
         [SkillRequest(name="dalton-onboarding", instruction=KICKOFF_INSTRUCTION)]

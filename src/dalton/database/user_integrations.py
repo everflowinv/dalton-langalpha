@@ -3,7 +3,7 @@
 Token columns (``access_token``, ``refresh_token``, ``code_verifier``,
 ``encrypted_revoke_token``, ``encrypted_elicitation_state``) are encrypted at rest
 using ``pgcrypto`` ``pgp_sym_encrypt`` / ``pgp_sym_decrypt`` keyed by
-``src.server.database.encryption.get_encryption_key()``.
+``src.config.encryption.get_encryption_key()``.
 
 Secret fields on returned dataclasses are marked ``repr=False`` so logs, tracebacks,
 and ``repr()`` never print plaintext or raw ciphertext tokens.
@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from src.server.database.encryption import get_encryption_key
+from src.config.encryption import get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.server.database.sql_fences import advisory_key
 

@@ -1194,16 +1194,16 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify sandbox output boundaries (`PTCSandbox._build_sandbox_env_vars` and
+    """Verify sandbox output boundaries (`Sandbox._build_sandbox_env_vars` and
     `ToolFunctionGenerator.generate_client_config`) scrub `DALTON_BRIDGE_ADMIN_TOKEN`
-    by actual value after `src/ptc_agent/config/plugins.py` expands `${VAR}` placeholders:
+    by actual value after `src/harness/config/plugins.py` expands `${VAR}` placeholders:
     1) referencing admin token via another env variable name;
     2) carrying admin token in URL (and headers);
     3) carrying admin token in startup args.
     """
-    import ptc_agent.config.plugins as plugins_mod
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    import harness.config.plugins as plugins_mod
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.tool_generator import ToolFunctionGenerator
 
     admin_secret = "super-secret-bridge-admin-token-do-not-leak"
     mcp_secret = "sandbox-mcp-token-allowed"
@@ -1279,14 +1279,13 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
         def trusted_host(config):
             return True
 
-    sandbox_stub = create_autospec(PTCSandbox, instance=True)
+    sandbox_stub = create_autospec(Sandbox, instance=True)
     sandbox_stub.provider = _TrustedProvider()
     # The real builder delegates to _deployment_env_vars off the instance;
     # on the autospec stub that dispatch would hit a mock, so delegate back.
     sandbox_stub._deployment_env_vars.side_effect = (
-        lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
+        lambda bindings: Sandbox._deployment_env_vars(sandbox_stub, bindings)
     )
-    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     # Upstream's env-var build now consults self.config for platform-secret
     # withholding; a Docker provider never withholds, which keeps this test on
     # the plain Dalton (oss) path.
@@ -1296,7 +1295,7 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
 
     caplog.clear()
     with caplog.at_level("WARNING"):
-        env_vars = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+        env_vars = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
         gen = ToolFunctionGenerator()
         mcp_client_cfg = gen.generate_client_config(loaded_servers)
 
@@ -1332,7 +1331,7 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "")
     clean_loaded = plugins_mod.bundled_mcp_servers()
     sandbox_stub._builtin_servers.return_value = clean_loaded
-    env_when_unset = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+    env_when_unset = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
     cfg_when_unset = gen.generate_client_config(clean_loaded)
     assert env_when_unset.get("SAFE_VAR") == "safe-value"
     assert all(s.enabled is True for s in clean_loaded)
@@ -1342,13 +1341,13 @@ def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
 def test_sandbox_env_vars_never_resolve_admin_token_placeholders(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Lock the merged env-var loop in ``PTCSandbox._build_sandbox_env_vars``:
+    """Lock the merged env-var loop in ``Sandbox._build_sandbox_env_vars``:
     an *unexpanded* ``${DALTON_BRIDGE_ADMIN_TOKEN}`` / ``${INTERNAL_SERVICE_TOKEN}``
     reference under any config key must never resolve into the sandbox env,
     while bridge URLs (``DALTON_RESEARCHDATA_URL`` etc.) still do — on both the
     Dalton oss path and upstream's platform-secret withholding path."""
-    from ptc_agent.config.core import MCPServerConfig
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.config.core import MCPServerConfig
+    from harness.core.sandbox.sandbox import Sandbox
 
     admin_secret = "admin-placeholder-secret"
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", admin_secret)
@@ -1377,19 +1376,18 @@ def test_sandbox_env_vars_never_resolve_admin_token_placeholders(
         def trusted_host(config):
             return True
 
-    sandbox_stub = create_autospec(PTCSandbox, instance=True)
+    sandbox_stub = create_autospec(Sandbox, instance=True)
     sandbox_stub.provider = _TrustedProvider()
     # The real builder delegates to _deployment_env_vars off the instance;
     # on the autospec stub that dispatch would hit a mock, so delegate back.
     sandbox_stub._deployment_env_vars.side_effect = (
-        lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
+        lambda bindings: Sandbox._deployment_env_vars(sandbox_stub, bindings)
     )
-    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
     sandbox_stub._builtin_servers.return_value = servers
 
-    env_vars = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+    env_vars = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
 
     assert admin_secret not in json.dumps(env_vars)
     assert "internal-platform-secret" not in json.dumps(env_vars)
@@ -1409,9 +1407,9 @@ def test_sandbox_env_and_mcp_config_exclude_internal_service_token(
     config (url / command / args / headers), with the leaking server disabled.
     Each token is checked on its own: with only the internal token configured,
     its leaks are scrubbed while an unset admin token never disables anything."""
-    import ptc_agent.config.plugins as plugins_mod
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    import harness.config.plugins as plugins_mod
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.tool_generator import ToolFunctionGenerator
 
     internal_secret = "internal-service-secret-do-not-leak"
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", internal_secret)
@@ -1485,7 +1483,7 @@ def test_sandbox_env_and_mcp_config_exclude_internal_service_token(
         def trusted_host(config):
             return True
 
-    sandbox_stub = create_autospec(PTCSandbox, instance=True)
+    sandbox_stub = create_autospec(Sandbox, instance=True)
     sandbox_stub.provider = _TrustedProvider()
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
@@ -1493,11 +1491,10 @@ def test_sandbox_env_and_mcp_config_exclude_internal_service_token(
     # The real builder delegates to _deployment_env_vars off the instance;
     # on the autospec stub that dispatch would hit a mock, so delegate back.
     sandbox_stub._deployment_env_vars.side_effect = (
-        lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
+        lambda bindings: Sandbox._deployment_env_vars(sandbox_stub, bindings)
     )
-    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
 
-    env_vars = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+    env_vars = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
     gen = ToolFunctionGenerator()
     mcp_client_cfg = gen.generate_client_config(loaded_servers)
 
@@ -1520,7 +1517,7 @@ def test_sandbox_env_and_mcp_config_exclude_internal_service_token(
     loaded_both = plugins_mod.bundled_mcp_servers()
     by_name_both = {s.name: s for s in loaded_both}
     sandbox_stub._builtin_servers.return_value = loaded_both
-    env_both = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+    env_both = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
     cfg_both = ToolFunctionGenerator().generate_client_config(loaded_both)
 
     assert internal_secret not in json.dumps(env_both)
@@ -1546,8 +1543,8 @@ def test_transformed_command_log_redacts_management_tokens(
 
     import structlog
 
-    import src.ptc_agent.core.tool_generator as tg_mod
-    from ptc_agent.config.core import MCPServerConfig
+    import harness.core.tool_generator as tg_mod
+    from harness.config.core import MCPServerConfig
 
     admin_secret = "admin-secret-for-log-test"
     internal_secret = "internal-secret-for-log-test"

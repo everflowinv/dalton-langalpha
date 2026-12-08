@@ -3029,14 +3029,16 @@ async def test_r3_item3_real_wakeup_executor_effective_attempts_and_503_maintena
     reschedule_mock = create_autospec(outbox_db.reschedule_claimed_job, side_effect=_reschedule_impl)
     nack_mock = create_autospec(outbox_db.nack_outbox_job, return_value="pending")
     ack_mock = create_autospec(outbox_db.ack_outbox_job, return_value=True)
-    exhaust_mock = create_autospec(outbox_db.exhaust_alert, return_value=True)
+    from src.server.database.runs import outbox_alerts as outbox_alerts_db
+
+    exhaust_mock = create_autospec(outbox_alerts_db.exhaust_alert, return_value=True)
     merge_mock = create_autospec(outbox_db.merge_job_payload, return_value=True)
     release_riders_mock = create_autospec(riders_db.unfreeze_wakeup_riders, return_value=1)
 
     monkeypatch.setattr(outbox_db, "reschedule_claimed_job", reschedule_mock)
     monkeypatch.setattr(outbox_db, "nack_outbox_job", nack_mock)
     monkeypatch.setattr(outbox_db, "ack_outbox_job", ack_mock)
-    monkeypatch.setattr(outbox_db, "exhaust_alert", exhaust_mock)
+    monkeypatch.setattr(outbox_alerts_db, "exhaust_alert", exhaust_mock)
     monkeypatch.setattr(outbox_db, "merge_job_payload", merge_mock)
     monkeypatch.setattr(outbox_db, "extend_job_lease", create_autospec(outbox_db.extend_job_lease, return_value=True))
     monkeypatch.setattr(tl_db, "get_latest_attempt", create_autospec(tl_db.get_latest_attempt, return_value=None))
@@ -3132,7 +3134,7 @@ async def test_r3_item3_real_wakeup_executor_effective_attempts_and_503_maintena
     monkeypatch.setattr(outbox_db, "reschedule_claimed_job", reschedule_mock)
     monkeypatch.setattr(outbox_db, "nack_outbox_job", nack_mock)
     monkeypatch.setattr(outbox_db, "ack_outbox_job", ack_mock)
-    monkeypatch.setattr(outbox_db, "exhaust_alert", exhaust_mock)
+    monkeypatch.setattr(outbox_alerts_db, "exhaust_alert", exhaust_mock)
     monkeypatch.setattr(outbox_db, "merge_job_payload", merge_mock)
     monkeypatch.setattr(outbox_db, "extend_job_lease", create_autospec(outbox_db.extend_job_lease, return_value=True))
     monkeypatch.setattr(tl_db, "get_latest_attempt", create_autospec(tl_db.get_latest_attempt, return_value=None))
@@ -4012,7 +4014,7 @@ async def test_r4_item4_handoff_executor_defers_on_503_maintenance(
     from src.server.models.chat import AnalystReport
 
     owed = handoff_exec.OwedAnalystReport(
-        ptc_thread_id="ptc-thr-1",
+        analyst_thread_id="ptc-thr-1",
         dispatcher_thread_id="home-thr-1",
         origin={"user_id": "u-ho-1", "origin_workspace_id": "ws-home-1", "dispatch_gen": "gen-1"},
         final_status="completed",
@@ -4120,8 +4122,10 @@ async def test_r4_item4_task_steer_defers_on_503_maintenance(
     monkeypatch.setattr(outbox_db, "reschedule_claimed_job", reschedule_mock)
     monkeypatch.setattr(outbox_db, "nack_outbox_job", nack_mock)
     monkeypatch.setattr(outbox_db, "ack_outbox_job", ack_mock)
+    from src.server.database.runs import steers as steers_db
+
     monkeypatch.setattr(outbox_db, "merge_job_payload", merge_mock)
-    monkeypatch.setattr(outbox_db, "get_steer_job", create_autospec(outbox_db.get_steer_job, return_value=row))
+    monkeypatch.setattr(steers_db, "get_steer_job", create_autospec(steers_db.get_steer_job, return_value=row))
     monkeypatch.setattr(outbox_db, "extend_job_lease", create_autospec(outbox_db.extend_job_lease, return_value=True))
     monkeypatch.setattr(task_steer, "_divert", create_autospec(task_steer._divert, return_value=False))
     monkeypatch.setattr(task_steer, "turn_owner", create_autospec(task_steer.turn_owner, return_value=("u-ts-1", "ws-ts-1")))
@@ -4194,7 +4198,9 @@ async def test_r4_item4_steer_executor_defers_on_503_maintenance(
     reschedule_mock = create_autospec(outbox_db.reschedule_claimed_job, return_value="pending")
     nack_mock = create_autospec(outbox_db.nack_outbox_job, return_value="pending")
     ack_mock = create_autospec(outbox_db.ack_outbox_job, return_value=True)
-    finish_mock = create_autospec(outbox_db.finish_claimed_steer, return_value=True)
+    from src.server.database.runs import steers as steers_db
+
+    finish_mock = create_autospec(steers_db.finish_claimed_steer, return_value=True)
     settle_mock = create_autospec(
         steer_executor._settle_dispatched,
         side_effect=AssertionError("_settle_dispatched must not be called on maintenance 503"),
@@ -4203,8 +4209,8 @@ async def test_r4_item4_steer_executor_defers_on_503_maintenance(
     monkeypatch.setattr(outbox_db, "reschedule_claimed_job", reschedule_mock)
     monkeypatch.setattr(outbox_db, "nack_outbox_job", nack_mock)
     monkeypatch.setattr(outbox_db, "ack_outbox_job", ack_mock)
-    monkeypatch.setattr(outbox_db, "finish_claimed_steer", finish_mock)
-    monkeypatch.setattr(outbox_db, "get_steer_job", create_autospec(outbox_db.get_steer_job, return_value=row))
+    monkeypatch.setattr(steers_db, "finish_claimed_steer", finish_mock)
+    monkeypatch.setattr(steers_db, "get_steer_job", create_autospec(steers_db.get_steer_job, return_value=row))
     monkeypatch.setattr(outbox_db, "extend_job_lease", create_autospec(outbox_db.extend_job_lease, return_value=True))
     monkeypatch.setattr(tl_db, "get_latest_attempt", create_autospec(tl_db.get_latest_attempt, return_value={"status": "completed"}))
     monkeypatch.setattr(notify_turn, "park_unless_ready", create_autospec(notify_turn.park_unless_ready, return_value=False))
@@ -5165,11 +5171,15 @@ async def test_r5_item5_task_steer_full_computer_backoff_uses_effective_attempts
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """r5 Item 5: after 6 maintenance reschedules, first full-computer repark computes backoff from effective_attempts() (1x _ROOM_WAIT_S, not 64x)."""
-    from src.server.database.runs import outbox as outbox_db
     from src.server.services.report_back import notify_turn, task_steer
 
-    orig_get_steer_job = outbox_db.get_steer_job
-    orig_defer_claimed_job = outbox_db.defer_claimed_job
+    from src.server.database.runs import (
+        notification_parking as parking_db,
+        steers as steers_db,
+    )
+
+    orig_get_steer_job = steers_db.get_steer_job
+    orig_defer_claimed_job = parking_db.defer_claimed_job
     orig_divert = task_steer._divert
     orig_turn_owner = task_steer.turn_owner
     orig_computer_full = task_steer._computer_full
@@ -5196,8 +5206,8 @@ async def test_r5_item5_task_steer_full_computer_backoff_uses_effective_attempts
         defer_mock = create_autospec(orig_defer_claimed_job, return_value="pending")
         post_mock = create_autospec(orig_post_notification_turn, return_value=("posted", "run-1"))
 
-        monkeypatch.setattr(outbox_db, "get_steer_job", create_autospec(orig_get_steer_job, return_value=row))
-        monkeypatch.setattr(outbox_db, "defer_claimed_job", defer_mock)
+        monkeypatch.setattr(steers_db, "get_steer_job", create_autospec(orig_get_steer_job, return_value=row))
+        monkeypatch.setattr(parking_db, "defer_claimed_job", defer_mock)
         monkeypatch.setattr(task_steer, "_divert", create_autospec(orig_divert, return_value=False))
         monkeypatch.setattr(task_steer, "turn_owner", create_autospec(orig_turn_owner, return_value=("u-r5-ts", "ws-r5-ts")))
         monkeypatch.setattr(task_steer, "_computer_full", create_autospec(orig_computer_full, return_value=True))

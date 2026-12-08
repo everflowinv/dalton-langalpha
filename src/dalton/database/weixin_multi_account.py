@@ -55,7 +55,7 @@ from src.dalton.settings import (
     redact_weixin_secrets,
 )
 from src.server.database import pool as db_pool
-from src.server.database.encryption import get_encryption_key
+from src.config.encryption import get_encryption_key
 from src.server.utils.pg_sanitize import normalize_uuid
 
 logger = logging.getLogger(__name__)

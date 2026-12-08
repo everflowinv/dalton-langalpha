@@ -484,7 +484,7 @@ def verify_storage_targets(
 
 async def _ensure_cli_pools_open() -> tuple[Any, Any, bool, bool]:
     """Open the conversation DB pool & LangGraph checkpointer with independent cleanup on failure."""
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.database.pool import get_or_create_pool
     from src.server.services.history.reader import CheckpointHistoryReader
     from src.server.utils.checkpointer import get_checkpointer, open_checkpointer_pool
@@ -497,7 +497,7 @@ async def _ensure_cli_pools_open() -> tuple[Any, Any, bool, bool]:
         await conv_pool.open()
         opened_app_pool = True
 
-    cp = setup.checkpointer
+    cp = runtime.checkpointer
     if cp is None:
         cp_ready = False
         try:
@@ -510,7 +510,7 @@ async def _ensure_cli_pools_open() -> tuple[Any, Any, bool, bool]:
                 db_password=os.getenv("DB_PASSWORD", "postgres"),
             )
             await open_checkpointer_pool(cp)
-            setup.checkpointer = cp
+            runtime.checkpointer = cp
             CheckpointHistoryReader.reset_instance()
             opened_checkpointer = True
             cp_ready = True
@@ -533,7 +533,7 @@ async def _close_cli_pools(
     opened_checkpointer: bool,
 ) -> None:
     """Independently close checkpointer and app DB pools so one failure never leaks the other."""
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.services.history.reader import CheckpointHistoryReader
     from src.server.utils.checkpointer import close_checkpointer_pool
 
@@ -546,7 +546,7 @@ async def _close_cli_pools(
                 first_err = exc
                 logger.warning("Failed to close checkpointer pool: %s", exc)
             finally:
-                setup.checkpointer = None
+                runtime.checkpointer = None
                 CheckpointHistoryReader.reset_instance()
     finally:
         if opened_app_pool and conv_pool is not None:
@@ -569,7 +569,7 @@ async def warm_shared_slices(
     """Scan ``conversation_threads WHERE is_shared = TRUE`` and warm ``turn_slices``."""
     from src.server.database.conversation.replay_rows import get_replay_thread_data
     from src.server.database.pool import get_db_connection
-    from src.server.services.history.replay import lines_epoch, read_replay_page
+    from src.server.services.history.replay.pages import lines_epoch, read_replay_page
 
     conv_pool = None
     cp = None

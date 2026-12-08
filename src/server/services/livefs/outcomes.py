@@ -22,7 +22,7 @@ import re
 from dataclasses import asdict
 from typing import Any
 
-from ptc_agent.core.sandbox.livefs_mount import CallContext
+from harness.core.sandbox.livefs_mount import CallContext
 from src.server.services.livefs import cache
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,7 @@ async def call_context(computer_id: str, call_id: str | None) -> CallContext | N
         caller_user_id=filed.get("caller_user_id"),
         run_id=filed.get("run_id"),
         agent=filed.get("agent"),
+        platform=filed.get("platform"),
     )
 
 

@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 
-from ptc_agent.config.file_utils import load_yaml_config
-from ptc_agent.config.loaders import load_from_dict
+from harness.config.file_utils import load_yaml_config
+from harness.config.loaders import load_from_dict
 from src.config.core import clear_config_cache, load_infrastructure_config
 from src.dalton.llm.role_policy import (
     DaltonStartupConfigError,
@@ -65,6 +65,7 @@ def _set_profile_env(
     monkeypatch.delenv("DALTON_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_TIMEZONE", raising=False)
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
+    monkeypatch.delenv("LANGALPHA_CONFIG_FILE", raising=False)
     monkeypatch.delenv("PTC_CONFIG_FILE", raising=False)
     _clear_all_caches()
 
@@ -175,7 +176,7 @@ class TestLazyImportNoSideEffects:
         }
         code = (
             "import json, sys\n"
-            "from ptc_agent.config.file_utils import load_yaml_config\n"
+            "from harness.config.file_utils import load_yaml_config\n"
             "cfg = load_yaml_config('config.yaml', use_cache=False)\n"
             "print(json.dumps({\n"
             "  'providers': [p['name'] for p in cfg['market_data']['providers']],\n"

@@ -26,7 +26,7 @@ from .display import (
 )
 from .utils import finite_or_none, get_market_session
 from src.dalton.extended_hours import format_quote_change_parts  # DALTON-HOOK(extended-hours-quotes)
-from src.utils.market_hours import ET
+from src.packs.finance.market_hours import ET
 
 _SESSION_LABELS = {
     "PRE_MARKET": "pre-market",

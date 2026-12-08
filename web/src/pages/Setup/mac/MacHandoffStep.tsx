@@ -91,7 +91,6 @@ function MacHandoff() {
     }
   };
   const getApp = () => {
-    // DALTON-HOOK(help): no window or pending transition when desktop download URL is omitted
     if (!DESKTOP_DOWNLOAD_URL) return;
     window.open(DESKTOP_DOWNLOAD_URL, '_blank', 'noopener,noreferrer');
     setWaiting(true);
@@ -125,7 +124,6 @@ function MacHandoff() {
       {state === 'get' && (
         <ProgressList>
           <ProgressStep n={1} state="active" title={t(`${T}.get.step1`)}>
-            {/* DALTON-HOOK(help): omit desktop download button when DESKTOP_DOWNLOAD_URL is null */}
             {DESKTOP_DOWNLOAD_URL && (
               <Button type="button" size="sm" onClick={getApp} disabled={isUpdating} className="gap-1.5 self-start">
                 {t(`${T}.get.download`)}

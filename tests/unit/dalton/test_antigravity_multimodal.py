@@ -21,10 +21,10 @@ from langgraph.config import get_config
 from PIL import Image
 from pydantic import SecretStr
 
-from ptc_agent.agent.middleware.file_operations.multimodal import build_content_blocks
-from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
-from ptc_agent.agent.middleware.tool import empty_call_retry
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.file_operations.multimodal import build_content_blocks
+from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
+from harness.agent.middleware.tool import empty_call_retry
+from harness.agent.middleware.tool.empty_call_retry import (
     _EMPTY_REPLY_NOTICE,
     _OUTPUT_CAP_NOTICE,
     EmptyToolCallRetryMiddleware,

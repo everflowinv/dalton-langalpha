@@ -26,12 +26,12 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from ptc_agent.config.core import MCPServerConfig
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox import assets as sandbox_assets
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import ExecResult, SandboxProvider
-from ptc_agent.core.session import Session
+from harness.config.core import MCPServerConfig
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox import assets as sandbox_assets
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import ExecResult, SandboxProvider
+from harness.core.session import Session
 from src.dalton import settings as dalton_settings
 from src.dalton.app.router import router as dalton_router
 from src.dalton.deployment_credentials import sandbox_scrub as scrub_mod
@@ -216,12 +216,11 @@ class _InMemoryRuntime:
 
 
 def _make_ptc_sandbox_stub(servers: list[Any]) -> Any:
-    sandbox_stub = create_autospec(PTCSandbox, instance=True)
+    sandbox_stub = create_autospec(Sandbox, instance=True)
     sandbox_stub.provider = _TrustedProvider()
     sandbox_stub._deployment_env_vars.side_effect = (
-        lambda bindings: PTCSandbox._deployment_env_vars(sandbox_stub, bindings)
+        lambda bindings: Sandbox._deployment_env_vars(sandbox_stub, bindings)
     )
-    sandbox_stub._sandbox_edgar_identity.side_effect = PTCSandbox._sandbox_edgar_identity
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
     sandbox_stub._builtin_servers.return_value = servers
@@ -282,14 +281,14 @@ def test_defense1_blocks_server_only_target_and_source_env_names(
     ]
     sandbox_stub = _make_ptc_sandbox_stub(servers)
 
-    dep_env = PTCSandbox._deployment_env_vars(sandbox_stub, {})
+    dep_env = Sandbox._deployment_env_vars(sandbox_stub, {})
     assert secret_name not in dep_env
     assert "RENAMED_SOURCE_REF" not in dep_env
     assert dep_env["FMP_API_KEY"] == "test-fmp-public-key-ok"
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        built_env = PTCSandbox._build_sandbox_env_vars(sandbox_stub, {})
+        built_env = Sandbox._build_sandbox_env_vars(sandbox_stub, {})
 
     assert secret_name not in built_env
     assert "RENAMED_SOURCE_REF" not in built_env
@@ -485,7 +484,7 @@ async def test_mcp_vault_snapshot_settle_and_push_strip_feishu_keys_preserve_fin
             sess.sandbox = self._sb
             return sess
 
-    sandbox_obj = create_autospec(PTCSandbox, instance=True)
+    sandbox_obj = create_autospec(Sandbox, instance=True)
     sandbox_obj.vault_secrets = {}
     mgr = _DummyManager(sandbox_obj)
 
@@ -543,10 +542,18 @@ async def test_assets_vault_is_behind_and_publish_changed_vault_defense_in_depth
     async def _runtime_call(fn: Any, *args: Any, **_kwargs: Any) -> Any:
         return await fn(*args)
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    async def _upload_call(content: bytes, dest_path: str, **_kw: Any) -> Any:
+        return await rt.upload_file(content, dest_path)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await rt.exec(command)
+
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.runtime = rt
     sandbox.layout = layout
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._upload_call.side_effect = _upload_call
+    sandbox._exec_call.side_effect = _exec_call
     did_write = await sandbox_assets._publish_changed_vault(
         sandbox, legacy_mixed, legacy_mixed_digest
     )
@@ -649,13 +656,21 @@ async def test_sync_project_assets_strips_feishu_on_create_and_resync(
         await sandbox_assets._publish_changed_vault(sandbox_obj, bound[2], on_disk)
         return SimpleNamespace(layout_version=2)
 
-    sandbox_obj = create_autospec(PTCSandbox, instance=True)
+    sandbox_obj = create_autospec(Sandbox, instance=True)
     sandbox_obj.runtime = rt
     sandbox_obj.layout = layout
     sandbox_obj.vault_secrets = {}
     sandbox_obj.installs_browser = False
     sandbox_obj._tool_refresh_lock = asyncio.Lock()
+    async def _upload_call(content: bytes, dest_path: str, **_kw: Any) -> Any:
+        return await rt.upload_file(content, dest_path)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await rt.exec(command)
+
     sandbox_obj._runtime_call.side_effect = _runtime_call
+    sandbox_obj._upload_call.side_effect = _upload_call
+    sandbox_obj._exec_call.side_effect = _exec_call
     sandbox_obj.sync_sandbox_assets.side_effect = _fake_sync_sandbox_assets
 
     class _DummyProvManager(ProvisioningMixin, McpSecretsMixin):
@@ -937,7 +952,7 @@ async def test_scrubber_online_cleanup_retry_deferred_lock_and_cache_sync(
         prov.close.side_effect = _close
         return prov
 
-    cached_sandbox_mixed = create_autospec(PTCSandbox, instance=True)
+    cached_sandbox_mixed = create_autospec(Sandbox, instance=True)
     cached_sandbox_mixed.sandbox_id = "sb-mixed"
     cached_sandbox_mixed.vault_secrets = {
         "USER_TOKEN": _FAKE_NORMAL_SECRET,
@@ -1091,10 +1106,10 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
     monkeypatch.setattr(scrub_store, "mark_failed", mark_failed_mock)
 
     # Exercise through real ComputerManager._complete_phase2_sync with mcp_changed=False, skills_changed=False.
-    async def _ensure_ready() -> None:
+    async def _ensure_ready(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.sandbox_id = "sb-stopped-1"
     sandbox.runtime = rt
     sandbox.layout = layout
@@ -1147,6 +1162,9 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
         def _release_phase2_gate(self, *_a: Any, **_kw: Any) -> None:
             return None
 
+        def _cached_session(self, _cid: str) -> Any:
+            return session
+
     mgr = _DummyLifecycleManager()
     returned = await mgr._complete_phase2_sync(
         binding,
@@ -1189,7 +1207,7 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
         initial_files={vault_path: legacy_bytes},
         fail_first_exec=TimeoutError(f"timeout {_FAKE_FEISHU_SECRET}"),
     )
-    failing_sandbox = create_autospec(PTCSandbox, instance=True)
+    failing_sandbox = create_autospec(Sandbox, instance=True)
     failing_sandbox.sandbox_id = "sb-fail-start"
     failing_sandbox.runtime = failing_rt
     failing_sandbox.layout = layout
@@ -1245,7 +1263,7 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
     assert get_state_mock.call_count == calls_after_first_fail
 
     # runtime is None branch also caches _dalton_feishu_vault_scrub_checked on the session.
-    no_rt_sandbox = create_autospec(PTCSandbox, instance=True)
+    no_rt_sandbox = create_autospec(Sandbox, instance=True)
     no_rt_sandbox.sandbox_id = "sb-no-rt"
     no_rt_sandbox.runtime = None
     no_rt_sandbox.layout = layout
@@ -1464,7 +1482,7 @@ async def test_mcp_command_check_blocks_feishu_vault_refs_in_env_args_and_extra_
 ) -> None:
     """check_command_server refuses Feishu Vault refs before decrypting, waking, or running commands."""
     decrypt_mock = create_autospec(mcp_cc.get_user_secrets_decrypted)
-    sandbox_mock = create_autospec(PTCSandbox, instance=True)
+    sandbox_mock = create_autospec(Sandbox, instance=True)
     session_mock = create_autospec(Session, instance=True)
     session_mock.sandbox = sandbox_mock
     manager_mock = create_autospec(ComputerManager, instance=True)
@@ -1514,7 +1532,7 @@ async def test_mcp_command_check_allows_normal_vault_refs(
         mcp_cc.get_user_secrets_decrypted,
         return_value={"ACME_KEY": _FAKE_NORMAL_SECRET},
     )
-    sandbox_mock = create_autospec(PTCSandbox, instance=True)
+    sandbox_mock = create_autospec(Sandbox, instance=True)
     sandbox_mock.check_user_mcp_server.return_value = {"status": "ok", "tools": []}
     session_mock = create_autospec(Session, instance=True)
     session_mock.sandbox = sandbox_mock
@@ -1692,7 +1710,7 @@ async def test_explicit_computer_start_scrubs_legacy_feishu_vault_and_survives_e
 
     # Case 1: Reconnected computer with legacy Feishu keys -> scrubbed BEFORE publishing running.
     rt_ok = _InMemoryRuntime("sb-explicit-1", initial_files={vault_path: legacy_bytes})
-    sb_ok = create_autospec(PTCSandbox, instance=True)
+    sb_ok = create_autospec(Sandbox, instance=True)
     sb_ok.sandbox_id = "sb-explicit-1"
     sb_ok.runtime = rt_ok
     sb_ok.layout = layout
@@ -1739,7 +1757,7 @@ async def test_explicit_computer_start_scrubs_legacy_feishu_vault_and_survives_e
         initial_files={vault_path: legacy_bytes},
         fail_first_exec=TimeoutError(f"boom {_FAKE_FEISHU_SECRET}"),
     )
-    sb_err = create_autospec(PTCSandbox, instance=True)
+    sb_err = create_autospec(Sandbox, instance=True)
     sb_err.sandbox_id = "sb-explicit-err"
     sb_err.runtime = rt_err
     sb_err.layout = layout
@@ -2057,15 +2075,15 @@ def test_batch2_server_only_isolation_platform_secrets_and_fmp_boundary(
     """Batch 2 pure-backend secrets are blocked in platform_secrets and redacted, while FMP_API_KEY stays outside."""
     from types import SimpleNamespace
 
-    from ptc_agent.config.core import (
+    from harness.config.core import (
         DaytonaConfig,
         PlatformSecretDefinition,
         SandboxConfig,
     )
-    from ptc_agent.core.sandbox.platform_secrets import resolve_platform_secrets
+    from harness.core.sandbox.platform_secrets import resolve_platform_secrets
     from src.dalton.deployment_credentials import catalog as dc_catalog
     from src.dalton.deployment_credentials import snapshot as dc_snapshot
-    from src.ptc_agent.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
+    from harness.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
     from src.server.services.setup_settings import environment as setup_env
 
     batch2_backend_only = (

@@ -36,7 +36,7 @@ from unittest.mock import create_autospec, patch
 import pytest
 from fastapi import HTTPException
 
-from ptc_agent.core.sandbox.runtime import STREAM_CHUNK_BYTES
+from harness.core.sandbox.runtime import STREAM_CHUNK_BYTES
 from src.dalton import company_identity
 from src.dalton import storage_keys
 from src.dalton import streaming_redactor as sr_mod
@@ -66,7 +66,7 @@ from src.server.database.blob_keys import (
     blob_key,
     upload_key,
 )
-from src.server.services import memo_binary_storage, skill_archive_storage
+from src.server.services import skill_archive_storage
 from src.server.services.persistence import resolve as resolve_mod
 from src.server.services.persistence.resolve import (
     SERVE_MAX_BYTES,
@@ -1411,8 +1411,6 @@ def test_storage_user_id_mapping_all_four_builders_and_reserved_rejection():
 
     assert blob_key(company_uid, digest) == f"blobs/sys_dalton-company/{digest}"
     assert upload_key(company_uid, up_id) == f"uploads/sys_dalton-company/{up_id}"
-    memo_k = memo_binary_storage._build_storage_key(company_uid, "application/pdf")
-    assert memo_k.startswith("memo/sys_dalton-company/") and memo_k.endswith(".pdf")
     assert (
         skill_archive_storage.build_storage_key(company_uid, skill_hash)
         == f"user-skills/sys_dalton-company/{digest}.zip"
@@ -1434,8 +1432,6 @@ def test_storage_user_id_mapping_all_four_builders_and_reserved_rejection():
             blob_key(bad, digest)
         with pytest.raises(BlobError):
             upload_key(bad, up_id)
-        with pytest.raises(BlobError):
-            memo_binary_storage._build_storage_key(bad, "application/pdf")
         with pytest.raises(BlobError):
             skill_archive_storage.build_storage_key(bad, skill_hash)
 

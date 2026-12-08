@@ -54,7 +54,7 @@ from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.settings import is_colleague_dispatch_enabled
 from src.server.database import pool as db_pool
 from src.server.database.conversation.threads_read import lookup_thread_by_external_id
-from src.server.database.encryption import get_encryption_key
+from src.config.encryption import get_encryption_key
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.services.channel_settings import (
     _App,

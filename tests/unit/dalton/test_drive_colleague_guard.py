@@ -39,16 +39,16 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ptc_agent.agent.backends.drive import DriveAbsent, DriveRefused, DriveRoute
-from ptc_agent.agent.filesystem_routes import (
+from src.server.agent_files.drive import DriveRefused, DriveRoute, NothingHere
+from harness.agent.filesystem_routes import (
     IdentityGates,
     build_filesystem_backend,
 )
-from ptc_agent.agent.tools import mount_guard
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox import drive_mount as core_drive_mount
-from ptc_agent.core.sandbox.drive_mount import DRIVE_NOT_HERE, DriveDisk
-from ptc_agent.core.sandbox.livefs_mount import CallContext, MountOutcome
+from harness.agent.tools import mount_guard
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox import drive_mount as core_drive_mount
+from harness.core.sandbox.drive_mount import DRIVE_NOT_HERE, DriveDisk
+from harness.core.sandbox.livefs_mount import CallContext, MountOutcome
 from src.config import features as feature_catalog
 from src.config.features import (
     SystemFlag,
@@ -61,7 +61,7 @@ from src.server.app import drive as drive_app
 from src.server.app import drive_mount as drive_mount_app
 from src.server.database.drive.records import Content, DriveError, Entry, Space
 from src.server.dependencies.principal import Principal, get_principal
-from src.server.services import drive as drive_service_mod
+from src.server.services.drive import service as drive_service_mod
 from src.server.services.livefs import drive_mount as livefs_drive_mount
 from src.server.services.livefs import outcomes as livefs_outcomes
 from src.server.services.livefs.tokens import LivefsIdentity
@@ -70,7 +70,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LANGALPHA_DOC_DRIVE = (
     REPO_ROOT / "plugins" / "langalpha_service" / "skills" / "langalpha-doc" / "references" / "drive.md"
 )
-SETUP_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "setup.py"
+LIFESPAN_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "lifespan.py"
 OWNER = "owner-user-1"
 COLLEAGUE = "colleague-user-2"
 COMPUTER = "11111111-1111-1111-1111-111111111111"
@@ -216,7 +216,7 @@ def test_drive_disabled_by_default_in_dalton_and_core_configs(monkeypatch):
         if key == "drive":
             return SystemFlag(
                 enabled=False,
-                gate=feature_catalog.FeatureGate.OPT_IN,
+                gate=feature_catalog.FeatureGate.NONE,
                 min_tier=None,
             )
         return real_system_flag(key)
@@ -224,6 +224,79 @@ def test_drive_disabled_by_default_in_dalton_and_core_configs(monkeypatch):
     monkeypatch.setattr(feature_catalog, "system_flag", _disabled_drive)
     resolved = effective_flags({"drive": True})
     assert resolved["drive"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dalton_profile", "app_env"),
+    [
+        ("everflow", ""),
+        ("everflow", "dalton"),
+        ("core", ""),
+        ("core", "core"),
+    ],
+)
+async def test_drive_off_by_default_in_everflow_and_core_profiles(
+    monkeypatch, dalton_profile: str, app_env: str
+):
+    """Under both DALTON_PROFILE=everflow and core (with or without APP_ENV),
+    Drive stays off across system flag, effective flags, Drive service, agent
+    file routes, and Drive HTTP/mount routers."""
+    from src.config import core as config_core
+    from src.dalton.settings import _clear_dalton_config_caches
+
+    monkeypatch.setenv("DALTON_PROFILE", dalton_profile)
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.delenv("DALTON_ENABLED", raising=False)
+    monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
+    config_core.clear_config_cache()
+    _clear_dalton_config_caches()
+
+    try:
+        assert is_feature_enabled_system("drive") is False
+        assert effective_flags(None)["drive"] is False
+        assert effective_flags({"drive": True})["drive"] is False
+
+        # Upstream Drive service reads per-user feature state -> False.
+        monkeypatch.setattr(
+            "src.server.services.features._get_overrides",
+            AsyncMock(return_value={"drive": True}),
+        )
+        assert await drive_service_mod.enabled(OWNER) is False
+
+        # Agent file routing binds NothingHere (not DriveRoute) when Drive is off.
+        sb = _StubSandboxBackend()
+        gates = IdentityGates(
+            user_memory=False,
+            workspace_memory=False,
+            user_data=False,
+            workflow=False,
+            workflow_fs=False,
+            workflow_tool=False,
+            channels=False,
+            drive=effective_flags(None)["drive"],
+        )
+        fs, _ = build_filesystem_backend(
+            backend=sb,
+            gates=gates,
+            store=None,
+            user_id=OWNER,
+            workspace_id="ws-1",
+            workspace_owner_id=OWNER,
+            call=CallContext(workspace_id="ws-1", caller_user_id=OWNER),
+        )
+        assert isinstance(fs.route_for(SECRET_PATH), NothingHere)
+
+        # Drive REST and LiveFS mount routes return 404 before auth/param checks.
+        app = FastAPI()
+        app.include_router(drive_app.router)
+        app.include_router(drive_mount_app.router)
+        client = TestClient(app)
+        assert client.get("/api/v1/drive/spaces").status_code == 404
+        assert client.get("/api/v1/livefs/drive/manifest").status_code == 404
+    finally:
+        config_core.clear_config_cache()
+        _clear_dalton_config_caches()
 
 
 @pytest.mark.asyncio
@@ -267,12 +340,11 @@ async def test_drive_route_blocks_cross_user_caller_when_drive_enabled():
 
 
 def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_drive_enabled():
-    """With gates.drive=True, cross-user turns mount DriveAbsent rather than owner's DriveRoute."""
+    """With gates.drive=True, cross-user turns mount NothingHere rather than owner's DriveRoute."""
     sb = _StubSandboxBackend()
     gates = IdentityGates(
         user_memory=False,
         workspace_memory=False,
-        memo=False,
         user_data=False,
         workflow=False,
         workflow_fs=False,
@@ -290,7 +362,7 @@ def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_dr
         workspace_owner_id=OWNER,
         call=CallContext(workspace_id="ws-1", caller_user_id=COLLEAGUE),
     )
-    assert isinstance(colleague_fs.route_for(SECRET_PATH), DriveAbsent)
+    assert isinstance(colleague_fs.route_for(SECRET_PATH), NothingHere)
 
     call_only_cross_fs, _ = build_filesystem_backend(
         backend=sb,
@@ -300,7 +372,7 @@ def test_filesystem_backend_mounts_drive_absent_for_colleague_even_when_gates_dr
         workspace_id="ws-1",
         call=CallContext(workspace_id="ws-1", caller_user_id=COLLEAGUE),
     )
-    assert isinstance(call_only_cross_fs.route_for(SECRET_PATH), DriveAbsent)
+    assert isinstance(call_only_cross_fs.route_for(SECRET_PATH), NothingHere)
 
     owner_fs, _ = build_filesystem_backend(
         backend=sb,
@@ -787,7 +859,7 @@ def test_multipart_cleanup_warning_says_what_to_set_on_minio():
     """MinIO's lifecycle API serves no ``AbortIncompleteMultipartUpload`` rule, so
     against it the rule check is ``False`` at every startup and the warning is all
     an operator gets: it has to name MinIO's own setting beside the S3 and R2 rule."""
-    tree = ast.parse(SETUP_PY_PATH.read_text(encoding="utf-8"))
+    tree = ast.parse(LIFESPAN_PY_PATH.read_text(encoding="utf-8"))
     messages = [
         node.args[0].value
         for node in ast.walk(tree)

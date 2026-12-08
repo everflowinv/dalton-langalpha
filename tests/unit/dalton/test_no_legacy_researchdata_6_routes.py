@@ -14,7 +14,7 @@ Scans caller directories across the repository (asserting every scan root exists
   - scripts/dalton/ops/
   - src/dalton/data_jobs/
   - src/dalton/data_map/
-  - src/ptc_agent/agent/prompts/
+  - src/harness/agent/prompts/
 
 Migrated routes that MUST use their dedicated split connectors:
   guidepoint, company-wiki, sales-notes, tmtb, funda-ai, all
@@ -61,7 +61,7 @@ SCAN_ROOTS: tuple[Path, ...] = (
     REPO_ROOT / "scripts" / "dalton" / "ops",
     REPO_ROOT / "src" / "dalton" / "data_jobs",
     REPO_ROOT / "src" / "dalton" / "data_map",
-    REPO_ROOT / "src" / "ptc_agent" / "agent" / "prompts",
+    REPO_ROOT / "src" / "harness" / "agent" / "prompts",
 )
 
 # Top-level directories whose direct child files (non-recursive) are also scanned.
@@ -744,10 +744,10 @@ async def test_skill_assembly_distinguishes_specific_and_cross_library_connector
     import hashlib
     from unittest.mock import create_autospec
 
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.sandbox import assets as assets_mod
-    from ptc_agent.core.sandbox import skill_sync as skill_sync_mod
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.sandbox import assets as assets_mod
+    from harness.core.sandbox import skill_sync as skill_sync_mod
+    from harness.core.sandbox.sandbox import Sandbox
     from src.dalton.capabilities import CapabilityId, effective_capabilities
     from src.dalton.content_assembly import assemble_text
 
@@ -859,7 +859,7 @@ async def test_skill_assembly_distinguishes_specific_and_cross_library_connector
         "dalton_research_all": ["search", "read", "list"],
     }
 
-    sb = create_autospec(PTCSandbox, instance=True)
+    sb = create_autospec(Sandbox, instance=True)
     sb._work_dir = "/workspace"
     sb.mcp_registry = reg
     sb.runtime = object()
@@ -927,8 +927,8 @@ async def test_topic_research_guidepoint_gating_by_server_discovery(
     import subprocess
     from unittest.mock import create_autospec
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.mcp_registry import MCPRegistry
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.mcp_registry import MCPRegistry
     from src.dalton.content_assembly import (
         assemble_js_text,
         resolve_launch_discovered_mcp_servers,

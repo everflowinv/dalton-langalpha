@@ -22,8 +22,8 @@ import httpx
 import psycopg
 import pytest
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.core.sandbox.jobs import Ended, JobHandle, JobRef
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.core.sandbox.jobs.runner import Ended, JobHandle, JobRef
 from src.dalton.app.transcriptions import router as transcriptions_router
 from src.dalton.database import transcriptions as db_transcriptions
 from src.dalton.database.transcriptions import TranscriptionJobStatus

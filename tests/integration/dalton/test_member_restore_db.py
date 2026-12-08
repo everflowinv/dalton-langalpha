@@ -112,7 +112,7 @@ async def live_get_db_connection(
     holders = [
         module
         for name, module in list(sys.modules.items())
-        if name.startswith(("src.", "ptc_agent."))
+        if name.startswith(("src.", "harness."))
         and getattr(module, "get_db_connection", None) in targets
     ]
     with ExitStack() as stack:

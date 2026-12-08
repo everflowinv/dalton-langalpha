@@ -13,7 +13,7 @@ Behavior is deterministic and driven by the latest user turn / tool output:
 1. Normal greeting -> streams fixed greeting text + token usage.
 2. ``RUN_CODE`` (or ``RUN_CODE_B64:<base64>``) -> round 1 emits a valid
    ``ExecuteCode`` ``function_call`` (matching
-   ``src/ptc_agent/agent/tools/code_execution.py``); round 2 reads the
+   ``src/harness/agent/tools/code_execution.py``); round 2 reads the
    ``function_call_output`` item and echoes the sandbox output verbatim.
 3. ``SLOW_STREAM`` -> streams 10 numbered text chunks with a small delay so
    mid-stream disconnect + ``last_event_id`` reconnection is deterministic.

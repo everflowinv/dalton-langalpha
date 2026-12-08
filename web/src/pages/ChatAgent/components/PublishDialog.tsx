@@ -38,7 +38,7 @@ import {
   sharedSeq,
 } from '@/hooks/useArtifact';
 // DALTON-HOOK(monitors): ConfirmDialog, Monitor & shared-document API helpers and shared visibility controls
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import ConfirmDialog from '@/components/ui/confirm-dialog';
 import { MonitorVisibilityFields } from '@/pages/Monitors/MonitorVisibilityFields';
 import {
   resolveEffectiveMonitorVisibility,

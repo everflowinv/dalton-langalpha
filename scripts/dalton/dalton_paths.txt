@@ -40,7 +40,7 @@ config.dalton.yaml
 agent_config.core.yaml
 config.core.yaml
 docker-compose.dalton.yml
-src/ptc_agent/agent/middleware/skills/dalton_registry.py
+src/harness/agent/middleware/skills/dalton_registry.py
 web/src/pages/Settings/panels/dalton/
 web/src/pages/Settings/hooks/useOpenClaw.ts
 web/src/pages/Settings/hooks/useProviderStatus.ts
@@ -75,8 +75,8 @@ tests/unit/server/handlers/chat/test_attachments_notes.py
 tests/unit/server/handlers/chat/test_unreadable_image_upload.py
 tests/unit/server/handlers/conftest.py
 tests/unit/server/services/llm/conftest.py
-tests/unit/ptc_agent/middleware/test_image_byte_fit.py
-tests/unit/ptc_agent/agent/middleware/test_removed_attachment_union.py
+tests/unit/harness/middleware/test_image_byte_fit.py
+tests/unit/harness/agent/middleware/test_removed_attachment_union.py
 # B5/D5: transport_lost abort records its spill reason and the failure the
 # parent sees carries the run's last written text + transcript directory.
 tests/unit/middleware/test_subagent_spill_recovery.py
@@ -95,7 +95,7 @@ mcp_servers/_pdf_parse.py
 # LaneA new tests living in upstream test directories.
 tests/unit/server/services/test_acquire_retry_bound.py
 tests/unit/mcp_servers/test_extract_input_cap.py
-tests/unit/ptc_agent/core/sandbox/test_import_name_package_map.py
+tests/unit/harness/core/sandbox/test_import_name_package_map.py
 web/src/pages/Onboarding/__tests__/deployedTasks.dalton.test.ts
 # Batch 5/F: yfinance fundamentals missing-value output contract (null, not "N/A").
 tests/unit/mcp_servers/test_yf_fundamentals_null.py
@@ -144,7 +144,7 @@ tests/unit/llms/test_quota_exhaustion_classification.py
 tests/unit/middleware/test_model_quota_exhaustion.py
 # R3a-2: Grep refuses every-line patterns; content collection is bounded at
 # the sandbox wire and the tool's rendered answer.
-tests/unit/ptc_agent/agent/tools/test_grep_content_cap.py
+tests/unit/harness/agent/tools/test_grep_content_cap.py
 # R3a-4: a subagent usage row reports its task run's terminal state.
 tests/unit/server/services/test_subagent_usage_terminal_status.py
 # R3a-5: a dispatch whose declared files are missing/empty is partial.
@@ -161,13 +161,13 @@ web/src/pages/ChatAgent/session/history/__tests__/replayHistory.provenanceBatch.
 # Notify settings conversational tool for internal/admin members.
 src/dalton/tools/notify_tools.py
 # PW-1: permanent Chinese research judgment and writing rules prompt component.
-src/ptc_agent/agent/prompts/templates/components/research_writing.md.j2
+src/harness/agent/prompts/templates/components/research_writing.md.j2
 # User-visible text rule shared by the main agent and every subagent prompt.
-src/ptc_agent/agent/prompts/templates/components/user_visible_text.md.j2
+src/harness/agent/prompts/templates/components/user_visible_text.md.j2
 # Dense image and table reading, shared the same way.
-src/ptc_agent/agent/prompts/templates/components/dense_image_reading.md.j2
+src/harness/agent/prompts/templates/components/dense_image_reading.md.j2
 # Subagent delivery rule: final message, file paths, and the file check.
-src/ptc_agent/agent/prompts/templates/components/subagent_delivery.md.j2
+src/harness/agent/prompts/templates/components/subagent_delivery.md.j2
 # OC-1 Phase 0 PR 0-1: scheduled data jobs layer foundation (migration, manifest,
 # scheduler core, container runner, wrapper process, evaluators & unit tests).
 src/dalton/migrations/versions/d029_data_tasks.py
@@ -371,7 +371,7 @@ plugins/dalton/skills/dalton-china-consumer-weekly/
 plugins/dalton/skills/dalton-global-consumer-weekly/
 tests/unit/dalton/test_agentturn_family2b.py
 src/dalton/database/automation_reports.py
-src/ptc_agent/agent/middleware/skills/dalton_registry.py
+src/harness/agent/middleware/skills/dalton_registry.py
 tests/unit/dalton/test_agentturn_family1.py
 tests/unit/dalton/test_automation_reports.py
 tests/unit/dalton/test_declared_sources.py
@@ -427,8 +427,8 @@ tests/unit/dalton/test_bdc_analyst_skill.py
 plugins/dalton/skills/dalton-wiki-auto-ingest/
 tests/unit/dalton/test_agentturn_wiki_ingest.py
 tests/unit/dalton/test_researchdata_bridge_discord_history.py
-src/ptc_agent/agent/prompts/templates/components/dalton_deliverable.md.j2
-tests/unit/ptc_agent/agent/prompts/test_prompt_compaction.py
+src/harness/agent/prompts/templates/components/dalton_deliverable.md.j2
+tests/unit/harness/agent/prompts/test_prompt_compaction.py
 
 # P7: display filter for harness thinking markers leaked into assistant text.
 src/server/utils/thinking_leak.py
@@ -551,7 +551,7 @@ plugins/langalpha_service/skills/langalpha-doc/references/settings-map.md
 # Chief of Staff settings tools (manage_workspaces update) tests.
 tests/unit/tools/secretary/test_workspace_settings_tools.py
 # Standalone Core Batch 1a: on-demand WebSearch registration & search provider availability tests.
-tests/unit/ptc_agent/agent/test_web_search_registration.py
+tests/unit/harness/agent/test_web_search_registration.py
 tests/unit/tools/web/test_search_availability.py
 # Standalone Core Batch 4a: local auth backend, bootstrap, sessions, roles, CLI, migration d047, and unit tests.
 src/dalton/migrations/versions/d047_local_auth_and_roles.py
@@ -655,7 +655,7 @@ web/src/pages/ChatAgent/components/__tests__/CreateWorkspaceModal.focusReturn.te
 web/src/pages/Settings/__tests__/Settings.computerReady.test.tsx
 # BY4: stop-path temporary attach backup and concurrent relay staging race tests.
 tests/unit/server/services/test_stop_backup_attach.py
-tests/unit/ptc_agent/core/sandbox/test_wsfiles_relay_race.py
+tests/unit/harness/core/sandbox/test_wsfiles_relay_race.py
 # Chief of Staff settings tools Batch 3: dedicated archive fence, CoS archive, concurrency DB, and UI confirmation tests (DALTON-HOOK(cos-settings-tools)).
 tests/unit/server/services/test_cos_archive_fence_batch3.py
 tests/unit/tools/secretary/test_cos_archive_batch3.py

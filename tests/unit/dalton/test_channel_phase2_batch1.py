@@ -26,7 +26,7 @@ from src.dalton.database import data_task_notifications as dtn_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.monitors.models import MonitorRecord
 from src.dalton.notify import dispatch as notify_dispatch
-from src.ptc_agent.core.sandbox.file_version import FileStamp
+from harness.core.sandbox.file_version import FileStamp
 from src.server.services.workspace_file_containment import ContainedFile
 
 
@@ -1106,7 +1106,7 @@ async def test_default_get_live_sandbox_uses_get_session_if_running_and_refuses_
     """Item 3: Download resolves live sandbox via `get_session_if_running` + `layout_for` across workers,
     reads backup ONLY when confirmed stopped, and raises 503 (never stale backup) if running sandbox is unreachable."""
     from types import SimpleNamespace
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.core.paths import SandboxLayout
     from src.server.database import workspace as ws_db
     from src.server.services import workspace_files as ws_files
     from src.server.services.workspace_manager import WorkspaceManager

@@ -27,11 +27,10 @@ from src.dalton.capabilities import CapabilityId
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.notify import dispatch as notify_dispatch
-from src.ptc_agent.core.sandbox.file_version import FileStamp
+from harness.core.sandbox.file_version import FileStamp
 from src.server.app.threads import messaging as threads_messaging
 from src.server.database.conversation.replay_rows import ThreadRows
-from src.server.database.runs import outbox as runs_outbox_db
-from src.server.services.history.replay import ReplayPage
+from src.server.services.history.replay.pages import ReplayPage
 from src.server.services.runs import finalization as runs_finalization
 from src.server.services.runs import stream_writer as runs_stream_writer
 from src.server.services.workspace_file_containment import ContainedFile
@@ -558,10 +557,12 @@ def generate_all_contract_fixtures(
         "is_run_outbound_blocked",
         create_autospec(cd.is_run_outbound_blocked, return_value=False),
     )
+    from src.server.database.runs import steers as runs_steers_db
+
     monkeypatch.setattr(
-        runs_outbox_db,
+        runs_steers_db,
         "list_delivered_steers",
-        create_autospec(runs_outbox_db.list_delivered_steers, return_value=[]),
+        create_autospec(runs_steers_db.list_delivered_steers, return_value=[]),
     )
     captured_run_end_frames: list[str] = []
 
@@ -669,7 +670,6 @@ def generate_all_contract_fixtures(
         run_facts=[],
         open_runs={},
     )
-    from src.server.services.history import replay as history_replay
     from src.server.services.history import snapshot as history_snapshot
 
     monkeypatch.setattr(
@@ -681,18 +681,20 @@ def generate_all_contract_fixtures(
         "get_replay_thread_data",
         create_autospec(threads_messaging.get_replay_thread_data, return_value=replay_rows),
     )
+    from src.server.services.history.replay import pages as history_replay_pages
+
     monkeypatch.setattr(
-        history_replay,
+        history_replay_pages,
         "read_replay_page",
         create_autospec(
-            history_replay.read_replay_page,
+            history_replay_pages.read_replay_page,
             return_value=(ReplayPage(lines=[], first_turn_index=1, has_more=False), "cold"),
         ),
     )
     monkeypatch.setattr(
-        history_replay,
+        history_replay_pages,
         "finish_lines",
-        create_autospec(history_replay.finish_lines, return_value=None),
+        create_autospec(history_replay_pages.finish_lines, return_value=None),
     )
     monkeypatch.setattr(
         history_snapshot,

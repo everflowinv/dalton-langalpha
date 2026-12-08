@@ -58,7 +58,7 @@ from src.dalton.settings import (
     get_unattended_cash_fallback_models,
     is_unattended_cash_fallback_enabled,
 )
-from ptc_agent.agent.middleware.credit_gate import (
+from harness.agent.middleware.credit_gate import (
     CreditGateMiddleware,
     CreditGateState,
     CreditLease,
@@ -66,7 +66,7 @@ from ptc_agent.agent.middleware.credit_gate import (
     LeaseVerdict,
     current_credit_gate,
 )
-from ptc_agent.config.agent import TaskModel
+from harness.config.agent import TaskModel
 
 
 def _make_fake_config(model_name: str):
@@ -568,7 +568,7 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     get_dalton_config.cache_clear()
     port_unused = create_autospec(LocalBudgetPort, instance=True)
     with patch(
-        "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+        "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
         new=AsyncMock(return_value=None),
     ):
         refused_tm, refused_err = await resolve_subagent_quota_fallback(
@@ -612,7 +612,7 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     )
     with (
         patch(
-            "ptc_agent.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+            "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
             new=AsyncMock(return_value=None),
         ),
         patch(
@@ -648,7 +648,7 @@ async def test_subagent_cash_fallback_releases_on_model_resolution_failure_or_re
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Item 4 (Grok High 2): subagent calls release(..., clear_unattended_fallback=True) if model resolve fails/refuses, keeping lease & DB consistent."""
-    from ptc_agent.config.agent import TaskModelRefused
+    from harness.config.agent import TaskModelRefused
     from src.server.services.llm.task_model import TaskModelGate
 
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")

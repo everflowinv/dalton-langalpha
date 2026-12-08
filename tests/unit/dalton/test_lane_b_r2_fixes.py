@@ -24,8 +24,8 @@ import httpx
 import pytest
 from deepagents.backends.protocol import FileDownloadResponse
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.core.sandbox.jobs import Ended, JobHandle, JobRef
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.core.sandbox.jobs.runner import Ended, JobHandle, JobRef
 
 from src.dalton.tools import ingest_tools
 from src.data_client.base import FinancialDataSource

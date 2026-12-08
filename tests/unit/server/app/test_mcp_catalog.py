@@ -27,6 +27,9 @@ from src.server.services.mcp_validation import CheckFailure, SignInNeeded, check
 from tests.conftest import create_test_app
 from tests.unit.server.mcp_builders import checks_pass, passing
 
+#: Brokerages, their consent groups and order modes are finance's connector rules.
+finance = pytest.mark.pack("finance")
+
 
 def _row(name="remote_server", **overrides):
     base = {
@@ -1383,6 +1386,7 @@ async def test_a_switch_on_a_server_that_is_gone_is_a_404(client, checks):
     toggled.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_a_configured_brokerage_without_its_connection_asks_for_one(client, checks):
     # DALTON-HOOK(hide-trading): brokerage toggle endpoint is disabled with 403 in Dalton
@@ -2793,6 +2797,7 @@ async def test_unknown_brokerage_is_not_a_way_to_create_a_row(client):
     created.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_a_brokerage_sign_in_saves_the_row_at_our_address():
     """The callback's write: our definition, switched on, on the callback's
@@ -2817,11 +2822,20 @@ async def test_a_brokerage_sign_in_saves_the_row_at_our_address():
     "name, builtins, insert_error, status, detail",
     [
         ("not_a_broker", set(), None, 404, "Unknown brokerage"),
-        ("robinhood", {"robinhood"}, None, 409, "built-in"),
+        pytest.param("robinhood", {"robinhood"}, None, 409, "built-in", marks=finance),
         # The cap and a duplicate are the DB layer's to enforce under its lock;
         # the callback must hear them rather than a 500.
-        ("robinhood", set(), "Maximum of 50 ... reached", 409, "Maximum"),
-        ("robinhood", set(), "MCP catalog server 'robinhood' already exists", 409, "already exists"),
+        pytest.param(
+            "robinhood", set(), "Maximum of 50 ... reached", 409, "Maximum", marks=finance
+        ),
+        pytest.param(
+            "robinhood",
+            set(),
+            "MCP catalog server 'robinhood' already exists",
+            409,
+            "already exists",
+            marks=finance,
+        ),
     ],
 )
 async def test_a_brokerage_sign_in_reports_a_row_it_cannot_save(
@@ -2885,7 +2899,7 @@ class TestBuiltinToolsSeparateEmptyFromUnknown:
         tool = SimpleNamespace(name="quote", description="d", input_schema={})
         registry = self._registry(price=SimpleNamespace(tools=[tool]))
         with patch("src.server.app.mcp_builtin.builtin_names", return_value={"price"}), \
-             patch("ptc_agent.core.mcp_registry.get_global_registry", return_value=registry):
+             patch("harness.core.mcp_registry.get_global_registry", return_value=registry):
             out = await get_builtin_server_tools("price", "u-1")
         assert out["connected"] is True
         assert [t["name"] for t in out["tools"]] == ["quote"]
@@ -2898,7 +2912,7 @@ class TestBuiltinToolsSeparateEmptyFromUnknown:
 
         registry = self._registry(price=SimpleNamespace(tools=[]))
         with patch("src.server.app.mcp_builtin.builtin_names", return_value={"price"}), \
-             patch("ptc_agent.core.mcp_registry.get_global_registry", return_value=registry):
+             patch("harness.core.mcp_registry.get_global_registry", return_value=registry):
             out = await get_builtin_server_tools("price", "u-1")
         assert out["connected"] is True
         assert out["tools"] == []
@@ -2910,7 +2924,7 @@ class TestBuiltinToolsSeparateEmptyFromUnknown:
         # Configured (so not a 404) but absent from the registry: this is what
         # a dropped connector looks like from here.
         with patch("src.server.app.mcp_builtin.builtin_names", return_value={"price"}), \
-             patch("ptc_agent.core.mcp_registry.get_global_registry",
+             patch("harness.core.mcp_registry.get_global_registry",
                    return_value=self._registry()):
             out = await get_builtin_server_tools("price", "u-1")
         assert out["connected"] is False
@@ -2921,7 +2935,7 @@ class TestBuiltinToolsSeparateEmptyFromUnknown:
         from src.server.app.mcp_builtin import get_builtin_server_tools
 
         with patch("src.server.app.mcp_builtin.builtin_names", return_value={"price"}), \
-             patch("ptc_agent.core.mcp_registry.get_global_registry", return_value=None):
+             patch("harness.core.mcp_registry.get_global_registry", return_value=None):
             out = await get_builtin_server_tools("price", "u-1")
         assert out["connected"] is False
 
@@ -2982,6 +2996,7 @@ class TestCapabilitiesInForceAndCapabilitiesRemembered:
         assert response.granted_capabilities is None
         assert response.remembered_capabilities is None
 
+    @finance
     def test_a_group_whose_requirement_was_declined_is_not_drawn_granted(self):
         """The badges read the grant, so it has to be the one the relay enforces:
         live orders stored without account access are refused, and drawn off."""
@@ -3054,7 +3069,7 @@ async def _binding_patches(
         ),
         patch("src.server.app.mcp_catalog.get_db_connection", new=_connection),
         patch(
-            "src.server.database.order_attempts.refuse_unasked_attempts",
+            "src.packs.finance.database.order_attempts.refuse_unasked_attempts",
             new=refuse or AsyncMock(return_value=[]),
         ),
         patch(
@@ -3077,12 +3092,13 @@ def _written(update) -> dict:
     return update.await_args.kwargs["updates"]
 
 
+@finance
 @pytest.mark.asyncio
-@pytest.mark.parametrize("asked", ["ptc", "both"])
+@pytest.mark.parametrize("asked", ["ptc", "computer", "both"])
 async def test_binding_refuses_a_live_order_override_off_the_direct_path(client, asked):
     """A live order is a tool call and nothing else, so the write path refuses
-    the two answers that would put a wrapper back in the sandbox, and says
-    what the tool may be instead."""
+    the two answers that would put a wrapper back in the sandbox, whichever
+    way the sandbox path is spelled, and says what the tool may be instead."""
     row = _row("moomoo", url=MOOMOO_URL, tool_binding={})
     async with _binding_patches(row=row) as update:
         resp = await client.patch(
@@ -3095,6 +3111,21 @@ async def test_binding_refuses_a_live_order_override_off_the_direct_path(client,
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("without_finance")
+async def test_binding_refuses_a_row_at_a_host_a_pack_that_does_not_run_claims(client):
+    row = _row("moomoo", url=MOOMOO_URL, tool_binding={})
+    async with _binding_patches(row=row) as update:
+        resp = await client.patch(
+            "/api/v1/mcp/servers/moomoo/binding",
+            json={"tool_binding_set": {"quote_stock_quote": "direct"}},
+        )
+    assert resp.status_code == 403, resp.json()
+    assert resp.json()["detail"]["type"] == "connector_unavailable"
+    update.assert_not_awaited()
+
+
+@finance
+@pytest.mark.asyncio
 async def test_binding_accepts_a_live_order_override_that_says_direct(client):
     row = _row("moomoo", url=MOOMOO_URL, tool_binding={})
     async with _binding_patches(row=row) as update:
@@ -3106,6 +3137,7 @@ async def test_binding_accepts_a_live_order_override_that_says_direct(client):
     assert _written(update) == {"tool_binding": {"trading_order_place": "direct"}}
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_a_retained_disallowed_entry_does_not_lock_the_row(client):
     """A map stored before the clamp existed is not this request's doing: an
@@ -3114,7 +3146,7 @@ async def test_binding_a_retained_disallowed_entry_does_not_lock_the_row(client)
     row = _row(
         "moomoo",
         url=MOOMOO_URL,
-        tool_binding={"trading_order_place": "ptc", "quote_stock_quote": "direct"},
+        tool_binding={"trading_order_place": "computer", "quote_stock_quote": "direct"},
     )
     async with _binding_patches(row=row) as update:
         resp = await client.patch(
@@ -3128,6 +3160,7 @@ async def test_binding_a_retained_disallowed_entry_does_not_lock_the_row(client)
     }
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_an_edit_heals_a_retained_entry_it_never_mentions(client):
     """A delta naming one tool still heals the row: the clamped entry the
@@ -3135,7 +3168,7 @@ async def test_binding_an_edit_heals_a_retained_entry_it_never_mentions(client):
     row = _row(
         "moomoo",
         url=MOOMOO_URL,
-        tool_binding={"trading_order_place": "ptc", "quote_stock_quote": "direct"},
+        tool_binding={"trading_order_place": "computer", "quote_stock_quote": "direct"},
     )
     async with _binding_patches(row=row) as update:
         resp = await client.patch(
@@ -3146,6 +3179,7 @@ async def test_binding_an_edit_heals_a_retained_entry_it_never_mentions(client):
     assert _written(update)["tool_binding"] == {"quote_stock_quote": "both"}
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_an_edit_keeps_another_tool_a_concurrent_write_added(client):
     """Two tabs, two tools. The second write is judged against the row as it
@@ -3190,7 +3224,7 @@ async def test_binding_refuses_a_delta_that_grows_the_row_past_the_cap(client):
     of small writes would accumulate a map no server could ever match."""
     from src.server.services.mcp_discovery import MAX_TOOLS_PER_SERVER
 
-    stored = {f"quote_s{i}": "ptc" for i in range(MAX_TOOLS_PER_SERVER)}
+    stored = {f"quote_s{i}": "computer" for i in range(MAX_TOOLS_PER_SERVER)}
     row = _row("remote_server", tool_binding=stored)
     async with _binding_patches(row=row):
         resp = await client.patch(
@@ -3206,7 +3240,7 @@ async def test_binding_still_lets_an_oversized_row_be_edited_down(client):
     frozen out of the write that would shrink it."""
     from src.server.services.mcp_discovery import MAX_TOOLS_PER_SERVER
 
-    stored = {f"quote_s{i}": "ptc" for i in range(MAX_TOOLS_PER_SERVER + 5)}
+    stored = {f"quote_s{i}": "computer" for i in range(MAX_TOOLS_PER_SERVER + 5)}
     row = _row("remote_server", tool_binding=stored)
     async with _binding_patches(row=row) as update:
         resp = await client.patch(
@@ -3219,6 +3253,7 @@ async def test_binding_still_lets_an_oversized_row_be_edited_down(client):
     assert len(written) == MAX_TOOLS_PER_SERVER + 4
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_unset_clears_one_tool_and_leaves_the_rest(client):
     row = _row(
@@ -3235,6 +3270,7 @@ async def test_binding_unset_clears_one_tool_and_leaves_the_rest(client):
     assert _written(update)["tool_binding"] == {"quote_cur_kline": "both"}
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_a_clean_row_is_not_rewritten_for_an_unrelated_edit(client):
     row = _row("moomoo", url=MOOMOO_URL, tool_binding={"quote_stock_quote": "direct"})
@@ -3245,6 +3281,47 @@ async def test_binding_a_clean_row_is_not_rewritten_for_an_unrelated_edit(client
         )
     assert resp.status_code == 200, resp.json()
     assert _written(update) == {"binding_preset": "ptc_only"}
+
+
+@finance
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("binding", "preset"), [("ptc", "ptc_only"), ("computer", "computer_only")]
+)
+async def test_binding_takes_either_spelling_and_stores_the_rows_own(
+    client, binding, preset
+):
+    """A web tab of the previous release sends ``ptc``, and the build of the
+    previous release reads a row, and its tab a response, only in that
+    spelling, so both directions carry it whichever word came in."""
+    row = _row("moomoo", url=MOOMOO_URL, tool_binding={})
+    async with _binding_patches(row=row) as update:
+        resp = await client.patch(
+            "/api/v1/mcp/servers/moomoo/binding",
+            json={
+                "tool_binding_set": {"quote_stock_quote": binding},
+                "binding_preset": preset,
+            },
+        )
+    assert resp.status_code == 200, resp.json()
+    assert _written(update) == {
+        "binding_preset": "ptc_only",
+        "tool_binding": {"quote_stock_quote": "ptc"},
+    }
+    assert resp.json()["binding_preset"] == "ptc_only"
+    assert resp.json()["tool_binding"] == {"quote_stock_quote": "ptc"}
+
+
+@pytest.mark.asyncio
+async def test_binding_refuses_a_word_neither_spelling_names(client):
+    row = _row("remote_server")
+    async with _binding_patches(row=row) as update:
+        resp = await client.patch(
+            "/api/v1/mcp/servers/remote_server/binding",
+            json={"tool_binding_set": {"quote_stock_quote": "sandbox"}},
+        )
+    assert resp.status_code == 422, resp.json()
+    assert not update.await_count
 
 
 @pytest.mark.asyncio
@@ -3262,13 +3339,14 @@ async def test_binding_refuses_the_retired_order_direct_preset(client):
     assert not update.await_count
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_heals_from_the_row_read_under_the_lock(client):
     """Two workers, one row. A reads the row for a preset-only edit and stalls;
     B stores an override and commits; A resumes. The map A heals from has to
     be the one B left, or A's write puts the row back to what it saw."""
-    before = {"trading_order_place": "ptc"}
-    after = {"quote_stock_quote": "ptc"}
+    before = {"trading_order_place": "computer"}
+    after = {"quote_stock_quote": "computer"}
     calls: list[str] = []
 
     async def read(user_id, name, *, conn=None, **_):
@@ -3292,6 +3370,7 @@ async def test_binding_heals_from_the_row_read_under_the_lock(client):
     assert calls == ["lock:test-user-123", "read:locked"]
 
 
+@finance
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status, expected",
@@ -3328,6 +3407,7 @@ async def test_binding_validates_against_the_row_when_the_connection_is_dead(
     assert resp.status_code == expected, resp.json()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_a_live_connection_outranks_the_row_url(client):
     """The converse: the row says moomoo but the token in force is robinhood's,
@@ -3386,6 +3466,7 @@ async def test_binding_refuses_direct_on_a_legacy_sse_row(client):
     update.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", [True, False])
 async def test_binding_writes_the_order_approval_switch(client, value):
@@ -3416,6 +3497,7 @@ async def test_binding_writes_the_order_approval_switch(client, value):
     assert resp.json()["order_approval"]["live"] is value
 
 
+@finance
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "staged"])
 async def test_binding_refuses_unasking_while_the_trading_permission_asks(
@@ -3434,6 +3516,7 @@ async def test_binding_refuses_unasking_while_the_trading_permission_asks(
     update.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_refuses_unsent_unasked_orders_in_a_mode_switched_on(client):
     """An order let through while its mode did not ask, and still waiting
@@ -3462,6 +3545,7 @@ async def test_binding_refuses_unsent_unasked_orders_in_a_mode_switched_on(clien
     assert "conn" in refuse.await_args.kwargs
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_switching_asking_off_refuses_nothing(client):
     row = _row("moomoo", url=MOOMOO_URL, tool_binding={}, order_approval={"paper": True})
@@ -3475,6 +3559,7 @@ async def test_binding_switching_asking_off_refuses_nothing(client):
     refuse.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_stores_only_the_modes_someone_set(client):
     """A default nobody chose is not written down, so a later change to it
@@ -3489,6 +3574,7 @@ async def test_binding_stores_only_the_modes_someone_set(client):
     assert update.await_args.kwargs["updates"]["order_approval"] == {"paper": True}
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_merges_one_mode_into_the_stored_map(client):
     """The body is a delta over the modes, so a page flipping paper cannot put
@@ -3513,6 +3599,7 @@ async def test_binding_merges_one_mode_into_the_stored_map(client):
     }
 
 
+@finance
 @pytest.mark.asyncio
 async def test_binding_folds_the_boolean_the_column_used_to_hold(client):
     """A row untouched since the column was one switch names no modes at all.
@@ -3542,6 +3629,7 @@ async def test_binding_refuses_a_mode_nothing_declares(client):
     update.assert_not_awaited()
 
 
+@finance
 @pytest.mark.asyncio
 async def test_a_binding_write_that_says_nothing_about_approval_leaves_it_alone(client):
     """Absent is not False. The body omitting the switches must not rewrite the
@@ -3563,11 +3651,12 @@ async def test_a_binding_write_that_says_nothing_about_approval_leaves_it_alone(
 # ---------------------------------------------------------------------------
 
 
+@finance
 @pytest.mark.asyncio
 async def test_tools_carry_the_paths_each_may_take(client):
     """``allowed`` is the set the write path accepts, so the page disables
     exactly what a PATCH would refuse instead of keeping its own list."""
-    row = _row("moomoo", url=MOOMOO_URL, tool_binding={}, binding_preset="ptc_only")
+    row = _row("moomoo", url=MOOMOO_URL, tool_binding={}, binding_preset="computer_only")
     snapshot = {
         "tools": [
             {"name": "trading_order_place", "description": "", "input_schema": {}},
@@ -3611,6 +3700,7 @@ async def test_tools_carry_the_paths_each_may_take(client):
     assert paper["order"] == {"action": "place", "mode": "paper"}
 
     # A curated read keeps every path; one no group names keeps the sandbox.
+    # Spelled as rows spell it, which a web tab of the previous release reads.
     assert by_name["quote_stock_quote"]["allowed"] == ["both", "direct", "ptc"]
     assert by_name["new_vendor_tool"]["allowed"] == ["ptc"]
     for name in ("quote_stock_quote", "new_vendor_tool"):
@@ -3633,7 +3723,7 @@ class TestRelayExecutionWarning:
     @asynccontextmanager
     async def _patches(self, *, row=None, connection=None, secret=""):
         with (
-            patch("src.server.app.setup.agent_config", MagicMock()),
+            patch("src.server.runtime.agent_config", MagicMock()),
             patch("src.config.env.EGRESS_RELAY_SECRET", secret),
             patch(
                 "src.server.services.mcp_catalog.get_connection",
@@ -3660,7 +3750,7 @@ class TestRelayExecutionWarning:
 
     @pytest.mark.asyncio
     async def test_a_header_row_with_nothing_on_the_direct_path_says_nothing(self):
-        row = _row("fund_desk", tool_binding={"desk_quote": "ptc"})
+        row = _row("fund_desk", tool_binding={"desk_quote": "computer"})
         assert await self._warning(row=row) is None
 
     @pytest.mark.asyncio
@@ -3675,8 +3765,8 @@ class TestRelayExecutionWarning:
         from src.server.database.mcp_oauth import ConnectionStatus
 
         revoked = MagicMock(status=ConnectionStatus.REVOKED)
-        ptc_only = _row("fund_desk", tool_binding={"desk_quote": "ptc"})
-        assert await self._warning(row=ptc_only, connection=revoked) is None
+        computer_only = _row("fund_desk", tool_binding={"desk_quote": "computer"})
+        assert await self._warning(row=computer_only, connection=revoked) is None
         direct = _row("fund_desk", tool_binding={"desk_quote": "direct"})
         warning = await self._warning(row=direct, connection=revoked)
         assert warning and "EGRESS_RELAY_SECRET" in warning

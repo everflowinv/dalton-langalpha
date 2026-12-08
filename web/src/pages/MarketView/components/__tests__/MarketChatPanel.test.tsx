@@ -18,8 +18,8 @@ const h = vi.hoisted(() => ({
   handleRejectCreateWorkspace: vi.fn(),
   handleApproveStartQuestion: vi.fn(),
   handleRejectStartQuestion: vi.fn(),
-  handleApprovePTCAgent: vi.fn(),
-  handleRejectPTCAgent: vi.fn(),
+  handleApproveAnalyst: vi.fn(),
+  handleRejectAnalyst: vi.fn(),
   handleApproveSecretaryAction: vi.fn(),
   handleRejectSecretaryAction: vi.fn(),
   handleResumeCreditPause: vi.fn(),
@@ -87,8 +87,8 @@ vi.mock('@/pages/ChatAgent/hooks/useChatMessages', () => ({
     handleRejectCreateWorkspace: h.handleRejectCreateWorkspace,
     handleApproveStartQuestion: h.handleApproveStartQuestion,
     handleRejectStartQuestion: h.handleRejectStartQuestion,
-    handleApprovePTCAgent: h.handleApprovePTCAgent,
-    handleRejectPTCAgent: h.handleRejectPTCAgent,
+    handleApproveAnalyst: h.handleApproveAnalyst,
+    handleRejectAnalyst: h.handleRejectAnalyst,
     handleApproveSecretaryAction: h.handleApproveSecretaryAction,
     handleRejectSecretaryAction: h.handleRejectSecretaryAction,
     handleResumeCreditPause: h.handleResumeCreditPause,
@@ -781,7 +781,7 @@ describe('MarketChatPanel', () => {
     });
   });
 
-  it('reads the PTC folder from the workspace detail, which a turn re-reads after a settle', async () => {
+  it('reads the workspace folder from the workspace detail, which a turn re-reads after a settle', async () => {
     api.getWorkspace.mockResolvedValueOnce({
       workspace_id: 'ws-1',
       name: 'New Name',
@@ -808,8 +808,8 @@ describe('MarketChatPanel', () => {
       ['onRejectCreateWorkspace', h.handleRejectCreateWorkspace],
       ['onApproveStartQuestion', h.handleApproveStartQuestion],
       ['onRejectStartQuestion', h.handleRejectStartQuestion],
-      ['onApprovePTCAgent', h.handleApprovePTCAgent],
-      ['onRejectPTCAgent', h.handleRejectPTCAgent],
+      ['onApproveAnalyst', h.handleApproveAnalyst],
+      ['onRejectAnalyst', h.handleRejectAnalyst],
       ['onApproveSecretaryAction', h.handleApproveSecretaryAction],
       ['onRejectSecretaryAction', h.handleRejectSecretaryAction],
       ['onResumeCreditPause', h.handleResumeCreditPause],
@@ -1012,7 +1012,7 @@ describe('MarketChatPanel', () => {
 
   describe('the Subagents toggle', () => {
     
-    it("hands the composer a new thread's setting, and a flip rides the next PTC send", () => {
+    it("hands the composer a new thread's setting, and a flip rides the next send", () => {
       h.threadId = '__default__';
       renderPanel();
       expect(ci.props!.subagentsAllowed).toBe(true);

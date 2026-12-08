@@ -99,7 +99,7 @@ export function useThreadWriteAccess({
   } else if (features.data === undefined) {
     upstreamStatus = 'unresolved';
     upstreamError = features.isError;
-  } else if (isFeatureEnabled(features.data, 'shared_workspaces') && currentUser === null) {
+  } else if (isFeatureEnabled(features.data.features, 'shared_workspaces') && currentUser === null) {
     upstreamStatus = 'unresolved';
     upstreamError = userError;
   }

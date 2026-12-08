@@ -198,7 +198,7 @@ def _confirmed(ticker: str, **overrides: Any) -> dict[str, Any]:
 
 
 def test_frontmatter_registry_profile_and_hard_rule() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         read_skill_description,
     )

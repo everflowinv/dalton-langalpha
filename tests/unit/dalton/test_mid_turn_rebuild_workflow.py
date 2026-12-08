@@ -37,18 +37,18 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
-from ptc_agent.agent.main_state import MainAgentState
-from ptc_agent.agent.middleware.compaction.compact import Summarizer
-from ptc_agent.agent.middleware.compaction.middleware import CompactionMiddleware
-from ptc_agent.agent.middleware.compaction import middleware as mw_module
-from ptc_agent.agent.middleware.compaction.rebuild import TurnStartRebuilds
-from ptc_agent.agent.middleware.runtime_context import tail as tail_module
-from ptc_agent.agent.middleware.runtime_context.frozen_prompt import SystemPinMiddleware
-from ptc_agent.agent.middleware.runtime_context.tail import RowCarrierMiddleware
-from ptc_agent.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
-from ptc_agent.agent.middleware.tool_surface import ToolSurfaceMiddleware
-from ptc_agent.agent.prompts import release
-from tests.unit.ptc_agent.agent.prefix_stability import (
+from harness.agent.main_state import MainAgentState
+from harness.agent.middleware.compaction.compact import Summarizer
+from harness.agent.middleware.compaction.middleware import CompactionMiddleware
+from harness.agent.middleware.compaction import middleware as mw_module
+from harness.agent.middleware.compaction.rebuild import TurnStartRebuilds
+from harness.agent.middleware.runtime_context import tail as tail_module
+from harness.agent.middleware.runtime_context.frozen_prompt import SystemPinMiddleware
+from harness.agent.middleware.runtime_context.tail import RowCarrierMiddleware
+from harness.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
+from harness.agent.middleware.tool_surface import ToolSurfaceMiddleware
+from harness.agent.prompts import release
+from tests.unit.harness.agent.prefix_stability import (
     Wire,
     anthropic_model,
     api_drops,
@@ -89,7 +89,7 @@ def _quiet(monkeypatch):
     # the unit suite refuse that on a cold cache.
     from types import SimpleNamespace
 
-    from ptc_agent.agent.middleware.compaction import utils as compaction_utils
+    from harness.agent.middleware.compaction import utils as compaction_utils
 
     fake = SimpleNamespace(
         encode=lambda text, disallowed_special=(): [0] * (len(text) // 4 + 1)
@@ -210,7 +210,7 @@ async def test_a_replayed_launch_call_reconnects_to_the_run_it_already_started(m
     registry row, no subtask dispatched. The driver itself is a capturing
     mock here: this pins the launch dedup, not the once-only execution of
     what the one run would do."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
     from tests.unit.dalton.test_workflow_journal_resume import (

@@ -16,7 +16,7 @@ from src.dalton.coverage.dedup import (
     find_existing_company_workspace,
     recheck_company_workspace_before_create,
 )
-from src.ptc_agent.agent.prompts import get_loader
+from harness.agent.prompts import get_loader
 from src.server.database import computer as computer_db
 from src.server.database import workspace as ws_db
 from src.tools.secretary.approvals import build_create_workspace_snapshot

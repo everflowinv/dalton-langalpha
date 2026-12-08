@@ -417,7 +417,7 @@ async def test_phase1_c3_handed_thread_and_post_wait_reverification_and_run_meta
         yield "event: done\ndata: {}\n\n"
 
     monkeypatch.setattr(
-        "src.server.handlers.chat.astream_ptc_workflow",
+        "src.server.handlers.chat.astream_agent_workflow",
         _turn_stream,
     )
     route = await turn_route("colleague-a", ws_row).bind("colleague-a", ws_row)
@@ -440,7 +440,7 @@ async def test_phase1_c3_handed_thread_and_post_wait_reverification_and_run_meta
         raise HTTPException(status_code=403, detail="revoked mid-start")
         yield
 
-    monkeypatch.setattr("src.server.handlers.chat.astream_ptc_workflow", _turn_403)
+    monkeypatch.setattr("src.server.handlers.chat.astream_agent_workflow", _turn_403)
     with pytest.raises(ValueError, match="revoked mid-start"):
         await executor._run_turn("exec-c3-deny", firing, has_byok=True, deadline=10**9)
 
@@ -450,7 +450,7 @@ async def test_phase1_c3_handed_thread_and_post_wait_reverification_and_run_meta
         raise RunSlotBusyError("t-colleague")
         yield
 
-    monkeypatch.setattr("src.server.handlers.chat.astream_ptc_workflow", _turn_lost)
+    monkeypatch.setattr("src.server.handlers.chat.astream_agent_workflow", _turn_lost)
     wait_mock = create_autospec(executor._wait_for_thread, return_value=auto)
     monkeypatch.setattr(executor, "_wait_for_thread", wait_mock)
     get_meta_mock.return_value = {"workspace_id": _WS, "user_id": "someone-else"}
@@ -603,7 +603,7 @@ async def test_post_wait_thread_strategy_changed_from_continue_to_new_settles_sk
         raise RunSlotBusyError("t-pinned-old")
         yield
 
-    monkeypatch.setattr("src.server.handlers.chat.astream_ptc_workflow", _turn_lost)
+    monkeypatch.setattr("src.server.handlers.chat.astream_agent_workflow", _turn_lost)
     executor = exec_mod.AutomationExecutor()
     fresh_new_strategy = {
         **auto,

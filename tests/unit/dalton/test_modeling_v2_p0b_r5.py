@@ -63,7 +63,7 @@ async def test_r5_item1_revise_model_unchanged_verifies_terminal_ledger(
     """When report linkage child returns ``changed=false`` and model hash is unchanged,
     ``reviseModelForReport`` directly reads the on-disk terminal ledger and checks server
     ``run_id``, bound path, and pre-linkage verified hash — rejecting any mismatch."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
@@ -216,7 +216,7 @@ async def test_r5_item1_revise_model_hash_drift_requires_fresh_publish_evidence(
       overwriting the prior verified hash or writing a fallback ledger.
     - With valid current-run publish evidence (fresh receipt + ``coord_map``) -> adopts
       the verified new hash and succeeds after writing the fallback ledger."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )

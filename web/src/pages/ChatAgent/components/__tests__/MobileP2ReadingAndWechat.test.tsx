@@ -1,6 +1,6 @@
 /**
  * Mobile Web P2 component & utility tests:
- *   - TranscriptStatus: Popover (click-to-open) on mobile vs HoverCard on desktop
+ *   - ComposerStatusBar: sandbox starting explanation opens in tap-friendly Popover with .tap-target
  *   - Markdown CodeBlock: horizontal scroll (wrapLongLines=false + overflow-x-auto) on mobile vs wrapped on desktop
  *   - PerModelMatrix: sticky first column classes on mobile + .tap-target on row reset buttons
  *   - fileUpload: .heic / .heif classified as image
@@ -77,7 +77,7 @@ vi.mock('@/hooks/useModelProfile', () => ({
   }),
 }));
 
-import { TranscriptStatus } from '../chatView/TranscriptStatus';
+import { ComposerStatusBar } from '../chatView/ComposerStatusBar';
 import { CodeBlock } from '../Markdown';
 import { PerModelMatrix } from '@/components/model/PerModelMatrix';
 import { api } from '@/api/client';
@@ -111,35 +111,25 @@ describe('Mobile P2 reading, table, HEIC, and WeChat details', () => {
     vi.unstubAllGlobals();
   });
 
-  it('TranscriptStatus opens sandbox explanation Popover on tap on mobile and keeps HoverCard on desktop', async () => {
+  it('ComposerStatusBar opens sandbox starting explanation Popover on tap with .tap-target', async () => {
     const user = userEvent.setup();
-    const baseProps = {
-      modelStatus: null,
-      isLoading: false,
-      retired: null,
-      turnStatus: { workspaceStarting: 'starting' as const, turnHeld: null, cliQueue: null },
-      model: null,
-      compaction: null,
-      queuedSend: false as const,
-      threadId: 'th-1',
-      active: false,
-    };
-
     mediaState.mobile = true;
-    const { unmount } = renderWithProviders(<TranscriptStatus {...baseProps} />);
-    const infoBtn = screen.getByRole('button', { name: /Why is this taking a while|为什么需要等待/i });
+    renderWithProviders(
+      <ComposerStatusBar
+        computer={null}
+        starting="starting"
+        threadId={null}
+        tokenUsage={null}
+        running={false}
+      />,
+    );
+    const infoBtn = screen.getByRole('button', { name: i18n.t('chat.statusBar.computerPanel') });
     expect(infoBtn.className).toContain('tap-target');
     await user.click(infoBtn);
-    const popover = document.querySelector('[data-slot="popover"]');
+    const popover = document.querySelector('[data-slot="popover-content"]') ?? document.querySelector('[data-slot="popover"]');
     expect(popover).not.toBeNull();
     expect(popover).toBeVisible();
-    unmount();
-
-    mediaState.mobile = false;
-    renderWithProviders(<TranscriptStatus {...baseProps} />);
-    const desktopBtn = screen.getByRole('button', { name: /Why is this taking a while|为什么需要等待/i });
-    await user.click(desktopBtn);
-    expect(document.querySelector('[data-slot="popover"]')).toBeNull();
+    expect(popover).toHaveTextContent(i18n.t('chat.workspaceStateStartingTitle'));
   });
 
   it('Markdown CodeBlock scrolls horizontally without wrapping long lines on mobile and keeps wrap on desktop', () => {

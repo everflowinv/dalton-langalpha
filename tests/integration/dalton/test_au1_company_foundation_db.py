@@ -128,7 +128,7 @@ async def au1_live_pool(
     test_db_uri: str,
 ):
     """Open a tuple-default AsyncConnectionPool on the test's live loop matching production pool.py."""
-    from ptc_agent.agent.backends import db_json_route as ptc_db_json_route
+    from src.server.agent_files import db_json_route as ptc_db_json_route
     from src.dalton import (
         company_identity as company_identity_mod,
         sharing as dalton_sharing_mod,
@@ -149,7 +149,7 @@ async def au1_live_pool(
         members as dalton_members_db,
     )
     from src.dalton.notify import dispatch as dalton_notify_mod
-    from src.ptc_agent.agent.backends import db_json_route as src_db_json_route
+    from src.server.agent_files import db_json_route as src_db_json_route
     from src.server.database import (
         automation as server_auto_db,
         automation_executions as server_exec_db,
@@ -3065,9 +3065,9 @@ async def test_au1_batch_a_once_schedule_preservation_and_automation_file_coales
 ) -> None:
     from unittest.mock import MagicMock
 
-    from ptc_agent.agent.backends.automations import AutomationsBackend
-    from ptc_agent.agent.backends.db_json_route import UserDataValidationError
-    from ptc_agent.core.sandbox.livefs_mount import CallContext
+    from src.server.agent_files.automations import AutomationsBackend
+    from src.server.agent_files.db_json_route import UserDataValidationError
+    from harness.core.sandbox.livefs_mount import CallContext
     from src.server.services.automations import file as file_mod
 
     uid = "u-hist-once-file"
@@ -3874,8 +3874,8 @@ async def test_au1_batch_a_notify_snapshot_parity_and_transactional_preference_l
 
     import psycopg
     from psycopg_pool import PoolTimeout
-    from ptc_agent.agent.backends.automations import AutomationsBackend
-    from ptc_agent.core.sandbox.livefs_mount import CallContext
+    from src.server.agent_files.automations import AutomationsBackend
+    from harness.core.sandbox.livefs_mount import CallContext
     from src.server.database import pool as pool_mod, user as user_db
     from src.server.database.user_lock import lock_user_profile
 

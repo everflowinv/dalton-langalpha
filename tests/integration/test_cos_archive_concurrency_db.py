@@ -19,7 +19,7 @@ from src.server.database import computer as computer_db
 from src.server.database import workspace as workspace_db
 from src.server.database import workspace_move as move_db
 from src.server.database.workspace_move import MoveRefused
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ArchiveScopeChangedError,
     ComputerBusyError,
 )

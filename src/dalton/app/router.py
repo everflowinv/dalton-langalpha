@@ -4365,7 +4365,7 @@ async def get_ops_notify_targets_endpoint(
         list_ops_notify_target_candidates,
         read_ops_notify_targets,
     )
-    from src.server.database.encryption import encryption_configured
+    from src.config.encryption import encryption_configured
 
     snapshot = await read_ops_notify_targets()
     candidates = await list_ops_notify_target_candidates(user_id)

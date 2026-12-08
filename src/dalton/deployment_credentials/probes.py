@@ -88,7 +88,7 @@ from src.server.services.mcp_oauth.http import OAuthHopBlocked, pinned_stream_cl
 from src.server.services.plugins.fetch import forge_repository, normalize_forge_url
 from src.server.services.setup_settings import environment as setup_env
 from src.server.services.setup_settings.key_test import get_probe_spec
-from src.server.utils.egress_guard import EgressBlockedError, pin_public_url
+from src.utils.egress_guard import EgressBlockedError, pin_public_url
 
 logger = logging.getLogger(__name__)
 

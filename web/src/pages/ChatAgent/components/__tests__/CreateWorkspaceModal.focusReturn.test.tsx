@@ -93,7 +93,10 @@ vi.mock('../workspaceActions', () => ({
 vi.mock('../../hooks/useRemoteControl', () => ({ useThisMac: () => ({ status: null }) }));
 vi.mock('../../hooks/workspaceRowActions', () => ({ pinWorkspaceRow: vi.fn() }));
 vi.mock('../../hooks/useNavigationData', () => ({ isEffectivelyPinned: () => false }));
-vi.mock('../../hooks/utils/chatSessionRestore', () => ({ clearChatSession: vi.fn() }));
+vi.mock('../../hooks/utils/chatSessionRestore', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../hooks/utils/chatSessionRestore')>()),
+  clearChatSession: vi.fn(),
+}));
 
 import CreateWorkspaceModal from '../CreateWorkspaceModal';
 import WorkspaceGallery from '../WorkspaceGallery';

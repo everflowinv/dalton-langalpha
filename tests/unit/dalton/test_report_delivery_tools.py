@@ -17,7 +17,7 @@ from src.dalton.services import report_delivery as rd_svc
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import report_delivery_tools as rd_tools
 from src.dalton.tools.report_delivery_tools import create_report_delivery_tools
-from src.ptc_agent.agent.prompts import get_loader
+from harness.agent.prompts import get_loader
 from src.server.app import automations as automations_app
 from src.server.models.automation import AutomationCreate
 

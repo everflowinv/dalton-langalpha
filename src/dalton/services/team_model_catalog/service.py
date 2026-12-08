@@ -79,7 +79,7 @@ from src.dalton.services.team_model_catalog.validation import (
     validate_provider_variant_input,
 )
 from src.server.database.pool import get_db_connection
-from src.server.utils.egress_guard import EgressBlockedError
+from src.utils.egress_guard import EgressBlockedError
 from src.utils.cache.throttle import throttle
 
 logger = logging.getLogger(__name__)

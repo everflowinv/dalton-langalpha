@@ -54,6 +54,7 @@ import { useForeignRunCatchUp } from '../hooks/useForeignRunCatchUp';
 import { useComputerFolders } from '../hooks/useComputerFolders';
 import { useComputerFoldersReady } from '../hooks/useComputerFoldersReady'; // DALTON-HOOK(channel-links): wait for folder queries before consuming rooted ?file= deep links
 import { useComputer } from '../hooks/useComputers';
+import { useHomePlacement } from '../hooks/useHomePlacement';
 import { saveChatSession, getChatSession, clearChatSession } from '../hooks/utils/chatSessionRestore';
 import type { PreviewData } from '../hooks/utils/types';
 import { useCardState } from '../hooks/useCardState';
@@ -94,13 +95,12 @@ import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { useChatTrail } from './chatView/useChatTrail';
 import Markdown from './Markdown';
 import ChatMinimap from './ChatMinimap';
-import { DispatchStatusProvider } from '../hooks/usePTCDispatchStatus';
+import { DispatchStatusProvider } from '../hooks/useAnalystDispatchStatus';
 import JumpToLatestPill from './JumpToLatestPill';
 import { useTurnEndBelowView } from './chatView/useTurnEndBelowView';
 import { TurnEndContext } from './messageList/turnEnd';
 import ShareButton from './ShareButton';
 import { WorkspaceProvider } from '../contexts/WorkspaceContext';
-import { ChartComposerContext } from '@/components/chart/chartComposer';
 import { LinkActionsContext } from '../contexts/LinkActionsContext';
 import type { BrowserUse } from '../session/stream/browserUse';
 import { RouteLeaveGuardContext } from '../contexts/RouteLeaveGuardContext';
@@ -108,11 +108,12 @@ import SubagentStatusBar from './SubagentStatusBar';
 import { latestRun } from '../session/subagents/taskRuns';
 import { ComposerTray, ComposerTrayStrip } from './chatView/ComposerTray';
 import { ReconnectingChip } from './chatView/trayChips';
+import { ComposerStatusBar } from './chatView/ComposerStatusBar';
+import { ComposerGround } from './chatView/ComposerGround';
 import { TrayDock } from './chatView/trayLiquid';
 import { readComposerTray } from '@/lib/composerTray';
 import { useThreadStatusValue } from './chatView/useThreadStatusValue';
 import { ThreadStatusContext } from './chatView/threadStatus';
-import { ThreadQuotesProvider } from './chatView/threadQuotes';
 import { useHistoryBackfill } from './chatView/useHistoryBackfill';
 import { useFocusTurn } from './chatView/useFocusTurn';
 import { PaletteSearchButton } from '@/components/nav/PaletteSearchButton';
@@ -128,6 +129,7 @@ import { usePublishFile } from './chatView/usePublishFile';
 import { DockTurnStatus } from './chatView/DockTurnStatus';
 import { QueuedCommentDeck } from './artifactComments/QueuedCommentDeck';
 import { useDeckComposer } from './artifactComments/useDeckComposer';
+import { packCommentOpeners } from './artifactComments/commentTargets';
 import { useTrayFold } from './chatView/useTrayFold';
 import { ErrorBanner } from '@/components/ui/error-banner';
 // DALTON-HOOK(mobile-web): PanInfo no longer needed after disabling content-area drag-to-close on mobile FilePanel
@@ -141,7 +143,7 @@ import { preloadableLazy } from '@/lib/lazyWithMotion';
 // Preloadable: a lazy panel suspends on its first render even with its code
 // in, and its boundary's 300ms reveal throttle left a preloaded panel blank.
 // DALTON-HOOK(monitors): FilePanel reaches PublishDialog ('monitors')
-const FilePanel = preloadableLazy(withCopy(() => import('./FilePanel'), ['monitors', 'publish', 'vault']));
+const FilePanel = preloadableLazy(withCopy(() => import('./FilePanel'), ['monitors', 'publish', 'vault', ...__PACK_COPY_FILE_PANEL__]));
 const loadFilePanel = FilePanel.preload;
 // The panel opens on the fold spring, which leaves the chat's edge almost
 // where it was for the first frames, and shuts on the collapse curve, as a
@@ -178,11 +180,13 @@ import { publishSidebarAgents, clearSidebarAgents } from './sidebarAgentsBridge'
 import { useRightPanel } from './chatView/useRightPanel';
 import { handChatStrips, releaseChatStrips } from './filePanel/freshStrips';
 import { handOffToggleFocus } from './filePanel/panelToggleFocus';
+// DALTON-HOOK(mobile-web): packTabView no longer needed after disabling content-area drag-to-close on mobile FilePanel
 import { PanelLoadingStrip } from './filePanel/PanelLoadingStrip';
 import { usePanelFiles } from './chatView/usePanelFiles';
-import { usePanelChart } from './chatView/usePanelChart';
 // DALTON-HOOK(channel-deep-links): resolve ?chart=&layer= and ?widget= deep links in ChatView
 import { useChannelDeepLinks } from './chatView/useChannelDeepLinks';
+import { PackChatProviders, PackThreadProviders } from './chatView/packProviders';
+import { createSendContext } from './chatView/sendContext';
 import { useMessageActionBundles } from './chatView/useMessageActionBundles';
 // DALTON-HOOK(team-sharing): read-only state, banner, and disabled composer for colleague threads
 import {
@@ -207,6 +211,13 @@ import { withCopy } from '@/i18n';
 // whole transcript on every frame the composer resized (1.3ms a change on a
 // three-turn thread, against 0.1ms, and growing with the thread).
 const TRANSCRIPT_BOTTOM_PAD = 'pb-[calc(var(--composer-h,0px)+0.5rem)] *:[--composer-h:initial]';
+// A drawn scrollbar takes its width from one side of the transcript, which
+// would centre the column off the composer floating over the whole width.
+// The same width kept free on the other side holds them on one axis, and
+// keeps it while a short thread has no scrollbar yet. A hidden or overlay
+// scrollbar keeps no width on either side.
+const TRANSCRIPT_SCROLL = 'h-full w-full *:[scrollbar-gutter:stable_both-edges]';
+
 // The transcript column's width beside the minimap. Inline rather than a
 // second max-w utility, which cn() would merge away with max-w-3xl: that class
 // is the column's mark, which the scroll code (resolveScrollContent) and the
@@ -237,7 +248,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   const { data: workspaceRecord } = useWorkspace(workspaceId);
 
   // Home, named by its row. Home runs the Chief of Staff as a full agent,
-  // and it dispatches work into other workspaces: PTC cards open the threads
+  // and it dispatches work into other workspaces: hand-off cards open the threads
   // it started, report-backs land here, and file links reach into the
   // workspaces that wrote them.
   const isHome = isHomeWorkspace(workspaceRecord);
@@ -370,8 +381,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // `user.json` included), and read at turn end.
   const profileWrittenRef = useRef(false);
 
-  // When the agent writes to a memory- or memo-tier path, invalidate the
-  // matching queries so the Memory / Memo tab reflects the new content
+  // When the agent writes to a memory-tier path, invalidate the matching
+  // queries so the Memory tab reflects the new content
   // without a manual refresh. classifyAgentPath is the single source of
   // truth — same logic the chat row click routing uses.
   const handleFileArtifact = useCallback((event: { payload?: Record<string, unknown> }) => {
@@ -388,8 +399,6 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
           queryKey: queryKeys.memory.workspace(workspaceId),
         });
       }
-    } else if (info.kind === 'memo') {
-      queryClient.invalidateQueries({ queryKey: queryKeys.memo.all });
     } else if (info.kind === 'user-data' && info.entity !== 'automations') {
       // Re-read at turn end rather than now: the profile files are rows the
       // server writes on save, and the turn may write several.
@@ -457,8 +466,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     handleRejectCreateWorkspace,
     handleApproveStartQuestion,
     handleRejectStartQuestion,
-    handleApprovePTCAgent,
-    handleRejectPTCAgent,
+    handleApproveAnalyst,
+    handleRejectAnalyst,
     handleApproveSecretaryAction,
     handleRejectSecretaryAction,
     // DALTON-HOOK(watchlist): personal watchlist confirmation card handlers
@@ -976,14 +985,14 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     }
   }, [isCompacting, isLoading, handleStop, stableStopCompaction]);
 
-  const panelChart = usePanelChart(chatInputRef);
+  const [sendContext] = useState(createSendContext);
   // DALTON-HOOK(skills-registry): send dalton-market-watch when upstream research skills are hidden
   const marketWatchSkillName =
     (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
       ? 'dalton-market-watch'
       : 'market-watch';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend(), marketWatchSkillName));
+    hostSendParts(!!marketWatch && marketWatchEnabled, present, sendContext.collect(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.
@@ -1218,6 +1227,19 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
 
   // Right-panel controller (chatView/useRightPanel).
   const { data: chatComputer } = useComputer(workspaceRecord?.computer_id ?? null);
+  // The bar under the composer names and acts on the computer Home's turn
+  // runs on: a running turn's own, as its stream said, since it stays there
+  // whatever becomes of Home's machine; else, and until the stream says,
+  // where the next turn would run, the stand-in while Home's machine can't
+  // be reached.
+  const { data: homePlacement } = useHomePlacement({ enabled: isHome });
+  const nextStandIn = homePlacement?.unreachable ? homePlacement.stand_in?.computer_id : undefined;
+  const standInId = !isHome
+    ? undefined
+    : isLoading && turnStatus.homeStandIn !== undefined
+      ? turnStatus.homeStandIn ?? undefined
+      : nextStandIn;
+  const { data: standInComputer } = useComputer(standInId ?? null);
   const browserOn = useFeatureEnabled(BROWSER_FEATURE);
   // DALTON-HOOK(subagent-actual-model): surface each task's actual model (preferring finalModel, falling back to admission model) in DetailPanel.
   const resolveSubagentModel = useCallback(
@@ -1228,7 +1250,6 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     panelTarget,
     handleTargetHandled,
     handleTargetMemoryHandled,
-    handleTargetMemoHandled,
     rightPanelType,
     setRightPanelType,
     rightPanelWidth,
@@ -1257,8 +1278,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     browserViewFor,
     linkActions,
     handleOpenArtifactComment,
-    handleOpenChart,
-    handleOpenInMarketView,
+    handleOpenPackTab,
+    handleOpenPage,
     detailToolCall,
     transcript,
     getRecentWritePaths,
@@ -1295,7 +1316,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   });
   const deckComposer = useDeckComposer(chatInputRef);
   const openArtifactComment = useMemo(
-    () => ({ file: handleOpenArtifactComment, chart: handleOpenArtifactComment }),
+    () => ({ file: handleOpenArtifactComment, ...packCommentOpeners(handleOpenArtifactComment) }),
     [handleOpenArtifactComment],
   );
   // The queued comments ride above the text box and count as something to
@@ -1321,17 +1342,23 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }, []);
 
   // DALTON-HOOK(channel-deep-links): parse ?chart=&layer= (open chart panel & focus layer) and ?widget= (scroll/highlight widget)
+  const handleOpenChartDeepLink = useCallback(
+    (spec: { symbol: string; timeframe: string; workspaceId: string }) => {
+      handleOpenPackTab({ kind: 'pack', packKind: 'chart', ask: spec });
+    },
+    [handleOpenPackTab],
+  );
   useChannelDeepLinks({
     active: isActive,
     workspaceId,
-    onOpenChart: handleOpenChart,
+    onOpenChart: handleOpenChartDeepLink,
     messagesDeps: messages,
   });
   // The file panel's props are one compiled scope, so this handler's per-chunk
   // identity would re-create every inline prop beside it and re-render the panel.
   const openSubagentTaskFromPanel = useStableHandler(handleOpenSubagentTask);
 
-  // The dispatcher's deep-link context for PTC-agent proposal cards. Memoized:
+  // The dispatcher's deep-link context for hand-off proposal cards. Memoized:
   // a fresh object per render would defeat the bubble memo in Home.
   const dispatcherContext = useMemo(
     () => (isHome && currentThreadId ? { threadId: currentThreadId, workspaceId } : null),
@@ -1549,7 +1576,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     onRevealMessage: revealMessage,
     onOpenSources: handleOpenSourcesFromChat,
     onToolCallDetailClick: handleToolCallDetailClick,
-    onOpenChart: handleOpenChart,
+    onOpenPackTab: handleOpenPackTab,
     onOpenArtifactComment: handleOpenArtifactComment,
     onOpenSubagentTask: openSubagentTaskFromChat,
     onOpenDispatcher: openDispatcher,
@@ -1559,8 +1586,8 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     onRejectCreateWorkspace: handleRejectCreateWorkspace,
     onApproveStartQuestion: handleApproveStartQuestion,
     onRejectStartQuestion: handleRejectStartQuestion,
-    onApprovePTCAgent: handleApprovePTCAgent,
-    onRejectPTCAgent: handleRejectPTCAgent,
+    onApproveAnalyst: handleApproveAnalyst,
+    onRejectAnalyst: handleRejectAnalyst,
     onApproveSecretaryAction: handleApproveSecretaryAction,
     onRejectSecretaryAction: handleRejectSecretaryAction,
     // DALTON-HOOK(watchlist): wire personal watchlist confirmation handlers
@@ -1679,7 +1706,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     if ((location.state?.initialMessage || location.state?.hiddenOpener) && !initialMessageSentRef.current) {
       // Merge state.skills (names) into additionalContext as skill entries,
       // so hidden skills preloaded upstream (e.g. chart-annotation from
-      // MarketView) stay active on the PTC side.
+      // MarketView) stay active in the thread this send starts.
       const mergeSkills = (
         context: Record<string, unknown>[] | null | undefined,
         skills: unknown,
@@ -1709,7 +1736,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
         reasoningEffort,
         fastMode,
         widgetSnapshots,
-        chartViews,
+        packContext,
         skills,
         hiddenOpener,
         threadTitle,
@@ -1726,7 +1753,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
           reasoningEffort,
           fastMode,
           widgetSnapshots,
-          chartViews,
+          packContext,
           subagentsAllowed: subagentsToSend,
           ...tuningToSend,
           sharedWithWorkspace: landingShared,
@@ -1886,10 +1913,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }
 
   return (
-    <ChartComposerContext value={panelChart.composer}>
+    <PackChatProviders composer={chatInputRef} sendContext={sendContext}>
     <ThreadStatusContext value={threadStatus}>
-    {/* The tickers the tray follows, priced live for the tray and the panel. */}
-    <ThreadQuotesProvider contents={trayContents} active={isActive}>
+    {/* What the packs read live for the tray and the panel. */}
+    <PackThreadProviders contents={trayContents} active={isActive}>
     <WorkspaceProvider workspaceId={workspaceId} downloadFile={null} folders={chatFolders}>
     {/* A link in the transcript that changes the route unmounts the file
         panel beside it, so it leaves through the panel's guard like the
@@ -2103,7 +2130,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   would run it once on the tab left behind, spending the next tab's
                   saved place there. */}
               {activeAgentId === 'main' ? (
-                <ScrollArea key="main" ref={scrollAreaRef} className={`h-full w-full${!isMobile && !rightPanelType ? ' chat-scroll-hide-scrollbar' : ''}`}>
+                <ScrollArea key="main" ref={scrollAreaRef} className={cn(TRANSCRIPT_SCROLL, !isMobile && !rightPanelType && 'chat-scroll-hide-scrollbar')}>
                   {/* The floor a pinned send holds open (chatView/turnPin); a transition would
                       hand the pin last frame's floor. A thread opened mid-way sits at the
                       bottom under a skeleton, and back on top while a pin holds room. */}
@@ -2140,7 +2167,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                         />
                         <MessageActionsProvider actions={messageActions}>
                           {/* Above the list's chunk boundary: one batched
-                              dispatch-liveness query for every PTC card in the
+                              dispatch-liveness query for every hand-off card in the
                               list, which a streamed frame does not re-render. */}
                           <DispatchStatusProvider>
                             <TurnEndContext value={setTurnEnd}>
@@ -2193,7 +2220,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
               ) : activeAgent && activeAgent.type === WORKFLOW_TASK_TYPE ? (
                 // Workflow run detail — a run has no transcript of its own;
                 // its progress console replaces the generic subagent layout.
-                <ScrollArea key="subagent" ref={subagentScrollRoot} className="h-full w-full">
+                <ScrollArea key="subagent" ref={subagentScrollRoot} className={TRANSCRIPT_SCROLL}>
                   <div className={`${isMobile ? 'px-3 pt-3' : 'px-6 pt-4'} ${TRANSCRIPT_BOTTOM_PAD} flex justify-center`}>
                     <div className="w-full max-w-3xl">
                       <WorkflowRunDetail
@@ -2215,7 +2242,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   </div>
                 </ScrollArea>
               ) : activeAgent ? (
-                <ScrollArea key="subagent" ref={subagentScrollRoot} className="h-full w-full">
+                <ScrollArea key="subagent" ref={subagentScrollRoot} className={TRANSCRIPT_SCROLL}>
                   <div className={`${isMobile ? 'px-3 pt-3' : 'px-6 pt-4'} ${TRANSCRIPT_BOTTOM_PAD} flex justify-center`}>
                     <div className="w-full max-w-3xl space-y-2.5">
                       {/* Task description as header */}
@@ -2301,14 +2328,18 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
             </SubagentTelemetryContext>
 
             {/* Input Area */}
-            {/* Floats over the message list, which runs the full column height, so
-                the padding, corners and gaps around the composer are transparent
-                and message text shows through. The wrapper's height is published
-                as --composer-h for the list's bottom padding and the jump pill. */}
+            {/* Floats over the message list, which runs the full column height.
+                The rows over the composer float with the transcript showing
+                between them; from the composer's top edge down the column is
+                the page's ground (composerGround.css), so nothing reads through
+                under the status bar. The wrapper's height is published as
+                --composer-h for the list's bottom padding and the jump pill. */}
             <div
               ref={publishComposerHeight}
-              // DALTON-HOOK(mobile-web): respect iPhone Home Indicator safe-area inset on mobile floating composer
-              className={`absolute inset-x-0 bottom-0 z-10 pointer-events-none ${isMobile ? 'px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]' : 'p-4'} flex justify-center`}
+              className={cn(
+                'composer-home absolute inset-x-0 bottom-0 z-10 pointer-events-none flex justify-center',
+                isMobile ? 'px-3 pt-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]' : 'px-4 pt-4 pb-2',
+              )}
             >
               {/* Re-declares --composer-h for the same reason the transcript
                   content does (TRANSCRIPT_BOTTOM_PAD): nothing in the stack
@@ -2356,44 +2387,58 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                         title={othersTurnWords(t, othersTurn.name, othersTurn.waiting)}
                       />
                     )}
-                    <div data-handoff="composer">
-                      <ChatInput
-                        ref={chatInputRef}
-                        // DALTON-HOOK(composer-drafts): persist draft per thread or per workspace new chat
-                        draftKey={panelThreadId ? `thread:${panelThreadId}` : (workspaceId ? `ws:${workspaceId}:new` : undefined)}
-                        // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
-                        retryTargetId={retryTargetId}
-                        onSend={handleSendWithAttachments}
-                        {...composerDeck}
-                        disabled={isLoadingHistory || !workspaceId || !!pendingInterrupt}
-                        sendHeld={!!othersTurn}
-                        onStop={handleStopButton}
-                        isLoading={isLoading}
-                        isCompacting={!!isCompacting}
-                        files={mentionFiles}
-                        tokenUsage={tokenUsage}
-                        tokenUsagePending={isLoadingHistory}
-                        threadId={panelThreadId}
-                        onAction={handleAction}
-                        model={threadModel.model}
-                        sendModel={threadModel.sendModel}
-                        // DALTON-HOOK(antigravity-series): pass sendModelSeq so real ChatInput.getModelOptions() carries modelPickSeq
-                        sendModelSeq={threadModel.sendModelSeq}
-                        // DALTON-HOOK(antigravity-series): clear local effort alongside Antigravity model switch
-                        onPickModel={handlePickThreadModel}
-                        threadModels={threadModels}
-                        subagentsAllowed={threadSubagents.allowed}
-                        onToggleSubagents={threadSubagents.setAllowed}
-                        tuning={threadTuning.tuning}
-                        onPickReasoningEffort={threadTuning.setReasoningEffort}
-                        onPickFastMode={threadTuning.setFastMode}
-                        selectedWorkspaceId={workspaceId}
-                        inHome={isHome}
-                        header={tray.strip}
-                        toolbarStatus={(privacyChip || tray.dock) && <>{privacyChip}{tray.dock}</>}
-                        notices={composerNotices}
-                      />
-                    </div>
+                    <ComposerGround home={getComposer} scroller={getMainScrollRoot} docked={composerDock.docked}>
+                      <div data-handoff="composer">
+                        <ChatInput
+                          ref={chatInputRef}
+                          // DALTON-HOOK(composer-drafts): persist draft per thread or per workspace new chat
+                          draftKey={panelThreadId ? `thread:${panelThreadId}` : (workspaceId ? `ws:${workspaceId}:new` : undefined)}
+                          // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
+                          retryTargetId={retryTargetId}
+                          onSend={handleSendWithAttachments}
+                          {...composerDeck}
+                          disabled={isLoadingHistory || !workspaceId || !!pendingInterrupt}
+                          sendHeld={!!othersTurn}
+                          onStop={handleStopButton}
+                          isLoading={isLoading}
+                          isCompacting={!!isCompacting}
+                          files={mentionFiles}
+                          tokenUsage={tokenUsage}
+                          tokenUsagePending={isLoadingHistory}
+                          threadId={panelThreadId}
+                          onAction={handleAction}
+                          model={threadModel.model}
+                          sendModel={threadModel.sendModel}
+                          // DALTON-HOOK(antigravity-series): pass sendModelSeq so real ChatInput.getModelOptions() carries modelPickSeq
+                          sendModelSeq={threadModel.sendModelSeq}
+                          // DALTON-HOOK(antigravity-series): clear local effort alongside Antigravity model switch
+                          onPickModel={handlePickThreadModel}
+                          threadModels={threadModels}
+                          subagentsAllowed={threadSubagents.allowed}
+                          onToggleSubagents={threadSubagents.setAllowed}
+                          tuning={threadTuning.tuning}
+                          onPickReasoningEffort={threadTuning.setReasoningEffort}
+                          onPickFastMode={threadTuning.setFastMode}
+                          selectedWorkspaceId={workspaceId}
+                          inHome={isHome}
+                          header={tray.strip}
+                          toolbarStatus={(privacyChip || tray.dock) && <>{privacyChip}{tray.dock}</>}
+                          notices={composerNotices}
+                        />
+                      </div>
+                      {/* At a file's foot the chat's computer and spend are not
+                          what the reader is looking at, and a floating composer
+                          has no ground for a line of text to sit on. */}
+                      {!composerDock.docked && (
+                        <ComposerStatusBar
+                          computer={(standInId ? standInComputer : chatComputer) ?? null}
+                          starting={displayTurnStatus.workspaceStarting}
+                          threadId={panelThreadId ?? null}
+                          tokenUsage={tokenUsage}
+                          running={isLoading}
+                        />
+                      )}
+                    </ComposerGround>
                     {/* Last in the stack: the parent's sibling gap gives every
                         row after the first a top margin, so one mounted ahead
                         of the others would shift them by it. */}
@@ -2492,8 +2537,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   target={panelTarget}
                   onTargetHandled={handleTargetHandled}
                   onTargetMemoryHandled={handleTargetMemoryHandled}
-                  onTargetMemoHandled={handleTargetMemoHandled}
-                  onOpenInMarketView={handleOpenInMarketView}
+                  onOpenPage={handleOpenPage}
                   onOpenSubagentTask={openSubagentTaskFromPanel}
                   transcript={transcript}
                   onOpenFile={handleOpenFileFromChat}
@@ -2570,8 +2614,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                       target={panelTarget}
                       onTargetHandled={handleTargetHandled}
                       onTargetMemoryHandled={handleTargetMemoryHandled}
-                      onTargetMemoHandled={handleTargetMemoHandled}
-                      onOpenInMarketView={handleOpenInMarketView}
+                      onOpenPage={handleOpenPage}
                       onOpenSubagentTask={openSubagentTaskFromPanel}
                       transcript={transcript}
                       onOpenFile={handleOpenFileFromChat}
@@ -2612,9 +2655,9 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     </LinkActionsContext>
     </RouteLeaveGuardContext>
     </WorkspaceProvider>
-    </ThreadQuotesProvider>
+    </PackThreadProviders>
     </ThreadStatusContext>
-    </ChartComposerContext>
+    </PackChatProviders>
   );
 }
 

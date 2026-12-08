@@ -30,7 +30,7 @@ from market_protocol import InstrumentRef, Series, market_of, to_canonical, to_m
 from market_protocol.calendars import get_calendar, session_bounds
 from market_protocol.enums import AssetClass
 from market_protocol.symbology import ALWAYS_24_7, FUTURES_MIC, WEEKDAYS_24_5
-from src.utils.market_hours import interval_seconds
+from src.packs.finance.market_hours import interval_seconds
 
 from .yahoo import (
     _recent_daily_rows_cached,  # DALTON-HOOK(yfinance-prev-close)
@@ -470,7 +470,7 @@ class YFinanceDataSource:
         self,
         user_id: str | None = None,
     ) -> dict[str, Any]:
-        from src.utils.market_hours import current_market_phase
+        from src.packs.finance.market_hours import current_market_phase
 
         phase = current_market_phase()
         return {

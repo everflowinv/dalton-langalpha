@@ -38,8 +38,8 @@ from langgraph.types import Command
 from langsmith import Client as LangSmithClient
 import pytest
 
-from ptc_agent.agent.middleware.compaction.window import Window
-from ptc_agent.agent.transcript.store import build_directory, load_manifest
+from harness.agent.middleware.compaction.window import Window
+from harness.agent.transcript.store import build_directory, load_manifest
 from src.dalton.capabilities import CapabilityId
 from src.dalton.database import user_integrations as db_mod
 from src.dalton.database.user_integrations import (

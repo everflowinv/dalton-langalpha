@@ -53,7 +53,7 @@ from src.server.auth.oauth_resource import OAuthPrincipal
 from src.server.database.pool import get_db_connection
 from src.server.database.shared_workspaces import is_holder
 from src.server.utils.api import CurrentUserId, caller_of
-from src.server.utils.egress_guard import (
+from src.utils.egress_guard import (
     EgressBlockedError,
     is_public_address,
     pin_public_url,

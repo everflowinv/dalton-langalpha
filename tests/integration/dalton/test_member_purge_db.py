@@ -59,7 +59,7 @@ import src.dalton.database.member_removals as member_removals_db
 import src.dalton.services.member_purge as purge_mod
 import src.dalton.services.member_restore as restore_mod
 import src.server.database.pool as pool_mod
-from ptc_agent.agent.backends.langgraph_store import store_label
+from harness.agent.backends.langgraph_store import store_label
 from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResult
 from src.dalton.services.member_purge import claim_next_member_purge, run_member_purge_row
 from src.dalton.services.member_removal_worker import MemberRemovalWorker
@@ -110,7 +110,7 @@ async def live_get_db_connection(
     holders = [
         module
         for name, module in list(sys.modules.items())
-        if name.startswith(("src.", "ptc_agent."))
+        if name.startswith(("src.", "harness."))
         and getattr(module, "get_db_connection", None) in targets
     ]
     with ExitStack() as stack:

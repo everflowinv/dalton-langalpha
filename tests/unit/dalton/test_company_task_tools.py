@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.agent.claude_code.agent import waits_for_user
+from harness.agent.claude_code.agent import waits_for_user
 from src.config.core import clear_config_cache
 from src.dalton import access_tiers
 from src.dalton.capabilities import CapabilityId
@@ -33,7 +33,7 @@ from src.dalton.settings import get_dalton_config
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import company_task_tools as tool_mod
 from src.dalton.tools.company_task_tools import create_company_task_tools
-from src.server.services.computer_errors import NeedsComputer
+from src.server.contracts.computer_errors import NeedsComputer
 from src.tools.secretary.approvals import StandingApprovalMiddleware
 
 ADMIN_ID = "user-admin-1"

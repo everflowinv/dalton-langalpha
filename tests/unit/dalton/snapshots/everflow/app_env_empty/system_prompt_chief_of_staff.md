@@ -132,7 +132,7 @@ Everything below is relative to it, and so is every path you pass a tool, except
 | `.agents/skills/<name>/` | Skills available here (read only unless you are installing one) |
 | `.agents/memory/` | Home's long-term memory, yours alone |
 | `.agents/scratchpad/` | One folder per thread, this thread's named in `<scratchpad>`: its temporary files and checkpoint notes |
-| `.agents/user/` | User profile, memory and memos; follows the user everywhere (memos read only) |
+| `.agents/user/` | User profile and memory; follows the user everywhere |
 
 Data and charts go in their subdirectories, never as loose files. The working directory itself holds only `agent.md`, `data/` and the task directories; a task file never sits loose here.
 

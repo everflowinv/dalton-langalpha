@@ -11,7 +11,7 @@ import { withCopy } from '@/i18n';
 // app down with it, and the next open asks for the code afresh: a lazy
 // component keeps whatever its one load gave it, so a new one is made.
 // DALTON-HOOK(i18n): CommandPalette reaches McpPrimitives ('mcp') in Dalton chunk graph
-const loadPalette = withCopy(() => import('./CommandPalette'), ['marketView', 'mcp', 'settings', 'setup']);
+const loadPalette = withCopy(() => import('./CommandPalette'), ['mcp', 'settings', 'setup', ...__PACK_COPY_PALETTE__]);
 interface PaletteProps {
   open: boolean;
   onClose: () => void;
@@ -34,7 +34,8 @@ function Unavailable({ open, onClose, onUnavailable }: PaletteProps) {
 export interface PaletteStart {
   /**
    * The kind's view, as if its prefix were typed after ⌘K: Backspace in the
-   * empty field widens it to everything.
+   * empty field widens it to everything. A kind no pack in this build adds
+   * opens everything.
    */
   kind: Kind;
 }
@@ -133,9 +134,10 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       focusWithoutRing(returnToRef.current);
     }
   }, []);
+  // DALTON-HOOK(mobile-web): pass returnFocusTo option through to setOpen
   const open = useCallback(
     (start?: PaletteStart, options?: PaletteOpenOptions) =>
-      setOpen(true, start ? PREFIXES[start.kind] : '', options?.returnFocusTo),
+      setOpen(true, start ? (PREFIXES.get(start.kind) ?? '') : '', options?.returnFocusTo),
     [setOpen],
   );
   const close = useCallback(() => setOpen(false), [setOpen]);

@@ -938,7 +938,7 @@ async def test_muse_legacy_unminted_token_rejected_and_status_shows_usage_and_re
 @pytest.mark.asyncio
 async def test_muse_401_invalid_api_key_classified_as_auth_expired_and_outer_complete_does_not_remark(monkeypatch: pytest.MonkeyPatch):
     from unittest.mock import create_autospec, patch
-    from ptc_agent.config.agent import CredentialSource
+    from harness.config.agent import CredentialSource
     from src.server.services.llm.user_models import ModelSource
     import src.dalton.llm.complete as complete_mod
     from src.dalton.llm.providers.muse.client import (
@@ -1226,7 +1226,7 @@ async def test_glm_coding_plan_only_accepts_own_key(
     never falling back to parent z-ai-cn or sibling variants."""
     from unittest.mock import create_autospec
     from langchain_anthropic import ChatAnthropic
-    from ptc_agent.config.agent import CredentialSource
+    from harness.config.agent import CredentialSource
     import src.server.database.api_keys as api_keys_mod
     import src.server.services.llm.user_models as user_models_mod
     from src.llms.llm import LLM, MissingProviderKeyError, create_llm
@@ -2316,7 +2316,7 @@ def test_runtime_sync_antigravity_gemini_inherits_static_overlay_ratings(tmp_pat
 
 def test_agent_config_dalton_merged_fallback_order(monkeypatch):
     """Merged agent_config.yaml + agent_config.dalton.yaml defines the exact 6-model default fallback chain."""
-    from ptc_agent.config.file_utils import load_yaml_config
+    from harness.config.file_utils import load_yaml_config
 
     monkeypatch.setenv("APP_ENV", "dalton")
     merged = load_yaml_config(str(REPO_ROOT / "agent_config.yaml"), use_cache=False)
@@ -2858,11 +2858,11 @@ async def test_muse_task_alias_real_background_subagent_middleware_graph():
     from langchain_core.tools import tool
     from langgraph.checkpoint.memory import MemorySaver
 
-    from ptc_agent.agent.middleware import (
+    from harness.agent.middleware import (
         BackgroundSubagentMiddleware,
         SubAgentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTaskRegistry,
     )
 

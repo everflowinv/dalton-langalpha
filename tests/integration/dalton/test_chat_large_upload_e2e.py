@@ -3,7 +3,7 @@
 Exercises the real FastAPI upload router, PostgreSQL ``dalton_chat_file_uploads``
 state machine, ``DALTON_ASR_STORAGE_*`` MinIO multipart storage under
 ``chat-uploads/``, pre-stream ``validate_and_claim_request_attachments``, and
-``attach_request_files`` materialization into a real Docker ``PTCSandbox`` via
+``attach_request_files`` materialization into a real Docker ``Sandbox`` via
 ``pull_direct`` — without any LLM or external messaging calls.
 
 Suggested invocation by main:
@@ -44,7 +44,7 @@ from psycopg_pool import AsyncConnectionPool
 import pytest
 import pytest_asyncio
 
-from ptc_agent.config.core import (
+from harness.config.core import (
     CoreConfig,
     DaytonaConfig,
     DockerConfig,
@@ -55,10 +55,10 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.agent.middleware.steering import _steering_message
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext, current_project
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.agent.middleware.steering import _steering_message
+from harness.core.paths import WorkspaceLayout
+from harness.core.project_context import ProjectContext, current_project
+from harness.core.sandbox.sandbox import Sandbox
 
 import src.dalton.database as dalton_database_pkg
 import src.dalton.database.chat_uploads as chat_uploads_db
@@ -113,7 +113,7 @@ from src.server.handlers.chat.request_prep import serialize_context_metadata
 from src.server.handlers.chat.steering import open_with_steers_ahead
 from src.server.models.chat import ChatMessage, ChatRequest
 from src.server.services.computer_disk import CRITICAL_FREE_BYTES
-from src.server.services.history.replay import stub_page
+from src.server.services.history.replay.pages import stub_page
 from src.server.services.persistence.file import (
     FilePersistenceService,
     RestoreIdentityLost,
@@ -503,7 +503,7 @@ async def chat_upload_infra(monkeypatch, chat_upload_db_pool):
     holders = [
         module
         for name, module in list(sys.modules.items())
-        if name.startswith(("src.", "ptc_agent."))
+        if name.startswith(("src.", "harness."))
         and getattr(module, "get_db_connection", None) is _pool_gdc
     ]
 
@@ -687,11 +687,11 @@ async def chat_upload_infra(monkeypatch, chat_upload_db_pool):
                     shutil.rmtree(agy_tmp_dir, ignore_errors=True)
 
 
-async def _start_docker_sandbox(*, dir_name: str | None = None) -> PTCSandbox:
-    """Create a fresh Docker ``PTCSandbox`` from the local prebuilt image without installing packages.
+async def _start_docker_sandbox(*, dir_name: str | None = None) -> Sandbox:
+    """Create a fresh Docker ``Sandbox`` from the local prebuilt image without installing packages.
 
     ``DockerConfig`` has no snapshot/prebuilt flag and ``DockerRuntime.image_prebuilt``
-    is ``False``, so ``PTCSandbox.setup_sandbox_workspace()`` always attempts
+    is ``False``, so ``Sandbox.setup_sandbox_workspace()`` always attempts
     ``uv pip install --system`` and ``scrapling install``. Inspecting the existing
     local image first prevents ``DockerProvider`` from building or pulling, and
     running ``provider.create`` + ``_setup_workspace`` exercises the real container
@@ -702,7 +702,7 @@ async def _start_docker_sandbox(*, dir_name: str | None = None) -> PTCSandbox:
 
     working_dir = os.environ.get("DOCKER_SANDBOX_WORK_DIR", "/home/workspace")
     config = _make_docker_core_config(working_dir)
-    sandbox = PTCSandbox(config)
+    sandbox = Sandbox(config)
     try:
         docker_client = await sandbox.provider._get_client()
         try:
@@ -726,13 +726,13 @@ async def _start_docker_sandbox(*, dir_name: str | None = None) -> PTCSandbox:
         if isinstance(exc, pytest.skip.Exception):
             raise
         await sandbox.cleanup()
-        _skip_or_fail_infra(f"Failed to start Docker PTCSandbox: {exc}")
+        _skip_or_fail_infra(f"Failed to start Docker Sandbox: {exc}")
     return sandbox
 
 
 @pytest_asyncio.fixture
 async def docker_ptc_sandbox():
-    """Launch an isolated real Docker ``PTCSandbox`` and destroy it on teardown."""
+    """Launch an isolated real Docker ``Sandbox`` and destroy it on teardown."""
     sandbox = await _start_docker_sandbox()
     try:
         yield sandbox
@@ -880,7 +880,7 @@ class TestChatLargeUploadRealInfra:
     async def test_upload_36mib_and_exact_200mib_materialize_and_verify_hashes(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Upload >30 MiB (36 MiB) and exact 200 MiB, verify MinIO + Docker sandbox SHA-256 & attachment note."""
         uid_tag = uuid4().hex[:8]
@@ -1349,8 +1349,8 @@ class TestChatLargeUploadRealInfra:
         project = ProjectContext(workspace_id=workspace_id, dir_name=dir_name)
         layout = WorkspaceLayout(root=working_dir, dir_name=dir_name)
 
-        sandbox_1: PTCSandbox | None = None
-        sandbox_2: PTCSandbox | None = None
+        sandbox_1: Sandbox | None = None
+        sandbox_2: Sandbox | None = None
         try:
             # 1. Start Docker sandbox #1, bind computer/workspace identity via production CAS,
             #    upload exact 200 MiB + an unused upload, and materialize 200 MiB
@@ -1616,7 +1616,7 @@ class TestChatLargeUploadRealInfra:
     async def test_completion_lease_ownership_stale_errors_and_late_cancel_cleanup(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Verify PostgreSQL claim_token ownership across expired-lease recovery, stale
         reopen/mark_failed errors, and late-object assembly after cancellation."""
@@ -2529,7 +2529,7 @@ class TestChatLargeUploadRealInfra:
     async def test_deferred_steers_ahead_project_isolation_transient_retry_and_history_separation(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Verify ahead-of-turn steers with current_project() == None materialize strictly inside
         each workspace's own folder (two sibling workspaces + Home, zero computer-root copy),
@@ -3246,8 +3246,8 @@ class TestChatLargeUploadRealInfra:
             updated_by=owner["user_id"],
         )
 
-        sandbox_1: PTCSandbox | None = None
-        sandbox_2: PTCSandbox | None = None
+        sandbox_1: Sandbox | None = None
+        sandbox_2: Sandbox | None = None
         try:
             claimed_1 = await try_claim_computer_for_start(
                 computer_id,
@@ -3418,7 +3418,7 @@ class TestChatLargeUploadRealInfra:
     async def test_mixed_200mib_and_inline_steers_parked_promotion_and_partial_stage_cleanup(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Verify mixed 200 MiB + inline PNG/PDF steers, small-only steers, file-only steers,
         parked-steer turn promotion, and pre-acceptance rollback of staged inline blobs."""
@@ -4377,7 +4377,7 @@ class TestChatLargeUploadRealInfra:
     async def test_materialize_disk_budget_charges_only_missing_or_corrupt_files(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Verify materialize_chat_uploads skips charging disk space for already-present SHA-verified
         200 MiB files, rejects same-size corrupt files when disk is tight, and deduplicates concurrent
@@ -4528,7 +4528,7 @@ class TestChatLargeUploadRealInfra:
     async def test_concurrent_transfer_isolation_and_delete_vs_restore_coordination(
         self,
         chat_upload_infra,
-        docker_ptc_sandbox: PTCSandbox,
+        docker_ptc_sandbox: Sandbox,
     ) -> None:
         """Verify per-invocation chunked stream temp files + descriptor identity check,
         flock-protected orphan staging sweep during direct HTTP transfers, and explicit delete
@@ -5303,7 +5303,7 @@ class TestChatLargeUploadRealInfra:
             #     complete delete_workspace_files while paused, resume transfer -> raises HTTP 410
             #     without recreating the file or returning a saved-file reminder!
             from contextlib import suppress
-            from ptc_agent.core.sandbox._shared import TRANSFER_RUNTIME_SANDBOX_NAME
+            from harness.core.sandbox._shared import TRANSFER_RUNTIME_SANDBOX_NAME
             from src.server.services.persistence.transfer import _script_path
 
             transfer_script = _script_path(docker_ptc_sandbox)

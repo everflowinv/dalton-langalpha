@@ -12,19 +12,19 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from structlog.testing import capture_logs
 
-from ptc_agent.agent.middleware.background_subagent import redis_stream, subagent
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent import redis_stream, subagent
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
     TransportLostError,
 )
-from ptc_agent.agent.middleware.background_subagent.subagent import (
+from harness.agent.middleware.background_subagent.subagent import (
     _last_written_text,
     arun_subagent_streaming,
 )
-from ptc_agent.agent.middleware.background_subagent.task import BackgroundTask
+from harness.agent.middleware.background_subagent.task import BackgroundTask
 
 
 @pytest.fixture(autouse=True)

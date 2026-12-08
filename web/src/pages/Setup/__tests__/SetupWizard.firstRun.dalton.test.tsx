@@ -512,7 +512,7 @@ beforeAll(async () => {
     import('../steps/DefaultsStep'),
     import('../steps/DoneStep'),
     import('../steps/ModelPickStep'),
-    import('@/pages/Onboarding/welcome/Welcome'),
+    import('@/packs/finance/welcome/Welcome'),
   ]);
 
   await initI18n(resources);
