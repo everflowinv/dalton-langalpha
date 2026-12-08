@@ -33,6 +33,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import model_basis  # noqa: E402
 import model_style  # noqa: E402
 
 _SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -853,78 +854,104 @@ def _tarjan_scc(graph: dict[str, set[str]]) -> list[list[str]]:
     return sorted(sccs)
 
 
-_STR_SCALE_LETTER_RE = re.compile(r"\b(?:k|m|mm|mn|b|bn)\b", re.IGNORECASE)
-_CURRENCY_WORDS_RE = re.compile(r"\b(?:rmb|cny|usd|hkd|eur|jpy|gbp)\b", re.IGNORECASE)
-
-
 def parse_unit_scale(
     raw_scale: Any = None,
     raw_unit_text: Any = None,
 ) -> tuple[float | None, bool]:
     """Shared monetary unit scale parser for both model and consensus sides -> ``(scale_or_none, was_explicit)``."""
-    if raw_scale is not None and raw_scale != "":
-        if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool):
-            val = float(raw_scale)
-            return (val, True) if val > 0 else (None, True)
-        s = str(raw_scale).strip()
-        try:
-            val = float(s)
-            return (val, True) if val > 0 else (None, True)
-        except ValueError:
-            raw_unit_text = s
-
-    if raw_unit_text is None:
-        return None, False
-    txt = str(raw_unit_text).strip()
-    if not txt:
-        return None, False
-    low = txt.lower().strip("()[]（）【】 ")
-    if "千亿" in low:
-        return 1e11, True
-    if "百亿" in low:
-        return 1e10, True
-    if any(tok in low for tok in ("billion", " bn", "b)", "b）", "十亿")) or low in ("bn", "b"):
-        return 1e9, True
-    if "亿" in low:
-        return 1e8, True
-    if "千万" in low:
-        return 1e7, True
-    if any(tok in low for tok in ("mm", "million", "百万", " mn", "m)", "m）")) or low in ("mm", "mn", "m"):
-        return 1e6, True
-    if "万" in low:
-        return 1e4, True
-    if any(tok in low for tok in ("'000", "000)", "000）", "thousand", "千", " k", "k)", "k）")) or low in ("k", "000"):
-        return 1e3, True
-    if low in (
-        "1",
-        "raw",
-        "unit",
-        "units",
-        "actual",
-        "exact",
-        "元",
-        "人民币元",
-        "美元",
-        "港元",
-        "港币",
-        "rmb",
-        "cny",
-        "usd",
-        "hkd",
-        "$",
-        "¥",
-    ):
-        return 1.0, True
-    if any(tok in low for tok in ("元", "rmb", "cny", "usd", "hkd", "$", "¥")):
-        stripped = _CURRENCY_WORDS_RE.sub(" ", low)
-        if not any(tok in stripped for tok in ("万", "亿", "千", "百")) and not _STR_SCALE_LETTER_RE.search(stripped):
-            return 1.0, True
-    return None, True
+    return model_basis.parse_unit_scale(raw_scale, raw_unit_text)
 
 
 def _parse_unit_scale(text: str | None) -> float:
     scale, _ = parse_unit_scale(None, text)
     return scale if scale is not None else 1.0
+
+
+def _scan_header_unit_text(
+    ws: Any,
+    stored_by_row: dict[int, dict[int, Any]],
+    header_row: int | None,
+    period_col_indices: list[int],
+) -> tuple[str | None, float | None, str | None, str | None]:
+    """Scan header cells for recognizable unit text via ``parse_unit_scale``.
+
+    - If A1 parses to a scale (including bare currency like ``USD`` -> 1.0), use A1 directly.
+    - Otherwise scan rows ``1..min(4, header_row)`` (or ``1..4`` if no period header row),
+      cols 1..10, skipping any row containing numeric data in period columns:
+      prefer the first cell with a non-1 scale; fall back to a bare-currency (scale=1.0)
+      cell only when no explicit non-1 scale is found. Also preserve any currency parsed
+      in the header box when the chosen non-1 scale cell omits currency.
+    - Falls back to raw A1 text (with ``unit_scale_parsed=None``) when nothing parses.
+    """
+    period_cols_set = set(period_col_indices)
+    a1_cell = model_style._get_stored_cell(ws, 1, 1)
+    a1_val = a1_cell.value if a1_cell is not None else None
+    a1_text = (
+        str(a1_val).strip()
+        if isinstance(a1_val, str) and a1_val.strip() and not a1_val.strip().startswith("=")
+        else None
+    )
+    if a1_text and parse_period_header(a1_text) is None:
+        a1_scale, _ = parse_unit_scale(None, a1_text)
+        if a1_scale is not None:
+            return a1_text, a1_scale, "A1", model_basis.parse_currency(a1_text)
+
+    max_scan_row = min(4, int(header_row)) if header_row is not None else 4
+    first_scaled: tuple[str, float, str] | None = None
+    first_raw: tuple[str, float, str] | None = None
+    first_ccy: str | None = None
+    for r in range(1, max_scan_row + 1):
+        row_cells = stored_by_row.get(r) or {}
+        if period_cols_set:
+            has_period_num = False
+            for pc in period_cols_set:
+                pcell = row_cells.get(pc)
+                if pcell is None:
+                    continue
+                pv = pcell.value
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    if header_row is not None and r == header_row and parse_period_header(pv) is not None:
+                        continue
+                    has_period_num = True
+                    break
+            if has_period_num:
+                continue
+        for c in range(1, 11):
+            if r == 1 and c == 1:
+                continue
+            cell = row_cells.get(c)
+            if cell is None:
+                continue
+            v = cell.value
+            if not isinstance(v, str):
+                continue
+            txt = v.strip()
+            if not txt or txt.startswith("="):
+                continue
+            if parse_period_header(txt) is not None:
+                continue
+            ccy_p = model_basis.parse_currency(txt)
+            if ccy_p is not None and first_ccy is None:
+                first_ccy = ccy_p
+            scale_p, _ = parse_unit_scale(None, txt)
+            if scale_p is None:
+                continue
+            coord = f"{get_column_letter(c)}{r}"
+            if scale_p != 1.0:
+                if first_scaled is None:
+                    first_scaled = (txt, scale_p, coord)
+            elif first_raw is None:
+                first_raw = (txt, scale_p, coord)
+
+    if first_scaled is not None:
+        s_txt, s_scale, s_coord = first_scaled
+        eff_ccy = model_basis.parse_currency(s_txt) or first_ccy
+        return s_txt, s_scale, s_coord, eff_ccy
+    if first_raw is not None:
+        r_txt, r_scale, r_coord = first_raw
+        eff_ccy = model_basis.parse_currency(r_txt) or first_ccy
+        return r_txt, r_scale, r_coord, eff_ccy
+    return a1_text, None, None, first_ccy
 
 
 def _parse_fy_end_month(ws: Any) -> tuple[int, bool]:
@@ -1557,11 +1584,6 @@ def build_fingerprint(
             raw_cache = s_xml.get("raw_cache", {})
             stored_by_row = model_style._group_stored_cells_by_row(ws)
             fy_end_month, fy_explicit = _parse_fy_end_month(ws)
-            a1_cell = model_style._get_stored_cell(ws, 1, 1)
-            a1_val = a1_cell.value if a1_cell is not None else None
-            unit_text = str(a1_val).strip() if isinstance(a1_val, str) and a1_val.strip() else None
-            unit_scale_parsed, _ = parse_unit_scale(None, unit_text)
-            unit_scale = unit_scale_parsed if unit_scale_parsed is not None else 1.0
 
             # Detect header row & period columns strictly from stored cells (sparse-safe)
             header_row: int | None = None
@@ -1608,6 +1630,10 @@ def build_fingerprint(
                 for m in columns_meta.values()
                 if m.get("kind") in ("annual", "quarter") and m.get("col_index")
             ]
+            unit_text, unit_scale_parsed, unit_text_cell, header_currency = _scan_header_unit_text(
+                ws, stored_by_row, header_row, period_col_indices
+            )
+            unit_scale = unit_scale_parsed if unit_scale_parsed is not None else 1.0
             first_period_col = min(period_col_indices) if period_col_indices else 5
             consensus_snap_set = set(
                 _detect_consensus_snapshot_cells(
@@ -2076,6 +2102,8 @@ def build_fingerprint(
                     "fiscal_year_end_month": fy_end_month,
                     "fiscal_year_end_explicit": fy_explicit,
                     "unit_text": unit_text,
+                    "unit_text_cell": unit_text_cell,
+                    "header_currency": header_currency,
                     "unit_scale": unit_scale,
                     "unit_scale_parsed": unit_scale_parsed,
                     "unit_scale_explicit": unit_scale_parsed is not None,

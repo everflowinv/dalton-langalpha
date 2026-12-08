@@ -41,6 +41,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import model_basis as model_basis_mod  # noqa: E402
 import model_edit  # noqa: E402
 import model_fingerprint  # noqa: E402
 import model_style  # noqa: E402
@@ -584,6 +585,38 @@ def _find_workspace_root_for_model(mpath: Path) -> Path | None:
     return None
 
 
+def _find_basis_workspace_dir(mpath: Path, ticker: str) -> Path | None:
+    """Locate workspace directory containing ``data/model_line_mapping_<TICKER>.json`` for ``mpath``."""
+    ws_root = _find_workspace_root_for_model(mpath)
+    if ws_root is not None:
+        return ws_root
+    tk = str(ticker or "").strip().upper()
+    if tk:
+        fname = f"model_line_mapping_{tk}.json"
+        for parent in mpath.parents:
+            if (parent / "data" / fname).is_file():
+                return parent
+    return None
+
+
+def _basis_next_step_hint(model_basis_info: dict[str, Any]) -> str:
+    sheet = str(model_basis_info.get("target_sheet") or "").strip()
+    sheet_part = f' --sheet "{sheet}"' if sheet else " --sheet <工作表>"
+    return f"请先运行 model_basis.py show 查看证据，再按证据用 model_basis.py declare{sheet_part} 声明"
+
+
+def _basis_dim_matches(dim: str, m_v: Any, c_v: Any) -> bool:
+    """Compare a reporting-basis dimension; currencies use unified ``model_basis.normalize_currency``."""
+    if c_v is None or m_v is None:
+        return True
+    if dim == "currency":
+        m_norm = model_basis_mod.normalize_currency(str(m_v), allow_unknown_iso3=True)
+        c_norm = model_basis_mod.normalize_currency(str(c_v), allow_unknown_iso3=True)
+        if m_norm is not None and c_norm is not None:
+            return m_norm == c_norm
+    return str(c_v).strip().upper() == str(m_v).strip().upper()
+
+
 _REL_PERIOD_RE = re.compile(r"^([+-]?\d+)([qy])$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 
@@ -619,13 +652,16 @@ def _resolve_estimate_period(
     raw_period: str,
     row: dict[str, Any],
     *,
-    fy_end_month: int,
+    fy_end_month: int | None,
     anchor_end_ym: tuple[int, int] | None = None,
+    fy_conflict_detail: str | None = None,
 ) -> tuple[str, bool, str | None]:
     """Resolve a period key to an absolute fiscal period label without guessing from fetch date.
 
     Returns ``(period_label, period_unverified, warning_msg)``.
     - Explicit absolute labels (e.g. ``4Q26E``, ``2026E``) pass through verified.
+    - When ``fy_end_month`` is unresolved or ``fy_conflict_detail`` is set, relative keys are NOT
+      mapped (even if ``period_end``/``endDate`` is present) and are flagged unverified.
     - Relative keys (``0q``, ``+1q``, ``0y``, ``+1y``) resolve deterministically from the row's
       explicit ``period_end``/``endDate``/``end_date`` (or an explicit absolute period field on
       the row, or an explicit ``0q``/``0y`` anchor ``period_end`` in the same table).
@@ -636,6 +672,13 @@ def _resolve_estimate_period(
     m = _REL_PERIOD_RE.fullmatch(p)
     if not m:
         return p, False, None
+    if fy_end_month is None or fy_conflict_detail:
+        reason = (
+            f"relative period {p!r} cannot be mapped due to model_basis conflict ({fy_conflict_detail})"
+            if fy_conflict_detail
+            else f"relative period {p!r} cannot be mapped: fiscal_year_end_month unresolved"
+        )
+        return p, True, reason
     offset = int(m.group(1))
     unit = m.group(2).lower()
 
@@ -736,9 +779,14 @@ def _align_monetary_scale(
             )
             return cons_raw, 1.0, warns
         if m_scale is None:
-            warns.append(
-                f"unit_scale incomparable: model unit_text missing/unrecognized ({model_basis.get('unit_text')!r}) while consensus scale={c_sc:g}"
-            )
+            b_status = str(model_basis.get("basis_status") or "unknown")
+            b_detail = str(model_basis.get("basis_detail") or "").strip()
+            hint = _basis_next_step_hint(model_basis)
+            if b_status == "conflict":
+                warns.append(f"unit_scale conflict: {b_detail}；{hint}")
+            else:
+                reason = b_detail or f"model unit_text missing/unrecognized ({model_basis.get('unit_text')!r})"
+                warns.append(f"unit_scale incomparable: {reason} (consensus scale={c_sc:g})；{hint}")
             return cons_raw, 1.0, warns
         scale_factor = c_sc / m_scale
         return cons_raw * scale_factor, scale_factor, warns
@@ -885,7 +933,7 @@ def _evaluate_consensus_item_alignment(
         ("share_basis", model_basis.get("share_basis")),
     ):
         c_v = item_b.get(dim)
-        if c_v is not None and m_v is not None and str(c_v).upper() != str(m_v).upper():
+        if not _basis_dim_matches(dim, m_v, c_v):
             item_warns.append(f"{dim} mismatch: model={m_v!r} vs consensus={c_v!r}")
     if item_b.get("reflects_latest_earnings") is False:
         item_warns.append("consensus snapshot does not yet reflect the latest earnings release")
@@ -894,6 +942,9 @@ def _evaluate_consensus_item_alignment(
         item_for_basis, c_basis, mkey, cat, cons_raw_f, model_basis, house_val=house_val
     )
     item_warns.extend(scale_warns)
+    if model_basis.get("basis_status") == "conflict" and not any("conflict" in w for w in item_warns):
+        b_detail = str(model_basis.get("basis_detail") or "declared model basis conflicts with header").strip()
+        item_warns.append(f"model_basis conflict: {b_detail}；{_basis_next_step_hint(model_basis)}")
 
     if is_eps:
         if eps_dimension_warnings:
@@ -948,7 +999,8 @@ def _evaluate_consensus_item_alignment(
 def _normalize_consensus_payload(
     raw_data: dict[str, Any] | None,
     *,
-    fy_end_month: int = 12,
+    fy_end_month: int | None = 12,
+    fy_conflict_detail: str | None = None,
 ) -> tuple[dict[str, Any], str | None, str | None]:
     """Normalize canonical ``items``/``estimates`` lists and structured estimate-table snapshots.
 
@@ -1004,7 +1056,10 @@ def _normalize_consensus_payload(
             item_copy = dict(raw_item)
             raw_p = str(item_copy.get("period") or "").strip()
             resolved_p, p_unverified, p_warn = _resolve_estimate_period(
-                raw_p, item_copy, fy_end_month=fy_end_month
+                raw_p,
+                item_copy,
+                fy_end_month=fy_end_month,
+                fy_conflict_detail=fy_conflict_detail,
             )
             item_copy["period"] = resolved_p
             if p_unverified:
@@ -1048,7 +1103,11 @@ def _normalize_consensus_payload(
             else None
         )
         period, p_unverified, p_warn = _resolve_estimate_period(
-            raw_p, row, fy_end_month=fy_end_month, anchor_end_ym=tbl_anchor
+            raw_p,
+            row,
+            fy_end_month=fy_end_month,
+            anchor_end_ym=tbl_anchor,
+            fy_conflict_detail=fy_conflict_detail,
         )
         item_obj: dict[str, Any] = {
             "period": period,
@@ -1092,7 +1151,11 @@ def _normalize_consensus_payload(
             else None
         )
         period, p_unverified, p_warn = _resolve_estimate_period(
-            raw_p, row, fy_end_month=fy_end_month, anchor_end_ym=tbl_anchor
+            raw_p,
+            row,
+            fy_end_month=fy_end_month,
+            anchor_end_ym=tbl_anchor,
+            fy_conflict_detail=fy_conflict_detail,
         )
         # Never assume Diluted EPS when dilution/eps_type is undeclared; preserve basic cleanly
         declared_dil = _detect_eps_dilution("", row, c_basis)
@@ -1204,13 +1267,67 @@ def write_consensus_snapshot(
         ).strip()
     house_map_snap, model_basis_snap = _extract_house_values_from_model(mpath, snap_ticker)
     model_basis_snap.pop("sheet_rationales", None)
-    snap_fy_end = int(model_basis_snap.get("fiscal_year_end_month") or 12)
+    snap_conflict = model_basis_snap.get("basis_status") == "conflict"
+    snap_fy_raw = model_basis_snap.get("fiscal_year_end_month")
+    # Only a fiscal-year conflict leaves the year-end unresolved; a unit or currency conflict keeps period mapping.
+    snap_fy_end: int | None = (
+        int(snap_fy_raw) if snap_fy_raw is not None else (None if snap_conflict else 12)
+    )
+    snap_conflict_detail = (
+        str(model_basis_snap.get("basis_detail") or "model_basis conflict").strip()
+        if snap_conflict and snap_fy_end is None
+        else None
+    )
 
     if isinstance(consensus_data, dict):
-        norm_tmp, _, _ = _normalize_consensus_payload(consensus_data, fy_end_month=snap_fy_end)
+        norm_tmp, _, _ = _normalize_consensus_payload(
+            consensus_data,
+            fy_end_month=snap_fy_end,
+            fy_conflict_detail=snap_conflict_detail,
+        )
         if norm_tmp:
             consensus_data = norm_tmp
-    items = list(consensus_data.get("items") or consensus_data.get("estimates") or [])
+    raw_snap_items = list(consensus_data.get("items") or consensus_data.get("estimates") or [])
+    skipped_items: list[dict[str, Any]] = []
+    if snap_conflict:
+        items: list[dict[str, Any]] = []
+        for it in raw_snap_items:
+            if isinstance(it, dict) and it.get("_period_unverified"):
+                skipped_items.append(
+                    {
+                        "period": str(it.get("period") or "").strip(),
+                        "metric": str(it.get("metric") or it.get("label") or "").strip(),
+                        "status": "missing_evidence",
+                        "reason": str(
+                            it.get("_period_warning")
+                            or snap_conflict_detail
+                            or "model_basis conflict"
+                        ),
+                    }
+                )
+            else:
+                items.append(it)
+    else:
+        items = raw_snap_items
+
+    pre_model_sha = model_fingerprint.file_sha256(mpath)
+    if snap_conflict and skipped_items and not items:
+        return {
+            "status": "missing_evidence",
+            "model_path": str(mpath),
+            "model_sha256": pre_model_sha,
+            "sheet": sheet_name,
+            "layout_mode": "skipped",
+            "consensus_snapshot_cells": {},
+            "touched_cells": {},
+            "refreshed_diff_cells": [],
+            "recalc_status": "skipped",
+            "recalc_result": {"status": "skipped", "engine": "libreoffice", "written": False},
+            "written_count": 0,
+            "skipped_items": skipped_items,
+            "receipt_path": None,
+        }
+
     source_type = str(consensus_data.get("source_type") or consensus_data.get("source") or "Market Consensus")
     as_of_date = str(
         consensus_data.get("as_of_date")
@@ -1218,7 +1335,6 @@ def write_consensus_snapshot(
         or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     )[:10]
 
-    pre_model_sha = model_fingerprint.file_sha256(mpath)
     cp_obj: Path | None = Path(coord_map_path).expanduser().resolve() if coord_map_path is not None else None
     pre_cm_sha = model_fingerprint.file_sha256(cp_obj) if (cp_obj is not None and cp_obj.is_file()) else None
 
@@ -1432,8 +1548,18 @@ def write_consensus_snapshot(
                 is_new_row = False
                 eps_mismatch_note: str | None = None
                 if item_missing_evidence:
-                    if any("unit_scale" in w for w in item_warns):
-                        eps_mismatch_note = "口径不同：金额量级未对齐，保留原值待核实"
+                    if any("conflict" in w for w in item_warns):
+                        eps_mismatch_note = (
+                            f"口径冲突：{model_basis_snap.get('basis_detail') or item_warns[0]}"
+                            f"（{_basis_next_step_hint(model_basis_snap)}）"
+                        )
+                    elif any("unit_scale" in w for w in item_warns):
+                        if model_basis_snap.get("basis_status") == "unknown":
+                            eps_mismatch_note = (
+                                f"口径不同：模型单位未明，保留原值待核实（{_basis_next_step_hint(model_basis_snap)}）"
+                            )
+                        else:
+                            eps_mismatch_note = "口径不同：金额量级未对齐，保留原值待核实"
                     elif any("period" in w for w in item_warns):
                         eps_mismatch_note = "口径不同：期间无法对齐模型列，待核实"
                     elif any("dilution" in w for w in item_warns):
@@ -1833,7 +1959,7 @@ def write_consensus_snapshot(
             )
             os.replace(tmp_rcpt, pub_rcpt)
 
-    return {
+    snap_result: dict[str, Any] = {
         "status": "ok",
         "model_path": str(mpath),
         "model_sha256": new_sha,
@@ -1847,6 +1973,9 @@ def write_consensus_snapshot(
         "written_count": len(written_coords),
         "receipt_path": str(receipt_path) if receipt_path is not None else None,
     }
+    if skipped_items:
+        snap_result["skipped_items"] = skipped_items
+    return snap_result
 
 
 def _extract_house_values_from_model(
@@ -1869,6 +1998,9 @@ def _extract_house_values_from_model(
         "unit_scale_explicit": False,
         "unit_text_present": False,
         "currency": None,
+        "percent_storage": None,
+        "basis_status": "unknown",
+        "basis_detail": "",
         "accounting_basis": "GAAP",
         "share_basis": None,
     }
@@ -1893,21 +2025,27 @@ def _extract_house_values_from_model(
     if target_sheet and target_sheet in fp["sheets"]:
         sh_data = fp["sheets"][target_sheet]
         p_axis = sh_data.get("period_axis") or {}
-        model_basis["fiscal_year_end_month"] = p_axis.get("fiscal_year_end_month", 12)
+        ws_basis_dir = _find_basis_workspace_dir(model_path, ticker)
+        resolved_basis = model_basis_mod.resolve_model_basis(
+            ws_basis_dir, ticker, target_sheet, fp
+        )
+        b_status = str(resolved_basis.get("status") or "unknown")
+        model_basis["basis_status"] = b_status
+        model_basis["basis_detail"] = str(resolved_basis.get("detail") or "")
+        model_basis["percent_storage"] = resolved_basis.get("percent_storage")
+        model_basis["fiscal_year_end_month"] = resolved_basis.get("fiscal_year_end_month", 12)
         unit_text = str(p_axis.get("unit_text") or "")
         model_basis["unit_text"] = unit_text
-        m_scale_parsed, m_unit_present = model_fingerprint.parse_unit_scale(None, unit_text)
-        model_basis["unit_scale"] = m_scale_parsed
-        model_basis["unit_scale_explicit"] = m_scale_parsed is not None
-        model_basis["unit_text_present"] = bool(m_unit_present)
-        if "RMB" in unit_text.upper() or "CNY" in unit_text.upper() or "人民币" in unit_text:
-            model_basis["currency"] = "RMB"
-        elif "HK" in unit_text.upper() or "港元" in unit_text or "港币" in unit_text:
-            model_basis["currency"] = "HKD"
-        elif "US" in unit_text.upper() or "$" in unit_text or "美元" in unit_text:
-            model_basis["currency"] = "USD"
-        elif "元" in unit_text:
-            model_basis["currency"] = "RMB"
+        model_basis["unit_text_present"] = bool(unit_text)
+        if b_status in ("declared", "header"):
+            r_scale = resolved_basis.get("unit_scale")
+            model_basis["unit_scale"] = float(r_scale) if r_scale is not None else None
+            model_basis["unit_scale_explicit"] = model_basis["unit_scale"] is not None
+            model_basis["currency"] = resolved_basis.get("currency")
+        else:
+            model_basis["unit_scale"] = None
+            model_basis["unit_scale_explicit"] = False
+            model_basis["currency"] = None
 
         header_combined = f"{unit_text} {sheet_header_text}"
         sheet_share_basis = _detect_explicit_share_basis_text(header_combined)
@@ -2210,7 +2348,16 @@ def _format_item_unit(
         return (curr or "EPS(口径未明)"), None
     if cat == "opex_ratio" or any(tok in mkey for tok in ("margin", "ratio", "rate", "pct")):
         return "%", None
-    u_txt = str(model_basis.get("unit_text") or item_obj.get("unit_text") or item_obj.get("unit") or "").strip()
+    u_txt = str(model_basis.get("unit_text") or "").strip()
+    if not u_txt and model_basis.get("basis_status") in ("declared", "header"):
+        u_txt = str(
+            model_basis_mod.format_basis_unit_label(
+                model_basis.get("currency"), model_basis.get("unit_scale")
+            )
+            or ""
+        ).strip()
+    if not u_txt:
+        u_txt = str(item_obj.get("unit_text") or item_obj.get("unit") or "").strip()
     if u_txt:
         return u_txt, None
     return curr or "-", None
@@ -2287,9 +2434,21 @@ def compute_consensus_diff(
     house_map, model_basis = _extract_house_values_from_model(mpath, ticker)
     sheet_rats = model_basis.pop("sheet_rationales", {})
 
+    diff_conflict = model_basis.get("basis_status") == "conflict"
+    diff_fy_raw = model_basis.get("fiscal_year_end_month")
+    # Only a fiscal-year conflict leaves the year-end unresolved; a unit or currency conflict keeps period mapping.
+    diff_fy_end: int | None = (
+        int(diff_fy_raw) if diff_fy_raw is not None else (None if diff_conflict else 12)
+    )
+    diff_conflict_detail = (
+        str(model_basis.get("basis_detail") or "model_basis conflict").strip()
+        if diff_conflict and diff_fy_end is None
+        else None
+    )
     norm_data, empty_reason, empty_detail = _normalize_consensus_payload(
         data,
-        fy_end_month=int(model_basis.get("fiscal_year_end_month") or 12),
+        fy_end_month=diff_fy_end,
+        fy_conflict_detail=diff_conflict_detail,
     )
     if empty_reason is not None or not (norm_data.get("items") or norm_data.get("estimates")):
         eff_empty_reason = empty_reason or "source_empty"
@@ -2338,9 +2497,8 @@ def compute_consensus_diff(
         ("accounting_basis", model_basis.get("accounting_basis"), c_basis.get("accounting_basis")),
         ("share_basis", model_basis.get("share_basis"), c_basis.get("share_basis")),
     ):
-        aligned = True
-        if c_val is not None and m_val is not None and str(c_val).upper() != str(m_val).upper():
-            aligned = False
+        aligned = _basis_dim_matches(dim, m_val, c_val)
+        if not aligned:
             basis_warnings.append(f"{dim} mismatch: model={m_val!r} vs consensus={c_val!r}")
         checks[dim] = {"model": m_val, "consensus": c_val, "aligned": aligned}
 
@@ -2352,6 +2510,19 @@ def compute_consensus_diff(
     if reflects_latest is False:
         basis_warnings.append("consensus snapshot does not yet reflect the latest earnings release")
 
+    m_basis_status = str(
+        model_basis.get("basis_status")
+        or ("header" if model_basis.get("unit_scale") is not None else "unknown")
+    )
+    m_basis_detail = str(model_basis.get("basis_detail") or "").strip()
+    checks["model_basis"] = {
+        "status": m_basis_status,
+        "detail": m_basis_detail,
+        "currency": model_basis.get("currency"),
+        "unit_scale": model_basis.get("unit_scale"),
+        "aligned": m_basis_status in ("declared", "header"),
+    }
+
     m_scale_raw = model_basis.get("unit_scale")
     m_scale: float | None = float(m_scale_raw) if m_scale_raw is not None else None
     m_scale_explicit = m_scale is not None
@@ -2360,7 +2531,27 @@ def compute_consensus_diff(
         c_basis.get("unit") or c_basis.get("unit_text") or c_basis.get("scale"),
     )
     top_scale_aligned = True
-    if c_scale_top_exp:
+    if m_basis_status == "conflict":
+        top_scale_aligned = False
+        basis_warnings.append(
+            f"model_basis conflict: {m_basis_detail}；{_basis_next_step_hint(model_basis)}"
+        )
+    elif m_basis_status == "unknown":
+        top_scale_aligned = False
+        reason = m_basis_detail or f"model unit missing/unrecognized ({model_basis.get('unit_text')!r})"
+        if c_scale_top_exp and c_scale_top is None:
+            basis_warnings.append(
+                f"unit_scale unrecognized: consensus={c_basis.get('unit_scale') or c_basis.get('unit') or c_basis.get('unit_text')!r}"
+            )
+        if c_scale_top_exp and c_scale_top is not None:
+            basis_warnings.append(
+                f"unit_scale mismatch: {reason} (consensus scale={c_scale_top:g})；{_basis_next_step_hint(model_basis)}"
+            )
+        else:
+            basis_warnings.append(
+                f"model_basis unknown: {reason}；{_basis_next_step_hint(model_basis)}"
+            )
+    elif c_scale_top_exp:
         if c_scale_top is None:
             top_scale_aligned = False
             basis_warnings.append(
@@ -2368,8 +2559,9 @@ def compute_consensus_diff(
             )
         elif not m_scale_explicit:
             top_scale_aligned = False
+            reason = m_basis_detail or f"model unit missing/unrecognized ({model_basis.get('unit_text')!r})"
             basis_warnings.append(
-                f"unit_scale mismatch: model unit missing/unrecognized ({model_basis.get('unit_text')!r}) while consensus scale={c_scale_top:g}"
+                f"unit_scale mismatch: {reason} (consensus scale={c_scale_top:g})；{_basis_next_step_hint(model_basis)}"
             )
     checks["unit_scale"] = {
         "model": m_scale,
@@ -2587,10 +2779,12 @@ def compute_consensus_diff(
                 r["metric_key"] = f"{dil_prefix}_eps_ordinary"
                 r["metric"] = _format_eps_metric_with_unit(f"{dil_label} EPS", "每股")
 
+    model_basis_unconfirmed = m_basis_status in ("unknown", "conflict")
     all_unaligned = bool(diff_rows) and (unaligned_count == len(diff_rows))
+    overall_aligned = (len(basis_warnings) == 0) and (unaligned_count == 0) and (not model_basis_unconfirmed)
     report = {
         "schema_version": 1,
-        "status": "missing_evidence" if all_unaligned else "ok",
+        "status": "missing_evidence" if (all_unaligned or model_basis_unconfirmed) else "ok",
         "ticker": ticker.strip().upper(),
         "model_path": str(mpath),
         "model_sha256": model_sha,
@@ -2598,7 +2792,7 @@ def compute_consensus_diff(
         "as_of_date": data.get("as_of_date") or data.get("fetched_at"),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "basis_alignment": {
-            "aligned": len(basis_warnings) == 0 and unaligned_count == 0,
+            "aligned": overall_aligned,
             "checks": checks,
             "warnings": basis_warnings,
             "unaligned_count": unaligned_count,
@@ -2620,7 +2814,7 @@ def compute_consensus_diff(
         "",
         f"- **Model**: `{mpath.name}` (`sha256: {model_sha}`)",
         f"- **model_sha256**: `{model_sha}`",
-        f"- **Basis alignment**: {'ALIGNED' if not basis_warnings and unaligned_count == 0 else 'UNALIGNED (missing_evidence): ' + '; '.join(basis_warnings or ['item-level basis mismatch'])}",
+        f"- **Basis alignment**: {'ALIGNED' if overall_aligned else 'UNALIGNED (missing_evidence): ' + '; '.join(basis_warnings or ['item-level basis mismatch'])}",
         f"- **Exceeds threshold**: {exceeds_count} | **Missing rationale**: {missing_rationale_count} | **Unaligned (missing_evidence)**: {unaligned_count}",
     ]
     if eps_basis_split:
