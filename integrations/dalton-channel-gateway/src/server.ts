@@ -23,12 +23,23 @@ import {
   DISCORD_HISTORY_MCP_PATH,
   DiscordHistoryMcpHandler,
 } from "./discord-history-mcp.js";
+import { FeishuDocRegistry } from "./feishu-openapi/doc-registry.js";
+import type { FeishuRemoteImageFetchOptions } from "./feishu-openapi/image-bind.js";
 import {
   FEISHU_READ_BODY_MAX_BYTES,
   FEISHU_READ_BODY_TIMEOUT_MS,
   FeishuOpenApiService,
   isFeishuReadOnlyRoute,
 } from "./feishu-openapi/read-routes.js";
+import {
+  FEISHU_DOC_GRANT_BODY_MAX_BYTES,
+  FEISHU_DOC_GRANT_BODY_TIMEOUT_MS,
+  FEISHU_DOC_WRITE_BODY_MAX_BYTES,
+  FEISHU_DOC_WRITE_BODY_TIMEOUT_MS,
+  FeishuOpenApiWriteHandler,
+  isFeishuLargeWriteRoute,
+  isFeishuWriteRoute,
+} from "./feishu-openapi/write-routes.js";
 import {
   createBackendOpsAlertTargetsFetcher,
   handleOpsAlert,
@@ -50,6 +61,7 @@ import { waitForAbortableDelay } from "./shared/async.js";
 import {
   createSubsystemLogger,
   extractSafeLogErrorFields,
+  type SubsystemLogger,
 } from "./shared/logger.js";
 import type {
   AgentAutomationOutputPutRequest,
@@ -440,7 +452,14 @@ export function createGatewayApp(options: {
   nowFn?: () => number;
   fetchImpl?: typeof fetch;
   feishuOpenApi?: FeishuOpenApiService;
+  feishuDocRegistry?: FeishuDocRegistry;
+  feishuImageFetchOptions?: FeishuRemoteImageFetchOptions;
+  feishuDescendantMaxBlocks?: number;
+  feishuWriteLeaseReady?: () => boolean;
+  feishuWriteLogger?: SubsystemLogger;
   feishuReadBodyTimeoutMs?: number;
+  feishuWriteBodyTimeoutMs?: number;
+  feishuGrantBodyTimeoutMs?: number;
   discordHistorySleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   leaseManager?: GatewayLeaseManager;
   enableLease?: boolean;
@@ -878,6 +897,41 @@ export function createGatewayApp(options: {
     adapters.get("weixin")?.setLeaseManager?.(leaseManager);
   }
 
+  // Feishu write routes always require an active deployment lease across all
+  // gateway modes (outgoing-only mode holds no lease and is therefore rejected).
+  const isFeishuWriteLeaseActive = (): boolean => {
+    if (stopInProgress) {
+      return false;
+    }
+    if (options.feishuWriteLeaseReady) {
+      return options.feishuWriteLeaseReady();
+    }
+    if (config.mode === "outgoing") {
+      return false;
+    }
+    if (shouldUseLease) {
+      if (!leaseReady) {
+        return false;
+      }
+      if (
+        leaseManager &&
+        (leaseManager.isLost || leaseManager.isLeaseExpired())
+      ) {
+        return false;
+      }
+      return true;
+    }
+    return true;
+  };
+  const feishuOpenApiWrite = new FeishuOpenApiWriteHandler({
+    feishuOpenApi,
+    docRegistry: options.feishuDocRegistry,
+    imageFetchOptions: options.feishuImageFetchOptions,
+    descendantMaxBlocks: options.feishuDescendantMaxBlocks,
+    isLeaseReady: isFeishuWriteLeaseActive,
+    logger: options.feishuWriteLogger,
+  });
+
   const server = createServer(async (req, res) => {
     try {
       const method = (req.method ?? "GET").toUpperCase();
@@ -1028,6 +1082,50 @@ export function createGatewayApp(options: {
           return;
         }
         const result = await feishuOpenApi.handleReadRoute(
+          pathname,
+          parsedBody.body,
+        );
+        if (result) {
+          sendJson(res, result.status, result.data);
+          return;
+        }
+      }
+
+      if (method === "POST" && isFeishuWriteRoute(pathname)) {
+        if (!isFeishuWriteLeaseActive()) {
+          sendJson(res, 503, {
+            ok: false,
+            code: "gateway_starting",
+            detail: "Gateway is acquiring deployment lease; retry shortly.",
+          });
+          return;
+        }
+        const isLargeWrite = isFeishuLargeWriteRoute(pathname);
+        const parsedBody = await readBoundedJsonObject(req, {
+          maxBytes: isLargeWrite
+            ? FEISHU_DOC_WRITE_BODY_MAX_BYTES
+            : FEISHU_DOC_GRANT_BODY_MAX_BYTES,
+          timeoutMs: isLargeWrite
+            ? (options.feishuWriteBodyTimeoutMs ??
+              FEISHU_DOC_WRITE_BODY_TIMEOUT_MS)
+            : (options.feishuGrantBodyTimeoutMs ??
+              FEISHU_DOC_GRANT_BODY_TIMEOUT_MS),
+        });
+        if (!parsedBody.ok) {
+          if (parsedBody.status === 408) {
+            sendJsonAndClose(req, res, 408, {
+              ok: false,
+              error: parsedBody.error,
+            });
+          } else {
+            sendJson(res, parsedBody.status, {
+              ok: false,
+              error: parsedBody.error,
+            });
+          }
+          return;
+        }
+        const result = await feishuOpenApiWrite.handleWriteRoute(
           pathname,
           parsedBody.body,
         );

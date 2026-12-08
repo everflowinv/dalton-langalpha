@@ -88,10 +88,11 @@ function coerceBinaryFieldsToBuffer(
 }
 
 /**
- * Converts multipart upload request payloads (`POST /open-apis/im/v1/images` and
- * `POST /open-apis/im/v1/files`) containing `Buffer` / binary fields into native
- * `FormData` + `Blob` instances and strips pre-set `Content-Type` headers,
- * matching `.agy/ref_openclaw_channels/feishu/dist/.setup/client-wwr8PGPH.mjs:103-153`.
+ * Converts multipart upload request payloads (`POST /open-apis/im/v1/images`,
+ * `POST /open-apis/im/v1/files`, and `POST /open-apis/drive/v1/medias/upload_all`)
+ * containing `Buffer` / binary fields into native `FormData` + `Blob` instances
+ * and strips pre-set `Content-Type` headers, matching
+ * `.agy/ref_openclaw_channels/feishu/dist/.setup/client-wwr8PGPH.mjs:103-153`.
  * Also normalizes `Uint8Array` / `ArrayBuffer` fields into `Buffer` when called
  * on a plain data record.
  */
@@ -115,7 +116,8 @@ export function normalizeMultipartUploadData(opts: unknown): unknown {
     const isMultipartUpload =
       methodUpper === "POST" &&
       (pathname === "/open-apis/im/v1/images" ||
-        pathname === "/open-apis/im/v1/files");
+        pathname === "/open-apis/im/v1/files" ||
+        pathname === "/open-apis/drive/v1/medias/upload_all");
     if (
       !isMultipartUpload ||
       typeof FormData === "undefined" ||
