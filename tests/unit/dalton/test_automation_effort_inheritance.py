@@ -182,7 +182,7 @@ async def test_wakeup_inherits_creator_automation_effort_not_other_running_task_
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm_config),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         USER,
@@ -353,7 +353,7 @@ async def test_explicit_model_retry_still_inherits_first_turn_effort_and_propaga
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm_config),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         USER,
@@ -470,7 +470,7 @@ async def test_subscription_fallback_inherits_effort_for_multi_tier_and_clamps_a
             "resolve_llm_config",
             create_autospec(orig_resolve_llm_config, side_effect=_fake_resolve_llm_config),
         )
-        monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+        monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
         resolver = thread_agent.thread_resolver(
             USER,
@@ -589,7 +589,7 @@ async def test_normal_user_retry_inherits_first_turn_effort_even_with_explicit_m
         "resolve_llm_config",
         create_autospec(orig_resolve_llm, side_effect=_fake_resolve_llm_config),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         USER,
@@ -742,7 +742,7 @@ async def test_unattributed_legacy_wakeup_does_not_inherit_other_running_automat
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm_config),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         USER,
@@ -1129,7 +1129,7 @@ async def test_follow_default_automation_on_persistent_thread_overrides_stale_th
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm_config),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     # Persistent/pinned thread previously had reasoning_effort='low' from user composer
     resolver = thread_agent.thread_resolver(

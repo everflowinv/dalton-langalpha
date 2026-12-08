@@ -420,7 +420,7 @@ class InsightService:
         # DALTON-HOOK(standalone-core): surface when market insights start without WebSearch in core profile
         from src.dalton.web_search_spec import resolve_web_search_provider_for_agent
 
-        if resolve_web_search_provider_for_agent(setup.agent_config.search_api) is None:
+        if resolve_web_search_provider_for_agent(runtime.agent_config.search_api) is None:
             logger.info(
                 "[MARKET_INSIGHT] No search provider key configured in core profile — "
                 "running briefs with WebFetch, market-data, and SEC tools only"

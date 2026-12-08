@@ -368,7 +368,7 @@ async def _get_offline_sandbox_stats(
     sandbox_id = workspace.get("sandbox_id")
     provider_kind = await _provider_kind(workspace_id)
     # DALTON-HOOK(cos-settings-tools): expose provider cold-archive capability for OverviewTab
-    from ptc_agent.core.sandbox.providers import provider_supports_archive
+    from harness.core.sandbox.providers import provider_supports_archive
 
     archivable = provider_supports_archive(provider_kind)
     if not sandbox_id:
@@ -524,7 +524,7 @@ async def _get_full_sandbox_stats(
     default_packages = list(Sandbox.DEFAULT_DEPENDENCIES)
 
     # DALTON-HOOK(cos-settings-tools): expose provider cold-archive capability for OverviewTab
-    from ptc_agent.core.sandbox.providers import provider_supports_archive
+    from harness.core.sandbox.providers import provider_supports_archive
 
     return SandboxStatsResponse(
         workspace_id=workspace_id,

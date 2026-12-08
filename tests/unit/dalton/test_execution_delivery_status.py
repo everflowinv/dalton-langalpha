@@ -485,7 +485,6 @@ def test_cos_activity_renders_all_five_delivery_states() -> None:
         workspace_total=0,
         threads=[],
         runs=runs,
-        holdings=[],
         home_id="home-1",
         zone=zone,
         today=date(2026, 11, 20),
@@ -542,7 +541,6 @@ def test_cos_activity_strips_stale_delivery_suffix_for_delivered_and_skipped() -
         workspace_total=0,
         threads=[],
         runs=runs,
-        holdings=[],
         home_id="home-1",
         zone=zone,
         today=date(2026, 11, 20),
@@ -1273,7 +1271,6 @@ def test_activity_strips_synced_undelivered_excerpt_suffix() -> None:
                 },
             }
         ],
-        holdings=[],
         home_id="home-1",
         zone=zone,
         today=date(2026, 11, 20),

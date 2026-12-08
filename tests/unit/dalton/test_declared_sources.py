@@ -1231,7 +1231,9 @@ class TestDaltonSkillRegistrySingleSource:
             DALTON_SKILLS_DIR,
             _DALTON_SKILL_SPECS,
         )
-        from harness.agent.middleware.skills.registry import SKILL_REGISTRY
+        from harness.agent.middleware.skills.registry import builtin_skills
+
+        skills = builtin_skills()
 
         assert len(_DALTON_SKILL_SPECS) == 61
         assert len(DALTON_SKILL_DEFINITIONS) == 61
@@ -1247,7 +1249,7 @@ class TestDaltonSkillRegistrySingleSource:
 
             assert expected_desc, f"Empty description in {skill_md}"
             assert skill_def.description == expected_desc
-            assert SKILL_REGISTRY[name].description == expected_desc
+            assert skills[name].description == expected_desc
             assert "触发词" not in expected_desc, f"{name} still has trigger keyword list"
             assert len(expected_desc) <= 120, f"{name} description exceeds 120 chars: {len(expected_desc)}"
 
@@ -1258,13 +1260,13 @@ class TestDaltonSkillRegistrySingleSource:
             load_skill_content,
         )
         from harness.agent.middleware.skills.registry import (
-            SKILL_REGISTRY,
+            builtin_skills,
             get_command_to_skill_map,
             list_skills,
             skills_outside_sandbox,
         )
 
-        skill = SKILL_REGISTRY["dalton-onboarding"]
+        skill = builtin_skills()["dalton-onboarding"]
         assert skill.hidden is True
         assert skill.command is None
         assert skill.requires == ()

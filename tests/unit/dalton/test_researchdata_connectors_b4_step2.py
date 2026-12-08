@@ -3079,7 +3079,9 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
     )
     ev_leaked = [tok for tok in everflow_b4_tokens if tok in ev_rendered_body]
     assert not ev_leaked, f"Core + discord_history leaked Everflow connector(s) in dalton-evidence body: {ev_leaked}"
-    bundled_agent_plans.cache_clear()
+    from src.server.services.plugins.bundled import _bundled_agent_plans
+
+    _bundled_agent_plans.cache_clear()
     ev_plans = [plan for _b, plan in bundled_agent_plans() if plan.name == "dalton-evidence"]
     assert len(ev_plans) == 1
     ev_core_defn = plugin_definition(ev_plans[0].row, bundled=True)
@@ -3612,7 +3614,8 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
         tool_gen.generate_tool_module.return_value = ""
         tool_gen.generate_tool_documentation.return_value = ""
         sb.tool_generator = tool_gen
-        sb._runtime_call = AsyncMock(
+        sb._upload_files_call = AsyncMock()
+        sb._exec_call = AsyncMock(
             return_value=SimpleNamespace(
                 stdout=json.dumps(
                     {
@@ -3636,7 +3639,7 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
             project=ProjectContext("ws-1", "proj-1"),
             mcp_registry=reg,
         )
-        uploads = sb._runtime_call.await_args_list[0].args[1]
+        uploads = sb._upload_files_call.await_args_list[0].args[0]
         union_args = json.loads(next(body for body, path in uploads if ".union_args." in path))
         assert union_args["wsConfig"]["dalton_profile"] == exp_profile
         assert union_args["wsConfig"]["dalton_cutover_state"] == exp_state

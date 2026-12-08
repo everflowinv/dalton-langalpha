@@ -243,6 +243,9 @@ async def test_http_sandbox_assets_manifest_and_transfer_offload_read_bytes(
         async def _runtime_call(self, _fn: Any, data: bytes, path: str, **_kw: Any) -> None:
             uploaded.append((data, path))
 
+        async def _upload_call(self, data: bytes, path: str, **_kw: Any) -> None:
+            uploaded.append((data, path))
+
     await transfer._upload_runtime(_FakeSandbox())
     assert uploaded and uploaded[0][0] == b"print('runtime')\n"
     assert len(read_tids) == 1 and read_tids[0] != loop_tid

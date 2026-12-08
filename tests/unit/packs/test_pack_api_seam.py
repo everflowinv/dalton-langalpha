@@ -51,7 +51,14 @@ NEEDED_BY_THE_TYPE = {
     "src.server.pack_api.connectors": ("fastapi",),
     "src.server.pack_api.alerts": ("fastapi", "src.server.database.pool", "psycopg_pool"),
     "src.server.pack_api.anchors": (),
-    "src.server.pack_api.home_fold": ("fastapi", "src.server.database.pool", "psycopg_pool"),
+    # DALTON-HOOK(sync17-layers): home_fold -> runs.lifecycle -> dalton.deployment_credentials loads redis cache
+    "src.server.pack_api.home_fold": (
+        "fastapi",
+        "src.server.database.pool",
+        "psycopg_pool",
+        "redis",
+        "src.utils.cache",
+    ),
     "src.server.pack_api.commands": (),
 }
 

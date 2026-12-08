@@ -2502,7 +2502,7 @@ class TestRemoveComputerWithWorkspaces:
         """DALTON-HOOK(workspace-delete-guard): the guard on the single
         delete, sunk into the batch — one hit and nothing on the computer
         goes, so the sandbox under them stays."""
-        from src.server.services.computer_errors import ComputerRemovalRefused
+        from src.server.contracts.computer_errors import ComputerRemovalRefused
 
         with pytest.raises(ComputerRemovalRefused) as refused:
             await self._remove(["ws-a", "ws-b"], published=("ws-b",))
@@ -2520,7 +2520,7 @@ class TestRemoveComputerWithWorkspaces:
         computer; an unbound workspace before a bound workspace is NOT deleted."""
         from unittest.mock import create_autospec
         from src.dalton.database import coverage_units as cu_db
-        from src.server.services.computer_errors import ComputerRemovalRefused
+        from src.server.contracts.computer_errors import ComputerRemovalRefused
 
         monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
         with (
@@ -2549,7 +2549,7 @@ class TestRemoveComputerWithWorkspaces:
         from unittest.mock import create_autospec
         from src.dalton.database import coverage_units as cu_db
         from src.server.database.workspace import WorkspaceBoundToCoverageUnitError
-        from src.server.services.computer_errors import ComputerRemovalRefused
+        from src.server.contracts.computer_errors import ComputerRemovalRefused
 
         monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
         precheck = create_autospec(cu_db.has_active_coverage_unit, return_value=False)
@@ -2616,7 +2616,7 @@ class TestRemoveComputerWithWorkspaces:
         started on a later workspace after the pre-check stops the batch, keeps
         the earlier deletes, and answers ``published_reports`` vs ``busy``."""
         from unittest.mock import create_autospec
-        from src.server.services.computer_errors import ComputerRemovalRefused
+        from src.server.contracts.computer_errors import ComputerRemovalRefused
 
         self.wm.delete_workspace = create_autospec(
             WorkspaceManager(_make_config()).delete_workspace,

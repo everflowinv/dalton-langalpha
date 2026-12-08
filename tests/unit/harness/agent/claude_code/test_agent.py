@@ -332,10 +332,10 @@ async def test_a_claude_code_turn_refuses_the_order_cards_a_later_run_cut_off():
     built = []
     with patch("harness.agent.claude_code.agent.build_claude_code_graph", side_effect=lambda node, **kw: built.append(kw) or MagicMock()):
         _built(direct_mcp=MagicMock(tools=[order]), part_inputs={"finance": ledger})
-    calls = [{"id": "c1", "name": "mcp__broker__place_order", "args": {"symbol": "AAPL"}},
-             {"id": "c2", "name": "Bash", "args": {"command": "ls"}}]
-    await built[-1]["abandon"](AIMessage("", id="m1", tool_calls=calls), calls)
-    ledger.abandon.assert_awaited_once_with("m1", "c1")
+    # DALTON-HOOK(hide-trading): order tools are filtered out before direct_tool_guards run,
+    # so a Claude Code turn with only an order tool has no order guard / abandon hook.
+    assert built[-1]["abandon"] is None
+    ledger.abandon.assert_not_awaited()
 
 
 def test_a_chief_of_staff_call_waits_for_the_user_only_when_it_puts_a_card_to_them():

@@ -3549,10 +3549,10 @@ class TestBatch2DeploymentCredentials:
     ) -> None:
         """GET reports runtime-applied search routing (not DB drafts) and flags Everflow missing primary key."""
         from src.config import tool_settings
-        from src.server.app import setup as server_setup
+        from src.server import runtime as server_runtime
 
         orig_get_search_api = tool_settings.get_search_api
-        monkeypatch.setattr(server_setup, "agent_config", None)
+        monkeypatch.setattr(server_runtime, "agent_config", None)
 
         # 1. Core default search_api='tavily' with Bocha & Exa applied in runtime os.environ -> Bocha wins
         monkeypatch.setattr(
@@ -4014,12 +4014,12 @@ class TestBatch2DeploymentCredentials:
         from types import SimpleNamespace
 
         from src.config import tool_settings
-        from src.server.app import setup as server_setup
+        from src.server import runtime as server_runtime
         from src.tools.web.manifest import get_web_providers
         from src.tools.web.search import _PROVIDER_BUILDERS, get_web_search_tool
 
         orig_get_dict = tool_settings._get_agent_config_dict
-        monkeypatch.setattr(server_setup, "agent_config", None)
+        monkeypatch.setattr(server_runtime, "agent_config", None)
         get_web_providers.cache_clear()
 
         # 1. Runtime config with whitespace-padded " gemini_grounding " + GEMINI_API_KEY set:
@@ -4073,7 +4073,7 @@ class TestBatch2DeploymentCredentials:
         runtime_cfg["search_api"] = "tavily"
         monkeypatch.setenv("GEMINI_API_KEY", "gemini-padded-test-key-0001")
         monkeypatch.setattr(
-            server_setup,
+            server_runtime,
             "agent_config",
             SimpleNamespace(search_api=" gemini_grounding "),
         )
@@ -7351,9 +7351,9 @@ class TestStep4cPrimeOwnerGating:
             create_autospec(setup_apply._current_config, return_value=None),
         )
         monkeypatch.setattr(
-            setup_apply,
-            "_reset_market_data",
-            create_autospec(setup_apply._reset_market_data, return_value=None),
+            setup_apply.packs,
+            "settings_changed",
+            create_autospec(setup_apply.packs.settings_changed, return_value=None),
         )
         monkeypatch.setattr(
             dc_hooks,
@@ -7776,7 +7776,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
     ) -> None:
         """Bundled plugin manifests parse into MCPServerConfig.deployment_blueprints without leaking into personal vault_blueprints."""
         from harness.config.plugins import bundled_deployment_blueprints, bundled_mcp_servers
-        from src.server.app import setup as server_setup
+        from src.server import runtime as server_runtime
         from src.server.app import user_vault
 
         servers_by_name = {srv.name: srv for srv in bundled_mcp_servers()}
@@ -7812,8 +7812,8 @@ class TestStep4gPluginAndWebProviderBlueprints:
                 servers_by_name["firecrawl"],
             ]
         )
-        monkeypatch.setattr(server_setup, "agent_config", fake_cfg)
-        assert user_vault._collect_config_blueprints() == {}
+        monkeypatch.setattr(server_runtime, "agent_config", fake_cfg)
+        assert user_vault._collect_config_blueprints(frozenset()) == {}
 
         # Dynamic plugin catalog specs aggregate owners without duplicating Firecrawl's web-provider pool.
         raw_bps = bundled_deployment_blueprints(include_disabled=True)
@@ -8224,7 +8224,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         )
 
         orig_manifest_path = web_manifest._MANIFEST_PATH
-        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
@@ -8407,7 +8407,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
             "search_api: tavily\n",
             encoding="utf-8",
         )
-        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.delenv("FMP_API_KEY", raising=False)
@@ -8548,7 +8548,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
             "search_api: tavily\n",
             encoding="utf-8",
         )
-        monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+        monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         for key in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_KEY_2"):

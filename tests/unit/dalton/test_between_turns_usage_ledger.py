@@ -228,7 +228,7 @@ async def _compact_by_the_user(base_config, billing_type: str = "platform"):
     from src.server.handlers.thread_maintenance import trigger_compaction
 
     with (
-        patch("src.server.app.setup.agent_config", base_config),
+        patch("src.server.runtime.agent_config", base_config),
         patch(f"{HANDLER}._thread_agent", new=_stub_thread_agent()),
         patch(ASK, new=_spending(billing_type)),
         patch(
@@ -287,7 +287,7 @@ async def test_a_manual_compact_is_counted_once_by_the_budget_ledger(
     await _compact_by_the_user(base_config, billing_type="platform")
     first, second = (UUID(r["conversation_response_id"]) for r in usage_rows)
     assert first != second
-    assert {r["msg_type"] for r in usage_rows} == {"ptc"}
+    assert {r["msg_type"] for r in usage_rows} == {"agent"}
 
 
 @pytest.mark.asyncio
@@ -356,7 +356,7 @@ async def test_no_operation_no_row_and_no_journal_noise(base_config, usage_rows,
         raise ValueError("Cannot determine valid cutoff point for compaction")
 
     with (
-        patch("src.server.app.setup.agent_config", base_config),
+        patch("src.server.runtime.agent_config", base_config),
         patch(f"{HANDLER}._thread_agent", new=_stub_thread_agent()),
         patch(ASK, new=AsyncMock(side_effect=_refuse)),
         pytest.raises(HTTPException) as caught,

@@ -2876,7 +2876,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
 
     # 1. Default 10s budget: verify `_call` receives <=10s read timeout (never 240s `_SEND_TIMEOUT`)
     seen_timeouts: list[tuple[str | None, httpx.Timeout]] = []
-    orig_call = messaging_tools_mod._call
+    orig_call = messaging_tools_mod.gateway_call
     orig_lookup = messaging_tools_mod._lookup_notice_delivery_status
 
     async def _recording_call(
@@ -2898,7 +2898,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
 
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_recording_call),
     )
     res_default = await send_tool.ainvoke(
@@ -2946,7 +2946,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
     monkeypatch.setattr(messaging_tools_mod, "_lookup_notice_delivery_status", ledger_spy)
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_hanging_notice_call),
     )
 
@@ -3007,7 +3007,7 @@ async def test_send_message_hanging_notice_caps_total_budget_and_delivers_body_a
     )
     monkeypatch.setattr(
         messaging_tools_mod,
-        "_call",
+        "gateway_call",
         create_autospec(orig_call, side_effect=_unknown_then_body_call),
     )
 

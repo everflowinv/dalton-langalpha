@@ -10,7 +10,8 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from harness.core.sandbox import jobs, mcp_setup
+from harness.core.sandbox import mcp_setup
+from harness.core.sandbox.jobs import runner as jobs_runner
 from tests.unit.harness.agent.job_fakes import outcome
 from tests.unit.harness.core.sandbox.test_turn_cwd import (  # noqa: F401 - fixtures
     runtime,
@@ -56,9 +57,9 @@ async def test_a_fitz_import_installs_pymupdf(sandbox):
         sandbox._install_package, return_value=True
     )
     with patch.object(
-        jobs,
+        jobs_runner,
         "run_job",
-        new=create_autospec(jobs.run_job, side_effect=[failed, ok]),
+        new=create_autospec(jobs_runner.run_job, side_effect=[failed, ok]),
     ):
         result = await sandbox.start_code_job("import fitz", wait_s=60)
     sandbox._install_package.assert_awaited_once_with("pymupdf")
@@ -80,9 +81,9 @@ async def test_a_local_fitz_module_is_never_installed(sandbox, runtime):
     )
     runtime.exec.return_value = ExecResult("fitz\n", "", 0)
     with patch.object(
-        jobs,
+        jobs_runner,
         "run_job",
-        new=create_autospec(jobs.run_job, return_value=failed),
+        new=create_autospec(jobs_runner.run_job, return_value=failed),
     ):
         result = await sandbox.start_code_job("import fitz", wait_s=60)
     sandbox._install_package.assert_not_awaited()

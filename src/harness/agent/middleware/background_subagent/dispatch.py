@@ -193,7 +193,7 @@ async def dispatch_background_subagent(
     quota_reason: str | None = None
     if model_override is not None:
         if target_client is not None:
-            from ptc_agent.agent.middleware.model_resilience import (
+            from harness.agent.middleware.model_resilience import (
                 check_oauth_quota_cooldown_info,
             )
 
@@ -213,7 +213,7 @@ async def dispatch_background_subagent(
             subagent_type, user_id=user_id, client=target_client
         )
     elif target_client is not None:
-        from ptc_agent.agent.middleware.model_resilience import (
+        from harness.agent.middleware.model_resilience import (
             check_oauth_quota_cooldown_info,
         )
 

@@ -19,7 +19,9 @@ import pytest
 from src.server.database.runs import (
     command_runs as cr_db,
     lifecycle as tl_db,
+    notification_parking as parking_db,
     outbox as outbox_db,
+    steers as steers_db,
     subagent_runs as sr_db,
 )
 from src.server.services.report_back import notify_turn, steer
@@ -77,7 +79,7 @@ class _QuiescenceHarness:
             sr_db.list_open_runs_for_thread, return_value=list(rows)
         )
         self.open_jobs = create_autospec(
-            outbox_db.list_open_notification_jobs, return_value=[]
+            parking_db.list_open_notification_jobs, return_value=[]
         )
         self.running_commands = create_autospec(
             cr_db.list_running, return_value=[]
@@ -110,8 +112,8 @@ class _QuiescenceHarness:
                 patch.object(outbox_db, "reschedule_claimed_job", self.reschedule),
                 patch.object(outbox_db, "requeue_job_with_key", self.requeue),
                 patch.object(outbox_db, "fenced_job_guard", self.fenced_guard),
-                patch.object(outbox_db, "has_live_hand_off",
-                             create_autospec(outbox_db.has_live_hand_off,
+                patch.object(steers_db, "has_live_hand_off",
+                             create_autospec(steers_db.has_live_hand_off,
                                              return_value=False)),
                 patch.object(tl_db, "run_has_dispatch_gen",
                              create_autospec(tl_db.run_has_dispatch_gen,
@@ -119,7 +121,7 @@ class _QuiescenceHarness:
                 patch.object(notify_turn, "_TERMINAL_POLL", 0.0),
                 # The probe's reads: the unit under test keeps these real.
                 patch.object(sr_db, "list_open_runs_for_thread", self.open_runs),
-                patch.object(outbox_db, "list_open_notification_jobs", self.open_jobs),
+                patch.object(parking_db, "list_open_notification_jobs", self.open_jobs),
                 patch.object(cr_db, "list_running", self.running_commands),
                 patch.object(tl_db, "get_latest_attempt", self.latest_attempt),
                 patch.object(tl_db, "find_run_by_request_key",
@@ -176,8 +178,8 @@ async def test_report_reschedules_while_a_subagent_run_is_open():
     # trampled down to minutes.
     from src.server.contracts import handoff_keys as hb_keys
 
-    floor = float(hb_keys.PTC_ORIGIN_TTL)
-    assert cache.client.ttls[hb_keys.ptc_origin_key(ptc)] >= floor
+    floor = float(hb_keys.ORIGIN_TTL)
+    assert cache.client.ttls[hb_keys.origin_key(ptc)] >= floor
     assert cache.client.ttls[hb_keys.watch_key(dispatcher)] >= floor
     assert cache.client.ttls[hb_keys.user_pending_key("u-1")] >= floor
 
@@ -190,7 +192,7 @@ async def test_report_reschedules_while_a_command_report_is_owed():
     cache, _, ptc = _seeded()
     h = _QuiescenceHarness(cache)
     h.open_jobs = create_autospec(
-        outbox_db.list_open_notification_jobs,
+        parking_db.list_open_notification_jobs,
         return_value=[
             {"hook_outbox_id": "cmd-job-1", "hook_type": "command_report_back"}
         ],
@@ -218,7 +220,7 @@ async def test_report_reschedules_while_a_command_report_is_owed():
         cr_db.list_running, return_value=[{"command_id": "c-live"}]
     )
     h2.open_jobs = create_autospec(
-        outbox_db.list_open_notification_jobs, return_value=[]
+        parking_db.list_open_notification_jobs, return_value=[]
     )
     await h2.run(_job(ptc, final_status="completed"))
     h2.post.assert_not_awaited()
@@ -470,7 +472,7 @@ async def test_cap_report_with_an_empty_listing_names_no_items():
     h = _QuiescenceHarness(cache)
     # Not quiescent via an owed wake job; both listing reads answer empty.
     h.open_jobs = create_autospec(
-        outbox_db.list_open_notification_jobs,
+        parking_db.list_open_notification_jobs,
         return_value=[{"hook_outbox_id": "j", "hook_type": "task_report_back"}],
     )
     cap = 60.0
@@ -528,9 +530,9 @@ async def test_renewal_extends_shared_keys_never_shortens_them():
 
     cache, dispatcher, ptc = _seeded()
     # Pair B reserved moments ago: the shared keys hold a full-strength TTL.
-    full = int(hb_keys.PTC_ORIGIN_TTL)
+    full = int(hb_keys.ORIGIN_TTL)
     for key in (
-        hb_keys.ptc_origin_key(ptc),
+        hb_keys.origin_key(ptc),
         hb_keys.watch_key(dispatcher),
         hb_keys.user_pending_key("u-1"),
     ):
@@ -543,7 +545,7 @@ async def test_renewal_extends_shared_keys_never_shortens_them():
     # Not shortened (the old write of max(30*3, 900) = 900 is the bug).
     assert cache.client.ttls[hb_keys.watch_key(dispatcher)] == full
     assert cache.client.ttls[hb_keys.user_pending_key("u-1")] == full
-    assert cache.client.ttls[hb_keys.ptc_origin_key(ptc)] == full
+    assert cache.client.ttls[hb_keys.origin_key(ptc)] == full
 
     # An aging key (a pair reserved hours ago) is extended back to full.
     cache.client.ttls[hb_keys.watch_key(dispatcher)] = 600
@@ -593,7 +595,7 @@ async def test_renewal_falls_back_to_read_and_max_without_gt():
         def __init__(self, client):
             self.client = client
 
-    full = int(hb_keys.PTC_ORIGIN_TTL)
+    full = int(hb_keys.ORIGIN_TTL)
     watch = hb_keys.watch_key(dispatcher)
     cache.client.ttls[watch] = full
     no_gt = _CacheView(_NoGtClient(cache.client))
@@ -604,7 +606,7 @@ async def test_renewal_falls_back_to_read_and_max_without_gt():
     # Full-strength key untouched (a write of the equal value is skipped);
     # an aging key is raised to the floor, not lowered.
     assert cache.client.ttls[watch] == full
-    origin_key = hb_keys.ptc_origin_key(ptc)
+    origin_key = hb_keys.origin_key(ptc)
     cache.client.ttls[origin_key] = 300
     await ex._renew_pair_ttls(
         no_gt, ptc, {"home_thread_id": dispatcher, "user_id": "u-1"}, 30.0
@@ -643,7 +645,7 @@ async def test_reschedules_do_not_burn_the_awaiting_resume_budget():
 
     # The revocation never fired: the marker the resumed run depends on
     # survives, and the job simply requeued onto the right chain.
-    origin = cache.kv[keys.ptc_origin_key(ptc)]
+    origin = cache.kv[keys.origin_key(ptc)]
     assert hb_pointer.AWAITING_RESUME_FIELD in origin
     h.requeue.assert_awaited_once()
 
@@ -682,8 +684,8 @@ async def test_analyst_offer_leaves_a_report_while_not_quiescent():
                      create_autospec(tl_db.find_run_by_request_key, return_value=None)),
         patch.object(tl_db, "get_latest_attempt",
                      create_autospec(tl_db.get_latest_attempt, return_value=None)),
-        patch.object(outbox_db, "has_live_hand_off",
-                     create_autospec(outbox_db.has_live_hand_off, return_value=False)),
+        patch.object(steers_db, "has_live_hand_off",
+                     create_autospec(steers_db.has_live_hand_off, return_value=False)),
         patch.object(executor, "analyst_thread_quiescent", probe),
     ):
         offer = await steer._analyst_offer(job, "t-1")

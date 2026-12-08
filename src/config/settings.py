@@ -62,8 +62,13 @@ def channel_gateway_configured() -> bool:
     configuration rather than anything a request says.
     """
     from src.config import env
+    from src.dalton.capabilities import is_messaging_gateway_allowed  # DALTON-HOOK(standalone-core)
 
-    return bool(env.CHANNEL_GATEWAY_URL and os.getenv("INTERNAL_SERVICE_TOKEN", "").strip())
+    return bool(
+        env.CHANNEL_GATEWAY_URL
+        and os.getenv("INTERNAL_SERVICE_TOKEN", "").strip()
+        and is_messaging_gateway_allowed()
+    )
 
 
 # =============================================================================

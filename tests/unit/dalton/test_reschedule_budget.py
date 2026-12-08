@@ -123,7 +123,9 @@ async def test_nack_defer_and_requeue_ceilings_count_reschedules_out(
     for call in mock_cursor.execute.call_args_list:
         assert "{_EFFECTIVE" not in re.sub(r"\s+", " ", call.args[0])
 
-    await outbox.defer_claimed_job(_JOB, attempts=2, max_attempts=5)
+    from src.server.database.runs import notification_parking
+
+    await notification_parking.defer_claimed_job(_JOB, attempts=2, max_attempts=5)
     sql = _sql(mock_cursor)
     assert f"({_EFFECTIVE_BARE} - " in sql
     assert "::int) >= %(max)s" in sql

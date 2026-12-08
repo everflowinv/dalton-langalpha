@@ -298,6 +298,9 @@ def retry_key(computer_id: str) -> str:
     both: a failure, or a newer table found there, says nothing about how a
     server shipping another of either will fare, so a fix to the runtime
     retries a stuck machine at once."""
+    # DALTON-HOOK(browser-kill-switch): distinguish filtered table (features.browser=false) from full table
+    if _excluded_units():
+        return f"toolset-retry:{computer_id}:{TOOLSET.code}:{target()}"
     return f"toolset-retry:{computer_id}:{TOOLSET.code}"
 
 

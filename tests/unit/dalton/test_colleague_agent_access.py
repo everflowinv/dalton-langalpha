@@ -1351,7 +1351,6 @@ class TestCrossUserReadOnlyAndLiveFS:
         gates = IdentityGates(
             user_memory=True,
             workspace_memory=True,
-            memo=True,
             workflow=True,
             workflow_fs=True,
             workflow_tool=True,

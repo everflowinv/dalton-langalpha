@@ -84,11 +84,11 @@ def test_registry_frontmatter_layout_and_refs() -> None:
         _DALTON_SKILL_SPECS,
         read_skill_description,
     )
-    from harness.agent.middleware.skills.registry import SKILL_REGISTRY
+    from harness.agent.middleware.skills.registry import builtin_skills
 
     assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
     assert SKILL_NAME in DALTON_SKILL_DEFINITIONS
-    assert SKILL_NAME in SKILL_REGISTRY
+    assert SKILL_NAME in builtin_skills()
 
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     assert skill_md.startswith("---\n")

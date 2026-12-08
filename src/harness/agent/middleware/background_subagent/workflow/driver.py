@@ -1004,8 +1004,8 @@ class WorkflowDriver:
             task_models = getattr(mw, "task_models", None)
             if task_models is None or not callable(getattr(task_models, "resolve", None)):
                 return None
-            from ptc_agent.agent.middleware.model_resilience import check_oauth_quota_cooldown
-            from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+            from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
+            from harness.config.agent import TaskAsk, TaskModelRefused
             from src.server.services.llm.subagents import (
                 select_verified_model_reviewer_candidate,
             )

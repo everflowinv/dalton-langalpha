@@ -40,7 +40,8 @@ def test_dalton_overlay_holds_the_flag_off_even_if_the_catalog_default_flips(
     monkeypatch, dalton_infra_config
 ):
     monkeypatch.setattr(features_module, "get_infrastructure_config", lambda: dalton_infra_config)
-    flipped = replace(features_module.FEATURES["claude_code_runtime"], enabled=True)
-    monkeypatch.setitem(features_module.FEATURES, "claude_code_runtime", flipped)
+    catalog = dict(features_module.feature_catalog())
+    catalog["claude_code_runtime"] = replace(catalog["claude_code_runtime"], enabled=True)
+    monkeypatch.setattr(features_module, "feature_catalog", lambda: catalog)
     assert features_module.system_flag("claude_code_runtime").enabled is False
     assert features_module.effective_flags({"claude_code_runtime": True})["claude_code_runtime"] is False

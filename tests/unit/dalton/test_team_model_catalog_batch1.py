@@ -7203,7 +7203,7 @@ class TestR8Fixes:
             verify_resume_route,
         )
         from src.dalton import sharing as sharing_mod
-        from src.server.app import setup as setup_mod
+        from src.server import runtime as runtime_mod
         from src.server.app.threads import messaging
         from src.server.database.conversation import queries as queries_db
         from src.server.database.runs import lifecycle as tl_db
@@ -7282,7 +7282,7 @@ class TestR8Fixes:
             "get_query_at_turn",
             create_autospec(
                 queries_db.get_query_at_turn,
-                return_value={"content": "retry raw input", "type": "user", "metadata": {}},
+                return_value={"content": "retry raw input", "type": "initial", "metadata": {}},
             ),
         )
 
@@ -7368,7 +7368,7 @@ class TestR8Fixes:
                 side_effect=lambda _tid, r, _uid, **_kw: r,
             ),
         )
-        monkeypatch.setattr(setup_mod, "agent_config", object(), raising=False)
+        monkeypatch.setattr(runtime_mod, "agent_config", object(), raising=False)
         monkeypatch.setattr(
             sharing_mod,
             "resolve_colleague_turn_admission",

@@ -89,7 +89,8 @@ from src.server.services.history.replay.errors import (
 from src.server.services.history.replay.keys import lines_epoch, lines_key
 from src.server.services.history.replay.lines import Line, line_of
 from src.server.services.history.replay.stubs import stub_lines
-from src.server.services.history.replay.turn import Inputs, group_queries
+# DALTON-HOOK(chat-large-upload): group failed steers onto stub fallback pages
+from src.server.services.history.replay.turn import Inputs, group_failed_steers, group_queries
 from src.server.utils.checkpoint_helpers import CheckpointBranchTipNotFound
 
 __all__ = [
@@ -156,6 +157,8 @@ async def build_replay_page(
     limit: int | None = None,
     budget: PageBudget | None = None,
     turn_fallback: bool = False,
+    # DALTON-HOOK(team-sharing): allow read-only projection without DB writeback
+    persist: bool = True,
     from_turn: Any | None = None,
 ) -> ReplayPage:
     """Replay lines for one page of the thread: with ``limit``, the newest N
@@ -187,7 +190,9 @@ async def build_replay_page(
     if branch is None:
         raise CheckpointReplayUnavailable("no checkpoint turns found")
     inputs, anchored, tip_id = branch
-    policy = cold.Policy(turn_fallback=turn_fallback)
+    # DALTON-HOOK(team-sharing): forward persist flag to cold.Policy
+    # DALTON-HOOK(personal-integrations): forward expected_purge_gen captured before replay reads
+    policy = cold.Policy(turn_fallback=turn_fallback, persist=persist, expected_purge_gen=rows.expected_purge_gen if persist else None)
 
     lost: list[Any] = []
 
@@ -206,6 +211,8 @@ async def build_replay_page(
                 inputs.queries_by_turn,
                 inputs.responses_by_turn,
                 rows.open_runs,
+                # DALTON-HOOK(chat-large-upload): forward failed_steers_by_turn onto unanchored/in-progress stubs
+                inputs.failed_steers_by_turn,
             ),
         )
         lost.extend(gone)
@@ -266,6 +273,8 @@ async def read_replay_page(
     before_turn: Any | None = None,
     limit: int | None = None,
     budget: PageBudget | None = None,
+    # DALTON-HOOK(team-sharing): allow read-only projection without DB writeback
+    persist: bool = True,
     from_turn: Any | None = None,
 ) -> tuple[ReplayPage, str]:
     """The page a thread replays as, and its source (``checkpoint`` or ``stub``).
@@ -293,6 +302,8 @@ async def read_replay_page(
             limit=limit,
             budget=budget,
             turn_fallback=source == "auto",
+            # DALTON-HOOK(team-sharing): read-only for a teammate's workspace
+            persist=persist,
             from_turn=from_turn,
         )
         return page, "checkpoint"
@@ -342,15 +353,17 @@ async def stub_page(
     ``cause``, the failure that sent the read here: a thread whose turns
     cannot pair is logged only at info, as older threads legitimately are."""
     queries_by_turn = group_queries(rows.queries)
-    turns = sorted(
+    all_turns = sorted(ti for ti in queries_by_turn if ti is not None)
+    turns = [
         ti
-        for ti in queries_by_turn
-        if ti is not None
-        and (before_turn is None or ti < before_turn)
+        for ti in all_turns
+        if (before_turn is None or ti < before_turn)
         and (from_turn is None or ti >= from_turn)
-    )
+    ]
     candidates = [(ti, None) for ti in (turns[-limit:] if limit is not None else turns)]
     lost: list[Any] = []
+    # DALTON-HOOK(chat-large-upload): forward failed steers onto stub fallback pages
+    failed_by_turn = group_failed_steers(rows.failed_steers, all_turns)
 
     async def read(selected: list[tuple[Any, None]]) -> dict[Any, list[Line]]:
         lines, gone = await stub_lines(
@@ -359,6 +372,7 @@ async def stub_page(
             queries_by_turn,
             rows.responses_by_turn,
             rows.open_runs,
+            failed_by_turn,
         )
         lost.extend(gone)
         return lines
@@ -441,7 +455,8 @@ async def project_turns(
         inputs,
         anchored,
         selected,
-        cold.Policy(claims_pass=claims_pass),
+        # DALTON-HOOK(personal-integrations): forward expected_purge_gen captured before replay reads
+        cold.Policy(claims_pass=claims_pass, expected_purge_gen=rows.expected_purge_gen),
     )
 
 

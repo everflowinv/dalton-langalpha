@@ -960,7 +960,7 @@ async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending
     identity = TurnIdentity(USER_ID, USER_ID, USER_ID)
 
     with (
-        patch.object(ptc_run, "setup") as mock_setup,
+        patch.object(ptc_run, "runtime") as mock_setup,
         patch.object(ptc_run, "ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=prior)),
         patch.object(ptc_run.carry, "prior_attempt", create_autospec(ptc_run.carry.prior_attempt, return_value=ptc_run.carry.PriorAttempt(latest=None, retried=None))),
         patch.object(ptc_run, "wait_or_steer", create_autospec(ptc_run.wait_or_steer, return_value=(True, None))),
@@ -2048,7 +2048,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
 
     from contextlib import ExitStack
 
-    mock_setup = SimpleNamespace(agent_config=cfg)
+    mock_setup = SimpleNamespace(agent_config=cfg, store=None)
     wm_cls = create_autospec(ptc_run.WorkspaceManager)
     wm_cls.get_instance.return_value = wm
     reg_cls = create_autospec(ptc_run.BackgroundRegistryStore)
@@ -2059,7 +2059,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
 
     acq_mock = create_autospec(ptc_run.acquire_session, side_effect=_fake_acq)
     patches = (
-        patch.object(ptc_run, "setup", mock_setup),
+        patch.object(ptc_run, "runtime", mock_setup),
         patch.object(ptc_run, "ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=prior_thread)),
         patch.object(ptc_run.carry, "prior_attempt", create_autospec(ptc_run.carry.prior_attempt, return_value=ptc_run.carry.PriorAttempt(latest=retried_run, retried=retried_run))),
         patch.object(ptc_run, "wait_or_steer", create_autospec(ptc_run.wait_or_steer, return_value=(True, None))),
@@ -2084,7 +2084,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
         patch.object(ptc_run, "BackgroundRegistryStore", reg_cls),
         patch("src.server.services.user_skills.skills_delivery_signature", return_value="sig"),
         patch("src.server.services.thread_agent.AgentInputs.read", side_effect=_fake_inputs_read),
-        patch("src.server.services.egress.direct_tools.order_ledger_for_turn", return_value=None),
+        patch("src.packs.finance.pack.order_ledger_for_turn", return_value=None),
         patch("src.server.services.wakeups.cancel_notice.ThreadCancelNotices"),
         patch.object(ptc_run, "acquire_session", acq_mock),
     )

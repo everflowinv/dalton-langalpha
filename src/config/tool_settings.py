@@ -9,7 +9,7 @@ import logging
 import re
 from typing import Any
 
-from ptc_agent.config.file_utils import _deep_merge, _read_yaml
+from harness.config.file_utils import _deep_merge, _read_yaml
 from src.config.core import AGENT_CONFIG_FILE, find_config_file, load_agent_config
 
 logger = logging.getLogger(__name__)

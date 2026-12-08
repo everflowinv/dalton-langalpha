@@ -42,7 +42,7 @@ from src.llms.llm import ModelConfig
 from src.server.app import mcp_builtin as mcp_builtin_app
 from src.server.app import oauth as oauth_app
 from src.server.app import plugins as plugins_app
-from src.server.app import setup as server_setup
+from src.server import runtime as server_runtime
 from src.server.database import account_disables as account_disables_db
 from src.server.database import mcp_config_version as mcp_ver_db
 from src.server.database import mcp_descriptions as mcp_desc_db
@@ -439,7 +439,7 @@ class TestPluginToggleThreeWayConsistency:
             create_autospec(mcp_ver_db.bump_user_versions, side_effect=_record_bump),
         )
         # Ensure live bundle_owners reflects current profile (not stale boot snapshot)
-        monkeypatch.setattr(server_setup, "bundle_owners", None)
+        monkeypatch.setattr(server_runtime, "bundle_owners", None)
 
         # User-installed plugins DB stubs (no installed rows; bundled path exercised end-to-end)
         monkeypatch.setattr(
@@ -505,7 +505,7 @@ class TestPluginToggleThreeWayConsistency:
         # Wire setup.agent_config for GET /api/v1/mcp/builtin-servers
         mcp_cfg = create_mcp_config({"tool_discovery_enabled": True, "servers": []})
         fake_agent_cfg = type("_Cfg", (), {"mcp": mcp_cfg})()
-        monkeypatch.setattr(server_setup, "agent_config", fake_agent_cfg)
+        monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
 
         app = create_test_app(plugins_app.router)
         app.include_router(mcp_builtin_app.router)

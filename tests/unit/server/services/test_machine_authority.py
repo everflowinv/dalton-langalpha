@@ -427,7 +427,7 @@ class TestStopEntersThroughTheMachine(_Base):
     @pytest.mark.asyncio
     async def test_archive_reads_the_machines_status_too(self):
         """A stopped project shadow cannot authorize archiving a running machine."""
-        from src.server.services.computer_errors import ComputerNotStoppedError
+        from src.server.contracts.computer_errors import ComputerNotStoppedError
 
         ws_id = str(uuid.uuid4())
         manager = self._manager()
@@ -1086,7 +1086,7 @@ class TestArchiveClaim(_Base):
     async def test_archive_claim_blocks_start_before_provider_call(self, wins):
         from unittest.mock import create_autospec
 
-        from ptc_agent.core.sandbox.runtime import RuntimeState, SandboxRuntime
+        from harness.core.sandbox.runtime import RuntimeState, SandboxRuntime
         from src.server.database import computer as computer_db
 
         manager = self._manager()
@@ -1143,8 +1143,8 @@ class TestArchiveClaim(_Base):
     async def test_failed_archive_keeps_recovery_claim_when_provider_unreachable(self):
         from unittest.mock import create_autospec
 
-        from ptc_agent.core.sandbox.runtime import SandboxRuntime
-        from src.server.services.computer_errors import ArchiveProviderError
+        from harness.core.sandbox.runtime import SandboxRuntime
+        from src.server.contracts.computer_errors import ArchiveProviderError
 
         manager = self._manager()
         manager._machine_has_active_tasks = create_autospec(

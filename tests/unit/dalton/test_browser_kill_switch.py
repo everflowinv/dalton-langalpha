@@ -38,7 +38,6 @@ from harness.core.sandbox._shared import (
 )
 from harness.core.sandbox.browser_runtime import protocol
 from harness.core.sandbox.providers import provider_class
-from harness.core.sandbox.providers.docker import DockerProvider
 from harness.core.sandbox.sandbox import Sandbox
 from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
 from src.config.core import clear_config_cache
@@ -241,6 +240,7 @@ async def test_browser_routes_and_view_helpers_unavailable_under_dalton_overlay(
     expected_unavailable = {
         "state": "unavailable",
         "url": None,
+        "video_url": None,
         "expires_in": None,
         "local_url": None,
         "native": False,

@@ -2889,7 +2889,7 @@ def check_drive_startup_guard(log: logging.Logger) -> bool:
     """
     from src.config import features as feature_catalog
 
-    spec = feature_catalog.FEATURES.get("drive")
+    spec = feature_catalog.feature_catalog().get("drive")
     if spec is None:
         return False
     override = feature_catalog.get_infrastructure_config().features.get("drive")

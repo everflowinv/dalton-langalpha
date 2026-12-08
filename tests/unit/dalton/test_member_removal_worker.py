@@ -1925,7 +1925,7 @@ async def test_worker_local_mode_skips_supabase_http_and_lifecycle_start_stop(
 async def test_setup_lifespan_mounts_member_removal_worker() -> None:
     """Verify ``src/server/app/setup.py`` mounts ``MemberRemovalWorker`` start and stop with DALTON-HOOK."""
     setup_path = (
-        Path(__file__).resolve().parents[3] / "src" / "server" / "app" / "setup.py"
+        Path(__file__).resolve().parents[3] / "src" / "server" / "app" / "lifespan.py"
     )
     text = setup_path.read_text(encoding="utf-8")
     assert "DALTON-HOOK(member-removal)" in text

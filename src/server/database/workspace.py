@@ -956,7 +956,7 @@ async def create_workspace_on_computer(
                         exact_taken = conflict_info.get("exact_name_taken")
                         if exact_taken is not None:
                             raise WorkspaceNameTaken(exact_taken[0], exact_taken[1])
-                        from src.server.services.computer_errors import (
+                        from src.server.contracts.computer_errors import (
                             DuplicateWorkspaceConflictError,
                         )
 

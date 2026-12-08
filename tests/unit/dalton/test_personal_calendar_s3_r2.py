@@ -962,7 +962,7 @@ async def test_personal_thread_outbound_gates_send_message_and_delegate_to_analy
 
     # 3. End-to-end hook in src/tools/messaging/tools.py:_send refuses BEFORE gateway HTTP call
     call_mock = AsyncMock()
-    monkeypatch.setattr(messaging_tools_mod, "_call", call_mock)
+    monkeypatch.setattr(messaging_tools_mod, "gateway_call", call_mock)
     monkeypatch.setattr(
         guard_mod,
         "check_personal_thread_send_allowed",

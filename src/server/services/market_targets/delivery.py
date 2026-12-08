@@ -234,7 +234,7 @@ async def execute_market_target(job: dict) -> None:
     from src.dalton.settings import is_dalton_enabled
 
     if is_dalton_enabled():
-        if await outbox_db.exhaust_alert(job_id, attempts=attempts):
+        if await outbox_alerts_db.exhaust_alert(job_id, attempts=attempts):
             logger.info(
                 f"{_LOG} Dalton does not wake idle threads; holding {subject} "
                 f"for the next turn on thread {thread_id}"

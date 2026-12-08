@@ -626,7 +626,7 @@ class TestStopTask:
 def test_the_stop_argument_points_to_task_stop_as_primary():
     # DALTON-HOOK(subagent-cancel): the tool descriptions and coordination prompt
     # use Task(action="stop") as primary while ThreadStatus keeps a thin alias.
-    from src.ptc_agent.agent.middleware.background_subagent.subagent import (
+    from harness.agent.middleware.background_subagent.subagent import (
         TASK_TOOL_DESCRIPTION,
     )
     from src.tools.thread_status.tool import THREAD_STATUS_DOC
@@ -640,7 +640,7 @@ def test_the_stop_argument_points_to_task_stop_as_primary():
     assert "用户取消的任务未经用户明确要求不自动恢复或重新派发" in TASK_TOOL_DESCRIPTION
     text = (
         Path(__file__).resolve().parents[4]
-        / "src/ptc_agent/agent/prompts/templates/components/subagent_coordination.md.j2"
+        / "src/harness/agent/prompts/templates/components/subagent_coordination.md.j2"
     ).read_text(encoding="utf-8")
     assert 'Task(action="stop", task_id="...")' in text
     assert "用户取消的任务未经用户明确要求不自动恢复或重新派发" in text

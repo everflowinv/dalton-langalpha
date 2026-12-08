@@ -154,6 +154,7 @@ function refusedBefore(m: MessageRecord, turn: number): boolean {
  * A type this build does not know is written for the model as well, so its
  * row is a fixed label with the text behind the expander.
  */
+// DALTON-HOOK(chat-large-upload): accept opensHidden to distinguish onboarding kickoffs from file-only turns
 function turnOpenerRow(
   event: HistoryEvent,
   pairIndex: number,

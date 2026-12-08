@@ -1795,7 +1795,7 @@ async def test_attach_request_files_materializes_via_pull_direct_without_base64_
     async def _fake_get_query_at_turn(thread_id: str, turn_index: int) -> dict[str, Any]:
         return {
             "content": "Audit the DCF sheet",
-            "type": "user",
+            "type": "initial",
             "metadata": {
                 "additional_context": serialized_ctx,
                 "attachments": att_meta,
@@ -4141,7 +4141,6 @@ async def test_parked_steer_failure_after_run_end_surfaces_via_status_and_wakes_
     for the owner while hiding them from non-owner readers."""
     from src.server.app.threads import messaging as messaging_app
     from src.server.database.runs import lifecycle as tl_db
-    from src.server.database.runs import outbox as outbox_db
     from src.server.services.report_back import steer_executor
 
     tid = str(uuid.uuid4())
@@ -4183,15 +4182,17 @@ async def test_parked_steer_failure_after_run_end_surfaces_via_status_and_wakes_
     async def _fake_wake(thread_id: str) -> None:
         woken_threads.append(thread_id)
 
+    from src.server.database.runs import steers as steers_db
+
     monkeypatch.setattr(
-        outbox_db,
+        steers_db,
         "get_steer_job",
-        create_autospec(outbox_db.get_steer_job, return_value=job_row),
+        create_autospec(steers_db.get_steer_job, return_value=job_row),
     )
     monkeypatch.setattr(
-        outbox_db,
+        steers_db,
         "finish_claimed_steer",
-        create_autospec(outbox_db.finish_claimed_steer, side_effect=_fake_finish_claimed),
+        create_autospec(steers_db.finish_claimed_steer, side_effect=_fake_finish_claimed),
     )
     orig_get_latest_attempt = tl_db.get_latest_attempt
     monkeypatch.setattr(
@@ -4259,15 +4260,15 @@ async def test_parked_steer_failure_after_run_end_surfaces_via_status_and_wakes_
         }
     ]
     monkeypatch.setattr(
-        outbox_db,
+        steers_db,
         "list_pending_steers",
-        create_autospec(outbox_db.list_pending_steers, return_value=[]),
+        create_autospec(steers_db.list_pending_steers, return_value=[]),
     )
     monkeypatch.setattr(
-        outbox_db,
+        steers_db,
         "list_failed_steers_for_status",
         create_autospec(
-            outbox_db.list_failed_steers_for_status, return_value=expected_failed
+            steers_db.list_failed_steers_for_status, return_value=expected_failed
         ),
     )
     from src.dalton import settings as dalton_settings
@@ -6982,7 +6983,6 @@ async def test_staged_attachment_steer_end_to_end_reaches_model(upload_env, tmp_
 
     from src.server.database import chat_attachments as chat_attachments_db
     from src.server.database import workspace as ws_db
-    from src.server.database.runs import outbox as outbox_db
     from src.server.handlers.chat.admission_gate import steer_allowed, wait_or_steer
     from src.server.models.chat import ChatRequest
     from src.server.services.report_back import steer as steer_svc
@@ -7070,7 +7070,9 @@ async def test_staged_attachment_steer_end_to_end_reaches_model(upload_env, tmp_
         async def get_sandbox(self):
             return self.sandbox
 
-    monkeypatch.setattr(outbox_db, "admit_steer", create_autospec(outbox_db.admit_steer, side_effect=_admit_steer))
+    from src.server.database.runs import steers as steers_db
+
+    monkeypatch.setattr(steers_db, "admit_steer", create_autospec(steers_db.admit_steer, side_effect=_admit_steer))
     monkeypatch.setattr(
         ws_db,
         "get_workspace",

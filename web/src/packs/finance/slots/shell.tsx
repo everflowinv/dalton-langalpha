@@ -25,8 +25,9 @@ const shell: ShellPart = {
     {
       section: 'dashboard',
       paths: ['/dashboard'],
+      // DALTON-HOOK(i18n): Dashboard reaches McpPrimitives ('mcp') in Dalton chunk graph
       load: withCopy(() => import('../../../pages/Dashboard/Dashboard'), [
-        'automation', 'customDashboard', 'dashboard', 'filePanel', 'marketView', 'settings',
+        'automation', 'customDashboard', 'dashboard', 'filePanel', 'marketView', 'mcp', 'settings',
       ]),
       warm: 'start',
     },

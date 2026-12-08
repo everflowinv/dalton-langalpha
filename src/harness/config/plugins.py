@@ -239,7 +239,10 @@ class Bundle:
         name of its folder, which is the pack's and its agent part's; None
         for a bundle under ``plugins/``."""
         folder = self.path.parent
-        return None if folder == BUNDLES_DIR else folder.parent.name
+        # DALTON-HOOK(standalone-core): extra plugin dirs are not pack folders
+        if folder == BUNDLES_DIR or folder not in bundle_folders():
+            return None
+        return folder.parent.name
 
 
 def _off(on_disk: list[Bundle]) -> list[Bundle]:

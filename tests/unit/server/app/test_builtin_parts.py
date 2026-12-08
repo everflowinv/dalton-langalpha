@@ -161,7 +161,14 @@ def test_every_route_the_app_serves_is_a_parts():
     served = [route for route in app.routes if hasattr(route, "endpoint") and route.path not in own]
 
     assert served
-    assert [r.path for r in served if _route_key(r) not in declared] == []
+    # DALTON-HOOK(sync17-layers): Dalton routers under src.dalton.* are mounted directly
+    # on app rather than converted into a pack in sync17.
+    assert [
+        r.path
+        for r in served
+        if _route_key(r) not in declared
+        and not (getattr(r.endpoint, "__module__", "") or "").startswith("src.dalton.")
+    ] == []
 
 
 def _service(name: str, log: list[str], *, entry_raises: bool = False):

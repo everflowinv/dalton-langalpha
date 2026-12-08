@@ -168,7 +168,7 @@ class BackgroundSubagentMiddleware(AgentMiddleware):
         target_model = model_name or self.model_name_for(subagent_type, override)
         if target_client is None:
             return None, None
-        from ptc_agent.agent.middleware.model_resilience import (
+        from harness.agent.middleware.model_resilience import (
             check_oauth_quota_cooldown_info,
         )
 

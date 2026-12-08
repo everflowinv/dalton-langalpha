@@ -607,7 +607,7 @@ async def test_thread_resolver_and_resolve_llm_config_preserve_explicit_variant_
     import copy
     from types import SimpleNamespace
     from harness.config.agent import LLMConfig
-    from src.server.app import setup as setup_mod
+    from src.server import runtime as runtime_mod
     from src.server.services import thread_agent
     from src.server.services.llm import config as llm_cfg
     from src.server.services.shared_workspaces.turn import TurnIdentity
@@ -657,7 +657,7 @@ async def test_thread_resolver_and_resolve_llm_config_preserve_explicit_variant_
 
     get_pref_mock = create_autospec(user_models.get_model_preference, return_value={})
     with (
-        patch.object(setup_mod, "agent_config", _BaseCfg()),
+        patch.object(runtime_mod, "agent_config", _BaseCfg()),
         patch("src.llms.llm.LLM.get_model_config", return_value=catalog),
         patch.object(llm_cfg, "require_policy", new=create_autospec(llm_cfg.require_policy, return_value=_fake_policy())),
         patch.object(llm_cfg, "policy_refuses", new=create_autospec(llm_cfg.policy_refuses, return_value=None)),

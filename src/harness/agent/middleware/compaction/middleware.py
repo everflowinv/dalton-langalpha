@@ -1157,8 +1157,8 @@ class CompactionMiddleware(AgentMiddleware):
             return None
         from datetime import UTC, datetime
 
-        from ptc_agent.agent.middleware.runtime_context.durable import written_row
-        from ptc_agent.agent.middleware.runtime_context.turn import (
+        from harness.agent.middleware.runtime_context.durable import written_row
+        from harness.agent.middleware.runtime_context.turn import (
             team_memory_row_for_messages,
         )
 

@@ -97,6 +97,8 @@ async def test_a_machine_the_pass_could_not_connect_to_is_held_off(caplog):
     hold_off = AsyncMock()
 
     with (
+        # DALTON-HOOK(computer-cli-tokens-off): opt into the sweep in this unit test
+        patch("src.dalton.settings.is_computer_cli_tokens_enabled", return_value=True),
         patch.object(
             db, "claim_due", AsyncMock(return_value=[_row("dark"), _row("failing"), _row("ok")])
         ),
@@ -123,6 +125,8 @@ async def test_the_tunnel_gateways_own_outage_is_not_held_off():
     hold_off = AsyncMock()
 
     with (
+        # DALTON-HOOK(computer-cli-tokens-off): opt into the sweep in this unit test
+        patch("src.dalton.settings.is_computer_cli_tokens_enabled", return_value=True),
         patch.object(db, "claim_due", AsyncMock(return_value=[_row("c-1")])),
         patch.object(db, "hold_off", hold_off),
         patch.object(sweeper, "_prune_calls", AsyncMock()),

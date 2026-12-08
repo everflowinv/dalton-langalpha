@@ -1205,7 +1205,7 @@ class TestWriteEndpointsRejectColleagues:
             threads_messaging, "get_thread_auth_meta", auth_meta_mock
         )
         monkeypatch.setattr(
-            threads_messaging.setup, "agent_config", object(), raising=False
+            threads_messaging.runtime, "agent_config", object(), raising=False
         )
         with pytest.raises(HTTPException) as exc_route_new:
             await threads_messaging.send_new_thread_message(

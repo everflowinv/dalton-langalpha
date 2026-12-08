@@ -40,8 +40,13 @@ def test_the_environment_refuses_a_setting_under_its_former_name(monkeypatch):
     from another."""
     module = _database_module()
     monkeypatch.setattr(module, "load_dotenv", lambda *args, **kwargs: None)
+    # DALTON-HOOK(standalone-core): _compat_renamed maps single former names with a warning
+    # and raises RenamedSettingError when both former and current names conflict.
     monkeypatch.delenv("LANGALPHA_CONFIG_FILE", raising=False)
     monkeypatch.setenv("PTC_CONFIG_FILE", "/srv/agent_config.yaml")
+    module.load_environment()
+    assert module.os.environ["LANGALPHA_CONFIG_FILE"] == "/srv/agent_config.yaml"
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", "/srv/other_config.yaml")
     with pytest.raises(RuntimeError, match="PTC_CONFIG_FILE was renamed to LANGALPHA_CONFIG_FILE"):
         module.load_environment()
 

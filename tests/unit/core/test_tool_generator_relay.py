@@ -142,11 +142,10 @@ class TestRelayBoundEmission:
         # Each tools/call send is budgeted above the relay's 55s wall.
         assert "_HTTP_CALL_BUDGET = 65.0" in code
         # DALTON-HOOK(mcp-call-timeout): the send budget is per-server config
-        # (call_timeout_s, defaulting to _HTTP_CALL_BUDGET): the per-exchange
-        # client and the per-send deadline (which also bounds data-token
-        # resends on the pooled client) both come from the config field.
-        assert "_client_for(cfg, cfg.call_timeout_s)" in code
-        assert "deadline = time.monotonic() + cfg.call_timeout_s" in code
+        # (call_budget, incorporating relay_timeout / call_timeout_s / _HTTP_CALL_BUDGET):
+        # the per-exchange client and the per-send deadline both come from the config field.
+        assert "_client_for(cfg, cfg.call_budget)" in code
+        assert "deadline = time.monotonic() + cfg.call_budget" in code
 
     def test_client_config_has_no_url_or_headers_for_relay_builtin(self):
         gen = ToolFunctionGenerator()
@@ -323,9 +322,25 @@ class TestBuiltinRemoteHash:
                 relay=True, **fields,
             )
 
-        before = json.dumps(
-            {"name": "warehouse", "transport": "http", "relay": True, "auth": None},
-            sort_keys=True,
+        # DALTON-HOOK(standalone-core): _compute_builtin_remote_config_hash also folds
+        # profile and connector cutover state into the digest so cutover flips refresh overlays.
+        from src.dalton.capabilities import resolve_connector_cutover_state
+        from src.dalton.profile import resolve_profile
+
+        before = "\n".join(
+            [
+                json.dumps(
+                    {"name": "warehouse", "transport": "http", "relay": True, "auth": None},
+                    sort_keys=True,
+                ),
+                json.dumps(
+                    {
+                        "dalton_profile": resolve_profile().value,
+                        "dalton_cutover_state": resolve_connector_cutover_state().value,
+                    },
+                    sort_keys=True,
+                ),
+            ]
         )
         assert self._hash(relayed()) == hashlib.sha256(before.encode()).hexdigest()
         assert len({

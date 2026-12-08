@@ -586,7 +586,7 @@ async def test_analyst_report_message_includes_language_notice():
     owed = executor.OwedAnalystReport(
         origin={"ptc_workspace_id": "ws-googl"},
         dispatcher_thread_id="home-1",
-        ptc_thread_id="ptc-99",
+        analyst_thread_id="ptc-99",
         final_status="completed",
     )
     with patch.object(
@@ -616,10 +616,10 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
     from src.server.database.runs import outbox as outbox_db
     from src.server.services.report_back import notify_turn
     from src.server.services.report_back.handoff import core, executor
-    from src.server.services.report_back.handoff.keys import (
+    from src.server.contracts.handoff_keys import (
         ORIGIN_KIND,
         ORIGIN_THREAD_FIELD,
-        ptc_origin_key,
+        origin_key,
         user_pending_key,
         watch_key,
     )
@@ -627,7 +627,7 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
     from tests.unit.server.handlers.chat.redis_fakes import FakeCache
 
     cache = FakeCache()
-    cache.kv[ptc_origin_key("ptc-dash")] = {
+    cache.kv[origin_key("ptc-dash")] = {
         "origin": ORIGIN_KIND,
         "report_back": True,
         ORIGIN_THREAD_FIELD: "t-1",
@@ -717,7 +717,7 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
         assert offer is not None
         assert "failed before it finished" in offer.content
         assert "运行被中断，系统会续跑，完成后会再回报" in offer.content
-        origin_after_offer = cache.kv[ptc_origin_key("ptc-dash")]
+        origin_after_offer = cache.kv[origin_key("ptc-dash")]
         assert origin_after_offer["awaiting_resume"]["analyst_run_id"] == "ptc-run-0"
         assert origin_after_offer["awaiting_resume"]["dispatch_gen"] == "gen-1"
 
@@ -742,7 +742,7 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
         )
         assert get_latest_mock.await_count == latest_calls_before_clear
         assert "ptc-dash" in cache.client.sets.get(watch_key("t-1"), set())
-        assert ptc_origin_key("ptc-dash") in cache.kv
+        assert origin_key("ptc-dash") in cache.kv
 
         # Round 1: resumed analyst run's report_back revokes awaiting_resume and delivers completion.
         ok_job = {
@@ -758,7 +758,7 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
             },
         }
         await core._exec_handoff_report_back(ok_job)
-        assert "awaiting_resume" not in cache.kv[ptc_origin_key("ptc-dash")]
+        assert "awaiting_resume" not in cache.kv[origin_key("ptc-dash")]
         post_mock.assert_awaited_once()
         posted_msg = post_mock.await_args.kwargs["body"]["messages"][0]["content"]
         assert "has completed." in posted_msg
@@ -785,7 +785,7 @@ async def test_worker_lost_steered_delivery_resumed_completes_before_old_watch_c
             }
         )
         assert "ptc-dash" not in cache.client.sets.get(watch_key("t-1"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
 
 @pytest.mark.asyncio

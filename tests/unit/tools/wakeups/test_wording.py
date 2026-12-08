@@ -45,10 +45,12 @@ def test_placement_lines_are_the_approved_templates():
 
 # DALTON-HOOK(hide-trading): pin no-trading schedule_wakeup wording without order / watch_elsewhere
 def test_no_trading_tool_doc_and_trigger_fields_omit_orders():
-    assert wording.SCHEDULE_WAKEUP_DOC_NO_TRADING == approved.SCHEDULE_WAKEUP_DOC_NO_TRADING
-    assert wording.TRIGGER_MODEL_DOC_NO_TRADING == approved.TRIGGER_MODEL_DOC_NO_TRADING
-    assert "order" not in wording.TRIGGER_FIELDS_NO_TRADING
-    assert set(wording.TRIGGER_FIELDS_NO_TRADING) == {
+    no_trading_kinds = ("at", "cron", "price")
+    assert wording.schedule_wakeup_doc(no_trading_kinds) == approved.SCHEDULE_WAKEUP_DOC_NO_TRADING
+    assert wording.trigger_model_doc(no_trading_kinds) == approved.TRIGGER_MODEL_DOC_NO_TRADING
+    fields = wording.trigger_fields(no_trading_kinds)
+    assert "order" not in fields
+    assert set(fields) == {
         "label",
         "at",
         "cron",

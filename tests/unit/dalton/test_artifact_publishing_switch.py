@@ -480,14 +480,14 @@ async def threads_client():
 @contextmanager
 def _gated_send_route():
     """The send route with everything past the Dalton gate stubbed out."""
-    from src.server.app import setup as setup_module
+    from src.server import runtime as runtime_module
 
     wm_singleton = MagicMock()
     wm_singleton.has_ready_session.return_value = True
     stream = MagicMock(return_value=_empty_async_gen())
 
     with (
-        patch.object(setup_module, "agent_config", MagicMock()),
+        patch.object(runtime_module, "agent_config", MagicMock()),
         patch(
             "src.server.services.llm.config.resolve_llm_config",
             new=AsyncMock(return_value=_stub_config()),

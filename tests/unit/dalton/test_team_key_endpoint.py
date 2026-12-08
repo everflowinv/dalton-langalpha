@@ -218,8 +218,8 @@ def _patch_resolve_llm_config_deps(
     )
     monkeypatch.setattr(
         user_skills_svc,
-        "shared_computer_withheld",
-        create_autospec(user_skills_svc.shared_computer_withheld, return_value=frozenset()),
+        "computer_withheld_skills",
+        create_autospec(user_skills_svc.computer_withheld_skills, return_value=frozenset()),
     )
 
     import src.server.database.api_keys as api_keys_db

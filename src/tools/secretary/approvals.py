@@ -153,7 +153,7 @@ async def build_create_workspace_snapshot(
     )
     from src.server.database.user import get_user
     from src.server.models.computer import ComputerStatus
-    from src.server.services.computer_errors import NeedsComputer
+    from src.server.contracts.computer_errors import NeedsComputer
     from src.server.services.computer_reach import pick_computer
     from src.tools.secretary.utils import spoken_computer_name
 

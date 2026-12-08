@@ -96,7 +96,7 @@ def _torn_stream_recovery(
     """
     parts: list[str] = []
     if registry is not None and registry.thread_id:
-        from ptc_agent.agent.transcript.store import task_subdir
+        from harness.agent.transcript.store import task_subdir
 
         transcript_dir = task_subdir(str(registry.thread_id)[:8], task.task_id)
         parts.append(

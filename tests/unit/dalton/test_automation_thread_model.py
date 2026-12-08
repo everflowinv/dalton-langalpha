@@ -60,7 +60,7 @@ def _send_route_stubs(
     dalton_auth_enabled: bool = False,
 ):
     """Stub ``POST /threads/{id}/messages`` and ``/retry`` with ``create_autospec`` doubles."""
-    from src.server.app import setup as setup_module
+    from src.server import runtime as runtime_module
     from src.server.app.threads import router
     from src.server.dependencies.usage_limits import ChatAuthResult
 
@@ -188,7 +188,7 @@ def _send_route_stubs(
                 return_value={"workspace_id": _WS, "user_id": _USER, "status": "running"}
             ),
         ),
-        patch.object(setup_module, "agent_config", MagicMock()),
+        patch.object(runtime_module, "agent_config", MagicMock()),
         patch("src.server.services.llm.config.resolve_llm_config", new=resolve_mock),
         patch(
             "src.server.services.llm.thread_model.user_models.get_model_preference",
@@ -1055,7 +1055,7 @@ async def _drive_automation_ptc_through_begin_run(
     execution_rows: dict[str, dict[str, object]] | None = None,
 ):
     from src.dalton.services import automation_subscription_fallback as fb_mod
-    from src.server.app import setup as app_setup
+    from src.server import runtime as app_runtime
     from src.server.database import conversation as qr_db
     from src.server.database.runs import lifecycle as tl_db
     from src.server.dependencies import usage_limits
@@ -1081,7 +1081,7 @@ async def _drive_automation_ptc_through_begin_run(
     )
 
     patches = [
-        patch.object(app_setup, "agent_config", base_cfg),
+        patch.object(app_runtime, "agent_config", base_cfg),
         patch.object(
             ptc_run.WorkspaceManager,
             "get_instance",

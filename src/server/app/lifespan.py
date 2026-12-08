@@ -381,6 +381,7 @@ async def _lifespan(
     """Initialize resources when server starts, cleanup when stops. The
     parts' services are entered on the stacks ``lifespan`` holds, so a start
     that fails after entering them stops them there."""
+    # DALTON-HOOK(data-map): bind module-level Dalton background task handles inside lifespan
     global \
         _dalton_health_startup_task, \
         _dalton_transcription_reconcile_task, \

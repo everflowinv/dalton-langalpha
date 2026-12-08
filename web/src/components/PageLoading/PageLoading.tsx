@@ -92,6 +92,7 @@ function PageLoading({ variant = 'screen' }: PageLoadingProps) {
       <div className="page-loading__center">
         <p className="page-loading__label">
           <span className="page-loading__bytes" aria-hidden="true">
+            {/* DALTON-HOOK(brand-name): render dynamic brand byte-walk */}
             <span className="page-loading__bytes-strip" style={byteWalkStyle}>
               {byteWalk.map((bits, i) => (
                 <span key={i}>{bits}</span>

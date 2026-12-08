@@ -115,7 +115,7 @@ async def _is_request_allowed(url: str, workspace_serve_prefix: str | None) -> b
         # public name resolves into 198.18.0.0/15, which the check above calls
         # private; the in-house guard's real-target recheck decides instead,
         # and the gated fetch that follows dials the rechecked address.
-        from src.tools.web.inhouse.guard import host_passes_guard
+        from src.utils.guarded_fetch import host_passes_guard
 
         return await host_passes_guard(parsed.hostname)
     return True

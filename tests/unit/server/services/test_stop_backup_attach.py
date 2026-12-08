@@ -108,6 +108,9 @@ def _make_provider_and_runtime(
     runtime.fetch_working_dir.return_value = work_dir
     runtime.start.return_value = None
     runtime.stop.return_value = None
+    runtime.exec_deadline_s.return_value = 30.0
+    runtime.transfer_deadline_s.return_value = 30.0
+    runtime.upload_files_deadline_s.return_value = 30.0
 
     provider = create_autospec(SandboxProvider, instance=True)
     if get_side_effect is not None:

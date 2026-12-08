@@ -9,8 +9,8 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from harness.agent import graph as graph_mod
 from harness.agent.agent import AgentBuilder
+from src.server.services import agent_build as agent_build_mod
 from harness.config.agent import AgentConfig
 from harness.core.mcp_registry import MCPRegistry
 from harness.core.sandbox.sandbox import Sandbox
@@ -242,24 +242,24 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
     config.x_search_enabled = False
 
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "AgentBuilder",
         create_autospec(AgentBuilder, return_value=ptc_agent_instance),
     )
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "fetch_user_data_counts",
-        create_autospec(graph_mod.fetch_user_data_counts, return_value={}),
+        create_autospec(agent_build_mod.fetch_user_data_counts, return_value={}),
     )
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "_read_workspace_naming",
-        create_autospec(graph_mod._read_workspace_naming, return_value=None),
+        create_autospec(agent_build_mod._read_workspace_naming, return_value=None),
     )
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "_read_harness_blocks",
-        create_autospec(graph_mod._read_harness_blocks, return_value=({}, None)),
+        create_autospec(agent_build_mod._read_harness_blocks, return_value=({}, None)),
     )
     monkeypatch.setattr(
         access_tiers,
@@ -292,7 +292,7 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
         create_autospec(data_map_mod.warm_turn_data_map, return_value=None),
     )
 
-    await graph_mod.build_agent_graph_with_session(
+    await agent_build_mod.build_agent_graph_with_session(
         session=session,
         config=config,
         user_id="user-1",
@@ -388,7 +388,8 @@ async def _run_ptc_with_real_origin_classification(
             tool_exposure_mode="ptc",
             enabled_tools=None,
             subagents=SimpleNamespace(enabled=False),
-        )
+        ),
+        store=None,
     )
     inputs_mock = create_autospec(AgentInputs, instance=True)
     inputs_mock.project = SimpleNamespace(workspace_root="/tmp/ws")
@@ -397,7 +398,7 @@ async def _run_ptc_with_real_origin_classification(
 
     with ExitStack() as stack:
         for attr, fake in [
-            ("setup", setup_mock),
+            ("runtime", setup_mock),
             ("WorkspaceManager", ws_manager_cls),
             ("BackgroundRegistryStore", registry_store_cls),
             (
@@ -537,7 +538,7 @@ async def _run_ptc_with_real_origin_classification(
         )
         stack.enter_context(
             patch(
-                "src.server.services.egress.direct_tools.order_ledger_for_turn",
+                "src.packs.finance.pack.order_ledger_for_turn",
                 create_autospec(order_ledger_for_turn, return_value=None),
             )
         )
@@ -946,10 +947,10 @@ async def test_thread_maintenance_aligns_is_automation_turn_with_latest_attempt(
         create_autospec(AgentInputs.read, return_value=inputs_mock),
     )
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "build_agent_graph_with_session",
         create_autospec(
-            graph_mod.build_agent_graph_with_session,
+            agent_build_mod.build_agent_graph_with_session,
             side_effect=_capture_graph_build,
         ),
     )
@@ -1040,10 +1041,10 @@ async def test_handoff_brief_aligns_is_automation_turn_with_latest_attempt(
         create_autospec(handoff_brief.get_checkpointer, return_value=object()),
     )
     monkeypatch.setattr(
-        graph_mod,
+        agent_build_mod,
         "build_agent_graph_with_session",
         create_autospec(
-            graph_mod.build_agent_graph_with_session,
+            agent_build_mod.build_agent_graph_with_session,
             side_effect=_capture_graph_build,
         ),
     )

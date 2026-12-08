@@ -616,7 +616,11 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
             return ExecResult(exit_code=0, stdout="local_helper\n", stderr="")
         return ExecResult(exit_code=0, stdout="", stderr="")
 
+    async def _exec_call(cmd: str, *_args: Any, **_kwargs: Any) -> ExecResult:
+        return await _runtime_call(None, cmd)
+
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
     # 1. missing_import reads only the RAISED_FILE record's own name, takes its
     # base package, and nothing a run printed can name one: a forged
@@ -653,6 +657,7 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     assert warn_spy.call_count == 2
 
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
     # 3. _install_package and _install_dependencies pass --system
     commands.clear()
@@ -767,6 +772,7 @@ async def test_sandbox_pip_install_uses_system_and_skips_local_workspace_dirs(
     assert not any("uv pip install" in c for c in commands)
 
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._exec_call.side_effect = _exec_call
 
 
 # ---------------------------------------------------------------------------

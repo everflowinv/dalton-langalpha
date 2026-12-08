@@ -219,7 +219,7 @@ SCHEDULE_WAKEUP_DOC_NO_TRADING = (
     "Returns:\n"
     "    What is pending afterwards: each wakeup's id (for cancel; the user knows it by its label), what it waits for, and when it next fires and stops or lapses.\n"
     "\n"
-    "A wakeup that fires while you are working arrives in this turn; otherwise it starts a new turn here with no user message. When that turn finds nothing the user needs to hear, end it with quiet instead of replying. Cancel your own wakeups once their goal is met."
+    "A wakeup that fires while you are working arrives in this turn; otherwise it starts a new turn here with no user message. When that turn finds nothing the user needs to hear, end it with quiet instead of replying. Cancel your own wakeups once their goal is met, such as an entry taken."
 )
 
 TRIGGER_MODEL_DOC_NO_TRADING = "Set exactly one of at, cron, price."

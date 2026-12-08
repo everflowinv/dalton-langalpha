@@ -453,7 +453,7 @@ async def test_analyst_report_formats_workspace_owner_attribute(
     owed = handoff_executor.OwedAnalystReport(
         origin={"ptc_workspace_id": "ws-bob", "user_id": "u-alice"},
         dispatcher_thread_id="th-cos",
-        ptc_thread_id="th-123",
+        analyst_thread_id="th-123",
         final_status="completed",
         run_id="run-1",
     )

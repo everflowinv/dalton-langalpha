@@ -15,7 +15,7 @@ from src.dalton import auth as dalton_auth
 from src.dalton.services import automation_subscription_fallback as fb_mod
 from src.dalton.services import automation_thread_model as atm_mod
 from src.llms.llm import LLM as LLMFactory
-from src.server.app import setup as app_setup
+from src.server import runtime as app_runtime
 from src.server.database import automation_executions as exec_db
 from src.server.database import conversation as qr_db
 from src.server.database import oauth_tokens as oauth_db
@@ -170,7 +170,7 @@ async def _drive_ptc_pre_start(
     )
 
     patches = [
-        patch.object(app_setup, "agent_config", base_cfg),
+        patch.object(app_runtime, "agent_config", base_cfg),
         patch.object(
             ptc_run.WorkspaceManager,
             "get_instance",
@@ -708,7 +708,7 @@ def _notification_route_stubs(
                 },
             ),
         ),
-        patch.object(app_setup, "agent_config", _make_agent_config("base-model")),
+        patch.object(app_runtime, "agent_config", _make_agent_config("base-model")),
         patch.object(
             oauth_db,
             "flagged_oauth_connection",

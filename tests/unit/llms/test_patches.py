@@ -692,14 +692,17 @@ class TestHttpx2ZstdDecoders:
             # Without a zstd backend no response can come back zstd-encoded.
             assert "zstd" not in httpx2.Client().headers["accept-encoding"]
             return
+        def _read(out) -> bytes:
+            return out if isinstance(out, (bytes, bytearray)) else b"".join(out)
+
         (a, plain_a), (b, plain_b) = self._stream("A", 20), self._stream("B", 6)
         first = _decoders.ZStandardDecoder()
-        out_a = first.decode(a[0])
+        out_a = _read(first.decode(a[0]))
         second = _decoders.ZStandardDecoder()
         # The second response arrives whole in one read, then the first goes on.
-        out_b = second.decode(b"".join(b))
+        out_b = _read(second.decode(b"".join(b)))
         for chunk in a[1:]:
-            out_a += first.decode(chunk)
+            out_a += _read(first.decode(chunk))
 
         assert out_a == plain_a
         assert out_b == plain_b

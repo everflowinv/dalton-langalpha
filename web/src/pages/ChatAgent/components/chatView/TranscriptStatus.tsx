@@ -171,4 +171,3 @@ function TurnHeldLine({ reason, model }: { reason: string; model: string | null 
     </StatusLine>
   );
 }
-

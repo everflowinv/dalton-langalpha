@@ -1021,7 +1021,7 @@ class TestSwitchOnDaltonSupabaseAuth:
     async def test_self_dispatch_and_background_dispatch_requires_token(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from src.server.app import setup as setup_mod
+        from src.server import runtime as runtime_mod
         from src.server.app.threads import messaging as msg_mod
         from src.server.dependencies.usage_limits import ChatAuthResult
         from src.server.models.chat import ChatRequest
@@ -1078,7 +1078,7 @@ class TestSwitchOnDaltonSupabaseAuth:
                 side_effect=lambda _tid, r, _uid, **_kw: r,
             ),
         )
-        monkeypatch.setattr(setup_mod, "agent_config", object(), raising=False)
+        monkeypatch.setattr(runtime_mod, "agent_config", object(), raising=False)
         monkeypatch.setattr(
             tr_mod,
             "requested_workspace",

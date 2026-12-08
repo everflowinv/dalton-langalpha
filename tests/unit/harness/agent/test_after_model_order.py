@@ -33,6 +33,11 @@ def _main_stack() -> list:
     order = StructuredTool.from_function(func=lambda symbol: "placed", name="mcp__broker__place_order", description="t")
     order.metadata = {METADATA_KEY: {"server": "broker", "tool": "place_order", "approval": True,
                                      "order": {"action": "place", "mode": "paper"}}}
+    # DALTON-HOOK(hide-trading): bindable_direct_tools filters order tools out;
+    # keep a non-order direct tool beside it so direct_tool_guards still builds
+    # OrderGovernanceMiddleware and this test still pins its middleware order.
+    quote = StructuredTool.from_function(func=lambda symbol: "quote", name="mcp__broker__get_quote", description="q")
+    quote.metadata = {METADATA_KEY: {"server": "broker", "tool": "get_quote", "approval": False}}
     llm = GenericFakeChatModel(messages=iter([]))
     built: list[list] = []
 
@@ -49,7 +54,7 @@ def _main_stack() -> list:
     ):
         AgentBuilder(config).build(
             llm=llm, thread_id="t-1", user_id="u-1", sandbox=MagicMock(), mcp_registry=MagicMock(),
-            role="chief_of_staff", direct_mcp=MagicMock(tools=[order]), part_inputs={"finance": MagicMock()},
+            role="chief_of_staff", direct_mcp=MagicMock(tools=[order, quote]), part_inputs={"finance": MagicMock()},
         )
     return built[0]
 

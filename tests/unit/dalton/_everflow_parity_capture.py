@@ -44,7 +44,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.tools import BaseTool
 
 from harness.agent import agent as agent_mod
-from harness.agent import graph as graph_mod
+from src.server.services import agent_build as graph_mod
 from harness.agent.agent import task_middleware as real_task_middleware
 from src.packs.finance.insight_graph import (
     INSIGHT_RESEARCH_PROMPT,
@@ -673,6 +673,9 @@ def _collect_agent_config_switches(config: AgentConfig) -> dict[str, Any]:
 
 
 async def run_capture(app_env: str) -> dict[str, Any]:
+    from src.server.agent_runtime import install_agent_runtime
+
+    install_agent_runtime()
     clear_config_cache()
     get_dalton_config.cache_clear()
     get_web_providers.cache_clear()

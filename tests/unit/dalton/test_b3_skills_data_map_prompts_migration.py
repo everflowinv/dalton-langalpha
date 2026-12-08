@@ -284,6 +284,7 @@ class TestSkillCapabilityInterceptionAndPrune:
         mock_runtime.working_dir = "/home/workspace"
         mock_runtime.get_state.return_value = RuntimeState.RUNNING
         mock_runtime.exec.return_value = ExecResult("", "", 0)
+        mock_runtime.exec_deadline_s.return_value = 60.0
 
         mock_provider = create_autospec(SandboxProvider, instance=True)
         mock_provider.is_transient_error.return_value = False

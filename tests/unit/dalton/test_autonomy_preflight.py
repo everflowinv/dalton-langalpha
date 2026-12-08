@@ -5071,9 +5071,9 @@ def _install_real_settlement_and_executor_doubles(
         create_autospec(settlement_mod.exec_db.record_delivery, return_value=None),
     )
     monkeypatch.setattr(
-        settlement_mod.outbox_db,
+        settlement_mod.parking_db,
         "enqueue_compensation_job",
-        create_autospec(settlement_mod.outbox_db.enqueue_compensation_job, return_value=None),
+        create_autospec(settlement_mod.parking_db.enqueue_compensation_job, return_value=None),
     )
     monkeypatch.setattr(
         settlement_mod.outbox_db,

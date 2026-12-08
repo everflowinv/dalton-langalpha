@@ -127,6 +127,56 @@ WAITING: dict[str, int] = {
     "cli/src/turn.ts": 1,
 }
 
+# DALTON-HOOK(sync17-layers): Dalton-owned files and the CLI help line that
+# intentionally mention LangAlpha as the upstream base or User-Agent.
+_DALTON_BRAND_KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
+    "cli/src/main.ts": (
+        ("return `langalpha ${VERSION}: LangAlpha from the command line",),
+        "CLI header string in Dalton's main.ts",
+    ),
+    "plugins/dalton/skills/dalton-earnings-calendar/references/classification.md": (
+        ("- 数据接口：`FMP`、`yfinance`、LangAlpha 自带 `get_earnings_calendar`",),
+        "Dalton skill doc naming upstream data tool",
+    ),
+    "plugins/dalton/skills/dalton-earnings-calendar/references/reconciliation.md": (
+        ("本地台账 `check` 返回 `recorded: true` 只证明台账 JSON 已写，**不能证明 LangAlpha 自动任务真实存在且时间正确**。必须逐个读回各公司工作区的自动任务文件（挂载路径或经接口读回），对每条 `confirmed` 且 `workspace.status=active` 的公司核验：",),
+        "Dalton skill doc naming upstream automation runtime",
+    ),
+    "plugins/dalton/skills/dalton-init-company/SKILL.md": (
+        (
+            "| `agent.md` 恰好为 LangAlpha 默认种子模板内容 | 视为未修改，直接覆盖为 Dalton 模板 | `written` |",
+            "├── agent.md                     # 注入上下文（含 PK.6 托管块标记与 LangAlpha 种子小节）",
+        ),
+        "Dalton skill doc describing upstream seed template",
+    ),
+    "plugins/dalton_data/README.md": (
+        ("Provides Dalton investment research MCP servers for LangAlpha (configured in `plugins/dalton_data/mcp.json` and `plugins/dalton_data/plugin.json`, with Dalton runtime overrides in `agent_config.dalton.yaml`):",),
+        "Dalton plugin package README",
+    ),
+    "plugins/dalton_sec/README.md": (
+        ("Standalone Apache-2.0 Agent Plugins 1.0.0 package providing public SEC EDGAR XBRL facts and filing discovery for LangAlpha / Dalton (enabled in both Standalone Core and Everflow deployments).",),
+        "Dalton plugin package README",
+    ),
+    "src/dalton/dalton.yaml": (
+        ("# Dalton on LangAlpha behavioral defaults (P0.1, P0.8, PK §0.5, P0N.1, P0N.5, P0G)",),
+        "Dalton config header comment",
+    ),
+    "src/dalton/llm/providers/antigravity/oauth.py": (
+        (
+            "</p><p>You can close this tab and return to LangAlpha.</p></body></html>",
+            "A newer sign-in is in progress. Start again from LangAlpha.",
+            "Please restart the connection from LangAlpha.",
+            "Please try again from LangAlpha.",
+            "This sign-in was cancelled or replaced. Start again from LangAlpha.",
+        ),
+        "Dalton Antigravity OAuth callback messages",
+    ),
+    "src/dalton/web_search/redirects.py": (
+        ("Mozilla/5.0 (compatible; LangAlpha/1.0)",),
+        "crawler User-Agent matching upstream extractors/base.py",
+    ),
+}
+
 # The name as a word: ``LangAlphaHelper_`` and ``goToLangAlpha`` are identifiers.
 NAME = re.compile(r"(?<![A-Za-z0-9_])LangAlpha(?![A-Za-z0-9_])")
 TEST_CODE = re.compile(r"(^|/)(__tests__|tests?)/|(^|/)test_[^/]*\.py$|\.test\.[jt]sx?$")
@@ -197,9 +247,10 @@ def test_a_file_is_kept_or_waiting_not_both():
 
 def test_the_name_is_only_the_literals_listed_at_the_counts_listed():
     found = _found()
+    keeps = {**KEEPS, **_DALTON_BRAND_KEEPS}  # DALTON-HOOK(sync17-layers)
 
     def listed(file: str) -> Counter[str]:
-        return Counter(KEEPS[file][0]) if file in KEEPS else Counter()
+        return Counter(keeps[file][0]) if file in keeps else Counter()
 
     waiting = sorted(
         f"{file}: {len(found.get(file, []))} (listed {WAITING[file]})"
@@ -213,7 +264,7 @@ def test_the_name_is_only_the_literals_listed_at_the_counts_listed():
     )
     removed = sorted(
         f"{file}: {literal!r}"
-        for file in KEEPS
+        for file in keeps
         for literal in listed(file) - Counter(found.get(file, []))
     )
     assert added == [], "new LangAlpha literals: read get_product().name from src.config.product"

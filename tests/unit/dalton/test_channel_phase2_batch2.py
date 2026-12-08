@@ -2245,7 +2245,6 @@ def test_run_end_chart_payload_returns_unknown_outbound_blocked_on_missing_or_mi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """get_run_end_chart_payload returns outbound_blocked=None when run is missing or thread mismatches, and finalization preserves unknown."""
-    from src.server.database.runs import outbox as runs_outbox_db
     from src.server.services.runs import finalization as runs_finalization
 
     _enable_channels_env(monkeypatch)
@@ -2283,10 +2282,12 @@ def test_run_end_chart_payload_returns_unknown_outbound_blocked_on_missing_or_mi
     assert mismatch_res["chart_snapshots"] == []
 
     # 4. finalization.assemble_finalize_artifacts MUST NOT coerce None into False
+    from src.server.database.runs import steers as runs_steers_db
+
     monkeypatch.setattr(
-        runs_outbox_db,
+        runs_steers_db,
         "list_delivered_steers",
-        create_autospec(runs_outbox_db.list_delivered_steers, return_value=[]),
+        create_autospec(runs_steers_db.list_delivered_steers, return_value=[]),
     )
     fin_meta: dict[str, Any] = {"user_id": USER_ID, "workspace_id": WORKSPACE_ID}
     asyncio.run(

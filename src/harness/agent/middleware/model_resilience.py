@@ -785,7 +785,7 @@ def _summarize_error(exc: BaseException) -> str:
     # DALTON-HOOK(fallback-reason-log): scrub credentials before logging or
     # checkpointing fallback error text.
     try:
-        from src.server.utils.error_sanitization import sanitize_error_text
+        from src.utils.error_text import sanitize_error_text
 
         text = sanitize_error_text(text)
     except Exception:

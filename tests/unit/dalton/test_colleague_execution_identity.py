@@ -15,7 +15,6 @@ from src.dalton.migrations.versions import d020_colleague_dispatch_threads as d0
 from harness.agent import filesystem_routes
 from harness.agent.backends.sandbox import SandboxBackend
 from harness.agent.middleware.tool.leak_detection import LeakDetectionMiddleware
-from src.server.services.brokerage_capabilities import CapabilityGroup
 from src.server.services.egress import direct_tools
 from src.server.services.egress.relay_jwt import MintedJwt
 from src.server.services.mcp_tool_split import DirectServerTools, DirectTool
@@ -108,16 +107,13 @@ async def test_resolve_direct_mcp_tools_uses_owner_and_strips_trading_on_colleag
         ),
     )
 
-    trading_group = create_autospec(CapabilityGroup, instance=True)
-    trading_group.key = "trading"
-
     monkeypatch.setattr(
-        direct_tools,
-        "group_for_tool",
+        direct_tools.connector_families,
+        "group_of_tool",
         create_autospec(
-            direct_tools.group_for_tool,
+            direct_tools.connector_families.group_of_tool,
             side_effect=lambda vendor, tool_name: (
-                trading_group if tool_name == "account_positions" else None
+                "trading" if tool_name == "account_positions" else None
             ),
         ),
     )
@@ -463,6 +459,7 @@ async def test_agent_inputs_and_budget_attribution_keep_caller_for_billing_and_o
     wm = create_autospec(WorkspaceManager, instance=True)
     view = create_autospec(WorkspaceToolView, instance=True)
     view.trading_rule = None
+    view.turn_profile = {}
     wm.tool_view.return_value = view
     monkeypatch.setattr(
         WorkspaceManager,
@@ -549,7 +546,7 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
     from harness.config.agent import AgentConfig
     from harness.core.project_context import ProjectContext
     from harness.core.session import Session
-    from src.server.app import setup as app_setup
+    from src.server import runtime as app_runtime
     from src.server.database import conversation as qr_db, user as user_db
     from src.server.handlers import thread_maintenance
     from src.server.services import thread_agent as workspace_layout
@@ -591,6 +588,7 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
     wm.get_session_for_workspace.side_effect = _fake_get_session
     view = create_autospec(WorkspaceToolView, instance=True)
     view.trading_rule = None
+    view.turn_profile = {}
     wm.tool_view.return_value = view
     monkeypatch.setattr(
         WorkspaceManager,
@@ -680,7 +678,7 @@ async def test_thread_maintenance_summarize_uses_workspace_owner_for_session_and
 
     model_user_calls: list[str] = []
     fake_cfg = create_autospec(AgentConfig, instance=True)
-    monkeypatch.setattr(app_setup, "agent_config", fake_cfg, raising=False)
+    monkeypatch.setattr(app_runtime, "agent_config", fake_cfg, raising=False)
     monkeypatch.setattr(
         thread_maintenance,
         "thread_route",

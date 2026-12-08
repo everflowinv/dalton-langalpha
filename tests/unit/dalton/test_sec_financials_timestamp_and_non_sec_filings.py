@@ -563,6 +563,12 @@ async def test_sandbox_assets_syncs_and_hashes_sec_issuer_map_json(tmp_path: Pat
     class _DummyProvider:
         mounts_livefs = False
 
+    async def _fake_exec_call(_cmd: str, *_a: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+    async def _fake_upload_files_call(items: list[tuple[str, str]], **_kw: Any) -> None:
+        uploaded_batches.append(list(items))
+
     runtime = SimpleNamespace(exec=AsyncMock(), upload_files=AsyncMock())
     sandbox = SimpleNamespace(
         _work_dir="/work",
@@ -571,6 +577,8 @@ async def test_sandbox_assets_syncs_and_hashes_sec_issuer_map_json(tmp_path: Pat
         runtime=runtime,
         _builtin_servers=lambda: [sec_server],
         _runtime_call=_fake_runtime_call,
+        _exec_call=_fake_exec_call,
+        _upload_files_call=_fake_upload_files_call,
         _compute_tool_schema_hash=MagicMock(return_value="schema-hash"),
         _compute_user_mcp_config_hash=MagicMock(return_value=""),
     )

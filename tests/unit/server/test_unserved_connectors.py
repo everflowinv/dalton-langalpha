@@ -23,10 +23,15 @@ BROKER_URL = "https://mcp.moomoo.com/mcp"
 
 def _unavailable(excinfo):
     assert excinfo.value.status_code == 403
-    assert excinfo.value.detail == {
-        "message": "This connector is not available on this server.",
-        "type": "connector_unavailable",
-    }
+    # DALTON-HOOK(hide-trading): Dalton refuses brokerage saves/edits/connects ahead of
+    # upstream's unserved-pack refusal with its own 403 detail string.
+    assert excinfo.value.detail in (
+        {
+            "message": "This connector is not available on this server.",
+            "type": "connector_unavailable",
+        },
+        "Brokerage connections are disabled in Dalton (Dalton 已禁用券商连接)",
+    )
 
 
 # --- saving one --------------------------------------------------------------

@@ -493,7 +493,7 @@ async def test_reconcile_archiving_computer_preserves_while_archiving_and_clears
 @pytest.mark.asyncio
 async def test_startup_recovery_skips_when_stop_heartbeat_present(monkeypatch):
     from src.dalton.services import archive_lifecycle
-    from src.server.services import workspace_manager as wm_mod
+    from src.server.services.computer_manager import _machines
 
     wm = object.__new__(WorkspaceManager)
     stuck_row = _computer_row(status="stopping", config={"archiving": True})
@@ -507,7 +507,7 @@ async def test_startup_recovery_skips_when_stop_heartbeat_present(monkeypatch):
     shadow_mock = create_autospec(computer_db.update_computer_status)
     monkeypatch.setattr(archive_lifecycle, "get_archiving_computers_by_status", list_mock)
     monkeypatch.setattr(archive_lifecycle, "reset_abandoned_archiving_computer", reset_mock)
-    monkeypatch.setattr(wm_mod, "update_computer_status", shadow_mock)
+    monkeypatch.setattr(_machines, "update_computer_status", shadow_mock)
 
     # 1. Live heartbeat -> skip writeback completely.
     hb_mock = create_autospec(
@@ -530,7 +530,7 @@ async def test_startup_recovery_resets_only_abandoned_archiving_computer_without
     monkeypatch,
 ):
     from src.dalton.services import archive_lifecycle
-    from src.server.services import workspace_manager as wm_mod
+    from src.server.services.computer_manager import _machines
 
     wm = object.__new__(WorkspaceManager)
     old_ts = datetime.now(timezone.utc) - timedelta(seconds=60)
@@ -557,7 +557,7 @@ async def test_startup_recovery_resets_only_abandoned_archiving_computer_without
     )
     monkeypatch.setattr(archive_lifecycle, "get_archiving_computers_by_status", list_mock)
     monkeypatch.setattr(archive_lifecycle, "reset_abandoned_archiving_computer", reset_mock)
-    monkeypatch.setattr(wm_mod, "update_computer_status", shadow_mock)
+    monkeypatch.setattr(_machines, "update_computer_status", shadow_mock)
     monkeypatch.setattr(archive_lifecycle, "computer_stop_heartbeat_present", hb_mock)
 
     count = await wm.recover_archiving_computers_on_startup()
@@ -2009,7 +2009,7 @@ async def test_docker_normal_stop_reconcile_failure_preserves_original_error_and
 
     from src.observability import tracing as tracing_mod
     from src.server.app import computers as computers_app
-    from src.server.app import setup as setup_app
+    from src.server.app import errors as errors_app
     from src.server.app import workspaces as workspaces_app
     from src.server.services.computer_manager import _lifecycle
     from src.server.services.computer_manager._types import ComputerBinding
@@ -2105,9 +2105,9 @@ async def test_docker_normal_stop_reconcile_failure_preserves_original_error_and
     )
 
     app = FastAPI()
-    app.add_exception_handler(SandboxGoneError, setup_app._sandbox_failure_handler)
-    app.add_exception_handler(SandboxTransientError, setup_app._sandbox_failure_handler)
-    app.add_exception_handler(SSHConnectError, setup_app._sandbox_failure_handler)
+    app.add_exception_handler(SandboxGoneError, errors_app._sandbox_failure_handler)
+    app.add_exception_handler(SandboxTransientError, errors_app._sandbox_failure_handler)
+    app.add_exception_handler(SSHConnectError, errors_app._sandbox_failure_handler)
     app.include_router(computers_app.router)
     app.include_router(workspaces_app.router)
     principal = Principal(user_id=USER_ID, auth="session", scopes=frozenset({"*"}))

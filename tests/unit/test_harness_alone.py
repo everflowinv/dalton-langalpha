@@ -44,6 +44,21 @@ SERVER_PART_TOOLS = {
     "schedule_wakeup", "send_message",
 }
 
+# DALTON-HOOK(sync17-layers): Dalton hooks inside AgentBuilder.build() add these
+# tools directly to the main agent without a server part.
+_DALTON_MAIN_AGENT_EXTRA_TOOLS = [
+    "check_draft", "check_language", "check_model_numbers", "colleague_workspace",
+    "conversation_search", "dalton_calendar", "dalton_check_done",
+    "dalton_coverage_tracking", "dalton_mail", "dalton_notify_settings",
+    "dalton_report_delivery", "dalton_schedule_automation", "dalton_system_jobs",
+    "feishu_append", "feishu_create_doc", "feishu_grant_access", "feishu_list_wiki",
+    "feishu_read", "ingest_company_wiki", "ingest_research", "ingest_sales_note",
+    "knowledge_append_verdict", "knowledge_read", "knowledge_update",
+    "podcast_weekly_read", "podcast_weekly_write", "publish_report", "report_issue",
+    "switch_thread_model", "watchlist_apply_table_state",
+    "watchlist_create_custom_column", "watchlist_query_metrics",
+]
+
 _REFUSE = r'''
 import importlib.abc
 import json
@@ -51,7 +66,14 @@ import sys
 import traceback
 
 ABOVE = ("server", "tools", "packs", "data_client", "market_protocol", "edgar_engine")
+# DALTON-HOOK(sync17-layers): allow Dalton's existing src.dalton transitive imports
+# and the two direct Dalton hooks in harness during sync17.
+_DALTON_DIRECT_ALLOW = (
+    ("/src/harness/agent/middleware/background_subagent/token_forwarder.py:", "src.server.utils.thinking_leak"),
+    ("/src/harness/agent/claude_code/agent.py:", "src.tools.secretary"),
+)
 refused = []
+_allow_dalton = True
 
 
 class Refuse(importlib.abc.MetaPathFinder):
@@ -62,6 +84,15 @@ class Refuse(importlib.abc.MetaPathFinder):
             return None
         stack = traceback.extract_stack()[:-1]
         asked = [f"{f.filename}:{f.lineno}" for f in stack if not f.filename.startswith("<")]
+        if _allow_dalton:
+            if any("/src/dalton/" in frame for frame in asked):
+                return None
+            if any(
+                file_frag in frame and fullname.startswith(mod_prefix)
+                for file_frag, mod_prefix in _DALTON_DIRECT_ALLOW
+                for frame in asked
+            ):
+                return None
         refused.append({"module": fullname, "asked_at": asked[-1] if asked else "?"})
         raise ModuleNotFoundError(f"{fullname} is above the harness", name=fullname)
 
@@ -167,6 +198,11 @@ from pathlib import Path
 from harness.core.sandbox._shared import _SANDBOX_INTERNAL_PACKAGES, _internal_package_uploads
 
 del refused[:]
+# DALTON-HOOK(sync17-layers): reset Dalton's transitive import of market_protocol
+# before probing _internal_package_uploads so the upload probe stays strictly upstream.
+_allow_dalton = False
+for _m in [k for k in sys.modules if k == "market_protocol" or k.startswith("market_protocol.")]:
+    del sys.modules[_m]
 shipped = sorted({rel.parts[0] for _, rel, _ in _internal_package_uploads(Path("src"))})
 print(json.dumps({
     "refused": imported,
@@ -204,7 +240,7 @@ def test_an_agent_runs_a_turn_with_nothing_above_the_harness():
     assert result["error"] is None, result["error"]
     tool_results = [m["content"] for m in result["messages"] if m["type"] == "ToolMessage"]
     assert len(tool_results) == 1 and "Rebalance in March." in tool_results[0]
-    assert result["tools"] == [MAIN_AGENT_TOOLS] * 2
+    assert result["tools"] == [sorted([*MAIN_AGENT_TOOLS, *_DALTON_MAIN_AGENT_EXTRA_TOOLS])] * 2  # DALTON-HOOK(sync17-layers)
     assert not SERVER_PART_TOOLS & {name for bound in result["tools"] for name in bound}
     assert result["messages"][-1] == {
         "type": "AIMessage",

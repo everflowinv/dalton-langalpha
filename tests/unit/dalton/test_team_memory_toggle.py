@@ -2084,7 +2084,7 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
 
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
-    from harness.agent.subagents.builtins import BUILTIN_SUBAGENTS
+    from harness.agent.subagents.builtins import builtin_subagents
     from harness.agent.subagents.compiler import SubagentCompiler
     from harness.config.agent import AgentConfig, LLMConfig
     from harness.config.core import (
@@ -2180,8 +2180,9 @@ async def test_external_company_main_agent_and_internal_subagents_omit_team_memo
             current_time="2026-11-21 10:00 UTC",
             thread_id="t-sub",
         )
+        subagents = builtin_subagents()
         for sub_name in ("general-purpose", "data-prep", "equity-analyst", "report-builder"):
-            compiled = compiler.compile(BUILTIN_SUBAGENTS[sub_name])
+            compiled = compiler.compile(subagents[sub_name])
             assert "<tool_guide>" in compiled["system_prompt"]
             assert "conversation_search" not in compiled["system_prompt"]
             assert "归档统计：" not in compiled["system_prompt"]

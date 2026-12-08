@@ -514,7 +514,7 @@ async def _take_steers(
         reminder = ""
         attachments: list[dict[str, Any]] | None = None
         if payload.get("chat_uploads"):
-            if not await outbox_db.is_job_held_by(job_id, owner=owner):
+            if not await steers_db.is_job_held_by(job_id, owner=owner):
                 continue
             try:
                 reminder, attachments = await materialize_steered_chat_uploads(
@@ -531,7 +531,7 @@ async def _take_steers(
                     exc.message,
                 )
                 try:
-                    await outbox_db.fail_held_steer_job(
+                    await steers_db.fail_held_steer_job(
                         job_id,
                         owner=owner,
                         error_code=exc.code,
@@ -553,7 +553,7 @@ async def _take_steers(
                     exc_info=True,
                 )
                 try:
-                    await outbox_db.release_jobs([job_id], owner=owner)
+                    await steers_db.release_jobs([job_id], owner=owner)
                 except Exception:
                     logger.warning(
                         "[REPORT_STEER] Releasing steer %s after transient attachment failure errored",
@@ -561,7 +561,7 @@ async def _take_steers(
                          exc_info=True,
                     )
                 continue
-            if not await outbox_db.is_job_held_by(job_id, owner=owner):
+            if not await steers_db.is_job_held_by(job_id, owner=owner):
                 continue
         steers.append(
             _steer_offer(
@@ -828,7 +828,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     )
 
     if owed.final_status == "completed" and not await analyst_thread_quiescent(
-        owed.ptc_thread_id
+        owed.analyst_thread_id
     ):
         return None
     # DALTON-HOOK(handoff-keep-on-resumable): stamp awaiting_resume on the
@@ -843,7 +843,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     if resumable:
         if not await pointer.mark_awaiting_resume(
             cache,
-            owed.ptc_thread_id,
+            owed.analyst_thread_id,
             analyst_run_id=str(analyst_run_id or ""),
             expected_gen=dispatch_gen,
         ):
@@ -854,7 +854,7 @@ async def _analyst_offer(job: dict, thread_id: str) -> SteeredReport | None:
     ):
         await pointer.clear_awaiting_resume(
             cache,
-            owed.ptc_thread_id,
+            owed.analyst_thread_id,
             expected_gen=dispatch_gen,
         )
         owed.origin.pop(pointer.AWAITING_RESUME_FIELD, None)

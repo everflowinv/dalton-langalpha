@@ -200,7 +200,7 @@ async def _publish(
                 register_pending_chart_snapshots_in_tx,
                 schedule_chart_snapshots_render,
             )
-            from src.server.database.chart_annotation import encode_layers, insert_layers
+            from src.packs.finance.database.chart_annotation import encode_layers, insert_layers
             from src.server.database.pool import get_db_connection
 
             try:

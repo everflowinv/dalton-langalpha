@@ -57,7 +57,7 @@ def test_literal_yaml_string_is_classified_as_config_file_not_env_var(
 
     cfg_path = tmp_path / "agent_config.yaml"
     cfg_path.write_text('crawler:\n  browser_concurrency: "6"\n', encoding="utf-8")
-    monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
     monkeypatch.setattr(
         tool_settings, "_get_agent_config_dict", tool_settings.load_agent_config
     )
@@ -77,7 +77,7 @@ def test_env_substituted_value_source_from_raw_yaml_placeholder(
         "crawler:\n  browser_concurrency: ${DALTON_TEST_BROWSER_CONCURRENCY}\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
     monkeypatch.setenv("DALTON_TEST_BROWSER_CONCURRENCY", "4")
     monkeypatch.setattr(
         tool_settings, "_get_agent_config_dict", tool_settings.load_agent_config
@@ -106,7 +106,7 @@ def test_overlay_null_does_not_clobber_base_env_var_source(
         "crawler:\n  browser_concurrency: null\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("PTC_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("LANGALPHA_CONFIG_FILE", str(cfg_path))
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("DALTON_TEST_BROWSER_CONCURRENCY", "4")
     monkeypatch.setattr(

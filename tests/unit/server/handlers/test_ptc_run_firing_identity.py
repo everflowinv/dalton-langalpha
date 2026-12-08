@@ -83,7 +83,8 @@ async def _capture_graph_config(
             tool_exposure_mode="ptc",
             enabled_tools=None,
             subagents=SimpleNamespace(enabled=False),
-        )
+        ),
+        store=None,
     )
     run_handle = SimpleNamespace(
         turn_index=2,
@@ -99,7 +100,7 @@ async def _capture_graph_config(
 
     with ExitStack() as stack:
         for attr, fake in [
-            ("setup", setup_mock),
+            ("runtime", setup_mock),
             ("WorkspaceManager", ws_manager_cls),
             ("BackgroundRegistryStore", registry_store_cls),
             ("ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=request_prep.PriorThread())),
@@ -203,7 +204,7 @@ async def _capture_graph_config(
         )
         stack.enter_context(
             patch(
-                "src.server.services.egress.direct_tools.order_ledger_for_turn",
+                "src.packs.finance.pack.order_ledger_for_turn",
                 create_autospec(
                     order_ledger_for_turn,
                     return_value=None,

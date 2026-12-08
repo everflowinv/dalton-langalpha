@@ -1089,7 +1089,7 @@ async def test_continuation_turn_inherits_system_only_into_thread_resolver_and_f
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         OWNER,
@@ -1146,7 +1146,7 @@ async def test_thread_maintenance_resolver_forwards_system_only_for_compaction_a
         "of",
         create_autospec(TurnIdentity.of, return_value=TurnIdentity(sender=OWNER, owner=OWNER, recorded_as=OWNER)),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     seen_flags: list[bool] = []
 
@@ -1413,7 +1413,7 @@ async def test_continuation_turn_subscription_fallback_forwards_ignore_custom_mo
         "resolve_llm_config",
         create_autospec(llm_config_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     resolver = thread_agent.thread_resolver(
         OWNER,
@@ -1471,7 +1471,7 @@ async def test_system_only_preserved_on_web_retry_hitl_resume_and_running_thread
         "llm_model_system_only": True,
     }
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -2063,7 +2063,7 @@ async def test_handoff_and_manual_compaction_only_apply_system_only_to_old_model
             return_value=TurnIdentity(sender=OWNER, owner=OWNER, recorded_as=OWNER),
         ),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     route = TurnRoute(workspace_id=WS, owner_id=OWNER, role="analyst")
     latest_run_id = "77777777-7777-4777-8777-777777777777"
@@ -2317,7 +2317,7 @@ async def test_hitl_resume_reads_interrupt_checkpoint_run_even_after_later_faile
         ),
     )
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -2398,7 +2398,7 @@ async def test_running_thread_continuation_wakeup_chain_and_server_explicit_mode
         "snapshot_taken": True,
     }
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -2934,7 +2934,7 @@ async def test_http_retry_and_pending_input_retry_routes_preserve_system_only_to
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     monkeypatch.setattr("src.dalton.auth.is_dalton_supabase_auth_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "oss")
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         cli_approval,
         "admit_retry",
@@ -3606,7 +3606,7 @@ async def test_web_patch_handoff_uses_latest_run_model_not_stored_thread_model(
     handoff_resolve_calls: list[tuple[str | None, bool]] = []
     route = TurnRoute(workspace_id=WS, owner_id=OWNER, role="analyst")
 
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         account_mod,
         "own_access",
@@ -4477,7 +4477,7 @@ async def test_r6_hitl_resume_ignores_composer_model_effort_and_thread_model(
     from src.server.services.llm import thread_model as thread_model_mod
 
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -4875,7 +4875,7 @@ async def test_r6_handoff_uses_same_run_snapshot_across_concurrent_new_run_for_w
             thread_state["metadata"] = {**thread_state["metadata"], **kw["metadata_merge"]}
         return dict(thread_state)
 
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         account_mod,
         "own_access",
@@ -5120,7 +5120,7 @@ async def test_r7_running_thread_false_records_execution_id_and_subsequent_wakeu
         "snapshot_taken": True,
     }
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -5443,7 +5443,7 @@ async def test_r8_linked_continuations_use_snapshot_and_null_model_inherits_acco
     from src.server.services.llm import thread_model as thread_model_mod
 
     _install_catalog_and_prefs(monkeypatch, owner_pref={"preferred_model": "gpt-6.2-sol"})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -5608,7 +5608,7 @@ async def test_r8_rolling_upgrade_snapshot_taken_false_lazily_backfills_on_first
     from src.server.services.llm import thread_model as thread_model_mod
 
     _install_catalog_and_prefs(monkeypatch, owner_pref={})
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         thread_model_mod,
         "model_resolves",
@@ -5889,7 +5889,7 @@ async def test_r8_legacy_pending_handoff_candidate_resolves_non_system_only_neve
         "next_turn_runs_claude_code",
         create_autospec(thread_model_mod.next_turn_runs_claude_code, return_value=False),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         maint_mod,
         "thread_route",
@@ -6066,7 +6066,7 @@ async def test_r9_confirmed_execution_pref_timeout_keeps_snapshot_and_removed_mo
        the account default model."""
     from src.server.services.llm import thread_model as thread_model_mod
 
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
 
     exec_snap = {
         "automation_execution_id": EXEC_ID,
@@ -6686,7 +6686,7 @@ async def test_r10_web_retry_and_explicit_execution_lookup_timeout_fail_closed_5
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     monkeypatch.setattr("src.dalton.auth.is_dalton_supabase_auth_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "oss")
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         cli_approval,
         "admit_retry",
@@ -7387,7 +7387,7 @@ async def test_r11_web_retry_with_known_execution_id_zero_rows_fails_closed_503(
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     monkeypatch.setattr("src.dalton.auth.is_dalton_supabase_auth_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "oss")
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         cli_approval,
         "admit_retry",
@@ -7843,7 +7843,7 @@ async def test_r12_web_retry_with_known_execution_id_on_wakeup_never_borrows_wak
         "_get_service_token",
         create_autospec(msg_mod._get_service_token, return_value=service_token),
     )
-    monkeypatch.setattr("src.server.app.setup.agent_config", SimpleNamespace())
+    monkeypatch.setattr("src.server.runtime.agent_config", SimpleNamespace())
     monkeypatch.setattr(
         cli_approval,
         "admit_retry",

@@ -187,12 +187,7 @@ async def _news_refresh() -> AsyncIterator[None]:
 @asynccontextmanager
 async def _order_reconciler() -> AsyncIterator[None]:
     """Asks each brokerage what became of an open order."""
-    try:
-        from src.server.services.orders import OrderReconciler
-
-        OrderReconciler.get_instance().start()
-    except Exception as e:
-        logger.warning(f"Failed to start OrderReconciler: {e}")
+    # DALTON-HOOK(hide-trading): do not start OrderReconciler background task since trading is disabled in Dalton
     try:
         yield
     finally:

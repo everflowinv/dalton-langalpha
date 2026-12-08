@@ -221,7 +221,6 @@ def _make_ptc_sandbox_stub(servers: list[Any]) -> Any:
     sandbox_stub._deployment_env_vars.side_effect = (
         lambda bindings: Sandbox._deployment_env_vars(sandbox_stub, bindings)
     )
-    sandbox_stub._sandbox_edgar_identity.side_effect = Sandbox._sandbox_edgar_identity
     sandbox_stub.config = SimpleNamespace(sandbox=SimpleNamespace(provider="docker"))
     sandbox_stub._token_file_path = "/home/workspace/.ginlix_token"
     sandbox_stub._builtin_servers.return_value = servers
@@ -543,10 +542,18 @@ async def test_assets_vault_is_behind_and_publish_changed_vault_defense_in_depth
     async def _runtime_call(fn: Any, *args: Any, **_kwargs: Any) -> Any:
         return await fn(*args)
 
+    async def _upload_call(content: bytes, dest_path: str, **_kw: Any) -> Any:
+        return await rt.upload_file(content, dest_path)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await rt.exec(command)
+
     sandbox = create_autospec(Sandbox, instance=True)
     sandbox.runtime = rt
     sandbox.layout = layout
     sandbox._runtime_call.side_effect = _runtime_call
+    sandbox._upload_call.side_effect = _upload_call
+    sandbox._exec_call.side_effect = _exec_call
     did_write = await sandbox_assets._publish_changed_vault(
         sandbox, legacy_mixed, legacy_mixed_digest
     )
@@ -655,7 +662,15 @@ async def test_sync_project_assets_strips_feishu_on_create_and_resync(
     sandbox_obj.vault_secrets = {}
     sandbox_obj.installs_browser = False
     sandbox_obj._tool_refresh_lock = asyncio.Lock()
+    async def _upload_call(content: bytes, dest_path: str, **_kw: Any) -> Any:
+        return await rt.upload_file(content, dest_path)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await rt.exec(command)
+
     sandbox_obj._runtime_call.side_effect = _runtime_call
+    sandbox_obj._upload_call.side_effect = _upload_call
+    sandbox_obj._exec_call.side_effect = _exec_call
     sandbox_obj.sync_sandbox_assets.side_effect = _fake_sync_sandbox_assets
 
     class _DummyProvManager(ProvisioningMixin, McpSecretsMixin):
@@ -1091,7 +1106,7 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
     monkeypatch.setattr(scrub_store, "mark_failed", mark_failed_mock)
 
     # Exercise through real ComputerManager._complete_phase2_sync with mcp_changed=False, skills_changed=False.
-    async def _ensure_ready() -> None:
+    async def _ensure_ready(*_args: Any, **_kwargs: Any) -> None:
         return None
 
     sandbox = create_autospec(Sandbox, instance=True)
@@ -1146,6 +1161,9 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
 
         def _release_phase2_gate(self, *_a: Any, **_kw: Any) -> None:
             return None
+
+        def _cached_session(self, _cid: str) -> Any:
+            return session
 
     mgr = _DummyLifecycleManager()
     returned = await mgr._complete_phase2_sync(

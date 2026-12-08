@@ -29,7 +29,7 @@ from src.dalton import sec_identity
 from src.dalton.deployment_credentials import hooks as dc_hooks
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
 from src.data_client.edgar_access import edgar_identity
-from src.server.app import setup as server_setup
+from src.server.app import lifespan as server_lifespan
 from src.server.app.artifacts import comments as comments_router
 from src.server.app.artifacts.models import EditCommentMessageRequest
 from src.server.services import data_tokens
@@ -139,7 +139,7 @@ class TestEdgarIdentityCompat:
         )
 
         try:
-            await server_setup._boot_credentials_and_normalize_sec_identity()
+            await server_lifespan._boot_credentials_and_normalize_sec_identity()
 
             assert os.environ.get("EDGAR_IDENTITY") == expected_edgar
             assert os.environ.get("SEC_USER_AGENT") == expected_sec
@@ -475,7 +475,17 @@ class TestEditCommentMessageGuards:
 class TestMigrationHeads:
     def test_upstream_and_dalton_chains_have_single_expected_heads(self) -> None:
         upstream_dir = ScriptDirectory(str(REPO_ROOT / "migrations"))
-        assert upstream_dir.get_heads() == ["157"]
+        assert upstream_dir.get_heads() == ["162"]
+        rev_162 = upstream_dir.get_revision("162")
+        assert rev_162 is not None and rev_162.down_revision == "161"
+        rev_161 = upstream_dir.get_revision("161")
+        assert rev_161 is not None and rev_161.down_revision == "160"
+        rev_160 = upstream_dir.get_revision("160")
+        assert rev_160 is not None and rev_160.down_revision == "159"
+        rev_159 = upstream_dir.get_revision("159")
+        assert rev_159 is not None and rev_159.down_revision == "158"
+        rev_158 = upstream_dir.get_revision("158")
+        assert rev_158 is not None and rev_158.down_revision == "157"
         rev_157 = upstream_dir.get_revision("157")
         assert rev_157 is not None and rev_157.down_revision == "156"
         rev_156 = upstream_dir.get_revision("156")

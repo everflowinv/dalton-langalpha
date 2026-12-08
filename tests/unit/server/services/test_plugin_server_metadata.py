@@ -123,10 +123,12 @@ class TestDefectsAreNotFatal:
 
     def test_a_bundle_only_key_on_an_upload_is_reported_and_ignored(self):
         plan = _plan("remote")
+        # DALTON-HOOK(plugin-meta-tolerant): auth requires a non-empty tools allowlist on ServerMeta
         diagnostics = _apply(
-            {"remote": {"relay": True, "auth": "acme_ticket", "description": "d"}}, [plan]
+            {"remote": {"relay": True, "auth": "acme_ticket", "tools": ["query"], "description": "d"}}, [plan]
         )
         assert [(d.code, d.target) for d in diagnostics] == [
+            ("server_meta_bundle_only", "remote"),
             ("server_meta_bundle_only", "remote"),
             ("server_meta_bundle_only", "remote"),
         ]

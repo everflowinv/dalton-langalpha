@@ -153,6 +153,9 @@ def _sandbox(runtime: _LocalRuntime, folder: Path) -> SimpleNamespace:
     async def _call(fn, *args, retry_policy=None, **kwargs):
         return await fn(*args, **kwargs)
 
+    async def _exec_call(command: str, timeout: int = 60, *, retry_policy=None, **kwargs):
+        return await runtime.exec(command, timeout=timeout)
+
     return SimpleNamespace(
         _wait_ready=_NoopAsync(),
         config=SimpleNamespace(filesystem=SimpleNamespace(enable_path_validation=False)),
@@ -160,6 +163,7 @@ def _sandbox(runtime: _LocalRuntime, folder: Path) -> SimpleNamespace:
         _normalize_search_path=lambda path: str(folder),
         runtime=runtime,
         _runtime_call=_call,
+        _exec_call=_exec_call,
     )
 
 
@@ -317,6 +321,10 @@ def _real_sandbox(root: Path, folder: Path, bin_dir: Path | None = None) -> Simp
         return await fn(*args, **kwargs)
 
     runtime = _PlainRuntime(root) if bin_dir is None else _LocalRuntime(root, bin_dir)
+
+    async def _exec_call(command: str, timeout: int = 60, *, retry_policy=None, **kwargs):
+        return await runtime.exec(command, timeout=timeout)
+
     ptc_sandbox = SimpleNamespace(
         _wait_ready=_NoopAsync(),
         config=SimpleNamespace(filesystem=SimpleNamespace(enable_path_validation=False)),
@@ -326,6 +334,7 @@ def _real_sandbox(root: Path, folder: Path, bin_dir: Path | None = None) -> Simp
         else path if path.startswith("/") else f"{folder}/{path}",
         runtime=runtime,
         _runtime_call=_call,
+        _exec_call=_exec_call,
     )
 
     class _SandboxLayer:

@@ -29,12 +29,12 @@ REGISTERED = {"dalton-portfolio-diagnosis"} | (
 @pytest.fixture(autouse=True)
 def _enable_upstream_research_skills(monkeypatch):
     # DALTON-HOOK(skills-registry): test full bundle own-data withholding with upstream skills on
-    from harness.config.plugins import skills_needing_own_data
+    from harness.config.plugins import _skills_needing_own_data
 
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
-    skills_needing_own_data.cache_clear()
+    _skills_needing_own_data.cache_clear()
     yield
-    skills_needing_own_data.cache_clear()
+    _skills_needing_own_data.cache_clear()
 
 
 @pytest.mark.asyncio

@@ -1102,7 +1102,7 @@ class TestModelsEndpointToolCapabilityAndKeyProbe:
     ) -> None:
         _set_profile(monkeypatch, app_env=app_env, dalton_profile=dalton_profile)
         from src.server.app import api_keys as api_keys_mod
-        from src.server.app import setup as setup_mod
+        from src.server import runtime as runtime_mod
         from src.llms import llm as llm_mod
 
         mock_mc = create_autospec(llm_mod.ModelConfig, instance=True)
@@ -1134,7 +1134,7 @@ class TestModelsEndpointToolCapabilityAndKeyProbe:
             create_autospec(api_keys_mod.key_candidates, return_value={}),
         )
         monkeypatch.setattr(
-            setup_mod,
+            runtime_mod,
             "agent_config",
             AgentConfig(
                 llm=LLMConfig(name="gpt-6.2-astra"),

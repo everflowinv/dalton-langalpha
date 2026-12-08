@@ -378,7 +378,7 @@ async def test_a_turn_nobody_started_runs_on_the_setup_token_the_user_stored(tur
 @pytest.mark.asyncio
 async def test_patch_thread_model_publishes_event_and_background_cas_returns_409_on_mismatch():
     from src.server.app.threads import crud as crud_mod
-    from src.server.services import thread_lifecycle_feed
+    from src.server.services import thread_feed
     from src.server.services.shared_workspaces.access import Access
     from src.server.utils.api import get_current_user_id
 
@@ -403,8 +403,8 @@ async def test_patch_thread_model_publishes_event_and_background_cas_returns_409
 
     # 1) Direct user click (no expected_*) writes unconditionally, atomically clears reasoning_effort for built-in Antigravity variant, and publishes thread_model + thread_tuning.
     update_ok = create_autospec(crud_mod.update_thread_fields, return_value=updated_row)
-    pub_model = create_autospec(thread_lifecycle_feed.publish_thread_model)
-    pub_tuning = create_autospec(thread_lifecycle_feed.publish_thread_tuning)
+    pub_model = create_autospec(thread_feed.publish_thread_model)
+    pub_tuning = create_autospec(thread_feed.publish_thread_tuning)
     require_sel = create_autospec(crud_mod.require_selectable_model)
     meta_ok = create_autospec(
         crud_mod.get_thread_auth_meta,
@@ -446,8 +446,8 @@ async def test_patch_thread_model_publishes_event_and_background_cas_returns_409
 
     # 2) Background conditional repatch whose expected_llm_model no longer matches returns 409 without publishing.
     update_miss = create_autospec(crud_mod.update_thread_fields, return_value=None)
-    pub_model_2 = create_autospec(thread_lifecycle_feed.publish_thread_model)
-    pub_tuning_2 = create_autospec(thread_lifecycle_feed.publish_thread_tuning)
+    pub_model_2 = create_autospec(thread_feed.publish_thread_model)
+    pub_tuning_2 = create_autospec(thread_feed.publish_thread_tuning)
     meta_moved = create_autospec(
         crud_mod.get_thread_auth_meta,
         return_value={"llm_model": "gpt-6.2-sol", "workspace_id": "ws-1"},

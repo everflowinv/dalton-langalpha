@@ -260,7 +260,8 @@ def test_a_bundle_declares_them_in_its_meta(deploy, bundled):
         (True, {"relay": True, "identity_headers": {"Desk": WORD}}, logging.ERROR),
         (
             True,
-            {"auth": "ledger_ticket", "identity_headers": {"X-Ledger": "user_id"}},
+            # DALTON-HOOK(plugin-meta-tolerant): auth requires a non-empty tools allowlist
+            {"auth": "ledger_ticket", "tools": ["query"], "identity_headers": {"X-Ledger": "user_id"}},
             logging.ERROR,
         ),
     ],

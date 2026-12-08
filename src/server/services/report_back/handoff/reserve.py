@@ -598,13 +598,13 @@ async def resolve_orphaned_watch(
         )
         if await pointer.still_resumable_or_revoke(
             cache,
-            ptc_thread_id,
+            analyst_thread_id,
             analyst_run_id,
             expected_gen=fencer_gen,
         ):
             logger.info(
                 f"[HANDOFF_REPORT_BACK] Phantom-fence resolution for "
-                f"{ptc_thread_id} (gen {fencer_gen}) suppressed: awaiting resume"
+                f"{analyst_thread_id} (gen {fencer_gen}) suppressed: awaiting resume"
             )
             return False, None
         res = await cache.client.eval(*resolve_args)

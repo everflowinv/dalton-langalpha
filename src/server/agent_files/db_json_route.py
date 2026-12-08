@@ -571,7 +571,7 @@ class DbJsonRoute:
         """Answer every failure of a save that saved nothing as a refusal."""
         try:
             yield
-        except ReadOnlyStoreError:
+        except ReadOnlyStoreError:  # DALTON-HOOK(colleague-access): propagate read-only refusal directly
             raise
         except UserDataValidationError as exc:
             # A refusal over a stale Read drops it, so the next Read pulls
@@ -850,7 +850,7 @@ class DbJsonRoute:
             report = (
                 await self._save(filename, new_content, base.version, served=base.content, may_delete=True)
             ).report
-        except (UserDataValidationError, ReadOnlyStoreError) as exc:
+        except (UserDataValidationError, ReadOnlyStoreError) as exc:  # DALTON-HOOK(colleague-access)
             return {"success": False, "error": str(exc)}
 
         if report:

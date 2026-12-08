@@ -1732,7 +1732,8 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     from fastapi import HTTPException
     from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
-    from src.server.app import mcp_builtin, setup as server_setup
+    from src.server import runtime as server_runtime
+    from src.server.app import mcp_builtin
     from src.server.models.mcp_server import EnabledInput
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
@@ -1741,13 +1742,13 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     cache.update_overrides({})
 
     fake_servers = [
-        SimpleNamespace(name="dalton_company_wiki", description="wiki", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_office", description="office", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_alphaengine", description="ae", transport="http", enabled=True),
-        SimpleNamespace(name="dalton_research_all", description="fed", transport="http", enabled=True),
+        SimpleNamespace(name="dalton_company_wiki", description="wiki", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_office", description="office", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_alphaengine", description="ae", transport="http", enabled=True, audience=None),
+        SimpleNamespace(name="dalton_research_all", description="fed", transport="http", enabled=True, audience=None),
     ]
     fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=fake_servers))
-    monkeypatch.setattr(server_setup, "agent_config", fake_agent_cfg)
+    monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
     monkeypatch.setattr(
         mcp_builtin,
         "list_account_disables",
@@ -3495,14 +3496,24 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
     async def _runtime_call(fn: Any, *args: Any, **_kw: Any) -> Any:
         return await fn(*args)
 
+    fake_rt = _FakeRuntime()
+
+    async def _upload_files_call(items: list[tuple[bytes, str]], **_kw: Any) -> None:
+        await fake_rt.upload_files(items)
+
+    async def _exec_call(command: str, *_a: Any, **_kw: Any) -> Any:
+        return await fake_rt.exec(command)
+
     fake_sandbox = SimpleNamespace(
         _work_dir="/home/workspace",
         config=base_cfg.model_copy(
             update={"mcp": base_cfg.mcp.model_copy(update={"servers": list(ext_resolved.servers)})}
         ),
         tool_generator=ToolFunctionGenerator(),
-        runtime=_FakeRuntime(),
+        runtime=fake_rt,
         _runtime_call=_runtime_call,
+        _upload_files_call=_upload_files_call,
+        _exec_call=_exec_call,
     )
 
     await tool_overlay.install_tool_modules(

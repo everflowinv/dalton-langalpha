@@ -321,7 +321,7 @@ class TestRefusedMessage:
 
 # DALTON-HOOK(hide-trading): bindable_direct_tools strips order/cancel tools before binding to the agent
 def test_bindable_direct_tools_strips_order_tools():
-    from ptc_agent.agent.middleware.direct_mcp import bindable_direct_tools
+    from harness.agent.middleware.direct_mcp import bindable_direct_tools
 
     quote = _tool(
         "mcp__moomoo__quote_stock_quote",
@@ -338,7 +338,7 @@ def test_bindable_direct_tools_strips_order_tools():
 
 def test_default_order_tool_names_matches_brokerage_capabilities_order_tools():
     # DALTON-HOOK(hide-trading): ensure _DEFAULT_ORDER_TOOL_NAMES stays in sync with brokerage_capabilities._ORDER_TOOLS
-    from ptc_agent.agent.middleware.direct_mcp import _DEFAULT_ORDER_TOOL_NAMES
+    from harness.agent.middleware.direct_mcp import _DEFAULT_ORDER_TOOL_NAMES
     from src.server.services.brokerage_capabilities import _ORDER_TOOLS
     from src.server.services.tool_binding import ALL_ORDER_TOOL_NAMES
 
@@ -352,7 +352,7 @@ async def test_default_capability_grants_and_direct_mcp_never_expose_live_order_
     # DALTON-HOOK(hide-trading): default grants exclude live order tools and neither
     # new users, existing users, nor colleague-dispatched turns can bind order tools
     import src.server.services.egress.direct_tools as dt_mod
-    from src.ptc_agent.agent.middleware.direct_mcp import bindable_direct_tools
+    from harness.agent.middleware.direct_mcp import bindable_direct_tools
     from src.server.services.brokerage_capabilities import (
         _CURATION,
         _ORDER_TOOLS,

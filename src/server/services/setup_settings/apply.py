@@ -130,7 +130,7 @@ async def _rebuild_config(config, rows: Mapping[str, str], changed: set[str]) ->
     in_reach = await in_reach_of(rows)
 
     # DALTON-HOOK(deployment-credentials): preserve Dalton autodetect=False sandbox policy on rebuild
-    from src.server.services.setup_settings import autodetect_sandbox
+    from src.server.services.setup_settings.lifecycle import autodetect_sandbox
 
     sandbox = create_sandbox_config(config_data, autodetect=autodetect_sandbox(), in_reach=in_reach)
     search_api = default_engine(config_data)
@@ -199,7 +199,7 @@ async def load_at_boot() -> ConfigReading:
     boots on its ``.env``."""
     take_snapshot()
     # DALTON-HOOK(deployment-credentials): preserve Dalton autodetect=False on normal and fallback returns
-    from src.server.services.setup_settings import autodetect_sandbox
+    from src.server.services.setup_settings.lifecycle import autodetect_sandbox
     autodetect = autodetect_sandbox()
     try:
         async with _lock:

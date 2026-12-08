@@ -211,7 +211,7 @@ async def test_models_endpoint_exposes_antigravity_series_and_keeps_legacy_keys(
     with (
         patch("src.llms.llm.get_configured_llm_models", stub_get_models),
         patch.object(LLM, "get_model_config", autospec=True, return_value=real_mc),
-        patch("src.server.app.setup.agent_config", agent_cfg),
+        patch("src.server.runtime.agent_config", agent_cfg),
     ):
         resp = await models_client.get("/api/v1/models")
 

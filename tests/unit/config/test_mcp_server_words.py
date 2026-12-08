@@ -191,7 +191,8 @@ class TestBundledWords:
         def write(word: str) -> None:
             (root / "data" / "plugin.json").write_text(json.dumps({
                 "name": "data",
-                "extensions": {"ai.langalpha": {"servers": {"ledger": {"auth": word}}}},
+                # DALTON-HOOK(plugin-meta-tolerant): auth requires a non-empty tools allowlist
+                "extensions": {"ai.langalpha": {"servers": {"ledger": {"auth": word, "tools": ["search"]}}}},
             }))
             (root / "data" / "mcp.json").write_text(json.dumps(
                 {"mcpServers": {"ledger": {"type": "streamable-http", "url": URL}}}

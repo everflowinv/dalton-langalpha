@@ -872,10 +872,10 @@ async def test_search_index_turns_closed_range_guard_and_expected_gen():
     tid = str(uuid.uuid4())
     now = datetime.now(UTC)
     sources = [
-        search_db.TurnSource(0, str(uuid.uuid4()), "public Q0", "user", now),
-        search_db.TurnSource(1, str(uuid.uuid4()), "private Q1", "user", now),
-        search_db.TurnSource(2, str(uuid.uuid4()), "private Q2", "user", now),
-        search_db.TurnSource(3, str(uuid.uuid4()), "new post-purge Q3", "user", now),
+        search_db.TurnSource(0, str(uuid.uuid4()), "public Q0", "initial", now),
+        search_db.TurnSource(1, str(uuid.uuid4()), "private Q1", "follow_up", now),
+        search_db.TurnSource(2, str(uuid.uuid4()), "private Q2", "follow_up", now),
+        search_db.TurnSource(3, str(uuid.uuid4()), "new post-purge Q3", "follow_up", now),
     ]
     committed = SimpleNamespace(
         texts={

@@ -1376,10 +1376,11 @@ class TestSetupBackgroundLoopsGate:
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
         fake_reg.failed_builtin_remote = {"researchdata", "firecrawl"}
+        fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
 
-        async def _fake_reconnect_one(cfg: MCPServerConfig) -> None:
+        async def _fake_reconnect_one(cfg: MCPServerConfig, *_args: Any, **_kwargs: Any) -> None:
             reconnected.append(cfg.name)
 
         monkeypatch.setattr(
@@ -1442,10 +1443,11 @@ class TestSetupBackgroundLoopsGate:
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
         fake_reg.failed_builtin_remote = {"custom remote ", "researchdata"}
+        fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
 
-        async def _fake_reconnect_one(cfg: MCPServerConfig) -> None:
+        async def _fake_reconnect_one(cfg: MCPServerConfig, *_args: Any, **_kwargs: Any) -> None:
             reconnected.append(cfg.name)
 
         monkeypatch.setattr(
@@ -3351,8 +3353,16 @@ class TestUpstreamResearchSkillsGate:
             async def _runtime_call(fn: Any, *args: Any, retry_policy: Any = None, **kwargs: Any) -> Any:
                 return await fn(*args, **kwargs)
 
+            async def _exec_call(command: str, *args: Any, **kwargs: Any) -> Any:
+                return await sandbox.runtime.exec(command, *args, **kwargs)
+
+            async def _upload_call(content: bytes, dest_path: str, **_kwargs: Any) -> None:
+                await sandbox.runtime.upload_file(content, dest_path)
+
             sandbox.als_directory.side_effect = _als_directory
             sandbox._runtime_call.side_effect = _runtime_call
+            sandbox._exec_call.side_effect = _exec_call
+            sandbox._upload_call.side_effect = _upload_call
             return sandbox, skills_dir
 
         # 2. Missing or unreadable/empty lock (None / {}) -> all hidden skill dirs preserved untouched

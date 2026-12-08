@@ -49,7 +49,7 @@ from src.server.services.served_paths import (
     # DALTON-HOOK(colleague-access): unified non-owner sensitive path classifier
     is_non_owner_sensitive_path,
 )
-from ptc_agent.core.paths import HIDDEN_DIR_NAMES
+from harness.core.paths import HIDDEN_DIR_NAMES
 from src.server.services.thread_folders import ThreadFolderGate
 from src.server.services.workspace_files import (
     layout_for,

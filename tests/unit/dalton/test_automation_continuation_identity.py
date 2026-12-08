@@ -201,7 +201,8 @@ async def _run_ptc_through_graph_config(
             tool_exposure_mode="ptc",
             enabled_tools=None,
             subagents=SimpleNamespace(enabled=False),
-        )
+        ),
+        store=None,
     )
     run_handle = SimpleNamespace(
         turn_index=2,
@@ -225,7 +226,7 @@ async def _run_ptc_through_graph_config(
         return run_handle
 
     patches = [
-        patch(f"{_PTC}.setup", setup_mock),
+        patch(f"{_PTC}.runtime", setup_mock),
         patch(f"{_PTC}.WorkspaceManager", ws_manager_cls),
         patch(f"{_PTC}.BackgroundRegistryStore", registry_store_cls),
         patch(f"{_PTC}.ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=request_prep.PriorThread())),
@@ -270,7 +271,7 @@ async def _run_ptc_through_graph_config(
         patch.object(automation_delivery, "turn_metadata", create_autospec(automation_delivery.turn_metadata, return_value={})),
         patch.object(user_skills, "skills_delivery_signature", create_autospec(user_skills.skills_delivery_signature, return_value="sig")),
         patch("src.server.services.thread_agent.AgentInputs.read", create_autospec(AgentInputs.read, return_value=inputs_mock)),
-        patch("src.server.services.egress.direct_tools.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
+        patch("src.packs.finance.pack.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
         patch.object(cancel_notice, "ThreadCancelNotices", create_autospec(cancel_notice.ThreadCancelNotices)),
     ]
     with ExitStack() as stack:
@@ -1060,7 +1061,8 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
         registry_store_cls = create_autospec(ptc_run.BackgroundRegistryStore)
         registry_store_cls.get_instance.return_value = registry_store_instance
         setup_mock = SimpleNamespace(
-            agent_config=SimpleNamespace(tool_exposure_mode="ptc", enabled_tools=None, subagents=SimpleNamespace(enabled=False))
+            agent_config=SimpleNamespace(tool_exposure_mode="ptc", enabled_tools=None, subagents=SimpleNamespace(enabled=False)),
+            store=None,
         )
         inputs_mock = create_autospec(AgentInputs, instance=True)
         inputs_mock.project = SimpleNamespace(workspace_root="/tmp/ws")
@@ -1084,7 +1086,7 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
 
         with ExitStack() as stack:
             for p in (
-                patch(f"{_PTC}.setup", setup_mock),
+                patch(f"{_PTC}.runtime", setup_mock),
                 patch(f"{_PTC}.WorkspaceManager", ws_manager_cls),
                 patch(f"{_PTC}.BackgroundRegistryStore", registry_store_cls),
                 patch(f"{_PTC}.ensure_thread", create_autospec(ptc_run.ensure_thread, return_value=request_prep.PriorThread())),
@@ -1121,7 +1123,7 @@ async def test_s1_start_locks_execution_and_takes_over_inside_same_transaction()
                 patch.object(automation_delivery, "turn_metadata", create_autospec(automation_delivery.turn_metadata, return_value={})),
                 patch.object(user_skills, "skills_delivery_signature", create_autospec(user_skills.skills_delivery_signature, return_value="sig")),
                 patch("src.server.services.thread_agent.AgentInputs.read", create_autospec(AgentInputs.read, return_value=inputs_mock)),
-                patch("src.server.services.egress.direct_tools.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
+                patch("src.packs.finance.pack.order_ledger_for_turn", create_autospec(order_ledger_for_turn, return_value=None)),
                 patch.object(cancel_notice, "ThreadCancelNotices", create_autospec(cancel_notice.ThreadCancelNotices)),
             ):
                 stack.enter_context(p)

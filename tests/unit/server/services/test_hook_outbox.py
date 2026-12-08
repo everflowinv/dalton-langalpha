@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import pytest
 
 from src.server.contracts.status import TERMINAL_STATUSES
+from src.server.database.runs import steers as steers_db
 from src.server.database.runs.outbox import (
     build_finalize_jobs,
     build_finalize_jobs_from_run_row,
@@ -1142,10 +1143,10 @@ class TestHandoffKeepOnResumable:
         user_id: str = "u-1",
         dispatch_gen: str = "gen-1",
     ):
-        from src.server.services.report_back.handoff.keys import (
+        from src.server.contracts.handoff_keys import (
             ORIGIN_KIND,
             ORIGIN_THREAD_FIELD,
-            ptc_origin_key,
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -1160,7 +1161,7 @@ class TestHandoffKeepOnResumable:
             "dispatch_gen": dispatch_gen,
             "ptc_workspace_id": "ws-dash",
         }
-        cache.kv[ptc_origin_key(ptc_tid)] = origin
+        cache.kv[origin_key(ptc_tid)] = origin
         cache.client.sets[watch_key(dispatcher_tid)] = {ptc_tid}
         cache.client.sets[user_pending_key(user_id)] = {ptc_tid}
         cache.client.sismember = _awaitable_fn(cache.client.sismember)
@@ -1178,8 +1179,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1237,7 +1238,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         find_by_key_mock = create_autospec(
             tl_db.find_run_by_request_key, return_value=None
@@ -1265,7 +1266,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             job_0 = {
@@ -1286,7 +1287,7 @@ class TestHandoffKeepOnResumable:
             msg_0 = post_calls[0]["body"]["messages"][0]["content"]
             assert "failed before it finished" in msg_0
             assert "运行被中断，系统会续跑，完成后会再回报" in msg_0
-            origin_after_r0 = cache.kv[ptc_origin_key("ptc-dash")]
+            origin_after_r0 = cache.kv[origin_key("ptc-dash")]
             assert origin_after_r0["awaiting_resume"]["analyst_run_id"] == "ptc-run-0"
             assert origin_after_r0["awaiting_resume"]["dispatch_gen"] == "gen-1"
             assert isinstance(origin_after_r0["awaiting_resume"]["marked_at"], float)
@@ -1313,7 +1314,7 @@ class TestHandoffKeepOnResumable:
             )
             assert get_latest_mock.await_count == latest_calls_before_clear
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # Round 1: resumed analyst run's report_back revokes awaiting_resume and wakes Home.
             job_1 = {
@@ -1330,7 +1331,7 @@ class TestHandoffKeepOnResumable:
             }
             await core._exec_handoff_report_back(job_1)
 
-            assert "awaiting_resume" not in cache.kv[ptc_origin_key("ptc-dash")]
+            assert "awaiting_resume" not in cache.kv[origin_key("ptc-dash")]
             assert len(post_calls) == 2
             msg_1 = post_calls[1]["body"]["messages"][0]["content"]
             assert "has completed." in msg_1
@@ -1359,7 +1360,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume is stamped on ptc_origin
     # BEFORE POST, so finalize watch_clear in any order and post-POST retry preserve the pair
@@ -1375,8 +1376,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor, pointer
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1403,7 +1404,7 @@ class TestHandoffKeepOnResumable:
             nonlocal post_count
             post_count += 1
             # Verify awaiting_resume is ALREADY on ptc_origin at the moment POST runs.
-            origin_during_post = cache.kv[ptc_origin_key("ptc-dash")]
+            origin_during_post = cache.kv[origin_key("ptc-dash")]
             if post_count == 1:
                 assert (
                     origin_during_post["awaiting_resume"]["analyst_run_id"]
@@ -1471,7 +1472,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1513,7 +1514,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -1542,7 +1543,7 @@ class TestHandoffKeepOnResumable:
                 )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
             assert (
-                cache.kv[ptc_origin_key("ptc-dash")][pointer.AWAITING_RESUME_FIELD][
+                cache.kv[origin_key("ptc-dash")][pointer.AWAITING_RESUME_FIELD][
                     "analyst_run_id"
                 ]
                 == "ptc-run-0"
@@ -1585,7 +1586,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Codex #1 — POST succeeds, finalize inserts
     # unmarked {rb_run_id}:watch_clear, report_back exhausts retries to dead_clear, and
@@ -1601,8 +1602,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -1665,7 +1666,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1707,7 +1708,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -1715,7 +1716,7 @@ class TestHandoffKeepOnResumable:
             await drainer._execute(job_dead)
             nack_mock.assert_awaited_once()
             assert (
-                cache.kv[ptc_origin_key("ptc-dash")]["awaiting_resume"][
+                cache.kv[origin_key("ptc-dash")]["awaiting_resume"][
                     "analyst_run_id"
                 ]
                 == "ptc-run-0"
@@ -1738,7 +1739,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # 2) Unmarked {rb_run_id}:watch_clear from summary finalize executes later
             await core._exec_watch_clear(
@@ -1757,7 +1758,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
+            assert origin_key("ptc-dash") in cache.kv
 
             # 3) Resumed run ptc-run-1 reports back, revokes awaiting_resume, and clears
             await core._exec_handoff_report_back(
@@ -1793,7 +1794,7 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Codex #2 — summary terminal-wait timeout
     # (_await_run_terminal) and drop/cap skip clearing while awaiting_resume is active
@@ -1809,9 +1810,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            PTC_ORIGIN_TTL,
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            ORIGIN_TTL,
+            origin_key,
             rb_done_key,
             rb_run_key,
             watch_key,
@@ -1871,7 +1872,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -1895,7 +1896,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             await core._exec_handoff_report_back(
@@ -1914,8 +1915,8 @@ class TestHandoffKeepOnResumable:
             )
             # Neither _await_run_terminal timeout nor drop/cap cleared the pair!
             assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-            assert ptc_origin_key("ptc-dash") in cache.kv
-            assert cache.client.ttls[ptc_origin_key("ptc-dash")] == PTC_ORIGIN_TTL
+            assert origin_key("ptc-dash") in cache.kv
+            assert cache.client.ttls[origin_key("ptc-dash")] == ORIGIN_TTL
             if mode == "timeout":
                 # DALTON-HOOK(handoff-keep-on-resumable): timeout does NOT release
                 # the still-running summary turn's pointer or record it as drained;
@@ -1947,7 +1948,7 @@ class TestHandoffKeepOnResumable:
                 assert "ptc-dash" in cache.client.sets.get(
                     watch_key("cos-home"), set()
                 )
-                assert ptc_origin_key("ptc-dash") in cache.kv
+                assert origin_key("ptc-dash") in cache.kv
 
             # Resumed run completes -> revokes awaiting_resume -> final clear succeeds
             await core._exec_handoff_report_back(
@@ -1982,9 +1983,9 @@ class TestHandoffKeepOnResumable:
             assert "ptc-dash" not in cache.client.sets.get(
                 watch_key("cos-home"), set()
             )
-            assert ptc_origin_key("ptc-dash") not in cache.kv
+            assert origin_key("ptc-dash") not in cache.kv
 
-    # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume expires after 24h (PTC_ORIGIN_TTL)
+    # DALTON-HOOK(handoff-keep-on-resumable): awaiting_resume expires after 24h (ORIGIN_TTL)
     @pytest.mark.asyncio
     async def test_expired_awaiting_resume_marker_clears_handoff_as_usual(self):
         import time
@@ -1994,9 +1995,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import pointer
-        from src.server.services.report_back.handoff.keys import (
-            PTC_ORIGIN_TTL,
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            ORIGIN_TTL,
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2007,7 +2008,7 @@ class TestHandoffKeepOnResumable:
             "ptc-dash",
             analyst_run_id="ptc-run-0",
             expected_gen="gen-1",
-            marked_at=time.time() - PTC_ORIGIN_TTL - 10,
+            marked_at=time.time() - ORIGIN_TTL - 10,
         )
         get_cache_mock = create_autospec(
             redis_cache.get_cache_client, return_value=cache
@@ -2050,7 +2051,7 @@ class TestHandoffKeepOnResumable:
             )
         get_run_mock.assert_not_awaited()
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): non-resumable failure + user retry
     # delivered via real _exec_handoff_report_back writes no awaiting_resume and clears as usual
@@ -2065,8 +2066,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back import notify_turn
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2115,7 +2116,7 @@ class TestHandoffKeepOnResumable:
             outbox_db.merge_job_payload, return_value=True
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -2143,7 +2144,7 @@ class TestHandoffKeepOnResumable:
             patch.object(notify_turn, "await_run_terminal", await_terminal_mock),
             patch.object(outbox_db, "extend_job_lease", extend_mock),
             patch.object(outbox_db, "merge_job_payload", merge_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             job_err = {
@@ -2164,7 +2165,7 @@ class TestHandoffKeepOnResumable:
             msg = post_calls[0]["body"]["messages"][0]["content"]
             assert "failed before it finished" in msg
             assert "运行被中断" not in msg
-            assert "awaiting_resume" not in cache.kv[ptc_origin_key("ptc-dash")]
+            assert "awaiting_resume" not in cache.kv[origin_key("ptc-dash")]
 
             await core._exec_watch_clear(
                 {
@@ -2182,7 +2183,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): cancelled / user stop clears as usual
     @pytest.mark.asyncio
@@ -2217,8 +2218,8 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2264,7 +2265,7 @@ class TestHandoffKeepOnResumable:
                 }
             )
         assert "ptc-dash" not in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): closed DB pool raises for drainer nack
     @pytest.mark.asyncio
@@ -2273,8 +2274,8 @@ class TestHandoffKeepOnResumable:
 
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             watch_key,
         )
         from src.utils.cache import redis_cache
@@ -2288,7 +2289,7 @@ class TestHandoffKeepOnResumable:
             return_value={"conversation_response_id": "cos-idle", "status": "completed"},
         )
         has_live_mock = create_autospec(
-            outbox_db.has_live_hand_off, return_value=False
+            steers_db.has_live_hand_off, return_value=False
         )
         get_run_mock = create_autospec(
             tl_db.get_run,
@@ -2306,7 +2307,7 @@ class TestHandoffKeepOnResumable:
         with (
             patch.object(redis_cache, "get_cache_client", get_cache_mock),
             patch.object(tl_db, "get_latest_attempt", get_latest_mock),
-            patch.object(outbox_db, "has_live_hand_off", has_live_mock),
+            patch.object(steers_db, "has_live_hand_off", has_live_mock),
             patch.object(tl_db, "get_run", get_run_mock),
             patch.object(outbox_db, "ack_outbox_job", ack_mock),
             patch.object(outbox_db, "nack_outbox_job", nack_mock),
@@ -2329,13 +2330,13 @@ class TestHandoffKeepOnResumable:
         nack_mock.assert_awaited_once()
         ack_mock.assert_not_awaited()
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
-        assert ptc_origin_key("ptc-dash") in cache.kv
+        assert origin_key("ptc-dash") in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): NotOwed exit logs INFO with context
     @pytest.mark.asyncio
     async def test_not_owed_exit_logs_info(self, caplog):
         from src.server.services.report_back.handoff import executor
-        from src.server.services.report_back.handoff.keys import watch_key
+        from src.server.contracts.handoff_keys import watch_key
 
         cache = self._seeded_cache()
         cache.client.sets[watch_key("cos-home")].clear()
@@ -2377,9 +2378,9 @@ class TestHandoffKeepOnResumable:
         from src.server.database.runs import lifecycle as tl_db
         from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import pointer, reserve
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
-            ptc_teardown_tombstone_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
+            teardown_tombstone_key,
             user_pending_key,
             watch_key,
         )
@@ -2432,7 +2433,7 @@ class TestHandoffKeepOnResumable:
             ) as slot:
                 assert slot.error is None
                 # RESERVE_LUA preserved awaiting_resume on the new generation's origin
-                origin_mid = cache.kv[ptc_origin_key("ptc-dash")]
+                origin_mid = cache.kv[origin_key("ptc-dash")]
                 assert origin_mid["dispatch_gen"] == slot.dispatch_gen
                 assert (
                     origin_mid["awaiting_resume"]["analyst_run_id"]
@@ -2458,7 +2459,7 @@ class TestHandoffKeepOnResumable:
                 )
                 # Tombstone was recorded by the gen fence, and orphan resolve was suppressed
                 assert "gen-1" in cache.client.sets.get(
-                    ptc_teardown_tombstone_key("ptc-dash"), set()
+                    teardown_tombstone_key("ptc-dash"), set()
                 )
                 assert "ptc-dash" in cache.client.sets.get(
                     watch_key("cos-home"), set()
@@ -2468,14 +2469,14 @@ class TestHandoffKeepOnResumable:
         # After rollback: pair and awaiting_resume marker are both preserved!
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
         assert "ptc-dash" in cache.client.sets.get(user_pending_key("u-1"), set())
-        restored_origin = cache.kv.get(ptc_origin_key("ptc-dash"))
+        restored_origin = cache.kv.get(origin_key("ptc-dash"))
         assert isinstance(restored_origin, dict)
         assert restored_origin["dispatch_gen"] == "gen-1"
         assert (
             restored_origin["awaiting_resume"]["analyst_run_id"] == "ptc-run-0"
         )
         assert (
-            ptc_teardown_tombstone_key("ptc-dash") not in cache.client.sets
+            teardown_tombstone_key("ptc-dash") not in cache.client.sets
         )
 
     # DALTON-HOOK(handoff-keep-on-resumable): Round 5 #4a — strict GET raises -> no teardown
@@ -2484,8 +2485,8 @@ class TestHandoffKeepOnResumable:
         from unittest.mock import create_autospec
 
         from src.server.services.report_back.handoff import pointer
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -2513,7 +2514,7 @@ class TestHandoffKeepOnResumable:
         eval_spy.assert_not_awaited()
         assert "ptc-dash" in cache.client.sets.get(watch_key("cos-home"), set())
         assert "ptc-dash" in cache.client.sets.get(user_pending_key("u-1"), set())
-        assert ptc_origin_key("ptc-dash") in cache.kv
+        assert origin_key("ptc-dash") in cache.kv
 
     # DALTON-HOOK(handoff-keep-on-resumable): Round 5 #4b — another worker stamps
     # awaiting_resume after Python pre-read and right before Lua eval -> script refuses
@@ -2525,8 +2526,8 @@ class TestHandoffKeepOnResumable:
 
         from src.server.database.runs import lifecycle as tl_db
         from src.server.services.report_back.handoff import pointer, reserve
-        from src.server.services.report_back.handoff.keys import (
-            ptc_origin_key,
+        from src.server.contracts.handoff_keys import (
+            origin_key,
             user_pending_key,
             watch_key,
         )
@@ -2538,7 +2539,7 @@ class TestHandoffKeepOnResumable:
         # another worker stamps awaiting_resume right before GATED_TEARDOWN_LUA runs.
         async def _get_strict_then_rival_marks(key: str):
             val = await real_get_strict(key)
-            if key == ptc_origin_key("ptc-dash"):
+            if key == origin_key("ptc-dash"):
                 assert "awaiting_resume" not in val
                 await pointer.mark_awaiting_resume(
                     cache,
@@ -2614,7 +2615,7 @@ class TestHandoffKeepOnResumable:
                 expected_gen="gen-1",
             )
         assert outcome_after_cancel.cleared is True
-        assert ptc_origin_key("ptc-dash") not in cache.kv
+        assert origin_key("ptc-dash") not in cache.kv
         assert "ptc-dash" not in cache.client.sets.get(
             watch_key("cos-home"), set()
         )
@@ -2627,7 +2628,6 @@ class TestHandoffKeepOnResumable:
 
         from src.dalton.database import runs as dalton_runs_db
         from src.server.database.runs import lifecycle as tl_db
-        from src.server.database.runs import outbox as outbox_db
         from src.server.services.report_back.handoff import executor
 
         runs_by_id = {
@@ -2690,7 +2690,7 @@ class TestHandoffKeepOnResumable:
             dalton_runs_db.get_previous_run_on_thread, side_effect=_fake_prev
         )
         taken_mock = create_autospec(
-            outbox_db.list_taken_hand_offs, return_value=[]
+            steers_db.list_taken_hand_offs, return_value=[]
         )
         ws_name_mock = create_autospec(
             executor._workspace_name, return_value="DASH"
@@ -2700,7 +2700,7 @@ class TestHandoffKeepOnResumable:
             return executor.OwedAnalystReport(
                 origin={"ptc_workspace_id": "ws-dash"},
                 dispatcher_thread_id="cos-home",
-                ptc_thread_id="ptc-dash",
+                analyst_thread_id="ptc-dash",
                 final_status=final_status,
                 run_id=run_id,
             )
@@ -2711,7 +2711,7 @@ class TestHandoffKeepOnResumable:
             patch.object(
                 dalton_runs_db, "get_previous_run_on_thread", prev_mock
             ),
-            patch.object(outbox_db, "list_taken_hand_offs", taken_mock),
+            patch.object(steers_db, "list_taken_hand_offs", taken_mock),
             patch.object(executor, "_workspace_name", ws_name_mock),
         ):
             # 1) Interim resumable failure: resumable is True

@@ -156,7 +156,7 @@ async def test_dalton_model_stays_enabled_when_dependents_are_enabled(tmp_path: 
     keeps it synced in the sandbox while either dependent stays enabled."""
     from harness.agent.middleware.skills.dalton_registry import DALTON_SKILL_DEFINITIONS
     from harness.agent.middleware.skills.registry import (
-        SKILL_REGISTRY,
+        builtin_skills,
         resolve_disabled_skills,
     )
     from harness.core.sandbox.assets import _collect_local_skill_names
@@ -166,7 +166,7 @@ async def test_dalton_model_stays_enabled_when_dependents_are_enabled(tmp_path: 
     for dep in expected_dependents:
         assert layer in DALTON_SKILL_DEFINITIONS[dep].requires
 
-    dependents = {name for name, skill in SKILL_REGISTRY.items() if layer in skill.requires}
+    dependents = {name for name, skill in builtin_skills().items() if layer in skill.requires}
     assert expected_dependents <= dependents
     assert layer not in resolve_disabled_skills({layer})
     assert resolve_disabled_skills({layer, *dependents}) == frozenset({layer, *dependents})

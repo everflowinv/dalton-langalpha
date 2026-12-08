@@ -1042,7 +1042,7 @@ async def link_shared_skills(
     }
     if base.rstrip("/") == user_base.rstrip("/"):
         return empty
-    from ptc_agent.agent.middleware.skills.dalton_registry import (  # DALTON-HOOK(standalone-core)
+    from harness.agent.middleware.skills.dalton_registry import (  # DALTON-HOOK(standalone-core)
         disabled_dalton_skills,
     )
 

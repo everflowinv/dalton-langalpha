@@ -61,7 +61,7 @@ from src.server.app import drive as drive_app
 from src.server.app import drive_mount as drive_mount_app
 from src.server.database.drive.records import Content, DriveError, Entry, Space
 from src.server.dependencies.principal import Principal, get_principal
-from src.server.services import drive as drive_service_mod
+from src.server.services.drive import service as drive_service_mod
 from src.server.services.livefs import drive_mount as livefs_drive_mount
 from src.server.services.livefs import outcomes as livefs_outcomes
 from src.server.services.livefs.tokens import LivefsIdentity
@@ -70,7 +70,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LANGALPHA_DOC_DRIVE = (
     REPO_ROOT / "plugins" / "langalpha_service" / "skills" / "langalpha-doc" / "references" / "drive.md"
 )
-SETUP_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "setup.py"
+LIFESPAN_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "lifespan.py"
 OWNER = "owner-user-1"
 COLLEAGUE = "colleague-user-2"
 COMPUTER = "11111111-1111-1111-1111-111111111111"
@@ -786,7 +786,7 @@ def test_multipart_cleanup_warning_says_what_to_set_on_minio():
     """MinIO's lifecycle API serves no ``AbortIncompleteMultipartUpload`` rule, so
     against it the rule check is ``False`` at every startup and the warning is all
     an operator gets: it has to name MinIO's own setting beside the S3 and R2 rule."""
-    tree = ast.parse(SETUP_PY_PATH.read_text(encoding="utf-8"))
+    tree = ast.parse(LIFESPAN_PY_PATH.read_text(encoding="utf-8"))
     messages = [
         node.args[0].value
         for node in ast.walk(tree)

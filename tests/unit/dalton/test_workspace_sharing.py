@@ -1536,7 +1536,6 @@ class TestChiefOfStaffChannel:
             workspace_total=1,
             threads=[],
             runs=[],
-            holdings=[],
             home_id="ws-home",
             zone=ZoneInfo("UTC"),
             today=now.date(),

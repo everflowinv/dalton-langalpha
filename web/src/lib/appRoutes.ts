@@ -56,7 +56,7 @@ const SECTIONS = claimSections();
  */
 export const warmOrderFor = offeredSlot<AppSection>(
   'warm order',
-  ['chat', 'automations', 'plugins', 'settings'] satisfies readonly BaseSection[],
+  ['chat', 'automations', 'monitors', 'plugins', 'settings'] satisfies readonly BaseSection[], // DALTON-HOOK(monitors)
   PACK_ROUTES.flatMap(({ pack, section, warm }) => (warm ? [{ pack, place: warm, entry: section }] : [])),
   (section) => section,
 );

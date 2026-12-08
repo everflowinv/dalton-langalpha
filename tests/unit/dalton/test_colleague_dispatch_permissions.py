@@ -1306,8 +1306,10 @@ async def test_revoked_cos_wakeup_terminated_in_delivery_and_excluded_from_subse
     )
     monkeypatch.setattr(wakeup_cancel_mod, "end_wakeup", mock_end_wakeup)
 
-    mock_exhaust_alert = create_autospec(outbox_db.exhaust_alert, return_value=True)
-    monkeypatch.setattr(outbox_db, "exhaust_alert", mock_exhaust_alert)
+    from src.server.database.runs import outbox_alerts as outbox_alerts_db
+
+    mock_exhaust_alert = create_autospec(outbox_alerts_db.exhaust_alert, return_value=True)
+    monkeypatch.setattr(outbox_alerts_db, "exhaust_alert", mock_exhaust_alert)
     monkeypatch.setattr(
         outbox_db,
         "extend_job_lease",
