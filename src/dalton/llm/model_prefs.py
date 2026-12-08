@@ -647,9 +647,12 @@ def _build_catalog_model_set(
 ) -> set[str]:
     """Return the set of system catalog model names (excluding user ``custom_models``)."""
     if catalog_models is None:
-        from src.llms.llm import ModelConfig
+        # Preference saves are rare and must see a just-added team model, so read
+        # the PG-confirmed catalog here rather than the worker's in-memory copy.
+        from src.llms.llm import LLM
 
-        return set((ModelConfig().llm_config or {}).keys())
+        mc = LLM.get_model_config()
+        return set(((mc.llm_config if mc is not None else None) or {}).keys())
     if isinstance(catalog_models, Mapping):
         return {str(k) for k in catalog_models.keys()}
     return {str(k) for k in catalog_models}

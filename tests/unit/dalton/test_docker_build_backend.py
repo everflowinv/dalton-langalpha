@@ -1,8 +1,8 @@
 """Static and behavioral tests for backend Docker image build compatibility and mirror installs (lane 126 r7):
 - Both deploy/Dockerfile.dev and scripts/dalton/Dockerfile.dalton avoid BuildKit `RUN --mount` /
   `--mount=type=cache` so hosts without Docker Buildx (classic builder fallback) build cleanly.
-- deploy/Dockerfile.dev tags every upstream edit with DALTON-HOOK(backend-build-speed) registered
-  in scripts/dalton/check_hooks.sh, and defaults DALTON_PYPI_MIRROR="" to preserve exact upstream
+- deploy/Dockerfile.dev tags every upstream edit with DALTON-HOOK(backend-build-speed),
+  and defaults DALTON_PYPI_MIRROR="" to preserve exact upstream
   `uv sync --frozen --no-dev $extras` against official PyPI.
 - When DALTON_PYPI_MIRROR is non-empty, both Dockerfiles filter uv.lock for platform-compatible
   wheels, install only hash-verified wheels from the mirror with
@@ -33,7 +33,6 @@ _DOCKERFILE_BACKEND = _REPO_ROOT / "deploy/Dockerfile.backend"
 _DOCKERFILE_DEV = _REPO_ROOT / "deploy/Dockerfile.dev"
 _DOCKERFILE_DALTON = _REPO_ROOT / "scripts/dalton/Dockerfile.dalton"
 _DOCKERIGNORE = _REPO_ROOT / ".dockerignore"
-_CHECK_HOOKS = _REPO_ROOT / "scripts/dalton/check_hooks.sh"
 _COMPOSE_DALTON = _REPO_ROOT / "docker-compose.dalton.yml"
 _COMPOSE_CORE = _REPO_ROOT / "docker-compose.core.yml"
 _BUILD_SCRIPT = _REPO_ROOT / "scripts/dalton/docker_build_backend.sh"
@@ -91,7 +90,6 @@ def _extract_wheel_filter_script(dockerfile_text: str) -> str:
 
 def test_dockerfile_dev_classic_builder_compat_hash_verified_wheels_and_retries() -> None:
     text = _DOCKERFILE_DEV.read_text(encoding="utf-8")
-    check_hooks_text = _CHECK_HOOKS.read_text(encoding="utf-8")
 
     # No BuildKit cache mounts (or RUN --mount) so classic builder works everywhere.
     assert "--mount=type=cache" not in text
@@ -99,9 +97,8 @@ def test_dockerfile_dev_classic_builder_compat_hash_verified_wheels_and_retries(
     assert "UV_LINK_MODE=copy" not in text
     assert "playwright-cache" not in text
 
-    # Every modified upstream region carries a registered DALTON-HOOK(backend-build-speed).
+    # Every modified upstream region carries a valid DALTON-HOOK(backend-build-speed) marker.
     assert text.count("# DALTON-HOOK(backend-build-speed):") >= 3
-    assert '"backend-build-speed"' in check_hooks_text
 
     # Plain pnpm install without cache mount.
     assert "RUN pnpm install --frozen-lockfile\n" in text

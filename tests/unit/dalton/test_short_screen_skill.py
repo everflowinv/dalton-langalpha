@@ -45,9 +45,13 @@ def test_registry_frontmatter_paths_and_layout() -> None:
     assert (SKILL_DIR / "references" / "four-dimensions.md").is_file()
     assert (SKILL_DIR / "references" / "output-template.md").is_file()
 
-    dalton_paths = (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8")
-    assert f"plugins/dalton/skills/{SKILL_NAME}/" in dalton_paths
-    assert "tests/unit/dalton/test_short_screen_skill.py" in dalton_paths
+    dalton_prefixes = [
+        line.strip()
+        for line in (REPO_ROOT / "scripts" / "dalton" / "dalton_paths.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(f"plugins/dalton/skills/{SKILL_NAME}/".startswith(p) for p in dalton_prefixes)
+    assert any("tests/unit/dalton/test_short_screen_skill.py".startswith(p) for p in dalton_prefixes)
 
 
 def test_skill_tool_calls_and_refs_valid() -> None:

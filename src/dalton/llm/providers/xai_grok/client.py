@@ -18,7 +18,6 @@ from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatResult
 
 import src.llms.extension.codex  # noqa: F401 — ensure null-output guard is installed
-from src.dalton.llm.overlay import NATIVE_OVERLAY_PATH, load_dalton_meta, load_overlay_data
 from src.dalton.llm.providers.xai_grok.oauth import (
     XAI_PROVIDER,
     XAI_PROXY_BASE_URL,
@@ -182,7 +181,7 @@ def resolve_xai_supports_reasoning_effort(
     explicit: bool | None = None,
     profile: Any = None,
 ) -> bool:
-    """Resolve whether a Grok model supports `reasoning.effort` from explicit params or `native_overlay.json`."""
+    """Resolve whether a Grok model supports `reasoning.effort` from explicit params or the merged catalog."""
     if explicit is not None:
         return bool(explicit)
     if isinstance(profile, dict) and "supports_reasoning_effort" in profile:
@@ -199,8 +198,13 @@ def resolve_xai_supports_reasoning_effort(
         candidates.append(f"{key}-oauth")
 
     try:
-        overlay = load_overlay_data(NATIVE_OVERLAY_PATH) or {}
-        models_map = overlay.get("models") or {}
+        from src.dalton.services.team_model_catalog.compiled import (
+            get_in_memory_compiled_catalog,
+        )
+
+        compiled = get_in_memory_compiled_catalog()
+        mc = compiled.model_config
+        models_map = (mc.llm_config if mc is not None else None) or {}
         for cand in candidates:
             m_entry = models_map.get(cand)
             if isinstance(m_entry, dict):
@@ -209,7 +213,7 @@ def resolve_xai_supports_reasoning_effort(
                 params = m_entry.get("parameters")
                 if isinstance(params, dict) and "supports_reasoning_effort" in params:
                     return bool(params["supports_reasoning_effort"])
-        meta_map = load_dalton_meta() or {}
+        meta_map = compiled.dalton_meta if isinstance(compiled.dalton_meta, dict) else {}
         for cand in candidates:
             meta_entry = meta_map.get(cand)
             if isinstance(meta_entry, dict) and "supports_reasoning_effort" in meta_entry:

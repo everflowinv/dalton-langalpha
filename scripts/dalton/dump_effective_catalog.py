@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -13,18 +14,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Dump effective LangAlpha + Dalton LLM catalog.")
-    parser.add_argument(
-        "--exclude-prefix",
-        default="",
-        help="Optional model key prefix to exclude (e.g. 'grok-').",
-    )
-    args = parser.parse_args(argv)
+async def _run(args: argparse.Namespace) -> int:
+    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
 
-    from src.llms.llm import ModelConfig
-
-    cfg = ModelConfig()
+    cfg = (await get_compiled_catalog_async()).model_config
     prefix = args.exclude_prefix.strip()
 
     llm_config = {
@@ -42,6 +35,29 @@ def main(argv: list[str] | None = None) -> int:
     }
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0
+
+
+async def _run_standalone(args: argparse.Namespace) -> int:
+    """Run as a script: the app pool is created closed (the server opens it at startup)."""
+    from src.server.database.pool import get_or_create_pool
+
+    pool = get_or_create_pool()
+    await pool.open()
+    try:
+        return await _run(args)
+    finally:
+        await pool.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Dump effective LangAlpha + Dalton LLM catalog.")
+    parser.add_argument(
+        "--exclude-prefix",
+        default="",
+        help="Optional model key prefix to exclude (e.g. 'grok-').",
+    )
+    args = parser.parse_args(argv)
+    return asyncio.run(_run_standalone(args))
 
 
 if __name__ == "__main__":

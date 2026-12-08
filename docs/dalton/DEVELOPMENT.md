@@ -33,7 +33,7 @@ Dalton 开发分支是 `origin/dalton/main`，定期用 `git merge upstream/main
 
 - 凡是列在 `scripts/dalton/dalton_paths.txt` 里的文件和目录，都归 Dalton 独占，不用加 hook 标记。
 - 改到非独占的上游文件时，必须在每个变更 hunk 上下 **±25 行**内标上合法的 hook 注释，格式是 `DALTON-HOOK(<hook_id>)`。Python 用 `# DALTON-HOOK(...)`，TypeScript/JS 用 `// DALTON-HOOK(...)` 或块注释，Jinja2 用 `{# DALTON-HOOK(...) #}`。
-- `<hook_id>` 必须在 `scripts/dalton/check_hooks.sh` 的 `ALLOWED_HOOKS` 列表里登记；删掉核心防御 hook（`P0_REQUIRED_HOOKS`）会被直接拦住。
+- 带 `DALTON-HOOK(<名字>)` 标记即可（`<名字>` 仅允许小写字母、数字和短横线），核心防御钩子见 `scripts/dalton/check_hooks.sh` 的 `P0_REQUIRED_HOOKS`（删掉会被直接拦住）。
 
 ### 3.2 工具 Docstring 与代码生成锁
 
