@@ -628,6 +628,11 @@ async def available_models(user_id: str, provider: str, *, refresh: bool = False
         extra = [codex_client_version()]
     else:
         extra = []
+    # DALTON-HOOK(team-model-catalog): bind cached provider lists to the compiled catalog
+    # revision so a catalog write invalidates every user's cache across all workers.
+    catalog_rev = getattr(mc, "catalog_revision", 0)
+    if isinstance(catalog_rev, int) and not isinstance(catalog_rev, bool) and catalog_rev > 0:
+        extra.append(f"catalog_rev:{catalog_rev}")
     fingerprint = cred.fingerprint(provider, extra)
 
     if not refresh or not await _refresh_allowed(user_id, provider):

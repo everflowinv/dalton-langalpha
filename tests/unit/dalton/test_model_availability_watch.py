@@ -984,3 +984,123 @@ def test_native_diff_does_not_mark_awaiting_release_as_deprecated() -> None:
     keys = {d["key"] for d in diff["deprecated"]}
     assert "gemini-4-neon-low-oauth" not in keys
     assert "gemini-old-oauth" in keys
+
+
+@pytest.mark.asyncio
+async def test_codex_hidden_awaiting_release_detected_via_available_models_and_stripped_from_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.server.app import api_keys as api_keys_app
+    from src.server.services.llm import egress
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.hashes: dict[str, dict[str, str]] = {}
+
+        async def hget(self, key: str, field: str) -> str | None:
+            return self.hashes.get(key, {}).get(field)
+
+        async def hset(self, key: str, field: str, value: str) -> int:
+            self.hashes.setdefault(key, {})[field] = value
+            return 1
+
+        async def expire(self, key: str, ttl: int) -> bool:
+            return True
+
+        async def delete(self, key: str) -> int:
+            return 1 if self.hashes.pop(key, None) is not None else 0
+
+    LLM._model_config = None
+    mc = ModelConfig()
+    mc.llm_config = {
+        **mc.llm_config,
+        "gpt-6.9-preview-oauth": {
+            "provider": "codex-oauth",
+            "model_id": "gpt-6.9-preview",
+            "visible": False,
+        },
+    }
+    meta = {
+        "gpt-6.9-preview-oauth": {"awaiting_release": True},
+    }
+    monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-holder-1")
+    monkeypatch.setattr(LLM, "get_model_config", create_autospec(LLM.get_model_config, return_value=mc))
+    monkeypatch.setattr(watch_svc, "load_dalton_meta", create_autospec(watch_svc.load_dalton_meta, return_value=meta))
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(pm_service, "_redis", create_autospec(pm_service._redis, return_value=fake_redis))
+    monkeypatch.setattr(
+        pm_service,
+        "_refresh_allowed",
+        create_autospec(pm_service._refresh_allowed, return_value=True),
+    )
+
+    async def _resolve(user_id: str, provider: str, _mc: Any) -> pm_service.Credential:
+        if provider == "codex-oauth":
+            return pm_service.Credential(
+                api_key="codex-tok",
+                holder="codex-oauth",
+                account_id="acct-1",
+                plan_type="pro",
+            )
+        raise pm_service.NotConnected(provider)
+
+    monkeypatch.setattr(
+        pm_service,
+        "_resolve_credential",
+        create_autospec(pm_service._resolve_credential, side_effect=_resolve),
+    )
+    monkeypatch.setattr(
+        egress,
+        "user_endpoint_transport",
+        create_autospec(egress.user_endpoint_transport, return_value=None),
+    )
+    visible_codex_ids = sorted(
+        {
+            str(entry.get("model_id") or key)
+            for key, entry in mc.llm_config.items()
+            if isinstance(entry, dict)
+            and entry.get("provider") == "codex-oauth"
+            and entry.get("visible")
+        }
+    )
+    codex_payload = {
+        "models": [
+            *[
+                {"slug": mid, "display_name": mid, "visibility": "list", "supported_in_api": True}
+                for mid in visible_codex_ids
+            ],
+            {"slug": "gpt-6.9-preview", "display_name": "GPT-6.9-Preview", "visibility": "list", "supported_in_api": True},
+        ]
+    }
+    monkeypatch.setattr(
+        pm_service,
+        "fetch_list",
+        create_autospec(pm_service.fetch_list, return_value=codex_payload),
+    )
+
+    # Fresh fetch via watch detects hidden awaiting_release model in released_by_provider.
+    report = await watch_svc.run_model_availability_check(
+        probe_codex_upgrade=False,
+        npm_version_fetcher=create_autospec(watch_svc.fetch_npm_codex_latest_version, return_value=None),
+    )
+    assert report["ok"] is True
+    assert report["released_by_provider"] == {"codex-oauth": ["gpt-6.9-preview-oauth"]}
+
+    # Cached read also keeps _listed_ids internally while hiding it from `others`.
+    cached_res = await pm_service.available_models("pm-holder-1", "codex-oauth", refresh=False)
+    assert cached_res["cached"] is True
+    assert "gpt-6.9-preview" not in [m["id"] for m in cached_res["others"]]
+    assert "gpt-6.9-preview" in (cached_res.get("_listed_ids") or [])
+
+    # Public HTTP endpoint strips the internal `_listed_ids` field.
+    http_res = await api_keys_app.list_available_models(
+        provider="codex-oauth",
+        user_id="pm-holder-1",
+        refresh=False,
+        q=None,
+    )
+    assert "_listed_ids" not in http_res
+    assert http_res["status"] == "ok"
+    assert "gpt-6.9-preview-oauth" not in http_res["ready"]
+    assert "gpt-6.9-preview" not in [m["id"] for m in http_res["others"]]

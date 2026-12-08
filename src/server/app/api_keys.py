@@ -699,7 +699,9 @@ async def list_available_models(
     from src.server.services.llm import provider_models as pm
 
     try:
-        return await pm.available_models(user_id, provider, refresh=refresh, q=q)
+        result = await pm.available_models(user_id, provider, refresh=refresh, q=q)
+        # DALTON-HOOK(team-model-catalog): strip internal pre-filter IDs from public API response
+        return {k: v for k, v in result.items() if k != "_listed_ids"}
     except pm.UnknownProvider:
         raise HTTPException(
             status_code=404,

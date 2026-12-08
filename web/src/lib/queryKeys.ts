@@ -555,7 +555,6 @@ export const queryKeys = {
     researchSourceAccess: () => [...queryKeys.dalton.all, 'research-source-access'],
     nativeModelsStatus: () => [...queryKeys.dalton.all, 'native-models', 'status'],
     providersStatus: () => [...queryKeys.dalton.all, 'providers', 'status'],
-    modelsAvailable: () => [...queryKeys.dalton.all, 'models', 'available'],
     budget:          () => [...queryKeys.dalton.all, 'budget'],
     budgetToday:     () => [...queryKeys.dalton.all, 'budget', 'today'],
     coverageBoard:   (tier = 'all', staleOnly = false) => [...queryKeys.dalton.all, 'coverage', 'board', tier, staleOnly],

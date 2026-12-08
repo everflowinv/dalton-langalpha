@@ -157,20 +157,6 @@ export interface DaltonProviderProbeResponse {
   message: string;
 }
 
-export interface DaltonAvailableModelsResponse {
-  user_id: string;
-  available_keys: string[];
-  models: Record<
-    string,
-    {
-      available: boolean;
-      provider: string;
-      family: string;
-      reasons: string[];
-    }
-  >;
-}
-
 export interface NativeModelAddedItem {
   provider: string;
   upstream_id: string;
@@ -324,13 +310,6 @@ export async function probeDaltonProvider(
   const { data } = await api.post<DaltonProviderProbeResponse>(
     `/api/v1/dalton/providers/${encodeURIComponent(provider)}/probe`,
     model ? { model } : {},
-  );
-  return data;
-}
-
-export async function fetchDaltonAvailableModels(): Promise<DaltonAvailableModelsResponse> {
-  const { data } = await api.get<DaltonAvailableModelsResponse>(
-    '/api/v1/dalton/providers/available-models',
   );
   return data;
 }

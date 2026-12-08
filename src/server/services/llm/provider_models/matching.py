@@ -83,6 +83,8 @@ class ModelsResult(TypedDict):
     others: list[dict]
     total: int
     cached: NotRequired[bool]
+    # DALTON-HOOK(team-model-catalog): pre-filter upstream model IDs for internal availability watch
+    _listed_ids: NotRequired[list[str]]
 
 
 def build_result(
@@ -141,6 +143,15 @@ def build_result(
         if models is not None and manifest_keys and not ready:
             reason = NO_MATCH
 
+    # DALTON-HOOK(team-model-catalog): drop catalog-hidden models from `others` and preserve
+    # pre-filter upstream IDs for internal availability watch.
+    from src.dalton.services.team_model_catalog.compiled import filter_hidden_picker_others
+
+    others = filter_hidden_picker_others(
+        provider, shape, others, mc, holder=holder, base_url_saved=base_url_saved
+    )
+    listed_ids = list(listed)
+
     if models is None or reason in (NO_MATCH, EMPTY_LIST):
         return ModelsResult(
             provider=provider,
@@ -152,6 +163,7 @@ def build_result(
             context_windows={},
             others=others,
             total=len(manifest_keys) + len(others),
+            _listed_ids=listed_ids,
         )
     return ModelsResult(
         provider=provider,
@@ -162,6 +174,7 @@ def build_result(
         context_windows=context_windows,
         others=others,
         total=len(ready) + len(others),
+        _listed_ids=listed_ids,
     )
 
 

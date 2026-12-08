@@ -1166,3 +1166,82 @@ async def prewarm_compiled_catalog(expected_min_revision: int | None = None) -> 
             if expected_min_revision is None or _HIGHEST_PREWARMED_REVISION >= expected_min_revision:
                 return None
     return await get_compiled_catalog_async()
+
+
+class _HiddenOnlyModelConfig:
+    """View of ``mc`` exposing only catalog-hidden entries as ``visible=True``.
+
+    Lets upstream ``served_models`` and ``manifest_slug_index`` run their exact
+    matching rules over hidden entries without duplicating ``byok`` or gateway
+    slug logic.
+    """
+
+    def __init__(self, mc: Any) -> None:
+        self._mc = mc
+        self.llm_config = {
+            key: {**entry, "visible": True}
+            for key, entry in (mc.llm_config or {}).items()
+            if isinstance(entry, Mapping) and entry and not entry.get("visible")
+        }
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._mc, name)
+
+
+def filter_hidden_picker_others(
+    provider: str,
+    shape: str,
+    others: list[dict[str, Any]],
+    mc: Any,
+    *,
+    holder: str | None = None,
+    base_url_saved: bool = False,
+) -> list[dict[str, Any]]:
+    """Drop catalog-hidden models from picker ``others`` using upstream matching rules."""
+    if not others:
+        return others
+    hidden_mc = _HiddenOnlyModelConfig(mc)
+    if not hidden_mc.llm_config:
+        return others
+
+    from src.llms.gateway_names import gateway_slug, names_models_its_own_way
+    from src.server.services.llm.provider_models.matching import served_models
+    from src.server.services.llm.provider_models.wire import OPENROUTER
+
+    provider_info = mc.get_provider_info(provider) or {}
+    hidden_ids = set(
+        served_models(provider, hidden_mc, holder=holder, base_url_saved=base_url_saved)
+    )
+    if provider_info.get("catalog_defined") is True:
+        hidden_ids.update(
+            str(entry.get("model_id") or key)
+            for key, entry in hidden_mc.llm_config.items()
+            if entry.get("provider") == provider
+        )
+
+    if shape == OPENROUTER or names_models_its_own_way(provider_info):
+        # Resolve each slug the way upstream does (a vendor's own entry before a
+        # regional or plan variant), over visible and hidden entries alike, and
+        # hide the gateway model when that winning entry is hidden.
+        winner: dict[str, tuple[int, int, bool]] = {}
+        for order, (key, entry) in enumerate((mc.llm_config or {}).items()):
+            if not entry:
+                continue
+            info = mc.get_provider_info(entry.get("provider"))
+            if not info or info.get("platform") or info.get("access_type") == "oauth":
+                continue
+            rank = 1 if info.get("parent_provider") else 0
+            slug = gateway_slug(entry.get("model_id") or key)
+            cand = (rank, order, not entry.get("visible"))
+            if slug not in winner or cand[:2] < winner[slug][:2]:
+                winner[slug] = cand
+        hidden_slugs = {slug for slug, (_r, _o, is_hidden) in winner.items() if is_hidden}
+        return [
+            m
+            for m in others
+            if m["id"] not in hidden_ids and gateway_slug(m["id"]) not in hidden_slugs
+        ]
+
+    if not hidden_ids:
+        return others
+    return [m for m in others if m["id"] not in hidden_ids]

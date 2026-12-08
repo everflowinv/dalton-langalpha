@@ -97,6 +97,26 @@ describe('catalogRevision tracker & useModels active refresh', () => {
     detach();
   });
 
+  it('invalidates providerModels queries when a higher catalog revision arrives on /api/v1/models', () => {
+    const qc = makeClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+    const detach = attachCatalogRevisionQueryClient(qc);
+    setTeamCatalogEnabled(true);
+
+    expect(observeCatalogRevisionHeader({ 'x-dalton-catalog-revision': '5' }, { url: '/api/v1/models' })).toBe(false);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    expect(observeCatalogRevisionHeader({ 'x-dalton-catalog-revision': '6' }, { url: '/api/v1/models' })).toBe(true);
+    expect(getObservedCatalogRevision()).toBe(6);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.providerModels.all });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: [...queryKeys.dalton.all, 'team-models-available'],
+    });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: queryKeys.models.all });
+
+    detach();
+  });
+
   it('ref-counts QueryClient attachments so unmounting one hook does not drop the app client', () => {
     const qc = makeClient();
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');

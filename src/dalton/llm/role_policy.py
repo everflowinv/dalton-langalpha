@@ -829,19 +829,9 @@ async def explain_model_availability(
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.llms.llm import ModelConfig
+    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
 
-    # Read the team catalog's compiled models, so catalog additions and hides reach
-    # every availability answer; a bare ModelConfig() holds only the manifest and overlay.
-    mc = None
-    try:
-        from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
-
-        mc = (await get_compiled_catalog_async()).model_config
-    except Exception as exc:
-        logger.warning("explain_model_availability: team catalog unavailable, using manifest: %s", exc)
-    if mc is None:
-        mc = ModelConfig()
+    mc = (await get_compiled_catalog_async()).model_config
     llm_cfg = mc.llm_config or {}
     flat_providers = mc.flat_providers or {}
     disabled = get_disabled_providers()
@@ -899,6 +889,26 @@ async def explain_model_availability(
     except Exception:
         pass
 
+    # Query team credentials for catalog-defined provider variants when present.
+    catalog_provider_creds: dict[str, dict[str, Any]] = {}
+    if any(
+        isinstance(pinfo, dict) and pinfo.get("catalog_defined") is True
+        for pinfo in flat_providers.values()
+    ):
+        try:
+            from src.dalton.database.team_model_catalog import (
+                list_catalog_provider_credentials,
+            )
+
+            raw_creds = await list_catalog_provider_credentials()
+            if isinstance(raw_creds, dict):
+                catalog_provider_creds = raw_creds
+        except Exception as exc:
+            logger.warning(
+                "explain_model_availability: failed to list catalog provider credentials: %s",
+                type(exc).__name__,
+            )
+
     report: dict[str, dict[str, Any]] = {}
     for key, mcfg in llm_cfg.items():
         if not isinstance(mcfg, dict):
@@ -919,6 +929,9 @@ async def explain_model_availability(
         if access_type == "oauth" or provider in _OAUTH_PROVIDER_TOKEN_KEYS:
             if not oauth_connected.get(provider, False):
                 reasons.append("oauth_not_connected")
+        elif prov_info.get("catalog_defined") is True:
+            if not catalog_provider_creds.get(provider):
+                reasons.append("api_key_missing")
         else:
             env_key = str(prov_info.get("env_key") or "")
             has_env = bool(env_key and os.environ.get(env_key, "").strip())
