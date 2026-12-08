@@ -10,10 +10,14 @@
 2. **新建模型或找不到参照**：以内置标准格式模板 `.agents/skills/dalton-model/assets/default_model_template.xlsx` 为起点（含标准页签骨架与独立 `vs Consensus` 快照区），配合下表默认格式经 `model_edit.py` 填入内容。
 
 `.agents/skills/dalton-model/scripts/model_style.py` 提供两类工具：
-- 命令行提取格式画像：`python3 .agents/skills/dalton-model/scripts/model_style.py profile <原模型.xlsx> --out style_profile.json`，输出全表默认摘要与各工作表观察到的 `fonts_observed`、`fills_observed`、`section_fills`、`header_fill`、`blocks`（各分节标题行号与底色）等。维护原模型时，先用 `profile` 输出的 `blocks` 找到当前工作表同类分节标题行，再用 `clone_period_column_style` 或直接复制参照单元格的完整样式；画像中的 `section_styles` 只识别基金默认的三种分节底色，原工作表使用了其他自定义分节颜色时，直接复制 `blocks` 中同类标题格的样式。
+- 命令行工具：
+  - 提取格式画像：`python3 .agents/skills/dalton-model/scripts/model_style.py profile <原模型.xlsx> --out style_profile.json`，输出全表默认摘要与各工作表观察到的 `fonts_observed`、`fills_observed`、`section_fills`、`header_fill`、`blocks`（各分节标题行号与底色）与按 `pane.xSplit`（横向冻结列数）/ `pane.ySplit`（纵向冻结行数）换算的 `freeze_panes`（冻结窗格位置）。维护原模型时，先用 `profile` 输出的 `blocks` 找到当前工作表同类分节标题行，再用 `clone_period_column_style` 或直接复制参照单元格的完整样式；画像中的 `section_styles` 映射基金默认的三种分节底色，原工作表使用其他自定义分节颜色时，直接复制 `blocks` 中同类标题格的样式，并将底色填充至该表最右侧非空列。
+  - 修复视图与分节底色：`python3 .agents/skills/dalton-model/scripts/model_style.py fix-view <原文件.xlsx> --out <新版本.xlsx>`，按本手册规则修正冻结窗格、视图滚动位置（打开工作表时滚动区左上角显示的单元格）与分节标题行底色，原样保留全部公式、数值、缓存与其他样式。
 - Python 写入辅助：
   - `clone_period_column_style(ws, src_col, dst_col)`：维护原模型时，把同类期间列的完整样式（含字体、填充、边框、对齐、数字格式、保护属性与列宽）复制到新增列。
-  - `apply_cell_style`（参数 `cell`、`role`，可选 `profile`、`sheet_name`）：按 `role` 写格式（传入 `profile` 时采用画像中的字体、字号、表头色与假设样式，以及按已知默认色映射的 `section_styles`；未传画像时用基金默认格式）。
+  - `apply_cell_style`（参数 `cell`、`role`，可选 `profile`、`sheet_name`）：按 `role` 写格式（传入 `profile` 时采用画像中的字体、字号、表头色与假设样式，以及按已知默认色映射的 `section_styles`；未传画像时用基金默认格式；`sec_report` / `sec_segment` / `sec_submodel` 默认从 A 列填充底色至该表最右侧非空列）。
+  - `apply_section_row_style(ws, row, role, ...)` / `fill_section_row(ws, row, ...)`：为分节标题行（A 列至最右侧非空列）统一填充底色。
+  - `read_freeze_panes(ws)` / `set_freeze_panes(ws, ...)`：通过 `pane.xSplit` 与 `pane.ySplit` 读写冻结窗格，并将视图滚动位置与活动单元格设在冻结行下方第 1 行、列靠近最近一个季度。
 
 `apply_cell_style` 支持的 `role` 名称与对应单元格类型：
 
@@ -27,7 +31,7 @@
 | `"formula"`（或其他未单列值如 `"financial_output"`） | 同表公式、跨表引用、衍生比率、小计/合计 | 配合 `is_link=True`（跨表绿字）、`is_ratio=True`（衍生比率斜体）、`is_total=True`（加粗） |
 | `"source_note"` | 最右备注列的来源和说明 | 红字、无底色 |
 | `"target_price"` | 目标价结果 | 深红加粗 |
-| `"sec_report"` / `"sec_segment"` / `"sec_submodel"` | 报表级 / 分部与 Non-GAAP（非公认会计准则）/ 业务子模型分节标题 | 分别对应浅蓝 / 棕色白字 / 桃色分节条 |
+| `"sec_report"` / `"sec_segment"` / `"sec_submodel"` | 报表级 / 分部与 Non-GAAP（非公认会计准则）/ 业务子模型分节标题 | 分别对应浅蓝 / 棕色白字 / 桃色分节条，底色从 A 列填充至最右侧非空列 |
 
 ## 单元格格式表（默认）
 
@@ -72,7 +76,7 @@
 
 - **第 1 行期间表头**：底色亮蓝 `3366FF`，白字加粗；期间列右对齐，A1 左对齐写单位，例如 `(RMB MM)`（人民币百万元）、`(US$'000)`（千美元）、`(HK$'000)`（千港元）。
 - **期间标签**：新建模型用历史年度 `2025`、预测年度 `2026E`，历史季度 `2Q26`、预测季度 `3Q26E`。维护原模型时按当前工作表已有表头格式顺延（例如 `2026Q3E`；同一工作簿里不同工作表写法不同时各自沿用）。
-- **分节标题**：新建模型只给 A 列单个单元格涂底色；维护原模型时，涂色范围和各层级配色均沿用当前工作表已有分节。新建模型的默认配色：
+- **分节标题**：统一填充底色，覆盖 A 列至该表最右侧非空列（可调用 `model_style.py` 的分节样式函数）；维护原模型时各层级配色沿用当前工作表已有分节，新建模型的默认配色：
   - 报表级（Income statement〔利润表〕、Cash flow statement〔现金流量表〕、Balance sheet〔资产负债表〕、Other disclosure〔其他披露〕）：浅蓝 `99CCFF`，黑字加粗；
   - Non-GAAP、分部报告、子公司块（例如 JD Health）：棕色 `993300`，白字加粗；
   - 业务子模型块（例如 Temu、3P、1P）：桃色 `FFCC99`，黑字加粗。
@@ -81,7 +85,7 @@
 
 - 列顺序同 `.agents/skills/dalton-model/references/forecast-rules.md` 版面样板；CAGR（复合年增长率）列仅在原模型已有或新建需要时保留。
 - 列宽（字符宽度）：A–C 缩进列约 2，D 主标签列约 22–37，期间列约 7–9，窄空隔列约 1。
-- 冻结窗格：新建模型冻结标签列和表头行（如表头在第 1 行、标签占 A–D 列时设 `freeze_panes = "E2"`），将视图滚动位置放在最近季度附近；维护原模型时沿用原表冻结行。
+- 冻结窗格：读取冻结窗格时依据 `pane.xSplit` 与 `pane.ySplit`（`state == "frozen"` 时换算为单元格，如 `xSplit=4, ySplit=1` 对应 `E2`）；新建模型冻结标签列和表头行，维护原模型时沿用原表冻结窗格，视图滚动位置（`topLeftCell`）与活动单元格统一设在冻结行下方第 1 行、列靠近最近一个季度。
 - 较早年份的年度列和季度列做列分组并折叠；增速、比率小节做行分组。
 - 分节之间空一行。
 - 主模型页关闭网格线。

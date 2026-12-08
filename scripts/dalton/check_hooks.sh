@@ -719,6 +719,10 @@ ALLOWED_HOOKS=(
   # Lane 276: ignore unknown keys in bundled plugin extensions["ai.langalpha"]
   # ServerMeta with a debug log instead of rejecting the server during rolling deploys.
   "plugin-meta-tolerant"
+  # Lane 300: honor worksheet column widths (approx px = round(width * 7 + 5), min 16px,
+  # default sheet width or 64px) and hidden columns in the web Excel preview viewer, with
+  # fixed-layout ellipsis truncation and full text on hover/formula bar.
+  "excel-preview-widths"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

@@ -17,6 +17,7 @@ Provides only mechanical utilities (no rigid cell-role or business-rule judgment
 CLI usage:
     python model_style.py profile <workbook.xlsx> [--out style_profile.json]
     python model_style.py parts-diff <orig.xlsx> <new.xlsx> [--out parts_diff.json]
+    python model_style.py fix-view <in.xlsx> --out <out.xlsx> [--sheets SHEET1,SHEET2]
     python model_style.py lineage --file <model_lineage.json> --output <out.xlsx> [--baseline <base.xlsx>] [--profile <profile.json>]
 """
 
@@ -42,6 +43,7 @@ import openpyxl
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.worksheet.views import Pane, Selection, SheetView
 
 # ---------------------------------------------------------------------------
 # 1. Default Style Constants (used when building from scratch or as fallback)
@@ -139,6 +141,9 @@ _Y_FIRST_Q_RE = re.compile(r"^\s*(?:FY|CY)?\s*(\d{2}|\d{4})\s*['\-/\s]?Q([1-4])\
 _ANNUAL_RE = re.compile(r"^\s*(?:FY|CY)?\s*'?((?:19|20)\d{2}|\d{2})\s*([AEFP])?\s*$", re.IGNORECASE)
 
 
+_CELL_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
+
+
 def _iter_stored_cells(ws: Any) -> list[tuple[int, int, Any]]:
     """Iterate only cells actually stored in an openpyxl worksheet (avoids sparse explosion)."""
     raw = getattr(ws, "_cells", None)
@@ -149,6 +154,527 @@ def _iter_stored_cells(ws: Any) -> list[tuple[int, int, Any]]:
         for cell in row:
             out.append((cell.row, cell.column, cell))
     return out
+
+
+def _get_stored_cell(ws: Any, row: int, col: int) -> Any | None:
+    """Look up ``(row, col)`` strictly from stored cells without creating an empty cell."""
+    raw = getattr(ws, "_cells", None)
+    if isinstance(raw, dict):
+        return raw.get((row, col))
+    return ws.cell(row, col)
+
+
+def _cell_has_value(cell: Any | None) -> bool:
+    if cell is None:
+        return False
+    val = cell.value
+    return val is not None and not (isinstance(val, str) and not val.strip())
+
+
+def _group_stored_cells_by_row(ws: Any) -> dict[int, dict[int, Any]]:
+    by_row: dict[int, dict[int, Any]] = defaultdict(dict)
+    for r_idx, c_idx, cell in _iter_stored_cells(ws):
+        by_row[r_idx][c_idx] = cell
+    return by_row
+
+
+def find_section_end_col(
+    ws: Any,
+    row: int | None = None,
+    *,
+    structure: dict[str, Any] | None = None,
+) -> int:
+    """Return the rightmost 1-based column for a section row on ``ws``.
+
+    - When ``ws`` has a horizontal period header row (period axis), returns the rightmost
+      non-empty column on that header row.
+    - Otherwise, finds the contiguous non-empty row block containing ``row`` (or the first
+      non-empty block on ``ws`` when ``row`` is omitted) bounded by blank separator rows,
+      and returns the rightmost non-empty column within that block.
+    Reads only stored cells (sparse-safe).
+    """
+    info = structure if structure is not None else _detect_sheet_period_structure(ws)
+    hdr_last = info.get("header_last_col")
+    if info.get("header_row") is not None and isinstance(hdr_last, int) and hdr_last > 0:
+        return hdr_last
+
+    non_empty_cols_by_row: dict[int, int] = {}
+    for r_idx, c_idx, cell in _iter_stored_cells(ws):
+        if _cell_has_value(cell):
+            prev = non_empty_cols_by_row.get(r_idx, 0)
+            if c_idx > prev:
+                non_empty_cols_by_row[r_idx] = c_idx
+    if not non_empty_cols_by_row:
+        return 0
+
+    sorted_rows = sorted(non_empty_cols_by_row)
+    blocks: list[tuple[int, int, int]] = []
+    b_start = sorted_rows[0]
+    b_end = sorted_rows[0]
+    b_max_c = non_empty_cols_by_row[b_start]
+    for r_idx in sorted_rows[1:]:
+        if r_idx == b_end + 1:
+            b_end = r_idx
+            if non_empty_cols_by_row[r_idx] > b_max_c:
+                b_max_c = non_empty_cols_by_row[r_idx]
+        else:
+            blocks.append((b_start, b_end, b_max_c))
+            b_start = r_idx
+            b_end = r_idx
+            b_max_c = non_empty_cols_by_row[r_idx]
+    blocks.append((b_start, b_end, b_max_c))
+
+    if row is not None:
+        for b_start, b_end, b_max_c in blocks:
+            if b_start <= row <= b_end:
+                return b_max_c
+    return blocks[0][2]
+
+
+def find_last_data_col(ws: Any, *, row: int | None = None) -> int:
+    """Alias for ``find_section_end_col`` (sparse-safe table right boundary)."""
+    return find_section_end_col(ws, row=row)
+
+
+# ---------------------------------------------------------------------------
+# 1b. Freeze Panes & Sheet View Helpers
+# ---------------------------------------------------------------------------
+
+
+def _has_frozen_pane(ws: Any) -> bool:
+    """Return True iff the worksheet's primary view carries a frozen pane."""
+    views = getattr(ws, "views", None)
+    sheet_views = getattr(views, "sheetView", None) if views is not None else None
+    if not sheet_views:
+        return False
+    pane = getattr(sheet_views[0], "pane", None)
+    if pane is None:
+        return False
+    return getattr(pane, "state", None) in ("frozen", "frozenSplit")
+
+
+def read_freeze_splits(ws: Any) -> tuple[int, int]:
+    """Read frozen pane ``(x_split, y_split)`` from ``sheetView.pane``.
+
+    Uses ``pane.xSplit`` and ``pane.ySplit`` when ``pane.state`` is ``"frozen"``
+    or ``"frozenSplit"`` instead of ``ws.freeze_panes`` (which in openpyxl reads
+    ``pane.topLeftCell``, the scrolled viewport position).
+    """
+    views = getattr(ws, "views", None)
+    sheet_views = getattr(views, "sheetView", None) if views is not None else None
+    if not sheet_views:
+        return (0, 0)
+    pane = getattr(sheet_views[0], "pane", None)
+    if pane is None:
+        return (0, 0)
+    state = getattr(pane, "state", None)
+    if state not in ("frozen", "frozenSplit"):
+        return (0, 0)
+    try:
+        xs = max(0, int(float(pane.xSplit or 0)))
+    except (TypeError, ValueError):
+        xs = 0
+    try:
+        ys = max(0, int(float(pane.ySplit or 0)))
+    except (TypeError, ValueError):
+        ys = 0
+    return (xs, ys)
+
+
+def splits_to_freeze_cell(x_split: int, y_split: int) -> str | None:
+    """Convert ``(x_split, y_split)`` counts to an A1 freeze cell (e.g. ``(4, 1)`` -> ``"E2"``)."""
+    xs = max(0, int(x_split or 0))
+    ys = max(0, int(y_split or 0))
+    if xs == 0 and ys == 0:
+        return None
+    return f"{get_column_letter(xs + 1)}{ys + 1}"
+
+
+def freeze_cell_to_splits(cell_ref: str | None) -> tuple[int, int]:
+    """Convert an A1 freeze cell coordinate (e.g. ``"E2"``) into ``(x_split, y_split)``."""
+    if not cell_ref:
+        return (0, 0)
+    m = _CELL_REF_RE.match(str(cell_ref).strip())
+    if not m:
+        return (0, 0)
+    col_idx = column_index_from_string(m.group(1).upper())
+    row_idx = int(m.group(2))
+    return (max(0, col_idx - 1), max(0, row_idx - 1))
+
+
+def read_freeze_panes(ws: Any) -> str | None:
+    """Return the freeze-line A1 coordinate (e.g. ``"E2"``) derived from ``xSplit`` / ``ySplit``."""
+    xs, ys = read_freeze_splits(ws)
+    return splits_to_freeze_cell(xs, ys)
+
+
+def _parse_period_header_kind(raw_label: Any) -> tuple[str, bool] | None:
+    """Return ``(kind, is_forecast)`` where ``kind`` is ``"quarter"`` or ``"annual"``, or ``None``."""
+    if raw_label is None or isinstance(raw_label, bool):
+        return None
+    if isinstance(raw_label, (int, float)):
+        if float(raw_label).is_integer() and 1990 <= int(raw_label) <= 2100:
+            return ("annual", False)
+        return None
+    text = " ".join(str(raw_label).strip().split())
+    if not text or _CAGR_DELTA_RE.search(text):
+        return None
+    for rx in (_Q_FIRST_RE, _Q_PREFIX_RE, _Y_FIRST_Q_RE):
+        m = rx.match(text)
+        if m:
+            suf = (m.group(3) or "").upper()
+            return ("quarter", suf in ("E", "F", "P"))
+    m = _ANNUAL_RE.match(text)
+    if m:
+        yr_str = m.group(1)
+        suf = (m.group(2) or "").upper()
+        if len(yr_str) == 2 and not (text.upper().startswith(("FY", "CY")) or suf):
+            return None
+        yr = _expand_year(yr_str)
+        if 1990 <= yr <= 2100:
+            return ("annual", suf in ("E", "F", "P"))
+    return None
+
+
+def _collect_hidden_cols(ws: Any) -> set[int]:
+    hidden: set[int] = set()
+    for col_key, dim in ws.column_dimensions.items():
+        if not getattr(dim, "hidden", False):
+            continue
+        c_min = getattr(dim, "min", None)
+        c_max = getattr(dim, "max", None)
+        if c_min is not None and c_max is not None:
+            for ci in range(int(c_min), min(int(c_max), int(c_min) + 500) + 1):
+                hidden.add(ci)
+        else:
+            try:
+                hidden.add(column_index_from_string(str(col_key)))
+            except Exception:
+                pass
+    return hidden
+
+
+def _detect_sheet_period_structure(ws: Any) -> dict[str, Any]:
+    """Inspect a worksheet's header row, label column count, and quarterly/annual columns.
+
+    Reads strictly from stored cells (sparse-safe; never calls ``ws.cell``).
+    """
+    by_row = _group_stored_cells_by_row(ws)
+    header_row: int | None = None
+    best_hits = 0
+    for r in sorted(r_i for r_i in by_row if 1 <= r_i <= 5):
+        hits = sum(
+            1
+            for cell in by_row[r].values()
+            if _parse_period_header_kind(cell.value) is not None
+        )
+        if hits > best_hits:
+            best_hits = hits
+            header_row = r
+
+    period_cols: list[int] = []
+    quarter_cols: list[tuple[int, bool]] = []
+    annual_cols: list[tuple[int, bool]] = []
+    header_last_col: int | None = None
+    if header_row is not None and best_hits > 0:
+        row_cells = by_row.get(header_row) or {}
+        for c in sorted(row_cells):
+            cell = row_cells[c]
+            if _cell_has_value(cell):
+                header_last_col = c
+            parsed = _parse_period_header_kind(cell.value)
+            if parsed is None:
+                continue
+            kind, is_fc = parsed
+            period_cols.append(c)
+            if kind == "quarter":
+                quarter_cols.append((c, is_fc))
+            else:
+                annual_cols.append((c, is_fc))
+
+    is_horizontal_period_table = len(period_cols) >= 2 and min(period_cols) >= 2
+    label_col_count = (min(period_cols) - 1) if is_horizontal_period_table else None
+    struct: dict[str, Any] = {
+        "header_row": header_row if is_horizontal_period_table else None,
+        "header_last_col": header_last_col if is_horizontal_period_table else None,
+        "label_col_count": label_col_count,
+        "period_cols": period_cols,
+        "quarter_cols": quarter_cols,
+        "annual_cols": annual_cols,
+        "hidden_cols": _collect_hidden_cols(ws),
+    }
+    struct["last_data_col"] = find_section_end_col(ws, structure=struct)
+    return struct
+
+
+def compute_view_scroll_cells(
+    ws: Any,
+    x_split: int,
+    y_split: int,
+    *,
+    structure: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Compute ``(top_left_cell, active_cell)`` for a frozen worksheet view.
+
+    Follows ``format-spec.md``: row is the first row below the freeze line
+    (``y_split + 1``); column sits near the most recent quarter when quarterly
+    columns exist past the freeze line, otherwise starts at ``x_split + 1``.
+    """
+    xs = max(0, int(x_split or 0))
+    ys = max(0, int(y_split or 0))
+    orig_col = xs + 1
+    orig_row = ys + 1
+
+    info = structure if structure is not None else _detect_sheet_period_structure(ws)
+    hidden_cols: set[int] = info.get("hidden_cols") or set()
+    q_cols = [(c, is_fc) for c, is_fc in (info.get("quarter_cols") or []) if c >= orig_col]
+
+    if q_cols:
+        first_q_col = q_cols[0][0]
+        hist_q = [c for c, is_fc in q_cols if not is_fc]
+        if hist_q:
+            anchor_q_col = hist_q[-1]
+        else:
+            anchor_q_col = q_cols[0][0]
+        scroll_col = max(orig_col, first_q_col, anchor_q_col - 2)
+        active_col = max(scroll_col, anchor_q_col)
+    else:
+        scroll_col = orig_col
+        active_col = orig_col
+
+    last_col = max(int(info.get("last_data_col") or orig_col), active_col)
+    while scroll_col in hidden_cols and scroll_col < last_col:
+        scroll_col += 1
+    if active_col < scroll_col:
+        active_col = scroll_col
+    while active_col in hidden_cols and active_col < last_col:
+        active_col += 1
+
+    top_left = f"{get_column_letter(scroll_col)}{orig_row}"
+    active = f"{get_column_letter(active_col)}{orig_row}"
+    return top_left, active
+
+
+def set_freeze_panes(
+    ws: Any,
+    freeze_cell: str | None = None,
+    *,
+    x_split: int | None = None,
+    y_split: int | None = None,
+    top_left_cell: str | None = None,
+    active_cell: str | None = None,
+    auto_scroll_recent_quarter: bool = False,
+) -> dict[str, Any]:
+    """Set worksheet freeze line and viewport scroll position cleanly.
+
+    Preserves only ``(x_split, y_split)`` as the freeze line and writes
+    ``topLeftCell`` and active cell selection independently.
+    """
+    if x_split is not None or y_split is not None:
+        xs = max(0, int(x_split or 0))
+        ys = max(0, int(y_split or 0))
+    elif freeze_cell is not None:
+        xs, ys = freeze_cell_to_splits(freeze_cell)
+    else:
+        xs, ys = read_freeze_splits(ws)
+
+    orig_col = xs + 1
+    orig_row = ys + 1
+
+    if top_left_cell is not None:
+        tl_m = _CELL_REF_RE.match(str(top_left_cell).strip())
+        if tl_m:
+            tl_c = max(orig_col, column_index_from_string(tl_m.group(1).upper()))
+            tl_r = max(orig_row, int(tl_m.group(2)))
+        else:
+            tl_c, tl_r = orig_col, orig_row
+        tl_str = f"{get_column_letter(tl_c)}{tl_r}"
+        act_str = tl_str
+    elif auto_scroll_recent_quarter:
+        tl_str, act_str = compute_view_scroll_cells(ws, xs, ys)
+    else:
+        tl_str = f"{get_column_letter(orig_col)}{orig_row}"
+        act_str = tl_str
+
+    if active_cell is not None:
+        ac_m = _CELL_REF_RE.match(str(active_cell).strip())
+        if ac_m:
+            ac_c = max(orig_col, column_index_from_string(ac_m.group(1).upper()))
+            ac_r = max(orig_row, int(ac_m.group(2)))
+            act_str = f"{get_column_letter(ac_c)}{ac_r}"
+
+    if not ws.views.sheetView:
+        ws.views.sheetView.append(SheetView())
+    sv = ws.views.sheetView[0]
+    sv.topLeftCell = "A1"
+
+    if xs == 0 and ys == 0:
+        sv.pane = None
+        sv.selection = [Selection(activeCell=act_str, sqref=act_str)]
+    elif xs > 0 and ys > 0:
+        sv.pane = Pane(
+            xSplit=xs,
+            ySplit=ys,
+            topLeftCell=tl_str,
+            activePane="bottomRight",
+            state="frozen",
+        )
+        sv.selection = [
+            Selection(pane="topRight"),
+            Selection(pane="bottomLeft"),
+            Selection(pane="bottomRight", activeCell=act_str, sqref=act_str),
+        ]
+    elif xs > 0:
+        sv.pane = Pane(
+            xSplit=xs,
+            topLeftCell=tl_str,
+            activePane="topRight",
+            state="frozen",
+        )
+        sv.selection = [
+            Selection(pane="topRight", activeCell=act_str, sqref=act_str),
+        ]
+    else:
+        sv.pane = Pane(
+            ySplit=ys,
+            topLeftCell=tl_str,
+            activePane="bottomLeft",
+            state="frozen",
+        )
+        sv.selection = [
+            Selection(pane="bottomLeft", activeCell=act_str, sqref=act_str),
+        ]
+
+    return {
+        "x_split": xs,
+        "y_split": ys,
+        "freeze_cell": splits_to_freeze_cell(xs, ys),
+        "top_left_cell": tl_str,
+        "active_cell": act_str,
+    }
+
+
+def patch_sheet_view_xml(
+    sheet_root: etree._Element,
+    x_split: int,
+    y_split: int,
+    top_left_cell: str,
+    active_cell: str | None = None,
+) -> bool:
+    """Surgically update ``<sheetViews>/<sheetView>`` pane & selection in worksheet XML.
+
+    Preserves all existing ``<sheetView>`` attributes (``showGridLines``, ``tabSelected``,
+    ``zoomScale``, ``workbookViewId``, etc.) and all other worksheet XML elements.
+    """
+    xs = max(0, int(x_split or 0))
+    ys = max(0, int(y_split or 0))
+    orig_col = xs + 1
+    orig_row = ys + 1
+
+    tl_m = _CELL_REF_RE.match(str(top_left_cell).strip()) if top_left_cell else None
+    if tl_m:
+        tl_c = max(orig_col, column_index_from_string(tl_m.group(1).upper()))
+        tl_r = max(orig_row, int(tl_m.group(2)))
+    else:
+        tl_c, tl_r = orig_col, orig_row
+    tl_str = f"{get_column_letter(tl_c)}{tl_r}"
+
+    ac_m = _CELL_REF_RE.match(str(active_cell).strip()) if active_cell else None
+    if ac_m:
+        ac_c = max(orig_col, column_index_from_string(ac_m.group(1).upper()))
+        ac_r = max(orig_row, int(ac_m.group(2)))
+        act_str = f"{get_column_letter(ac_c)}{ac_r}"
+    else:
+        act_str = tl_str
+
+    sheet_views = sheet_root.find(f"{{{_SML_NS}}}sheetViews")
+    if sheet_views is None:
+        sheet_views = etree.Element(f"{{{_SML_NS}}}sheetViews")
+        # Insert after sheetPr/dimension if present, before sheetFormatPr/cols/sheetData
+        insert_idx = 0
+        before_tags = {f"{{{_SML_NS}}}sheetPr", f"{{{_SML_NS}}}dimension"}
+        for idx, child in enumerate(sheet_root):
+            if child.tag in before_tags:
+                insert_idx = idx + 1
+        sheet_root.insert(insert_idx, sheet_views)
+
+    sv = sheet_views.find(f"{{{_SML_NS}}}sheetView")
+    if sv is None:
+        sv = etree.SubElement(sheet_views, f"{{{_SML_NS}}}sheetView", workbookViewId="0")
+
+    sv.set("topLeftCell", "A1")
+
+    # Remove old <pane> and <selection> children while preserving <pivotSelection>/<extLst>
+    for old in list(sv):
+        if old.tag in (f"{{{_SML_NS}}}pane", f"{{{_SML_NS}}}selection"):
+            sv.remove(old)
+
+    new_children: list[etree._Element] = []
+    if xs == 0 and ys == 0:
+        new_children.append(
+            etree.Element(f"{{{_SML_NS}}}selection", activeCell=act_str, sqref=act_str)
+        )
+    elif xs > 0 and ys > 0:
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}pane",
+                xSplit=str(xs),
+                ySplit=str(ys),
+                topLeftCell=tl_str,
+                activePane="bottomRight",
+                state="frozen",
+            )
+        )
+        new_children.append(etree.Element(f"{{{_SML_NS}}}selection", pane="topRight"))
+        new_children.append(etree.Element(f"{{{_SML_NS}}}selection", pane="bottomLeft"))
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}selection",
+                pane="bottomRight",
+                activeCell=act_str,
+                sqref=act_str,
+            )
+        )
+    elif xs > 0:
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}pane",
+                xSplit=str(xs),
+                topLeftCell=tl_str,
+                activePane="topRight",
+                state="frozen",
+            )
+        )
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}selection",
+                pane="topRight",
+                activeCell=act_str,
+                sqref=act_str,
+            )
+        )
+    else:
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}pane",
+                ySplit=str(ys),
+                topLeftCell=tl_str,
+                activePane="bottomLeft",
+                state="frozen",
+            )
+        )
+        new_children.append(
+            etree.Element(
+                f"{{{_SML_NS}}}selection",
+                pane="bottomLeft",
+                activeCell=act_str,
+                sqref=act_str,
+            )
+        )
+
+    for idx, elem in enumerate(new_children):
+        sv.insert(idx, elem)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +1057,7 @@ def profile_workbook_style(xlsx_path: str | Path) -> dict[str, Any]:
             "fills_observed": sorted(s_fills),
             "section_fills": s_section_fills,
             "number_formats_observed": sorted(s_nfmts),
-            "freeze_panes": ws.freeze_panes,
+            "freeze_panes": read_freeze_panes(ws),
             "gridlines_hidden": gridlines_hidden,
             "sample_col_widths": dict(list(col_widths.items())[:15]),
             "blocks": blocks,
@@ -607,6 +1133,8 @@ def apply_cell_style(
     is_ratio: bool = False,
     number_format: str | None = None,
     hist_est_variant: str = "yellow",
+    fill_row: bool = True,
+    end_col: int | None = None,
 ) -> None:
     """Apply Dalton default style (or extracted workbook profile) to an openpyxl cell.
 
@@ -619,11 +1147,9 @@ def apply_cell_style(
     - ``"external_input"``: static reference input without assumption fill/border (blue font).
     - ``"source_note"``: rightmost source/notes column (red font).
     - ``"target_price"``: valuation target price output (dark red bold).
-    - ``"sec_report"`` / ``"sec_segment"`` / ``"sec_submodel"``: section bar headers
-      (``section_styles`` in a profile only maps known default colors and does not
-      infer custom section roles; when maintaining an existing sheet, locate matching
-      header rows via ``profile``'s ``blocks`` and copy reference cell styles or use
-      ``clone_period_column_style``).
+    - ``"sec_report"`` / ``"sec_segment"`` / ``"sec_submodel"``: section bar headers;
+      when ``fill_row=True`` (default), extends the section fill across the full row
+      from column A through the sheet's last data column (or ``end_col``).
     - ``"formula"`` (or any other value such as ``"financial_output"``): same-sheet formula
       (black), cross-sheet link (``is_link=True``, green), derived ratio (``is_ratio=True``,
       italic), subtotal/total (``is_total=True``, bold).
@@ -699,17 +1225,27 @@ def apply_cell_style(
         wb_sec = (wb_def.get("section_styles") or {}).get(role)
         default_sec = _default_section_styles()[role]
         sec_cfg = sh_sec or wb_sec or default_sec
+        sec_fill_hex = sec_cfg.get("fill_color") or default_sec["fill_color"]
+        sec_font_hex = sec_cfg.get("font_color") or default_sec["font_color"]
         cell.font = Font(
             name=font_name,
             size=font_size,
             bold=True,
-            color=sec_cfg.get("font_color") or default_sec["font_color"],
+            color=sec_font_hex,
         )
         cell.fill = PatternFill(
             fill_type="solid",
-            fgColor=sec_cfg.get("fill_color") or default_sec["fill_color"],
+            fgColor=sec_fill_hex,
         )
         cell.border = Border()
+        ws_parent = getattr(cell, "parent", None)
+        if fill_row and ws_parent is not None:
+            last_col = (
+                int(end_col)
+                if end_col is not None
+                else max(int(cell.column), find_section_end_col(ws_parent, row=int(cell.row)))
+            )
+            fill_section_row(ws_parent, int(cell.row), fill_color=sec_fill_hex, end_col=last_col, skip_col=int(cell.column))
     else:
         color = (wb_def.get("link_font_color") or LINK_FONT) if is_link else (
             wb_def.get("formula_font_color") or FORMULA_FONT
@@ -722,6 +1258,283 @@ def apply_cell_style(
         cell.number_format = number_format
     elif is_percent or is_ratio:
         cell.number_format = FMT_PCT
+
+
+def _collect_col_style_dims(ws: Any) -> list[tuple[int, int, Any]]:
+    """Collect ``(c_min, c_max, col_dim)`` for column dimensions that carry an explicit style."""
+    out: list[tuple[int, int, Any]] = []
+    for key, dim in (getattr(ws, "column_dimensions", None) or {}).items():
+        if not getattr(dim, "has_style", False):
+            continue
+        c_min = getattr(dim, "min", None)
+        c_max = getattr(dim, "max", None)
+        if c_min is not None and c_max is not None:
+            lo, hi = int(c_min), int(c_max)
+            out.append((lo, max(lo, hi), dim))
+        elif isinstance(key, str) and key.isalpha():
+            ci = column_index_from_string(key.upper())
+            out.append((ci, ci, dim))
+    return out
+
+
+def _lookup_col_style_dim(col_dims: list[tuple[int, int, Any]], c_idx: int) -> Any | None:
+    for c_min, c_max, dim in reversed(col_dims):
+        if c_min <= c_idx <= c_max:
+            return dim
+    return None
+
+
+def fill_section_row(
+    ws: Any,
+    row: int,
+    *,
+    fill_color: str | None = None,
+    src_cell: Any | None = None,
+    end_col: int | None = None,
+    skip_col: int | None = None,
+) -> int:
+    """Extend a solid section-header fill across columns ``A..end_col`` on ``row``.
+
+    Pass either ``fill_color`` (6-hex RGB) or ``src_cell`` (whose ``fill`` is copied
+    verbatim, preserving theme+tint fills). Skips every merged-range interior cell
+    (same-row and cross-row) without creating or altering it, preserves existing cell
+    values/formulas/non-fill styles, inherits column style (falling back to row style)
+    on newly created/unstyled cells before applying only fill, and returns ``last_col``.
+    """
+    last_col = int(end_col) if end_col is not None else max(1, find_section_end_col(ws, row=row))
+    if src_cell is not None:
+        base_fill = copy.copy(src_cell.fill)
+    elif fill_color:
+        base_fill = PatternFill(fill_type="solid", fgColor=str(fill_color).strip().upper())
+    else:
+        a_cell = _get_stored_cell(ws, row, 1)
+        base_fill = copy.copy(a_cell.fill) if a_cell is not None else PatternFill(fill_type=None)
+    if not getattr(base_fill, "fill_type", None) or base_fill.fill_type == "none":
+        return last_col
+
+    merge_masters = _build_merge_master_map(ws)
+    col_dims = _collect_col_style_dims(ws)
+    raw_row_dim = (getattr(ws, "row_dimensions", None) or {}).get(row)
+    row_dim = raw_row_dim if (raw_row_dim is not None and getattr(raw_row_dim, "has_style", False)) else None
+
+    for c_idx in range(1, last_col + 1):
+        if skip_col is not None and c_idx == skip_col:
+            continue
+        if (row, c_idx) in merge_masters:
+            continue
+        existed = _get_stored_cell(ws, row, c_idx) is not None
+        target = ws.cell(row, c_idx)
+        if isinstance(target, MergedCell):
+            continue
+        if not existed or not getattr(target, "has_style", False):
+            base_dim = _lookup_col_style_dim(col_dims, c_idx)
+            if base_dim is None:
+                base_dim = row_dim
+            if base_dim is not None:
+                target.font = copy.copy(base_dim.font)
+                target.border = copy.copy(base_dim.border)
+                target.alignment = copy.copy(base_dim.alignment)
+                target.protection = copy.copy(base_dim.protection)
+                target.number_format = base_dim.number_format
+        target.fill = copy.copy(base_fill)
+    return last_col
+
+
+def apply_section_row_style(
+    ws: Any,
+    row: int,
+    role: str = "sec_report",
+    *,
+    profile: dict[str, Any] | None = None,
+    sheet_name: str | None = None,
+    end_col: int | None = None,
+    fill_color: str | None = None,
+    font_color: str | None = None,
+) -> int:
+    """Style a section header row across ``A..end_col`` with one uniform fill.
+
+    Styles cell ``A{row}`` with bold font and section fill (from ``fill_color`` /
+    ``font_color`` if given, otherwise from ``profile`` or ``role`` defaults) and
+    extends the same solid fill across columns ``A..end_col`` (default: ``find_section_end_col``).
+    Returns ``last_col``.
+    """
+    last_col = int(end_col) if end_col is not None else max(1, find_section_end_col(ws, row=row))
+    a_cell = ws.cell(row, 1)
+    if fill_color is not None:
+        active = profile or default_style_profile()
+        wb_def = active.get("workbook_defaults") or {}
+        sh_ov = (active.get("sheet_overrides") or {}).get(sheet_name or ws.title or "", {})
+        font_size = sh_ov.get("dominant_font_size") or wb_def.get("dominant_font_size") or FONT_SIZE
+        font_name = _pick_font_name(a_cell.value, active, sheet_name or ws.title)
+        a_cell.font = Font(
+            name=font_name,
+            size=font_size,
+            bold=True,
+            color=(font_color or FORMULA_FONT).strip().upper(),
+        )
+        a_cell.fill = PatternFill(fill_type="solid", fgColor=fill_color.strip().upper())
+        a_cell.border = Border()
+        fill_section_row(ws, row, fill_color=fill_color, end_col=last_col, skip_col=1)
+        return last_col
+
+    sec_role = role if role in ("sec_report", "sec_segment", "sec_submodel") else "sec_report"
+    apply_cell_style(
+        a_cell,
+        sec_role,
+        profile=profile,
+        sheet_name=sheet_name or ws.title,
+        fill_row=True,
+        end_col=last_col,
+    )
+    return last_col
+
+
+def _build_merge_master_map(ws: Any) -> dict[tuple[int, int], tuple[int, int]]:
+    """Map every covered cell ``(r, c)`` in merged ranges to its master ``(top, left)``."""
+    out: dict[tuple[int, int], tuple[int, int]] = {}
+    merged = getattr(ws, "merged_cells", None)
+    ranges = getattr(merged, "ranges", None) if merged is not None else None
+    if not ranges:
+        return out
+    for rng in ranges:
+        min_c, min_r, max_c, max_r = rng.bounds
+        for r in range(min_r, max_r + 1):
+            for c in range(min_c, max_c + 1):
+                if r != min_r or c != min_c:
+                    out[(r, c)] = (min_r, min_c)
+    return out
+
+
+def _evaluate_section_header_row(
+    row_idx: int,
+    row_cells: dict[int, Any],
+    end_col: int,
+    palette: dict[int, str] | None,
+    *,
+    header_row: int,
+) -> tuple[str, str] | None:
+    """Return ``(title, fill_rgb)`` if ``row_idx`` qualifies as a colored section header row."""
+    if row_idx <= max(1, int(header_row or 1)):
+        return None
+    a_cell = row_cells.get(1)
+    if a_cell is None:
+        return None
+    a_val = a_cell.value
+    if not isinstance(a_val, str):
+        return None
+    title = a_val.strip()
+    if not title or title.startswith("="):
+        return None
+    fl_rgb = get_cell_fill_rgb(a_cell, palette)
+    if not fl_rgb or fl_rgb == "FFFFFF":
+        return None
+
+    other_text_cols = 0
+    for c_idx, cell in row_cells.items():
+        if c_idx == 1 or c_idx > end_col:
+            continue
+        v = cell.value
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return None
+        if isinstance(v, str) and v.strip().startswith("="):
+            return None
+        other_text_cols += 1
+    if other_text_cols > 1:
+        return None
+    return (title[:80], fl_rgb)
+
+
+def is_section_header_row(
+    ws: Any,
+    row_idx: int,
+    palette: dict[int, str] | None = None,
+    *,
+    header_row: int | None = None,
+    end_col: int | None = None,
+) -> bool:
+    """Return True iff ``row_idx`` on ``ws`` has the colored section-header row role (sparse-safe)."""
+    resolved_end = int(end_col) if end_col is not None else find_section_end_col(ws, row=row_idx)
+    if resolved_end < 1:
+        return False
+    row_cells: dict[int, Any] = {}
+    for r_i, c_i, cell in _iter_stored_cells(ws):
+        if r_i == row_idx and 1 <= c_i <= resolved_end:
+            row_cells[c_i] = cell
+    return _evaluate_section_header_row(
+        row_idx,
+        row_cells,
+        resolved_end,
+        palette,
+        header_row=header_row or 1,
+    ) is not None
+
+
+def detect_section_header_rows(
+    ws: Any,
+    palette: dict[int, str] | None = None,
+    *,
+    header_row: int | None = None,
+    last_data_col: int | None = None,
+    structure: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect colored section header rows and report their horizontal fill coverage.
+
+    Sparse-safe (reads only stored cells). Unified merge rule:
+    - A same-row merged range counts once at its master cell on ``r_idx``.
+    - Interior cells of a cross-row merge (master on another row) are excluded from
+      fillable slots so coverage matches what ``fill_section_row`` / ``fix-view`` write.
+    """
+    struct = structure if structure is not None else _detect_sheet_period_structure(ws)
+    hdr_r = max(1, int(header_row if header_row is not None else (struct.get("header_row") or 1)))
+    by_row = _group_stored_cells_by_row(ws)
+    merge_masters = _build_merge_master_map(ws)
+    results: list[dict[str, Any]] = []
+
+    for r_idx in sorted(by_row.keys()):
+        if r_idx <= hdr_r:
+            continue
+        row_end = (
+            int(last_data_col)
+            if last_data_col is not None
+            else find_section_end_col(ws, row=r_idx, structure=struct)
+        )
+        if row_end < 1:
+            continue
+        row_cells = by_row[r_idx]
+        evaluated = _evaluate_section_header_row(r_idx, row_cells, row_end, palette, header_row=hdr_r)
+        if evaluated is None:
+            continue
+        title, fl_rgb = evaluated
+
+        filled_slots = 0
+        expected_slots = 0
+        missing_cols: list[int] = []
+        for c_idx in range(1, row_end + 1):
+            if (r_idx, c_idx) in merge_masters:
+                # Same-row merge interior is already represented once by its master on r_idx;
+                # cross-row merge interior belongs to another row's master and is not fillable here.
+                continue
+            expected_slots += 1
+            cell = row_cells.get(c_idx)
+            c_fill = get_cell_fill_rgb(cell, palette) if cell is not None else None
+            if c_fill == fl_rgb:
+                filled_slots += 1
+            else:
+                missing_cols.append(c_idx)
+
+        results.append({
+            "row": r_idx,
+            "title": title,
+            "fill_rgb": fl_rgb,
+            "filled_cols": filled_slots,
+            "expected_cols": expected_slots,
+            "last_data_col": row_end,
+            "is_full": len(missing_cols) == 0,
+            "missing_cols_count": len(missing_cols),
+        })
+    return results
 
 
 def clone_period_column_style(
@@ -1501,13 +2314,378 @@ def load_model_lineage(lineage_path: str | Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 7b. Surgical View & Section-Fill Repair (`fix-view`)
+# ---------------------------------------------------------------------------
+
+
+def _sheet_part_map_from_payload(payload: dict[str, bytes]) -> dict[str, str]:
+    """Map worksheet name -> OOXML zip path (e.g. ``xl/worksheets/sheet1.xml``)."""
+    wb_raw = payload.get("xl/workbook.xml")
+    rels_raw = payload.get("xl/_rels/workbook.xml.rels")
+    if not wb_raw or not rels_raw:
+        return {}
+    wb_root = etree.fromstring(wb_raw, _XML_PARSER)
+    rels_root = etree.fromstring(rels_raw, _XML_PARSER)
+    targets = {
+        str(r.get("Id") or ""): str(r.get("Target") or "")
+        for r in rels_root.findall(f"{{{_PKG_REL_NS}}}Relationship")
+    }
+    out: dict[str, str] = {}
+    for sh in wb_root.iter(f"{{{_SML_NS}}}sheet"):
+        sname = sh.get("name") or ""
+        rid = sh.get(f"{{{_REL_DOC_NS}}}id") or ""
+        tgt = targets.get(rid, "")
+        if not sname or not tgt:
+            continue
+        part = tgt.lstrip("/") if tgt.startswith("/") else posixpath.normpath(posixpath.join("xl", tgt))
+        if part in payload:
+            out[sname] = part
+    return out
+
+
+def _col_index_from_cell_ref(ref: str | None) -> int | None:
+    if not ref:
+        return None
+    m = _CELL_REF_RE.match(ref)
+    if not m:
+        return None
+    return column_index_from_string(m.group(1).upper())
+
+
+def _col_style_ranges_from_sheet_xml(sheet_root: etree._Element) -> list[tuple[int, int, int]]:
+    """Read ``<cols>/<col min="..." max="..." style="..."/>`` into ``[(c_min, c_max, xf_idx), ...]``."""
+    out: list[tuple[int, int, int]] = []
+    cols_el = sheet_root.find(f"{{{_SML_NS}}}cols")
+    if cols_el is None:
+        return out
+    for col_el in cols_el.findall(f"{{{_SML_NS}}}col"):
+        st = col_el.get("style")
+        if not st or not st.isdigit():
+            continue
+        st_idx = int(st)
+        c_min = int(col_el.get("min") or 1)
+        c_max = int(col_el.get("max") or c_min)
+        if c_max < c_min:
+            c_max = c_min
+        out.append((c_min, c_max, st_idx))
+    return out
+
+
+def _lookup_col_style_xf(
+    col_styles: list[tuple[int, int, int]] | dict[int, int],
+    col_i: int,
+) -> int | None:
+    if isinstance(col_styles, dict):
+        return col_styles.get(col_i)
+    for c_min, c_max, st_idx in reversed(col_styles):
+        if c_min <= col_i <= c_max:
+            return st_idx
+    return None
+
+
+def _patch_section_row_xml(
+    sheet_root: etree._Element,
+    styles_root: etree._Element,
+    row_idx: int,
+    last_data_col: int,
+    *,
+    merge_masters: dict[tuple[int, int], tuple[int, int]],
+    xf_fill_cache: dict[tuple[int, str], int],
+    col_style_map: list[tuple[int, int, int]] | dict[int, int] | None = None,
+) -> int:
+    """Extend column A's ``fillId`` across ``1..last_data_col`` on ``row_idx`` via XML.
+
+    Uses each target cell's effective base style (cell ``s`` -> row ``s`` -> col ``style`` -> 0)
+    and replaces only fill. Skips all merged-range interior cells (same-row and cross-row)
+    without creating or modifying ``<c>``. Returns the number of cells created or updated.
+    """
+    sheet_data = sheet_root.find(f"{{{_SML_NS}}}sheetData")
+    if sheet_data is None:
+        return 0
+    row_el: etree._Element | None = None
+    for cand_r in sheet_data.findall(f"{{{_SML_NS}}}row"):
+        if cand_r.get("r") == str(row_idx):
+            row_el = cand_r
+            break
+    if row_el is None:
+        return 0
+
+    cell_xfs = styles_root.find(f"{{{_SML_NS}}}cellXfs")
+    if cell_xfs is None:
+        return 0
+    xf_list = list(cell_xfs.findall(f"{{{_SML_NS}}}xf"))
+    if not xf_list:
+        return 0
+
+    existing_by_col: dict[int, etree._Element] = {}
+    for c_el in row_el.findall(f"{{{_SML_NS}}}c"):
+        ci = _col_index_from_cell_ref(c_el.get("r"))
+        if ci is not None:
+            existing_by_col[ci] = c_el
+
+    a_el = existing_by_col.get(1)
+    if a_el is None:
+        return 0
+    a_xf_idx = int(a_el.get("s") or 0)
+    if not (0 <= a_xf_idx < len(xf_list)):
+        return 0
+    a_xf = xf_list[a_xf_idx]
+    sec_fill_id = a_xf.get("fillId")
+    if not sec_fill_id or sec_fill_id == "0":
+        return 0
+
+    row_cf = (row_el.get("customFormat") or "").lower() in ("1", "true")
+    row_s_raw = row_el.get("s")
+    row_default_s = int(row_s_raw) if (row_cf and row_s_raw and row_s_raw.isdigit()) else None
+    col_styles = col_style_map if col_style_map is not None else _col_style_ranges_from_sheet_xml(sheet_root)
+
+    def _effective_base_xf(col_i: int, c_el: etree._Element | None) -> int:
+        if c_el is not None:
+            cs = c_el.get("s")
+            if cs and cs.isdigit():
+                return int(cs)
+        if row_default_s is not None:
+            return row_default_s
+        col_xf = _lookup_col_style_xf(col_styles, col_i)
+        if col_xf is not None:
+            return col_xf
+        return 0
+
+    def _get_or_create_xf_with_fill(base_idx: int, fill_id: str) -> int:
+        nonlocal xf_list
+        if 0 <= base_idx < len(xf_list):
+            cur_xf = xf_list[base_idx]
+            if cur_xf.get("fillId") == fill_id and cur_xf.get("applyFill") != "0":
+                return base_idx
+        key = (base_idx, fill_id)
+        if key in xf_fill_cache:
+            return xf_fill_cache[key]
+        src_xf = xf_list[base_idx] if 0 <= base_idx < len(xf_list) else xf_list[0]
+        new_xf = copy.deepcopy(src_xf)
+        new_xf.set("fillId", fill_id)
+        new_xf.set("applyFill", "1")
+        cell_xfs.append(new_xf)
+        xf_list.append(new_xf)
+        new_idx = len(xf_list) - 1
+        cell_xfs.set("count", str(len(xf_list)))
+        xf_fill_cache[key] = new_idx
+        return new_idx
+
+    cells_changed = 0
+    new_cells_by_col: dict[int, etree._Element] = {}
+
+    for col_i in range(2, last_data_col + 1):
+        # Skip EVERY merged-range interior cell (same-row and cross-row): never create or alter <c>.
+        if (row_idx, col_i) in merge_masters:
+            continue
+        if col_i in existing_by_col:
+            c_el = existing_by_col[col_i]
+            base_s = _effective_base_xf(col_i, c_el)
+            new_s = _get_or_create_xf_with_fill(base_s, sec_fill_id)
+            if c_el.get("s") != str(new_s):
+                c_el.set("s", str(new_s))
+                cells_changed += 1
+        else:
+            base_s = _effective_base_xf(col_i, None)
+            new_s = _get_or_create_xf_with_fill(base_s, sec_fill_id)
+            new_c = etree.Element(
+                f"{{{_SML_NS}}}c",
+                r=f"{get_column_letter(col_i)}{row_idx}",
+                s=str(new_s),
+            )
+            new_cells_by_col[col_i] = new_c
+            cells_changed += 1
+
+    if new_cells_by_col:
+        # Rebuild <row> children in strictly ascending column order (preserve non-<c> children if any)
+        all_cells: list[tuple[int, etree._Element]] = []
+        trailing: list[etree._Element] = []
+        for child in list(row_el):
+            row_el.remove(child)
+            if child.tag == f"{{{_SML_NS}}}c":
+                ci = _col_index_from_cell_ref(child.get("r"))
+                all_cells.append((ci if ci is not None else 10**9, child))
+            else:
+                trailing.append(child)
+        for ci, c_el in new_cells_by_col.items():
+            all_cells.append((ci, c_el))
+        all_cells.sort(key=lambda kv: kv[0])
+        for _, c_el in all_cells:
+            row_el.append(c_el)
+        for tr_el in trailing:
+            row_el.append(tr_el)
+
+    spans = row_el.get("spans")
+    if spans and ":" in spans:
+        parts = spans.split(":")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) < last_data_col:
+            row_el.set("spans", f"{parts[0]}:{last_data_col}")
+
+    return cells_changed
+
+
+def fix_workbook_view(
+    in_path: str | Path,
+    out_path: str | Path,
+    *,
+    sheets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Repair freeze panes, viewport scroll positions, and partial section-row fills.
+
+    Only sheets that already have a frozen pane (``state`` in ``"frozen"`` / ``"frozenSplit"``)
+    have their freeze line and scroll view adjusted; split-window and unfrozen sheets keep
+    their existing views untouched. Surgically patches only ``<sheetViews>`` and section-row
+    fill styles in OOXML so all formulas, cached values, drawings, and untouched sheets remain
+    verbatim. Input file stays read-only.
+    """
+    src = Path(in_path).expanduser().resolve()
+    dst = Path(out_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Input workbook not found: {src}")
+    if _paths_refer_to_same_file(src, dst):
+        raise ValueError(f"Output path ({dst}) must differ from input path ({src})")
+
+    palette = extract_theme_palette(src)
+    with zipfile.ZipFile(src, "r") as zf:
+        infos = zf.infolist()
+        payload = {zi.filename: zf.read(zi.filename) for zi in infos}
+
+    part_map = _sheet_part_map_from_payload(payload)
+    styles_raw = payload.get("xl/styles.xml")
+    styles_root = etree.fromstring(styles_raw, _XML_PARSER) if styles_raw else None
+    styles_changed = False
+    xf_fill_cache: dict[tuple[int, str], int] = {}
+
+    target_filter = set(sheets) if sheets else None
+    sheet_reports: dict[str, Any] = {}
+
+    wb = openpyxl.load_workbook(src, data_only=False)
+    try:
+        for ws in wb.worksheets:
+            sname = ws.title
+            if target_filter is not None and sname not in target_filter:
+                continue
+            if (ws.sheet_state or "visible") != "visible":
+                continue
+            part = part_map.get(sname)
+            if not part or part not in payload:
+                continue
+
+            struct = _detect_sheet_period_structure(ws)
+            last_col = int(struct["last_data_col"] or 0)
+            if last_col == 0:
+                continue  # blank divider sheet — leave untouched
+
+            hdr_row = struct["header_row"]
+            lbl_cols = struct["label_col_count"]
+            sh_root = etree.fromstring(payload[part], _XML_PARSER)
+            sh_changed = False
+
+            # Only repair freeze line & viewport scroll on sheets that are already frozen
+            view_info: dict[str, Any] | None = None
+            if _has_frozen_pane(ws):
+                cur_x, cur_y = read_freeze_splits(ws)
+                new_x, new_y = cur_x, cur_y
+                if hdr_row is not None and lbl_cols is not None:
+                    if cur_x > lbl_cols:
+                        new_x = lbl_cols
+                    if cur_y > hdr_row:
+                        new_y = hdr_row
+                if new_x > 0 or new_y > 0:
+                    tl_cell, act_cell = compute_view_scroll_cells(ws, new_x, new_y, structure=struct)
+                    patch_sheet_view_xml(sh_root, new_x, new_y, tl_cell, act_cell)
+                    sh_changed = True
+                    view_info = {
+                        "old_splits": [cur_x, cur_y],
+                        "new_splits": [new_x, new_y],
+                        "freeze_cell": splits_to_freeze_cell(new_x, new_y),
+                        "top_left_cell": tl_cell,
+                        "active_cell": act_cell,
+                    }
+
+            # Fix partial section header row fills across A..section_end_col
+            sec_rows = detect_section_header_rows(
+                ws,
+                palette,
+                header_row=hdr_row or 1,
+                structure=struct,
+            )
+            merge_masters = _build_merge_master_map(ws)
+            col_style_map = _col_style_ranges_from_sheet_xml(sh_root)
+            fixed_sections: list[dict[str, Any]] = []
+            if styles_root is not None:
+                for sec in sec_rows:
+                    sec_end_col = int(sec["last_data_col"] or 0)
+                    if sec["is_full"] or sec_end_col <= 1:
+                        continue
+                    changed_cnt = _patch_section_row_xml(
+                        sh_root,
+                        styles_root,
+                        int(sec["row"]),
+                        sec_end_col,
+                        merge_masters=merge_masters,
+                        xf_fill_cache=xf_fill_cache,
+                        col_style_map=col_style_map,
+                    )
+                    if changed_cnt > 0:
+                        sh_changed = True
+                        styles_changed = True
+                        fixed_sections.append({
+                            "row": sec["row"],
+                            "title": sec["title"],
+                            "fill_rgb": sec["fill_rgb"],
+                            "before_cols": sec["filled_cols"],
+                            "after_cols": sec["expected_cols"],
+                            "end_col": sec_end_col,
+                        })
+
+            if sh_changed:
+                payload[part] = etree.tostring(
+                    sh_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
+                sheet_reports[sname] = {
+                    "view": view_info,
+                    "fixed_sections": fixed_sections,
+                }
+    finally:
+        wb.close()
+
+    if styles_changed and styles_root is not None:
+        payload["xl/styles.xml"] = etree.tostring(
+            styles_root, xml_declaration=True, encoding="UTF-8", standalone=True
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.fixview.tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w") as zout:
+            for zi in infos:
+                zi_copy = copy.copy(zi)
+                zout.writestr(zi_copy, payload[zi.filename])
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    total_sec_fixed = sum(len(v.get("fixed_sections") or []) for v in sheet_reports.values())
+    return {
+        "status": "ok",
+        "input": str(src),
+        "output": str(dst),
+        "sheets_updated": len(sheet_reports),
+        "sections_fixed": total_sec_fixed,
+        "sheets": sheet_reports,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 8. CLI Entrypoint
 # ---------------------------------------------------------------------------
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Mechanical Excel style profiler, parts-diff tool, and model_lineage.json recorder."
+        description="Mechanical Excel style profiler, parts-diff, fix-view, and model_lineage.json recorder."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1522,6 +2700,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("orig_workbook", help="Original baseline .xlsx workbook (read-only)")
     p_diff.add_argument("new_workbook", help="New/edited .xlsx workbook (read-only)")
     p_diff.add_argument("--out", help="Optional output JSON path")
+
+    p_fix = sub.add_parser(
+        "fix-view",
+        help="Fix freeze panes, viewport scroll position, and full-row section header fills without altering other content",
+    )
+    p_fix.add_argument("workbook", help="Source .xlsx workbook (read-only)")
+    p_fix.add_argument("--out", required=True, help="Output .xlsx path (must differ from input)")
+    p_fix.add_argument(
+        "--sheets",
+        default=None,
+        help="Optional comma-separated sheet names to limit repair scope",
+    )
 
     p_lin = sub.add_parser("lineage", help="Record input/output paths, hashes, and timestamp in model_lineage.json")
     p_lin.add_argument("--file", required=True, help="Path to model_lineage.json")
@@ -1597,6 +2787,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(text)
         return 0 if diff.get("status") == "ok" else 1
+
+    if args.cmd == "fix-view":
+        in_p = Path(args.workbook)
+        out_p = Path(args.out)
+        if _paths_refer_to_same_file(out_p, in_p):
+            print(json.dumps({
+                "status": "error",
+                "message": f"拒绝写入：--out 目标路径（{out_p}）与输入工作簿相同，请指定新的版本路径。",
+            }, ensure_ascii=False))
+            return 1
+        sheet_list = (
+            [s.strip() for s in args.sheets.split(",") if s.strip()]
+            if args.sheets
+            else None
+        )
+        res = fix_workbook_view(in_p, out_p, sheets=sheet_list)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     if args.cmd == "lineage":
         res = record_model_lineage(

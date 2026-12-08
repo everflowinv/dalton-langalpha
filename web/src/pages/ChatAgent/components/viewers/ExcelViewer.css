@@ -88,9 +88,13 @@
 }
 
 .excel-fx-formula {
+  /* DALTON-HOOK(excel-preview-widths): show full formula/value text via horizontal scroll without ellipsis */
+  flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-overflow: clip;
+  scrollbar-width: thin;
 }
 
 /* The cached half of the bar: what the file stored, and under what format. */
@@ -219,11 +223,23 @@
   /* Cell selection replaces text selection here: a shift-click extends a range
      rather than dragging a highlight through the sheet. */
   user-select: none;
+  /* DALTON-HOOK(excel-preview-widths): enforce exact worksheet column widths without content expansion */
+  table-layout: fixed;
+  min-width: 0;
+}
+
+/* DALTON-HOOK(excel-preview-widths): compact padding & box-sizing inside fixed-width cells */
+.excel-grid th,
+.excel-grid td {
+  box-sizing: border-box;
+  max-width: none;
+  padding: 2px 4px;
 }
 
 .excel-grid thead th {
   z-index: 3;
-  min-width: 34px;
+  /* DALTON-HOOK(excel-preview-widths): allow narrow indent/spacer columns down to 16px */
+  min-width: 16px;
   text-align: center;
   font-weight: 400;
   color: var(--excel-ink-muted);
@@ -263,7 +279,8 @@
 
 .excel-grid td {
   position: relative;
-  min-width: 84px;
+  /* DALTON-HOOK(excel-preview-widths): low min-width so narrow indent columns stay compact */
+  min-width: 16px;
   text-align: right;
   cursor: cell;
 }
