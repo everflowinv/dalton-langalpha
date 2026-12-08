@@ -450,6 +450,41 @@ def _merge_task_costs(db_payload: Mapping[str, Any]) -> Any:
     return parse_task_costs(merged)
 
 
+def _normalize_compiled_models(
+    llm_config: dict[str, Any],
+    *,
+    series_overrides: Mapping[str, Any] | None = None,
+    dalton_meta: Mapping[str, Any] | None = None,
+) -> None:
+    """Compute ``display_name`` for every catalog entry, marking derived names."""
+    from src.dalton.llm.antigravity_series import (
+        DERIVED_DISPLAY_NAME_MARKER,
+        derive_catalog_model_display_name,
+    )
+
+    snapshot = {
+        k: dict(v) for k, v in llm_config.items() if isinstance(v, Mapping)
+    }
+    for key, entry in llm_config.items():
+        if not isinstance(entry, dict):
+            continue
+        raw_dn = entry.get("display_name")
+        clean_dn = raw_dn.strip() if isinstance(raw_dn, str) else ""
+        if clean_dn and clean_dn != key:
+            entry["display_name"] = clean_dn
+            entry.pop(DERIVED_DISPLAY_NAME_MARKER, None)
+        else:
+            entry["display_name"] = derive_catalog_model_display_name(
+                key,
+                entry,
+                snapshot,
+                series_overrides=series_overrides,
+                dalton_meta=dalton_meta,
+                include_effort=True,
+            )
+            entry[DERIVED_DISPLAY_NAME_MARKER] = True
+
+
 def compile_catalog_from_payload(
     payload: Mapping[str, Any] | None,
     *,
@@ -596,6 +631,18 @@ def compile_catalog_from_payload(
     else:
         inherit_antigravity_gemini_ratings(llm_config)
 
+    # Step E: Normalize display_name (non-empty) onto llm_config; visible is left as stored
+    series_overrides = (
+        dict(db_layer.get("series_overrides") or {})
+        if isinstance(db_layer.get("series_overrides"), Mapping)
+        else {}
+    )
+    _normalize_compiled_models(
+        llm_config,
+        series_overrides=series_overrides,
+        dalton_meta=dalton_meta,
+    )
+
     # Build ModelConfig directly from compiled dicts (bypassing disk overlay re-merge)
     stamp = current_overlay_stamp(force=False) or f"rev:{revision}"
     compiled_mc = ModelConfig.from_compiled(
@@ -624,11 +671,6 @@ def compile_catalog_from_payload(
         oauth_sync_enabled=oauth_on,
     )
 
-    series_overrides = (
-        dict(db_layer.get("series_overrides") or {})
-        if isinstance(db_layer.get("series_overrides"), Mapping)
-        else {}
-    )
     series_catalog = (
         build_antigravity_series_catalog(
             compiled_mc,

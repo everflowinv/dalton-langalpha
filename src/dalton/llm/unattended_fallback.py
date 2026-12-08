@@ -1264,17 +1264,16 @@ def _resolve_notice_timezone() -> Any:
 
 
 def _resolve_model_display_name(model_name: str | None) -> str:
-    """Return human-readable display name from manifest/overlay, falling back to raw key."""
+    """Return the compiled catalog display name for ``model_name``."""
     raw = str(model_name or "").strip()
     if not raw:
         return "当前订阅模型"
     try:
         from src.llms.llm import LLM as LLMFactory
 
-        entry = LLMFactory.get_model_config().get_model_config(raw) or {}
-        shown = entry.get("display_name")
-        if isinstance(shown, str) and shown.strip():
-            return shown.strip()
+        entry = LLMFactory.get_model_config().get_model_config(raw)
+        if isinstance(entry, dict):
+            return entry["display_name"]
     except Exception:
         pass
     return raw
