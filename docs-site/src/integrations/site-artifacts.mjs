@@ -136,7 +136,7 @@ async function collectFrontendHelpLinks(repoRoot, basePath) {
     throw new Error(`Expected Dalton DOCS_URL in ${supportLinksPath} to equal "${basePath}", got "${docsUrl}"`);
   }
 
-  const claudeDocsUrlMatch = claudeCodeSrc.match(/CLAUDE_CODE_DOCS_URL\s*=\s*`([^`]+)`/);
+  const claudeDocsUrlMatch = claudeCodeSrc.match(/CLAUDE_CODE_DOCS_URL\s*=\s*(?:DOCS_URL\s*&&\s*)?`([^`]+)`/);
   if (!claudeDocsUrlMatch) {
     throw new Error(`Could not resolve CLAUDE_CODE_DOCS_URL from ${claudeCodePath}`);
   }
@@ -144,8 +144,17 @@ async function collectFrontendHelpLinks(repoRoot, basePath) {
 
   const targets = new Set([`${docsUrl}/`, claudeDocsUrl]);
 
+  // A link written only in the non-Dalton branch of `isDaltonBuild ? … : …` never reaches /help,
+  // so the else-branch of such a ternary is not a frontend /help link.
+  const inNonDaltonBranch = (src, index) => {
+    const statementStart = Math.max(src.lastIndexOf(';', index), src.lastIndexOf('\n\n', index));
+    const head = src.slice(statementStart + 1, index);
+    return /isDaltonBuild\s*\?/.test(head) && /\n\s*:\s*[^\n]*$/.test(head);
+  };
+
   for (const src of [supportLinksSrc, claudeCodeSrc, accountMenuSrc, deploymentCredsSrc]) {
     for (const m of src.matchAll(/`([^`]*\$\{(?:DOCS_URL|CLAUDE_CODE_DOCS_URL)\}[^`]*)`/g)) {
+      if (inNonDaltonBranch(src, m.index)) continue;
       targets.add(
         m[1]
           .replace(/\$\{CLAUDE_CODE_DOCS_URL\}/g, claudeDocsUrl)
