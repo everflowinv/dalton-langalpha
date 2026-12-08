@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from src.dalton.llm import thread_model_dalton
 from src.llms.llm import ModelConfig
 from src.server.app.threads import crud as crud_mod
 from src.server.database.conversation import threads_read, threads_write
@@ -20,6 +21,7 @@ from src.server.services.shared_workspaces.access import Access
 from src.server.utils.api import get_current_user_id
 from tests.conftest import create_test_app
 
+DALTON_SVC_MOD = "src.dalton.llm.thread_model_dalton"
 SVC_MOD = "src.server.services.llm.thread_model"
 USER_ID = "usr-picker-001"
 THREAD_ID = "22222222-2222-2222-2222-222222222222"
@@ -99,14 +101,14 @@ async def test_switch_thread_model_to_antigravity_clears_reasoning_effort_and_pu
 
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=catalog),
-        patch(f"{SVC_MOD}.user_models.get_model_preference", new=get_pref),
+        patch(f"{DALTON_SVC_MOD}.user_models.get_model_preference", new=get_pref),
         patch.object(user_models, "get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch.object(thread_lifecycle_feed, "publish_thread_model", new=pub_model),
         patch.object(thread_lifecycle_feed, "publish_thread_tuning", new=pub_tuning),
-        patch(f"{SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
-        patch.object(thread_model_svc, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
+        patch(f"{DALTON_SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
+        patch.object(thread_model_dalton, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
     ):
         result = await thread_model_svc.switch_thread_model(
             USER_ID,
@@ -166,14 +168,14 @@ async def test_switch_thread_model_to_standard_model_keeps_effort_and_publishes_
 
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=catalog),
-        patch(f"{SVC_MOD}.user_models.get_model_preference", new=get_pref),
+        patch(f"{DALTON_SVC_MOD}.user_models.get_model_preference", new=get_pref),
         patch.object(user_models, "get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch.object(thread_lifecycle_feed, "publish_thread_model", new=pub_model),
         patch.object(thread_lifecycle_feed, "publish_thread_tuning", new=pub_tuning),
-        patch(f"{SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
-        patch.object(thread_model_svc, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
+        patch(f"{DALTON_SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
+        patch.object(thread_model_dalton, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
     ):
         result = await thread_model_svc.switch_thread_model(
             USER_ID, THREAD_ID, "gpt-6.2-sol"
@@ -216,13 +218,13 @@ async def test_switch_thread_model_custom_model_shadowing_antigravity_does_not_c
 
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=catalog),
-        patch(f"{SVC_MOD}.user_models.get_model_preference", new=create_autospec(user_models.get_model_preference, return_value=custom_pref)),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.user_models.get_model_preference", new=create_autospec(user_models.get_model_preference, return_value=custom_pref)),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch.object(thread_lifecycle_feed, "publish_thread_model", new=pub_model),
         patch.object(thread_lifecycle_feed, "publish_thread_tuning", new=pub_tuning),
-        patch(f"{SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
-        patch.object(thread_model_svc, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
+        patch(f"{DALTON_SVC_MOD}._read_latest_run_identity", new=AsyncMock(return_value=(None, False, None, False))),
+        patch.object(thread_model_dalton, "_immediate_handoff_runner", new=AsyncMock(return_value=(None, None))),
     ):
         await thread_model_svc.switch_thread_model(
             USER_ID, THREAD_ID, "gemini-4-neon-low-oauth", model_pref=custom_pref

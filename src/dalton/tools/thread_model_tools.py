@@ -15,11 +15,11 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
 from src.dalton.llm.providers import ProviderDisabledError, ensure_provider_enabled
+from src.dalton.llm.thread_model_dalton import switch_thread_model
 from src.llms.llm import LLM as LLMFactory
 from src.llms.preferences import custom_model, custom_model_names
 from src.server.services.llm import user_models
 from src.server.services.llm.claude_code import is_claude_code_model, rows_available
-from src.server.services.llm.thread_model import switch_thread_model
 from src.tools.wakeups.quiet import _last_boundary, _user_steer
 
 logger = logging.getLogger(__name__)

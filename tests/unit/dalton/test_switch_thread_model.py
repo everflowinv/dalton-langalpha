@@ -35,6 +35,7 @@ from tests.conftest import create_test_app
 from tests.unit.server.access_stub import as_owner
 
 TOOL_MOD = "src.dalton.tools.thread_model_tools"
+DALTON_SVC_MOD = "src.dalton.llm.thread_model_dalton"
 SVC_MOD = "src.server.services.llm.thread_model"
 CRUD_MOD = "src.server.app.threads.crud"
 HANDOFF_MOD = "src.server.handlers.thread_model_handoff"
@@ -182,8 +183,8 @@ async def test_unselectable_model_refused_without_db_write():
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
     ):
         result = await _tool().ainvoke(
             {"model": "gemini-4-neon-high-oauth"}, config=_user_config()
@@ -202,8 +203,8 @@ async def test_service_unselectable_model_raises_without_db_write():
 
     with (
         patch("src.llms.llm.LLM.get_model_config", return_value=catalog),
-        patch(f"{SVC_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.user_models.get_model_preference", new=get_pref),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         pytest.raises(HTTPException) as exc,
     ):
         await thread_model_svc.switch_thread_model(USER_ID, THREAD_ID, "not-in-catalog")
@@ -302,9 +303,9 @@ async def test_service_same_model_skips_write_and_handoff():
     handoff_spy = create_autospec(thread_maintenance.hand_off_on_switch)
 
     with (
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch("src.server.handlers.handoff_brief.brief_on_switch", new=brief_spy),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
     ):
@@ -545,9 +546,9 @@ async def test_publicly_shared_personal_thread_can_switch_model():
     mark_spy = create_autospec(model_switch_db.set_thread_metadata_key, return_value=True)
 
     with (
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch(f"{MODEL_SWITCH_DB_MOD}.set_thread_metadata_key", new=mark_spy),
     ):
         res = await thread_model_svc.switch_thread_model(
@@ -584,9 +585,9 @@ async def test_shared_workspace_thread_refused():
     update_spy = create_autospec(threads_write.update_thread_fields)
 
     with (
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         pytest.raises(HTTPException) as exc,
     ):
         await thread_model_svc.switch_thread_model(
@@ -624,9 +625,9 @@ async def test_tool_following_default_matching_target_short_circuits_without_wri
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch(f"{MODEL_SWITCH_DB_MOD}.set_thread_metadata_key", new=mark_spy),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
     ):
@@ -669,9 +670,9 @@ async def test_tool_defers_handoff_and_records_pending_metadata():
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch(f"{MODEL_SWITCH_DB_MOD}.set_thread_metadata_key", new=mark_spy),
         patch("src.server.handlers.handoff_brief.brief_on_switch", new=brief_spy),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
@@ -729,7 +730,7 @@ async def test_run_pending_model_handoff_executes_and_clears_marker():
     clear_spy = create_autospec(model_switch_db.clear_thread_metadata_key, return_value=True)
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
         patch(
@@ -783,7 +784,7 @@ async def test_run_pending_model_handoff_keeps_marker_on_failure(caplog):
     clear_spy = create_autospec(model_switch_db.clear_thread_metadata_key)
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch(f"{HANDOFF_MOD}.inspect_hand_off", new=inspect_spy),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
@@ -869,7 +870,7 @@ async def test_coordinator_teardown_runs_pending_handoff_after_guard_release():
     with (
         patch("src.server.database.runs.lifecycle.finalize_run", side_effect=fake_finalize),
         patch("src.server.services.transcripts.schedule_thread_export"),
-        patch(f"{SVC_MOD}.run_pending_model_handoff", new=pending_spy),
+        patch(f"{DALTON_SVC_MOD}.run_pending_model_handoff", new=pending_spy),
     ):
         await coord.finalize_run(
             handle,
@@ -973,7 +974,7 @@ async def test_dispatched_turn_yields_dispatch_started_marker_first_when_pending
         patch.object(TurnIdentity, "profile", create_autospec(TurnIdentity.profile, return_value={})),
         patch.object(ptc_run, "_resolve_fork", return_value=("Q", None)),
         patch.object(ptc_run, "WorkspaceManager") as wm_cls,
-        patch(f"{SVC_MOD}.run_pending_model_handoff", new=pending_runner),
+        patch(f"{DALTON_SVC_MOD}.run_pending_model_handoff", new=pending_runner),
     ):
         mock_setup.agent_config = cfg
         wm_cls.get_instance.return_value = wm
@@ -1089,7 +1090,7 @@ async def test_stale_pending_handoff_passes_read_version_to_conditional_clear():
     clear_spy = create_autospec(model_switch_db.clear_thread_metadata_key, return_value=False)
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
         patch(
@@ -1249,7 +1250,7 @@ async def test_pending_handoff_uses_marker_previous_model_after_patch_switch():
         return True
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=deferred_handoff_spy),
         patch(
@@ -1312,7 +1313,7 @@ async def test_pending_handoff_falls_back_to_alt_source_when_primary_has_nothing
         return True
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
         patch(
@@ -1375,7 +1376,7 @@ async def test_pending_handoff_tries_next_candidate_when_first_is_retryable():
         return True
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", side_effect=fake_get_meta),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
         patch(
@@ -1433,9 +1434,9 @@ async def test_new_switch_keeps_old_candidates_and_adds_the_turns_model():
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
     ):
         await _tool().ainvoke({"model": "glm-5.3"}, config=config)
 
@@ -1482,7 +1483,7 @@ async def test_run_pending_model_handoff_distinguishes_not_needed_vs_retryable_f
     clear_spy = create_autospec(model_switch_db.clear_thread_metadata_key, return_value=True)
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch(f"{MODEL_SWITCH_DB_MOD}.clear_thread_metadata_key", new=clear_spy),
         patch("src.server.handlers.thread_maintenance._summary_to_hand_off", create_autospec(thread_maintenance._summary_to_hand_off, return_value=opaque_summary)),
@@ -1497,7 +1498,7 @@ async def test_run_pending_model_handoff_distinguishes_not_needed_vs_retryable_f
 
     # When no opaque summary remains, outcome is "not_needed" and marker is cleared by version
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch(f"{MODEL_SWITCH_DB_MOD}.clear_thread_metadata_key", new=clear_spy),
         patch("src.server.handlers.thread_maintenance._summary_to_hand_off", create_autospec(thread_maintenance._summary_to_hand_off, return_value=None)),
@@ -1682,7 +1683,7 @@ async def test_coordinator_detached_finalize_triggers_pending_handoff_only_when_
         ),
         patch("src.server.services.transcripts.schedule_thread_export"),
         patch.object(LocalRunExecutor, "get_instance", return_value=executor),
-        patch(f"{SVC_MOD}.run_pending_model_handoff", new=pending_spy),
+        patch(f"{DALTON_SVC_MOD}.run_pending_model_handoff", new=pending_spy),
     ):
         await coord.finalize_detached_run(
             THREAD_ID, "run-det-1", RunOutcome(status="error")
@@ -1713,7 +1714,7 @@ async def test_coordinator_detached_finalize_triggers_pending_handoff_only_when_
         ),
         patch("src.server.services.transcripts.schedule_thread_export"),
         patch.object(LocalRunExecutor, "get_instance", return_value=executor),
-        patch(f"{SVC_MOD}.run_pending_model_handoff", new=pending_spy),
+        patch(f"{DALTON_SVC_MOD}.run_pending_model_handoff", new=pending_spy),
     ):
         await coord.finalize_detached_run(
             THREAD_ID, "run-det-2", RunOutcome(status="error")
@@ -1779,7 +1780,7 @@ async def test_inspect_hand_off_returns_retryable_failure_and_keeps_marker_when_
         patch("src.server.handlers.thread_maintenance.turn_base_checkpoint_id", create_autospec(lambda *_a: None, return_value=None)),
         patch("src.server.utils.checkpoint_helpers.get_checkpointer", return_value=_FakeCheckpointer()),
         patch("src.server.utils.checkpoint_helpers.turn_base_checkpoint_id", create_autospec(lambda *_a: None, return_value=None)),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch(f"{MODEL_SWITCH_DB_MOD}.clear_thread_metadata_key", new=clear_spy),
     ):
@@ -1826,9 +1827,9 @@ async def test_tool_records_resolved_default_model_when_thread_llm_model_is_null
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
     ):
         result = await _tool().ainvoke(
             {"model": "gemini-4-neon"}, config=_user_config()
@@ -1846,11 +1847,11 @@ async def test_tool_records_resolved_default_model_when_thread_llm_model_is_null
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_empty_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
         patch(
-            f"{SVC_MOD}.system_default_models",
+            f"{DALTON_SVC_MOD}.system_default_models",
             return_value={"default_model": "gpt-6.2-sol"},
         ),
     ):
@@ -1898,9 +1899,9 @@ async def test_tool_records_the_turns_running_model_over_a_changed_account_defau
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
     ):
         result = await _tool().ainvoke({"model": "gemini-4-neon"}, config=config)
 
@@ -1943,9 +1944,9 @@ async def test_stored_thread_model_beats_a_one_off_running_model_as_handoff_sour
     with (
         patch(f"{TOOL_MOD}.LLMFactory.get_model_config", return_value=catalog),
         patch(f"{TOOL_MOD}.user_models.get_model_preference", new=get_pref),
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
-        patch(f"{SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_write.update_thread_fields", new=update_spy),
     ):
         await _tool().ainvoke({"model": "claude-sonnet-5-5"}, config=config)
 
@@ -2208,7 +2209,7 @@ async def test_run_pending_model_handoff_wait_timeout_matches_brief_budget():
     clear_spy = create_autospec(model_switch_db.clear_thread_metadata_key, return_value=True)
 
     with (
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
         patch(f"{SVC_MOD}.next_turn_runs_claude_code", new=runs_cc),
         patch("src.server.handlers.thread_maintenance.hand_off_on_switch", new=handoff_spy),
         patch(
@@ -2247,8 +2248,8 @@ def test_candidate_list_keeps_the_newest_model_when_full():
     require_mock = create_autospec(thread_model_svc.require_selectable_model)
     meta_mock = create_autospec(threads_read.get_thread_auth_meta, return_value=meta)
     with (
-        patch(f"{SVC_MOD}.require_selectable_model", new=require_mock),
-        patch(f"{SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
+        patch(f"{DALTON_SVC_MOD}.require_selectable_model", new=require_mock),
+        patch(f"{DALTON_SVC_MOD}.threads_read.get_thread_auth_meta", new=meta_mock),
     ):
         plan = asyncio.run(
             thread_model_svc.prepare_thread_model_switch(
