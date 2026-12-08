@@ -67,6 +67,7 @@ _ObjectOut = output_model("DaltonSecObjectOutput", envelope_schema(OBJECT))
 
 _SEC_ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 _VALID_STATEMENTS: frozenset[str] = frozenset({"all", "income", "balance", "cash"})
+_VALID_ATTACHMENT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "html"})
 _MAX_TEXT_CHARS = 500_000
 _MAX_MATCHES_CAP = 100
 
@@ -927,6 +928,17 @@ _YTD_DERIVATION_SPECS: dict[int, tuple[str, int, str, str, int, str, str]] = {
     4: ("4q", 4, "", "3q", 3, "9M", "FY_minus_9M"),
 }
 
+_NON_ADDITIVE_CONCEPT_MARKERS: tuple[str, ...] = ("pershare", "perbasicshare", "perdilutedshare", "weightedaveragenumber")
+
+
+def _is_non_additive_fact(unit: str | None, concept_name: str | None = None) -> bool:
+    """Return True for share counts or per-share metrics that cannot be derived by subtraction."""
+    unit_norm = re.sub(r"\s+", "", str(unit or "")).lower()
+    if unit_norm == "shares" or "/shares" in unit_norm:
+        return True
+    concept_norm = str(concept_name or "").strip().lower()
+    return any(marker in concept_norm for marker in _NON_ADDITIVE_CONCEPT_MARKERS)
+
 
 def _try_derive_quarter(
     grouped: dict[tuple[str, int, int], list[dict[str, Any]]],
@@ -934,8 +946,11 @@ def _try_derive_quarter(
     target_fy_q: int,
     fye_month: int,
     restatement: str,
+    concept_name: str | None = None,
 ) -> dict[str, Any] | None:
     """Derive standalone quarter (Q2=H1-Q1, Q3=9M-H1, Q4=FY-9M) when direct 1q fact is absent (Rule R4)."""
+    if _is_non_additive_fact(None, concept_name):
+        return None
     spec_tuple = _YTD_DERIVATION_SPECS.get(target_fy_q)
     if not spec_tuple:
         return None
@@ -960,8 +975,10 @@ def _try_derive_quarter(
     up_fact = _resolve_restatement(up_candidates, restatement)
     low_fact = _resolve_restatement(low_candidates, restatement)
 
-    # Do not derive per-share ratios (EPS) via simple subtraction if diluted share counts differ
-    if "shares" in str(up_fact.get("unit") or "").lower() and "/" in str(up_fact.get("unit") or ""):
+    # Do not derive non-additive facts (share counts, per-share ratios) via YTD subtraction
+    if _is_non_additive_fact(up_fact.get("unit"), concept_name) or _is_non_additive_fact(
+        low_fact.get("unit"), concept_name
+    ):
         return None
 
     up_end = _parse_iso_date(up_fact["end"])
@@ -1031,8 +1048,11 @@ def _try_derive_q4(
     target_fy_year: int,
     fye_month: int,
     restatement: str,
+    concept_name: str | None = None,
 ) -> dict[str, Any] | None:
-    return _try_derive_quarter(grouped, target_fy_year, 4, fye_month, restatement)
+    return _try_derive_quarter(
+        grouped, target_fy_year, 4, fye_month, restatement, concept_name=concept_name
+    )
 
 
 def _match_period_for_concept(
@@ -1041,6 +1061,7 @@ def _match_period_for_concept(
     fye_month: int,
     restatement: str,
     allow_derived_q4: bool = True,
+    concept_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Match normalized fact groups against `spec`, applying R4 (derived quarter) when needed."""
     mode = spec["mode"]
@@ -1062,7 +1083,14 @@ def _match_period_for_concept(
             target_eff_m = tq * 3
             _, _, target_fy_y, target_fy_q = _cal_and_fiscal_period(ty, target_eff_m, fye_month)
             if target_fy_q in (2, 3, 4):
-                derived = _try_derive_quarter(grouped, target_fy_y, target_fy_q, fye_month, restatement)
+                derived = _try_derive_quarter(
+                    grouped,
+                    target_fy_y,
+                    target_fy_q,
+                    fye_month,
+                    restatement,
+                    concept_name=concept_name,
+                )
                 if derived:
                     hits = [derived]
         return hits[-1:] if hits else []
@@ -1072,7 +1100,9 @@ def _match_period_for_concept(
         target_kind = "instant" if is_instant_only else "1q"
         hits = _collect(lambda s: s["kind"] == target_kind and s["fy_year"] == ty and s["fy_q"] == tq)
         if not hits and not is_instant_only and tq in (2, 3, 4) and allow_derived_q4:
-            derived = _try_derive_quarter(grouped, ty, tq, fye_month, restatement)
+            derived = _try_derive_quarter(
+                grouped, ty, tq, fye_month, restatement, concept_name=concept_name
+            )
             if derived:
                 hits = [derived]
         return hits[-1:] if hits else []
@@ -1113,7 +1143,9 @@ def _match_period_for_concept(
             for fy_y in sorted(fy_years):
                 for q in (2, 3, 4):
                     if (fy_y, q) not in existing_fy_q:
-                        d_q = _try_derive_quarter(grouped, fy_y, q, fye_month, restatement)
+                        d_q = _try_derive_quarter(
+                            grouped, fy_y, q, fye_month, restatement, concept_name=concept_name
+                        )
                         if d_q:
                             hits.append(d_q)
                             existing_fy_q.add((fy_y, q))
@@ -1277,7 +1309,9 @@ def normalize_company_facts(
                 if not raw_rows:
                     continue
                 grouped = _classify_fact_rows(raw_rows, unit, fye_month, as_of)
-                hits = _match_period_for_concept(grouped, spec, fye_month, restatement)
+                hits = _match_period_for_concept(
+                    grouped, spec, fye_month, restatement, concept_name=cname
+                )
                 for h in hits:
                     h["concept"] = f"{tax}:{cname}"
                     merged_by_period[(h["eff_year"], h["eff_month"])] = h
@@ -1292,7 +1326,9 @@ def normalize_company_facts(
                 if not raw_rows:
                     continue
                 grouped = _classify_fact_rows(raw_rows, unit, fye_month, as_of)
-                hits = _match_period_for_concept(grouped, spec, fye_month, restatement)
+                hits = _match_period_for_concept(
+                    grouped, spec, fye_month, restatement, concept_name=cname
+                )
                 if hits:
                     chosen_tax, chosen_name = tax, cname
                     chosen_label = str(cobj.get("label") or cname)
@@ -1389,11 +1425,13 @@ def get_company_facts(
     as_of: str | None = None,
     fiscal_year_end_month: int | None = None,
 ) -> _FactsOut:
-    """Fetch period-normalized SEC XBRL facts with restatement and derived-Q4 support.
+    """Fetch period-normalized SEC XBRL facts with restatement support.
 
     Supports calendar (2025Q2), fiscal (FY2026Q1), annual (FY2025), YTD (H1 2025,
-    9M 2025), latest_quarter, latest_annual, and trailing:8q/3y periods. Derives Q4
-    flow facts as FY minus 9M when a standalone Q4 fact is absent.
+    9M 2025), latest_quarter, latest_annual, and trailing:8q/3y periods. Derives
+    missing standalone quarters (e.g. Q4 = FY minus 9M), except share counts and
+    per-share facts are not derived, so `latest_quarter` may return an earlier
+    reported quarter for those.
 
     Args:
         ticker: Stock ticker symbol or CIK (e.g. META, MSFT, AMZN).
@@ -2869,6 +2907,17 @@ def read_filing_item(
         return {"ok": False, "status": "error", **make_error("sec_error", str(exc), symbol=ticker)}
 
 
+def _is_binary_attachment(att: Any) -> bool:
+    """Return True when an edgartools Attachment represents binary or non-text content."""
+    is_binary_fn = getattr(att, "is_binary", None)
+    if callable(is_binary_fn) and is_binary_fn() is True:
+        return True
+    is_text_fn = getattr(att, "is_text", None)
+    if callable(is_text_fn) and is_text_fn() is False:
+        return True
+    return False
+
+
 @_extended_sec_tool()
 def get_filing_attachments(
     ticker: str,
@@ -2878,23 +2927,25 @@ def get_filing_attachments(
     document_type: str | None = None,
     max_chars: int = 120000,
     as_of: str | None = None,
+    format: str = "text",
 ) -> _ObjectOut:
-    """List or read an attachment (e.g. EX-99.1 earnings release) from an SEC filing.
+    """List or read an SEC filing attachment (e.g. EX-99.1 earnings release).
 
-    `document` (exact filename) and `document_type` (e.g. 'EX-99.1') are mutually
-    exclusive. Omit both to list all attachments on the filing.
+    `document` and `document_type` are mutually exclusive; omit both to list attachments.
+    Use `format='markdown'` when parsing tables in HTML attachments to avoid fixed-width truncation.
 
     Args:
-        ticker: Stock ticker symbol or CIK.
-        form: SEC form type (default '10-Q'; pass '8-K' or '6-K' for press releases).
-        accession: Optional exact SEC accession number (`XXXXXXXXXX-XX-XXXXXX`).
-        document: Optional exact attachment filename to read (mutually exclusive with `document_type`).
-        document_type: Optional SEC document type to read (e.g. 'EX-99.1', mutually exclusive with `document`).
-        max_chars: Maximum characters to return when reading an attachment (1-500000, default 120000).
-        as_of: Optional YYYY-MM-DD point-in-time filing date cutoff.
+        ticker: Ticker symbol or CIK.
+        form: SEC form (default '10-Q'; '8-K' or '6-K' for press releases).
+        accession: SEC accession number (`XXXXXXXXXX-XX-XXXXXX`).
+        document: Exact attachment filename to read.
+        document_type: SEC document type to read (e.g. 'EX-99.1').
+        max_chars: Max chars returned (1-500000, default 120000).
+        as_of: YYYY-MM-DD filing date cutoff.
+        format: 'text' (default), 'markdown' (HTML only), or 'html' (raw source).
 
     Returns:
-        dict: Filing metadata, `attachments` list, optional `selected` + `text`, and `_sources`.
+        dict: Filing metadata, `attachments`, optional `selected`, `text`, `truncated`, `format` (non-text), `_sources`.
     """
     try:
         doc_clean = str(document).strip() if document is not None and str(document).strip() else None
@@ -2906,6 +2957,9 @@ def get_filing_attachments(
             raise ValueError("accession must match XXXXXXXXXX-XX-XXXXXX")
         if type(max_chars) is not int or not 1 <= max_chars <= _MAX_TEXT_CHARS:
             raise ValueError(f"max_chars must be an integer between 1 and {_MAX_TEXT_CHARS}")
+        format_clean = str(format).strip().lower() if format is not None else "text"
+        if format_clean not in _VALID_ATTACHMENT_FORMATS:
+            raise ValueError("format must be one of 'text', 'markdown', or 'html'")
         as_of_iso = _validate_as_of(as_of)
         form_clean = str(form or "10-Q").strip() or "10-Q"
 
@@ -3002,15 +3056,32 @@ def get_filing_attachments(
                 ),
             }
 
-        raw_text = chosen_att.text()
+        if format_clean == "markdown":
+            raw_text = chosen_att.markdown()
+        elif format_clean == "html":
+            if _is_binary_attachment(chosen_att):
+                raw_text = None
+            else:
+                raw_text = chosen_att.content
+                if isinstance(raw_text, bytes) and (
+                    b"\x00" in raw_text or raw_text.lstrip().startswith(b"%PDF-")
+                ):
+                    raw_text = None
+        else:
+            raw_text = chosen_att.text()
         if raw_text is None:
+            detail = (
+                f"Attachment {chosen_att.document} is binary or not extractable as markdown."
+                if format_clean == "markdown"
+                else f"Attachment {chosen_att.document} is binary or not text-extractable."
+            )
             return {
                 "ok": False,
                 "status": "error",
                 **base,
                 **make_error(
                     "sec_error",
-                    f"Attachment {chosen_att.document} is binary or not text-extractable.",
+                    detail,
                     symbol=ticker.upper(),
                 ),
             }
@@ -3027,6 +3098,7 @@ def get_filing_attachments(
         full_record = {
             **base,
             "selected": selected_meta,
+            **({"format": format_clean} if format_clean != "text" else {}),
             "text": text_str[:max_chars],
             "total_chars": len(text_str),
             "truncated": truncated,

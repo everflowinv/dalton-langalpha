@@ -157,11 +157,13 @@
   },
   "mcp:dalton_sec:get_company_facts": {
     "doc_lines": [
-      "Fetch period-normalized SEC XBRL facts with restatement and derived-Q4 support.",
+      "Fetch period-normalized SEC XBRL facts with restatement support.",
       "",
       "Supports calendar (2025Q2), fiscal (FY2026Q1), annual (FY2025), YTD (H1 2025,",
-      "9M 2025), latest_quarter, latest_annual, and trailing:8q/3y periods. Derives Q4",
-      "flow facts as FY minus 9M when a standalone Q4 fact is absent.",
+      "9M 2025), latest_quarter, latest_annual, and trailing:8q/3y periods. Derives",
+      "missing standalone quarters (e.g. Q4 = FY minus 9M), except share counts and",
+      "per-share facts are not derived, so `latest_quarter` may return an earlier",
+      "reported quarter for those.",
       "",
       "Args:",
       "    ticker: Stock ticker symbol or CIK (e.g. META, MSFT, AMZN).",
