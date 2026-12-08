@@ -504,8 +504,8 @@ class TestGrantAccessTool:
         import src.dalton.tools.feishu_tools as ft_mod
         from src.dalton.tools.feishu_tools import create_feishu_tools
 
-        monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-        monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token")
+        monkeypatch.setenv("CHANNEL_GATEWAY_URL", "http://127.0.0.1:8962")
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-service-token")
         monkeypatch.setenv("DALTON_INVITE_EMAIL_DOMAIN", "team.dalton.local")
         monkeypatch.setattr(
             ft_mod, "get_user_tier", create_autospec(ft_mod.get_user_tier, return_value="internal")
@@ -530,7 +530,7 @@ class TestGrantAccessTool:
         assert result["ok"] is True
         assert result["granted"] == "user@corp.com"
         assert len(captured) == 1
-        assert captured[0].url.path == "/feishu/doc/grant"
+        assert captured[0].url.path == "/internal/feishu/doc/grant"
         sent = json.loads(captured[0].content.decode("utf-8"))
         assert sent == {"token": "docx-g1", "email": "user@corp.com"}
 
@@ -542,8 +542,8 @@ class TestGrantAccessTool:
         import src.dalton.tools.feishu_tools as ft_mod
         from src.dalton.tools.feishu_tools import create_feishu_tools
 
-        monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-        monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token")
+        monkeypatch.setenv("CHANNEL_GATEWAY_URL", "http://127.0.0.1:8962")
+        monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-service-token")
         monkeypatch.setattr(
             ft_mod, "get_user_tier", create_autospec(ft_mod.get_user_tier, return_value="internal")
         )

@@ -105,7 +105,7 @@ class CapabilityId(StrEnum):
     ESTIMATES = "estimates"  # 卖方一致预期与隐含估值快照（独立研究连接器）
     CN_HK = "cn_hk"  # 港 A 股公告、问答与备用行情（独立研究连接器）
     COMMUNITY_SOURCES = "community_sources"  # 社区来源：雪球、员工评论、last30days、X 时间线
-    FEISHU_DOCS = "feishu_docs"  # 飞书文档/知识空间读写（依赖 researchdata_bridge）
+    FEISHU_DOCS = "feishu_docs"  # 飞书文档/知识空间读写（依赖 channel_gateway）
     TRANSCRIPTION = "transcription"  # 语音转写（独立转写服务 + 转写专用存储）
     CHANNEL_GATEWAY = "channel_gateway"  # 多渠道网关总开关
     CHANNEL_FEISHU = "channel_feishu"  # 飞书卡片与群绑定（依赖 channel_gateway）
@@ -234,8 +234,8 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_DOCS,
-        description="飞书文档/知识空间读写（依赖 researchdata_bridge）",
-        depends_on=(CapabilityId.RESEARCHDATA_BRIDGE,),
+        description="飞书文档/知识空间读写（依赖 channel_gateway）",
+        depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
         yaml_keys=("capabilities.feishu_docs",),

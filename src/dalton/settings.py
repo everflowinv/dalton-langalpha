@@ -2396,6 +2396,19 @@ def get_eve_tracking_chat_id() -> str:
     return raw
 
 
+def get_feishu_doc_grant_chat_id() -> str:
+    """Return ``DALTON_FEISHU_DOC_GRANT_CHAT_ID`` (a Feishu ``oc_`` chat id).
+
+    Empty means ``doc/create`` does not grant access to a default chat. A value
+    may be the bare chat id or ``feishu:chat:<id>``; the returned string is the
+    bare id. The id is never hardcoded.
+    """
+    raw = os.getenv("DALTON_FEISHU_DOC_GRANT_CHAT_ID", "").strip()
+    if raw.lower().startswith("feishu:chat:"):
+        raw = raw.split(":", 2)[-1].strip()
+    return raw
+
+
 FEISHU_SEND_CARD_TIMEOUT_S: float = 15.0
 
 

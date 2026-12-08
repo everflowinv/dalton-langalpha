@@ -165,9 +165,9 @@ def test_resolve_host_platform_and_batch1_depends_on_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_b1_env(monkeypatch)
-    # Remaining legacy-bridge sub-capability retains depends_on=(RESEARCHDATA_BRIDGE,).
+    # Stage 3 cutover: FEISHU_DOCS depends on CHANNEL_GATEWAY instead of RESEARCHDATA_BRIDGE.
     assert CAPABILITY_SPECS[CapabilityId.FEISHU_DOCS].depends_on == (
-        CapabilityId.RESEARCHDATA_BRIDGE,
+        CapabilityId.CHANNEL_GATEWAY,
     )
     # Batch 2 (docs/dalton/features/researchdata-connectors.md §6.3) decoupled
     # TRANSCRIPTION from RESEARCHDATA_BRIDGE so standalone dalton-transcription runs without the bridge.
