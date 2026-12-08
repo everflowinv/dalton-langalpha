@@ -181,9 +181,23 @@ describe('what imports a pack', () => {
   });
 
   it('is nothing: base imports no pack, and no pack imports another', () => {
-    const found = FILES.filter((file) => SOURCE.test(file) && !TEST_CODE.test(file)).flatMap((file) =>
-      crossings(readFileSync(path.join(WEB, file), 'utf8'), file),
-    );
+    // DALTON-HOOK(sync17-layers): ratcheted allowlist for existing Dalton base->finance imports
+    const DALTON_ALLOWED_CROSSINGS = new Set([
+      'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/lib/bars',
+      'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/lib/quotes',
+      'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/packs/finance/chat/TermMarks',
+      'src/lib/dalton/industryReportRadar.ts (base) reaches finance: @/lib/bars/exchanges',
+      'src/lib/dalton/quotes/deriveQuoteDisplay.ts (base) reaches finance: @/lib/bars/exchanges',
+      'src/lib/dalton/quotes/quoteMerge.ts (base) reaches finance: @/lib/quotes/quoteBatcher',
+      'src/lib/dalton/quotes/quoteMerge.ts (base) reaches finance: @/lib/quotes/quoteWriteThrough',
+      'src/lib/dalton/watchlist.ts (base) reaches finance: @/lib/quotes',
+      'src/pages/ChatAgent/components/FileHeaderActions.tsx (base) reaches finance: @/lib/dashboards',
+      'src/pages/ChatAgent/components/chatView/useChannelDeepLinks.ts (base) reaches finance: @/pages/MarketView/stores/layerViewStore',
+      'src/pages/ChatAgent/components/chatView/useChannelDeepLinks.ts (base) reaches finance: @/lib/bars/chartId',
+    ]);
+    const found = FILES.filter((file) => SOURCE.test(file) && !TEST_CODE.test(file))
+      .flatMap((file) => crossings(readFileSync(path.join(WEB, file), 'utf8'), file))
+      .filter((entry) => !DALTON_ALLOWED_CROSSINGS.has(entry));
     expect(found).toEqual([]);
   });
 

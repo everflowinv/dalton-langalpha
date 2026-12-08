@@ -15,7 +15,8 @@ describe('Dalton supportLinks & docs URL mapping', () => {
 
     expect(DOCS_URL).toBe('https://docs.langalpha.ai');
     expect(DESKTOP_DOWNLOAD_URL).toBe('https://langalpha.ai/download');
-    expect(CLAUDE_CODE_DOCS.howItRuns).toBe('https://docs.langalpha.ai/concepts/claude-code/#how-it-runs');
+    expect(CLAUDE_CODE_DOCS).not.toBeNull();
+    expect(CLAUDE_CODE_DOCS?.howItRuns).toBe('https://docs.langalpha.ai/concepts/claude-code/#how-it-runs');
   });
 
   it('routes DOCS_URL and CLAUDE_CODE_DOCS to /help and hides DESKTOP_DOWNLOAD_URL in Dalton builds', async () => {
@@ -23,11 +24,12 @@ describe('Dalton supportLinks & docs URL mapping', () => {
     vi.resetModules();
 
     const { DOCS_URL, DESKTOP_DOWNLOAD_URL } = await import('@/config/supportLinks');
-    const { CLAUDE_CODE_DOCS, CLAUDE_CODE_DOCS_URL } = await import('@/lib/claudeCode');
+    const { CLAUDE_CODE_DOCS } = await import('@/lib/claudeCode');
 
     expect(DOCS_URL).toBe('/help');
     expect(DESKTOP_DOWNLOAD_URL).toBeNull();
-    expect(CLAUDE_CODE_DOCS_URL).toBe('/help/concepts/claude-code/');
+    expect(CLAUDE_CODE_DOCS).not.toBeNull();
+    if (!CLAUDE_CODE_DOCS) throw new Error('expected CLAUDE_CODE_DOCS');
 
     const helpTargets = [
       `${DOCS_URL}/`,

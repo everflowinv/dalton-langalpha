@@ -83,7 +83,7 @@ describe('arrangeSearch, server groups', () => {
         files: [hit('file1', 0)],
         memos: [item('memo:1', 'Memo 1')],
         fileContent: [item('fc:1', 'File Content 1')],
-        tickers: [hit('NVDA', 0)],
+        kinds: tickers(hit('NVDA', 0)),
       }),
     ).toEqual([
       ['turns', ['turn1']],

@@ -33,7 +33,7 @@ import type { QuoteRow as RawQuoteRow } from '@/lib/quotes/quoteBatcher';
 import {
   __resetWidgetContextRegistryForTests,
   getWidgetContextSnapshot,
-} from '../../framework/contextSnapshot';
+} from '@/lib/chatContext/contextSnapshot';
 import { watchlistQuoteRow, type WatchlistRow } from '../../../hooks/useWatchlistData';
 import type { PortfolioRow } from '../../../hooks/usePortfolioData';
 

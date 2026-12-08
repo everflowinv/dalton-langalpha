@@ -156,7 +156,7 @@ export function taskMatchesSearch(task: ManageTask, rawQuery: string): boolean {
   if (task.automation_id.toLowerCase().includes(q)) return true;
   if (!isScriptTask(task)) {
     const symbol = task.trigger_config?.symbol;
-    if (symbol && symbol.toLowerCase().includes(q)) return true;
+    if (typeof symbol === 'string' && symbol.toLowerCase().includes(q)) return true;
     if (task.description && task.description.toLowerCase().includes(q)) return true;
   }
   return false;

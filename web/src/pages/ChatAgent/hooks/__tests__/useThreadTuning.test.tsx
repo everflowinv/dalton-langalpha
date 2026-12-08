@@ -64,7 +64,7 @@ vi.mock('@/api/features', async (importOriginal) => {
     getFeatures: () => {
       if (mocks.featuresMode === 'loading') return new Promise(() => {});
       if (mocks.featuresMode === 'error') return Promise.reject(new Error('features 500'));
-      if (mocks.featuresMode === 'resolved') return Promise.resolve(mocks.featuresData);
+      if (mocks.featuresMode === 'resolved') return Promise.resolve({ features: mocks.featuresData });
       return actual.getFeatures();
     },
   };

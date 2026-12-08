@@ -57,11 +57,18 @@ describe('Settings with no pack', () => {
   it('holds base’s sections and groups alone, the portal’s pages after Profile', () => {
     expect(Object.keys(SECTIONS)).not.toContain('preferences');
     expect(Object.keys(SECTIONS)).not.toContain('trading');
+    // DALTON-HOOK(settings-reorg): Dalton reorganizes base Settings into Personal and Team groups
     expect(GROUPS.map((group) => [group.labelKey, group.sections, group.portalAfter])).toEqual([
-      ['settings:group.account', ['account', 'plan'], 'account'],
-      ['settings:group.app', ['general', 'appearance', 'chat', 'artifacts', 'desktop'], undefined],
-      ['settings:group.agent', ['agent', 'computers', 'model', 'server', 'integrations'], undefined],
-      ['settings:group.labs', ['experiments'], undefined],
+      [
+        'settings:group.personal',
+        ['account', 'general', 'chat', 'computers', 'model', 'server', 'budget', 'integrations', 'coverage'],
+        'account',
+      ],
+      [
+        'settings:group.team',
+        ['teamModels', 'teamMembers', 'teamChannels', 'dataSourceAccess', 'deploymentCredentials'],
+        undefined,
+      ],
     ]);
   });
 

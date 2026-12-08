@@ -34,8 +34,6 @@ function renderNode(overrides: Partial<React.ComponentProps<typeof DirectoryNode
       readOnly={false}
       backedUpSet={new Set()}
       modifiedSet={new Set()}
-      memoedMap={new Map()}
-      memoedTitle="In memo"
       openPaths={new Set()}
       activePath={null}
       onAddContext={null}
@@ -67,8 +65,6 @@ function InteractiveTreeHarness({ mobileOverlay = false }: { mobileOverlay?: boo
         readOnly={false}
         backedUpSet={new Set()}
         modifiedSet={new Set()}
-        memoedMap={new Map()}
-        memoedTitle="In memo"
         openPaths={new Set()}
         activePath={null}
         onAddContext={null}
@@ -84,7 +80,7 @@ function InteractiveTreeHarness({ mobileOverlay = false }: { mobileOverlay?: boo
           onAction={vi.fn()}
           onClose={() => setMenu(null)}
           canAddContext={true}
-          memoState={null}
+          canSaveToDrive={false}
           canDownload={true}
           canSelectDir={true}
           mobileOverlay={mobileOverlay}
@@ -202,7 +198,7 @@ describe('DirectoryNode accessible row menu buttons (files and directories)', ()
         onAction={onAction}
         onClose={vi.fn()}
         canAddContext={true}
-        memoState={null}
+        canSaveToDrive={false}
         canDownload={true}
         canSelectDir={true}
         selectedCount={0}

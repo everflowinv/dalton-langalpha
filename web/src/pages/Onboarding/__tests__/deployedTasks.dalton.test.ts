@@ -20,7 +20,8 @@ describe('Dalton getting-started tasks', () => {
     vi.resetModules();
 
     const { DEPLOYED_TASKS, GETTING_STARTED_TASKS } = await import('../registry');
-    expect(GETTING_STARTED_TASKS.some((t) => t.id === 'desktopApp')).toBe(true);
+    // Upstream omits desktopApp from GETTING_STARTED_TASKS when DESKTOP_DOWNLOAD_URL is null (Dalton builds).
+    expect(GETTING_STARTED_TASKS.some((t) => t.id === 'desktopApp')).toBe(false);
     expect(DEPLOYED_TASKS.some((t) => t.id === 'desktopApp')).toBe(false);
   });
 
@@ -47,18 +48,24 @@ describe('Dalton getting-started tasks', () => {
 
     const { GETTING_STARTED_TASKS: daltonTasks, DEPLOYED_TASKS: daltonDeployed } = await import('../registry');
     const desktopDef = daltonTasks.find((t) => t.id === 'desktopApp');
-    expect(desktopDef?.to).toBeNull();
+    expect(desktopDef).toBeUndefined();
     expect(daltonDeployed.some((t) => t.id === 'desktopApp')).toBe(false);
 
     const { GettingStartedSection } = await import('../engine/GettingStarted');
     const onSelect = vi.fn<(def: GettingStartedTaskDef) => void>();
     const onDismiss = vi.fn<() => void>();
+    const nullDestTask: GettingStartedTaskDef = {
+      id: 'desktopApp',
+      titleKey: 'onboarding.gettingStarted.tasks.desktopApp.title',
+      descKey: 'onboarding.gettingStarted.tasks.desktopApp.desc',
+      to: null,
+    };
     render(
       React.createElement(
         MemoryRouter,
         null,
         React.createElement(GettingStartedSection, {
-          tasks: daltonTasks.map((def) => ({ def, done: false })),
+          tasks: [...daltonTasks, nullDestTask].map((def) => ({ def, done: false })),
           doneCount: 0,
           onSelect,
           onDismiss,

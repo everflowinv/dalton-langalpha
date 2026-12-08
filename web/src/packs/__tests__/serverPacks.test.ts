@@ -44,8 +44,9 @@ describe('a finance bundle on a server that runs finance, and on one that runs n
     expect(financeSections).toEqual(expect.arrayContaining(['dashboard', 'market', 'orders', 'news']));
     // Main draws a pack's routes only while it is offered, and the catch-all sends the rest to the opening path.
     expect(PACK_ROUTES.every(({ pack }) => FINANCE.has(pack) && !NONE.has(pack))).toBe(true);
+    // DALTON-HOOK(hide-trading): Dalton hides /orders from NAV_ITEMS
     expect(NAV_ITEMS.filter((item) => item.pack && !NONE.has(item.pack)).map((item) => item.key)).toEqual(
-      expect.arrayContaining(['/dashboard', '/market', '/orders']),
+      expect.arrayContaining(['/dashboard', '/market']),
     );
     expect(openingPathFor(FINANCE)).toBe('/dashboard');
     expect(openingPathFor(NONE)).toBe('/chat');

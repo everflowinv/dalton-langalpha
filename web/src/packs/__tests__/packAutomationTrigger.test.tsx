@@ -78,14 +78,21 @@ vi.mock('@/pages/ChatAgent/utils/api/workspaces', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getHomeWorkspace: vi.fn(async () => ({ workspace_id: 'home-1', is_home: true })),
 }));
-vi.mock('@/pages/Automations/utils/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/pages/Automations/utils/api')>()),
-  listAutomations: vi.fn(),
-  listExecutions: vi.fn(),
-  listRecentRuns: vi.fn(),
-  getDeliveryOptions: vi.fn(),
-  createAutomation: vi.fn(),
-}));
+vi.mock('@/pages/Automations/utils/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/pages/Automations/utils/api')>();
+  // DALTON-HOOK(company-automations): bridge personal Manage reads to the mocked listAutomations
+  const { personalReadMocks } = await import('@/pages/Automations/__tests__/readBridge');
+  const listAutomations = vi.fn();
+  return {
+    ...actual,
+    listAutomations,
+    ...personalReadMocks(listAutomations),
+    listExecutions: vi.fn(),
+    listRecentRuns: vi.fn(),
+    getDeliveryOptions: vi.fn(),
+    createAutomation: vi.fn(),
+  };
+});
 
 afterEach(() => {
   vi.clearAllMocks();

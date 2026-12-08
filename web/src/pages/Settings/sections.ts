@@ -202,7 +202,8 @@ function mergeSections() {
       if (!base) throw new PackClash(`settings sections: ${pack} puts "${id}" in the group "${group}", which nothing holds`);
       if (portalAnchor) {
         const prior = portalAnchors.get(targetGroup);
-        if (!('portalAfter' in base)) throw new PackClash(`settings sections: ${pack} puts the portal's pages after "${id}", but the ${group} group takes none`);
+        // DALTON-HOOK(settings-reorg): remapped groups (app/agent/labs) still reject portalAnchor
+        if (targetGroup !== group || !('portalAfter' in base)) throw new PackClash(`settings sections: ${pack} puts the portal's pages after "${id}", but the ${group} group takes none`);
         if (prior) throw new PackClash(`settings sections: the portal's place in the ${group} group is claimed by ${prior.pack} and by ${pack}`);
         portalAnchors.set(targetGroup, { pack, section: id });
       }

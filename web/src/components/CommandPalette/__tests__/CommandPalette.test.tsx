@@ -9,7 +9,8 @@ import { searchConversations } from '@/api/search';
 // DALTON-HOOK(global-search): test Dalton document search integration inside CommandPalette
 import { fetchGlobalSearch, type GlobalSearchOptions, type GlobalSearchResponse } from '@/lib/dalton/searchApi';
 import { getRecentThreads } from '@/pages/ChatAgent/utils/api';
-import { MEMO_USER_DIR } from '@/pages/ChatAgent/utils/agentPaths.generated';
+// DALTON-HOOK(global-search): legacy memo directory path (removed from agentPaths.generated when memos moved into Drive)
+const MEMO_USER_DIR = '.agents/user/memo';
 import { CommandPaletteProvider, useCommandPalette } from '../CommandPaletteProvider';
 
 // The palette's sources answer with nothing, and at once: these tests are

@@ -59,13 +59,10 @@ export default defineConfig({
       VITE_OPENING: '',
       VITE_DOCS_URL: 'https://docs.langalpha.ai',
       VITE_DOWNLOAD_URL: 'https://langalpha.ai/download',
-    },
-    globals: true,
-    // DALTON-HOOK(brand-name): default brand env vars to empty so local web/.env Dalton overrides never break upstream tests
-    env: {
-      VITE_BRAND_NAME: '',
+      // DALTON-HOOK(brand-name): default brand env vars to empty so local web/.env Dalton overrides never break upstream tests
       VITE_BRAND_MARK: '',
     },
+    globals: true,
     // A vm worker keeps every file's module graph until its heap reaches this,
     // then restarts. The default is total memory / workers, which on a 16 GB,
     // 4-CPU CI runner lets three workers grow toward all 16 GB. At 1 GB a

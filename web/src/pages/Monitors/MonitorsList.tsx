@@ -12,7 +12,7 @@ import { useCapabilities } from '@/hooks/useCapabilities';
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import ConfirmDialog from '@/components/ui/confirm-dialog';
 import { unshareArtifact } from '@/pages/ChatAgent/utils/api/artifacts';
 import { isHtmlFile } from '@/pages/ChatAgent/utils/filePaths';
 import {

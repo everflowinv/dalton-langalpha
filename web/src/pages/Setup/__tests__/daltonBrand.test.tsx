@@ -467,7 +467,7 @@ describe('Dalton brand rendering across Setup and Onboarding', () => {
         import('@/pages/Onboarding/engine/GettingStarted'),
         import('@/pages/Onboarding/registry'),
         import('@/pages/Onboarding/ChatAppsPromptCard'),
-        import('@/pages/Onboarding/welcome/WelcomeBanner'),
+        import('@/packs/finance/welcome/WelcomeBanner'),
         import('@/pages/Onboarding/engine/PageIntroModal'),
         import('@/pages/Onboarding/registry'),
         import('@/pages/Onboarding/engine/introScenes'),

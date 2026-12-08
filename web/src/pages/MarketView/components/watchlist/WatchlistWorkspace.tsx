@@ -9,7 +9,7 @@ import type { Workspace } from '@/types/api';
 import { useToast } from '@/components/ui/use-toast';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useWorkspace } from '@/hooks/useWorkspace';
-import { portfolioHoldingsQuery } from '@/hooks/membershipQueries';
+import { portfolioHoldingsQuery } from '@/packs/finance/hooks/membershipQueries';
 import { queryKeys } from '@/lib/queryKeys';
 import { apiErrorDetailMessage, apiErrorObject, apiErrorStatus } from '@/api/errors';
 import { useQuotes } from '@/lib/quotes';

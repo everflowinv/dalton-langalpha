@@ -11,8 +11,11 @@ export const APP_PATH_SEGMENTS = [
   'callback',
   'auth',
   'reset-password',
+  'invite', // DALTON-HOOK(invite-signup)
+  'oauth', // DALTON-HOOK(mcp-gateway)
   's',
   'a',
+  'm', // DALTON-HOOK(monitors)
   'privacy',
   'legal',
   'setup',

@@ -20,7 +20,7 @@ import { useLocale } from '@/hooks/useLocale';
 import { GRANT_RENEW_MARGIN_MS, MIN_RENEW_INTERVAL_MS, msUntilRenewal } from '@/lib/expiry';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import ConfirmDialog from '@/components/ui/confirm-dialog';
 import { BridgedFrame, type FrameSource, type HtmlFrameDocState } from '@/pages/ChatAgent/components/viewers/html/BridgedFrame';
 import { docStatesEqual } from '@/pages/ChatAgent/components/viewers/html/pageProtocol';
 import { SERVED_HTML_SANDBOX } from '@/pages/ChatAgent/components/viewers/html/sandbox';

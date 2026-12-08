@@ -302,9 +302,9 @@ describe('A hand-off: a handed-off run', () => {
     mockLiveness.mockResolvedValue([{ thread_id: 'thread-123', status: 'completed', run_id: null, can_reconnect: false }]);
     renderApproved({ ...APPROVED, tool_call_id: 'call-1' }, { place: { reportId: 'msg-report', outcome: 'completed', unfinished: true } });
 
-    await waitFor(() => describedAs('chat.ptcCard.finishedUnfinished'));
+    await waitFor(() => describedAs('chat.analystCard.finishedUnfinished'));
     // Not the plain finished words: the description names the swap key only.
-    expect(slip()).not.toHaveAccessibleDescription(/chat\.ptcCard\.finished(?!Unfinished)(?![A-Za-z])/);
+    expect(slip()).not.toHaveAccessibleDescription(/chat\.analystCard\.finished(?!Unfinished)(?![A-Za-z])/);
   });
 
   it('announces a change after its first read, once', async () => {

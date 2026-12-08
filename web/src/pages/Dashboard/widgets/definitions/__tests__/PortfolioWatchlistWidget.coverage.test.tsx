@@ -74,7 +74,7 @@ vi.mock('../../framework/DashboardDataContext', () => ({
   useDashboardContext: () => mocks.dashboardCtx,
 }));
 
-vi.mock('../../framework/contextSnapshot', () => ({
+vi.mock('@/lib/chatContext/contextSnapshot', () => ({
   useWidgetContextExport: (id: string, spec: { full: () => unknown; rows?: (id: string) => unknown }) => {
     mocks.exported[id] = spec;
   },

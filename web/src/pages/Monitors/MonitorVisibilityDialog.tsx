@@ -15,7 +15,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { refreshArtifactRecord } from '@/lib/artifactCache';
 import { queryKeys } from '@/lib/queryKeys';
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
+import ConfirmDialog from '@/components/ui/confirm-dialog';
 import {
   getMonitorDetail,
   listCompanyMembers,

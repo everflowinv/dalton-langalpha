@@ -74,7 +74,8 @@ export function playableIntro(intro: PageIntroDef): PageIntroDef | null {
   const [first, ...rest] = intro.steps.filter((step) => MODULES.has(step.visual));
   if (!first) return null;
   if (first === intro.steps[0] && rest.length === intro.steps.length - 1) return intro;
-  return { ...intro, steps: [{ ...first, platformOnly: false }, ...rest] };
+  // DALTON-HOOK(onboarding-tasks): match first-step hideInDalton?: false invariant from registry/types.ts
+  return { ...intro, steps: [{ ...first, platformOnly: false, hideInDalton: false }, ...rest] };
 }
 
 const loaded = new Map<IntroVisualId, IntroScene>();

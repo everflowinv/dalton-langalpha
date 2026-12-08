@@ -19,10 +19,7 @@ const SRC = path.resolve(__dirname, '..');
 const KEEPS: Record<string, [count: number, why: string]> = {
   'config/brand.ts': [1, 'the default name itself'],
   'lib/providerLabels.ts': [2, '"LangAlpha Data", a data source\'s own name'],
-  'packs/finance/locales/marketView/en-US.json': [1, '"LangAlpha Data", a data source\'s own name'],
-  'packs/finance/locales/marketView/zh-CN.json': [1, '"LangAlpha Data", a data source\'s own name'],
-  'locales/setup/en-US.json': [2, '"LangAlpha.ai", the hosted service by its address'],
-  'locales/setup/zh-CN.json': [2, '"LangAlpha.ai", the hosted service by its address'],
+  // DALTON-HOOK(brand-name): Dalton already replaced LangAlpha literals in marketView & setup locales with {{brand}}
   'locales/en-US.json': [2, '"~/.langalpha", the runtime\'s folder on a computer'],
   'locales/zh-CN.json': [2, '"~/.langalpha", the runtime\'s folder on a computer'],
 };

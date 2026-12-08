@@ -86,7 +86,7 @@ HandoffStatusProps & { glyph?: boolean; unfinished?: boolean }) {
   // DALTON-HOOK(handoff-report-quiescence): a report that says background
   // work is still open never words the run as finished work.
   const plain = phase === 'finished' && unfinished
-    ? t('chat.ptcCard.finishedUnfinished')
+    ? t('chat.analystCard.finishedUnfinished')
     : t(look.labelKey);
   const words = phase === 'finished' && unfinished
     ? plain
@@ -126,9 +126,9 @@ export function HandoffAnnouncement({
     <StatusSpeech
       id={id}
       words={unfinishedNow
-        ? t('chat.ptcCard.finishedUnfinished')
+        ? t('chat.analystCard.finishedUnfinished')
         : phaseWords(phase, startedAt, finishedAt, t)}
-      label={unfinishedNow ? t('chat.ptcCard.finishedUnfinished') : t(HANDOFF_PHASES[phase].labelKey)}
+      label={unfinishedNow ? t('chat.analystCard.finishedUnfinished') : t(HANDOFF_PHASES[phase].labelKey)}
       read={read}
       live={live}
     />

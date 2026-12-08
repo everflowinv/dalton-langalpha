@@ -29,7 +29,7 @@ const h = vi.hoisted(() => ({
 // while Dalton UI is explicitly enabled via VITE_DALTON_UI=true.
 // DefaultStep prefetches the welcome page; a stub keeps that import from
 // finishing after the test environment has closed.
-vi.mock('@/pages/Onboarding/welcome/Welcome', () => ({ default: () => null }));
+vi.mock('@/packs/finance/welcome/Welcome', () => ({ default: () => null }));
 vi.mock('@/config/brand', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/config/brand')>()),
   BRAND_NAME: 'LangAlpha',

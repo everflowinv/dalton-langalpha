@@ -20,8 +20,7 @@ export const deployedTasksFor = perOffered((offered): GettingStartedTaskDef[] =>
   (t) =>
     // DALTON-HOOK(onboarding-tasks): Dalton does not ship the desktop app or
     // Remote control for this Mac, so both are hidden; progress follows DEPLOYED_TASKS.
-    t.id !== 'desktopApp' &&
-    (!isDaltonBuild || t.id !== 'remoteControl') &&
+    (!isDaltonBuild || (t.id !== 'desktopApp' && t.id !== 'remoteControl')) &&
     // DALTON-HOOK(help): omit tasks whose target URL is null in this build
     t.to !== null &&
     (!t.platformOnly || isPlatformMode) &&

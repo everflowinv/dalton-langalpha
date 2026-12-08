@@ -31,19 +31,26 @@ vi.mock('@/pages/ChatAgent/utils/api/workspaces', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getHomeWorkspace: vi.fn(async () => ({ workspace_id: 'home-1', is_home: true })),
 }));
-vi.mock('@/pages/Automations/utils/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/pages/Automations/utils/api')>()),
-  listAutomations: vi.fn(),
-  listExecutions: vi.fn(),
-  listRecentRuns: vi.fn(),
-  getDeliveryOptions: vi.fn(),
-  createAutomation: vi.fn(),
-  updateAutomation: vi.fn(),
-  pauseAutomation: vi.fn(),
-  resumeAutomation: vi.fn(),
-  triggerAutomation: vi.fn(),
-  deleteAutomation: vi.fn(),
-}));
+vi.mock('@/pages/Automations/utils/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/pages/Automations/utils/api')>();
+  // DALTON-HOOK(company-automations): bridge personal Manage reads to the mocked listAutomations
+  const { personalReadMocks } = await import('@/pages/Automations/__tests__/readBridge');
+  const listAutomations = vi.fn();
+  return {
+    ...actual,
+    listAutomations,
+    ...personalReadMocks(listAutomations),
+    listExecutions: vi.fn(),
+    listRecentRuns: vi.fn(),
+    getDeliveryOptions: vi.fn(),
+    createAutomation: vi.fn(),
+    updateAutomation: vi.fn(),
+    pauseAutomation: vi.fn(),
+    resumeAutomation: vi.fn(),
+    triggerAutomation: vi.fn(),
+    deleteAutomation: vi.fn(),
+  };
+});
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -138,9 +145,10 @@ describe('a price automation, with no pack', () => {
     await waitFor(() => expect(api.triggerAutomation).toHaveBeenCalledWith('auto-p'));
     fireEvent.click(within(pane).getByRole('button', { name: label('automation:pause') }));
     await waitFor(() => expect(api.pauseAutomation).toHaveBeenCalledWith('auto-p'));
-    fireEvent.click(within(pane).getByRole('button', { name: label('common.delete') }));
+    // DALTON-HOOK(company-automations): inspector delete action moves tasks to the recycle bin
+    fireEvent.click(within(pane).getByRole('button', { name: label('automation:moveToRecycle') }));
     const confirm = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
-    const buttons = within(confirm).getAllByRole('button', { name: new RegExp(label('common.delete')) });
+    const buttons = within(confirm).getAllByRole('button', { name: new RegExp(label('automation:moveToRecycle')) });
     fireEvent.click(buttons[buttons.length - 1]);
     await waitFor(() => expect(api.deleteAutomation).toHaveBeenCalledWith('auto-p'));
   });

@@ -155,7 +155,7 @@ export function handoffTally(
       const unfinished = inPhase.filter((r) => r.unfinished).length;
       const finished = inPhase.length - unfinished;
       if (finished > 0) add(look.tally, finished, look);
-      if (unfinished > 0) add('chat.ptcCard.summaryUnfinished', unfinished, { keep: true });
+      if (unfinished > 0) add('chat.analystCard.summaryUnfinished', unfinished, { keep: true });
       continue;
     }
     // Phases may share a tally key (starting and working both read "working"),

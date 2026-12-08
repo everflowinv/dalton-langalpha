@@ -7,7 +7,7 @@ import {
   type MarketStatusInput,
   type QuoteRow,
 } from '@/lib/quotes';
-import { TermChange } from '@/pages/ChatAgent/components/charts/TermCard';
+import { TermChange } from '@/packs/finance/chat/TermMarks';
 import { cn } from '@/lib/utils';
 
 export interface ExtendedHoursProps {
