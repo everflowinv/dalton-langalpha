@@ -67,6 +67,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 2. **受控原地编辑与母本缓存保护**：
    - 读取 `.agents/skills/dalton-model/references/forecast-rules.md`、`rollforward.md` 与 `format-spec.md`。
    - 首次落盘前先运行 `python3 .agents/skills/dalton-model/scripts/model_edit.py next-path --workspace-dir . --ticker <TICKER>`（有起点模型时补 `--baseline <起点模型>`）绑定本轮输出路径 `<新候选路径>`，再统一通过 `python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline <起点模型> --ticker <TICKER> --plan <edit_plan.json> --out <新候选路径> --workspace-dir . --fingerprint <fingerprint.json> --coord-map-out <R>/model_dump/coord_map.json --mode <build|update>`（有基线哈希约束时补 `--expected-baseline-sha256 <起点64位SHA-256>`）执行扩列（保持原 `<calcPr>`）、只改目标单元格、在候选落盘前先从母本恢复非目标公司表与外链/插件/未改公式缓存，再在临时副本用 LibreOffice 复算并仅合并非错误计算值。
+   - **大脚本与大文件分段写**：较大的建模脚本或编辑计划按工作表或分节分段完成——先写主框架，再逐段追加或拆成小模块文件，每次写入控制在 300 行以内，每完成一段即运行或检查一段；修改既有模型或大文件时通过 `model_edit.py` 或局部替换完成，保留原表缓存与冻结窗格；已产出的大段中间结果（数据表、核对输出）存为文件，后续按需只读目标片段。
 3. **一致预期快照与差异对照**（详见 `.agents/skills/dalton-model/references/sanity-check.md`）：
    - 运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model <当前候选路径> --consensus <consensus.json> --coord-map <R>/model_dump/coord_map.json` 将外部参考值写入独立快照区，运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus.json>` 在 `<R>/model_dump/` 生成 `consensus-diff.md` 与 `consensus-diff.json`。
    - 超阈值项拆源复核一次：若需调整自身驱动假设，先对 `<当前候选路径>` 重提指纹并取其当前 64 位 SHA-256，再用下述第 4 步相同的增量 `model_edit.py apply` 命令（`--baseline <当前候选路径> --out <当前候选路径> --in-place --prior-coord-map <R>/model_dump/coord_map.json --coord-map-out <R>/model_dump/coord_map.json --expected-baseline-sha256 <当前候选64位SHA-256>`）只改驱动假设并合并坐标映射，随后按最新模型哈希重跑 `model_consensus.py diff` 刷新差异表；有可核实独立依据则保留并在对照表与变更记录写明一句具体理由。
@@ -88,6 +89,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - 优先用 `RunWorkflow(..., resume="<run_id>")` 续跑至 `completed`；续跑会生成新的已完成运行，收尾传入该已完成运行的 `run_id` 调用 `dalton_check_done`（不加 `"manual": true`）。
   - 若该工作流运行已在本线程终止（`failed` / `cancelled` / `timed_out`）且无法续跑、改由主智能体手动补跑脚本与账本：执行 `model_check.py check` 或 `write-ledger` 时以该已终止运行的 `run_id` 为准（可显式传 `--run-id`，脚本亦优先读取当前 `<R>/.progress.json`），收尾调用 `dalton_check_done` 时**同时传 `run_id="<该已终止运行的 run_id>"` 与 `params` 中的 `"manual": true`**，由核对器核实该 `run_id` 属本线程已终止的同名工作流并核验全部产物。
 - 若 `workflow.enabled` 开启但工具列表暂未出现 `RunWorkflow`，先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 后重试。
+- 用户反馈冻结窗格或分节标题行底色问题时，可运行 `python3 .agents/skills/dalton-model/scripts/model_style.py fix-view <当前模型路径> --out <下一版本路径>` 生成下一版本。
 
 ## 三、收尾登记、完成核对与回复格式
 
@@ -112,7 +114,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 | 由季度汇总的年度列留着假设 | 2027E 收入是四季之和，增速却手填 15% | 年度增速写成 `=2027E收入/2026E收入-1`，套衍生比率格式 |
 | 把一致预期直接写进结果格 | 预测利润行直接填入市场均值或引用外部快照格 | 独立驱动算出本方预测，外部快照放独立对照区并保持公式隔离 |
 | 套用了别的格式 | 表头深蓝、字号 10，与原模型不一致 | 照原模型或内置默认模板（Arial 8、亮蓝表头 `3366FF`、假设格浅米黄 `FFFFC8`） |
-| 整本重写破坏缓存与窗格 | 用脚本从头写出整本 `.xlsx`，冻结窗格错位、非目标公司缓存清空 | 经 `model_edit.py` 原地只改目标格，落盘前恢复母本缓存 |
+| 单次写整份大脚本或整本重写 | 一次回复输出整份大文件导致截断重来，或从头重写整本 `.xlsx` 导致冻结窗格错位、非目标公司缓存清空 | 按工作表或分节分段编写（每次 300 行以内、分段运行检查）；修改通过 `model_edit.py` 或局部替换并恢复母本缓存 |
 | 集团和分部脱节 | 集团营业利润与分部之和差额巨大且无调节项 | 集团营业利润 = 分部之和 + 总部及抵销（单列），差额有据可查 |
 | 现金和股本不联动 | 净现金很多却无利息增长，回购后股数保持原值 | 利息随现金滚存，回购与股权激励同步反映在股数滚存中 |
 

@@ -288,8 +288,9 @@ def _clone_style_profile(source_path: Path, company_tag: str | None) -> dict[str
         if target_ws is None and wb.worksheets:
             target_ws = wb.worksheets[0]
         if target_ws is not None:
-            if target_ws.freeze_panes:
-                profile["freeze_panes"] = str(target_ws.freeze_panes)
+            fp_cell = model_style.read_freeze_panes(target_ws)
+            if fp_cell:
+                profile["freeze_panes"] = fp_cell
             a1 = target_ws["A1"]
             if isinstance(a1.value, str) and a1.value.strip():
                 profile["unit_text"] = a1.value.strip()
@@ -334,9 +335,26 @@ def _style_header(cell: Any, font_en: str, font_size: float, header_fill: str, a
     cell.alignment = Alignment(horizontal=align, vertical="center")
 
 
-def _style_section(cell: Any, font_en: str, font_size: float, fill_rgb: str, font_rgb: str = "000000") -> None:
+def _style_section(
+    cell: Any,
+    font_en: str,
+    font_size: float,
+    fill_rgb: str,
+    font_rgb: str = "000000",
+    *,
+    end_col: int | None = None,
+) -> None:
     cell.font = Font(name=font_en, size=font_size, bold=True, color=font_rgb)
     cell.fill = PatternFill(fill_type="solid", start_color=fill_rgb, end_color=fill_rgb)
+    ws_parent = getattr(cell, "parent", None)
+    if ws_parent is not None:
+        model_style.fill_section_row(
+            ws_parent,
+            int(cell.row),
+            fill_color=fill_rgb,
+            end_col=end_col,
+            skip_col=int(cell.column),
+        )
 
 
 def _style_cell(
@@ -395,7 +413,7 @@ def extract_default_template(
     ws_readme.cell(2, 4, "Initial single-company standard template (desensitized)")
     for col in range(1, 7):
         _style_cell(ws_readme.cell(2, col), font_en=f_en, font_size=f_sz)
-    ws_readme.freeze_panes = "A2"
+    model_style.set_freeze_panes(ws_readme, freeze_cell="A2")
 
     # 2. Valuation
     ws_val = wb.create_sheet("Valuation")
@@ -432,7 +450,7 @@ def extract_default_template(
     for col_l in ("C", "D", "E"):
         ws_val.column_dimensions[col_l].width = 12.0
     ws_val.column_dimensions["F"].width = 24.0
-    ws_val.freeze_panes = "C2"
+    model_style.set_freeze_panes(ws_val, freeze_cell="C2")
 
     # 3. Key Metrics
     ws_km = wb.create_sheet("Key Metrics")
@@ -458,7 +476,7 @@ def extract_default_template(
     ws_km.column_dimensions["D"].width = prof["label_col_width"]
     for idx in range(5, 10):
         ws_km.column_dimensions[get_column_letter(idx)].width = prof["period_col_width"]
-    ws_km.freeze_panes = "E2"
+    model_style.set_freeze_panes(ws_km, freeze_cell="E2")
 
     # 4. Model (core single-company template skeleton — zero company business numbers)
     ws_m = wb.create_sheet("Model")
@@ -484,7 +502,7 @@ def extract_default_template(
     _style_cell(ws_m.cell(2, 1), font_en=f_en, font_size=f_sz, italic=True)
 
     # Sections & skeleton formulas (all values blank — zero company numbers)
-    _style_section(ws_m.cell(3, 1, "Income Statement"), f_en, f_sz, prof["sec_report_fill"])
+    _style_section(ws_m.cell(3, 1, "Income Statement"), f_en, f_sz, prof["sec_report_fill"], end_col=note_col)
     row_defs = [
         (4, "Segment 1 Revenue", "flow", False, False, model_style.FMT_INT),
         (5, "Segment 2 Revenue", "flow", False, False, model_style.FMT_INT),
@@ -546,8 +564,8 @@ def extract_default_template(
             _style_cell(ws_m.cell(r, q_col), font_en=f_en, font_size=f_sz, bold=is_bold, italic=is_italic, num_fmt=fmt)
 
     # Segment section, Cash Flow section, Balance Sheet section headers
-    _style_section(ws_m.cell(18, 1, "Segment Reporting"), f_en, f_sz, prof["sec_segment_fill"], model_style.SEC_SEGMENT_FONT)
-    _style_section(ws_m.cell(23, 1, "Operating Drivers"), f_en, f_sz, prof["sec_submodel_fill"])
+    _style_section(ws_m.cell(18, 1, "Segment Reporting"), f_en, f_sz, prof["sec_segment_fill"], model_style.SEC_SEGMENT_FONT, end_col=note_col)
+    _style_section(ws_m.cell(23, 1, "Operating Drivers"), f_en, f_sz, prof["sec_submodel_fill"], end_col=note_col)
     _style_cell(ws_m.cell(24, 4, "Segment 1 YoY Growth %"), font_en=f_en, font_size=f_sz, italic=True)
     for q_col in range(15, 11 + len(periods_q)):
         _style_cell(
@@ -562,7 +580,7 @@ def extract_default_template(
         )
     _style_cell(ws_m.cell(24, note_col, "<Assumption source"), font_en=f_en, font_size=f_sz, color=model_style.SOURCE_NOTE_FONT)
 
-    _style_section(ws_m.cell(26, 1, "Cash Flow Statement"), f_en, f_sz, prof["sec_report_fill"])
+    _style_section(ws_m.cell(26, 1, "Cash Flow Statement"), f_en, f_sz, prof["sec_report_fill"], end_col=note_col)
     _style_cell(ws_m.cell(27, 4, "Beginning Cash"), font_en=f_en, font_size=f_sz)
     _style_cell(ws_m.cell(28, 4, "Net Change in Cash"), font_en=f_en, font_size=f_sz)
     _style_cell(ws_m.cell(29, 4, "Ending Cash"), font_en=f_en, font_size=f_sz, bold=True)
@@ -572,7 +590,7 @@ def extract_default_template(
         ws_m.cell(27, q_col, f"={prev_l}29")
         ws_m.cell(29, q_col, f"={col_l}27+{col_l}28")
 
-    _style_section(ws_m.cell(31, 1, "Balance Sheet"), f_en, f_sz, prof["sec_report_fill"])
+    _style_section(ws_m.cell(31, 1, "Balance Sheet"), f_en, f_sz, prof["sec_report_fill"], end_col=note_col)
     _style_cell(ws_m.cell(32, 4, "Total Assets"), font_en=f_en, font_size=f_sz, bold=True)
     _style_cell(ws_m.cell(33, 4, "Total Liabilities"), font_en=f_en, font_size=f_sz)
     _style_cell(ws_m.cell(34, 4, "Total Equity"), font_en=f_en, font_size=f_sz)
@@ -586,7 +604,7 @@ def extract_default_template(
     for c_i in (*range(5, 10), *range(11, 11 + len(periods_q))):
         ws_m.column_dimensions[get_column_letter(c_i)].width = prof["period_col_width"]
     ws_m.column_dimensions[get_column_letter(note_col)].width = 24.0
-    ws_m.freeze_panes = prof["freeze_panes"]
+    model_style.set_freeze_panes(ws_m, freeze_cell=prof["freeze_panes"], auto_scroll_recent_quarter=True)
 
     # 5. Subs (business sub-model sheet)
     ws_subs = wb.create_sheet("Subs")
@@ -596,7 +614,7 @@ def extract_default_template(
     for idx, p in enumerate(periods_ann, start=5):
         _style_header(ws_subs.cell(1, idx, p), f_en, f_sz, h_fill)
     _style_section(ws_subs.cell(3, 1, "Sub-Model Breakdown"), f_en, f_sz, prof["sec_submodel_fill"])
-    ws_subs.freeze_panes = "E2"
+    model_style.set_freeze_panes(ws_subs, freeze_cell="E2")
 
     # 6. vs Consensus (with isolated external snapshot column)
     ws_cons = wb.create_sheet("vs Consensus")
@@ -632,7 +650,7 @@ def extract_default_template(
         _style_cell(ws_cons.cell(r, 6, ""), font_en=f_en, font_size=f_sz, color=model_style.SOURCE_NOTE_FONT)
         _style_cell(ws_cons.cell(r, 7, ""), font_en=f_en, font_size=f_sz, color=model_style.SOURCE_NOTE_FONT)
         _style_cell(ws_cons.cell(r, 8, ""), font_en=f_en, font_size=f_sz)
-    ws_cons.freeze_panes = "C2"
+    model_style.set_freeze_panes(ws_cons, freeze_cell="C2")
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".extract.tmp")

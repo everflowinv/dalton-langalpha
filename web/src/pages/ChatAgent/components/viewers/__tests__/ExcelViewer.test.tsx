@@ -339,4 +339,103 @@ describe('ExcelViewer', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Charts' }));
     expect(note()).toBe('2 charts not shown here');
   });
+
+  // DALTON-HOOK(excel-preview-widths): column widths, hidden columns, and default fallback behavior
+  it('renders columns using file widths, keeps narrow indent columns compact, and exposes full text on hover/formula bar', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 2.2; // round(2.2 * 7 + 5) = 20px
+    ws.getColumn(2).width = 9.5; // round(9.5 * 7 + 5) = 72px
+    ws.getColumn(3).width = 28;  // round(28 * 7 + 5) = 201px
+    ws.getCell('A1').value = 'X';
+    ws.getCell('B1').value = '1,234,567,890';
+    ws.getCell('C1').value = 'Consolidated Revenue Breakdown Detail';
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('Consolidated Revenue Breakdown Detail');
+
+    const cols = [...document.querySelectorAll<HTMLTableColElement>('colgroup col[data-col]')];
+    expect(cols.map((el) => [el.dataset.col, el.style.width])).toEqual([
+      ['1', '20px'],
+      ['2', '72px'],
+      ['3', '201px'],
+    ]);
+    const table = document.querySelector<HTMLTableElement>('table.excel-grid')!;
+    expect(table.style.width).toBe(`${40 + 20 + 72 + 201}px`);
+
+    // Hover title and formula bar expose full text even when truncated by column width
+    expect(cell('B1').title).toBe('1,234,567,890');
+    fireEvent.mouseDown(cell('B1'));
+    expect(fx()).toContain('1,234,567,890');
+  });
+
+  it('omits hidden columns from the grid, adjusts merged colSpan, and skips them on arrow navigation', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 10;
+    ws.getColumn(2).width = 10;
+    ws.getColumn(2).hidden = true;
+    ws.getColumn(3).width = 10;
+    ws.getCell('A1').value = 'Banner';
+    ws.mergeCells('A1:C1');
+    ws.getCell('A2').value = 'Visible A';
+    ws.getCell('B2').value = 'Hidden B';
+    ws.getCell('C2').value = 'Visible C';
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('Visible A');
+
+    // Column B header, colgroup col, and cell are not rendered
+    const headers = [...document.querySelectorAll('thead th[data-c]')].map((th) => th.textContent);
+    expect(headers).toEqual(['A', 'C']);
+    expect(document.querySelector('colgroup col[data-col="2"]')).toBeNull();
+    expect(document.querySelector('td[data-ref="B2"]')).toBeNull();
+    expect(screen.queryByText('Hidden B')).not.toBeInTheDocument();
+
+    // Merge A1:C1 spans only the 2 visible columns (A and C)
+    expect(cell('A1').colSpan).toBe(2);
+
+    // ArrowRight from A2 jumps directly to C2, skipping hidden B2
+    fireEvent.mouseDown(cell('A2'));
+    expect(nameBox()).toBe('A2');
+    fireEvent.keyDown(screen.getByRole('grid'), { key: 'ArrowRight' });
+    expect(nameBox()).toBe('C2');
+  });
+
+  it('falls back to 64px column widths for workbooks without explicit column width metadata', async () => {
+    await open();
+    const cols = [...document.querySelectorAll<HTMLTableColElement>('colgroup col[data-col]')];
+    expect(cols.map((el) => [el.dataset.col, el.style.width])).toEqual([
+      ['1', '64px'],
+      ['2', '64px'],
+    ]);
+    const table = document.querySelector<HTMLTableElement>('table.excel-grid')!;
+    expect(table.style.width).toBe(`${40 + 64 + 64}px`);
+  });
+
+  // DALTON-HOOK(excel-preview-widths): initial selection lands on first visible cell & preserves original col letters
+  it('selects the first visible cell when leading columns are hidden and keeps original Excel column letters', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).hidden = true;
+    ws.getColumn(2).hidden = true;
+    ws.getCell('A1').value = 'Hidden A';
+    ws.getCell('B1').value = 'Hidden B';
+    ws.getCell('C1').value = 'First Visible Long Formula Label Without Ellipsis Truncation';
+    ws.getCell('D1').value = 42;
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('42');
+
+    const headers = [...document.querySelectorAll('thead th[data-c]')].map((th) => th.textContent);
+    expect(headers).toEqual(['C', 'D']);
+    expect(nameBox()).toBe('C1');
+    expect(cell('C1').className).toContain('is-focus');
+    expect(document.querySelector('.excel-fx-formula')?.textContent).toBe(
+      'First Visible Long Formula Label Without Ellipsis Truncation',
+    );
+  });
 });

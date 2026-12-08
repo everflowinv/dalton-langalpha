@@ -644,7 +644,7 @@ def write_consensus_snapshot(
                         horizontal="left" if idx in (1, 2, 6, 7, 8) else "right", vertical="center"
                     )
                     touched_coords.append(f"{get_column_letter(idx)}1")
-                ws.freeze_panes = "C2"
+                model_style.set_freeze_panes(ws, freeze_cell="C2")
                 layout = {
                     "header_row": 1,
                     "data_start_row": 2,

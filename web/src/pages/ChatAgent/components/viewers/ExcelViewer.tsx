@@ -18,7 +18,8 @@ import {
   type CellRef,
 } from '@/pages/ChatAgent/utils/a1';
 import type { ChipContext } from '@/components/ui/chat-input.types';
-import { parseWorkbook, withEquals, type GridCell, type SheetData } from './excel/parse';
+// DALTON-HOOK(excel-preview-widths): import DEFAULT_COL_WIDTH_PX for fallback column width
+import { DEFAULT_COL_WIDTH_PX, parseWorkbook, withEquals, type GridCell, type SheetData } from './excel/parse';
 import { GridRow } from './excel/GridRow';
 import { precedentsOf } from './excel/precedents';
 import { buildRangeSnippet, buildWholeSnippet, withinSheet } from './excel/snippet';
@@ -29,6 +30,40 @@ import './ExcelViewer.css';
 
 /** Rows a Page Up / Page Down step covers. */
 const PAGE_ROWS = 20;
+
+// DALTON-HOOK(excel-preview-widths): row header column width matching `.excel-row-num`
+const ROW_NUM_WIDTH_PX = 40;
+
+function nextVisibleCol(sheet: SheetData, fromCol: number, dir: -1 | 1): number {
+  const maxCol = sheet.colCount;
+  const cols = sheet.columns;
+  let c = clamp(fromCol + dir, 1, maxCol);
+  if (!cols) return c;
+  while (c >= 1 && c <= maxCol && cols[c - 1]?.hidden) {
+    c += dir;
+  }
+  return c >= 1 && c <= maxCol ? c : fromCol;
+}
+
+function edgeVisibleCol(sheet: SheetData, edge: 'first' | 'last'): number {
+  const maxCol = sheet.colCount;
+  const cols = sheet.columns;
+  if (!cols) return edge === 'first' ? 1 : maxCol;
+  if (edge === 'first') {
+    for (let c = 1; c <= maxCol; c++) if (!cols[c - 1]?.hidden) return c;
+    return 1;
+  }
+  for (let c = maxCol; c >= 1; c--) if (!cols[c - 1]?.hidden) return c;
+  return maxCol;
+}
+
+// DALTON-HOOK(excel-preview-widths): land initial selection on the first visible cell
+function originFor(sheet: SheetData | undefined): Selection {
+  if (!sheet || sheet.colCount === 0) return ORIGIN;
+  const col = edgeVisibleCol(sheet, 'first');
+  const ref = { row: 1, col };
+  return { anchor: ref, focus: ref, box: boxOf(ref, ref) };
+}
 
 /** Arrow and page keys, as (rows, cols) deltas from the active cell. */
 const STEP: Record<string, [number, number]> = {
@@ -160,7 +195,8 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
         if (cancelled) return;
         setSheets(result);
         setActiveSheet(0);
-        setSel(ORIGIN);
+        // DALTON-HOOK(excel-preview-widths): select first visible cell when leading columns are hidden
+        setSel(originFor(result[0]));
         setOffer(null);
       })
       .catch((err: Error) => {
@@ -277,7 +313,7 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!sheet) return;
     const maxRow = sheet.rows.length;
-    const maxCol = sheet.colCount;
+    // DALTON-HOOK(excel-preview-widths): horizontal bounds are resolved via visible columns
     const at = sel?.focus ?? ORIGIN.focus;
 
     if (e.key === 'Escape') {
@@ -305,17 +341,21 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
     const move = STEP[e.key];
     if (move) {
       e.preventDefault();
-      select(clamp(at.row + move[0], 1, maxRow), clamp(at.col + move[1], 1, maxCol), e.shiftKey);
+      // DALTON-HOOK(excel-preview-widths): skip hidden columns on horizontal arrow keys
+      const nextCol = move[1] !== 0
+        ? nextVisibleCol(sheet, at.col, move[1] > 0 ? 1 : -1)
+        : at.col;
+      select(clamp(at.row + move[0], 1, maxRow), nextCol, e.shiftKey);
       return;
     }
     if (e.key === 'Home') {
       e.preventDefault();
-      select(e.ctrlKey || e.metaKey ? 1 : at.row, 1, e.shiftKey);
+      select(e.ctrlKey || e.metaKey ? 1 : at.row, edgeVisibleCol(sheet, 'first'), e.shiftKey);
       return;
     }
     if (e.key === 'End') {
       e.preventDefault();
-      select(e.ctrlKey || e.metaKey ? maxRow : at.row, maxCol, e.shiftKey);
+      select(e.ctrlKey || e.metaKey ? maxRow : at.row, edgeVisibleCol(sheet, 'last'), e.shiftKey);
     }
   }, [sheet, sel, select, selectWhole]);
 
@@ -366,15 +406,22 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
   if (!sheet) {
     throw new Error('No sheets found in workbook');
   }
-  // An empty sheet keeps the chrome around it: the sheet tabs are how you leave.
-  const isEmpty = sheet.rows.length === 0 || sheet.colCount === 0;
-  const columns = Array.from({ length: sheet.colCount }, (_, i) => i + 1);
+  // DALTON-HOOK(excel-preview-widths): hide hidden columns, cap by visible columns, and size table from worksheet widths
+  const visibleColumns = Array.from({ length: sheet.colCount }, (_, i) => i + 1)
+    .filter((c) => !sheet.columns?.[c - 1]?.hidden);
+  const isEmpty = sheet.rows.length === 0 || visibleColumns.length === 0;
+  const tableWidthPx = ROW_NUM_WIDTH_PX + visibleColumns.reduce(
+    (sum, c) => sum + (sheet.columns?.[c - 1]?.widthPx ?? DEFAULT_COL_WIDTH_PX),
+    0,
+  );
   const notes: string[] = [];
   if (sheet.totalRows > sheet.rows.length) {
     notes.push(t('excelViewer.rowsShown', { shown: integer(sheet.rows.length, locale), total: integer(sheet.totalRows, locale) }));
   }
-  if (sheet.totalCols > sheet.colCount) {
-    notes.push(t('excelViewer.colsShown', { shown: integer(sheet.colCount, locale), total: integer(sheet.totalCols, locale) }));
+  const shownCols = sheet.visibleColCount ?? sheet.colCount;
+  const totalColsForNote = sheet.totalVisibleCols ?? sheet.totalCols;
+  if (totalColsForNote > shownCols) {
+    notes.push(t('excelViewer.colsShown', { shown: integer(shownCols, locale), total: integer(totalColsForNote, locale) }));
   }
   if (sheet.uncalculated > 0) {
     notes.push(t('excelViewer.uncalculated', { count: sheet.uncalculated, n: integer(sheet.uncalculated, locale) }));
@@ -457,11 +504,27 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
           {isEmpty ? (
             <div className="excel-viewer-empty">{t('excelViewer.emptySheet')}</div>
           ) : (
-            <table className="excel-table excel-grid" onMouseDown={handleTableMouseDown} onKeyDown={handleTableKeyDown}>
+            <table
+              className="excel-table excel-grid"
+              style={{ width: `${tableWidthPx}px` }}
+              onMouseDown={handleTableMouseDown}
+              onKeyDown={handleTableKeyDown}
+            >
+              {/* DALTON-HOOK(excel-preview-widths): per-column pixel widths from worksheet */}
+              <colgroup>
+                <col className="excel-col-row-num" style={{ width: `${ROW_NUM_WIDTH_PX}px` }} />
+                {visibleColumns.map((c) => (
+                  <col
+                    key={c}
+                    data-col={c}
+                    style={{ width: `${sheet.columns?.[c - 1]?.widthPx ?? DEFAULT_COL_WIDTH_PX}px` }}
+                  />
+                ))}
+              </colgroup>
               <thead>
                 <tr role="row">
                   <th className="excel-row-num excel-corner" aria-label={t('excelViewer.rowHeader')} />
-                  {columns.map((c) => (
+                  {visibleColumns.map((c) => (
                     <th
                       key={c}
                       role="columnheader"
@@ -484,6 +547,7 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
                       key={r}
                       r={r}
                       cells={cells}
+                      columns={sheet.columns /* DALTON-HOOK(excel-preview-widths) */}
                       showFormulas={showFormulas}
                       selLeft={crosses ? selBox.left : 0}
                       selRight={crosses ? selBox.right : 0}
@@ -524,7 +588,8 @@ export default function ExcelViewer({ data, filePath, focusCell, focusSeq, onAdd
                 className={`excel-sheet-tab${idx === activeSheet ? ' active' : ''}`}
                 onClick={() => {
                   setActiveSheet(idx);
-                  setSel(ORIGIN);
+                  // DALTON-HOOK(excel-preview-widths): land on first visible cell on sheet switch
+                  setSel(originFor(s));
                   setOffer(null);
                 }}
               >

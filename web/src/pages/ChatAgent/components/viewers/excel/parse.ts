@@ -13,6 +13,23 @@ import { formatCellValue, type DateSystem } from './numFmt';
 export const MAX_PREVIEW_ROWS = 500;
 export const MAX_PREVIEW_COLS = 200;
 
+// DALTON-HOOK(excel-preview-widths): Excel character-width to pixel conversion constants
+export const MIN_COL_WIDTH_PX = 16;
+export const DEFAULT_COL_WIDTH_PX = 64;
+
+export function excelWidthToPx(width: number): number {
+  return Math.max(MIN_COL_WIDTH_PX, Math.round(width * 7 + 5));
+}
+
+export interface SheetColumn {
+  /** Pixel width derived from the worksheet column width (or sheet/fallback default). */
+  widthPx: number;
+  /** True when the worksheet marks this column hidden. */
+  hidden: boolean;
+  /** True when the column carries an explicit width in the file. */
+  hasCustomWidth: boolean;
+}
+
 // Office's default theme palette, for a colour given as a theme index with no
 // resolved ARGB beside it.
 const DEFAULT_THEME_COLORS = [
@@ -64,6 +81,12 @@ export interface SheetData {
   /** On the sheet but not in the grid, which draws cells only. */
   charts: number;
   pictures: number;
+  // DALTON-HOOK(excel-preview-widths): per-column width (px) and hidden metadata, indexed `columns[col - 1]`
+  columns?: SheetColumn[];
+  /** Number of visible columns rendered within the `MAX_PREVIEW_COLS` cap. */
+  visibleColCount?: number;
+  /** Total number of visible columns across the whole worksheet. */
+  totalVisibleCols?: number;
 }
 
 const EMPTY_CELL: GridCell = { text: '', calculated: true, kind: 'empty', isText: false, style: {} };
@@ -228,11 +251,43 @@ function mergeRanges(ws: ExcelJS.Worksheet): string[] {
 function readSheet(ws: ExcelJS.Worksheet, system: DateSystem, locale: string, drawings: DrawingCount): SheetData {
   const totalCols = ws.columnCount;
   const totalRows = ws.rowCount;
-  const colCount = Math.min(totalCols, MAX_PREVIEW_COLS);
   const rowCount = Math.min(totalRows, MAX_PREVIEW_ROWS);
   const boxes = mergeRanges(ws)
     .map(parseRange)
     .filter((b): b is CellBox => !!b);
+
+  // DALTON-HOOK(excel-preview-widths): filter hidden columns before applying the MAX_PREVIEW_COLS cap,
+  // and honor only custom widths (using ExcelJS `col.isCustomWidth` so outline/style-only <col> falls back to default)
+  const sheetDefaultWidth = (ws.properties as { defaultColWidth?: number } | undefined)?.defaultColWidth;
+  const defaultWidthPx =
+    typeof sheetDefaultWidth === 'number' && Number.isFinite(sheetDefaultWidth) && sheetDefaultWidth > 0
+      ? excelWidthToPx(sheetDefaultWidth)
+      : DEFAULT_COL_WIDTH_PX;
+  const columns: SheetColumn[] = [];
+  let totalVisibleCols = 0;
+  let visibleColCount = 0;
+  let colCount = 0;
+  for (let c = 1; c <= totalCols; c++) {
+    const col = ws.getColumn(c);
+    const rawWidth = col.width;
+    const hidden = col.hidden === true || rawWidth === 0;
+    const hasCustomWidth = col.isCustomWidth && typeof rawWidth === 'number' && Number.isFinite(rawWidth) && rawWidth > 0;
+    if (!hidden) {
+      totalVisibleCols++;
+      if (visibleColCount < MAX_PREVIEW_COLS) {
+        visibleColCount++;
+        colCount = c;
+      }
+    }
+    if (visibleColCount <= MAX_PREVIEW_COLS && (colCount >= c || hidden)) {
+      columns.push({
+        widthPx: hasCustomWidth ? excelWidthToPx(rawWidth) : defaultWidthPx,
+        hidden,
+        hasCustomWidth,
+      });
+    }
+  }
+  columns.length = colCount;
 
   const rows: GridCell[][] = [];
   let uncalculated = 0;
@@ -247,6 +302,11 @@ function readSheet(ws: ExcelJS.Worksheet, system: DateSystem, locale: string, dr
       const box = rowBoxes.find((b) => inBox(b, r, c));
       if (box && (box.top !== r || box.left !== c)) {
         cells.push({ ...EMPTY_CELL, master: { row: box.top, col: box.left } });
+        continue;
+      }
+      // DALTON-HOOK(excel-preview-widths): skip formatting hidden non-merge-master cells
+      if (columns[c - 1]?.hidden && !box) {
+        cells.push(EMPTY_CELL);
         continue;
       }
       const cell = readCell(row.getCell(c), system, locale);
@@ -268,7 +328,19 @@ function readSheet(ws: ExcelJS.Worksheet, system: DateSystem, locale: string, dr
     rows.push(cells);
   }
 
-  return { name: ws.name, rows, colCount, totalRows, totalCols, uncalculated, ...drawings };
+  // DALTON-HOOK(excel-preview-widths): attach parsed column widths, hidden flags, and visible-column counts
+  return {
+    name: ws.name,
+    rows,
+    colCount,
+    totalRows,
+    totalCols,
+    uncalculated,
+    ...drawings,
+    columns,
+    visibleColCount,
+    totalVisibleCols,
+  };
 }
 
 export async function parseWorkbook(buffer: ArrayBuffer, locale: string): Promise<SheetData[]> {

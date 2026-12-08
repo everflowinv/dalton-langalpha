@@ -928,9 +928,10 @@ def _parse_unit_scale(text: str | None) -> float:
 
 
 def _parse_fy_end_month(ws: Any) -> tuple[int, bool]:
-    for r in range(1, min(5, ws.max_row + 1)):
-        for c in range(1, min(6, ws.max_column + 1)):
-            v = ws.cell(r, c).value
+    for r in range(1, 5):
+        for c in range(1, 6):
+            cell = model_style._get_stored_cell(ws, r, c)
+            v = cell.value if cell is not None else None
             if not isinstance(v, str):
                 continue
             m = re.search(r"fy\s*ends?\s+([A-Za-z]+|\d{1,2}月)", v, re.IGNORECASE)
@@ -969,7 +970,7 @@ def _detect_company_tags(wb: openpyxl.Workbook, requested_ticker: str | None) ->
                 tag = m.group(1).upper()
             elif any(k in low for k in _SHARED_SHEET_KEYWORDS):
                 tag = None
-            elif any(k in low for k in _CONSENSUS_SHEET_KEYWORDS):
+            elif _is_consensus_sheet_name(name):
                 tag = requested_ticker.upper() if requested_ticker else current_divider_tag
             elif current_divider_tag is not None:
                 tag = current_divider_tag
@@ -1038,11 +1039,13 @@ def _read_xml_metadata(xlsx_path: Path) -> dict[str, Any]:
 
             pane = sroot.find(f".//{{{_SML}}}sheetViews/{{{_SML}}}sheetView/{{{_SML}}}pane")
             if pane is not None:
+                p_state = pane.get("state")
+                is_frozen = p_state in ("frozen", "frozenSplit")
                 freeze = {
-                    "x_split": int(float(pane.get("xSplit") or 0)),
-                    "y_split": int(float(pane.get("ySplit") or 0)),
+                    "x_split": int(float(pane.get("xSplit") or 0)) if is_frozen else 0,
+                    "y_split": int(float(pane.get("ySplit") or 0)) if is_frozen else 0,
                     "top_left_cell": pane.get("topLeftCell"),
-                    "state": pane.get("state"),
+                    "state": p_state,
                 }
             else:
                 freeze = {"x_split": 0, "y_split": 0, "top_left_cell": None, "state": None}
@@ -1258,7 +1261,8 @@ def _infer_formula_annual_hint(
 def _row_label_text(ws: Any, row: int) -> str:
     parts: list[str] = []
     for c in range(1, 5):
-        v = ws.cell(row, c).value
+        cell = model_style._get_stored_cell(ws, row, c)
+        v = cell.value if cell is not None else None
         if isinstance(v, str) and v.strip() and not v.strip().startswith("="):
             parts.append(v.strip())
     return " | ".join(parts)
@@ -1283,90 +1287,212 @@ def _is_explicit_balance_label(label: str) -> bool:
     return any(_EXPLICIT_BALANCE_LABEL_RE.match(part.strip()) for part in label.split("|") if part.strip())
 
 
+_CONSENSUS_SECTION_KEYWORDS = (
+    "consensus",
+    "street",
+    "一致预期",
+    "市场预期",
+    "外部预期",
+    "bloomberg",
+    "visible alpha",
+)
+_CONSENSUS_SECTION_RE = re.compile(
+    r"(?:(?<!non-)(?<!non\s)(?<!ex-)\b(?:consensus|street|bloomberg|visible\s+alpha)\b|(?<!非)(?:一致预期|市场预期|外部预期))",
+    re.IGNORECASE,
+)
+_CONSENSUS_SHEET_RE = re.compile(
+    r"(?:(?<!non-)(?<!non\s)(?<!ex-)\b(?:vs\.?\s*consensus|street\s+vs\.?\s*house|consensus)\b|(?<!非)(?:一致预期|市场预期))",
+    re.IGNORECASE,
+)
+_CONSENSUS_COMPARE_EXCLUDE_RE = re.compile(
+    r"(?:\b(?:vs\.?|diff(?:erence)?|beat|miss|house|rationale|isolated\s+reference\s+zone)\b|差异|偏差|较|我们|理由)",
+    re.IGNORECASE,
+)
+_SEC_INCOME_RE = re.compile(r"(?:\b(?:income\s+statement|p&l)\b|利润表|损益表)", re.IGNORECASE)
+_SEC_CASH_FLOW_RE = re.compile(r"(?:\bcash\s+flows?\b|现金流量表|现金流量|现金流)", re.IGNORECASE)
+_SEC_BALANCE_SHEET_RE = re.compile(
+    r"(?:\b(?:balance\s+sheet|cash\s+position|net\s+cash|liquidity|working\s+capital|debt\s+schedule)\b|资产负债表|现金头寸|净现金)",
+    re.IGNORECASE,
+)
+_SEC_SEGMENT_RE = re.compile(r"(?:\b(?:segments?|non-gaap)\b|分部)", re.IGNORECASE)
+_SEC_OPERATING_KPI_RE = re.compile(r"(?:\b(?:drivers?|kpis?|operating)\b|业务|指标|运营)", re.IGNORECASE)
+_SEC_GUIDANCE_RE = re.compile(r"(?:\bguidance\b|指引)", re.IGNORECASE)
+
+
+def _is_consensus_sheet_name(sheet_name: str) -> bool:
+    return bool(sheet_name and _CONSENSUS_SHEET_RE.search(sheet_name))
+
+
 def _classify_section(label: str) -> str | None:
-    low = label.lower()
-    if any(k in low for k in ("income statement", "p&l", "利润表", "损益表")):
+    if not label:
+        return None
+    if _SEC_INCOME_RE.search(label):
         return "income_statement"
-    if any(k in low for k in ("cash flow", "现金流量表", "现金流量", "现金流")):
+    if _SEC_CASH_FLOW_RE.search(label):
         return "cash_flow"
-    if any(
-        k in low
-        for k in (
-            "balance sheet",
-            "资产负债表",
-            "cash position",
-            "net cash",
-            "liquidity",
-            "working capital",
-            "debt schedule",
-            "现金头寸",
-            "净现金",
-        )
-    ):
+    if _SEC_BALANCE_SHEET_RE.search(label):
         return "balance_sheet"
-    if any(k in low for k in ("segment", "分部", "non-gaap")):
+    if _SEC_SEGMENT_RE.search(label):
         return "segment_reporting"
-    if any(k in low for k in ("driver", "kpi", "operating", "业务", "指标", "运营")):
+    if _SEC_OPERATING_KPI_RE.search(label):
         return "operating_kpi"
-    if any(k in low for k in ("guidance", "指引")):
+    if _SEC_GUIDANCE_RE.search(label):
         return "guidance"
-    if any(k in low for k in ("consensus", "一致预期")):
+    if _CONSENSUS_SECTION_RE.search(label):
         return "consensus"
     return None
 
 
-def _detect_consensus_snapshot_cells(ws: Any, sheet_name: str, cells_data: dict[str, Any]) -> list[str]:
-    """Identify isolated consensus snapshot cells on consensus sheets or labeled blocks."""
+def _detect_consensus_snapshot_cells(
+    ws: Any,
+    sheet_name: str,
+    cells_data: dict[str, Any],
+    *,
+    period_cols: list[int] | None = None,
+    palette: dict[int, str] | None = None,
+    header_row: int | None = None,
+) -> list[str]:
+    """Identify isolated consensus snapshot cells on consensus sheets or bounded labeled blocks.
+
+    Reads strictly from stored cells (sparse-safe; never invokes ``ws.cell``).
+    On both consensus-named and non-consensus sheets, a consensus snapshot block terminates
+    at the first completely blank row or the next non-consensus section header.
+    """
     snapshot_cells: list[str] = []
-    low_name = sheet_name.lower()
-    if any(k in low_name for k in _CONSENSUS_SHEET_KEYWORDS):
-        # Scan all rows so both primary tables (rows 1..5) and appended isolated consensus blocks are detected
+    by_row = model_style._group_stored_cells_by_row(ws)
+    if _is_consensus_sheet_name(sheet_name):
+        # Scan stored non-empty rows; each consensus table stops at the first blank row or next section header
+        non_empty_rows = [
+            r for r in sorted(by_row)
+            if any(model_style._cell_has_value(cl) for cl in by_row[r].values())
+        ]
         active_snap_cols: set[int] = set()
-        for r in range(1, ws.max_row + 1):
+        block_last_row = -1
+        for r in non_empty_rows:
+            if active_snap_cols and r > block_last_row + 1:
+                active_snap_cols = set()
+
+            row_cells = by_row[r]
             row_header_hits: set[int] = set()
             row_has_any_header_word = False
             row_has_data_or_formula = False
-            for c in range(1, ws.max_column + 1):
-                v = ws.cell(r, c).value
+            lbl_parts: list[str] = []
+            for c, cell in sorted(row_cells.items()):
+                v = cell.value
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     row_has_data_or_formula = True
                     continue
                 if isinstance(v, str):
                     vs = v.strip()
+                    if not vs:
+                        continue
                     if vs.startswith("="):
                         row_has_data_or_formula = True
                         continue
+                    if c <= 4:
+                        lbl_parts.append(vs)
                     vl = vs.lower()
                     if any(k in vl for k in ("period", "metric", "house", "diff", "期间", "指标", "本方", "差异")):
                         row_has_any_header_word = True
-                    if any(k in vl for k in ("consensus", "外部预期", "一致预期", "street")):
-                        if not any(ex in vl for ex in ("vs", "diff", "差异", "house", "我们", "rationale", "理由", "isolated reference zone")):
-                            row_header_hits.add(c)
+                    if _CONSENSUS_SECTION_RE.search(vs) and not _CONSENSUS_COMPARE_EXCLUDE_RE.search(vs):
+                        row_header_hits.add(c)
+
             if row_header_hits and not row_has_data_or_formula and (row_has_any_header_word or r <= 2):
                 active_snap_cols = row_header_hits
+                block_last_row = r
                 continue
+
             if active_snap_cols:
+                lbl = " | ".join(lbl_parts)
+                a_cell = row_cells.get(1)
+                a_fill = model_style.get_cell_fill_rgb(a_cell, palette) if a_cell is not None else None
+                is_colored_banner = bool(lbl) and a_fill is not None and a_fill != "FFFFFF" and not row_has_data_or_formula
+                is_section_banner = bool(lbl) and not row_has_data_or_formula and len(row_cells) <= 2
+                sec_kind = _classify_section(lbl) if lbl else None
+                if (
+                    is_colored_banner
+                    or (is_section_banner and sec_kind is not None and sec_kind != "consensus")
+                    or (not row_has_data_or_formula and row_has_any_header_word)
+                ):
+                    active_snap_cols = set()
+                    continue
+                block_last_row = r
                 for c in active_snap_cols:
-                    coord = f"{get_column_letter(c)}{r}"
-                    val = ws.cell(r, c).value
+                    cell = row_cells.get(c)
+                    val = cell.value if cell is not None else None
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        snapshot_cells.append(coord)
+                        snapshot_cells.append(f"{get_column_letter(c)}{r}")
         return sorted(set(snapshot_cells))
 
-    # Also support an isolated consensus reference block below a summary/model table
+    # Non-consensus sheet: bounded consensus snapshot block (ends at first blank row or next section header)
+    # plus explicitly labeled standalone consensus input rows.
+    if period_cols:
+        data_col_set = set(period_cols)
+    else:
+        last_c = model_style.find_section_end_col(ws)
+        data_col_set = set(range(2, max(2, last_c + 1)))
+    hdr_r = int(header_row or 1)
+    non_empty_rows = [
+        r for r in sorted(by_row)
+        if r > hdr_r and any(model_style._cell_has_value(cl) for cl in by_row[r].values())
+    ]
+
     in_consensus_block = False
-    for r in range(1, ws.max_row + 1):
-        lbl = _row_label_text(ws, r)
-        low_lbl = lbl.lower()
-        if any(k in low_lbl for k in ("consensus snapshot", "一致预期快照", "consensus reference")):
+    block_last_row = -1
+    for r in non_empty_rows:
+        # First completely blank row terminates any open consensus snapshot block
+        if in_consensus_block and r > block_last_row + 1:
+            in_consensus_block = False
+
+        row_cells = by_row[r]
+        lbl_parts: list[str] = []
+        for c in range(1, 5):
+            cl = row_cells.get(c)
+            v = cl.value if cl is not None else None
+            if isinstance(v, str) and v.strip() and not v.strip().startswith("="):
+                lbl_parts.append(v.strip())
+        lbl = " | ".join(lbl_parts)
+
+        has_period_num_or_formula = False
+        for c, cl in row_cells.items():
+            if c not in data_col_set:
+                continue
+            v = cl.value
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                has_period_num_or_formula = True
+                break
+            if isinstance(v, str) and v.strip().startswith("="):
+                has_period_num_or_formula = True
+                break
+
+        a_cell = row_cells.get(1)
+        a_fill = model_style.get_cell_fill_rgb(a_cell, palette) if a_cell is not None else None
+        is_colored_banner = bool(lbl) and a_fill is not None and a_fill != "FFFFFF" and not has_period_num_or_formula
+        is_section_banner = bool(lbl) and not has_period_num_or_formula
+        sec_kind = _classify_section(lbl) if lbl else None
+
+        if is_section_banner and sec_kind == "consensus":
             in_consensus_block = True
+            block_last_row = r
             continue
-        if in_consensus_block and lbl == "":
+        if in_consensus_block and (
+            is_colored_banner or (is_section_banner and sec_kind is not None and sec_kind != "consensus")
+        ):
             in_consensus_block = False
             continue
+
+        is_standalone_consensus_row = (
+            bool(lbl)
+            and bool(_CONSENSUS_SECTION_RE.search(lbl))
+            and not bool(_CONSENSUS_COMPARE_EXCLUDE_RE.search(lbl))
+        )
         if in_consensus_block:
-            for c in range(5, ws.max_column + 1):
-                v = ws.cell(r, c).value
+            block_last_row = r
+        if in_consensus_block or is_standalone_consensus_row:
+            for c, cl in row_cells.items():
+                if c not in data_col_set:
+                    continue
+                v = cl.value
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     snapshot_cells.append(f"{get_column_letter(c)}{r}")
     return sorted(set(snapshot_cells))
@@ -1429,20 +1555,22 @@ def build_fingerprint(
             sname = ws.title
             s_xml = xml_meta["sheets"].get(sname, {})
             raw_cache = s_xml.get("raw_cache", {})
+            stored_by_row = model_style._group_stored_cells_by_row(ws)
             fy_end_month, fy_explicit = _parse_fy_end_month(ws)
-            a1_val = ws["A1"].value
+            a1_cell = model_style._get_stored_cell(ws, 1, 1)
+            a1_val = a1_cell.value if a1_cell is not None else None
             unit_text = str(a1_val).strip() if isinstance(a1_val, str) and a1_val.strip() else None
             unit_scale_parsed, _ = parse_unit_scale(None, unit_text)
             unit_scale = unit_scale_parsed if unit_scale_parsed is not None else 1.0
 
-            # Detect header row & period columns
+            # Detect header row & period columns strictly from stored cells (sparse-safe)
             header_row: int | None = None
             best_hits = 0
-            for r in range(1, min(6, ws.max_row + 1)):
+            for r in sorted(r_i for r_i in stored_by_row if 1 <= r_i <= 5):
                 hits = sum(
                     1
-                    for c in range(1, ws.max_column + 1)
-                    if parse_period_header(ws.cell(r, c).value) is not None
+                    for cell in stored_by_row[r].values()
+                    if parse_period_header(cell.value) is not None
                 )
                 if hits > best_hits:
                     best_hits = hits
@@ -1452,9 +1580,9 @@ def build_fingerprint(
             source_note_col: int | None = None
             first_forecast_col: int | None = None
             if header_row is not None:
-                for c in range(1, ws.max_column + 1):
+                for c in sorted(stored_by_row.get(header_row) or {}):
                     col_l = get_column_letter(c)
-                    hv = ws.cell(header_row, c).value
+                    hv = stored_by_row[header_row][c].value
                     parsed = parse_period_header(hv)
                     if parsed is not None:
                         columns_meta[col_l] = {"col_index": c, **parsed}
@@ -1475,7 +1603,22 @@ def build_fingerprint(
                             source_note_col = c
 
             annual_sum_quarters = _detect_annual_quarter_map(columns_meta, fy_end_month)
-            consensus_snap_set = set(_detect_consensus_snapshot_cells(ws, sname, {}))
+            period_col_indices = [
+                int(m["col_index"])
+                for m in columns_meta.values()
+                if m.get("kind") in ("annual", "quarter") and m.get("col_index")
+            ]
+            first_period_col = min(period_col_indices) if period_col_indices else 5
+            consensus_snap_set = set(
+                _detect_consensus_snapshot_cells(
+                    ws,
+                    sname,
+                    {},
+                    period_cols=period_col_indices or None,
+                    palette=palette,
+                    header_row=header_row,
+                )
+            )
 
             # Walk rows for sections, anchors, line_item_map, and cells
             current_section = "general"
@@ -1516,13 +1659,20 @@ def build_fingerprint(
             forecast_formula_cnt = 0
             forecast_amount_const_cnt = 0
 
+            prev_non_empty_row = -1
             for r in sorted(row_cells_grouped):
+                row_has_any_val = any(model_style._cell_has_value(cl) for _, cl in row_cells_grouped[r])
+                if current_section == "consensus" and row_has_any_val and prev_non_empty_row > 0 and r > prev_non_empty_row + 1:
+                    current_section = "general"
+                if row_has_any_val:
+                    prev_non_empty_row = r
                 lbl = _row_label_text(ws, r)
-                a_fill = model_style.get_cell_fill_rgb(ws.cell(r, 1), palette)
+                a_cell_r = model_style._get_stored_cell(ws, r, 1)
+                a_fill = model_style.get_cell_fill_rgb(a_cell_r, palette) if a_cell_r is not None else None
                 sec_guess = _classify_section(lbl)
                 if sec_guess and (
-                    a_fill in (model_style.SEC_REPORT_FILL, model_style.SEC_SEGMENT_FILL, model_style.SEC_SUBMODEL_FILL)
-                    or len([1 for c, cl in row_cells_grouped[r] if c >= 5 and cl.value is not None]) == 0
+                    (a_fill is not None and a_fill != "FFFFFF")
+                    or len([1 for c, cl in row_cells_grouped[r] if c >= first_period_col and cl.value is not None]) == 0
                 ):
                     current_section = sec_guess
 
@@ -1598,9 +1748,9 @@ def build_fingerprint(
                 eff_hist_input_kinds = sorted(hist_actual_input_kinds) if not row_is_ratio else []
                 has_hist_actual_inputs = bool(eff_hist_input_kinds)
 
-                # Semantic anchors (exact/clean heuristics)
+                # Semantic anchors (exact/clean heuristics; skip external consensus reference blocks)
                 low_lbl = lbl.lower()
-                if r > (header_row or 1) and lbl:
+                if r > (header_row or 1) and lbl and current_section != "consensus":
                     if anchors["total_revenue_row"] is None and re.search(r"\btotal\s+revenue\b|总收入|营业总收入", low_lbl) and "yoy" not in low_lbl and "%" not in low_lbl:
                         anchors["total_revenue_row"] = r
                     if anchors["gross_profit_row"] is None and re.search(r"\bgross\s+profit\b|毛利", low_lbl) and "margin" not in low_lbl and "%" not in low_lbl:
@@ -1701,7 +1851,8 @@ def build_fingerprint(
                     for ann_col_l in annual_cols_for_hint:
                         q_cols = annual_sum_quarters.get(ann_col_l, [])
                         ann_ci = column_index_from_string(ann_col_l)
-                        ann_expr = _extract_formula_text(ws.cell(r, ann_ci).value)
+                        ann_cell = model_style._get_stored_cell(ws, r, ann_ci)
+                        ann_expr = _extract_formula_text(ann_cell.value if ann_cell is not None else None)
                         hint = _infer_formula_annual_hint(ann_expr, q_cols, r, ann_col_l)
                         if hint is None and ann_expr and ann_expr.startswith("="):
                             up_link = ann_expr.upper().replace("$", "").replace(" ", "")
@@ -1769,9 +1920,14 @@ def build_fingerprint(
                     }
 
                 # Cell-level inventory
-                row_note_text = (
-                    str(ws.cell(r, source_note_col).value or "").strip()
+                note_cell_r = (
+                    model_style._get_stored_cell(ws, r, source_note_col)
                     if source_note_col is not None
+                    else None
+                )
+                row_note_text = (
+                    str(note_cell_r.value or "").strip()
+                    if note_cell_r is not None
                     else ""
                 )
                 for c, cell in row_cells_grouped[r]:
@@ -1907,6 +2063,12 @@ def build_fingerprint(
                 "has_legacy_blue_annual_formulas": legacy_blue_annual_formulas > 0,
                 "cross_sheet_link_colors": sorted(link_colors),
             }
+            last_data_col = model_style.find_section_end_col(ws)
+            section_header_rows = model_style.detect_section_header_rows(
+                ws,
+                palette,
+                header_row=header_row or 1,
+            )
             sheets_fp[sname] = {
                 "company_tag": sheet_tag_map.get(sname),
                 "period_axis": {
@@ -1921,6 +2083,8 @@ def build_fingerprint(
                     "columns": columns_meta,
                     "annual_sum_quarters": annual_sum_quarters,
                 },
+                "last_data_col": last_data_col,
+                "section_header_rows": section_header_rows,
                 "freeze_panes": pane,
                 "column_layout": s_xml.get("column_layout", {}),
                 "row_groups": s_xml.get("row_groups", {}),

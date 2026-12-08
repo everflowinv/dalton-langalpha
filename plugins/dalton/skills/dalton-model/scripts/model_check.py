@@ -727,24 +727,259 @@ def _format_percent_display(val: float, num_fmt: str | None) -> str:
     return f"{float(val) * 100.0:.{decimals}f}%"
 
 
+_COMPARISON_LABEL_RE = re.compile(
+    r"(?:\b(?:beat|miss|beat\s*/\s*miss|vs\.?\s*(?:cons(?:ensus)?|street|est(?:imate)?s?|market)|diff(?:erence)?|delta|var(?:iance)?|spread|surprise|gap|above\s*/\s*below)\b|差异|偏差|对比|较一致预期|较市场预期|较预期|超预期|低于预期)",
+    re.IGNORECASE,
+)
+
+
+def _is_meta_sheet(sheet_name: str) -> bool:
+    low = sheet_name.lower()
+    return any(k in low for k in ("readme", "changelog"))
+
+
+def _has_text_comparison_result(c_cell: dict[str, Any]) -> bool:
+    """Return True when a formula cell's cached value itself is non-empty, non-error text."""
+    cv = c_cell.get("cached_value")
+    if isinstance(cv, str):
+        s = cv.strip()
+        return bool(s) and not s.startswith("#")
+    return False
+
+
+def _collect_consensus_comparison_nodes(
+    cand_fp: dict[str, Any],
+    target_sheets: set[str],
+    snapshot_nodes: set[tuple[str, str]],
+    dep_graph: dict[tuple[str, str], set[tuple[str, str]]],
+    rect_graph: dict[tuple[str, str], list[tuple[str, int, int, int, int]]],
+    snap_target_idx: dict[str, list[tuple[int, int, str]]],
+) -> set[tuple[str, str]]:
+    """Identify formula cells whose role is a consensus comparison output (Beat/Miss, vs Consensus, Diff/Surprise).
+
+    Primary role signals (no formula-shape restriction; `+`/`*` scaling allowed):
+    - Row label or active column header matches whole-word comparison terms (Beat/Miss, vs Consensus/Street,
+      Diff/Delta/Variance/Surprise, 差异/偏差, etc.), OR
+    - Cell's cached value itself is non-empty, non-error text.
+    Safety guards:
+    - Financial statement result anchors (`result_rows`) are never exempted by row label alone.
+    - Upstream precedents include both a consensus snapshot cell and a non-snapshot House cell
+      (walking both direct cell refs and range refs in `rect_graph`).
+    - Downstream dependents on non-meta sheets consist solely of other comparison nodes
+      (never feeds a House forecast, driver, or financial statement result).
+    """
+    if not snapshot_nodes:
+        return set()
+
+    # Precompute stored cell coordinates per sheet (for expanding range refs in rect_graph)
+    sheet_cell_coords: dict[str, list[tuple[int, int, str]]] = {}
+    for sh_n, sh_d in (cand_fp.get("sheets") or {}).items():
+        coords_list: list[tuple[int, int, str]] = []
+        for crd in (sh_d.get("cells") or ()):
+            try:
+                cs, ri = coordinate_from_string(crd.upper())
+                coords_list.append((ri, column_index_from_string(cs), crd.upper()))
+            except Exception:
+                continue
+        sheet_cell_coords[sh_n] = coords_list
+
+    # Precompute reverse dependencies (both direct edges and range edges)
+    reverse_deps: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    for src, dsts in dep_graph.items():
+        for dst in dsts:
+            reverse_deps[dst].add(src)
+    rects_by_target_sheet: dict[str, list[tuple[tuple[str, str], int, int, int, int]]] = defaultdict(list)
+    for src, rects in rect_graph.items():
+        for rsh, r1, c1, r2, c2 in rects:
+            rects_by_target_sheet[rsh].append((src, r1, c1, r2, c2))
+
+    # Cache whether a node reaches any snapshot node
+    reaches_snap_cache: dict[tuple[str, str], bool] = {}
+
+    def _reaches_snap(n: tuple[str, str]) -> bool:
+        if n in snapshot_nodes:
+            return True
+        if n not in reaches_snap_cache:
+            reaches_snap_cache[n] = (
+                _reaches_any(n, snapshot_nodes, dep_graph, rect_graph, snap_target_idx) is not None
+            )
+        return reaches_snap_cache[n]
+
+    def _expand_node_precedents(u: tuple[str, str]) -> list[tuple[str, str]]:
+        out = list(dep_graph.get(u, ()))
+        for rsh, r1, c1, r2, c2 in rect_graph.get(u, ()):
+            for tr, tc, tcoord in sheet_cell_coords.get(rsh, ()):
+                if r1 <= tr <= r2 and c1 <= tc <= c2:
+                    out.append((rsh, tcoord))
+        return out
+
+    # Cache whether a node reaches any non-snapshot (House) cell on a non-meta sheet
+    reaches_house_cache: dict[tuple[str, str], bool] = {}
+
+    def _reaches_house(n: tuple[str, str]) -> bool:
+        if n in reaches_house_cache:
+            return reaches_house_cache[n]
+        seen: set[tuple[str, str]] = {n}
+        queue = _expand_node_precedents(n)
+        found = False
+        while queue:
+            cur = queue.pop(0)
+            if cur in snapshot_nodes or _is_meta_sheet(cur[0]):
+                continue
+            if not _reaches_snap(cur):
+                found = True
+                break
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for nxt in _expand_node_precedents(cur):
+                if nxt not in seen:
+                    queue.append(nxt)
+        reaches_house_cache[n] = found
+        return found
+
+    candidates: set[tuple[str, str]] = set()
+    for sh_name in target_sheets:
+        if _is_meta_sheet(sh_name):
+            continue
+        sh_data = (cand_fp.get("sheets") or {}).get(sh_name)
+        if not sh_data:
+            continue
+        anchors = sh_data.get("semantic_anchors") or {}
+        lim = sh_data.get("line_item_map") or {}
+        sh_cells = sh_data.get("cells") or {}
+        result_rows = {
+            r for r in (
+                anchors.get("total_revenue_row"),
+                anchors.get("gross_profit_row"),
+                anchors.get("operating_income_row"),
+                anchors.get("net_income_row"),
+                anchors.get("eps_row"),
+            )
+            if r is not None
+        }
+        # Group stored cells by row to derive row labels and active column headers (reset on blank rows)
+        rows_cells: dict[int, list[tuple[str, int, dict[str, Any]]]] = defaultdict(list)
+        row_label_cache: dict[int, str] = {}
+        for crd_l, cm_l in sh_cells.items():
+            try:
+                cs_l, r_l = coordinate_from_string(crd_l.upper())
+                ci_l = column_index_from_string(cs_l)
+            except Exception:
+                continue
+            rows_cells[r_l].append((cs_l, ci_l, cm_l))
+            if cm_l.get("category") == "label":
+                cv_l = cm_l.get("cached_value")
+                if isinstance(cv_l, str) and cv_l.strip():
+                    prev_l = row_label_cache.get(r_l, "")
+                    row_label_cache[r_l] = f"{prev_l} | {cv_l.strip()}" if prev_l else cv_l.strip()
+
+        # Track active column headers per row (e.g. "Diff", "Diff %" on vs Consensus or side-by-side tables)
+        col_hdr_for: dict[tuple[int, str], str] = {}
+        active_col_hdr: dict[str, str] = {}
+        prev_r = -1
+        for r_l in sorted(rows_cells):
+            if prev_r >= 0 and r_l > prev_r + 1:
+                active_col_hdr = {}
+            prev_r = r_l
+            entries = rows_cells[r_l]
+            has_formula = False
+            has_non_year_num = False
+            label_cols: dict[str, str] = {}
+            max_label_ci = 0
+            for cs_l, ci_l, cm_l in entries:
+                cat = cm_l.get("category")
+                if cat == "formula":
+                    has_formula = True
+                elif cat == "input":
+                    cv = cm_l.get("cached_value")
+                    if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                        if not (1990 <= cv <= 2100 and float(cv).is_integer()):
+                            has_non_year_num = True
+                else:
+                    cv = cm_l.get("cached_value")
+                    if isinstance(cv, str) and cv.strip():
+                        label_cols[cs_l] = cv.strip()
+                        if ci_l > max_label_ci:
+                            max_label_ci = ci_l
+                    elif isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                        if not (1990 <= cv <= 2100 and float(cv).is_integer()):
+                            has_non_year_num = True
+            if not has_formula and not has_non_year_num and label_cols:
+                if len(label_cols) == 1 and max_label_ci <= 2:
+                    # Single-cell section title banner resets column headers from any prior table
+                    active_col_hdr = {}
+                else:
+                    active_col_hdr = dict(label_cols)
+                continue
+            for cs_l, _ci_l, _cm_l in entries:
+                if cs_l in active_col_hdr:
+                    col_hdr_for[(r_l, cs_l)] = active_col_hdr[cs_l]
+
+        for coord, c_cell in sh_cells.items():
+            if c_cell.get("category") != "formula":
+                continue
+            cu = coord.upper()
+            col_s, row_i = coordinate_from_string(cu)
+            node = (sh_name, cu)
+            if node in snapshot_nodes:
+                continue
+            row_lbl = str((lim.get(str(row_i)) or {}).get("label") or row_label_cache.get(row_i) or "")
+            col_lbl = col_hdr_for.get((row_i, col_s), "")
+            has_comp_row_label = bool(row_lbl and _COMPARISON_LABEL_RE.search(row_lbl))
+            has_comp_col_label = bool(col_lbl and _COMPARISON_LABEL_RE.search(col_lbl))
+            if row_i in result_rows and not has_comp_col_label:
+                continue
+            has_text_verdict = _has_text_comparison_result(c_cell)
+            if not (has_comp_row_label or has_comp_col_label or has_text_verdict):
+                continue
+            if _reaches_snap(node) and _reaches_house(node):
+                candidates.add(node)
+
+    if not candidates:
+        return set()
+
+    # Expand range-based reverse dependents only for candidate nodes
+    cand_dependents: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for node in candidates:
+        deps = set(reverse_deps.get(node, ()))
+        sh_n, crd = node
+        try:
+            col_s, row_i = coordinate_from_string(crd)
+            col_i = column_index_from_string(col_s)
+            for src, r1, c1, r2, c2 in rects_by_target_sheet.get(sh_n, ()):
+                if r1 <= row_i <= r2 and c1 <= col_i <= c2:
+                    deps.add(src)
+        except Exception:
+            pass
+        cand_dependents[node] = deps
+
+    # Fixed-point pruning: drop any candidate that feeds a non-candidate cell on a non-meta sheet
+    changed = True
+    while changed:
+        changed = False
+        for node in list(candidates):
+            for dep in cand_dependents.get(node, ()):
+                if _is_meta_sheet(dep[0]):
+                    continue
+                if dep not in candidates:
+                    candidates.discard(node)
+                    changed = True
+                    break
+    return candidates
+
+
 def _extract_snapshot_entries(
     cand_fp: dict[str, Any],
-    base_fp: dict[str, Any],
     cm: dict[str, Any],
 ) -> tuple[set[tuple[str, str]], list[dict[str, Any]]]:
-    """Build snapshot node set and structured ``(period_norm, metric_key, value)`` metadata."""
+    """Build snapshot node set strictly from candidate fingerprint and round-written snapshot coords."""
     snapshot_nodes: set[tuple[str, str]] = set()
     snapshot_entries: list[dict[str, Any]] = []
 
     for sh_name, sh_data in (cand_fp.get("sheets") or {}).items():
         snap_coords = set((sh_data.get("semantic_anchors") or {}).get("consensus_snapshot_cells") or ())
         snap_coords.update(c.upper() for c in (cm["consensus_snapshot_cells"].get(sh_name) or ()))
-        b_sh = (base_fp.get("sheets") or {}).get(sh_name)
-        if b_sh:
-            for old_sc in (b_sh.get("semantic_anchors") or {}).get("consensus_snapshot_cells") or ():
-                nc = model_edit.map_coord_str(cm, sh_name, old_sc)
-                if nc:
-                    snap_coords.add(nc.upper())
         if not snap_coords:
             continue
 
@@ -1806,8 +2041,16 @@ def run_checks(
     # C04 Consensus snapshot isolation & diff rationale
     dep_graph, rect_graph, dynamic_cells = _build_full_dependency_graph(cand_fp)
     base_dep_graph, base_rect_graph, _ = _build_full_dependency_graph(base_fp)
-    snapshot_nodes, snapshot_entries = _extract_snapshot_entries(cand_fp, base_fp, cm)
+    snapshot_nodes, snapshot_entries = _extract_snapshot_entries(cand_fp, cm)
     snap_target_idx = _index_target_coords(snapshot_nodes)
+    comparison_nodes = _collect_consensus_comparison_nodes(
+        cand_fp,
+        target_sheets,
+        snapshot_nodes,
+        dep_graph,
+        rect_graph,
+        snap_target_idx,
+    )
 
     base_snapshot_nodes: set[tuple[str, str]] = set()
     for bsh_name, bsh_data in (base_fp.get("sheets") or {}).items():
@@ -1826,10 +2069,12 @@ def run_checks(
                 sheet=s_sh, cell=s_crd,
             )
 
-    # Check House forecast/result cells on non-consensus sheets
+    # Check House forecast/result cells across non-meta sheets (including consensus-named sheets;
+    # snapshot cells and comparison outputs such as Diff / Diff % are exempted by role above)
     for sh_name in target_sheets:
-        if any(k in sh_name.lower() for k in ("consensus", "readme", "changelog")):
+        if _is_meta_sheet(sh_name):
             continue
+        is_consensus_sh = model_fingerprint._is_consensus_sheet_name(sh_name)
         sh_data = (cand_fp.get("sheets") or {}).get(sh_name)
         b_sh = (base_fp.get("sheets") or {}).get(sh_name)
         if not sh_data:
@@ -1858,8 +2103,12 @@ def run_checks(
 
         for coord, c_cell in (sh_data.get("cells") or {}).items():
             cu = coord.upper()
+            node = (sh_name, cu)
+            # Consensus snapshot cells have the external-reference-input role, never House forecast/result
+            if node in snapshot_nodes or c_cell.get("subcategory") == "consensus_snapshot":
+                continue
             col_s, row_i = coordinate_from_string(cu)
-            if row_i <= hdr_r:
+            if not is_consensus_sh and row_i <= hdr_r:
                 continue
             col_meta = cols.get(col_s)
             is_fc = bool(col_meta and col_meta.get("is_forecast"))
@@ -1871,7 +2120,9 @@ def run_checks(
             b_old_coord, b_cell = (b_pair[0], b_pair[1]) if b_pair else (None, None)
 
             if c_cell.get("category") == "formula":
-                hit = _reaches_any((sh_name, cu), snapshot_nodes, dep_graph, rect_graph, snap_target_idx)
+                if node in comparison_nodes:
+                    continue
+                hit = _reaches_any(node, snapshot_nodes, dep_graph, rect_graph, snap_target_idx)
                 if hit is not None:
                     # Only cells modified in this round can trigger actionable; untouched baseline formulas stay baseline_legacy.
                     if not is_touched:
@@ -2143,18 +2394,49 @@ def run_checks(
                         sheet=sh_name, cell=cu,
                     )
 
+        # Advisory notice (non-blocking): section header fill coverage across A..end_col
+        for sec in c_sh.get("section_header_rows") or ():
+            last_col = int(sec.get("last_data_col") or 0)
+            expected_c = int(sec.get("expected_cols") or last_col)
+            if last_col <= 1 or sec.get("is_full"):
+                continue
+            sec_r = int(sec.get("row") or 0)
+            filled_c = int(sec.get("filled_cols") or 0)
+            sec_title = str(sec.get("title") or "")
+            optional_notices.append(
+                f"`{sh_name}!A{sec_r}`：分区标题行（{sec_title}）底色覆盖 {filled_c}/{expected_c} 列，建议延伸至整行 `A:{get_column_letter(last_col)}`"
+            )
+
     # C06 Shifted freeze panes, column widths (added & existing) & row/col outline groups
     for sh_name in target_sheets:
         b_sh = (base_fp.get("sheets") or {}).get(sh_name)
         c_sh = (cand_fp.get("sheets") or {}).get(sh_name)
-        if not b_sh or not c_sh:
+        if not c_sh:
+            continue
+        c_pane = c_sh.get("freeze_panes") or {}
+        cur_x, cur_y = int(c_pane.get("x_split", 0)), int(c_pane.get("y_split", 0))
+        c_axis = c_sh.get("period_axis") or {}
+        c_cols = c_axis.get("columns") or {}
+        c_hdr_r = c_axis.get("header_row")
+        period_col_indices = [
+            int(cm_i["col_index"])
+            for cm_i in c_cols.values()
+            if cm_i.get("kind") in ("annual", "quarter") and cm_i.get("col_index")
+        ]
+        # Advisory notice (non-blocking): freeze line extending beyond detected label columns / header row
+        if len(period_col_indices) >= 2 and min(period_col_indices) >= 2 and isinstance(c_hdr_r, int) and c_hdr_r >= 1:
+            label_col_count = min(period_col_indices) - 1
+            if cur_x > label_col_count or cur_y > c_hdr_r:
+                optional_notices.append(
+                    f"`{sh_name}`：冻结线 ({cur_x}, {cur_y}) 超出标签列与表头行区域（标签列 {label_col_count}、表头第 {c_hdr_r} 行）"
+                )
+
+        if not b_sh:
             continue
         b_pane = b_sh.get("freeze_panes") or {}
-        c_pane = c_sh.get("freeze_panes") or {}
         exp_x, exp_y = model_edit.expected_pane_splits(
             cm, sh_name, b_pane.get("x_split", 0), b_pane.get("y_split", 0)
         )
-        cur_x, cur_y = int(c_pane.get("x_split", 0)), int(c_pane.get("y_split", 0))
         if (cur_x, cur_y) != (exp_x, exp_y):
             _add_finding(
                 findings, "C06", "actionable",
@@ -2164,7 +2446,6 @@ def run_checks(
 
         b_layout = b_sh.get("column_layout") or {}
         c_layout = c_sh.get("column_layout") or {}
-        c_cols = (c_sh.get("period_axis") or {}).get("columns") or {}
         added_cols_c06 = {str(c).upper() for c in (cm["added_period_cols"].get(sh_name) or ())}
 
         # 1. Existing column widths & column outline groups preserved after shift
