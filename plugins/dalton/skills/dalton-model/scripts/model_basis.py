@@ -356,6 +356,18 @@ def resolve_model_basis(
         ev_raw = sheet_decl.get("evidence")
         if isinstance(ev_raw, str) and ev_raw.strip():
             decl_evidence = ev_raw.strip()
+        elif isinstance(ev_raw, list) and ev_raw:
+            ev_bits: list[str] = []
+            for item in ev_raw[:2]:
+                if isinstance(item, dict):
+                    lbl_e = str(item.get("label") or item.get("cell") or "").strip()
+                    per_e = str(item.get("period") or "").strip()
+                    mv_e = item.get("model_value")
+                    dv_e = item.get("disclosed_value")
+                    if lbl_e and per_e:
+                        ev_bits.append(f"{lbl_e} {per_e}: {mv_e} vs {dv_e}")
+            if ev_bits:
+                decl_evidence = "; ".join(ev_bits)
         if decl_currency is None and decl_scale is None:
             decl_confirmed = False
 
@@ -540,6 +552,104 @@ def declare_model_basis(
         "evidence": ev_str or "",
     }
     sheets[target_key] = sheet_entry
+
+    mpath.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = mpath.with_name(f".{mpath.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, mpath)
+
+    return {
+        "status": "ok",
+        "mapping_path": str(mpath),
+        "ticker": tk,
+        "sheet": target_key,
+        "model_basis": mb,
+    }
+
+
+def record_inferred_model_basis(
+    *,
+    workspace_dir: str | Path,
+    ticker: str,
+    sheet: str,
+    currency: str,
+    unit_scale: float | int,
+    evidence: list[dict[str, Any]] | str,
+    fiscal_year_end_month: int | None = None,
+    percent_storage: str | None = None,
+    overwrite_existing: bool = False,
+) -> dict[str, Any]:
+    """Persist a uniquely inferred ``model_basis`` entry (``confirmed_by="value_match"``) per P2 §3.4.
+
+    Never overwrites an already-confirmed manual/declared entry unless ``overwrite_existing=True``.
+    Callers must invoke this helper ONLY when unit inference produced a unique confirmed match.
+    """
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        raise ValueError("ticker must be non-empty")
+    sh = str(sheet or "").strip()
+    if not sh:
+        raise ValueError("sheet must be non-empty")
+    ccy = normalize_currency(currency, allow_unknown_iso3=True)
+    if not ccy:
+        raise ValueError(f"invalid currency: {currency!r}")
+    parsed_scale, _ = parse_unit_scale(unit_scale, None)
+    cleaned_scale = _clean_scale(parsed_scale)
+    if cleaned_scale is None:
+        raise ValueError(f"invalid unit_scale: {unit_scale!r}")
+    if fiscal_year_end_month is not None:
+        if isinstance(fiscal_year_end_month, bool) or not (1 <= int(fiscal_year_end_month) <= 12):
+            raise ValueError(f"fiscal_year_end_month must be 1..12, got {fiscal_year_end_month!r}")
+    norm_pct: str | None = None
+    if percent_storage is not None and str(percent_storage).strip():
+        norm_pct = normalize_percent_storage(percent_storage)
+        if norm_pct is None:
+            raise ValueError(
+                f"invalid percent_storage: {percent_storage!r} (expected 'fraction' or 'points')"
+            )
+
+    mpath = mapping_file_path(workspace_dir, tk)
+    doc = _load_mapping_doc_strict(mpath)
+    mb = doc.get("model_basis")
+    if not isinstance(mb, dict):
+        mb = {}
+        doc["model_basis"] = mb
+    if fiscal_year_end_month is not None and "fiscal_year_end_month" not in mb:
+        mb["fiscal_year_end_month"] = int(fiscal_year_end_month)
+    if norm_pct is not None and "percent_storage" not in mb:
+        mb["percent_storage"] = norm_pct
+
+    sheets = mb.get("sheets")
+    if not isinstance(sheets, dict):
+        sheets = {}
+        mb["sheets"] = sheets
+
+    existing_key, prev_entry_raw = _find_sheet_entry(sheets, sh)
+    target_key = existing_key if existing_key is not None else sh
+    prev_entry = prev_entry_raw if isinstance(prev_entry_raw, dict) else {}
+    prev_status = str(prev_entry.get("status") or "").strip().lower()
+    prev_by = str(prev_entry.get("confirmed_by") or "").strip().lower()
+    if prev_status == "confirmed" and prev_by not in ("", "value_match") and not overwrite_existing:
+        return {
+            "status": "preserved",
+            "mapping_path": str(mpath),
+            "ticker": tk,
+            "sheet": target_key,
+            "model_basis": mb,
+        }
+
+    if isinstance(evidence, list):
+        ev_payload: list[dict[str, Any]] | str = [item for item in evidence if isinstance(item, dict)]
+    else:
+        ev_payload = str(evidence or "").strip()
+
+    sheets[target_key] = {
+        "currency": ccy,
+        "unit_scale": cleaned_scale,
+        "status": "confirmed",
+        "confirmed_by": "value_match",
+        "evidence": ev_payload,
+    }
 
     mpath.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = mpath.with_name(f".{mpath.name}.{os.getpid()}.tmp")

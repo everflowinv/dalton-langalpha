@@ -6,7 +6,13 @@ stored in the workspace (structured XBRL JSON exports and press-release / filing
 tables in Markdown pipe-table or HTML ``<table>`` format) into a unified
 deterministic snapshot at ``data/actuals/<TICKER>/<PERIOD>.snapshot.json``.
 
-Future steps will add ``map``, ``plan``, ``verify``, and ``status`` subcommands
+Step 3 implements the ``map`` subcommand: maps model rows (``role: fill`` and
+``role: check``) to disclosure concepts/table rows via historical value matching
+plus generic bilingual label similarity, infers missing sheet monetary units via
+``model_basis.py``, re-verifies existing confirmed mappings on reuse, writes
+``data/actuals/<TICKER>/mapping.json``, and emits an optional Markdown report.
+
+Future steps will add ``plan``, ``verify``, and ``status`` subcommands
 on this CLI.
 
 Standalone standard-library script: reads workspace files only, contains no
@@ -16,10 +22,12 @@ deployment-profile or capability checks, and makes no network calls.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from datetime import date, timedelta
 from html.parser import HTMLParser
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -1238,6 +1246,13 @@ _PURE_FOOTNOTE_CELL_RE = re.compile(r"^(?:(?:\(\d+\))+|\*+)$")
 
 def _classify_table_statement(title: str) -> str:
     low = title.lower()
+    # Classify Non-GAAP / Adjusted / Reconciliation tables BEFORE formal statements
+    # so titles like "Non-GAAP Statements of Operations" are never treated as GAAP income statements.
+    if (
+        re.search(r"(?:\bnon[\s-]*gaap\b|\badjusted\b|非公认会计准则|(?<!未)经调整|调整后)", low)
+        or any(k in low for k in ("reconciliation", "adjusted ebitda", "free cash flow", "adjusted ebita"))
+    ):
+        return "non_gaap"
     if any(
         k in low
         for k in (
@@ -1267,11 +1282,6 @@ def _classify_table_statement(title: str) -> str:
         return "income"
     if any(k in low for k in ("cash flow", "cash flows", "现金流量表", "現金流量表")):
         return "cash"
-    if any(
-        k in low
-        for k in ("non-gaap", "reconciliation", "adjusted ebitda", "free cash flow", "adjusted ebita", "非公认会计准则")
-    ):
-        return "non_gaap"
     if any(k in low for k in ("segment", "by offering", "by type", "breakdown", "equity method", "分部")):
         return "segment"
     if any(k in low for k in ("highlight", "summary", "key financial", "operating", "摘要")):
@@ -2821,10 +2831,16 @@ def _extract_markdown_tables(
     facts: list[dict[str, Any]] = []
     warnings: list[str] = []
     valid_tables_seen = len(candidates)
+    title_counts: dict[str, int] = defaultdict(int)
+    for cand in candidates:
+        title_counts[_table_title_from_context(cand["context_lines"], cand["table_idx"])] += 1
+    title_seen: dict[str, int] = defaultdict(int)
 
     for idx_in_list, cand in enumerate(candidates):
         t_idx = cand["table_idx"]
-        title = _table_title_from_context(cand["context_lines"], t_idx)
+        raw_title = _table_title_from_context(cand["context_lines"], t_idx)
+        title_seen[raw_title] += 1
+        title = f"{raw_title} (#{title_seen[raw_title]})" if title_counts[raw_title] > 1 else raw_title
         if source_truncated and idx_in_list == valid_tables_seen - 1:
             warnings.append(
                 f"{rel_path} [{title}]: skipped last table because source text is truncated"
@@ -2846,6 +2862,10 @@ def _extract_markdown_tables(
             doc_dollar_families=doc_dollar_families,
             rel_path=rel_path,
         )
+        if title_counts[raw_title] > 1:
+            for item in tf:
+                if isinstance(item.get("locator"), dict):
+                    item["locator"]["table"] = title
         facts.extend(tf)
         warnings.extend(tw)
 
@@ -2895,8 +2915,14 @@ def _extract_tables_from_text(
 
         facts: list[dict[str, Any]] = []
         warnings: list[str] = []
+        html_title_counts: dict[str, int] = defaultdict(int)
+        for t_idx, tbl, _ in valid_html_tables:
+            html_title_counts[_table_title_from_context(tbl["context"], t_idx)] += 1
+        html_title_seen: dict[str, int] = defaultdict(int)
         for pos, (t_idx, tbl, grid) in enumerate(valid_html_tables):
-            title = _table_title_from_context(tbl["context"], t_idx)
+            raw_title = _table_title_from_context(tbl["context"], t_idx)
+            html_title_seen[raw_title] += 1
+            title = f"{raw_title} (#{html_title_seen[raw_title]})" if html_title_counts[raw_title] > 1 else raw_title
             if tbl.get("truncated") or (source_truncated and pos == len(valid_html_tables) - 1):
                 warnings.append(
                     f"{rel_path} [{title}]: skipped table because source HTML table is truncated"
@@ -2913,6 +2939,10 @@ def _extract_tables_from_text(
                 doc_dollar_families=doc_dollar_families,
                 rel_path=rel_path,
             )
+            if html_title_counts[raw_title] > 1:
+                for item in tf:
+                    if isinstance(item.get("locator"), dict):
+                        item["locator"]["table"] = title
             facts.extend(tf)
             warnings.extend(tw)
         return facts, warnings
@@ -3196,8 +3226,3559 @@ def default_snapshot_path(workspace_dir: Path, ticker: str, period: str) -> Path
     return workspace_dir / "data" / "actuals" / safe_ticker / f"{safe_period}.snapshot.json"
 
 
+def default_mapping_path(workspace_dir: Path, ticker: str) -> Path:
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+    return workspace_dir / "data" / "actuals" / safe_ticker / "mapping.json"
+
+
+def default_mapping_report_path(workspace_dir: Path, ticker: str) -> Path:
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+    return workspace_dir / "data" / "actuals" / safe_ticker / "mapping-report.md"
+
+
 # ---------------------------------------------------------------------------
-# CLI entry point (subcommand structure ready for map / plan / verify / status)
+# P2 Step 3: Line-item mapping (`map` subcommand, §3.4 & §4.2–§4.5)
+# ---------------------------------------------------------------------------
+
+# Generic bilingual (EN/ZH) financial-statement synonym groups.
+# Strictly standard accounting / reporting terms; zero issuer-specific jargon.
+_GENERIC_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # Income Statement
+    (
+        "revenue",
+        (
+            "revenue",
+            "revenues",
+            "total revenue",
+            "total revenues",
+            "net revenue",
+            "net revenues",
+            "total net revenue",
+            "total net revenues",
+            "sales",
+            "net sales",
+            "total sales",
+            "turnover",
+            "operating revenue",
+            "operating revenues",
+            "营业收入",
+            "营业总收入",
+            "总收入",
+            "净收入",
+            "主营业务收入",
+            "收入",
+        ),
+    ),
+    (
+        "cost_of_revenue",
+        (
+            "cost of revenue",
+            "cost of revenues",
+            "cost of sales",
+            "cost of goods sold",
+            "cogs",
+            "cost of services",
+            "cost of products",
+            "cost of goods and services",
+            "营业成本",
+            "主营业务成本",
+            "销售成本",
+            "收入成本",
+        ),
+    ),
+    (
+        "gross_profit",
+        (
+            "gross profit",
+            "gross income",
+            "毛利",
+            "毛利润",
+        ),
+    ),
+    (
+        "gross_margin",
+        (
+            "gross margin",
+            "gross profit margin",
+            "毛利率",
+        ),
+    ),
+    (
+        "research_and_development",
+        (
+            "research and development",
+            "r&d",
+            "research and development expense",
+            "research and development expenses",
+            "product development",
+            "product development expense",
+            "product development expenses",
+            "technology and development",
+            "研发费用",
+            "研发开支",
+            "产品开发费用",
+            "技术及开发费用",
+        ),
+    ),
+    (
+        "sales_and_marketing",
+        (
+            "sales and marketing",
+            "s&m",
+            "selling and marketing",
+            "sales and marketing expense",
+            "sales and marketing expenses",
+            "selling and marketing expense",
+            "selling and marketing expenses",
+            "selling expenses",
+            "marketing expenses",
+            "销售费用",
+            "销售及营销费用",
+            "销售及市场费用",
+            "营销费用",
+        ),
+    ),
+    (
+        "general_and_administrative",
+        (
+            "general and administrative",
+            "g&a",
+            "general and administrative expense",
+            "general and administrative expenses",
+            "administrative expenses",
+            "管理费用",
+            "一般及行政费用",
+            "行政费用",
+        ),
+    ),
+    (
+        "sga",
+        (
+            "selling general and administrative",
+            "selling general and administrative expenses",
+            "sg&a",
+            "sga",
+            "销售及管理费用",
+        ),
+    ),
+    (
+        "depreciation_and_amortization",
+        (
+            "depreciation and amortization",
+            "d&a",
+            "depreciation amortization",
+            "折旧与摊销",
+            "折旧及摊销",
+        ),
+    ),
+    (
+        "amortization_of_intangibles",
+        (
+            "amortization of intangible assets",
+            "amortization of intangibles",
+            "无形资产摊销",
+        ),
+    ),
+    (
+        "stock_based_compensation",
+        (
+            "stock based compensation",
+            "stock based compensation expense",
+            "share based compensation",
+            "share based compensation expense",
+            "sbc",
+            "equity based compensation",
+            "股权激励费用",
+            "股份支付费用",
+        ),
+    ),
+    (
+        "total_operating_expenses",
+        (
+            "total operating expenses",
+            "operating expenses",
+            "total costs and expenses",
+            "total operating costs and expenses",
+            "营业费用合计",
+            "经营费用合计",
+            "总营业费用",
+            "总成本及费用",
+        ),
+    ),
+    (
+        "operating_income",
+        (
+            "operating income",
+            "income from operations",
+            "operating profit",
+            "operating income loss",
+            "income loss from operations",
+            "loss from operations",
+            "operating loss",
+            "营业利润",
+            "经营利润",
+            "运营利润",
+        ),
+    ),
+    (
+        "operating_margin",
+        (
+            "operating margin",
+            "operating profit margin",
+            "营业利润率",
+            "经营利润率",
+        ),
+    ),
+    (
+        "interest_income",
+        (
+            "interest income",
+            "interest income net",
+            "利息收入",
+        ),
+    ),
+    (
+        "interest_expense",
+        (
+            "interest expense",
+            "finance costs",
+            "interest and finance costs",
+            "利息费用",
+            "财务费用",
+        ),
+    ),
+    (
+        "other_income_expense",
+        (
+            "other income expense net",
+            "other income net",
+            "other income",
+            "other expense",
+            "other nonoperating income expense",
+            "其他收入",
+            "其他损益",
+            "其他收益净额",
+        ),
+    ),
+    (
+        "income_before_tax",
+        (
+            "income before income taxes",
+            "income loss before income taxes",
+            "income before tax",
+            "profit before tax",
+            "earnings before tax",
+            "ebt",
+            "pretax income",
+            "loss before income taxes",
+            "利润总额",
+            "税前利润",
+        ),
+    ),
+    (
+        "income_tax",
+        (
+            "provision for income taxes",
+            "provision for benefit from income taxes",
+            "income tax expense",
+            "income tax benefit",
+            "income tax expenses",
+            "income taxes",
+            "所得税费用",
+            "所得税",
+        ),
+    ),
+    (
+        "effective_tax_rate",
+        (
+            "effective tax rate",
+            "gaap effective tax rate",
+            "tax rate",
+            "实际税率",
+            "有效税率",
+        ),
+    ),
+    (
+        "net_income_parent",
+        (
+            "net income attributable to stockholders",
+            "net income attributable to shareholders",
+            "net income attributable to common stockholders",
+            "net income attributable to ordinary shareholders",
+            "net income attributable to parent",
+            "net income loss attributable to stockholders",
+            "net income loss attributable to shareholders",
+            "net profit attributable to shareholders",
+            "归母净利润",
+            "归属于母公司股东的净利润",
+            "归属于普通股股东的净利润",
+        ),
+    ),
+    (
+        "net_income_consolidated",
+        (
+            "net income",
+            "net profit",
+            "net loss",
+            "net income loss",
+            "profit loss",
+            "net income including non controlling interests",
+            "净利润",
+        ),
+    ),
+    (
+        "net_margin",
+        (
+            "net margin",
+            "net profit margin",
+            "净利率",
+            "净利润率",
+        ),
+    ),
+    (
+        "ebitda",
+        (
+            "ebitda",
+            "息税折旧摊销前利润",
+        ),
+    ),
+    (
+        "adjusted_ebitda",
+        (
+            "adjusted ebitda",
+            "adj ebitda",
+            "non gaap ebitda",
+            "经调整ebitda",
+            "调整后ebitda",
+        ),
+    ),
+    (
+        "non_gaap_net_income",
+        (
+            "non gaap net income",
+            "adjusted net income",
+            "non gaap net profit",
+            "经调整净利润",
+            "非公认会计准则净利润",
+        ),
+    ),
+    (
+        "non_gaap_operating_income",
+        (
+            "non gaap operating income",
+            "adjusted operating income",
+            "non gaap income from operations",
+            "经调整营业利润",
+            "非公认会计准则营业利润",
+        ),
+    ),
+    (
+        "eps_basic",
+        (
+            "basic eps",
+            "eps basic",
+            "earnings per share basic",
+            "basic earnings per share",
+            "net income per share basic",
+            "basic net income per share",
+            "gaap basic eps",
+            "基本每股收益",
+            "基本每股盈利",
+        ),
+    ),
+    (
+        "eps_diluted",
+        (
+            "diluted eps",
+            "eps diluted",
+            "earnings per share diluted",
+            "diluted earnings per share",
+            "net income per share diluted",
+            "diluted net income per share",
+            "gaap diluted eps",
+            "稀释每股收益",
+            "摊薄每股收益",
+            "稀释每股盈利",
+        ),
+    ),
+    (
+        "epads_diluted",
+        (
+            "diluted epads",
+            "epads diluted",
+            "diluted earnings per ads",
+            "earnings per ads diluted",
+            "net income per ads diluted",
+            "稀释每份ads收益",
+        ),
+    ),
+    (
+        "shares_basic",
+        (
+            "basic shares",
+            "weighted average shares basic",
+            "weighted average basic shares",
+            "basic weighted average shares",
+            "weighted average number of basic shares",
+            "weighted average number of shares outstanding basic",
+            "基本加权平均股数",
+            "基本股数",
+        ),
+    ),
+    (
+        "shares_diluted",
+        (
+            "diluted shares",
+            "weighted average shares diluted",
+            "weighted average diluted shares",
+            "weighted average diluted shares outstanding",
+            "diluted weighted average shares",
+            "weighted average number of diluted shares",
+            "weighted average number of diluted shares outstanding",
+            "稀释加权平均股数",
+            "摊薄加权平均股数",
+            "稀释股数",
+        ),
+    ),
+    # Balance Sheet
+    (
+        "cash_and_equivalents",
+        (
+            "cash and cash equivalents",
+            "cash and cash equivalents at carrying value",
+            "cash",
+            "cash equivalents",
+            "货币资金",
+            "现金及现金等价物",
+        ),
+    ),
+    (
+        "short_term_investments",
+        (
+            "short term investments",
+            "marketable securities",
+            "short term marketable securities",
+            "短期投资",
+            "交易性金融资产",
+        ),
+    ),
+    (
+        "restricted_cash",
+        (
+            "restricted cash",
+            "restricted cash and cash equivalents",
+            "受限现金",
+            "受限制现金",
+        ),
+    ),
+    (
+        "accounts_receivable",
+        (
+            "accounts receivable",
+            "accounts receivable net",
+            "accounts receivable net current",
+            "trade receivables",
+            "receivables",
+            "应收账款",
+            "应收账款净额",
+        ),
+    ),
+    (
+        "inventory",
+        (
+            "inventories",
+            "inventory",
+            "存货",
+        ),
+    ),
+    (
+        "prepaid_and_other_current",
+        (
+            "prepaid expenses and other current assets",
+            "prepayments and other current assets",
+            "other current assets",
+            "预付款项及其他流动资产",
+            "其他流动资产",
+        ),
+    ),
+    (
+        "total_current_assets",
+        (
+            "total current assets",
+            "current assets",
+            "流动资产合计",
+        ),
+    ),
+    (
+        "ppe",
+        (
+            "property and equipment",
+            "property and equipment net",
+            "property plant and equipment",
+            "property plant and equipment net",
+            "fixed assets",
+            "固定资产",
+            "物业及设备净额",
+        ),
+    ),
+    (
+        "operating_lease_rou",
+        (
+            "operating lease right of use assets",
+            "operating lease right of use asset",
+            "right of use assets",
+            "使用权资产",
+        ),
+    ),
+    (
+        "goodwill",
+        (
+            "goodwill",
+            "商誉",
+        ),
+    ),
+    (
+        "intangible_assets",
+        (
+            "intangible assets",
+            "intangible assets net",
+            "intangible assets net excluding goodwill",
+            "无形资产",
+            "无形资产净额",
+        ),
+    ),
+    (
+        "total_assets",
+        (
+            "total assets",
+            "assets",
+            "资产总计",
+            "总资产",
+        ),
+    ),
+    (
+        "accounts_payable",
+        (
+            "accounts payable",
+            "accounts payable current",
+            "trade payables",
+            "应付账款",
+        ),
+    ),
+    (
+        "accrued_expenses",
+        (
+            "accrued expenses and other current liabilities",
+            "accrued liabilities",
+            "accrued expenses",
+            "应付费用及其他流动负债",
+            "预提费用及其他流动负债",
+        ),
+    ),
+    (
+        "deferred_revenue",
+        (
+            "deferred revenue",
+            "unearned revenue",
+            "contract liabilities",
+            "递延收入",
+            "合同负债",
+        ),
+    ),
+    (
+        "short_term_debt",
+        (
+            "short term debt",
+            "short term borrowings",
+            "current portion of long term debt",
+            "短期借款",
+            "短期债务",
+        ),
+    ),
+    (
+        "total_current_liabilities",
+        (
+            "total current liabilities",
+            "current liabilities",
+            "流动负债合计",
+        ),
+    ),
+    (
+        "long_term_debt",
+        (
+            "long term debt",
+            "long term borrowings",
+            "non current borrowings",
+            "长期借款",
+            "长期债务",
+        ),
+    ),
+    (
+        "total_liabilities",
+        (
+            "total liabilities",
+            "liabilities",
+            "负债合计",
+            "总负债",
+        ),
+    ),
+    (
+        "retained_earnings",
+        (
+            "retained earnings",
+            "accumulated deficit",
+            "retained earnings accumulated deficit",
+            "未分配利润",
+            "累计亏损",
+        ),
+    ),
+    (
+        "additional_paid_in_capital",
+        (
+            "additional paid in capital",
+            "paid in capital",
+            "资本公积",
+        ),
+    ),
+    (
+        "total_equity",
+        (
+            "total stockholders equity",
+            "total shareholders equity",
+            "total equity",
+            "shareholders equity",
+            "stockholders equity",
+            "owners equity",
+            "所有者权益合计",
+            "股东权益合计",
+            "净资产",
+            "总权益",
+        ),
+    ),
+    (
+        "total_liabilities_and_equity",
+        (
+            "total liabilities and stockholders equity",
+            "total liabilities and shareholders equity",
+            "total liabilities and equity",
+            "liabilities and stockholders equity",
+            "负债和所有者权益总计",
+            "负债及股东权益总计",
+        ),
+    ),
+    # Cash Flow Statement
+    (
+        "operating_cash_flow",
+        (
+            "operating cash flow",
+            "net cash provided by operating activities",
+            "net cash provided by used in operating activities",
+            "cash flows from operating activities",
+            "cash provided by operating activities",
+            "ocf",
+            "经营活动产生的现金流量净额",
+            "经营性现金流净额",
+            "经营现金流",
+        ),
+    ),
+    (
+        "capex",
+        (
+            "capital expenditures",
+            "capex",
+            "purchases of property and equipment",
+            "purchase of property and equipment",
+            "payments to acquire property plant and equipment",
+            "additions to property and equipment",
+            "购建固定资产无形资产和其他长期资产支付的现金",
+            "资本开支",
+            "资本性支出",
+        ),
+    ),
+    (
+        "investing_cash_flow",
+        (
+            "investing cash flow",
+            "net cash used in investing activities",
+            "net cash provided by used in investing activities",
+            "cash flows from investing activities",
+            "投资活动产生的现金流量净额",
+            "投资现金流",
+        ),
+    ),
+    (
+        "financing_cash_flow",
+        (
+            "financing cash flow",
+            "net cash provided by financing activities",
+            "net cash used in financing activities",
+            "net cash provided by used in financing activities",
+            "cash flows from financing activities",
+            "筹资活动产生的现金流量净额",
+            "融资现金流",
+        ),
+    ),
+    (
+        "free_cash_flow",
+        (
+            "free cash flow",
+            "fcf",
+            "自由现金流",
+        ),
+    ),
+    (
+        "share_repurchases",
+        (
+            "repurchases of common stock",
+            "share repurchases",
+            "repurchase of ordinary shares",
+            "treasury stock repurchases",
+            "股票回购",
+            "股份回购",
+        ),
+    ),
+    (
+        "fx_effect_cash",
+        (
+            "effect of exchange rate changes on cash",
+            "foreign currency effect on cash",
+            "汇率变动对现金的影响",
+        ),
+    ),
+)
+
+_LABEL_STOPWORDS = frozenset(
+    {
+        "of",
+        "the",
+        "and",
+        "in",
+        "for",
+        "to",
+        "from",
+        "by",
+        "on",
+        "at",
+        "with",
+        "as",
+        "a",
+        "an",
+        "used",
+        "provided",
+        "shown",
+        "separately",
+        "below",
+        "exclusive",
+        "including",
+        "excluding",
+    }
+)
+
+_NON_GAAP_CUE_RE = re.compile(
+    r"(?:\bnon[\s-]*gaap\b|\badjusted\b|\badj\.?\b|\bexcluding\b|\bex[\s-]+sbc\b|经调整|调整后|非公认)",
+    re.IGNORECASE,
+)
+
+_SECTION_PREFIX_RE = re.compile(
+    r"^(?:costs?\s+and\s+expenses|operating\s+expenses|assets|current\s+assets|non[\s-]*current\s+assets"
+    r"|liabilities|current\s+liabilities|non[\s-]*current\s+liabilities|stockholders'?\s+equity"
+    r"|shareholders'?\s+equity|operating\s+activities|investing\s+activities|financing\s+activities)\s*[-–—:]\s*",
+    re.IGNORECASE,
+)
+
+_UNIT_PAREN_STRIP_RE = re.compile(
+    r"\(\s*(?:in\s+)?(?:us\$|usd|rmb|cny|hkd|eur|gbp|\$|¥)?\s*"
+    r"(?:billions?|millions?|thousands?|shares?|ads|per\s+share|per\s+ads|mm|mn|bn|'000|"
+    r"百万|千万|亿元|万元|千元|元|美元|人民币|港元|每股|百万股|千股|万股)[^)]*\)",
+    re.IGNORECASE,
+)
+
+_FOOTNOTE_PAREN_RE = re.compile(r"(?:\(\d+\)|\[\d+\])+")
+_ATTRIBUTABLE_ENTITY_RE = re.compile(
+    r"\battributable\s+to\b[^,;()]*?\b(common\s+stockholders|ordinary\s+shareholders|stockholders|shareholders)\b",
+    re.IGNORECASE,
+)
+_ATTRIBUTABLE_CORP_RE = re.compile(
+    r"\battributable\s+to\b\s+(?!non[\s-]*controlling|redeemable|minority)[A-Za-z0-9,.\s&'-]+(?:inc\.?|corp\.?|corporation|ltd\.?|limited|plc|co\.?|holdings?|technologies|group)\b\.?",
+    re.IGNORECASE,
+)
+_EXCL_DA_CLAUSE_RE = re.compile(
+    r",?\s*(?:\(\s*)?exclusive\s+of\s+depreciation(?:\s*,?\s*depletion)?\s+and\s+amortization(?:\s+shown\s+separately\s+below)?(?:\s*\))?",
+    re.IGNORECASE,
+)
+_ALLOWANCE_CLAUSE_RE = re.compile(r",?\s*net\s+of\s+allowance\s+of\b.*$", re.IGNORECASE)
+
+
+def _camel_to_words(text: str) -> str:
+    """Split an XBRL concept name like ``us-gaap:ResearchAndDevelopmentExpense`` into space-separated words."""
+    s = str(text or "").strip()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    return s.replace("_", " ").strip()
+
+
+def _normalize_label_for_match(label: str, *, strip_gaap_prefix: bool = False) -> str:
+    """Normalize a financial line-item label into a canonical matching string."""
+    s = _clean_ws(_unescape_md(str(label or "")))
+    if not s:
+        return ""
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u2014", "-").replace("\u2013", "-")
+    # Strip multi-column pipe join prefixes if identical or leading hierarchy markers
+    if " | " in s:
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+        if len(parts) >= 2:
+            s = parts[-1] if len(parts[-1]) >= 3 else " ".join(parts)
+    s = _FOOTNOTE_PAREN_RE.sub("", s)
+    s = _UNIT_PAREN_STRIP_RE.sub("", s)
+    s = _SECTION_PREFIX_RE.sub("", s)
+    s = _EXCL_DA_CLAUSE_RE.sub("", s)
+    s = _ALLOWANCE_CLAUSE_RE.sub(", net", s)
+    s = _ATTRIBUTABLE_ENTITY_RE.sub(r"attributable to \1", s)
+    if "non-controlling" not in s.lower() and "noncontrolling" not in s.lower():
+        s = _ATTRIBUTABLE_CORP_RE.sub("attributable to shareholders", s)
+    # Strip leading bullets / "Less:" / "Add:"
+    s = re.sub(r"^(?:[-+•·]\s*)+", "", s)
+    s = re.sub(r"^(?:less|add)\s*:\s*", "", s, flags=re.IGNORECASE)
+    if strip_gaap_prefix:
+        s = re.sub(r"^gaap\s+", "", s, flags=re.IGNORECASE)
+    s = s.lower()
+    # Keep alphanumerics, CJK characters, '&', '%', and spaces
+    s = re.sub(r"[^a-z0-9\u4e00-\u9fff&%\s]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _build_synonym_lookup() -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    for canonical, aliases in _GENERIC_SYNONYM_GROUPS:
+        for alias in aliases:
+            norm = _normalize_label_for_match(alias, strip_gaap_prefix=False)
+            if norm:
+                lookup[norm] = canonical
+    return lookup
+
+
+_SYNONYM_LOOKUP: dict[str, str] = _build_synonym_lookup()
+
+
+def _canonical_synonym_key(label: str, *, strip_gaap_prefix: bool = False) -> str | None:
+    norm = _normalize_label_for_match(label, strip_gaap_prefix=strip_gaap_prefix)
+    if not norm:
+        return None
+    if norm in _SYNONYM_LOOKUP:
+        return _SYNONYM_LOOKUP[norm]
+    # Also check with '&' expanded to 'and'
+    if "&" in norm:
+        alt = re.sub(r"\s*&\s*", " and ", norm)
+        alt = re.sub(r"\s+", " ", alt).strip()
+        if alt in _SYNONYM_LOOKUP:
+            return _SYNONYM_LOOKUP[alt]
+    return None
+
+
+def _label_tokens(norm: str) -> set[str]:
+    raw_toks = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", norm)
+    out: set[str] = set()
+    for t in raw_toks:
+        if t in _LABEL_STOPWORDS:
+            continue
+        if len(t) > 3 and t.endswith("s") and not t.endswith("ss"):
+            t = t[:-1]
+        out.add(t)
+    return out
+
+
+def _label_similarity(model_label: str, cand_labels: list[str], concept: str | None = None) -> float:
+    """Return similarity score in ``[0.0, 1.0]`` between a model row label and a disclosure candidate."""
+    m_is_nongaap = bool(_NON_GAAP_CUE_RE.search(model_label or ""))
+    m_norm = _normalize_label_for_match(model_label, strip_gaap_prefix=not m_is_nongaap)
+    if not m_norm:
+        return 0.0
+    m_canon = _canonical_synonym_key(model_label, strip_gaap_prefix=not m_is_nongaap)
+    m_toks = _label_tokens(m_norm)
+
+    targets = list(cand_labels)
+    if concept:
+        targets.append(_camel_to_words(concept))
+
+    best = 0.0
+    for tgt in targets:
+        if not tgt:
+            continue
+        t_is_nongaap = bool(_NON_GAAP_CUE_RE.search(tgt))
+        # Guard: GAAP model line should not match a Non-GAAP/Adjusted disclosure line (and vice versa)
+        if m_is_nongaap != t_is_nongaap:
+            continue
+        t_norm = _normalize_label_for_match(tgt, strip_gaap_prefix=not t_is_nongaap)
+        if not t_norm:
+            continue
+        if m_norm == t_norm:
+            return 1.0
+        t_canon = _canonical_synonym_key(tgt, strip_gaap_prefix=not t_is_nongaap)
+        if m_canon is not None and t_canon is not None:
+            if m_canon == t_canon:
+                best = max(best, 0.95)
+                continue
+            # Parent vs consolidated net income: close but distinct (0.80 so exact match beats it)
+            if {m_canon, t_canon} == {"net_income_parent", "net_income_consolidated"}:
+                best = max(best, 0.80)
+                continue
+        t_toks = _label_tokens(t_norm)
+        if m_toks and t_toks:
+            inter = len(m_toks & t_toks)
+            union = len(m_toks | t_toks)
+            if inter > 0 and union > 0:
+                jacc = inter / union
+                # Boost containment when all meaningful tokens of the shorter label appear in the longer
+                contain = inter / min(len(m_toks), len(t_toks))
+                score = 0.7 * jacc + 0.3 * contain if len(min(m_toks, t_toks, key=len)) >= 2 else jacc
+                best = max(best, min(0.89, score))
+    return round(best, 4)
+
+
+def _col_period_range(
+    col_meta: dict[str, Any],
+    fye_month: int,
+) -> tuple[date, date, str] | None:
+    """Return ``(start_date, end_date, duration_span)`` for an annual or quarter model column."""
+    kind = col_meta.get("kind")
+    yr_raw = col_meta.get("year")
+    if yr_raw is None:
+        return None
+    try:
+        yr = int(yr_raw)
+    except (TypeError, ValueError):
+        return None
+    if kind == "annual":
+        end_d = _month_last_day(yr, fye_month)
+        start_d = _start_date_for_span(end_d, 12)
+        return start_d, end_d, "12M"
+    if kind == "quarter":
+        q_raw = col_meta.get("quarter")
+        if q_raw is None:
+            return None
+        try:
+            q = int(q_raw)
+        except (TypeError, ValueError):
+            return None
+        if not (1 <= q <= 4):
+            return None
+        end_m_raw = col_meta.get("end_month")
+        if end_m_raw is not None:
+            end_d = _month_last_day(yr, int(end_m_raw))
+        elif bool(col_meta.get("is_fiscal_labeled")):
+            total_m = yr * 12 + (fye_month - 1) - (4 - q) * 3
+            end_d = _month_last_day(total_m // 12, total_m % 12 + 1)
+        else:
+            end_d = _month_last_day(yr, q * 3)
+        start_d = _start_date_for_span(end_d, 3)
+        return start_d, end_d, "3M"
+    return None
+
+
+def _period_matches(
+    col_ptype: str,
+    col_start: date | None,
+    col_end: date,
+    col_span: str,
+    fact_period: dict[str, Any],
+) -> bool:
+    """Check whether a snapshot fact period matches a model column period by start/end date (±6d)."""
+    if fact_period.get("type") != col_ptype or fact_period.get("span") != col_span:
+        return False
+    f_end = _parse_iso_date(fact_period.get("end"))
+    if f_end is None or abs((f_end - col_end).days) > 6:
+        return False
+    if col_ptype == "duration":
+        if col_start is None:
+            return False
+        f_start = _parse_iso_date(fact_period.get("start"))
+        if f_start is None or abs((f_start - col_start).days) > 6:
+            return False
+    return True
+
+
+def _load_snapshots(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    snapshots_args: list[str] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load one or more ``*.snapshot.json`` files from paths/directories."""
+    warnings: list[str] = []
+    paths: list[Path] = []
+    if snapshots_args:
+        for raw_arg in snapshots_args:
+            p = Path(raw_arg).expanduser()
+            if not p.is_absolute():
+                p_ws = (workspace_dir / p).resolve()
+                p = p_ws if p_ws.exists() else p.resolve()
+            else:
+                p = p.resolve()
+            if p.is_dir():
+                paths.extend(sorted(p.glob("*.snapshot.json"), key=lambda x: x.name))
+            elif p.is_file():
+                paths.append(p)
+            else:
+                warnings.append(f"snapshot path not found: {raw_arg}")
+    else:
+        safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+        default_dir = workspace_dir / "data" / "actuals" / safe_ticker
+        if default_dir.is_dir():
+            paths.extend(sorted(default_dir.glob("*.snapshot.json"), key=lambda x: x.name))
+
+    seen: set[Path] = set()
+    uniq_paths: list[Path] = []
+    for p in paths:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            uniq_paths.append(rp)
+
+    loaded: list[dict[str, Any]] = []
+    for p in uniq_paths:
+        try:
+            data = _load_json_file(p)
+        except Exception as exc:
+            warnings.append(f"{_rel_workspace_path(p, workspace_dir)}: failed to parse snapshot JSON ({exc})")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
+            warnings.append(f"{_rel_workspace_path(p, workspace_dir)}: invalid snapshot structure")
+            continue
+        want_tk = str(ticker or "").strip().upper()
+        snap_tk = str(data.get("ticker") or "").strip().upper()
+        if want_tk and snap_tk and snap_tk != want_tk:
+            warnings.append(
+                f"{_rel_workspace_path(p, workspace_dir)}: 快照归属 ticker={snap_tk} 与目标 --ticker={want_tk} 不一致，已跳过"
+            )
+            continue
+        max_end = ""
+        for fact in data.get("facts") or []:
+            if isinstance(fact, dict):
+                ep = str((fact.get("period") or {}).get("end") or "")
+                if ep > max_end:
+                    max_end = ep
+        loaded.append(
+            {
+                "path": p,
+                "rel_path": _rel_workspace_path(p, workspace_dir),
+                "max_end": max_end,
+                "period": str(data.get("period") or p.stem),
+                "data": data,
+            }
+        )
+
+    loaded.sort(key=lambda item: (item["max_end"], item["period"], item["path"].name))
+    return loaded, warnings
+
+
+_STMT_PRIORITY: dict[str, int] = {
+    "income": 0,
+    "balance": 0,
+    "cash": 0,
+    "segment": 1,
+    "operating": 2,
+    "non_gaap": 3,
+    "other": 4,
+}
+
+
+def _series_period_key(fp: dict[str, Any]) -> tuple[str, str | None, str, str]:
+    return (
+        str(fp.get("type") or ""),
+        str(fp.get("start")) if fp.get("type") == "duration" and fp.get("start") else None,
+        str(fp.get("end") or ""),
+        str(fp.get("span") or ""),
+    )
+
+
+def _abs_values_close(a: float, b: float, value_kind: str) -> bool:
+    if value_kind == "per_share":
+        tol = max(abs(a) * 0.005, abs(b) * 0.005, 0.01)
+    elif value_kind == "percent":
+        tol = max(abs(a) * 0.005, abs(b) * 0.005, 0.005)
+    else:
+        tol = max(abs(a) * 0.005, abs(b) * 0.005, 1e-6)
+    return abs(abs(a) - abs(b)) <= tol
+
+
+def _assign_snapshot_table_indices(
+    facts: list[dict[str, Any]],
+    sources_by_id: dict[str, dict[str, Any]],
+) -> list[int | None]:
+    """Assign a 1-based per-title table ordinal ONLY when multiple tables share a title in the same file.
+
+    Tables whose title is unique within their source file receive ``None`` so inserting an unrelated table
+    earlier in a later filing does not invalidate ``source_file + table`` identification.
+    """
+    raw_refs: list[tuple[str, str, int] | None] = []
+    # source_id -> [last_table_name, last_row_num, seen_obs_sigs]
+    state: dict[str, list[Any]] = {}
+    # (source_id, table_name) -> count of distinct table blocks with this title
+    title_block_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for fact in facts:
+        if not isinstance(fact, dict):
+            raw_refs.append(None)
+            continue
+        src_id = str(fact.get("source_id") or "")
+        src_meta = sources_by_id.get(src_id, {})
+        src_kind = str(src_meta.get("kind") or ("xbrl" if fact.get("concept") else "table"))
+        if src_kind == "xbrl" and fact.get("concept"):
+            raw_refs.append(None)
+            continue
+        loc = fact.get("locator") if isinstance(fact.get("locator"), dict) else {}
+        tbl_name = str(loc.get("table") or "")
+        row_raw = loc.get("row")
+        row_num = int(row_raw) if isinstance(row_raw, int) and not isinstance(row_raw, bool) else None
+        fp = fact.get("period") if isinstance(fact.get("period"), dict) else {}
+        obs_sig = (
+            _normalize_label_for_match(str(fact.get("label") or "")),
+            fp.get("type"),
+            fp.get("start"),
+            fp.get("end"),
+            fp.get("span"),
+            fact.get("currency"),
+            fact.get("value_kind"),
+            fact.get("dimension"),
+        )
+        st = state.get(src_id)
+        if st is None:
+            title_block_counts[(src_id, tbl_name)] += 1
+            st = [tbl_name, row_num, {obs_sig}]
+            state[src_id] = st
+        else:
+            last_tbl, last_row, seen_sigs = st
+            is_new_table = (
+                tbl_name != last_tbl
+                or (row_num is not None and last_row is not None and row_num < last_row)
+                or (obs_sig in seen_sigs)
+            )
+            if is_new_table:
+                title_block_counts[(src_id, tbl_name)] += 1
+                seen_sigs = {obs_sig}
+            else:
+                seen_sigs.add(obs_sig)
+            st[0] = tbl_name
+            st[1] = row_num
+            st[2] = seen_sigs
+        raw_refs.append((src_id, tbl_name, title_block_counts[(src_id, tbl_name)]))
+
+    out: list[int | None] = []
+    for ref in raw_refs:
+        if ref is None:
+            out.append(None)
+            continue
+        src_id, tbl_name, occ_num = ref
+        out.append(occ_num if title_block_counts[(src_id, tbl_name)] > 1 else None)
+    return out
+
+
+def _build_logical_candidates(loaded_snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate snapshot facts into atomic source series, then merge equivalent cross-source metrics."""
+    # Pass 0: For any source_id whose monetary facts have currency=None (e.g. 20-F statement tables
+    # without companion company_facts), infer its currency when >=2 distinct labels uniquely match
+    # explicit-currency facts in the same snapshots on identical periods within 0.5%.
+    explicit_by_pl: dict[tuple[tuple[str, str | None, str, str], str], list[tuple[str, float]]] = defaultdict(list)
+    missing_ccy_by_src: dict[str, list[tuple[tuple[str, str | None, str, str], str, float]]] = defaultdict(list)
+    for snap_wrap in loaded_snapshots:
+        for fact in snap_wrap["data"].get("facts") or []:
+            if not isinstance(fact, dict) or fact.get("dimension") is not None:
+                continue
+            vkind = str(fact.get("value_kind") or "money")
+            if vkind != "money":
+                continue
+            val = _normalize_number(fact.get("value"))
+            sc = _normalize_number(fact.get("unit_scale"))
+            fp = fact.get("period")
+            if val is None or sc is None or sc <= 0 or not isinstance(fp, dict) or not fp.get("end"):
+                continue
+            pkey = _series_period_key(fp)
+            nlbl = _normalize_label_for_match(str(fact.get("label") or ""), strip_gaap_prefix=True)
+            if not nlbl:
+                continue
+            base_v = float(val) * float(sc)
+            ccy_raw = str(fact.get("currency")).strip().upper() if fact.get("currency") else None
+            if ccy_raw:
+                explicit_by_pl[(pkey, nlbl)].append((ccy_raw, base_v))
+            else:
+                src_id = str(fact.get("source_id") or "")
+                if src_id:
+                    missing_ccy_by_src[src_id].append((pkey, nlbl, base_v))
+
+    inferred_src_currency: dict[str, str] = {}
+    for src_id, items in missing_ccy_by_src.items():
+        ccy_labels: dict[str, set[str]] = defaultdict(set)
+        for pkey, nlbl, base_v in items:
+            for ccy_cand, exp_v in explicit_by_pl.get((pkey, nlbl), ()):
+                if _abs_values_close(base_v, exp_v, "money"):
+                    ccy_labels[ccy_cand].add(nlbl)
+        qual = [ccy for ccy, lbls in ccy_labels.items() if len(lbls) >= 2]
+        if len(qual) == 1:
+            inferred_src_currency[src_id] = qual[0]
+
+    atomic_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    latest_snap_idx = len(loaded_snapshots) - 1
+
+    for snap_idx, snap_wrap in enumerate(loaded_snapshots):
+        sdata = snap_wrap["data"]
+        sources_by_id = {
+            str(s.get("source_id")): s
+            for s in (sdata.get("sources") or [])
+            if isinstance(s, dict) and s.get("source_id")
+        }
+        snap_facts = sdata.get("facts") or []
+        fact_table_indices = _assign_snapshot_table_indices(snap_facts, sources_by_id)
+        for fact_pos, fact in enumerate(snap_facts):
+            if not isinstance(fact, dict):
+                continue
+            val = _normalize_number(fact.get("value"))
+            scale = _normalize_number(fact.get("unit_scale"))
+            if val is None or scale is None or scale <= 0:
+                continue
+            fp = fact.get("period")
+            if not isinstance(fp, dict) or not fp.get("end") or not fp.get("span"):
+                continue
+            src_id = str(fact.get("source_id") or "")
+            src_meta = sources_by_id.get(src_id, {})
+            src_kind = str(src_meta.get("kind") or ("xbrl" if fact.get("concept") else "table"))
+            concept = str(fact.get("concept") or "").strip() or None
+            label = str(fact.get("label") or "").strip()
+            statement = str(fact.get("statement") or "other").strip() or "other"
+            dimension = str(fact.get("dimension")).strip() if fact.get("dimension") is not None else None
+            if dimension == "":
+                dimension = None
+            value_kind = str(fact.get("value_kind") or "money")
+            currency = str(fact.get("currency")).strip().upper() if fact.get("currency") else None
+            if currency is None and value_kind in ("money", "per_share") and src_id in inferred_src_currency:
+                currency = inferred_src_currency[src_id]
+            doc_type = src_meta.get("document_type")
+            src_path_raw = str(src_meta.get("path") or "").strip()
+            source_file = Path(src_path_raw).name if src_path_raw else (src_id or None)
+            table_name = (fact.get("locator") or {}).get("table")
+            table_index = fact_table_indices[fact_pos]
+            base_val = float(val) * float(scale)
+
+            if src_kind == "xbrl" and concept:
+                akey: tuple[Any, ...] = ("xbrl", concept, dimension, value_kind, currency)
+                src_ref: dict[str, Any] = {"kind": "xbrl", "concept": concept}
+                if dimension is not None:
+                    src_ref["dimension"] = dimension
+            else:
+                norm_tbl_lbl = _normalize_label_for_match(label)
+                akey = (
+                    "table",
+                    source_file,
+                    doc_type,
+                    statement,
+                    str(table_name or ""),
+                    table_index,
+                    norm_tbl_lbl,
+                    dimension,
+                    value_kind,
+                    currency,
+                )
+                src_ref = {
+                    "kind": "table",
+                    "source_file": source_file,
+                    "document_type": doc_type,
+                    "table": table_name,
+                    "statement": statement,
+                    "label": label,
+                    "dimension": dimension,
+                }
+                if table_index is not None:
+                    src_ref["table_index"] = table_index
+
+            entry = atomic_map.get(akey)
+            if entry is None:
+                entry = {
+                    "kind": "xbrl" if (src_kind == "xbrl" and concept) else "table",
+                    "concept": concept if src_kind == "xbrl" else None,
+                    "table_name": table_name,
+                    "statement": statement,
+                    "statements": {statement},
+                    "dimension": dimension,
+                    "dimension_norm": _normalize_label_for_match(dimension) if dimension else None,
+                    "value_kind": value_kind,
+                    "currency": currency,
+                    "labels": [],
+                    "source_ref": src_ref,
+                    "facts_by_period": {},
+                    "in_latest_snapshot": False,
+                    "is_nongaap": bool(statement == "non_gaap" or _NON_GAAP_CUE_RE.search(label)),
+                }
+                atomic_map[akey] = entry
+            if label and label not in entry["labels"]:
+                entry["labels"].append(label)
+            entry["statements"].add(statement)
+            if _STMT_PRIORITY.get(statement, 9) < _STMT_PRIORITY.get(entry["statement"], 9):
+                entry["statement"] = statement
+            if snap_idx == latest_snap_idx:
+                entry["in_latest_snapshot"] = True
+
+            pkey = _series_period_key(fp)
+            obs = {
+                "period": fp,
+                "base_value": base_val,
+                "raw_value": float(val),
+                "unit_scale": float(scale),
+                "source_id": src_id,
+                "derived": bool(fact.get("derived", False)),
+                "restated": bool(fact.get("restated", False)),
+                "snapshot_idx": snap_idx,
+            }
+            prev_obs = entry["facts_by_period"].get(pkey)
+            if prev_obs is None:
+                entry["facts_by_period"][pkey] = obs
+            else:
+                # Prefer newer snapshot, then non-derived over derived
+                if obs["snapshot_idx"] > prev_obs["snapshot_idx"] or (
+                    obs["snapshot_idx"] == prev_obs["snapshot_idx"]
+                    and prev_obs["derived"]
+                    and not obs["derived"]
+                ):
+                    entry["facts_by_period"][pkey] = obs
+
+    # Sort atomic series deterministically: XBRL first, then primary statement tables, then others
+    atomic_list = sorted(
+        atomic_map.values(),
+        key=lambda e: (
+            0 if e["kind"] == "xbrl" else 1,
+            _STMT_PRIORITY.get(e["statement"], 9),
+            e["concept"] or "",
+            e["labels"][0] if e["labels"] else "",
+            str(e["table_name"] or ""),
+        ),
+    )
+
+    def _entry_core_norms(e: dict[str, Any]) -> tuple[set[str], set[str]]:
+        norms: set[str] = set()
+        canons: set[str] = set()
+        for lb in e["labels"]:
+            n = _normalize_label_for_match(lb, strip_gaap_prefix=True)
+            if n:
+                norms.add(n)
+            c = _canonical_synonym_key(lb, strip_gaap_prefix=True)
+            if c:
+                canons.add(c)
+        if e["concept"]:
+            cw = _camel_to_words(e["concept"])
+            c = _canonical_synonym_key(cw, strip_gaap_prefix=True)
+            if c:
+                canons.add(c)
+        return norms, canons
+
+    for e in atomic_list:
+        e["_norms"], e["_canons"] = _entry_core_norms(e)
+
+    def _stmt_group(stmt: str) -> str:
+        if stmt == "balance":
+            return "balance"
+        if stmt == "cash":
+            return "cash"
+        if stmt == "segment":
+            return "segment"
+        return "income_like"
+
+    def _can_merge(group: dict[str, Any], cand: dict[str, Any]) -> bool:
+        if group["value_kind"] != cand["value_kind"]:
+            return False
+        if group["currency"] != cand["currency"]:
+            return False
+        if group["dimension_norm"] != cand["dimension_norm"]:
+            return False
+        # Never merge two distinct XBRL concepts
+        if cand["kind"] == "xbrl" and group["xbrl_concepts"] and cand["concept"] not in group["xbrl_concepts"]:
+            return False
+        # Keep balance sheet separate from duration statements
+        g_ptypes = {pk[0] for pk in group["facts_by_period"]}
+        c_ptypes = {pk[0] for pk in cand["facts_by_period"]}
+        if g_ptypes and c_ptypes and g_ptypes.isdisjoint(c_ptypes):
+            return False
+        if ("balance" in group["statements"]) != ("balance" in cand["statements"]):
+            if not (group["statements"] <= {"balance", "other"} and cand["statements"] <= {"balance", "other"}):
+                return False
+        # Do not mix GAAP and Non-GAAP lines (e.g. Adjusted / excluding SBC vs GAAP)
+        if group["is_nongaap"] != cand["is_nongaap"]:
+            # Exception: a GAAP line printed inside a Non-GAAP reconciliation table (e.g. "GAAP cost of revenue")
+            # has explicit "gaap " prefix without "non-gaap"/"adjusted"/"excluding"
+            def _is_explicit_gaap_in_recon(item: dict[str, Any]) -> bool:
+                return any(
+                    re.match(r"^(?:less|add)?\s*:?\s*gaap\b", lb.strip(), re.IGNORECASE)
+                    and not _NON_GAAP_CUE_RE.search(lb)
+                    for lb in item["labels"]
+                )
+
+            if not (
+                (not group["is_nongaap"] and _is_explicit_gaap_in_recon(cand))
+                or (not cand["is_nongaap"] and _is_explicit_gaap_in_recon(group))
+            ):
+                return False
+
+        # Label / synonym compatibility
+        exact_norm_overlap = bool(group["_norms"] & cand["_norms"])
+        canon_overlap = bool(group["_canons"] & cand["_canons"])
+        if not (exact_norm_overlap or canon_overlap):
+            return False
+
+        # Overlapping period value consistency check
+        overlap_keys = set(group["facts_by_period"].keys()) & set(cand["facts_by_period"].keys())
+        if overlap_keys:
+            for pk in overlap_keys:
+                v1 = group["facts_by_period"][pk]["base_value"]
+                v2 = cand["facts_by_period"][pk]["base_value"]
+                if not _abs_values_close(v1, v2, group["value_kind"]):
+                    return False
+            # Also ensure cash vs income do not merge unless same statement group (e.g. Net income in CF vs IS)
+            if _stmt_group(group["statement"]) != _stmt_group(cand["statement"]):
+                if "other" not in (group["statement"], cand["statement"]) and "operating" not in (
+                    group["statement"],
+                    cand["statement"],
+                ):
+                    return False
+            return True
+
+        # Disjoint periods: ONLY merge when normalized labels are strictly identical (`exact_norm_overlap`).
+        # Never stitch a subtotal/combined line with a component line (even if in the same synonym group).
+        if group["is_nongaap"] != cand["is_nongaap"]:
+            return False
+        if not exact_norm_overlap:
+            return False
+        if _stmt_group(group["statement"]) != _stmt_group(cand["statement"]):
+            if not (
+                {group["statement"], cand["statement"]} <= {"income", "operating", "other"}
+                or {group["statement"], cand["statement"]} <= {"cash", "operating", "other"}
+                or {group["statement"], cand["statement"]} <= {"balance", "other"}
+            ):
+                return False
+        return True
+
+    groups: list[dict[str, Any]] = []
+    for entry in atomic_list:
+        merged = False
+        for grp in groups:
+            if _can_merge(grp, entry):
+                if entry["concept"]:
+                    grp["xbrl_concepts"].add(entry["concept"])
+                for lb in entry["labels"]:
+                    if lb not in grp["labels"]:
+                        grp["labels"].append(lb)
+                grp["statements"].update(entry["statements"])
+                if _STMT_PRIORITY.get(entry["statement"], 9) < _STMT_PRIORITY.get(grp["statement"], 9):
+                    grp["statement"] = entry["statement"]
+                grp["_norms"].update(entry["_norms"])
+                grp["_canons"].update(entry["_canons"])
+                grp["in_latest_snapshot"] = grp["in_latest_snapshot"] or entry["in_latest_snapshot"]
+
+                # Record source_ref (deduplicated)
+                sref = entry["source_ref"]
+                if sref not in grp["sources"]:
+                    grp["sources"].append(sref)
+                # Merge period observations (prefer higher-priority existing source when same snapshot_idx)
+                for pk, obs in entry["facts_by_period"].items():
+                    prev = grp["facts_by_period"].get(pk)
+                    if prev is None or obs["snapshot_idx"] > prev["snapshot_idx"] or (
+                        obs["snapshot_idx"] == prev["snapshot_idx"] and prev["derived"] and not obs["derived"]
+                    ):
+                        grp["facts_by_period"][pk] = obs
+                merged = True
+                break
+        if not merged:
+            groups.append(
+                {
+                    "statement": entry["statement"],
+                    "statements": set(entry["statements"]),
+                    "dimension": entry["dimension"],
+                    "dimension_norm": entry["dimension_norm"],
+                    "value_kind": entry["value_kind"],
+                    "currency": entry["currency"],
+                    "labels": list(entry["labels"]),
+                    "xbrl_concepts": {entry["concept"]} if entry["concept"] else set(),
+                    "sources": [entry["source_ref"]],
+                    "facts_by_period": dict(entry["facts_by_period"]),
+                    "in_latest_snapshot": entry["in_latest_snapshot"],
+                    "is_nongaap": entry["is_nongaap"],
+                    "_norms": set(entry["_norms"]),
+                    "_canons": set(entry["_canons"]),
+                }
+            )
+
+    # Trim redundant secondary table sources in each group while preserving XBRL + primary statement table
+    for idx, grp in enumerate(groups):
+        grp["cand_id"] = f"c{idx + 1:04d}"
+        grp["primary_label"] = grp["labels"][0] if grp["labels"] else (sorted(grp["xbrl_concepts"])[0] if grp["xbrl_concepts"] else "")
+        # Order sources: XBRL first, then primary statement tables, then secondary tables
+        def _src_sort_key(s: dict[str, Any]) -> tuple[int, int, str, str]:
+            if s.get("kind") == "xbrl":
+                return (0, 0, str(s.get("concept") or ""), "")
+            return (1, _STMT_PRIORITY.get(str(s.get("statement") or "other"), 9), str(s.get("statement") or ""), str(s.get("label") or ""))
+
+        ordered_srcs = sorted(grp["sources"], key=_src_sort_key)
+        dedup_srcs: list[dict[str, Any]] = []
+        seen_sk: set[tuple[Any, ...]] = set()
+        for s in ordered_srcs:
+            if s.get("kind") == "xbrl":
+                sk: tuple[Any, ...] = ("xbrl", s.get("concept"), s.get("dimension"))
+            else:
+                sk = (
+                    "table",
+                    s.get("source_file"),
+                    s.get("document_type"),
+                    s.get("table"),
+                    s.get("table_index"),
+                    s.get("statement"),
+                    _normalize_label_for_match(str(s.get("label") or "")),
+                    s.get("dimension"),
+                )
+            if sk not in seen_sk:
+                seen_sk.add(sk)
+                dedup_srcs.append(s)
+        # Keep XBRL + primary statement table(s); include at most 1 secondary table fallback if helpful
+        xbrl_s = [s for s in dedup_srcs if s.get("kind") == "xbrl"]
+        prim_s = [s for s in dedup_srcs if s.get("kind") == "table" and s.get("statement") in ("income", "balance", "cash")]
+        sec_s = [s for s in dedup_srcs if s.get("kind") == "table" and s.get("statement") not in ("income", "balance", "cash")]
+        grp["sources"] = xbrl_s + prim_s + (sec_s[:1] if (not prim_s or len(grp["facts_by_period"]) > 2) else [])
+        grp["all_sources"] = dedup_srcs
+
+    return groups
+
+
+def _select_model_sheets(fingerprint: dict[str, Any], ticker: str) -> list[str]:
+    """Return ordered list of financial-model worksheets to map from ``fingerprint``."""
+    sheets_fp = fingerprint.get("sheets") or {}
+    if not isinstance(sheets_fp, dict):
+        return []
+    tk = str(ticker or "").strip().upper()
+    naming_mode = str(fingerprint.get("naming_mode") or "single_company")
+    order_entries = fingerprint.get("sheet_order") or []
+    ordered_names = [str(e.get("name")) for e in order_entries if isinstance(e, dict) and e.get("name") in sheets_fp]
+    for sname in sheets_fp:
+        if sname not in ordered_names:
+            ordered_names.append(sname)
+
+    skip_names = {
+        "readme",
+        "readme & changelog",
+        "readme and changelog",
+        "changelog",
+        "change log",
+        "vs consensus",
+        "consensus",
+        "street vs house",
+        "checks",
+        "cover",
+        "toc",
+        "index",
+        "变更记录",
+        "版本记录",
+    }
+
+    selected: list[str] = []
+    for sname in ordered_names:
+        low = sname.strip().lower()
+        if sname.endswith(">>") or low in skip_names or "consensus" in low or "一致预期" in low:
+            continue
+        sh_data = sheets_fp.get(sname)
+        if not isinstance(sh_data, dict):
+            continue
+        if naming_mode == "sector_workbook" and tk:
+            ctag = sh_data.get("company_tag")
+            if ctag is not None and str(ctag).strip().upper() != tk:
+                continue
+        p_axis = sh_data.get("period_axis") or {}
+        cols = p_axis.get("columns") or {}
+        has_period_cols = any(
+            isinstance(cm, dict) and cm.get("kind") in ("annual", "quarter")
+            for cm in cols.values()
+        )
+        lim = sh_data.get("line_item_map") or {}
+        if has_period_cols and isinstance(lim, dict) and lim:
+            selected.append(sname)
+    return selected
+
+
+def _is_vertical_subtotal_formula(expr: str | None) -> bool:
+    """Return True if ``expr`` aggregates multiple rows in the same column (subtotal/total formula)."""
+    if not expr or not isinstance(expr, str) or not expr.startswith("="):
+        return False
+    up = re.sub(r'"(?:""|[^"])*"', "", expr).upper()
+    if re.search(r"(?:SUM|SUBTOTAL)\s*\(\s*\$?([A-Z]{1,3})\$?\d+\s*:\s*\$?\1\$?\d+\s*\)", up):
+        return True
+    refs = re.findall(r"\$?([A-Z]{1,3})\$?(\d+)", up)
+    if len(refs) >= 2:
+        cols = {c for c, _ in refs}
+        rows = {r for _, r in refs}
+        if len(cols) == 1 and len(rows) >= 2 and any(op in up for op in ("+", "-", "/")):
+            return True
+    return False
+
+
+def _classify_model_row_role(
+    row_meta: dict[str, Any],
+    row_num: int,
+    actual_cols: list[dict[str, Any]],
+    cells: dict[str, Any],
+) -> str:
+    """Classify row as ``'fill'`` or ``'check'`` using fingerprint ``has_hist_actual_inputs`` and ``is_subtotal_or_ratio`` (§4.2)."""
+    is_sub_or_ratio = bool(row_meta.get("is_subtotal_or_ratio"))
+    has_hist_inputs = bool(row_meta.get("has_hist_actual_inputs"))
+    row_type = str(row_meta.get("row_type") or "flow")
+    has_ratio_formula = bool(row_meta.get("has_ratio_formula"))
+
+    if has_ratio_formula and row_type == "ratio":
+        return "check"
+
+    # Inspect actual-column cell categories for this row
+    actual_formula_cnt = 0
+    actual_vert_formula_cnt = 0
+    actual_input_cnt = 0
+    for col_info in actual_cols:
+        coord = f"{col_info['col']}{row_num}"
+        cmeta = cells.get(coord)
+        if not isinstance(cmeta, dict):
+            continue
+        cat = cmeta.get("category")
+        if cat == "formula":
+            actual_formula_cnt += 1
+            if _is_vertical_subtotal_formula(cmeta.get("formula")):
+                actual_vert_formula_cnt += 1
+        elif cat == "input":
+            actual_input_cnt += 1
+
+    # Pure ratio row: check if computed by formula; if entered directly as actuals with 0 formulas, still check unless non-formula
+    if row_type == "ratio":
+        if actual_formula_cnt > 0 or not actual_input_cnt:
+            return "check"
+        return "fill"
+
+    # If the row has historical actual constant inputs and no vertical subtotal formulas in actual cols -> fill
+    if (has_hist_inputs or (actual_input_cnt > 0 and actual_formula_cnt == 0)) and actual_vert_formula_cnt == 0:
+        return "fill"
+    if has_ratio_formula:
+        return "check"
+    if is_sub_or_ratio:
+        return "check"
+    if actual_formula_cnt > 0 and actual_input_cnt == 0:
+        return "check"
+    return "fill"
+
+
+_MODEL_EPS_RE = re.compile(
+    r"(?:\beps\b|\bepads\b|\bper\s+(?:ordinary\s+|diluted\s+|basic\s+)?(?:share|ads)\b|每股收益|每股盈利|每份.*收益)",
+    re.IGNORECASE,
+)
+_MODEL_SHARES_RE = re.compile(
+    r"(?:\bshares?\b|\bads\b|股数|股本)(?!.*per\s+(?:share|ads))",
+    re.IGNORECASE,
+)
+_MODEL_COUNT_RE = re.compile(
+    r"(?:\borders?\b|\btrips?\b|\brides?\b|\busers?\b|\bcustomers?\b|\bsubscribers?\b|\bmerchants?\b"
+    r"|\bstores?\b|\bemployees?\b|\bheadcount\b|\bmau\b|\bdau\b|订单数|单量|用户数|月活|日活|员工数|门店数)",
+    re.IGNORECASE,
+)
+
+
+def _classify_model_row_value_kind(row_meta: dict[str, Any]) -> str:
+    row_type = str(row_meta.get("row_type") or "")
+    label = str(row_meta.get("label") or "")
+    num_fmt = str(row_meta.get("num_fmt") or "")
+    if row_type == "eps" or _MODEL_EPS_RE.search(label):
+        return "per_share"
+    if row_type == "ratio" or "%" in num_fmt or "%" in label or "margin" in label.lower() or "rate" in label.lower() or "率" in label:
+        return "percent"
+    if _MODEL_SHARES_RE.search(label) and not _MODEL_EPS_RE.search(label):
+        return "shares"
+    if _MODEL_COUNT_RE.search(label) and not any(k in label.lower() for k in ("revenue", "value", "gov", "gmv", "booking", "cost", "expense", "income")):
+        return "count"
+    return "money"
+
+
+def _infer_row_percent_storage(
+    row_meta: dict[str, Any],
+    row_num: int,
+    actual_cols: list[dict[str, Any]],
+    cells: dict[str, Any],
+    default_storage: str,
+) -> str:
+    num_fmt = str(row_meta.get("num_fmt") or "")
+    if "%" in num_fmt:
+        return "fraction"
+    vals: list[float] = []
+    for col_info in actual_cols:
+        cmeta = cells.get(f"{col_info['col']}{row_num}")
+        if isinstance(cmeta, dict):
+            v = _normalize_number(cmeta.get("cached_value"))
+            if v is not None and abs(v) > 0:
+                vals.append(abs(float(v)))
+    if vals:
+        if max(vals) <= 1.0:
+            return "fraction"
+        if min(vals) > 1.5:
+            return "points"
+    return default_storage
+
+
+_CALENDAR_YEAR_HDR_RE = re.compile(r"^\s*CY\s*'?\d{2,4}", re.IGNORECASE)
+
+
+def _extract_sheet_columns(
+    sh_data: dict[str, Any],
+    fye_month: int,
+    *,
+    sheet_name: str = "",
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract sorted period columns with resolved ``(start_date, end_date, span)``.
+
+    For non-December fiscal year-ends (``fye_month != 12``), calendar-year labeled
+    columns such as ``CY2025`` are skipped and noted in ``warnings`` rather than
+    misaligned against fiscal periods.
+    """
+    p_axis = sh_data.get("period_axis") or {}
+    cols_raw = p_axis.get("columns") or {}
+    out: list[dict[str, Any]] = []
+    for col_l, cmeta in cols_raw.items():
+        if not isinstance(cmeta, dict) or cmeta.get("kind") not in ("annual", "quarter"):
+            continue
+        raw_hdr = str(cmeta.get("raw") or "").strip()
+        if fye_month != 12 and _CALENDAR_YEAR_HDR_RE.match(raw_hdr):
+            if warnings is not None:
+                sh_prefix = f"工作表 {sheet_name}：" if sheet_name else ""
+                warnings.append(
+                    f"{sh_prefix}财年截止月为 {fye_month} 月，跳过自然年列 {raw_hdr}（列 {col_l}），不参与比对"
+                )
+            continue
+        rng = _col_period_range(cmeta, fye_month)
+        if rng is None:
+            continue
+        start_d, end_d, span = rng
+        out.append(
+            {
+                "col": str(col_l),
+                "col_index": int(cmeta.get("col_index") or 0),
+                "raw": str(cmeta.get("raw") or cmeta.get("normalized") or col_l),
+                "normalized": str(cmeta.get("normalized") or cmeta.get("raw") or col_l),
+                "kind": str(cmeta.get("kind")),
+                "is_forecast": bool(cmeta.get("is_forecast", False)),
+                "start_date": start_d,
+                "end_date": end_d,
+                "duration_span": span,
+            }
+        )
+    out.sort(key=lambda c: (c["end_date"], 0 if c["kind"] == "quarter" else 1, c["col_index"]))
+    return out
+
+
+def _is_weighted_avg_shares_row(value_kind: str, section: str, label: str) -> bool:
+    if value_kind != "shares":
+        return False
+    low = (label or "").lower()
+    if section == "income_statement" and not any(k in low for k in ("ending", "end of", "期末")):
+        return True
+    return any(k in low for k in ("weighted", "average", "avg", "加权平均"))
+
+
+_OPENING_BALANCE_LABEL_RE = re.compile(r"(?:\bbeginning\b|期初)", re.IGNORECASE)
+
+
+def _extract_model_rows(
+    sheet: str,
+    sh_data: dict[str, Any],
+    actual_cols: list[dict[str, Any]],
+    default_pct_storage: str,
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract mappable model rows from a sheet's ``line_item_map`` (fault-isolated per row)."""
+    lim = sh_data.get("line_item_map") or {}
+    cells = sh_data.get("cells") or {}
+    rows: list[dict[str, Any]] = []
+
+    def _row_sort_key(k: str) -> tuple[int, str]:
+        try:
+            return (int(k), str(k))
+        except ValueError:
+            return (10**9, str(k))
+
+    for r_str in sorted(lim.keys(), key=_row_sort_key):
+        try:
+            rmeta = lim[r_str]
+            if not isinstance(rmeta, dict):
+                continue
+            section = str(rmeta.get("section") or "general")
+            if section == "consensus":
+                continue
+            row_type = str(rmeta.get("row_type") or "flow")
+            if row_type == "reconciliation":
+                continue
+            label = str(rmeta.get("label") or "").strip()
+            if not label:
+                continue
+            if row_type == "not_applicable" and _OPENING_BALANCE_LABEL_RE.search(label):
+                continue
+            row_num = int(rmeta.get("row") if rmeta.get("row") is not None else r_str)
+            role = _classify_model_row_role(rmeta, row_num, actual_cols, cells)
+            value_kind = _classify_model_row_value_kind(rmeta)
+            pct_storage = (
+                _infer_row_percent_storage(rmeta, row_num, actual_cols, cells, default_pct_storage)
+                if value_kind == "percent"
+                else None
+            )
+
+            # Weighted-average shares on Income Statement are duration facts even when fingerprint tags them ending_balance
+            is_instant_row = row_type == "ending_balance" and not _is_weighted_avg_shares_row(
+                value_kind, section, label
+            )
+
+            # Collect actual numeric values by column
+            actual_values: list[dict[str, Any]] = []
+            for col_info in actual_cols:
+                coord = f"{col_info['col']}{row_num}"
+                cmeta = cells.get(coord)
+                if not isinstance(cmeta, dict):
+                    continue
+                val = _normalize_number(cmeta.get("cached_value"))
+                if val is None:
+                    continue
+                ptype = "instant" if is_instant_row else "duration"
+                p_start = None if ptype == "instant" else col_info["start_date"]
+                p_span = "instant" if ptype == "instant" else col_info["duration_span"]
+                actual_values.append(
+                    {
+                        "col": col_info["col"],
+                        "cell": coord,
+                        "period_raw": col_info["raw"],
+                        "period_norm": col_info["normalized"],
+                        "kind": col_info["kind"],
+                        "ptype": ptype,
+                        "start_date": p_start,
+                        "end_date": col_info["end_date"],
+                        "span": p_span,
+                        "value": float(val),
+                    }
+                )
+
+            row_key = f"{sheet}|{section}|{label}"
+            rows.append(
+                {
+                    "row_key": row_key,
+                    "sheet": sheet,
+                    "section": section,
+                    "label": label,
+                    "row_hint": row_num,
+                    "row_type": row_type,
+                    "role": role,
+                    "value_kind": value_kind,
+                    "percent_storage": pct_storage,
+                    "num_fmt": rmeta.get("num_fmt"),
+                    "actual_values": actual_values,
+                    "is_instant": is_instant_row,
+                }
+            )
+        except Exception as exc:
+            if warnings is not None:
+                warnings.append(f"sheet {sheet} row {r_str}: skipped malformed row entry ({exc})")
+    return rows
+
+
+def _nearest_power_of_ten(ratio: float, rel_tol: float = 0.005) -> int | None:
+    if not math.isfinite(ratio) or ratio <= 0:
+        return None
+    exp = round(math.log10(ratio))
+    if not (0 <= exp <= 12):
+        return None
+    scale = 10**exp
+    if abs(ratio - scale) / scale <= rel_tol:
+        return int(scale)
+    return None
+
+
+def _compatible_statements_for_section(
+    section: str,
+    row_type: str,
+    label: str,
+    *,
+    is_instant: bool | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(preferred_statements, allowed_statements)`` for a model row section."""
+    is_nongaap = bool(_NON_GAAP_CUE_RE.search(label or ""))
+    eff_instant = (row_type == "ending_balance") if is_instant is None else bool(is_instant)
+    if eff_instant:
+        if section == "cash_flow":
+            return {"cash", "balance"}, {"cash", "balance", "other"}
+        return {"balance"}, {"balance", "other"}
+    if section == "income_statement":
+        if is_nongaap:
+            return {"non_gaap", "operating", "income"}, {"non_gaap", "operating", "income", "other"}
+        return {"income"}, {"income", "operating", "non_gaap", "other"}
+    if section == "balance_sheet":
+        return {"balance"}, {"balance", "other"}
+    if section == "cash_flow":
+        low_lbl = (label or "").lower()
+        if is_nongaap or "free cash flow" in low_lbl or re.search(r"\bfcf\b", low_lbl) or "自由现金流" in low_lbl:
+            return {"cash", "non_gaap"}, {"cash", "non_gaap", "operating", "other"}
+        return {"cash"}, {"cash", "operating", "other"}
+    if section == "segment_reporting":
+        return {"segment", "non_gaap", "income", "operating"}, {"segment", "non_gaap", "income", "operating", "other"}
+    if section == "operating_kpi":
+        return {"operating", "segment", "non_gaap", "other"}, {"operating", "segment", "non_gaap", "other", "income"}
+    return {"income", "balance", "cash", "operating"}, {"income", "balance", "cash", "segment", "operating", "non_gaap", "other"}
+
+
+def _has_inline_row_unit(label: str) -> bool:
+    """Return True if a model row label explicitly declares its own monetary unit/scale (e.g. ``(USD millions)``)."""
+    txt = str(label or "").strip()
+    if not txt:
+        return False
+    scale_t, _, _ = _parse_unit_scale_from_text(txt)
+    if scale_t is not None:
+        return True
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import
+
+    scale_mb, _ = model_basis.parse_unit_scale(None, txt)
+    return scale_mb is not None
+
+
+def _infer_sheet_unit_basis(
+    *,
+    sheet: str,
+    model_rows: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Infer sheet monetary ``(currency, unit_scale)`` from historical actuals vs snapshot facts (§3.4).
+
+    Requires >=2 distinct model line items (excluding rows that declare their own inline unit)
+    and >=2 distinct period end dates landing on the same integer power of 10 (within 0.5% tolerance)
+    and a unique ``(currency, unit_scale)`` result.
+    """
+    money_rows = [
+        r
+        for r in model_rows
+        if r["value_kind"] == "money" and r["actual_values"] and not _has_inline_row_unit(r["label"])
+    ]
+    money_cands = [c for c in candidates if c["value_kind"] == "money" and c["currency"] and c["dimension"] is None]
+
+    # Map (currency, scale) -> {"rows": set, "periods": set, "evidence": list}
+    votes: dict[tuple[str, int], dict[str, Any]] = {}
+    non_pow10_notes: list[str] = []
+
+    for mrow in money_rows:
+        _, allowed_stmts = _compatible_statements_for_section(
+            mrow["section"], mrow["row_type"], mrow["label"], is_instant=mrow.get("is_instant")
+        )
+        recent_avals = mrow["actual_values"][-4:]
+        for cand in money_cands:
+            if not (cand["statements"] & allowed_stmts):
+                continue
+            lscore = _label_similarity(
+                mrow["label"],
+                cand["labels"],
+                sorted(cand["xbrl_concepts"])[0] if cand["xbrl_concepts"] else None,
+            )
+            if lscore < 0.75:
+                continue
+            ccy = str(cand["currency"])
+            for av in recent_avals:
+                mval = av["value"]
+                if abs(mval) < 1e-6:
+                    continue
+                for obs in cand["facts_by_period"].values():
+                    if not _period_matches(av["ptype"], av["start_date"], av["end_date"], av["span"], obs["period"]):
+                        continue
+                    dval = obs["base_value"]
+                    if abs(dval) < 1e-6:
+                        continue
+                    ratio = abs(dval) / abs(mval)
+                    scale = _nearest_power_of_ten(ratio, rel_tol=0.005)
+                    if scale is not None:
+                        vkey = (ccy, scale)
+                        bucket = votes.setdefault(vkey, {"rows": set(), "periods": set(), "evidence": []})
+                        bucket["rows"].add(mrow["row_key"])
+                        pkey_ev = av["end_date"].isoformat()
+                        bucket["periods"].add(pkey_ev)
+                        ev_item = {
+                            "cell": av["cell"],
+                            "label": mrow["label"],
+                            "period": av["period_raw"],
+                            "model_value": mval,
+                            "disclosed_value": dval,
+                            "disclosed_unit": ccy,
+                            "source_id": obs["source_id"],
+                        }
+                        if not any(
+                            e["cell"] == ev_item["cell"] and e["source_id"] == ev_item["source_id"]
+                            for e in bucket["evidence"]
+                        ):
+                            bucket["evidence"].append(ev_item)
+                    else:
+                        if len(non_pow10_notes) < 5:
+                            non_pow10_notes.append(
+                                f"{mrow['label']} {av['period_raw']}: 模型={mval:g} vs 披露={dval:g} {ccy}（比值={ratio:.4g}，非 10 的整数次幂）"
+                            )
+
+    qualifying = [
+        (vkey, b)
+        for vkey, b in votes.items()
+        if len(b["rows"]) >= 2 and len(b["periods"]) >= 2
+    ]
+
+    if len(qualifying) == 1:
+        (ccy, scale), bucket = qualifying[0]
+        return {
+            "unique": True,
+            "status": "confirmed",
+            "confirmed_by": "value_match",
+            "currency": ccy,
+            "unit_scale": scale,
+            "evidence": bucket["evidence"][:6],
+            "reason": f"历史数值比对唯一匹配 {ccy} / {scale}（{len(bucket['rows'])} 个科目、{len(bucket['periods'])} 个期间）",
+        }
+
+    if len(qualifying) > 1:
+        desc = "；".join(
+            f"{ccy} / {sc}（{len(b['rows'])} 科目、{len(b['periods'])} 期）"
+            for (ccy, sc), b in sorted(qualifying, key=lambda x: (-len(x[1]["rows"]), x[0]))
+        )
+        return {
+            "unique": False,
+            "status": "proposed",
+            "confirmed_by": None,
+            "currency": None,
+            "unit_scale": None,
+            "evidence": [],
+            "reason": f"推断不唯一，存在多个候选量纲：{desc}；未写入 model_basis，请人工用 model_basis.py declare 确认",
+        }
+
+    # Not enough evidence or non-power-of-10 ratios (e.g. FX currency mismatch)
+    if votes:
+        best_vkey, best_b = max(votes.items(), key=lambda kv: (len(kv[1]["rows"]), len(kv[1]["periods"])))
+        reason = (
+            f"证据不足（最高候选 {best_vkey[0]} / {best_vkey[1]} 仅匹配 "
+            f"{len(best_b['rows'])} 个科目、{len(best_b['periods'])} 个期间，要求至少 2 个科目且合计至少 2 期）；"
+            "未写入 model_basis，请用 model_basis.py declare 确认"
+        )
+        ev_out = best_b["evidence"][:4]
+    elif non_pow10_notes:
+        reason = (
+            "历史数值与披露值比值不是 10 的整数次幂（常见原因：模型币种与披露币种不同）："
+            + "；".join(non_pow10_notes[:3])
+            + "；未写入 model_basis，请用 model_basis.py declare 确认"
+        )
+        ev_out = []
+    else:
+        reason = f"工作表 {sheet} 缺少可与披露快照对齐的历史金额样本，无法推断单位；未写入 model_basis"
+        ev_out = []
+
+    return {
+        "unique": False,
+        "status": "proposed",
+        "confirmed_by": None,
+        "currency": None,
+        "unit_scale": None,
+        "evidence": ev_out,
+        "reason": reason,
+    }
+
+
+def _value_match_tolerance(disc_base: float, row_scale: float, value_kind: str, raw_value: float | None = None) -> float:
+    if value_kind == "per_share":
+        return max(abs(disc_base) * 0.005, 0.01)
+    if value_kind == "percent":
+        # Integer-rounded table percentages (e.g. 11% vs 10.7%) can differ by up to 0.5pp
+        if raw_value is not None and float(raw_value).is_integer():
+            return max(abs(disc_base) * 0.005, 0.005)
+        return max(abs(disc_base) * 0.005, 0.001)
+    return max(abs(disc_base) * 0.005, float(row_scale) * 1.0)
+
+
+def _min_evidence_magnitude(row_scale: float, value_kind: str) -> float:
+    """Minimum absolute magnitude (in base units) required for a period match to count as real evidence.
+
+    Prevents near-zero values from falsely confirming via the fixed rounding-unit tolerance.
+    """
+    if value_kind == "per_share":
+        return 0.05
+    if value_kind == "percent":
+        return 0.005
+    return 5.0 * float(row_scale)
+
+
+def _match_model_row(
+    *,
+    mrow: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    sheet_currency: str | None,
+    sheet_scale: int | float | None,
+) -> dict[str, Any]:
+    """Match a single model row against ``candidates`` using tightened §4.3 rules."""
+    vkind = mrow["value_kind"]
+    pref_stmts, allowed_stmts = _compatible_statements_for_section(
+        mrow["section"], mrow["row_type"], mrow["label"], is_instant=mrow.get("is_instant")
+    )
+    row_is_nongaap = bool(_NON_GAAP_CUE_RE.search(mrow["label"]))
+    allow_dim = mrow["section"] in ("segment_reporting", "operating_kpi", "general")
+
+    # Determine candidate row scales to evaluate
+    explicit_row_scale: int | float | None = None
+    if vkind == "per_share":
+        explicit_row_scale = 1
+    elif vkind == "percent":
+        explicit_row_scale = 1.0 if mrow["percent_storage"] != "points" else 0.01
+    elif vkind == "money":
+        lbl_scale, _, _ = _parse_unit_scale_from_text(mrow["label"])
+        if lbl_scale is None:
+            scripts_dir = Path(__file__).resolve().parent
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            import model_basis  # lazy local import
+
+            mb_s, _ = model_basis.parse_unit_scale(None, mrow["label"])
+            lbl_scale = mb_s
+        explicit_row_scale = lbl_scale if lbl_scale is not None else sheet_scale
+    elif vkind == "shares":
+        explicit_row_scale = _parse_row_share_scale(mrow["label"])
+    elif vkind == "count":
+        lbl_scale, _, _ = _parse_unit_scale_from_text(mrow["label"])
+        explicit_row_scale = lbl_scale
+
+    if explicit_row_scale is not None:
+        scales_to_try: list[float] = [float(explicit_row_scale)]
+    elif vkind in ("shares", "count"):
+        base_s = [float(sheet_scale)] if sheet_scale else []
+        scales_to_try = base_s + [s for s in (1e6, 1e3, 1.0, 1e4, 1e8, 1e9) if s not in base_s]
+    else:
+        scales_to_try = []
+
+    is_multi_scale_trial = len(scales_to_try) > 1
+
+    # Collect up to 4 most recent distinct end-date actual periods overlapping snapshots
+    all_avals = mrow["actual_values"]
+    compat_cands: list[dict[str, Any]] = []
+    for cand in candidates:
+        if cand["value_kind"] != vkind:
+            # Cross-kind match allowed only in operating_kpi and always capped at proposed below
+            if not (mrow["section"] == "operating_kpi" and {cand["value_kind"], vkind} <= {"count", "money"}):
+                continue
+        if vkind in ("money", "per_share") and sheet_currency and cand["currency"] and cand["currency"] != sheet_currency:
+            continue
+        if not (cand["statements"] & allowed_stmts):
+            continue
+        if cand["dimension"] is not None and not allow_dim:
+            continue
+        if not row_is_nongaap and cand["is_nongaap"] and not (cand["statements"] & pref_stmts):
+            continue
+        compat_cands.append(cand)
+
+    if all_avals and compat_cands:
+        all_obs_periods: list[dict[str, Any]] = []
+        seen_p: set[tuple[Any, ...]] = set()
+        for c in compat_cands:
+            for pk, obs in c["facts_by_period"].items():
+                if pk not in seen_p:
+                    seen_p.add(pk)
+                    all_obs_periods.append(obs["period"])
+        comparable_avals = [
+            av
+            for av in all_avals
+            if any(_period_matches(av["ptype"], av["start_date"], av["end_date"], av["span"], fp) for fp in all_obs_periods)
+        ]
+        pool_avals = comparable_avals if comparable_avals else all_avals
+        distinct_ends = sorted({av["end_date"] for av in pool_avals})[-4:]
+        allowed_ends = set(distinct_ends)
+        target_avals = [av for av in pool_avals if av["end_date"] in allowed_ends]
+    else:
+        target_avals = all_avals[-4:]
+
+    scored: list[dict[str, Any]] = []
+
+    for cand in compat_cands:
+        concept_first = sorted(cand["xbrl_concepts"])[0] if cand["xbrl_concepts"] else None
+        lscore = _label_similarity(mrow["label"], cand["labels"], concept_first)
+        in_pref_stmt = bool(cand["statements"] & pref_stmts)
+        is_cross_kind = cand["value_kind"] != vkind
+
+        best_eval: dict[str, Any] | None = None
+        if target_avals and scales_to_try:
+            for sc in scales_to_try:
+                matched_periods: list[str] = []
+                matched_end_dates: set[str] = set()
+                mismatched_periods = 0
+                signs: set[int] = set()
+                max_rel_diff = 0.0
+                min_mag = _min_evidence_magnitude(sc, vkind)
+                for av in target_avals:
+                    matched_obs: dict[str, Any] | None = None
+                    for obs in cand["facts_by_period"].values():
+                        if _period_matches(av["ptype"], av["start_date"], av["end_date"], av["span"], obs["period"]):
+                            matched_obs = obs
+                            break
+                    if matched_obs is None:
+                        continue
+                    m_base = av["value"] * sc
+                    d_base = matched_obs["base_value"]
+                    tol = _value_match_tolerance(d_base, sc, vkind, matched_obs["raw_value"])
+                    diff = abs(abs(m_base) - abs(d_base))
+                    if diff <= tol:
+                        # If EITHER side is below the near-zero magnitude floor, do not count as matching evidence
+                        if abs(m_base) < min_mag or abs(d_base) < min_mag:
+                            continue
+                        rel_d = diff / max(abs(d_base), 1e-9) if abs(d_base) > 1e-9 else 0.0
+                        matched_periods.append(av["period_raw"])
+                        matched_end_dates.add(av["end_date"].isoformat())
+                        max_rel_diff = max(max_rel_diff, rel_d)
+                        signs.add(1 if (m_base * d_base) >= 0 else -1)
+                    else:
+                        mismatched_periods += 1
+
+                if not matched_end_dates:
+                    continue
+                if len(signs) > 1:
+                    # Inconsistent sign flip across informative periods -> not a clean match
+                    continue
+                sign_val: int | None = next(iter(signs)) if len(signs) == 1 else None
+                eval_obj = {
+                    "scale": sc,
+                    "sign": sign_val,
+                    "matched_periods": matched_periods,
+                    "matched_end_dates": sorted(matched_end_dates),
+                    "mismatched_periods": mismatched_periods,
+                    "max_rel_diff": max_rel_diff,
+                }
+                if best_eval is None or (
+                    len(eval_obj["matched_end_dates"]) > len(best_eval["matched_end_dates"])
+                    or (
+                        len(eval_obj["matched_end_dates"]) == len(best_eval["matched_end_dates"])
+                        and eval_obj["mismatched_periods"] < best_eval["mismatched_periods"]
+                    )
+                    or (
+                        len(eval_obj["matched_end_dates"]) == len(best_eval["matched_end_dates"])
+                        and eval_obj["mismatched_periods"] == best_eval["mismatched_periods"]
+                        and eval_obj["max_rel_diff"] < best_eval["max_rel_diff"]
+                    )
+                ):
+                    best_eval = eval_obj
+
+        if best_eval is not None or lscore >= 0.75:
+            scored.append(
+                {
+                    "cand": cand,
+                    "label_score": lscore,
+                    "in_pref_stmt": in_pref_stmt,
+                    "is_cross_kind": is_cross_kind,
+                    "is_multi_scale_trial": is_multi_scale_trial,
+                    "matched_periods": best_eval["matched_periods"] if best_eval else [],
+                    "matched_end_dates": best_eval["matched_end_dates"] if best_eval else [],
+                    "mismatched_periods": best_eval["mismatched_periods"] if best_eval else 0,
+                    "max_rel_diff": best_eval["max_rel_diff"] if best_eval else None,
+                    "sign": best_eval["sign"] if best_eval else None,
+                    "scale": best_eval["scale"] if best_eval else explicit_row_scale,
+                }
+            )
+
+    def _row_scale_field(sc_val: float | int | None) -> int | float | None:
+        if vkind == "percent":
+            return None
+        if sc_val is None:
+            return None
+        clean_sc = int(sc_val) if float(sc_val).is_integer() else float(sc_val)
+        if vkind == "money" and sheet_scale is not None and abs(float(clean_sc) - float(sheet_scale)) <= 1e-6:
+            return None
+        return clean_sc
+
+    def _cand_summary(item: dict[str, Any]) -> dict[str, Any]:
+        c = item["cand"]
+        out_c: dict[str, Any] = {
+            "label": c["primary_label"],
+            "statement": c["statement"],
+            "sources": c["sources"],
+            "label_score": item["label_score"],
+            "matched_periods": item["matched_periods"],
+            "sign": item["sign"],
+        }
+        if item["max_rel_diff"] is not None:
+            out_c["max_rel_diff"] = round(float(item["max_rel_diff"]), 6)
+        if c["dimension"] is not None:
+            out_c["dimension"] = c["dimension"]
+        return out_c
+
+    last_period = all_avals[-1]["period_norm"] if all_avals else None
+    base_record: dict[str, Any] = {
+        "row_key": mrow["row_key"],
+        "sheet": mrow["sheet"],
+        "section": mrow["section"],
+        "label": mrow["label"],
+        "row_hint": mrow["row_hint"],
+        "row_type": mrow["row_type"],
+        "role": mrow["role"],
+        "value_kind": vkind,
+        "scale": _row_scale_field(explicit_row_scale),
+        "sign": None,
+        "percent_storage": mrow["percent_storage"],
+        "sources": [],
+        "status": "unmapped",
+        "confirmed_by": None,
+        "match_evidence": None,
+        "last_filled_period": last_period,
+        "note": "",
+    }
+
+    if not scored:
+        return base_record
+
+    # Tier 1: Strong value matches (>=2 distinct period end dates, 0 mismatched comparable periods)
+    strong = [s for s in scored if len(s["matched_end_dates"]) >= 2 and s["mismatched_periods"] == 0]
+    if strong:
+        # Strict rule: if >1 distinct candidates match on >=2 distinct period end dates, NEVER break ties by label score -> ambiguous.
+        if len(strong) > 1:
+            strong.sort(
+                key=lambda s: (
+                    -len(s["matched_end_dates"]),
+                    -s["label_score"],
+                    float(s["max_rel_diff"] or 0.0),
+                    s["cand"]["primary_label"],
+                )
+            )
+            base_record["status"] = "ambiguous"
+            base_record["candidates"] = [_cand_summary(s) for s in strong[:6]]
+            return base_record
+
+        win = strong[0]
+        # Confirmation requires label agreement in addition to unique multi-period numeric match:
+        # either same canonical synonym key, or (no synonym conflict AND lexical label_score >= 0.5).
+        m_canon_row = _canonical_synonym_key(mrow["label"], strip_gaap_prefix=not row_is_nongaap)
+        cand_canons_strict: set[str] = set()
+        for lb in win["cand"]["labels"]:
+            lb_ng = bool(_NON_GAAP_CUE_RE.search(lb or ""))
+            ck = _canonical_synonym_key(lb, strip_gaap_prefix=not lb_ng)
+            if ck:
+                cand_canons_strict.add(ck)
+        for xc in win["cand"]["xbrl_concepts"]:
+            ck = _canonical_synonym_key(_camel_to_words(xc), strip_gaap_prefix=True)
+            if ck:
+                cand_canons_strict.add(ck)
+        same_synonym_key = bool(m_canon_row and m_canon_row in cand_canons_strict)
+        has_synonym_conflict = bool(m_canon_row and cand_canons_strict and m_canon_row not in cand_canons_strict)
+        has_weak_label = (not same_synonym_key) and (win["label_score"] < 0.5)
+
+        # Downgrade to `proposed` if sign is undetermined, cross-kind matched, multi-scale trial, or label does not agree
+        if (
+            win["sign"] is None
+            or win["is_cross_kind"]
+            or win["is_multi_scale_trial"]
+            or has_synonym_conflict
+            or has_weak_label
+        ):
+            base_record["status"] = "proposed"
+            base_record["scale"] = _row_scale_field(win["scale"])
+            base_record["sign"] = win["sign"]
+            base_record["candidates"] = [_cand_summary(win)]
+            reasons: list[str] = []
+            if win["sign"] is None:
+                reasons.append("符号无法确定")
+            if win["is_cross_kind"]:
+                reasons.append("跨类型匹配（count/shares 与 money）")
+            if win["is_multi_scale_trial"]:
+                reasons.append("由多种单位倍数试配得到")
+            if has_synonym_conflict:
+                reasons.append("标签属于不同的已知同义词组")
+            elif has_weak_label:
+                reasons.append(f"标签相似度不足（{win['label_score']:.2f} < 0.50）")
+            base_record["note"] = "；".join(reasons) + "，降级为 proposed"
+            return base_record
+
+        base_record["sources"] = win["cand"]["sources"]
+        base_record["scale"] = _row_scale_field(win["scale"])
+        base_record["sign"] = win["sign"]
+        base_record["status"] = "confirmed"
+        base_record["confirmed_by"] = "value_match"
+        base_record["match_evidence"] = {
+            "periods": win["matched_periods"],
+            "max_rel_diff": round(float(win["max_rel_diff"] or 0.0), 6),
+        }
+        return base_record
+
+    # Tier 2: 1 distinct period end date value match + label match, OR label-only match -> proposed;
+    # multiple candidates matching on values -> ambiguous (no label tiebreak)
+    one_p_val = [s for s in scored if len(s["matched_end_dates"]) >= 1 and s["mismatched_periods"] == 0]
+    if len(one_p_val) > 1:
+        one_p_val.sort(
+            key=lambda s: (
+                -len(s["matched_end_dates"]),
+                -s["label_score"],
+                float(s["max_rel_diff"] or 0.0),
+                s["cand"]["primary_label"],
+            )
+        )
+        base_record["status"] = "ambiguous"
+        base_record["candidates"] = [_cand_summary(s) for s in one_p_val[:6]]
+        return base_record
+
+    if len(one_p_val) == 1:
+        item = one_p_val[0]
+        base_record["status"] = "proposed"
+        base_record["scale"] = _row_scale_field(item["scale"])
+        base_record["sign"] = item["sign"]
+        base_record["candidates"] = [_cand_summary(item)]
+        return base_record
+
+    # Label-only candidates (e.g., new model with no history)
+    lbl_only = [s for s in scored if s["label_score"] >= 0.75]
+    if lbl_only:
+        lbl_only.sort(
+            key=lambda s: (
+                0 if s["in_pref_stmt"] else 1,
+                0 if s["cand"]["dimension"] is None else 1,
+                -s["label_score"],
+                -len(s["matched_end_dates"]),
+                s["cand"]["primary_label"],
+            )
+        )
+        base_record["status"] = "proposed"
+        base_record["candidates"] = [_cand_summary(s) for s in lbl_only[:5]]
+        return base_record
+
+    return base_record
+
+
+def _source_ref_matches_fact(
+    src_ref: dict[str, Any],
+    fact: dict[str, Any],
+    src_meta: dict[str, Any],
+    sheet_currency: str | None,
+    *,
+    fact_table_index: int | None = None,
+) -> bool:
+    """Return True iff ``fact`` (from ``src_meta``) satisfies a mapping ``sources`` entry."""
+    kind = str(src_ref.get("kind") or "")
+    if kind == "xbrl":
+        if str(src_meta.get("kind") or "") != "xbrl" and not fact.get("concept"):
+            return False
+        if str(fact.get("concept") or "") != str(src_ref.get("concept") or ""):
+            return False
+        ref_dim = src_ref.get("dimension") or None
+        fact_dim = fact.get("dimension") or None
+        if ref_dim != fact_dim:
+            return False
+        if sheet_currency and fact.get("value_kind") in ("money", "per_share") and fact.get("currency"):
+            if str(fact["currency"]).upper() != sheet_currency.upper():
+                return False
+        return True
+    if kind == "table":
+        if str(src_meta.get("kind") or "") != "table":
+            return False
+        ref_sf = src_ref.get("source_file")
+        if ref_sf:
+            src_path_raw = str(src_meta.get("path") or "").strip()
+            fact_sf = Path(src_path_raw).name if src_path_raw else str(fact.get("source_id") or "")
+            if fact_sf and fact_sf != str(ref_sf):
+                return False
+        ref_tbl = src_ref.get("table")
+        if ref_tbl is not None and str(ref_tbl).strip():
+            fact_tbl = str((fact.get("locator") or {}).get("table") or "").strip()
+            if fact_tbl != str(ref_tbl).strip():
+                return False
+        ref_tidx = src_ref.get("table_index")
+        if ref_tidx is not None or fact_table_index is not None:
+            if ref_tidx is None or fact_table_index is None or int(fact_table_index) != int(ref_tidx):
+                return False
+        ref_dt = src_ref.get("document_type")
+        if ref_dt and src_meta.get("document_type") and str(src_meta.get("document_type")) != str(ref_dt):
+            return False
+        ref_stmt = src_ref.get("statement")
+        if ref_stmt and str(fact.get("statement") or "") != str(ref_stmt):
+            return False
+        ref_dim = src_ref.get("dimension") or None
+        fact_dim = fact.get("dimension") or None
+        if ref_dim != fact_dim:
+            return False
+        if _normalize_label_for_match(str(fact.get("label") or "")) != _normalize_label_for_match(
+            str(src_ref.get("label") or "")
+        ):
+            return False
+        if sheet_currency and fact.get("value_kind") in ("money", "per_share") and fact.get("currency"):
+            if str(fact["currency"]).upper() != sheet_currency.upper():
+                return False
+        return True
+    return False
+
+
+def _collect_facts_for_sources(
+    sources: list[dict[str, Any]],
+    loaded_snapshots: list[dict[str, Any]],
+    sheet_currency: str | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(matching_facts_with_snap_idx, found_in_latest_snapshot)`` for a row's ``sources`` list."""
+    if not sources or not loaded_snapshots:
+        return [], False
+    latest_idx = len(loaded_snapshots) - 1
+    matched: list[dict[str, Any]] = []
+    found_in_latest = False
+
+    for snap_idx, snap_wrap in enumerate(loaded_snapshots):
+        sdata = snap_wrap["data"]
+        sources_by_id = {
+            str(s.get("source_id")): s
+            for s in (sdata.get("sources") or [])
+            if isinstance(s, dict) and s.get("source_id")
+        }
+        snap_facts = sdata.get("facts") or []
+        fact_table_indices = _assign_snapshot_table_indices(snap_facts, sources_by_id)
+        for fact_pos, fact in enumerate(snap_facts):
+            if not isinstance(fact, dict):
+                continue
+            src_meta = sources_by_id.get(str(fact.get("source_id") or ""), {})
+            for s_order, sref in enumerate(sources):
+                if isinstance(sref, dict) and _source_ref_matches_fact(
+                    sref,
+                    fact,
+                    src_meta,
+                    sheet_currency,
+                    fact_table_index=fact_table_indices[fact_pos],
+                ):
+                    matched.append({"fact": fact, "snap_idx": snap_idx, "source_order": s_order})
+                    if snap_idx == latest_idx:
+                        found_in_latest = True
+                    break
+    return matched, found_in_latest
+
+
+def _check_comparable_period_discrepancies(
+    *,
+    row_rec: dict[str, Any],
+    mrow: dict[str, Any],
+    matched_facts: list[dict[str, Any]],
+    sheet_scale: int | float | None,
+) -> list[dict[str, Any]]:
+    """Detect comparable-period value mismatches or ``restated: true`` flags (§4.5 Check 3)."""
+    vkind = str(row_rec.get("value_kind") or mrow["value_kind"])
+    if vkind == "per_share":
+        eff_scale = 1.0
+    elif vkind == "percent":
+        pct_st = row_rec.get("percent_storage") or mrow.get("percent_storage") or "fraction"
+        eff_scale = 1.0 if pct_st != "points" else 0.01
+    elif row_rec.get("scale") is not None:
+        eff_scale = float(row_rec["scale"])
+    elif sheet_scale is not None:
+        eff_scale = float(sheet_scale)
+    else:
+        return []
+
+    # Index best disclosed fact per period (prefer latest snapshot, then earliest source_order, then non-derived)
+    best_by_period: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for item in matched_facts:
+        fact = item["fact"]
+        fp = fact.get("period")
+        if not isinstance(fp, dict):
+            continue
+        pk = _series_period_key(fp)
+        prev = best_by_period.get(pk)
+        if prev is None:
+            best_by_period[pk] = item
+        else:
+            cur_key = (item["snap_idx"], -item["source_order"], 0 if fact.get("derived") else 1)
+            prev_key = (prev["snap_idx"], -prev["source_order"], 0 if prev["fact"].get("derived") else 1)
+            if cur_key > prev_key:
+                best_by_period[pk] = item
+
+    discrepancies: list[dict[str, Any]] = []
+    for av in mrow["actual_values"]:
+        best_item: dict[str, Any] | None = None
+        for item in best_by_period.values():
+            if _period_matches(av["ptype"], av["start_date"], av["end_date"], av["span"], item["fact"]["period"]):
+                best_item = item
+                break
+        if best_item is None:
+            continue
+        fact = best_item["fact"]
+        f_val = _normalize_number(fact.get("value"))
+        f_sc = _normalize_number(fact.get("unit_scale"))
+        if f_val is None or f_sc is None or f_sc <= 0:
+            continue
+        d_base = float(f_val) * float(f_sc)
+        m_base = float(av["value"]) * eff_scale
+        tol = _value_match_tolerance(d_base, eff_scale, vkind, float(f_val))
+        row_sign = row_rec.get("sign")
+        if row_sign in (1, -1):
+            expected_m_base = d_base * float(row_sign)
+            signed_diff = abs(m_base - expected_m_base)
+            abs_diff = abs(abs(m_base) - abs(d_base))
+            diff = signed_diff
+            sign_flipped = (signed_diff > tol) and (abs_diff <= tol)
+        else:
+            diff = abs(abs(m_base) - abs(d_base))
+            sign_flipped = False
+        is_restated = bool(fact.get("restated", False))
+        if diff > tol or is_restated:
+            disc_in_model_units = (d_base / eff_scale) if eff_scale > 0 else d_base
+            rel_diff = diff / max(abs(d_base), 1e-9) if abs(d_base) > 1e-9 else 0.0
+            if sign_flipped:
+                reason_str = "可比期符号翻转（披露值与模型符号不一致）"
+            elif is_restated and diff <= tol:
+                reason_str = "XBRL 标记为重述（restated=true）"
+            else:
+                reason_str = "可比期披露值与模型不一致"
+            discrepancies.append(
+                {
+                    "row_key": row_rec["row_key"],
+                    "sheet": row_rec["sheet"],
+                    "label": row_rec["label"],
+                    "period": av["period_raw"],
+                    "period_end": av["end_date"].isoformat(),
+                    "model_value": av["value"],
+                    "disclosed_value": round(disc_in_model_units, 6),
+                    "disclosed_raw_value": float(f_val),
+                    "disclosed_unit_scale": float(f_sc),
+                    "rel_diff": round(rel_diff, 6),
+                    "restated": is_restated,
+                    "sign_flipped": sign_flipped,
+                    "source_id": str(fact.get("source_id") or ""),
+                    "reason": reason_str,
+                }
+            )
+    return discrepancies
+
+
+def _collect_unmatched_disclosed_items(
+    *,
+    candidates: list[dict[str, Any]],
+    mapped_rows: list[dict[str, Any]],
+    sheet_currencies: set[str],
+) -> list[dict[str, Any]]:
+    """Return disclosed items present in the latest snapshot that have no mapped model row (§4.5)."""
+    covered_xbrl: set[tuple[str, str | None]] = set()
+    covered_table: set[tuple[str | None, str, str | None]] = set()
+    for r in mapped_rows:
+        if r.get("status") not in ("confirmed", "proposed", "skip"):
+            continue
+        srcs = list(r.get("sources") or [])
+        if not srcs and r.get("status") == "proposed":
+            for c in (r.get("candidates") or [])[:1]:
+                srcs.extend(c.get("sources") or [])
+        for s in srcs:
+            if not isinstance(s, dict):
+                continue
+            if s.get("kind") == "xbrl" and s.get("concept"):
+                covered_xbrl.add((str(s["concept"]), s.get("dimension") or None))
+            elif s.get("kind") == "table" and s.get("label"):
+                covered_table.add(
+                    (
+                        s.get("statement"),
+                        _normalize_label_for_match(str(s["label"])),
+                        s.get("dimension") or None,
+                    )
+                )
+
+    unmatched: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for cand in candidates:
+        if not cand.get("in_latest_snapshot"):
+            continue
+        if sheet_currencies and cand["value_kind"] in ("money", "per_share") and cand["currency"]:
+            if cand["currency"] not in sheet_currencies:
+                continue
+        is_cov = False
+        for s in cand.get("all_sources") or cand.get("sources") or []:
+            if s.get("kind") == "xbrl" and (str(s.get("concept") or ""), s.get("dimension") or None) in covered_xbrl:
+                is_cov = True
+                break
+            if s.get("kind") == "table" and (
+                s.get("statement"),
+                _normalize_label_for_match(str(s.get("label") or "")),
+                s.get("dimension") or None,
+            ) in covered_table:
+                is_cov = True
+                break
+        if is_cov:
+            continue
+        ukey = (cand["statement"], _normalize_label_for_match(cand["primary_label"]), cand["dimension_norm"], cand["value_kind"])
+        if ukey in seen_keys:
+            continue
+        seen_keys.add(ukey)
+        # Pick latest period observation for summary display
+        latest_obs = max(
+            cand["facts_by_period"].values(),
+            key=lambda o: (str(o["period"].get("end") or ""), str(o["period"].get("span") or "")),
+        )
+        unmatched.append(
+            {
+                "statement": cand["statement"],
+                "label": cand["primary_label"],
+                "dimension": cand["dimension"],
+                "value_kind": cand["value_kind"],
+                "currency": cand["currency"],
+                "latest_period": f"{latest_obs['period'].get('span')}:{latest_obs['period'].get('end')}",
+                "latest_value": latest_obs["raw_value"],
+                "unit_scale": latest_obs["unit_scale"],
+                "concept": sorted(cand["xbrl_concepts"])[0] if cand["xbrl_concepts"] else None,
+            }
+        )
+
+    unmatched.sort(key=lambda u: (_STMT_PRIORITY.get(u["statement"], 9), u["statement"], u["dimension"] or "", u["label"]))
+    return unmatched
+
+
+def _render_mapping_report(
+    *,
+    ticker: str,
+    mapping_doc: dict[str, Any],
+    snapshot_rels: list[str],
+    sheet_basis_notes: dict[str, str],
+    row_change_items: list[dict[str, Any]],
+    stale_items: list[dict[str, Any]],
+    basis_changes: list[dict[str, Any]],
+    unmatched_disclosed: list[dict[str, Any]],
+    warnings: list[str],
+) -> str:
+    """Render concise Markdown mapping report (§4.3, §4.5, §3.4)."""
+    rows = mapping_doc.get("rows") or []
+    counts: dict[str, int] = {"confirmed": 0, "proposed": 0, "ambiguous": 0, "unmapped": 0, "stale": 0, "skip": 0}
+    fill_counts: dict[str, int] = dict(counts)
+    check_counts: dict[str, int] = dict(counts)
+    for r in rows:
+        st = str(r.get("status") or "unmapped")
+        counts[st] = counts.get(st, 0) + 1
+        if r.get("role") == "check":
+            check_counts[st] = check_counts.get(st, 0) + 1
+        else:
+            fill_counts[st] = fill_counts.get(st, 0) + 1
+
+    lines: list[str] = [
+        f"# Actuals Line-Item Mapping Report ({ticker})",
+        "",
+        "## 摘要",
+        f"- 快照：{', '.join(snapshot_rels) if snapshot_rels else '(无)'}",
+        f"- 总行数：{len(rows)}（confirmed={counts['confirmed']}, proposed={counts['proposed']}, "
+        f"ambiguous={counts['ambiguous']}, unmapped={counts['unmapped']}, stale={counts['stale']}, skip={counts['skip']}）",
+        f"- `fill` 行：confirmed={fill_counts['confirmed']}, proposed={fill_counts['proposed']}, "
+        f"ambiguous={fill_counts['ambiguous']}, unmapped={fill_counts['unmapped']}, stale={fill_counts['stale']}, skip={fill_counts['skip']}",
+        f"- `check` 行：confirmed={check_counts['confirmed']}, proposed={check_counts['proposed']}, "
+        f"ambiguous={check_counts['ambiguous']}, unmapped={check_counts['unmapped']}, stale={check_counts['stale']}, skip={check_counts['skip']}",
+        "",
+        "## 单位声明与推断（model_basis）",
+    ]
+    mb = mapping_doc.get("model_basis") or {}
+    lines.append(
+        f"- 财年截止月：{mb.get('fiscal_year_end_month') or '-'}；百分比存法：{mb.get('percent_storage') or 'fraction'}"
+    )
+    for sname, sinfo in (mb.get("sheets") or {}).items():
+        note_s = sheet_basis_notes.get(sname) or ""
+        lines.append(
+            f"- **{sname}**：currency={sinfo.get('currency') or '-'}, unit_scale={sinfo.get('unit_scale') or '-'}, "
+            f"status={sinfo.get('status') or '-'}, confirmed_by={sinfo.get('confirmed_by') or '-'}"
+            + (f" — {note_s}" if note_s else "")
+        )
+    lines.append("")
+
+    # Confirmed rows
+    conf_rows = [r for r in rows if r.get("status") == "confirmed"]
+    lines.append(f"## 已确认映射（{len(conf_rows)}）")
+    if conf_rows:
+        lines.append("| 工作表 | 分节 | 模型行 | 角色 | 量纲/符号 | 确认方式 | 首选来源 | 匹配期间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for r in conf_rows:
+            s0 = (r.get("sources") or [{}])[0]
+            src_desc = (
+                f"xbrl:{s0.get('concept')}"
+                if s0.get("kind") == "xbrl"
+                else f"table:{s0.get('statement')}/{s0.get('label')}"
+                if s0.get("kind") == "table"
+                else "-"
+            )
+            ev = r.get("match_evidence") or {}
+            per_s = ", ".join(ev.get("periods") or []) or "-"
+            sc_s = str(r.get("scale")) if r.get("scale") is not None else "sheet"
+            lines.append(
+                f"| {r['sheet']} | {r['section']} | {r['label']} | {r['role']} | "
+                f"{r['value_kind']}/{sc_s}/sign={r['sign']} | {r.get('confirmed_by') or '-'} | {src_desc} | {per_s} |"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    # Pending rows (proposed / ambiguous / unmapped / stale)
+    pend_rows = [r for r in rows if r.get("status") in ("proposed", "ambiguous", "unmapped", "stale")]
+    lines.append(f"## 待定映射（{len(pend_rows)}）")
+    if pend_rows:
+        for r in pend_rows:
+            cands = r.get("candidates") or []
+            c_desc = (
+                "；".join(
+                    f"{c.get('label')} [{c.get('statement')}, score={c.get('label_score')}, periods={c.get('matched_periods')}]"
+                    for c in cands[:3]
+                )
+                if cands
+                else "无候选"
+            )
+            note_part = f"（{r['note']}）" if r.get("note") else ""
+            lines.append(f"- **[{r['status']}]** `{r['row_key']}` ({r['role']}){note_part} → {c_desc}")
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    # Reuse checks: row renames/deletions, stale mappings, basis/restatement changes
+    if row_change_items:
+        lines.append(f"## 模型行改名或删除（{len(row_change_items)}）")
+        for rc in row_change_items:
+            lines.append(f"- `{rc['row_key']}`：{rc['detail']}")
+        lines.append("")
+
+    if stale_items:
+        lines.append(f"## 失效映射（stale，{len(stale_items)}）")
+        for si in stale_items:
+            cand_s = ", ".join(c.get("label", "") for c in (si.get("candidates") or [])[:3]) or "无新候选"
+            lines.append(f"- `{si['row_key']}`：原披露科目在最新快照中未找到；新候选：{cand_s}")
+        lines.append("")
+
+    lines.append(f"## 口径变化（{len(basis_changes)}）")
+    if basis_changes:
+        lines.append("| 模型行 | 期间 | 模型现有值 | 披露值（模型单位） | 相对差异 | 说明 |")
+        lines.append("| --- | --- | ---: | ---: | ---: | --- |")
+        for bc in basis_changes:
+            lines.append(
+                f"| {bc['label']} (`{bc['row_key']}`) | {bc['period']} ({bc['period_end']}) | "
+                f"{bc['model_value']:g} | {bc['disclosed_value']:g} | {bc['rel_diff'] * 100:.2f}% | {bc['reason']} |"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append(f"## 披露了但模型没有对应行（{len(unmatched_disclosed)}）")
+    if unmatched_disclosed:
+        lines.append("| 报表 | 披露科目 | 维度 | 类型 | 币种 | 最新期间 | 最新值 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | ---: |")
+        for u in unmatched_disclosed[:60]:
+            lines.append(
+                f"| {u['statement']} | {u['label']} | {u['dimension'] or '-'} | "
+                f"{u['value_kind']} | {u['currency'] or '-'} | {u['latest_period']} | {u['latest_value']:g} |"
+            )
+        if len(unmatched_disclosed) > 60:
+            lines.append(f"\n*（共 {len(unmatched_disclosed)} 项，此处仅展示前 60 项）*")
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    if warnings:
+        lines.append("## 提示与警告")
+        for w in warnings:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_mapping(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    fingerprint: dict[str, Any],
+    snapshots_args: list[str] | None = None,
+    mapping_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build or update line-item mapping for ``ticker`` (§3.4 & §4.2–§4.5)."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import so top-level remains stdlib-only
+
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        raise ValueError("ticker must be non-empty")
+
+    loaded_snapshots, warnings = _load_snapshots(
+        workspace_dir=workspace_dir,
+        ticker=tk,
+        snapshots_args=snapshots_args,
+    )
+    if not loaded_snapshots:
+        no_snap_lines = [
+            f"# Actuals Line-Item Mapping Report ({tk})",
+            "",
+            "## 摘要",
+            "- 暂无披露快照，未做映射。",
+            "",
+        ]
+        if warnings:
+            no_snap_lines.append("## 提示与警告")
+            for w in warnings:
+                no_snap_lines.append(f"- {w}")
+            no_snap_lines.append("")
+        return {
+            "skipped": True,
+            "reason": "no_snapshots",
+            "mapping": None,
+            "report_md": "\n".join(no_snap_lines).rstrip() + "\n",
+            "row_changes": [],
+            "stale_rows": [],
+            "basis_changes": [],
+            "unmatched_disclosed": [],
+            "warnings": warnings,
+        }
+
+    # Determine snapshot-level FYE month
+    snap_fyes = [
+        int(s["data"]["fiscal_year_end_month"])
+        for s in loaded_snapshots
+        if isinstance(s["data"].get("fiscal_year_end_month"), int)
+        and 1 <= int(s["data"]["fiscal_year_end_month"]) <= 12
+    ]
+    snapshot_fye: int | None = snap_fyes[-1] if snap_fyes else None
+
+    candidates = _build_logical_candidates(loaded_snapshots)
+    latest_only_candidates = _build_logical_candidates([loaded_snapshots[-1]])
+
+    # Load existing mapping file if present (for §4.5 reuse & manual override preservation)
+    eff_mapping_path = mapping_path or default_mapping_path(workspace_dir, tk)
+    existing_rows_by_key: dict[str, dict[str, Any]] = {}
+    existing_row_order: list[str] = []
+    if eff_mapping_path.is_file():
+        try:
+            prev_doc = _load_json_file(eff_mapping_path)
+            if isinstance(prev_doc, dict) and isinstance(prev_doc.get("rows"), list):
+                for pr in prev_doc["rows"]:
+                    if isinstance(pr, dict) and pr.get("row_key"):
+                        rk = str(pr["row_key"])
+                        existing_rows_by_key[rk] = pr
+                        existing_row_order.append(rk)
+        except Exception as exc:
+            warnings.append(f"{_rel_workspace_path(eff_mapping_path, workspace_dir)}: failed to read existing mapping ({exc}); rebuilding fresh")
+
+    target_sheets = _select_model_sheets(fingerprint, tk)
+    if not target_sheets:
+        warnings.append("no financial model sheets with period columns found in fingerprint")
+
+    sheet_basis_out: dict[str, dict[str, Any]] = {}
+    sheet_basis_notes: dict[str, str] = {}
+    sheet_resolved_meta: dict[str, dict[str, Any]] = {}
+    sheet_rows_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    all_fp_rows: list[dict[str, Any]] = []
+    sheet_currencies: set[str] = set()
+    doc_fye: int | None = snapshot_fye
+    doc_pct_storage = "fraction"
+
+    for sname in target_sheets:
+        try:
+            sh_data = (fingerprint.get("sheets") or {}).get(sname) or {}
+            p_axis = sh_data.get("period_axis") or {}
+            resolved = model_basis.resolve_model_basis(workspace_dir, tk, sname, fingerprint)
+            hdr_fy_explicit = bool(p_axis.get("fiscal_year_end_explicit"))
+
+            # Resolve effective FYE month: declared > explicit header > snapshot FYE > default 12
+            if resolved["status"] == "declared" and resolved.get("fiscal_year_end_month"):
+                eff_fye = int(resolved["fiscal_year_end_month"])
+            elif hdr_fy_explicit and p_axis.get("fiscal_year_end_month"):
+                eff_fye = int(p_axis["fiscal_year_end_month"])
+            elif snapshot_fye is not None:
+                eff_fye = snapshot_fye
+            else:
+                eff_fye = int(resolved.get("fiscal_year_end_month") or 12)
+            doc_fye = eff_fye
+
+            if resolved.get("percent_storage"):
+                doc_pct_storage = str(resolved["percent_storage"])
+
+            cols = _extract_sheet_columns(sh_data, eff_fye, sheet_name=sname, warnings=warnings)
+            actual_cols = [c for c in cols if not c["is_forecast"]]
+            mrows = _extract_model_rows(sname, sh_data, actual_cols, doc_pct_storage, warnings=warnings)
+
+            eff_ccy: str | None = resolved.get("currency")
+            eff_scale: int | float | None = resolved.get("unit_scale")
+
+            if resolved["status"] == "declared":
+                # Preserve exact confirmed_by & evidence stored in model_basis so repeated runs are byte-for-byte identical
+                stored_mb_entry: dict[str, Any] = {}
+                try:
+                    mb_path = model_basis.mapping_file_path(workspace_dir, tk)
+                    if mb_path.is_file():
+                        mb_doc = _load_json_file(mb_path)
+                        mb_sheets = ((mb_doc.get("model_basis") or {}).get("sheets") or {}) if isinstance(mb_doc, dict) else {}
+                        if isinstance(mb_sheets, dict):
+                            _, found_entry = model_basis._find_sheet_entry(mb_sheets, sname)
+                            if isinstance(found_entry, dict):
+                                stored_mb_entry = found_entry
+                except Exception:
+                    stored_mb_entry = {}
+                sheet_basis_out[sname] = {
+                    "currency": eff_ccy,
+                    "unit_scale": eff_scale,
+                    "status": "confirmed",
+                    "confirmed_by": stored_mb_entry.get("confirmed_by") or "declared",
+                    "evidence": stored_mb_entry["evidence"] if "evidence" in stored_mb_entry else (resolved.get("detail") or ""),
+                }
+                sheet_basis_notes[sname] = resolved.get("detail") or "沿用已有 model_basis 声明"
+            elif resolved["status"] == "header":
+                sheet_basis_out[sname] = {
+                    "currency": eff_ccy,
+                    "unit_scale": eff_scale,
+                    "status": "confirmed",
+                    "confirmed_by": "header",
+                    "evidence": resolved.get("detail") or "",
+                }
+                sheet_basis_notes[sname] = resolved.get("detail") or "表头文字解析"
+            elif resolved["status"] == "conflict":
+                sheet_basis_out[sname] = {
+                    "currency": None,
+                    "unit_scale": None,
+                    "status": "proposed",
+                    "confirmed_by": None,
+                    "evidence": resolved.get("detail") or "",
+                }
+                sheet_basis_notes[sname] = resolved.get("detail") or "声明与表头冲突"
+                warnings.append(f"sheet {sname}: {resolved.get('detail')}")
+            else:
+                # §3.4: unknown -> attempt unit inference from historical values vs snapshot facts
+                inferred = _infer_sheet_unit_basis(
+                    sheet=sname,
+                    model_rows=mrows,
+                    candidates=candidates,
+                )
+                if inferred["unique"] and inferred["currency"] and inferred["unit_scale"]:
+                    eff_ccy = str(inferred["currency"])
+                    eff_scale = inferred["unit_scale"]
+                    try:
+                        model_basis.record_inferred_model_basis(
+                            workspace_dir=workspace_dir,
+                            ticker=tk,
+                            sheet=sname,
+                            currency=eff_ccy,
+                            unit_scale=eff_scale,
+                            evidence=inferred["evidence"],
+                            fiscal_year_end_month=eff_fye,
+                            percent_storage=doc_pct_storage,
+                        )
+                    except Exception as exc:
+                        warnings.append(f"sheet {sname}: failed to persist inferred model_basis ({exc})")
+                    sheet_basis_out[sname] = {
+                        "currency": eff_ccy,
+                        "unit_scale": eff_scale,
+                        "status": "confirmed",
+                        "confirmed_by": "value_match",
+                        "evidence": inferred["evidence"],
+                    }
+                    sheet_basis_notes[sname] = inferred["reason"]
+                else:
+                    sheet_basis_out[sname] = {
+                        "currency": inferred.get("currency"),
+                        "unit_scale": inferred.get("unit_scale"),
+                        "status": "proposed",
+                        "confirmed_by": None,
+                        "evidence": inferred.get("evidence") or [],
+                    }
+                    sheet_basis_notes[sname] = inferred["reason"]
+
+            if eff_ccy:
+                sheet_currencies.add(eff_ccy)
+
+            sheet_resolved_meta[sname] = {
+                "currency": eff_ccy,
+                "unit_scale": eff_scale,
+                "fye_month": eff_fye,
+            }
+            for mr in mrows:
+                sheet_rows_by_key[mr["row_key"]].append(mr)
+                all_fp_rows.append(mr)
+        except Exception as exc:
+            warnings.append(f"sheet {sname}: skipped due to error ({exc})")
+
+    # Build final row list with §4.5 reuse & change detection
+    final_rows: list[dict[str, Any]] = []
+    handled_fp_row_ids: set[tuple[str, int]] = set()
+    no_auto_confirm_row_ids: set[tuple[str, int]] = set()
+    fp_rows_by_sheet_hint: dict[tuple[str, int], dict[str, Any]] = {
+        (mr["sheet"], mr["row_hint"]): mr for mr in all_fp_rows
+    }
+    row_change_items: list[dict[str, Any]] = []
+    stale_items: list[dict[str, Any]] = []
+    basis_changes: list[dict[str, Any]] = []
+
+    def _stale_candidates_from_latest(mr_obj: dict[str, Any], sh_m: dict[str, Any]) -> list[dict[str, Any]]:
+        fresh = _match_model_row(
+            mrow=mr_obj,
+            candidates=latest_only_candidates,
+            sheet_currency=sh_m.get("currency"),
+            sheet_scale=sh_m.get("unit_scale"),
+        )
+        if fresh.get("status") == "confirmed" and fresh.get("sources"):
+            return [
+                {
+                    "label": fresh["label"],
+                    "sources": fresh["sources"],
+                    "matched_periods": (fresh.get("match_evidence") or {}).get("periods") or [],
+                    "sign": fresh.get("sign"),
+                }
+            ]
+        return list(fresh.get("candidates") or [])
+
+    # 1. Re-evaluate existing preserved/confirmed/stale rows first (in deterministic order)
+    for rk in existing_row_order:
+        prev_row = existing_rows_by_key[rk]
+        prev_status = str(prev_row.get("status") or "").strip().lower()
+        prev_by = str(prev_row.get("confirmed_by") or "").strip().lower()
+        fp_matches = sheet_rows_by_key.get(rk) or []
+        prev_sheet = str(prev_row.get("sheet") or "")
+        prev_hint_raw = prev_row.get("row_hint")
+        prev_hint: int | None = int(prev_hint_raw) if isinstance(prev_hint_raw, int) and not isinstance(prev_hint_raw, bool) else None
+
+        # Preserve manual overrides verbatim REGARDLESS of status (`skip` or `confirmed_by in ("agent", "analyst")`)
+        if prev_status == "skip" or prev_by in ("agent", "analyst"):
+            kept = dict(prev_row)
+            sh_meta = sheet_resolved_meta.get(prev_sheet, {})
+            matched_mr: dict[str, Any] | None = None
+            if len(fp_matches) == 1:
+                matched_mr = fp_matches[0]
+                kept["row_hint"] = matched_mr["row_hint"]
+                handled_fp_row_ids.add((matched_mr["sheet"], matched_mr["row_hint"]))
+            elif len(fp_matches) > 1:
+                for fm in fp_matches:
+                    handled_fp_row_ids.add((fm["sheet"], fm["row_hint"]))
+            elif prev_hint is not None and (prev_sheet, prev_hint) in fp_rows_by_sheet_hint:
+                # Row renamed at same row_hint -> still occupied by manual record; never auto-confirm it
+                handled_fp_row_ids.add((prev_sheet, prev_hint))
+                row_change_items.append(
+                    {
+                        "row_key": rk,
+                        "detail": (
+                            f"手工记录（status={prev_status}, confirmed_by={prev_by or '-'}）按原 row_key 未找到，"
+                            f"已按 row_hint={prev_hint} 占位保留原状态，不再自动确认该行"
+                        ),
+                    }
+                )
+            elif prev_by in ("agent", "analyst"):
+                row_change_items.append(
+                    {
+                        "row_key": rk,
+                        "detail": (
+                            f"手工记录（status={prev_status}, confirmed_by={prev_by}）在新指纹中未找到匹配行；"
+                            "已按规则保留原状态，请核对模型行名"
+                        ),
+                    }
+                )
+
+            # Read-only Check 3 for manually confirmed rows (never alters status/confirmed_by/note)
+            if prev_status == "confirmed" and matched_mr is not None and kept.get("sources"):
+                mfacts, _ = _collect_facts_for_sources(
+                    kept["sources"],
+                    loaded_snapshots,
+                    sh_meta.get("currency"),
+                )
+                if mfacts:
+                    discs = _check_comparable_period_discrepancies(
+                        row_rec=kept,
+                        mrow=matched_mr,
+                        matched_facts=mfacts,
+                        sheet_scale=sh_meta.get("unit_scale"),
+                    )
+                    basis_changes.extend(discs)
+
+            final_rows.append(kept)
+            continue
+
+        # Previously stale rows STAY stale (never bounce back to confirmed from older snapshots)
+        if prev_status == "stale":
+            kept = dict(prev_row)
+            sh_meta = sheet_resolved_meta.get(prev_sheet, {})
+            if len(fp_matches) == 1:
+                mr = fp_matches[0]
+                kept["row_hint"] = mr["row_hint"]
+                handled_fp_row_ids.add((mr["sheet"], mr["row_hint"]))
+                new_cands = _stale_candidates_from_latest(mr, sh_meta)
+                kept["candidates"] = new_cands
+            else:
+                if prev_hint is not None and (prev_sheet, prev_hint) in fp_rows_by_sheet_hint:
+                    no_auto_confirm_row_ids.add((prev_sheet, prev_hint))
+                new_cands = list(kept.get("candidates") or [])
+            kept["status"] = "stale"
+            kept["confirmed_by"] = None
+            stale_items.append({"row_key": rk, "candidates": new_cands})
+            final_rows.append(kept)
+            continue
+
+        # Auto-confirmed rows (`confirmed_by == "value_match"` or other non-manual confirmed)
+        if prev_status == "confirmed":
+            kept = dict(prev_row)
+            sh_meta = sheet_resolved_meta.get(prev_sheet, {})
+
+            # Check 1: model row renamed/deleted or duplicated -> ambiguous
+            if len(fp_matches) != 1:
+                kept["status"] = "ambiguous"
+                kept["confirmed_by"] = None
+                detail = (
+                    "新指纹中未找到该行（可能已改名或删除）"
+                    if len(fp_matches) == 0
+                    else f"新指纹中按 row_key 匹配到多行（{len(fp_matches)} 行）"
+                )
+                kept["note"] = detail
+                row_change_items.append({"row_key": rk, "detail": detail})
+                # Prevent auto-confirming a renamed row sitting at the same row_hint
+                if len(fp_matches) == 0 and prev_hint is not None and (prev_sheet, prev_hint) in fp_rows_by_sheet_hint:
+                    no_auto_confirm_row_ids.add((prev_sheet, prev_hint))
+                elif len(fp_matches) > 1:
+                    for fm in fp_matches:
+                        no_auto_confirm_row_ids.add((fm["sheet"], fm["row_hint"]))
+                final_rows.append(kept)
+                continue
+
+            mr = fp_matches[0]
+            kept["row_hint"] = mr["row_hint"]
+            handled_fp_row_ids.add((mr["sheet"], mr["row_hint"]))
+
+            # Check 2: disclosure source missing in latest snapshot -> stale + re-find candidates from latest snapshot
+            mfacts, found_in_latest = _collect_facts_for_sources(
+                kept.get("sources") or [],
+                loaded_snapshots,
+                sh_meta.get("currency"),
+            )
+            if not found_in_latest:
+                new_cands = _stale_candidates_from_latest(mr, sh_meta)
+                kept["status"] = "stale"
+                kept["confirmed_by"] = None
+                kept["candidates"] = new_cands
+                kept["note"] = "原披露科目在最新快照中未找到，已重新列出候选"
+                stale_items.append({"row_key": rk, "candidates": new_cands})
+                final_rows.append(kept)
+                continue
+
+            # Check 3: always detect comparable-period discrepancies (sign-aware) or restated=true for 口径变化 report
+            discs = _check_comparable_period_discrepancies(
+                row_rec=kept,
+                mrow=mr,
+                matched_facts=mfacts,
+                sheet_scale=sh_meta.get("unit_scale"),
+            )
+            if discs:
+                basis_changes.extend(discs)
+
+            # Unified reuse rule for auto-confirmed (`value_match`) rows:
+            # recompute against current snapshots; keep `confirmed` ONLY when recomputation is still
+            # `confirmed` with the same source (and latest snapshot introduces no conflict); otherwise
+            # downgrade to `proposed` listing recomputed candidates. Manual `agent`/`analyst`/`skip`
+            # rows never enter this branch.
+            def _src_id_key(sref: dict[str, Any]) -> tuple[Any, ...]:
+                kind = str(sref.get("kind") or "")
+                if kind == "xbrl":
+                    return ("xbrl", str(sref.get("concept") or ""), sref.get("dimension") or None)
+                return (
+                    "table",
+                    str(sref.get("source_file") or ""),
+                    str(sref.get("document_type") or ""),
+                    str(sref.get("table") or "").strip(),
+                    sref.get("table_index"),
+                    str(sref.get("statement") or ""),
+                    _normalize_label_for_match(str(sref.get("label") or "")),
+                    sref.get("dimension") or None,
+                )
+
+            def _sources_same(prev_s: list[dict[str, Any]], new_s: list[dict[str, Any]]) -> bool:
+                pk = {_src_id_key(s) for s in prev_s if isinstance(s, dict)}
+                nk = {_src_id_key(s) for s in new_s if isinstance(s, dict)}
+                return bool(pk and nk and (pk <= nk or nk <= pk))
+
+            def _cands_from_recheck(rec_obj: dict[str, Any]) -> list[dict[str, Any]]:
+                cands = list(rec_obj.get("candidates") or [])
+                if cands:
+                    return cands
+                srcs = list(rec_obj.get("sources") or [])
+                if srcs:
+                    s0 = srcs[0] if isinstance(srcs[0], dict) else {}
+                    lbl0 = str(s0.get("label") or s0.get("concept") or mr["label"])
+                    return [
+                        {
+                            "label": lbl0,
+                            "sources": srcs,
+                            "matched_periods": (rec_obj.get("match_evidence") or {}).get("periods") or [],
+                            "sign": rec_obj.get("sign"),
+                        }
+                    ]
+                return []
+
+            recheck_all = _match_model_row(
+                mrow=mr,
+                candidates=candidates,
+                sheet_currency=sh_meta.get("currency"),
+                sheet_scale=sh_meta.get("unit_scale"),
+            )
+            recheck_latest = _match_model_row(
+                mrow=mr,
+                candidates=latest_only_candidates,
+                sheet_currency=sh_meta.get("currency"),
+                sheet_scale=sh_meta.get("unit_scale"),
+            )
+            prev_srcs = list(kept.get("sources") or [])
+            same_confirmed_all = (
+                recheck_all.get("status") == "confirmed"
+                and _sources_same(prev_srcs, recheck_all.get("sources") or [])
+            )
+            latest_conflict = recheck_latest.get("status") == "ambiguous" or (
+                recheck_latest.get("status") == "confirmed"
+                and not _sources_same(prev_srcs, recheck_latest.get("sources") or [])
+            )
+            if not (same_confirmed_all and not latest_conflict):
+                recheck_cands = (
+                    _cands_from_recheck(recheck_latest)
+                    if latest_conflict
+                    else (_cands_from_recheck(recheck_all) or _cands_from_recheck(recheck_latest))
+                )
+                kept["status"] = "proposed"
+                kept["confirmed_by"] = None
+                kept["sources"] = []
+                kept["match_evidence"] = None
+                kept["candidates"] = recheck_cands
+                note_parts: list[str] = []
+                if discs:
+                    note_parts.append("可比期披露值与模型不一致")
+                note_parts.append("复用重算未保持原来源唯一确认，降级为 proposed")
+                kept["note"] = "；".join(note_parts)
+                final_rows.append(kept)
+                continue
+
+            if discs:
+                marker = "可比期披露值与模型不一致"
+                cur_note = str(kept.get("note") or "").strip()
+                if marker not in cur_note:
+                    kept["note"] = f"{cur_note}；{marker}" if cur_note else marker
+
+            final_rows.append(kept)
+            continue
+
+        # Non-confirmed, non-manual, non-stale historical rows (`proposed`/`ambiguous`/`unmapped`) are re-evaluated fresh below.
+
+    # 2. Evaluate all remaining rows from the new fingerprint
+    for mr in all_fp_rows:
+        if (mr["sheet"], mr["row_hint"]) in handled_fp_row_ids:
+            continue
+        sh_meta = sheet_resolved_meta.get(mr["sheet"], {})
+        try:
+            rec = _match_model_row(
+                mrow=mr,
+                candidates=candidates,
+                sheet_currency=sh_meta.get("currency"),
+                sheet_scale=sh_meta.get("unit_scale"),
+            )
+        except Exception as exc:
+            warnings.append(f"row {mr['row_key']}: skipped due to error ({exc})")
+            rec = {
+                "row_key": mr["row_key"],
+                "sheet": mr["sheet"],
+                "section": mr["section"],
+                "label": mr["label"],
+                "row_hint": mr["row_hint"],
+                "row_type": mr["row_type"],
+                "role": mr["role"],
+                "value_kind": mr["value_kind"],
+                "scale": None,
+                "sign": None,
+                "percent_storage": mr["percent_storage"],
+                "sources": [],
+                "status": "unmapped",
+                "confirmed_by": None,
+                "match_evidence": None,
+                "last_filled_period": None,
+                "note": f"error: {exc}",
+            }
+        # If this row_hint collided with a renamed/duplicated previously confirmed row, cap at proposed (never auto-confirm)
+        if (mr["sheet"], mr["row_hint"]) in no_auto_confirm_row_ids and rec.get("status") == "confirmed":
+            rec["candidates"] = [
+                {
+                    "label": rec["label"],
+                    "sources": rec.get("sources") or [],
+                    "matched_periods": (rec.get("match_evidence") or {}).get("periods") or [],
+                    "sign": rec.get("sign"),
+                }
+            ]
+            rec["sources"] = []
+            rec["status"] = "proposed"
+            rec["confirmed_by"] = None
+            rec["match_evidence"] = None
+            rec["note"] = "原同行位置存在改名或失效的已确认记录，待人工确认，不自动确认"
+        # Also run Check 3 for freshly confirmed rows (to catch XBRL restated=true flags on first run)
+        if rec.get("status") == "confirmed" and rec.get("sources"):
+            mfacts, _ = _collect_facts_for_sources(
+                rec["sources"],
+                loaded_snapshots,
+                sh_meta.get("currency"),
+            )
+            discs = _check_comparable_period_discrepancies(
+                row_rec=rec,
+                mrow=mr,
+                matched_facts=mfacts,
+                sheet_scale=sh_meta.get("unit_scale"),
+            )
+            if discs:
+                basis_changes.extend(discs)
+                marker = "可比期披露值与模型不一致"
+                if marker not in str(rec.get("note") or ""):
+                    rec["note"] = marker
+        final_rows.append(rec)
+
+    # Sort final rows cleanly by sheet order then row_hint (keeping renamed/deleted ambiguous rows at end of their sheet)
+    sheet_idx_map = {s: i for i, s in enumerate(target_sheets)}
+    # A row that is not confirmed must not carry fill sources: a later fill step
+    # reads `sources` only from confirmed rows, but keep the old ones for the report.
+    for rec in final_rows:
+        if rec.get("status") != "confirmed" and rec.get("confirmed_by") not in ("agent", "analyst") and rec.get("sources"):
+            if rec.get("status") != "skip":
+                rec["previous_sources"] = rec["sources"]
+                rec["sources"] = []
+    final_rows.sort(
+        key=lambda r: (
+            sheet_idx_map.get(str(r.get("sheet") or ""), 999),
+            int(r.get("row_hint") or 10**6),
+            str(r.get("row_key") or ""),
+        )
+    )
+
+    unmatched_disclosed = _collect_unmatched_disclosed_items(
+        candidates=candidates,
+        mapped_rows=final_rows,
+        sheet_currencies=sheet_currencies,
+    )
+
+    mapping_doc: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ticker": tk,
+        "model_basis": {
+            "fiscal_year_end_month": doc_fye,
+            "percent_storage": doc_pct_storage,
+            "sheets": sheet_basis_out,
+        },
+        "rows": final_rows,
+    }
+
+    report_md = _render_mapping_report(
+        ticker=tk,
+        mapping_doc=mapping_doc,
+        snapshot_rels=[s["rel_path"] for s in loaded_snapshots],
+        sheet_basis_notes=sheet_basis_notes,
+        row_change_items=row_change_items,
+        stale_items=stale_items,
+        basis_changes=basis_changes,
+        unmatched_disclosed=unmatched_disclosed,
+        warnings=warnings,
+    )
+
+    return {
+        "mapping": mapping_doc,
+        "report_md": report_md,
+        "row_changes": row_change_items,
+        "stale_rows": stale_items,
+        "basis_changes": basis_changes,
+        "unmatched_disclosed": unmatched_disclosed,
+        "warnings": warnings,
+    }
+
+
+def _load_fingerprint_for_map(
+    *,
+    fingerprint_path: str | None,
+    model_path: str | None,
+    ticker: str,
+) -> dict[str, Any]:
+    if fingerprint_path:
+        fp_p = Path(fingerprint_path).expanduser().resolve()
+        if not fp_p.is_file():
+            raise FileNotFoundError(f"Fingerprint file not found: {fp_p}")
+        raw = _load_json_file(fp_p)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Fingerprint JSON must be an object: {fp_p}")
+        return raw
+    if model_path:
+        mp = Path(model_path).expanduser().resolve()
+        if not mp.is_file():
+            raise FileNotFoundError(f"Model workbook not found: {mp}")
+        scripts_dir = Path(__file__).resolve().parent
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import model_fingerprint  # lazy local import
+
+        return model_fingerprint.build_fingerprint(mp, ticker=ticker)
+    raise ValueError("Either --fingerprint or --model must be provided")
+
+
+def _cmd_map(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    out_path = Path(args.out).expanduser().resolve() if args.out else default_mapping_path(workspace_dir, args.ticker)
+    if args.report:
+        rep_path = Path(args.report).expanduser()
+        if not rep_path.is_absolute():
+            rep_path = (workspace_dir / rep_path).resolve()
+    else:
+        rep_path = default_mapping_report_path(workspace_dir, args.ticker)
+
+    try:
+        fp = _load_fingerprint_for_map(
+            fingerprint_path=args.fingerprint,
+            model_path=args.model,
+            ticker=args.ticker,
+        )
+        result = build_mapping(
+            workspace_dir=workspace_dir,
+            ticker=args.ticker,
+            fingerprint=fp,
+            snapshots_args=args.snapshots or None,
+            mapping_path=out_path,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    rep_path.parent.mkdir(parents=True, exist_ok=True)
+    rep_path.write_text(result["report_md"], encoding="utf-8")
+    report_rel = _rel_workspace_path(rep_path, workspace_dir)
+
+    if result.get("skipped"):
+        summary = {
+            "ok": True,
+            "skipped": True,
+            "reason": result.get("reason") or "no_snapshots",
+            "mapping_path": _rel_workspace_path(out_path, workspace_dir) if out_path.is_file() else None,
+            "report_path": report_rel,
+            "ticker": str(args.ticker or "").strip().upper(),
+            "rows": 0,
+            "warnings": len(result["warnings"]),
+        }
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(result["mapping"], indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(rendered, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+
+    status_counts: dict[str, int] = {
+        "confirmed": 0,
+        "proposed": 0,
+        "ambiguous": 0,
+        "unmapped": 0,
+        "stale": 0,
+        "skip": 0,
+    }
+    for r in result["mapping"]["rows"]:
+        st = str(r.get("status") or "unmapped")
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+    summary = {
+        "ok": True,
+        "mapping_path": _rel_workspace_path(out_path, workspace_dir),
+        "report_path": report_rel,
+        "ticker": result["mapping"]["ticker"],
+        "rows": len(result["mapping"]["rows"]),
+        "status_counts": status_counts,
+        "basis_changes": len(result["basis_changes"]),
+        "stale_rows": len(result["stale_rows"]),
+        "row_changes": len(result["row_changes"]),
+        "unmatched_disclosed": len(result["unmatched_disclosed"]),
+        "warnings": len(result["warnings"]),
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point (subcommand structure ready for plan / verify / status)
 # ---------------------------------------------------------------------------
 
 
@@ -3282,6 +6863,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output snapshot path (default: <workspace-dir>/data/actuals/<TICKER>/<PERIOD>.snapshot.json)",
     )
     sp_snap.set_defaults(func=_cmd_snapshot)
+
+    # Subcommand: map (implemented in P2 step 3)
+    sp_map = subparsers.add_parser(
+        "map",
+        help="Map model rows to disclosure concepts/table lines into data/actuals/<TICKER>/mapping.json",
+    )
+    sp_map.add_argument(
+        "--workspace-dir",
+        "--workspace",
+        dest="workspace_dir",
+        default=".",
+        help="Workspace root directory (default: .)",
+    )
+    sp_map.add_argument("--ticker", required=True, help="Issuer ticker symbol")
+    sp_map.add_argument("--model", default=None, help="Path to model .xlsx workbook")
+    sp_map.add_argument("--fingerprint", default=None, help="Path to model fingerprint JSON")
+    sp_map.add_argument(
+        "--snapshots",
+        action="append",
+        default=[],
+        help="Snapshot directory or .snapshot.json file (default: <workspace-dir>/data/actuals/<TICKER>/)",
+    )
+    sp_map.add_argument(
+        "--report",
+        default=None,
+        help="Output path for Markdown mapping report (default: <workspace-dir>/data/actuals/<TICKER>/mapping-report.md)",
+    )
+    sp_map.add_argument(
+        "--out",
+        default=None,
+        help="Output mapping JSON path (default: <workspace-dir>/data/actuals/<TICKER>/mapping.json)",
+    )
+    sp_map.set_defaults(func=_cmd_map)
 
     return parser
 
