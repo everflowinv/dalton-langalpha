@@ -8669,3 +8669,37 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
         )
         assert compiled_spy_nodb.await_count == 1
         assert list_spy_nodb.await_count == 0
+
+
+def test_catalog_model_with_reasoning_block_validates_against_real_surface_check() -> None:
+    """A model carrying a reasoning ladder saves; a bad write path is refused with a 400 code."""
+    from src.dalton.services.team_model_catalog.validation import validate_model_fields
+
+    reasoning = {
+        "efforts": ["low", "medium", "high"],
+        "default": "medium",
+        "write": "parameters.reasoning.effort",
+    }
+    validate_model_fields(
+        model_key="acme-reasoner",
+        model_entry={"provider": "acme", "model_id": "acme-r1", "reasoning": reasoning},
+        pricing_card={"input": 1.0, "output": 4.0},
+        dalton_meta_entry=None,
+        provider_info={"sdk": "openai"},
+        pricing_explicit=True,
+    )
+
+    with pytest.raises(CatalogValidationError) as exc_info:
+        validate_model_fields(
+            model_key="acme-reasoner",
+            model_entry={
+                "provider": "acme",
+                "model_id": "acme-r1",
+                "reasoning": {**reasoning, "write": "parmeters.reasoning.effort"},
+            },
+            pricing_card={"input": 1.0, "output": 4.0},
+            dalton_meta_entry=None,
+            provider_info={"sdk": "openai"},
+            pricing_explicit=True,
+        )
+    assert exc_info.value.code == "invalid_reasoning_surface"
