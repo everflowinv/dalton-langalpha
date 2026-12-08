@@ -15,6 +15,7 @@ const _MODEL_PREP_SCHEMA = {
     consensus_path: { type: ['string', 'null'] },
     planned_output_path: { type: ['string', 'null'] },
     baseline_health_warning: { type: ['string', 'null'] },
+    extract_single: { type: 'boolean' },
     filing_paths: { type: 'array', items: { type: 'string' } },
   },
   required: ['files', 'summary', 'mode'],
@@ -1424,14 +1425,14 @@ async function verifyFullCoverageSheetsOnDisk(ctx) {
 /* DALTON_CAP:estimates */
 function _mConsensusSourceHint() {
   /* DALTON_CAP:batch4_connectors */
-  return '一致预期调用 tools.dalton_estimates.consensus(ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  return '一致预期调用 tools.dalton_estimates.consensus(ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json，存好后按 .agents/skills/dalton-model/references/sanity-check.md §1 换成 data/consensus/<YYYY-MM-DD_HHMM>_items.json，consensus_path 返回这个比对文件。';
   /* DALTON_CAP_ELSE */
-  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。';
+  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json，存好后按 .agents/skills/dalton-model/references/sanity-check.md §1 换成 data/consensus/<YYYY-MM-DD_HHMM>_items.json，consensus_path 返回这个比对文件。';
   /* /DALTON_CAP */
 }
 /* DALTON_CAP_ELSE */
 function _mConsensusSourceHint() {
-  return '一致预期调用公开行情工具 yf_analysis.get_revenue_estimates / yf_analysis.get_earnings_estimates（可用时补充 fundamentals.get_analyst_estimates）获取；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json。'
+  return '一致预期调用公开行情工具 yf_analysis.get_revenue_estimates / yf_analysis.get_earnings_estimates（可用时补充 fundamentals.get_analyst_estimates）获取；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json，存好后按 .agents/skills/dalton-model/references/sanity-check.md §1 换成 data/consensus/<YYYY-MM-DD_HHMM>_items.json，consensus_path 返回这个比对文件。'
 }
 /* /DALTON_CAP */
 
@@ -1715,7 +1716,7 @@ async function runModelingPipeline(ctx) {
     deepNotes
       ? `4) 将财报披露行项与原模型行项的对应关系写入 ${mappingPath}（至少 50 字节），并在 files 中返回 ${mappingPath}。`
       : `4) 机器产物写入 ${dumpDir}/（免语言审查目录）。`,
-    `返回 JSON：files、summary、mode（build 或 update）、baseline_path、baseline_sha256、fingerprint_path、consensus_path、planned_output_path、baseline_health_warning${auditEnabled ? '、filing_paths' : ''}。`,
+    `返回 JSON：files、summary、mode（build 或 update）、baseline_path、baseline_sha256、fingerprint_path、consensus_path（指上述 *_items.json 比对文件）、planned_output_path、baseline_health_warning、extract_single（起点是多公司整本、本轮另存为单家模型时填 true，否则 false）${auditEnabled ? '、filing_paths' : ''}。`,
   ].join('\n')
 
   const prep = await _mSafeAgent(prepPrompt, {
@@ -1742,6 +1743,7 @@ async function runModelingPipeline(ctx) {
   const baselineSha = _mValidSha(prep.baseline_sha256)
   const fingerprintPath = _mNormPath(prep.fingerprint_path || fpPath, W) || fpPath
   const consensusPath = _mNormPath(prep.consensus_path, W)
+  const extractSingle = prep.extract_single === true
   const filingPaths = _mCollectFilingPaths(ctx, prep, W)
   let plannedCandPath = _mValidModelOutPath(prep.planned_output_path, baselinePath, W)
   const artifacts = []
@@ -1898,7 +1900,7 @@ async function runModelingPipeline(ctx) {
   const stage2bPrompt = [
     `${extraCtx}先读 .agents/skills/dalton-model/references/sanity-check.md。`,
     `对已落盘的 ${C}（${T}）候选模型 ${candidatePath}${modelSha ? `（sha256：${modelSha}）` : ''} 执行一致预期快照写入与差异对照：`,
-    `1) 用 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model "${candidatePath}" --consensus "${consensusPath || 'data/consensus/<最新文件>.json'}" --coord-map "${coordMapPath}"${editRunIdArg}\` 把外部参考值写入独立快照区（不把一致预期硬编码为本方预测或结果公式依赖）。`,
+    `1) 用 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model "${candidatePath}" --ticker "${T}" --consensus "${consensusPath || 'data/consensus/<最新文件>_items.json'}" --coord-map "${coordMapPath}"${editRunIdArg}\` 把外部参考值写入独立快照区（不把一致预期硬编码为本方预测或结果公式依赖）。`,
     `2) 运行 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model "${candidatePath}" --ticker "${T}" --research-dir "${R}"${consensusPath ? ` --consensus "${consensusPath}"` : ''}${thresholdArg}\` 生成 ${consensusMdPath} 与 ${consensusJsonPath}。`,
     `3) 若核心指标超阈值（营业总收入 ±5%、利润与稀释 EPS ±10%、近盈亏平衡 ±150bp），拆到分部与驱动假设做一次返工复核：自身假设遗漏或口径有误时，先对当前候选重提指纹（\`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py "${candidatePath}" --ticker "${T}" --out "${consReworkFpPath}"\`）并取当前候选 64 位 SHA-256，再用 \`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${candidatePath}" --ticker "${T}" --plan "<consensus_rework_plan.json>" --out "${candidatePath}" --in-place --workspace-dir "${W}" --fingerprint "${consReworkFpPath}" --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}" --expected-baseline-sha256 "<当前候选64位SHA-256>" --mode "${effMode}"${editRunIdArg}\` 只改驱动假设并合并坐标映射，随后按最新模型哈希重跑 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model "${candidatePath}" --ticker "${T}" --research-dir "${R}"${consensusPath ? ` --consensus "${consensusPath}"` : ''}${thresholdArg}\` 刷新 ${consensusMdPath} 与 ${consensusJsonPath}；有可核实独立依据则保留并在对照表与变更记录写明一句具体理由。`,
     `返回 JSON：files（含 ${candidatePath}、${coordMapPath}、${consensusMdPath} 与 ${consensusJsonPath}）、summary、candidate_path、model_sha256（64 位）、recalc_status、consensus_status、consensus_diff_generated。`,
@@ -1997,6 +1999,7 @@ async function runModelingPipeline(ctx) {
     if (baselinePath) chkCmdParts.push(`--baseline "${baselinePath}"`)
     if (fingerprintPath) chkCmdParts.push(`--fingerprint "${fingerprintPath}"`)
     if (runId) chkCmdParts.push(`--run-id "${runId}"`)
+    if (extractSingle && baselinePath) chkCmdParts.push('--extract-single')
     if (failedStages.length) chkCmdParts.push(`--failed-stages "${failedStages.join(',')}"`)
     chkCmdParts.push(`--enabled-stages "${enabledStages.join(',')}"`)
 

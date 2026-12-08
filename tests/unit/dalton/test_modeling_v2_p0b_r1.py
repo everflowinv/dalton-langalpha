@@ -959,6 +959,7 @@ def test_consensus_write_snapshot_backfills_diff_caches_via_recalculate_keep_cac
         consensus_data={
             "source_type": "Yahoo",
             "as_of_date": "2026-11-28",
+            "basis": {"currency": "RMB", "unit": "RMB MM"},
             "items": [{"period": "4Q26E", "metric": "Total Revenue", "consensus": 121458}],
         },
         recalc_mod_override=SimpleNamespace(),
