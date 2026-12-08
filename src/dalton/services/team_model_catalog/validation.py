@@ -23,7 +23,7 @@ from src.dalton.services.team_model_catalog.constants import (
 )
 from src.dalton.services.team_model_catalog.transport import validate_https_variant_base_url
 from src.llms.llm import CUSTOM_MODEL_NAME_RE
-from src.llms.model_spec import ModelSpec, wire_api
+from src.llms.model_spec import ModelSpec
 from src.llms.reasoning import REASONING_LEVELS, ReasoningSurfaceError, validate_surface
 
 _MODEL_KEY_RE = re.compile(CUSTOM_MODEL_NAME_RE)
@@ -485,7 +485,7 @@ def validate_model_fields(
                 f"input_modalities must be a non-empty subset of {sorted(_VALID_MODALITIES)}",
             )
 
-    # Reasoning surface + wire_api validation
+    # Reasoning surface validation
     reasoning = model_entry.get("reasoning")
     if isinstance(reasoning, Mapping) and reasoning:
         efforts = reasoning.get("efforts")
@@ -496,8 +496,7 @@ def validate_model_fields(
                     f"reasoning.efforts must be drawn from {list(REASONING_LEVELS)}",
                 )
         try:
-            target_wire = wire_api(dict(provider_info), model_entry.get("use_response_api"))
-            validate_surface(f"models.{model_key}", dict(reasoning), wire=target_wire)
+            validate_surface(f"models.{model_key}", dict(reasoning))
         except ReasoningSurfaceError as exc:
             raise CatalogValidationError("invalid_reasoning_surface", str(exc)) from exc
 
