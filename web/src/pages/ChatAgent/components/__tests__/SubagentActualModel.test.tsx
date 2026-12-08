@@ -560,7 +560,9 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
     );
     const museRender = renderWithCatalog(<SubagentRow view={museView!} now={4_000} />);
     const museLabel = within(museRender.container).getByTestId('run-model');
-    expect(within(museLabel).getByText('Muse Spark 1.3')).toBeInTheDocument();
+    // Muse now wears Meta's mark, so the brand word beside it drops (as Claude/Grok do) and the title keeps the full name.
+    expect(within(museLabel).getByText('Spark 1.3')).toBeInTheDocument();
+    expect(museLabel.getAttribute('title')).toContain('Muse Spark 1.3');
     expect(within(museLabel).getByText('High')).toBeInTheDocument();
     museRender.unmount();
 
