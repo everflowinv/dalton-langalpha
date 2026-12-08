@@ -21,6 +21,10 @@ class PreapprovedCallsState(AgentState):
     # those tools read it, so an id left from an earlier model call can only
     # meet a tool that never looks.
     preapproved_calls: NotRequired[Annotated[list[str], PrivateStateAttr]]
+    # DALTON-HOOK(cos-settings-tools): persist pre-card confirmation snapshots by tool_call_id
+    approval_snapshots: NotRequired[
+        Annotated[dict[str, dict[str, Any]], PrivateStateAttr]
+    ]
 
 
 class PreapprovalMiddleware(AgentMiddleware):

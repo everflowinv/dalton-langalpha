@@ -73,7 +73,6 @@ def hitl_confirm(
 #: The tools that put a card to the user through ``hitl_confirm``, by the
 #: actions that do (None for every action).
 _CARDS: dict[str, frozenset[str] | None] = {
-    "delegate_to_analyst": None,
     # DALTON-HOOK(cos-settings-tools): register archive confirmation card
     "manage_workspaces": frozenset({"create", "delete", "archive"}),
     "manage_threads": frozenset({"delete"}),

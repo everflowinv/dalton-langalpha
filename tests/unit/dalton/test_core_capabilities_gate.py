@@ -93,6 +93,8 @@ DEPLOYMENT_CREDENTIALS_ROUTER_PATH = (
     REPO_ROOT / "src" / "dalton" / "deployment_credentials" / "router.py"
 )
 SETUP_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "setup.py"
+LIFESPAN_PY_PATH = REPO_ROOT / "src" / "server" / "app" / "lifespan.py"
+FINANCE_PACK_PY_PATH = REPO_ROOT / "src" / "packs" / "finance" / "pack.py"
 EVERFLOW_MANIFEST_PATH = (
     REPO_ROOT / "tests" / "unit" / "dalton" / "snapshots" / "everflow" / "app_env_dalton" / "manifest.json"
 )
@@ -1240,8 +1242,7 @@ class TestDaltonRoutesRegistrationGate:
 
 
 def _scan_setup_py_background_loops_full() -> list[tuple[int, str]]:
-    """AST-scan ALL of ``src/server/app/setup.py`` (inside & outside ``lifespan``) without deduplicating."""
-    tree = ast.parse(SETUP_PY_PATH.read_text(encoding="utf-8"))
+    """AST-scan background loop launches across ``lifespan.py`` and ``packs/finance/pack.py`` without deduplicating."""
     found: list[tuple[int, str]] = []
     alias_map = {
         "scanner": "RecoveryScanner",
@@ -1254,37 +1255,47 @@ def _scan_setup_py_background_loops_full() -> list[tuple[int, str]]:
         "provenance_gc": "ProvenanceGCService",
         "setup_settings": "SetupSettings",
     }
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "create_task":
-            task_name: str | None = None
-            for kw in node.keywords:
-                if (
-                    kw.arg == "name"
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                ):
-                    task_name = kw.value.value
-            found.append((node.lineno, task_name or f"<unnamed_task@L{node.lineno}>"))
-        elif isinstance(node.func, ast.Name) and node.func.id == "start_sweeper":
-            found.append((node.lineno, "IdleCompactionSweeper"))
-        elif isinstance(node.func, ast.Name) and node.func.id == "start_mcp_builtin_reconnect_task":
-            found.append((node.lineno, "mcp-builtin-reconnect"))
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "start":
-            target = node.func.value
-            if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
-                if isinstance(target.func.value, ast.Name):
-                    found.append((node.lineno, target.func.value.id))
-                else:
-                    found.append((node.lineno, ast.unparse(target.func.value)))
-            elif isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
-                if target.func.id == "_background_singleton":
-                    found.append((node.lineno, "RedisBackgroundSingletons"))
-                else:
-                    found.append((node.lineno, target.func.id))
-            elif isinstance(target, ast.Name):
-                found.append((node.lineno, alias_map.get(target.id, f"{target.id}@L{node.lineno}")))
+    for path in (LIFESPAN_PY_PATH, FINANCE_PACK_PY_PATH):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "_enter_services"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "_builtin_parts"
+            ):
+                found.append((node.lineno, "RedisBackgroundSingletons"))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "create_task":
+                task_name: str | None = None
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        task_name = kw.value.value
+                found.append((node.lineno, task_name or f"<unnamed_task@L{node.lineno}>"))
+            elif isinstance(node.func, ast.Name) and node.func.id == "start_sweeper":
+                found.append((node.lineno, "IdleCompactionSweeper"))
+            elif isinstance(node.func, ast.Name) and node.func.id == "start_mcp_builtin_reconnect_task":
+                found.append((node.lineno, "mcp-builtin-reconnect"))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "start":
+                target = node.func.value
+                if isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute):
+                    if isinstance(target.func.value, ast.Name):
+                        found.append((node.lineno, target.func.value.id))
+                    else:
+                        found.append((node.lineno, ast.unparse(target.func.value)))
+                elif isinstance(target, ast.Call) and isinstance(target.func, ast.Name):
+                    if target.func.id == "_background_singleton":
+                        found.append((node.lineno, "RedisBackgroundSingletons"))
+                    else:
+                        found.append((node.lineno, target.func.id))
+                elif isinstance(target, ast.Name):
+                    found.append((node.lineno, alias_map.get(target.id, f"{target.id}@L{node.lineno}")))
     return sorted(found)
 
 
@@ -1310,8 +1321,8 @@ class TestSetupBackgroundLoopsGate:
         stale = sorted(registered - discovered_names)
         assert not stale, f"Stale entry(ies) in BACKGROUND_LOOP_REGISTRY: {', '.join(stale)}"
 
-        # Cross-check setup.py startup guards against capability-gated loop registrations
-        setup_source = SETUP_PY_PATH.read_text(encoding="utf-8")
+        # Cross-check lifespan.py startup guards against capability-gated loop registrations
+        setup_source = LIFESPAN_PY_PATH.read_text(encoding="utf-8")
         assert "if is_transcription_reconciliation_enabled():" in setup_source
         assert "if is_data_jobs_scheduler_enabled():" in setup_source
         assert "start_mcp_builtin_reconnect_task(logger)" in setup_source
@@ -1569,11 +1580,41 @@ class TestSetupBackgroundLoopsGate:
                 return_value=True,
             ),
         )
+        from src.config import settings as config_settings_mod
+        from src.server.app import lifespan as lifespan_mod
+        from src.server.services import idle_compaction as idle_compaction_mod
+        from src.server.services import pack_migrations as pack_migrations_mod
+        from src.server.services.runs import fence_presence as fence_presence_mod
+
+        monkeypatch.setattr(idle_compaction_mod, "STOP_GRACE", 0.0)
         monkeypatch.setattr(
-            server_setup_mod,
+            pack_migrations_mod,
+            "check_migrations",
+            create_autospec(
+                pack_migrations_mod.check_migrations,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            lifespan_mod,
+            "_open_fence",
+            create_autospec(lifespan_mod._open_fence, return_value=False),
+        )
+        monkeypatch.setattr(
+            fence_presence_mod,
+            "claim",
+            create_autospec(fence_presence_mod.claim, return_value=None),
+        )
+        monkeypatch.setattr(
+            fence_presence_mod,
+            "release",
+            create_autospec(fence_presence_mod.release, return_value=None),
+        )
+        monkeypatch.setattr(
+            config_settings_mod,
             "is_brokerage_marks_warm_on_startup_enabled",
             create_autospec(
-                server_setup_mod.is_brokerage_marks_warm_on_startup_enabled,
+                config_settings_mod.is_brokerage_marks_warm_on_startup_enabled,
                 return_value=False,
             ),
         )
@@ -1594,6 +1635,7 @@ class TestSetupBackgroundLoopsGate:
                 coro.close()
             fake_task = create_autospec(asyncio.Task, instance=True)
             fake_task.get_name.return_value = name or ""
+            fake_task.done.return_value = True
             return fake_task
 
         monkeypatch.setattr(

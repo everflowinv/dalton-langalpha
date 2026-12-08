@@ -41,8 +41,15 @@ def _shipped_pages() -> list[tuple[str, str]]:
     )
 
 
+# DALTON-HOOK(sync17-contract): SKILL.md intentionally lists only Dalton's
+# supported chat platforms (Feishu, Discord, WeChat) and omits Slack task channels.
+_DALTON_UNINDEXED_PAGES = frozenset({"references/slack-task-channels.md"})
+
+
 @pytest.mark.parametrize("page,heading", _shipped_pages())
 def test_every_page_is_in_its_index(page, heading):
+    if page in _DALTON_UNINDEXED_PAGES:
+        return
     assert f"`{SANDBOX_PREFIX}{page}`" in _index(heading)
 
 

@@ -749,16 +749,16 @@ class TestReadEndpointsAllowColleagues:
             ),
         )
         from src.server.database.runs import lifecycle as tl_db
-        from src.server.database.runs import outbox as outbox_db
+        from src.server.database.runs import steers as steers_db
         from src.server.services import thread_status as ts_mod
         from src.server.services.report_back.handoff import status as rb_status_mod
 
         runtime_status_spy = create_autospec(ts_mod.read_thread_runtime_status)
         report_back_spy = create_autospec(rb_status_mod.read_report_back_slice)
-        pending_steers_spy = create_autospec(outbox_db.list_pending_steers)
+        pending_steers_spy = create_autospec(steers_db.list_pending_steers)
         monkeypatch.setattr(ts_mod, "read_thread_runtime_status", runtime_status_spy)
         monkeypatch.setattr(rb_status_mod, "read_report_back_slice", report_back_spy)
-        monkeypatch.setattr(outbox_db, "list_pending_steers", pending_steers_spy)
+        monkeypatch.setattr(steers_db, "list_pending_steers", pending_steers_spy)
         monkeypatch.setattr(
             tl_db,
             "get_latest_attempt",

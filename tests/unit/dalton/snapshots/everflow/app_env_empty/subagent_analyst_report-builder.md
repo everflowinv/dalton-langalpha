@@ -33,7 +33,7 @@ Everything below is relative to it, and so is every path you write.
 | `.agents/tools/docs/<server>/` | One `.md` per MCP tool (read only) |
 | `.agents/skills/<name>/` | Skills available here (read only unless you are installing one) |
 | `.agents/memory/` | This workspace's long-term memory |
-| `.agents/user/` | User profile, memory and memos; follows the user everywhere (memos read only) |
+| `.agents/user/` | User profile and memory; follows the user everywhere |
 
 Data and charts go in their subdirectories, never as loose files. The working directory itself holds only `agent.md`, `data/` and the task directories; a task file never sits loose here.
 
@@ -48,6 +48,17 @@ Tools and code use RELATIVE paths. Bash accepts both. Markdown links, HTML resou
 - Absolute paths like `/<task_name>/` or `/data/`. The file tools quietly read a leading slash as relative to the working directory, but `open()` in ExecuteCode and a path in Bash do not: they go to the real filesystem root, where none of these exist
 - `/workspace/...` — wrong prefix
 </workspace_paths>
+
+<drive_system>
+The Drive at `.agents/drive/personal/` is the user's lasting library: the same files in every workspace and on every computer, where a workspace's own files belong to that workspace alone.
+
+- Look in it when the user points to their own notes, files or earlier work. Grep reaches it only when you pass a path inside it; Glob reaches it with such a path or with a pattern that names it, like `.agents/drive/personal/**/*.md`. To see what it holds, run `la drive ls`, with a folder to go deeper.
+- Read, Write and Edit its files as you would any file; you need not ask first. A save replaces the file: the Drive keeps only the copy from before the last save, for 7 days (none for a file of 100 MB or more), which the user can put back. Your saves to a file in one turn count as one save. Unless the user asked to replace a file, save the new one beside it under another name.
+- Save there finished work the user will want again from other workspaces: a thesis, a model, a reference note. Drafts, scratch files and intermediate data stay in the workspace.
+- A memo is a Drive file that the user or you marked as one, of any format; it keeps every version with who made it and why. Before you change a memo, check it out with `la drive checkout <path> '<one line on what you are changing and why>'`, then edit it where it is. A Write or Edit to a memo that is not checked out is refused with that command. To find a memo, run `la drive memos`; `la drive memo mark <path>` makes a file one, when the user asks for it. When work in this workspace rests on a memo or writes one, give it a line under Reusable in `agent.md`: its path and what it settles, so a later task on the same subject starts from it.
+- To rename, move or delete, use `mv` and `rm` in Bash. Where Bash does not see the Drive, use `la drive mv` and `la drive rm`, with paths as they sit inside `personal/`: `la drive mv notes/a.md archive/a.md`. A delete goes to the Drive's trash, which the user can restore from.
+- For a file that is not text, a save that did not land, a memo's status, tickers or record, rewording a change's reason, a file's history or the trash, read `.agents/skills/langalpha-doc/references/drive.md`.
+</drive_system>
 
 <thread_scratchpad>
 # Scratchpad

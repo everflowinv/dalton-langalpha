@@ -986,7 +986,7 @@ async def analyst_thread_quiescent(ptc_thread_id: str) -> bool:
     """
     from src.server.database.runs import command_runs as cr_db
     from src.server.database.runs import lifecycle as tl_db
-    from src.server.database.runs import outbox as outbox_db
+    from src.server.database.runs import notification_parking as parking_db
     from src.server.database.runs import subagent_runs as sr_db
 
     try:
@@ -997,7 +997,7 @@ async def analyst_thread_quiescent(ptc_thread_id: str) -> bool:
             return False
         if await cr_db.list_running(thread_id=ptc_thread_id):
             return False
-        return not await outbox_db.list_open_notification_jobs(
+        return not await parking_db.list_open_notification_jobs(
             ptc_thread_id, _THREAD_WAKE_JOB_TYPES, limit=1
         )
     except Exception:

@@ -422,7 +422,9 @@ async def archive_machine_impl(
         sandbox_id = computer["provider_ref"]
 
         archive_state = "archiving"
-        async with _lifecycle.computer_stop_heartbeat(computer_id):
+        async with _lifecycle.computer_stop_heartbeat(
+            computer_id, max_hold_s=_lifecycle._ARCHIVE_HEARTBEAT_MAX_S
+        ):
             try:
                 # Re-verify durable claim ownership after establishing the heartbeat
                 # and before contacting the provider so a superseded claim never

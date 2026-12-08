@@ -2213,14 +2213,14 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
 ) -> None:
     """Codex Med #8: App pool & checkpointer lifecycles are independent on both open failure and close failure."""
     from psycopg_pool import AsyncConnectionPool
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.database import pool as db_pool
     from src.server.utils import checkpointer as cp_mod
 
     conv_pool = create_autospec(AsyncConnectionPool, instance=True)
     conv_pool.closed = True
     monkeypatch.setattr(db_pool, "get_or_create_pool", lambda: conv_pool)
-    monkeypatch.setattr(setup, "checkpointer", None)
+    monkeypatch.setattr(runtime, "checkpointer", None)
 
     # 1. Checkpointer open failure MUST close the already-opened app pool
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -2239,7 +2239,7 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
 
     # 2. Checkpointer close failure MUST NOT skip closing app pool
     conv_pool.close.reset_mock()
-    monkeypatch.setattr(setup, "checkpointer", fake_cp)
+    monkeypatch.setattr(runtime, "checkpointer", fake_cp)
     monkeypatch.setattr(
         cp_mod,
         "close_checkpointer_pool",
@@ -2248,7 +2248,7 @@ async def test_warm_shared_slices_independent_pool_lifecycle(
     with pytest.raises(RuntimeError, match="cp close boom"):
         await ops_script._close_cli_pools(conv_pool, fake_cp, True, True)
     conv_pool.close.assert_awaited_once()
-    assert setup.checkpointer is None
+    assert runtime.checkpointer is None
 
 
 # =============================================================================
@@ -3211,7 +3211,7 @@ async def test_r4_warm_shared_slices_persist_failed_and_cancel_cleanup(
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     import psycopg
     from psycopg_pool import AsyncConnectionPool
-    from src.server.app import setup
+    from src.server import runtime
     from src.server.database import pool as db_pool
     from src.server.database.conversation import replay_rows as replay_rows_mod
     from src.server.services.history.replay import pages as replay_mod
@@ -3225,7 +3225,7 @@ async def test_r4_warm_shared_slices_persist_failed_and_cancel_cleanup(
         "get_or_create_pool",
         create_autospec(db_pool.get_or_create_pool, return_value=conv_pool),
     )
-    monkeypatch.setattr(setup, "checkpointer", None)
+    monkeypatch.setattr(runtime, "checkpointer", None)
     fake_cp = create_autospec(AsyncPostgresSaver, instance=True)
     monkeypatch.setattr(
         cp_mod,

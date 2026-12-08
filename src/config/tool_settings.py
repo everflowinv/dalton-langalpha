@@ -31,7 +31,7 @@ def _raw_yaml_uses_env_var(key_path: str) -> bool:
     if _get_agent_config_dict is not load_agent_config:
         return False
     try:
-        path = find_config_file(AGENT_CONFIG_FILE, env_var="PTC_CONFIG_FILE")
+        path = find_config_file(AGENT_CONFIG_FILE, env_var="LANGALPHA_CONFIG_FILE")
         if path is None or not path.is_file():
             return False
         raw = _read_yaml(path)

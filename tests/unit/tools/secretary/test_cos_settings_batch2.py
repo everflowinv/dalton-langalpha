@@ -3512,12 +3512,14 @@ async def test_claude_code_create_workspace_persists_snapshot_pauses_and_resumes
     from src.tools.secretary.approvals import approval_snapshot, preapproved
 
     # 1. waits_for_user + BeforeTool defer manage_workspaces(action="create"),
-    # while leaving non-card actions (list) un-deferred.
-    waits = waits_for_user(frozenset())
+    # while leaving non-card actions (list) un-deferred; delegate_to_analyst is
+    # held only when StandingApprovalMiddleware.held_tools is passed (Chief of Staff).
+    waits = waits_for_user(StandingApprovalMiddleware.held_tools)
     assert waits("manage_workspaces", {"action": "create", "name": "NVDA"}) is True
     assert waits("manage_workspaces", {"action": "delete", "workspace_id": "ws-1"}) is True
     assert waits("manage_workspaces", {"action": "list"}) is False
     assert waits("delegate_to_analyst", {"question": "q"}) is True
+    assert waits_for_user(frozenset())("delegate_to_analyst", {"question": "q"}) is False
 
     results = ToolResults(lambda _msg: False)
     before = BeforeTool(results, waits)

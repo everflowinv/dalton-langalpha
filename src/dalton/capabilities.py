@@ -2497,6 +2497,8 @@ BACKGROUND_LOOP_REGISTRY: Mapping[str, CapabilityId | None] = MappingProxyType(
         "restart_drain": CORE_CAPABILITY,
         "TurnCancelListener": CORE_CAPABILITY,
         "RedisBackgroundSingletons": CORE_CAPABILITY,
+        "BrowserMemorySampler": CORE_CAPABILITY,
+        "SandboxFeishuVaultScrubber": CORE_CAPABILITY,
         "MarketDataFeed": CORE_CAPABILITY,
         "AutomationScheduler": CORE_CAPABILITY,
         "PriceMonitorService": CORE_CAPABILITY,

@@ -765,7 +765,12 @@ async def turn_base_checkpoint_id(checkpointer: Any, thread_id: str) -> str | No
 
 
 async def waiting_interrupt_ids(
-    checkpointer: Any, thread_id: str, checkpoint_id: str | None
+    checkpointer: Any,
+    thread_id: str,
+    checkpoint_id: str | None,
+    *,
+    # DALTON-HOOK(cos-verbatim-forward): reuse an already-loaded newest checkpoint tuple to avoid duplicate DB reads
+    prefetched: Any = None,
 ) -> set[str]:
     """The interrupts a turn starting at ``checkpoint_id`` (the newest for
     None) would find waiting: the cards the user can still answer.
@@ -780,14 +785,22 @@ async def waiting_interrupt_ids(
     """
     from langgraph.pregel._task_status import read_task_statuses
 
-    cp = await checkpointer.aget_tuple(build_checkpoint_config(thread_id, checkpoint_id))
+    cp = (
+        prefetched
+        if prefetched is not None and checkpoint_id is None
+        else await checkpointer.aget_tuple(build_checkpoint_config(thread_id, checkpoint_id))
+    )
     while cp is not None:
         own = {
             str(interrupt.id)
             for status in read_task_statuses(cp.pending_writes or ()).values()
             for interrupt in status.pending_interrupts
         }
-        if own or (cp.metadata or {}).get("source") != "update" or cp.parent_config is None:
+        if (
+            own
+            or (getattr(cp, "metadata", None) or {}).get("source") != "update"
+            or getattr(cp, "parent_config", None) is None
+        ):
             return own
         parent = await checkpointer.aget_tuple(cp.parent_config)
         if parent is None or not _leaves_step_waiting(parent.checkpoint, cp.checkpoint):

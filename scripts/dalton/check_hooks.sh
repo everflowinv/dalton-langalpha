@@ -719,6 +719,10 @@ ALLOWED_HOOKS=(
   # Lane 276: ignore unknown keys in bundled plugin extensions["ai.langalpha"]
   # ServerMeta with a debug log instead of rejecting the server during rolling deploys.
   "plugin-meta-tolerant"
+  # sync17: ratcheted allowlists for Dalton's intentional layer crossings and
+  # contract/catalog/prompt/bundle differences in upstream structural tests.
+  "sync17-layers"
+  "sync17-contract"
 )
 
 # P0 / P0-D hooks that must exist once P0 & P0-D are complete (--strict mode)

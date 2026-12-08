@@ -2002,9 +2002,13 @@ class SessionLifecycleMixin:
                 # DALTON-HOOK(stop-backup-attach): delegate stop backup (temporary attach, deadline, timing, logging) to Dalton service
                 from src.dalton.services.stop_backup import run_stop_backup
 
-                backup_outcome = await run_stop_backup(
-                    self, binding, workspace_id=workspace_id, durable_sandbox_id=durable_sandbox_id
-                )
+                async with asyncio.timeout(_STOP_BACKUP_DEADLINE_S):
+                    backup_outcome = await run_stop_backup(
+                        self,
+                        binding,
+                        workspace_id=workspace_id,
+                        durable_sandbox_id=durable_sandbox_id,
+                    )
                 backup_ms = backup_outcome.duration_ms
 
             # The last chance to read the disk before it is unreachable, so the

@@ -156,11 +156,13 @@ def _reset_caches() -> None:
     from src.config.core import clear_config_cache
     from src.dalton.data_map import builder as map_builder
     from src.dalton.settings import get_dalton_config
+    from src.server.agent_runtime import install_agent_runtime
 
     clear_config_cache()
     get_dalton_config.cache_clear()
     map_builder.set_turn_data_map(None)
     prompt_loader_mod.reset_loader()
+    install_agent_runtime()
 
 
 def check_skills_interception() -> dict[str, Any]:
@@ -235,6 +237,9 @@ async def check_managed_skill_prune() -> dict[str, Any]:
 
         async def _runtime_call(self, fn: Any, *args: Any, **_kwargs: Any) -> Any:
             return await fn(*args)
+
+        async def _exec_call(self, cmd: str, **_kwargs: Any) -> ExecResult:
+            return await self.runtime.exec(cmd)
 
     with tempfile.TemporaryDirectory(prefix="b3-managed-skills-") as tmp_dir:
         work_root = Path(tmp_dir)

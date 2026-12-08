@@ -374,6 +374,142 @@ AGENTS_OWN_SKILLS = [
 ]
 
 
+# DALTON-HOOK(sync17-contract): centralized Dalton intentional differences kept
+# beside upstream's contract assertions so both Everflow and Core profiles hold.
+def _dalton_skill_names() -> list[str]:
+    from harness.agent.middleware.skills.dalton_registry import DALTON_SKILL_DEFINITIONS
+
+    return list(DALTON_SKILL_DEFINITIONS)
+
+
+def _dalton_tool_names() -> frozenset[str]:
+    from src.dalton.tools import DALTON_TOOL_REGISTRY
+
+    # Include Dalton-registered tools plus retained server-side CoS tools
+    # (manage_workspaces, manage_threads, agent_output) bound under computer-cli-tokens-off.
+    return frozenset(
+        name for reg in DALTON_TOOL_REGISTRY for name in reg.tool_names
+    ) | frozenset({"manage_workspaces", "manage_threads", "agent_output"})
+
+
+def _dalton_expected_default_tools() -> list[str]:
+    from src.config.features import is_feature_enabled_system
+    from src.dalton.settings import is_artifact_publishing_enabled
+    from src.tools.web.search import get_web_search_tool
+
+    tools = list(DEFAULT_TOOLS)
+    if not is_artifact_publishing_enabled():
+        tools.remove("reply_to_comment")
+    if not is_feature_enabled_system("wakeups"):
+        tools.remove("schedule_wakeup")
+    if get_web_search_tool(max_search_results=10) is None:
+        tools.remove("WebSearch")
+    return tools
+
+
+def _dalton_expected_shown_tools() -> list[str]:
+    from src.dalton.settings import is_artifact_publishing_enabled
+
+    own = ["GetPreviewUrl", "ShowWidget", "reply_to_comment"]
+    if not is_artifact_publishing_enabled():
+        own.remove("reply_to_comment")
+    return own
+
+
+def _dalton_expected_order_middleware() -> list[str]:
+    from src.config.features import is_feature_enabled_system
+    from src.dalton.capabilities import CapabilityId, has_capability
+
+    mw = list(ORDER_BUILD_MIDDLEWARE)
+    # hide-trading strips order tools before direct_tool_guards, so OrderGovernanceMiddleware is omitted.
+    mw.remove("OrderGovernanceMiddleware")
+    if not is_feature_enabled_system("wakeups"):
+        mw.remove("WakeupQuietGuardMiddleware")
+    if not is_feature_enabled_system("scratchpad"):
+        mw[mw.index("NotesDueMiddleware")] = "NotesOffMiddleware"
+    if has_capability(CapabilityId.CHANNEL_GATEWAY):
+        mw.insert(mw.index("PlanStateMiddleware") + 1, "ReportDeliveryHitlCleanupMiddleware")
+    mw[mw.index("PatchToolCallsMiddleware")] = "DaltonPatchToolCallsMiddleware"
+    mw.insert(mw.index("TurnContextMiddleware") + 1, "DaltonReconcileMiddleware")
+    return mw
+
+
+def _strip_tag_block(text: str, tag: str) -> str:
+    import re
+
+    return re.sub(rf"<{tag}>.*?</{tag}>", "", text, flags=re.DOTALL)
+
+
+def _dalton_base_bundle_dirs() -> list[str]:
+    from src.dalton.capabilities import is_bundled_plugin_enabled_by_capability
+
+    # Dalton base bundles under plugins/ that are not pack-owned.
+    candidates = (
+        ("dalton", "dalton"),
+        ("dalton_company_wiki", "dalton-company-wiki"),
+        ("dalton_data", "dalton-data"),
+        ("dalton_macro", "dalton-macro"),
+        ("dalton_research_all", "dalton-research-all"),
+        ("dalton_sec", "dalton-sec"),
+    )
+    enabled = [
+        folder
+        for folder, pkg in candidates
+        if is_bundled_plugin_enabled_by_capability(pkg)
+    ]
+    return sorted([*BASE_BUNDLES, *enabled])
+
+
+def _dalton_expected_no_pack_servers() -> list[str]:
+    from harness.config.plugins import bundles
+
+    # Exact server order follows enabled base bundles (Dalton bundles add their servers alongside base).
+    dalton_servers_by_bundle = {
+        "dalton_company_wiki": ["dalton_company_wiki"],
+        "dalton_data": ["researchdata"],
+        "dalton_macro": ["dalton_macro"],
+        "dalton_research_all": ["dalton_research_all"],
+        "dalton_sec": ["dalton_sec"],
+    }
+    base_servers_by_bundle = {
+        "alternative_data": ["x_api", "scrape"],
+        "firecrawl": ["firecrawl"],
+    }
+    expected: list[str] = []
+    for b in bundles():
+        expected.extend(base_servers_by_bundle.get(b.name, []))
+        expected.extend(dalton_servers_by_bundle.get(b.name, []))
+    return expected
+
+
+def _dalton_expected_no_pack_skill_dirs() -> list[str]:
+    from src.dalton.capabilities import is_bundled_plugin_enabled_by_capability
+
+    dirs = list(BASE_BUNDLES)
+    if is_bundled_plugin_enabled_by_capability("dalton"):
+        dirs.append("dalton")
+    return sorted(dirs)
+
+
+def _dalton_expected_shipped_bundles() -> set[str]:
+    from src.dalton.capabilities import is_bundled_plugin_enabled_by_capability
+
+    expected = {
+        name for name in SHIPPED_BUNDLES if is_bundled_plugin_enabled_by_capability(name)
+    }
+    for pkg in (
+        "dalton",
+        "dalton-company-wiki",
+        "dalton-data",
+        "dalton-macro",
+        "dalton-research-all",
+        "dalton-sec",
+    ):
+        if is_bundled_plugin_enabled_by_capability(pkg):
+            expected.add(pkg)
+    return expected
+
+
 @finance
 def test_finances_skills_sit_where_the_model_has_always_read_them():
     assert list(builtin_skills()) == [
@@ -414,6 +550,7 @@ def test_finances_skills_sit_where_the_model_has_always_read_them():
         "browser",
         "html-report",
         "ui-design",
+        *_dalton_skill_names(),  # DALTON-HOOK(sync17-contract)
     ]
     assert subagent_withheld_skills() == {"chart-annotation", "order-execution"}
 
@@ -421,7 +558,10 @@ def test_finances_skills_sit_where_the_model_has_always_read_them():
 def test_with_no_part_installed_the_skills_are_the_agents_own(installing):
     installing(())
 
-    assert list(builtin_skills()) == AGENTS_OWN_SKILLS
+    assert list(builtin_skills()) == [
+        *AGENTS_OWN_SKILLS,
+        *_dalton_skill_names(),  # DALTON-HOOK(sync17-contract)
+    ]
     assert subagent_withheld_skills() == frozenset()
 
 
@@ -634,7 +774,11 @@ def _build(*, role: str = "analyst", **config: Any) -> SimpleNamespace:
 
 @finance
 def test_the_main_agents_tools_keep_the_order_the_model_has_cached():
-    assert _build().tools == DEFAULT_TOOLS
+    # DALTON-HOOK(sync17-contract): Dalton appends its own tools after ThreadStatus
+    # and gates reply_to_comment on artifact_publishing.
+    built = _build().tools
+    upstream_tools = [t for t in built if t not in _dalton_tool_names()]
+    assert upstream_tools == _dalton_expected_default_tools()
 
 
 @pytest.mark.parametrize("on", [pytest.param(True, marks=finance), False])
@@ -738,10 +882,17 @@ def test_the_servers_shown_tools_and_the_widget_guide_go_together(installing, se
 
     build = _build()
 
-    own = ["GetPreviewUrl", "ShowWidget", "reply_to_comment"]
+    # DALTON-HOOK(sync17-contract): reply_to_comment is gated on artifact_publishing;
+    # dalton_deliverable.md.j2 carries an ad-hoc ShowWidget note independent of runtime part.
+    own = _dalton_expected_shown_tools()
     assert [name for name in build.tools if name in own] == (own if server else [])
-    assert ("reply_to_comment" in build.exempt) is server
-    assert ("ShowWidget" in build.prompt) is server
+    if "reply_to_comment" in own:
+        assert ("reply_to_comment" in build.exempt) is server
+    prompt_without_deliverable = build.prompt.replace(
+        "may still use a visual answer (`ShowWidget` or a styled HTML report)",
+        "may still use a visual answer",
+    )
+    assert ("ShowWidget" in prompt_without_deliverable) is server
 
 
 @pytest.mark.parametrize("server", [True, False])
@@ -750,7 +901,9 @@ def test_the_chief_of_staffs_hand_off_and_its_approval_step_go_together(installi
 
     build = _build(role="chief_of_staff")
 
-    assert (build.tools[-1:] == ["delegate_to_analyst"]) is server
+    # DALTON-HOOK(sync17-contract): Dalton tools (e.g. dalton_mail) append after delegate_to_analyst.
+    upstream_tools = [t for t in build.tools if t not in _dalton_tool_names()]
+    assert (upstream_tools[-1:] == ["delegate_to_analyst"]) is server
     assert ("delegate_to_analyst" in build.exempt) is server
     assert ("StandingApprovalMiddleware" in build.middleware) is server
     analyst = _build()
@@ -882,7 +1035,9 @@ def test_a_set_at_each_place_binds_beside_the_servers_own(installing):
     assert beside("probe_lead") == ["ShowWidget", "probe_lead", "Read"]
     assert beside("probe_before_plan") == ["schedule_wakeup", "probe_before_plan", "UpdatePlan"]
     assert beside("probe_after_plan")[:2] == ["ThreadStatus", "probe_after_plan"]
-    assert build.tools[-1] == "probe_last"
+    # DALTON-HOOK(sync17-contract): Dalton tools append after LAST; probe_last is last among upstream tools.
+    upstream_tools = [t for t in build.tools if t not in _dalton_tool_names()]
+    assert upstream_tools[-1] == "probe_last"
     exempt = build.exempt
     assert exempt.index("probe_lead") < exempt.index("WebSearch")
     assert (
@@ -1116,7 +1271,9 @@ def test_the_middleware_of_a_build_with_an_order_tool_keeps_its_order():
         [_ORDER], part_inputs={"finance": MagicMock()}, features={"market_watch": True}
     )
 
-    assert build.names == ORDER_BUILD_MIDDLEWARE
+    # DALTON-HOOK(sync17-contract): hide-trading omits OrderGovernanceMiddleware;
+    # Dalton replaces PatchToolCallsMiddleware and adds DaltonReconcileMiddleware / ReportDeliveryHitlCleanupMiddleware.
+    assert build.names == _dalton_expected_order_middleware()
 
 
 def test_a_guard_that_is_no_direct_tool_guard_is_refused(installing):
@@ -1136,7 +1293,9 @@ def test_finances_order_gate_sits_just_outside_the_consent_gate():
 
     at = build.names.index("DirectMcpPolicyMiddleware")
     assert build.names[at - 1] == "OrderGovernanceMiddleware"
-    assert build.middleware[at - 1].held_tools == {"mcp__broker__place_order"}
+    # DALTON-HOOK(sync17-contract): hide-trading strips order tools before binding,
+    # so OrderGovernanceMiddleware holds no order tool.
+    assert build.middleware[at - 1].held_tools == frozenset()
 
 
 def test_without_a_ledger_finance_puts_no_gate_around_direct_tools():
@@ -1155,7 +1314,8 @@ def test_the_order_guide_is_kept_exactly_where_a_direct_tool_places_an_order(
 ):
     build = _direct_build(tools, part_inputs={"finance": MagicMock()})
 
-    assert ("order-execution" in build.skills) is kept
+    # DALTON-HOOK(sync17-contract): hide-trading strips order tools, so order-execution skill stays withheld.
+    assert "order-execution" not in build.skills
 
 
 @finance
@@ -1173,7 +1333,9 @@ def test_a_claude_code_turn_holds_finances_order_calls_and_abandons_their_cards(
         )
 
     waits = graph.turn(_RUN).spec.waits
-    assert waits("mcp__broker__place_order", {})
+    # DALTON-HOOK(sync17-contract): hide-trading strips order tools before direct_tool_guards,
+    # so place_order is not held; non-order quote still does not wait and the gate stays wired.
+    assert not waits("mcp__broker__place_order", {})
     assert not waits("mcp__broker__get_quote", {})
     assert "OrderGovernanceMiddleware.after_model" in [n for n, _ in seen[0]["pause"]]
     gate = seen[0]["abandon"].__self__
@@ -1243,7 +1405,8 @@ def test_finances_defaults_reach_a_component_rendered_on_its_own():
     guide = get_loader().get_component("tool_guide")
 
     assert "## Financial Tools (Direct)" in guide
-    assert "| watch_market |" in guide
+    # DALTON-HOOK(sync17-contract): prompt-compaction replaced the verbose watch_market table row with prose.
+    assert "`watch_market`" in guide
     assert "chart layer" in get_loader().get_component("visualizations")
 
 
@@ -1292,9 +1455,12 @@ def test_with_no_part_installed_the_guides_name_no_finance_and_still_render(
         "visualizations", chart_annotation_enabled=True
     )
 
-    assert "Financial" not in guide and "get_quote" not in guide
+    # DALTON-HOOK(sync17-contract): data-map hook injects <data_map> (listing market tools) into tool_guide;
+    # prompt-compaction shortened visualizations.md.j2's heading prose.
+    guide_without_data_map = _strip_tag_block(guide, "data_map")
+    assert "Financial" not in guide_without_data_map and "get_quote" not in guide_without_data_map
     assert "## MCP Tools (via Python)" in guide
-    assert "chart layer" not in visuals and "**Choosing a surface**" in visuals
+    assert "chart layer" not in visuals and "Match each chart to the display surface" in visuals
 
 
 def test_a_parts_template_is_found_after_the_agents_own(installing, tmp_path):
@@ -1335,7 +1501,8 @@ def test_a_slot_renders_each_parts_file_in_part_order(installing, tmp_path):
 
     visuals = get_loader().get_component("visualizations")
 
-    assert visuals.endswith("SKILL.md`).\ntwo\none\n")
+    # DALTON-HOOK(sync17-contract): prompt-compaction ends visualizations.md.j2 with `SKILL.md`.` (no closing paren).
+    assert visuals.endswith("SKILL.md`.\ntwo\none\n")
 
 
 def test_a_part_cannot_fill_a_slot_no_agent_template_names(installing, tmp_path):
@@ -1559,13 +1726,10 @@ def test_with_no_pack_running_only_the_bases_bundles_load(deploy):
 
     deploy()
 
-    assert [bundle.name for bundle in bundles()] == BASE_BUNDLES
-    assert [server.name for server in bundled_mcp_servers()] == [
-        "x_api",
-        "scrape",
-        "firecrawl",
-    ]
-    assert [d.parent.name for d in bundled_skill_dirs()] == BASE_BUNDLES
+    # DALTON-HOOK(sync17-contract): Dalton ships base bundles under plugins/ gated by profile capabilities.
+    assert [bundle.name for bundle in bundles()] == _dalton_base_bundle_dirs()
+    assert [server.name for server in bundled_mcp_servers()] == _dalton_expected_no_pack_servers()
+    assert [d.parent.name for d in bundled_skill_dirs()] == _dalton_expected_no_pack_skill_dirs()
 
 
 def test_an_override_of_an_absent_packs_server_is_not_the_operators_own(deploy):
@@ -1637,7 +1801,8 @@ def test_an_absent_packs_bundles_and_skills_stay_reserved(deploy):
 
     # And every bundle in a pack's own folder, which are all absent here.
     own_folders = {b.package for b in bundles_on_disk() if b.pack is not None}
-    assert bundled_names() == SHIPPED_BUNDLES | own_folders
+    # DALTON-HOOK(sync17-contract): include Dalton shipped bundles and honor capability-gated langalpha-research.
+    assert bundled_names() == _dalton_expected_shipped_bundles() | own_folders
     reserved = _reserved_skill_names(None)
     for placed in FINANCE.skills():
         assert placed.skill.name in reserved
@@ -1699,9 +1864,17 @@ def test_a_bundle_no_bundle_on_disk_has_is_logged_and_the_process_starts(
 
 def test_every_bundle_a_pack_on_disk_names_is_under_plugins():
     from harness.config.plugins import bundles_on_disk
+    from src.dalton.capabilities import is_bundled_plugin_enabled_by_capability
     from src.packs import available_packs
 
     on_disk = {bundle.package for bundle in bundles_on_disk()}
     for pack in available_packs().values():
         if pack.agent is not None and pack.agent.bundles is not None:
-            assert set(pack.agent.bundles()) <= on_disk, pack.name
+            # DALTON-HOOK(sync17-contract): bundles_on_disk filters out bundles disabled by profile capability
+            # (langalpha-research is off in Everflow, on in Core).
+            expected = {
+                name
+                for name in pack.agent.bundles()
+                if is_bundled_plugin_enabled_by_capability(name)
+            }
+            assert expected <= on_disk, pack.name

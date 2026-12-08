@@ -155,10 +155,11 @@ _ALLOWED_VIRTUAL_FILE_PREFIXES: tuple[str, ...] = (
 # must be handled here so new preference schemas cannot escape the guard.
 _KNOWN_FRONTEND_PREF_ZOD_FILES: dict[str, str] = {
     "lib/modelPreferences.ts": "model_preference_schemas",
-    "pages/Onboarding/welcome/profile.ts": "profile_fields",
+    "packs/finance/welcome/profile.ts": "profile_fields",
     "pages/Onboarding/onboardingPrefsSchema.ts": "other_preference_subschema:onboarding",
     "lib/dashboards/saved.ts": "other_preference_subschema:custom_dashboards",
     "lib/appBridge/useAppScopes.ts": "other_preference_subschema:app_scopes",
+    "hooks/useClaudeCodePlan.ts": "local_storage_only:hiddenNearingsSchema",
 }
 
 
@@ -1692,6 +1693,20 @@ def _verify_frontend_pref_zod_file(
         stale_sub = sorted(declared_subfields - extracted_subfields)
         assert not stale_sub, (
             f"settings_registry.yaml 中 {parent_key} 存在已失效的 schema_fields：{stale_sub}"
+        )
+        return
+
+    if kind.startswith("local_storage_only:"):
+        allowed = {
+            s.strip() for s in kind.split(":", 1)[1].split(",") if s.strip()
+        }
+        zod_schemas = _extract_all_zod_object_fields_in_source(
+            source, extra_string_consts=global_consts, recursive=True
+        )
+        extra_schemas = sorted(set(zod_schemas) - allowed)
+        assert not extra_schemas, (
+            f"web/src/{rel_path} 新增了未纳入校验的 Zod 对象模式：{extra_schemas}\n"
+            f"{FAILURE_GUIDANCE}"
         )
         return
 

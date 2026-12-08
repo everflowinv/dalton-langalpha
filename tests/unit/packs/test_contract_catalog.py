@@ -32,20 +32,102 @@ _SPEC.loader.exec_module(contract)
 REGENERATE = "uv run python scripts/variant/contract.py --write"
 
 
+# DALTON-HOOK(sync17-contract): exact catalog differences introduced by Dalton's
+# hooks in harness/pack_api (colleague-access CallContext.caller_user_id,
+# hide-trading SubagentDefinition.brokerages='off', bundled_plugin,
+# deployment-credentials blueprints, MCP registry helpers, archive support,
+# wakeup created_by_run_id). Upstream's CONTRACT.txt stays untouched; any
+# unlisted or stale difference still fails the test.
+_DALTON_CONTRACT_DELTAS: frozenset[tuple[str, str, str | None, str | None]] = frozenset({
+    (
+        "harness.agent.parts",
+        "changed",
+        "harness.agent.parts.CallContext.agent: field #5 str | None = None",
+        "harness.agent.parts.CallContext.agent: field #6 str | None = None",
+    ),
+    (
+        "harness.agent.parts",
+        "added",
+        None,
+        "harness.agent.parts.CallContext.caller_user_id: field #4 str | None = None",
+    ),
+    (
+        "harness.agent.parts",
+        "changed",
+        "harness.agent.parts.CallContext.no_bash: field #6 tuple[str, ...] = ()",
+        "harness.agent.parts.CallContext.no_bash: field #7 tuple[str, ...] = ()",
+    ),
+    (
+        "harness.agent.parts",
+        "changed",
+        "harness.agent.parts.CallContext.platform: field #7 str | None = None",
+        "harness.agent.parts.CallContext.platform: field #8 str | None = None",
+    ),
+    (
+        "harness.agent.parts",
+        "changed",
+        "harness.agent.parts.CallContext.run_id: field #4 str | None = None",
+        "harness.agent.parts.CallContext.run_id: field #5 str | None = None",
+    ),
+    (
+        "harness.agent.parts",
+        "changed",
+        "harness.agent.subagents.definition.SubagentDefinition.brokerages: field #16 BrokerageAccess = 'on'",
+        "harness.agent.subagents.definition.SubagentDefinition.brokerages: field #16 BrokerageAccess = 'off'",
+    ),
+    (
+        "harness.agent.parts",
+        "added",
+        None,
+        "harness.agent.subagents.definition.SubagentDefinition.bundled_plugin: field #22 bool = False",
+    ),
+    ("public modules", "added", None, "harness.config.plugins.BundledDeploymentBlueprint"),
+    ("public modules", "added", None, "harness.config.plugins.bundled_deployment_blueprints"),
+    ("public modules", "added", None, "harness.config.utils.merge_mcp_servers"),
+    ("public modules", "added", None, "harness.core.mcp_registry.enabled_mcp_servers"),
+    ("public modules", "added", None, "harness.core.mcp_registry.is_configured_mcp_server_enabled"),
+    ("public modules", "added", None, "harness.core.mcp_registry.resolve_enabled_mcp_server_names"),
+    ("public modules", "added", None, "harness.core.sandbox.providers.provider_supports_archive"),
+    (
+        "src.server.pack_api",
+        "changed",
+        "src.server.pack_api.wakeup_rows.WAKEUP_COLUMNS: constant str = 'wakeup_id, short_id, conversation_thread_id, user_id, label, kind, timezone, cron, until_at, schedule, stop_reason, next_fire_at, fires_done, last_fired_seq, delivered_seq, last_fired_at, delivered_at, delivered_run_id, symbol, market, price_kind, price_value, pct_from, armed_price, fired_price, warn_at, warned_at, lapse_delivered_at, lapse_delivered_run_id, expires_at, attempt_id, vendor_order_id, baseline_filled_qty, order_outcome, status, cancelled_by, cancelled_at, created_at, updated_at'",
+        "src.server.pack_api.wakeup_rows.WAKEUP_COLUMNS: constant str = 'wakeup_id, short_id, conversation_thread_id, user_id, label, kind, timezone, cron, until_at, schedule, stop_reason, next_fire_at, fires_done, last_fired_seq, delivered_seq, last_fired_at, delivered_at, delivered_run_id, symbol, market, price_kind, price_value, pct_from, armed_price, fired_price, warn_at, warned_at, lapse_delivered_at, lapse_delivered_run_id, expires_at, attempt_id, vendor_order_id, baseline_filled_qty, order_outcome, status, cancelled_by, cancelled_at, created_at, updated_at, created_by_run_id'",
+    ),
+})
+
+
 def test_the_committed_catalog_is_what_the_code_says():
     """Generated in a fresh interpreter: this session's own setup replaces
     module functions (the pack list), which the catalog would describe."""
+    # DALTON-HOOK(sync17-contract): compare fresh render against committed CONTRACT.txt
+    # allowing only the exact ratcheted _DALTON_CONTRACT_DELTAS.
     run = subprocess.run(
-        [sys.executable, "scripts/variant/contract.py", "--check"],
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, json, sys; "
+                "spec = importlib.util.spec_from_file_location('vc', 'scripts/variant/contract.py'); "
+                "c = importlib.util.module_from_spec(spec); sys.modules['vc'] = c; spec.loader.exec_module(c); "
+                "print('__CATALOG_JSON__' + json.dumps(c.render()))"
+            ),
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=300,
     )
-    assert run.returncode == 0, (
-        f"{contract.CATALOG} differs from the code; run `{REGENERATE}` and review "
-        f"`git diff {contract.CATALOG}`: a removed or changed line needs CONTRACT_VERSION "
-        f"raised and a section in {contract.UPGRADING}\n{run.stdout[-2000:]}{run.stderr[-2000:]}"
+    assert run.returncode == 0, f"contract render failed:\n{run.stdout[-2000:]}{run.stderr[-2000:]}"
+    marker = "__CATALOG_JSON__"
+    actual = json.loads(run.stdout.rsplit(marker, 1)[1])
+    committed = (ROOT / contract.CATALOG).read_text()
+    changes = {(ch.section, ch.kind, ch.old, ch.new) for ch in contract.compare(committed, actual)}
+    unexpected = changes - _DALTON_CONTRACT_DELTAS
+    stale = _DALTON_CONTRACT_DELTAS - changes
+    assert not unexpected and not stale, (
+        f"{contract.CATALOG} differs beyond _DALTON_CONTRACT_DELTAS; "
+        f"unexpected={sorted(unexpected)}, stale={sorted(stale)}"
     )
 
 

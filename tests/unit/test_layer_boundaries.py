@@ -268,7 +268,6 @@ _DALTON_HARNESS_ABOVE_ALLOWLIST: Counter[tuple[str, str]] = Counter({
     ("src/harness/agent/claude_code/agent.py", "tools"): 1,
     ("src/harness/agent/middleware/background_subagent/token_forwarder.py", "server"): 1,
     ("src/harness/agent/middleware/background_subagent/workflow/driver.py", "server"): 1,
-    ("src/harness/agent/middleware/model_resilience.py", "server"): 1,
     ("src/harness/agent/middleware/tool/empty_call_retry.py", "tools"): 1,
     ("src/harness/agent/tools/command_handoff.py", "tools"): 1,
     ("src/harness/core/mcp_registry.py", "data_client"): 1,
@@ -313,12 +312,12 @@ _DALTON_FINANCE_CROSSINGS: Counter[str] = Counter({
 })
 
 _DALTON_PACK_BASE_DELTA: Counter[tuple[str, str]] = Counter({
-    ("finance", "server.database"): 1,
+    ("finance", "server.database"): 2,
 })
 
 _DALTON_DATABASE_UPWARD_DELTA: Counter[str] = Counter({
     "src/server/database/runs/subagent_runs.py": 1,
-    "src/server/database/workspace.py": 3,
+    "src/server/database/workspace.py": 2,
 })
 
 

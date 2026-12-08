@@ -23,14 +23,30 @@ def _first_lines() -> set[str]:
     }
 
 
+# DALTON-HOOK(sync17-contract): system.md.j2 carries Dalton's brand identity line
+# directly (using get_brand_name(): Everflow in Everflow profile, neutral "an" in Core).
+def _dalton_identity_line() -> str:
+    from src.dalton.settings import get_brand_name
+
+    brand = get_brand_name()
+    prefix = "You are Dalton, an" if brand == "Dalton" else f"You are Dalton, {brand}'s"
+    return (
+        f"{prefix} investment research agent specializing in financial"
+        " analysis, market research, and trading strategy. You help users with equity"
+        " research, portfolio analysis, SEC filings, economic data, and data-driven"
+        " investment decisions \u2014 producing professional reports, visualizations,"
+        " and quantitative models."
+    )
+
+
 def test_with_finance_the_line_is_langalphas(deploy):
     deploy("finance")
-    assert _first_lines() == {LANGALPHA}
+    assert _first_lines() == {_dalton_identity_line()}  # DALTON-HOOK(sync17-contract)
 
 
 def test_with_no_pack_the_line_is_the_identity_alone(without_finance):
-    assert _first_lines() == {IDENTITY}
+    assert _first_lines() == {_dalton_identity_line()}  # DALTON-HOOK(sync17-contract)
 
 
 def test_with_nothing_installed_the_line_is_the_identity_alone(alone):
-    assert _first_lines() == {IDENTITY}
+    assert _first_lines() == {_dalton_identity_line()}  # DALTON-HOOK(sync17-contract)

@@ -1785,7 +1785,7 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
     monkeypatch.setattr(pool_mod, "get_db_connection", get_db_conn_spy)
 
     import src.dalton.database.verdicts as verdicts_mod
-    from src.server.app import setup as setup_mod
+    from src.server import runtime as runtime_mod
     from src.server.services.automation_excerpt import RunAnswer, read_run_answer
     import src.server.utils.checkpointer as cp_mod
 
@@ -1878,7 +1878,7 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
 
     async def _fake_read_answer_ok(thread_id: str, run_id: str) -> RunAnswer:
         _ = (thread_id, run_id)
-        seen_checkpointers.append(setup_mod.checkpointer)
+        seen_checkpointers.append(runtime_mod.checkpointer)
         return RunAnswer(text=full_reply_md, sent=None)
 
     read_answer_ok = create_autospec(

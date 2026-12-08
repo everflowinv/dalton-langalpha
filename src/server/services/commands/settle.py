@@ -254,7 +254,10 @@ async def settle(
     if staged is not None and ended.get("outbox_layers"):
         staged.emit()
         # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
-        if ended.get("_pending_chart_snapshots") and staged.bodies:
+        staged_bodies = getattr(staged, "bodies", None) or getattr(
+            getattr(staged, "staged", None), "bodies", None
+        )
+        if ended.get("_pending_chart_snapshots") and staged_bodies:
             try:
                 from src.dalton.channel_chart_snapshots import (
                     schedule_chart_snapshots_render,
@@ -264,7 +267,7 @@ async def settle(
                     thread_id=str(ended["conversation_thread_id"]),
                     run_id=str(ended["run_id"]),
                     user_id=str(ended.get("user_id") or ""),
-                    bodies=staged.bodies,
+                    bodies=staged_bodies,
                     registered_entries=ended.get("_pending_chart_snapshots"),
                 )
             except Exception:
