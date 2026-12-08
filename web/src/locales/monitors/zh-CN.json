@@ -74,6 +74,16 @@
     "savedToast": "已更新可见范围",
     "saveFailed": "更新可见范围失败，请重试"
   },
+  "deleteDialog": {
+    "trigger": "删除",
+    "deleteAria": "删除监控面板《{{title}}》",
+    "title": "删除监控面板",
+    "message": "删除后列表不再显示《{{title}}》，已有分享链接将失效，工作区里的原文件保留",
+    "confirm": "删除",
+    "confirming": "删除中…",
+    "deletedToast": "已删除",
+    "deleteFailed": "删除失败，请重试"
+  },
   "sharedDocuments": {
     "title": "分享的文档",
     "sharedByMe": "我分享的",

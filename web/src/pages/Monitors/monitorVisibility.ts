@@ -1,3 +1,4 @@
+import { apiErrorDetail, apiErrorDetailMessage, apiValidationErrors } from '@/api/errors';
 import type { SegmentedOption } from '@/components/ui/segmented-control';
 import { useAccount } from '@/hooks/useAccount';
 import { useShareOut } from '@/hooks/useSharedWorkspaces';
@@ -16,6 +17,30 @@ export function canEditMonitorVisibility(
   const uid = currentUserId?.trim();
   const ownerId = monitor.owner_user_id?.trim();
   return Boolean(uid && ownerId && uid === ownerId);
+}
+
+export function canDeleteMonitor(
+  monitor: Pick<MonitorSummary, 'source_kind' | 'can_manage'>,
+  publicMode = false,
+): boolean {
+  if (publicMode) return false;
+  if (monitor.source_kind === 'data_job') return false;
+  return Boolean(monitor.can_manage);
+}
+
+export function extractMonitorErrorDetail(err: unknown): string | null {
+  const invalid = apiValidationErrors(err);
+  if (invalid.length > 0) {
+    return invalid.map((e) => (e.loc ? `${e.loc}: ${e.message}` : e.message)).join('; ');
+  }
+  const objectMessage = apiErrorDetailMessage(err)?.trim();
+  if (objectMessage) return objectMessage;
+  const detail = apiErrorDetail(err);
+  if (typeof detail === 'string') {
+    const trimmed = detail.trim();
+    return trimmed ? trimmed : null;
+  }
+  return null;
 }
 
 export function useMonitorPublicAllowed(workspaceId: string | null | undefined): boolean {

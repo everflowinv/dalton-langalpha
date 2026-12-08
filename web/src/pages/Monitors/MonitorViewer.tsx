@@ -1,8 +1,8 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ArrowLeft, Check, ChevronDown, Code, Copy, Download, ExternalLink, Eye, FileCode2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, Code, Copy, Download, ExternalLink, Eye, FileCode2, Trash2 } from 'lucide-react';
 import { withCopy } from '@/i18n';
 import { isMarkdownFile } from '@/lib/dalton/sharedMarkdown';
 import { downloadServedFile } from '@/pages/SharedChat/api';
@@ -20,6 +20,7 @@ import { useLocale } from '@/hooks/useLocale';
 import { GRANT_RENEW_MARGIN_MS, MIN_RENEW_INTERVAL_MS, msUntilRenewal } from '@/lib/expiry';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
+import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
 import { BridgedFrame, type FrameSource, type HtmlFrameDocState } from '@/pages/ChatAgent/components/viewers/html/BridgedFrame';
 import { docStatesEqual } from '@/pages/ChatAgent/components/viewers/html/pageProtocol';
 import { SERVED_HTML_SANDBOX } from '@/pages/ChatAgent/components/viewers/html/sandbox';
@@ -30,15 +31,21 @@ import { useBridgeMessage } from '@/pages/ChatAgent/components/viewers/html/useP
 // the viewer brings its own styles; otherwise its frame host has no height.
 import './Monitors.css';
 import {
+  deleteMonitor,
   getMonitorDetail,
   getPublicMonitorDetail,
   mintMonitorGrant,
   monitorPermalink,
   monitorShareUrl,
   type MonitorDetail,
+  type MonitorSummary,
 } from './api';
 import { MonitorVisibilityDialog } from './MonitorVisibilityDialog';
-import { canEditMonitorVisibility } from './monitorVisibility';
+import {
+  canDeleteMonitor,
+  canEditMonitorVisibility,
+  extractMonitorErrorDetail,
+} from './monitorVisibility';
 
 interface MonitorViewerProps {
   slug: string;
@@ -55,6 +62,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
   const locale = useLocale();
   const navigate = useNavigate();
   const { userId } = useAuth();
+  const queryClient = useQueryClient();
   // Anonymous public viewers must not hit authenticated /api/v1/dalton/capabilities
   // (which 401s under Supabase auth); GET /api/v1/dalton/monitors/public/{slug} already
   // enforces data_jobs server-side and returns 404 when disabled.
@@ -91,11 +99,14 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
   const [rawSource, setRawSource] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [visibilityDialogOpen, setVisibilityDialogOpen] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     setSelectedSeq(null);
     setRawSource(false);
     setVisibilityDialogOpen(false);
+    setDeleteDialogOpen(false);
   }, [slug]);
 
   // Periodically renew monitor_grant before its 12h expiry and push to iframe via postMessage.
@@ -306,7 +317,40 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
     Boolean(monitor.can_manage && monitor.source_kind === 'workspace' && monitor.workspace_id);
 
   const canEditVisibility = canEditMonitorVisibility(monitor, userId, publicMode);
+  const canDelete = canDeleteMonitor(monitor, publicMode);
   const isDataJob = monitor.source_kind === 'data_job';
+
+  const handleConfirmDelete = async () => {
+    setDeleting(true);
+    try {
+      await deleteMonitor(monitor.slug);
+      await queryClient.cancelQueries({ queryKey: queryKeys.daltonMonitors.list() });
+      queryClient.setQueryData<MonitorSummary[]>(
+        queryKeys.daltonMonitors.list(),
+        (prev) => prev?.filter((item) => item.monitor_id !== monitor.monitor_id),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.daltonMonitors.list() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.daltonMonitors.sharedDocuments() });
+      if (monitor.artifact_id) {
+        queryClient.setQueryData(queryKeys.daltonMonitors.byArtifact(monitor.artifact_id), null);
+      }
+      if (monitor.workspace_id) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.artifacts.pathsIn(monitor.workspace_id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.shareLinks.byWorkspace(monitor.workspace_id) });
+      }
+      toast({ description: t('monitors:deleteDialog.deletedToast') });
+      navigate('/monitors', { replace: true });
+      queryClient.removeQueries({ queryKey: queryKeys.daltonMonitors.detail(monitor.slug) });
+    } catch (err) {
+      toast({
+        description: extractMonitorErrorDetail(err) ?? t('monitors:deleteDialog.deleteFailed'),
+        variant: 'destructive',
+      });
+    } finally {
+      setDeleting(false);
+      setDeleteDialogOpen(false);
+    }
+  };
 
   return (
     <div className="monitors-viewer">
@@ -454,6 +498,21 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
               <span className="hidden sm:inline">{t('monitors:goToSource')}</span>
             </Button>
           )}
+
+          {canDelete && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="monitor-delete-trigger"
+              className="monitor-topbar-remove tap-target h-[28px] w-[28px] shrink-0"
+              title={t('monitors:deleteDialog.deleteAria', { title: monitor.title })}
+              aria-label={t('monitors:deleteDialog.deleteAria', { title: monitor.title })}
+              onClick={() => setDeleteDialogOpen(true)}
+            >
+              <Trash2 size={12} />
+            </Button>
+          )}
         </div>
       </header>
 
@@ -535,6 +594,25 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
           open={visibilityDialogOpen}
           monitor={monitor}
           onClose={() => setVisibilityDialogOpen(false)}
+        />
+      )}
+      {canDelete && (
+        <ConfirmDialog
+          open={deleteDialogOpen}
+          onOpenChange={(open) => {
+            if (!open && !deleting) setDeleteDialogOpen(false);
+          }}
+          title={t('monitors:deleteDialog.title')}
+          message={t('monitors:deleteDialog.message', {
+            title: monitor.title,
+          })}
+          confirmLabel={
+            deleting
+              ? t('monitors:deleteDialog.confirming')
+              : t('monitors:deleteDialog.confirm')
+          }
+          confirmDisabled={deleting}
+          onConfirm={handleConfirmDelete}
         />
       )}
     </div>
