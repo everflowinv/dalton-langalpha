@@ -245,11 +245,38 @@ def _inject_external_link_part(xlsx_path: Path) -> None:
             zout.writestr(info, payload[info.filename])
 
 
+def _make_changelog_only_cand(base: Path, *, name: str | None = None) -> Path:
+    """Create a distinct candidate copy of ``base`` by appending one changelog row in XML only,
+    preserving every other sheet, <v> cache, <calcPr>, SST, and external link byte-identically."""
+    cand = base.with_name(name or f"{base.stem}_cand{base.suffix}")
+    infos, payload = mhooks._read_package(base)
+    parts = mhooks._sheet_parts(payload)
+    cl_name = mfp.find_changelog_sheet(list(parts))
+    assert cl_name is not None and cl_name in parts
+    cl_part = parts[cl_name]
+    root = etree.fromstring(payload[cl_part], mhooks._XML)
+    sd = root.find(f"{{{mhooks._SML}}}sheetData")
+    assert sd is not None
+    max_r = max((int(r.get("r") or 0) for r in sd.findall(f"{{{mhooks._SML}}}row")), default=1)
+    nxt = max_r + 1
+    row_el = etree.SubElement(sd, f"{{{mhooks._SML}}}row", r=str(nxt))
+    c_el = etree.SubElement(row_el, f"{{{mhooks._SML}}}c", r=f"A{nxt}", t="inlineStr")
+    is_el = etree.SubElement(c_el, f"{{{mhooks._SML}}}is")
+    t_el = etree.SubElement(is_el, f"{{{mhooks._SML}}}t")
+    t_el.text = "v02"
+    payload[cl_part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    with zipfile.ZipFile(cand, "w") as zout:
+        for info in infos:
+            zout.writestr(info, payload[info.filename], compress_type=info.compress_type)
+    return cand
+
+
 def test_unchanged_baseline_has_zero_actionable_and_single_engine_note(tmp_path: Path) -> None:
     ws, rdir, base = _copy_fixture_to_ws(tmp_path)
-    # Generate consensus diff bound to base so both enabled stages (check & consensus) complete
+    cand = _make_changelog_only_cand(base, name="China_Ecommerce_v02.xlsx")
+    # Generate consensus diff bound to cand so both enabled stages (check & consensus) complete
     mcons.compute_consensus_diff(
-        model_path=base,
+        model_path=cand,
         ticker="JD",
         research_dir=rdir,
         consensus_data={
@@ -262,7 +289,7 @@ def test_unchanged_baseline_has_zero_actionable_and_single_engine_note(tmp_path:
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir,
-        candidate_path=base,
+        candidate_path=cand,
         baseline_path=base,
         run_id="run-clean-01",
     )
@@ -346,8 +373,9 @@ def test_realistic_dirty_baseline_zero_actionable_and_json_safe_fingerprint(tmp_
     # Circular reference via defined_names enters circular_baseline
     assert any("Model - JD!E53" in scc and "Model - JD!E54" in scc for scc in fp["circular_baseline"])
 
-    # Unchanged realistic dirty baseline MUST yield actionable == 0!
-    chk = mchk.run_checks(candidate_path=base, ticker="JD", baseline_path=base, fingerprint=fp)
+    # Distinct candidate with untouched realistic dirty baseline MUST yield actionable == 0!
+    cand = _make_changelog_only_cand(base, name="China_Ecommerce_realistic_v02.xlsx")
+    chk = mchk.run_checks(candidate_path=cand, ticker="JD", baseline_path=base, fingerprint=fp)
     assert chk["counts"]["actionable"] == 0, chk["findings"]
     leg_cells = {(f["check_id"], f.get("cell")) for f in chk["findings"] if f["severity_class"] == "baseline_legacy"}
     assert ("C13", "E49") in leg_cells
@@ -1776,6 +1804,7 @@ def test_consensus_snapshot_isolation_and_diff_thresholds(tmp_path: Path) -> Non
         "basis": {
             "fiscal_year_end_month": 12,
             "currency": "RMB",
+            "unit": "RMB MM",
             "accounting_basis": "GAAP",
             "share_basis": "ordinary",
             "reflects_latest_earnings": True,
@@ -1863,7 +1892,10 @@ def test_consensus_snapshot_isolation_and_diff_thresholds(tmp_path: Path) -> Non
     _inject_xml_v_values(cand_reord, {"vs Consensus": {"D2": (None, str(house_2026_rev)), "E2": (None, "0.99")}})
     res_reord = mcons.write_consensus_snapshot(
         model_path=cand_reord,
-        consensus_data={"items": [{"period": "2026E", "metric": "Total Revenue", "consensus": 11000.0}]},
+        consensus_data={
+            "basis": {"currency": "RMB", "unit": "RMB MM"},
+            "items": [{"period": "2026E", "metric": "Total Revenue", "consensus": 11000.0}],
+        },
         sheet_name="vs Consensus",
     )
     assert res_reord["layout_mode"] == "existing_table"
@@ -1891,7 +1923,10 @@ def test_consensus_snapshot_isolation_and_diff_thresholds(tmp_path: Path) -> Non
     wb_u.close()
     res_unrec = mcons.write_consensus_snapshot(
         model_path=cand_unrec,
-        consensus_data={"items": [{"period": "2026E", "metric": "Total Revenue", "consensus": 11500.0, "house_formula": "='Model - JD'!G6"}]},
+        consensus_data={
+            "basis": {"currency": "RMB", "unit": "RMB MM"},
+            "items": [{"period": "2026E", "metric": "Total Revenue", "consensus": 11500.0, "house_formula": "='Model - JD'!G6"}],
+        },
         sheet_name="vs Consensus",
     )
     assert res_unrec["layout_mode"] == "isolated_block"
@@ -2515,6 +2550,7 @@ def test_stale_consensus_diff_hash_is_stage_failure_only_and_cross_run_id_reject
     - Same-hash model-check.md from an earlier run_id is rejected by write_fallback_ledger and verify_done;
       verify_done also enforces all 4 count classes."""
     ws, rdir, base = _copy_fixture_to_ws(tmp_path)
+    cand = _make_changelog_only_cand(base, name="China_Ecommerce_stale_v02.xlsx")
     dump_dir = rdir / "model_dump"
     dump_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2529,7 +2565,7 @@ def test_stale_consensus_diff_hash_is_stage_failure_only_and_cross_run_id_reject
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir,
-        candidate_path=base,
+        candidate_path=cand,
         baseline_path=base,
         run_id="run-A",
     )
@@ -2544,7 +2580,7 @@ def test_stale_consensus_diff_hash_is_stage_failure_only_and_cross_run_id_reject
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir,
-        candidate_path=base,
+        candidate_path=cand,
         kind="modeling",
         failed_stages=["consensus"],
         run_id="run-B",
@@ -2573,7 +2609,7 @@ def test_stale_consensus_diff_hash_is_stage_failure_only_and_cross_run_id_reject
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir,
-        candidate_path=base,
+        candidate_path=cand,
         baseline_path=base,
         run_id="run-C",
     )
@@ -3108,12 +3144,26 @@ def test_consensus_unaligned_currency_basis_is_missing_evidence_not_actionable(t
     assert diff_res["items"][0]["exceeds_threshold"] is False
     assert diff_res["items"][0]["missing_rationale"] is False
 
-    # Same-hash unchanged baseline with this unaligned consensus-diff.json -> actionable == 0, C04 missing_evidence!
+    # Distinct candidate with untouched model sheets and unaligned consensus-diff.json -> actionable == 0, C04 missing_evidence!
+    cand_unaligned = _make_changelog_only_cand(base, name="China_Ecommerce_unaligned_v02.xlsx")
+    mcons.compute_consensus_diff(
+        model_path=cand_unaligned,
+        ticker="JD",
+        research_dir=rdir,
+        consensus_data={
+            "source_type": "USD Sell-Side",
+            "as_of_date": "2026-11-27",
+            "basis": {"currency": "USD"},
+            "items": [
+                {"period": "2026E", "metric": "Total Revenue", "consensus": 1600.0},
+            ],
+        },
+    )
     chk = mchk.write_check_and_ledger(
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir,
-        candidate_path=base,
+        candidate_path=cand_unaligned,
         baseline_path=base,
         run_id="run-unaligned-cons-01",
     )
@@ -3778,8 +3828,9 @@ def test_unchanged_model_never_triggers_c04_actionable_and_unit_scale_alignment(
 
     # 1. Unchanged model + consensus diff with explicit RMB raw unit (10^6 x House MM) -> aligned 0% diff, actionable == 0
     rdir_scaled = ws / "research" / "2026-11-27-cons-scaled"
+    cand_unch = _make_changelog_only_cand(base, name="China_Ecommerce_c04_v02.xlsx")
     diff_scaled = mcons.compute_consensus_diff(
-        model_path=base,
+        model_path=cand_unch,
         ticker="JD",
         research_dir=rdir_scaled,
         consensus_data={
@@ -3798,17 +3849,17 @@ def test_unchanged_model_never_triggers_c04_actionable_and_unit_scale_alignment(
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir_scaled,
-        candidate_path=base,
+        candidate_path=cand_unch,
         baseline_path=base,
         run_id="run-c04-scaled",
     )
     assert chk_scaled["counts"]["actionable"] == 0, chk_scaled["findings"]
     assert chk_scaled["final_status"] == "pass"
 
-    # 2. Unchanged model + raw 10^6 consensus WITHOUT declared unit_scale -> missing_evidence, actionable == 0
+    # 2. Untouched model sheets + raw 10^6 consensus WITHOUT declared unit_scale -> missing_evidence, actionable == 0
     rdir_unspec = ws / "research" / "2026-11-27-cons-unspec"
     diff_unspec = mcons.compute_consensus_diff(
-        model_path=base,
+        model_path=cand_unch,
         ticker="JD",
         research_dir=rdir_unspec,
         consensus_data={
@@ -3826,16 +3877,16 @@ def test_unchanged_model_never_triggers_c04_actionable_and_unit_scale_alignment(
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir_unspec,
-        candidate_path=base,
+        candidate_path=cand_unch,
         baseline_path=base,
         run_id="run-c04-unspec",
     )
     assert chk_unspec["counts"]["actionable"] == 0, chk_unspec["findings"]
     assert any(f["check_id"] == "C04" and f["severity_class"] == "missing_evidence" for f in chk_unspec["findings"])
 
-    # 3. Unchanged model + same-scale >5% gap with NO rationale (3Q26E has no sheet rationale) -> baseline_legacy, actionable == 0!
+    # 3. Untouched model sheets + same-scale >5% gap with NO rationale (3Q26E has no sheet rationale) -> baseline_legacy, actionable == 0!
     diff_gap = mcons.compute_consensus_diff(
-        model_path=base,
+        model_path=cand_unch,
         ticker="JD",
         research_dir=rdir_same,
         consensus_data={
@@ -3850,7 +3901,7 @@ def test_unchanged_model_never_triggers_c04_actionable_and_unit_scale_alignment(
         workspace_dir=ws,
         ticker="JD",
         research_dir=rdir_same,
-        candidate_path=base,
+        candidate_path=cand_unch,
         baseline_path=base,
         run_id="run-c04-unchanged",
     )

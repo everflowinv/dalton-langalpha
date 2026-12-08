@@ -2009,11 +2009,12 @@ def _apply_edit_plan_core(
     else:
         fp = model_fingerprint.build_fingerprint(base, ticker=ticker)
 
-    is_template_build = (
+    is_explicit_new_build = (
         str(mode).strip().lower() == "build"
         or str(plan.get("mode") or "").strip().lower() == "build"
-        or _is_empty_cache_workbook(base)
+        or base.name == "default_model_template.xlsx"
     )
+    is_template_build = is_explicit_new_build or _is_empty_cache_workbook(base)
     if is_template_build and skip_recalc:
         raise ValueError(
             "Refusing --skip-recalc on default-template / build mode: recalculation is required so formulas do not ship with empty cached values"
@@ -2564,6 +2565,7 @@ def _apply_edit_plan_core(
 
     coord_map["mode"] = "build" if is_template_build else "update"
     coord_map["from_default_template"] = is_template_build
+    coord_map["explicit_new_build"] = is_explicit_new_build
 
     # Merge ONLY sheets with actual cell writes (or clone_columns) from editing_tmp back into the
     # post-insert donor package so EVERY other sheet (including structural-op-only / added_period_cols-only
@@ -2979,6 +2981,15 @@ def _apply_edit_plan_core(
                 recalc_res["full_calc_on_load_enabled"] = True
             else:
                 _preserve_calcpr_from_donor(staged_post, donor_path)
+                # Clear openpyxl's default fullCalcOnLoad="1" ONLY on explicit new builds
+                # when LibreOffice itself succeeded; existing models, auto/unspecified, or
+                # IronCalc recalculations keep donor <calcPr> unchanged.
+                if (
+                    is_explicit_new_build
+                    and recalc_res.get("status") == "success"
+                    and str(recalc_res.get("engine") or "").strip().lower() == "libreoffice"
+                ):
+                    model_xlsx_hooks.set_full_calc_on_load(staged_post, False)
             try:
                 verify_modeling_lock_ownership(ws_root, norm_run_id)
             except ValueError:

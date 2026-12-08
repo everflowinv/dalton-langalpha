@@ -31,7 +31,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. **原模型保持只读，按版本链递增保存。**
    - 用户提供了原模型或工作区已有模型时，在原模型基础上原地维护，原件保持只读，修改版另存至 `model/`：
      - 单公司模型命名为 `model/<TICKER>-model-v<NN>.xlsx`（首次为 `v01`，后续取最大版本号加一）；
-     - 多公司行业整本模型保留整本结构，沿用原文件名格式递增版本号或日期（如 `model/China_Ecommerce_v03.xlsx` → `model/China_Ecommerce_v04.xlsx`），一轮只更新目标公司所属工作表与变更记录，保持其他公司工作表原样。
+     - 多公司行业整本模型保留整本结构，沿用原文件名格式递增版本号或日期（如 `model/China_Ecommerce_v03.xlsx` → `model/China_Ecommerce_v04.xlsx`），一轮只更新目标公司所属工作表与变更记录，保持其他公司工作表原样；
+     - 从多公司整本拆出单家模型时，另存为 `model/<TICKER>-model-v<NN>.xlsx`，保留目标公司对应工作表与变更记录；执行首查与复查时传入整本基线并补充 `--extract-single`（目标即 `--ticker`），归属其他公司的被移除工作表汇总成一条说明，保留工作表照常检查。
 
 ## 二、标准执行流程（`company-model` 工作流）
 
@@ -63,20 +64,22 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **确定起点与提取指纹**：
    - 优先采用用户本次指定或上传的文件，其次取 `data/models.json` 中 `current` 对应的已登记路径；`model/` 与 `models/` 并存时先比对 `SHA-256`，一致则以 `model/` 为准，不同时按内容与交付记录确认。
    - 运行 `python3 .agents/skills/dalton-model/scripts/model_fingerprint.py <起点模型或默认模板> --ticker <TICKER> --out research/<as_of>-model-<TICKER>/model_dump/<TICKER>-fingerprint.json` 提取基线指纹、行项类型映射与样式画像。
-   - 收集一手财报、历次指引与市场一致预期原始数据（落盘 `data/consensus/<YYYY-MM-DD_HHMM>.json`）。
+   - 收集一手财报、历次指引与市场一致预期原始数据（落盘 `data/consensus/<YYYY-MM-DD_HHMM>.json`），再按 `references/sanity-check.md` §1 换成写明期间与量级的比对文件 `data/consensus/<YYYY-MM-DD_HHMM>_items.json`，下文的 `<consensus_items.json>` 指这个文件。
 2. **受控原地编辑与母本缓存保护**：
    - 读取 `.agents/skills/dalton-model/references/forecast-rules.md`、`rollforward.md` 与 `format-spec.md`。
    - 首次落盘前先运行 `python3 .agents/skills/dalton-model/scripts/model_edit.py next-path --workspace-dir . --ticker <TICKER>`（有起点模型时补 `--baseline <起点模型>`）绑定本轮输出路径 `<新候选路径>`，再统一通过 `python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline <起点模型> --ticker <TICKER> --plan <edit_plan.json> --out <新候选路径> --workspace-dir . --fingerprint <fingerprint.json> --coord-map-out <R>/model_dump/coord_map.json --mode <build|update>`（有基线哈希约束时补 `--expected-baseline-sha256 <起点64位SHA-256>`）执行扩列（保持原 `<calcPr>`）、只改目标单元格、在候选落盘前先从母本恢复非目标公司表与外链/插件/未改公式缓存，再在临时副本用 LibreOffice 复算并仅合并非错误计算值。
    - **大脚本与大文件分段写**：较大的建模脚本或编辑计划按工作表或分节分段完成——先写主框架，再逐段追加或拆成小模块文件，每次写入控制在 300 行以内，每完成一段即运行或检查一段；修改既有模型或大文件时通过 `model_edit.py` 或局部替换完成，保留原表缓存与冻结窗格；已产出的大段中间结果（数据表、核对输出）存为文件，后续按需只读目标片段。
 3. **一致预期快照与差异对照**（详见 `.agents/skills/dalton-model/references/sanity-check.md`）：
-   - 运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model <当前候选路径> --consensus <consensus.json> --coord-map <R>/model_dump/coord_map.json` 将外部参考值写入独立快照区，运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus.json>` 在 `<R>/model_dump/` 生成 `consensus-diff.md` 与 `consensus-diff.json`。
+   - 运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model <当前候选路径> --ticker <TICKER> --consensus <consensus_items.json> --coord-map <R>/model_dump/coord_map.json` 将外部参考值写入独立快照区，运行 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus_items.json>` 在 `<R>/model_dump/` 生成 `consensus-diff.md` 与 `consensus-diff.json`。
    - 超阈值项拆源复核一次：若需调整自身驱动假设，先对 `<当前候选路径>` 重提指纹并取其当前 64 位 SHA-256，再用下述第 4 步相同的增量 `model_edit.py apply` 命令（`--baseline <当前候选路径> --out <当前候选路径> --in-place --prior-coord-map <R>/model_dump/coord_map.json --coord-map-out <R>/model_dump/coord_map.json --expected-baseline-sha256 <当前候选64位SHA-256>`）只改驱动假设并合并坐标映射，随后按最新模型哈希重跑 `model_consensus.py diff` 刷新差异表；有可核实独立依据则保留并在对照表与变更记录写明一句具体理由。
 4. **本轮范围检查与最多两轮修改回路**：
-   - 运行 `python3 .agents/skills/dalton-model/scripts/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <当前候选路径> --baseline <起点模型> --fingerprint <fingerprint.json> --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode <build|update> --fix-round <0|1|2>`，在免语言审查目录 `<R>/model_dump/` 输出 `model-check.md`、`model-review-pack.md`、`model-verification.json` 与（存在未决项时）`remaining-issues.md`。
+   - 运行 `python3 .agents/skills/dalton-model/scripts/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <当前候选路径> --baseline <起点模型> --fingerprint <fingerprint.json> --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode <build|update> --fix-round <0|1|2>`，在免语言审查目录 `<R>/model_dump/` 输出 `model-check.md`、`model-review-pack.md`、`model-verification.json` 与（存在未决项时）`remaining-issues.md`：
+     - **基线参数**：新建模型尚无起点原模型时，省略 `--baseline` 与 `--fingerprint`（按全量新模型检查）；有起点原模型时，首查与各轮复查的 `--baseline` 与 `--fingerprint` 始终指向本轮开始前的起点原模型及其初次指纹（定点修改时生成的 `<TICKER>-fix<N>-fingerprint.json` 仅供 `model_edit.py apply --in-place` 使用）。
+     - **从多公司整本拆出单家**：在 `model_check.py check` 的首查与各轮复查命令末尾均补充 `--extract-single`（目标即 `--ticker`，复查保持与首查同一组参数），归属其他公司的被移除工作表汇总为一条说明，保留工作表照常检查；目标公司工作表与共享工作表被移除时照常按缺失工作表报告。
    - 检查只对本轮改动单元格、转实际值列、新增期间列与预测区做判定，结果分为「本轮可修 / 基线遗留 / 缺证据 / 不适用」四类，仅「本轮可修」交回建模方定点修改，最多两轮。定点修改必须以当前候选为基础应用增量（切勿把增量计划重新应用到起点原模型）：
      1) 对当前候选重提指纹：`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py <当前候选路径> --ticker <TICKER> --out <R>/model_dump/<TICKER>-fix<N>-fingerprint.json`；
      2) 以当前候选同时作为 `--baseline` 与 `--out` 执行增量修改：`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline <当前候选路径> --ticker <TICKER> --plan <fix_plan.json> --out <当前候选路径> --in-place --workspace-dir . --fingerprint <R>/model_dump/<TICKER>-fix<N>-fingerprint.json --prior-coord-map <R>/model_dump/coord_map.json --coord-map-out <R>/model_dump/coord_map.json --expected-baseline-sha256 <当前候选64位SHA-256> --mode <build|update>`；
-     3) 按最新模型哈希重跑 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus.json>` 刷新 `consensus-diff.md/.json`，再用与本步首查同一组完整参数执行复查（仅递增 `--fix-round`）：`python3 .agents/skills/dalton-model/scripts/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <当前候选路径> --baseline <起点模型> --fingerprint <fingerprint.json> --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode <build|update> --fix-round <1|2>`。
+     3) 按最新模型哈希重跑 `python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前候选路径> --ticker <TICKER> --research-dir <R> --consensus <consensus_items.json>` 刷新 `consensus-diff.md/.json`，再用与本步首查同一组完整参数执行复查（仅递增 `--fix-round`，拆出单家时继续保留 `--extract-single`）：`python3 .agents/skills/dalton-model/scripts/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <当前候选路径> --baseline <起点模型> --fingerprint <fingerprint.json> --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode <build|update> --fix-round <1|2>`。
    - 凡盘上存在可读候选模型，无论零问题通过（`pass`）还是两轮后留有未决项或检查/复算超时降级（`delivered_with_open_issues`），均生成终态账本并顺畅交付。
 
 ### 工作流关闭或中断后的手动降级与续做

@@ -224,7 +224,10 @@ def test_model_check_emits_advisory_notices_only_for_freeze_bounds_and_partial_s
     wb.save(base_path)
     _inject_cached_v(base_path, "xl/worksheets/sheet1.xml", {"K4": "115.5", "L4": "121.275"})
     extract_tpl._strip_calc_full_on_load(base_path)
-    cand_path.write_bytes(base_path.read_bytes())
+    ws_rm["A3"] = "v02"
+    wb.save(cand_path)
+    _inject_cached_v(cand_path, "xl/worksheets/sheet1.xml", {"K4": "115.5", "L4": "121.275"})
+    extract_tpl._strip_calc_full_on_load(cand_path)
 
     base_fp = mfp.build_fingerprint(base_path, ticker="ACME")
     cm = {

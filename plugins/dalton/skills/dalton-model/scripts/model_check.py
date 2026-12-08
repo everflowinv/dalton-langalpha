@@ -24,8 +24,10 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 import zipfile
 
@@ -254,25 +256,41 @@ def run_gridcraft_check(
     gridcraft_bin: str | None = None,
     timeout: int = 120,
     max_report: int = _GRIDCRAFT_CHECK_MAX_REPORT,
+    strip_full_calc_on_load: bool = False,
 ) -> dict[str, Any] | None:
     """Run ``gridcraft-cli check <candidate> --json --max-report <N>`` as second independent recalc engine."""
     gc_bin = gridcraft_bin if gridcraft_bin is not None else model_edit.find_gridcraft_cli()
     if not gc_bin:
         return None
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    target_path = candidate_path
     try:
-        proc = subprocess.run(
-            [gc_bin, "check", str(candidate_path), "--json", "--max-report", str(int(max_report))],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    parsed = _parse_json_object_from_text(proc.stdout or "")
-    if parsed is None:
-        return None
-    summary = _summarize_gridcraft_check_payload(parsed, candidate_path=candidate_path)
+        if strip_full_calc_on_load:
+            try:
+                tmp_ctx = tempfile.TemporaryDirectory(prefix="gc_check_")
+                tmp_copy = Path(tmp_ctx.name) / candidate_path.name
+                shutil.copyfile(candidate_path, tmp_copy)
+                model_xlsx_hooks.set_full_calc_on_load(tmp_copy, False)
+                target_path = tmp_copy
+            except (OSError, zipfile.BadZipFile, etree.XMLSyntaxError):
+                target_path = candidate_path
+        try:
+            proc = subprocess.run(
+                [gc_bin, "check", str(target_path), "--json", "--max-report", str(int(max_report))],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        parsed = _parse_json_object_from_text(proc.stdout or "")
+        if parsed is None:
+            return None
+        summary = _summarize_gridcraft_check_payload(parsed, candidate_path=target_path)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
     extra_warnings = model_edit._extract_gridcraft_warnings("", proc.stderr or "")
     all_warnings = list(dict.fromkeys([*summary["warnings"], *extra_warnings]))
     return {
@@ -1606,6 +1624,89 @@ def check_required_sheets(
     }
 
 
+def _empty_baseline_fp() -> dict[str, Any]:
+    return {
+        "source_path": None,
+        "source_sha256": None,
+        "sheet_order": [],
+        "sheets": {},
+        "defined_names": [],
+        "tables": {},
+        "external_links_baseline": {"cells": []},
+        "circular_baseline": [],
+        "calc_properties": {"full_calc_on_load": False},
+    }
+
+
+def _gc_zero_oracle_check(gc_info: dict[str, Any] | None) -> bool:
+    if not isinstance(gc_info, dict) or not gc_info.get("opened"):
+        return False
+    checked = gc_info.get("checked")
+    if not (isinstance(checked, int) and not isinstance(checked, bool) and checked == 0):
+        return False
+    fc = _opt_int(gc_info.get("formula_cells"))
+    no = _opt_int(gc_info.get("no_oracle"))
+    return (fc is not None and fc > 0) or (no is not None and no > 0)
+
+
+_MODEL_SHEET_TAG_RE = re.compile(r"^model\s*[-–—_:\s]\s*([A-Za-z0-9._-]+)$", re.IGNORECASE)
+
+
+def _baseline_other_company_model_tags(base_fp: dict[str, Any], target_ticker: str) -> set[str]:
+    """Return company tags that own a distinct ``Model - <tag>`` sheet in the baseline."""
+    tk_u = target_ticker.strip().upper()
+    tags: set[str] = set()
+    for entry in base_fp.get("sheet_order") or []:
+        sh_name = str(entry.get("name") or "").strip()
+        raw_tag = entry.get("company_tag")
+        tag_u = str(raw_tag).strip().upper() if raw_tag is not None and str(raw_tag).strip() else ""
+        if not sh_name.lower().startswith("model"):
+            continue
+        m_mod = _MODEL_SHEET_TAG_RE.match(sh_name)
+        if m_mod:
+            cand_tag = m_mod.group(1).strip().upper()
+            if cand_tag and cand_tag != tk_u:
+                tags.add(cand_tag)
+            continue
+        if tag_u and tag_u != tk_u:
+            tags.add(tag_u)
+    return tags
+
+
+def _classify_extract_dropped_sheets(
+    base_fp: dict[str, Any],
+    missing_sheets: list[str],
+    ticker: str,
+) -> tuple[list[str], list[str]]:
+    """Split ``missing_sheets`` into ``(dropped_non_target, dropped_unexpected)``.
+
+    A dropped sheet counts as a non-target company sheet ONLY when its ``company_tag``
+    belongs to another company that owns a ``Model - <tag>`` sheet in the baseline (and
+    differs from ``ticker``). Shared sheets, period-tagged sheets (e.g. ``Comps - FY26``),
+    and target-company sheets stay in ``dropped_unexpected`` so C01 reports them.
+    """
+    tk_u = ticker.strip().upper()
+    peer_model_tags = _baseline_other_company_model_tags(base_fp, tk_u)
+    tag_by_sheet: dict[str, str | None] = {
+        str(entry["name"]): (
+            str(entry["company_tag"]).strip().upper()
+            if entry.get("company_tag") is not None and str(entry.get("company_tag")).strip()
+            else None
+        )
+        for entry in (base_fp.get("sheet_order") or [])
+        if entry.get("name")
+    }
+    dropped_non_target: list[str] = []
+    dropped_unexpected: list[str] = []
+    for sh in missing_sheets:
+        tag_u = tag_by_sheet.get(sh)
+        if tag_u and tag_u != tk_u and tag_u in peer_model_tags:
+            dropped_non_target.append(sh)
+        else:
+            dropped_unexpected.append(sh)
+    return dropped_non_target, dropped_unexpected
+
+
 def run_checks(
     *,
     candidate_path: str | Path,
@@ -1617,6 +1718,7 @@ def run_checks(
     mode: str = "update",
     failed_stages: list[str] | None = None,
     workflow: str = "company-model",
+    extract_single: bool = False,
 ) -> dict[str, Any]:
     """Execute deterministic C01-C14 checks and return structured 4-class findings."""
     cand = Path(candidate_path).expanduser().resolve()
@@ -1641,16 +1743,50 @@ def run_checks(
 
     cand_fp = model_fingerprint.build_fingerprint(cand, ticker=tk)
     cand_sha = cand_fp["source_sha256"]
+    cand_sha_l = str(cand_sha or "").strip().lower()
 
-    has_distinct_baseline = (fingerprint is not None) or (baseline_path is not None)
+    raw_base_fp: dict[str, Any] | None = None
+    eff_baseline_path: str | Path | None = baseline_path
+    same_file_baseline = False
     if fingerprint is not None:
-        base_fp = fingerprint
+        fp_sha_l = str(fingerprint.get("source_sha256") or "").strip().lower()
+        if fp_sha_l and fp_sha_l == cand_sha_l:
+            bp_resolved = Path(baseline_path).expanduser().resolve() if baseline_path is not None else None
+            if bp_resolved is not None and bp_resolved.is_file():
+                bp_sha_l = model_fingerprint.file_sha256(bp_resolved).strip().lower()
+                if bp_sha_l != cand_sha_l:
+                    raw_base_fp = model_fingerprint.build_fingerprint(bp_resolved, ticker=tk)
+                    optional_notices.append(
+                        "传入的基线指纹与候选文件哈希相同，已改用 --baseline 指定的起点文件作为基线"
+                    )
+                else:
+                    same_file_baseline = True
+            else:
+                same_file_baseline = True
+        else:
+            raw_base_fp = fingerprint
     elif baseline_path is not None:
-        base_fp = model_fingerprint.build_fingerprint(baseline_path, ticker=tk)
-    else:
-        base_fp = cand_fp
+        bp_resolved = Path(baseline_path).expanduser().resolve()
+        built_base = model_fingerprint.build_fingerprint(bp_resolved, ticker=tk)
+        if str(built_base.get("source_sha256") or "").strip().lower() == cand_sha_l:
+            same_file_baseline = True
+        else:
+            raw_base_fp = built_base
 
-    base_sha = base_fp["source_sha256"]
+    if raw_base_fp is not None:
+        has_distinct_baseline = True
+        base_fp = raw_base_fp
+        base_sha: str | None = base_fp.get("source_sha256")
+    else:
+        has_distinct_baseline = False
+        eff_baseline_path = None
+        base_fp = _empty_baseline_fp()
+        base_sha = None
+        if same_file_baseline:
+            optional_notices.append(
+                "基线与候选文件哈希相同（同一文件），已按无基线处理，问题按新问题归类"
+            )
+
     cm = dict(coord_map or {})
     cm.setdefault("ops", [])
     cm.setdefault("touched_cells", {})
@@ -1660,7 +1796,7 @@ def run_checks(
     cm.setdefault("recast_actual_cells", {})
     cm.setdefault("consensus_snapshot_cells", {})
 
-    is_unchanged = (cand_sha == base_sha) and not cm.get("ops") and not any(cm["touched_cells"].values())
+    is_unchanged = False
     touched_cells, touched_cols, rollover_cells = _detect_scope_changes(base_fp, cand_fp, cm)
     target_sheets = _target_sheets_for_ticker(cand_fp, tk)
     non_target_sheets = _non_target_company_sheets(base_fp, tk)
@@ -1669,8 +1805,48 @@ def run_checks(
     base_order = [s["name"] for s in (base_fp.get("sheet_order") or [])]
     cand_order = [s["name"] for s in (cand_fp.get("sheet_order") or [])]
     missing_sheets = [s for s in base_order if s not in cand_order]
+    retained_base_sheets = [s for s in base_order if s in cand_order]
+    is_single_company_extract = bool(has_distinct_baseline and extract_single)
+    dropped_non_target_sheets: list[str] = []
+    dropped_unexpected_sheets: list[str] = []
+    if is_single_company_extract and missing_sheets:
+        dropped_non_target_sheets, dropped_unexpected_sheets = _classify_extract_dropped_sheets(
+            base_fp, missing_sheets, tk
+        )
+
+    if is_single_company_extract:
+        has_target_model_sheet = any(
+            str(entry.get("name") or "").strip().lower().startswith("model")
+            and (entry.get("company_tag") is None or str(entry.get("company_tag")).strip().upper() == tk)
+            for entry in (cand_fp.get("sheet_order") or [])
+        )
+        if not has_target_model_sheet:
+            _add_finding(
+                findings,
+                "C01",
+                "actionable",
+                f"Candidate missing target company model sheet for {tk} in single-company extract",
+            )
+
     if missing_sheets:
-        _add_finding(findings, "C01", "actionable", f"Missing baseline sheets: {', '.join(missing_sheets)}")
+        if is_single_company_extract:
+            if dropped_unexpected_sheets:
+                _add_finding(
+                    findings,
+                    "C01",
+                    "actionable",
+                    f"Missing target or shared baseline sheets in single-company extract ({tk}): {', '.join(dropped_unexpected_sheets)}",
+                )
+            common_in_cand = [s for s in cand_order if s in base_order]
+            if common_in_cand != retained_base_sheets:
+                _add_finding(
+                    findings,
+                    "C01",
+                    "actionable",
+                    f"Retained sheet relative order changed: expected {retained_base_sheets}, got {common_in_cand}",
+                )
+        else:
+            _add_finding(findings, "C01", "actionable", f"Missing baseline sheets: {', '.join(missing_sheets)}")
     else:
         common_in_cand = [s for s in cand_order if s in base_order]
         if common_in_cand != base_order:
@@ -3237,7 +3413,7 @@ def run_checks(
     recalc_skipped = (recalc_st == "skipped")
     base_full_calc = bool((base_fp.get("calc_properties") or {}).get("full_calc_on_load"))
     cand_full_calc = bool((cand_fp.get("calc_properties") or {}).get("full_calc_on_load"))
-    if not base_full_calc and cand_full_calc:
+    if has_distinct_baseline and not base_full_calc and cand_full_calc:
         if (is_template_build and recalc_failed) or recalc_skipped:
             _add_finding(
                 findings, "C13", "missing_evidence",
@@ -3252,6 +3428,15 @@ def run_checks(
                 findings, "C13", "actionable",
                 "Workbook <calcPr> has fullCalcOnLoad=1 enabled (was disabled in baseline)",
             )
+    elif not has_distinct_baseline and cand_full_calc and ((is_template_build and recalc_failed) or recalc_skipped):
+        _add_finding(
+            findings, "C13", "missing_evidence",
+            (
+                "Recalculation was skipped (--skip-recalc); fullCalcOnLoad=1 enabled so Excel recalculates on open"
+                if recalc_skipped
+                else "Default-template recalculation failed; fullCalcOnLoad=1 enabled so Excel recalculates on open"
+            ),
+        )
     elif recalc_skipped and not cand_full_calc:
         _add_finding(
             findings, "C13", "actionable",
@@ -3412,6 +3597,7 @@ def run_checks(
         )
 
     empty_target_formulas: list[tuple[str, str]] = []
+    cached_formula_count = 0
     for sh_name, sh_data in (cand_fp.get("sheets") or {}).items():
         if sh_name not in target_sheets:
             continue
@@ -3420,6 +3606,8 @@ def run_checks(
                 continue
             f_txt = str(c_cell.get("formula") or "")
             cv = c_cell.get("cached_value")
+            if cv is not None or c_cell.get("cached_t") is not None:
+                cached_formula_count += 1
             if _cell_is_error(c_cell):
                 _classify_error(sh_name, coord, str(cv or "#ERROR!"), f_txt)
             elif _formula_has_ref_literal(f_txt):
@@ -3454,12 +3642,18 @@ def run_checks(
     # Catch miswired chart data series (e.g. JD chart wired to BABA series), broken drawing/chart rels,
     # or newly cross-shared drawing/chart parts between sheets!
     non_target_set = set(non_target_sheets)
+    c14_sheets = (
+        [s for s in non_target_sheets if s in cand_order]
+        if is_single_company_extract
+        else non_target_sheets
+    )
+    c14_sheet_set = set(c14_sheets)
     all_ops = list(cm.get("ops") or [])
     legal_target_ops = [op for op in all_ops if str(op.get("sheet") or "") not in non_target_set]
 
     true_base_p: Path | None = None
-    if baseline_path is not None and Path(baseline_path).is_file():
-        true_base_p = Path(baseline_path).expanduser().resolve()
+    if eff_baseline_path is not None and Path(eff_baseline_path).is_file():
+        true_base_p = Path(eff_baseline_path).expanduser().resolve()
     elif base_fp.get("source_path") and Path(str(base_fp["source_path"])).is_file():
         true_base_p = Path(str(base_fp["source_path"])).expanduser().resolve()
 
@@ -3468,7 +3662,7 @@ def run_checks(
     cand_pkg_payload: dict[str, bytes] = {}
     if true_base_p is not None:
         expected_nt_xml, expected_pkg_payload = _expected_non_target_sheet_xml_map(
-            true_base_p, legal_target_ops, non_target_sheets
+            true_base_p, legal_target_ops, c14_sheets
         )
         _, cand_pkg_payload = model_xlsx_hooks._read_package(cand)
 
@@ -3550,8 +3744,25 @@ def run_checks(
     # C14 Multi-company non-target sheets preserved:
     # Independently reject ANY structural op targeting a non-target sheet and compare candidate's
     # FULL normalized worksheet XML directly against TRUE baseline replayed through legal target_ops!
-    if not non_target_sheets:
-        _add_finding(findings, "C14", "not_applicable", "Single-company workbook (no non-target company sheets)")
+    if is_single_company_extract and dropped_non_target_sheets:
+        dropped_preview = ", ".join(dropped_non_target_sheets[:8])
+        if len(dropped_non_target_sheets) > 8:
+            dropped_preview += f" 等共 {len(dropped_non_target_sheets)} 张"
+        _add_finding(
+            findings,
+            "C14",
+            "not_applicable",
+            f"从多公司基线拆出单家模型（目标 {tk}）：已移除 {len(dropped_non_target_sheets)} 张非目标公司工作表（{dropped_preview}），保留的 {len(retained_base_sheets)} 张对应工作表照常检查",
+            details={
+                "extract_single": True,
+                "target": tk,
+                "dropped_sheets": list(dropped_non_target_sheets),
+                "retained_sheets": list(retained_base_sheets),
+            },
+        )
+    if not c14_sheets:
+        if not (is_single_company_extract and dropped_non_target_sheets):
+            _add_finding(findings, "C14", "not_applicable", "Single-company workbook (no non-target company sheets)")
     else:
         all_base_sheets = [s["name"] for s in (base_fp.get("sheet_order") or [])]
         target_ops: list[dict[str, Any]] = []
@@ -3574,7 +3785,7 @@ def run_checks(
         cand_raw_nt: dict[str, dict[str, dict[str, Any]]] = {}
         if true_base_p is not None:
             cand_pkg_parts = model_xlsx_hooks._sheet_parts(cand_pkg_payload)
-            for nt_sh in non_target_sheets:
+            for nt_sh in c14_sheets:
                 c_part = cand_pkg_parts.get(nt_sh)
                 if c_part and c_part in cand_pkg_payload:
                     cand_nt_xml[nt_sh] = cand_pkg_payload[c_part]
@@ -3592,10 +3803,10 @@ def run_checks(
                         for c in a_root.iter(f"{{{model_xlsx_hooks._SML}}}c")
                         if c.get("r")
                     }
-            base_raw_nt = model_xlsx_hooks.extract_raw_xml_cell_states(true_base_p, non_target_set)
-            cand_raw_nt = model_xlsx_hooks.extract_raw_xml_cell_states(cand, non_target_set)
+            base_raw_nt = model_xlsx_hooks.extract_raw_xml_cell_states(true_base_p, c14_sheet_set)
+            cand_raw_nt = model_xlsx_hooks.extract_raw_xml_cell_states(cand, c14_sheet_set)
 
-        for nt_sh in non_target_sheets:
+        for nt_sh in c14_sheets:
             orig_cells = (base_fp.get("sheets") or {}).get(nt_sh, {}).get("cells") or {}
             act_cells = (cand_fp.get("sheets") or {}).get(nt_sh, {}).get("cells") or {}
             orig_raw = base_raw_nt.get(nt_sh) or {}
@@ -3710,8 +3921,8 @@ def run_checks(
                         )
 
     # Optional 1-line notice for extLst/x14 or media/drawings (never actionable!)
-    if baseline_path is not None and Path(baseline_path).is_file():
-        pdiff = model_style.diff_workbook_parts(baseline_path, cand)
+    if eff_baseline_path is not None and Path(eff_baseline_path).is_file():
+        pdiff = model_style.diff_workbook_parts(eff_baseline_path, cand)
         if pdiff.get("has_losses"):
             optional_notices.append(str(pdiff.get("summary") or "Package parts/x14 CF changed"))
 
@@ -3726,7 +3937,35 @@ def run_checks(
     # P1b: Second independent calculation engine cross-check via gridcraft-cli check --json
     calc_engine = "libreoffice"
     independent_verify = False
+    recalc_res_local = cm.get("recalc_result") if isinstance(cm.get("recalc_result"), dict) else {}
+    recalc_st_local = str(recalc_res_local.get("status") or "").strip().lower()
+    recalc_engine_local = str(recalc_res_local.get("engine") or "").strip().lower()
+    is_explicit_new_build = (
+        str(mode).strip().lower() == "build"
+        or bool(cm.get("explicit_new_build"))
+        or (eff_baseline_path is not None and Path(eff_baseline_path).name == "default_model_template.xlsx")
+        or (base_fp.get("source_path") is not None and Path(str(base_fp["source_path"])).name == "default_model_template.xlsx")
+    )
+    has_libreoffice_recalc_success = (
+        not recalc_failed
+        and recalc_st_local == "success"
+        and recalc_engine_local == "libreoffice"
+    )
     gc_check = run_gridcraft_check(cand)
+    used_strip_fcol_retry = False
+    can_retry_strip_fcol = (
+        _gc_zero_oracle_check(gc_check)
+        and cand_full_calc
+        and is_explicit_new_build
+        and has_libreoffice_recalc_success
+        and cached_formula_count > 0
+        and not empty_target_formulas
+    )
+    if can_retry_strip_fcol:
+        gc_retry = run_gridcraft_check(cand, strip_full_calc_on_load=True)
+        if gc_retry is not None:
+            gc_check = gc_retry
+            used_strip_fcol_retry = True
     if gc_check is not None:
         for gw in gc_check.get("warnings") or []:
             gw_s = str(gw).strip()
@@ -3734,7 +3973,6 @@ def run_checks(
                 notice = gw_s if gw_s.lower().startswith("gridcraft") else f"gridcraft: {gw_s}"
                 if notice not in optional_notices:
                     optional_notices.append(notice)
-        recalc_st_local = str((cm.get("recalc_result") or {}).get("status") or "").strip().lower()
         gc_opened = bool(gc_check.get("opened"))
         gc_checked = gc_check.get("checked")
         gc_mismatches = gc_check.get("mismatches") or []
@@ -3756,6 +3994,15 @@ def run_checks(
             )
             if trunc_notice not in optional_notices:
                 optional_notices.append(trunc_notice)
+        if _gc_zero_oracle_check(gc_check):
+            no_val = _opt_int(gc_check.get("no_oracle"))
+            fc_val = _opt_int(gc_check.get("formula_cells"))
+            detail_part = f"noOracle={no_val}" if no_val is not None else f"formulaCells={fc_val}"
+            zero_notice = (
+                f"gridcraft: 公式格没有可比对的缓存值（checked=0，{detail_part}），未完成双引擎交叉核验"
+            )
+            if zero_notice not in optional_notices:
+                optional_notices.append(zero_notice)
         gc_verified = (
             gc_opened
             and isinstance(gc_checked, int)
@@ -3763,7 +4010,11 @@ def run_checks(
             and gc_checked > 0
             and not gc_mismatches_truncated
         )
-        if gc_verified and not recalc_failed and recalc_st_local not in ("recalc_failed", "incomplete", "skipped"):
+        if used_strip_fcol_retry:
+            if gc_verified and is_explicit_new_build and has_libreoffice_recalc_success:
+                calc_engine = "libreoffice+gridcraft"
+                independent_verify = True
+        elif gc_verified and not recalc_failed and recalc_st_local not in ("recalc_failed", "incomplete", "skipped"):
             calc_engine = "libreoffice+gridcraft"
             independent_verify = True
         for mm in gc_mismatches if gc_opened else []:
@@ -3841,6 +4092,8 @@ def run_checks(
         "is_template_build": is_template_build,
         "empty_formula_count": len(empty_target_formulas),
         "full_calc_on_load": cand_full_calc,
+        "extract_single": is_single_company_extract,
+        "dropped_sheets": list(dropped_non_target_sheets) if is_single_company_extract else [],
         "findings": findings,
         "counts": counts,
         "optional_notices": optional_notices,
@@ -3909,24 +4162,38 @@ def _render_check_md(
         "calc_engine": calc_engine_val,
         "independent_verify": indep,
     }
-    engine_desc = _DUAL_ENGINE_LINE if indep else _SINGLE_ENGINE_LINE
-    indep_str = "true" if indep else "false"
     gc_check_info = result.get("gridcraft_check") if isinstance(result.get("gridcraft_check"), dict) else None
+    gc_zero_oracle = _gc_zero_oracle_check(gc_check_info)
+    if indep:
+        engine_desc = _DUAL_ENGINE_LINE
+    elif gc_zero_oracle:
+        engine_desc = f"{_SINGLE_ENGINE_LINE}（gridcraft 没有可比对的缓存值，checked=0）"
+    else:
+        engine_desc = _SINGLE_ENGINE_LINE
+    indep_str = "true" if indep else "false"
     gc_count_lines: list[str] = []
     if gc_check_info is not None and gc_check_info.get("opened") and gc_check_info.get("checked") is not None:
         fn_cnt = len(gc_check_info.get("functions") or {})
         fn_part = f"，覆盖函数 `{fn_cnt}` 种" if fn_cnt else ""
         fc_val = gc_check_info.get("formula_cells")
         fc_part = f"`formulaCells={fc_val}` / " if fc_val is not None else ""
+        no_val = _opt_int(gc_check_info.get("no_oracle"))
+        no_part = f" / `noOracle={no_val}`" if (no_val is not None and no_val > 0) else ""
+        zero_part = "（没有可比对的缓存值，未完成双引擎交叉核验）" if gc_zero_oracle else ""
         gc_count_lines.append(
-            f"- **gridcraft 核验计数**：{fc_part}`checked={gc_check_info['checked']}` / `matched={gc_check_info.get('matched')}` / `mismatched={gc_check_info.get('mismatched')}`{fn_part}"
+            f"- **gridcraft 核验计数**：{fc_part}`checked={gc_check_info['checked']}` / `matched={gc_check_info.get('matched')}` / `mismatched={gc_check_info.get('mismatched')}`{no_part}{fn_part}{zero_part}"
         )
+    base_line = (
+        f"- **基线文件**：`{Path(result['baseline_path']).name}`（`sha256: {result.get('baseline_sha256')}`）"
+        if (result.get("baseline_path") or result.get("baseline_sha256"))
+        else "- **基线文件**：无（全量新模型检查）"
+    )
     lines = [
         f"<!-- model-check-meta: {json.dumps(meta_payload, ensure_ascii=False, sort_keys=True)} -->",
         f"# 模型格式与结构检查报告（{ticker.upper()}）",
         "",
         f"- **候选文件**：`{Path(result['candidate_path']).name}`（`sha256: {result['candidate_sha256']}`）",
-        f"- **基线文件**：`{Path(result.get('baseline_path') or '').name}`（`sha256: {result.get('baseline_sha256')}`）",
+        base_line,
         *([f"- **运行 ID**：`{run_id}`"] if run_id else []),
         f"- **复算引擎**：`{result.get('calc_engine', 'libreoffice')}`（{engine_desc}；`independent_verify: {indep_str}`）",
         *gc_count_lines,
@@ -4017,12 +4284,13 @@ def _render_summary_10lines(
     consensus_diff: dict[str, Any] | None = None,
 ) -> str:
     cand_name = Path(result["candidate_path"]).name
-    base_name = Path(result.get("baseline_path") or cand_name).name
+    base_path_val = result.get("baseline_path")
     base_sha8 = str(result.get("baseline_sha256") or "")[:8]
+    base_desc = f"`{Path(base_path_val).name}`（`{base_sha8}`）" if base_path_val else "无（全量新模型检查）"
     cand_sha8 = str(result.get("candidate_sha256") or "")[:8]
     lines = [
         f"1. 模型文件：`{cand_name}`（`{cand_sha8}`）",
-        f"2. 基线来源：`{base_name}`（`{base_sha8}`）| 本轮可修问题：`{result['counts']['actionable']}`",
+        f"2. 基线来源：{base_desc}| 本轮可修问题：`{result['counts']['actionable']}`",
     ]
     if consensus_diff and consensus_diff.get("items"):
         lines.append("3. 核心指标 vs 一致预期：")
@@ -4031,10 +4299,21 @@ def _render_summary_10lines(
             c = f"{item['consensus']:,.2f}"
             dp = f"{item['diff_pct'] * 100:+.1f}%" if item.get("diff_pct") is not None else "N/A"
             lines.append(f"{idx}. {item['period']} {item['metric']}：本方 {h} | 一致预期 {c}（{dp}）")
+    elif consensus_diff and consensus_diff.get("empty_reason") == "source_error":
+        lines.append("3. 核心指标对比：已运行一致预期比对，但数据来源返回错误（与未跑比对区分）。")
+    elif consensus_diff and consensus_diff.get("empty_reason") == "source_empty":
+        lines.append("3. 核心指标对比：已运行一致预期比对，但数据来源返回为空（与未跑比对区分）。")
     else:
         lines.append("3. 核心指标对比：本次未附带一致预期差异明细。")
+    gc_zero_oracle = _gc_zero_oracle_check(
+        result.get("gridcraft_check") if isinstance(result.get("gridcraft_check"), dict) else None
+    )
     if result.get("independent_verify"):
         lines.append(f"8. 复算说明：{_DUAL_ENGINE_LINE}（independent_verify=true）。")
+    elif gc_zero_oracle:
+        lines.append(
+            f"8. 复算说明：{_SINGLE_ENGINE_LINE}（LibreOffice；gridcraft 没有可比对的缓存值，checked=0，independent_verify=false）。"
+        )
     else:
         lines.append(f"8. 复算说明：{_SINGLE_ENGINE_LINE}（LibreOffice，independent_verify=false）。")
     return "\n".join(lines)
@@ -5178,6 +5457,7 @@ def write_check_and_ledger(
     manual: bool = False,
     enabled_stages: list[str] | None = None,
     user_request: str | None = None,
+    extract_single: bool = False,
 ) -> dict[str, Any]:
     """Run C01-C14, write ``model_dump/{model-check.md,model-review-pack.md,remaining-issues.md,model-verification.json}``."""
     if manual and isinstance(run_id, str) and run_id.strip():
@@ -5233,6 +5513,7 @@ def write_check_and_ledger(
         mode=eff_mode,
         failed_stages=failed_stages,
         workflow=workflow,
+        extract_single=extract_single,
     )
 
     f_stages = [s.strip() for s in (failed_stages or []) if s.strip()]
@@ -5723,6 +6004,9 @@ def write_fallback_ledger(
     cand_sha = model_fingerprint.file_sha256(cand) if cand.is_file() else None
     base_p = Path(baseline_path).expanduser().resolve() if baseline_path else None
     base_sha = model_fingerprint.file_sha256(base_p) if (base_p and base_p.is_file()) else None
+    if base_sha and cand_sha and base_sha.lower() == cand_sha.lower():
+        base_p = None
+        base_sha = None
 
     f_stages = [s.strip() for s in (failed_stages or []) if s.strip()]
     if not f_stages:
@@ -6723,6 +7007,11 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--failed-stages", default="")
     p_chk.add_argument("--enabled-stages", default="")
     p_chk.add_argument("--user-request", default=None)
+    p_chk.add_argument(
+        "--extract-single",
+        action="store_true",
+        help="Single-company extraction from a multi-company baseline (target is --ticker)",
+    )
     p_chk.add_argument("--summary", action="store_true")
 
     p_wl = sub.add_parser("write-ledger", help="Write fallback ledger & remaining-issues.md when reports were never generated")
@@ -6813,6 +7102,7 @@ def main(argv: list[str] | None = None) -> int:
                 manual=args.manual,
                 enabled_stages=en_list,
                 user_request=args.user_request,
+                extract_single=bool(args.extract_single),
             )
         except ValueError as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
