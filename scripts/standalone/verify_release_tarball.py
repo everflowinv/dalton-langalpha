@@ -60,6 +60,7 @@ CORE_SCRIPTS_DALTON_ALLOWED: frozenset[str] = frozenset(
         "log_redaction.py",
         "seed_openclaw_data.sh",
         "sql/personal_integrations_restore_reset.sql",
+        "monitor_feeds/market_holidays.json",
         "data_assets/scripts",
         "data_assets/everflow_only.txt",
     }
