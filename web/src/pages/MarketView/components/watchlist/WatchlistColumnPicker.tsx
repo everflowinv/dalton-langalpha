@@ -1,6 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React from 'react';
 import { Columns3, RotateCcw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
   BATCH1_WATCHLIST_COLUMNS,
   DEFAULT_WATCHLIST_COLUMNS,
@@ -47,19 +48,6 @@ export function WatchlistColumnPicker({
   onDeleteCustomColumn,
 }: WatchlistColumnPickerProps): React.ReactElement {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [open]);
 
   const visibleSet = new Set<string>(visibleColumns);
 
@@ -82,33 +70,34 @@ export function WatchlistColumnPicker({
   };
 
   return (
-    <div ref={containerRef} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={t('marketView:watchlist.columnPicker')}
-        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors hover:bg-(--color-bg-hover)"
-        style={{
-          backgroundColor: 'var(--color-bg-card)',
-          borderColor: 'var(--color-border-muted)',
-          color: 'var(--color-text-secondary)',
-        }}
-      >
-        <Columns3 className="h-3.5 w-3.5" />
-        <span>{t('marketView:watchlist.columnPicker')}</span>
-      </button>
-
-      {open && (
-        <div
-          role="dialog"
-          aria-label={t('marketView:watchlist.columnPickerTitle')}
-          className="absolute right-0 mt-1.5 w-60 rounded-lg border p-2.5 shadow-lg z-30"
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={t('marketView:watchlist.columnPicker')}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors hover:bg-(--color-bg-hover)"
           style={{
-            backgroundColor: 'var(--color-bg-elevated)',
+            backgroundColor: 'var(--color-bg-card)',
             borderColor: 'var(--color-border-muted)',
+            color: 'var(--color-text-secondary)',
           }}
         >
+          <Columns3 className="h-3.5 w-3.5" />
+          <span>{t('marketView:watchlist.columnPicker')}</span>
+        </button>
+      </PopoverTrigger>
+
+      <PopoverContent
+        align="end"
+        sideOffset={6}
+        collisionPadding={8}
+        aria-label={t('marketView:watchlist.columnPickerTitle')}
+        className="w-60 max-w-[calc(100vw-16px)] rounded-lg p-2.5 shadow-lg"
+        style={{
+          backgroundColor: 'var(--color-bg-elevated)',
+          borderColor: 'var(--color-border-muted)',
+        }}
+      >
           <div className="flex items-center justify-between pb-2 mb-2 border-b" style={{ borderColor: 'var(--color-border-muted)' }}>
             <span className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
               {t('marketView:watchlist.columnPickerTitle')}
@@ -196,8 +185,7 @@ export function WatchlistColumnPicker({
               </>
             )}
           </div>
-        </div>
-      )}
-    </div>
+      </PopoverContent>
+    </Popover>
   );
 }

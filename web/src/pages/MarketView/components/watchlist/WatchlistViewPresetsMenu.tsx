@@ -1,6 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Bookmark, Check, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import type { WatchlistViewPreset } from '@/lib/dalton/watchlist';
 
 export interface WatchlistViewPresetsMenuProps {
@@ -25,18 +26,6 @@ export function WatchlistViewPresetsMenu({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [draftName, setDraftName] = useState('');
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [open]);
 
   const activeView = views.find((v) => v.view_id === activeViewId) ?? null;
 
@@ -51,36 +40,37 @@ export function WatchlistViewPresetsMenu({
   };
 
   return (
-    <div ref={containerRef} className="relative">
-      <button
-        type="button"
-        data-testid="watchlist-presets-button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={t('marketView:watchlist.presets.button')}
-        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors hover:bg-(--color-bg-hover)"
-        style={{
-          backgroundColor: activeView ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
-          borderColor: 'var(--color-border-muted)',
-          color: 'var(--color-text-secondary)',
-        }}
-      >
-        <Bookmark className="h-3.5 w-3.5" />
-        <span className="max-w-[110px] truncate">
-          {activeView ? activeView.name : t('marketView:watchlist.presets.button')}
-        </span>
-      </button>
-
-      {open && (
-        <div
-          role="dialog"
-          aria-label={t('marketView:watchlist.presets.title')}
-          className="absolute right-0 mt-1.5 w-64 rounded-lg border p-2.5 shadow-lg z-30 space-y-2"
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="watchlist-presets-button"
+          aria-label={t('marketView:watchlist.presets.button')}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors hover:bg-(--color-bg-hover)"
           style={{
-            backgroundColor: 'var(--color-bg-elevated)',
+            backgroundColor: activeView ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
             borderColor: 'var(--color-border-muted)',
+            color: 'var(--color-text-secondary)',
           }}
         >
+          <Bookmark className="h-3.5 w-3.5" />
+          <span className="max-w-[110px] truncate">
+            {activeView ? activeView.name : t('marketView:watchlist.presets.button')}
+          </span>
+        </button>
+      </PopoverTrigger>
+
+      <PopoverContent
+        align="end"
+        sideOffset={6}
+        collisionPadding={8}
+        aria-label={t('marketView:watchlist.presets.title')}
+        className="w-64 max-w-[calc(100vw-16px)] rounded-lg p-2.5 shadow-lg space-y-2"
+        style={{
+          backgroundColor: 'var(--color-bg-elevated)',
+          borderColor: 'var(--color-border-muted)',
+        }}
+      >
           <div
             className="flex items-center justify-between pb-1.5 border-b"
             style={{ borderColor: 'var(--color-border-muted)' }}
@@ -182,8 +172,7 @@ export function WatchlistViewPresetsMenu({
               <span>{t('marketView:watchlist.presets.saveNew')}</span>
             </button>
           </form>
-        </div>
-      )}
-    </div>
+      </PopoverContent>
+    </Popover>
   );
 }
