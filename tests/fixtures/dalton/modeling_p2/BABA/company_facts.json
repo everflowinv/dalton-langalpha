@@ -1,0 +1,122 @@
+{
+ "_declared_sources": [],
+ "_sources": [],
+ "symbol": "BABA",
+ "count": 1,
+ "data": [
+  {
+   "_declared_sources": [],
+   "_sources": [],
+   "ticker": "BABA",
+   "cik": "0001577552",
+   "entity_name": "Alibaba Group Holding Ltd",
+   "fiscal_year_end_month": 3,
+   "period_requested": "2026Q3",
+   "restatement_mode": "as_reported",
+   "as_of": null,
+   "concepts": {
+    "Revenues": {
+     "status": "empty_period",
+     "requested_concept": "Revenues",
+     "resolved_concept": "us-gaap:Revenues",
+     "label": "Revenues",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "RevenueFromContractWithCustomerExcludingAssessedTax": {
+     "status": "empty_period",
+     "requested_concept": "RevenueFromContractWithCustomerExcludingAssessedTax",
+     "resolved_concept": "us-gaap:Revenues",
+     "label": "Revenues",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "CostOfRevenue": {
+     "status": "empty_period",
+     "requested_concept": "CostOfRevenue",
+     "resolved_concept": "us-gaap:CostOfRevenue",
+     "label": "Cost of Revenue",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "OperatingIncomeLoss": {
+     "status": "empty_period",
+     "requested_concept": "OperatingIncomeLoss",
+     "resolved_concept": "us-gaap:OperatingIncomeLoss",
+     "label": "Operating Income (Loss)",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "NetIncomeLoss": {
+     "status": "empty_period",
+     "requested_concept": "NetIncomeLoss",
+     "resolved_concept": "us-gaap:NetIncomeLoss",
+     "label": "Net Income (Loss) Attributable to Parent",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "EarningsPerShareDiluted": {
+     "status": "empty_period",
+     "requested_concept": "EarningsPerShareDiluted",
+     "resolved_concept": "us-gaap:EarningsPerShareDiluted",
+     "label": "Earnings Per Share, Diluted",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "EarningsPerShareBasic": {
+     "status": "empty_period",
+     "requested_concept": "EarningsPerShareBasic",
+     "resolved_concept": "us-gaap:EarningsPerShareBasic",
+     "label": "Earnings Per Share, Basic",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "WeightedAverageNumberOfDilutedSharesOutstanding": {
+     "status": "empty_period",
+     "requested_concept": "WeightedAverageNumberOfDilutedSharesOutstanding",
+     "resolved_concept": "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+     "label": "Weighted Average Number of Shares Outstanding, Diluted",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "NetCashProvidedByUsedInOperatingActivities": {
+     "status": "empty_period",
+     "requested_concept": "NetCashProvidedByUsedInOperatingActivities",
+     "resolved_concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+     "label": "Net Cash Provided by (Used in) Operating Activities",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "status": "empty_period",
+     "requested_concept": "CashAndCashEquivalentsAtCarryingValue",
+     "resolved_concept": "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "ResearchAndDevelopmentExpense": {
+     "status": "empty_period",
+     "requested_concept": "ResearchAndDevelopmentExpense",
+     "resolved_concept": "us-gaap:ResearchAndDevelopmentExpense",
+     "label": "Research and Development Expense",
+     "period_requested": "2026Q3",
+     "facts": []
+    },
+    "SellingGeneralAndAdministrativeExpense": {
+     "status": "not_found",
+     "requested_concept": "SellingGeneralAndAdministrativeExpense",
+     "error": "Concept 'SellingGeneralAndAdministrativeExpense' not found in SEC XBRL facts for BABA.",
+     "suggestions": [
+      "GeneralAndAdministrativeExpense",
+      "SellingAndMarketingExpense",
+      "MarketingAndAdvertisingExpense",
+      "InterestExpense"
+     ]
+    }
+   }
+  }
+ ],
+ "source": "dalton_sec",
+ "period": "2026Q3"
+}
