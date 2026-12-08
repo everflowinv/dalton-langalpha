@@ -223,12 +223,8 @@ async def test_a_paper_order_call_does_not_ask(monkeypatch):
 # --- granting -------------------------------------------------------------
 
 
-<<<<<<< HEAD
-async def test_every_brokerage_sign_in_is_refused_in_dalton():
-=======
 @finance
-async def test_connecting_with_live_orders_is_refused_and_without_is_not():
->>>>>>> upstream/main
+async def test_every_brokerage_sign_in_is_refused_in_dalton():
     from src.server.services.mcp_oauth import connect
     from src.server.services.mcp_saves import BROKERAGE_DISABLED_DETAIL
 

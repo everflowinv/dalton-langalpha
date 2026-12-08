@@ -15,17 +15,13 @@ import { useServerPacks } from '@/hooks/useServerPacks';
 import type { OfferedPacks } from '@/packs/offered';
 import { isImeComposing } from '@/lib/ime';
 import { matchesAllWords, queryWords } from '@/lib/textMatch';
-<<<<<<< HEAD
 // DALTON-HOOK(settings-section): filter searchable Dalton settings by live card visibility
 import {
   useUserCosSharingQuery,
   type DaltonSettingVisibilityContext,
 } from '../panels/dalton/DaltonCosSharingCard';
 // DALTON-HOOK(standalone-core): import capability-aware settingLabelKey for rendered search titles
-import { GROUPS, SECTIONS, searchableSettings, sectionOffered, settingLabelKey, settingSearchText, type SettingEntry, type SettingsView } from '../sections';
-=======
-import { GROUPS, SECTIONS, portalIndex, searchableSettings, sectionOffered, settingSearchText, type SettingEntry, type SettingsView } from '../sections';
->>>>>>> upstream/main
+import { GROUPS, SECTIONS, portalIndex, searchableSettings, sectionOffered, settingLabelKey, settingSearchText, type SettingEntry, type SettingsView } from '../sections';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { usePortalHost } from '@/components/AccountPortal/PortalHost';
 import { activePortalPath, portalSettingsPath } from '@/components/AccountPortal/portalPaths';
@@ -81,40 +77,28 @@ const portalLink = (item: PortalNavItem): RailLink => ({
  * sections here: the account's own join the Account group, and each
  * organization's follows it as a group of its own.
  */
-<<<<<<< HEAD
 function railGroups(
   t: (key: string) => string,
   nav: PortalNavGroup[] | null,
-  ctx?: DaltonSettingVisibilityContext | null,
+  ctx: DaltonSettingVisibilityContext | null | undefined,
+  offered: OfferedPacks,
 ): RailGroup[] {
   const personal = nav?.find((group) => group.label === null)?.items.map(portalLink) ?? [];
   const named = nav?.filter((group) => group.label !== null) ?? [];
   return GROUPS.flatMap((group) => {
-    // DALTON-HOOK(settings-reorg): pass daltonVisibility to sectionOffered for tier, capability & coverage filtering
-    const sections = group.sections.filter((s) => sectionOffered(s, nav !== null, ctx));
-=======
-function railGroups(t: (key: string) => string, nav: PortalNavGroup[] | null, offered: OfferedPacks): RailGroup[] {
-  const personal = nav?.find((group) => group.label === null)?.items.map(portalLink) ?? [];
-  const named = nav?.filter((group) => group.label !== null) ?? [];
-  return GROUPS.flatMap((group) => {
-    const sections = group.sections.filter((s) => sectionOffered(s, nav !== null, offered));
->>>>>>> upstream/main
+    // DALTON-HOOK(settings-reorg): pass daltonVisibility and offered packs to sectionOffered for tier, capability & coverage filtering
+    const sections = group.sections.filter((s) => sectionOffered(s, nav !== null, ctx, offered));
     const links = sections.map((section): RailLink => ({
       id: `section:${section}`,
       to: `/settings?tab=${section}`,
       Icon: SECTIONS[section].icon,
       label: t(SECTIONS[section].labelKey),
     }));
-<<<<<<< HEAD
     if (!nav || !group.portalAfter) {
       // DALTON-HOOK(hide-experiments): omit empty groups when all their sections are hidden
       return links.length > 0 ? [{ key: group.labelKey, label: t(group.labelKey), links }] : [];
     }
-    links.splice(sections.indexOf(group.portalAfter) + 1 || links.length, 0, ...personal);
-=======
-    if (!nav || !group.portalAfter) return [{ key: group.labelKey, label: t(group.labelKey), links }];
     links.splice(portalIndex(group, sections), 0, ...personal);
->>>>>>> upstream/main
     return [
       ...(links.length > 0 ? [{ key: group.labelKey, label: t(group.labelKey), links }] : []),
       ...named.map((g, i) => ({ key: `portal:${i}:${g.label}`, label: g.label ?? '', links: g.items.map(portalLink) })),
@@ -213,21 +197,12 @@ export function SettingsRail({ view }: { view: Exclude<SettingsView, { kind: 'aw
   // The portal's pages are found here too, as they replace Settings' own
   // Plan and Integrations once listed.
   const results = useMemo((): SearchResult[] => [
-<<<<<<< HEAD
-    ...searchableSettings(isDesktopShell(), daltonVisibility, (key) => isFeatureEnabled(features, key))
-      .filter((entry) => sectionOffered(entry.section, nav !== null, daltonVisibility))
+    ...searchableSettings(isDesktopShell(), daltonVisibility, (key) => isFeatureEnabled(features, key), offered)
+      .filter((entry) => sectionOffered(entry.section, nav !== null, daltonVisibility, offered))
       .map((entry): SearchResult => ({ kind: 'setting', entry })),
     ...portalSearchPages(nav).map((page): SearchResult => ({ kind: 'portal', page })),
-  ], [daltonVisibility, features, nav]);
-  const groups = railGroups(t, nav, daltonVisibility);
-=======
-    ...searchableSettings(isDesktopShell(), (key) => isFeatureEnabled(features, key), offered)
-      .filter((entry) => sectionOffered(entry.section, nav !== null, offered))
-      .map((entry): SearchResult => ({ kind: 'setting', entry })),
-    ...portalSearchPages(nav).map((page): SearchResult => ({ kind: 'portal', page })),
-  ], [features, nav, offered]);
-  const groups = railGroups(t, nav, offered);
->>>>>>> upstream/main
+  ], [daltonVisibility, features, nav, offered]);
+  const groups = railGroups(t, nav, daltonVisibility, offered);
   const currentId = currentLinkId(view, nav);
   const words = queryWords(query);
   const matches = words.length === 0

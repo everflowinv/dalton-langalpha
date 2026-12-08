@@ -19,17 +19,13 @@ from typing import Any, ClassVar
 from jsonschema.validators import validator_for
 from referencing import Registry
 
-<<<<<<< HEAD
-from ptc_agent.core.mcp_sanitize import VAULT_REF_RE
+from harness.core.mcp_sanitize import VAULT_REF_RE
 # DALTON-HOOK(plugin-json-budget): enforce byte, depth, and node budgets on MCP documents.
 from src.dalton.plugin_json_budget import (
     JsonBudgetError,
     loads_json_with_budget,
     unwrap_budget_error,
 )
-=======
-from harness.core.mcp_sanitize import VAULT_REF_RE
->>>>>>> upstream/main
 from src.server.models.mcp_server import coerce_mcp_name
 from src.server.models.plugin import Diagnostic
 from src.server.services.plugins.manifest import SPEC_URL, check_schema_version

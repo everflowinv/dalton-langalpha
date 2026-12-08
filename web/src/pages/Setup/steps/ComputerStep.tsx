@@ -20,12 +20,9 @@ import { useAnswerFlow } from '../answers/flow';
 import { Group } from '@/components/modelAccess/parts';
 import { AccessRow } from '@/components/modelAccess/AccessRow';
 import { AnswersStrip, RowButton, SetupNote, StepError, StepLoadFailed, StepLoading } from '../answers/parts';
-<<<<<<< HEAD
+import { DESKTOP_DOWNLOAD_URL } from '@/config/supportLinks';
 // DALTON-HOOK(dalton-setup): normalize legacy model answers with the same rule as setupSteps
 import { effectiveModelsAnswer } from '../answers/setupSteps';
-=======
-import { DESKTOP_DOWNLOAD_URL } from '@/config/supportLinks';
->>>>>>> upstream/main
 
 const S = 'modelAccess.claudeCode.setup';
 

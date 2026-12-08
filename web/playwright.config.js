@@ -74,13 +74,9 @@ const daltonServer = serve(E2E_DALTON_PORT, E2E_BUILD ? 'dist-e2e/dalton' : null
 /** Origins a dev server answers, which e2e/global-setup.js warms. */
 const devServerOrigins = [
   !PERF_BUILD && !E2E_BUILD && `http://127.0.0.1:${E2E_PORT}`,
-<<<<<<< HEAD
-  !E2E_BUILD && `http://127.0.0.1:${E2E_AUTH_PORT}`,
-  // DALTON-HOOK(team-model-catalog): warm Dalton UI dev server before worker specs start
-  !E2E_BUILD && `http://127.0.0.1:${E2E_DALTON_PORT}`,
-=======
   !E2E_BUILD && !NO_PACKS && `http://127.0.0.1:${E2E_AUTH_PORT}`,
->>>>>>> upstream/main
+  // DALTON-HOOK(team-model-catalog): warm Dalton UI dev server before worker specs start
+  !E2E_BUILD && !NO_PACKS && `http://127.0.0.1:${E2E_DALTON_PORT}`,
 ].filter(Boolean);
 
 export default defineConfig({
@@ -147,7 +143,6 @@ export default defineConfig({
         VITE_PRIVACY_URL: 'https://example.com/privacy',
         VITE_API_BASE_URL: `http://127.0.0.1:${E2E_MOCK_PORT}`,
       },
-<<<<<<< HEAD
     },
     // DALTON-HOOK(team-model-catalog): Dalton-enabled webServer so isDaltonBuild is true in team-model-catalog.spec.js
     {
@@ -161,42 +156,27 @@ export default defineConfig({
         VITE_SUPABASE_PUBLISHABLE_KEY: '',
         VITE_API_BASE_URL: `http://127.0.0.1:${E2E_MOCK_PORT}`,
       },
-    },
-  ],
-  projects: [
-    {
-      name: 'chromium',
-      // DALTON-HOOK(team-model-catalog): run team-model-catalog.spec.js under the dalton-catalog project where isDaltonBuild is enabled
-      testIgnore: /(?:auth-surface\..*|team-model-catalog)\.spec\.js/,
-      use: { browserName: 'chromium' },
-    },
-    {
-      name: 'auth-surface',
-      testMatch: /auth-surface\..*\.spec\.js/,
-      use: { browserName: 'chromium', baseURL: `http://127.0.0.1:${E2E_AUTH_PORT}` },
-    },
-    // DALTON-HOOK(team-model-catalog): dedicated Playwright project with VITE_DALTON_UI=true
-    {
-      name: 'dalton-catalog',
-      testMatch: /team-model-catalog\.spec\.js/,
-      use: { browserName: 'chromium', baseURL: `http://127.0.0.1:${E2E_DALTON_PORT}` },
-    },
-=======
     }]),
->>>>>>> upstream/main
   ],
   projects: NO_PACKS
     ? [{ name: 'no-packs', testMatch: NO_PACKS_SPEC, use: { browserName: 'chromium' } }]
     : [
       {
         name: 'chromium',
-        testIgnore: [/auth-surface\..*\.spec\.js/, NO_PACKS_SPEC],
+        // DALTON-HOOK(team-model-catalog): run team-model-catalog.spec.js under the dalton-catalog project where isDaltonBuild is enabled
+        testIgnore: [/auth-surface\..*\.spec\.js/, /team-model-catalog\.spec\.js/, NO_PACKS_SPEC],
         use: { browserName: 'chromium' },
       },
       {
         name: 'auth-surface',
         testMatch: /auth-surface\..*\.spec\.js/,
         use: { browserName: 'chromium', baseURL: `http://127.0.0.1:${E2E_AUTH_PORT}` },
+      },
+      // DALTON-HOOK(team-model-catalog): dedicated Playwright project with VITE_DALTON_UI=true
+      {
+        name: 'dalton-catalog',
+        testMatch: /team-model-catalog\.spec\.js/,
+        use: { browserName: 'chromium', baseURL: `http://127.0.0.1:${E2E_DALTON_PORT}` },
       },
     ],
 });

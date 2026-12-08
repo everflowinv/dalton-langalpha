@@ -67,7 +67,6 @@ def _service_token() -> str:
     return os.getenv("INTERNAL_SERVICE_TOKEN", "")
 
 
-<<<<<<< HEAD
 def messaging_enabled() -> bool:
     """Whether a gateway is configured to deliver through.
 
@@ -77,10 +76,6 @@ def messaging_enabled() -> bool:
     from src.dalton.capabilities import is_messaging_gateway_allowed  # DALTON-HOOK(standalone-core)
 
     return bool(env.CHANNEL_GATEWAY_URL and _service_token().strip() and is_messaging_gateway_allowed())
-
-
-=======
->>>>>>> upstream/main
 _shared_client: httpx.AsyncClient | None = None
 
 
@@ -595,7 +590,7 @@ async def _ensure_standalone_fallback_notice(  # DALTON-HOOK(quota-exhaustion)
         attempt_timeout = httpx.Timeout(rem, connect=min(5.0, rem))
         try:
             resp = await asyncio.wait_for(
-                _call(
+                gateway_call(
                     "POST",
                     "/agent/send",
                     user_id=turn["user_id"],

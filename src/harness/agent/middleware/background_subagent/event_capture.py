@@ -26,12 +26,11 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/background_subagent/event_capture.py
-from ptc_agent.agent.middleware.background_subagent.middleware import current_background_tool_call_id
-from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+from harness.agent.middleware.background_subagent.middleware import current_background_tool_call_id
+from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
 # DALTON-HOOK(empty-turn-guard): reuse the output-cap and malformed-call
 # stop-reason detectors so subagent event capture never publishes discarded calls.
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.tool.empty_call_retry import (
     malformed_call_stop_reason,
     output_cap_stop_reason,
 )
@@ -40,10 +39,6 @@ from src.llms.model_identity import (  # DALTON-HOOK(subagent-actual-model)
     catalog_model,
     client_effort,
 )
-=======
-from harness.agent.middleware.background_subagent.middleware import current_background_tool_call_id
-from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
->>>>>>> upstream/main:src/harness/agent/middleware/background_subagent/event_capture.py
 from src.llms.reasoning_payload import is_unfinished_reply
 from src.llms.content_normalizer import normalize_text_content
 

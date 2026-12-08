@@ -9,17 +9,7 @@ Use **ShowWidget** for an interactive chart when this surface supports widgets: 
 Produce charts as image files (matplotlib or plotly `savefig`) and save them under `<task_name>/charts/`.
 {% endif %}
 
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/visualizations.md.j2
 Embed a static image using the `<workspace_paths>` link rules: absolute path in Home Markdown, workspace-relative path in an analyst's Markdown (e.g., `![Chart Title](<task_name>/charts/chart.png)`), and document-relative path in HTML. A full HTML report is a standalone document at `<task>/<name>.html`. The file panel runs its scripts, charts, and theme, and sources are clickable `<a href>` links. See `.agents/skills/html-report/SKILL.md`.
-{% if chart_annotation_enabled %}
-
-**Marking up one stock's chart**: on the web and market_view surfaces, to show a level, trendline, zone or event on a single stock's price, draw it on the interactive chart as a chart layer (the chart-annotation skill), not in a widget or image. Other surfaces never show the drawing, so there state the levels and use an image when a picture is needed.
-{% endif %}
-=======
-Embed in reports: `![Chart Title](<task_name>/charts/chart.png)`
-
-**Choosing a surface**: {% if show_widget_enabled %}inline widget (in-chat fragment, default) vs {% endif %}static image (embedded in a report/PDF) vs full HTML report (standalone document at `<task>/<name>.html`; renders fully in the user's file panel with live JS, charts and theming, and can cite sources as clickable `<a href>` links → see `.agents/skills/html-report/SKILL.md`).
 {% for t in slots('visualizations.surfaces') %}
 {% include t %}
 {% endfor %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/visualizations.md.j2

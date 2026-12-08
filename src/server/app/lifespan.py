@@ -81,6 +81,73 @@ def _log_container_hardening() -> None:
         )
 
 
+# DALTON-HOOK(concurrency-startup-log): one startup line names the browser
+# concurrency actually in effect (and the channel that set it) plus the PDF
+# render cap, so a RAM incident is not debugged against a value nobody can
+# see (agent_config.yaml ships 6; the code default is 2).
+def _log_effective_concurrency() -> None:
+    try:
+        from src.config.tool_settings import resolve_crawler_browser_concurrency
+
+        browser_value, browser_source = resolve_crawler_browser_concurrency()
+    except Exception as exc:
+        logger.warning(
+            f"Could not resolve crawl browser concurrency: {type(exc).__name__}"
+        )
+        return
+    pdf_value: int | None = None
+    try:
+        from src.server.services.pdf_render import PDF_RENDER_CONCURRENCY
+
+        pdf_value = PDF_RENDER_CONCURRENCY
+    except Exception:
+        pass
+    pdf_part = f", pdf_render={pdf_value}" if pdf_value is not None else ""
+    logger.info(
+        f"In-process browser concurrency: crawl={browser_value} "
+        f"(source={browser_source}){pdf_part}"
+    )
+
+
+# DALTON-HOOK(data-map): hold strong reference to startup health-check task
+_dalton_health_startup_task: asyncio.Task | None = None
+# DALTON-HOOK(transcriptions-reconcile): hold strong reference to periodic ASR reconciliation task
+_dalton_transcription_reconcile_task: asyncio.Task | None = None
+# DALTON-HOOK(data-jobs): hold strong reference to OC-1 data task scheduler task
+_dalton_data_task_scheduler_task: asyncio.Task | None = None
+# DALTON-HOOK(chat-large-upload): hold strong reference to periodic chat upload cleanup task
+_dalton_chat_upload_cleanup_task: asyncio.Task | None = None
+# DALTON-HOOK(team-model-catalog): hold strong reference to catalog prewarm follower task
+_dalton_team_catalog_follow_task: asyncio.Task | None = None
+# DALTON-HOOK(watchlist): hold strong reference to one-shot startup outbox reconcile scan
+_dalton_watchlist_reconcile_startup_task: asyncio.Task | None = None
+
+
+# DALTON-HOOK(standalone-core): boot deployment credentials and unconditionally normalize
+# SEC_USER_AGENT + EDGAR_IDENTITY (precedence, whitespace and ${...} placeholder cleanup)
+# before load_from_files expands MCP configs, covering snapshot-read fallback to env vars.
+async def _boot_credentials_and_normalize_sec_identity():
+    from src.dalton.deployment_credentials.hooks import sync_sec_identity_env
+    from src.data_client.edgar_access import edgar_identity
+    from src.server.services.setup_settings import lifecycle as setup_settings
+
+    config_reading = await setup_settings.boot()
+    before = (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY"))
+    sync_sec_identity_env()
+    identity = edgar_identity()
+    raw_sec = (os.environ.get("SEC_USER_AGENT") or "").strip()
+    if raw_sec.startswith("${") and raw_sec.endswith("}"):
+        if identity:
+            os.environ["SEC_USER_AGENT"] = identity
+        else:
+            os.environ.pop("SEC_USER_AGENT", None)
+    if before != (os.environ.get("SEC_USER_AGENT"), os.environ.get("EDGAR_IDENTITY")):
+        from harness.config.file_utils import clear_config_cache
+
+        clear_config_cache()
+    return config_reading
+
+
 #: What the server's own domains add to the server, in ``BUILTIN`` order.
 _builtin_parts: tuple[ServerPart, ...] = ()
 #: What each loaded pack adds to the server.
@@ -314,6 +381,13 @@ async def _lifespan(
     """Initialize resources when server starts, cleanup when stops. The
     parts' services are entered on the stacks ``lifespan`` holds, so a start
     that fails after entering them stops them there."""
+    global \
+        _dalton_health_startup_task, \
+        _dalton_transcription_reconcile_task, \
+        _dalton_data_task_scheduler_task, \
+        _dalton_chat_upload_cleanup_task, \
+        _dalton_team_catalog_follow_task, \
+        _dalton_watchlist_reconcile_startup_task
     workspace_manager = None
 
     # Configure logging based on environment settings (first thing on startup)
@@ -342,6 +416,10 @@ async def _lifespan(
     # orphaned browser subprocesses will accumulate until cgroup exhausts.
     _log_container_hardening()
 
+    # DALTON-HOOK(concurrency-startup-log): effective crawl-browser and PDF
+    # render concurrency, with the channel that set the browser value.
+    _log_effective_concurrency()
+
     # Where each URL setting came from, and the URL settings a managed
     # deployment cannot run on, checked before anything opens: a refusal once
     # the pools are open leaves the process waiting on their tasks.
@@ -351,8 +429,10 @@ async def _lifespan(
 
     # Security warnings (one-time, startup only)
     from src.config.env import HOST_MODE
+    # DALTON-HOOK(dalton-auth): log Dalton Supabase auth status instead of auth-disabled warning when enabled
+    from src.dalton.auth import log_dalton_auth_startup_if_enabled
 
-    if HOST_MODE == "oss":
+    if HOST_MODE == "oss" and not await log_dalton_auth_startup_if_enabled(logger):
         logger.warning(
             "HOST_MODE=oss: authentication is disabled. "
             "All endpoints are accessible without a token. "
@@ -412,8 +492,10 @@ async def _lifespan(
 
     # Auto-provision local dev user when Supabase auth is disabled
     from src.config.settings import HOST_MODE, LOCAL_DEV_USER_ID
+    # DALTON-HOOK(standalone-core): validate auth mode across all HOST_MODE values, seed bootstrap token, and gate local-dev-user provisioning
+    from src.dalton.auth.bootstrap import run_auth_db_startup_hook
 
-    if HOST_MODE == "oss":
+    if await run_auth_db_startup_hook(HOST_MODE, logger):
         from src.server.database.user import get_user, create_user_from_auth
 
         # Only provision if name is missing or user doesn't exist
@@ -436,6 +518,14 @@ async def _lifespan(
     except Exception as e:
         logger.warning(f"Redis cache initialization failed: {e}")
         logger.warning("Server will continue without caching")
+
+    # DALTON-HOOK(dalton-auth): start Redis dalton:user_roles:changed invalidation listener after init_cache()
+    from src.dalton.access_tiers import (
+        start_user_roles_invalidation_listener,
+        stop_user_roles_invalidation_listener,
+    )
+
+    start_user_roles_invalidation_listener()
 
     # Report-back state an earlier build wrote under the Flash agent's names
     # is renamed before this worker serves; nothing reads the old names.
@@ -483,7 +573,9 @@ async def _lifespan(
     # environment value, so they have to be there before config is loaded.
     from src.server.services.setup_settings import lifecycle as setup_settings
 
-    config_reading = await setup_settings.boot()
+    # DALTON-HOOK(standalone-core): boot credentials and unconditionally normalize
+    # EDGAR_IDENTITY before load_from_files expands plugins/langalpha_market_data/mcp.json.
+    config_reading = await _boot_credentials_and_normalize_sec_identity()
 
     # Initialize the agent's configuration and session service
     with _agent_setup():
@@ -582,6 +674,22 @@ async def _lifespan(
             config=runtime.agent_config,
             cleanup_interval=300,  # 5 minutes
         )
+        # --- DALTON-HOOK(cos-settings-tools): begin ---
+        try:
+            recovered_archiving = (
+                await workspace_manager.recover_archiving_computers_on_startup()
+            )
+            if recovered_archiving:
+                logger.info(
+                    "startup_recovered_archiving_computers count=%d",
+                    recovered_archiving,
+                )
+        except Exception as exc:
+            logger.warning(
+                "startup_recover_archiving_computers_failed exc_type=%s",
+                type(exc).__name__,
+            )
+        # --- DALTON-HOOK(cos-settings-tools): end ---
         await workspace_manager.start_cleanup_task()
         logger.info("Workspace Manager initialized")
 
@@ -729,6 +837,12 @@ async def _lifespan(
     from src.server.services.claude_code.hosted import register_opt_out
 
     register_opt_out()
+    # DALTON-HOOK(agent-switch-model): wire handler-tier model handoff runners into thread_model service
+    from src.server.handlers.thread_model_handoff import (
+        register_thread_model_handoff_runners,
+    )
+
+    register_thread_model_handoff_runners()
     try:
         HookOutboxDrainer.get_instance().start()
         logger.info("HookOutboxDrainer started")
@@ -777,6 +891,62 @@ async def _lifespan(
     # reverse of their starts, which a part's services cannot say.
     await _enter_services(_builtin_parts, builtin_services)
 
+    # DALTON-HOOK(browser-memory-sampler): periodic 3-way memory attribution
+    # (crawler Chromium, pdf_render Chromium, other) + 24h rolling peaks.
+    try:
+        from src.observability.browser_memory import BrowserMemorySampler
+
+        BrowserMemorySampler.get_instance().start()
+        logger.info("BrowserMemorySampler started")
+    except Exception as e:
+        logger.warning(f"Failed to start BrowserMemorySampler: {e}")
+
+    # DALTON-HOOK(deployment-credentials): scrub legacy dedicated Feishu keys from running sandboxes' vault files.
+    try:
+        from src.dalton.deployment_credentials.sandbox_scrub import (
+            SandboxFeishuVaultScrubber,
+        )
+
+        SandboxFeishuVaultScrubber.get_instance().start()
+        logger.info("SandboxFeishuVaultScrubber started")
+    except Exception as e:
+        logger.warning(f"Failed to start SandboxFeishuVaultScrubber: {e}")
+
+    # DALTON-HOOK(redis-write-diag): start per-worker Redis diagnostics flush & PG leader sampler
+    try:
+        from src.dalton.observability.redis_diagnostics import RedisDiagnosticsService
+
+        RedisDiagnosticsService.get_instance().start()
+    except Exception as e:  # diagnostics must never block startup
+        logger.warning(f"Failed to start RedisDiagnosticsService: {e}")
+
+    # DALTON-HOOK(dalton-notify): replay host-local pending_settlement spool on startup and start periodic failure-notice sweeper
+    try:
+        from src.dalton.notify.failure_receipts import (
+            FailureNoticeSweeper,
+            flush_unpersisted_pending_settlements,
+            has_spooled_pending_settlements,
+        )
+        from src.dalton.settings import is_failure_notice_enabled
+
+        if is_failure_notice_enabled() and has_spooled_pending_settlements():
+            await flush_unpersisted_pending_settlements()
+        FailureNoticeSweeper.get_instance().start()
+    except Exception as e:
+        logger.warning(f"Failed to start FailureNoticeSweeper: {e}")
+
+    # DALTON-HOOK(backend-drain): clear lease-expired or stale-heartbeat Postgres drain state for this slot before starting AutomationScheduler (normal exit is stopped explicitly by deploy script)
+    try:
+        from src.server.database.backend_drain import clear_expired_drain
+
+        cleared_drains = await clear_expired_drain(clear_restarting=False)
+        if cleared_drains:
+            logger.warning(
+                f"Cleared {cleared_drains} stale backend drain state(s) on startup"
+            )
+    except Exception as e:
+        logger.warning(f"Failed to clear stale backend drain state on startup: {e}")
+
     # Start AutomationScheduler (polling loop for time-based triggers)
     try:
         from src.server.services.automation_scheduler import AutomationScheduler
@@ -821,13 +991,20 @@ async def _lifespan(
     except Exception as e:
         logger.warning(f"Failed to start ProvenanceGCService: {e}")
 
-    # Start the Drive's trash sweep (purges what the trash has kept long enough)
-    try:
-        from src.server.services.drive.sweep import DriveTrashSweep
+    # DALTON-HOOK(drive-kill-switch): refuse enabling Drive when colleague access
+    # or computer_cli_tokens is active, and skip DriveTrashSweep when Drive is off.
+    from src.config.features import is_feature_enabled_system
+    from src.dalton.capabilities import check_drive_startup_guard
 
-        await DriveTrashSweep.get_instance().start()
-    except Exception as e:
-        logger.warning(f"Failed to start DriveTrashSweep: {e}")
+    check_drive_startup_guard(logger)
+    if is_feature_enabled_system("drive"):
+        # Start the Drive's trash sweep (purges what the trash has kept long enough)
+        try:
+            from src.server.services.drive.sweep import DriveTrashSweep
+
+            await DriveTrashSweep.get_instance().start()
+        except Exception as e:
+            logger.warning(f"Failed to start DriveTrashSweep: {e}")
 
     # Start WorkspaceFileGCService (condemn-then-reap of unreferenced file blobs)
     try:
@@ -861,7 +1038,12 @@ async def _lifespan(
                 "or one sooner than 7 days; parts of an upload interrupted "
                 "mid-transfer are kept and billed without one, and a Drive file "
                 "sent in parts may stay open up to 6 days before one aborts it. "
-                "Add an AbortIncompleteMultipartUpload lifecycle rule of at least 7 days."
+                "Add an AbortIncompleteMultipartUpload lifecycle rule of at least 7 days. "
+                # DALTON-HOOK(drive-guidance): MinIO has no such rule; say what stands in for it
+                "On MinIO the equivalent is its stale_uploads_expiry setting "
+                "(MINIO_API_STALE_UPLOADS_EXPIRY, 24h by default), set to 168h or longer "
+                "before turning the Drive on; MinIO keeps that setting to itself, so this "
+                "warning appears there either way."
             )
     except Exception as e:
         logger.info(f"Skipped the multipart cleanup rule check: {e!r}")
@@ -874,6 +1056,12 @@ async def _lifespan(
 
         await verify_credit_gate_wiring()
     except Exception as e:
+        # DALTON-HOOK(budget-gate): fail-fast only on DaltonStartupConfigError (RolePolicyError or missing Dalton migration)
+        from src.dalton.budget.gate import DaltonStartupConfigError
+
+        if isinstance(e, DaltonStartupConfigError):
+            await conv_pool.close()
+            raise
         logger.warning(f"Credit gate wiring check failed: {e}")
 
     from src.server.auth.jwt_bearer import warm_jwks
@@ -887,26 +1075,117 @@ async def _lifespan(
     # is a fault in the pack, and stops the boot.
     await _enter_services(_pack_parts, pack_services)
 
-    # A built-in remote server still down after boot's retry budget, or
-    # awaiting a credential, is retried in the background, so this worker
-    # heals when it answers instead of serving without its tools until a
-    # restart. Last, so nothing above can fail startup with the task running.
-    from harness.core.mcp_registry import get_global_registry, reconnect_builtin_remote
+    # DALTON-HOOK(data-map): run one-shot data-source health check on startup if not checked in 24h and not paused
+    if os.getenv("DALTON_HEALTH_ON_STARTUP", "1").strip().lower() not in ("0", "false", "no"):
+        from src.dalton.data_map.health import run_startup_health_check_once
 
-    mcp_reconnect: asyncio.Task[None] | None = None
-    booted_registry = get_global_registry()
-    if booted_registry is not None and (
-        booted_registry.failed_builtin_remote or booted_registry.awaiting_credential
-    ):
-        mcp_reconnect = asyncio.create_task(
-            reconnect_builtin_remote(), name="mcp-builtin-reconnect"
+        _dalton_health_startup_task = asyncio.create_task(
+            run_startup_health_check_once(),
+            name="dalton-startup-data-source-health",
         )
-        logger.info(
-            "Reconnecting built-in MCP servers in the background: %s",
-            ", ".join(
-                sorted({*booted_registry.failed_builtin_remote, *booted_registry.awaiting_credential})
-            ),
+
+    # DALTON-HOOK(watchlist): one-shot startup scan to drain unfinished watchlist outbox jobs
+    from src.dalton.settings import is_dalton_enabled
+    from src.dalton.watchlist.reconciler import run_startup_reconcile_scan
+
+    if is_dalton_enabled():
+        _dalton_watchlist_reconcile_startup_task = asyncio.create_task(
+            run_startup_reconcile_scan(),
+            name="dalton-startup-watchlist-reconcile",
         )
+
+    # DALTON-HOOK(personal-integrations): start personal integration purge-resume, revoke-retry, and 12h health-sweep loops
+    from src.dalton.services.integration_background import (
+        run_integration_health_sweep_loop,
+        run_integration_revoke_retry_loop,
+        run_personal_purge_resume_loop,
+    )
+
+    _dalton_personal_purge_resume_task = (
+        asyncio.create_task(run_personal_purge_resume_loop(), name="dalton-personal-purge-resume")
+        if is_dalton_enabled()
+        else None
+    )
+    _dalton_integration_revoke_retry_task = (
+        asyncio.create_task(run_integration_revoke_retry_loop(), name="dalton-integration-revoke-retry")
+        if is_dalton_enabled()
+        else None
+    )
+    _dalton_integration_health_sweep_task = (
+        asyncio.create_task(run_integration_health_sweep_loop(), name="dalton-integration-health-sweep")
+        if is_dalton_enabled()
+        else None
+    )
+
+    # DALTON-HOOK(member-removal): start MemberRemovalWorker generational-lease background loop when Dalton is enabled
+    from src.dalton.services.member_removal_worker import MemberRemovalWorker
+
+    if is_dalton_enabled():
+        MemberRemovalWorker.get_instance().start()
+
+    # DALTON-HOOK(transcriptions-reconcile): start 5-minute background reconciliation loop when Dalton & ASR reconciliation are enabled
+    from src.dalton.services.transcriptions import (
+        is_transcription_reconciliation_enabled,
+        run_transcription_reconciliation_loop,
+    )
+
+    if is_transcription_reconciliation_enabled():
+        _dalton_transcription_reconcile_task = asyncio.create_task(
+            run_transcription_reconciliation_loop(),
+            name="dalton-transcription-reconcile",
+        )
+
+    # DALTON-HOOK(data-jobs): start OC-1 data task scheduler loop when Dalton & data_jobs are enabled
+    from src.dalton.data_jobs.scheduler import (
+        is_data_jobs_scheduler_enabled,
+        run_data_task_scheduler_loop,
+    )
+
+    if is_data_jobs_scheduler_enabled():
+        _dalton_data_task_scheduler_task = asyncio.create_task(
+            run_data_task_scheduler_loop(),
+            name="dalton-data-task-scheduler",
+        )
+
+    # DALTON-HOOK(chat-large-upload): start bounded chat upload expiry/abort cleanup loop
+    from src.dalton.chat_upload_storage import is_chat_upload_storage_configured
+    from src.dalton.services.chat_uploads import run_chat_upload_cleanup_loop
+    from src.dalton.settings import get_dalton_settings
+
+    if get_dalton_settings().enabled and is_chat_upload_storage_configured():
+        _dalton_chat_upload_cleanup_task = asyncio.create_task(
+            run_chat_upload_cleanup_loop(),
+            name="dalton-chat-upload-cleanup",
+        )
+
+    # DALTON-HOOK(team-model-catalog): run one-time legacy native_sync_overlay.json import under
+    # exclusive advisory lock and start Redis Pub/Sub + 60s PG poll catalog prewarm follower.
+    if get_dalton_settings().enabled:
+        try:
+            from src.dalton.services.team_model_catalog.legacy_import import (
+                run_startup_legacy_sync_import,
+            )
+
+            await run_startup_legacy_sync_import()
+        except Exception as exc:
+            logger.warning(f"Team model catalog startup legacy import skipped/failed: {exc}")
+        from src.dalton.services.team_model_catalog.follow import run_catalog_follow_loop
+
+        _dalton_team_catalog_follow_task = asyncio.create_task(
+            run_catalog_follow_loop(),
+            name="dalton-team-model-catalog-follow",
+        )
+
+    # DALTON-HOOK(dalton-auth): Step 2 reads tiers directly from PostgreSQL; shadow audit task retired
+    _dalton_tier_shadow_audit_task = None
+
+    # A built-in remote server still down after boot's retry budget is retried
+    # in the background, so this worker heals when it answers instead of
+    # serving without its tools until a restart. Last, so nothing above can
+    # fail startup with the task running.
+    from src.dalton.capabilities import start_mcp_builtin_reconnect_task  # DALTON-HOOK(standalone-core)
+
+    mcp_reconnect: asyncio.Task[None] | None = start_mcp_builtin_reconnect_task(logger)
 
     # Startup leaves ~700k import-time objects (pydantic schemas, routes,
     # module state) that never die, and every full collection re-walks them
@@ -920,7 +1199,11 @@ async def _lifespan(
 
     settle = asyncio.create_task(heap_settle.run(), name="heap-settle")
 
-    yield  # Server is running
+    # DALTON-HOOK(mcp-gateway): run stateless MCP gateway session manager lifespan when enabled
+    from src.dalton.mcp_gateway.server import mcp_gateway_lifespan as _mcp_gateway_lifespan
+
+    async with _mcp_gateway_lifespan():
+        yield  # Server is running
 
     # Shutdown
     logger.info("Application shutdown started...")
@@ -932,6 +1215,67 @@ async def _lifespan(
         await restart_drain.stop()
     except Exception as e:
         logger.warning(f"Error draining for restart: {e}")
+    # DALTON-HOOK(data-map): cancel startup data-source health task on shutdown
+    if _dalton_health_startup_task is not None:
+        _dalton_health_startup_task.cancel()
+        await asyncio.gather(_dalton_health_startup_task, return_exceptions=True)
+        _dalton_health_startup_task = None
+    # DALTON-HOOK(watchlist): cancel startup watchlist reconcile scan on shutdown if still running
+    if _dalton_watchlist_reconcile_startup_task is not None:
+        _dalton_watchlist_reconcile_startup_task.cancel()
+        await asyncio.gather(_dalton_watchlist_reconcile_startup_task, return_exceptions=True)
+        _dalton_watchlist_reconcile_startup_task = None
+    # DALTON-HOOK(personal-integrations): cancel personal integration background tasks on shutdown
+    for _t in (
+        _dalton_personal_purge_resume_task,
+        _dalton_integration_revoke_retry_task,
+        _dalton_integration_health_sweep_task,
+    ):
+        if _t is not None:
+            _t.cancel()
+    await asyncio.gather(
+        *[
+            t
+            for t in (
+                _dalton_personal_purge_resume_task,
+                _dalton_integration_revoke_retry_task,
+                _dalton_integration_health_sweep_task,
+            )
+            if t is not None
+        ],
+        return_exceptions=True,
+    )
+    # DALTON-HOOK(member-removal): gracefully stop MemberRemovalWorker on shutdown
+    try:
+        await MemberRemovalWorker.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping MemberRemovalWorker: {e}")
+    # DALTON-HOOK(transcriptions-reconcile): cancel periodic ASR reconciliation task on shutdown
+    if _dalton_transcription_reconcile_task is not None:
+        _dalton_transcription_reconcile_task.cancel()
+        await asyncio.gather(_dalton_transcription_reconcile_task, return_exceptions=True)
+        _dalton_transcription_reconcile_task = None
+    # DALTON-HOOK(data-jobs): cancel OC-1 data task scheduler task on shutdown
+    if _dalton_data_task_scheduler_task is not None:
+        _dalton_data_task_scheduler_task.cancel()
+        await asyncio.gather(_dalton_data_task_scheduler_task, return_exceptions=True)
+        _dalton_data_task_scheduler_task = None
+    # DALTON-HOOK(chat-large-upload): cancel periodic chat upload cleanup task on shutdown
+    if _dalton_chat_upload_cleanup_task is not None:
+        _dalton_chat_upload_cleanup_task.cancel()
+        await asyncio.gather(_dalton_chat_upload_cleanup_task, return_exceptions=True)
+        _dalton_chat_upload_cleanup_task = None
+    # DALTON-HOOK(team-model-catalog): cancel catalog prewarm follower task on shutdown
+    if _dalton_team_catalog_follow_task is not None:
+        _dalton_team_catalog_follow_task.cancel()
+        await asyncio.gather(_dalton_team_catalog_follow_task, return_exceptions=True)
+        _dalton_team_catalog_follow_task = None
+    # DALTON-HOOK(dalton-auth): stop Redis dalton:user_roles:changed listener on shutdown
+    await stop_user_roles_invalidation_listener()
+    if _dalton_tier_shadow_audit_task is not None:
+        _dalton_tier_shadow_audit_task.cancel()
+        await asyncio.gather(_dalton_tier_shadow_audit_task, return_exceptions=True)
+        _dalton_tier_shadow_audit_task = None
     # The packs' services next, in the reverse of the order they started,
     # while everything of the server's but its turn starters still runs.
     try:
@@ -1010,12 +1354,46 @@ async def _lifespan(
     except Exception as e:
         logger.warning(f"Error stopping TurnCancelListener: {e}")
 
+    # DALTON-HOOK(deployment-credentials): stop sandbox Feishu vault scrubber
+    try:
+        from src.dalton.deployment_credentials.sandbox_scrub import (
+            SandboxFeishuVaultScrubber,
+        )
+
+        await SandboxFeishuVaultScrubber.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping SandboxFeishuVaultScrubber: {e}")
+
+    # DALTON-HOOK(browser-memory-sampler): stop browser memory sampler
+    try:
+        from src.observability.browser_memory import BrowserMemorySampler
+
+        await BrowserMemorySampler.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping BrowserMemorySampler: {e}")
+
     # 0.0b. Stop the server's own parts' services, in reverse start order so
     # nothing is still publishing into a listener that has gone.
     try:
         await builtin_services.aclose()
     except Exception as e:
         logger.warning(f"Error stopping the server's own services: {e}")
+
+    # DALTON-HOOK(dalton-notify): stop periodic durable failure-notice sweeper
+    try:
+        from src.dalton.notify.failure_receipts import FailureNoticeSweeper
+
+        await FailureNoticeSweeper.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping FailureNoticeSweeper: {e}")
+
+    # DALTON-HOOK(redis-write-diag): stop per-worker Redis diagnostics & release PG leader lock
+    try:
+        from src.dalton.observability.redis_diagnostics import RedisDiagnosticsService
+
+        await RedisDiagnosticsService.get_instance().stop()
+    except Exception as e:
+        logger.warning(f"Error stopping RedisDiagnosticsService: {e}")
 
     # 0.1. Shutdown ProvenanceGCService
     try:

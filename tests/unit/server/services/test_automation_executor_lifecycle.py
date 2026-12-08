@@ -164,7 +164,6 @@ def _firing(turns, *, runs=None, busy=(), fresh=None, is_byok=(False,), away=())
                 "src.dalton.database.automation_recycle.automation_is_soft_deleted",
                 new=create_autospec(automation_is_soft_deleted, return_value=False),
             ),
-<<<<<<< HEAD
             patch("src.server.database.api_keys.is_byok_active", new=fx.byok),
             patch("src.server.database.oauth_tokens.has_any_oauth_token", new=AsyncMock(return_value=False)),
             patch(f"{_MOD}.enforce_credit_limit", new=fx.credit),
@@ -197,32 +196,9 @@ def _firing(turns, *, runs=None, busy=(), fresh=None, is_byok=(False,), away=())
             patch(f"{_MOD}._thread_busy", new=AsyncMock(side_effect=lambda _: next(busy_answers, False))),
             patch(f"{_MOD}._WAIT_POLL_SECONDS", new=0),
             patch("src.server.database.runs.lifecycle.get_run", new=AsyncMock(side_effect=get_run)),
-            patch("src.server.handlers.chat.astream_ptc_workflow", new=fx.astream),
+            patch("src.server.handlers.chat.astream_agent_workflow", new=fx.astream),
         ):
             stack.enter_context(ctx)
-=======
-        ),
-        patch(
-            "src.server.services.workspace_manager.WorkspaceManager.get_instance",
-            return_value=MagicMock(ensure_home_bound=AsyncMock()),
-        ),
-        patch(
-            "src.server.services.ssh_computers.computer_away",
-            new=AsyncMock(side_effect=lambda *_, **__: next(away_answers, None)),
-        ),
-        patch(f"{_MOD}.WebhookClient", return_value=MagicMock(fire_event=fx.started)),
-        patch(
-            "src.server.services.automation_settlement.WebhookClient",
-            return_value=MagicMock(fire_event=fx.settled_webhook),
-        ),
-        patch(f"{_MOD}.publish_automation_wait", new=fx.announce),
-        patch("src.server.services.automation_settlement.publish_automation_wait", new=AsyncMock()),
-        patch(f"{_MOD}._thread_busy", new=AsyncMock(side_effect=lambda _: next(busy_answers, False))),
-        patch(f"{_MOD}._WAIT_POLL_SECONDS", new=0),
-        patch("src.server.database.runs.lifecycle.get_run", new=AsyncMock(side_effect=get_run)),
-        patch("src.server.handlers.chat.astream_agent_workflow", new=fx.astream),
-    ):
->>>>>>> upstream/main
         yield fx
 
 

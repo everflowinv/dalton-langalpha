@@ -18,18 +18,11 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from src.llms.error_classification import is_context_overflow
 from src.llms.token_counter import extract_token_usage
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/compaction/fitting.py
-from ptc_agent.agent.state import ensure_message_ids
-from ptc_agent.agent.middleware.compaction.measure import Estimate
-from ptc_agent.agent.middleware.compaction.offloading import removed_attachments
-from ptc_agent.agent.middleware.thinking_binding import (
-    _Shrunk,  # DALTON-HOOK(attachment-native-cap)
-=======
 from harness.agent.state import ensure_message_ids
 from harness.agent.middleware.compaction.measure import Estimate
 from harness.agent.middleware.compaction.offloading import removed_attachments
 from harness.agent.middleware.thinking_binding import (
->>>>>>> upstream/main:src/harness/agent/middleware/compaction/fitting.py
+    _Shrunk,  # DALTON-HOOK(attachment-native-cap)
     checked_thinking_end,
     holds_bound_thinking,
     thinking_after,

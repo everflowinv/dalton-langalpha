@@ -34,21 +34,11 @@ function claimingField(data: ToolApprovalState): string | null {
 
 interface ToolApprovalCardProps extends Omit<ApprovalCardProps, 'data'> {
   data: ToolApprovalState | null;
-<<<<<<< HEAD
   // DALTON-HOOK(personal-integrations): allow forwarding L2 receipt & Google elicitation responses
   onApprove?: (extra?: ToolApprovalDecisionExtra) => void;
   onReject?: (message?: string, extra?: ToolApprovalDecisionExtra) => void;
-  /** The approved call has not answered yet. Only meaningful for an order,
-   *  whose card waits for its receipt rather than settling on the click. */
-  resultPending?: boolean;
-  /** The approved call produced no result and no longer can, so no receipt
-   *  will ever state the outcome. Only meaningful for an order, whose end
-   *  state the ledger still holds. */
-  resultLost?: boolean;
   // DALTON-HOOK(personal-integrations): raw tool_call_result content so unconfirmed calendar writes warn the user
   toolResultContent?: unknown;
-=======
->>>>>>> upstream/main
 }
 
 /**

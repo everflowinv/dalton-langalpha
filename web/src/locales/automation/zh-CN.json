@@ -44,11 +44,7 @@
   "deliveryDefaultUnavailable": "暂不可用，请稍后重试。",
   "deliveryDefaultFailed": "无法设为默认。",
   "deliveryNamedProblem": "{{name}}：{{message}}",
-<<<<<<< HEAD
   "deliveryManagedByDaltonNotify": "此任务的推送由 Dalton 通知设置管理",
-  "marketIndex": "指数",
-=======
->>>>>>> upstream/main
   "priceSymbol": "代码",
   "minutes": "分钟",
   "intervalMinutes": "运行间隔（分钟）",
@@ -75,11 +71,7 @@
   "newAutomation": "新建自动化",
   "blankAutomation": "空白自动化",
   "fromTemplate": "从模板开始",
-<<<<<<< HEAD
-  "tagline": "按计划定时分析，或在股价异动时自动提醒与研究。",
-=======
   "tagline": "按计划运行 Agent。",
->>>>>>> upstream/main
   "startFrom": "从这里开始",
   "blankAutomationDesc": "自己写指令，自己选运行时间。",
   "cadenceOnce": "在你选定的时间运行一次",

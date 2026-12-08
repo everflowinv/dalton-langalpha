@@ -40,14 +40,11 @@ from src.server.database.workspace import get_workspace
 from src.server.models.mcp_server import McpServerInput
 from src.server.services import activity
 from src.server.services.activity import Action
-<<<<<<< HEAD
+from src.server.services import connector_families
 from src.server.services.brokerages import (  # DALTON-HOOK(hide-trading)
     brokerage_for_url,
     brokerage_names,
 )
-=======
-from src.server.services import connector_families
->>>>>>> upstream/main
 from src.server.services.mcp_apply import schedule_proactive_apply
 from src.server.services.mcp_catalog import (
     CatalogEdit,
@@ -290,10 +287,8 @@ class BrokerageAdd(_Add):
         super().__init__(user_id, brokerage_server(name))
 
     async def refuse(self) -> None:
-<<<<<<< HEAD
         # DALTON-HOOK(hide-trading): refuse brokerage OAuth connect in Dalton
         refuse_brokerage_server(self.server.name, self.server.url)
-=======
         connector_families.refuse_unserved(self.server.url)
         preset = connector_families.preset(self.server.name)
         label = preset.label if preset is not None else self.server.name
@@ -302,7 +297,6 @@ class BrokerageAdd(_Add):
             self.server.name,
             taken=f"{label} is already set up; connect it from its row.",
         )
->>>>>>> upstream/main
 
     async def _insert(self) -> dict[str, Any]:
         return await create_brokerage_row(self.user_id, self.server.name, enabled=True)
@@ -352,14 +346,11 @@ class ServerEdit:
             raise HTTPException(
                 status_code=409, detail="name in body must match the path name"
             )
-<<<<<<< HEAD
         # DALTON-HOOK(hide-trading): refuse editing a server to point at a brokerage host
         refuse_brokerage_url(self.server.url)
-=======
         # Asked of the address the edit leaves, so moving a row off a host
         # whose pack does not run here stays possible.
         connector_families.refuse_unserved(self.server.url)
->>>>>>> upstream/main
         if self.workspace_id is None:
             return None
         ref = await classify_server_name(self.workspace_id, self.user_id, self.name)

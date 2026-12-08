@@ -738,13 +738,9 @@ async def dispatch(
         except (aiohttp.ClientConnectorError, aiohttp.InvalidURL) as e:
             # The request provably never reached the endpoint, so rolling the
             # reservation back is safe.
-<<<<<<< HEAD
-            logger.error(f"PTC dispatch connection failed: {e}")
+            logger.error(f"Hand-off dispatch connection failed: {e}")
             # DALTON-HOOK(colleague-dispatch): remove pre-created colleague thread on connection failure
             await _cleanup_precreated_thread()
-=======
-            logger.error(f"Hand-off dispatch connection failed: {e}")
->>>>>>> upstream/main
             return error_command("dispatch_failed", tool_call_id, **handed_to)
         except (aiohttp.ClientError, ValueError) as e:
             logger.error(f"Hand-off dispatch HTTP error: {e}")

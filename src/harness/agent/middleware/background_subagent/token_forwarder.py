@@ -16,13 +16,8 @@ from harness.agent.middleware.background_subagent.outcomes import Outcome
 from harness.agent.parts import AgentPart, merge_by_part
 from harness.agent.parts import installed as installed_parts
 from src.llms.content_utils import ReasoningSpacer
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/background_subagent/token_forwarder.py
-from src.server.models.chart_layer import CHART_LAYER_FORWARDED_KEYS
-from src.server.utils.content_normalizer import normalize_text_content
-from src.server.utils.thinking_leak import CardTextFilter  # DALTON-HOOK(thinking-leak)
-=======
 from src.llms.content_normalizer import normalize_text_content
->>>>>>> upstream/main:src/harness/agent/middleware/background_subagent/token_forwarder.py
+from src.server.utils.thinking_leak import CardTextFilter  # DALTON-HOOK(thinking-leak)
 
 logger = structlog.get_logger(__name__)
 

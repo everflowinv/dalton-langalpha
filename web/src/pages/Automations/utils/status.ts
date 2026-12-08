@@ -20,11 +20,8 @@ import type {
   WaitReason,
 } from '@/types/automation';
 import { buildRateLimitError, type PageLinkSpec } from '@/utils/rateLimitError';
-<<<<<<< HEAD
 import { resolveExecutionDelivery } from './delivery'; // DALTON-HOOK(execution-delivery-status)
-=======
 import { listens } from './triggerKinds';
->>>>>>> upstream/main
 
 export function isRunLive(status: ExecutionStatus): boolean {
   return status === 'running' || status === 'pending';
@@ -195,13 +192,9 @@ export function automationCensus(automations: readonly Automation[]): Automation
 export function automationGroup(a: Automation): AutomationGroup {
   if (needsAttention(a)) return 'attention';
   if (hasEnded(a)) return 'finished';
-<<<<<<< HEAD
   // DALTON-HOOK(automations-ux): separate paused/off tasks from active scheduled/watching groups
   if (!isAutomationRunning(a) && (a.status === 'paused' || a.status === 'disabled')) return 'paused';
-  return a.trigger_type === 'price' ? 'watching' : 'scheduled';
-=======
   return listens(a.trigger_type) ? 'watching' : 'scheduled';
->>>>>>> upstream/main
 }
 
 /** Everything an automation's glyph and label can say. */

@@ -11,12 +11,8 @@ field it is about, so an automation's file can point at that field.
 
 import asyncio
 import logging
-<<<<<<< HEAD
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass  # DALTON-HOOK(company-automations): shared prepared-update value for personal and company tasks
-=======
-from collections.abc import Collection, Sequence
->>>>>>> upstream/main
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Dict, Final, Optional
@@ -753,7 +749,6 @@ async def create_automation(
         DeliveryRefused: a delivery chat that can't be used
         TargetRefused: a workspace or thread that isn't the user's
     """
-<<<<<<< HEAD
     # DALTON-HOOK(company-automations): refuse company system identity and compute canonical scope on create
     from src.dalton.company_identity import is_company_system_user
     from src.dalton.database.company_automations import resolve_automation_scope_for_write
@@ -761,10 +756,8 @@ async def create_automation(
     if is_company_system_user(user_id):
         raise ValueError("Company automations cannot be created via personal lifecycle")
 
-=======
     if (refusal := trigger_refusal(data.trigger_type)) is not None:
         raise refusal
->>>>>>> upstream/main
     # A price trigger has no next_run_at: the price monitor fires it.
     next_run_at = (
         AutomationScheduler.calculate_first_run(data.cron_expression, data.timezone)
@@ -980,24 +973,9 @@ async def prepare_owned_automation_update(
 ) -> PreparedAutomationUpdate | None:
     """Validate an update against ``user_id``'s stored row.
 
-<<<<<<< HEAD
     ``user_id`` is the row owner used for workspace, thread, and model checks.
     This does not authorize the caller, write the row, or reclassify scope.
     Returns None when that owner has no active row.
-=======
-    Args:
-        automation_id: Automation UUID
-        user_id: Owner user ID
-        fields: The fields to change, read through AutomationUpdate against
-            the stored kind of trigger. REST drops None fields before they
-            get here, so a None ``conversation_thread_id`` was named on
-            purpose: the agent's thread "new" clearing the pin.
-        conn, model_pref, delivery_checked: as ``create_automation`` takes them
-        current: the row as a caller holding the user's automation locks
-            already read it, which spares reading it again.
-
-    Returns:
-        Updated automation dict, or None if not found
 
     Raises:
         ValidationError: A field AutomationUpdate refuses, such as a schedule
@@ -1008,27 +986,19 @@ async def prepare_owned_automation_update(
             user can't run
         DeliveryRefused: a delivery chat not already saved that can't be used
         TargetRefused: a workspace or thread that isn't the user's
->>>>>>> upstream/main
     """
     current = await _current(automation_id, user_id, conn, current)
     if not current:
         return None
 
-<<<<<<< HEAD
-    update = AutomationUpdate.model_validate(
-        fields, context={"trigger_type": current["trigger_type"]}
-    )
-    # DALTON-HOOK(company-automations): strip expected_config_version from database update kwargs
-    update_kwargs = update.model_dump(
-        exclude_unset=True, exclude={"trigger_type", "expected_config_version"}
-    )
-=======
     kind = current["trigger_type"]
     update = AutomationUpdate.model_validate(fields, context={"trigger_type": kind})
     if (refusal := trigger_edit_refusal(kind, update.model_fields_set)) is not None:
         raise refusal
-    update_kwargs = update.model_dump(exclude_unset=True, exclude={"trigger_type"})
->>>>>>> upstream/main
+    # DALTON-HOOK(company-automations): strip expected_config_version from database update kwargs
+    update_kwargs = update.model_dump(
+        exclude_unset=True, exclude={"trigger_type", "expected_config_version"}
+    )
     for field in ("workspace_id", "conversation_thread_id"):
         if update_kwargs.get(field) is not None:
             update_kwargs[field] = str(update_kwargs[field])
@@ -1400,30 +1370,22 @@ def _replaced_by_tracker_refusal(row: Any) -> AutomationRefusal | None:
 
 def resume_refusal(current: Dict[str, Any]) -> AutomationRefusal | None:
     """Why ``current`` cannot be resumed, or None: only a paused or disabled
-<<<<<<< HEAD
-    row, and a paused one-time row only while its time is still ahead."""
-    if (replaced := _replaced_by_tracker_refusal(current)) is not None:
-        return replaced
-=======
     row of a type this server fires, and a paused one-time row only while
     its time is still ahead."""
->>>>>>> upstream/main
+    if (replaced := _replaced_by_tracker_refusal(current)) is not None:
+        return replaced
     if current["status"] not in ("paused", "disabled"):
         return AutomationRefusal(
             f"Cannot resume automation in '{current['status']}' status "
             f"(must be 'paused' or 'disabled')",
             field="status",
         )
-<<<<<<< HEAD
+    if (refusal := trigger_refusal(current["trigger_type"])) is not None:
+        return refusal
     # DALTON-HOOK(watchlist): resolve saved once_schedule_at when Dalton once pause cleared next_run_at
     from src.dalton.watchlist.pause_guards import resolve_paused_once_schedule_at
 
     when = resolve_paused_once_schedule_at(current) if current["trigger_type"] == "once" else current.get("next_run_at")
-=======
-    if (refusal := trigger_refusal(current["trigger_type"])) is not None:
-        return refusal
-    when = current.get("next_run_at")
->>>>>>> upstream/main
     if (
         current["trigger_type"] == "once"
         and current["status"] == "paused"

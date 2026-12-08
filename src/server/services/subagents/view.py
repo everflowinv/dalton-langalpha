@@ -58,14 +58,9 @@ def render_base_body(defn: SubagentDefinition) -> str:
     here as in a turn rather than leaving the file and any copy without a
     body, and the body changes only when the template or the definition does.
     """
-<<<<<<< HEAD
-    from ptc_agent.agent.prompts import get_loader
-    from ptc_agent.agent.subagents.compiler import subagent_template_vars
-    from src.dalton.content_assembly import assemble_markdown_text  # DALTON-HOOK(standalone-core)
-=======
     from harness.agent.prompts import get_loader
     from harness.agent.subagents.compiler import subagent_template_vars
->>>>>>> upstream/main
+    from src.dalton.content_assembly import assemble_markdown_text  # DALTON-HOOK(standalone-core)
 
     agent_path = f"agents/{defn.name}.md"
     should_assemble = defn.source in ("builtin", "user") or (

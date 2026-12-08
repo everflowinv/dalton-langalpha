@@ -16,12 +16,8 @@
 import React from 'react';
 import type { FeedbackResult, SubagentInfo } from './types';
 import type { ThumbDownFollowUp, ThumbDownFollowUpOutcome } from '../../hooks/useChatFeedback';
-<<<<<<< HEAD
-import type { PTCAgentProposalState, ToolApprovalPosition } from '@/types/chat';
-import type { ToolApprovalDecisionExtra } from '../../session/interrupts/answerBoard'; // DALTON-HOOK(personal-integrations)
-=======
 import type { AnalystProposalState, ToolApprovalPosition } from '@/types/chat';
->>>>>>> upstream/main
+import type { ToolApprovalDecisionExtra } from '../../session/interrupts/answerBoard'; // DALTON-HOOK(personal-integrations)
 import type { OpenFileHandler } from '../../utils/fileLocation';
 import type { PackTarget } from '../filePanel/types';
 import type { ArtifactCommentOpeners } from '../artifactComments/artifactCommentReply';

@@ -32,18 +32,13 @@ from src.server.contracts.run_times import run_completed_at
 from src.server.contracts.status import to_public
 from src.server.contracts.turn_kinds import ANNOUNCED_KEYS
 from src.server.database.pool import DATABASE_UNAVAILABLE
-<<<<<<< HEAD
-from src.server.services.report_back.handoff.keys import ORIGIN_THREAD_META
+from src.server.contracts.handoff_keys import ORIGIN_THREAD_META, report_back_meta
 # DALTON-HOOK(colleague-dispatch): retain patchable thread_access fallback alongside foreign-thread write authorization
 from src.server.services.shared_workspaces.access import (
     Access,
     ThreadWatch,
     thread_access,
 )
-=======
-from src.server.contracts.handoff_keys import ORIGIN_THREAD_META, report_back_meta
-from src.server.services.shared_workspaces.access import ThreadWatch, thread_access
->>>>>>> upstream/main
 from src.server.services.shared_workspaces.turn import TurnIdentity
 from src.server.services.shared_workspaces.viewer import name_steer_senders
 from src.server.database.shared_workspaces import is_holder
@@ -1228,8 +1223,8 @@ async def _handle_send_message(
     # DALTON-HOOK(automation-subscription-fallback): record fallback notice on run row metadata
     if fallback_records:
         run_meta["subscription_fallback"] = fallback_records[0]
-    if request.report_back_ptc_thread_id:
-        run_meta["report_back_ptc_thread_id"] = request.report_back_ptc_thread_id
+    if request.report_back_analyst_thread_id:
+        run_meta.update(report_back_meta(request.report_back_analyst_thread_id))
         run_meta["origin_dispatch_gen"] = request.origin_dispatch_gen
     if is_colleague_turn:
         run_meta["origin_channel"] = origin_channel
@@ -1265,24 +1260,11 @@ async def _handle_send_message(
         service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
         named_model=named_model,
         # A report-back summary owes its pair's watch clear, so its finalize
-<<<<<<< HEAD
-        # must see the pair.
+        # must see the pair, under both spellings: the build before this one
+        # reads the earlier one, and may finalize this run.
         # DALTON-HOOK(colleague-dispatch): forward colleague turn run_metadata and extra_configurable
         run_metadata=run_meta or None,
         extra_configurable=extra_cfg,
-=======
-        # must see the pair, under both spellings: the build before this one
-        # reads the earlier one, and may finalize this run.
-        run_metadata=(
-            {
-                **report_back_meta(request.report_back_analyst_thread_id),
-                "origin_dispatch_gen": request.origin_dispatch_gen,
-            }
-            if request.report_back_analyst_thread_id
-            else None
-        ),
-        extra_configurable=_automation_configurable(request),
->>>>>>> upstream/main
         setup_over=setup_over,
         # DALTON-HOOK(chat-large-upload): transfer provisional claim ownership to workflow generator
         upload_preclaimed=bool(upload_claim_key),
@@ -2101,13 +2083,9 @@ async def get_thread_status(
             await steers_db.list_pending_steers(thread_id, with_sender=True)
         )
     else:
-<<<<<<< HEAD
-        status["pending_steers"] = await outbox_db.list_pending_steers(thread_id)
-    # DALTON-HOOK(chat-large-upload): expose durable failed steers so open clients reconcile post-run_end parked failures
-    status["failed_steers"] = await outbox_db.list_failed_steers_for_status(thread_id)
-=======
         status["pending_steers"] = await steers_db.list_pending_steers(thread_id)
->>>>>>> upstream/main
+    # DALTON-HOOK(chat-large-upload): expose durable failed steers so open clients reconcile post-run_end parked failures
+    status["failed_steers"] = await steers_db.list_failed_steers_for_status(thread_id)
     return status
 
 

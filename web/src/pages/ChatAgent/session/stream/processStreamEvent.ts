@@ -19,13 +19,9 @@ import { noteLiveRun } from '../latestRun';
 import type { StructuredError } from '@/utils/rateLimitError';
 import { claudeCodeRefusal } from '@/lib/claudeCode';
 import type { AssistantMessage, ChatMessage } from '@/types/chat';
-<<<<<<< HEAD
-import { invalidateReportedLayers } from '@/pages/MarketView/utils/chartLayerCache';
 // DALTON-HOOK(watchlist): parse live watchlist tool results and refresh personal watchlist caches
 import { parseWatchlistToolResultEvent } from '@/lib/dalton/watchlistEvents';
 import { queryKeys } from '@/lib/queryKeys';
-=======
->>>>>>> upstream/main
 import { CREDIT_STOP_ERROR_TYPE, isDeliveredNotice, isDeliveredReport, isDeliveredSteer } from '@/types/sse';
 import { setStoredThreadId } from '../../hooks/utils/threadStorage';
 import { createAssistantMessage, updateMessage } from '../../hooks/utils/messageHelpers';
@@ -210,13 +206,9 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
   const pendingTaskToolCallIds: string[] = [];
 
   // Those calls still to answer, by call id.
-<<<<<<< HEAD
-  const pendingRefreshCalls = new Map<string, RefreshOnResult>();
+  const pendingRefreshCalls = new Map<string, ResultRefresh>();
   // DALTON-HOOK(watchlist): fallback per-processor dedup set when runtime ref is omitted
   const localAppliedWatchlistCalls = new Set<string>();
-=======
-  const pendingRefreshCalls = new Map<string, ResultRefresh>();
->>>>>>> upstream/main
 
   const browserUse = new BrowserUseWatch();
 

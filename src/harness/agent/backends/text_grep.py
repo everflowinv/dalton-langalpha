@@ -16,12 +16,8 @@ from typing import Any
 
 import re2
 
-<<<<<<< HEAD:src/ptc_agent/agent/backends/text_grep.py
-from ptc_agent.agent.backends.results import GrepAnswer  # DALTON-HOOK(grep-content-cap)
-from ptc_agent.core.sandbox.grep_render import (
-=======
+from harness.agent.backends.results import GrepAnswer  # DALTON-HOOK(grep-content-cap)
 from harness.core.sandbox.grep_render import (
->>>>>>> upstream/main:src/harness/agent/backends/text_grep.py
     _GREP_WINDOWS_PER_LINE,
     GREP_LINE_CHARS,
     GrepLine,

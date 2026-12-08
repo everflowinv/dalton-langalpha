@@ -13,10 +13,9 @@ Three tiers, differing in what they are for and in how you invoke them.
 {% if direct_tool_summary %}**Most MCP tools have no tool-call form.**{% else %}**MCP tools have no tool-call form.**{% endif %} They exist only as Python functions inside the sandbox, imported from `tools.<server_name>`; there is no way to invoke one directly.{% if direct_tool_summary %} The Direct tools below are the exception: each is called as a tool, one call each, and only the ones whose line says so are also importable from `tools.<server_name>`.{% endif %}
 
 Routing:
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/tool_guide.md.j2
-{% if finance_enabled %}
-- Direct question about a stock or company → Financial (Direct)
-{% endif %}
+{% for t in slots('tool_guide.routing') %}
+{% include t %}
+{% endfor %}
 {# DALTON-HOOK(tool-guide-research) #}
 {# DALTON-HOOK(data-map) #}
 {# DALTON-HOOK(market-regime) #}
@@ -30,17 +29,11 @@ Routing:
 {% endif %}
 {% endif %}
 - {# DALTON-HOOK(prompt-compaction) #}下结论前核查会改变结论的直接相关来源；若本轮有 `<data_map>`，说“证据不足/无法确定”前先用它查找可能改变结论的遗漏来源。{% if conversation_search_enabled %}团队记忆可用时（以本轮运行时说明为准），回答公司或主题问题前先用 `conversation_search` 核查团队既有观点、假设和决定，并说明观点变化。{% endif %}{% if market_regime_enabled | default(researchdata_bridge_enabled | default(false)) %}{% if batch4_connectors_enabled | default(false) %}若可用服务包含 `dalton_market_regime`，大盘、仓位和超买超卖问题先查 `tools.dalton_market_regime.snapshot()`。{% else %}若可用服务包含 `researchdata`，大盘、仓位和超买超卖问题先查 `macro(route="market-regime", operation="snapshot")`。{% endif %}{% endif %}篇幅简短只限制回复长度，不减少应查的来源。
-=======
-{% for t in slots('tool_guide.routing') %}
-{% include t %}
-{% endfor %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/tool_guide.md.j2
 - Need to compute, compare, model, or chart → MCP (via Python)
 - File, search, shell{% if web_enabled %}, or web{% endif %} operations → Core
 {% if crawl_enabled %}
 - A whole site rather than one page → **WebMap** to see what exists, then **WebFetch** the pages you need, and **WebCrawl** only when you genuinely need many at once
 {% endif %}
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/tool_guide.md.j2
 {% if dalton_data_map %}
 
 <data_map>
@@ -61,11 +54,6 @@ Reuse data you already have when it is fresh enough for the task.
 `watch_market` starts or stops a live price watch (`action="watch"` / `"unwatch"`). Prices then arrive as `<market-watch>` updates. It is not a callable fetch.
 {% endif %}
 {% endif %}
-=======
-{% for t in slots('tool_guide.direct_tools') %}
-{% include t %}
-{% endfor %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/tool_guide.md.j2
 
 ## MCP Tools (via Python)
 

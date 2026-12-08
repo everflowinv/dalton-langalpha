@@ -70,13 +70,9 @@ export function useRightPanel({
   /** The workspace's folder, those a rename moved it out of, which older
    *  turns' paths still name, and the other workspaces on its computer. */
   folders?: ComputerFolders | null;
-<<<<<<< HEAD
   // DALTON-HOOK(channel-links): whether folder/sibling queries have settled for rooted ?file= deep links
   foldersReady?: boolean;
-  /** The conversation a MarketView page opened from here resumes. */
-=======
   /** The conversation a page opened from here (a chart's market page) resumes. */
->>>>>>> upstream/main
   threadId?: string | null;
   isActive: boolean;
   containerRef: React.RefObject<HTMLDivElement | null>;

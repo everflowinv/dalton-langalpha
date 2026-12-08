@@ -500,14 +500,9 @@ export function buildRenderBlocks(
           blocks.push({ type: 'start_question', key: `start-question-${seg.proposalId}`, segment: seg });
         } else if (seg.type === 'delegate_to_analyst') {
           flushActivity();
-<<<<<<< HEAD
-          blocks.push({ type: 'ptc_agent', key: `ptc-agent-${seg.proposalId}`, segment: seg });
+          blocks.push({ type: 'delegate_to_analyst', key: `analyst-${seg.proposalId}`, segment: seg });
         // DALTON-HOOK(cos-settings-tools): project archive_workspace into SecretaryActionRenderBlock
         } else if (seg.type === 'delete_workspace' || seg.type === 'stop_workspace' || seg.type === 'delete_thread' || seg.type === 'archive_workspace') {
-=======
-          blocks.push({ type: 'delegate_to_analyst', key: `analyst-${seg.proposalId}`, segment: seg });
-        } else if (seg.type === 'delete_workspace' || seg.type === 'stop_workspace' || seg.type === 'delete_thread') {
->>>>>>> upstream/main
           flushActivity();
           blocks.push({ type: seg.type, key: `secretary-${seg.type}-${seg.proposalId}`, segment: seg });
         // --- DALTON-HOOK(watchlist): begin ---

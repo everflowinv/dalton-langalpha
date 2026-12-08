@@ -94,21 +94,25 @@ class WakeupSweeper:
         from src.server.database.wakeups import fire as fire_db
         from src.tools.wakeups import kinds
 
-<<<<<<< HEAD
-        counts = {"fired": 0, "skipped": 0, "lapses": 0, "expired": 0, "orders": 0}
+        counts = {"fired": 0, "skipped": 0}
         # DALTON-HOOK(backend-drain): during drain, skip timer/lapse/expiry but still durably capture filled order wakeups into hook_outbox (delivery stays held by outbox drain gate)
         if await is_backend_draining(ignore_closed_pool=True):
+            counts["orders"] = 0
             try:
-                counts["orders"] = len(await fire_db.fire_order_wakeups())
+                sweeps = kinds.sweeps()
             except Exception:
-                logger.error(f"{_LOG} order wakeups failed during drain", exc_info=True)
+                logger.error(f"{_LOG} pack wakeup kinds failed during drain", exc_info=True)
+                sweeps = ()
+            for kind, sweep in sweeps:
+                if kind == "order":
+                    try:
+                        counts.update(await sweep())
+                    except Exception:
+                        logger.error(f"{_LOG} order wakeups failed during drain", exc_info=True)
             logger.info(
                 f"{_LOG} Backend is draining; skipped timer/lapse/expiry sweep (orders_captured={counts['orders']})"
             )
             return counts
-=======
-        counts = {"fired": 0, "skipped": 0}
->>>>>>> upstream/main
         try:
             slots = await fire_db.fire_due_slots()
             counts["fired"] = sum(1 for row in slots if row.get("fired"))

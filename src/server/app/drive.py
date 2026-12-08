@@ -28,11 +28,8 @@ from fastapi.responses import JSONResponse, StreamingResponse  # DALTON-HOOK(dri
 from fastapi.routing import APIRoute  # DALTON-HOOK(drive-kill-switch)
 
 from src.config.core import get_infrastructure_config
-<<<<<<< HEAD
 from src.config.features import is_feature_enabled_system  # DALTON-HOOK(drive-kill-switch)
-=======
 from src.server import runtime
->>>>>>> upstream/main
 from src.server.app.drive_http import byte_range, etag_of, receive
 from src.server.database import artifacts as artifacts_db
 from src.server.database.pool import DATABASE_UNAVAILABLE

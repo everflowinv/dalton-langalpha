@@ -1,12 +1,7 @@
-<<<<<<< HEAD
-import React, { useState, useEffect, useRef, useCallback, useMemo, useContext } from 'react'; // DALTON-HOOK(share-redaction)
-=======
 import { BRAND_NAME } from '@/config/brand';
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
->>>>>>> upstream/main
+import React, { useState, useEffect, useRef, useCallback, useMemo, useContext } from 'react'; // DALTON-HOOK(share-redaction)
 import { Link } from 'react-router';
 import { QueryClientContext } from '@tanstack/react-query'; // DALTON-HOOK(share-redaction)
-import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { ArrowLeft, FolderOpen, PanelRight } from 'lucide-react';
 // DALTON-HOOK(mobile-web): PanInfo no longer needed after disabling content-area drag-to-close on mobile FilePanel
 import { motion } from '@/lib/framer';
@@ -782,11 +777,7 @@ export default function SharedChatView({
           }
         }
       : undefined,
-<<<<<<< HEAD
-  }), [handleOpenFile, handleOpenChart, canDownload, access, getRecentWritePaths, handleForbiddenDowngrade, handleDownloadForbidden, t]);
-=======
-  }), [handleOpenFile, handleOpenPackTab, canDownload, access, getRecentWritePaths, t]);
->>>>>>> upstream/main
+  }), [handleOpenFile, handleOpenPackTab, canDownload, access, getRecentWritePaths, handleForbiddenDowngrade, handleDownloadForbidden, t]);
 
   // Deep link: `?file=<path>` opens that report directly once metadata + file
   // permission are known. One-shot — the share-link target from §1.3b.
@@ -880,11 +871,7 @@ export default function SharedChatView({
               to="/"
               className="p-2 rounded-md transition-colors shrink-0"
               style={{ color: 'var(--color-text-primary)' }}
-<<<<<<< HEAD
-              title={`Back to ${BRAND_NAME}`} // DALTON-HOOK(brand-name)
-=======
               title={`Back to ${BRAND_NAME}`}
->>>>>>> upstream/main
               onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--color-border-muted)'; }}
               onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = ''; }}
             >
@@ -1016,11 +1003,7 @@ export default function SharedChatView({
                       <span className="text-xs px-1" style={{ color: 'var(--color-text-tertiary)' }}>
                         Powered by{' '}
                         <Link to="/" className="hover:underline" style={{ color: 'var(--color-accent-primary)' }}>
-<<<<<<< HEAD
-                          {BRAND_NAME} {/* DALTON-HOOK(brand-name) */}
-=======
                           {BRAND_NAME}
->>>>>>> upstream/main
                         </Link>
                       </span>
                       <button
@@ -1054,17 +1037,7 @@ export default function SharedChatView({
           initial={{ x: '100%' }}
           animate={{ x: 0 }}
           transition={TWEEN.enter}
-<<<<<<< HEAD
           // DALTON-HOOK(mobile-web): disable content-area horizontal drag-to-close so wide tables, PDFs and HTML reports pan freely; close via top back button
-=======
-          // A chart pans with the same rightward swipe, so a chart tab closes by its button.
-          drag={frontView?.pans ? false : 'x'}
-          dragConstraints={{ left: 0, right: 0 }}
-          dragElastic={{ left: 0, right: 0.5 }}
-          onDragEnd={(_: unknown, info: PanInfo) => {
-            if (info.velocity.x > 300 || info.offset.x > 120) setShowFilePanel(false);
-          }}
->>>>>>> upstream/main
           className="flex overflow-hidden mobile-panel-overlay"
           style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 30, backgroundColor: 'var(--color-bg-page)' }}
         >

@@ -68,10 +68,6 @@ async def test_adding_an_own_server_is_refused_before_anything_is_checked(
     placed.assert_not_awaited()
 
 
-<<<<<<< HEAD
-async def test_adding_a_brokerage_is_refused_while_own_allowed_goes_on():
-    from src.server.services.mcp_saves import BROKERAGE_DISABLED_DETAIL, CatalogAdd
-=======
 async def test_adding_one_while_allowed_goes_on():
     from src.server.services.mcp_saves import CatalogAdd
 
@@ -85,9 +81,8 @@ async def test_adding_one_while_allowed_goes_on():
 
 
 @finance
-async def test_adding_one_at_a_brokerage_goes_on():
-    from src.server.services.mcp_saves import CatalogAdd
->>>>>>> upstream/main
+async def test_adding_a_brokerage_is_refused():
+    from src.server.services.mcp_saves import BROKERAGE_DISABLED_DETAIL, CatalogAdd
 
     # DALTON-HOOK(hide-trading): Dalton refuses brokerage URLs with 403 before user_connectors is consulted.
     placed = AsyncMock()
@@ -99,15 +94,7 @@ async def test_adding_one_at_a_brokerage_goes_on():
         assert refused.value.status_code == 403
         assert refused.value.detail == BROKERAGE_DISABLED_DETAIL
         asked.assert_not_awaited()
-<<<<<<< HEAD
-        with standing_under(ALLOW_ALL):
-            await CatalogAdd(
-                "u", McpServerInput(name="acme", transport="http", url=OWN_URL)
-            ).refuse()
-    assert placed.await_count == 1
-=======
-    placed.assert_awaited_once()
->>>>>>> upstream/main
+    placed.assert_not_awaited()
 
 
 # --- importing ---------------------------------------------------------------
@@ -266,12 +253,8 @@ async def test_connecting_one_is_refused_before_anything_is_dialled(policy, stat
     started.assert_not_awaited()
 
 
-<<<<<<< HEAD
-async def test_connecting_a_brokerage_is_refused():
-=======
 @finance
-async def test_connecting_a_brokerage_goes_on():
->>>>>>> upstream/main
+async def test_connecting_a_brokerage_is_refused():
     from src.server.services.mcp_oauth import connect
     from src.server.services.mcp_saves import BROKERAGE_DISABLED_DETAIL
 
@@ -398,6 +381,7 @@ async def test_the_fan_out_reports_withheld_servers_and_leaves_the_install_recon
 
 @finance
 async def test_the_fan_out_creates_a_brokerage_beside_withheld_servers(monkeypatch):
+    from src.server.services import mcp_import  # DALTON-HOOK(hide-trading)
     from src.server.services.plugins.checks import CheckedServers
 
     checked = CheckedServers.of(

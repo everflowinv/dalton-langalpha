@@ -14,14 +14,9 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from PIL import Image
 
-<<<<<<< HEAD:tests/unit/ptc_agent/middleware/test_multimodal_strip.py
-from ptc_agent.agent.middleware._message_utils import order_tool_results_first
-# DALTON-HOOK(attachment-native-cap): byte-total tests replay the offload view.
-from ptc_agent.agent.middleware.file_operations.multimodal_strip import (
-=======
 from harness.agent.middleware._message_utils import order_tool_results_first
+# DALTON-HOOK(attachment-native-cap): byte-total tests replay the offload view.
 from harness.agent.middleware.file_operations.multimodal_strip import (
->>>>>>> upstream/main:tests/unit/harness/middleware/test_multimodal_strip.py
     _IF_NOT,
     PLACEHOLDER_GUIDANCE,
     MultimodalStripMiddleware,
@@ -29,7 +24,7 @@ from harness.agent.middleware.file_operations.multimodal_strip import (
     remove_attachments,
     strip_unsupported_content_blocks,
 )
-from ptc_agent.agent.middleware.thinking_binding import without_thinking
+from harness.agent.middleware.thinking_binding import without_thinking
 from src.llms.llm import LLM, get_input_modalities
 
 
@@ -1374,10 +1369,10 @@ class TestByteTotalRecordsTheRemoval:
         from langgraph.graph import END, START, StateGraph
         from langgraph.types import Command
 
-        from ptc_agent.agent.middleware.compaction.fitting import Fitted
-        from ptc_agent.agent.middleware.compaction.types import CompactionState
-        from ptc_agent.agent.middleware.file_operations.multimodal_strip import ImageSideState
-        from ptc_agent.agent.middleware.thinking_binding import UnsentThinkingState, _union
+        from harness.agent.middleware.compaction.fitting import Fitted
+        from harness.agent.middleware.compaction.types import CompactionState
+        from harness.agent.middleware.file_operations.multimodal_strip import ImageSideState
+        from harness.agent.middleware.thinking_binding import UnsentThinkingState, _union
 
         for schema in (CompactionState, ImageSideState):
             for field in ("_removed_attachment_ids", "_left_out_image_blocks"):
@@ -1428,11 +1423,11 @@ class TestByteTotalRecordsTheRemoval:
         from langgraph.graph import END, START, StateGraph
         from langgraph.types import Command
 
-        from ptc_agent.agent.middleware.compaction.compact import Compaction
-        from ptc_agent.agent.middleware.compaction.fitting import Fitted
-        from ptc_agent.agent.middleware.compaction.summarize import Summary
-        from ptc_agent.agent.middleware.compaction.types import CompactionState
-        from ptc_agent.agent.middleware.compaction.utils import build_summary_message
+        from harness.agent.middleware.compaction.compact import Compaction
+        from harness.agent.middleware.compaction.fitting import Fitted
+        from harness.agent.middleware.compaction.summarize import Summary
+        from harness.agent.middleware.compaction.types import CompactionState
+        from harness.agent.middleware.compaction.utils import build_summary_message
 
         summarized = [
             HumanMessage("old turn", id="old-removed"),

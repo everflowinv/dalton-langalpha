@@ -1,6 +1,5 @@
 import { BRAND_NAME } from '@/config/brand';
 import { Link } from 'react-router';
-import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { PRIVACY_URL } from '../../config/supportLinks';
 
 function Legal() {
@@ -16,11 +15,7 @@ function Legal() {
             className="text-sm hover:underline"
             style={{ color: 'var(--color-text-secondary)' }}
           >
-<<<<<<< HEAD
-            &larr; Back to {BRAND_NAME /* DALTON-HOOK(brand-name) */}
-=======
             &larr; Back to {BRAND_NAME}
->>>>>>> upstream/main
           </Link>
           <h1 className="mt-4 text-3xl font-semibold tracking-tight">Legal &amp; Attribution</h1>
           <p className="mt-2 text-sm" style={{ color: 'var(--color-text-secondary)' }}>

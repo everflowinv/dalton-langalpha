@@ -205,7 +205,6 @@ PLACED_WATCH = {
     "failed": "No order wakeup was set: saving it failed. Set one if you need to hear how it ends.",
 }
 
-<<<<<<< HEAD
 # DALTON-HOOK(hide-trading): approved no-trading model-facing wording for schedule_wakeup
 SCHEDULE_WAKEUP_DOC_NO_TRADING = (
     "Come back to this conversation later, or when something happens, to carry on a task whose next step you already know: at a time, on a repeating schedule, or on a price move. Call with no arguments to see what is pending.\n"
@@ -224,7 +223,7 @@ SCHEDULE_WAKEUP_DOC_NO_TRADING = (
 )
 
 TRIGGER_MODEL_DOC_NO_TRADING = "Set exactly one of at, cron, price."
-=======
+
 # The same strings on a server that runs no pack, where only the base kinds
 # (at, cron) can be set.
 BASE_KINDS_ONLY = {
@@ -239,4 +238,3 @@ BASE_KINDS_ONLY = {
     "trigger_not_object": "- each trigger is an object with one of at, cron.",
     "unknown_field_other": "- {key}: not a field; a trigger takes label, at, cron, until, timezone.",
 }
->>>>>>> upstream/main

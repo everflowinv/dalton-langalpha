@@ -338,17 +338,9 @@ function AuthenticatedShell() {
   // this is free when the gate is already settled. Mount-only: later
   // navigations mount their lazy component directly.
   useEffect(() => {
-<<<<<<< HEAD
     // DALTON-HOOK(hide-trading): Dalton redirects /welcome, so its chunk is never preloaded
-    if (window.location.pathname === WELCOME_PATH && !isDaltonBuild) {
-      void Welcome.preload().catch(() => {});
-    } else {
-      preloadRouteChunk(window.location.pathname, queryClient);
-    }
-=======
-    if (Welcome && window.location.pathname === WELCOME_PATH) void Welcome.preload();
+    if (Welcome && window.location.pathname === WELCOME_PATH && !isDaltonBuild) void Welcome.preload();
     else preloadRouteChunk(window.location.pathname, queryClient);
->>>>>>> upstream/main
   }, [queryClient]);
 
   const [sidebarHidden, setSidebarHidden] = useState(() => {

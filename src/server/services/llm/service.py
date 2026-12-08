@@ -35,14 +35,9 @@ from typing import Any, Literal, Type, TypeVar
 
 from pydantic import BaseModel
 
-<<<<<<< HEAD
-from ptc_agent.config.agent import CredentialSource
+from harness.config.agent import CredentialSource
 # DALTON-HOOK(complete-parse-failure-billing): mark collector active before credential/config resolution.
 from src.llms.api_call import make_api_call, mark_api_call_tracking_active
-=======
-from harness.config.agent import CredentialSource
-from src.llms.api_call import make_api_call
->>>>>>> upstream/main
 from src.llms.llm import create_llm
 # DALTON-HOOK(background-effort-low): default system Background-slot calls to low effort.
 from .config import background_default_effort, resolve_llm_config, slot_model

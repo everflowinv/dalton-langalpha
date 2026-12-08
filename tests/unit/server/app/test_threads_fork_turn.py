@@ -282,16 +282,13 @@ async def test_an_unstarted_regenerate_runs_as_the_turn_its_row_stored(
 
 
 _TURN_BASE = "src.server.handlers.checkpoint_handler.turn_base_checkpoint_id"
-<<<<<<< HEAD
+_WAITING = "src.server.handlers.checkpoint_handler.waiting_interrupt_ids"
 # DALTON-HOOK(team-model-catalog): real signature for the resume owner lookup double.
 from unittest.mock import create_autospec  # noqa: E402
 from src.server.handlers.checkpoint_handler import (  # noqa: E402
     resolve_checkpoint_resume_run_id as _resolve_owner,
 )
 from src.server.database.runs.lifecycle import get_latest_attempt as _latest_attempt  # noqa: E402
-=======
-_WAITING = "src.server.handlers.checkpoint_handler.waiting_interrupt_ids"
->>>>>>> upstream/main
 _BRANCH_READ = "src.server.database.conversation.threads_read.get_thread_branch_read"
 _ANSWER = {
     "messages": [],

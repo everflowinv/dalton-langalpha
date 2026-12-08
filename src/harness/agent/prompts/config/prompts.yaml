@@ -5,14 +5,8 @@
 # rebuild. A thread pinned below rebuild_before rebuilds at its next turn
 # start, whatever its size; a build below a thread's pinned version, a
 # rollback, never forces one. When to bump: templates/AGENTS.md.
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/config/prompts.yaml
-# DALTON-HOOK(prompt-audit-text): bump prompt_version and rebuild_before so pinned Claude threads pick up prompt fixes
-prompt_version: 3
-rebuild_before: 3
-=======
 prompt_version: 4
 rebuild_before: 4
->>>>>>> upstream/main:src/harness/agent/prompts/config/prompts.yaml
 
 defaults:
   # Runtime variables (set at render time, these are just documentation)
@@ -73,11 +67,6 @@ defaults:
   # because an agent that cannot call a tool must not be taught to. An
   # installed part's own gates are its defaults (AgentPart.prompt_defaults).
   web_enabled: true
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/config/prompts.yaml
-  # Gates the chart-layer line in the PTC visualizations section.
-  # The agent builds pass false when the chart-annotation skill is off, and
-  # the subagent compiler always does: only the main agent binds the tools.
-  chart_annotation_enabled: true
   # DALTON-HOOK(research-writing): permanent Chinese research judgment and
   # writing rules component; default false so upstream renders and request
   # locks stay unchanged, enabled at Dalton runtime.
@@ -86,8 +75,6 @@ defaults:
   dalton_monitors_enabled: false
   # DALTON-HOOK(report-delivery): gate report-delivery prompt hint on dalton_report_delivery tool mount.
   dalton_report_delivery_enabled: false
-=======
->>>>>>> upstream/main:src/harness/agent/prompts/config/prompts.yaml
 
 # System prompt template metadata (for documentation)
 system:

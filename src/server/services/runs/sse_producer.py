@@ -25,18 +25,15 @@ from harness.agent.middleware.runtime_context.turn import (
     TURN_DEADLINE_KEY,
     TURN_TIME_LIMIT_KEY,
 )
-<<<<<<< HEAD
 # DALTON-HOOK(empty-turn-guard): reuse output_cap / malformed_call stop-reason
 # detectors so pre-emitted tool_calls (Antigravity) are settled as not executed.
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.tool.empty_call_retry import (
     malformed_call_stop_reason,
     output_cap_stop_reason,
 )
+from harness.agent.middleware.wakeups import QuietMark, quiet_result
 # DALTON-HOOK(deliverable-text): record per-send_message source_message_id and captured images for :imgfix
 from src.dalton.channels.deliverable_text import record_agent_send_image_context
-=======
-from harness.agent.middleware.wakeups import QuietMark, quiet_result
->>>>>>> upstream/main
 
 from src.llms.content_normalizer import (
     normalize_text_content,

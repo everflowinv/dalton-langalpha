@@ -325,44 +325,10 @@
     "disabled": "Disabled",
     "created": "Created",
     "executing": "Running"
-<<<<<<< HEAD
-  },
-  "termRange": {
-    "day": "Day",
-    "week52": "52 wk"
-  },
-  "quote": "Quote",
-  "optionsChain": "Options Chain",
-  "options": "Options",
-  "optionType": {
-    "call": "Call",
-    "put": "Put"
-  },
-  "optionTypes": {
-    "call": "Calls",
-    "put": "Puts"
-  },
-  "expiresOn": "Exp {{date}}",
-  "expiration": "Expiry",
-  "contract": "Contract",
-  "change": "Change",
-  "nMoreContracts": "+{{count}} more contract",
-  "nMoreContracts_other": "+{{count}} more contracts",
-  "noOptionsData": "No options data available",
-  "staleOption": "Not traded this session. Last print {{time}} New York time",
-  "topGainers": "Top Gainers",
-  "topLosers": "Top Losers",
-  "marketMovers": "Market Movers",
-  "noMoversData": "No movers data available",
-  "optionsOfType": {
-    "call": "Options · Calls",
-    "put": "Options · Puts"
   },
   "discarded": {
     "output_cap": "Tool call not executed: reply truncated at output limit",
     "malformed_call": "Tool call not executed: malformed tool call",
     "interrupted": "Tool call not executed: model output interrupted"
-=======
->>>>>>> upstream/main
   }
 }

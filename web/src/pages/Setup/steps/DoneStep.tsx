@@ -12,14 +12,11 @@ import { modelPrefs } from '@/lib/modelPreferences';
 import { useModelSlotCopy } from '@/components/model/useModelSlotCopy';
 import { useWelcomeOffer } from '@/pages/Onboarding/welcome/useWelcomeOffer';
 import { readSetupReturn, returnFromSetup } from '@/lib/setupReturn';
-<<<<<<< HEAD
+import { openingPathFor } from '@/lib/appRoutes';
+import { useServerPacks } from '@/hooks/useServerPacks';
 // DALTON-HOOK(dalton-setup): show team-configured provider label only when team sharing has available models
 import { isDaltonBuild } from '@/config/brand';
 import { useDaltonTeamModels } from '../answers/useTeamModels';
-=======
-import { openingPathFor } from '@/lib/appRoutes';
-import { useServerPacks } from '@/hooks/useServerPacks';
->>>>>>> upstream/main
 
 // ---------------------------------------------------------------------------
 // DoneStep — confirmation screen

@@ -268,15 +268,11 @@ async def _thread_agent(
         history=inputs.thread_history,
         transcript_borrowed=inputs.transcript_borrowed,
     )
-<<<<<<< HEAD
     # DALTON-HOOK(dalton-tools): align automation-only tool mount with thread's latest run for cache prefix parity
     from src.dalton.tools import resolve_thread_automation_tool_mount
 
     is_automation_turn = await resolve_thread_automation_tool_mount(thread_id)
-    graph = await build_ptc_graph_with_session(
-=======
     graph = await build_agent_graph_with_session(
->>>>>>> upstream/main
         session=session,
         config=effective_config,
         checkpointer=checkpointer,
@@ -489,7 +485,6 @@ async def _previous_run(thread_id: str) -> TurnContext:
     return TurnContext(previous_run_settled_at=run_settled_at(attempt))
 
 
-<<<<<<< HEAD
 def _resolve_accepts_ignore_custom_override(resolve: Any) -> bool:
     import inspect
 
@@ -512,30 +507,23 @@ async def _resolver(
     thread_id: str,
     meta: dict,
     route,
+    identity: TurnIdentity | None = None,
     *,
     ignore_custom_models: bool | None = None,  # DALTON-HOOK(cos-settings-tools)
     latest_attempt: Any = _UNSET_LATEST,  # DALTON-HOOK(cos-settings-tools)
     strict_system_only: bool = False,  # DALTON-HOOK(cos-settings-tools)
     source_run_id: str | None = None,  # DALTON-HOOK(cos-settings-tools)
-=======
-async def _resolver(
-    user_id: str, thread_id: str, meta: dict, route, identity: TurnIdentity | None = None
->>>>>>> upstream/main
 ):
     """``thread_resolver`` for a call between turns, which no composer
     started, so the thread's row sets its effort and fast mode, and its
     latest run the subagents its tools name, as that run's build was given
     them: tools that differ from the turn's miss its whole cached prefix. A
-<<<<<<< HEAD
-    failed read builds the default subagents."""
-    from src.dalton.services.automation_thread_model import (
-        get_run_model_and_system_only,
-    )
-=======
     failed read builds the default subagents. A call made inside a turn
     hands that turn's ``identity``, which may carry the account an earlier
     run was started for; one between turns reads the sender's own."""
->>>>>>> upstream/main
+    from src.dalton.services.automation_thread_model import (
+        get_run_model_and_system_only,
+    )
     from src.server.database.runs import lifecycle as tl_db
     from src.server.services.account import own_access
     from src.server.services.thread_agent import thread_resolver

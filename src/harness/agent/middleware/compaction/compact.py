@@ -86,13 +86,9 @@ from harness.agent.middleware.compaction.offloading import (
     select_offloads,
     tool_call_ids,
 )
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/compaction/compact.py
-from ptc_agent.agent.middleware.thinking_binding import (
+from harness.agent.middleware.thinking_binding import (
     shrink_block_ids,  # DALTON-HOOK(attachment-native-cap)
     shrink_ids,  # DALTON-HOOK(attachment-native-cap)
-=======
-from harness.agent.middleware.thinking_binding import (
->>>>>>> upstream/main:src/harness/agent/middleware/compaction/compact.py
     thinking_after,
     without_thinking,
 )

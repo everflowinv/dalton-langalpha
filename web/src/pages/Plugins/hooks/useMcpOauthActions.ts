@@ -4,10 +4,6 @@ import { ToastAction } from '@/components/ui/toast';
 import { toast } from '@/components/ui/use-toast';
 import { useBfcacheRestore } from '@/hooks/useBfcacheRestore';
 import {
-<<<<<<< HEAD
-=======
-  fetchBrokerages,
->>>>>>> upstream/main
   useDisconnectMcpOauth,
   useRefreshMcpOauthSchemas,
 } from '@/hooks/useMcpServers';
@@ -340,19 +336,8 @@ export function useMcpOauthActions({
    * it.
    */
   async function connectOnceResolved(request: ConnectRequest) {
-<<<<<<< HEAD
     // DALTON-HOOK(hide-trading): never fetch brokeragesQuery; treat as non-brokerage (null)
     proceed({ ...request, vendor: null });
-=======
-    let vendor: Brokerage | null;
-    try {
-      vendor = brokerageForUrl(request.url, await fetchBrokerages(queryClient));
-    } catch (err) {
-      reportNotStarted(request, err, formatApiErrorDetail(err, t));
-      return;
-    }
-    proceed({ ...request, vendor });
->>>>>>> upstream/main
   }
 
   function proceed(request: ResolvedConnect) {

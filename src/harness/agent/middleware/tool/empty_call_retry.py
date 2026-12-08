@@ -24,10 +24,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/tool/empty_call_retry.py
-from ptc_agent.agent.middleware.model_resilience import RESILIENCE_TRACE_ATTR
-from ptc_agent.agent.middleware.thinking_binding import is_bound_answer
-from ptc_agent.agent.transcript.classify import EMPTY_CALL_RETRY_SOURCE
+from harness.agent.middleware.model_resilience import RESILIENCE_TRACE_ATTR
+from harness.agent.middleware.thinking_binding import is_bound_answer
+from harness.agent.transcript.classify import EMPTY_CALL_RETRY_SOURCE
 from src.llms.error_classification import (
     UnfinishedReplyError,
     mark_model_call_output_emitted,  # DALTON-HOOK(antigravity-capacity-retry)
@@ -47,10 +46,6 @@ def _refusal_fallback():
 def _near_empty_reply():
     from src.dalton.llm import near_empty_reply
     return near_empty_reply
-=======
-from harness.agent.middleware.thinking_binding import is_bound_answer
-from harness.agent.transcript.classify import EMPTY_CALL_RETRY_SOURCE
->>>>>>> upstream/main:src/harness/agent/middleware/tool/empty_call_retry.py
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +210,7 @@ def _compaction_call(request) -> bool:
         return True
     # A between-turns ask (the model-switch hand-off) is the summarizer's
     # own call too, made outside any turn the user waits on.
-    from ptc_agent.agent.middleware.compaction.between_turns import asked
+    from harness.agent.middleware.compaction.between_turns import asked
 
     if asked() is not None:
         return True

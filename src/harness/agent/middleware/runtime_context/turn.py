@@ -61,15 +61,11 @@ from harness.agent.middleware.runtime_context.durable import (
     rows_in_view,
     runtime_update_from_message,
 )
-from ptc_agent.agent.middleware.runtime_context.state import (
+from harness.agent.middleware.runtime_context.state import (
     STATE_BASELINE,
-    as_dict,
+    as_dict,  # DALTON-HOOK(team-memory-toggle)
     state_get,
 )
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/runtime_context/turn.py
-=======
-from harness.agent.middleware.runtime_context.state import STATE_BASELINE, state_get
->>>>>>> upstream/main:src/harness/agent/middleware/runtime_context/turn.py
 # BUILT_IN_SURFACES is also read from here by callers outside this package.
 from harness.agent.middleware.runtime_context.surface import (
     BUILT_IN_SURFACES,

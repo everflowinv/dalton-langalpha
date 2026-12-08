@@ -432,13 +432,8 @@ async def get_skills(
     if user_id is None:
         # No attribution here: the bundle a skill came from is only meaningful
         # next to the switch that turns it off, and this view has no account.
-<<<<<<< HEAD
-        return {"skills": [_platform_info(s) for s in list_skills()]}
-    return await _assemble_skills(read_user_id, include_disabled, workspace_id)
-=======
         return {"skills": [_platform_info(s) for s in await _offered_platform_skills(None)]}
-    return await _assemble_skills(user_id, include_disabled, workspace_id)
->>>>>>> upstream/main
+    return await _assemble_skills(read_user_id, include_disabled, workspace_id)
 
 
 @router.get("/limits", response_model=SkillLimitsResponse)
@@ -758,12 +753,8 @@ async def _skill_folder(
     # runs, not whether its owner may look at it.
     # One withheld from the reader answers as a name that is no skill.
     registry = build_effective_skill_registry(
-<<<<<<< HEAD
         disabled_skills=await get_disabled_builtin_skills(effective_user_id)
-=======
-        disabled_skills=await get_disabled_builtin_skills(user_id)
         | await withheld_skills(user_id)
->>>>>>> upstream/main
     )
     skill = registry.get(name)
     # The configured drop-in root, not the field default: an operator who

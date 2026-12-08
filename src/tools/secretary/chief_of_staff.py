@@ -17,12 +17,9 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-<<<<<<< HEAD
 # DALTON-HOOK(computer-cli-tokens-off): pending_read is used by agent_output below.
-from ptc_agent.agent.limits import pending_read
-=======
+from harness.agent.limits import pending_read
 from harness.agent.middleware.preapproval import preapproved
->>>>>>> upstream/main
 from src.llms.reasoning import DelegatedEffort
 from src.tools.secretary._commands import (
     HANDOFF_TOOL_NAME,
@@ -31,11 +28,8 @@ from src.tools.secretary._commands import (
     success_command,
     verify_thread_owner,
 )
-<<<<<<< HEAD
 # DALTON-HOOK(cos-settings-tools): import approval_snapshot for frozen create snapshots
-from src.tools.secretary.approvals import approval_snapshot, preapproved
-=======
->>>>>>> upstream/main
+from src.tools.secretary.approvals import approval_snapshot
 from src.tools.secretary.dispatch import dispatch
 # DALTON-HOOK(computer-cli-tokens-off): retain server-side CoS tools when la CLI is off.
 # DALTON-HOOK(cos-settings-tools): wire update action into manage_workspaces.

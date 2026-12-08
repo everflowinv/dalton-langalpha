@@ -43,16 +43,11 @@ export type ManageSelection =
 
 // DALTON-HOOK(company-automations): scope groups, the current detail version, and permission callbacks for the open task.
 interface ManageViewProps {
-<<<<<<< HEAD
   pages: ScopePage[];
   // DALTON-HOOK(automations-ux): cross-scope pinned Needs attention items and cap indicator
   attentionTasks?: AutomationRead[];
   attentionTruncated?: boolean;
-  readings: Map<string, WatchedReading>;
-=======
-  groups: OrderedGroup[];
   readings: ReadonlyMap<string, TriggerReading>;
->>>>>>> upstream/main
   selection: ManageSelection;
   /** Company writes use the open detail's version, never a list row's. */
   writeVersion: number | null;

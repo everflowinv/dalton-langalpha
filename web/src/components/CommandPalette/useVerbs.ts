@@ -16,25 +16,21 @@ import { useUser } from '@/hooks/useUser'; // DALTON-HOOK(colleague-dispatch)
 import { useWorkspace } from '@/hooks/useWorkspace'; // DALTON-HOOK(colleague-dispatch)
 import { useWorkspaceLabel } from '@/hooks/useWorkspaceLabel';
 import { copyText } from '@/lib/clipboard';
-// DALTON-HOOK(global-search): Dalton document hit navigation types and memo directory path
+// DALTON-HOOK(global-search): Dalton document hit navigation types and legacy memo directory path (removed from agentPaths.generated when memos moved into Drive)
 import type { GlobalSearchDocumentItem } from '@/lib/dalton/searchApi';
 import { relativeTime } from '@/lib/format';
 import { isHomeWorkspace } from '@/lib/homeWorkspace';
-import { MEMO_USER_DIR } from '@/pages/ChatAgent/utils/agentPaths.generated';
+const MEMO_USER_DIR = '.agents/user/memo';
 import { useArchiveThreadConfirm } from '@/pages/ChatAgent/components/threadArchiveAction';
 import { useTeamWorkspaces } from '@/pages/ChatAgent/components/dalton/TeamSharing'; // DALTON-HOOK(colleague-dispatch)
 import { archiveThreadRow, pinThreadRow, renameThreadRow } from '@/pages/ChatAgent/hooks/threadRowMutations';
 import { useRemoveThread } from '@/pages/ChatAgent/hooks/useRemoveThread';
-<<<<<<< HEAD
-import { buildMarketViewUrl } from '@/pages/MarketView/utils/marketRoute';
 // DALTON-HOOK(colleague-dispatch): palette checks workspace permissions before offering new-thread actions
 import {
   resolveNavWorkspacePermissions,
   useNavAccessContext,
 } from '@/pages/ChatAgent/components/NavigationRows';
 import type { Workspace } from '@/types/api';
-=======
->>>>>>> upstream/main
 import { fileHref, type Names, type NewWork, type ThreadRef, type Verbs } from './rows';
 
 /**
@@ -314,13 +310,9 @@ export function useVerbs(archiveThread: Verbs['archiveThread']): Verbs {
         navigate(fileHref(workspaceId, path), { state: { workspaceName: label(byId.get(workspaceId)) || undefined } });
       }
     },
-<<<<<<< HEAD
     // DALTON-HOOK(global-search): open Dalton memo and workspace file-content hits
     openDocument: (doc) => navigateToDaltonDocument(doc, { homeWorkspaceId, navigate, queryClient }),
-    openChart: (symbol) => navigate(buildMarketViewUrl({ symbol })),
-=======
     go: (path) => navigate(path),
->>>>>>> upstream/main
     copy: (text) =>
       void copyText(text).then(
         () => toast({ title: t('common.copied') }),

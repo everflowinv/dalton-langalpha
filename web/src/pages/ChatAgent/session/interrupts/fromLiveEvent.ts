@@ -7,15 +7,11 @@
 
 import type { AssistantMessage } from '@/types/chat';
 import { updateMessage } from '../../hooks/utils/messageHelpers';
-<<<<<<< HEAD
-import { setCardStatus } from './buckets';
+import { interruptCardType, setCardStatus } from './buckets';
 import {
   isWatchlistInterruptType,
   projectLiveWatchlistInterrupt,
 } from '@/lib/dalton/watchlistInterrupts'; // DALTON-HOOK(watchlist)
-=======
-import { interruptCardType, setCardStatus } from './buckets';
->>>>>>> upstream/main
 import { buildCreditPauseState } from './creditPauseCard';
 import { isToolApprovalInterrupt, toolApprovalCards } from './toolApprovalCard';
 import type { PendingInterrupt, SSEEvent, StreamProcessorRefs } from '../types';

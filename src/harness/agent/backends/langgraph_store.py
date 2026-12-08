@@ -14,24 +14,17 @@ from typing import Any
 import structlog
 from langgraph.store.base import BaseStore
 
-<<<<<<< HEAD:src/ptc_agent/agent/backends/langgraph_store.py
-from ptc_agent.agent.backends.results import EditTextResult, RouteRefused
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.backends.store_cache import RequestScopedStoreCache
-from ptc_agent.agent.backends.text_grep import (
+from harness.agent.backends.results import EditTextResult, RouteRefused
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.store_cache import RequestScopedStoreCache
+from harness.agent.backends.text_grep import (
     CONTENT_MAX_LINES as CONTENT_MAX_LINES,  # DALTON-HOOK(grep-content-cap): re-export for existing tests
     capped_content_grep,  # DALTON-HOOK(grep-content-cap)
     compile_grep,
     grep_texts,
 )
-=======
-from harness.agent.backends.results import EditTextResult, RouteRefused
-from harness.agent.backends.sandbox import SandboxBackend
-from harness.agent.backends.store_cache import RequestScopedStoreCache
-from harness.agent.backends.text_grep import compile_grep, grep_texts
 from harness.agent.host import host
 from harness.agent.wire import store_label
->>>>>>> upstream/main:src/harness/agent/backends/langgraph_store.py
 from src.observability.private_errors import failure
 
 logger = structlog.get_logger(__name__)

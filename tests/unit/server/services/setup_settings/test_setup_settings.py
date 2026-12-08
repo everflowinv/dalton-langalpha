@@ -421,15 +421,10 @@ class TestSelfHostedOnly:
         monkeypatch.setenv("DALTON_ENABLED", "0")
 
     def test_the_server_mounts_it_only_when_self_hosted(self):
-<<<<<<< HEAD
         import subprocess
         import sys
 
-        from src.server.services import setup_settings
-=======
-        from src.server.app.setup import app
         from src.server.services.setup_settings import lifecycle as setup_settings
->>>>>>> upstream/main
 
         assert setup_settings.self_hosted()
         with patch("src.config.settings.HOST_MODE", "platform"):
@@ -585,7 +580,7 @@ class TestDaltonDeploymentSettingsHooks:
     def test_setup_routes_stay_closed_while_loads_saved_settings_and_autodetect_false_hold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from src.server.services import setup_settings
+        from src.server.services.setup_settings import lifecycle as setup_settings
 
         monkeypatch.setenv("HOST_MODE", "oss")
         assert setup_settings.self_hosted() is False
@@ -811,8 +806,8 @@ class TestDaltonDeploymentSettingsHooks:
     ) -> None:
         from unittest.mock import create_autospec
 
-        from ptc_agent.config import utils as ptc_utils
-        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from harness.config import utils as ptc_utils
+        from harness.config.core import MCPConfig, SandboxConfig
 
         captured: list[bool] = []
         orig_create = ptc_utils.create_sandbox_config
@@ -827,7 +822,7 @@ class TestDaltonDeploymentSettingsHooks:
             create_autospec(orig_create, side_effect=_spy_create),
         )
         monkeypatch.setattr(
-            "ptc_agent.config.file_utils.load_agent_config",
+            "harness.config.file_utils.load_agent_config",
             lambda: {"sandbox": {}, "search_api": "tavily"},
         )
         from types import SimpleNamespace
@@ -894,7 +889,7 @@ class TestDaltonDeploymentSettingsHooks:
         from types import SimpleNamespace
         from unittest.mock import create_autospec
 
-        from ptc_agent.config.core import MCPConfig, SandboxConfig
+        from harness.config.core import MCPConfig, SandboxConfig
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import hooks, store
 
@@ -975,7 +970,7 @@ class TestDaltonDeploymentSettingsHooks:
         from typing import Any
         from unittest.mock import create_autospec
 
-        from ptc_agent.config.core import (
+        from harness.config.core import (
             CoreConfig,
             FilesystemConfig,
             LoggingConfig,
@@ -983,7 +978,7 @@ class TestDaltonDeploymentSettingsHooks:
             PlatformSecretDefinition,
             SecurityConfig,
         )
-        from ptc_agent.core.sandbox.platform_secrets import resolve_platform_secrets
+        from harness.core.sandbox.platform_secrets import resolve_platform_secrets
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import store as dc_store
 

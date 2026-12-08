@@ -136,7 +136,7 @@ export function useMessageActionBundles(src: MessageActionSources): {
         onRevealMessage: stable.onRevealMessage,
         onOpenSources: stable.onOpenSources,
         onToolCallDetailClick: stable.onToolCallDetailClick,
-        onOpenChart: stable.onOpenChart,
+        onOpenPackTab: stable.onOpenPackTab,
         onOpenSubagentTask: stable.onOpenSubagentTask,
         onOpenDispatcher: stable.onOpenDispatcher,
         onOpenThread: stable.onOpenThread,
@@ -167,15 +167,9 @@ export function useMessageActionBundles(src: MessageActionSources): {
     ...(publishAllowed ? { onPublishFile: stable.onPublishFile } : {}), // DALTON-HOOK(external-share-guard)
     downloadKeyFor: stable.downloadKeyFor,
     onToolCallDetailClick: stable.onToolCallDetailClick,
-<<<<<<< HEAD
-    onOpenChart: stable.onOpenChart,
+    onOpenPackTab: stable.onOpenPackTab,
     ...(!readOnly ? { onSendNow: task.onSendNow } : {}), // DALTON-HOOK(team-sharing)
   }), [stable, task, publishAllowed, readOnly]);
-=======
-    onOpenPackTab: stable.onOpenPackTab,
-    onSendNow: task.onSendNow,
-  }), [stable, task]);
->>>>>>> upstream/main
 
   return { messageActions, subagentMessageActions };
 }

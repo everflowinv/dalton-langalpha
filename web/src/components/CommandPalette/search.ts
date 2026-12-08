@@ -112,16 +112,11 @@ export interface Found {
   turns: Hit[];
   /** Files in the user's workspaces, in the server's order (names matched first). */
   files: Hit[];
-<<<<<<< HEAD
   // DALTON-HOOK(global-search): Dalton personal memo and file-content hits shown after upstream files
   memos?: PaletteItem[];
   fileContent?: PaletteItem[];
-  /** In the symbol search's order, the exact symbol typed (if found) ranked below zero. */
-  tickers: Hit[];
-=======
   /** Each pack's kind, in the order their prefixes are listed. */
   kinds: KindHits[];
->>>>>>> upstream/main
   workspaces: Hit[];
   skills: Hit[];
   places: Hit[];
@@ -157,8 +152,7 @@ export function arrangeSearch(
 
   const rest = (hits: Hit[]) => hits.filter((hit) => hit !== top).map((hit) => hit.item);
   const group = (id: string, label: string, hits: Hit[]): PaletteGroup => ({ id, label, items: rest(hits) });
-<<<<<<< HEAD
-  const tickers = group('tickers', t('palette.group.tickers'), found.tickers);
+  const kindGroups = (exactOnes: boolean) => kinds.filter((kind) => !!kind.exact === exactOnes).map((kind) => group(kind.kind, kind.label, kind.hits));
   // DALTON-HOOK(global-search): place Memos and File content (with "Show all" when truncated) right after Files
   const memosGroup = daltonDocGroup('memos', found.memos ?? [], !!more.memos, t);
   const fileContentGroup = daltonDocGroup('fileContent', found.fileContent ?? [], !!more.fileContent, t);
@@ -167,14 +161,7 @@ export function arrangeSearch(
     ...(['threads', 'turns', 'files'] as const).map((kind) => serverGroup(kind, rest(found[kind]), found[kind].length > 0 && more[kind], t)),
     memosGroup,
     fileContentGroup,
-    ...(exactTicker ? [tickers] : []),
-=======
-  const kindGroups = (exactOnes: boolean) => kinds.filter((kind) => !!kind.exact === exactOnes).map((kind) => group(kind.kind, kind.label, kind.hits));
-  return [
-    { id: 'top', label: t('palette.group.topHit'), items: top ? [top.item] : [] },
-    ...(['threads', 'turns', 'files'] as const).map((kind) => serverGroup(kind, rest(found[kind]), found[kind].length > 0 && more[kind], t)),
     ...kindGroups(true),
->>>>>>> upstream/main
     group('workspaces', t('palette.group.workspaces'), found.workspaces),
     group('skills', t('palette.group.skills'), found.skills),
     group('places', t('palette.group.places'), found.places),

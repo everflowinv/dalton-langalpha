@@ -39,13 +39,8 @@ import httpx2
 import openai
 from fastapi import HTTPException
 
-<<<<<<< HEAD
 from src.llms.llm import CONNECTION_PARAM_KEYS, ENDPOINT_PARAM_KEYS, LLM, param_levels
-from src.server.utils.egress_guard import (
-=======
-from src.llms.llm import CONNECTION_PARAM_KEYS, ENDPOINT_PARAM_KEYS, param_levels
 from src.utils.egress_guard import (
->>>>>>> upstream/main
     EgressBlockedError,
     EgressResolutionError,
     resolve_public_ips,

@@ -34,15 +34,6 @@ from src.server.services.wakeups.listing import wakeup_out
 from src.tools.wakeups.call import parse_call
 from src.server.contracts.wakeup_clock import header
 from src.tools.wakeups.describe import pending_line, set_line, short_desc
-<<<<<<< HEAD
-from src.tools.wakeups.models import (
-    ScheduleWakeupArgs,
-    ScheduleWakeupArgsNoTrading,  # DALTON-HOOK(hide-trading)
-    WakeupArtifact,
-)
-from src.tools.wakeups.price import PricePlan
-from src.tools.wakeups.quiet import TOOL_NAME, changed_this_turn, quiet_refusal
-=======
 from src.tools.wakeups.kinds import (
     BASE_KINDS,
     SetCall,
@@ -54,7 +45,6 @@ from src.tools.wakeups.kinds import (
 )
 from src.tools.wakeups.models import WakeupArtifact, args_model
 from src.tools.wakeups.quiet import changed_this_turn, quiet_refusal
->>>>>>> upstream/main
 from src.tools.wakeups.schedule import (
     MAX_PENDING,
     Refused,
@@ -64,11 +54,6 @@ from src.tools.wakeups.schedule import (
 )
 from src.tools.wakeups.wording import (
     BUILD_TOOL_RESULTS,
-<<<<<<< HEAD
-    SCHEDULE_WAKEUP_DOC,
-    SCHEDULE_WAKEUP_DOC_NO_TRADING,  # DALTON-HOOK(hide-trading)
-=======
->>>>>>> upstream/main
     TEMPLATES,
     TOOL_RESULTS,
     schedule_wakeup_doc,
@@ -94,14 +79,6 @@ def _tool_input(offered: Tuple[str, ...]) -> type[BaseModel]:
         tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None
 
     return _ToolInput
-
-
-# DALTON-HOOK(hide-trading): injected tool input schema without order / OrderTarget
-class _ToolInputNoTrading(ScheduleWakeupArgsNoTrading):
-    """No-trading variant of ``_ToolInput`` omitting order trigger fields."""
-
-    state: Annotated[Optional[dict], InjectedState] = None
-    tool_call_id: Annotated[Optional[str], InjectedToolCallId] = None
 
 
 def _artifact(*, changed: bool = False) -> WakeupArtifact:
@@ -135,13 +112,8 @@ class ScheduleWakeupTool(BaseTool):
     name only the kinds this deployment fires, so neither has a default."""
 
     name: str = TOOL_NAME
-<<<<<<< HEAD
-    description: str = inspect.cleandoc(SCHEDULE_WAKEUP_DOC_NO_TRADING)
-    args_schema: type[BaseModel] = _ToolInputNoTrading
-=======
     description: str
     args_schema: type[BaseModel]
->>>>>>> upstream/main
     response_format: Literal["content", "content_and_artifact"] = "content_and_artifact"
     # Watching an order placed elsewhere reads the user's own brokerage, which
     # a turn that may not use the sender's own data never reaches.
@@ -174,31 +146,20 @@ class ScheduleWakeupTool(BaseTool):
         return message, artifact
 
 
-<<<<<<< HEAD
 # DALTON-HOOK(hide-trading): omit order trigger wording/schema and disable watch_elsewhere unless include_orders=True
 def build_schedule_wakeup_tool(
     *, watch_elsewhere: bool = True, include_orders: bool = False
 ) -> BaseTool:
-    if include_orders:
-        return ScheduleWakeupTool(
-            description=inspect.cleandoc(SCHEDULE_WAKEUP_DOC),
-            args_schema=_ToolInput,
-            watch_elsewhere=watch_elsewhere,
-        )
-    return ScheduleWakeupTool(
-        description=inspect.cleandoc(SCHEDULE_WAKEUP_DOC_NO_TRADING),
-        args_schema=_ToolInputNoTrading,
-        watch_elsewhere=False,
-=======
-def build_schedule_wakeup_tool(*, watch_elsewhere: bool = True) -> BaseTool:
     """The tool for the kinds this deployment fires, read here so a caller
     below the packs builds it without knowing them."""
     offered = kinds()
+    if not include_orders:
+        offered = tuple(k for k in offered if k != "order")
+        watch_elsewhere = False
     return ScheduleWakeupTool(
         watch_elsewhere=watch_elsewhere,
         description=inspect.cleandoc(schedule_wakeup_doc(offered)),
         args_schema=_tool_input(offered),
->>>>>>> upstream/main
     )
 
 

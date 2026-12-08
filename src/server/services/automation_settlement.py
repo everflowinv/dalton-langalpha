@@ -1472,10 +1472,6 @@ async def settle_abandoned(
 
 async def _settle_finished_run(job: Dict[str, Any]) -> None:
     """The ``automation_settle`` outbox job: settle the firing whose turn
-<<<<<<< HEAD
-    the finalized run was, as the run ended."""
-    from src.server.services.hook_outbox import MAX_ATTEMPTS
-=======
     the finalized run was, as the run ended.
 
     Exactly once however often it runs: ``settle`` ends the execution row
@@ -1486,7 +1482,6 @@ async def _settle_finished_run(job: Dict[str, Any]) -> None:
     without the answer rather than leave the firing running.
     """
     from src.server.ports.outbox import MAX_ATTEMPTS
->>>>>>> upstream/main
 
     payload = job.get("payload") or {}
     # DALTON-HOOK(company-automations): a deleted parent still settles.

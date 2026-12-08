@@ -162,25 +162,6 @@ def _bundle_dirs() -> list[Path]:
             "no bundled plugins: %s is not a directory, so nothing ships the "
             "built-in MCP servers", BUNDLES_DIR,
         )
-<<<<<<< HEAD:src/ptc_agent/config/plugins.py
-        return []
-    try:
-        entries = sorted(BUNDLES_DIR.iterdir())
-    except OSError as e:
-        # The root itself, not one bundle: this runs while composing config,
-        # so an unreadable directory here would abort startup rather than
-        # degrade to the same loud nothing a missing one already gets.
-        logger.error(
-            "no bundled plugins: %s cannot be read (%s), so nothing ships the "
-            "built-in MCP servers", BUNDLES_DIR, e,
-        )
-        return []
-    base_dirs = [p for p in entries if p.is_dir() and not p.name.startswith((".", "_"))]
-    # DALTON-HOOK(standalone-core): delegate optional commercial extra plugin dir scanning to Dalton
-    from src.dalton.plugin_loader import append_extra_bundle_dirs
-
-    return append_extra_bundle_dirs(base_dirs)
-=======
     found: dict[str, Path] = {}
     for folder in bundle_folders():
         if not folder.is_dir():
@@ -206,8 +187,11 @@ def _bundle_dirs() -> list[Path]:
                     f"{shown(first)} and {shown(path)}"
                 )
             found[path.name] = path
-    return [found[name] for name in sorted(found)]
->>>>>>> upstream/main:src/harness/config/plugins.py
+    base_dirs = [found[name] for name in sorted(found)]
+    # DALTON-HOOK(standalone-core): delegate optional commercial extra plugin dir scanning to Dalton
+    from src.dalton.plugin_loader import append_extra_bundle_dirs
+
+    return append_extra_bundle_dirs(base_dirs)
 
 
 def _namespace_block(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -411,27 +395,20 @@ def _server(
         "audience": meta.audience,
         "identity_headers": dict(meta.identity_headers),
     }
-<<<<<<< HEAD:src/ptc_agent/config/plugins.py
     # DALTON-HOOK(standalone-core): delegate profile-aware connector expansion & SEC env injection to Dalton
     from src.dalton.plugin_loader import build_bundled_server_transport_kwargs
 
-    return MCPServerConfig(**common, **build_bundled_server_transport_kwargs(key, transport, entry))
-=======
-    if transport == "stdio":
-        return MCPServerConfig(
-            **common,
-            command=_expand(entry.get("command")),
-            args=_expand(list(entry.get("args") or [])),
-            env=_expand(dict(entry.get("env") or {})),
-        )
-    # Headers keep their ``${VAR}``: they are expanded where they are sent
-    # (``header_env``). Run through config load's substitution all the same,
-    # for what it refuses: a variable a release renamed, which stops the boot
-    # as it does anywhere else in config.
-    headers = dict(entry.get("headers") or {})
-    _expand(headers)
-    return MCPServerConfig(**common, url=_expand(entry.get("url")), headers=headers)
->>>>>>> upstream/main:src/harness/config/plugins.py
+    transport_kwargs = build_bundled_server_transport_kwargs(key, transport, entry)
+    if transport != "stdio":
+        # Headers keep their ``${VAR}`` for relayed servers: they are expanded
+        # where they are sent (``header_env``). Run through config load's
+        # substitution all the same, for what it refuses: a variable a release
+        # renamed, which stops the boot as it does anywhere else in config.
+        raw_headers = dict(entry.get("headers") or {})
+        _expand(raw_headers)
+        if meta.relay:
+            transport_kwargs["headers"] = raw_headers
+    return MCPServerConfig(**common, **transport_kwargs)
 
 
 def _staged_entrypoint(server: MCPServerConfig) -> str | None:
@@ -630,12 +607,9 @@ def bundled_skill_dirs(*, on_disk: bool = False) -> list[Path]:
     image or as an upload. The manifest's ``skills`` key never says which
     skills there are; it only describes ones the bundle carries.
     """
-<<<<<<< HEAD:src/ptc_agent/config/plugins.py
-    # DALTON-HOOK(standalone-core): only expose skill dirs of capability-enabled bundles
-=======
     if on_disk:
         return [d for p in _bundle_dirs() if (d := p / "skills").is_dir()]
->>>>>>> upstream/main:src/harness/config/plugins.py
+    # DALTON-HOOK(standalone-core): only expose skill dirs of capability-enabled bundles
     return [d for b in bundles() if (d := b.path / "skills").is_dir()]
 
 

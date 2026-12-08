@@ -203,14 +203,10 @@ async def test_a_skill_behind_a_feature_counts_once_the_user_turns_it_on(monkeyp
     from src.config.features import feature_catalog
     from harness.agent.middleware.skills.registry import builtin_skills
 
-<<<<<<< HEAD
     # DALTON-HOOK(skills-registry): enable upstream market-watch so feature-gated skill check exercises the feature flag
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
 
-    gated = next(s for s in SKILL_REGISTRY.values() if s.feature in FEATURES and not s.hidden)
-=======
     gated = next(s for s in builtin_skills().values() if s.feature in feature_catalog() and not s.hidden)
->>>>>>> upstream/main
 
     async def flags(_user_id):
         return {gated.feature: opted_in}

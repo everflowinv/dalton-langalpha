@@ -1,21 +1,13 @@
-<<<<<<< HEAD
-import { lazy, Suspense, useEffect, useRef } from 'react';
-import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
-=======
 import { lazy, Suspense, useEffect, useRef, type ComponentType } from 'react';
-import { Navigate, useLocation, useSearchParams } from 'react-router';
->>>>>>> upstream/main
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useScrollMemory } from '@/lib/scrollMemory';
 import { useUser } from '@/hooks/useUser';
 import { useServerPacks } from '@/hooks/useServerPacks';
 import { usePreferences } from '@/hooks/usePreferences';
 import { useTranslation } from 'react-i18next';
-<<<<<<< HEAD
 import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { isDaltonAuth } from '@/config/daltonAuth'; // DALTON-HOOK(settings-reorg)
-=======
 import settingsParts from 'virtual:packs/settings';
->>>>>>> upstream/main
 import { SwapCell } from '@/components/ui/crossfade';
 import { SkeletonBar } from '@/components/ui/skeleton';
 import { AccountPanel } from './panels/AccountPanel';
@@ -23,11 +15,6 @@ import { GeneralPanel } from './panels/GeneralPanel';
 import { ChatPanel } from './panels/ChatPanel';
 import { ComputersPanel } from './panels/ComputersPanel';
 import { ModelsPanel } from './panels/ModelsPanel';
-<<<<<<< HEAD
-=======
-import { ExperimentsPanel } from './panels/ExperimentsPanel';
-import { PlanPanel } from './panels/PlanPanel';
->>>>>>> upstream/main
 import { IntegrationsPanel } from './panels/IntegrationsPanel';
 // DALTON-HOOK(settings-reorg): consolidated Dalton settings panels & permission guards
 import { DaltonBudgetPanel } from './panels/dalton/DaltonBudgetPanel';
@@ -43,8 +30,11 @@ import { PORTAL_TAB, portalSettingsPath, portalUrl } from '@/components/AccountP
 import { cn } from '@/lib/utils';
 import ComputersDialogHost from '@/pages/ChatAgent/components/ComputersDialogHost';
 import { closeComputerSpec, closeComputersPanel, useCloseComputersOnLeave } from '@/pages/ChatAgent/hooks/computerPanelStore';
-<<<<<<< HEAD
+import { KeyOwners } from '@/packs/merge';
+import { BASE_OWNER, PackClash } from '@/packs/types';
 import {
+  isBaseSection,
+  PACK_SECTION_OWNERS,
   portalPageFor,
   readSettingsView,
   resolveRequestedSection,
@@ -55,11 +45,6 @@ import {
   type Section,
   type SectionMeta,
 } from './sections';
-=======
-import { KeyOwners } from '@/packs/merge';
-import { BASE_OWNER, PackClash } from '@/packs/types';
-import { isBaseSection, PACK_SECTION_OWNERS, portalPageFor, readSettingsView, SECTIONS, type Section } from './sections';
->>>>>>> upstream/main
 import { arrivesAway, noteFramed } from './arrivedAway';
 import '@/styles/pageRail.css';
 import './Settings.css';
@@ -121,17 +106,14 @@ function SettingsSkeleton() {
 
 // DALTON-HOOK(settings-reorg): render consolidated Personal + Team Management panels
 function SectionBody({ section }: { section: Section }) {
+  // DALTON-HOOK(hide-trading): Dalton hides live brokerage trading section
+  if (section === 'trading') return <AccountPanel />;
   if (!isBaseSection(section)) {
     const pack = PACK_PANELS.get(section);
     return pack ? <pack.Panel /> : null;
   }
   switch (section) {
     case 'account': return <AccountPanel />;
-<<<<<<< HEAD
-    case 'preferences': return <InvestingProfilePanel />;
-=======
-    case 'plan': return <PlanPanel />;
->>>>>>> upstream/main
     case 'general': return <GeneralPanel />;
     case 'chat': return <ChatPanel />;
     case 'computers': return <ComputersPanel />;
@@ -139,7 +121,6 @@ function SectionBody({ section }: { section: Section }) {
     case 'budget': return <DaltonBudgetPanel />;
     case 'server': return <Suspense fallback={<SettingsSkeleton />}><ServerPanel /></Suspense>;
     case 'integrations': return <IntegrationsPanel />;
-<<<<<<< HEAD
     case 'coverage': return <DaltonCoveragePanel />;
     case 'teamModels': return <DaltonTeamModelsPanel />;
     case 'teamMembers': return <DaltonTeamMembersPanel />;
@@ -148,13 +129,8 @@ function SectionBody({ section }: { section: Section }) {
     case 'dataSourceAccess': return <Suspense fallback={<SettingsSkeleton />}><DaltonDataSourceAccessPanel /></Suspense>;
     // DALTON-HOOK(deployment-credentials): render lazy deployment credentials panel
     case 'deploymentCredentials': return <Suspense fallback={<SettingsSkeleton />}><DaltonDeploymentCredentialsPanel /></Suspense>;
-    // DALTON-HOOK(hide-trading): Dalton hides live brokerage trading section
-    case 'trading': return <AccountPanel />;
     // DALTON-HOOK(hide-experiments): Dalton hides experimental labs section
     case 'experiments': return <AccountPanel />;
-=======
-    case 'experiments': return <ExperimentsPanel />;
->>>>>>> upstream/main
   }
 }
 
@@ -214,12 +190,8 @@ function Settings() {
   });
   const { t } = useTranslation();
   const portal = usePortalHost();
-<<<<<<< HEAD
-  const view = readSettingsView(searchParams, hash, portal !== null, daltonVisibility);
-=======
   // A section of a pack the server does not run opens the default one, as an unknown `?tab=` does.
-  const view = readSettingsView(searchParams, hash, portal !== null, useServerPacks());
->>>>>>> upstream/main
+  const view = readSettingsView(searchParams, hash, portal !== null, daltonVisibility, useServerPacks());
   // Arriving on a portal page where its pages do not open here goes to the
   // portal itself. A window narrowed past the phone width on one keeps the
   // app, on Settings' own first section, rather than unloading it.

@@ -32,16 +32,11 @@ interface PaneProps {
 export function PreviewPane({ target, words }: PaneProps) {
   return (
     <aside className="command-palette-pane" aria-hidden>
-<<<<<<< HEAD
-      {target?.kind === 'ticker' ? (
-        <TickerPreview symbol={target.symbol} />
+      {target?.kind === 'pack' ? (
+        <PackPreview target={target} />
       ) : target?.kind === 'document' ? (
         // DALTON-HOOK(global-search): render matched snippet preview for memos and workspace file content
         <DocumentPreview target={target} />
-=======
-      {target?.kind === 'pack' ? (
-        <PackPreview target={target} />
->>>>>>> upstream/main
       ) : target ? (
         <ConversationPreview target={target} words={words} />
       ) : null}
@@ -49,7 +44,7 @@ export function PreviewPane({ target, words }: PaneProps) {
   );
 }
 
-<<<<<<< HEAD
+// DALTON-HOOK(global-search): matched snippet preview for memos and workspace file content
 function DocumentPreview({ target }: { target: Extract<PreviewTarget, { kind: 'document' }> }) {
   return (
     <div className="command-palette-pane-scroll">
@@ -64,12 +59,12 @@ function DocumentPreview({ target }: { target: Extract<PreviewTarget, { kind: 'd
       </section>
     </div>
   );
-=======
+}
+
 /** A row of a pack's kind, previewed as its kind draws it; nothing for a kind this build lacks. */
 function PackPreview({ target }: { target: PackPreviewTarget }) {
   const Preview = packKind(target.of)?.Preview;
   return Preview ? <Preview target={target} /> : null;
->>>>>>> upstream/main
 }
 
 /** A turn's text as the pane reads it: one paragraph per line, with Markdown's marks taken off. */
@@ -95,12 +90,8 @@ function PlainBody(props: TurnBodyProps) {
   );
 }
 
-<<<<<<< HEAD
 // DALTON-HOOK(global-search): exclude document preview targets from ConversationPreview
-function ConversationPreview({ target, words }: { target: Exclude<PreviewTarget, { kind: 'ticker' | 'document' }>; words: readonly string[] }) {
-=======
-function ConversationPreview({ target, words }: { target: Exclude<PreviewTarget, PackPreviewTarget>; words: readonly string[] }) {
->>>>>>> upstream/main
+function ConversationPreview({ target, words }: { target: Exclude<PreviewTarget, PackPreviewTarget | { kind: 'document' }>; words: readonly string[] }) {
   const { t } = useTranslation();
   const names = useNames();
   // State, not a ref: on the commit that mounts the scroller the bodies'

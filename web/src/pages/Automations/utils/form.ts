@@ -1,35 +1,25 @@
-<<<<<<< HEAD
 import type {
   Automation,
   AutomationPayload,
   AutomationUpdatePayload,
-  PriceCondition,
-  PriceTriggerConfig,
+  BaseTriggerType,
   // DALTON-HOOK(report-delivery): optional report_profile config carried by the automation form
   ReportProfileConfig,
   TriggerType,
 } from '@/types/automation';
 import type { ComposerScope } from '@/components/ui/chat-input.types';
-// DALTON-HOOK(report-delivery): extract and compare metadata.report_profile
-import { extractReportProfile, reportProfilesEqual, serializeReportProfileForPayload } from '@/lib/dalton/reportProfileUtils';
-=======
-import type { Automation, AutomationPayload, AutomationUpdatePayload, BaseTriggerType, TriggerType } from '@/types/automation';
-import type { ComposerScope } from '@/components/ui/chat-input.types';
 import type { TriggerBody } from '@/packs/slots/automationForms';
 import type { PackAutomationFormFields } from '@/packs/wire';
->>>>>>> upstream/main
+// DALTON-HOOK(report-delivery): extract and compare metadata.report_profile
+import { extractReportProfile, reportProfilesEqual, serializeReportProfileForPayload } from '@/lib/dalton/reportProfileUtils';
 import { deviceTimezone } from '@/lib/deviceTimezone';
 import { DEFAULT_CRON } from './cron';
 import { rezone } from './moments';
 import { runsInHome } from './place';
-<<<<<<< HEAD
-import { MIN_COOLDOWN_MINUTES, isIndexSymbol, isPctCondition, isValidSymbol, normalizeSymbol } from './price';
 // DALTON-HOOK(watchlist): detect Richard owner-watchlist company automations for metadata.watchlist_owner_user_id editing
 import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
-=======
 import { INSTRUCTION_RULES, triggerForm } from './triggerForms';
 import { TRIGGER_CHOICES, isBaseTriggerType } from './triggerKinds';
->>>>>>> upstream/main
 
 // ── Form State ─────────────────────────────────────────────
 
@@ -60,19 +50,10 @@ interface BaseFormState {
   /** Every channel the automation delivers to. The form offers one of Slack
    *  or Discord, but the agent can set others, and an edit keeps them. */
   delivery_methods: string[];
-<<<<<<< HEAD
-  price_symbol: string;
-  price_condition_type: PriceCondition['type'];
-  price_value: string;
-  price_reference: NonNullable<PriceCondition['reference']>;
-  price_retrigger_mode: Retrigger;
-  price_cooldown_minutes: string;
   // DALTON-HOOK(report-delivery): optional metadata.report_profile edited in the form
   report_profile?: ReportProfileConfig | null;
   // DALTON-HOOK(watchlist): optional metadata.watchlist_owner_user_id for company automations
   watchlist_owner_user_id?: string;
-=======
->>>>>>> upstream/main
 }
 
 export type FormState = BaseFormState & PackAutomationFormFields;
@@ -132,13 +113,7 @@ export function automationToFormState(automation: Automation, timezone = deviceT
     thread_strategy: automation.thread_strategy,
     max_failures: automation.max_failures,
     delivery_methods: automation.delivery_config?.methods ?? [],
-<<<<<<< HEAD
-    price_symbol: tc?.symbol ?? '',
-    price_condition_type: condition?.type ?? 'price_above',
-    price_value: condition?.value != null ? String(condition.value) : '',
-    price_reference: condition?.reference ?? 'previous_close',
-    price_retrigger_mode: mode === 'recurring' || mode === 'cooldown' ? 'recurring' : 'one_shot',
-    price_cooldown_minutes: cooldown ? String(Math.round(cooldown / 60)) : '',
+    ...Object.assign({}, ...packFields),
     // DALTON-HOOK(report-delivery): backfill saved metadata.report_profile when present
     ...(extractReportProfile(automation.metadata) ? { report_profile: extractReportProfile(automation.metadata) } : {}),
     // DALTON-HOOK(watchlist): backfill saved metadata.watchlist_owner_user_id only for Richard owner-watchlist company automations
@@ -150,11 +125,7 @@ export function automationToFormState(automation: Automation, timezone = deviceT
               : '',
         }
       : {}),
-  };
-=======
-    ...Object.assign({}, ...packFields),
   } as FormState;
->>>>>>> upstream/main
 }
 
 /** A new zone for the form. A one-time run keeps the time it reads: 2:15 PM
@@ -312,7 +283,6 @@ export function formStateToUpdatePayload(
   original: Automation,
   workspaceId: string,
 ): AutomationUpdatePayload {
-<<<<<<< HEAD
   // DALTON-HOOK(watchlist): merge optional report_profile and watchlist_owner_user_id metadata updates cleanly
   const reportProfileChanged = !reportProfilesEqual(initial.report_profile ?? null, form.report_profile ?? null);
   const nextWatchlistOwner = (form.watchlist_owner_user_id ?? '').trim();
@@ -346,15 +316,7 @@ export function formStateToUpdatePayload(
     // DALTON-HOOK(report-delivery): send updated metadata.report_profile only when changed
     ...(nextMetadata ? { metadata: nextMetadata } : {}),
   };
-  if (!TRIGGER_FIELDS[form.trigger_type].some((k) => form[k] !== initial[k])) return payload;
-  const trigger = triggerPayload(form);
-  const saved = original.trigger_config;
-  if (trigger.trigger_config && saved) trigger.trigger_config = mergePriceConfig(saved, trigger.trigger_config, form, initial);
-  return { ...payload, ...trigger };
-=======
-  const payload: AutomationUpdatePayload = { ...settingsPayload(form, workspaceId), description: form.description };
   if (!triggerFields(form.trigger_type).some((k) => form[k] !== initial[k])) return payload;
   const kind = triggerForm(form.trigger_type);
   return { ...payload, ...(kind ? kind.update(form, initial, original) : triggerPayload(form)) };
->>>>>>> upstream/main
 }

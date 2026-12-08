@@ -9,14 +9,17 @@ while its card was pending does not run.
 """
 
 import logging
-<<<<<<< HEAD
 import re
 from typing import Annotated, Any
-=======
-from typing import Any
->>>>>>> upstream/main
 
-from harness.agent.middleware.preapproval import PreapprovalMiddleware
+from langchain.agents.middleware.types import PrivateStateAttr
+from typing_extensions import NotRequired
+
+from harness.agent.middleware.preapproval import (
+    PreapprovalMiddleware,
+    PreapprovedCallsState,
+    preapproved,  # noqa: F401
+)
 from harness.agent.pending_calls import pending_calls
 from src.tools.secretary._commands import HANDOFF_TOOL_NAME
 
@@ -140,8 +143,8 @@ async def build_create_workspace_snapshot(
     executes or pauses on ``interrupt()``. Both standing auto-approval and the
     confirmation card / resumed execution read this single snapshot.
     """
-    from ptc_agent.agent.tools.computer_reach import ComputerUnreachable
-    from ptc_agent.core.sandbox.providers import MACHINE_KINDS, RECREATABLE_KINDS
+    from harness.agent.tools.computer_reach import ComputerUnreachable
+    from harness.core.sandbox.providers import MACHINE_KINDS, RECREATABLE_KINDS
     from src.server.database.computer import (
         get_computer,
         get_computer_roster,
@@ -353,7 +356,7 @@ async def build_archive_workspace_snapshot(
     Runs once in ``StandingApprovalMiddleware.aafter_model`` before the tool
     node executes. Never calls ``resolve_binding`` so it has zero side effects.
     """
-    from ptc_agent.core.sandbox.providers import provider_supports_archive
+    from harness.core.sandbox.providers import provider_supports_archive
     from src.server.database.computer import (
         computer_has_blocking_archive_move,
         get_computer_for_workspace,
@@ -662,7 +665,6 @@ async def standing_approval(user_id: str, key: str) -> bool:
     return other.get(key) is True
 
 
-<<<<<<< HEAD
 def _settings_for(call: dict[str, Any]) -> str | None:
     """The setting that, granted, lets ``call`` run without its card."""
     args = call.get("args")
@@ -696,23 +698,17 @@ async def _granted(user_id: str) -> set[str]:
     return {key for key in AUTO_APPROVE_KEYS if other.get(key) is True}
 
 
-class StandingApprovalState(AgentState):
-    # Every model call proposing an approvable call rewrites this list, and
-    # only those tools read it, so an id left from an earlier model call can
-    # only meet a tool that never looks.
-    preapproved_calls: NotRequired[Annotated[list[str], PrivateStateAttr]]
+class StandingApprovalState(PreapprovedCallsState):
     # DALTON-HOOK(cos-settings-tools): persist pre-card confirmation snapshots by tool_call_id
     approval_snapshots: NotRequired[
         Annotated[dict[str, dict[str, Any]], PrivateStateAttr]
     ]
 
 
-class StandingApprovalMiddleware(AgentMiddleware):
-    """Records which of a model call's tool calls need no approval card."""
-=======
 class StandingApprovalMiddleware(PreapprovalMiddleware):
-    """Records which of a model call's hand-offs need no approval card."""
->>>>>>> upstream/main
+    """Records which of a model call's tool calls need no approval card."""
+
+    state_schema = StandingApprovalState
 
     held_tools = frozenset({HANDOFF_TOOL_NAME})
 
@@ -724,7 +720,6 @@ class StandingApprovalMiddleware(PreapprovalMiddleware):
         if not self._user_id:
             return None
         _, calls = pending_calls(state.get("messages") or [])
-<<<<<<< HEAD
         wanted = {
             call["id"]: needed
             for call in calls
@@ -757,10 +752,6 @@ class StandingApprovalMiddleware(PreapprovalMiddleware):
             and call.get("id")
         }
         if not wanted and not archive_calls and not watchlist_calls and not company_task_calls:
-=======
-        handoffs = [call["id"] for call in calls if call.get("name") in self.held_tools]
-        if not handoffs:
->>>>>>> upstream/main
             return None
         granted = await _granted(self._user_id) if wanted else set()
         # DALTON-HOOK(workspace-duplicate-guard): the duplicate check reads the proposed call
@@ -832,13 +823,6 @@ class StandingApprovalMiddleware(PreapprovalMiddleware):
         return update or None
         # --- DALTON-HOOK(cos-settings-tools): end ---
 
-<<<<<<< HEAD
-
-def preapproved(state: dict[str, Any], tool_call_id: str) -> bool:
-    """Whether this call was approved in advance when the model proposed it."""
-    return tool_call_id in (state.get("preapproved_calls") or ())
-
-
 # --- DALTON-HOOK(cos-settings-tools): begin ---
 def approval_snapshot(
     state: dict[str, Any] | None, tool_call_id: str
@@ -852,5 +836,3 @@ def approval_snapshot(
     snap = snapshots.get(tool_call_id)
     return dict(snap) if isinstance(snap, dict) else None
 # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
->>>>>>> upstream/main

@@ -33,10 +33,6 @@ const POINTS: { key: string; fallback: string; icon: LucideIcon }[] = [
   },
   {
     key: 'computer.remoteControl.meansBackground',
-<<<<<<< HEAD
-    // DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy
-=======
->>>>>>> upstream/main
     fallback: 'It keeps working after you close {{brand}}. Remote control runs in the background and starts again when you log in, until you turn it off.',
     icon: Power,
   },
@@ -143,10 +139,6 @@ function Progress({ phase }: { phase: RemoteControlPhase }) {
             <span>
               {t(
                 'computer.remoteControl.needsApproval',
-<<<<<<< HEAD
-                // DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy
-=======
->>>>>>> upstream/main
                 'macOS needs your OK. In System Settings, under General, Login Items, allow {{brand}} in the background, then continue.',
               )}
             </span>

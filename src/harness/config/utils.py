@@ -286,20 +286,23 @@ def merge_mcp_servers(
     log_summary: bool = False,
 ) -> list[MCPServerConfig]:
     """Merge bundled MCP servers with YAML ``mcp.servers`` overrides and capability filtering."""
-    from ptc_agent.config.core import MCPServerConfig
-    from ptc_agent.config.plugins import bundled_mcp_servers
+    from harness.config.core import MCPServerConfig
+    from harness.config.plugins import absent_server_names, read_bundled_servers
     # DALTON-HOOK(standalone-core): filter YAML and merged MCP servers by active capabilities
     from src.dalton.capabilities import (
         filter_mcp_server_dicts_by_capability,
         filter_mcp_servers_by_capability,
     )
 
-    mcp_servers = bundled_mcp_servers()
+    mcp_servers, unserved = read_bundled_servers()
     bundled = len(mcp_servers)
     overridden = 0
     index = {s.name: i for i, s in enumerate(mcp_servers)}
+    absent = absent_server_names()
     for server in filter_mcp_server_dicts_by_capability(servers_data):
         fields = {k: v for k, v in server.items() if k != "source"}
+        if fields.get("name") in absent or fields.get("name") in unserved:
+            continue
         position = index.get(fields.get("name"))
         if position is None:
             # DALTON-HOOK(standalone-core): delegate unmounted extra-plugin partial-override check to Dalton
@@ -339,9 +342,6 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
     Returns:
         Configured MCPConfig object
     """
-<<<<<<< HEAD:src/ptc_agent/config/utils.py
-    from ptc_agent.config.core import MCPConfig
-=======
     from harness.config.core import (
         ConfigRefused,
         MCPConfig,
@@ -353,7 +353,12 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
         identity_headers_refusal,
     )
     from harness.config.plugins import absent_server_names, read_bundled_servers
->>>>>>> upstream/main:src/harness/config/utils.py
+    # DALTON-HOOK(standalone-core): filter YAML and merged MCP servers by active capabilities
+    from src.dalton.capabilities import (
+        filter_mcp_server_dicts_by_capability,
+        filter_mcp_servers_by_capability,
+    )
+    from src.dalton.plugin_loader import should_skip_unmounted_partial_override
 
     validate_section_fields(data, MCP_REQUIRED_FIELDS, "mcp")
     # A key the models do not know would otherwise be dropped without a word,
@@ -398,21 +403,15 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
     # ignored so a config file can't mark one as an (untrusted) workspace
     # server. ``headers`` passes through as a model field (built-ins may
     # declare http/sse headers too).
-<<<<<<< HEAD:src/ptc_agent/config/utils.py
-    mcp_servers = merge_mcp_servers(data.get("servers"), log_summary=True)  # DALTON-HOOK(deployment-credentials)
-    return MCPConfig(
-        servers=mcp_servers,
-        tool_discovery_enabled=data["tool_discovery_enabled"],
-        lazy_load=data.get("lazy_load", True),
-        cache_duration=data.get("cache_duration"),
-        tool_exposure_mode=data.get("tool_exposure_mode", "summary"),
-=======
     mcp_servers, unserved = read_bundled_servers()
     bundled = len(mcp_servers)
     overridden = 0
     index = {s.name: i for i, s in enumerate(mcp_servers)}
     absent = absent_server_names()
-    for server in data.get("servers") or []:
+    skipped: set[str] = set()
+    # DALTON-HOOK(standalone-core): filter YAML server overrides by active capabilities
+    filtered_servers = filter_mcp_server_dicts_by_capability(data.get("servers"))
+    for server in filtered_servers:
         fields = {k: v for k, v in server.items() if k != "source"}
         # An override of a server a pack that does not run ships, or of one
         # its bundle left out for a credential this process cannot attach,
@@ -433,6 +432,11 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
             continue
         position = index.get(fields.get("name"))
         if position is None:
+            # DALTON-HOOK(standalone-core): delegate unmounted extra-plugin partial-override check to Dalton
+            if should_skip_unmounted_partial_override(fields):
+                if isinstance(fields.get("name"), str):
+                    skipped.add(fields["name"])
+                continue
             config = _refused_unless_valid(fields.get("name"), MCPServerConfig, fields)
             index[config.name] = len(mcp_servers)
             mcp_servers.append(config)
@@ -450,8 +454,8 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
         )
     # A bundle's word was asked as the bundle was read, which leaves out a
     # server it cannot serve; one the operator wrote stops the load.
-    for server in data.get("servers") or []:
-        if server.get("name") in absent | unserved:
+    for server in filtered_servers:
+        if server.get("name") in absent | unserved | skipped:
             continue
         if "auth" in server:
             refusal = auth_refusal(server["auth"])
@@ -474,6 +478,8 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
         )
         if refusal is not None:
             raise ConfigRefused(f"agent_config.yaml mcp.servers[{server.get('name')}].{refusal}")
+    # DALTON-HOOK(standalone-core): filter merged MCP servers by active capabilities
+    mcp_servers = filter_mcp_servers_by_capability(mcp_servers)
     logger.info(
         "MCP servers configured: %d (%d bundled, %d added, %d overridden)",
         len(mcp_servers), bundled, len(mcp_servers) - bundled, overridden,
@@ -489,7 +495,6 @@ def create_mcp_config(data: dict[str, Any]) -> MCPConfig:
             "tool_exposure_mode": data.get("tool_exposure_mode", "summary"),
             "private_networks": data.get("private_networks") or [],
         },
->>>>>>> upstream/main:src/harness/config/utils.py
     )
 
 

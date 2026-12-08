@@ -18,7 +18,6 @@ import { updateMessage } from '../../hooks/utils/messageHelpers';
 import { dispatchResultFields, type ToolResultLike } from '../../utils/dispatchResult';
 import type { HistoryInterruptInfo, SetMessages } from '../types';
 
-<<<<<<< HEAD
 import {
   WATCHLIST_INTERRUPT_TYPES,
   extractWatchlistOutcomeExtras,
@@ -26,8 +25,6 @@ import {
   settleWatchlistProposalsBucket,
 } from '@/lib/dalton/watchlistInterrupts'; // DALTON-HOOK(watchlist)
 
-/** Interrupt types that map to proposal-based HITL cards (workspace, question, ptc, secretary). */
-=======
 /** The hand-off's approval interrupt type as the server sends it. Stored
  *  threads, and a server of the current release, send `ptc_agent`. */
 const HANDOFF_INTERRUPT_TYPES: ReadonlySet<string> = new Set(['delegate_to_analyst', 'ptc_agent']);
@@ -39,7 +36,6 @@ function interruptCardType(wireType: string | undefined): string | undefined {
 }
 
 /** Interrupt types that map to proposal-based HITL cards (workspace, question, hand-off, secretary). */
->>>>>>> upstream/main
 const PROPOSAL_INTERRUPT_TYPES = new Set([
   'create_workspace', 'start_question', 'delegate_to_analyst',
   'delete_workspace', 'stop_workspace', 'delete_thread',
@@ -87,12 +83,8 @@ const CARD_BUCKET_FOR_TYPE: Record<string, keyof AssistantMessage> = {
  */
 const INTERRUPT_CARD_BUCKETS = [
   'userQuestions', 'workspaceProposals', 'questionProposals',
-<<<<<<< HEAD
-  'ptcAgentProposals', 'secretaryActionProposals',
-  'watchlistProposals', // DALTON-HOOK(watchlist)
-=======
   'analystProposals', 'secretaryActionProposals',
->>>>>>> upstream/main
+  'watchlistProposals', // DALTON-HOOK(watchlist)
   'creditPauses', 'toolApprovals',
 ] as const satisfies readonly (keyof AssistantMessage)[];
 
@@ -350,7 +342,7 @@ function proposalResultFields(
   type: string,
   result: ToolResultLike & { status?: unknown },
 ): Record<string, unknown> {
-  if (type === 'ptc_agent') {
+  if (interruptCardType(type) === 'delegate_to_analyst') {
     if (typeof result.content === 'string' && result.content.startsWith('User declined')) {
       return { status: 'rejected', failure_code: undefined, failure_error: undefined };
     }
@@ -476,43 +468,19 @@ function settleProposalFromResult(
         : (named ? p.toolCallId === toolCallId : !toolCallId || !p.toolCallId)
     ),
     // Parsed here so a result pays for it only when it settles a proposal.
-<<<<<<< HEAD
     (m) => ({
       bucket: PROPOSAL_DATA_KEY_MAP[m.type] || 'questionProposals',
       key: m.proposalId!,
       // DALTON-HOOK(cos-settings-tools): share 4-state settlement (approved / rejected / failed)
       fields: proposalResultFields(m.type, result),
     }),
-=======
-    (m) => {
-      let status = 'approved';
-      if (content.startsWith('User declined')) {
-        status = 'rejected';
-      } else if (m.type !== 'delegate_to_analyst') {
-        try {
-          if (JSON.parse(content)?.success === false) status = 'rejected';
-        } catch { /* non-JSON → treat as approved */ }
-      }
-      const extraFields = m.type === 'delegate_to_analyst' && status === 'approved'
-        ? dispatchResultFields(result)
-        : {};
-      return {
-        bucket: PROPOSAL_DATA_KEY_MAP[m.type] || 'questionProposals',
-        key: m.proposalId!,
-        fields: { status, ...extraFields },
-      };
-    },
->>>>>>> upstream/main
     setMessages,
   );
 }
 
 export {
-<<<<<<< HEAD
   WATCHLIST_INTERRUPT_TYPES, // DALTON-HOOK(watchlist)
-=======
   interruptCardType,
->>>>>>> upstream/main
   PROPOSAL_INTERRUPT_TYPES, PROPOSAL_DATA_KEY_MAP,
   INTERRUPT_CARD_BUCKETS, CARD_BUCKET_FOR_TYPE,
   setCardStatus, setCardFields, resolvePendingHistoryInterrupt, historyCardKey,

@@ -402,16 +402,8 @@ class TestAPersonalWorkspaceIsUntouched:
             "locale (fr-FR) when the message gives no signal."
         ) in block
         for section in (
-<<<<<<< HEAD
-            "## Financial Context",
-            "| `.agents/user/profile/portfolio.json` |",
-            "- Portfolio: 3 holding(s)",
             # DALTON-HOOK(prompt-audit-text): user_profile.md.j2 uses Dalton Chinese Automations guidance
             "## Automations\n\n个人自动化任务（定时或价格触发）通过 `.agents/user/automations/`",
-=======
-            "## Automations\n\nThe user's ",
-            "automations live in `.agents/user/automations/`, one JSON file per automation",
->>>>>>> upstream/main
             "## Subagents\n\nYour subagents are set up in `.agents/user/agents/`",
         ):
             assert section in block
@@ -422,9 +414,9 @@ class TestAPersonalWorkspaceIsUntouched:
     async def test_its_automations_section_names_price_triggers(self):
         context, state, _ = await _turn(OWNER, COUNTS, [_input("hi", mid="m1")], shared=False)
         block = context.baseline.sent_block(state)
+        # DALTON-HOOK(prompt-audit-text): user_profile.md.j2 uses Dalton Chinese Automations guidance
         assert (
-            "## Automations\n\nThe user's scheduled and price-triggered automations live in "
-            "`.agents/user/automations/`"
+            "## Automations\n\n个人自动化任务（定时或价格触发）通过 `.agents/user/automations/`"
         ) in block
 
     @finance

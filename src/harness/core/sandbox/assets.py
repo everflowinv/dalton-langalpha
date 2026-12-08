@@ -237,31 +237,20 @@ def _compute_tool_schema_hash(sandbox: "Sandbox") -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/assets.py
-from ptc_agent.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
+from harness.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
 from src.dalton.research_source_access import sandbox_discord_history_headers  # noqa: E402  DALTON-HOOK(discord-history-token)
 
 
-def _compute_builtin_remote_config_hash(sandbox: "PTCSandbox") -> str:
-    """Hash what a remote built-in's generated entry carries, never its headers.
-
-    A built-in reached by URL ships no server file and its tools can be
-    unchanged, so nothing else moves when its URL or ``auth`` is edited, and a
-    warm sandbox would keep dialing the old endpoint. Headers stay out (they are
-    host-side discovery credentials), except a digest of the research host's
-    sandbox read-only token, the one header the entry carries. Returns "" when
-    there are none, so a stdio-only workspace's manifest is unchanged.
-=======
 def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
     """Hash what a remote built-in's generated entry carries, never its headers.
 
     A built-in reached by URL ships no server file and its tools can be
     unchanged, so nothing else moves when its URL, ``auth`` or time limit is
     edited, and a warm sandbox would keep dialing the old endpoint or waiting
-    on the old limit. Headers stay out: they are host-side discovery
-    credentials the entry never carries. Returns "" when there are none, so a
-    stdio-only workspace's manifest is unchanged.
->>>>>>> upstream/main:src/harness/core/sandbox/assets.py
+    on the old limit. Headers stay out (they are host-side discovery
+    credentials), except a digest of the research host's sandbox read-only
+    token, the one header the entry carries. Returns "" when there are none,
+    so a stdio-only workspace's manifest is unchanged.
     """
     parts = [
         json.dumps(
@@ -279,7 +268,12 @@ def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
                     else {"url": server.url or ""}
                 ),
                 "auth": getattr(server, "auth", None),
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/assets.py
+                # Only when set, so a server without one hashes as it did.
+                **(
+                    {"timeout_seconds": server.timeout_seconds}
+                    if getattr(server, "timeout_seconds", None) is not None
+                    else {}
+                ),
                 # DALTON-HOOK(standalone-core): digest only the headers that ship to
                 # the sandbox, so a research-host token rotation refreshes overlays.
                 # DALTON-HOOK(discord-history-token): also digest dalton_discord_history shipped headers
@@ -296,12 +290,6 @@ def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
                             **sandbox_discord_history_headers(server),
                         }
                     )
-=======
-                # Only when set, so a server without one hashes as it did.
-                **(
-                    {"timeout_seconds": server.timeout_seconds}
-                    if getattr(server, "timeout_seconds", None) is not None
->>>>>>> upstream/main:src/harness/core/sandbox/assets.py
                     else {}
                 ),
             },
@@ -380,7 +368,7 @@ def _compute_user_mcp_config_hash(sandbox: "Sandbox") -> str:
 
 # DALTON-HOOK(standalone-core): pass discovered MCP servers into skill hashing and upload assembly
 def _discovered_servers_for_skills(
-    sandbox: "PTCSandbox",
+    sandbox: "Sandbox",
 ) -> dict[str, dict[str, Any]] | None:
     registry = sync_registry(sandbox)
     if registry is None:
@@ -644,7 +632,6 @@ async def _compute_sandbox_manifest(
     }
 
 
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/assets.py
 #: The wrapper-existence probe's per-attempt exec timeout, and its whole
 #: budget. The probe is an optional check riding the fast path, so it must
 #: never hold an acquisition hostage to a stuck exec channel: every
@@ -657,7 +644,7 @@ _WRAPPER_PROBE_BUDGET_S = 10.0
 
 
 async def _missing_tool_modules(
-    sandbox: "PTCSandbox", project: ProjectContext
+    sandbox: "Sandbox", project: ProjectContext
 ) -> list[str] | None:
     """Servers whose wrapper module the workspace can no longer import.
 
@@ -719,10 +706,7 @@ async def _missing_tool_modules(
     return missing or None
 
 
-async def _read_unified_manifest(sandbox: "PTCSandbox") -> dict[str, Any] | None:
-=======
 async def _read_unified_manifest(sandbox: "Sandbox") -> dict[str, Any] | None:
->>>>>>> upstream/main:src/harness/core/sandbox/assets.py
     """Read the unified manifest from the sandbox.
 
     Bypasses path validation for ``_internal/``.
@@ -1654,13 +1638,11 @@ async def _prune_remote_skills(
     if not targets:
         return set()
 
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/assets.py
     failed: set[str] = set()
 
     async def remove_one(skill_name: str, path: str) -> None:
         try:
-            res = await sandbox._runtime_call(
-                runtime.exec,
+            res = await sandbox._exec_call(
                 f"rm -rf {shlex.quote(path)}",
                 retry_policy=RetryPolicy.SAFE,
             )
@@ -1691,12 +1673,6 @@ async def _prune_remote_skills(
             "Pruned stale platform skills from sandbox",
             removed=removed,
             sandbox_root=skills_base,
-=======
-    async def remove_one(path: str) -> None:
-        await sandbox._exec_call(
-            f"rm -rf {shlex.quote(path)}",
-            retry_policy=RetryPolicy.SAFE,
->>>>>>> upstream/main:src/harness/core/sandbox/assets.py
         )
     return failed
 

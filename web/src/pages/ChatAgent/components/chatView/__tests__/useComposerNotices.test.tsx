@@ -25,13 +25,11 @@ const h = vi.hoisted(() => ({
   planOut: 'stop' as PlanOut,
   meter: undefined as { credential: { kind: 'saved' } | null; checkAfter: number | null } | undefined,
   steps: 'none' as 'pending' | 'none',
-<<<<<<< HEAD
-  seriesCatalog: undefined as AntigravitySeriesCatalog | undefined,
-  rawMetadata: undefined as Record<string, { provider?: string; display_name?: string }> | undefined,
-=======
   hiddenNearings: [] as string[],
   hide: vi.fn(),
->>>>>>> upstream/main
+  // DALTON-HOOK(antigravity-series): optional Antigravity catalog overrides
+  seriesCatalog: undefined as AntigravitySeriesCatalog | undefined,
+  rawMetadata: undefined as Record<string, { provider?: string; display_name?: string }> | undefined,
 }));
 
 vi.mock('@/hooks/useAllModels', () => ({
@@ -125,14 +123,11 @@ beforeEach(() => {
   h.planOut = 'stop';
   h.meter = { credential: { kind: 'saved' }, checkAfter: null };
   h.steps = 'none';
-<<<<<<< HEAD
+  h.hiddenNearings = [];
+  h.hide.mockReset();
   // DALTON-HOOK(antigravity-series): reset optional Antigravity catalog overrides between tests
   h.seriesCatalog = undefined;
   h.rawMetadata = undefined;
-=======
-  h.hiddenNearings = [];
-  h.hide.mockReset();
->>>>>>> upstream/main
 });
 
 describe('the model notice', () => {

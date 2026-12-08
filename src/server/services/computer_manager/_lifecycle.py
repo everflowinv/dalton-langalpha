@@ -1999,28 +1999,11 @@ class SessionLifecycleMixin:
             # A machine its owner chose not to back up keeps its last backup.
             backup_ms = None
             if binding.files_backup and back_up:
-<<<<<<< HEAD
                 # DALTON-HOOK(stop-backup-attach): delegate stop backup (temporary attach, deadline, timing, logging) to Dalton service
                 from src.dalton.services.stop_backup import run_stop_backup
 
                 backup_outcome = await run_stop_backup(
                     self, binding, workspace_id=workspace_id, durable_sandbox_id=durable_sandbox_id
-=======
-                backup_started = time.monotonic()
-                async with asyncio.timeout(_STOP_BACKUP_DEADLINE_S):
-                    folder_count = await self._backup_machine_files_to_db(
-                        computer_id,
-                        workspace_id=workspace_id,
-                        expected_sandbox_id=durable_sandbox_id,
-                        routine=True,
-                    )
-                backup_ms = round((time.monotonic() - backup_started) * 1000)
-                logger.info(
-                    "Computer %s stop backup mirrored %d folder(s) in %dms",
-                    computer_id,
-                    int(folder_count or 0),
-                    backup_ms,
->>>>>>> upstream/main
                 )
                 backup_ms = backup_outcome.duration_ms
 
@@ -2098,7 +2081,6 @@ class SessionLifecycleMixin:
             return with_stop_backup_result(stop_result, backup_outcome)
 
         except Exception as e:
-<<<<<<< HEAD
             # --- DALTON-HOOK(cos-settings-tools): begin ---
             from src.dalton.services.archive_lifecycle import (
                 reconcile_failed_stop_sanitized,
@@ -2113,20 +2095,6 @@ class SessionLifecycleMixin:
 
                 return with_stop_backup_result(stop_result, backup_outcome)
             # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
-            logger.error(f"Error stopping computer {computer_id}: {type(e).__name__}: {e}")
-            try:
-                if await self._reconcile_provider_stop(binding):
-                    return await self._stop_result(computer_id, workspace_id)
-            except Exception:
-                # Leave the durable stopping claim for the existing recovery
-                # path once this owner releases its heartbeat.
-                logger.warning(
-                    "Could not reconcile failed stop for computer %s",
-                    computer_id,
-                    exc_info=True,
-                )
->>>>>>> upstream/main
             raise
 
     async def _stop_result(
@@ -2154,7 +2122,6 @@ class SessionLifecycleMixin:
         """Archive moves the machine's disk to storage; transactional DB fences guard it."""
         from src.dalton.services.archive_lifecycle import archive_machine_impl
 
-<<<<<<< HEAD
         return await archive_machine_impl(
             self,
             computer_id,
@@ -2163,31 +2130,3 @@ class SessionLifecycleMixin:
             expected_workspace_id=expected_workspace_id,
         )
     # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
-            computer = await self._claim_machine_for_archive(computer_id)
-            binding = self._binding_from_computer(workspace_id or "", computer)
-            sandbox_id = computer["provider_ref"]
-
-            async with computer_stop_heartbeat(
-                computer_id, max_hold_s=_ARCHIVE_HEARTBEAT_MAX_S
-            ):
-                try:
-                    async with self._detached_runtime(sandbox_id, binding=binding) as runtime:
-                        if not runtime.archives:
-                            raise RuntimeError("Provider does not support archiving")
-                        await runtime.archive()
-                    await self._settle_machine_stop(computer_id, ComputerStatus.STOPPED)
-                except Exception:
-                    try:
-                        await self._reconcile_provider_stop(binding)
-                    except Exception:
-                        logger.warning(
-                            "Could not reconcile failed archive for computer %s",
-                            computer_id,
-                            exc_info=True,
-                        )
-                    raise
-
-            logger.info(f"Computer {computer_id} archived successfully")
-            return await self._stop_result(computer_id, workspace_id)
->>>>>>> upstream/main

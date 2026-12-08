@@ -1,15 +1,10 @@
 import { isPlatformMode } from '@/config/hostMode';
 import { isDesktopShell } from '@/lib/desktop';
-<<<<<<< HEAD
 // DALTON-HOOK(onboarding-tasks): Dalton build check
 import { isDaltonBuild } from '@/config/brand';
-import { PAGE_INTROS } from './pageIntros';
-import { GETTING_STARTED_TASKS } from './gettingStarted';
-=======
 import { perOffered } from '@/packs/offered';
 import { PAGE_INTROS, introsFor } from './pageIntros';
 import { GETTING_STARTED_TASKS, tasksFor } from './gettingStarted';
->>>>>>> upstream/main
 import type { GettingStartedTaskDef, PageIntroDef } from './types';
 
 export { ANNOUNCEMENTS, announcementsFor } from './announcements';

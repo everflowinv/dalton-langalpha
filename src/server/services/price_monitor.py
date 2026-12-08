@@ -1202,17 +1202,13 @@ class PriceMonitorService:
             await self._sweep_targets()
 
     async def _sweep_targets(self) -> None:
-<<<<<<< HEAD
-        from src.server.database import market_targets as targets_db
+        from src.packs.finance.database import market_targets as targets_db
         from src.server.database.backend_drain import is_backend_draining
 
         # DALTON-HOOK(backend-drain): pause target warning claims while backend is draining
         if await is_backend_draining(ignore_closed_pool=True):
             logger.info("[PriceMonitor] Backend is draining; skipping target warning sweep")
             return
-=======
-        from src.packs.finance.database import market_targets as targets_db
->>>>>>> upstream/main
 
         try:
             warned = 0

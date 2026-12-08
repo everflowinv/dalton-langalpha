@@ -163,12 +163,9 @@ def render_activity(
     zone: Zone,
     today: date,
     placement: ComputerPlacement = ComputerPlacement(),
-<<<<<<< HEAD
     # DALTON-HOOK(workspace-sharing-settings): colleague workspaces visible to CoS
     colleague_workspaces: list[dict[str, Any]] | None = None,
-=======
     sections: Sequence[str] = (),
->>>>>>> upstream/main
 ) -> str:
     """The block's text: byte-identical for equal rows, and empty for none.
 
@@ -196,7 +193,7 @@ def render_activity(
         )
     # --- DALTON-HOOK(workspace-sharing-settings): begin ---
     if colleague_workspaces:
-        sections.append(
+        parts.append(
             "\n".join(
                 [
                     "Colleague workspaces shared with your Chief of Staff "
@@ -292,11 +289,11 @@ def _workspace_line(
 
 # --- DALTON-HOOK(workspace-sharing-settings): begin ---
 def _colleague_workspace_line(ws: dict[str, Any]) -> str:
-    name = _one_line(ws.get("name"), _TITLE_CHARS) or "Untitled"
-    described = _one_line(ws.get("description"), _EXCERPT_CHARS)
+    name = one_line(ws.get("name"), _TITLE_CHARS) or "Untitled"
+    described = one_line(ws.get("description"), _EXCERPT_CHARS)
     owner_label = (
-        _one_line(ws.get("owner_name"), _TITLE_CHARS)
-        or _one_line(ws.get("owner_email"), _TITLE_CHARS)
+        one_line(ws.get("owner_name"), _TITLE_CHARS)
+        or one_line(ws.get("owner_email"), _TITLE_CHARS)
         or "colleague"
     )
     cos_access = str(ws.get("cos_access") or "ro")
@@ -342,18 +339,14 @@ def _run_line(run: dict[str, Any], zone: Zone) -> str:
         delivery_summary = resolve_execution_delivery_summary(run)
         delivery_label = format_execution_delivery_note(run, lang="en")
         if delivery_label:
-            status_label = _one_line(delivery_label, _EXCERPT_CHARS) or status_label
+            status_label = one_line(delivery_label, _EXCERPT_CHARS) or status_label
         # DALTON-HOOK(execution-delivery-status): strip stale delivery suffix whenever a structured summary exists
         if delivery_summary:
             raw_excerpt = strip_synced_delivery_excerpt_suffix(
                 str(raw_excerpt) if raw_excerpt is not None else None
             )
     said = (
-<<<<<<< HEAD
-        _one_line(raw_excerpt, _EXCERPT_CHARS)
-=======
-        one_line(run.get("excerpt"), _EXCERPT_CHARS)
->>>>>>> upstream/main
+        one_line(raw_excerpt, _EXCERPT_CHARS)
         if status == "completed"
         else _RUN_FAILURE.get(str(run.get("failure_reason")))
         or one_line(run.get("error_message"), _EXCERPT_CHARS)

@@ -1,14 +1,10 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { SearchKind } from '@/api/search';
-<<<<<<< HEAD
 import { isDaltonAuth } from '@/config/daltonAuth'; // DALTON-HOOK(colleague-dispatch)
 import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
-import { useSymbolSearch } from '@/hooks/useSymbolSearch';
-import { resolveDualName } from '@/lib/displayName';
-import { readMarkedTicker, readTypedTicker } from '@/lib/marketUtils';
-import type { RecentTicker } from '@/lib/recentTickers';
 import { queryWords } from '@/lib/textMatch';
+import { useServerPacks } from '@/hooks/useServerPacks';
 // DALTON-HOOK(colleague-dispatch): palette recent threads follow the sidebar's open and isolation rules
 import {
   resolveNavThreadPermissions,
@@ -16,6 +12,7 @@ import {
 } from '@/pages/ChatAgent/components/NavigationRows';
 import { recentThreadsQuery, workspaceThreadsQuery } from '@/pages/ChatAgent/utils/threadQueries';
 import type { Thread, Workspace } from '@/types/api';
+import { packKind, PACK_KINDS, usePackFinds } from './packKinds';
 import {
   askRow,
   fileContentRow,
@@ -25,31 +22,16 @@ import {
   threadOfHit,
   threadOfList,
   threadRow,
-  tickerRow,
   turnRow,
   type Verbs,
 } from './rows';
 import { usePaletteAccess } from './useVerbs'; // DALTON-HOOK(colleague-dispatch)
 import { searchWithin } from './scope';
-import { boostOwnTickers } from './ownTickers';
-import { arrangeSearch, daltonDocGroup, findItems, mergeThreads, serverGroup, type Hit } from './search';
+import { arrangeSearch, daltonDocGroup, findItems, mergeThreads, serverGroup } from './search';
 import type { LocalSources } from './useLocalSources';
-import { useOwnTickers } from './useOwnTickers';
 // DALTON-HOOK(global-search): query Dalton memos and workspace file-content hits
 import { useConversationSearch, useDaltonDocumentSearch, useSearchPages, type SearchFailure } from './useServerSearch';
-import type { PaletteGroup, PaletteItem, PreviewTarget, ViewSpec } from './types';
-=======
-import { queryWords } from '@/lib/textMatch';
-import { useServerPacks } from '@/hooks/useServerPacks';
-import { recentThreadsQuery, workspaceThreadsQuery } from '@/pages/ChatAgent/utils/threadQueries';
-import { packKind, PACK_KINDS, usePackFinds } from './packKinds';
-import { askRow, fileRow, threadOfHit, threadOfList, threadRow, turnRow, type Verbs } from './rows';
-import { searchWithin } from './scope';
-import { arrangeSearch, findItems, mergeThreads, serverGroup } from './search';
-import type { LocalSources } from './useLocalSources';
-import { useConversationSearch, useSearchPages, type SearchFailure } from './useServerSearch';
 import { isTermLens, type PaletteGroup, type PaletteItem, type PreviewTarget, type ViewSpec } from './types';
->>>>>>> upstream/main
 
 /** How many rows each group of a view of everything shows. */
 const CAP = { threads: 5, turns: 4, files: 4, workspaces: 4, skills: 4, places: 5, actions: 4 } as const;
@@ -199,7 +181,6 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
     };
   };
 
-<<<<<<< HEAD
   // DALTON-HOOK(colleague-dispatch): recent threads follow the sidebar's open and isolation rules
   // DALTON-HOOK(external-share-guard): isolated external threads stay out of recent and stay hidden while loading
   const { access, permissionsLoading, teamWorkspaceById } = usePaletteAccess();
@@ -221,12 +202,7 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
   };
   const visibleRecentThreads = recent.threads.filter(threadShown);
   const recentRows = visibleRecentThreads.map((thread) => threadRow(threadOfList(thread, v), v));
-  const recentTickers = (count: number) =>
-    local.recentTickers.slice(0, count).map((row) => ({ row, item: tickerRow(row.symbol, '', t('palette.kind.chart'), v) }));
-=======
-  const recentRows = recent.threads.map((thread) => threadRow(threadOfList(thread, v), v));
   const kindsWaiting = kinds.some((found) => found.waits);
->>>>>>> upstream/main
   const noMatches = (rows: readonly unknown[], pending: boolean, failure: SearchFailure | null = null) =>
     searching && rows.length === 0 && !pending && !failure ? t('palette.noMatches') : null;
   // Before a word is typed, a view of threads (or a workspace) lists its newest.
@@ -252,14 +228,9 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
         if (!searching) {
           // Recent places, newest first: threads and what each pack's kind used lately.
           const mixed = [
-<<<<<<< HEAD
             // DALTON-HOOK(colleague-dispatch): keep timestamps aligned with filtered visibleRecentThreads
             ...recentRows.slice(0, 5).map((item, i) => ({ item, at: Date.parse(visibleRecentThreads[i].updated_at ?? '') || 0 })),
-            ...recentTickers(RECENT_TICKERS.main).map(({ row, item }) => ({ item, at: row.at })),
-=======
-            ...recentRows.slice(0, 5).map((item, i) => ({ item, at: Date.parse(recent.threads[i].updated_at ?? '') || 0 })),
             ...kinds.flatMap((found) => found.recent),
->>>>>>> upstream/main
           ].sort((a, b) => b.at - a.at);
           return {
             groups: [
@@ -313,14 +284,10 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
           threads: threads.hits,
           turns: turns.slice(0, CAP.turns),
           files: files.slice(0, CAP.files),
-<<<<<<< HEAD
           // DALTON-HOOK(global-search): include memo hits and on-demand File content trigger row in arrangeSearch
           memos: memoItems,
           fileContent: fileContentTrigger,
-          tickers: tickers.hits.slice(0, CAP.tickers),
-=======
           kinds: PACK_KINDS.flatMap(({ kind, pack, entry }, i) => (offered.has(pack) ? [{ kind, label: entry.words(t).group, hits: kinds[i].hits }] : [])),
->>>>>>> upstream/main
           workspaces: findItems(local.workspaces, words, CAP.workspaces),
           skills: findItems(local.skills, words, CAP.skills),
           places: findItems([...local.pages, ...local.settings], words, CAP.places),
@@ -328,13 +295,8 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
         };
         const here = [localThreads, ...found.kinds.map((kind) => kind.hits), found.workspaces, found.skills, found.places, found.actions];
         return {
-<<<<<<< HEAD
           groups: arrangeSearch(found, { ...more, memos: memosMore, fileContent: false }, t),
-          rowsPending: (!!tickers.typed && tickers.loading) || recent.loading,
-=======
-          groups: arrangeSearch(found, more, t),
           rowsPending: kindsWaiting || recent.loading,
->>>>>>> upstream/main
           serverMayLead: onlyAsk(here.reduce((n, hits) => n + hits.length, 0)),
           ...serverShown,
         };
@@ -467,7 +429,6 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
   // ⌘↵ asks the place's agent, or where new work goes; a prefix says what is
   // being looked for, so it asks nothing. The Ask row is a view of
   // everything's (a place's included) last row.
-<<<<<<< HEAD
   // DALTON-HOOK(colleague-dispatch): judge thread-scope Ask from Place ownerUserId and workspace
   // permissions instead of recent.threads. When ownerUserId is missing on a hit, allow own workspaces
   // and conservatively hide Ask in colleague or unresolved workspaces.
@@ -487,11 +448,7 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
     }
   }
   const ask = lens?.via === 'prefix' || threadAskBlocked ? null : askRow(place, text, v);
-  const pages = view === 'threads' ? threadPages : view === 'files' ? filePages : view === 'turns' || view === 'ticker' || view === 'thread' ? turnPages : null;
-=======
-  const ask = lens?.via === 'prefix' ? null : askRow(place, text, v);
   const pages = view === 'threads' ? threadPages : view === 'files' ? filePages : view === 'turns' || view === 'about' || view === 'thread' ? turnPages : null;
->>>>>>> upstream/main
   const failure = shown.failure ?? null;
   // A kind the server ran out of time on is said once, above the rows; the others still show.
   // DALTON-HOOK(global-search): include content timeout note and keep Ask leading when only trigger row exists

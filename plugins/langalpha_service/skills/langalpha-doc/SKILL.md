@@ -15,14 +15,9 @@ You run on a **computer**: one sandbox machine that belongs to the user. Each of
 - **The computer**: Processes, output and timeouts, CPUs and disk, installed packages, what survives a stop or a rebuild, data-server tools from code, secrets: `.agents/skills/langalpha-doc/references/computer.md`.
 - **Skills**: Installing a skill, an `npx skills add` command included, or writing, changing or saving one, here or for every workspace: `.agents/skills/langalpha-doc/references/skills.md`.
 - **Data sources and plugins**: The user wants a new data source, MCP server, brokerage connection or plugin, a server needs a key, or a server you expected is missing: `.agents/skills/langalpha-doc/references/plugins.md`.
-<<<<<<< HEAD
 <!-- DALTON-HOOK(prompt-audit-text): link settings-map.md and update Dalton chat app list -->
 <!-- DALTON_CAP:channel_gateway -->- **Chat apps**: Talking with the user in a chat app, or sending a message or file to <!-- DALTON_CAP:channel_feishu -->Feishu<!-- /DALTON_CAP --><!-- DALTON_CAP:channel_feishu,channel_discord -->, <!-- /DALTON_CAP --><!-- DALTON_CAP:channel_discord -->Discord<!-- /DALTON_CAP --><!-- DALTON_CAP:channel_weixin --><!-- DALTON_CAP:channel_feishu|channel_discord --> or <!-- /DALTON_CAP -->personal WeChat<!-- /DALTON_CAP -->: `.agents/skills/langalpha-doc/references/chat.md`.
 <!-- /DALTON_CAP -->- **Settings**: Where a setting is edited in the web UI, whether the Chief of Staff (研究总监) can change it on the user's behalf, plus <!-- DALTON_CAP:conversation_archive -->Team Memory locations, <!-- /DALTON_CAP -->background model defaults, and onboarding model candidates: `.agents/skills/langalpha-doc/references/settings-map.md`.
-=======
-- **Chat apps**: Talking with the user in a chat app, or sending a message or file to Slack, Discord, Telegram, iMessage or Feishu: `.agents/skills/langalpha-doc/references/chat.md`.
-- **Slack task channels**: Opening a task channel, working in one, publishing a file as a tab, comments on a tab, archiving: `.agents/skills/langalpha-doc/references/slack-task-channels.md`.
->>>>>>> upstream/main
 
 ## Traps
 

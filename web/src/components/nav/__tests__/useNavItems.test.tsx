@@ -74,19 +74,11 @@ beforeEach(() => {
 });
 
 describe('the primary nav', () => {
-<<<<<<< HEAD
-  it('draws every non-orders item by default when isDaltonBuild is false', () => {
-    const defaultItems = NAV_ITEMS.filter(
-      (item) => item.requires !== 'orders' && item.requires !== 'org_library' && item.requires !== 'drive',
-    ).map((item) => item.key);
-    expect(keys()).toEqual(defaultItems);
-=======
   it('draws every ungated item whatever the gate answers', () => {
     const ungated = NAV_ITEMS.filter((item) => !item.requires && !item.gate).map((item) => item.key);
     expect(keys()).toEqual(ungated);
->>>>>>> upstream/main
     servers = [httpCatalogServer({ url: MOOMOO.url, oauth_status: 'connected' })];
-    expect(keys()).toEqual(expect.arrayContaining(defaultItems));
+    expect(keys()).toEqual(expect.arrayContaining(ungated));
   });
 
   // DALTON-HOOK(dalton-nav): the Everflow build keeps 行情 and the dashboard; market follows the deployment capability
@@ -115,7 +107,7 @@ describe('the primary nav', () => {
     servers = [httpCatalogServer({ name: 'moomoo', url: MOOMOO.url, oauth_status: 'connected' })];
     features = [{ key: 'org_library', enabled: true }, { key: 'drive', enabled: true }];
     expect(keys()).not.toContain('/orders');
-    expect(keys()).toEqual(NAV_ITEMS.filter((item) => item.requires !== 'orders').map((item) => item.key));
+    expect(keys()).toEqual(NAV_ITEMS.filter((item) => item.key !== '/orders').map((item) => item.key));
   });
 
   it('shows the Library only where the organization library is on for the account', () => {

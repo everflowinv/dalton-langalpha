@@ -284,16 +284,9 @@
   },
   "section": {
     "server": "Server",
-<<<<<<< HEAD
     "account": "Account",
-    "preferences": "Investing Profile",
     "plan": "Plan & Usage",
     "general": "General & Appearance",
-=======
-    "account": "Profile",
-    "plan": "Plan & usage",
-    "general": "General",
->>>>>>> upstream/main
     "appearance": "Appearance",
     "chat": "Chat & Assistant",
     "artifacts": "Artifacts",
@@ -301,9 +294,7 @@
     "agent": "Agent",
     "computers": "Computers",
     "model": "Models",
-<<<<<<< HEAD
     "integrations": "Messaging & Channels",
-    "trading": "Trading",
     "experiments": "Experiments",
     "budget": "Usage & Budget",
     "coverage": "Coverage Structure",
@@ -312,18 +303,10 @@
     "teamChannels": "Team Channels & Ops",
     "dataSourceAccess": "Data Source Access",
     "deploymentCredentials": "Integration Credentials"
-=======
-    "integrations": "Integrations",
-    "experiments": "Experiments"
->>>>>>> upstream/main
   },
   "definition": {
     "server": "Where the agent runs and the vendor keys this server holds.",
     "account": "Your name, photo and sign-in.",
-<<<<<<< HEAD
-    "preferences": "What you told the agent about how you invest, so its research fits you.",
-=======
->>>>>>> upstream/main
     "plan": "Your plan, your credits and billing, managed in your {{brand}} account.",
     "general": "Language, timezone and the in-app guides.",
     "appearance": "The theme, its style and light or dark, and the text size.",
@@ -349,11 +332,6 @@
   "photoDesc": "PNG, JPEG, GIF or WebP.",
   "nameDesc": "Shown in the account menu.",
   "logoutDesc": "You'll need to sign in again to use {{brand}}.",
-<<<<<<< HEAD
-  "investingAnswers": "Your answers",
-  "resetPreferencesDesc": "Clears your investing answers and agent settings. Your models and API keys stay as they are.",
-=======
->>>>>>> upstream/main
   "regionGroup": "Language and region",
   "localeDesc": "The language {{brand}} is shown in.",
   "timezoneDesc": "Dates and times are shown in this timezone.",

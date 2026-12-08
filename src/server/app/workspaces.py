@@ -94,13 +94,9 @@ from src.server.models.computer import (
 from src.server.models.workspace_move import WorkspaceMoveOut, WorkspaceMoveRequest
 from src.server.app.computers import accept_workspace_move
 from src.server.services.workspace_move import move_error_detail, move_from_row
-<<<<<<< HEAD
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ArchiveProviderError,  # DALTON-HOOK(cos-settings-tools)
     ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
-=======
-from src.server.contracts.computer_errors import (
->>>>>>> upstream/main
     ComputerNotFoundError,
     ComputerPreparingError,
     NeedsComputer,
@@ -905,7 +901,7 @@ async def archive_workspace_preview(
     x_user_id: WorkspaceWriteUserId,
 ):
     """Read-only whole-computer snapshot shown before confirming archive."""
-    from ptc_agent.core.sandbox.providers import provider_supports_archive
+    from harness.core.sandbox.providers import provider_supports_archive
     from src.server.database.computer import (
         get_computer_for_workspace,
         get_live_workspaces_for_archive_snapshot,

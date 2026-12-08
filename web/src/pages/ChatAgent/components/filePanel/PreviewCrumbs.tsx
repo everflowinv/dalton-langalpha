@@ -77,13 +77,14 @@ export function PreviewCrumbs({ entry, onRefresh, refreshDisabled = false, works
           </button>
         )}
         {workspaceId && !readOnly && facesOf(offered, 'button')}
+        {/* DALTON-HOOK(team-sharing): disable preview refresh button in colleague mirror mode */}
         <button
           type="button"
-          onClick={onRefresh}
+          onClick={refreshDisabled ? undefined : onRefresh}
           className="file-panel-icon-btn shrink-0"
           title={t('filePanel:reloadApp')}
           aria-label={t('filePanel:reloadApp')}
-          disabled={entry.loading}
+          disabled={entry.loading || refreshDisabled}
         >
           {entry.loading ? <Loader size={14} className="text-current" /> : <RefreshCw className="h-3.5 w-3.5" />}
         </button>
@@ -99,36 +100,7 @@ export function PreviewCrumbs({ entry, onRefresh, refreshDisabled = false, works
         >
           <ExternalLink className="h-3.5 w-3.5" />
         </button>
-<<<<<<< HEAD
-      )}
-      {workspaceId && !readOnly && <PinDashboardButton pinned={pinned} onClick={pinIt} disabled={!link} />}
-      {/* DALTON-HOOK(team-sharing): disable preview refresh button in colleague mirror mode */}
-      <button
-        type="button"
-        onClick={refreshDisabled ? undefined : onRefresh}
-        className="file-panel-icon-btn shrink-0"
-        title={t('filePanel:reloadApp')}
-        aria-label={t('filePanel:reloadApp')}
-        disabled={entry.loading || refreshDisabled}
-      >
-        {entry.loading ? <Loader size={14} className="text-current" /> : <RefreshCw className="h-3.5 w-3.5" />}
-      </button>
-      {/* The link, never the frame's URL: that one is a short-lived key the
-          app opens for whoever holds it, and a tab on it dies when it lapses. */}
-      <button
-        type="button"
-        onClick={() => link && window.open(shareLinkHref(link.code, entry.path ?? '/'), '_blank', 'noopener,noreferrer')}
-        className="file-panel-icon-btn shrink-0"
-        title={t('filePanel:openInBrowser')}
-        aria-label={t('filePanel:openInBrowser')}
-        disabled={!link}
-      >
-        <ExternalLink className="h-3.5 w-3.5" />
-      </button>
-    </div>
-=======
       </div>
     )}</AppOffers>
->>>>>>> upstream/main
   );
 }

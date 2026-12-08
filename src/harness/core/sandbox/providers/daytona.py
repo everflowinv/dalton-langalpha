@@ -426,18 +426,14 @@ class DaytonaProvider(SandboxProvider):
         raise AssertionError("unreachable")
 
     async def get(self, sandbox_id: str) -> DaytonaRuntime:
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/providers/daytona.py
         # --- DALTON-HOOK(cos-settings-tools): begin ---
         try:
-            sdk_sandbox = await self._client.get(sandbox_id)
+            sdk_sandbox = await self._client.get(sandbox_id, request_timeout=CALL_TIMEOUT_S)
         except Exception as exc:
             if self.classify_error(exc) is SandboxFailureKind.SANDBOX_GONE:
                 raise SandboxGoneError(sandbox_id, "Daytona sandbox not found") from None
             raise
         # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
-        sdk_sandbox = await self._client.get(sandbox_id, request_timeout=CALL_TIMEOUT_S)
->>>>>>> upstream/main:src/harness/core/sandbox/providers/daytona.py
         return DaytonaRuntime(
             sdk_sandbox,
             default_working_dir=self._working_dir,

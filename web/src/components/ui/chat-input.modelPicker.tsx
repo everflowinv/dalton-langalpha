@@ -390,20 +390,14 @@ function viewOf({
  *  the brand's payer start over on each opening. */
 // DALTON-HOOK(antigravity-series): wire selectableSeries & customModels into ModelList
 function ModelList({
-<<<<<<< HEAD
   selectedModel, metadata, payers, groups, favorites, recent, onToggleFavorite, onToggleFavoriteMany,
   seriesCatalog, selectableSeries, rawMetadata, customModels, rowStatus, planMeter, onPick, onManage,
-  taskCostBaseline,
-}: ModelListProps & { onPick: (model: string) => void; onManage: () => void }) {
-=======
-  selectedModel, metadata, payers, groups, favorites, recent, onToggleFavorite, rowStatus, planMeter, onPick, onManage,
   taskCostBaseline, searchRef: inputRef,
 }: ModelListProps & {
   onPick: (model: string) => void;
   onManage: () => void;
   searchRef: RefObject<HTMLInputElement | null>;
 }) {
->>>>>>> upstream/main
   const { t } = useTranslation();
   const isMobile = useIsMobile(); // DALTON-HOOK(mobile-web)
   const costLabel = useCostMarksLabel(taskCostBaseline, metadata);

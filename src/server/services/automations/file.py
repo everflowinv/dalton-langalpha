@@ -47,15 +47,10 @@ from src.server.agent_files.db_json_route import (
     UserDataValidationError,
     load_json,
 )
-<<<<<<< HEAD
-from ptc_agent.core.paths import AUTOMATION_FILE_NAME
-from ptc_agent.core.sandbox.livefs_mount import CallContext
-# DALTON-HOOK(automation-effort): canonical reasoning effort literal for automation file schema
-from src.llms.reasoning import ReasoningLevel
-=======
 from harness.core.paths import AUTOMATION_FILE_NAME
 from harness.core.sandbox.livefs_mount import CallContext
->>>>>>> upstream/main
+# DALTON-HOOK(automation-effort): canonical reasoning effort literal for automation file schema
+from src.llms.reasoning import ReasoningLevel
 from src.server.database import automation as auto_db
 from src.server.database.home_workspace import get_home_workspace_id, is_home_id
 from src.server.database.user_lock import lock_user_writes

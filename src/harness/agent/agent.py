@@ -16,23 +16,13 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from langchain.agents import create_agent
 
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-from ptc_agent.agent.backends import SandboxBackend
-from ptc_agent.core.paths import LANGALPHA_CONFIG_SPELLINGS, SandboxLayout, WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.agent.limits import UNBOUNDED_RECURSION_LIMIT
-from ptc_agent.agent.main_state import MainAgentState
-# DALTON-HOOK(dalton-patch-tool-calls): dangling calls are reported as possibly run, not cancelled.
-from src.dalton.middleware.patch_tool_calls import DaltonPatchToolCallsMiddleware
-# DALTON-HOOK(attachment-native-cap): cap cross-turn inline attachment payload per model request.
-=======
 from harness.agent.backends import SandboxBackend
 from harness.core.paths import LANGALPHA_CONFIG_SPELLINGS, SandboxLayout, WorkspaceLayout
 from harness.core.project_context import ProjectContext
 from harness.agent.limits import UNBOUNDED_RECURSION_LIMIT
 from harness.agent.main_state import MainAgentState
-from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
->>>>>>> upstream/main:src/harness/agent/agent.py
+# DALTON-HOOK(dalton-patch-tool-calls): dangling calls are reported as possibly run, not cancelled.
+from src.dalton.middleware.patch_tool_calls import DaltonPatchToolCallsMiddleware
 from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 
 from harness.agent.middleware import (
@@ -569,13 +559,8 @@ class AgentBuilder:
             own_data=own_data,
             workspace_id=workspace_id_for_memory,
             disable_subagents=disable_subagents,
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-            channels=messaging_enabled(),
-            drive=self.config.feature_enabled("drive") and not is_cross_user_turn,
-=======
             channels=channel_gateway_configured(),
-            drive=self.config.feature_enabled("drive"),
->>>>>>> upstream/main:src/harness/agent/agent.py
+            drive=self.config.feature_enabled("drive") and not is_cross_user_turn,
         )
         if store is not None and not gates.memory:
             logger.warning(
@@ -663,16 +648,10 @@ class AgentBuilder:
         )
 
         # The main agent's Bash and ExecuteCode hand a command still running at
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        # their wait to the thread, which needs a thread, a user and a
-        # workspace to record it under; without them a call waits until its
-        # command ends, as a subagent's does.
-        # DALTON-HOOK(colleague-dispatch): tail turns after access revocation disable background command hand-off
-=======
         # their wait to the thread, which needs the host's command ledger and a
         # thread, a user and a workspace to record it under; without them a
         # call waits until its command ends, as a subagent's does.
->>>>>>> upstream/main:src/harness/agent/agent.py
+        # DALTON-HOOK(colleague-dispatch): tail turns after access revocation disable background command hand-off
         away = turn_context.home_away if turn_context else None
         hand_off = (
             HandOff(
@@ -694,14 +673,13 @@ class AgentBuilder:
                     else {}
                 ),
             )
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-            if thread_id
-            and user_id
-            and folder_workspace_id
-            and not tail_turn_no_new_work
-=======
-            if host().commands is not None and thread_id and user_id and folder_workspace_id
->>>>>>> upstream/main:src/harness/agent/agent.py
+            if (
+                host().commands is not None
+                and thread_id
+                and user_id
+                and folder_workspace_id
+                and not tail_turn_no_new_work
+            )
             else None
         )
 
@@ -856,36 +834,6 @@ class AgentBuilder:
             ]
         )
 
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        # Kept for a subagent set to another provider or depth.
-        search_tool = partial(
-            get_web_search_tool, max_search_results=10, time_range=None, verbose=False
-        )
-        # DALTON-HOOK(standalone-core): omit WebSearch in core profile when no search provider is available
-        from src.dalton.web_search_spec import resolve_web_search_provider_for_agent
-
-        effective_search_provider = resolve_web_search_provider_for_agent(
-            self.config.search_api
-        )
-        web_search_tool = (
-            search_tool(
-                provider=effective_search_provider, depth=self.config.search_depth
-            )
-            if effective_search_provider is not None
-            else None
-        )
-        if web_search_tool is not None:
-            shared_tools.append(web_search_tool)
-        shared_tools.append(web_fetch_tool)
-        # DALTON-HOOK(x-search-direct): mounted from x_search.enabled, not search_api.
-        x_search_tools: list[Any] = []
-        if bool(getattr(self.config, "x_search_enabled", False)):
-            from src.dalton.web_search.x_search_direct import build_direct_x_search_tool
-
-            x_search_tool = build_direct_x_search_tool()
-            shared_tools.append(x_search_tool)
-            x_search_tools.append(x_search_tool)
-=======
         # WebSearch and WebFetch, from the installed part that gives them;
         # with none the build binds no web tool and ``web`` binds nothing.
         # ``search_tool`` is kept for a subagent set to another provider or
@@ -894,12 +842,31 @@ class AgentBuilder:
         search_tool = web.search if web is not None else None
         web_main_tools: list[Any] = []
         if web is not None:
-            web_main_tools = [
-                web.search(provider=self.config.search_api, depth=self.config.search_depth),
-                web.fetch(),
-            ]
+            # DALTON-HOOK(standalone-core): omit WebSearch in core profile when no search provider is available
+            from src.dalton.web_search_spec import resolve_web_search_provider_for_agent
+
+            effective_search_provider = resolve_web_search_provider_for_agent(
+                self.config.search_api
+            )
+            if effective_search_provider is not None:
+                web_main_tools.append(
+                    web.search(
+                        provider=effective_search_provider,
+                        depth=self.config.search_depth,
+                    )
+                )
+            else:
+                search_tool = None
+            web_main_tools.append(web.fetch())
         shared_tools.extend(web_main_tools)
->>>>>>> upstream/main:src/harness/agent/agent.py
+        # DALTON-HOOK(x-search-direct): mounted from x_search.enabled, not search_api.
+        x_search_tools: list[Any] = []
+        if bool(getattr(self.config, "x_search_enabled", False)):
+            from src.dalton.web_search.x_search_direct import build_direct_x_search_tool
+
+            x_search_tool = build_direct_x_search_tool()
+            shared_tools.append(x_search_tool)
+            x_search_tools.append(x_search_tool)
 
         # Site-crawl tools: experimental opt-in feature, further
         # tier-gated at resolve time. The factory returns [] when the crawl
@@ -922,34 +889,16 @@ class AgentBuilder:
         # call does not wait for. The tools named here reach only the
         # server; the rest are named where they are built.
         asset_gate = AssetGateMiddleware(sandbox.assets, workspace_id=workspace_id or None)
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        # DALTON-HOOK(standalone-core): skip web_search_tool when omitted; include direct x_search_tools
-        # DALTON-HOOK(x-search-direct): direct X search reaches only the server
-        asset_gate.free_of_computer(
-            tool.name
-            for tool in (
-                web_search_tool,
-                web_fetch_tool,
-                *x_search_tools,
-                get_quote,
-                get_daily_prices,
-                get_company_overview,
-                get_market_overview,
-                get_options_chain,
-                screen_stocks,
-                watch_market,
-            )
-            if tool is not None
-        )
-=======
         for tool_set in placed_tool_sets[LEAD]:
             if tool_set.free_of_computer:
                 asset_gate.free_of_computer(tool_set.free_of_computer)
         if web_main_tools:
             asset_gate.free_of_computer(tool.name for tool in web_main_tools)
+        # DALTON-HOOK(x-search-direct): direct X search reaches only the server
+        if x_search_tools:
+            asset_gate.free_of_computer(tool.name for tool in x_search_tools)
         for tool_set in part_tool_sets:
             asset_gate.free_of_computer(tool_set.free_of_computer)
->>>>>>> upstream/main:src/harness/agent/agent.py
 
         leak_detection = LeakDetectionMiddleware(
             mcp_servers=self.config.mcp.servers,
@@ -1041,24 +990,8 @@ class AgentBuilder:
         # any build that registers no tool for it to gate.
         if not gates.workflow_tool:
             skill_registry.pop("run-workflow", None)
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        # The order guide is read before a brokerage tool is used, and only the
-        # direct path binds one, so a build without an order tool has no use
-        # for it.
         # DALTON-HOOK(hide-trading): filter out any order tools before binding to the agent
         direct_tools = bindable_direct_tools(direct_mcp)
-        if user_profile and user_profile.get("trading_permission"):
-            # The trading block names the skill once for every order tool, and
-            # moves with the user's switch, not with which tools this turn bound.
-            user_profile = {
-                **user_profile,
-                "trading_order_skill": "order-execution" in skill_registry,
-            }
-        if not any(places_order(t) for t in direct_tools):
-            skill_registry.pop("order-execution", None)
-        order_skill = "order-execution" in skill_registry
-=======
-        direct_tools = list(direct_mcp.tools) if direct_mcp is not None else []
         if user_profile:
             # Read before the parts withhold any skill below: what a part adds
             # here follows the user's switches, not which tools this turn bound.
@@ -1079,7 +1012,6 @@ class AgentBuilder:
             main_agent=True,
             skills=frozenset(skill_registry),
         )
->>>>>>> upstream/main:src/harness/agent/agent.py
         # The chart-annotation skill no longer gates its tools, but its switch
         # still does: a user who turned it off, or the plugin that ships it,
         # gets neither the tools (their set names the skill) nor the prompt
@@ -1180,21 +1112,11 @@ class AgentBuilder:
                 execute_code=sub_code_tool,
                 bash=sub_bash_tool,
                 filesystem=subagent_filesystem_tools,
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
                 # DALTON-HOOK(standalone-core): omit WebSearch from subagent web tools when unavailable
-                web=[
-                    *([web_search_tool] if web_search_tool is not None else []),
-                    web_fetch_tool,
-                    *x_search_tools,
-                ],  # DALTON-HOOK(x-search-direct)
-                finance=finance_tools,
-                # DALTON-HOOK(standalone-core): disable subagent search override builder when WebSearch is unavailable
-                search_tool=search_tool if web_search_tool is not None else None,
-=======
-                web=list(web_main_tools),
+                web=[*web_main_tools, *x_search_tools],  # DALTON-HOOK(x-search-direct)
                 added={tool_set.name: list(tool_set.tools) for tool_set in part_tool_sets},
+                # DALTON-HOOK(standalone-core): search_tool is already None when WebSearch is unavailable
                 search_tool=search_tool,
->>>>>>> upstream/main:src/harness/agent/agent.py
                 sandbox_tools=lambda allowed, *, sets_aside: [
                     code_tool(allowed_servers=allowed, wake=task_wake if sets_aside else None),
                     shell_tool(allowed_servers=allowed, wake=task_wake),
@@ -1271,7 +1193,7 @@ class AgentBuilder:
 
         _dalton_fallback_on = is_dalton_enabled()
         if _dalton_fallback_on:
-            from ptc_agent.agent.middleware.model_resilience import build_fallback_pairs
+            from harness.agent.middleware.model_resilience import build_fallback_pairs
 
             _subagent_fallback_pairs = build_fallback_pairs(self.config)
             _subagent_fallback_names = (
@@ -1873,11 +1795,7 @@ class AgentBuilder:
             tools.append(plan_tool)
             asset_gate.free_of_computer([plan_tool.name])
 
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        # Answering the user's comments on files, main agent only and added
-        # after the subagent snapshot: comments are sent to a thread, and a
-        # subagent has no thread of its own. On every turn, not only those
-        # carrying comments, so the tool list holds still for the prompt cache.
+        # The parts' main-only sets placed after the plan.
         # DALTON-HOOK(artifact-publishing-off): the tool list is decided by
         # the deployment switch (dalton.artifact_publishing.enabled) rather
         # than per turn, so within one deployment it still holds still for the
@@ -1887,28 +1805,12 @@ class AgentBuilder:
         # not registering it is the whole guard.
         from src.dalton.settings import is_artifact_publishing_enabled
 
-        if thread_id and is_artifact_publishing_enabled():
-            reply_to_comment_tool = create_reply_to_comment_tool()
-            tools.append(reply_to_comment_tool)
-            asset_gate.free_of_computer([reply_to_comment_tool.name])
-
-        # What will report back to the thread, main agent only for the same
-        # reason: a subagent's own commands wait, and its result covers them.
-        if thread_id:
-            thread_status_tool = build_thread_status_tool(
-                thread_id=thread_id,
-                user_id=str(user_id) if user_id else None,
-                analysts=role == "chief_of_staff",
-                registry=_bg_registry,
-            )
-            tools.append(thread_status_tool)
-            asset_gate.free_of_computer([thread_status_tool.name])
-=======
-        # The parts' main-only sets placed after the plan.
+        _artifact_publishing_on = is_artifact_publishing_enabled()
         for tool_set in placed_tool_sets[AFTER_PLAN]:
+            if tool_set.name == "comment_reply" and not _artifact_publishing_on:
+                continue
             tools.extend(tool_set.tools)
             asset_gate.free_of_computer(tool_set.free_of_computer)
->>>>>>> upstream/main:src/harness/agent/agent.py
 
         # Main agent middleware (includes SubAgentMiddleware + main_only)
         # Ordering matters for prompt caching:
@@ -2037,12 +1939,9 @@ class AgentBuilder:
         # Main agent only, added after the subagent snapshot was taken above:
         # directly bound MCP tools are the ones a policy has to see every
         # call, and a subagent runs no main-only middleware.
-<<<<<<< HEAD:src/ptc_agent/agent/agent.py
-        if role == "chief_of_staff":
-            from src.tools.secretary.chief_of_staff import CHIEF_OF_STAFF_TOOLS
-
-            tools = [*tools, *CHIEF_OF_STAFF_TOOLS]
-            asset_gate.free_of_computer(tool.name for tool in CHIEF_OF_STAFF_TOOLS)
+        for tool_set in placed_tool_sets[LAST]:
+            tools = [*tools, *tool_set.tools]
+            asset_gate.free_of_computer(tool_set.free_of_computer)
         # DALTON-HOOK(dalton-tools): bind role-scoped Dalton knowledge/publish/director tools onto the main agent (PK.4, PK.11, PK.19).
         # ``user_tier`` (resolved by the async builder) withholds internal-only
         # tools from external members here, at mount time.
@@ -2051,11 +1950,6 @@ class AgentBuilder:
         # DALTON-HOOK(company-tasks-cos): dalton_company_tasks only accesses server Postgres and skips computer asset gate
         if any(tool.name == "dalton_company_tasks" for tool in dalton_tools):
             asset_gate.free_of_computer(["dalton_company_tasks"])
-=======
-        for tool_set in placed_tool_sets[LAST]:
-            tools = [*tools, *tool_set.tools]
-            asset_gate.free_of_computer(tool_set.free_of_computer)
->>>>>>> upstream/main:src/harness/agent/agent.py
         if direct_tools:
             tools = [*tools, *direct_tools]
             # Dialed from the server through the relay, never from the computer.

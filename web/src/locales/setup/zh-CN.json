@@ -247,13 +247,8 @@
       "serverComputerDesc": "你的电脑关机时也能继续工作。",
       "thisComputer": "在这台电脑上",
       "thisComputerDesc": "这台电脑开机且 {{brand}} 打开时运行。",
-<<<<<<< HEAD
       "hostedPitch": "需要在电脑关机时也继续工作？托管版在云端运行，无需任何设置。",
       "hostedApp": "获取托管版应用",
-=======
-      "hostedPitch": "需要在电脑关机时也继续工作？LangAlpha.ai 在云端运行，无需任何设置。",
-      "hostedApp": "获取 LangAlpha.ai 应用",
->>>>>>> upstream/main
       "hostedCompare": "托管还是自托管？",
       "homeStays": "Home 会留在这台 Mac 上。可在设置中迁移。",
       "own": "在你自己的计算机上",
@@ -278,16 +273,12 @@
       "onlineNote": "Home 会放在你连接的计算机上，你的对话也在那里运行，所以运行期间它需要保持开机并联网。",
       "onlineNoteNamed": "Home 会放在 {{name}} 上，你的对话也在那里运行，所以运行期间它需要保持开机并联网。",
       "noBackupNote": "不开启备份，这台计算机就不能设为你的默认计算机，所以 Home 和新工作区会放在云端计算机上。",
-<<<<<<< HEAD
       "macUpdateApp": "更新 {{brand}} 应用后即可配对这台 Mac。",
       "cloudReadyTitle": "使用部署提供的云端计算机",
       "cloudReadyLead": "你的团队使用托管云端计算机运行任务，无需配置本地计算机。",
       "cloudReadyRow": "托管云端计算机",
       "cloudReadyDetail": "由当前部署提供，可直接开始使用。",
       "advancedSsh": "高级：通过 SSH 连接你自己的计算机"
-=======
-      "macUpdateApp": "更新 {{brand}} 应用后即可配对这台 Mac。"
->>>>>>> upstream/main
     },
     "ssh": {
       "title": "通过 SSH 添加计算机",
@@ -330,13 +321,9 @@
         "onlyBackground": "你唯一能运行后台任务的模型。",
         "deploymentBackground": "{{brand}} 模型的后台默认选择。",
         "claudeCodeBackground": "Claude Code 只运行对话，因此后台任务在 {{model}} 上运行。",
-<<<<<<< HEAD
         "claudeCodeCreditsBackground": "Claude Code 只运行对话，因此后台任务在 {{brand}} 的 {{model}} 上运行，会消耗你的 credits。",
         "daltonRecommended": "推荐用于研究对话的默认模型。",
         "daltonRecommendedBackground": "推荐用于后台任务的模型。"
-=======
-        "claudeCodeCreditsBackground": "Claude Code 只运行对话，因此后台任务在 {{brand}} 的 {{model}} 上运行，会消耗你的 credits。"
->>>>>>> upstream/main
       },
       "settingUp": {
         "title": "正在为你完成设置",

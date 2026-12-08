@@ -606,14 +606,6 @@ export function TabStrip({
             <BookMarked className="h-4 w-4" />
           </button>
         )}
-<<<<<<< HEAD
-        {onOpenMemo && (
-          <button type="button" onClick={onOpenMemo} className="file-panel-icon-btn tap-target" title={t('filePanel:tabs.memo')} aria-label={t('filePanel:tabs.memo')}>
-            <ScrollText className="h-4 w-4" />
-          </button>
-        )}
-=======
->>>>>>> upstream/main
         {onToggleExpanded && (
           <button
             type="button"

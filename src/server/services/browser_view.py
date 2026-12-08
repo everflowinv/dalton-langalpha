@@ -25,12 +25,8 @@ from harness.core.sandbox.browser_runtime.protocol import (
     NavigateAction,
     NavigateRefusal,
 )
-<<<<<<< HEAD
-from ptc_agent.core.sandbox.runtime import RuntimeState
-from src.config.features import is_feature_enabled_system  # DALTON-HOOK(browser-kill-switch)
-=======
 from harness.core.sandbox.runtime import RuntimeState
->>>>>>> upstream/main
+from src.config.features import is_feature_enabled_system  # DALTON-HOOK(browser-kill-switch)
 from src.server.services import data_token_sweep, toolset
 from src.server.services.preview_base import preview_base
 from src.server.services.preview_capabilities import proxied, publish

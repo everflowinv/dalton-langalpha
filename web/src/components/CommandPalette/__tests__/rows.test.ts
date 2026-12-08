@@ -3,13 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SearchFileHit, SearchThreadHit, SearchTurnHit } from '@/api/search';
 import type { Thread } from '@/types/api';
 import { formatQuoteBlock } from '@/components/ui/chat-input.wire';
-<<<<<<< HEAD
 import type { GlobalSearchDocumentItem } from '@/lib/dalton/searchApi';
 // DALTON-HOOK(global-search): unit tests for Dalton memo & file-content rows and code-point span conversion
-import { askRow, codePointSpansToUtf16, fileContentRow, fileRow, memoRow, threadOfHit, threadOfList, threadRow, tickerRow, turnRow, type Verbs } from '../rows';
-=======
-import { askRow, fileRow, threadOfHit, threadOfList, threadRow, turnRow, type Verbs } from '../rows';
->>>>>>> upstream/main
+import { askRow, codePointSpansToUtf16, fileContentRow, fileRow, memoRow, threadOfHit, threadOfList, threadRow, turnRow, type Verbs } from '../rows';
 import type { PaletteAction } from '../types';
 
 const verbs = (extra: Partial<Verbs> = {}): Verbs => ({

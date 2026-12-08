@@ -1,21 +1,11 @@
-<<<<<<< HEAD
 import { useEffect, useState, useSyncExternalStore } from 'react'; // DALTON-HOOK(brand-name)
 import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import logoLight from '../../assets/img/logo.svg?no-inline'; // DALTON-HOOK(brand-name)
-import logoDark from '../../assets/img/logo-dark.svg?no-inline'; // DALTON-HOOK(brand-name)
+import { logoOnDark, logoOnLight } from '@/config/brandAssets';
 import { EverflowMark } from '@/components/brand/EverflowMark'; // DALTON-HOOK(brand-name)
 import { BRAND_MARK, BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { getRuntimeBrandName, subscribePublicConfig } from '@/config/publicConfig'; // DALTON-HOOK(brand-name)
-=======
-import { BRAND_NAME } from '@/config/brand';
-import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router';
-import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { logoOnDark, logoOnLight } from '@/config/brandAssets';
->>>>>>> upstream/main
 import { useTheme } from '../../contexts/ThemeContext';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { NAV_ITEMS } from '@/components/nav/navItems';
@@ -110,17 +100,14 @@ export function SidebarCorner({ hidden, onToggleHidden, peek, cornerRef }: {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { theme } = useTheme();
-<<<<<<< HEAD
   const runtimeBrandName = useSyncExternalStore(
     subscribePublicConfig,
     getRuntimeBrandName,
     getRuntimeBrandName,
   ); // DALTON-HOOK(brand-name)
   const displayBrandName = runtimeBrandName ?? BRAND_NAME; // DALTON-HOOK(brand-name)
-=======
   const opening = openingPathFor(useServerPacks());
   const label = openingLabel(opening);
->>>>>>> upstream/main
   return (
     <div
       ref={cornerRef}
@@ -137,13 +124,8 @@ export function SidebarCorner({ hidden, onToggleHidden, peek, cornerRef }: {
           onClick={() => navigate(opening)}
           aria-label={label ? t(label) : undefined}
         >
-<<<<<<< HEAD
-          {BRAND_MARK === 'everflow' ? <EverflowMark className="h-[22px] w-[22px] shrink-0" /> : <img src={theme === 'light' ? logoDark : logoLight} alt="" style={{ width: '22px', height: '22px', objectFit: 'contain' }} />} {/* DALTON-HOOK(brand-name) */}
+          {BRAND_MARK === 'everflow' ? <EverflowMark className="h-[22px] w-[22px] shrink-0" /> : <img src={theme === 'light' ? logoOnLight : logoOnDark} alt="" style={{ width: '22px', height: '22px', objectFit: 'contain' }} />} {/* DALTON-HOOK(brand-name) */}
           <span className="sidebar-wordmark title-font">{displayBrandName}</span> {/* DALTON-HOOK(brand-name) */}
-=======
-          <img src={theme === 'light' ? logoOnLight : logoOnDark} alt="" style={{ width: '22px', height: '22px', objectFit: 'contain' }} />
-          <span className="sidebar-wordmark title-font">{BRAND_NAME}</span>
->>>>>>> upstream/main
         </button>
       )}
       <SidebarToggle hidden={hidden} onToggle={onToggleHidden} hover={peek.toggleHover} />

@@ -65,16 +65,12 @@ from harness.agent.provenance.trace import (
     sources_from_relay,
     sources_from_trace,
 )
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/provenance/middleware.py
 from src.dalton.provenance.declared_sources import expand_declared_sources  # DALTON-HOOK(provenance-declared)
 from src.dalton.public_stdio_metrics import (  # DALTON-HOOK(public-stdio-metrics): record real dalton_sec/dalton_macro tool outcomes
     record_public_stdio_direct_call,
     record_public_stdio_trace_outcomes,
 )
-from ptc_agent.core.paths import (
-=======
 from harness.core.paths import (
->>>>>>> upstream/main:src/harness/agent/middleware/provenance/middleware.py
     AGENT_HISTORY_DIRS,
     LEGACY_ROOT_TOOLS_DIR,
     MEMORY_USER_DIR,
@@ -332,11 +328,7 @@ class ProvenanceMiddleware(AgentMiddleware):
             "WebSearch": self._extract_web_search,
             "x_search": self._extract_web_search,  # DALTON-HOOK(x-search-openclaw)
             "WebFetch": self._extract_web_fetch,
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/provenance/middleware.py
-            "get_sec_filing": self._extract_sec_filing,
             "colleague_workspace": self._extract_colleague_workspace,  # DALTON-HOOK(colleague-access)
-=======
->>>>>>> upstream/main:src/harness/agent/middleware/provenance/middleware.py
             "Read": self._extract_file_read,
             # Glob is pure path enumeration (a directory listing), not data the
             # analysis rests on, so it is intentionally NOT tracked. Read (content
@@ -793,7 +785,7 @@ class ProvenanceMiddleware(AgentMiddleware):
             summary_obj = self._redactor(summary_obj)
         sha256, size, snippet, body = fingerprint_result_with_body(summary_obj)
         yield ProvenanceSource(
-            record_id=_new_id(),
+            record_id=new_record_id(),
             source_type="colleague_workspace",
             identifier=identifier,
             timestamp=now_iso(),

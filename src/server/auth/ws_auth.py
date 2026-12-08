@@ -46,7 +46,6 @@ async def authenticate_websocket(websocket: WebSocket) -> str:
             raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
         return ws_uid
     if HOST_MODE == "oss":
-<<<<<<< HEAD
         # DALTON-HOOK(standalone-core): dispatch local/invalid Dalton auth modes before upstream OSS owner check
         # DALTON-HOOK(share-redaction): enforce trusted loopback/owner gate on OSS WebSocket handshakes
         from src.dalton.auth.dispatch import dispatch_oss_websocket, verify_oss_websocket_owner
@@ -58,12 +57,6 @@ async def authenticate_websocket(websocket: WebSocket) -> str:
         if is_company_system_user(LOCAL_DEV_USER_ID):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
             raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
-=======
-        if not owner_requests.is_owner(websocket.scope):
-            reason = owner_requests.refusal()
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
-            raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
->>>>>>> upstream/main
         return LOCAL_DEV_USER_ID
 
     # 1. Try Authorization header

@@ -60,7 +60,6 @@ from src.server.services.workspace_files import (
     previous_dir_names_of,
     to_client_path,
 )
-<<<<<<< HEAD
 from src.server.services.member_grants import (  # DALTON-HOOK(external-share-guard)
     MemberGrantError,
     PDF_SERVE_GRANT_TTL_SECONDS,
@@ -73,10 +72,7 @@ from src.server.services.member_grants import (  # DALTON-HOOK(external-share-gu
     verify_thread_serve_grant,
 )
 from src.server.utils.api import Viewer, get_viewer  # DALTON-HOOK(external-share-guard)
-from src.server.utils.error_sanitization import single_line
-=======
 from src.utils.error_text import single_line
->>>>>>> upstream/main
 from src.server.utils.http_headers import content_disposition
 from src.server.utils.secret_redactor import (
     get_redactor,

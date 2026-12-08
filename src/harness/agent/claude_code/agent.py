@@ -50,12 +50,7 @@ from harness.agent.middleware.wakeups import WakeupCancelNoticeMiddleware, quiet
 from harness.agent.parts import DirectToolGuard
 from harness.core.claude_code_clis import CliQueue
 from src.llms.claude_code import ClaudeCodeTarget
-<<<<<<< HEAD:src/ptc_agent/agent/claude_code/agent.py
 from src.tools.secretary._commands import puts_card  # DALTON-HOOK(cos-settings-tools)
-from src.tools.secretary.approvals import StandingApprovalMiddleware
-from src.tools.wakeups import quiet
-=======
->>>>>>> upstream/main:src/harness/agent/claude_code/agent.py
 
 #: The middleware whose model hooks a held call passes before it runs, as a
 #: langalpha turn's calls pass them after its model step, with the build's
@@ -71,12 +66,8 @@ def waits_for_user(held: frozenset[str]):
     guard or a preapproval may put to the user (``held``)."""
 
     def waits(name: str, args: Mapping[str, Any]) -> bool:
-<<<<<<< HEAD:src/ptc_agent/agent/claude_code/agent.py
         # DALTON-HOOK(cos-settings-tools): route server-side CoS card calls (e.g. manage_workspaces create) to the resumable held node so approval_snapshots are persisted before interrupt
-        return name == ask_user.TOOL_NAME or puts_card(name, args) or name in orders
-=======
-        return name == ask_user.TOOL_NAME or name in held
->>>>>>> upstream/main:src/harness/agent/claude_code/agent.py
+        return name == ask_user.TOOL_NAME or puts_card(name, args) or name in held
 
     return waits
 

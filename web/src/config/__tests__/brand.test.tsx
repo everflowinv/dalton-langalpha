@@ -1,9 +1,14 @@
-<<<<<<< HEAD
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createElement } from 'react';
 import { render, screen, cleanup } from '@testing-library/react';
+import { Trans } from 'react-i18next';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import i18n from '@/i18n';
+import { BRAND_NAME } from '@/config/brand';
+import { kitStrings } from '@/lib/appBridge/hostContext';
 import { resources as catalogs } from '@/test/catalogs';
+import { rewordCatalog } from '../../../scripts/vite-plugins/packLocales';
 
 // DALTON-HOOK(brand-name): AppSidebar now mounts upstream's Getting Started gate, which needs
 // the onboarding provider these brand/search harnesses do not mount.
@@ -197,10 +202,7 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
     expect(screen.queryByAltText('LangAlpha')).toBeNull();
   });
 
-  it('switches the Legal home navigation link while keeping legal body text unchanged', async () => {
-    // The in-app PrivacyPolicy page is gone (upstream moved the policy to an
-    // external VITE_PRIVACY_URL link rendered inside Legal), so only Legal's
-    // own back link is branded here.
+  it('brands Legal copy with BRAND_NAME while keeping the upstream repository link unchanged', async () => {
     vi.stubEnv('VITE_BRAND_NAME', '');
     vi.resetModules();
 
@@ -225,7 +227,7 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
       </MemoryRouter>,
     );
     expect(screen.getAllByText('← Back to Everflow')).toHaveLength(1);
-    expect(container.textContent).toContain('hosted LangAlpha service');
+    expect(container.textContent).toContain('hosted Everflow service');
     expect(container.textContent).toContain('langalpha repository');
     expect(container.innerHTML).toContain('github.com/ginlix/langalpha');
   });
@@ -327,25 +329,13 @@ describe('brand configuration (VITE_BRAND_NAME & VITE_BRAND_MARK)', () => {
     expect(disabledDalton.BRAND_MARK).toBe('everflow');
     expect(disabledDalton.isDaltonBuild).toBe(false);
     expect(disabledDalton.isCoreProfileBuild).toBe(false);
-=======
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createElement } from 'react';
-import { render } from '@testing-library/react';
-import { Trans } from 'react-i18next';
-import i18n from '@/i18n';
-import { BRAND_NAME } from '@/config/brand';
-import { kitStrings } from '@/lib/appBridge/hostContext';
-import { rewordCatalog } from '../../../scripts/vite-plugins/packLocales';
+  });
+});
 
 const LOCALES = ['en-US', 'zh-CN'] as const;
 const filled = () => i18n.options.interpolation!.defaultVariables as Record<string, unknown>;
 
 describe('the brand module', () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.resetModules();
-  });
-
   it('reads the build variable, and is LangAlpha without one', async () => {
     vi.stubEnv('VITE_BRAND_NAME', 'Acme');
     vi.resetModules();
@@ -427,6 +417,5 @@ describe('copy under another name', () => {
     expect(Object.values(strings).filter((text) => text.includes('{{brand}}'))).toEqual([]);
     expect(strings.noAnswer).toContain('{{method}}');
     expect(strings.noAnswer).toContain('Acme');
->>>>>>> upstream/main
   });
 });

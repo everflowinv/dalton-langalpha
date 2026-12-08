@@ -41,13 +41,8 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, AnyMessage
 from langgraph.types import Command
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/model_resilience.py
-from ptc_agent.agent.middleware._utils import append_to_system_message, run_ids  # DALTON-HOOK(model-fallback-identity)
-from ptc_agent.agent.middleware.thinking_binding import (
-=======
-from harness.agent.middleware.utils import run_ids
+from harness.agent.middleware.utils import append_to_system_message, run_ids  # DALTON-HOOK(model-fallback-identity)
 from harness.agent.middleware.thinking_binding import (
->>>>>>> upstream/main:src/harness/agent/middleware/model_resilience.py
     UNSENT_THINKING_KEY,
     UnsentThinkingState,
     unsent_thinking,
@@ -1015,7 +1010,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
         see ``binds_reasoning``) stays untouched, so ``SystemPinMiddleware``
         keeps the pinned system message byte for byte and never stores the
         note in the pin."""
-        from ptc_agent.agent.middleware.thinking_binding import binds_reasoning
+        from harness.agent.middleware.thinking_binding import binds_reasoning
 
         if not hasattr(req, "system_message") or binds_reasoning(fallback_client):
             return req
@@ -1070,7 +1065,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
         """Seconds left until the run's wall-clock deadline, or None when untimed."""
         try:
             from langgraph.config import get_config
-            from ptc_agent.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
+            from harness.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
 
             configurable = get_config().get("configurable") or {}
         except Exception:
@@ -1436,7 +1431,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
     @staticmethod
     def _credit_gate_exhausted() -> bool:  # DALTON-HOOK(budget-gate)
-        from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+        from harness.agent.middleware.credit_gate import current_credit_gate
 
         gate = current_credit_gate.get()
         if gate is None:

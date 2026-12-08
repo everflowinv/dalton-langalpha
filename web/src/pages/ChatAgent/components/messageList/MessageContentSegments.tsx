@@ -189,11 +189,8 @@ function TextBlock({ block, isStreaming, isSubagentView, isReplyStart, onOpenFil
   return block.segment.capturedImages ? <CapturedImagesContext.Provider value={block.segment.capturedImages}>{body}</CapturedImagesContext.Provider> : body;
 }
 
-<<<<<<< HEAD
-export const MessageContentSegments = memo(function MessageContentSegments({ segments, contentProjection, reasoningProcesses, toolCallProcesses, subagentTasks, userQuestions = EMPTY_OBJ, workspaceProposals = EMPTY_OBJ, questionProposals = EMPTY_OBJ, pendingToolCallChunks = EMPTY_OBJ, widgetDrafts = EMPTY_OBJ, isStreaming, fold = 'unfolded', isTurnTail = false, endsReply = isTurnTail, isSubagentView = false, readOnly = false, othersPause = false, ptcAgentProposals = EMPTY_OBJ, secretaryActionProposals = EMPTY_OBJ, watchlistProposals = EMPTY_OBJ, creditPauses = EMPTY_OBJ, toolApprovals = EMPTY_OBJ, htmlWidgetProcesses = EMPTY_OBJ, dispatcherContext, messageId, taskThreadId = null }: MessageContentSegmentsProps): React.ReactElement {
-=======
-export const MessageContentSegments = memo(function MessageContentSegments({ segments, contentProjection, reasoningProcesses, toolCallProcesses, subagentTasks, userQuestions = EMPTY_OBJ, workspaceProposals = EMPTY_OBJ, questionProposals = EMPTY_OBJ, pendingToolCallChunks = EMPTY_OBJ, widgetDrafts = EMPTY_OBJ, isStreaming, fold = 'unfolded', isTurnTail = false, endsReply = isTurnTail, isSubagentView = false, readOnly = false, othersPause = false, analystProposals = EMPTY_OBJ, secretaryActionProposals = EMPTY_OBJ, creditPauses = EMPTY_OBJ, toolApprovals = EMPTY_OBJ, htmlWidgetProcesses = EMPTY_OBJ, dispatcherContext, messageId, taskThreadId = null }: MessageContentSegmentsProps): React.ReactElement {
->>>>>>> upstream/main
+// DALTON-HOOK(watchlist): accept watchlistProposals prop alongside analystProposals
+export const MessageContentSegments = memo(function MessageContentSegments({ segments, contentProjection, reasoningProcesses, toolCallProcesses, subagentTasks, userQuestions = EMPTY_OBJ, workspaceProposals = EMPTY_OBJ, questionProposals = EMPTY_OBJ, pendingToolCallChunks = EMPTY_OBJ, widgetDrafts = EMPTY_OBJ, isStreaming, fold = 'unfolded', isTurnTail = false, endsReply = isTurnTail, isSubagentView = false, readOnly = false, othersPause = false, analystProposals = EMPTY_OBJ, secretaryActionProposals = EMPTY_OBJ, watchlistProposals = EMPTY_OBJ, creditPauses = EMPTY_OBJ, toolApprovals = EMPTY_OBJ, htmlWidgetProcesses = EMPTY_OBJ, dispatcherContext, messageId, taskThreadId = null }: MessageContentSegmentsProps): React.ReactElement {
   const { turnDisplay } = useTranscriptDisplay();
   const motionSafe = useMotionSafe();
   const {
@@ -326,12 +323,8 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
       // A workflow run has a card of its own and breaks a run of spawns.
       return id && subagentTasks[id]?.type !== WORKFLOW_TASK_TYPE ? 'subagent' : null;
     }
-<<<<<<< HEAD
     // DALTON-HOOK(team-sharing): render analyst handoff rows/cards in read-only mode
-    if (block.type === 'ptc_agent') return proposalOf(block) ? 'analyst' : null;
-=======
-    if (block.type === 'delegate_to_analyst') return !readOnly && proposalOf(block) ? 'analyst' : null;
->>>>>>> upstream/main
+    if (block.type === 'delegate_to_analyst') return proposalOf(block) ? 'analyst' : null;
     return null;
   };
 
@@ -746,14 +739,9 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
                 <AnalystHandoffRun
                   key={firstKey}
                   members={members}
-<<<<<<< HEAD
                   // DALTON-HOOK(team-sharing): render analyst handoff without action buttons in read-only mode
-                  onApprove={!readOnly && answers ? onApprovePTCAgent : undefined}
-                  onReject={!readOnly && answers ? onRejectPTCAgent : undefined}
-=======
-                  onApprove={answers ? onApproveAnalyst : undefined}
-                  onReject={answers ? onRejectAnalyst : undefined}
->>>>>>> upstream/main
+                  onApprove={!readOnly && answers ? onApproveAnalyst : undefined}
+                  onReject={!readOnly && answers ? onRejectAnalyst : undefined}
                   dispatcherContext={dispatcherContext}
                 />
               );

@@ -2,7 +2,6 @@ import { BRAND_NAME } from '@/config/brand';
 import React from 'react';
 import { Link } from 'react-router';
 import type { LucideIcon } from 'lucide-react';
-import { BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { Button } from '@/components/ui/button';
 
 interface ShareTopBarProps {
@@ -15,11 +14,7 @@ export function ShareTopBar({ name, actions }: ShareTopBarProps): React.ReactEle
   return (
     // The drag band inside the desktop shell; the page has no other chrome.
     <header className="share-topbar" data-chrome="drag">
-<<<<<<< HEAD
-      <Link to="/" className="share-topbar-brand title-font">{BRAND_NAME}</Link> {/* DALTON-HOOK(brand-name) */}
-=======
       <Link to="/" className="share-topbar-brand title-font">{BRAND_NAME}</Link>
->>>>>>> upstream/main
       <span className="share-topbar-sep" aria-hidden="true">/</span>
       <h1 className="share-topbar-name" title={name}>{name}</h1>
       {actions && <div className="share-topbar-actions">{actions}</div>}

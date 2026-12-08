@@ -128,19 +128,15 @@ export function useLocalSources(v: Verbs, returnFocus?: () => HTMLElement | null
   // nothing the rail shows, and those pages are found in its place.
   const portalNav = usePortalHost()?.nav ?? null;
   const portalListed = portalNav !== null;
-<<<<<<< HEAD
   // DALTON-HOOK(settings-section): same card visibility as the settings rail
   // DALTON-HOOK(hide-trading): trading settings stay out through sectionShown
   const settings = searchableSettings(
     isDesktopShell(),
     daltonVisibility,
     (key) => isFeatureEnabled(features, key),
+    offered,
   )
-    .filter((entry) => sectionOffered(entry.section, portalListed, daltonVisibility))
-=======
-  const settings = searchableSettings(isDesktopShell(), (key) => isFeatureEnabled(features, key), offered)
-    .filter((entry) => sectionOffered(entry.section, portalListed, offered))
->>>>>>> upstream/main
+    .filter((entry) => sectionOffered(entry.section, portalListed, daltonVisibility, offered))
     .map((entry): PaletteItem => {
     const section = SECTIONS[entry.section];
     return {

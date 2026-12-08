@@ -24,13 +24,9 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch  # DALTON
 import aiohttp
 import pytest
 
-<<<<<<< HEAD
-from src.server.database.workspace import get_workspace as _REAL_GET_WORKSPACE  # DALTON-HOOK(colleague-dispatch)
-from src.server.services.report_back.handoff import keys, reserve
-=======
 from src.server.contracts import handoff_keys as keys
+from src.server.database.workspace import get_workspace as _REAL_GET_WORKSPACE  # DALTON-HOOK(colleague-dispatch)
 from src.server.services.report_back.handoff import reserve
->>>>>>> upstream/main
 from src.tools.secretary.chief_of_staff import delegate_to_analyst
 from tests.unit.server.handlers.chat.redis_fakes import FakeCache as _FakeCache
 

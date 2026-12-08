@@ -6,14 +6,10 @@
 import { useEffect, useMemo, type ReactNode, type RefObject } from 'react';
 import type { IChartApi, ISeriesApi } from 'lightweight-charts';
 import { useTranslation } from 'react-i18next';
-<<<<<<< HEAD
 import { useCallerIdentity } from '@/hooks/useCallerIdentity'; // DALTON-HOOK(external-share-guard)
 import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(artifact-publishing-off)
 import { useTeamReadOnly } from '@/pages/ChatAgent/components/dalton/TeamSharing'; // DALTON-HOOK(team-sharing)
-import { ChartComments, type ChartCommentsHost } from '@/pages/ChatAgent/components/viewers/comments/chart/ChartComments';
-=======
 import { ChartComments, type ChartCommentsHost } from '@/packs/finance/chartComments/ChartComments';
->>>>>>> upstream/main
 import { CommentTools } from '@/pages/ChatAgent/components/viewers/html/comments/CommentTools';
 import type { ChartLayerDrawing } from './useChartLayerIntegration';
 

@@ -26,6 +26,12 @@ from src.config.features import feature_catalog, system_flag
 
 _PROMPTS = Path(__file__).parent
 _AGENT = _PROMPTS.parent
+# DALTON-HOOK(prompt-release-sources): the Dalton data map renders into
+# system.md.j2 and components/tool_guide.md.j2 as the ``dalton_data_map``
+# variable (injected by loader.py's DALTON-HOOK(data-map)), so its render
+# inputs are deploy state of the static prompt. The OpenClaw broker overlay
+# was removed (OC-5) and is not a prompt source.
+_DALTON_DATA_MAP = _AGENT.parents[2] / "src" / "dalton" / "data_map"
 
 
 def _sources() -> list[Path]:
@@ -45,6 +51,25 @@ def _sources() -> list[Path]:
         _AGENT / "middleware" / "direct_mcp.py",
         *(path for folder in bundle_folders() for path in sorted(folder.rglob("*.py"))),
         Path(product.__file__),
+        # DALTON-HOOK(prompt-release-sources): __init__.py is the module the
+        # loader imports; builder.py renders the map (static fallback, daily
+        # cache read, x_search filter); sources.yaml is the spec it renders;
+        # health.py builds the health records the daily-cached map carries.
+        _DALTON_DATA_MAP / "__init__.py",
+        _DALTON_DATA_MAP / "builder.py",
+        _DALTON_DATA_MAP / "health.py",
+        _DALTON_DATA_MAP / "sources.yaml",
+        # DALTON-HOOK(prompt-release-sources): bundle files beyond code that
+        # write into the static prompt, which the ``*.py`` sweep above
+        # misses. Each bundle's ``agents/*.md`` plans ride
+        # ``bundled_agent_plans`` into the subagent roster
+        # (``format_subagent_summary``), and the manifests' server lines
+        # render into the tool summary: ``mcp.json`` names the servers,
+        # ``plugin.json`` carries each one's ``description`` and
+        # ``instruction`` (formatter.py's server headers).
+        *(path for folder in bundle_folders() for path in sorted(folder.glob("*/agents/*.md"))),
+        *(path for folder in bundle_folders() for path in sorted(folder.glob("*/plugin.json"))),
+        *(path for folder in bundle_folders() for path in sorted(folder.glob("*/mcp.json"))),
     ]
 
 

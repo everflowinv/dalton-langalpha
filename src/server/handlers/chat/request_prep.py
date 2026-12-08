@@ -1049,11 +1049,8 @@ def build_graph_config(
     surface: str | None = None,
     base_checkpoint_id: str | None = None,
     from_server: bool = False,
-<<<<<<< HEAD
     unwatched: bool | None = None,  # DALTON-HOOK(personal-integrations)
-=======
     job_env: Mapping[str, str] | None = None,
->>>>>>> upstream/main
 ) -> dict:
     """Build the LangGraph ``config`` dict for an agent turn.
 

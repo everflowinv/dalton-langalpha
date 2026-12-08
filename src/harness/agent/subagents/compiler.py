@@ -140,13 +140,9 @@ def subagent_template_vars(
     current_time: str | None = _STAND_IN,
     thread_id: str = _STAND_IN,
     files_mounted: bool = True,
-<<<<<<< HEAD:src/ptc_agent/agent/subagents/compiler.py
-    market_watch: bool = True,
-    research_writing: bool = False,  # DALTON-HOOK(research-writing)
-=======
     feature_enabled: FeatureEnabled = _every_feature_on,
     skills: frozenset[str] = frozenset(),
->>>>>>> upstream/main:src/harness/agent/subagents/compiler.py
+    research_writing: bool = False,  # DALTON-HOOK(research-writing)
 ) -> dict[str, Any]:
     """What a subagent's templates read beside the loader's path table.
 
@@ -189,14 +185,8 @@ def _tool_gates(bound: frozenset[str]) -> dict[str, bool]:
     """
     return {
         "show_widget_enabled": "show_widget" in bound,
-<<<<<<< HEAD:src/ptc_agent/agent/subagents/compiler.py
-        "chart_annotation_enabled": False,
         "conversation_search_enabled": False,  # DALTON-HOOK(team-memory-toggle)
-        "finance_enabled": "finance" in bound,
-        "web_enabled": "web_search" in bound,
-=======
         "web_enabled": "web_search" in bound and web_tools() is not None,
->>>>>>> upstream/main:src/harness/agent/subagents/compiler.py
         "bash_enabled": "bash" in bound,
     }
 
@@ -299,7 +289,7 @@ class SubagentCompiler:
         # DALTON-HOOK(toolless-reviewer): enforce zero tools on dalton-model-reviewer
         # at the final compilation boundary so both normal dispatch and compile_on
         # model-switch rebuilds always produce tools == [] even with user overrides.
-        from ptc_agent.agent.subagents.merge import enforce_toolless_reviewer
+        from harness.agent.subagents.merge import enforce_toolless_reviewer
 
         definition = enforce_toolless_reviewer(definition)
         if guidance is None:
@@ -426,31 +416,9 @@ class SubagentCompiler:
             if should_assemble:
                 from src.dalton.content_assembly import assemble_markdown_text
 
-<<<<<<< HEAD:src/ptc_agent/agent/subagents/compiler.py
                 body = assemble_markdown_text(
                     defn.custom_prompt,
                     path=f"agents/{defn.name}.md",
-=======
-        # Shared template variables
-        template_kwargs = subagent_template_vars(
-            defn,
-            guidance=guidance,
-            current_time=self._current_time,
-            thread_id=self._thread_id,
-            files_mounted=self._files_mounted,
-            feature_enabled=(
-                self._config.feature_enabled if self._config is not None else _no_feature_on
-            ),
-            skills=frozenset(self._skill_registry or ()),
-        )
-        template_kwargs.update(self._prompt_vars)
-        # Resolve the turn's own folder so workspace_paths renders it
-        if self._sandbox is not None and hasattr(self._sandbox, "config"):
-            template_kwargs.update(
-                workspace_path_vars(
-                    self._sandbox.workspace(self._project),
-                    root=self._sandbox.config.filesystem.working_directory,
->>>>>>> upstream/main:src/harness/agent/subagents/compiler.py
                 )
             else:
                 body = defn.custom_prompt
@@ -462,9 +430,10 @@ class SubagentCompiler:
                 current_time=self._current_time,
                 thread_id=self._thread_id,
                 files_mounted=self._files_mounted,
-                market_watch=(
-                    self._config is not None and self._config.feature_enabled("market_watch")
+                feature_enabled=(
+                    self._config.feature_enabled if self._config is not None else _no_feature_on
                 ),
+                skills=frozenset(self._skill_registry or ()),
                 research_writing=self._research_writing_enabled,  # DALTON-HOOK(research-writing)
             )
             template_kwargs.update(self._prompt_vars)
@@ -553,7 +522,7 @@ class SubagentCompiler:
 
     def _workspace_root_vars(self) -> dict[str, Any]:
         """Resolve workspace path template vars for this compiler's sandbox/project."""
-        from ptc_agent.core.paths import DEFAULT_SANDBOX_ROOT, WorkspaceLayout
+        from harness.core.paths import DEFAULT_SANDBOX_ROOT, WorkspaceLayout
 
         if self._sandbox is not None and hasattr(self._sandbox, "config"):
             root = self._sandbox.config.filesystem.working_directory

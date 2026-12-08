@@ -191,12 +191,8 @@ class _ServerCfg:
     #: Authenticates with the computer's data token, and so also takes the
     #: data-token failure policy (see ``_post``).
     data_token: bool
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/mcp_client_runtime.py
-    call_timeout_s: float = _HTTP_CALL_BUDGET  # DALTON-HOOK(mcp-call-timeout)
-=======
     #: How long one tools/call send may take, the reply read included.
     call_budget: float
->>>>>>> upstream/main:src/harness/core/sandbox/mcp_client_runtime.py
 
 
 def _normalize(name: str, entry: dict) -> _ServerCfg:
@@ -230,16 +226,20 @@ def _normalize(name: str, entry: dict) -> _ServerCfg:
             and not untrusted
             and not relay_bound
         ),
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/mcp_client_runtime.py
-        call_timeout_s=float(entry.get("call_timeout_s") or _HTTP_CALL_BUDGET),  # DALTON-HOOK(mcp-call-timeout)
-=======
-        call_budget=_call_budget(entry.get("relay_timeout"), relay_bound),
->>>>>>> upstream/main:src/harness/core/sandbox/mcp_client_runtime.py
+        call_budget=_call_budget(
+            entry.get("relay_timeout"),
+            relay_bound,
+            entry.get("call_timeout_s"),  # DALTON-HOOK(mcp-call-timeout)
+        ),
     )
 
 
-def _call_budget(relay_timeout: Any, relay_bound: bool) -> float:
-    """A relayed server's own limit plus the margin, or the fixed budget."""
+def _call_budget(
+    relay_timeout: Any,
+    relay_bound: bool,
+    call_timeout_s: Any = None,  # DALTON-HOOK(mcp-call-timeout)
+) -> float:
+    """A relayed server's own limit plus the margin, a configured call_timeout_s, or the fixed budget."""
     if (
         relay_bound
         and isinstance(relay_timeout, (int, float))
@@ -247,6 +247,13 @@ def _call_budget(relay_timeout: Any, relay_bound: bool) -> float:
         and 0 < relay_timeout < math.inf
     ):
         return float(relay_timeout) + _RELAY_BUDGET_MARGIN
+    # DALTON-HOOK(mcp-call-timeout): honor per-server call_timeout_s for non-relayed servers
+    if (
+        isinstance(call_timeout_s, (int, float))
+        and not isinstance(call_timeout_s, bool)
+        and 0 < call_timeout_s < math.inf
+    ):
+        return float(call_timeout_s)
     return _HTTP_CALL_BUDGET
 
 
@@ -2418,19 +2425,11 @@ def _http_tools_call(
     # into a local timeout. The two recovery paths (relay credential
     # re-mint and legacy session expiry) each fire at most once, so the
     # loop is bounded to three sends.
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/mcp_client_runtime.py
-    with _client_for(cfg, cfg.call_timeout_s) as client:  # DALTON-HOOK(mcp-call-timeout)
-        relay_auth_retried = False
-        session_reinited = False
-        while True:
-            deadline = time.monotonic() + cfg.call_timeout_s  # DALTON-HOOK(mcp-call-timeout)
-=======
     with _client_for(cfg, cfg.call_budget) as client:
         relay_auth_retried = False
         session_reinited = False
         while True:
             deadline = time.monotonic() + cfg.call_budget
->>>>>>> upstream/main:src/harness/core/sandbox/mcp_client_runtime.py
             with _post(
                 client, cfg, url, request, headers, deadline=deadline
             ) as response:
@@ -2752,23 +2751,16 @@ def _start_supervisor(path: str) -> bool:
         # LANGALPHA_TURN_CWD is dropped with the trace file and the subagent's
         # server limit: each names this one caller, and the daemon outlives it
         # serving every workspace on the computer, so inheriting any would pin
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/mcp_client_runtime.py
-        # it to whichever turn happened to start it. (_shared.TURN_CWD_ENV;
-        # this file ships into the sandbox and cannot import it.)
+        # it to whichever turn happened to start it. Each under both its
+        # names: a server of a later release sets the LANGALPHA_ one.
+        # (_shared.PREVIOUS_ENV_NAMES; this file ships into the sandbox and
+        # cannot import it.)
         # DALTON-HOOK(alphaengine-cache): strip DALTON_CALLER_* alongside turn-scoped
         # vars so the long-lived supervisor never inherits the starter's identity.
         _CALLER_ONLY_ENV = (
             "MCP_TRACE_FILE",
             "LIVEFS_CALL_ID",
-=======
-        # it to whichever turn happened to start it. Each under both its
-        # names: a server of a later release sets the LANGALPHA_ one.
-        # (_shared.PREVIOUS_ENV_NAMES; this file ships into the sandbox and
-        # cannot import it.)
-        _CALLER_ONLY_ENV = (
-            "MCP_TRACE_FILE",
             "LANGALPHA_TURN_CWD",
->>>>>>> upstream/main:src/harness/core/sandbox/mcp_client_runtime.py
             "PTC_TURN_CWD",
             "LANGALPHA_WORKSPACE_CONFIG",
             "PTC_WORKSPACE_CONFIG",

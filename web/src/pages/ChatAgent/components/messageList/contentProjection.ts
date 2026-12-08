@@ -1,14 +1,8 @@
 import { registerAuthReset } from '@/lib/authResets';
 import type { PendingToolCallChunk, WidgetDraft } from '@/types/chat';
-<<<<<<< HEAD
-import type { ChartKey } from '@/lib/bars/chartId';
-import type { ChartLayersCard } from '../chartLayerGrouping';
-import { buildRenderBlocks, groupSegments, HIDDEN_TOOL_CALL_NAMES, type NotificationRenderBlock, type RenderBlock } from './buildRenderBlocks';
-=======
 import { isRetainedCard } from '../charts/InlineArtifactCards';
 import { packBlockKind, type LeftToReports } from './blockKinds';
-import { buildRenderBlocks, groupSegments, HIDDEN_TOOL_CALL_NAMES, textBlockKey, type NotificationRenderBlock, type RenderBlock } from './buildRenderBlocks';
->>>>>>> upstream/main
+import { buildRenderBlocks, groupSegments, HIDDEN_TOOL_CALL_NAMES, type NotificationRenderBlock, type RenderBlock } from './buildRenderBlocks';
 import { preparingCallsOf, samePreparing } from './pendingToolCalls';
 import { retainsNotice } from './notices';
 import { isContextNotice } from './messagePredicates';
@@ -65,16 +59,9 @@ export interface ContentProjection {
 }
 
 const RETAINED_TYPES = new Set<RenderBlock['type']>([
-<<<<<<< HEAD
-  'subagent_task', 'html_widget', 'user_question', 'create_workspace', 'start_question', 'ptc_agent',
+  'subagent_task', 'html_widget', 'user_question', 'create_workspace', 'start_question', 'delegate_to_analyst',
   'delete_workspace', 'stop_workspace', 'delete_thread', 'archive_workspace', // DALTON-HOOK(cos-settings-tools)
   'credit_pause', 'tool_approval', 'past_plan',
-  // A chart's published layers are a thing the reader works with.
-  'chart_layers',
-=======
-  'subagent_task', 'html_widget', 'user_question', 'create_workspace', 'start_question', 'delegate_to_analyst',
-  'delete_workspace', 'stop_workspace', 'delete_thread', 'credit_pause', 'tool_approval', 'past_plan',
->>>>>>> upstream/main
 ]);
 
 /** Outcomes stay; lookups fold. A collapsed turn shows the answer and what the
@@ -185,25 +172,9 @@ function hasText(content: string | undefined): content is string {
   return !!content && NON_BLANK.test(content);
 }
 
-<<<<<<< HEAD
 /** What the agent did after each text before its next one. Delegates to
  *  `readDeliverableTextFollows` so collapsed view and copy share one rule. */
 // DALTON-HOOK(deliverable-text): delegate follow classification so commentary is excluded before tool attribution
-=======
-/** Cards that wait on the user. Each stays in a folded turn, and the text
- *  leading into one is what it asks about. */
-const ASKS_USER = new Set([
-  'user_question', 'tool_approval', 'create_workspace', 'start_question', 'delegate_to_analyst',
-  'delete_workspace', 'stop_workspace', 'delete_thread', 'credit_pause',
-]);
-/** Calls that record the work rather than do it. An answer often ends on one,
- *  ticking the plan, so it says nothing about whether the turn went on. An
- *  older thread's plan is a `TodoWrite`. */
-const BOOKKEEPING_TOOLS = new Set(['UpdatePlan', 'TodoWrite']);
-
-/** What the agent did after each text before its next one. Reasoning opens the
- *  next model call and a notice is not the agent's, so neither counts. */
->>>>>>> upstream/main
 function readFollows(
   groups: readonly ContentSegmentRecord[],
   toolCallProcesses: Record<string, ToolCallProcessRecord>,

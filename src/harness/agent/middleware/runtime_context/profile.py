@@ -161,20 +161,13 @@ def render_user_profile(
         "preferences": answer_preferences(
             user_profile.get("agent_preference"), steering=main_agent_steering
         ),
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/runtime_context/profile.py
-        investment_lines=investment_lines(user_profile.get("investment_profile")),
-        user_data_counts=user_data_counts,
-        main_agent_steering=main_agent_steering,
-        channels_enabled=bool(switches.channels),
-        wakeups_enabled=switches.wakeups,
-        role=role,
-        is_cross_user=is_cross_user,
-=======
         "user_data_counts": user_data_counts,
         "main_agent_steering": main_agent_steering,
         "channels_enabled": bool(switches.channels),
         "wakeups_enabled": switches.wakeups,
         "role": role,
+        # DALTON-HOOK(colleague-access): flag cross-user turns so requester profile is distinct from workspace owner's user-data
+        "is_cross_user": is_cross_user,
     }
     added = merge_by_part(
         "profile template variable",
@@ -183,7 +176,6 @@ def render_user_profile(
             for name, profile in _profiles()
         ),
         taken=dict.fromkeys(own, "the profile renderer"),
->>>>>>> upstream/main:src/harness/agent/middleware/runtime_context/profile.py
     )
     return render_template("components/user_profile.md.j2", **own, **added)
 

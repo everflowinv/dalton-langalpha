@@ -412,12 +412,9 @@ class FakeClient:
             return [1, ptr, watch_removed, user_removed]
         if script is pointer.GATED_TEARDOWN_LUA:
             origin_key, run_key, watch_key, user_key, tomb_key = keys
-<<<<<<< HEAD
-            expected_gen, ptc_id, tomb_ttl, refuse_if_pointer, *rest = argv
+            # DALTON-HOOK(handoff-keep-on-resumable): optional 5th arg honor_ar
+            expected_gen, analyst_id, tomb_ttl, refuse_if_pointer, *rest = argv
             honor_ar = rest[0] if rest else "1"
-=======
-            expected_gen, analyst_id, tomb_ttl, refuse_if_pointer = argv
->>>>>>> upstream/main
             # Off-chain caller + live run pointer: refuse everything — only
             # that admission's serialized lifecycle may drain the pair.
             if refuse_if_pointer == "1" and run_key and run_key in self.kv:
@@ -476,7 +473,6 @@ class FakeClient:
                 dispatcher_id,
             ):
                 return ["cross", 0, 0, ""]
-<<<<<<< HEAD
             # DALTON-HOOK(handoff-keep-on-resumable): check non-expired awaiting_resume on prev
             keep_ar = None
             if isinstance(prev, dict):
@@ -487,12 +483,8 @@ class FakeClient:
                     and (time.time() - float(ar["marked_at"])) < 86400
                 ):
                     keep_ar = dict(ar)
-            in_watch = ptc_id in self.sets.get(watch_key, set())
-            in_user = ptc_id in self.sets.get(user_key, set())
-=======
             in_watch = analyst_id in self.sets.get(watch_key, set())
             in_user = analyst_id in self.sets.get(user_key, set())
->>>>>>> upstream/main
             if not in_watch and len(self.sets.get(watch_key, set())) >= int(max_thread):
                 return ["cap_thread", 0, 0, ""]
             if not in_user and len(self.sets.get(user_key, set())) >= int(max_user):
@@ -586,14 +578,13 @@ class FakeClient:
                 self.ttls[origin_key] = int(ttl)
             elif not has_valid_ar:
                 self.kv.pop(origin_key, None)
-<<<<<<< HEAD
             if not has_valid_ar:
                 if added_watch == "1":
-                    self.sets.get(watch_key, set()).discard(ptc_id)
+                    self.sets.get(watch_key, set()).discard(analyst_id)
                 if added_user == "1":
-                    self.sets.get(user_key, set()).discard(ptc_id)
+                    self.sets.get(user_key, set()).discard(analyst_id)
             return 1
-        # DALTON-HOOK(handoff-keep-on-resumable): emulate AWAITING_RESUME_LUA on ptc_origin
+        # DALTON-HOOK(handoff-keep-on-resumable): emulate AWAITING_RESUME_LUA on origin
         if script is pointer.AWAITING_RESUME_LUA:
             (origin_key,) = keys
             expected_gen, mode, analyst_run_id, marked_at, ttl = argv
@@ -626,12 +617,6 @@ class FakeClient:
                 return 0
             origin_blob.pop("awaiting_resume", None)
             self.kv[origin_key] = origin_blob
-=======
-            if added_watch == "1":
-                self.sets.get(watch_key, set()).discard(analyst_id)
-            if added_user == "1":
-                self.sets.get(user_key, set()).discard(analyst_id)
->>>>>>> upstream/main
             return 1
         raise AssertionError(f"unknown Lua script: {script[:60]!r}")
 

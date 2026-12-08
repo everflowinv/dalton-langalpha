@@ -36,12 +36,8 @@ import { useWorkspaceOptions, workspaceNameOf } from '../hooks/useWorkspaceOptio
 import { type DeliveryProblem, deliveryEntryName, deliveryMethodName, deliveryNames } from '../utils/delivery';
 import { triggerView } from '../triggerViews';
 import { ALL_WORKSPACES, type FormPatch, type FormState } from '../utils/form';
-<<<<<<< HEAD
-import { MIN_COOLDOWN_MINUTES, RETRIGGER_MODES } from '../utils/price';
 // DALTON-HOOK(watchlist): gate metadata.watchlist_owner_user_id binding input strictly on Richard owner-watchlist tasks
 import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
-=======
->>>>>>> upstream/main
 import CountInput from './CountInput';
 import DeliveryPicker, { DeliveryProblems } from './DeliveryPicker';
 import FormRow from './FormRow';

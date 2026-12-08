@@ -9,11 +9,7 @@ import type { PackRoute } from '@/packs/slots/shell';
 export const BASE_SECTIONS = [
   'chat',
   'automations',
-<<<<<<< HEAD
   'monitors', // DALTON-HOOK(monitors)
-  'orders',
-=======
->>>>>>> upstream/main
   'library',
   'drive',
   'plugins',

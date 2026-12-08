@@ -343,12 +343,9 @@ function DefaultForm({
   // Every step checks the form is still up: leaving setup mid-way (Back,
   // Exit) ends the run, and no later write or navigation lands for it.
   const setUp = async () => {
-<<<<<<< HEAD
+    // DALTON-HOOK(dalton-setup): never complete setup with an empty primary pick in Dalton
     if (!primary && isDaltonBuild) return;
-    void withCopy(() => import('@/pages/Onboarding/welcome/Welcome'), ['dashboard', 'filePanel', 'mcp', 'plugins'])();
-=======
     void WELCOME?.load();
->>>>>>> upstream/main
     setPhase('models');
     if (primary) {
       const auto = background === BACKGROUND_AUTO;

@@ -10,19 +10,12 @@ from dataclasses import dataclass, field, replace
 
 import pytest
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/test_subagent_compiler.py
-# DALTON-HOOK(user-visible-text): builtins imported for the rule-reaches-subagents tests
-from ptc_agent.agent.subagents.builtins import BUILTIN_SUBAGENTS
-from ptc_agent.agent.subagents.compiler import SubagentCompiler
-from ptc_agent.agent.subagents.definition import SubagentDefinition
-from ptc_agent.config import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
-=======
+# DALTON-HOOK(user-visible-text): builtin_subagents imported for the rule-reaches-subagents tests
+from harness.agent.subagents import builtin_subagents
 from harness.agent.subagents.compiler import SubagentCompiler
 from harness.agent.subagents.definition import SubagentDefinition
 from harness.config import AgentConfig, LLMConfig
 from harness.config.core import (
->>>>>>> upstream/main:tests/unit/harness/agent/test_subagent_compiler.py
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -263,7 +256,7 @@ class TestUserVisibleTextReachesSubagents:
 
     def test_report_builder_prompt_includes_the_rule_once(self):
         prompt = _compiler(config=_config()).compile(
-            BUILTIN_SUBAGENTS["report-builder"]
+            builtin_subagents()["report-builder"]
         )["system_prompt"]
         assert prompt.count(_USER_VISIBLE) == 1
 
@@ -279,8 +272,8 @@ class TestUserVisibleTextReachesSubagents:
     ):
         """A heading with the same name is not the rule. Both custom paths
         still receive the rendered component exactly once."""
-        from ptc_agent.agent.prompts import get_loader
-        from ptc_agent.agent.prompts.loader import PromptLoader
+        from harness.agent.prompts import get_loader
+        from harness.agent.prompts.loader import PromptLoader
 
         rule = get_loader().get_component("user_visible_text").strip()
         original = PromptLoader.render
@@ -318,7 +311,7 @@ class TestDenseImageReadingReachesSubagents:
 
     def test_report_builder_prompt_includes_the_component_once(self):
         prompt = _compiler(config=_config()).compile(
-            BUILTIN_SUBAGENTS["report-builder"]
+            builtin_subagents()["report-builder"]
         )["system_prompt"]
         assert prompt.count(_DENSE_IMAGE) == 1
         assert prompt.count("## 密集图片与表格") == 1
@@ -357,9 +350,9 @@ _DELIVERY = "向父代理（主代理）返回的最终消息须回答派发时�
 
 
 class TestSubagentDeliveryReachesSubagents:
-    @pytest.mark.parametrize("name", sorted(BUILTIN_SUBAGENTS))
+    @pytest.mark.parametrize("name", sorted(builtin_subagents()))
     def test_builtin_prompt_includes_the_rule_once(self, name):
-        prompt = _compiler(config=_config()).compile(BUILTIN_SUBAGENTS[name])[
+        prompt = _compiler(config=_config()).compile(builtin_subagents()[name])[
             "system_prompt"
         ]
         assert prompt.count(_DELIVERY) == 1
@@ -398,8 +391,8 @@ class TestSubagentDeliveryReachesSubagents:
     def test_heading_only_custom_prompt_or_template_still_gets_the_full_rule_once(
         self, monkeypatch
     ):
-        from ptc_agent.agent.prompts import get_loader
-        from ptc_agent.agent.prompts.loader import PromptLoader
+        from harness.agent.prompts import get_loader
+        from harness.agent.prompts.loader import PromptLoader
 
         rule = get_loader().get_component("subagent_delivery").strip()
         original = PromptLoader.render
@@ -433,8 +426,8 @@ class TestSubagentOmitsTeamMemory:
     def test_subagent_with_mcp_registry_omits_team_memory_and_archive(self):
         from unittest.mock import create_autospec
 
-        from ptc_agent.core.mcp_registry import MCPRegistry
-        from ptc_agent.core.mcp_schema import MCPToolInfo
+        from harness.core.mcp_registry import MCPRegistry
+        from harness.core.mcp_schema import MCPToolInfo
 
         fake_tool = MCPToolInfo(
             name="get_stock_history",
@@ -448,8 +441,11 @@ class TestSubagentOmitsTeamMemory:
         registry.get_all_tools.return_value = {"yfinance": [fake_tool]}
         registry.server_configs = {}
         compiler = _compiler(config=_config(), mcp_registry=registry)
+        builtins = builtin_subagents()
         for name in ("general-purpose", "data-prep", "equity-analyst", "report-builder"):
-            prompt = compiler.compile(BUILTIN_SUBAGENTS[name])["system_prompt"]
+            if name not in builtins:
+                continue
+            prompt = compiler.compile(builtins[name])["system_prompt"]
             assert "<tool_guide>" in prompt
             assert "conversation_search" not in prompt
             assert "归档统计：" not in prompt

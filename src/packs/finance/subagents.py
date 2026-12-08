@@ -26,6 +26,7 @@ SUBAGENTS = (
             "tool_guide": True,
             "data_processing": True,
             "visualizations": False,
+            "research_writing": False,  # DALTON-HOOK(research-writing)
         },
     ),
     SubagentDefinition(

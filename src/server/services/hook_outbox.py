@@ -26,10 +26,9 @@ from src.server.database.runs import notification_parking as parking_db
 from src.server.database.runs import outbox as outbox_db
 from src.server.database.runs import outbox_alerts as outbox_alerts_db
 from src.server.database.ssh_tunnels import AWAY_GIVE_UP_DAYS
-<<<<<<< HEAD
 from src.dalton.notify.channel_transport import (  # DALTON-HOOK(dalton-notify)
     GATEWAY_DELIVERY_READ_TIMEOUT_S,
-=======
+)
 from src.server.ports.outbox import (
     _CLOSE_FOLLOWUPS,
     _EXECUTORS,
@@ -37,14 +36,11 @@ from src.server.ports.outbox import (
     LEASE_SECONDS,
     MAX_ATTEMPTS,
     bind_drainer_wake,
->>>>>>> upstream/main
 )
 
 logger = logging.getLogger(__name__)
 
 CLAIM_BATCH = 20
-<<<<<<< HEAD
-LEASE_SECONDS = 60
 # DALTON-HOOK(dalton-notify): automation_finish waits up to _FINISH_TOTAL_TIMEOUT_S
 # (GATEWAY_DELIVERY_READ_TIMEOUT_S + 15s = 255s) on the gateway /finish call; extend only
 # this hook_type's lease to +60s (300s) while keeping global LEASE_SECONDS = 60.
@@ -56,8 +52,6 @@ _LEASE_SECONDS_BY_HOOK_TYPE: Dict[str, int] = {
 def lease_seconds_for_hook_type(hook_type: str) -> int:
     """Return the claim lease duration in seconds for ``hook_type``."""
     return _LEASE_SECONDS_BY_HOOK_TYPE.get(hook_type, LEASE_SECONDS)
-=======
->>>>>>> upstream/main
 POLL_INTERVAL = 5.0
 # Bound on concurrently executing jobs per drainer. Same-ordering-key jobs are
 # never co-claimable (the claim query hides a job while an earlier open job

@@ -27,12 +27,8 @@ from harness.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     TaskWriterLive,
 )
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/background_subagent/task_actions.py
-from ptc_agent.agent.middleware.background_subagent.task import (
-    TerminalStatus,
-=======
 from harness.agent.middleware.background_subagent.task import (
->>>>>>> upstream/main:src/harness/agent/middleware/background_subagent/task_actions.py
+    TerminalStatus,  # DALTON-HOOK(subagent-resume)
     WORKFLOW_SUBAGENT_TYPE,
     TaskAction,
     bare_task_id,
@@ -48,13 +44,9 @@ from harness.agent.middleware.background_subagent.spawn import (
     spawn_task_writer,
     stopped_launch_artifact,
 )
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/background_subagent/task_actions.py
 # DALTON-HOOK(subagent-caps): surface queued status in Task tool results.
 from src.dalton.subagent_slots import format_task_launch_status
-from ptc_agent.config.agent import TaskAsk, TaskModel, TaskModelRefused
-=======
 from harness.config.agent import TaskAsk, TaskModel, TaskModelRefused
->>>>>>> upstream/main:src/harness/agent/middleware/background_subagent/task_actions.py
 from src.llms.model_identity import client_effort
 from src.llms.reasoning import DELEGATED_LEVELS, effort_shortfall
 

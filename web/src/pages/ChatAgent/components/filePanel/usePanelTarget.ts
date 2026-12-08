@@ -19,14 +19,9 @@ interface PanelTargetArgs {
   /** Called with the ask's `seq` for a kind consumed on arrival (`ONE_SHOT_KINDS`);
    *  a memory target is cleared by its tab's body instead, once it has the entry. */
   onTargetHandled?: (seq?: number) => void;
-<<<<<<< HEAD
-  // DALTON-HOOK(team-sharing): suppress preview sandbox startup and personal memo in colleague mirror mode
-  onTargetMemoHandled?: (seq?: number) => void;
+  // DALTON-HOOK(team-sharing): suppress preview sandbox startup and personal Drive in colleague mirror mode
   teamReadOnly?: boolean;
-  /** A file or chart ask that names a comment: its comment layer shows it once its pin is placed. */
-=======
   /** A file ask that names a comment, or a pack's whose kind brings one forward: its comment layer shows it once its pin is placed. */
->>>>>>> upstream/main
   onCommentFocus?: (ask: CommentAsk) => void;
   /** The person has a Drive; without one a Drive ask opens nothing. Null
    *  while that is still being read, which holds a Drive ask until it is known. */
@@ -42,7 +37,7 @@ interface PanelTargetArgs {
  * folded away, only a new ask does.
  */
 export function usePanelTarget({
-  target, tabs, previews, openFileRef, cancelPending, clearSearch, setTreeOpen, setScopeDir, onTargetHandled, onTargetMemoHandled, teamReadOnly = false,
+  target, tabs, previews, openFileRef, cancelPending, clearSearch, setTreeOpen, setScopeDir, onTargetHandled, teamReadOnly = false,
   onCommentFocus, drive,
 }: PanelTargetArgs): void {
   const lastDirAsk = useRef<string | null>(null);
@@ -135,19 +130,6 @@ export function usePanelTarget({
         cancelPending();
         tabs.openMemory();
         return;
-<<<<<<< HEAD
-      case 'memo':
-        // DALTON-HOOK(team-sharing): do not open viewer's personal MemoPanel in colleague mirror mode
-        if (teamReadOnly) {
-          onTargetMemoHandled?.(target.seq);
-          onTargetHandled?.(target.seq);
-          return;
-        }
-        cancelPending();
-        tabs.openMemo();
-        return;
-=======
->>>>>>> upstream/main
       default:
         return target satisfies never;
     }

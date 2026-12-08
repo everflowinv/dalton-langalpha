@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect } from 'react';
+import React, { Suspense, useCallback } from 'react';
 import type { OpenFileHandler } from '../../utils/fileLocation';
 import type { PanelTarget } from './types';
 import { withCopy } from '@/i18n';
@@ -23,28 +23,11 @@ interface StoreTabProps {
  * the body selects the entry once the store's list resolves, and says so
  * then, naming the ask it had so a later one is not cleared with it.
  */
-<<<<<<< HEAD
-// DALTON-HOOK(team-sharing): accept teamReadOnly prop to block personal MemoPanel
-export function StoreTab({ kind, workspaceId, target, onTargetMemoryHandled, onTargetMemoHandled, onOpenFile, teamReadOnly = false }: StoreTabProps): React.ReactElement {
-=======
 export function StoreTab({ kind, workspaceId, target, onTargetMemoryHandled, onOpenFile }: StoreTabProps): React.ReactElement {
->>>>>>> upstream/main
   const onOpen = onOpenFile ?? undefined;
   // Stable per ask: the bodies keep these in effect deps.
   const seq = target?.seq;
   const memoryHandled = useCallback(() => onTargetMemoryHandled?.(seq), [onTargetMemoryHandled, seq]);
-<<<<<<< HEAD
-  const memoHandled = useCallback(() => onTargetMemoHandled?.(seq), [onTargetMemoHandled, seq]);
-
-  // DALTON-HOOK(team-sharing): clear pending memo target when blocked in colleague mirror mode
-  useEffect(() => {
-    if (teamReadOnly && kind === 'memo' && target?.kind === 'memo') {
-      memoHandled();
-    }
-  }, [teamReadOnly, kind, target?.kind, memoHandled]);
-
-=======
->>>>>>> upstream/main
   const body = (): React.ReactNode => {
     switch (kind) {
       case 'memory':
@@ -57,29 +40,6 @@ export function StoreTab({ kind, workspaceId, target, onTargetMemoryHandled, onO
             onOpenFile={onOpen}
           />
         );
-<<<<<<< HEAD
-      case 'memo':
-        // DALTON-HOOK(team-sharing): do not mount viewer's personal MemoPanel in colleague mirror mode
-        if (teamReadOnly) {
-          return (
-            <p
-              data-testid="team-memo-unavailable"
-              className="px-6 py-10 text-center text-xs"
-              style={{ color: 'var(--color-text-tertiary)' }}
-            >
-              同事的备忘录不可查看
-            </p>
-          );
-        }
-        return (
-          <MemoPanel
-            targetKey={target?.kind === 'memo' ? target.key : null}
-            onTargetHandled={memoHandled}
-            onOpenFile={onOpen}
-          />
-        );
-=======
->>>>>>> upstream/main
       case 'status':
         return <StatusPanel />;
       default:

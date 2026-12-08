@@ -61,23 +61,12 @@ from src.server.database.mcp_servers import (
 from src.server.database.pool import get_db_connection
 from src.server.database.workspace import get_running_workspace_ids_for_user
 from src.server.database.org_keys import org_connector_id
-<<<<<<< HEAD
-from src.server.services.brokerage_capabilities import (
-    LIVE_ORDER_GROUPS,
-    group_keys_for,
-    required_groups,
-    vendor_for_url,
-)
-from src.server.services import mcp_saves
+from src.server.services import connector_families, mcp_saves, pending_work
 from src.server.services.brokerages import (  # DALTON-HOOK(hide-trading)
-    Brokerage,
     brokerage_for_url,
     brokerage_names,
 )
-=======
-from src.server.services import connector_families, mcp_saves, pending_work
 from src.server.services.connector_families import Preset
->>>>>>> upstream/main
 from src.server.services.mcp_apply import schedule_proactive_apply
 from src.server.services.mcp_config import same_consented_url
 from src.server.services.mcp_descriptions.jobs import own_description_scope

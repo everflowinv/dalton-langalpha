@@ -136,17 +136,9 @@ def test_a_second_summary_keeps_the_turns_the_first_left_out():
     assert "Turn 1 did not fit in this summary in full" in message.content
 
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/middleware/compaction/test_summary_message.py
-def test_event_hands_back_skills_whose_body_was_summarized(monkeypatch):
-    # DALTON-HOOK(skills-registry): enable upstream dcf-model for compaction reload-note check
-    monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
-    from ptc_agent.agent.middleware.compaction.compact import build_summary_event
-    from ptc_agent.agent.middleware.compaction.summarize import Summary
-=======
 def test_event_hands_back_skills_whose_body_was_summarized():
     from harness.agent.middleware.compaction.compact import build_summary_event
     from harness.agent.middleware.compaction.summarize import Summary
->>>>>>> upstream/main:tests/unit/harness/agent/middleware/compaction/test_summary_message.py
 
     raw = _turns(3)
     # A base skill: a pack's skill has no file to read back where the pack

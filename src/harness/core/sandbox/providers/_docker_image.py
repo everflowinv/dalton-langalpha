@@ -138,33 +138,17 @@ async def build_image(client: Any, image: str) -> None:
                         tar.add(path, arcname=path.relative_to(_CHECKOUT).as_posix())
         build_tar.seek(0)
 
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/providers/_docker_image.py
         from src.config.features import is_feature_enabled_system
 
         # DALTON-HOOK(browser-kill-switch): match upstream default (install
         # agent-browser) unless deployment disables features.browser.
         install_browser = "1" if is_feature_enabled_system("browser") else "0"
-        async for log_line in client.images.build(
-            fileobj=build_tar,
-            path_dockerfile=dockerfile_basename,
-            tag=image_tag,
-            buildargs={"INSTALL_AGENT_BROWSER": install_browser},
-            rm=True,
-            stream=True,
-            encoding="identity",
-        ):
-            if isinstance(log_line, dict) and "stream" in log_line:
-                line = log_line["stream"].strip()
-                if line:
-                    logger.debug("Docker build", log=line)
-            elif isinstance(log_line, dict) and "error" in log_line:
-                raise RuntimeError(f"Docker build failed: {log_line['error']}")
-=======
         async with build_cut:
             async for log_line in client.images.build(
                 fileobj=build_tar,
                 path_dockerfile=dockerfile_basename,
                 tag=image_tag,
+                buildargs={"INSTALL_AGENT_BROWSER": install_browser},
                 rm=True,
                 stream=True,
                 encoding="identity",
@@ -175,7 +159,6 @@ async def build_image(client: Any, image: str) -> None:
                         logger.debug("Docker build", log=line)
                 elif isinstance(log_line, dict) and "error" in log_line:
                     raise RuntimeError(f"Docker build failed: {log_line['error']}")
->>>>>>> upstream/main:src/harness/core/sandbox/providers/_docker_image.py
     except RuntimeError:
         raise
     except Exception as e:

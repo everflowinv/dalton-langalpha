@@ -133,12 +133,8 @@ from .error_handling import handle_workflow_error
 from .agent_change import cancel_tool_calls_it_lacks, opens_afresh, set_aside_card
 from src.llms.claude_code import is_claude_code_model
 from src.server.services.llm.clients import is_own_key_turn
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
 from src.server.services.llm.config import apply_fetch_override  # DALTON-HOOK(automation-subscription-fallback): resolve_llm_config moved to resolve_ptc_turn_llm_config
-=======
-from src.server.services.llm.config import apply_fetch_override, resolve_llm_config
 from src.server.services.llm.subagents import run_effort
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
 from src.server.services.llm.thread_model import NamedModel
 from .steering import open_with_steers_ahead
 from .run_stream_reader import stream_from_log
@@ -432,7 +428,6 @@ async def astream_agent_workflow(
                 )
                 from src.server.services.thread_mutation import ThreadMutationRunner
 
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
                 # A send held behind a thread mutation (a /compact, the hand-off at a
                 # model switch) is told why it waits, as a cold start is. Not a
                 # dispatch's primer or a steer probe, which read the first frame as
@@ -453,19 +448,6 @@ async def astream_agent_workflow(
                     manager,
                     thread_id,
                     user_input,
-=======
-            # Resolve LLM config (pre-resolved by the route handler, fallback for
-            # standalone use). Ahead of the metadata below on purpose: that block
-            # records the model and the detected slash command, and both are read
-            # off this config. Resolved late, the standalone path would stamp a
-            # skill the turn then refuses, because activation gates on the
-            # resolved registry while the metadata had nothing to gate on. The
-            # route already resolves before this generator runs, so this only
-            # moves the standalone path onto the ordering production has.
-            if config is None:
-                config = await resolve_llm_config(
-                    runtime.agent_config,
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
                     user_id,
                     steer_only=request.steer_only,
                     platform=request.platform,
@@ -611,7 +593,7 @@ async def astream_agent_workflow(
                         else nullcontext()
                     ):
                         config, run_metadata = await resolve_ptc_turn_llm_config(
-                            setup.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
+                            runtime.agent_config, user_id, request, is_byok=is_byok, thread_id=thread_id,
                             workspace_id=workspace_id, identity=identity, role=route.role, run_metadata=run_metadata,
                             service_token_verified=service_token_verified,  # DALTON-HOOK(quota-exhaustion)
                             run_id=run_id,  # DALTON-HOOK(budget-gate)
@@ -641,9 +623,7 @@ async def astream_agent_workflow(
                 # The history's entries and the files they were built from.
                 attachment_history: tuple[list, list] | None = None
                 widget_ctxs = parse_widget_contexts(request.additional_context)
-                chart_selections = parse_chart_selection_contexts(
-                    request.additional_context
-                )
+                pack_added = pack_context.read(request)
                 if request.additional_context and not request.hitl_response:
                     # Resolved once, for this user, before anything reads them; a
                     # retry resolves the same uploaded ids again.
@@ -685,10 +665,17 @@ async def astream_agent_workflow(
                         query_metadata["widget_contexts"] = (
                             serialize_widget_contexts_for_metadata(widget_ctxs)
                         )
-                    if chart_selections:
-                        query_metadata["chart_selections"] = (
-                            serialize_chart_selections_for_metadata(chart_selections)
-                        )
+                    # The server's own keys win: a reader of the row takes each
+                    # one as the server wrote it.
+                    for key, value in pack_added.metadata.items():
+                        if key in query_metadata:
+                            logger.warning(
+                                "Dropped a pack's chat context value for %r: the "
+                                "query row already holds that key",
+                                key,
+                            )
+                        else:
+                            query_metadata[key] = value
 
                 # Persist lightweight additional_context + slash command fallback
                 # (serialize_context_metadata's slash-command branch already guards
@@ -871,7 +858,6 @@ async def astream_agent_workflow(
                     run_id=run_id,
                     workspace_id=workspace_id,
                     identity=identity,
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
                     is_byok=is_byok,
                     query_content=query_content,
                     query_type=query_type,
@@ -943,141 +929,6 @@ async def astream_agent_workflow(
                             or _is_cross_user_analyst
                         )
                         else None,
-=======
-                    role=route.role,
-                )
-
-            # Persist query start
-            feedback_action = None
-            query_content = user_input
-            effective_model = config.llm.name if config and config.llm else None
-            # Off the resolved credential, not off ``is_byok``: that flag answers
-            # which ladder to try, and an automation with only an OAuth token
-            # passes it false while still paying its own vendor bill.
-            own_key = is_own_key_turn(config)
-            query_metadata = {
-                # The resolved one: a request may name a former Home row.
-                "workspace_id": workspace_id,
-                **home.query_metadata(),
-            }
-            if effective_model:
-                query_metadata["llm_model"] = effective_model
-            query_metadata.update(provenance_metadata(request))
-
-            # Extract attachment and context metadata for display in history
-            # (skipped for HITL resumes)
-            turn_attachments = TurnAttachments()
-            # The history's entries and the files they were built from.
-            attachment_history: tuple[list, list] | None = None
-            widget_ctxs = parse_widget_contexts(request.additional_context)
-            pack_added = pack_context.read(request)
-            if request.additional_context and not request.hitl_response:
-                # Resolved once, for this user, before anything reads them; a
-                # retry resolves the same uploaded ids again.
-                turn_attachments = await resolve_turn_attachments(
-                    request.additional_context, user_id
-                )
-                await refuse_too_large(turn_attachments, user_id, runs_in)
-                # A retry writes no query row, so a second upload would be
-                # stored for nothing.
-                if turn_attachments and not request.retry_of_run_id:
-                    query_metadata["attachments"] = await build_attachment_metadata(
-                        turn_attachments, thread_id
-                    )
-                    attachment_history = (
-                        query_metadata["attachments"],
-                        list(turn_attachments.files),
-                    )
-                if widget_ctxs:
-                    query_metadata["widget_contexts"] = (
-                        serialize_widget_contexts_for_metadata(widget_ctxs)
-                    )
-                # The server's own keys win: a reader of the row takes each
-                # one as the server wrote it.
-                for key, value in pack_added.metadata.items():
-                    if key in query_metadata:
-                        logger.warning(
-                            "Dropped a pack's chat context value for %r: the "
-                            "query row already holds that key",
-                            key,
-                        )
-                    else:
-                        query_metadata[key] = value
-
-            # Persist lightweight additional_context + slash command fallback
-            # (serialize_context_metadata's slash-command branch already guards
-            # on `not request.hitl_response`, so this is safe to call always.)
-            if not request.hitl_response:
-                serialize_context_metadata(
-                    request,
-                    query_metadata,
-                    user_input,
-                    extra_commands=user_skill_commands(config),
-                    allowed_skills=turn_skill_names(config),
-                )
-
-            if request.artifact_comments:
-                query_metadata["artifact_comments"] = (
-                    request.artifact_comments.model_dump(mode="json")
-                )
-
-            if request.hitl_response:
-                prepared = process_hitl_response(request)
-                feedback_action = prepared.feedback_action
-                query_content = prepared.query_content
-                query_metadata.update(prepared.metadata)
-
-            # =====================================================================
-            # START txn (v4): query row + in_progress run row + thread projection
-            # in one transaction (begin_run owns the attempt-chain derivation).
-            # =====================================================================
-            # Resolved ONCE and reused by the tracker re-mark below: the raw
-            # request field is empty on public follow-ups (HITL resume, user
-            # continuation), and stamping the durable row with the inherited gen
-            # while re-marking the tracker with None would make a live admitted
-            # run read as unadmitted to the fenced-teardown probe.
-            # A firing's turn is not started on a process that is draining:
-            # its executor hands the firing to the next process instead.
-            if (run_metadata or {}).get("automation_execution_id") and restart_drain.draining():
-                raise restart_drain.Draining()
-            origin_meta = await _resolve_origin_meta(request, thread_id)
-            carried = carry.carried_pair(request, prior)
-            firing = carry.carried_firing(request, prior)
-            # A resume or a retry names no automation run of its own: it sends for
-            # the one the turn it continues sent for.
-            if automation_delivery.delivery_of_turn(extra_configurable or {}) is None:
-                sends_for = carry.carried_delivery(request, prior)
-                if sends_for:
-                    extra_configurable = {**(extra_configurable or {}), **sends_for}
-            # Before START, which writes an edited or regenerated turn's query
-            # row anew, without the origin that tells whether a person typed it.
-            replaced_typed = await replaced_turn_typed(identity, request, thread_id)
-            if replaced_typed is False:
-                # A retry of this attempt reads the row START writes, not the
-                # turn it replaced.
-                query_metadata[UNTYPED_KEY] = True
-            run_handle = await begin_run(
-                request,
-                scope=scope,
-                thread_id=thread_id,
-                run_id=run_id,
-                workspace_id=workspace_id,
-                identity=identity,
-                is_byok=is_byok,
-                query_content=query_content,
-                query_type=query_type,
-                feedback_action=feedback_action,
-                query_metadata=query_metadata,
-                fork=fork,
-                is_checkpoint_replay=is_checkpoint_replay,
-                extra_run_metadata={
-                    **origin_meta,
-                    **carried,
-                    **surface_stamp(
-                        request,
-                        prior_thread,
-                        inherits_rules=turn_context.inherits_rules,
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
                     ),
                     runs_in=home.moved_off,
                 )
@@ -1361,7 +1212,6 @@ async def astream_agent_workflow(
         # The user's other computers this turn's calls run on, which its end
         # backs up beside its own.
         reached_computers: set[str] = set()
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
         # DALTON-HOOK(team-model-catalog): bind persisted turn snapshot across graph construction so
         # lazily built clients/middlewares honor snapshotted provider routes & parameters.
         from contextlib import nullcontext
@@ -1390,44 +1240,6 @@ async def astream_agent_workflow(
             shared=bool(identity.shared),
             sandbox=session.sandbox if session else None,
             work_dir=_deliverable_work_dir,
-=======
-        agent_graph = await build_agent_graph_with_session(
-            session=session,
-            config=config,
-            # Optional structural gate: builds the agent without
-            # Task/TaskOutput. Task report-back turns don't set it (they
-            # need TaskOutput to fetch the result); their re-announce
-            # recursion is handled by the outbox's ledger arbitration.
-            disable_subagents=bool(request.disable_subagents),
-            operation_callback=None,
-            # I2: the run's fenced session-bound saver when the WriterGuard
-            # is active; the global pooled saver otherwise.
-            checkpointer=run_handle.checkpointer,
-            background_registry=background_registry,
-            # I2 (2.4e): the guard doubles as the task-namespace fence —
-            # each background subagent takes exclusive N(thread, task:id) on
-            # the run's pinned session before it may write.
-            namespace_owner=run_handle.guard,
-            **inputs.build_kwargs(),
-            part_inputs=turn_inputs(
-                TurnIds(
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    turn_index=run_handle.turn_index,
-                )
-            ),
-            turn_context=turn_context,
-            # A port, not a value: the switch can flip mid-turn from any
-            # worker, so the agent re-reads the row on every call.
-            subagent_switch=partial(read_thread_subagents_allowed, thread_id),
-            window_coverage=partial(
-                runs_held, thread_id, start=ThreadStart.of(prior_thread.fork)
-            ),
-            cancel_notices=ThreadCancelNotices(thread_id, turn_context.tool_timezone),
-            reached_computers=reached_computers,
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
         )
         _graph_snap = getattr(run_handle, "catalog_snapshot", None)
         # DALTON-HOOK(dalton-tools): mount automation-only tools on automation turns, retries, and HITL resumes
@@ -1439,7 +1251,7 @@ async def astream_agent_workflow(
         )
         # DALTON-HOOK(colleague-dispatch): strip Task/schedule_wakeup on post-revocation tail turn
         with bind_catalog_snapshot(_graph_snap) if _graph_snap is not None else nullcontext():
-            ptc_graph = await build_ptc_graph_with_session(
+            agent_graph = await build_agent_graph_with_session(
                 session=session,
                 config=config,
                 # Optional structural gate: builds the agent without
@@ -1467,12 +1279,14 @@ async def astream_agent_workflow(
                     else {}
                 ),
                 is_automation_turn=is_automation_turn,  # DALTON-HOOK(dalton-tools)
-                order_ledger=order_ledger_for_turn(
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    turn_index=run_handle.turn_index,
+                part_inputs=turn_inputs(
+                    TurnIds(
+                        user_id=user_id,
+                        workspace_id=workspace_id,
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        turn_index=run_handle.turn_index,
+                    )
                 ),
                 turn_context=turn_context,
                 # A port, not a value: the switch can flip mid-turn from any
@@ -1656,12 +1470,8 @@ async def astream_agent_workflow(
             [
                 build_directive_reminder(directives),
                 build_widget_context_reminder(widget_ctxs),
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
-                build_chart_selection_reminder(chart_selections),
-                build_watchlist_context_reminder(request.additional_context),
-=======
                 *pack_added.reminders,
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
+                build_watchlist_context_reminder(request.additional_context),
             ],
         )
 
@@ -1715,7 +1525,7 @@ async def astream_agent_workflow(
                 approved_dispatch_payloads = preloaded_payloads
             else:
                 approved_dispatch_payloads = await load_approved_dispatch_payloads(
-                    getattr(ptc_graph, "checkpointer", None),
+                    getattr(agent_graph, "checkpointer", None),
                     thread_id,
                     checkpoint_id=request.checkpoint_id or base_checkpoint_id,
                     hitl_response=request.hitl_response,
@@ -1789,11 +1599,8 @@ async def astream_agent_workflow(
             extra_configurable=extra_configurable,
             base_checkpoint_id=base_checkpoint_id,
             from_server=from_server,
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
             unwatched=turn_context.unwatched,  # DALTON-HOOK(personal-integrations)
-=======
             job_env=pack_added.job_env,
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
         )
         # Propagate run_id to LangGraph via the top-level config key; it
         # lands on ExecutionInfo.run_id and CheckpointMetadata.run_id so
@@ -1916,7 +1723,6 @@ async def astream_agent_workflow(
             # The project is bound outermost, in the run's own task: a graph
             # node runs in a task created from the caller's context, so a
             # ContextVar set inside the graph would not reach the next node.
-<<<<<<< HEAD:src/server/handlers/chat/ptc_run.py
             workflow_generator=run_with_catalog_snapshot(
                 getattr(run_handle, "catalog_snapshot", None),
                 run_with_project(
@@ -1931,31 +1737,12 @@ async def astream_agent_workflow(
                             # run, in the run's task, not with this request's generator.
                             direct_mcp.drive(
                                 handler.stream_workflow(
-                                    graph=ptc_graph,
+                                    graph=agent_graph,
                                     input_state=input_state,
                                     config=graph_config,
                                     settled_results=cancelled_calls,
                                 )
                             ),
-=======
-            workflow_generator=run_with_project(
-                project,
-                run_with_credit_gate(
-                    credit_gate,
-                    # A Mac the turn runs on stays out of idle sleep until the
-                    # turn ends, between its calls as well as in them.
-                    held_awake(
-                        lambda: getattr(getattr(session, "sandbox", None), "runtime", None),
-                        # Relay sessions for direct tools open and close with the
-                        # run, in the run's task, not with this request's generator.
-                        direct_mcp.drive(
-                            handler.stream_workflow(
-                                graph=agent_graph,
-                                input_state=input_state,
-                                config=graph_config,
-                                settled_results=cancelled_calls,
-                            )
->>>>>>> upstream/main:src/server/handlers/chat/agent_run.py
                         ),
                     ),
                 ),

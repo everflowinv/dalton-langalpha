@@ -270,12 +270,8 @@ class AgentInputs:
             project=project,
             tool_view=tool_view,
             # Off the resolve, not the bind, so it moves only when a setting does.
-<<<<<<< HEAD
-            user_profile=with_trading_rule(user_profile, tool_view.trading_rule),
-            # DALTON-HOOK(colleague-dispatch): bind direct_mcp resolved above
-=======
             user_profile=with_pack_profile(user_profile, tool_view.turn_profile),
->>>>>>> upstream/main
+            # DALTON-HOOK(colleague-dispatch): bind direct_mcp resolved above
             # The connectors are the workspace owner's, as on the computer.
             direct_mcp=direct_mcp,
             computer_id=session.computer_id,

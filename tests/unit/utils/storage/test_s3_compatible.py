@@ -30,24 +30,6 @@ def _reload_ops():
 
 
 @pytest.fixture(autouse=True)
-<<<<<<< HEAD
-def _restore_s3_modules_after_test(monkeypatch: pytest.MonkeyPatch):
-    # DALTON-HOOK(test-isolation): call monkeypatch.undo() explicitly before
-    # reloading s3_client/s3_compatible so env-var overrides set by the test
-    # (e.g. STORAGE_CONNECT_TIMEOUT_S) are cleared regardless of conftest fixture order.
-    yield
-    monkeypatch.undo()
-    import src.utils.storage.s3_client as mod
-    import src.utils.storage.s3_compatible as ops
-    from src.utils.storage import key_prefix
-
-    # undo() restored the developer's STORAGE_KEY_PREFIX on key_prefix; the
-    # reload below imports it into s3_client, so clear it first.
-    key_prefix.KEY_PREFIX = ""
-    importlib.reload(mod)
-    mod._reset_client_for_test()
-    importlib.reload(ops)
-=======
 def _modules_as_found():
     """A reload makes a new ``StorageConfig`` and leaves every earlier import
     of it on the old one, so a later test that patches one misses the other.
@@ -60,7 +42,6 @@ def _modules_as_found():
     for mod, names in found:
         vars(mod).clear()
         vars(mod).update(names)
->>>>>>> upstream/main
 
 
 @pytest.fixture(autouse=True)

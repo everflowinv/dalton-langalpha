@@ -45,12 +45,8 @@ def test_no_shared_section_tells_the_chief_of_staff_to_keep_a_workspace_index():
         "one line for what the task produced and where",
         "`agent.md` is about the workspace",
         "What this workspace is doing",
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/prompts/test_role_prompt.py
-        "project_working_agreements.md",
-=======
-        # The analyst's example memory files are finance's.
-        *(["project_q2_rebalance_thesis.md"] if runs("finance") else []),
->>>>>>> upstream/main:tests/unit/harness/agent/prompts/test_role_prompt.py
+        # DALTON-HOOK(prompt-compaction): theses go to the company knowledge layer, not memory
+        *(["project_working_agreements.md"] if runs("finance") else []),
     ):
         assert analyst_only in analyst
         assert analyst_only not in chief

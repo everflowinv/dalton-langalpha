@@ -1,34 +1,19 @@
-<<<<<<< HEAD
-import { bind, type Command, flagList, GLOBAL, parseFor, select, synopsis } from "./commands/command.js";
+import { bind, type Command, flagList, GLOBAL, listed, parseFor, select, synopsis } from "./commands/command.js";
+// DALTON-HOOK(drive-kill-switch): filter CLI commands using availableCommands(env).
 import { availableCommands } from "./commands/index.js";
-=======
-import { bind, type Command, listed, parseFor, select, synopsis } from "./commands/command.js";
-import { COMMANDS } from "./commands/index.js";
->>>>>>> upstream/main
 import { resolveCredential } from "./credentials.js";
 import { CliError, Exit } from "./errors.js";
-import { commandHelp, commandLines, help } from "./help.js";
+import { commandHelp, commandLines } from "./help.js";
 import { Api, VERSION } from "./http.js";
 import { printable } from "./output.js";
 import { CLI_NAME } from "./name.js";
 
-<<<<<<< HEAD
-// A synopsis this long or shorter keeps its summary on the same line.
-const COLUMN = 44;
-
-function commandLines(commands: readonly Command[]): string {
-  return commands
-    .map((c) => {
-      const s = synopsis(c);
-      return s.length <= COLUMN ? `  ${s.padEnd(COLUMN)}  ${c.summary}` : `  ${s}\n  ${" ".repeat(COLUMN)}  ${c.summary}`;
-    })
-    .join("\n");
-}
-
+// DALTON-HOOK(drive-kill-switch): format help from the filtered availableCommands list.
 function help(commands: readonly Command[]): string {
   // One-word commands (login, logout, whoami) stand together.
   const group = (c: Command) => (c.words.length > 1 ? c.words[0] : "");
-  const groups = [...new Set(commands.map(group))].map((g) => commandLines(commands.filter((c) => group(c) === g)));
+  const shown = listed(commands);
+  const groups = [...new Set(shown.map(group))].map((g) => commandLines(shown.filter((c) => group(c) === g)));
   return `langalpha ${VERSION}: LangAlpha from the command line
 
 Usage: ${CLI_NAME} <command> [options]          ${CLI_NAME} <command> --help shows its options
@@ -46,25 +31,13 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 not signed in, not allowed, or declined in
             7 the turn failed or was cancelled.
 `;
 }
-
-function commandHelp(c: Command): string {
-  const options = c.flags && Object.keys(c.flags).length ? `\nOptions:\n${flagList(c.flags)}\n` : "";
-  return `Usage: ${CLI_NAME} ${synopsis(c)}\n\n${c.summary}\n${options}\nGlobal options:\n${flagList(GLOBAL)}\n`;
-}
-
-=======
->>>>>>> upstream/main
 /** No command matched: help when asked or when a group's commands are wanted. */
 function unmatched(commands: readonly Command[], words: readonly string[], asked: boolean): number {
   if (words.length === 0 || words[0] === "help") {
     process.stdout.write(help(commands));
     return words.length || asked ? Exit.ok : Exit.usage;
   }
-<<<<<<< HEAD
-  const group = commands.filter((c) => c.words[0] === words[0]);
-=======
-  const group = listed(COMMANDS).filter((c) => c.words[0] === words[0]);
->>>>>>> upstream/main
+  const group = listed(commands).filter((c) => c.words[0] === words[0]);
   asked ||= words.includes("--help") || words.includes("-h");
   if (group.length && (words.length === 1 || words[1]!.startsWith("-"))) {
     (asked ? process.stdout : process.stderr).write(`${commandLines(group)}\n`);

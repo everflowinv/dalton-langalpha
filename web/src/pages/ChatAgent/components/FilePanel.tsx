@@ -25,19 +25,16 @@ import { cn } from '@/lib/utils';
 import { parseFragment, type FileLocation, type OpenFileHandler } from '../utils/fileLocation';
 import FileHeaderActions from './FileHeaderActions';
 import { useDownloadState, workspaceDownloadKey } from '../utils/downloadNotice';
-import { withCopy } from '@/i18n'; // DALTON-HOOK(monitors)
 import { useCallerIdentity } from '@/hooks/useCallerIdentity'; // DALTON-HOOK(external-share-guard)
 import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(artifact-publishing-off)
 import { CommentSurfaceContext, type CommentSurface } from './viewers/html/comments/commentSurface'; // DALTON-HOOK(artifact-publishing-off)
 import './FilePanel.css';
 
 const ExportPreviewModal = React.lazy(() => import('./ExportPreviewModal'));
-<<<<<<< HEAD
 // DALTON-HOOK(external-share-guard): the external member's stop-only dialog.
+// DALTON-HOOK(monitors): PublishDialog reads the monitors copy namespace
 const PublishDialog = React.lazy(withCopy(() => import('./PublishDialog'), ['monitors']));
-=======
 const SaveToDrive = React.lazy(withCopy(() => import('@/pages/Drive/SaveToDrive'), ['drive']));
->>>>>>> upstream/main
 
 import type { ContextPayload } from '@/components/ui/chat-input.types';
 import type { ApiAdapter, PackTarget, PanelAccess, PanelTarget, TabKindName } from './filePanel/types';
@@ -270,21 +267,12 @@ function FilePanel({
   const { data: wsData } = useWorkspace(workspaceId);
   const isHome = isHomeWorkspace(wsData);
   const folders = useWorkspaceFolders();
-<<<<<<< HEAD
-  // The reader's memory and memo stores open here as tabs. A share reads
-  // through an adapter with no workspace id: it browses someone else's files
-  // and has no stores to show.
-  // DALTON-HOOK(team-sharing): hide personal memory/memo stores in colleague mirror mode
-  const capabilities = useWorkspaceCapabilities(workspaceId);
-  const stores = !!workspaceId && !teamReadOnly && !(readOnly && !singleFileMode);
-  const memos = stores && capabilities.memos;
-=======
   // The reader's memory store opens here as a tab. A share reads through an
   // adapter with no workspace id: it browses someone else's files and has no
   // store to show.
+  // DALTON-HOOK(team-sharing): hide personal memory store in colleague mirror mode
   const capabilities = useWorkspaceCapabilities(workspaceId);
-  const stores = !!workspaceId;
->>>>>>> upstream/main
+  const stores = !!workspaceId && !teamReadOnly && !(readOnly && !singleFileMode);
   // A file the tree never got is not a file that is gone, so this flag also
   // decides what a missed reference is told.
   const filesRestoreIncomplete = wsData?.files_restore_incomplete === true;
@@ -673,8 +661,7 @@ function FilePanel({
   usePanelTarget({
     target, tabs, previews, openFileRef, cancelPending,
     clearSearch, setTreeOpen, setScopeDir, onTargetHandled,
-    // DALTON-HOOK(team-sharing): suppress preview sandbox startup and personal memo in colleague mirror mode
-    onTargetMemoHandled,
+    // DALTON-HOOK(team-sharing): suppress preview sandbox startup and personal Drive in colleague mirror mode
     teamReadOnly,
     onCommentFocus: comments?.requestFocus,
     drive: featuresPending ? null : drive,
@@ -699,18 +686,7 @@ function FilePanel({
   // workspace while the dialog is up, and the copy is of the file chosen.
   const [saveToDrive, setSaveToDrive] = useState<{ workspaceId: string; path: string } | null>(null);
 
-<<<<<<< HEAD
-  const handleAddToMemo = useAddToMemo({ workspaceId, downloadFileAsArrayBufferFn, readFileFullFn, onSwitchToMemoTab: viewInMemo });
-  // DALTON-HOOK(team-sharing): do not index or show personal memo state on colleague workspace files
-  const memoedMap = useWorkspaceMemoIndex(teamReadOnly ? '' : workspaceId);
-  const memoEntry = !teamReadOnly && selectedFile ? memoedMap.get(selectedFile) ?? null : null;
-  const { status: memoStaleStatus, sandboxText: memoStaleSandboxText, refresh: refreshMemoStale } = useMemoStaleCheck({
-    workspaceId, selectedFile, fileMime, memoSha256: memoEntry?.sha256 ?? null, readFileFullFn,
-  });
-  const [memoSyncing, setMemoSyncing] = useState(false);
-  const [memoDiffOpen, setMemoDiffOpen] = useState(false);
-=======
->>>>>>> upstream/main
+
 
   // The chat's status, which the Status tab follows: a market watch, or a
   // pending wakeup, which fires server-side between turns.
@@ -759,12 +735,6 @@ function FilePanel({
     } else if (action === 'add-context' && onAddContext) {
       tabs.openFile(filePath, { pin: true });
       onAddContext({ kind: 'file', path: filePath });
-<<<<<<< HEAD
-    } else if (action === 'add-to-memo') {
-      // DALTON-HOOK(team-sharing): block Add to Memo in colleague mirror mode
-      if (!teamReadOnly) void handleAddToMemo(filePath);
-=======
->>>>>>> upstream/main
     } else if (action === 'open') {
       void openFileAt(filePath);
     } else if (action === 'open-new-tab') {
@@ -776,11 +746,7 @@ function FilePanel({
     } else if (action === 'save-to-drive') {
       setSaveToDrive({ workspaceId, path: filePath });
     }
-<<<<<<< HEAD
-  }, [contextMenu, filter, readOnly, canDownload, onAddContext, teamReadOnly, handleAddToMemo, openFileAt, downloads, selection, setContextMenu, tabs]);
-=======
-  }, [onAddContext, openFileAt, downloads, selection.selectedPaths, setContextMenu, tabs, workspaceId]);
->>>>>>> upstream/main
+  }, [contextMenu, filter, readOnly, canDownload, onAddContext, openFileAt, downloads, selection, setContextMenu, tabs, workspaceId]);
 
   /**
    * Coming back to a tab whose file the agent has rewritten re-reads it. The
@@ -1352,19 +1318,12 @@ function FilePanel({
           onAction={handleContextMenuAction}
           onClose={() => setContextMenu(null)}
           canAddContext={!!onAddContext}
-<<<<<<< HEAD
-          // DALTON-HOOK(team-sharing): hide Add to Memo in colleague mirror mode
-          memoState={contextMenu.kind !== 'dir' && !teamReadOnly && memos && memoMimeForName(contextMenu.filePath)
-            ? (memoedMap.has(contextMenu.filePath) ? 'present' : 'absent')
-            : null}
           canDownload={canDownload}
+          // DALTON-HOOK(mobile-web): allow directory selection and scope mobile overlay z-index
           canSelectDir={!readOnly}
           mobileOverlay={mobileOverlayActive}
-=======
-          canDownload={canDownload}
           // The copy is made from the bytes a download gives.
           canSaveToDrive={!!driveLauncher && canDownload}
->>>>>>> upstream/main
           downloadState={contextMenuDownloadState}
           selectedCount={contextMenu.kind !== 'dir' && selection.selectedPaths.has(contextMenu.filePath) ? selection.selectedPaths.size : 0}
         />
@@ -1383,7 +1342,7 @@ function FilePanel({
         </Suspense>
       )}
       {fileComments.dialog}
-<<<<<<< HEAD
+      {/* DALTON-HOOK(external-share-guard): stop-only publish dialog for external members */}
       {unshareTarget && (
         <Suspense fallback={null}>
           <PublishDialog
@@ -1395,15 +1354,6 @@ function FilePanel({
           />
         </Suspense>
       )}
-      {selectedFile && memoEntry && memoStaleSandboxText !== null && (
-        <MemoDiffModal
-          open={memoDiffOpen}
-          memoKey={memoEntry.key}
-          fileName={selectedFile.split('/').pop() || selectedFile}
-          sandboxText={memoStaleSandboxText}
-          onClose={() => setMemoDiffOpen(false)}
-        />
-=======
       {saveToDrive && (
         <Suspense fallback={null}>
           <SaveToDrive
@@ -1414,7 +1364,6 @@ function FilePanel({
             onOpenFolder={openDriveFolder}
           />
         </Suspense>
->>>>>>> upstream/main
       )}
     </div>
     {/* Outside the panel's root: its key handler would otherwise read the

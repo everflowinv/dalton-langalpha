@@ -18,10 +18,6 @@ import { usePreferencesSync } from '@/lib/preferencesChannel';
 import { withCopy } from '@/i18n';
 import { preloadChatRoute } from '@/pages/ChatAgent/routePrefetch';
 
-// DALTON-HOOK(i18n): Dashboard reaches McpPrimitives ('mcp') in Dalton chunk graph
-const dashboardChunk = withCopy(() => import('../../pages/Dashboard/Dashboard'), [
-  'automation', 'customDashboard', 'dashboard', 'filePanel', 'marketView', 'mcp', 'settings',
-]);
 const pluginsChunk = withCopy(() => import('../../pages/Plugins/Plugins'), ['mcp', 'plugins', 'settings', 'vault']);
 
 // Chunk thunks shared by the lazy components and preloadRouteChunk — import()
@@ -29,24 +25,14 @@ const pluginsChunk = withCopy(() => import('../../pages/Plugins/Plugins'), ['mcp
 // network fetch. Keyed by every section `BASE_SECTIONS` names, and a pack's
 // routes bring their own, so a link the chat routes in place always has a page.
 const routeChunks = {
-<<<<<<< HEAD
-  dashboard: dashboardChunk,
-=======
->>>>>>> upstream/main
   chat: withCopy(() => import('../../pages/ChatAgent/ChatAgent'), [
     'automation', 'filePanel', 'mcp', 'pageViewer', 'plugins', 'settings', 'setup', 'toolArtifact', ...__PACK_COPY_CHAT__,
   ]),
   automations: withCopy(() => import('../../pages/Automations/Automations'), [
     'automation', 'mcp', 'settings', ...__PACK_COPY_AUTOMATIONS__,
   ]),
-<<<<<<< HEAD
   // DALTON-HOOK(monitors): Monitors primary section chunk (also reaches providerLabels/freshness & McpPrimitives)
   monitors: withCopy(() => import('../../pages/Monitors/Monitors'), ['marketView', 'mcp', 'monitors']),
-  // DALTON-HOOK(hide-trading): the Orders page is not built; an /orders warm
-  // takes the dashboard chunk, the same one the catch-all redirect lands on.
-  orders: dashboardChunk,
-=======
->>>>>>> upstream/main
   library: withCopy(() => import('../../pages/Library/Library'), ['mcp']),
   drive: withCopy(() => import('../../pages/Drive/Drive'), [
     'drive', 'filePanel', 'mcp', 'pageViewer', 'toolArtifact',
@@ -54,11 +40,7 @@ const routeChunks = {
   plugins: pluginsChunk,
   // DALTON-HOOK(i18n): Settings reaches McpPrimitives ('mcp') in Dalton chunk graph
   settings: withCopy(() => import('../../pages/Settings/Settings'), [
-<<<<<<< HEAD
-    'filePanel', 'marketView', 'mcp', 'pageViewer', 'settings', 'setup',
-=======
-    'filePanel', 'pageViewer', 'settings', 'setup', ...__PACK_COPY_SETTINGS__,
->>>>>>> upstream/main
+    'filePanel', 'mcp', 'pageViewer', 'settings', 'setup', ...__PACK_COPY_SETTINGS__,
   ]),
   // Alias so preloading /connectors (the legacy path) warms the right chunk.
   connectors: pluginsChunk,
@@ -66,11 +48,7 @@ const routeChunks = {
 
 const ChatAgent = lazyWithMotion(routeChunks.chat);
 const Automations = lazyWithMotion(routeChunks.automations);
-<<<<<<< HEAD
 const Monitors = lazyWithMotion(routeChunks.monitors); // DALTON-HOOK(monitors)
-// DALTON-HOOK(hide-trading): do not mount Orders page
-=======
->>>>>>> upstream/main
 const Library = lazyWithMotion(routeChunks.library);
 const Drive = lazyWithMotion(routeChunks.drive);
 
@@ -83,18 +61,12 @@ export function FeatureRoute({ feature, children }: { feature: string; children:
   const { data, isPending } = useFeatures();
   const away = turnAwayPathFor(useServerPacks(), useLocation().pathname);
   if (isPending) return <PageLoading variant="pane" />;
-<<<<<<< HEAD
-  return isFeatureEnabled(data, feature)
-    ? children
-    : <Navigate to="/dashboard" replace />; // DALTON-HOOK(dalton-nav)
-=======
   return isFeatureEnabled(data, feature) ? children : <Navigate to={away} replace />;
 }
 
 /** An address no route of the app takes, or none of a pack the server runs. */
 export function UnknownAddress() {
   return <Navigate to={turnAwayPathFor(useServerPacks(), useLocation().pathname)} replace />;
->>>>>>> upstream/main
 }
 const Plugins = lazyWithMotion(routeChunks.plugins);
 const Settings = lazyWithMotion(routeChunks.settings);
@@ -111,12 +83,7 @@ const packPages = PACK_ROUTES.map((route) => ({
 const basePreloads = {
   chat: ChatAgent.preload,
   automations: Automations.preload,
-<<<<<<< HEAD
   monitors: Monitors.preload, // DALTON-HOOK(monitors)
-  // DALTON-HOOK(hide-trading): the Orders page is not mounted; /orders warms the dashboard.
-  orders: Dashboard.preload,
-=======
->>>>>>> upstream/main
   library: Library.preload,
   drive: Drive.preload,
   plugins: Plugins.preload,
@@ -126,7 +93,8 @@ const basePreloads = {
 
 const routePreloads: Readonly<Record<AppSection, () => Promise<boolean>>> = {
   ...basePreloads,
-  ...Object.fromEntries(packPages.map(({ section, Page }) => [section, Page.preload])),
+  // DALTON-HOOK(hide-trading): do not warm Orders page chunk
+  ...Object.fromEntries(packPages.map(({ section, Page }) => [section, section === 'orders' ? () => Promise.resolve(false) : Page.preload])),
 };
 
 /** Start downloading the chunk for `pathname` without rendering it, so the
@@ -139,12 +107,6 @@ export function preloadRouteChunk(pathname: string, queryClient: QueryClient): v
   if (segment === 'chat') preloadChatRoute(pathname, queryClient);
 }
 
-<<<<<<< HEAD
-// Warmed in the order the rail lists them, the likeliest next stops first.
-// DALTON-HOOK(hide-trading): no 'orders' — its warm is the dashboard's, already first.
-const WARM_ORDER = ['dashboard', 'chat', 'market', 'automations', 'monitors', 'plugins', 'settings', 'news'] as const satisfies readonly AppSection[]; // DALTON-HOOK(monitors)
-=======
->>>>>>> upstream/main
 const WARM_IDLE_TIMEOUT_MS = 2000;
 
 /** Warms every section's chunk once the shell is idle, one at a time so none
@@ -213,24 +175,18 @@ function Main() {
           <Route path="/chat/t/:threadId" element={<ChatAgent />} />
           <Route path="/chat/:workspaceId" element={<ChatAgent />} />
           <Route path="/automations" element={<Automations />} />
-<<<<<<< HEAD
           {/* DALTON-HOOK(monitors): Monitors list & viewer routes */}
           <Route path="/monitors" element={<Monitors />} />
           <Route path="/monitors/:slug" element={<Monitors />} />
           <Route path="/orders" element={<Navigate to="/dashboard" replace />} /> {/* DALTON-HOOK(hide-trading) */}
-=======
->>>>>>> upstream/main
           <Route path="/library" element={<FeatureRoute feature="org_library"><Library /></FeatureRoute>} />
           <Route path="/drive" element={<FeatureRoute feature="drive"><Drive /></FeatureRoute>} />
           <Route path="/plugins" element={<Plugins />} />
           <Route path="/connectors" element={<LegacyConnectorsRedirect />} />
           <Route path="/settings" element={<Settings />} />
-<<<<<<< HEAD
-          <Route path="/news/:id" element={<NewsDetailPage />} />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} /> {/* DALTON-HOOK(dalton-nav) */}
-=======
-          {packPages.flatMap(({ pack, paths, feature, Page }) =>
-            !offered.has(pack) ? [] : paths.map((path) => (
+          {/* DALTON-HOOK(hide-trading): do not mount Orders pack route */}
+          {packPages.flatMap(({ section, pack, paths, feature, Page }) =>
+            !offered.has(pack) || section === 'orders' ? [] : paths.map((path) => (
               <Route
                 key={path}
                 path={path}
@@ -239,7 +195,6 @@ function Main() {
             )),
           )}
           <Route path="*" element={<UnknownAddress />} />
->>>>>>> upstream/main
         </Routes>
       </StaleBuildBoundary>
     </Suspense>

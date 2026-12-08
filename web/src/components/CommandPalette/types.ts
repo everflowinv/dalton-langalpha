@@ -34,13 +34,6 @@ export interface KindLens {
  * One term of a pack's kind (a ticker's symbol) and the threads and
  * conversations that name it, opened from that kind's row.
  */
-<<<<<<< HEAD
-export type Lens =
-  | { kind: Kind; via: 'prefix' | 'drill' }
-  | { kind: 'ticker'; symbol: string; via: 'drill' }
-  // DALTON-HOOK(global-search): dedicated drill-in views for Memos and File content groups
-  | { kind: 'memos' | 'fileContent'; via: 'drill' };
-=======
 export interface TermLens {
   term: string;
   /** The kind whose row it was opened from, which draws the view's head row and names it. */
@@ -49,10 +42,10 @@ export interface TermLens {
 }
 
 /** What a view shows alone, and how it was asked for. */
-export type Lens = KindLens | TermLens;
+// DALTON-HOOK(global-search): dedicated drill-in views for Memos and File content groups
+export type Lens = KindLens | TermLens | { kind: 'memos' | 'fileContent'; via: 'drill' };
 
 export const isTermLens = (lens: Lens | null | undefined): lens is TermLens => !!lens && 'term' in lens;
->>>>>>> upstream/main
 
 /** One view of the palette: everything or one lens, everywhere or within a place. */
 export interface ViewSpec {
@@ -134,9 +127,8 @@ export type PreviewTarget =
   | { kind: 'turn'; threadId: string; turnIndex: number; side: 'user' | 'agent' }
   /** A thread's latest exchange. */
   | { kind: 'thread'; threadId: string }
-<<<<<<< HEAD
-  /** A ticker's price and change. */
-  | { kind: 'ticker'; symbol: string }
+  /** What a row of a pack's kind shows, drawn by that kind. */
+  | PackPreviewTarget
   // DALTON-HOOK(global-search): preview target for memo and file-content snippet matches
   | {
       kind: 'document';
@@ -146,13 +138,9 @@ export type PreviewTarget =
       snippet: string;
       spans?: [number, number][];
     };
-=======
-  /** What a row of a pack's kind shows, drawn by that kind. */
-  | PackPreviewTarget;
 
 export interface PackPreviewTarget {
   kind: 'pack';
   of: Kind;
   key: string;
 }
->>>>>>> upstream/main

@@ -59,18 +59,10 @@ from src.server.database.workspace_folders import (
 )
 from src.server.database.workspace_names import checked_workspace_name
 from src.server.models.computer import ComputerRemoveResponse, ComputerStatus
-<<<<<<< HEAD
-from src.server.services.computer_usage.events import note_start_failure
-from src.server.services.path_lock_coordination import (
-    STOP_HEARTBEAT_UNAVAILABLE_RECOVERY_S,
-)
-from src.server.services.computer_errors import (
-    ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
-    ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
-=======
 from src.server.services.path_lock_coordination import STOP_HEARTBEAT_UNAVAILABLE_RECOVERY_S
 from src.server.contracts.computer_errors import (
->>>>>>> upstream/main
+    ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
+    ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
     ComputerNotFoundError,
     ComputerPreparingError,
     ComputerRemovalRefused,

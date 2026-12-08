@@ -225,15 +225,9 @@ Dalton 内置标准化财务建模能力（`dalton-model` 技能与 `company-mod
 
 ### 自动化页面与结果私信推送
 
-<<<<<<< HEAD
 - **自动化页面管理**：左侧栏「**自动化**」将「**需要处理**」置顶常驻，支持搜索、分组加载、忽略失败与手动「**立即运行**」（预检判定无新信号正常跳过时会立即清理旧失败提示）。推送设置收拢在右侧详情页，个人自定义任务与公司任务（由管理员在详情页维护）均可清晰查看推送内容与接收目标。
 - **直白中文推送卡片（Everflow 部署及启用渠道能力的实例）**：重要自动任务（财报前瞻/快讯/深度点评、有实质催化的股价异动、周度复盘与财报日历周报）跑完后，推送卡片以直白中文结论（如“原看法增强”）与「查看完整内容」按钮直达原对话（支持飞书、Discord 与个人微信；执行历史同步呈现投递成功、重试中或失败详情）。
 - **个人推送与团队运维通知（启用渠道能力时生效）**：每位成员在 **设置 → 个人设置 → 消息与渠道** 管理个人推送总开关与绑定账号；管理员在 **设置 → 团队管理 → 团队渠道与运维** 的「**运维通知接收位置**」统一配置系统告警、报告任务与数据任务失败提醒的接收位置。
-=======
-**Self-host on Kubernetes.** Manifests for the backend, the web app and the optional SSH tunnel gateway, with a guide from building the images to a running turn, are in [deploy/k8s](deploy/k8s/README.md).
-
-**Read the docs.** [What is LangAlpha](https://docs.langalpha.ai/get-started/what-is-langalpha/) tours the product, and the [CLI reference](https://docs.langalpha.ai/cli/overview/) covers `langalpha` (`la` for short) for terminals and scripts.
->>>>>>> upstream/main
 
 ### 研究总监与财报日历
 
@@ -243,22 +237,7 @@ Dalton 内置标准化财务建模能力（`dalton-model` 技能与 `company-mod
 
 ## 它能用哪些数据
 
-<<<<<<< HEAD
 ### 通用数据源（独立核心安装与 Everflow 部署共用）
-=======
-| Key | Unlocks |
-| --- | --- |
-| `FMP_API_KEY` | Fundamentals, financial statements, macro and analyst data ([free tier](https://site.financialmodelingprep.com/)) |
-| `DAYTONA_API_KEY` | Cloud sandboxes from [Daytona](https://www.daytona.io/). Without it, sandboxes run in local Docker. Each resource tier builds its own snapshot on first use, or run `make daytona-snapshots` to prebuild them |
-| `E2B_API_KEY` | Cloud sandboxes from [E2B](https://e2b.dev/), used when no Daytona key is set. Stopping pauses the sandbox and it resumes in about a second. Each resource tier builds its own template on first use, or run `make e2b-templates` to prebuild them. Set `E2B_DOMAIN` (or `E2B_API_URL` and `E2B_SANDBOX_URL`) for a self-hosted E2B, and `sandbox.e2b.max_timeout` in `agent_config.yaml` to your plan's longest run (Hobby 3600 s, the default; Pro 86400 s). Archive is Daytona only. Platform secrets need `E2B_SECRET_NAMESPACE` and a `header` on each catalog entry |
-| `sandbox.offered_providers: ["ssh"]` in `agent_config.yaml`, with `BYOK_ENCRYPTION_KEY` and `PREVIEW_PROXY_BASE_URL` | Computers on your own Linux machines and Macs. Each user authorizes one client key on a VPS, cloud VM, server or Mac (with Remote Login on) and adds it by address or with a one-line command run there; the agent works there as the login user, in a folder of its own, with a Python runtime it installs under `~/.langalpha` on the first start, downloaded from GitHub and PyPI. The server connects only to public addresses unless `sandbox.ssh.allow_private_addresses` is on, which a machine on your own network, or the one running LangAlpha, needs. By default no key this server holds is sent to the machine, so the built-in data tools that need one (FMP) answer `client_unavailable` there, and the keyless ones (Yahoo Finance) work as anywhere. On a deployment you alone use, `sandbox.ssh.trusted_host: true` sends the machines the same keys as any other computer |
-| `BYOK_ENCRYPTION_KEY` and the `claude-code` extra | Claude threads on your own Claude plan through Claude Code, on by default (`features.claude_code_runtime.enabled: false` in `config.yaml` turns it off). The backend needs the `claude-code` extra, which the Docker images leave out by default: run `uv sync --extra claude-code` on your host, or build the images with `INSTALL_CLAUDE_CODE=true` (set it in `.env` for `make up`; it adds about 400 MB to the backend image). Restart the backend, then open Settings → Model access → Connect a subscription → Claude Code and add a setup token: sign in with Claude there, or paste a token you made with `claude setup-token` on any machine. That token is a separate credential made for LangAlpha, stored encrypted for your account: the runtime never reads, refreshes or writes your own Claude Code sign-in. Until a token is saved, the Claude Code models point you to Model access |
-| `R2_*`, `S3_*` or `OSS_*`, with `storage.provider` | Object storage on Cloudflare R2, AWS S3, Alibaba OSS or MinIO. Holds workspace file snapshots, Drive files, attachments, skill archives, large transcripts and chat widget data, and serves downloads over signed links. Without a bucket these bytes stay in Postgres and chart image capture is off |
-| `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `PARALLEL_API_KEY`, `BOCHA_API_KEY`, `DEEPSEEK_API_KEY` | Web search. The engine is chosen by `search_api` in `agent_config.yaml` (default `tavily`) or per user in Settings |
-| `FIRECRAWL_API_KEY` | Upgraded web fetch and site crawling. The built-in crawler needs no key |
-| `X_BEARER_TOKEN` | X post search and thread lookup. Add it as a vault secret on the Plugins page |
-| `LANGSMITH_API_KEY`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Tracing and metrics |
->>>>>>> upstream/main
 
 | 类别 | 来源 |
 |---|---|
@@ -297,18 +276,7 @@ Dalton 内置标准化财务建模能力（`dalton-model` 技能与 `company-mod
 
 ## 独立核心安装
 
-<<<<<<< HEAD
 如果你想在自己的 Linux 服务器（Ubuntu 22.04/24.04 或 Debian 12，Docker ≥ 28.0）上独立部署 Dalton 核心版：
-=======
-| Store | What it holds |
-| --- | --- |
-| Memory | Durable preferences and findings, per user and per workspace. The agent manages these proactively: it saves what it learns about you and your work, and updates or removes entries that go stale |
-| Profile | Your portfolio, watchlist and preferences, as JSON files the agent reads and updates |
-| Automations | One JSON file per automation. The agent creates, edits or pauses one by writing its file; the server validates each save before it takes effect and reports a refused one in the tool result |
-| Workflows | Saved workflow scripts the agent can run by name, edit or add to |
-| Drive | Files of your own that you and the agent both read and edit, from any workspace. A file marked as a memo keeps every version, with who changed it and why |
-| Transcripts | Every past thread, searchable, so the agent can look up what it did last week. Read-only |
->>>>>>> upstream/main
 
 1. 使用发行包或仓库脚本 `scripts/standalone/init.sh` 完成初始化（自动生成密钥、写入配置并按需构建代码沙箱镜像；全新安装含回环入口默认启用内置本地多用户账号登录与首位管理员引导）；
 2. 按 [独立核心版部署手册](docs/dalton/dev-guide/STANDALONE-DEPLOY.md) 使用核心 Compose 叠加配置，先执行 `docker compose ... build` 构建后端与边缘网关镜像（前端在 `deploy/standalone/Dockerfile.edge` 内构建并打入镜像），再执行 `docker compose ... up -d` 启动全套服务；
@@ -348,12 +316,8 @@ Dalton 内置标准化财务建模能力（`dalton-model` 技能与 `company-mod
 **怎么在 ChatGPT、Claude、Codex 或 Cursor 里连接 Dalton？**
 管理员启用远程 MCP 网关能力后，在外部 AI 客户端添加站点的 `/mcp` 地址并按提示通过浏览器 OAuth 2.1 登录（或使用个人访问令牌通过请求头鉴权），即可按本人账号权限直接调用 Dalton 的数据与研究工具。网页端的授权与个人访问令牌管理卡片位于 **设置 → 个人设置 → 消息与渠道**（当前版本下，该分组需同时启用渠道网关总开关、任一消息渠道、个人日历/邮箱连接器或存在历史连接才会显示）。
 
-<<<<<<< HEAD
 **模型页面显示“请重新连接”？**
 团队共用凭据模式下，由管理员在 **设置 → 团队管理 → 模型与供应商** 重新授权；联系管理员重连即可。
-=======
-The **data provenance** layer records every source the agent touches, outside the model's context: market data and MCP calls, whether the model calls a tool directly or the agent's Python or Bash calls it in the sandbox, web searches and fetched pages, SEC filings, and the files and memory the agent reads. Each record carries the provider, the redacted arguments, a timestamp and a fingerprint of the result, keeps the result itself up to 64 KB, and is tied to the turn and to the agent, main or subagent, that made the call. The Sources panel lists them per turn, and the API returns the same records, so an answer can be checked against what it was built on.
->>>>>>> upstream/main
 
 **仪表盘里的“持仓”能直接下单吗？**
 仪表盘上的“持仓”专用于查看持仓；Dalton 专注投研分析，所有交易决策由投资人自行在券商端执行。
@@ -365,140 +329,9 @@ The **data provenance** layer records every source the agent touches, outside th
 
 ## 给技术同事
 
-<<<<<<< HEAD
 - 开发与运维文档总目录：[docs/dalton/README.md](docs/dalton/README.md)
 - 系统架构与模块地图：[docs/dalton/ARCHITECTURE.md](docs/dalton/ARCHITECTURE.md)
 - 运维与生产部署手册：[docs/dalton/OPERATIONS.md](docs/dalton/OPERATIONS.md)
 - 开发规范与双形态分离原则：[docs/dalton/DEVELOPMENT.md](docs/dalton/DEVELOPMENT.md)
 - 独立核心版部署手册：[docs/dalton/dev-guide/STANDALONE-DEPLOY.md](docs/dalton/dev-guide/STANDALONE-DEPLOY.md)
 - Dalton 构建在开源项目 LangAlpha 之上，上游的说明见 [README.zh-CN.md](README.zh-CN.md) 或 [ginlix-ai/langalpha](https://github.com/ginlix-ai/langalpha)。
-=======
-**Workflows** carry scale further. For a large study the agent runs a workflow, a short JavaScript program that fans work out to subagents with `agent()`, `parallel()` and `pipeline()` in a sandboxed QuickJS runtime on the server. It can run a saved workflow by name or write a new one on the spot. The program, not the conversation, is the loop, so a hundred-company screen does not cost a hundred turns, though it still spends the tokens of a hundred subagents.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ginlix-ai/LangAlpha/main/assets/readme/diagrams/teams.webp" alt="The main agent, whose context holds only the thesis, the plan and the findings, hands work to subagents and to a workflow that fans out to a hundred agent() calls; each sends back its findings, not its tool calls, and the subagents share the workspace files" width="880" />
-</p>
-
-### How the context is built
-
-Every model call is assembled in layers, ordered from most stable to most volatile, so a long session keeps hitting the provider's prompt cache.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ginlix-ai/LangAlpha/main/assets/readme/diagrams/context.webp" alt="One model call as five layers from most stable to most volatile: tools, system prompt, a frozen thread baseline, history and a market-stamp tail, with a cache point after each of the first four" width="880" />
-</p>
-
-- **System prompt.** One template, rendered at the guidance level of the model in use.
-- **Thread baseline.** Read once when a turn starts, then frozen: the workspace, your profile, the MCP server roster, the skills manifest, `agent.md` and both memory tiers. When one of them changes later, the agent gets a short row saying what changed and the baseline stays byte-identical. It is rebuilt after a compaction or once 20 rows pile up.
-- **Runtime rows.** Each turn opens with a row giving the time, the market session when it changed, and how long it has been since the last turn, sent the way each provider expects.
-- **Steering.** A message you send while an agent works, main agent or subagent, lands before its next model call.
-- **Compaction.** Old tool arguments are trimmed first, with the originals kept as files. Near the model's limit, older turns fold into a summary, the full transcript is saved, and the summary tells the agent where to read it.
-
-### Models
-
-LangAlpha isn't tuned only for frontier models. The same tools and middleware drive every model, so an open-weight model can get you comparable results at a fraction of the cost. Switch providers mid-thread, and a failed call retries, then falls back to a model you configure.
-
-Most providers accept the Chat Completions format, but for several it is a compatibility layer that drops what matters. For each provider, LangAlpha picks the API format that serves its models best, such as the OpenAI [Responses API](https://platform.openai.com/docs/api-reference/responses) for OpenAI and Codex, and the Anthropic [Messages API](https://docs.anthropic.com/en/api/messages) for Claude, Kimi, MiniMax and DeepSeek. Two things drive the choice:
-
-- **Thinking is preserved.** Reasoning returns to the model within a turn and across turns, in its provider's own form: Anthropic's signed thinking blocks, OpenAI's encrypted reasoning items, GLM's reasoning text.
-- **Runtime context rides the right channel.** The harness feeds the model a lot of runtime context. It goes as a `developer` message on OpenAI-shaped APIs and a mid-conversation `system` message on Anthropic and GLM, which honor it, and inside the user message elsewhere.
-
-Three dials tune each model, set account-wide or per model in Settings:
-
-- **Prompt guidance.** Frontier models get a lean prompt; smaller models get a detailed one with worked examples and step-by-step procedures. Both come from one template, so they never drift apart.
-- **Reasoning effort.** One scale from `none` to `max`, written to each vendor's own parameter and stepped down to the nearest level a model offers. Override it for a single message from the composer.
-- **Compaction profile.** Eight presets, from 100K to 750K tokens, set how early a long thread is compacted. By default Claude and GPT compact at 500K and other models at what their context window affords.
-
-| How you connect | Providers |
-| --- | --- |
-| Subscription sign-in | Claude (Claude Code), ChatGPT (Codex) |
-| Coding plans | Kimi, GLM, MiniMax, OpenCode Go |
-| API key | OpenAI, Anthropic, Gemini, DeepSeek, Qwen (DashScope), Kimi (Moonshot), GLM (Zhipu), MiniMax, OpenRouter, Groq, Cerebras |
-| Local | Ollama, LM Studio, vLLM |
-
-Keys and OAuth tokens are encrypted at rest with pgcrypto.
-
-### Skills and plugins
-
-Skills follow the [Agent Skills](https://agentskills.io/specification) specification and plugins the [Agent Plugins 1.0.0](https://agent-plugins.org) format. The built-in MCP servers and skills ship as plugin bundles in [`plugins/`](plugins/), the same format you upload or install from a git URL on the Plugins page. On top of the standards, LangAlpha adds:
-
-- **Skills load on demand.** The prompt carries one manifest line per skill, and the full skill loads by slash command or when the agent reads its `SKILL.md`. Tools a skill brings, such as the automation tools, stay hidden until it loads.
-- **Your skills, your commands.** Upload a skill as a zip and give it a slash command of your choosing, or have the agent install one from GitHub into a workspace.
-- **One extension block for plugins.** `mcp.json` stays closed to the format's own fields. Everything LangAlpha adds sits in `plugin.json` under `extensions["ai.langalpha"]`, the format's one extension point: a `description` and an `instruction` per server, which reach the prompt; a `tool_exposure_mode` of `summary` or `detailed`, for how much of each tool the agent sees up front; and `secrets`, naming each credential a server needs and where it binds. Strip the block and the package still installs in any Agent Plugins host. Details in [`plugins/README.md`](plugins/README.md).
-- **Third-party servers run isolated.** A server whose code LangAlpha does not own launches through pinned `uvx` or `npx`, never from the app's own environment, so an SDK upgrade on one side cannot break the other.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ginlix-ai/LangAlpha/main/assets/readme/plugins-builtin-packages.webp" alt="Packages tab of the Plugins page, listing the six built-in plugin bundles" width="720" />
-  <br />
-  <sub><b>Packages</b>: six built-in bundles of MCP servers and skills, each switched on or off as one, with room for 50 of your own</sub>
-</p>
-
-35 skills ship built in:
-
-| Bundle | Skills |
-| --- | --- |
-| Research | DCF model, comps analysis, 3-statement model, model update and check, initiating coverage, earnings preview and analysis, thesis tracker, trade pitch, company profile, competitive analysis, sector overview, impact analysis, catalyst calendar, idea generation, morning note, market watch, deck check, portfolio diagnosis, research conventions |
-| Deliverables | Excel, Word, PowerPoint, PDF, HTML report, interactive dashboard, inline widget, chart annotation, UI design |
-| Service | Onboarding, workflows, product help |
-| Alternative data | X research, web scraping |
-
-Acknowledgement: some research skills are adapted from [anthropics/financial-services-plugins](https://github.com/anthropics/financial-services-plugins).
-
-## Full-stack architecture
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ginlix-ai/LangAlpha/main/assets/readme/diagrams/architecture.webp" alt="Architecture: web, desktop and chat channels reach a multi-worker FastAPI backend whose run lifecycle drives the agent; the agent works in a sandboxed computer whose files persist to Postgres and object storage, and brokerage and remote MCP calls leave through an egress relay that attaches the credentials" width="880" />
-</p>
-
-A turn runs as a background run, independent of the HTTP connection that started it. Events stream over SSE through a per-run Redis stream, so a closed tab or a dropped network loses nothing: the client reconnects and catches up, and finished turns replay from the LangGraph checkpoint. Postgres is the source of truth and Redis is transport, so the backend runs with several workers and any of them can serve the stream, drain the queue or recover an orphaned run. When configured, agent runs trace to LangSmith and the backend exports traces and metrics over OpenTelemetry.
-
-**Files outlive the sandbox.** After each turn, and whenever a computer stops, every workspace folder that changed is snapshotted. The manifest is one Postgres row per path. The bytes go from the sandbox straight to S3-compatible object storage, or stay in Postgres when you run without one. The file browser and downloads keep working while the computer is off, and a recreated sandbox is restored from the snapshot. A Daytona computer left stopped for a week also archives its whole disk to cold storage and resumes from it on the next start.
-
-The **channel gateway** is part of LangAlpha.ai. It carries Slack, Discord, Telegram, Feishu and iMessage conversations into the same chat API the web app uses, and posts automation results to the channel you pick.
-
-### Governed orders
-
-An order moves real money, so it gets its own path. Order tools are pinned to direct JSON calls: one call is one order the system can see, show and stop. A sandbox script could place any number of orders in a single execution, so order tools are never exposed there.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ginlix-ai/LangAlpha/main/assets/readme/diagrams/orders.webp" alt="A governed order: the model's order call is recorded and shown to you for approval, the approval mints an execution token, and the egress relay verifies it, claims the single dispatch and sends the order with the stored credential" width="880" />
-</p>
-
-- **Consent per connection.** When you connect a brokerage you pick which capability groups it carries. The relay refuses any call outside them, whatever the model asks for.
-- **Approval per order.** Live and staged orders wait for you by default and paper orders do not. Each mode is a switch you control.
-- **Exactly one execution.** An approval mints a short-lived token bound to that attempt, that tool and a hash of those arguments. A changed argument, a replay or a second call fails at the relay.
-- **Broker credentials stay out of the sandbox.** Brokerage OAuth tokens and remote MCP credentials are attached by the relay on the host, so code the agent writes never sees them.
-- **A ledger you can read.** Every attempt, approval, rejection and fill lands on the Orders page, and a reconciler settles orders against the broker's own records.
-
-### Security
-
-- **Vault.** Store an API key once and use it from code in any workspace with `from vault import get`. Secrets are encrypted at rest and only the owner can reveal or change them.
-- **Leak redaction.** Every tool result is scanned for known secret values before it reaches the model, and matches are replaced with `[REDACTED:NAME]`. Downloads and shared files get the same treatment.
-- **Sandboxed execution.** Agent code runs in a Daytona, E2B or Docker sandbox, or as the login user on a machine you add over SSH, and protected-path guards refuse tool calls that reach into system directories.
-
-## Roadmap
-
-- [x] Research harness: data in code, persistent workspaces, agent teams
-- [x] LangAlpha.ai and the desktop app
-- [x] Brokerage connections with governed orders
-- [ ] Agents tuned for crypto and prediction markets
-- [ ] Let your own AI agent (ChatGPT, Claude) hand trades to LangAlpha
-
-## Contributing
-
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). The repo holds the backend and agent core ([`src/`](src/)), the web app ([`web/`](web/)), the desktop shell ([`desktop/`](desktop/)) and built-in plugins ([`plugins/`](plugins/)). For partnerships, email [contact@ginlix.ai](mailto:contact@ginlix.ai).
-
-<a href="https://star-history.com/#ginlix-ai/langalpha&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ginlix-ai/langalpha&type=Date&theme=dark" />
-    <img alt="Star history" src="https://api.star-history.com/svg?repos=ginlix-ai/langalpha&type=Date" width="600" />
-  </picture>
-</a>
-
-## Disclaimer
-
-LangAlpha is software, not a financial adviser. Nothing it produces is investment advice or a recommendation to buy or sell any security. Agents act only within the permissions you grant, and you are responsible for every order placed on your accounts. Do your own due diligence.
-
-## License
-
-[Apache 2.0](LICENSE)
->>>>>>> upstream/main

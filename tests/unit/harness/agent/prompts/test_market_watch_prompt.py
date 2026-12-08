@@ -8,11 +8,7 @@ parses, and carries the feed vocabulary the agent needs.
 
 import re
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/prompts/test_market_watch_prompt.py
-import pytest  # DALTON-HOOK(skills-registry): fixture import
-=======
 import pytest
->>>>>>> upstream/main:tests/unit/harness/agent/prompts/test_market_watch_prompt.py
 import yaml
 
 from harness.agent.prompts import get_loader

@@ -10,12 +10,8 @@ import { withCopy } from '@/i18n';
 // index.html's preload listener reports) closes again rather than taking the
 // app down with it, and the next open asks for the code afresh: a lazy
 // component keeps whatever its one load gave it, so a new one is made.
-<<<<<<< HEAD
 // DALTON-HOOK(i18n): CommandPalette reaches McpPrimitives ('mcp') in Dalton chunk graph
-const loadPalette = withCopy(() => import('./CommandPalette'), ['marketView', 'mcp', 'settings', 'setup']);
-=======
-const loadPalette = withCopy(() => import('./CommandPalette'), ['settings', 'setup', ...__PACK_COPY_PALETTE__]);
->>>>>>> upstream/main
+const loadPalette = withCopy(() => import('./CommandPalette'), ['mcp', 'settings', 'setup', ...__PACK_COPY_PALETTE__]);
 interface PaletteProps {
   open: boolean;
   onClose: () => void;
@@ -138,15 +134,12 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       focusWithoutRing(returnToRef.current);
     }
   }, []);
-<<<<<<< HEAD
+  // DALTON-HOOK(mobile-web): pass returnFocusTo option through to setOpen
   const open = useCallback(
     (start?: PaletteStart, options?: PaletteOpenOptions) =>
-      setOpen(true, start ? PREFIXES[start.kind] : '', options?.returnFocusTo),
+      setOpen(true, start ? (PREFIXES.get(start.kind) ?? '') : '', options?.returnFocusTo),
     [setOpen],
   );
-=======
-  const open = useCallback((start?: PaletteStart) => setOpen(true, start ? (PREFIXES.get(start.kind) ?? '') : ''), [setOpen]);
->>>>>>> upstream/main
   const close = useCallback(() => setOpen(false), [setOpen]);
   const preload = useCallback(() => void loadPalette().catch(() => {}), []);
   const returnFocus = useCallback(() => returnToRef.current, []);

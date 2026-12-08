@@ -49,14 +49,9 @@ from src.observability.langsmith_run import (
     TOOL_PROVIDER,
     record_child_run,
 )
-<<<<<<< HEAD
 # DALTON-HOOK(firecrawl-budget): multi-key failover
 from src.tools.web.breaker import CircuitBreaker, CircuitState
-from src.tools.decorators import get_tool_tracker
-=======
-from src.tools.web.breaker import CircuitBreaker
 from src.utils.tracking.tool_usage import get_tool_tracker
->>>>>>> upstream/main
 from src.tools.web.manifest import (
     CAPABILITY_FETCH,
     CapabilitySpec,

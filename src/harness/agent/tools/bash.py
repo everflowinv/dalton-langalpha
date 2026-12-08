@@ -17,28 +17,17 @@ from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
 from pydantic import BaseModel, ConfigDict
 from pydantic.json_schema import SkipJsonSchema
 
-<<<<<<< HEAD:src/ptc_agent/agent/tools/bash.py
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.tools import command_handoff
-# DALTON-HOOK(alphaengine-cache): reuse caller-identity binding helper for bash jobs
-# DALTON-HOOK(sandbox-caller-identity): bind caller identity & tier via Dalton delegate
-from ptc_agent.agent.tools.code_execution import _abound_caller_identity
-from ptc_agent.agent.tools.command_handoff import CommandCall, HandOff
-from ptc_agent.agent.tools.command_wake import Wake
-from ptc_agent.agent.tools.mount_guard import run_guarded
-from ptc_agent.agent.tools.utils import resource_tier_of
-from ptc_agent.core.paths import (
-    MEMO_USER_DIR,
-=======
 from harness.agent.backends.sandbox import SandboxBackend
 from harness.agent.tools import command_handoff
+# DALTON-HOOK(alphaengine-cache): reuse caller-identity binding helper for bash jobs
+# DALTON-HOOK(sandbox-caller-identity): bind caller identity & tier via Dalton delegate
+from harness.agent.tools.code_execution import _abound_caller_identity
 from harness.agent.tools.command_handoff import CommandCall, HandOff
 from harness.agent.tools.command_wake import Wake
 from harness.agent.tools.mount_guard import run_guarded
 from harness.agent.tools.turn_tool import input_schema
 from harness.agent.tools.utils import resource_tier_of
 from harness.core.paths import (
->>>>>>> upstream/main:src/harness/agent/tools/bash.py
     MEMORY_USER_DIR,
     WorkspaceLayout,
 )

@@ -1,13 +1,7 @@
-<<<<<<< HEAD
 import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getBrandName } from '@/config/brand'; // DALTON-HOOK(brand-name)
-=======
-import { BRAND_NAME } from '@/config/brand';
-import React from 'react';
-import { useTranslation } from 'react-i18next';
 import shellParts from 'virtual:packs/shell';
->>>>>>> upstream/main
+import { getBrandName } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import './PageLoading.css';
 
 /**
@@ -54,12 +48,6 @@ function buildByteWalk(word: string, dwell: number): string[] {
   return frames;
 }
 
-<<<<<<< HEAD
-=======
-const BYTE_WALK = buildByteWalk(BRAND_NAME, 6);
-const BYTE_WALK_STYLE = { '--pl-frames': String(BYTE_WALK.length) } as React.CSSProperties;
-
->>>>>>> upstream/main
 interface PageLoadingProps {
   /**
    * `screen` (default) fills the viewport on the page background — for the

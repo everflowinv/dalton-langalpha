@@ -9,8 +9,9 @@ import {
   PencilLine,
   Pin,
   PinOff,
+  // DALTON-HOOK(global-search): icon for on-demand file content search row and personal memo search hits
+  Search,
   Sparkles,
-  // DALTON-HOOK(global-search): icon for personal memo search hits
   StickyNote,
 } from 'lucide-react';
 import type { MatchRange, SearchFileHit, SearchThreadHit, SearchTurnHit } from '@/api/search';
@@ -55,14 +56,10 @@ export interface Verbs extends Names {
   /** A new thread in the workspace (where new work goes when unset), its composer holding a draft. */
   newThread: (workspaceId: string | undefined, draft?: { message?: string; commands?: SlashCommand[] }) => void;
   openFile: (workspaceId: string, path: string) => void;
-<<<<<<< HEAD
   // DALTON-HOOK(global-search): open Dalton memo or workspace file-content hit in target workspace
   openDocument?: (doc: GlobalSearchDocumentItem) => void;
-  openChart: (symbol: string) => void;
-=======
   /** An app path, as a link to it would open it. */
   go: (path: string) => void;
->>>>>>> upstream/main
   copy: (text: string) => void;
   /** Opens an app path in a new tab, a page tab with tabs on; null where none can open (useOpenInNewTab). */
   openInNewTab: ((path: string) => void) | null;
@@ -300,7 +297,6 @@ export function fileRow(hit: SearchFileHit, v: Verbs): PaletteItem {
   };
 }
 
-<<<<<<< HEAD
 /**
  * DALTON-HOOK(global-search): Convert Python Unicode code-point highlight spans
  * into UTF-16 code-unit ranges expected by `Highlighted`.
@@ -410,37 +406,6 @@ export function searchFileContentRow(query: string, v: Verbs): PaletteItem {
     actions: [{ id: 'open', label: v.t('palette.do.open'), icon: Search, effect: 'open', view: { kind: 'fileContent', via: 'drill' } }],
   };
 }
-
-/** `name` may be empty: the row then shows the name its quote carries. In the ticker's own view it offers no way back into it. */
-export function tickerRow(symbol: string, name: string, meta: string | undefined, v: Verbs, { inView = false } = {}): PaletteItem {
-  const mentioning: PaletteAction = {
-    id: 'mentioning',
-    label: v.t('palette.do.threadsMentioning', { symbol }),
-    icon: Search,
-    effect: 'open',
-    view: { kind: 'ticker', symbol, via: 'drill' },
-  };
-  return {
-    id: `ticker:${symbol}`,
-    icon: ChartCandlestick,
-    symbol,
-    title: name,
-    meta,
-    preview: { kind: 'ticker', symbol },
-    actions: [
-      runs('chart', v.t('palette.do.openChart'), ChartCandlestick, () => v.openChart(symbol)),
-      ...inNewTab(buildMarketViewUrl({ symbol }), v),
-      ...(v.newWork.canStartThread
-        ? [runs('new-thread', v.t('palette.do.newThreadAbout', { symbol }), Sparkles, () => v.newThread(undefined, { message: `${symbol} ` }), true)]
-        : []),
-      ...(inView ? [] : [mentioning]),
-      runs('copy-symbol', v.t('palette.do.copySymbol'), Copy, () => v.copy(symbol)),
-    ],
-  };
-}
-
-=======
->>>>>>> upstream/main
 /**
  * What ⌘↵ (and the Ask row) hands to the agent: `text`, to where new work
  * goes, or in a place's scope to that place's agent, still unsent (a new

@@ -311,43 +311,10 @@
     "disabled": "已停用",
     "created": "已创建",
     "executing": "运行中"
-<<<<<<< HEAD
-  },
-  "termRange": {
-    "day": "日内",
-    "week52": "52 周"
-  },
-  "quote": "报价",
-  "optionsChain": "期权链",
-  "options": "期权",
-  "optionType": {
-    "call": "看涨",
-    "put": "看跌"
-  },
-  "optionTypes": {
-    "call": "看涨期权",
-    "put": "看跌期权"
-  },
-  "expiresOn": "{{date}} 到期",
-  "expiration": "到期日",
-  "contract": "合约",
-  "change": "涨跌额",
-  "nMoreContracts": "还有 {{count}} 张",
-  "noOptionsData": "暂无期权数据",
-  "staleOption": "本交易时段未成交，最近一笔成交于纽约时间 {{time}} 公布",
-  "topGainers": "涨幅榜",
-  "topLosers": "跌幅榜",
-  "marketMovers": "市场异动",
-  "noMoversData": "暂无异动数据",
-  "optionsOfType": {
-    "call": "看涨期权",
-    "put": "看跌期权"
   },
   "discarded": {
     "output_cap": "工具调用未执行：回复超出输出上限被截断",
     "malformed_call": "工具调用未执行：调用格式错误",
     "interrupted": "工具调用未执行：模型输出中断"
-=======
->>>>>>> upstream/main
   }
 }

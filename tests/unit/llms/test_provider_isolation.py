@@ -61,25 +61,10 @@ from PIL import Image
 
 import src.llms.llm as llm_module
 from src.llms.claude_code import ClaudeCodeTarget
-<<<<<<< HEAD
-from ptc_agent.agent.main_state import MainAgentState
+from harness.agent.main_state import MainAgentState
 # DALTON-HOOK(dalton-patch-tool-calls): Dalton runs the upstream dangling-call
 # repair middleware as a subclass, so the stack-order check maps it back.
 from src.dalton.middleware.patch_tool_calls import DaltonPatchToolCallsMiddleware
-from ptc_agent.agent.middleware.compaction import middleware as compaction_module
-from ptc_agent.agent.middleware.compaction import utils as compaction_utils
-from ptc_agent.agent.middleware.compaction.compact import Summarizer
-from ptc_agent.agent.middleware.compaction.middleware import CompactionMiddleware
-from ptc_agent.agent.middleware.compaction.notes import NotesOffMiddleware
-from ptc_agent.agent.middleware.file_operations.multimodal_strip import MultimodalStripMiddleware
-from ptc_agent.agent.middleware.market_watch import MarketWatchMiddleware
-from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
-from ptc_agent.agent.middleware.system_prompt_caching import SystemPromptCacheMiddleware
-from ptc_agent.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
-from ptc_agent.agent.middleware.runtime_context.baseline import BaselineContextMiddleware
-from ptc_agent.agent.middleware.runtime_context.frozen_prompt import (
-=======
-from harness.agent.main_state import MainAgentState
 from harness.agent.middleware.compaction import middleware as compaction_module
 from harness.agent.middleware.compaction import utils as compaction_utils
 from harness.agent.middleware.compaction.compact import Summarizer
@@ -93,7 +78,6 @@ from harness.agent.middleware.system_prompt_caching import SystemPromptCacheMidd
 from harness.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
 from harness.agent.middleware.runtime_context.baseline import BaselineContextMiddleware
 from harness.agent.middleware.runtime_context.frozen_prompt import (
->>>>>>> upstream/main
     FrozenPromptMiddleware,
     SystemPinMiddleware,
 )
@@ -558,7 +542,6 @@ def test_the_stack_keeps_the_main_agents_order():
     ):
         AgentBuilder(config).build(llm=llm, thread_id="t-1", sandbox=MagicMock(), mcp_registry=MagicMock())
 
-<<<<<<< HEAD
     def shared(m):
         # DALTON-HOOK(dalton-patch-tool-calls): the repair middleware runs as
         # Dalton's subclass of the upstream one; for this order check it is
@@ -567,12 +550,8 @@ def test_the_stack_keeps_the_main_agents_order():
             return PatchToolCallsMiddleware
         return type(m)
 
-    ours = [type(m) for m in _stack("claude-sonnet-5-5", llm, "prompt")]
-    assert [shared(m) for m in built[0] if shared(m) in ours] == ours
-=======
     ours = [type(m) for m in _stack("claude-sonnet-5-5", llm, "prompt", market_watch=runs("finance"))]
-    assert [type(m) for m in built[0] if type(m) in ours] == ours
->>>>>>> upstream/main
+    assert [shared(m) for m in built[0] if shared(m) in ours] == ours
 
 
 @contextlib.contextmanager
@@ -710,16 +689,13 @@ RENDER_TARGETS = ["claude-sonnet-5-5", "deepseek-flash"]
 # One render per deployment: finance adds its market calendar, its identity
 # lines and its market watch to the main agent's.
 _GOLDEN = Path(__file__).parent / "golden" / "thread_render.json"
-<<<<<<< HEAD
 # DALTON-HOOK(extended-hours-quotes): re-recorded once for this tree, and only
 # after a full diff of every call showed the sole delta from the upstream
 # recording was the market-watch stamp's quote-line spacing (Dalton's quote
 # formatter clusters "price +change" with single spaces; upstream double-spaces
 # every part). Nothing else in either target's render moved. Do not re-record
 # to quiet a failure without that diff in hand.
-=======
 _GOLDEN_BASE = Path(__file__).parent / "golden" / "thread_render.base.json"
->>>>>>> upstream/main
 _IMAGE_DATA = re.compile(r"(?:data:image/[a-z]+;base64,)?iVBORw0KGgo[A-Za-z0-9+/=]+")
 
 

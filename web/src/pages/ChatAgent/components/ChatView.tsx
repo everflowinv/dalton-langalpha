@@ -142,12 +142,8 @@ import { preloadableLazy } from '@/lib/lazyWithMotion';
 
 // Preloadable: a lazy panel suspends on its first render even with its code
 // in, and its boundary's 300ms reveal throttle left a preloaded panel blank.
-<<<<<<< HEAD
 // DALTON-HOOK(monitors): FilePanel reaches PublishDialog ('monitors')
-const FilePanel = preloadableLazy(withCopy(() => import('./FilePanel'), ['monitors', 'publish', 'vault']));
-=======
-const FilePanel = preloadableLazy(withCopy(() => import('./FilePanel'), ['publish', 'vault', ...__PACK_COPY_FILE_PANEL__]));
->>>>>>> upstream/main
+const FilePanel = preloadableLazy(withCopy(() => import('./FilePanel'), ['monitors', 'publish', 'vault', ...__PACK_COPY_FILE_PANEL__]));
 const loadFilePanel = FilePanel.preload;
 // The panel opens on the fold spring, which leaves the chat's edge almost
 // where it was for the first frames, and shuts on the collapse curve, as a
@@ -184,17 +180,13 @@ import { publishSidebarAgents, clearSidebarAgents } from './sidebarAgentsBridge'
 import { useRightPanel } from './chatView/useRightPanel';
 import { handChatStrips, releaseChatStrips } from './filePanel/freshStrips';
 import { handOffToggleFocus } from './filePanel/panelToggleFocus';
-import { packTabView } from './filePanel/tabViews';
+// DALTON-HOOK(mobile-web): packTabView no longer needed after disabling content-area drag-to-close on mobile FilePanel
 import { PanelLoadingStrip } from './filePanel/PanelLoadingStrip';
 import { usePanelFiles } from './chatView/usePanelFiles';
-<<<<<<< HEAD
-import { usePanelChart } from './chatView/usePanelChart';
 // DALTON-HOOK(channel-deep-links): resolve ?chart=&layer= and ?widget= deep links in ChatView
 import { useChannelDeepLinks } from './chatView/useChannelDeepLinks';
-=======
 import { PackChatProviders, PackThreadProviders } from './chatView/packProviders';
 import { createSendContext } from './chatView/sendContext';
->>>>>>> upstream/main
 import { useMessageActionBundles } from './chatView/useMessageActionBundles';
 // DALTON-HOOK(team-sharing): read-only state, banner, and disabled composer for colleague threads
 import {
@@ -993,20 +985,14 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     }
   }, [isCompacting, isLoading, handleStop, stableStopCompaction]);
 
-<<<<<<< HEAD
-  const panelChart = usePanelChart(chatInputRef);
+  const [sendContext] = useState(createSendContext);
   // DALTON-HOOK(skills-registry): send dalton-market-watch when upstream research skills are hidden
   const marketWatchSkillName =
     (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
       ? 'dalton-market-watch'
       : 'market-watch';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, panelChart.viewsForSend(), marketWatchSkillName));
-=======
-  const [sendContext] = useState(createSendContext);
-  const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, sendContext.collect()));
->>>>>>> upstream/main
+    hostSendParts(!!marketWatch && marketWatchEnabled, present, sendContext.collect(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.
@@ -1356,10 +1342,16 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }, []);
 
   // DALTON-HOOK(channel-deep-links): parse ?chart=&layer= (open chart panel & focus layer) and ?widget= (scroll/highlight widget)
+  const handleOpenChartDeepLink = useCallback(
+    (spec: { symbol: string; timeframe: string; workspaceId: string }) => {
+      handleOpenPackTab({ kind: 'pack', packKind: 'chart', ask: spec });
+    },
+    [handleOpenPackTab],
+  );
   useChannelDeepLinks({
     active: isActive,
     workspaceId,
-    onOpenChart: handleOpenChart,
+    onOpenChart: handleOpenChartDeepLink,
     messagesDeps: messages,
   });
   // The file panel's props are one compiled scope, so this handler's per-chunk
@@ -2344,15 +2336,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                 --composer-h for the list's bottom padding and the jump pill. */}
             <div
               ref={publishComposerHeight}
-<<<<<<< HEAD
-              // DALTON-HOOK(mobile-web): respect iPhone Home Indicator safe-area inset on mobile floating composer
-              className={`absolute inset-x-0 bottom-0 z-10 pointer-events-none ${isMobile ? 'px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]' : 'p-4'} flex justify-center`}
-=======
               className={cn(
                 'composer-home absolute inset-x-0 bottom-0 z-10 pointer-events-none flex justify-center',
                 isMobile ? 'px-3 pt-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]' : 'px-4 pt-4 pb-2',
               )}
->>>>>>> upstream/main
             >
               {/* Re-declares --composer-h for the same reason the transcript
                   content does (TRANSCRIPT_BOTTOM_PAD): nothing in the stack
@@ -2400,52 +2387,15 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                         title={othersTurnWords(t, othersTurn.name, othersTurn.waiting)}
                       />
                     )}
-<<<<<<< HEAD
-                    <div data-handoff="composer">
-                      <ChatInput
-                        ref={chatInputRef}
-                        // DALTON-HOOK(composer-drafts): persist draft per thread or per workspace new chat
-                        draftKey={panelThreadId ? `thread:${panelThreadId}` : (workspaceId ? `ws:${workspaceId}:new` : undefined)}
-                        // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
-                        retryTargetId={retryTargetId}
-                        onSend={handleSendWithAttachments}
-                        {...composerDeck}
-                        disabled={isLoadingHistory || !workspaceId || !!pendingInterrupt}
-                        sendHeld={!!othersTurn}
-                        onStop={handleStopButton}
-                        isLoading={isLoading}
-                        isCompacting={!!isCompacting}
-                        files={mentionFiles}
-                        tokenUsage={tokenUsage}
-                        tokenUsagePending={isLoadingHistory}
-                        threadId={panelThreadId}
-                        onAction={handleAction}
-                        model={threadModel.model}
-                        sendModel={threadModel.sendModel}
-                        // DALTON-HOOK(antigravity-series): pass sendModelSeq so real ChatInput.getModelOptions() carries modelPickSeq
-                        sendModelSeq={threadModel.sendModelSeq}
-                        // DALTON-HOOK(antigravity-series): clear local effort alongside Antigravity model switch
-                        onPickModel={handlePickThreadModel}
-                        threadModels={threadModels}
-                        subagentsAllowed={threadSubagents.allowed}
-                        onToggleSubagents={threadSubagents.setAllowed}
-                        tuning={threadTuning.tuning}
-                        onPickReasoningEffort={threadTuning.setReasoningEffort}
-                        onPickFastMode={threadTuning.setFastMode}
-                        selectedWorkspaceId={workspaceId}
-                        inHome={isHome}
-                        header={tray.strip}
-                        toolbarStatus={(privacyChip || tray.dock) && <>{privacyChip}{tray.dock}</>}
-                        notices={composerNotices}
-                      />
-                    </div>
-=======
                     <ComposerGround home={getComposer} scroller={getMainScrollRoot} docked={composerDock.docked}>
                       <div data-handoff="composer">
                         <ChatInput
                           ref={chatInputRef}
+                          // DALTON-HOOK(composer-drafts): persist draft per thread or per workspace new chat
+                          draftKey={panelThreadId ? `thread:${panelThreadId}` : (workspaceId ? `ws:${workspaceId}:new` : undefined)}
+                          // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
+                          retryTargetId={retryTargetId}
                           onSend={handleSendWithAttachments}
-                          draftKey={composerDraftKey}
                           {...composerDeck}
                           disabled={isLoadingHistory || !workspaceId || !!pendingInterrupt}
                           sendHeld={!!othersTurn}
@@ -2459,7 +2409,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                           onAction={handleAction}
                           model={threadModel.model}
                           sendModel={threadModel.sendModel}
-                          onPickModel={pickThreadModel}
+                          // DALTON-HOOK(antigravity-series): pass sendModelSeq so real ChatInput.getModelOptions() carries modelPickSeq
+                          sendModelSeq={threadModel.sendModelSeq}
+                          // DALTON-HOOK(antigravity-series): clear local effort alongside Antigravity model switch
+                          onPickModel={handlePickThreadModel}
                           threadModels={threadModels}
                           subagentsAllowed={threadSubagents.allowed}
                           onToggleSubagents={threadSubagents.setAllowed}
@@ -2486,7 +2439,6 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                         />
                       )}
                     </ComposerGround>
->>>>>>> upstream/main
                     {/* Last in the stack: the parent's sibling gap gives every
                         row after the first a top margin, so one mounted ahead
                         of the others would shift them by it. */}
@@ -2567,22 +2519,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
             animate={{ x: 0 }}
             transition={TWEEN.enter}
             onAnimationComplete={onSheetLanded}
-<<<<<<< HEAD
             // DALTON-HOOK(mobile-web): disable content-area horizontal drag-to-close so wide tables, PDFs, HTML reports and browser views pan freely; close via top back button or browser back
-=======
-            // A tab that pans with the same rightward swipe (a chart) closes by its button.
-            drag={packTabView(activeTabKind)?.pans ? false : 'x'}
-            dragConstraints={{ left: 0, right: 0 }}
-            dragElastic={{ left: 0, right: 0.5 }}
-            onDragEnd={(_: unknown, info: PanInfo) => {
-              if (info.velocity.x > 300 || info.offset.x > 120) {
-                leaveFiles(() => {
-                  setRightPanelType(null);
-                  popPanelHistory();
-                });
-              }
-            }}
->>>>>>> upstream/main
             className="flex overflow-hidden mobile-panel-overlay"
             style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 30, backgroundColor: 'var(--color-bg-page)' }}
           >

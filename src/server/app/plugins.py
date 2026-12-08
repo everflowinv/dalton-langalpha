@@ -264,30 +264,24 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
     rows = await list_plugins(user_id)
     components = await _components_by_plugin(user_id)
     withheld = await _withheld_by_plugin(user_id, rows, components)
-<<<<<<< HEAD
+    disables, gone_without = await asyncio.gather(
+        list_account_disables(user_id), withheld_for(user_id)
+    )
     # DALTON-HOOK(research-source-access): hide bundled research plugins that are not readable by external members
     from src.dalton.research_source_access import filter_bundled_plugins_for_user
 
     bundled_plugins = await filter_bundled_plugins_for_user(
-        await list_bundled((await list_account_disables(user_id)).bundles),
+        await list_bundled(
+            disables.bundles,
+            {"mcp": gone_without.names, "skill": bundle_skills(gone_without.names)},
+        ),
         user_id,
-=======
-    disables, gone_without = await asyncio.gather(
-        list_account_disables(user_id), withheld_for(user_id)
->>>>>>> upstream/main
     )
     # Bundles ship with the app rather than being installed, so they lead the
     # list and are not counted against the user's slots.
     return PluginListResponse(
         plugins=[
-<<<<<<< HEAD
             *bundled_plugins,
-=======
-            *await list_bundled(
-                disables.bundles,
-                {"mcp": gone_without.names, "skill": bundle_skills(gone_without.names)},
-            ),
->>>>>>> upstream/main
             *[
                 plugin_row_to_info(
                     r,

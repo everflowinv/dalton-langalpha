@@ -279,26 +279,32 @@ async def _published(result: Result, outbox: Outbox, call: CommandCall) -> Resul
 
 async def _publish(outbox: Outbox, call: CommandCall) -> OutboxPublished:
     """Store and stream what a job published, for the workspace it ran for."""
-<<<<<<< HEAD:src/ptc_agent/agent/tools/command_handoff.py
-    # Lazy: a build with no server behind it, and every run that published
-    # nothing, never loads the store.
-    from src.tools.chart_annotation.layers import publish_outbox
-
-    cfg = (call.config or {}).get("configurable") or {}
-    workspace_id = cfg.get("workspace_id")
-    # DALTON-HOOK(channel-chart-snapshot): pass turn identity so DM chart snapshots persist pending in the same tx
-    return await publish_outbox(
-        outbox,
-        str(workspace_id) if workspace_id else None,
-        thread_id=str(cfg.get("thread_id")) if cfg.get("thread_id") else None,
-        run_id=str(cfg.get("run_id")) if cfg.get("run_id") else None,
-        user_id=str(cfg.get("user_id")) if cfg.get("user_id") else None,
-    )
-=======
     take = job_outbox()
     if take is None:
         return OutboxPublished()
-    workspace_id = ((call.config or {}).get("configurable") or {}).get("workspace_id")
+    cfg = (call.config or {}).get("configurable") or {}
+    workspace_id = cfg.get("workspace_id")
+    # DALTON-HOOK(channel-chart-snapshot): pass turn identity so DM chart snapshots persist pending in the same tx
+    thread_id = str(cfg.get("thread_id")) if cfg.get("thread_id") else None
+    run_id = str(cfg.get("run_id")) if cfg.get("run_id") else None
+    user_id = str(cfg.get("user_id")) if cfg.get("user_id") else None
+    if (
+        (thread_id or run_id or user_id)
+        and getattr(take, "__module__", "") == "src.packs.finance.agent"
+    ):
+        from src.tools.chart_annotation.layers import publish_outbox
+
+        published = await publish_outbox(
+            outbox,
+            str(workspace_id) if workspace_id else None,
+            thread_id=thread_id,
+            run_id=run_id,
+            user_id=user_id,
+        )
+        return OutboxPublished(
+            text=published.text,
+            artifact={"chart_layers": published.layers} if published.layers else {},
+        )
     return await take(outbox, str(workspace_id) if workspace_id else None)
 
 
@@ -317,7 +323,6 @@ def _outbox_taker(parts: tuple[AgentPart, ...]) -> JobOutbox | None:
             + " both take a job's outbox, whose lines carry no type to route them by"
         )
     return takers[0].job_outbox if takers else None
->>>>>>> upstream/main:src/harness/agent/tools/command_handoff.py
 
 
 def _marking_running_reads(render: Render) -> Render:

@@ -6,17 +6,11 @@ and turns a save of its file into a create, update or delete.
 
 from __future__ import annotations
 
-<<<<<<< HEAD:src/ptc_agent/agent/backends/automations.py
 from typing import Any  # DALTON-HOOK(standalone-core)
 
-from ptc_agent.agent.backends.db_json_folder import DbJsonFolderRoute
-from ptc_agent.agent.backends.db_json_route import README_FILE
-from ptc_agent.core.paths import SandboxLayout
-=======
 from src.server.agent_files.db_json_folder import DbJsonFolderRoute
 from src.server.agent_files.db_json_route import README_FILE
 from harness.core.paths import SandboxLayout
->>>>>>> upstream/main:src/server/agent_files/automations.py
 from src.server.services.automations import file
 
 __all__ = ["README_FILE", "AutomationsBackend", "render_automations_readme"]  # DALTON-HOOK(standalone-core)

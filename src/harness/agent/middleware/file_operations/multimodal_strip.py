@@ -22,11 +22,10 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 from typing_extensions import NotRequired
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/file_operations/multimodal_strip.py
-from ptc_agent.agent.middleware._message_utils import order_tool_results_first
+from harness.agent.middleware._message_utils import order_tool_results_first
 # DALTON-HOOK(attachment-native-cap): the byte-total cut's thinking handling.
-from ptc_agent.agent.middleware.file_operations.image_fit import fit_images, unsaved_upload_name
-from ptc_agent.agent.middleware.thinking_binding import (
+from harness.agent.middleware.file_operations.image_fit import fit_images, unsaved_upload_name
+from harness.agent.middleware.thinking_binding import (
     UNSENT_THINKING_KEY,
     UnsentThinkingState,
     _union,
@@ -35,11 +34,6 @@ from ptc_agent.agent.middleware.thinking_binding import (
     unsent_thinking,
     without_thinking,
 )
-=======
-from harness.agent.middleware._message_utils import order_tool_results_first
-from harness.agent.middleware.file_operations.image_fit import fit_images, unsaved_upload_name
-from harness.agent.middleware.thinking_binding import checked_thinking_end
->>>>>>> upstream/main:src/harness/agent/middleware/file_operations/multimodal_strip.py
 from src.llms.attachment_payload import FILE_BLOCK_TYPES, IMAGE_BLOCK_TYPES, block_type
 from src.llms.llm import (
     get_image_types,
@@ -784,7 +778,7 @@ class MultimodalStripMiddleware(AgentMiddleware):
             # ``pdf_pages`` is imported here: ``compaction`` imports this module
             # (offloading takes remove_attachments from it), so a module-level
             # import would cycle.
-            from ptc_agent.agent.middleware.compaction.utils import pdf_pages
+            from harness.agent.middleware.compaction.utils import pdf_pages
 
             state = getattr(request, "state", None) or {}
             already = set(state.get("_removed_attachment_ids") or ())

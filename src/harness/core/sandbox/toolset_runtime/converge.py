@@ -16,11 +16,8 @@ import http.client
 import json
 import os
 import platform
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/toolset_runtime/converge.py
 import posixpath  # DALTON-HOOK(sandbox-gridcraft)
-=======
 import re
->>>>>>> upstream/main:src/harness/core/sandbox/toolset_runtime/converge.py
 import shutil
 import stat
 import sys

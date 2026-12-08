@@ -10,11 +10,8 @@ import asyncio
 import dataclasses
 import functools
 import hashlib
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/execution.py
 import json  # DALTON-HOOK(wrapper-gap-recovery)
-=======
 import math
->>>>>>> upstream/main:src/harness/core/sandbox/execution.py
 import shlex
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -301,7 +298,6 @@ def _job_env(
         env[ALLOWED_SERVERS_ENV] = _allowed_servers_value(context.allowed_servers)
     if context.call_id:
         env[livefs_protocol.CALL_ENV] = context.call_id
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/execution.py
     # DALTON-HOOK(drive-kill-switch): advertise Drive / Drive-memo availability to sandbox `la` CLI
     try:
         from src.config.features import system_flag
@@ -323,10 +319,7 @@ def _job_env(
     except Exception:
         pass
     env.setdefault("DALTON_CALLER_THREAD", str(context.thread_id or "").strip())
-    return env
-=======
     return command_env({**env, **(extra or {})})
->>>>>>> upstream/main:src/harness/core/sandbox/execution.py
 
 
 def _job_dirs(
@@ -650,7 +643,7 @@ def _wrapper_import_candidate(raised: str | None) -> str | None:
     return server
 
 
-async def _installed_wrapper_servers(sandbox: "PTCSandbox") -> frozenset[str]:
+async def _installed_wrapper_servers(sandbox: "Sandbox") -> frozenset[str]:
     """The wrapper names this workspace's own install recorded, or none.
 
     The registry is the computer's shared view: a sibling workspace's sync
@@ -772,16 +765,6 @@ async def _run_code(
     code_dir, log_dir = _job_dirs(sandbox, context.thread_id, ref)
     code_abs = f"{code_dir}/{ref.command_id}.py"
     workspace = sandbox.workspace().workspace
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/execution.py
-    env = _job_env(sandbox, ref, context)  # DALTON-HOOK(sandbox-caller-identity)
-    # A display-less backend for pyplot, chosen without importing matplotlib,
-    # and the turn's folder for the shipped sitecustomize.
-    env["MPLBACKEND"] = "Agg"
-    env[TURN_CWD_ENV] = workspace
-    # The module the run's own unhandled exception failed to import, apart
-    # from its output: all a missing import is read from.
-    env[EXCEPTION_FILE_ENV] = f"{ref.state_dir}/{_jobs.RAISED_FILE}"
-=======
     env = _job_env(
         sandbox,
         ref,
@@ -795,8 +778,7 @@ async def _run_code(
             # apart from its output: all a missing import is read from.
             EXCEPTION_FILE_ENV: f"{ref.state_dir}/{_job_protocol.RAISED_FILE}",
         },
-    )
->>>>>>> upstream/main:src/harness/core/sandbox/execution.py
+    )  # DALTON-HOOK(sandbox-caller-identity)
     warnings = " ".join(f"-W {shlex.quote(w)}" for w in _CODE_RUN_WARNINGS)
     spec = _jobs.JobSpec(
         ref=ref,

@@ -132,14 +132,10 @@ def brokerage_by_name(name: str) -> Brokerage | None:
 
 
 def _host_of(url: str | None) -> str | None:
-<<<<<<< HEAD
-    # DALTON-HOOK(hide-trading): guard non-string urls before urlsplit in brokerage checks
-    if not url or not isinstance(url, str):
-=======
     # The host as a resolver looks it up, so every spelling of a broker's
     # host is that broker; one with no such form is none of them.
-    if not url:
->>>>>>> upstream/main
+    # DALTON-HOOK(hide-trading): guard non-string urls before urlsplit in brokerage checks
+    if not url or not isinstance(url, str):
         return None
     try:
         return canonical_host(urlsplit(url).hostname)

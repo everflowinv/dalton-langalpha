@@ -44,11 +44,7 @@
   "deliveryDefaultUnavailable": "Unavailable. Try again shortly.",
   "deliveryDefaultFailed": "Couldn't set the default.",
   "deliveryNamedProblem": "{{name}}: {{message}}",
-<<<<<<< HEAD
   "deliveryManagedByDaltonNotify": "Delivery for this task is managed in Dalton notification settings.",
-  "marketIndex": "Index",
-=======
->>>>>>> upstream/main
   "priceSymbol": "Symbol",
   "minutes": "minutes",
   "intervalMinutes": "Minutes between runs",
@@ -75,11 +71,7 @@
   "newAutomation": "New automation",
   "blankAutomation": "Blank automation",
   "fromTemplate": "From a template",
-<<<<<<< HEAD
-  "tagline": "Run scheduled analysis automatically, or trigger alerts and research on price moves.",
-=======
   "tagline": "Run the agent on a schedule.",
->>>>>>> upstream/main
   "startFrom": "Start from",
   "blankAutomationDesc": "Write the instruction and choose when it runs.",
   "cadenceOnce": "once, when you pick",

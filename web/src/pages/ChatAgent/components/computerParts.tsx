@@ -186,10 +186,6 @@ export function ComputerNotes({ computer, thisMac, prepareHintId, primaryNote = 
       {failure && <StartFailureNote failure={failure} className="computer-card-note" />}
       {thisMac?.paused && (
         <p className="computer-card-note">
-<<<<<<< HEAD
-          {/* DALTON-HOOK(ui-unify): interpolate active brand name in fallback copy */}
-=======
->>>>>>> upstream/main
           {t('computer.remoteControl.paused', 'Remote control is paused. Resume it from the {{brand}} menu.')}
         </p>
       )}

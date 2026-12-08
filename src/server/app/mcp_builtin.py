@@ -86,17 +86,15 @@ async def list_builtin_servers(
     from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
 
     visible_builtins = await filter_builtin_mcp_servers_for_user(
-        [s for s in setup.agent_config.mcp.servers if getattr(s, "enabled", True)],
+        [
+            s
+            for s in runtime.agent_config.mcp.servers
+            if getattr(s, "enabled", True) and s.name not in withheld.names
+        ],
         user_id,
     )
     servers = []
-<<<<<<< HEAD
     for s in visible_builtins:
-=======
-    for s in runtime.agent_config.mcp.servers:
-        if not getattr(s, "enabled", True) or s.name in withheld.names:
-            continue
->>>>>>> upstream/main
         connector = connectors.get(s.name)
         owner = owners.get(s.name)
         servers.append(
@@ -130,17 +128,12 @@ async def set_builtin_enabled(
     """Account-wide toggle for a builtin. Applies to every workspace of the
     user, and no workspace marker can re-enable it. The DB layer fans the
     ``mcp_config_version`` bump out in the same transaction."""
-<<<<<<< HEAD
-    if name not in builtin_names():
-        raise HTTPException(status_code=404, detail="Unknown builtin server")
+    await _require_offered(name, user_id)
     # DALTON-HOOK(research-source-access): reject toggles for research builtins hidden from external users
     from src.dalton.research_source_access import is_builtin_mcp_server_hidden_for_user
 
     if await is_builtin_mcp_server_hidden_for_user(name, user_id):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
-=======
-    await _require_offered(name, user_id)
->>>>>>> upstream/main
     await set_account_disable(user_id, "server", name, disabled=not body.enabled)
     return {"name": name, "enabled": body.enabled}
 
@@ -164,9 +157,7 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
     empty tool list would state as fact something only this process believes;
     the caller is told the difference and says so.
     """
-<<<<<<< HEAD
-    if name not in builtin_names():
-        raise HTTPException(status_code=404, detail="Unknown builtin server")
+    await _require_offered(name, user_id)
     # DALTON-HOOK(research-source-access): reject hidden builtins & sanitize federated tool descriptions for external users
     from src.dalton.research_source_access import (
         filter_mcp_registry_for_caller,
@@ -175,11 +166,7 @@ async def get_builtin_server_tools(name: str, user_id: CurrentUserId) -> dict:
 
     if await is_builtin_mcp_server_hidden_for_user(name, user_id):
         raise HTTPException(status_code=404, detail="Unknown builtin server")
-    from ptc_agent.core.mcp_registry import get_global_registry
-=======
-    await _require_offered(name, user_id)
     from harness.core.mcp_registry import get_global_registry
->>>>>>> upstream/main
 
     registry = get_global_registry()
     effective_registry, _was_filtered = await filter_mcp_registry_for_caller(

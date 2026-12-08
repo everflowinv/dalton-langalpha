@@ -168,14 +168,10 @@ def _graph_build_of(model_name: str, client: Any) -> dict[str, Any]:
     }
 
 
-<<<<<<< HEAD
-def capture(model_name: str) -> dict[str, Any]:
-    # DALTON-HOOK(test-isolation): no DB catalog lookup and no keepalive socket probe while capturing
-    from src.dalton.database import team_model_catalog as tmc_db
-=======
 def capture(model_name: str, *, graph_build: bool = True) -> dict[str, Any]:
     """The model's pin; without ``graph_build``, its client and request alone."""
->>>>>>> upstream/main
+    # DALTON-HOOK(test-isolation): no DB catalog lookup and no keepalive socket probe while capturing
+    from src.dalton.database import team_model_catalog as tmc_db
     from src.llms.llm import create_llm
 
     with (

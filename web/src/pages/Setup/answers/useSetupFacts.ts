@@ -28,15 +28,11 @@ import { isPlatformMode } from '@/config/hostMode';
 import { isDaltonBuild } from '@/config/brand';
 import type { SetupStatus } from '@/api/setup';
 import { useSetupStatus } from '@/hooks/useServerSetup';
-<<<<<<< HEAD
+import { useServerPacks } from '@/hooks/useServerPacks';
 import { isDaltonSetupProviderAllowed } from '@/config/daltonSetup';
+import { afterSetupPathFor } from './afterSetup';
 import { useDaltonTeamModelsAvailable } from './useTeamModelsAvailable';
 import { effectiveModelsAnswer, isDaltonEverflowCuratedEmpty, nextSetupPath, nextSetupStep, readAnswers, resolveDaltonCuratedProviders, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
-=======
-import { useServerPacks } from '@/hooks/useServerPacks';
-import { afterSetupPathFor } from './afterSetup';
-import { nextSetupPath, nextSetupStep, readAnswers, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
->>>>>>> upstream/main
 
 /**
  * The server's own step, from its setup status: owed while it says the step is,
@@ -61,9 +57,9 @@ export const homeMachine = (computers: readonly Computer[]): Computer | null =>
 
 export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: number | false } = {}) {
   const { progress, isLoading: progressLoading, isError: progressFailed, refetch: refetchProgress } = useOnboardingProgress({ refetchInterval });
-<<<<<<< HEAD
   // DALTON-HOOK(dalton-setup): read entry-safe Dalton team-model availability while setup runs on answers
   const rawAnswers = readAnswers(progress);
+  const afterSetup = afterSetupPathFor(useServerPacks());
   const running = !!rawAnswers && !progress?.setup_completed_at;
   const { providers, byokEnabled, isLoading: providersLoading, unread: providersUnread } = useConfiguredProviders({ enabled: running });
   const { policy } = useAccount();
@@ -71,11 +67,6 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
   const answers = rawAnswers
     ? { ...rawAnswers, models: effectiveModelsAnswer(rawAnswers.models, team.available) }
     : null;
-=======
-  const answers = readAnswers(progress);
-  const afterSetup = afterSetupPathFor(useServerPacks());
-  const running = !!answers && !progress?.setup_completed_at;
->>>>>>> upstream/main
   const ownAnswer = answers?.runsOn === 'own_computer';
   const computers = useComputers({ enabled: running });
   const deployment = useSetupStatus({ enabled: running && !isDaltonBuild });

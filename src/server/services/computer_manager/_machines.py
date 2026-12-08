@@ -70,14 +70,9 @@ from src.server.services.computer_start_failure import describe_start_failure
 from src.server.services import activity
 from src.server.services.activity import Action
 from src.server.services.account import refuse_machine_use
-<<<<<<< HEAD
-from src.server.services.computer_usage.events import note_start_path
-from src.server.services.computer_errors import (
-    ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
-=======
 from src.server.services.computer_usage.events import note_start_failure, note_start_path
 from src.server.contracts.computer_errors import (
->>>>>>> upstream/main
+    ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
     NeedsComputer,
     ProviderNotOffered,
     UnknownResourceTier,

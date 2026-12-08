@@ -150,13 +150,10 @@ class Sandbox:
         self, config: CoreConfig, mcp_registry: MCPRegistry | None = None,
         *, resource_tier: str | None = None,
         host_unavailable_policy: HostUnavailablePolicy | None = None,
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/ptc_sandbox.py
         # DALTON-HOOK(stop-backup-attach): reuse an existing provider and optionally disable generic reconnect on temporary stop-backup attach
         provider: SandboxProvider | None = None,
         allow_reconnect: bool = True,
-=======
         computer_id: str | None = None,
->>>>>>> upstream/main:src/harness/core/sandbox/sandbox.py
     ) -> None:
         """``mcp_registry`` may be None when reconnecting to an existing sandbox.
 
@@ -590,19 +587,12 @@ class Sandbox:
                 continue
             if hasattr(server, "env") and server.env:
                 for key, value in server.env.items():
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/ptc_sandbox.py
                     # DALTON-HOOK(bridge-admin-token)
                     # DALTON-HOOK(deployment-credentials): block server-only credential target keys
                     if is_server_only_credential_env_name(key):
                         continue  # Never inject server-only credential into sandbox
-                    if key == "EDGAR_IDENTITY":
-                        continue  # Set below, only when it is usable
-=======
-                    if key == "INTERNAL_SERVICE_TOKEN":
-                        continue  # Never inject platform token into sandbox
                     if key in settled:
                         continue  # Its part's to set, below
->>>>>>> upstream/main:src/harness/core/sandbox/sandbox.py
                     if key in platform_secret_bindings:
                         # The provider puts an opaque placeholder there for a
                         # managed platform Secret. Never put the real host

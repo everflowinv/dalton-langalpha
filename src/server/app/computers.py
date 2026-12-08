@@ -98,18 +98,10 @@ from src.server.services.computer_disk import (
     disk_from_row,
     storage_breakdown,
 )
-<<<<<<< HEAD
-from src.server.services.computer_start_failure import (
-    record_start_failure,
-    start_failure_from_row,
-)
-from src.server.services.computer_errors import (
-    ArchiveProviderError,  # DALTON-HOOK(cos-settings-tools)
-    ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
-=======
 from src.server.services.computer_start_failure import start_failure_from_row
 from src.server.contracts.computer_errors import (
->>>>>>> upstream/main
+    ArchiveProviderError,  # DALTON-HOOK(cos-settings-tools)
+    ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
     ComputerBusyError,
     ComputerRemovalRefused,
     ComputerRepairRefused,

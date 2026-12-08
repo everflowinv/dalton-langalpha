@@ -246,7 +246,6 @@ def test_brokerages_take_only_a_known_level(value, expected):
     assert apply_override(builtin_subagents()["research"], {"brokerages": value}).brokerages == expected
 
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/test_subagent_merge.py
 def test_subagent_config_without_brokerages_defaults_to_off():
     cfg = SubagentConfig(description="custom deployment subagent")
     assert cfg.brokerages == "off"
@@ -254,8 +253,6 @@ def test_subagent_config_without_brokerages_defaults_to_off():
     assert bases["macro"].definition.brokerages == "off"
 
 
-def test_an_override_reaches_only_the_fields_a_user_may_edit():
-=======
 @pytest.mark.parametrize(
     "name",
     [
@@ -265,7 +262,6 @@ def test_an_override_reaches_only_the_fields_a_user_may_edit():
     ],
 )
 def test_an_override_reaches_only_the_fields_a_user_may_edit(name):
->>>>>>> upstream/main:tests/unit/harness/agent/test_subagent_merge.py
     """``roles`` and the role template are the base's; a row naming them, or
     a description, must not reshape it."""
     base = builtin_subagents()[name]

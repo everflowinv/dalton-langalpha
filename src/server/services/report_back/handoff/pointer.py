@@ -14,12 +14,8 @@ import time
 from typing import NamedTuple
 
 from src.server.services.report_back.handoff import leases
-<<<<<<< HEAD
-from src.server.services.report_back.handoff.keys import (
-    PTC_ORIGIN_TTL,
-=======
 from src.server.contracts.handoff_keys import (
->>>>>>> upstream/main
+    ORIGIN_TTL,
     RB_DONE_MAX,
     RB_DONE_TTL,
     RB_RUN_TTL,
@@ -627,12 +623,12 @@ async def mark_awaiting_resume(
     res = await cache.client.eval(
         AWAITING_RESUME_LUA,
         1,
-        ptc_origin_key(ptc_thread_id),
+        origin_key(ptc_thread_id),
         expected_gen or "",
         "set",
         str(analyst_run_id),
         str(now),
-        str(PTC_ORIGIN_TTL),
+        str(ORIGIN_TTL),
     )
     return bool(int(res))
 
@@ -653,12 +649,12 @@ async def clear_awaiting_resume(
     res = await cache.client.eval(
         AWAITING_RESUME_LUA,
         1,
-        ptc_origin_key(ptc_thread_id),
+        origin_key(ptc_thread_id),
         expected_gen or "",
         "clear",
         str(analyst_run_id or ""),
         "0",
-        str(PTC_ORIGIN_TTL),
+        str(ORIGIN_TTL),
     )
     return bool(int(res))
 
@@ -728,32 +724,19 @@ async def clear_handoff_report_back(
     turn's pointer on a pair kept for resume (a terminal-wait timeout, where
     that turn has not finished).
     """
-<<<<<<< HEAD
     # DALTON-HOOK(handoff-keep-on-resumable): strict pre-reads fail loud so a
     # Redis blip nacks the outbox job instead of degrading to None.
-    origin = await cache.get_strict(ptc_origin_key(ptc_thread_id))
-=======
-    origin = await cache.get(origin_key(analyst_thread_id))
->>>>>>> upstream/main
+    origin = await cache.get_strict(origin_key(analyst_thread_id))
     if user_id is None and isinstance(origin, dict):
         user_id = origin.get("user_id")
 
     drained_run_id = None
     if record_drained and dispatcher_thread_id:
-<<<<<<< HEAD
         ptr = await cache.get_strict(
-            rb_run_key(dispatcher_thread_id, ptc_thread_id)
+            rb_run_key(dispatcher_thread_id, analyst_thread_id)
         )
         if isinstance(ptr, dict):
             drained_run_id = ptr.get("run_id")
-=======
-        try:
-            ptr = await cache.get(rb_run_key(dispatcher_thread_id, analyst_thread_id))
-            if isinstance(ptr, dict):
-                drained_run_id = ptr.get("run_id")
-        except Exception:
-            pass
->>>>>>> upstream/main
 
     if cache.client:
         teardown_args = (
@@ -783,7 +766,7 @@ async def clear_handoff_report_back(
             )
             if await still_resumable_or_revoke(
                 cache,
-                ptc_thread_id,
+                analyst_thread_id,
                 analyst_run_id,
                 expected_gen=expected_gen,
             ):
@@ -799,13 +782,13 @@ async def clear_handoff_report_back(
                     and dispatcher_thread_id
                 ):
                     await release_report_back_run(
-                        cache, dispatcher_thread_id, ptc_thread_id, drained_run_id
+                        cache, dispatcher_thread_id, analyst_thread_id, drained_run_id
                     )
                     await record_drained_run(
                         cache, dispatcher_thread_id, drained_run_id
                     )
                 logger.info(
-                    f"[HANDOFF_REPORT_BACK] Skipping teardown for {ptc_thread_id} on "
+                    f"[HANDOFF_REPORT_BACK] Skipping teardown for {analyst_thread_id} on "
                     f"thread {dispatcher_thread_id}: awaiting resume of analyst run "
                     f"{analyst_run_id}"
                 )

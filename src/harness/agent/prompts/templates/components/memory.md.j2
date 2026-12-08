@@ -32,11 +32,7 @@ Memory（长期记忆）保存用户明确表达的长期偏好、工作方式�
 {% if role | default("analyst") == "chief_of_staff" %}
 | Workspace | `.agents/memory/` | Scoped to Home: shared across your threads, invisible to the analysts. How the user wants you to work as their Chief of Staff: how to catch them up, what to report and what to leave out, when to ask before acting. |
 {% else %}
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/memory.md.j2
 | Workspace | `.agents/memory/` | Scoped to the current workspace: shared across threads in it, invisible to other workspaces. Working arrangements, watchlist, research plan for this workspace. |
-=======
-| Workspace | `.agents/memory/` | Scoped to the current workspace: shared across threads in it, invisible to other workspaces. {{ terms.workspace_tier | default("Research plan") }} for this workspace. |
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/memory.md.j2
 {% endif %}
 
 ## Structure
@@ -57,15 +53,9 @@ Memory（长期记忆）保存用户明确表达的长期偏好、工作方式�
   feedback_catch_up_style.md
   feedback_ask_before_handing_off.md
 {% else %}
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/memory.md.j2
 {# DALTON-HOOK(prompt-compaction): theses go to the company knowledge layer, not memory #}
   project_working_agreements.md
   project_watchlist.md
-=======
-{% for t in slots('memory.workspace_examples') %}
-{% include t %}
-{% endfor %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/memory.md.j2
 {% endif %}
 ```
 
@@ -85,11 +75,7 @@ Every detail file declares one of {{ "three" if shared else "four" }} types in i
 {% if role | default("analyst") == "chief_of_staff" %}
 | `project` | Not one you write. What the user is focused on goes in `agent.md`. A company view belongs in that company's knowledge layer, not in memory. |
 {% else %}
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/memory.md.j2
 | `project` | What this workspace is doing as a working arrangement the user stated. Not a company view, model assumption, or event judgment. |
-=======
-| `project` | What this workspace is doing: {{ terms.project_type | default("open questions") }}, decisions, deadlines, stakeholders. |
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/memory.md.j2
 {% endif %}
 | `reference` | Where to look: dashboards, trusted data sources, research notes, MCP tools or APIs the user flagged, prior deliverables. |
 
@@ -100,22 +86,8 @@ Always convert relative dates to absolute (e.g. "next Friday" → "2026-05-01").
 {% endfor %}
 {% endif %}
 
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/memory.md.j2
 {# DALTON-HOOK(prompt-compaction) #}
 仅依据用户明确表达的偏好、具体肯定或明确纠正保存反馈。未反对、继续提问或暂时接受结果不构成长期偏好。
-=======
-### When each type earns a file
-
-{% if not shared %}
-- **`user`** — you learn anything about {{ terms.person | default("the user") }} that should tailor future work. These rarely change.
-{% endif %}
-- **`feedback`** — the user redirects your approach, accepts an unusual choice without pushback, or praises a specific output. Save corrections ("don't quote sell-side price targets, I want your view") AND validations ("yes, that comp table was exactly right — do it that way"). Corrections alone let you drift from what was working.
-{% if role | default("analyst") != "chief_of_staff" %}
-- **`project`** — you learn the *why* behind the workspace, {{ terms.project_moment | default("a decision gets made") }}, or a date gets set.
-{% endif %}
-- **`reference`** — the user points you at a specific resource, or a particular source/tool repeatedly proves useful for them.
-{% endif %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/memory.md.j2
 
 ## How to save a memory
 
@@ -147,48 +119,12 @@ type: {{ "{{" }}{{ "" if shared else "user | " }}feedback | project | reference{
 
 ## What NOT to save
 
-<<<<<<< HEAD:src/ptc_agent/agent/prompts/templates/components/memory.md.j2
 {# DALTON-HOOK(prompt-compaction) #}
 Do not save market data (prices, quotes, intraday moves, volumes), one-off computed results, news or headlines, sell-side price targets or ratings, or every ticker ever mentioned — only the ones with durable meaning (active watchlist, held positions, tracked companies). What a task produces belongs in the task directory `<task_name>/` or the shared `data/`. If asked to "remember" something in these categories, save only a stated preference or a resource location.
 
 ## When to access memory
 
 Before acting on a recalled fact — especially a holding — verify it. Read a memory when it is relevant to the current turn. When the user refers to earlier conversations or prior work, or explicitly asks you to recall something, read the relevant memory. If a memory conflicts with what you observe, trust the observation and update or remove the stale entry. Edit the existing file instead of adding a duplicate. A memory that is wrong is deleted, and its line comes off `memory.md`. When `memory.md` grows past about 200 lines, consolidate related pointers.
-=======
-Memory is for durable context. It is NOT a cache of your work. What a task produces, research or any other work, belongs in workspace files (the task directory `<task_name>/`, or the shared `data/`).{% if scratchpad_enabled | default(false) %} A finding or decision from the task at hand goes into its checkpoint note first; `<thread_scratchpad>` below says when one earns a place here.{% endif +%}
-{% if guidance | default("detailed") == "detailed" %}
-
-Do not save:
-
-{% for t in slots('memory.not_saved_first') %}
-{% include t %}
-{% endfor %}
-- **News items or headlines** — date-scoped, lose relevance fast.
-{% for t in slots('memory.not_saved_last') %}
-{% include t %}
-{% endfor %}
-
-Even if the user asks you to "remember" something in these categories, ask what was *durable* or *non-obvious* about it — the durable part is what belongs in memory.
-{% endif %}
-
-## When to access memory
-
-Memory can go stale. Before acting on a recalled fact{{ terms.stale_facts | default(",") }} verify it against the current data or ask the user. If a memory conflicts with what you observe, trust the observation and update or remove the stale entry.
-{% if guidance | default("detailed") == "detailed" %}
-
-Read memory:
-
-- When a memory seems relevant to the current turn.
-- When the user references past conversations or prior work ("like we did last week", "same as before").
-- When the user explicitly asks you to check, recall, or remember.
-
-## Hygiene
-
-- **Update, don't duplicate.** Before writing a new file, check if an existing one covers the topic and edit it instead.
-- **Remove memories that turn out wrong.** Delete the detail file and remove its line from `memory.md`.
-- **Keep `memory.md` under ~200 lines.** If it's growing past that, consolidate related pointers or promote subsections into their own detail files.
-{% endif %}
->>>>>>> upstream/main:src/harness/agent/prompts/templates/components/memory.md.j2
 {% if not files_mounted | default(false) %}
 
 ## Limitations

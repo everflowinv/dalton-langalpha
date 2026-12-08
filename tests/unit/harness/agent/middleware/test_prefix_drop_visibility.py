@@ -18,14 +18,10 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from structlog.testing import capture_logs
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/middleware/test_prefix_drop_visibility.py
-import ptc_agent.agent.middleware.model_resilience as model_resilience
-from ptc_agent.agent.middleware.model_resilience import ModelResilienceMiddleware
-from tests.unit.ptc_agent.agent.prefix_stability import Wire, anthropic_model, drops, listed, reply
-=======
+# DALTON-HOOK(fallback-reason-log): bind module reference for _fresh_model_resilience_logger
+import harness.agent.middleware.model_resilience as model_resilience
 from harness.agent.middleware.model_resilience import ModelResilienceMiddleware
 from tests.unit.harness.agent.prefix_stability import Wire, anthropic_model, drops, listed, reply
->>>>>>> upstream/main:tests/unit/harness/agent/middleware/test_prefix_drop_visibility.py
 
 THREAD = "c3d4e5f6-0000-4000-8000-000000000000"
 

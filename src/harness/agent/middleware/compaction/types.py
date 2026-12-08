@@ -12,18 +12,11 @@ from typing_extensions import TypedDict
 
 from langchain.agents.middleware.types import PrivateStateAttr
 
-<<<<<<< HEAD:src/ptc_agent/agent/middleware/compaction/types.py
 # DALTON-HOOK(attachment-native-cap): ``_union`` shared with ``_removed_attachment_ids``.
-from ptc_agent.agent.middleware.thinking_binding import UnsentThinkingState, _union
-from ptc_agent.agent.transcript.identity import WindowState
-from ptc_agent.config.agent import CompactionConfig
-from ptc_agent.core.paths import AGENT_HISTORY_DIRS, SandboxLayout
-=======
-from harness.agent.middleware.thinking_binding import UnsentThinkingState
+from harness.agent.middleware.thinking_binding import UnsentThinkingState, _union
 from harness.agent.transcript.identity import WindowState
 from harness.config.agent import CompactionConfig
 from harness.core.paths import AGENT_HISTORY_DIRS, SandboxLayout
->>>>>>> upstream/main:src/harness/agent/middleware/compaction/types.py
 
 
 # How a summary message opens. The summary is written from the history before

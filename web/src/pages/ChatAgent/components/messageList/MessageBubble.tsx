@@ -890,12 +890,9 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
           <InlineWidgetDeck snapshots={widgetSnapshots!} />
         )}
 
-<<<<<<< HEAD
-        {/* Chart selection cards -- the regions / price levels the user picked
-            on the chart and attached to this send. Read-only summary. */}
-        {hasChartSelections && (
-          <InlineSelectionCards selections={chartSelections!} />
-        )}
+        {/* What a pack draws of what this send carried for it (the regions
+            and price levels picked on a chart). Read-only. */}
+        {isUser && <PackUserDecks message={message as UserMessage} />}
 
         {/* DALTON-HOOK(chat-large-upload): show undelivered steer/attachment failure reason live and after reload */}
         {isUser && !!message.queueError && (
@@ -910,11 +907,6 @@ export const MessageBubble = memo(function MessageBubble({ message, contentProje
               : (message.queueError as StructuredError).message}
           </div>
         )}
-=======
-        {/* What a pack draws of what this send carried for it (the regions
-            and price levels picked on a chart). Read-only. */}
-        {isUser && <PackUserDecks message={message as UserMessage} />}
->>>>>>> upstream/main
         </>
         )}
 

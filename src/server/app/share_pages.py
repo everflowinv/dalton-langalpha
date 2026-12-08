@@ -6,16 +6,10 @@ it without either importing the other.
 
 from __future__ import annotations
 
-<<<<<<< HEAD
 import html  # DALTON-HOOK(standalone-core)
-=======
-from html import escape
->>>>>>> upstream/main
 
 from fastapi import Request
 from fastapi.responses import Response
-
-from src.config.product import get_product
 
 
 def wants_html(request: Request) -> bool:
@@ -59,11 +53,7 @@ def _share_brand_name() -> str:
 def unavailable_page(status_code: int, *, chinese: bool) -> str:
     """Self-contained, theme-aware HTML page shown when a browser opens a shared
     report link that has been revoked (404) or lacks file access (403)."""
-<<<<<<< HEAD
     brand = _share_brand_name()  # DALTON-HOOK(standalone-core)
-=======
-    product = escape(get_product().name)
->>>>>>> upstream/main
     if chinese:
         lang = "zh-CN"
         heading = "此分享报告不可用"
@@ -72,12 +62,8 @@ def unavailable_page(status_code: int, *, chinese: bool) -> str:
             if status_code == 403
             else "该链接可能已被创建者关闭，或报告已不存在。"
         )
-<<<<<<< HEAD
         # DALTON-HOOK(brand-name): Dalton serves these pages under the active brand.
         link_text = f"前往 {brand}"
-=======
-        link_text = f"前往 {product}"
->>>>>>> upstream/main
     else:
         lang = "en"
         heading = "This shared report isn’t available"
@@ -86,11 +72,7 @@ def unavailable_page(status_code: int, *, chinese: bool) -> str:
             if status_code == 403
             else "The link may have been turned off by its owner, or the report no longer exists."
         )
-<<<<<<< HEAD
         link_text = f"Go to {brand}"
-=======
-        link_text = f"Go to {product}"
->>>>>>> upstream/main
     return f"""<!DOCTYPE html>
 <html lang="{lang}">
 <head>
@@ -139,11 +121,7 @@ def unavailable_page(status_code: int, *, chinese: bool) -> str:
 </head>
 <body>
   <div class="card">
-<<<<<<< HEAD
     <div class="badge">{brand}</div>  <!-- DALTON-HOOK(brand-name) DALTON-HOOK(standalone-core) -->
-=======
-    <div class="badge">{product}</div>
->>>>>>> upstream/main
     <h1>{heading}</h1>
     <p>{detail}</p>
     <a href="/">{link_text}</a>

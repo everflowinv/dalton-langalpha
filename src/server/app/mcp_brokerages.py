@@ -20,23 +20,10 @@ from dataclasses import asdict
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-<<<<<<< HEAD
-from src.server.models.mcp_server import (
-    BrokerageList,
-    CatalogServer,
-    EnabledInput,
-)
-from src.server.services.brand_icons import icon_response
-from src.server.services.brokerages import brokerage_by_name
-=======
-from src.server.database.mcp_servers import get_catalog_server
+# DALTON-HOOK(hide-trading): omit catalog toggle imports since brokerage connectors are disabled
 from src.server.models.mcp_server import CatalogServer, EnabledInput
 from src.server.services.brand_icons import icon_response
-from src.server.services.brokerages import BROKERAGES, Brokerage, brokerage_by_name
-from src.server.services.mcp_catalog import apply_catalog_enabled
-from src.server.services.mcp_catalog_view import decorated, oauth_for_server
-from src.server.services.mcp_validation import SignInNeeded, check_http_error
->>>>>>> upstream/main
+from src.server.services.brokerages import Brokerage, brokerage_by_name
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
 
 logger = logging.getLogger(__name__)

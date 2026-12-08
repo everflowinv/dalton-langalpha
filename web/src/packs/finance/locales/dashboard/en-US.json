@@ -582,11 +582,7 @@
     "conversation": {
       "title": "Workbench",
       "description": "A chat-first console: greeting, live chat input, and one-click resume.",
-<<<<<<< HEAD:web/src/locales/dashboard/en-US.json
-      "placeholder": "Put the research assistant to work — a ticker to unpack, a filing to parse, a thesis to stress-test…",
-=======
       "placeholder": "Put {{brand}} to work — a ticker to unpack, a filing to parse, a thesis to stress-test…",
->>>>>>> upstream/main:web/src/packs/finance/locales/dashboard/en-US.json
       "resume": "Resume",
       "untitledThread": "Untitled thread",
       "greetingLate": "Up late",

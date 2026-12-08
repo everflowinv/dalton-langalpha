@@ -11,12 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-<<<<<<< HEAD
-from src.server.database.encryption import encryption_configured
-=======
-from src.server.auth import owner_requests
 from src.config.encryption import encryption_configured
->>>>>>> upstream/main
 from src.server.models.setup_settings import (
     SaveKeysRequest,
     SaveSandboxRequest,

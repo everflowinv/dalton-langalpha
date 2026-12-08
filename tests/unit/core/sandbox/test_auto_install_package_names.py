@@ -69,11 +69,6 @@ class TestInstallPackageQuoting:
 
         assert await mcp_setup._install_package(sandbox, "x; rm -rf /") is True
 
-<<<<<<< HEAD
-        command = sandbox._runtime_call.await_args.args[1]
+        command = sandbox._exec_call.await_args.args[0]
         # DALTON-HOOK(sandbox-pip-system): _install_package passes --system.
         assert command == "uv pip install --system -q 'x; rm -rf /'"
-=======
-        command = sandbox._exec_call.await_args.args[0]
-        assert command == "uv pip install -q 'x; rm -rf /'"
->>>>>>> upstream/main

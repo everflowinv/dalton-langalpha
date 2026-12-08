@@ -33,14 +33,9 @@ function asString(value: unknown): string | null {
  *  draw by its label or its name. */
 export function coerceWakeNotice(raw: unknown): WakeNotice | null {
   if (!isRecord(raw)) return null;
-<<<<<<< HEAD
-  const kind = KINDS.find((k) => k === raw.kind);
-  if (!kind) return null;
-=======
-  const wakeupId = asString(raw.wakeup_id);
+  // DALTON-HOOK(share-redaction): redacted shared wakeup notices omit wakeup_id; fallback key derived below
   const kind = asString(raw.kind);
-  if (!wakeupId || !kind) return null;
->>>>>>> upstream/main
+  if (!kind) return null;
   const seq = asNumber(raw.seq) ?? 1;
   const notice: WakeNotice['notice'] = raw.notice === 'lapse' ? 'lapse' : 'fire';
   const firedAt = asString(raw.fired_at) ?? '';

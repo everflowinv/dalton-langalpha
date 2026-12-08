@@ -190,16 +190,12 @@ class DaytonaRuntime(SandboxRuntime):
         return _RUNTIME_STATES.get(_raw_state(self._sandbox), RuntimeState.ERROR)
 
     async def refresh_state(self) -> RuntimeState:
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/providers/daytona_runtime.py
         # --- DALTON-HOOK(cos-settings-tools): begin ---
         try:
-            await self._sandbox.refresh_data()
+            await self._sandbox.refresh_data(request_timeout=CALL_TIMEOUT_S)
         except DaytonaNotFoundError:
             raise SandboxGoneError(self.id, "Daytona sandbox not found") from None
         # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
-        await self._sandbox.refresh_data(request_timeout=CALL_TIMEOUT_S)
->>>>>>> upstream/main:src/harness/core/sandbox/providers/daytona_runtime.py
         return await self.get_state()
 
     # -- Execution --
@@ -402,14 +398,11 @@ class DaytonaRuntime(SandboxRuntime):
     archives = True
 
     async def archive(self) -> None:
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/providers/daytona_runtime.py
         # DALTON-HOOK(cos-settings-tools): suppress raw SDK spans and normalize post-submit refresh 404
         from src.dalton.services.archive_lifecycle import archive_daytona_sandbox
 
-        await archive_daytona_sandbox(self._sandbox, self.id)
-=======
-        await self._sandbox.archive(request_timeout=CALL_TIMEOUT_S)
->>>>>>> upstream/main:src/harness/core/sandbox/providers/daytona_runtime.py
+        async with asyncio.timeout(CALL_TIMEOUT_S):
+            await archive_daytona_sandbox(self._sandbox, self.id)
 
     autostops = True
 

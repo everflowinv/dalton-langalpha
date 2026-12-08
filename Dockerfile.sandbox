@@ -169,15 +169,10 @@ RUN python3 -c "import matplotlib as mpl; import os; mpl_dir = mpl.get_configdir
 # (toolset_steps in providers/_image_recipe.py), so every image ends with the same
 # paths and the same state file. A running computer converges to the table on
 # its own, so a new tool version does not wait for this image.
-<<<<<<< HEAD
-COPY src/ptc_agent/core/sandbox/toolset_runtime/*.py src/ptc_agent/core/sandbox/toolset_runtime/*.json /opt/langalpha/toolset_runtime/
+COPY src/harness/core/sandbox/toolset_runtime/*.py src/harness/core/sandbox/toolset_runtime/*.json /opt/langalpha/toolset_runtime/
 # DALTON-HOOK(browser-kill-switch): every toolset unit is the agent's browser;
 # skip the converge when INSTALL_AGENT_BROWSER=0 (Dalton).
 RUN if [ "${INSTALL_AGENT_BROWSER}" = "1" ]; then python3 -I /opt/langalpha/toolset_runtime converge --strict; fi
-=======
-COPY src/harness/core/sandbox/toolset_runtime/*.py src/harness/core/sandbox/toolset_runtime/*.json /opt/langalpha/toolset_runtime/
-RUN python3 -I /opt/langalpha/toolset_runtime converge --strict
->>>>>>> upstream/main
 
 # ---------- User & working directory ----------
 # Default user and working directory.

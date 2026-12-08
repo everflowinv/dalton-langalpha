@@ -11,7 +11,6 @@ import type { ToolApprovalState } from '@/types/chat';
 import type { ActionRequest } from '@/types/sse';
 import { isDirectToolName, parseDirectToolName } from '../../utils/directTools';
 
-<<<<<<< HEAD
 // DALTON-HOOK(notify-routes): conversational Feishu notify actions reuse the tool approval card.
 // DALTON-HOOK(report-delivery): report_profile confirmation card reuses the same approval card & confirm_token flow.
 // DALTON-HOOK(company-tasks-cos): company agent task write confirmation card reuses tool approval & confirm_token flow.
@@ -53,7 +52,8 @@ export function getDaltonConfirmToken(
     ?? daltonConfirmTokens.get(`${interruptId}#${index}`)
     ?? (index === 0 ? daltonConfirmTokens.get(interruptId) : undefined)
   );
-=======
+}
+
 /** What each pack carries from a stopped call's request onto its card, in pack order. */
 function packApprovalFields(request: ActionRequest): PackApprovalFields {
   return mergeFields('approval fields', streamParts.map(({ pack, part }) => [pack, part.approvalFields?.(request)] as const));
@@ -66,7 +66,6 @@ function packApprovalFields(request: ActionRequest): PackApprovalFields {
  */
 function packClaims(kind: string | undefined, request: ActionRequest | undefined): boolean {
   return streamParts.some(({ part }) => part.claimsInterrupt?.(kind, request) === true);
->>>>>>> upstream/main
 }
 
 /**
@@ -79,17 +78,13 @@ function packClaims(kind: string | undefined, request: ActionRequest | undefined
  */
 export function isToolApprovalRequest(request: ActionRequest | undefined): boolean {
   if (!request) return false;
-<<<<<<< HEAD
   return (
     isDirectToolName(request.name)
-    || isDaltonNotifyApprovalRequest(request)
+    || isDaltonNotifyApprovalRequest(request) // DALTON-HOOK(notify-routes)
     || isDaltonIntegrationApprovalRequest(request) // DALTON-HOOK(personal-integrations)
     || !!request.attempt_id
-    || !!request.order
+    || packClaims(undefined, request)
   );
-=======
-  return isDirectToolName(request.name) || !!request.attempt_id || packClaims(undefined, request);
->>>>>>> upstream/main
 }
 
 /**

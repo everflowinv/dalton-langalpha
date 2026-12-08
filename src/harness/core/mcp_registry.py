@@ -73,20 +73,15 @@ __all__ = [
     "build_composite_registry",
     "classify_startup_failure",
     "clear_global_registry",
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
+    "discovery_headers",
     # DALTON-HOOK(deployment-credentials): shared MCP server enabled predicates
     "enabled_mcp_servers",
-    "follow_config",
-    "get_global_registry",
-    "is_configured_mcp_server_enabled",
-=======
-    "discovery_headers",
     "fold_name",
     "follow_config",
     "get_global_registry",
     "heal_down_servers",
     "hide_host_arguments",
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
+    "is_configured_mcp_server_enabled",
     "reconnect_builtin_remote",
     "resolve_enabled_mcp_server_names",
     "set_global_registry",
@@ -113,7 +108,6 @@ def _stdio_launch(command: str, args: list[str]) -> tuple[str, list[str]]:
     return command, args
 
 
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
 # DALTON-HOOK(deployment-credentials): shared MCP server enabled predicate reused by runtime registry and deployment-credentials catalog
 def enabled_mcp_servers(servers: Sequence[MCPServerConfig]) -> list[MCPServerConfig]:
     """Return configured MCP servers that are enabled at runtime."""
@@ -127,13 +121,13 @@ def resolve_enabled_mcp_server_names(
 ) -> frozenset[str]:
     """Return enabled MCP server names from the runtime merged MCP server config.
 
-    Reuses :func:`ptc_agent.config.utils.merge_mcp_servers` and
+    Reuses :func:`harness.config.utils.merge_mcp_servers` and
     :func:`enabled_mcp_servers` so deployment-credential visibility uses the
     exact same merged configuration as :meth:`MCPRegistry.connect_all`.
     """
     if servers is None:
-        from ptc_agent.config.file_utils import load_agent_config
-        from ptc_agent.config.utils import merge_mcp_servers
+        from harness.config.file_utils import load_agent_config
+        from harness.config.utils import merge_mcp_servers
 
         if config_data is None:
             config_data = load_agent_config()
@@ -154,7 +148,8 @@ def is_configured_mcp_server_enabled(
         servers=servers,
         config_data=config_data,
     )
-=======
+
+
 class _PinnedTransport(httpx2.AsyncBaseTransport):
     """Sends every request to the address ``target`` pinned, under its name
     (Host and SNI), and refuses any other origin: the relay's pin, for the
@@ -212,10 +207,16 @@ def _configured_headers(config: MCPServerConfig) -> dict[str, str] | None:
     if not config.headers:
         return None
     if not _operator_declared(config):
-        return dict(config.headers)
-    if config.relay:
-        return expand_headers(config.name, config.headers)
-    return legacy_expand_headers(config.headers)
+        headers = dict(config.headers)
+    elif config.relay:
+        headers = expand_headers(config.name, config.headers)
+    else:
+        headers = legacy_expand_headers(config.headers)
+    # DALTON-HOOK(research-source-access): sign internal discovery token for research-host builtin probes
+    from src.dalton.research_source_access import attach_host_discovery_caller_headers
+
+    attach_host_discovery_caller_headers(config, headers)
+    return headers
 
 
 async def discovery_headers(
@@ -230,7 +231,6 @@ async def discovery_headers(
         if lent is not None:
             return dict(lent.headers) or None, lent
     return _configured_headers(config), None
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
 
 
 class MCPServerConnector:
@@ -440,19 +440,7 @@ class MCPServerConnector:
         return headers
 
     def _resolve_headers(self) -> dict[str, str] | None:
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
-        """Config headers with ``${VAR}`` values expanded; None when empty."""
-        if not self.config.headers:
-            return None
-        headers = {k: os.path.expandvars(v) for k, v in self.config.headers.items()}
-        # DALTON-HOOK(research-source-access): sign internal discovery token for research-host builtin probes
-        from src.dalton.research_source_access import attach_host_discovery_caller_headers
-
-        attach_host_discovery_caller_headers(self.config, headers)
-        return headers
-=======
         return _configured_headers(self.config)
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
 
     def _tracks(self, request: httpx2.Request) -> bool:
         # Streamable HTTP's GET listen stream and DELETE teardown are optional
@@ -677,20 +665,12 @@ class MCPServerConnector:
             (logger.debug if self._quiet else logger.error)(
                 "Failed to connect to MCP server",
                 server=self.config.name,
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
-                error=redact_managed_tokens(str(e)),
+                error=redact_managed_tokens(loggable(e)),
                 error_type=type(e).__name__,
                 diagnosis=redact_managed_tokens(self.failure_reason),
-                traceback=redact_managed_tokens(error_details),
-                stderr_tail=redact_managed_tokens(stderr_tail) or None,
-=======
-                error=loggable(e),
-                error_type=type(e).__name__,
-                diagnosis=self.failure_reason,
                 # A protocol error's traceback quotes the header it refused.
-                traceback=None if quotes_the_request(e) else error_details,
-                stderr_tail=stderr_tail or None,
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
+                traceback=None if quotes_the_request(e) else redact_managed_tokens(error_details),
+                stderr_tail=redact_managed_tokens(stderr_tail) or None,
             )
         finally:
             if stderr_capture is not None:
@@ -1204,26 +1184,26 @@ HEAL_MAX_DELAY_S = 60.0
 HEAL_JITTER = 0.2
 
 
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
-async def reconnect_builtin_remote(server_names: Any = None) -> None:  # DALTON-HOOK(standalone-core)
-    """Reconnect this worker's failed built-in remote servers, each on its own.
-=======
 # One background reconnect per down server, by name; tracked so a reload's
 # newly down server joins the ones boot left, and shutdown stops them all.
 # Execution context only: nothing reads it to decide what is down.
 _healing: dict[str, asyncio.Task[None]] = {}
 
 
-def heal_down_servers() -> list[asyncio.Task[None]]:
+def heal_down_servers(server_names: Any = None) -> list[asyncio.Task[None]]:  # DALTON-HOOK(standalone-core)
     """Start a background reconnect for each failed or awaiting built-in
     remote server of the global registry that has none running; return the
     reconnect of every such server."""
+    from src.dalton.capabilities import filter_reconnect_targets  # DALTON-HOOK(standalone-core)
+
     registry = get_global_registry()
     if registry is None:
         return []
+    down = set(registry.failed_builtin_remote) | set(registry.awaiting_credential)
+    targets = filter_reconnect_targets(down, server_names)
     tasks: list[asyncio.Task[None]] = []
     for config in registry.config.mcp.servers:
-        if not registry._still_down(config.name):
+        if config.name not in targets or not registry._still_down(config.name):
             continue
         task = _healing.get(config.name)
         if task is None or task.done():
@@ -1250,11 +1230,10 @@ async def stop_healing() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def reconnect_builtin_remote() -> None:
+async def reconnect_builtin_remote(server_names: Any = None) -> None:  # DALTON-HOOK(standalone-core)
     """Reconnect this worker's failed built-in remote servers, and those
     awaiting a credential, each on its own, until none is left or this is
     cancelled, which cancels them.
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
 
     A server that answers is published as it would have been at boot: its
     tools frozen into a successor of the global registry, without its
@@ -1267,19 +1246,9 @@ async def reconnect_builtin_remote() -> None:
     that worker's next attempt, since the credential is read where the
     application keeps it, not passed between processes.
     """
-<<<<<<< HEAD:src/ptc_agent/core/mcp_registry.py
-    from src.dalton.capabilities import filter_reconnect_targets  # DALTON-HOOK(standalone-core)
-
-    registry = get_global_registry()
-    if registry is None or not registry.failed_builtin_remote:
-        return
-    targets = filter_reconnect_targets(registry.failed_builtin_remote, server_names)
-    configs = [s for s in registry.config.mcp.servers if s.name in targets]
-=======
-    tasks = heal_down_servers()
+    tasks = heal_down_servers(server_names=server_names)  # DALTON-HOOK(standalone-core)
     if not tasks:
         return
->>>>>>> upstream/main:src/harness/core/mcp_registry.py
     try:
         results = await asyncio.gather(*tasks, return_exceptions=True)
     except asyncio.CancelledError:

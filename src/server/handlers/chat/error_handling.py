@@ -25,12 +25,8 @@ from harness.core.sandbox.runtime import (
 )
 
 from src.config.settings import get_max_workflow_retries
-<<<<<<< HEAD
 from src.dalton.llm.run_model import adopted_run_llm_model  # DALTON-HOOK(antigravity-series)
-from src.server.services.computer_errors import ComputerUnavailableError
-=======
 from src.server.contracts.computer_errors import ComputerUnavailableError
->>>>>>> upstream/main
 from src.server.database import conversation as qr_db
 from src.server.services.runs.stream_errors import unreachable_failure, unreachable_kind
 from src.server.services.runs.pending_input import (

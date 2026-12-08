@@ -6,7 +6,7 @@
  * titlebar on the macOS desktop shell: it carries the drag and clears the
  * window buttons (see `.wizard-topbar` in wizard.css).
  */
-import { BRAND_NAME } from '@/config/brand';
+import { BRAND_MARK, BRAND_NAME } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react';
 import { Check } from 'lucide-react';
 import { LanguageToggle } from '@/components/LanguageToggle';
@@ -16,15 +16,9 @@ import { AnimatePresence, motion, useIsPresent, useReducedMotion, type Variants 
 import { DURATION, EASE_REVEAL, SPRING_INDICATOR, TWEEN } from '@/lib/motion';
 import { useTheme } from '@/contexts/ThemeContext';
 import { cn } from '@/lib/utils';
-<<<<<<< HEAD
-import logoLight from '@/assets/img/logo.svg';
-import logoDark from '@/assets/img/logo-dark.svg';
-// DALTON-HOOK(brand-name): the shared flow shell carries the build's brand
-import { BRAND_MARK, BRAND_NAME } from '@/config/brand';
-import { BrandMark } from '@/components/brand/BrandMark';
-=======
 import { logoOnDark, logoOnLight } from '@/config/brandAssets';
->>>>>>> upstream/main
+// DALTON-HOOK(brand-name): the shared flow shell carries the build's brand
+import { BrandMark } from '@/components/brand/BrandMark';
 import './wizard.css';
 
 interface WizardShellProps {

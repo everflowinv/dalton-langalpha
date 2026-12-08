@@ -17,21 +17,15 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec
 import pytest
 from fastapi import HTTPException
 
-<<<<<<< HEAD
-from ptc_agent.agent.backends.automations import AutomationsBackend
-from ptc_agent.agent.backends.user_data import UserDataBackend
-from ptc_agent.agent.filesystem_routes import route_for
+from src.server.agent_files.automations import AutomationsBackend
+from src.server.agent_files.user_data import UserDataBackend
+from src.server.agent_files.routes import route_for
 # DALTON-HOOK(chat-large-upload): fence doubles follow the real function signatures.
 from src.dalton.services.chat_uploads import (
     abort_delete_workspace_chat_uploads,
     begin_delete_workspace_chat_uploads,
     retire_deleted_workspace_chat_uploads,
 )
-=======
-from src.server.agent_files.automations import AutomationsBackend
-from src.server.agent_files.user_data import UserDataBackend
-from src.server.agent_files.routes import route_for
->>>>>>> upstream/main
 from src.server.app.workspace_files import _shared, backup_reads, crud
 from src.server.app.workspace_files._shared import (
     _present_virtual_file,

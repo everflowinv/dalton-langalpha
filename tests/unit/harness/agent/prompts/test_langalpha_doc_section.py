@@ -24,10 +24,10 @@ from harness.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.sandbox.asset_gate import AssetGate
-from ptc_agent.core.sandbox.drive_mount import NO_DRIVE
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.sandbox.asset_gate import AssetGate
+from harness.core.sandbox.drive_mount import NO_DRIVE
+from harness.core.sandbox.sandbox import Sandbox
 
 PREFIX = ".agents/skills/langalpha-doc/"
 # Page -> the build flags its case needs.
@@ -73,7 +73,7 @@ def _built_prompt(*, skills: bool = True, disabled: frozenset[str] = frozenset()
         graph.with_config.return_value = graph
         return graph
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.config = config
     sandbox.assets = AssetGate()
     sandbox.livefs = None
@@ -91,13 +91,8 @@ def _built_prompt(*, skills: bool = True, disabled: frozenset[str] = frozenset()
         patch("harness.agent.middleware.compaction.compact.create_llm", return_value=llm),
         patch("harness.agent.agent.create_agent", side_effect=fake_create_agent),
     ):
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/prompts/test_langalpha_doc_section.py
-        PTCAgent(config).create_agent(
-            llm=llm, thread_id="t-1", sandbox=sandbox, mcp_registry=mcp_registry
-=======
         AgentBuilder(config).build(
-            llm=llm, thread_id="t-1", sandbox=MagicMock(), mcp_registry=MagicMock()
->>>>>>> upstream/main:tests/unit/harness/agent/prompts/test_langalpha_doc_section.py
+            llm=llm, thread_id="t-1", sandbox=sandbox, mcp_registry=mcp_registry
         )
     return str(captured[0]["system_prompt"])
 

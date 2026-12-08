@@ -129,16 +129,11 @@ async def _rebuild_config(config, rows: Mapping[str, str], changed: set[str]) ->
     config_data = load_agent_config()
     in_reach = await in_reach_of(rows)
 
-<<<<<<< HEAD
     # DALTON-HOOK(deployment-credentials): preserve Dalton autodetect=False sandbox policy on rebuild
     from src.server.services.setup_settings import autodetect_sandbox
 
     sandbox = create_sandbox_config(config_data, autodetect=autodetect_sandbox(), in_reach=in_reach)
-    search_api = default_search_api(config_data)
-=======
-    sandbox = create_sandbox_config(config_data, autodetect=True, in_reach=in_reach)
     search_api = default_engine(config_data)
->>>>>>> upstream/main
     mcp = config_mcp_before = config.mcp
     if changed and config_data.get("mcp"):
         try:
@@ -172,7 +167,6 @@ async def refresh() -> dict[str, str]:
     """Read the table and apply it to this worker. Returns the rows."""
     global _unapplied
     async with _lock:
-<<<<<<< HEAD
         # DALTON-HOOK(deployment-credentials): wrap full refresh (including snapshot read) so persistent DB read failures keep worker heartbeat alive
         from src.dalton.deployment_credentials import hooks as dalton_hooks
         dalton_state = None
@@ -183,8 +177,9 @@ async def refresh() -> dict[str, str]:
             dalton_hooks.commit_dalton_snapshot(dalton_state)
             changed = changed | dalton_hooks.sync_sec_identity_env()
             _unapplied = changed
-            if FMP_KEY in changed:
-                await _reset_market_data()
+            if changed:
+                # What a pack built with the old values, such as a data client.
+                await packs.settings_changed(frozenset(changed))
             config = _current_config()
             if config is not None:
                 await _rebuild_config(config, rows, changed)
@@ -194,17 +189,6 @@ async def refresh() -> dict[str, str]:
             # DALTON-HOOK(deployment-credentials): report failed worker refresh heartbeat before re-raising
             await dalton_hooks.report_dalton_refresh_failed(dalton_state)
             raise
-=======
-        rows = await _read_rows()
-        changed = export(rows) | _unapplied
-        _unapplied = changed
-        if changed:
-            # What a pack built with the old values, such as a data client.
-            await packs.settings_changed(frozenset(changed))
-        config = _current_config()
-        if config is not None:
-            await _rebuild_config(config, rows, changed)
->>>>>>> upstream/main
         _unapplied = set()
         return rows
 
@@ -219,7 +203,6 @@ async def load_at_boot() -> ConfigReading:
     autodetect = autodetect_sandbox()
     try:
         async with _lock:
-<<<<<<< HEAD
             rows, dalton_state = await _read_rows()
             exported = export(rows)
             # DALTON-HOOK(deployment-credentials): commit boot snapshot, sync SEC identity env, and invoke boot-loaded hook
@@ -230,12 +213,7 @@ async def load_at_boot() -> ConfigReading:
             sec_changed = commit_and_notify_boot_loaded(dalton_state, exported, rows)
             await report_dalton_boot_applied(dalton_state)
             if exported or sec_changed:
-                from ptc_agent.config.file_utils import clear_config_cache
-=======
-            rows = await _read_rows()
-            if export(rows):
                 from harness.config.file_utils import clear_config_cache
->>>>>>> upstream/main
 
                 # Reading the rows loaded the config, expanding ``${VAR}``
                 # before these were in the environment.

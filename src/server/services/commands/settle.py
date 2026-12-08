@@ -238,7 +238,6 @@ async def settle(
     )
     if ended is None:
         return None
-<<<<<<< HEAD
     # DALTON-HOOK(public-stdio-metrics): record real dalton_sec/dalton_macro calls from settled background command trace once
     if trace:
         try:
@@ -252,10 +251,7 @@ async def settle(
                 f"[COMMANDS] recording public stdio metrics for {row['command_id']} failed",
                 exc_info=True,
             )
-    if ended.get("outbox_layers"):
-=======
     if staged is not None and ended.get("outbox_layers"):
->>>>>>> upstream/main
         staged.emit()
         # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
         if ended.get("_pending_chart_snapshots") and staged.bodies:

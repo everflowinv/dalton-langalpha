@@ -5,15 +5,10 @@
  * one row's state.
  */
 import { describe, it, expect } from 'vitest';
-<<<<<<< HEAD
-import type { PTCAgentProposalState } from '@/types/chat';
-import type { DispatchReadStatus, DispatchStatusView } from '../../../hooks/usePTCDispatchStatus';
-import { columnGlyph, describeHandoff, HANDOFF_PHASES, handoffTally, type HandoffPhase } from '../handoffModel';
-=======
 import type { AnalystProposalState } from '@/types/chat';
 import type { DispatchReadStatus, DispatchStatusView } from '../../../hooks/useAnalystDispatchStatus';
-import { columnGlyph, describeHandoff, HANDOFF_PHASES, type HandoffPhase } from '../handoffModel';
->>>>>>> upstream/main
+// DALTON-HOOK(handoff-report-quiescence): import handoffTally for unfinished-report tally tests
+import { columnGlyph, describeHandoff, HANDOFF_PHASES, handoffTally, type HandoffPhase } from '../handoffModel';
 
 describe('columnGlyph', () => {
   it.each<[HandoffPhase, string]>([

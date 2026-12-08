@@ -789,7 +789,6 @@ async def list_models(response: Response):
         resolve_min_tier,
     )
 
-<<<<<<< HEAD
     # DALTON-HOOK(team-model-catalog): confirm live PG catalog revision on every GET /api/v1/models,
     # expose X-Dalton-Catalog-Revision header when enabled, and serve version-aligned curated setup candidates.
     from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
@@ -828,12 +827,7 @@ async def list_models(response: Response):
         if llm_is_mocked
         else get_configured_llm_models(model_config=config)
     )
-    from ptc_agent.config.agent import COMPACTION_PROFILES
-=======
-    models = get_configured_llm_models()
-    config = LLM.get_model_config()
     from harness.config.agent import COMPACTION_PROFILES
->>>>>>> upstream/main
     from src.server.services.llm.config import system_default_models
 
     llm_cfg = runtime.agent_config.llm if runtime.agent_config and runtime.agent_config.llm else None

@@ -1,11 +1,6 @@
 import React from 'react';
-<<<<<<< HEAD
 // DALTON-HOOK(mobile-web): MoreHorizontal icon for per-row touch menu button
-import { CheckSquare, ChevronDown, ChevronRight, Folder, MoreHorizontal, ScrollText, Square } from 'lucide-react';
-import type { MemoEntry } from '../../utils/api';
-=======
-import { CheckSquare, ChevronDown, ChevronRight, Folder, Square } from 'lucide-react';
->>>>>>> upstream/main
+import { CheckSquare, ChevronDown, ChevronRight, Folder, MoreHorizontal, Square } from 'lucide-react';
 import type { ContextPayload } from '@/components/ui/chat-input.types';
 import type { ContextMenuData, TreeNode } from './types';
 import { fileGlyph } from './fileMeta';
@@ -204,7 +199,6 @@ export function DirectoryNode({
                 key={filePath}
                 className={`file-tree-row-wrap${isFileMenuOpen ? ' file-panel-item-context-active' : ''}`}
               >
-<<<<<<< HEAD
                 <div
                   role="treeitem"
                   tabIndex={-1}
@@ -240,22 +234,12 @@ export function DirectoryNode({
                     <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
                   )}
                   <span className="text-xs truncate" style={{ color: 'var(--color-text-primary)' }}>{name}</span>
-                  {!selectMode && (memoedMap.has(filePath) || (!readOnly && (backedUpSet.has(filePath) || modifiedSet.has(filePath)))) && (
+                  {!selectMode && !readOnly && (backedUpSet.has(filePath) || modifiedSet.has(filePath)) && (
                     <span className="file-panel-row-status">
-                      {memoedMap.has(filePath) && (
-                        <span className="file-panel-memo-badge" title={memoedTitle}>
-                          <ScrollText
-                            className="h-3.5 w-3.5"
-                            style={{ color: 'var(--color-text-tertiary)', opacity: 0.85 }}
-                          />
-                        </span>
-                      )}
-                      {!readOnly && (backedUpSet.has(filePath) || modifiedSet.has(filePath)) && (
-                        <span
-                          className={`file-panel-backup-dot ${backedUpSet.has(filePath) ? 'backed-up' : 'modified'}`}
-                          title={backedUpSet.has(filePath) ? 'Backed up' : 'Modified since last backup'}
-                        />
-                      )}
+                      <span
+                        className={`file-panel-backup-dot ${backedUpSet.has(filePath) ? 'backed-up' : 'modified'}`}
+                        title={backedUpSet.has(filePath) ? 'Backed up' : 'Modified since last backup'}
+                      />
                     </span>
                   )}
                 </div>
@@ -283,24 +267,6 @@ export function DirectoryNode({
                   >
                     <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-=======
-                <IndentGuides depth={fileDepth} />
-                {selectMode ? (
-                  isSelected
-                    ? <CheckSquare className="h-4 w-4 shrink-0" style={{ color: 'var(--color-accent-primary)' }} />
-                    : <Square className="h-4 w-4 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
-                ) : (
-                  <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--color-text-tertiary)' }} />
-                )}
-                <span className="text-xs truncate" style={{ color: 'var(--color-text-primary)' }}>{name}</span>
-                {!selectMode && !readOnly && (backedUpSet.has(filePath) || modifiedSet.has(filePath)) && (
-                  <span className="file-panel-row-status">
-                    <span
-                      className={`file-panel-backup-dot ${backedUpSet.has(filePath) ? 'backed-up' : 'modified'}`}
-                      title={backedUpSet.has(filePath) ? 'Backed up' : 'Modified since last backup'}
-                    />
-                  </span>
->>>>>>> upstream/main
                 )}
               </div>
             );

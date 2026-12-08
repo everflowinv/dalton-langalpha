@@ -25,14 +25,9 @@ const BASE_INTROS = [
         // It answers from iMessage, and chat apps link through the hosted platform.
         platformOnly: true,
       },
-<<<<<<< HEAD
-      { id: 'ptc', visual: 'ptcSandbox' },
+      { id: 'analyst', visual: 'analystThread' },
       // DALTON-HOOK(onboarding-tasks): hide Mac remote-control workspace intro step under Dalton
       { id: 'workspace', visual: 'workspaceGrid', hideInDalton: true },
-=======
-      { id: 'analyst', visual: 'analystThread' },
-      { id: 'workspace', visual: 'workspaceGrid' },
->>>>>>> upstream/main
       { id: 'create', visual: 'createWorkspace' },
     ],
   },

@@ -34,12 +34,8 @@ from harness.core.sandbox.livefs_runtime.drive_protocol import (
     WireEntry,
     encode_frame,
 )
-<<<<<<< HEAD
-from ptc_agent.core.sandbox.livefs_runtime.protocol import CALL_HEADER, PREFIX
-from src.config.features import is_feature_enabled_system  # DALTON-HOOK(drive-kill-switch)
-=======
 from harness.core.sandbox.livefs_runtime.protocol import CALL_HEADER, PREFIX
->>>>>>> upstream/main
+from src.config.features import is_feature_enabled_system  # DALTON-HOOK(drive-kill-switch)
 from src.server.app.drive_http import byte_range, etag_of, receive
 from src.server.app.mount_calls import caller, mutation
 from src.server.database.computer import get_computer

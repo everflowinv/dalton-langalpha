@@ -21,25 +21,6 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
-<<<<<<< HEAD:tests/unit/ptc_agent/agent/middleware/test_idle_compaction.py
-from ptc_agent.agent.main_state import MainAgentState
-from ptc_agent.agent.middleware.compaction import middleware as mw_module
-from ptc_agent.agent.middleware.compaction.between_turns import IdleCompact, IdleSkipped, ask_between_turns
-from ptc_agent.agent.middleware.compaction.compact import NoOwnSummary, Summarizer
-from ptc_agent.agent.middleware.compaction.middleware import CompactionMiddleware
-from ptc_agent.agent.middleware.compaction import idle as idle_module
-from ptc_agent.agent.middleware.compaction.idle import IDLE_DEADLINE_MARGIN_S, request_digest, request_started_at
-from ptc_agent.agent.middleware.compaction.measure import measured_tokens
-from ptc_agent.agent.middleware.compaction.rebuild import IDLE_TTL_SECONDS, RebuildPlan, StalePinRebuilds, TurnStartRebuilds
-from ptc_agent.agent.middleware.compaction.summary_request import summary_prompt
-from ptc_agent.agent.middleware.reasoning_compat import ReasoningCompatibilityMiddleware
-from ptc_agent.agent.middleware.runtime_context.frozen_prompt import STATE_SYSTEM_PIN, SystemPinMiddleware
-from ptc_agent.agent.middleware.tool_surface import ToolSurfaceMiddleware
-from ptc_agent.agent.prompts import release
-from ptc_agent.config.agent import CompactionConfig
-# DALTON-HOOK(native-compaction-lines): with_ttl is what writes the hour onto the request.
-from src.llms.cache_markers import with_ttl
-=======
 from harness.agent.main_state import MainAgentState
 from harness.agent.middleware.compaction import middleware as mw_module
 from harness.agent.middleware.compaction.between_turns import IdleCompact, IdleSkipped, ask_between_turns
@@ -55,7 +36,8 @@ from harness.agent.middleware.runtime_context.frozen_prompt import STATE_SYSTEM_
 from harness.agent.middleware.tool_surface import ToolSurfaceMiddleware
 from harness.agent.prompts import release
 from harness.config.agent import CompactionConfig
->>>>>>> upstream/main:tests/unit/harness/agent/middleware/test_idle_compaction.py
+# DALTON-HOOK(native-compaction-lines): with_ttl is what writes the hour onto the request.
+from src.llms.cache_markers import with_ttl
 from src.server.services.idle_compaction import plan_firing
 from tests.unit.harness.agent.prefix_stability import (
     Wire,

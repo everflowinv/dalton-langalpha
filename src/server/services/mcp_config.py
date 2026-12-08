@@ -207,10 +207,6 @@ class ResolvedMCP:
     #: The organization's connectors this set was resolved from, for the
     #: host-side discovery an acquire kicks for those not yet discovered.
     org_connectors: tuple[OrgConnector, ...] = ()
-<<<<<<< HEAD
-    # DALTON-HOOK(research-source-access): built-in MCP servers omitted for this caller by external-tier policy
-    hidden_builtin_names: frozenset[str] = frozenset()
-=======
     #: Built-ins this user goes without (``mcp_audience``): left out of
     #: ``entries`` rather than listed as off, since no switch of theirs could
     #: turn one on. Their names stay reserved.
@@ -219,7 +215,8 @@ class ResolvedMCP:
     #: admitted to may be withheld: a set to serve this turn and not to keep.
     #: Read by the computer's view alone, so no pack's contract.
     _audience_unknown: bool = False
->>>>>>> upstream/main
+    # DALTON-HOOK(research-source-access): built-in MCP servers omitted for this caller by external-tier policy
+    _dalton_hidden_builtin_names: frozenset[str] = frozenset()
 
     def _names(self, origin: Origin, state: State) -> frozenset[str]:
         return frozenset(
@@ -234,7 +231,7 @@ class ResolvedMCP:
     @cached_property
     def disabled_builtin_names(self) -> frozenset[str]:
         # DALTON-HOOK(research-source-access): exclude hidden built-ins from composite registry and sandbox asset sync
-        return self._names(Origin.BUILTIN, State.DISABLED) | self.hidden_builtin_names
+        return self._names(Origin.BUILTIN, State.DISABLED) | self._dalton_hidden_builtin_names
 
     @cached_property
     def hidden_builtin_names(self) -> frozenset[str]:
@@ -446,13 +443,9 @@ async def resolve_mcp_config(
         if getattr(s, "enabled", True)
     ]
     builtin_name_set = {s.name for s in builtin_servers}
-<<<<<<< HEAD
-    if is_holder(user_id):
-        # Not a disable a member could undo: the holder's computer never
-        # carries them, so they are left out rather than listed as off.
-        builtin_servers = [s for s in builtin_servers if not withheld_from_holder(s)]
     # DALTON-HOOK(research-source-access): omit external-unreadable research MCP servers from external accounts' sandboxes
     from src.dalton.research_source_access import filter_builtin_mcp_servers_for_user
+    from src.server.database.shared_workspaces import is_holder
 
     unfiltered_builtin_names = frozenset(s.name for s in builtin_servers)
     builtin_servers = await filter_builtin_mcp_servers_for_user(
@@ -460,11 +453,9 @@ async def resolve_mcp_config(
         user_id,
         allow_holder_superset=bool(user_id and is_holder(user_id)),
     )
-    hidden_builtin_names = unfiltered_builtin_names - frozenset(
+    dalton_hidden_builtin_names = unfiltered_builtin_names - frozenset(
         s.name for s in builtin_servers
     )
-=======
->>>>>>> upstream/main
 
     # Version is read BEFORE the rows (READ COMMITTED, not a snapshot) so a
     # concurrent mutation can only skew toward (older version, newer rows) —
@@ -509,12 +500,9 @@ async def resolve_mcp_config(
                 for s in builtin_servers
             ),
             version=version,
-<<<<<<< HEAD
-            hidden_builtin_names=hidden_builtin_names,  # DALTON-HOOK(research-source-access)
-=======
             withheld_builtin_names=withheld.names,
             _audience_unknown=withheld.unknown,
->>>>>>> upstream/main
+            _dalton_hidden_builtin_names=dalton_hidden_builtin_names,  # DALTON-HOOK(research-source-access)
         )
 
     # A revoked connection is history, not a claim on the row: it neither binds
@@ -792,12 +780,9 @@ async def resolve_mcp_config(
         version=version,
         org_digest=org_connectors.org_digest(connectors),
         org_connectors=tuple(connectors),
-<<<<<<< HEAD
-        hidden_builtin_names=hidden_builtin_names,  # DALTON-HOOK(research-source-access)
-=======
         withheld_builtin_names=withheld.names,
         _audience_unknown=withheld.unknown,
->>>>>>> upstream/main
+        _dalton_hidden_builtin_names=dalton_hidden_builtin_names,  # DALTON-HOOK(research-source-access)
     )
 
 

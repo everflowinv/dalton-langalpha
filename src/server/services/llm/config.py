@@ -469,7 +469,7 @@ async def default_to_first_allowed(
         ):
             logger.info(f"[CHAT] Default {default} not allowed for user={user_id}; running {name}")
             if config.llm is None:
-                from ptc_agent.config import LLMConfig
+                from harness.config import LLMConfig
 
                 config.llm = LLMConfig(name=name)
             setattr(config.llm, _SLOT_MODEL_MAP[slot][0], name)
@@ -874,7 +874,7 @@ async def resolve_llm_config(
             and not request_model
             and not saved_default_model(model_pref, slot)
         ):
-            from ptc_agent.config import LLMConfig
+            from harness.config import LLMConfig
             from src.dalton.llm.unattended_cash_fallback import (
                 resolve_first_available_api_model_for_user,
             )
@@ -1058,8 +1058,7 @@ async def resolve_llm_config(
         request_model, is_byok=is_byok, scrub=user_facing,
     )
 
-<<<<<<< HEAD
-    # Only a PTC build compiles subagents, so only it builds their clients.
+    # Only the agent's build compiles subagents, so only it builds their clients.
     # DALTON-HOOK(subagent-cross-family-reviewer): dynamically pick a cross-family
     # model for `dalton-model-reviewer` based on the actual modeling subagent's
     # effective model (with non-blocking single-family fallback).
@@ -1075,9 +1074,6 @@ async def resolve_llm_config(
             role=role,
         )
     # DALTON-HOOK(antigravity-series): forward policy so mapped Antigravity variants respect models.allowed.
-=======
-    # Only the agent's build compiles subagents, so only it builds their clients.
->>>>>>> upstream/main
     roles = (
         subagent_roles(
             turn_roster(config.subagents),
@@ -1148,7 +1144,7 @@ async def resolve_llm_config(
                 and role in _rev_defn.roles
                 and _rev_key not in config.subsidiary_llm_clients
             ):
-                from ptc_agent.config.agent import TaskAsk, TaskModelRefused
+                from harness.config.agent import TaskAsk, TaskModelRefused
                 from .subagents import select_verified_model_reviewer_candidate
 
                 _gp_client = config.subsidiary_llm_clients.get("subagent:general-purpose")

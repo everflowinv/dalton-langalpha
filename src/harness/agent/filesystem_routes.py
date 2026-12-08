@@ -14,7 +14,7 @@ the namespace behind it -- which is what holds the bytes -- never changes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Sequence
 from typing import Any
 
@@ -206,13 +206,34 @@ def build_filesystem_backend(
     own.
     """
     sandbox_root = backend.computer_root.rstrip("/")
+    # DALTON-HOOK(colleague-dispatch): computer-mounted store and user-data routes belong to workspace owner
+    # DALTON-HOOK(coverage-units): keep caller_user_id so cross-user AutomationsBackend can disable direct file writes
+    # DALTON-HOOK(colleague-access): cross-user turns lock memory, workflows, and all user-data routes read-only
+    # DALTON-HOOK(colleague-access): never mount owner's personal Drive on cross-user turns even when Drive is enabled
+    caller_user_id = user_id
+    is_cross_user = bool(
+        workspace_owner_id
+        and caller_user_id
+        and str(workspace_owner_id) != str(caller_user_id)
+    )
+    cross_user_ro_err = (
+        "Memory and user-owned files are read-only in a colleague's workspace."
+    )
+    user_id = workspace_owner_id or user_id
+    drive_cross_user = is_cross_user or bool(
+        call is not None
+        and call.caller_user_id
+        and user_id
+        and str(call.caller_user_id) != str(user_id)
+    )
+    part_gates = replace(gates, drive=False) if (gates.drive and drive_cross_user) else gates
     part_routes = [
         (f"the {part.name!r} agent part", route)
         for part in installed()
         if part.file_routes is not None
         for route in part.file_routes(
             RouteBuild(
-                gates=gates,
+                gates=part_gates,
                 user_id=user_id,
                 call=call,
                 sandbox=backend,
@@ -220,6 +241,10 @@ def build_filesystem_backend(
             )
         )
     ]
+    if is_cross_user:
+        for _, route in part_routes:
+            if hasattr(route, "_cross_user_read_only"):
+                route._cross_user_read_only = True
     if not (
         gates.memory
         or gates.user_data
@@ -253,19 +278,6 @@ def build_filesystem_backend(
     # across requests, memory will cross-pollinate between users. Resolve
     # identity at call time (e.g. via `langgraph.runtime.get_runtime()`)
     # before introducing reuse.
-    # DALTON-HOOK(colleague-dispatch): computer-mounted store and user-data routes belong to workspace owner
-    # DALTON-HOOK(coverage-units): keep caller_user_id so cross-user AutomationsBackend can disable direct file writes
-    # DALTON-HOOK(colleague-access): cross-user turns lock memory, workflows, and all user-data routes read-only
-    caller_user_id = user_id
-    is_cross_user = bool(
-        workspace_owner_id
-        and caller_user_id
-        and str(workspace_owner_id) != str(caller_user_id)
-    )
-    cross_user_ro_err = (
-        "Memory and user-owned files are read-only in a colleague's workspace."
-    )
-    user_id = workspace_owner_id or user_id
     routes: list[Any] = list(history_routes)
     user_namespace_factory: NamespaceFactory | None = None
     workspace_namespace_factory: NamespaceFactory | None = None
@@ -335,55 +347,6 @@ def build_filesystem_backend(
         else:
             routes.append(prebuilt_route)
 
-<<<<<<< HEAD:src/ptc_agent/agent/filesystem_routes.py
-    if gates.user_data:
-        routes.extend(
-            route(
-                user_id=user_id,
-                call=call or CallContext(),
-                sandbox_backend=backend,
-                root_prefix=f"{sandbox_root}/{route.directory}/",
-                cross_user_read_only=is_cross_user,
-            )
-            for route in USER_DATA_ROUTES
-        )
-
-    if gates.channels:
-        routes.append(
-            ChannelsBackend(
-                user_id=user_id,
-                call=call or CallContext(),
-                sandbox_backend=backend,
-                root_prefix=f"{sandbox_root}/{ChannelsBackend.directory}/",
-                cross_user_read_only=is_cross_user,
-            )
-        )
-
-    drive_prefix = f"{sandbox_root}/{SandboxLayout.DRIVE_DIR}/"
-    # DALTON-HOOK(colleague-access): never mount owner's personal Drive on cross-user turns even when Drive is enabled
-    drive_cross_user = is_cross_user or bool(
-        call is not None
-        and call.caller_user_id
-        and user_id
-        and str(call.caller_user_id) != str(user_id)
-    )
-    if gates.drive and not drive_cross_user:
-        assert user_id is not None
-        routes.append(
-            DriveRoute(
-                service=drive_service(),
-                user_id=user_id,
-                sandbox_backend=backend,
-                root_prefix=drive_prefix,
-                call=call,
-            )
-        )
-    else:
-        # A write here would make a real folder where the Drive's link goes.
-        routes.append(DriveAbsent(root_prefix=drive_prefix))
-
-=======
->>>>>>> upstream/main:src/harness/agent/filesystem_routes.py
     # A tier the gates left without a namespace has nowhere to read from, so
     # it is left out rather than carried as a source that always fails.
     tier_factories = (

@@ -35,19 +35,8 @@ from harness.agent.middleware.direct_mcp import METADATA_KEY, execution_token
 from src.config.env import EGRESS_RELAY_SECRET, SERVER_LOOPBACK_URL
 from src.observability.langsmith_run import TOOL_PROVIDER
 from src.server.database.mcp_oauth import SERVABLE, ConnectionStatus, get_connection
-<<<<<<< HEAD
-from src.server.services.brokerage_capabilities import (
-    denied_tools,
-    group_for_tool,
-    order_tool,
-    trading_rule_withholds,
-    vendor_for_url,
-)
-from src.server.services.egress import folded_contains
-=======
 from src.server.services import connector_families
 from src.server.services.egress.naming import folded_contains
->>>>>>> upstream/main
 from src.server.services.egress.execution_token import EXECUTION_HEADER
 from src.server.services.egress.policy_gate import PolicyGate
 from src.server.services.egress.relay_jwt import (
@@ -519,12 +508,8 @@ def _pointer(root: Mapping[str, Any], ref: str) -> Any:
     return target
 
 
-<<<<<<< HEAD
 # DALTON-HOOK(colleague-dispatch): dual identity (owner_user_id for relay JWT/connection, caller_user_id for trading gate)
-async def _within_trading_policy(
-=======
 async def _within_family_rules(
->>>>>>> upstream/main
     user_id: str, by_server: Mapping[str, DirectServerTools]
 ) -> Mapping[str, DirectServerTools]:
     """The servers' tools less those a connector family's policy rule
@@ -593,11 +578,7 @@ async def prepare_direct_mcp_tools(
     binding = DirectMCPBinding(user_id=eff_owner_id, workspace_id=workspace_id)
     if not by_server or not grants or not EGRESS_RELAY_SECRET or not eff_owner_id:
         return binding
-<<<<<<< HEAD
-    by_server = await _within_trading_policy(eff_caller_id, by_server)
-=======
-    by_server = await _within_family_rules(user_id, by_server)
->>>>>>> upstream/main
+    by_server = await _within_family_rules(eff_caller_id, by_server)
 
     from mcp.types import Tool
 
@@ -632,10 +613,7 @@ async def prepare_direct_mcp_tools(
                 is_colleague_turn
                 and (
                     getattr(t.resolved, "capability_group", None) == "trading"
-                    or (
-                        (grp := group_for_tool(entry.vendor, t.name)) is not None
-                        and grp.key == "trading"
-                    )
+                    or connector_families.group_of_tool(entry.vendor, t.name) == "trading"
                 )
             )
         )
@@ -775,37 +753,7 @@ async def direct_tools_for_turn(
         return DirectMCPBinding(user_id=eff_owner_id)
 
 
-<<<<<<< HEAD
-def order_ledger_for_turn(
-    *,
-    user_id: str | None,
-    workspace_id: str,
-    thread_id: str,
-    run_id: str,
-    turn_index: int,
-) -> "OrderAttemptLedger | None":
-    """The ledger a turn's orders are written to, None without a user.
-
-    It carries ids only, because every transition it makes is a guarded
-    statement against the row: the worker that ends up holding the tool call
-    is never assumed to be the one that proposed it.
-    """
-    from src.server.services.egress.order_ledger import OrderAttemptLedger
-
-    if not user_id:
-        return None
-    return OrderAttemptLedger(
-        user_id=user_id,
-        workspace_id=workspace_id,
-        thread_id=thread_id,
-        run_id=run_id,
-        turn_index=turn_index,
-    )
-
-
 # DALTON-HOOK(colleague-dispatch): accept owner_user_id and caller_user_id in bind_direct_mcp_tools
-=======
->>>>>>> upstream/main
 async def bind_direct_mcp_tools(
     session: "Session",
     *,

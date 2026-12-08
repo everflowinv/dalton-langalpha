@@ -109,11 +109,7 @@ function collectKeys(): { keys: Set<string>; perFile: Map<string, string[]> } {
 // The instance fills its default variables (`{{brand}}`) for every call.
 
 const VAR = /\{\{\s*-?\s*([A-Za-z_$][\w$]*)/g;
-<<<<<<< HEAD
-const DEFAULT_INTERPOLATION_VARS = new Set(['brand']); // DALTON-HOOK(brand-name)
-=======
 const FILLED = new Set(Object.keys(i18n.options.interpolation?.defaultVariables ?? {}));
->>>>>>> upstream/main
 
 function stringVariants(obj: unknown, key: string): string[] {
   return PLURAL_SUFFIXES.map((suffix) => lookup(obj, key + suffix)).filter((v): v is string => typeof v === 'string');
@@ -228,13 +224,7 @@ describe('locale interpolation (src-wide)', () => {
         for (const text of stringVariants(catalog, site.key)) {
           VAR.lastIndex = 0;
           let v: RegExpExecArray | null;
-<<<<<<< HEAD
-          while ((v = VAR.exec(text)) !== null) {
-            if (!site.passed.has(v[1]) && !DEFAULT_INTERPOLATION_VARS.has(v[1])) missing.add(v[1]); // DALTON-HOOK(brand-name)
-          }
-=======
           while ((v = VAR.exec(text)) !== null) if (!site.passed.has(v[1]) && !FILLED.has(v[1])) missing.add(v[1]);
->>>>>>> upstream/main
         }
         if (missing.size) offenders.push(`  - ${site.key} (${name}) needs ${[...missing].join(', ')} in ${site.file}`);
       }

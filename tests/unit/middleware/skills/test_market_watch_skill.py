@@ -1,19 +1,11 @@
 """Registry wiring for the market-watch skill (tool-less), and the feature
 gate it rides on, shown on a base skill so it holds in every deployment."""
 
-<<<<<<< HEAD
-import pytest  # DALTON-HOOK(skills-registry): fixture import
-
-import ptc_agent.agent.middleware.skills.registry as registry
-from ptc_agent.agent.middleware.skills.registry import (
-    SKILL_REGISTRY,
-=======
 import pytest
 
 import harness.agent.middleware.skills.registry as registry
 from harness.agent.middleware.skills.registry import (
     builtin_skills,
->>>>>>> upstream/main
     get_command_to_skill_map,
     get_skill,
     get_skill_registry,
@@ -26,17 +18,13 @@ finance = pytest.mark.pack("finance")
 #: A base skill behind a feature flag, and one behind none.
 FLAGGED, UNFLAGGED = "browser", "pdf"
 
-<<<<<<< HEAD
 @pytest.fixture(autouse=True)
 def _enable_upstream_research_skills(monkeypatch):
     # DALTON-HOOK(skills-registry): exercise upstream market-watch with capability enabled
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
 
 
-=======
-
 @finance
->>>>>>> upstream/main
 def test_registered_as_a_tool_less_skill():
     assert "market-watch" in builtin_skills()
     skill = builtin_skills()["market-watch"]

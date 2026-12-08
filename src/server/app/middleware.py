@@ -151,20 +151,47 @@ class _SelectiveGZip(GZipMiddleware):
 # Their documents run on an opaque origin, so their own reads arrive as
 # Origin: null; any origin may read them, and never with credentials, which
 # the app's CORS below would add by echoing that origin back.
+# DALTON-HOOK(monitors): include /api/v1/dalton/monitors/g/ and /public/ so sandboxed monitor
+# iframes (Origin: null) can load files and 1-minute realtime data with ETag.
+# DALTON-HOOK(external-share-guard): exclude session-bound `t1.` member grants from URL-credential
+# CORS so trusted frontend origins pass `Authorization` preflight while `tf1.`/public iframes keep `*`.
 _URL_CREDENTIAL_ROUTES = re.compile(
-    r"/api/v1/(?:wsfiles/g/|artifacts/g/|public/shared/[^/]+/files/serve/)"
+    r"/api/v1/(?:wsfiles/g/|artifacts/g/|dalton/monitors/(?:g|public)/|public/shared/(?!t1\.)[^/]+/files/serve/)"
 )
+_SERVE_GRANT_ROUTE = re.compile(r"/api/v1/public/shared/tf1\.[^/]+/files/serve/")
+
+
+def _requests_session_auth(scope) -> bool:
+    for raw_name, raw_val in scope.get("headers") or ():
+        name = raw_name.lower()
+        if name == b"authorization":
+            return True
+        if name == b"access-control-request-headers":
+            req_headers = {
+                h.strip().lower() for h in raw_val.decode("latin-1").split(",")
+            }
+            if "authorization" in req_headers:
+                return True
+    return False
 
 
 class _CORSMiddleware(CORSMiddleware):
     def __init__(self, app, **options):
         super().__init__(app, **options)
         self._url_credential = CORSMiddleware(
-            app, allow_origins=["*"], allow_methods=["GET", "HEAD"]
+            app,
+            allow_origins=["*"],
+            allow_methods=["GET", "HEAD", "OPTIONS"],
+            allow_headers=["If-None-Match"],
+            expose_headers=["ETag"],
         )
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and _URL_CREDENTIAL_ROUTES.match(scope["path"]):
+            # DALTON-HOOK(external-share-guard): route authenticated `tf1.` requests (e.g. PDF export with Authorization preflight) through app CORS
+            if _SERVE_GRANT_ROUTE.match(scope["path"]) and _requests_session_auth(scope):
+                await super().__call__(scope, receive, send)
+                return
             await self._url_credential(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
@@ -223,6 +250,11 @@ def install_middleware(app: FastAPI) -> None:
     allowed_origins = get_allowed_origins()
     logger.info(f"Allowed origins: {allowed_origins}")
 
+    # DALTON-HOOK(team-model-catalog): emit X-Dalton-Catalog-Revision on chat & preferences responses when Dalton is enabled
+    from src.dalton.services.team_model_catalog.follow import CatalogRevisionHeaderMiddleware
+
+    app.add_middleware(CatalogRevisionHeaderMiddleware)
+
     app.add_middleware(
         _CORSMiddleware,
         allow_origins=allowed_origins,  # Restrict to specific origins
@@ -246,6 +278,8 @@ def install_middleware(app: FastAPI) -> None:
             "ETag",
             "Retry-After",
             COMPUTER_UNREACHABLE_HEADER,
+            # DALTON-HOOK(team-model-catalog): expose catalog revision header for cross-origin browsers
+            "X-Dalton-Catalog-Revision",
         ],
     )
 

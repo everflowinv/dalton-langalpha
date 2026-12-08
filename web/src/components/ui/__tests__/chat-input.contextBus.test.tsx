@@ -7,16 +7,15 @@ import i18n from '@/i18n'; // DALTON-HOOK(chat-attachment-count)
 import ChatInput, { type ChatInputHandle } from '../chat-input';
 import { MAX_FILES } from '../chat-input.helpers';
 import { ChatInputRegistry, ContextBus } from '@/lib/contextBus';
-<<<<<<< HEAD
-import type { WidgetContextSnapshot } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
-import { __resetWidgetContextRegistryForTests, useWidgetContextExport } from '@/pages/Dashboard/widgets/framework/contextSnapshot';
+import {
+  __resetWidgetContextRegistryForTests,
+  useWidgetContextExport,
+  type WidgetContextSnapshot,
+} from '@/lib/chatContext/contextSnapshot';
 import { WidgetFrame } from '@/pages/Dashboard/widgets/framework/WidgetFrame';
 import type { WidgetDefinition } from '@/pages/Dashboard/widgets/types';
 
 const toastMock = vi.hoisted(() => vi.fn());
-=======
-import type { WidgetContextSnapshot } from '@/lib/chatContext/contextSnapshot';
->>>>>>> upstream/main
 
 // Mock the API helpers chat-input fetches at mount — they hit network in real
 // usage and we don't need them for deck behavior.

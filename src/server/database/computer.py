@@ -1067,13 +1067,10 @@ async def update_computer_status(
     drop_config_key: str | None = None,
     unless_config_key: str | None = None,
     merge_config: dict[str, Any] | None = None,
-<<<<<<< HEAD
     # DALTON-HOOK(cos-settings-tools): optional CAS guard matching config.archiving_owner
     expected_archiving_owner: Optional[str] = None,
-=======
     start_claim: Optional[StartClaim] = None,
     start_failure: dict[str, Any] | None = None,
->>>>>>> upstream/main
     conn=None,
 ) -> Optional[Dict[str, Any]]:
     """Only try_bind_computer_provider_ref may change the durable machine binding.

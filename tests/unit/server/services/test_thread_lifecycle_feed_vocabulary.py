@@ -215,14 +215,13 @@ async def test_run_started_says_where_the_run_came_from():
     }
 
 
-<<<<<<< HEAD
 # DALTON-HOOK(model-picker-races): lock wire shape of thread_model lifecycle event
 @pytest.mark.asyncio
 @pytest.mark.parametrize("llm_model", ["gemini-4-neon-low-oauth", None])
 async def test_thread_model_event_carries_llm_model(llm_model):
-    sent = create_autospec(thread_lifecycle_feed.publish_user_event)
-    with patch.object(thread_lifecycle_feed, "publish_user_event", sent):
-        await thread_lifecycle_feed.publish_thread_model(
+    sent = create_autospec(thread_feed.publish_user_event)
+    with patch.object(thread_feed, "publish_user_event", sent):
+        await thread_feed.publish_thread_model(
             user_id="user-1", thread_id="t-1", workspace_id="ws-1", llm_model=llm_model
         )
     user_id, event = sent.await_args.args
@@ -231,7 +230,8 @@ async def test_thread_model_event_carries_llm_model(llm_model):
     # Present even as null, which tells a tab the thread follows the account default.
     assert "llm_model" in event
     assert event["llm_model"] is llm_model
-=======
+
+
 # ---------------------------------------------------------------------------
 # A pack's own events: ``<pack>.<name>``, which no base type can be
 # ---------------------------------------------------------------------------
@@ -494,4 +494,3 @@ async def test_a_lost_pack_publish_is_logged_not_raised(deploy):
         await pack_feed.publish_pack_event("user-1", "notes", "note_saved")
 
     strict.assert_awaited_once()
->>>>>>> upstream/main

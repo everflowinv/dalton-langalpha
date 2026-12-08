@@ -536,32 +536,6 @@ export function ClaudeCodeSheet({ setup, tokenRows, onRemoveToken, onCover, onLe
         <div className={ROWS}>
           <Group subgrid title={t(S + '.waysTitle')} empty="">
             {[
-<<<<<<< HEAD
-              // DALTON-HOOK(help): omit Mac app download row when DESKTOP_DOWNLOAD_URL is null
-              (remoteControl || DESKTOP_DOWNLOAD_URL) && (
-                <SetupRow
-                  key="mac"
-                  icon={iconOf('helper')}
-                  name={t(S + '.mac.name')}
-                  detail={t(remoteControl ? S + '.mac.noteDesktop' : S + '.mac.noteBrowser')}
-                  action={remoteControl ? (
-                    <Button type="button" variant="outline" size="sm" className={ROW_BUTTON} onClick={() => openComputersPanel({ view: 'create', pick: 'thisMac', returnTo: 'claudeCode' })}>
-                      {t(S + '.mac.turnOn')}
-                    </Button>
-                  ) : DESKTOP_DOWNLOAD_URL ? (
-                    <a
-                      href={DESKTOP_DOWNLOAD_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={buttonClass({ variant: 'outline', size: 'sm', className: cn('gap-1.5', ROW_BUTTON) })}
-                    >
-                      {t(S + '.mac.getApp')}
-                      <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
-                    </a>
-                  ) : null}
-                />
-              ),
-=======
               // From a browser the row is the way to get the app, so a product with no download page leaves it out.
               (remoteControl || DESKTOP_DOWNLOAD_URL) && <SetupRow
                 key="mac"
@@ -584,7 +558,6 @@ export function ClaudeCodeSheet({ setup, tokenRows, onRemoveToken, onCover, onLe
                   </a>
                 )}
               />,
->>>>>>> upstream/main
               <SetupRow
                 key="ssh"
                 icon={iconOf('ssh')}

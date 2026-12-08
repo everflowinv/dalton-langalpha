@@ -21,13 +21,8 @@ import { openAfterStamp } from './consoleHandOff';
 import {
   isPersonalizationSnoozed,
   subscribePersonalizationSnooze,
-<<<<<<< HEAD
-} from '@/pages/Dashboard/hooks/useOnboarding';
-import { isPlatformMode } from '@/config/hostMode';
-import { isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(hide-trading)
-=======
 } from './personalizationBanner';
->>>>>>> upstream/main
+import { isDaltonBuild } from '@/config/brand'; // DALTON-HOOK(hide-trading)
 import { useOnboardingPrefs } from './useOnboardingPrefs';
 import { useFirstTurnThread } from './useFirstTurnThread';
 import { useThisMacTask } from './useThisMacTask';
@@ -216,8 +211,7 @@ export function OnboardingProvider({ children }: { children: ReactNode }) {
       welcomeOpenedForRef.current = user.user_id;
       return;
     }
-<<<<<<< HEAD
-    if (welcomeOpenedForRef.current === user.user_id || firstRun === null) return;
+    if (!welcomeFlow || welcomeOpenedForRef.current === user.user_id || firstRun === null) return;
     // DALTON-HOOK(hide-trading): a Dalton build never auto-opens the welcome
     // flow on a first visit (product decision 3) — the getting-started card
     // is the entry, and its profile task lands on the Chief of Staff
@@ -227,11 +221,7 @@ export function OnboardingProvider({ children }: { children: ReactNode }) {
       welcomeOpenedForRef.current = user.user_id;
       return;
     }
-    const open = shouldAutoOpenWelcome({
-=======
-    if (!welcomeFlow || welcomeOpenedForRef.current === user.user_id || firstRun === null) return;
     const open = welcomeFlow.autoOpen({
->>>>>>> upstream/main
       pathname,
       firstRun,
       onboardingCompleted: user.onboarding_completed === true,

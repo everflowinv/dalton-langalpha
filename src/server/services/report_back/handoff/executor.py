@@ -146,24 +146,17 @@ async def analyst_report_verdict(cache, job: dict) -> OwedAnalystReport | NotOwe
     dispatch as "not report-back".
     """
     payload = job.get("payload") or {}
-<<<<<<< HEAD
-    ptc_thread_id = payload.get("ptc_thread_id")
+    analyst_thread_id = analyst_thread_of(payload)
     dispatch_gen = payload.get("dispatch_gen")
     # DALTON-HOOK(handoff-keep-on-resumable): log NotOwed exits at INFO
-    if not ptc_thread_id:
+    if not analyst_thread_id:
         return _not_owed(
             "it names no analyst thread",
             dispatcher_thread_id=job.get("ordering_key"),
-            ptc_thread_id=ptc_thread_id,
+            ptc_thread_id=analyst_thread_id,
             dispatch_gen=dispatch_gen,
         )
-    origin = await cache.get_strict(ptc_origin_key(ptc_thread_id))
-=======
-    analyst_thread_id = analyst_thread_of(payload)
-    if not analyst_thread_id:
-        return NotOwed("it names no analyst thread", wake=False)
     origin = await cache.get_strict(origin_key(analyst_thread_id))
->>>>>>> upstream/main
     if (
         not isinstance(origin, dict)
         or origin.get("origin") != ORIGIN_KIND
@@ -176,7 +169,7 @@ async def analyst_report_verdict(cache, job: dict) -> OwedAnalystReport | NotOwe
                 if isinstance(origin, dict)
                 else job.get("ordering_key")
             ),
-            ptc_thread_id=ptc_thread_id,
+            ptc_thread_id=analyst_thread_id,
             dispatch_gen=dispatch_gen
             or (origin.get("dispatch_gen") if isinstance(origin, dict) else None),
         )
@@ -187,24 +180,19 @@ async def analyst_report_verdict(cache, job: dict) -> OwedAnalystReport | NotOwe
         return _not_owed(
             "its origin names no thread or owner",
             dispatcher_thread_id=dispatcher_thread_id or job.get("ordering_key"),
-            ptc_thread_id=ptc_thread_id,
+            ptc_thread_id=analyst_thread_id,
             dispatch_gen=effective_gen,
         )
     # Already terminal-cleared (duplicate completion event, or a reclaimed job
     # whose summary turn already finished and watch-cleared): nothing to do.
-<<<<<<< HEAD
     # DALTON-HOOK(handoff-keep-on-resumable): log NotOwed exits at INFO
-    if not await cache.client.sismember(watch_key(dispatcher_thread_id), ptc_thread_id):
+    if not await cache.client.sismember(watch_key(dispatcher_thread_id), analyst_thread_id):
         return _not_owed(
             "its pair was already cleared",
             dispatcher_thread_id=dispatcher_thread_id,
-            ptc_thread_id=ptc_thread_id,
+            ptc_thread_id=analyst_thread_id,
             dispatch_gen=effective_gen,
         )
-=======
-    if not await cache.client.sismember(watch_key(dispatcher_thread_id), analyst_thread_id):
-        return NotOwed("its pair was already cleared", wake=False)
->>>>>>> upstream/main
     run_id = job.get("run_id")
     return OwedAnalystReport(
         origin=origin,
@@ -284,7 +272,7 @@ async def execute_report_back(job: dict) -> None:
     if resumable:
         if not await pointer.mark_awaiting_resume(
             cache,
-            ptc_thread_id,
+            analyst_thread_id,
             analyst_run_id=str(analyst_run_id or ""),
             expected_gen=dispatch_gen,
         ):
@@ -307,7 +295,7 @@ async def execute_report_back(job: dict) -> None:
             and origin.get(pointer.AWAITING_RESUME_FIELD)
         ):
             await pointer.clear_awaiting_resume(
-                cache, ptc_thread_id, expected_gen=dispatch_gen
+                cache, analyst_thread_id, expected_gen=dispatch_gen
             )
             origin.pop(pointer.AWAITING_RESUME_FIELD, None)
         requeued = await outbox_db.requeue_job_with_key(
@@ -333,7 +321,7 @@ async def execute_report_back(job: dict) -> None:
             and origin.get(pointer.AWAITING_RESUME_FIELD)
         ):
             await pointer.clear_awaiting_resume(
-                cache, ptc_thread_id, expected_gen=dispatch_gen
+                cache, analyst_thread_id, expected_gen=dispatch_gen
             )
             origin.pop(pointer.AWAITING_RESUME_FIELD, None)
         logger.info(
@@ -343,10 +331,13 @@ async def execute_report_back(job: dict) -> None:
     else:
         # A live turn on the thread takes the report in as a steer before its
         # next model call (``report_back.steer``), as a task's report-back
-<<<<<<< HEAD
-        # does. The summary turn runs in Home, on Home's computer.
-        from src.server.services.hook_outbox import MAX_ATTEMPTS
-        from src.server.services.report_back.notify_turn import park_unless_ready
+        # does. The summary turn runs in Home, on Home's computer, and sets
+        # aside a card the user left there as a task's report does.
+        from src.server.ports.outbox import MAX_ATTEMPTS
+        from src.server.services.report_back.notify_turn import (
+            card_to_set_aside,
+            park_unless_ready,
+        )
 
         # DALTON-HOOK(handoff-keep-on-resumable): if parking at ceiling will
         # dead-letter this subsequent run, revoke awaiting_resume beforehand.
@@ -357,19 +348,10 @@ async def execute_report_back(job: dict) -> None:
             and origin.get(pointer.AWAITING_RESUME_FIELD)
         ):
             await pointer.clear_awaiting_resume(
-                cache, ptc_thread_id, expected_gen=dispatch_gen
+                cache, analyst_thread_id, expected_gen=dispatch_gen
             )
             origin.pop(pointer.AWAITING_RESUME_FIELD, None)
-=======
-        # does. The summary turn runs in Home, on Home's computer, and sets
-        # aside a card the user left there as a task's report does.
-        from src.server.services.report_back.notify_turn import (
-            card_to_set_aside,
-            park_unless_ready,
-        )
-
         card_run = await card_to_set_aside(payload, dispatcher_thread_id)
->>>>>>> upstream/main
         if await park_unless_ready(
             job_id,
             attempts,
@@ -401,7 +383,7 @@ async def execute_report_back(job: dict) -> None:
         # slot, and at its cap delivers an honest unfinished report.
         if final_status == "completed":
             hold = await _hold_report_for_quiescence(
-                cache, job, ptc_thread_id, origin, attempts, _fence
+                cache, job, analyst_thread_id, origin, attempts, _fence
             )
             if hold in ("rescheduled", "lost"):
                 return  # slot freed: the job returns when due, reclaimed, or capped
@@ -409,7 +391,7 @@ async def execute_report_back(job: dict) -> None:
                 # Unfinished is its own state, decided by the cap alone: the
                 # listing's readability only words the message, never whether
                 # the report says completed.
-                items, listing_failed = await _pending_work_listing(ptc_thread_id)
+                items, listing_failed = await _pending_work_listing(analyst_thread_id)
                 owed = dataclasses.replace(
                     owed, unfinished=items, listing_failed=listing_failed
                 )
@@ -422,7 +404,7 @@ async def execute_report_back(job: dict) -> None:
             and origin.get(pointer.AWAITING_RESUME_FIELD)
         ):
             await pointer.clear_awaiting_resume(
-                cache, ptc_thread_id, expected_gen=dispatch_gen
+                cache, analyst_thread_id, expected_gen=dispatch_gen
             )
             origin.pop(pointer.AWAITING_RESUME_FIELD, None)
         outcome, rb_run_id = await _post_report_back(
@@ -432,11 +414,8 @@ async def execute_report_back(job: dict) -> None:
             heartbeat=_fence,
             dispatch_gen=dispatch_gen,
             still_due=_still_due,
-<<<<<<< HEAD
             resumable=resumable,
-=======
             set_aside_card_of=card_run,
->>>>>>> upstream/main
         )
 
         if outcome == "lost":
@@ -619,14 +598,10 @@ async def _await_run_terminal(
         # pair still awaiting resume, and then the unfinished summary turn's
         # pointer stays too; an unmarked pair clears as upstream does.
         cleared = await pointer.clear_handoff_report_back(
-<<<<<<< HEAD
             cache,
-            ptc_thread_id,
+            analyst_thread_id,
             dispatcher_thread_id,
             user_id=user_id,
-=======
-            cache, analyst_thread_id, dispatcher_thread_id, user_id=user_id,
->>>>>>> upstream/main
             expected_gen=dispatch_gen,
             release_pointer_when_kept=False,
         )
@@ -738,7 +713,7 @@ async def _reported_runs(analyst_thread_id: str, run_id) -> list[str]:
         extended = list(base_chain)
         while len(extended) < limit:
             prev = await dalton_runs_db.get_previous_run_on_thread(
-                ptc_thread_id, extended[0]
+                analyst_thread_id, extended[0]
             )
             if not isinstance(prev, dict):
                 break
@@ -817,12 +792,11 @@ async def report_message(
 
     analyst_thread_id, origin = owed.analyst_thread_id, owed.origin
     final_status = owed.final_status
-<<<<<<< HEAD
-    ptc_workspace_id = origin.get("ptc_workspace_id")
+    analyst_workspace_id = analyst_workspace_of(origin)
     # DALTON-HOOK(colleague-dispatch): include workspace_owner when reporting from a colleague's workspace
-    ws_name = await _workspace_name(ptc_workspace_id)
+    ws_name = await _workspace_name(analyst_workspace_id)
     ws_owner_name = await _workspace_owner_name(
-        ptc_workspace_id, dispatcher_user_id=origin.get("user_id")
+        analyst_workspace_id, dispatcher_user_id=origin.get("user_id")
     )
     if ws_name and ws_owner_name:
         ws_label = f'the "{ws_name}" workspace (workspace_owner="{ws_owner_name}")'
@@ -842,13 +816,13 @@ async def report_message(
         else:
             pending = "未能列出具体条目"
         outcome_line = (
-            f"The analysis you dispatched (thread {ptc_thread_id} in {ws_label}) "
+            f"The analysis you dispatched (thread {analyst_thread_id} in {ws_label}) "
             f"分析师回合已结束，但后台仍有工作未完成（{pending}），"
             "请勿当作已完成交付。"
         )
     else:
         outcome_line = (
-            f"The analysis you dispatched (thread {ptc_thread_id} in {ws_label}) "
+            f"The analysis you dispatched (thread {analyst_thread_id} in {ws_label}) "
             f"{_OUTCOME_INSTRUCTIONS[final_status]}"
         )
     # DALTON-HOOK(handoff-keep-on-resumable): tell Home when a failed analyst
@@ -867,15 +841,6 @@ async def report_message(
         "<system>\n"
         f"{outcome_line}\n"
         "This notice is from the system, not the user. Keep writing to the user in the language of their request.\n"
-=======
-    analyst_workspace_id = analyst_workspace_of(origin)
-    ws_name = await _workspace_name(analyst_workspace_id)
-    ws_label = f'the "{ws_name}" workspace' if ws_name else "a workspace"
-    message = (
-        "<system>\n"
-        f"The analysis you dispatched (thread {analyst_thread_id} in {ws_label}) "
-        f"{_OUTCOME_INSTRUCTIONS[final_status]}\n"
->>>>>>> upstream/main
         "</system>"
     )
     reminder = requested_from.reminder(origin) if steered else None
@@ -902,13 +867,9 @@ async def report_message(
         # And to a hand-off steered into a run that ended before reading it,
         # whose result named the steer. Empty when the runs took none in;
         # absent when that is unknown.
-<<<<<<< HEAD
-        steer_ids=await _taken_hand_offs(ptc_thread_id, run_ids),
+        steer_ids=await _taken_hand_offs(analyst_thread_id, run_ids),
         # DALTON-HOOK(handoff-keep-on-resumable): mark interim resumable report
         resumable=True if is_resumable else None,
-=======
-        steer_ids=await _taken_hand_offs(analyst_thread_id, run_ids),
->>>>>>> upstream/main
     )
     return message, report_source
 
@@ -921,11 +882,8 @@ async def _post_report_back(
     heartbeat=None,
     dispatch_gen: str | None = None,
     still_due=None,
-<<<<<<< HEAD
     resumable: bool | None = None,
-=======
     set_aside_card_of: str | None = None,
->>>>>>> upstream/main
 ) -> tuple[str, str | None]:
     """POST the synthetic report-back message to the Chief of Staff thread.
 
@@ -939,8 +897,7 @@ async def _post_report_back(
     """
     from src.server.services.report_back.notify_turn import post_notification_turn
 
-<<<<<<< HEAD
-    ptc_thread_id, origin = owed.ptc_thread_id, owed.origin
+    analyst_thread_id, origin = owed.analyst_thread_id, owed.origin
     # DALTON-HOOK(handoff-keep-on-resumable): use the resumable verdict already
     # computed by execute_report_back, or evaluate it when called directly.
     if resumable is None:
@@ -949,10 +906,6 @@ async def _post_report_back(
             and await is_resumable_analyst_failure(owed.run_id)
         )
     message, report_source = await report_message(owed, resumable=resumable)
-=======
-    analyst_thread_id, origin = owed.analyst_thread_id, owed.origin
-    message, report_source = await report_message(owed)
->>>>>>> upstream/main
     body = {
         "messages": [{"role": "user", "content": message}],
         # The dispatching thread's workspace, which is Home.
@@ -984,13 +937,10 @@ async def _post_report_back(
         ]
     if request_key:
         body["request_key"] = request_key
-<<<<<<< HEAD
-    # DALTON-HOOK(handoff-keep-on-resumable): dispatch summary turn after
-    # awaiting_resume has been atomically stamped on ptc_origin.
-=======
     if set_aside_card_of:
         body["set_aside_card_of"] = set_aside_card_of
->>>>>>> upstream/main
+    # DALTON-HOOK(handoff-keep-on-resumable): dispatch summary turn after
+    # awaiting_resume has been atomically stamped on ptc_origin.
     return await post_notification_turn(
         thread_id=owed.dispatcher_thread_id,
         body=body,
@@ -1134,16 +1084,16 @@ async def _renew_pair_ttls(
     dispatch holds — and an extension that cannot be made safely (the
     read fails) leaves the key exactly as it was. Best-effort: a dropped
     renewal is healed by the next one."""
-    from src.server.services.report_back.handoff.keys import (
-        PTC_ORIGIN_TTL,
-        ptc_origin_key,
+    from src.server.contracts.handoff_keys import (
+        ORIGIN_TTL,
+        origin_key,
         user_pending_key,
         watch_key,
     )
 
-    ttl = int(max(delay_seconds * 3.0, float(PTC_ORIGIN_TTL)))
+    ttl = int(max(delay_seconds * 3.0, float(ORIGIN_TTL)))
     pair_keys = [
-        ptc_origin_key(ptc_thread_id),
+        origin_key(ptc_thread_id),
         watch_key(str(origin.get("home_thread_id") or "")),
     ]
     user_id = origin.get("user_id")

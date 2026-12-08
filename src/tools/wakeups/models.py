@@ -20,14 +20,8 @@ from src.tools.wakeups.wording import (
     ORDER_TARGET_FIELDS,
     PRICE_PCT_FROM,
     TRIGGER_FIELDS,
-<<<<<<< HEAD
-    TRIGGER_FIELDS_NO_TRADING,  # DALTON-HOOK(hide-trading)
-    TRIGGER_MODEL_DOC,
-    TRIGGER_MODEL_DOC_NO_TRADING,  # DALTON-HOOK(hide-trading)
-=======
     trigger_fields,
     trigger_model_doc,
->>>>>>> upstream/main
 )
 
 
@@ -114,42 +108,6 @@ def args_model(kinds: tuple[str, ...]) -> type[BaseModel]:
     )
 
 
-<<<<<<< HEAD
-# DALTON-HOOK(hide-trading): trigger and argument schemas without order / OrderTarget when trading is closed
-WakeupTriggerNoTrading = create_model(
-    "WakeupTrigger",
-    __config__=ConfigDict(extra="forbid"),
-    __doc__=TRIGGER_MODEL_DOC_NO_TRADING,
-    **{
-        key: (
-            _FIELD_TYPES[key],
-            Field(
-                default=None,
-                description=TRIGGER_FIELDS_NO_TRADING[key],
-                **({"max_length": LABEL_MAX} if key == "label" else {}),
-            ),
-        )
-        for key in TRIGGER_FIELDS_NO_TRADING
-    },
-)
-
-
-class ScheduleWakeupArgsNoTrading(BaseModel):
-    """Arguments of `schedule_wakeup`; every one optional, none described."""
-
-    triggers: Optional[list[WakeupTriggerNoTrading]] = None  # type: ignore[valid-type]
-    cancel: Optional[Union[list[str], str]] = None
-    quiet: Optional[str] = None
-
-
-class WakeupArtifact(TypedDict):
-    """What a `schedule_wakeup` result carries beside its text: whether it
-    ended the turn quietly, and whether any call this turn set or cancelled
-    a wakeup, which tells a quiet check that is news apart from one that is
-    not. ``set`` and ``cancelled`` are what this call did, in the listing's
-    shape, so the transcript says what each call did and names a quiet
-    turn's changes as the Status panel does."""
-=======
 # With every kind, as the deployment that runs them all builds them.
 WakeupTrigger = trigger_model(ALL_KINDS)
 ScheduleWakeupArgs = args_model(ALL_KINDS)
@@ -160,7 +118,6 @@ class WakeupArtifact(QuietMark):
     mark, then ``set`` and ``cancelled``, what this call did, in the
     listing's shape, so the transcript says what each call did and names a
     quiet turn's changes as the Status panel does."""
->>>>>>> upstream/main
 
     set: List[Dict[str, Any]]
     cancelled: List[Dict[str, Any]]

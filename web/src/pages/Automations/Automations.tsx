@@ -23,12 +23,8 @@ import {
 } from '@/lib/dalton/reportDeliveryConfirmation';
 import { queryKeys } from '@/lib/queryKeys';
 import { useScrollMemory } from '@/lib/scrollMemory';
-<<<<<<< HEAD
-import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
-import type { AutomationUpdatePayload, CompanyScriptUpdatePayload } from '@/types/automation';
-=======
 import ConfirmDialog from '@/components/ui/confirm-dialog';
->>>>>>> upstream/main
+import type { AutomationUpdatePayload, CompanyScriptUpdatePayload } from '@/types/automation';
 import AutomationsHeader, { type AutomationsView } from './components/AutomationsHeader';
 import AutomationInlineForm, { type FormSubmission } from './components/AutomationInlineForm';
 import ConfirmDeleteDialog from './components/ConfirmDeleteDialog';
@@ -44,8 +40,8 @@ import { useAutomationMutations } from './hooks/useAutomationMutations';
 import { useAutomationRead, useAutomationReadInfiniteList, useAutomationReadList } from './hooks/useAutomationReads';
 import { useOrderedGroups } from './hooks/useOrderedGroups';
 import { recentRunsQuery } from './hooks/useRecentRuns';
-<<<<<<< HEAD
-import { useWatchedReadings } from './hooks/useWatchedReadings';
+import { useServerPacks } from '@/hooks/useServerPacks';
+import { usePackReadings } from './triggerViews';
 import { mutationErrorMessage } from './utils/errors';
 import { automationToFormState } from './utils/form';
 // DALTON-HOOK(company-automations): company tasks are recognized by scope, and writes use the detail config_version.
@@ -59,16 +55,8 @@ import {
   taskNeedsAttention,
   type ManageTask,
 } from './utils/taskKind';
-import { AUTOMATION_TEMPLATES, type TemplateId, applyTemplate } from './utils/templates';
-import type { AutomationRead } from '@/types/automation';
-=======
-import { useAutomationMutations } from './hooks/useAutomationMutations';
-import { automationToFormState } from './utils/form';
 import { type TemplateId, applyTemplate, templatesFor } from './utils/templates';
-import { useServerPacks } from '@/hooks/useServerPacks';
-import { usePackReadings } from './triggerViews';
-import type { Automation } from '@/types/automation';
->>>>>>> upstream/main
+import type { AutomationRead } from '@/types/automation';
 import { usePageTabLeaveGuard } from '@/components/PageTabs/usePageTabLeaveGuard';
 import './Automations.css';
 

@@ -234,25 +234,7 @@ _OWN: dict[str, FeatureSpec] = {
             "trash for up to 14 days."
         ),
         enabled=True,
-<<<<<<< HEAD
-        gate=FeatureGate.OPT_IN,
-        category=FeatureCategory.TOOLS,
-        preview=True,
-        guide=FeatureGuide(
-            on_if=(
-                "you keep notes, reference files or templates you want the agent "
-                "to use across all your workspaces."
-            ),
-            off_if="your files belong to one workspace each.",
-            good_to_know=(
-                "The agent may change these files at any time. Each change shows "
-                "who made it. A memo keeps every earlier version; any other file "
-                "keeps up to 10 earlier versions for 30 days."
-            ),
-        ),
-=======
         gate=FeatureGate.NONE,
->>>>>>> upstream/main
     ),
     "wakeups": FeatureSpec(
         key="wakeups",

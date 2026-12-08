@@ -36,21 +36,14 @@ from typing import Any, ClassVar, Literal, NamedTuple
 import psycopg
 import structlog
 
-<<<<<<< HEAD:src/ptc_agent/agent/backends/db_json_route.py
-from ptc_agent.agent.backends.langgraph_store import ReadOnlyStoreError, lock_for_namespace
-from ptc_agent.agent.backends.text_grep import (
+from harness.agent.backends.langgraph_store import ReadOnlyStoreError, lock_for_namespace
+from harness.agent.backends.text_grep import (
     capped_content_grep,  # DALTON-HOOK(grep-content-cap)
     compile_grep,
     grep_texts,
 )
-from ptc_agent.agent.backends.read_window import shows_whole_file
-from ptc_agent.agent.backends.results import (
-=======
-from harness.agent.backends.langgraph_store import ReadOnlyStoreError, lock_for_namespace
-from harness.agent.backends.text_grep import compile_grep, grep_texts
 from harness.agent.backends.read_window import shows_whole_file
 from harness.agent.backends.results import (
->>>>>>> upstream/main:src/server/agent_files/db_json_route.py
     EditTextResult,
     RouteRefused,
     RouteUnavailable,

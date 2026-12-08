@@ -501,7 +501,7 @@ async def _start_internal_mcp_servers(
 
 
 
-def _known_local_names(sandbox: "PTCSandbox | None") -> set[str]:
+def _known_local_names(sandbox: "Sandbox | None") -> set[str]:
     """Names of the workspace directory itself and sandbox layout tiers."""
     # DALTON-HOOK(sandbox-pip-system): skip workspace directory names (e.g.
     # ai_strategy_lp) and sandbox layout folders when auto-installing imports.
@@ -528,7 +528,7 @@ def _known_local_names(sandbox: "PTCSandbox | None") -> set[str]:
 
 
 async def _filter_local_packages(
-    sandbox: "PTCSandbox", packages: list[str]
+    sandbox: "Sandbox", packages: list[str]
 ) -> list[str]:
     """Filter out package names that match a workspace directory or local module."""
     # DALTON-HOOK(sandbox-pip-system): avoid running `uv pip install` on local
@@ -620,7 +620,6 @@ def missing_import(raised: str | None) -> str | None:
     return package
 
 
-<<<<<<< HEAD:src/ptc_agent/core/sandbox/mcp_setup.py
 #: Import names whose PyPI package is spelled differently, so an auto-install
 #: of the bare name either fails (`pip install fitz` ships the wrong wheel or
 #: nothing usable) or grabs a squatter package. Applied *after* the local
@@ -641,10 +640,7 @@ def pip_package_for_import(name: str) -> str:
     return IMPORT_NAME_TO_PACKAGE.get(name, name)
 
 
-async def _install_package(sandbox: "PTCSandbox", package: str) -> bool:
-=======
 async def _install_package(sandbox: "Sandbox", package: str) -> bool:
->>>>>>> upstream/main:src/harness/core/sandbox/mcp_setup.py
     """Install a Python package in the sandbox.
 
         Args:
