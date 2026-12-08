@@ -79,6 +79,7 @@ class HostRunnerMixin:
         self._host_runner_draining: bool = False
         self._host_inflight_runs: int = 0
         self._host_state_synced_after_drain: bool = False
+        self._host_drain_epoch: int = 0
 
     def _get_ps_list_fn(self) -> Any:
         """Return configured process-table reader (`_list_host_processes_ps` unless injected in tests)."""
@@ -995,6 +996,14 @@ class HostTaskManager(HostRunnerMixin):
             self._host_runner_draining = True
             self._host_state_synced_after_drain = False
 
+    async def cancel_drain(self) -> dict[str, Any]:
+        """Clear draining flag so the daemon resumes accepting new host-run requests."""
+        self._host_drain_epoch = int(getattr(self, "_host_drain_epoch", 0)) + 1
+        async with self._host_runner_lock:
+            self._host_runner_draining = False
+            self._host_state_synced_after_drain = False
+            return self.drain_status_snapshot()
+
     def drain_status_snapshot(self) -> dict[str, Any]:
         """Return a non-mutating snapshot of drain and active task status."""
         active_pgids = self.active_pgids()
@@ -1049,6 +1058,7 @@ class HostTaskManager(HostRunnerMixin):
         eff_poll = max(0.005, float(poll_interval_s))
         deadline = time.monotonic() + eff_timeout
 
+        drain_epoch = int(getattr(self, "_host_drain_epoch", 0))
         self._host_runner_draining = True
         self._host_state_synced_after_drain = False
 
@@ -1067,16 +1077,36 @@ class HostTaskManager(HostRunnerMixin):
                 "ready_for_handoff": False,
             }
 
+        def _cancelled_response() -> tuple[int, dict[str, Any]]:
+            snap = self.drain_status_snapshot()
+            return 409, {
+                "ok": False,
+                "status": "drain_cancelled",
+                "error": "drain_cancelled",
+                "timed_out": False,
+                "timeout_s": eff_timeout,
+                **snap,
+                "state_synced": False,
+                "ready_to_release_lock": False,
+                "ready_for_handoff": False,
+            }
+
         first_attempt = True
         while True:
+            if int(getattr(self, "_host_drain_epoch", 0)) != drain_epoch:
+                return _cancelled_response()
             acquired = await self._acquire_host_runner_lock_before(
                 deadline,
                 allow_zero_timeout=first_attempt,
             )
             first_attempt = False
             if not acquired:
+                if int(getattr(self, "_host_drain_epoch", 0)) != drain_epoch:
+                    return _cancelled_response()
                 return _timeout_response()
             try:
+                if int(getattr(self, "_host_drain_epoch", 0)) != drain_epoch:
+                    return _cancelled_response()
                 self._host_runner_draining = True
                 self._host_state_synced_after_drain = False
                 if eff_timeout > 0.0 and time.monotonic() > deadline:

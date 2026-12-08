@@ -26,6 +26,8 @@ Lifecycle & ownership invariants:
      up to `timeout` seconds for already-started process groups to finish naturally,
      `fsync`s `.dalton-host-runner-state.json`, and reports `ready_to_release_lock: true`
      (or `409 drain_timeout` if runs are still active when timeout elapses).
+   - `POST /admin/undrain` (and `/internal/data-tasks/undrain` alias; admin-token
+     authenticated): clears the draining flag and resumes accepting new host-run requests.
 4. Pure Python 3.11+ standard library (compatible with host venv and system Python).
 """
 
@@ -473,6 +475,38 @@ class HostTaskDaemonRuntime:
         }
         return code, enriched
 
+    async def handle_undrain(self) -> tuple[int, dict[str, Any]]:
+        """Clear draining flag and resume accepting new host-run requests."""
+        lock_held = self.owner_lock_held
+        lock_pid = (
+            self._owner_lock.metadata.pid
+            if self._owner_lock is not None and self._owner_lock.metadata is not None
+            else None
+        )
+        lock_file = str(resolve_host_runner_lock_file(self.config.data_tasks_data_root))
+        mgr = self._manager
+        if mgr is None or not lock_held:
+            return 503, {
+                "ok": False,
+                "error": "owner_lock_not_held",
+                "owner_lock_held": lock_held,
+                "owner_lock_pid": lock_pid,
+                "owner_lock_file": lock_file,
+                "draining": False,
+                "ready_to_release_lock": False,
+                "ready_for_handoff": False,
+                "state_synced": False,
+            }
+        snap = await mgr.cancel_drain()
+        return 200, {
+            "ok": True,
+            "status": "active",
+            "owner_lock_held": lock_held,
+            "owner_lock_pid": lock_pid,
+            "owner_lock_file": lock_file,
+            **snap,
+        }
+
 
 # ----------------------------------------------------------------------
 # Minimal stdlib HTTP/1.1 server (matching researchdata_bridge.py semantics)
@@ -698,6 +732,15 @@ async def _handle_client(
                 await _send_http(writer, 400, "Bad Request", {"ok": False, "error": err or "invalid timeout"})
                 return
             code, payload = await runtime.handle_drain(timeout_s=timeout_s)
+            await _send_http(writer, code, _STATUS_TEXTS.get(code, "Bad Gateway"), payload)
+            return
+
+        # Route 4: POST /admin/undrain (and /internal/data-tasks/undrain alias)
+        if path in ("/admin/undrain", "/internal/data-tasks/undrain"):
+            if method != "POST":
+                await _send_http(writer, 405, "Method Not Allowed", {"ok": False, "error": "Method Not Allowed"})
+                return
+            code, payload = await runtime.handle_undrain()
             await _send_http(writer, code, _STATUS_TEXTS.get(code, "Bad Gateway"), payload)
             return
 

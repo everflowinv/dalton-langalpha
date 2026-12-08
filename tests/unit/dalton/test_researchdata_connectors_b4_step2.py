@@ -3493,15 +3493,28 @@ def test_r3_check_bridge_sh_discord_only_verifies_discord_read_and_legacy_ingest
                 }
             )
 
+        import os as _os
+
+        fake_lctl_bin = tmp_path / "fake_launchctl_bin"
+        fake_lctl_bin.mkdir(exist_ok=True)
+        fake_lctl = fake_lctl_bin / "launchctl"
+        fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+        fake_lctl.chmod(0o755)
         orig_argv = list(sys.argv)
         orig_urlopen = urllib.request.urlopen
+        orig_path = _os.environ.get("PATH")
         try:
+            _os.environ["PATH"] = f"{fake_lctl_bin}:{orig_path or ''}"
             sys.argv = ["check_bridge.py", str(env_file), str(host_env_file), str(REPO_ROOT), "discord-only"]
             urllib.request.urlopen = _fake_urlopen  # type: ignore[assignment]
             exec(compile(py_code, "check_bridge.sh", "exec"), {"__name__": "__main__"})
         finally:
             sys.argv = orig_argv
             urllib.request.urlopen = orig_urlopen
+            if orig_path is None:
+                _os.environ.pop("PATH", None)
+            else:
+                _os.environ["PATH"] = orig_path
         return seen
 
     # 1. All checks pass -> succeeds and verifies both legacy ingest endpoints
