@@ -117,7 +117,7 @@ from src.dalton.settings import (
     get_dalton_public_app_url,
     get_tracker_calendar_owner_id,
 )
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)

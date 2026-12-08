@@ -11,7 +11,7 @@ import hashlib
 import threading
 from pathlib import Path
 
-from ptc_agent.core.sandbox import wsfiles_transfer_runtime as rt
+from harness.core.sandbox import wsfiles_transfer_runtime as rt
 
 
 def _sha(data: bytes) -> str:

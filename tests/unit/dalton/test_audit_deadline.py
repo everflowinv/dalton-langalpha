@@ -380,7 +380,7 @@ async def test_run_check_draft_auto_loads_facts_md_and_reports_timeout_clearly(
         "[引用2]: f:gm_3q26\n"
     )
 
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     files_store: dict[str, str] = {
         "drafts/aapl.md": draft_md,
@@ -564,7 +564,7 @@ async def test_deterministic_facts_resolution_rules(
        `没有找到 facts 台账，请传入 facts_path`."""
     from src.dalton import auth as dalton_auth
     from src.dalton.publish import service as publish_svc
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     monkeypatch.setattr(
         publish_svc,
@@ -919,7 +919,7 @@ async def test_publish_state_machine_retry_with_audit_to_dict_int_uncertain_reau
     from src.dalton.database import publications as db_publications
     from src.dalton.publish import service as publish_svc
     from src.dalton.publish.audit import AuditResult
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     draft_md = "# AAPL 3Q26\n\n3Q26 营业收入为 $94.9bn。\n"
     store: dict[str, str] = {"drafts/aapl.md": draft_md}
@@ -1162,7 +1162,7 @@ async def test_root_facts_md_hash_ref_and_scoped_delegation_binding(
       `research/A/facts.md`, whereas `facts.md#<key>` delegation resolves against workspace root `facts.md`."""
     from src.dalton import auth as dalton_auth
     from src.dalton.publish import service as publish_svc
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     monkeypatch.setattr(
         publish_svc,
@@ -1294,7 +1294,7 @@ async def test_explicit_facts_path_ref_never_falls_back_to_draft_dir(
     marked as a broken reference (`unverified == 1`)."""
     from src.dalton import auth as dalton_auth
     from src.dalton.publish import service as publish_svc
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     monkeypatch.setattr(
         publish_svc,
@@ -1360,7 +1360,7 @@ async def test_multiple_facts_attachments_keep_per_path_content(
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.database import publications as db_publications
     from src.dalton.publish import service as publish_svc
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     draft_md = (
         "# AAPL 3Q26\n\n"
@@ -1514,7 +1514,7 @@ async def test_in_workspace_absolute_draft_and_facts_paths_resolved(
     or `backend.workspace_dir`) converts them to workspace-relative paths rather than calling `.lstrip('/')`."""
     from src.dalton import auth as dalton_auth
     from src.dalton.publish import service as publish_svc
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     monkeypatch.setattr(
         publish_svc,

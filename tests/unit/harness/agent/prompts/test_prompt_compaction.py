@@ -6,10 +6,10 @@ outside the detailed fence. These check that the merged sentences survived.
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent.subagent import (
+from harness.agent.middleware.background_subagent.subagent import (
     TASK_TOOL_DESCRIPTION,
 )
-from ptc_agent.agent.prompts import guidance_template_vars, init_loader
+from harness.agent.prompts import guidance_template_vars, init_loader
 
 _BASE = dict(current_time="2026-10-03 11:00 ET", subagent_summary="")
 

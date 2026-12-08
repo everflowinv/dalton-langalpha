@@ -54,7 +54,7 @@ from src.server.database.home_workspace import (
 )
 from src.server.database.workspace_names import workspace_name_key
 from src.server.dependencies import cli_approval as cli_approval_mod
-from src.server.services.computer_errors import DuplicateWorkspaceConflictError
+from src.server.contracts.computer_errors import DuplicateWorkspaceConflictError
 from src.server.services.workspace_manager import WorkspaceManager
 from tests.conftest import create_test_app
 

@@ -21,9 +21,9 @@ import yaml
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
 
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox import wsfiles_transfer_runtime as transfer_rt
-from ptc_agent.core.sandbox.files import FileOverCap
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox import wsfiles_transfer_runtime as transfer_rt
+from harness.core.sandbox.files import FileOverCap
 from src.dalton import (
     download_ticket,
     storage_bucket_rules,

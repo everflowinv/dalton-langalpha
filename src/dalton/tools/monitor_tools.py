@@ -14,7 +14,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from pydantic import ValidationError
 
-from ptc_agent.core.paths import ALWAYS_HIDDEN_DIR_NAMES
+from harness.core.paths import ALWAYS_HIDDEN_DIR_NAMES
 from src.dalton.access_tiers import get_user_tier
 from src.dalton.auth import resolve_caller_home_workspace_id
 from src.dalton.monitors import service as monitor_service

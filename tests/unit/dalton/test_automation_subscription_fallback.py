@@ -10,7 +10,7 @@ import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.config.agent import AgentConfig, CredentialSource, LLMConfig
+from harness.config.agent import AgentConfig, CredentialSource, LLMConfig
 from src.dalton import auth as dalton_auth
 from src.dalton.services import automation_subscription_fallback as fb_mod
 from src.dalton.services import automation_thread_model as atm_mod
@@ -25,7 +25,7 @@ from src.server.dependencies import usage_limits
 from src.server.services.platform_client import quota_service_unavailable
 from src.server.services.shared_workspaces import turn as _turn_mod
 from src.server.services.shared_workspaces.turn import TurnIdentity
-from src.server.handlers.chat import ptc_run, request_prep
+from src.server.handlers.chat import agent_run as ptc_run, request_prep
 from src.server.models.chat import ChatMessage, ChatRequest, ThreadOrigin
 from src.server.services import automation_settlement
 from src.server.services.automation_excerpt import RunAnswer
@@ -159,7 +159,7 @@ async def _drive_ptc_pre_start(
     resolve_fn,
     begin_run_side_effect=None,
 ):
-    """Run ``ptc_run.astream_ptc_workflow`` with ``create_autospec`` doubles."""
+    """Run ``ptc_run.astream_agent_workflow`` with ``create_autospec`` doubles."""
     base_cfg = _make_agent_config("base-model")
     wm = create_autospec(WorkspaceManager, instance=True)
     wm.has_ready_session.return_value = True
@@ -274,7 +274,7 @@ async def _drive_ptc_pre_start(
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=request,
             thread_id=_THREAD,
             run_id=_RUN,
@@ -772,8 +772,8 @@ def _notification_route_stubs(
             create_autospec(WorkspaceManager.get_instance, return_value=wm),
         ),
         patch(
-            "src.server.handlers.chat.astream_ptc_workflow",
-            create_autospec(ptc_run.astream_ptc_workflow, side_effect=_fake_astream),
+            "src.server.handlers.chat.astream_agent_workflow",
+            create_autospec(ptc_run.astream_agent_workflow, side_effect=_fake_astream),
         ),
         patch.object(
             msg_mod,

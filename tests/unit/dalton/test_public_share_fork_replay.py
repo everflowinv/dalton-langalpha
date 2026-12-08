@@ -21,14 +21,14 @@ from src.dalton.share_redaction import (
     FORK_SOURCE_UNAVAILABLE_NOTICE,
     WAKEUP_FIXED_NOTICE,
 )
-from src.ptc_agent.agent.prompts import get_loader
+from harness.agent.prompts import get_loader
 from src.server.app import public as public_app
 from src.server.app import share_access
 from src.server.database.conversation.replay_rows import BorrowedRows, ThreadRows
 from src.server.services.forks import segments as fork_segments
 from src.server.services.forks.model import BorrowedSegment, Borrowing, ForkLineage
-from src.server.services.history import replay as replay_mod
-from src.server.services.history.replay import PageBudget, ReplayPage
+from src.server.services.history.replay import pages as replay_mod
+from src.server.services.history.replay.pages import PageBudget, ReplayPage
 from src.server.services.history.replay import borrowed as borrowed_mod
 from src.server.services.history.replay.lines import Line, line_of
 from src.server.services.shared_workspaces import access as shared_ws_access
@@ -1727,7 +1727,7 @@ def test_chart_annotation_skill_gates_reply_to_comment_on_artifact_comments_swit
     """Item 7a + r3 #4: chart-annotation SKILL.md body, frontmatter description, and registry description follow the switch."""
     import yaml
 
-    from ptc_agent.agent.middleware.skills.registry import (
+    from harness.agent.middleware.skills.registry import (
         get_skill,
         get_skill_registry,
         list_skills,

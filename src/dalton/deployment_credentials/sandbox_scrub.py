@@ -4,7 +4,7 @@ Three-layer sandbox isolation architecture:
 1. **Env-var dual check (target key & ``${VAR}`` source name)**:
    ``src/dalton/settings.py`` defines ``SERVER_ONLY_CREDENTIAL_ENV_NAMES``,
    ``is_server_only_credential_env_name()``, and key-name stripping in
-   ``sanitize_sandbox_env_vars()``; ``src/ptc_agent/core/sandbox/ptc_sandbox.py``
+   ``sanitize_sandbox_env_vars()``; ``src/harness/core/sandbox/ptc_sandbox.py``
    enforces both checks in ``_deployment_env_vars()`` before merging into
    ``_build_sandbox_env_vars()`` across Docker, Daytona, E2B, and SSH providers.
    Because config loaders expand ``${VAR}`` eagerly on load, the source-name
@@ -21,7 +21,7 @@ Three-layer sandbox isolation architecture:
    ``strip_sandbox_excluded_vault_secrets()`` removes
    ``SANDBOX_EXCLUDED_FEISHU_VAULT_KEYS`` at every sandbox-bound Vault delivery
    point (``src/server/services/computer_manager/_mcp.py`` and
-   ``src/ptc_agent/core/sandbox/assets.py``), and
+   ``src/harness/core/sandbox/assets.py``), and
    ``sandbox_excluded_vault_refs()`` / ``sandbox_excluded_vault_ref_reason()``
    block stdio MCP command checks referencing these keys at the entry point in
    ``src/server/services/mcp_command_check.py`` before decryption or computer
@@ -58,7 +58,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any, Optional
 
-from ptc_agent.core.paths import SandboxLayout
+from harness.core.paths import SandboxLayout
 
 from src.dalton.deployment_credentials import sandbox_scrub_store as _store
 from src.dalton.settings import is_dalton_enabled

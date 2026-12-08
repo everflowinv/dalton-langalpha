@@ -32,18 +32,18 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent.dispatch import (
+from harness.agent.middleware.background_subagent.dispatch import (
     SubagentDispatcher,
     dispatch_background_subagent,
 )
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
     UsageTake,
 )
-from ptc_agent.agent.middleware.background_subagent.task import (
+from harness.agent.middleware.background_subagent.task import (
     WORKFLOW_SUBAGENT_TYPE,
 )
 from src.dalton.database.budget import reconcile_reservations_sql
@@ -149,7 +149,7 @@ async def test_dispatch_background_subagent_forwards_workflow_driver_run_id():
     graphs = {"research": fake_graph}
 
     with patch(
-        "ptc_agent.agent.middleware.background_subagent.dispatch.spawn_task_writer",
+        "harness.agent.middleware.background_subagent.dispatch.spawn_task_writer",
         new=AsyncMock(return_value=None),
     ):
         await dispatch_background_subagent(
@@ -302,7 +302,7 @@ async def test_subagent_runs_start_task_run_persists_driver_and_child_replay_fac
 @pytest.mark.asyncio
 async def test_run_workflow_tool_passes_workflow_driver_true_on_admit():
     """RunWorkflow._admit_run passes workflow_driver=True to mw.admit_task_run."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -331,11 +331,11 @@ async def test_run_workflow_tool_passes_workflow_driver_true_on_admit():
     )
     with (
         patch(
-            "ptc_agent.agent.middleware.background_subagent.workflow.tool.spawn_task_writer",
+            "harness.agent.middleware.background_subagent.workflow.tool.spawn_task_writer",
             new=AsyncMock(return_value=None),
         ),
         patch(
-            "ptc_agent.agent.middleware.background_subagent.workflow.tool.get_config",
+            "harness.agent.middleware.background_subagent.workflow.tool.get_config",
             return_value={"metadata": {"run_id": "parent-run-99"}, "configurable": {}},
         ),
     ):

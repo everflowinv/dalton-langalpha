@@ -27,11 +27,11 @@ from src.dalton.capabilities import CapabilityId
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.notify import dispatch as notify_dispatch
-from src.ptc_agent.core.sandbox.file_version import FileStamp
+from harness.core.sandbox.file_version import FileStamp
 from src.server.app.threads import messaging as threads_messaging
 from src.server.database.conversation.replay_rows import ThreadRows
 from src.server.database.runs import outbox as runs_outbox_db
-from src.server.services.history.replay import ReplayPage
+from src.server.services.history.replay.pages import ReplayPage
 from src.server.services.runs import finalization as runs_finalization
 from src.server.services.runs import stream_writer as runs_stream_writer
 from src.server.services.workspace_file_containment import ContainedFile

@@ -34,34 +34,34 @@ import redis.asyncio as redis_async
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
-from ptc_agent.agent.middleware.background_subagent.dispatch import (
+from harness.agent.middleware.background_subagent.dispatch import (
     SubagentDispatcher,
     dispatch_background_subagent,
 )
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.background_subagent.spawn import spawn_task_writer
-from ptc_agent.agent.middleware.background_subagent.task import WORKFLOW_SUBAGENT_TYPE
-from ptc_agent.agent.middleware.background_subagent.task_actions import (
+from harness.agent.middleware.background_subagent.spawn import spawn_task_writer
+from harness.agent.middleware.background_subagent.task import WORKFLOW_SUBAGENT_TYPE
+from harness.agent.middleware.background_subagent.task_actions import (
     handle_task_action,
 )
-from ptc_agent.agent.middleware.background_subagent.tools import (
+from harness.agent.middleware.background_subagent.tools import (
     create_task_output_tool,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+from harness.agent.middleware.background_subagent.workflow.driver import (
     WorkflowDriver,
     WorkflowRunSpec,
     _ChildRun,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+from harness.agent.middleware.background_subagent.workflow.engine import (
     WorkflowMeta,
 )
-from ptc_agent.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
+from harness.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
 from src.config.models import WorkflowOrchestrationConfig
 from src.dalton import subagent_slots
 from src.dalton.subagent_slots import (
@@ -424,7 +424,7 @@ class FakeMiddleware:
         return None
 
     async def _finalize_cancelled_before_spawn(self, task: BackgroundTask) -> None:
-        from ptc_agent.agent.middleware.background_subagent.run_executor import (
+        from harness.agent.middleware.background_subagent.run_executor import (
             _settle_terminal_run,
         )
 
@@ -508,7 +508,7 @@ def fast_polling(monkeypatch: pytest.MonkeyPatch) -> ControllableClock:
     monkeypatch.setattr(subagent_slots, "reserve_subagent_slot", _fast_reserve)
     monkeypatch.setattr(subagent_slots, "query_queued_slot_status", _fast_query)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.background_subagent.spawn.reserve_subagent_slot",
+        "harness.agent.middleware.background_subagent.spawn.reserve_subagent_slot",
         _fast_reserve,
     )
     return clock
@@ -1620,7 +1620,7 @@ class TestRound2Fixes:
         waiting: a workflow child queued for a slot waits until the slot opens,
         and once both child and parent settle, the orphan collector archives
         their events and bills their usage."""
-        from ptc_agent.agent.middleware.background_subagent import tail_drain
+        from harness.agent.middleware.background_subagent import tail_drain
         from src.server.services.background_registry_store import BackgroundRegistryStore
         from src.server.services.report_back import subagent as report_back_subagent
         from src.server.services.runs import subagent_archive, subagent_collection

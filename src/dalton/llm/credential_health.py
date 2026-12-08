@@ -23,7 +23,7 @@ from src.dalton.llm.antigravity_series import (
 )
 from src.dalton.settings import get_dalton_channel_gateway_url, get_internal_service_token
 from src.llms.error_classification import iter_exception_chain
-from src.server.database.encryption import get_encryption_key
+from src.config.encryption import get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.utils.cache.redis_cache import get_cache_client
 

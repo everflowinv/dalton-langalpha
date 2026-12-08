@@ -8,9 +8,9 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.session import Session
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.session import Session
 from src.server.app.workspace_files._shared import work_dir_for
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.workspace import get_workspace
@@ -32,8 +32,8 @@ _SANDBOX_ROOT = "/sandbox-root"
 _BINDING_ROOT = "/w"
 
 
-def _sandbox_double(mkdir_code: int = 0, test_code: int = 0) -> PTCSandbox:
-    sandbox = create_autospec(PTCSandbox, instance=True)
+def _sandbox_double(mkdir_code: int = 0, test_code: int = 0) -> Sandbox:
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.layout.for_workspace.return_value = SandboxLayout(
         _SANDBOX_ROOT
     ).for_workspace("DASH")
@@ -45,7 +45,7 @@ def _sandbox_double(mkdir_code: int = 0, test_code: int = 0) -> PTCSandbox:
 
 
 def _manager_double(
-    sandbox: PTCSandbox | None,
+    sandbox: Sandbox | None,
     *,
     binding_error: Exception | None = None,
 ) -> WorkspaceManager:

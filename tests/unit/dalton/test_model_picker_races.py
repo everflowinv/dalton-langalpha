@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from src.llms.llm import ModelConfig
 from src.server.app.threads import crud as crud_mod
 from src.server.database.conversation import threads_read, threads_write
-from src.server.services import thread_lifecycle_feed
+from src.server.services import thread_feed as thread_lifecycle_feed
 from src.server.services.llm import thread_model as thread_model_svc
 from src.server.services.llm import user_models
 from src.server.services.shared_workspaces.access import Access
@@ -606,7 +606,7 @@ async def test_thread_resolver_and_resolve_llm_config_preserve_explicit_variant_
     """
     import copy
     from types import SimpleNamespace
-    from ptc_agent.config.agent import LLMConfig
+    from harness.config.agent import LLMConfig
     from src.server.app import setup as setup_mod
     from src.server.services import thread_agent
     from src.server.services.llm import config as llm_cfg

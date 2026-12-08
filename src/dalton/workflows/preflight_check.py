@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+from harness.agent.middleware.background_subagent.workflow.engine import (
     WorkflowMeta,
     WorkflowScriptError,
     acompile_check,

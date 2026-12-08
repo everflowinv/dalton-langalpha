@@ -41,7 +41,7 @@ def test_frontend_default_matches():
 
 
 def test_ptc_run_applies_default_to_prompt_profile():
-    from src.server.handlers.chat import ptc_run
+    from src.server.handlers.chat import agent_run as ptc_run
 
     src = inspect.getsource(ptc_run)
     # upstream #860 reads own_profile once and derives user_profile via identity.stated(own_profile)

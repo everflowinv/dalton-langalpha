@@ -89,7 +89,7 @@ def build_subscription_fallback_record(
 def is_automation_executor_turn(
     request: Any, run_metadata: Mapping[str, Any] | None
 ) -> bool:
-    """Return True when ``astream_ptc_workflow`` is running an automation firing."""
+    """Return True when ``astream_agent_workflow`` is running an automation firing."""
     if isinstance(run_metadata, Mapping) and run_metadata.get(
         "automation_execution_id"
     ):
@@ -1147,7 +1147,7 @@ def _cash_fallback_model_from_metadata(metadata: Any) -> str:
 def _cash_fallback_model_from_active_lease(run_ids: list[str]) -> str:
     """Read ``unattended_fallback_model`` from the active shared ``CreditLease`` when available."""
     try:
-        from ptc_agent.agent.middleware.credit_gate import current_credit_gate
+        from harness.agent.middleware.credit_gate import current_credit_gate
 
         gate = current_credit_gate.get()
         lease = getattr(gate, "lease", None) if gate is not None else None

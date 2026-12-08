@@ -17,8 +17,8 @@ import pytest
 from langchain_core.messages import HumanMessage
 from PIL import Image
 
-from ptc_agent.agent.middleware.file_operations import image_fit
-from ptc_agent.agent.middleware.file_operations.image_fit import (
+from harness.agent.middleware.file_operations import image_fit
+from harness.agent.middleware.file_operations.image_fit import (
     _MAX_IMAGE_BYTES,
     _MAX_REQUEST_IMAGE_BYTES,
     fit_images,

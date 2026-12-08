@@ -23,8 +23,8 @@ from fastapi.testclient import TestClient
 import psycopg
 import pytest
 
-from ptc_agent.agent.backends.db_json_route import UserDataValidationError
-from ptc_agent.core.sandbox.livefs_mount import CallContext
+from src.server.agent_files.db_json_route import UserDataValidationError
+from harness.core.sandbox.livefs_mount import CallContext
 from src.dalton import sharing as dalton_sharing
 from src.dalton.app import channels_router as ch_router_mod
 from src.dalton.app.router import router as dalton_router
@@ -9421,7 +9421,7 @@ async def _run_discord_native_real_postgres_assertions(
         )
         for mod_name, mod_obj in list(sys.modules.items()):
             if mod_obj is not None and mod_name.startswith(
-                ("src.", "ptc_agent.", "dalton.")
+                ("src.", "harness.", "dalton.")
             ):
                 if hasattr(mod_obj, "get_db_connection"):
                     monkeypatch.setattr(
@@ -10534,8 +10534,8 @@ def _make_attachment_sandbox_stub(
     """
     import subprocess
     from types import SimpleNamespace
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.sandbox.runtime import ExecResult, SandboxRuntime
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
 
     effective_work_dir = str(real_work_dir) if real_work_dir is not None else work_dir
     recorded: dict[str, Any] = {
@@ -10617,7 +10617,7 @@ def _make_attachment_sandbox_stub(
         res = await _runtime_exec(command, timeout=timeout)
         return {"success": res.exit_code == 0, "exit_code": res.exit_code, "stdout": res.stdout}
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.sandbox_id = "sbx-channel-attach-1"
     sandbox.config = SimpleNamespace(
         sandbox=SimpleNamespace(provider="docker"),
@@ -10625,7 +10625,7 @@ def _make_attachment_sandbox_stub(
     )
     sandbox.runtime = runtime if use_runtime_upload else None
     sandbox._runtime_call = (
-        create_autospec(PTCSandbox._runtime_call, side_effect=_runtime_call)
+        create_autospec(Sandbox._runtime_call, side_effect=_runtime_call)
         if use_runtime_upload
         else None
     )
@@ -10731,7 +10731,7 @@ async def test_channel_attachment_streaming_99mb_multipart_and_chunked_sandbox(
     """99 MiB Feishu inbound streams in 8 MiB S3 parts, registers blob, and writes 4 MiB sandbox chunks."""
     import base64
     import hashlib
-    from ptc_agent.core.sandbox.retry import RetryPolicy
+    from harness.core.sandbox.retry import RetryPolicy
     from src.dalton import channel_attachments as ca_mod
     from src.server.services.persistence.transfer import exclusion_spec
 
@@ -10878,8 +10878,8 @@ async def test_channel_attachment_chunked_sandbox_real_bytes_and_retry_from_scra
 ) -> None:
     """Chunked sandbox fallback writes exact verified bytes under workspace root .wsfiles-relay-* and retries from scratch on UNSAFE append failure."""
     import hashlib
-    from ptc_agent.core.sandbox.retry import RetryPolicy
-    from ptc_agent.core.sandbox.runtime import SandboxTransientError
+    from harness.core.sandbox.retry import RetryPolicy
+    from harness.core.sandbox.runtime import SandboxTransientError
     from src.dalton import channel_attachments as ca_mod
 
     mib = 1024 * 1024
@@ -11647,8 +11647,8 @@ def test_ssh_and_local_temp_siblings_preserve_wsfiles_backup_exclusion(
     """SSH and local atomic temp siblings for .wsfiles-* staging stay under root .wsfiles- exclusion."""
     import os
     import posixpath
-    from ptc_agent.core.sandbox import wsfiles_transfer_runtime as wtr
-    from ptc_agent.core.sandbox.providers import _ssh_transport, local_runtime
+    from harness.core.sandbox import wsfiles_transfer_runtime as wtr
+    from harness.core.sandbox.providers import _ssh_transport, local_runtime
     from src.server.services.persistence.transfer import exclusion_spec
 
     # SSH temp_sibling
@@ -11704,7 +11704,7 @@ async def test_sandbox_staging_sweep_lock_blocks_cross_process_orphan_sweep(
 
     sweep_script = (
         "import sys\n"
-        "from ptc_agent.core.sandbox import wsfiles_transfer_runtime as wtr\n"
+        "from harness.core.sandbox import wsfiles_transfer_runtime as wtr\n"
         "wtr._sweep_orphan_staging(sys.argv[1], [], sweep_orphans=True)\n"
     )
     sweeper: subprocess.Popen[str] | None = None
@@ -11749,7 +11749,7 @@ def test_docker_upload_tar_uses_zero_copy_reader_without_bytesio_chunk_copy(
     """docker._upload_tar builds a valid PAX tar without copying chunk data into io.BytesIO(data)."""
     import io
     import tarfile
-    from ptc_agent.core.sandbox.providers import docker as docker_mod
+    from harness.core.sandbox.providers import docker as docker_mod
 
     bytesio_args: list[tuple[Any, ...]] = []
     real_bytesio = io.BytesIO

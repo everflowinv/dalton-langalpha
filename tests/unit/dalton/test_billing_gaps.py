@@ -359,7 +359,7 @@ class _FakeBudgetAndLifecycleDB:
     def _has_ptc_turn_usage(self, run_id: str) -> bool:
         return any(
             cu["conversation_response_id"] == run_id
-            and cu["msg_type"] == "ptc"
+            and cu["msg_type"] in ("ptc", "agent")
             and isinstance(cu.get("token_usage"), dict)
             and isinstance(cu["token_usage"].get("per_call_costs"), list)
             and len(cu["token_usage"]["per_call_costs"]) > 0

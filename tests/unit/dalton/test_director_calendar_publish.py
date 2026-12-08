@@ -19,7 +19,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.sandbox import SandboxBackend
 from src.dalton.coverage.models import (
     canonical_ledger_sha256,
     validate_earnings_calendar_ledger,

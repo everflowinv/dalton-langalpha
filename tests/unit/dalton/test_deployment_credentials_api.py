@@ -49,7 +49,7 @@ from src.server.services.setup_settings import follow as setup_follow
 from src.server.services.setup_settings.catalog import key_specs
 from src.server.utils.secret_redactor import SecretRedactor
 
-from ptc_agent.config import file_utils as ptc_file_utils
+from harness.config import file_utils as ptc_file_utils
 
 _ORIG_CREATE_PROBE_HTTP_CLIENT = dc_probes.create_probe_http_client
 _ORIG_PIN_PUBLIC_URL = dc_probes.pin_public_url
@@ -3160,7 +3160,7 @@ class TestBatch2DeploymentCredentials:
         import httpx2
 
         from src.server.services.mcp_oauth.http import _CappedByteStream
-        from src.server.utils.egress_guard import PinnedTarget
+        from src.utils.egress_guard import PinnedTarget
 
         body_read_chunks = 0
         stream_closed = False
@@ -3294,7 +3294,7 @@ class TestBatch2DeploymentCredentials:
 
         import httpx2
 
-        from src.server.utils.egress_guard import PinnedTarget
+        from src.utils.egress_guard import PinnedTarget
 
         pinned_target = PinnedTarget(
             url="https://140.82.114.6/repos/acme/private-catalog/commits/HEAD?per_page=1",
@@ -3361,7 +3361,7 @@ class TestBatch2DeploymentCredentials:
 
         import httpx2
 
-        from src.server.utils.egress_guard import PinnedTarget
+        from src.utils.egress_guard import PinnedTarget
 
         pinned_target = PinnedTarget(
             url="https://93.184.216.34/public-catalog.tar.gz",
@@ -7775,7 +7775,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Bundled plugin manifests parse into MCPServerConfig.deployment_blueprints without leaking into personal vault_blueprints."""
-        from ptc_agent.config.plugins import bundled_deployment_blueprints, bundled_mcp_servers
+        from harness.config.plugins import bundled_deployment_blueprints, bundled_mcp_servers
         from src.server.app import setup as server_setup
         from src.server.app import user_vault
 
@@ -7800,8 +7800,8 @@ class TestStep4gPluginAndWebProviderBlueprints:
             assert servers_by_name[srv_name].vault_blueprints == []
 
         # Personal vault blueprint collection must ignore deployment_blueprints.
-        from ptc_agent.config.agent import AgentConfig
-        from ptc_agent.config.core import MCPConfig
+        from harness.config.agent import AgentConfig
+        from harness.config.core import MCPConfig
 
         fake_cfg = create_autospec(AgentConfig, instance=True)
         fake_cfg.mcp = MCPConfig(
@@ -8200,7 +8200,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         """Corrupt web_providers.json must not crash GET, hides FIRECRAWL_API_KEY even when Firecrawl MCP is enabled, does not poison key_specs cache, and blocks pool clear."""
         import logging
 
-        from ptc_agent.config.file_utils import clear_config_cache
+        from harness.config.file_utils import clear_config_cache
         from src.dalton.deployment_credentials import router as dc_router
         from src.tools.web import manifest as web_manifest
 
@@ -8327,7 +8327,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         """Saved FMP_API_KEY remains readable via get_credential_group('fmp') even when langalpha_market_data is absent from bundles."""
         import asyncio
 
-        from ptc_agent.config import plugins as ptc_plugins
+        from harness.config import plugins as ptc_plugins
         from src.dalton.deployment_credentials import hooks as dc_hooks
         from src.dalton.deployment_credentials import router as dc_router
 
@@ -8388,8 +8388,8 @@ class TestStep4gPluginAndWebProviderBlueprints:
     ) -> None:
         """FMP_API_KEY hides when price_data/fundamentals/macro are all enabled: false in real agent_config.yaml, and reappears when any is enabled."""
         import httpx
-        from ptc_agent.config.file_utils import clear_config_cache
-        from ptc_agent.core import mcp_registry
+        from harness.config.file_utils import clear_config_cache
+        from harness.core import mcp_registry
         from src.dalton.deployment_credentials import router as dc_router
 
         cfg_path = tmp_path / "agent_config.yaml"
@@ -8516,8 +8516,8 @@ class TestStep4gPluginAndWebProviderBlueprints:
     ) -> None:
         """Removing firecrawl from web_providers never degrades FIRECRAWL_API_KEY to a scalar row."""
         import httpx
-        from ptc_agent.config import plugins as ptc_plugins
-        from ptc_agent.config.file_utils import clear_config_cache
+        from harness.config import plugins as ptc_plugins
+        from harness.config.file_utils import clear_config_cache
         from src.dalton.deployment_credentials import router as dc_router
         from src.tools.web import manifest as web_manifest
 
@@ -8711,7 +8711,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """One get_field_specs() generation reads bundled_deployment_blueprints only once and has no dual scan path."""
-        from ptc_agent.config import plugins as ptc_plugins
+        from harness.config import plugins as ptc_plugins
         from src.dalton.profile import DeploymentProfile
 
         assert not hasattr(dc_catalog, "_is_plugins_bundles_overridden")
@@ -8750,7 +8750,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """One full GET /api/v1/dalton/deployment-settings request reads bundled_deployment_blueprints only once."""
-        from ptc_agent.config import plugins as ptc_plugins
+        from harness.config import plugins as ptc_plugins
         from src.dalton.deployment_credentials import router as dc_router
 
         monkeypatch.setenv("DALTON_PROFILE", "core")

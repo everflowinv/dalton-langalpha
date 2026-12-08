@@ -784,7 +784,7 @@ async def test_get_user_tier_failure_and_tiers_in_sandbox_signing(
     failing_tier.assert_awaited_once_with("user-123")
 
     # Sandbox tool helper falls back to external on failure and embeds tier in signed token
-    from ptc_agent.agent.tools.code_execution import _abound_caller_identity
+    from harness.agent.tools.code_execution import _abound_caller_identity
 
     cfg = {"configurable": {"user_id": "user-123", "workspace_id": "ws-1", "thread_id": "th-1"}}
     async with _abound_caller_identity(cfg, "th-1"):
@@ -1730,7 +1730,7 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     # 13e. Web UI builtin MCP servers endpoint filters hidden servers & blocks direct tools/toggle access
     from types import SimpleNamespace
     from fastapi import HTTPException
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
     from src.server.app import mcp_builtin, setup as server_setup
     from src.server.models.mcp_server import EnabledInput
@@ -1807,7 +1807,7 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
                     return t
             return None
 
-    import ptc_agent.core.mcp_registry as mcp_reg_mod
+    import harness.core.mcp_registry as mcp_reg_mod
 
     monkeypatch.setattr(
         mcp_reg_mod,
@@ -1854,7 +1854,7 @@ async def test_shared_workspace_filters_tools_by_turn_member_tier_not_holder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
     from src.server.database import shared_workspaces
 
@@ -2488,7 +2488,7 @@ async def test_legacy_bridge_tools_list_catalog_accepted_routes_and_registry_hid
 
     # 4. Web UI / per-turn filter_mcp_registry_for_caller reuses the exact same researchdata sanitization
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
 
     rd_tool_infos = [
@@ -2978,7 +2978,7 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
@@ -3108,7 +3108,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
     literal placeholder, and sandbox `os.environ` NEVER contains the token."""
     import contextlib
     import types
-    from ptc_agent.config.core import (
+    from harness.config.core import (
         CoreConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -3117,9 +3117,9 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.sandbox import assets as sandbox_assets
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.core.sandbox import assets as sandbox_assets
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.tool_generator import ToolFunctionGenerator
     from src.dalton import research_source_access as rsa
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
     from src.server.database.shared_workspaces import HOLDER_PREFIX
@@ -3215,7 +3215,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
 
     # 3. Sandbox env vars NEVER contain DALTON_DISCORD_HISTORY_MCP_TOKEN (internal OR external)
     for srv_list in (internal_servers, auto_servers, [discord_srv, sec_srv]):
-        sb = object.__new__(PTCSandbox)
+        sb = object.__new__(Sandbox)
         sb.config = CoreConfig(
             sandbox=SandboxConfig(),
             security=SecurityConfig(),
@@ -3226,7 +3226,7 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
         assert "DALTON_DISCORD_HISTORY_MCP_TOKEN" not in sb._deployment_env_vars({})
 
     # 4. Remote config hash changes on token rotation so warm Docker/SSH sandboxes refresh mcp_client.py
-    sb_hash = object.__new__(PTCSandbox)
+    sb_hash = object.__new__(Sandbox)
     sb_hash.config = CoreConfig(
         sandbox=SandboxConfig(),
         security=SecurityConfig(),
@@ -3339,7 +3339,7 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
     and sandbox tool overlay uploads (no wrapper, docs, or config entry), and shared workspaces
     never list `dalton_discord_history` or fill its token."""
     from types import SimpleNamespace
-    from ptc_agent.config.core import (
+    from harness.config.core import (
         CoreConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -3348,11 +3348,11 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
         SandboxConfig,
         SecurityConfig,
     )
-    from ptc_agent.core.mcp_composite import build_composite_registry
-    from ptc_agent.core.mcp_schema import MCPToolInfo
-    from ptc_agent.core.sandbox import tool_overlay
-    from ptc_agent.core.sandbox.tool_overlay import ProjectContext
-    from ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.core.mcp_composite import build_composite_registry
+    from harness.core.mcp_schema import MCPToolInfo
+    from harness.core.sandbox import tool_overlay
+    from harness.core.sandbox.tool_overlay import ProjectContext
+    from harness.core.tool_generator import ToolFunctionGenerator
     from src.dalton import research_source_access as rsa
     from src.server.database import mcp_oauth as db_mcp_oauth
     from src.server.database import mcp_servers as db_mcp_servers

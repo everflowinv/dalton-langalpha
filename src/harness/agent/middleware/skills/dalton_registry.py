@@ -27,7 +27,7 @@ from src.dalton.profile import is_core_profile
 
 from .registry import SkillDefinition
 
-# src/ptc_agent/agent/middleware/skills/dalton_registry.py -> repo root
+# src/harness/agent/middleware/skills/dalton_registry.py -> repo root
 DALTON_SKILLS_DIR: Path = (
     Path(__file__).resolve().parents[5] / "plugins" / "dalton" / "skills"
 )

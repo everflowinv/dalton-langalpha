@@ -52,9 +52,9 @@ import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from ptc_agent.core.paths import WorkspaceLayout, logged_path
-from ptc_agent.core.sandbox.retry import RetryPolicy
-from ptc_agent.core.sandbox.runtime import SandboxTransientError
+from harness.core.paths import WorkspaceLayout, logged_path
+from harness.core.sandbox.retry import RetryPolicy
+from harness.core.sandbox.runtime import SandboxTransientError
 from src.dalton.database.weixin_multi_account import (
     has_weixin_upload_headers,
     verify_weixin_upload_headers,

@@ -1765,7 +1765,7 @@ def test_hold_lock_timeout_and_early_snapshot_commit_terminates_pg_dump(tmp_path
 def test_response_images_private_media_and_percent_encoded_attachments_reconcile() -> None:
     """Codex #3 / Lead #5: real writer URLs for private-media/response-images & encoded attachments reconcile."""
     from urllib.parse import quote
-    from src.ptc_agent.agent.middleware.image_capture import image_storage_key
+    from harness.agent.middleware.image_capture import image_storage_key
 
     env = {
         "PUBLIC_APP_URL": "https://app.example.com",

@@ -1037,8 +1037,8 @@ async def render_company_coverage_yaml(*, conn: Any = None) -> str:
 
 async def _resolve_home_sandbox_backend(user_id: str, *, conn: Any = None) -> Any:
     """Resolve a `SandboxBackend` for `user_id`'s Home workspace if reachable."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.paths import SandboxLayout
     from src.dalton.auth import resolve_caller_home_workspace_id
     from src.server.database.workspace import get_workspace
     from src.server.services.workspace_manager import WorkspaceManager

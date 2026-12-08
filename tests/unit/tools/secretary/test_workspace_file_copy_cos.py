@@ -18,7 +18,7 @@ from unittest.mock import create_autospec
 import pytest
 
 import src.server.database.workspace as ws_db
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.sandbox.sandbox import Sandbox
 from src.server.services.workspace_file_containment import ContainedFile
 from src.server.utils.secret_redactor import SecretRedactor
 from src.tools.secretary import tools as secretary_tools
@@ -97,7 +97,7 @@ def _install(
     source_row: dict[str, Any],
     dest_row: dict[str, Any] = HOME_ROW,
     allowed: bool = True,
-) -> PTCSandbox:
+) -> Sandbox:
     """Patch the copy path's seams; returns the spec'd destination sandbox."""
     if allowed:
         verify = create_autospec(
@@ -142,7 +142,7 @@ def _install(
         ),
     )
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.aupload_file_bytes.return_value = True
     sandbox.execute_bash_command.return_value = {"success": True, "exit_code": 0}
     sandbox.als_directory.return_value = []
@@ -453,7 +453,7 @@ async def test_live_read_413_on_ssh_names_the_lower_channel_limit(
     """An SSH machine keeps only 32 MiB of exec output, so its whole-read
     ceiling is below 64 MB; the refusal states the real one for that channel."""
     sandbox = _install(monkeypatch, source_row={**COLLEAGUE_ROW, "status": "running"})
-    from ptc_agent.core.sandbox.runtime import SandboxRuntime
+    from harness.core.sandbox.runtime import SandboxRuntime
 
     runtime = create_autospec(SandboxRuntime, instance=True)
     runtime.exec_output_cap = 32 * 1024 * 1024

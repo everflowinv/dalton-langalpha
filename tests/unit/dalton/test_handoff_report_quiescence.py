@@ -23,7 +23,8 @@ from src.server.database.runs import (
     subagent_runs as sr_db,
 )
 from src.server.services.report_back import notify_turn, steer
-from src.server.services.report_back.handoff import executor, keys, pointer
+from src.server.contracts import handoff_keys as keys
+from src.server.services.report_back.handoff import executor, pointer
 from tests.unit.server.handlers.chat.redis_fakes import (
     FakeCache as _FakeCache,
     seed_dispatched as _seed_dispatched,
@@ -173,7 +174,7 @@ async def test_report_reschedules_while_a_subagent_run_is_open():
     # only ever EXTENDS, and its floor is the reserve-time TTL constant —
     # the shared watch/user-pending keys of a sibling pair are never
     # trampled down to minutes.
-    from src.server.services.report_back.handoff import keys as hb_keys
+    from src.server.contracts import handoff_keys as hb_keys
 
     floor = float(hb_keys.PTC_ORIGIN_TTL)
     assert cache.client.ttls[hb_keys.ptc_origin_key(ptc)] >= floor
@@ -523,7 +524,7 @@ async def test_renewal_extends_shared_keys_never_shortens_them():
     now an extension only ever lengthens a key, floored at the reserve-time
     constant — and 15 minutes later the sibling still reports."""
     from src.server.services.report_back.handoff import executor as ex
-    from src.server.services.report_back.handoff import keys as hb_keys
+    from src.server.contracts import handoff_keys as hb_keys
 
     cache, dispatcher, ptc = _seeded()
     # Pair B reserved moments ago: the shared keys hold a full-strength TTL.
@@ -571,7 +572,7 @@ async def test_renewal_falls_back_to_read_and_max_without_gt():
     it) falls back to reading the TTL and writing back only the larger
     value; a read that fails leaves the key exactly as it was."""
     from src.server.services.report_back.handoff import executor as ex
-    from src.server.services.report_back.handoff import keys as hb_keys
+    from src.server.contracts import handoff_keys as hb_keys
 
     cache, dispatcher, ptc = _seeded()
 

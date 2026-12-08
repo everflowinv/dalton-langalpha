@@ -81,7 +81,7 @@ def _env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def _deep_merge_dicts(base: Any, overlay: Any) -> Any:
-    """Merge YAML mappings identically to ``ptc_agent.config.file_utils._deep_merge``."""
+    """Merge YAML mappings identically to ``harness.config.file_utils._deep_merge``."""
     if not isinstance(overlay, dict):
         return overlay
     merged = dict(base) if isinstance(base, dict) else {}
@@ -127,7 +127,7 @@ def _find_project_root(start_path: Path | None = None) -> Path | None:
 
 
 def _find_agent_config_path(*, env: Mapping[str, str] | None = None) -> Path | None:
-    """Follow ``ptc_agent.config.file_utils.load_agent_config`` discovery order.
+    """Follow ``harness.config.file_utils.load_agent_config`` discovery order.
 
     1. ``PTC_CONFIG_FILE`` (when set and exists)
     2. ``CWD/agent_config.yaml``
@@ -166,7 +166,7 @@ def _load_agent_storage_section(
 ) -> Mapping[str, Any]:
     """Read the merged ``storage`` mapping from ``agent_config.yaml`` (+ profile overlay).
 
-    Matches ``ptc_agent.config.file_utils.load_agent_config`` file selection
+    Matches ``harness.config.file_utils.load_agent_config`` file selection
     (``PTC_CONFIG_FILE`` first), sibling overlay merging, and ``$VAR`` / ``${VAR}``
     environment variable expansion.
     """

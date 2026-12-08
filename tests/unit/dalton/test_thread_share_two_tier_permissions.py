@@ -886,7 +886,7 @@ async def test_cors_preflight_allows_trusted_origin_authorization_and_preserves_
     untrusted origins are rejected; HTML iframe resource loads keep wildcard CORS without credentials."""
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
-    from src.server.app.setup import _CORSMiddleware
+    from src.server.app.middleware import _CORSMiddleware
 
     inner = FastAPI()
 

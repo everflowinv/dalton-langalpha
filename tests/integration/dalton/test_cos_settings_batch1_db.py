@@ -862,8 +862,8 @@ async def test_execution_post_wait_dispatch_uses_frozen_snapshot_after_automatio
 
     monkeypatch.setattr(
         chat_handler_mod,
-        "astream_ptc_workflow",
-        create_autospec(chat_handler_mod.astream_ptc_workflow, side_effect=_fake_astream),
+        "astream_agent_workflow",
+        create_autospec(chat_handler_mod.astream_agent_workflow, side_effect=_fake_astream),
     )
 
     executor = exec_mod.AutomationExecutor.__new__(exec_mod.AutomationExecutor)

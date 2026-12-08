@@ -23,7 +23,7 @@ import httpx
 from psycopg_pool import AsyncConnectionPool
 import pytest
 
-from ptc_agent.agent.tools.code_execution import _bound_caller_identity
+from harness.agent.tools.code_execution import _bound_caller_identity
 from src.dalton.app import tracker_calendar_router as tc_router
 from src.dalton.database import user_integrations as integrations_db
 from src.dalton.database.user_integrations import (

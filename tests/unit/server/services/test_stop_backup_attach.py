@@ -24,8 +24,8 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.config.core import (
+from harness.config.agent import AgentConfig
+from harness.config.core import (
     CoreConfig,
     DockerConfig,
     FilesystemConfig,
@@ -34,11 +34,11 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.project_context import ProjectContext, project_bound
-from ptc_agent.core.sandbox import wsfiles_transfer_runtime as rt
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.sandbox.runtime import (
+from harness.core.paths import SandboxLayout
+from harness.core.project_context import ProjectContext, project_bound
+from harness.core.sandbox import wsfiles_transfer_runtime as rt
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.sandbox.runtime import (
     ExecResult,
     RuntimeState,
     SandboxProvider,
@@ -571,7 +571,7 @@ class TestStopBackupTemporaryAttach:
 
         runtime.exec.side_effect = fake_exec
         manager = _setup_manager_for_stop(ws_ids, provider)
-        observed_sandboxes: list[PTCSandbox] = []
+        observed_sandboxes: list[Sandbox] = []
 
         async def sync_via_transfer_op(workspace_id, sandbox, *, layout, routine=False):
             nonlocal current_ws
@@ -587,16 +587,16 @@ class TestStopBackupTemporaryAttach:
 
         with (
             caplog.at_level(logging.INFO),
-            patch("ptc_agent.core.sandbox.retry.asyncio.sleep", autospec=True, return_value=None),
-            patch.object(PTCSandbox, "reconnect", autospec=True) as mock_reconnect,
+            patch("harness.core.sandbox.retry.asyncio.sleep", autospec=True, return_value=None),
+            patch.object(Sandbox, "reconnect", autospec=True) as mock_reconnect,
             patch.object(
-                PTCSandbox, "_ensure_sandbox_connected", autospec=True
+                Sandbox, "_ensure_sandbox_connected", autospec=True
             ) as mock_ensure_connected,
             patch.object(
-                PTCSandbox, "_start_internal_mcp_servers", autospec=True
+                Sandbox, "_start_internal_mcp_servers", autospec=True
             ) as mock_start_mcp,
             patch.object(
-                PTCSandbox, "_reset_provider", autospec=True
+                Sandbox, "_reset_provider", autospec=True
             ) as mock_reset_provider,
             patch(
                 f"{_MACHINE_BACKUP}.get_live_workspace_ids_for_computer",
@@ -776,7 +776,7 @@ class TestRelayStagingConcurrentCleanup:
         cleanup_started = asyncio.Event()
         release_upload = asyncio.Event()
 
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.sandbox_id = "sb-race-1"
         sandbox.working_dir = root
         sandbox.runtime = create_autospec(SandboxRuntime, instance=True)
@@ -880,7 +880,7 @@ class TestRelayStagingConcurrentCleanup:
             logging=LoggingConfig(),
             mcp=MCPConfig(servers=[]),
         )
-        sandbox = PTCSandbox(core, None)
+        sandbox = Sandbox(core, None)
         sandbox.provider = provider
         sandbox.runtime = runtime
         sandbox.sandbox_id = SANDBOX_ID

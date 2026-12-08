@@ -62,7 +62,7 @@ async def _nudge_price_monitor() -> None:
         pass
     try:
         from src.server.services.market_targets.signals import TARGETS_CHANGED_CHANNEL
-        from src.server.services.workspace_status_pubsub import get_shared_pubsub_client
+        from src.utils.cache.pubsub_pool import get_shared_pubsub_client
 
         client = await get_shared_pubsub_client()
         if client is not None:

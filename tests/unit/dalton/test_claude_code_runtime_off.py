@@ -16,7 +16,7 @@ import pytest
 
 import src.config.features as features_module
 from src.config.models import InfrastructureConfig
-from src.ptc_agent.config.file_utils import load_yaml_config
+from harness.config.file_utils import load_yaml_config
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

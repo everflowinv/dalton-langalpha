@@ -43,7 +43,7 @@ from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.notify import dispatch as dispatch_mod
 from src.dalton.notify import failure_receipts as fr_mod
 from src.server.database import automation_executions as exec_db
-from src.server.database import encryption as enc_mod
+from src.config import encryption as enc_mod
 from src.server.database import pool as pool_mod
 from src.server.services import automation_outcomes as outcomes_mod
 from src.server.services import automation_settlement as settle_mod

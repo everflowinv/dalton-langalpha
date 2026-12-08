@@ -17,11 +17,11 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+from harness.agent.middleware.background_subagent.workflow.prebuilt import (
     get_prebuilt_workflows,
 )
-from ptc_agent.agent.middleware.skills.content import load_skill_content
-from ptc_agent.agent.middleware.skills.dalton_registry import DALTON_SKILLS_DIR
+from harness.agent.middleware.skills.content import load_skill_content
+from harness.agent.middleware.skills.dalton_registry import DALTON_SKILLS_DIR
 from src.config.core import clear_config_cache
 from src.dalton.capabilities import CapabilityId
 from src.dalton.content_assembly import (
@@ -229,9 +229,9 @@ class TestContentAssembly:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.skills import registry as skill_reg_mod
-        from ptc_agent.agent.subagents.compiler import SubagentCompiler
-        from ptc_agent.agent.subagents.merge import BaseSubagent, plugin_definition
+        from harness.agent.middleware.skills import registry as skill_reg_mod
+        from harness.agent.subagents.compiler import SubagentCompiler
+        from harness.agent.subagents.merge import BaseSubagent, plugin_definition
         from src.dalton.publish.review import load_agent_body
         from src.server.services.plugins.bundled import bundled_agent_plans
         from src.server.services.subagents.view import render_base_body, value_views
@@ -589,7 +589,7 @@ class TestContentAssembly:
     def test_sandbox_does_not_ship_default_coverage_yaml(self) -> None:
         dockerfile = (REPO_ROOT / "Dockerfile.sandbox").read_text(encoding="utf-8")
         assert "coverage.yaml" not in dockerfile
-        for py in (REPO_ROOT / "src" / "ptc_agent").rglob("*.py"):
+        for py in (REPO_ROOT / "src" / "harness").rglob("*.py"):
             assert "config/dalton/coverage.yaml" not in py.read_text(encoding="utf-8", errors="ignore")
 
 
@@ -1098,7 +1098,7 @@ class TestB3StandaloneCheckScript:
         check_path = REPO_ROOT / "tests" / "standalone" / "checks" / "b3_skills_prompts_ui.py"
         src_text = check_path.read_text(encoding="utf-8")
         tree = ast.parse(src_text)
-        forbidden_roots = {"src", "ptc_agent", "unittest", "httpx", "psycopg"}
+        forbidden_roots = {"src", "harness", "ptc_agent", "unittest", "httpx", "psycopg"}
         bad_imports = [
             node.names[0].name if isinstance(node, ast.Import) else node.module
             for node in ast.walk(tree)

@@ -47,7 +47,7 @@ def _make_backend_autospec(
 ) -> Any:
     """Build a create_autospec double of the real SandboxBackend interface."""
     from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     spec = create_autospec(SandboxBackend, instance=True)
     spec.workspace_dir = str(root)
@@ -449,12 +449,12 @@ async def test_run_update_p1_ledger_writes_temp_files_and_parses_trailing_json_w
 async def test_modeling_stages_p1_ledger_failure_records_p1_ledger_and_continues_rework(
     tmp_path: Path,
 ) -> None:
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -1167,12 +1167,12 @@ async def test_modeling_stages_a2_non_p1_ledger_blocks_rework_and_a5_prep_hint_g
 ) -> None:
     """A2: Only p1_ledger is exempt from blocking rework; audit failure still blocks rework.
     A5: Stage 1 data/filings/6-K hint appears ONLY when audit is enabled."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -1887,12 +1887,12 @@ async def test_r3_2_rework_and_delivery_use_full_verified_ledger_failed_stages(
       exempting ONLY ``p1_ledger``;
     - ``writeFallbackLedger`` returns the actual ledger ``failed_stages`` from disk, not the passed-in list.
     """
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows import modeling_probe as mp

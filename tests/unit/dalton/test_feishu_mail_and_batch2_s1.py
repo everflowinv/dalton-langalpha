@@ -30,7 +30,7 @@ from fastapi import FastAPI
 import httpx
 import pytest
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
+from harness.agent.backends.sandbox import SandboxBackend
 from src.dalton.capabilities import (
     DALTON_ROUTE_CAPABILITY_REGISTRY,
     CapabilityId,
@@ -1626,7 +1626,7 @@ async def test_r4_h1_digest_stage_outside_workspace_reap_and_both_crash_points(
     import shlex
     import sys
 
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.core.paths import SandboxLayout
     from src.dalton.conversations import render as render_mod
 
     ws_root = tmp_path / "ws_r4_h1"
@@ -2863,20 +2863,20 @@ async def test_r2_render_real_providers_local_ssh_docker_bind_mount(
       serializing across two separate backend instances (`stage_root_a` vs `stage_root_b`)
       for both newer publish and revocation remove.
     """
-    from ptc_agent.core.sandbox.providers import (
+    from harness.core.sandbox.providers import (
         _ssh_transport as ssh_transport_mod,
         local_runtime as local_rt_mod,
     )
-    from ptc_agent.core.sandbox.providers._ssh_shell import (
+    from harness.core.sandbox.providers._ssh_shell import (
         FramedResult,
         layout_script,
         mark_running_script,
     )
-    from ptc_agent.core.sandbox.providers._ssh_transport import SSHTarget
-    from ptc_agent.core.sandbox.providers.docker import DockerRuntime
-    from ptc_agent.core.sandbox.providers.local_runtime import LocalRuntime
-    from ptc_agent.core.sandbox.providers.ssh_runtime import SSHRuntime
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.core.sandbox.providers._ssh_transport import SSHTarget
+    from harness.core.sandbox.providers.docker import DockerRuntime
+    from harness.core.sandbox.providers.local_runtime import LocalRuntime
+    from harness.core.sandbox.providers.ssh_runtime import SSHRuntime
+    from harness.core.sandbox.sandbox import Sandbox
     from src.dalton.conversations import render as render_mod
 
     monkeypatch.setattr(render_mod, "_INLINE_DIGEST_B64_LIMIT", 4)
@@ -2898,7 +2898,7 @@ async def test_r2_render_real_providers_local_ssh_docker_bind_mount(
         return guard
 
     def _wrap_runtime_as_backend(runtime: Any, ws_dir: str) -> SandboxBackend:
-        sb = create_autospec(PTCSandbox, instance=True)
+        sb = create_autospec(Sandbox, instance=True)
         sb.runtime = runtime
         sb.working_dir = ws_dir
         sb._work_dir = ws_dir
@@ -3398,8 +3398,8 @@ async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_
     import shlex
     import sys
 
-    from ptc_agent.core.sandbox.providers.docker import DockerRuntime
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.core.sandbox.providers.docker import DockerRuntime
+    from harness.core.sandbox.sandbox import Sandbox
     from src.dalton.conversations import render as render_mod
 
     real_ws = tmp_path / "real_ws_bind"
@@ -3441,7 +3441,7 @@ async def test_r3_render_canonical_lock_across_tmpdir_symlinks_and_cross_volume_
             dev_mode=True,
             host_work_dir=str(host_ws_dir),
         )
-        sb = create_autospec(PTCSandbox, instance=True)
+        sb = create_autospec(Sandbox, instance=True)
         sb.runtime = rt
         sb.working_dir = "/home/workspace"
         sb._work_dir = "/home/workspace"
@@ -3631,7 +3631,7 @@ async def test_r4_render_fixed_fence_ignores_backend_var_dir_symlink_target_and_
     import shlex
     import stat as _stat
     from src.dalton.conversations import render as render_mod
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     # --- 1. _digest_fence_root() ignores DALTON_BACKEND_VAR_DIR and TMPDIR ---
     monkeypatch.setattr(render_mod, "_DIGEST_FENCE_ROOT", None)

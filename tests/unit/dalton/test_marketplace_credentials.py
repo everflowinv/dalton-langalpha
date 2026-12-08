@@ -205,7 +205,7 @@ async def test_marketplace_and_fetch_map_exceptions_to_fixed_safe_messages_witho
     import httpx2
 
     from src.server.services.plugins.errors import PluginFatal
-    from src.server.utils.egress_guard import EgressBlockedError
+    from src.utils.egress_guard import EgressBlockedError
 
     secret_redirect_token = "sig_secret_redirect_token_987654"
     secret_header_value = "Bearer ghp_leaked_header_secret_4321"

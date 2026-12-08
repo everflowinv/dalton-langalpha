@@ -36,9 +36,9 @@ from chartkit import _renderer as ck_renderer
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from ptc_agent.core.sandbox.jobs import JobState
-from ptc_agent.core.sandbox.jobs.protocol import Outbox
-from ptc_agent.core.sandbox.runtime import SandboxRuntime
+from harness.core.sandbox.jobs.protocol import JobState
+from harness.core.sandbox.jobs.protocol import Outbox
+from harness.core.sandbox.runtime import SandboxRuntime
 from src.dalton import channel_chart_snapshots as ccs
 from src.dalton import channel_snapshot_storage as css
 from src.dalton import chat_upload_storage as cus
@@ -665,9 +665,9 @@ def test_sync_publish_and_settle_survive_render_errors(
     monkeypatch.setattr("src.server.database.pool.get_db_connection", _open_shared_conn)
     monkeypatch.setattr(ccs, "get_db_connection", _open_shared_conn)
     monkeypatch.setattr(
-        "src.server.database.chart_annotation.insert_layers",
+        "src.packs.finance.database.chart_annotation.insert_layers",
         create_autospec(
-            __import__("src.server.database.chart_annotation", fromlist=["insert_layers"]).insert_layers,
+            __import__("src.packs.finance.database.chart_annotation", fromlist=["insert_layers"]).insert_layers,
             return_value=None,
         ),
     )
@@ -1524,7 +1524,7 @@ def test_show_widget_persists_widget_id_and_projector_preserves_it_on_replay(
     import langgraph.config
     from langchain_core.messages import AIMessage, ToolMessage
 
-    from ptc_agent.agent.tools.show_widget import create_show_widget_tool
+    from src.tools.widgets.show_widget import create_show_widget_tool
 
     emitted: list[dict[str, Any]] = []
 
@@ -2329,7 +2329,7 @@ def test_bw2_internal_thread_run_replay_endpoint_ownership_and_direct_run_lookup
     from src.server.services import account as account_mod
     from src.server.services import membership as membership_mod
     from src.server.services.account_contract import Account, Org
-    from src.server.services.history import replay as replay_mod
+    from src.server.services.history.replay import pages as replay_mod
     from src.server.services.history.replay.lines import Line
     from src.server.utils import api as api_mod
 

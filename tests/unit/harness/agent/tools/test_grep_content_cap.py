@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ptc_agent.agent.tools.grep import create_grep_tool
+from harness.agent.tools.grep import create_grep_tool
 
 # The budget the fix sets; spelled here rather than imported so a reverted
 # grep.py fails these tests on behaviour, not on an import error.
@@ -195,7 +195,7 @@ async def test_the_sandbox_route_stops_collecting_at_its_wire_cap(tmp_path):
     """A stream that would carry 20 MB stops at the cap: the answer is
     bounded, and it carries the note saying so. This is the collection-stage
     bound — without it the whole tree crosses the wire before any slicing."""
-    from ptc_agent.core.sandbox.files import _GREP_CONTENT_WIRE_BYTES, agrep_content
+    from harness.core.sandbox.files import _GREP_CONTENT_WIRE_BYTES, agrep_content
 
     bin_dir = _rg_emitting_megabytes(tmp_path, total_mb=20)
     root = tmp_path / "root"
@@ -238,7 +238,7 @@ async def test_the_in_memory_routes_stop_collecting_at_their_line_cap():
     rendered answer, stays bounded."""
     from langgraph.store.memory import InMemoryStore
 
-    from ptc_agent.agent.backends.langgraph_store import CONTENT_MAX_LINES, StoreBackend
+    from harness.agent.backends.langgraph_store import CONTENT_MAX_LINES, StoreBackend
 
     total = CONTENT_MAX_LINES + 5_000
     store = InMemoryStore()
@@ -343,7 +343,7 @@ def _real_sandbox(root: Path, folder: Path, bin_dir: Path | None = None) -> Simp
             return True
 
         async def agrep_rich(self, pattern: str, path: str = ".", **kwargs):
-            from ptc_agent.core.sandbox.files import agrep_content
+            from harness.core.sandbox.files import agrep_content
 
             return await agrep_content(
                 ptc_sandbox, pattern, path, folder=str(folder), **kwargs
@@ -394,7 +394,7 @@ async def test_deep_pages_survive_the_cap_through_the_composite(tmp_path):
     """codex r1 #2's repro: 5,000 hits over 2 MB, paged at offset 3000.
     Through the production composite → sandbox → rg chain, the byte cap
     must not fire on a paged ask: page 3001–3010 comes back whole."""
-    from ptc_agent.agent.backends.composite import CompositeFilesystemBackend
+    from harness.agent.backends.composite import CompositeFilesystemBackend
 
     root = tmp_path / "root"
     folder = root / "Home"
@@ -439,7 +439,7 @@ async def test_a_capped_stream_never_renders_a_torn_line(tmp_path):
     """codex r1 #3: head -c can split the last JSON event. The torn line is
     dropped — no fragment of JSON reaches the model as if it were a match
     or an error."""
-    from ptc_agent.core.sandbox.files import agrep_content
+    from harness.core.sandbox.files import agrep_content
 
     bin_dir = _rg_emitting_megabytes(tmp_path, total_mb=20)
     root = tmp_path / "root"
@@ -459,7 +459,7 @@ async def test_a_capped_stream_never_renders_a_torn_line(tmp_path):
 async def test_one_matching_line_larger_than_the_cap_says_so(tmp_path):
     """A first event that alone outgrows the cap returns the plain
     instruction — no torn JSON, and not 'no matches' either."""
-    from ptc_agent.core.sandbox.files import agrep_content
+    from harness.core.sandbox.files import agrep_content
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -484,7 +484,7 @@ async def test_one_matching_line_larger_than_the_cap_says_so(tmp_path):
 async def test_multibyte_content_still_announces_the_cap(tmp_path):
     """codex r1 #4's repro: 2 MB of bytes that decode to under 2 MB of
     characters. The cap proves itself in bytes, so the note still appears."""
-    from ptc_agent.core.sandbox.files import _GREP_CONTENT_WIRE_BYTES, agrep_content
+    from harness.core.sandbox.files import _GREP_CONTENT_WIRE_BYTES, agrep_content
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -521,7 +521,7 @@ async def test_multibyte_content_still_announces_the_cap(tmp_path):
 
 
 def test_the_wire_cap_grows_with_the_page_and_is_capped():
-    from ptc_agent.core.sandbox.files import (
+    from harness.core.sandbox.files import (
         _GREP_CONTENT_WIRE_BYTES,
         _GREP_WIRE_MAX_BYTES,
         _grep_wire_cap_bytes,
@@ -556,7 +556,7 @@ async def test_a_paged_ask_with_one_huge_line_is_bounded_and_says_so(tmp_path):
     line. ``-m`` bounded the event count, never the bytes — the line used
     to cross whole. The paged cap bounds the wire, and the answer is the
     long-line instruction, not a fragment."""
-    from ptc_agent.core.sandbox.files import _grep_wire_cap_bytes, agrep_content
+    from harness.core.sandbox.files import _grep_wire_cap_bytes, agrep_content
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -623,8 +623,8 @@ async def test_deep_pages_reach_store_routes_through_the_composite(tmp_path):
     whole; the unpaged ask on the same data keeps the cap and its note."""
     from langgraph.store.memory import InMemoryStore
 
-    from ptc_agent.agent.backends.composite import CompositeFilesystemBackend
-    from ptc_agent.agent.backends.langgraph_store import (
+    from harness.agent.backends.composite import CompositeFilesystemBackend
+    from harness.agent.backends.langgraph_store import (
         CONTENT_MAX_LINES,
         StoreBackend,
     )
@@ -691,7 +691,7 @@ async def test_deep_pages_reach_store_routes_through_the_composite(tmp_path):
 async def test_a_match_withheld_for_size_is_not_reported_as_no_matches():
     """A matching line too long to bring back is a match the answer could not
     carry, not an absent one: the tool says only that, never "No matches"."""
-    from ptc_agent.core.sandbox.files import _GREP_LONG_LINE_NOTE, _CappedGrep
+    from harness.core.sandbox.files import _GREP_LONG_LINE_NOTE, _CappedGrep
 
     note = _GREP_LONG_LINE_NOTE.format(path="/w/huge.json", mb=2)
     backend = FakeBackend(answer=_CappedGrep([], [note]))

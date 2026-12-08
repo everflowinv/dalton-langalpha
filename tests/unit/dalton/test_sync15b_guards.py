@@ -22,9 +22,9 @@ from mcp_servers._ownership_tools import (
     register as register_ownership_tools,
 )
 from data_client.ginlix_data import mcp_client as ginlix_mcp_client
-from ptc_agent.config.core import MCPServerConfig
-from ptc_agent.core.mcp_registry import MCPServerConnector
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.config.core import MCPServerConfig
+from harness.core.mcp_registry import MCPServerConnector
+from harness.core.sandbox.sandbox import Sandbox
 from src.dalton import sec_identity
 from src.dalton.deployment_credentials import hooks as dc_hooks
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
@@ -134,7 +134,7 @@ class TestEdgarIdentityCompat:
             return_value=None,
         )
         monkeypatch.setattr(
-            "ptc_agent.config.file_utils.clear_config_cache",
+            "harness.config.file_utils.clear_config_cache",
             clear_cache_mock,
         )
 
@@ -307,7 +307,7 @@ class TestHostedSecStoreToolPruning:
             def trusted_host(cls, _sandbox_cfg: object) -> bool:
                 return False
 
-        sandbox = object.__new__(PTCSandbox)
+        sandbox = object.__new__(Sandbox)
         sandbox._work_dir = "/home/workspace"
         sandbox.provider = _FakeProvider()
         sandbox.config = SimpleNamespace(sandbox=object())
@@ -360,7 +360,7 @@ class TestHostedSecStoreToolPruning:
             def trusted_host(cls, _sandbox_cfg: object) -> bool:
                 return False
 
-        sandbox = object.__new__(PTCSandbox)
+        sandbox = object.__new__(Sandbox)
         sandbox._work_dir = "/home/workspace"
         sandbox.provider = _FakeProvider()
         sandbox.config = SimpleNamespace(sandbox=object())

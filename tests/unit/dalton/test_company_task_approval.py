@@ -27,7 +27,7 @@ from src.dalton.services.company_task_approval import (
     is_unattended_automation_turn,
     verify_company_task_interrupt_resume,
 )
-from src.ptc_agent.agent.claude_code.agent import waits_for_user
+from harness.agent.claude_code.agent import waits_for_user
 from src.server.auth import owner_requests
 from src.server.database.conversation import threads_read
 from src.server.dependencies.principal import Principal

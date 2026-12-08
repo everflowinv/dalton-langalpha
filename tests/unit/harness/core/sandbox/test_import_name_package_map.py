@@ -10,9 +10,9 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.core.sandbox import jobs, mcp_setup
-from tests.unit.ptc_agent.agent.job_fakes import outcome
-from tests.unit.ptc_agent.core.sandbox.test_turn_cwd import (  # noqa: F401 - fixtures
+from harness.core.sandbox import jobs, mcp_setup
+from tests.unit.harness.agent.job_fakes import outcome
+from tests.unit.harness.core.sandbox.test_turn_cwd import (  # noqa: F401 - fixtures
     runtime,
     sandbox,
 )
@@ -70,7 +70,7 @@ async def test_a_local_fitz_module_is_never_installed(sandbox, runtime):
     # The workspace probe answers "fitz exists here": the filter drops the
     # name before the import→package map ever sees it, so nothing installs
     # and the run's own failure stands.
-    from ptc_agent.core.sandbox.runtime import ExecResult
+    from harness.core.sandbox.runtime import ExecResult
 
     failed = dataclasses.replace(
         outcome(exit_code=1, output=_tb("fitz")), raised="fitz"

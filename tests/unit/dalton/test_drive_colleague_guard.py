@@ -39,16 +39,16 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ptc_agent.agent.backends.drive import DriveAbsent, DriveRefused, DriveRoute
-from ptc_agent.agent.filesystem_routes import (
+from src.server.agent_files.drive import DriveAbsent, DriveRefused, DriveRoute
+from harness.agent.filesystem_routes import (
     IdentityGates,
     build_filesystem_backend,
 )
-from ptc_agent.agent.tools import mount_guard
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox import drive_mount as core_drive_mount
-from ptc_agent.core.sandbox.drive_mount import DRIVE_NOT_HERE, DriveDisk
-from ptc_agent.core.sandbox.livefs_mount import CallContext, MountOutcome
+from harness.agent.tools import mount_guard
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox import drive_mount as core_drive_mount
+from harness.core.sandbox.drive_mount import DRIVE_NOT_HERE, DriveDisk
+from harness.core.sandbox.livefs_mount import CallContext, MountOutcome
 from src.config import features as feature_catalog
 from src.config.features import (
     SystemFlag,

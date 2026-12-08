@@ -9,12 +9,12 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.agent import graph as graph_mod
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.session import Session
+from harness.agent import graph as graph_mod
+from harness.agent.agent import AgentBuilder
+from harness.config.agent import AgentConfig
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.session import Session
 from src.dalton import access_tiers, research_source_access, sharing
 from src.dalton.tools import (
     DALTON_TOOL_REGISTRY,
@@ -28,7 +28,7 @@ from src.server.database import user_vault_secrets
 from src.server.database.conversation import threads_read
 from src.server.database.runs import lifecycle as tl_db
 from src.server.handlers import handoff_brief, thread_maintenance
-from src.server.handlers.chat import ptc_run, request_prep
+from src.server.handlers.chat import agent_run as ptc_run, request_prep
 from src.server.models.chat import (
     ChatMessage,
     ChatRequest,
@@ -42,7 +42,7 @@ from src.server.services import (
     automation_settlement,
     user_skills,
 )
-from src.server.services.egress.direct_tools import order_ledger_for_turn
+from src.packs.finance.pack import order_ledger_for_turn
 from src.server.services.report_back.handoff import carry
 from src.server.services.shared_workspaces import turn as turn_mod
 from src.server.services.shared_workspaces.turn import TurnIdentity
@@ -74,7 +74,7 @@ _EXPECTED_AUTOMATION_ONLY_TOOL_NAMES: tuple[str, ...] = (
     "ai_finance_report",
 )
 
-_PTC = "src.server.handlers.chat.ptc_run"
+_PTC = "src.server.handlers.chat.agent_run"
 
 
 def test_tool_registry_automation_only_registration_flags() -> None:
@@ -218,17 +218,17 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
     monkeypatch: pytest.MonkeyPatch,
     is_automation_turn: bool,
 ) -> None:
-    """build_ptc_graph_with_session explicitly passes is_automation_turn=True/False to PTCAgent.create_agent."""
+    """build_agent_graph_with_session explicitly passes is_automation_turn=True/False to AgentBuilder.create_agent."""
     captured_kwargs: dict[str, object] = {}
 
     def _capture_create_agent(*args, **kwargs):
         captured_kwargs.update(kwargs)
         return SimpleNamespace(agent="ok")
 
-    ptc_agent_instance = create_autospec(PTCAgent, instance=True)
-    ptc_agent_instance.create_agent.side_effect = _capture_create_agent
+    ptc_agent_instance = create_autospec(AgentBuilder, instance=True)
+    ptc_agent_instance.build.side_effect = _capture_create_agent
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.vault_secrets = {}
     mcp_registry = create_autospec(MCPRegistry, instance=True)
     session = create_autospec(Session, instance=True)
@@ -243,8 +243,8 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
 
     monkeypatch.setattr(
         graph_mod,
-        "PTCAgent",
-        create_autospec(PTCAgent, return_value=ptc_agent_instance),
+        "AgentBuilder",
+        create_autospec(AgentBuilder, return_value=ptc_agent_instance),
     )
     monkeypatch.setattr(
         graph_mod,
@@ -292,7 +292,7 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
         create_autospec(data_map_mod.warm_turn_data_map, return_value=None),
     )
 
-    await graph_mod.build_ptc_graph_with_session(
+    await graph_mod.build_agent_graph_with_session(
         session=session,
         config=config,
         user_id="user-1",
@@ -307,7 +307,7 @@ async def test_graph_builder_forwards_explicit_is_automation_turn_to_create_agen
 
 
 class _StopAfterGraphBuild(Exception):
-    """Stop ptc_run right after build_ptc_graph_with_session is called."""
+    """Stop ptc_run right after build_agent_graph_with_session is called."""
 
 
 async def _run_ptc_with_real_origin_classification(
@@ -318,7 +318,7 @@ async def _run_ptc_with_real_origin_classification(
     run_metadata: dict[str, Any] | None = None,
     extra_configurable: dict[str, Any] | None = None,
 ) -> tuple[dict[str, object], str]:
-    """Run ``ptc_run.astream_ptc_workflow`` using real ``classify_origin``, real ``carry.carried_firing``,
+    """Run ``ptc_run.astream_agent_workflow`` using real ``classify_origin``, real ``carry.carried_firing``,
     and real ``resolve_retried_turn_origin``; return ``(graph_build_kwargs, classified_run_origin)``."""
     captured_graph_kwargs: dict[str, object] = {}
     classified_origins: list[str] = []
@@ -452,9 +452,9 @@ async def _run_ptc_with_real_origin_classification(
                 create_autospec(ptc_run.update_workspace_activity, return_value=None),
             ),
             (
-                "build_ptc_graph_with_session",
+                "build_agent_graph_with_session",
                 create_autospec(
-                    ptc_run.build_ptc_graph_with_session,
+                    ptc_run.build_agent_graph_with_session,
                     side_effect=_capture_graph_build,
                 ),
             ),
@@ -568,7 +568,7 @@ async def _run_ptc_with_real_origin_classification(
         identity = TurnIdentity("user-1", "user-1", "user-1")
         route = TurnRoute("ws-1", "analyst", "user-1")
 
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=request,
             thread_id="thread-1",
             run_id="run-1",
@@ -947,9 +947,9 @@ async def test_thread_maintenance_aligns_is_automation_turn_with_latest_attempt(
     )
     monkeypatch.setattr(
         graph_mod,
-        "build_ptc_graph_with_session",
+        "build_agent_graph_with_session",
         create_autospec(
-            graph_mod.build_ptc_graph_with_session,
+            graph_mod.build_agent_graph_with_session,
             side_effect=_capture_graph_build,
         ),
     )
@@ -1041,9 +1041,9 @@ async def test_handoff_brief_aligns_is_automation_turn_with_latest_attempt(
     )
     monkeypatch.setattr(
         graph_mod,
-        "build_ptc_graph_with_session",
+        "build_agent_graph_with_session",
         create_autospec(
-            graph_mod.build_ptc_graph_with_session,
+            graph_mod.build_agent_graph_with_session,
             side_effect=_capture_graph_build,
         ),
     )

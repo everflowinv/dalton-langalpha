@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
-from ptc_agent.core.paths import AUTOMATION_FILE_NAME
+from harness.core.paths import AUTOMATION_FILE_NAME
 
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
 from src.dalton.database import automation_recycle as recycle_db

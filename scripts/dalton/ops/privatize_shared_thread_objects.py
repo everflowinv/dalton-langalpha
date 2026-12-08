@@ -569,7 +569,7 @@ async def warm_shared_slices(
     """Scan ``conversation_threads WHERE is_shared = TRUE`` and warm ``turn_slices``."""
     from src.server.database.conversation.replay_rows import get_replay_thread_data
     from src.server.database.pool import get_db_connection
-    from src.server.services.history.replay import lines_epoch, read_replay_page
+    from src.server.services.history.replay.pages import lines_epoch, read_replay_page
 
     conv_pool = None
     cp = None

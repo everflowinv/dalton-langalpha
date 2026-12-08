@@ -20,7 +20,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.agent.limits import pending_read
+from harness.agent.limits import pending_read
 from src.server.contracts.status import is_live
 # DALTON-HOOK(workspace-duplicate-guard): the duplicate read behind the create card
 from src.tools.secretary.approvals import duplicate_workspace
@@ -172,7 +172,7 @@ async def _folder_ready_result(
 
     The path a created folder must have is whatever the SANDBOX would use at
     bring-up — ``session.sandbox.layout.for_workspace(dir_name).setup_dirs[0]``,
-    the exact expression ``PTCSandbox._ensure_workspace_dirs`` mkdirs — because
+    the exact expression ``Sandbox._ensure_workspace_dirs`` mkdirs — because
     a reconnect can repoint the sandbox's working dir away from the computer
     row's root, and a folder created at any other root is not the folder the
     attach will find. So whenever the folder is actually created (the new
@@ -615,7 +615,7 @@ async def workspaces_create(
         WorkspaceNameInvalid,
         WorkspaceNameTaken,
     )
-    from src.server.services.computer_errors import (
+    from src.server.contracts.computer_errors import (
         ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
         ComputerArchivingError,  # DALTON-HOOK(cos-settings-tools)
         ComputerNotFoundError,  # DALTON-HOOK(cos-settings-tools)
@@ -1085,9 +1085,9 @@ async def workspaces_archive(
             "User declined workspace archive.", tool_call_id
         )
 
-    from ptc_agent.core.sandbox.providers.ssh_errors import SSHConnectError
-    from ptc_agent.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
-    from src.server.services.computer_errors import (
+    from harness.core.sandbox.providers.ssh_errors import SSHConnectError
+    from harness.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
+    from src.server.contracts.computer_errors import (
         ApprovalScopeChangedError,
         ArchiveProviderError,
         ArchiveScopeChangedError,
@@ -3225,7 +3225,7 @@ async def _workspace_file_copy_server(
             # stage under .agents/tmp/colleague-copy-<uuid> (excluded from panel, backups,
             # and transfer runtime .wsfiles-* orphan sweep), re-verify permissions right
             # before POSIX rename, and clean up (shielded) on any exception/cancellation/refusal.
-            from ptc_agent.core.paths import SandboxLayout
+            from harness.core.paths import SandboxLayout
 
             staging_dir = f"{dest_work_dir.rstrip('/')}/{SandboxLayout.TMP_DIR}"
             tmp_abs = f"{staging_dir}/colleague-copy-{uuid.uuid4().hex}"

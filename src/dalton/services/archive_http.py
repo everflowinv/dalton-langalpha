@@ -8,9 +8,9 @@ from typing import Literal
 
 from fastapi import HTTPException
 
-from ptc_agent.core.sandbox.providers.ssh_errors import SSHConnectError, connect_failure
-from ptc_agent.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
-from src.server.services.computer_errors import (
+from harness.core.sandbox.providers.ssh_errors import SSHConnectError, connect_failure
+from harness.core.sandbox.runtime import SandboxGoneError, SandboxTransientError
+from src.server.contracts.computer_errors import (
     ArchiveProviderError,
     ArchiveScopeChangedError,
     ArchiveUnsupportedError,

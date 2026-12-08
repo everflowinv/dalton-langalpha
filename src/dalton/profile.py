@@ -1,7 +1,7 @@
 """Deployment profile resolution (``everflow`` vs ``core``).
 
 Single source of truth shared by:
-- ``src/ptc_agent/config/file_utils.py`` (generic YAML overlay loading)
+- ``src/harness/config/file_utils.py`` (generic YAML overlay loading)
 - ``src/dalton/settings.py`` (``dalton.yaml`` + ``dalton.core.yaml`` loading)
 - ``src/dalton/llm/role_policy.py`` (effective agent role configuration)
 

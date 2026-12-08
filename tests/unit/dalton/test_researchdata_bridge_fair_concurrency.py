@@ -17,9 +17,9 @@ if str(SCRIPTS_DALTON) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DALTON))
 
 import researchdata_bridge as rb  # noqa: E402
-from ptc_agent.agent.tools.code_execution import _bound_caller_identity  # noqa: E402
-from ptc_agent.core.sandbox import mcp_client_runtime as mcr  # noqa: E402
-from ptc_agent.core.sandbox.supervisor_runtime import daemon as sup_daemon  # noqa: E402
+from harness.agent.tools.code_execution import _bound_caller_identity  # noqa: E402
+from harness.core.sandbox import mcp_client_runtime as mcr  # noqa: E402
+from harness.core.sandbox.supervisor_runtime import daemon as sup_daemon  # noqa: E402
 from src.dalton.sandbox_caller_identity import caller_env  # noqa: E402
 
 

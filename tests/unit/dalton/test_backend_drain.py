@@ -20,7 +20,7 @@ from src.dalton.migrations.versions import d066_backend_drain as d066_mod
 from src.dalton.services import automation_recycle
 from src.server.database import automation as auto_db
 from src.server.database import backend_drain as drain_db
-from src.server.database import market_targets as mt_db
+from src.packs.finance.database import market_targets as mt_db
 from src.server.database.runs import outbox as outbox_db
 from src.server.database.wakeups import fire as wakeup_fire_db
 from src.server.models.automation import (

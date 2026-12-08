@@ -316,7 +316,7 @@ class TestSwitchOnDaltonSupabaseAuth:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.server.app.deployment_setup import _owner_only
-        from src.server.services.setup_settings import self_hosted
+        from src.server.services.setup_settings.lifecycle import self_hosted
 
         # Under DALTON_AUTH_MODE=supabase (even with HOST_MODE=oss and no owner secret),
         # self-hosted setup routes must not mount and _owner_only must fail closed (403).

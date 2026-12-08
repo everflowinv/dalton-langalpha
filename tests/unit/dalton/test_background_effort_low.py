@@ -54,8 +54,8 @@ def test_models_without_a_reasoning_ladder_are_untouched():
 
 
 def _agent_config(*, name: str = "claude-sonnet-5-5", background: str | None = "claude-haiku-5-5"):
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.config.agent import AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,

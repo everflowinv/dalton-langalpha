@@ -117,7 +117,7 @@ async def ucash_live_pool(
         *(
             module
             for name, module in list(sys.modules.items())
-            if name.startswith(("src.", "ptc_agent."))
+            if name.startswith(("src.", "harness."))
             and getattr(module, "get_db_connection", None) is orig_gdc
         ),
     }

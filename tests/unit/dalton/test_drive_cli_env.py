@@ -8,8 +8,8 @@ from unittest.mock import create_autospec
 import pytest
 
 from src.config import features as features_mod
-from src.ptc_agent.core.sandbox import execution as exec_mod
-from src.ptc_agent.core.sandbox.jobs import JobContext, JobRef
+from harness.core.sandbox import execution as exec_mod
+from harness.core.sandbox.jobs.runner import JobContext, JobRef
 
 
 def _make_stub_sandbox() -> SimpleNamespace:

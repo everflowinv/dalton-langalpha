@@ -32,7 +32,7 @@ from src.server.services import automation_settlement as settle_mod
 from src.server.services.automation_outcomes import Outcome
 from src.server.services.automation_scheduler import AutomationScheduler
 from src.server.services.automations import lifecycle as auto_lifecycle
-from src.server.services.thread_lifecycle_feed import publish_automation_wait
+from src.server.services.automation_settlement import publish_automation_wait
 from src.server.services.webhook_client import WebhookClient
 
 # Ensure pool-holding modules are loaded before patched_get_db_connection sweeps sys.modules.

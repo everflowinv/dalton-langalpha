@@ -8,28 +8,28 @@ from unittest.mock import create_autospec
 import pytest
 import yaml
 
-import ptc_agent.agent.graph as graph_mod
+import src.server.services.agent_build as graph_mod
 import src.dalton.access_tiers as dalton_tiers
 import src.dalton.data_map as dalton_data_map
 import src.dalton.sharing as dalton_sharing
 import src.server.database.user_vault_secrets as vault_db
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.agent.graph import build_ptc_graph_with_session
-from ptc_agent.agent.middleware.runtime_context.epoch import Workspace
-from ptc_agent.agent.prompts.loader import PromptLoader
-from ptc_agent.agent.subagents.builtins import BUILTIN_SUBAGENTS
-from ptc_agent.agent.subagents.compiler import SubagentCompiler
-from ptc_agent.agent.subagents.merge import (
+from harness.agent.agent import AgentBuilder
+from src.server.services.agent_build import build_agent_graph_with_session
+from harness.agent.middleware.runtime_context.epoch import Workspace
+from harness.agent.prompts.loader import PromptLoader
+from harness.agent.subagents.builtins import BUILTIN_SUBAGENTS
+from harness.agent.subagents.compiler import SubagentCompiler
+from harness.agent.subagents.merge import (
     BaseSubagent,
     add_plugin_bases,
     base_subagents,
     merge_subagents,
     plugin_definition,
 )
-from ptc_agent.config.agent import AgentConfig, SubagentsConfig
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-from ptc_agent.core.session import Session
+from harness.config.agent import AgentConfig, SubagentsConfig
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox.sandbox import Sandbox
+from harness.core.session import Session
 from src.server.services.plugins.bundled import bundled_agent_plans
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -133,13 +133,13 @@ async def test_research_writing_prompt_switch_on_and_off(
     assert COMPONENT_TITLE not in data_prep_on["system_prompt"]
     assert "<research_writing>" not in data_prep_on["system_prompt"]
 
-    # 4) Dalton runtime turn builder passes research_writing_enabled=True to PTCAgent.create_agent
-    fake_agent = create_autospec(PTCAgent, instance=True)
-    fake_agent.create_agent.return_value = "BUILT_GRAPH"
+    # 4) Dalton runtime turn builder passes research_writing_enabled=True to AgentBuilder.create_agent
+    fake_agent = create_autospec(AgentBuilder, instance=True)
+    fake_agent.build.return_value = "BUILT_GRAPH"
     monkeypatch.setattr(
         graph_mod,
-        "PTCAgent",
-        create_autospec(PTCAgent, return_value=fake_agent),
+        "AgentBuilder",
+        create_autospec(AgentBuilder, return_value=fake_agent),
     )
     monkeypatch.setattr(
         graph_mod,
@@ -178,20 +178,20 @@ async def test_research_writing_prompt_switch_on_and_off(
     )
 
     fake_session = create_autospec(Session, instance=True)
-    fake_session.sandbox = create_autospec(PTCSandbox, instance=True)
+    fake_session.sandbox = create_autospec(Sandbox, instance=True)
     fake_session.sandbox.vault_secrets = {}
     fake_session.mcp_registry = object()
     fake_session.mcp_tool_summary = "SUMMARY"
     fake_config.search_api = "openclaw"
 
-    await build_ptc_graph_with_session(
+    await build_agent_graph_with_session(
         session=fake_session,
         config=fake_config,
         user_id="u-richard",
         project=ProjectContext("11111111-1111-4111-8111-111111111111", "NVDA"),
         role="analyst",
     )
-    assert fake_agent.create_agent.call_args.kwargs.get("research_writing_enabled") is True
+    assert fake_agent.build.call_args.kwargs.get("research_writing_enabled") is True
 
 
 def test_writing_md_deduplicated_and_retains_dalton_mechanisms() -> None:

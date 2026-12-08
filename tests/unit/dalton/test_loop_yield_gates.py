@@ -13,19 +13,19 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from ptc_agent.agent.middleware.compaction import measure as measure_mod
-from ptc_agent.agent.middleware.compaction.measure import (
+from harness.agent.middleware.compaction import measure as measure_mod
+from harness.agent.middleware.compaction.measure import (
     _ADDED_CHARS_THREAD_FLOOR,
     _content_chars,
     context_tokens,
 )
-from ptc_agent.agent.middleware.compaction.types import TokenCounter
-from ptc_agent.agent.middleware.provenance.middleware import (
+from harness.agent.middleware.compaction.types import TokenCounter
+from harness.agent.middleware.provenance.middleware import (
     _LARGE_RESULT_CHARS,
     ProvenanceMiddleware,
     _result_volume,
 )
-from ptc_agent.agent.provenance.types import ProvenanceSource
+from harness.agent.provenance.types import ProvenanceSource
 
 
 def _counter(record_thread: dict[str, int]) -> TokenCounter:
@@ -111,7 +111,7 @@ async def test_emit_prep_moves_to_thread_only_for_fat_batches(
 
     mw = ProvenanceMiddleware(redactor=_redactor)
     monkeypatch.setattr(
-        "ptc_agent.agent.middleware.provenance.middleware.get_stream_writer",
+        "harness.agent.middleware.provenance.middleware.get_stream_writer",
         lambda: (lambda event: None),
     )
 

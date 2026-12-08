@@ -1360,15 +1360,15 @@ async def _resolve_workspace_backend(
     Lazily initializes `WorkspaceManager` with SDK config when invoked from standalone CLI,
     preserving the caller's filtered environment across late config loads.
     """
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.paths import SandboxLayout
     from src.server.database.workspace import get_workspace
     from src.server.services.workspace_manager import WorkspaceManager
 
     try:
         workspace_manager = WorkspaceManager.get_instance()
     except ValueError:
-        from ptc_agent.config import ConfigContext, load_from_files
+        from harness.config import ConfigContext, load_from_files
         from scripts.dalton import bridge_subprocess_env
 
         pre_load_env = dict(os.environ)

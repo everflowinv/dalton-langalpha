@@ -21,7 +21,7 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.core.paths import SandboxLayout
+from harness.core.paths import SandboxLayout
 from src.server.database.conversation import ThreadPrefixes
 from src.server.services.computer_manager import _bringup
 from src.server.services.computer_manager._bringup import BringUp

@@ -36,7 +36,7 @@ from src.dalton.settings import (
     get_unattended_cash_fallback_models,
     is_unattended_cash_fallback_enabled,
 )
-from src.ptc_agent.agent.middleware.credit_gate import LeaseVerdict
+from harness.agent.middleware.credit_gate import LeaseVerdict
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)

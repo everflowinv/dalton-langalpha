@@ -853,7 +853,7 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
 ) -> None:
     """When Dalton is disabled, the full `/api/v1/models` response must match the exact
     pre-Batch-3 (`f0e5497ba`) response shape without calling `annotate_model_metadata_price_source`."""
-    from ptc_agent.config.agent import COMPACTION_PROFILES
+    from harness.config.agent import COMPACTION_PROFILES
     from src.config.settings import get_prompt_guidance_default
     from src.dalton.llm.model_prefs import get_dalton_system_defaults
     from src.dalton.llm.role_policy import annotate_model_metadata_tool_calling

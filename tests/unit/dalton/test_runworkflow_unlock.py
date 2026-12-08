@@ -13,8 +13,8 @@ from langchain.agents.middleware.types import ModelRequest, ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.agent.middleware.skills.middleware import SkillsMiddleware
-from ptc_agent.agent.middleware.skills.registry import (
+from harness.agent.middleware.skills.middleware import SkillsMiddleware
+from harness.agent.middleware.skills.registry import (
     SKILL_REGISTRY,
     get_skill_registry,
     resolve_disabled_skills,

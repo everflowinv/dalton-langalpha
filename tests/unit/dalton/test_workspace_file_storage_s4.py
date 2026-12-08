@@ -9,7 +9,7 @@ Covers:
      ``STORAGE_BROWSER_ENDPOINT_URL`` is configured) so ``/files/download-url``
      issues a 60s ``dl_token``; preserves existing behavior when
      ``public_bucket_urls=True``.
-   - ``src/ptc_agent/agent/middleware/image_capture.py`` (``capture_sandbox_images``
+   - ``src/harness/agent/middleware/image_capture.py`` (``capture_sandbox_images``
      and ``ImageCaptureMiddleware._arecord``): emits zero direct bucket URLs when
      ``public_bucket_urls=False`` so frontend loads images via backend proxy;
      preserves AU1 ``private-media/response-images/`` capture when ``True``.
@@ -68,8 +68,8 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage
 from uvicorn.logging import AccessFormatter
 
-from ptc_agent.agent.middleware import image_capture as mw_ic
-from ptc_agent.core.paths import SandboxLayout
+from harness.agent.middleware import image_capture as mw_ic
+from harness.core.paths import SandboxLayout
 from src.dalton import download_ticket as dl_ticket_mod
 from src.dalton import private_bucket_urls as pbu_mod
 from src.dalton import share_media as sm_mod
@@ -2454,7 +2454,7 @@ class TestPublicShareStreamingRoute:
     async def test_attach_online_sandbox_readonly_never_wakes_and_closes_handle(
         self,
     ) -> None:
-        from ptc_agent.core.sandbox.runtime import RuntimeState
+        from harness.core.sandbox.runtime import RuntimeState
         from src.server.services.workspace_manager import WorkspaceManager
 
         class _AttachRuntimeSpec:
@@ -2507,7 +2507,7 @@ class TestPublicShareStreamingRoute:
             "computer_kind": "docker",
             "computer_root_dir": "/home/workspace",
         }
-        import ptc_agent.core.sandbox.ptc_sandbox as ptc_sb_mod
+        import harness.core.sandbox.sandbox as ptc_sb_mod
 
         created: list[_PTCSandboxDouble] = []
 
@@ -2518,7 +2518,7 @@ class TestPublicShareStreamingRoute:
 
         with (
             patch.object(WorkspaceManager, "get_instance", return_value=mgr),
-            patch.object(ptc_sb_mod, "PTCSandbox", side_effect=_make_sb),
+            patch.object(ptc_sb_mod, "Sandbox", side_effect=_make_sb),
         ):
             async with wfs_mod.attach_online_sandbox_readonly(ws, "ws-attach-1") as sb:
                 assert sb is not None

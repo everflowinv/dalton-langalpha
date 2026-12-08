@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ptc_agent.agent.prompts import release
+from harness.agent.prompts import release
 
 
 def _data_map_sources() -> set[Path]:
@@ -52,7 +52,7 @@ def test_the_bundle_files_beyond_code_are_registered_sources() -> None:
     names = {p.name for p in sources}
     assert {"dalton-reviewer.md", "dalton-evidence.md"} <= names
 
-    from ptc_agent.config.plugins import BUNDLES_DIR
+    from harness.config.plugins import BUNDLES_DIR
 
     for pattern in ("*/agents/*.md", "*/plugin.json", "*/mcp.json"):
         listed = {p.resolve() for p in BUNDLES_DIR.glob(pattern)}

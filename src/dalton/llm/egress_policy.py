@@ -29,7 +29,7 @@ from src.dalton.settings import (
     get_dalton_operator_llm_endpoints,
     is_dalton_local_auth_enabled,
 )
-from src.server.utils.egress_guard import (
+from src.utils.egress_guard import (
     EgressBlockedError,
     EgressResolutionError,
     is_public_address,

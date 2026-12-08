@@ -25,13 +25,13 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from ptc_agent.agent.middleware.background_subagent.redis_stream import (
+from harness.agent.middleware.background_subagent.redis_stream import (
     legacy_task_events_key,
     run_stream_key,
     task_meta_key,
     task_stream_key,
 )
-from ptc_agent.agent.middleware.compaction.utils import (
+from harness.agent.middleware.compaction.utils import (
     COMPACTION_SUMMARY_KEY,
     SIDECAR_KEY,
     SUMMARIZED_KEY,

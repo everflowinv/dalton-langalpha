@@ -179,8 +179,8 @@ def test_parse_sheet_retags_tiers_and_reports_unmapped(tmp_path: Path) -> None:
 
 
 def test_registry_report_profile_paths_and_skill_tree() -> None:
-    from ptc_agent.agent.middleware.skills.registry import SKILL_REGISTRY
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.registry import SKILL_REGISTRY
+    from harness.agent.middleware.skills.dalton_registry import (
         DALTON_SKILL_DEFINITIONS,
         _DALTON_SKILL_SPECS,
         read_skill_description,

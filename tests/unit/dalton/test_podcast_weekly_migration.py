@@ -51,8 +51,8 @@ from src.dalton.data_jobs.runner_wrapper import resolve_task_payload_source
 from src.dalton.database.automation_reports import REPORT_PROFILES
 from src.dalton.llm.complete import DaltonCompleteResult, dalton_complete
 from src.dalton.settings import get_dalton_config
-from ptc_agent.agent.middleware.skills.registry import SKILL_REGISTRY
-from ptc_agent.agent.middleware.skills.dalton_registry import (
+from harness.agent.middleware.skills.registry import SKILL_REGISTRY
+from harness.agent.middleware.skills.dalton_registry import (
     DALTON_SKILL_DEFINITIONS,
     _DALTON_SKILL_SPECS,
 )
@@ -2504,7 +2504,7 @@ def _make_local_sandbox_backend(tmp_path: Path):
 
     from deepagents.backends.protocol import FileDownloadResponse, FileUploadResponse
 
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     computer_root = tmp_path / "computer_root"
     workspace_dir = computer_root / "workspaces" / "ws_1"
@@ -4058,7 +4058,7 @@ async def test_stage_guard_tolerates_parallel_stage_creating_shared_dir(tmp_path
     from types import SimpleNamespace
 
     from src.dalton.tools.podcast_weekly_tools import _run_sandbox_guard
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     ws = tmp_path / "ws"
     ws.mkdir()

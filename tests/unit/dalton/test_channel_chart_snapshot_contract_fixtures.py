@@ -29,7 +29,7 @@ from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.server.app.threads import messaging as threads_messaging
 from src.server.database.conversation.replay_rows import ThreadRows
-from src.server.services.history.replay import ReplayPage
+from src.server.services.history.replay.pages import ReplayPage
 from src.server.services.runs import stream_writer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

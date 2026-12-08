@@ -543,7 +543,7 @@ async def test_sandbox_assets_syncs_and_hashes_sec_issuer_map_json(tmp_path: Pat
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
-    from ptc_agent.core.sandbox import assets
+    from harness.core.sandbox import assets
 
     sec_server = SimpleNamespace(
         name="dalton_sec",

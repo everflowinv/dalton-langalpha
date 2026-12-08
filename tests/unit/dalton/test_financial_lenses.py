@@ -537,7 +537,7 @@ class TestWorkflowsAndHelperScripts:
 
     @pytest.mark.parametrize("wf_name", WPF_WORKFLOWS)
     def test_workflow_quickjs_compile(self, wf_name: str) -> None:
-        from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+        from harness.agent.middleware.background_subagent.workflow.prebuilt import (
             PrebuiltWorkflowRegistry,
         )
 

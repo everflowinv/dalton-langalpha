@@ -17,7 +17,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.sandbox.sandbox import Sandbox
 
 from src.dalton.mcp_gateway import agent_tools_more, guards, server as mcp_server_mod
 from src.server.auth.oauth_resource import OAuthPrincipal
@@ -685,7 +685,7 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=ws_row,
         )
-        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
         sandbox_double.validate_path.return_value = True
 
         @contextlib.asynccontextmanager
@@ -780,7 +780,7 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=ws_row,
         )
-        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
         sandbox_double.validate_path.return_value = True
 
         @contextlib.asynccontextmanager
@@ -865,7 +865,7 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=ws_row,
         )
-        sandbox_double = create_autospec(PTCSandbox, instance=True, spec_set=True)
+        sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
         sandbox_double.validate_path.return_value = True
 
         @contextlib.asynccontextmanager

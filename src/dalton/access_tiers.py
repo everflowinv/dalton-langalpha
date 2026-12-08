@@ -267,7 +267,7 @@ async def _listen_user_roles_channel(client: Any) -> None:
 
 async def run_user_roles_invalidation_loop() -> None:
     """Subscribe to Redis ``dalton:user_roles:changed`` via ``get_shared_pubsub_client()``."""
-    from src.server.services.workspace_status_pubsub import get_shared_pubsub_client
+    from src.utils.cache.pubsub_pool import get_shared_pubsub_client
 
     while True:
         try:

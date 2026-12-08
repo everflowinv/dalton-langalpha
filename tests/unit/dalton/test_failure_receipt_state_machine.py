@@ -2013,7 +2013,7 @@ async def test_weixin_claim_locks_account_for_key_share_before_delivery_for_upda
     """Weixin failure-notice retry locks ``dalton_channel_weixin_accounts FOR KEY SHARE``
     strictly BEFORE ``dalton_channel_deliveries FOR UPDATE`` (preventing AB-BA deadlock with unbind)."""
     from src.dalton.database import weixin_multi_account as wx_db
-    from src.server.database import encryption as enc_mod
+    from src.config import encryption as enc_mod
 
     monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
     db = _InMemoryFailureNoticeDB(now=NOW)

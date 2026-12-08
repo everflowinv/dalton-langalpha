@@ -1046,7 +1046,7 @@ async def test_forked_thread_excludes_ancestor_turns_after_through_turn_sliced_a
     )
     _wire_borrowed_rows_db(queries_rows=unsliced_queries, responses_rows=unsliced_responses)
 
-    from src.server.services.history import replay as replay_svc
+    from src.server.services.history.replay import pages as replay_svc
 
     captured_calls: list[dict[str, Any]] = []
 
@@ -1113,7 +1113,7 @@ async def test_forked_thread_excludes_regenerated_turn3_links_matching_replay_bo
     either sliced or unsliced reads, stopping at the last seen turn (turn 2)."""
     from src.server.database.conversation import replay_rows as replay_rows_db
     from src.server.services.forks import segments as fork_segments
-    from src.server.services.history import replay as replay_svc
+    from src.server.services.history.replay import pages as replay_svc
 
     source_tid = "55555555-5555-4555-8555-555555555555"
     fork_tid = "66666666-6666-4666-8666-666666666666"

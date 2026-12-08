@@ -2322,7 +2322,7 @@ async def _dalton_complete_impl(
             raise ValueError("OAuth model requires a credential user")
 
         if llm_service is None:
-            from ptc_agent.config import load_from_files
+            from harness.config import load_from_files
             from src.server.services.llm.service import LLMService
 
             agent_cfg = await load_from_files()

@@ -17,8 +17,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from typing_extensions import TypedDict
 
-from ptc_agent.agent.middleware.compaction.types import CompactionState
-from ptc_agent.agent.middleware.thinking_binding import shrink_ids
+from harness.agent.middleware.compaction.types import CompactionState
+from harness.agent.middleware.thinking_binding import shrink_ids
 
 
 def _reducer_of(schema: type, key: str):
@@ -46,7 +46,7 @@ class TestRemovedAttachmentUnion:
     def test_the_reducer_is_the_one_unsent_thinking_uses(self):
         """Two keys with two middleware writers each; one reducer, not two
         behaviours to keep in line."""
-        from ptc_agent.agent.middleware.thinking_binding import UnsentThinkingState, _union
+        from harness.agent.middleware.thinking_binding import UnsentThinkingState, _union
 
         assert _reducer_of(CompactionState, "_removed_attachment_ids") is _union
         assert _reducer_of(UnsentThinkingState, "_unsent_thinking_ids") is _union
@@ -81,7 +81,7 @@ async def test_two_writes_in_one_step_union_instead_of_refusing():
 async def test_the_summary_shrink_drops_retired_ids_under_the_union():
     """``shrink_ids`` produces a set equal to the kept subset whose ``.dropped``
     ids are removed by ``_union`` when applied to the channel."""
-    from ptc_agent.agent.middleware.compaction.offloading import removed_attachments
+    from harness.agent.middleware.compaction.offloading import removed_attachments
 
     state_ids = {"gone-with-the-summary", "kept-1"}
     reducer = _reducer_of(CompactionState, "_removed_attachment_ids")

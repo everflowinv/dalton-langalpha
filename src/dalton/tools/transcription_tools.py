@@ -24,7 +24,7 @@ from fastapi import HTTPException
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
-from ptc_agent.core.sandbox.jobs import Failed, Running
+from harness.core.sandbox.jobs.runner import Failed, Running
 from src.dalton.access_tiers import get_user_tier
 from src.dalton.auth import resolve_caller_home_workspace_id
 from src.dalton.services.transcriptions import (

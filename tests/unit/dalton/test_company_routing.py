@@ -825,7 +825,7 @@ async def test_company_model_sector_workspace_in_place_passthrough_serial_pdd_to
     launch routing and check_done routing ONLY when model_path exists on disk,
     resolves (after symlinks) inside <workspace>/model/, and ends with .xlsx."""
     import subprocess
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     assert "company-model" in COMPANY_WORKFLOWS
     sector_ws = tmp_path / "中国电商"

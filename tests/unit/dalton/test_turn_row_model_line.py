@@ -13,16 +13,16 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from ptc_agent.agent.agent import PTCAgent
-from ptc_agent.agent.middleware.runtime_context import (
+from harness.agent.agent import AgentBuilder
+from harness.agent.middleware.runtime_context import (
     BaselineContextMiddleware,
     TurnContext,
     TurnContextMiddleware,
 )
-from ptc_agent.agent.middleware.runtime_context.durable import runtime_update_from_message
-from ptc_agent.agent.turn import TurnModel
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.agent.middleware.runtime_context.durable import runtime_update_from_message
+from harness.agent.turn import TurnModel
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -30,10 +30,10 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox import PTCSandbox
-from ptc_agent.core.sandbox.asset_gate import AssetGate
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox import Sandbox
+from harness.core.sandbox.asset_gate import AssetGate
 
 NOW = datetime(2026, 9, 9, 17, 0, tzinfo=UTC)
 
@@ -150,7 +150,7 @@ def test_single_computer_agent_has_no_copy_file_tool(role: str) -> None:
     )
     client = GenericFakeChatModel(messages=iter([]))
     compaction_llm = GenericFakeChatModel(messages=iter([]))
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.assets = AssetGate()
     sandbox.config = config
     sandbox.livefs = None
@@ -162,12 +162,12 @@ def test_single_computer_agent_has_no_copy_file_tool(role: str) -> None:
     with (
         patch.object(AgentConfig, "get_llm_client", return_value=client),
         patch(
-            "ptc_agent.agent.middleware.compaction.compact.create_llm",
+            "harness.agent.middleware.compaction.compact.create_llm",
             return_value=compaction_llm,
         ),
-        patch("ptc_agent.agent.agent.create_agent", side_effect=_capture),
+        patch("harness.agent.agent.create_agent", side_effect=_capture),
     ):
-        PTCAgent(config).create_agent(
+        AgentBuilder(config).build(
             llm=client,
             thread_id="t-single-comp",
             sandbox=sandbox,
@@ -186,7 +186,7 @@ def test_single_computer_agent_has_no_copy_file_tool(role: str) -> None:
 
 def test_single_computer_roster_gives_no_copy_file_via_turn_computers() -> None:
     """turn_computers returns None for a 1-computer roster, so CoS has no CopyFile."""
-    from ptc_agent.core.session import Session
+    from harness.core.session import Session
     from src.server.services.computer_reach import turn_computers
 
     session = create_autospec(Session, instance=True)
@@ -216,7 +216,7 @@ def test_single_computer_roster_gives_no_copy_file_via_turn_computers() -> None:
     )
     client = GenericFakeChatModel(messages=iter([]))
     compaction_llm = GenericFakeChatModel(messages=iter([]))
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.assets = AssetGate()
     sandbox.config = config
     sandbox.livefs = None
@@ -228,12 +228,12 @@ def test_single_computer_roster_gives_no_copy_file_via_turn_computers() -> None:
     with (
         patch.object(AgentConfig, "get_llm_client", return_value=client),
         patch(
-            "ptc_agent.agent.middleware.compaction.compact.create_llm",
+            "harness.agent.middleware.compaction.compact.create_llm",
             return_value=compaction_llm,
         ),
-        patch("ptc_agent.agent.agent.create_agent", side_effect=_capture),
+        patch("harness.agent.agent.create_agent", side_effect=_capture),
     ):
-        PTCAgent(config).create_agent(
+        AgentBuilder(config).build(
             llm=client,
             thread_id="t-single-roster",
             sandbox=sandbox,

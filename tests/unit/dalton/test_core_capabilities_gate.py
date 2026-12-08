@@ -24,10 +24,10 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from langchain_core.tools import BaseTool
 
-from ptc_agent import config as ptc_config_mod
-from ptc_agent.config.core import CoreConfig, MCPConfig, MCPServerConfig
-from ptc_agent.core import mcp_registry as mcp_registry_mod
-from ptc_agent.core.mcp_registry import MCPRegistry
+from harness import config as ptc_config_mod
+from harness.config.core import CoreConfig, MCPConfig, MCPServerConfig
+from harness.core import mcp_registry as mcp_registry_mod
+from harness.core.mcp_registry import MCPRegistry
 from src.config import env as app_env_mod
 from src.config.core import clear_config_cache
 from src.dalton import access_tiers as access_tiers_mod
@@ -2650,7 +2650,7 @@ class TestBundledPluginsAndMcpRegistrationGate:
         app_env: str,
         dalton_profile: str | None,
     ) -> None:
-        from ptc_agent.config.plugins import bundled_mcp_servers, bundles
+        from harness.config.plugins import bundled_mcp_servers, bundles
         from src.server.services.plugins.bundled import bundled_names, component_owners
 
         _clean_cap_env(monkeypatch, app_env=app_env, dalton_profile=dalton_profile)
@@ -2704,7 +2704,7 @@ _B3_PROPRIETARY_BLACKLIST: tuple[str, ...] = (
 
 class TestBatch3BackendTextAndSkillGates:
     def test_all_dalton_skills_and_sources_yaml_explicitly_classified(self) -> None:
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.data_map import builder as dm_builder
 
         disk_skills = {
@@ -2725,10 +2725,10 @@ class TestBatch3BackendTextAndSkillGates:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.backends.automations import render_automations_readme
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
-        from ptc_agent.agent.middleware.skills import registry as skill_reg_mod
-        from ptc_agent.agent.prompts.loader import PromptLoader, reset_loader
+        from src.server.agent_files.automations import render_automations_readme
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import registry as skill_reg_mod
+        from harness.agent.prompts.loader import PromptLoader, reset_loader
         from src.dalton.data_map import builder as dm_builder
 
         _clean_cap_env(monkeypatch, app_env="core")
@@ -2760,8 +2760,8 @@ class TestBatch3BackendTextAndSkillGates:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.capabilities import effective_capabilities
         from src.dalton.content_assembly import read_assembled_text
 
@@ -2805,7 +2805,7 @@ class TestBatch3BackendTextAndSkillGates:
                     json.loads(assembled)
 
     def test_zero_everflowinv_domain_in_code_scripts_and_core_surfaces(self) -> None:
-        from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
+        from harness.agent.middleware.skills import dalton_registry as dr_mod
         from src.dalton.content_assembly import read_assembled_text
 
         domain_re = re.compile(r"everflowinv\.com", re.IGNORECASE)
@@ -3099,18 +3099,18 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             UPSTREAM_RESEARCH_BUNDLE_SKILLS,
             UPSTREAM_RESEARCH_GATED_SKILLS,
         )
-        from ptc_agent.agent.middleware.skills.registry import (
+        from harness.agent.middleware.skills.registry import (
             get_command_to_skill_map,
             get_skill,
             get_skill_registry,
             list_skills,
             skills_outside_sandbox,
         )
-        from ptc_agent.config.plugins import bundled_skill_dirs, bundles
+        from harness.config.plugins import bundled_skill_dirs, bundles
         from src.dalton.capabilities import (
             is_bundled_plugin_enabled_by_capability,
             is_upstream_research_skills_enabled,
@@ -3164,18 +3164,18 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from ptc_agent.agent.middleware.skills.dalton_registry import (
+        from harness.agent.middleware.skills.dalton_registry import (
             SUPERSEDED_UPSTREAM_SKILLS,
             UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
         )
-        from ptc_agent.agent.middleware.skills.registry import (
+        from harness.agent.middleware.skills.registry import (
             get_command_to_skill_map,
             get_skill,
             get_skill_registry,
             list_skills,
             skills_outside_sandbox,
         )
-        from ptc_agent.config.plugins import bundles
+        from harness.config.plugins import bundles
         from src.dalton.capabilities import (
             effective_capabilities,
             is_bundled_plugin_enabled_by_capability,
@@ -3223,7 +3223,7 @@ class TestUpstreamResearchSkillsGate:
 
         # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
         # bundle loader, and registry all agree upstream research skills stay enabled
-        from ptc_agent.config.plugins import bundled_skill_dirs
+        from harness.config.plugins import bundled_skill_dirs
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_ENABLED", "false")
@@ -3251,8 +3251,8 @@ class TestUpstreamResearchSkillsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        import ptc_agent.agent.middleware.skills.registry as reg_mod
-        from ptc_agent.agent.middleware.skills.content import SkillRequest, build_skill_content
+        import harness.agent.middleware.skills.registry as reg_mod
+        from harness.agent.middleware.skills.content import SkillRequest, build_skill_content
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setattr(reg_mod, "is_feature_enabled_system", lambda key: key == "market_watch")
@@ -3280,15 +3280,15 @@ class TestUpstreamResearchSkillsGate:
         import subprocess
         from types import SimpleNamespace
 
-        from ptc_agent.agent.middleware.skills.lock import LOCK_FILE_VERSION
-        from ptc_agent.config.plugins import bundled_skill_dirs
-        from ptc_agent.core.paths import SandboxLayout
-        from ptc_agent.core.sandbox.assets import (
+        from harness.agent.middleware.skills.lock import LOCK_FILE_VERSION
+        from harness.config.plugins import bundled_skill_dirs
+        from harness.core.paths import SandboxLayout
+        from harness.core.sandbox.assets import (
             _collect_local_skill_names,
             _prune_remote_skills,
             _upload_skills,
         )
-        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+        from harness.core.sandbox.sandbox import Sandbox
 
         _clean_cap_env(monkeypatch, app_env="dalton")
 
@@ -3306,7 +3306,7 @@ class TestUpstreamResearchSkillsGate:
         def _make_shell_sandbox(work_dir: Path) -> tuple[Any, Path]:
             skills_dir = Path(SandboxLayout(str(work_dir)).skills)
             skills_dir.mkdir(parents=True, exist_ok=True)
-            sandbox = create_autospec(PTCSandbox, instance=True)
+            sandbox = create_autospec(Sandbox, instance=True)
             sandbox._work_dir = str(work_dir)
             sandbox.layout = SandboxLayout(str(work_dir))
             sandbox.mcp_registry = None
@@ -3485,8 +3485,8 @@ class TestUpstreamResearchSkillsGate:
     ) -> None:
         from unittest.mock import patch
 
-        import ptc_agent.core.sandbox.assets as assets_mod
-        from ptc_agent.config.core import (
+        import harness.core.sandbox.assets as assets_mod
+        from harness.config.core import (
             CoreConfig,
             DaytonaConfig,
             FilesystemConfig,
@@ -3495,10 +3495,10 @@ class TestUpstreamResearchSkillsGate:
             SandboxConfig,
             SecurityConfig,
         )
-        from ptc_agent.core.project_context import ProjectContext
-        from ptc_agent.core.sandbox.migration import CURRENT_LAYOUT_VERSION
-        from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-        from ptc_agent.core.sandbox.runtime import SandboxRuntime
+        from harness.core.project_context import ProjectContext
+        from harness.core.sandbox.migration import CURRENT_LAYOUT_VERSION
+        from harness.core.sandbox.sandbox import Sandbox
+        from harness.core.sandbox.runtime import SandboxRuntime
         from tests.unit.core.sandbox.fake_provider import fake_provider
 
         _clean_cap_env(monkeypatch, app_env="dalton")
@@ -3511,10 +3511,10 @@ class TestUpstreamResearchSkillsGate:
             filesystem=FilesystemConfig(),
         )
         with patch(
-            "ptc_agent.core.sandbox.ptc_sandbox.create_provider",
+            "harness.core.sandbox.sandbox.create_provider",
             return_value=fake_provider(),
         ):
-            sandbox = PTCSandbox(config=config)
+            sandbox = Sandbox(config=config)
         sandbox._work_dir = "/home/workspace"
         sandbox.mcp_registry = (
             create_autospec(sandbox.mcp_registry, instance=True)
@@ -3556,7 +3556,7 @@ class TestUpstreamResearchSkillsGate:
         run_migrations = create_autospec(
             assets_mod.run_layout_migrations, return_value=CURRENT_LAYOUT_VERSION
         )
-        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+        with patch("harness.core.sandbox.assets.run_layout_migrations", run_migrations):
             result = await sandbox.sync_sandbox_assets(
                 reusing_sandbox=True,
                 project=project,
@@ -3571,7 +3571,7 @@ class TestUpstreamResearchSkillsGate:
         # Attempt 2: prune succeeds on retry -> manifest is written cleanly without prune_failures
         sandbox._write_unified_manifest.reset_mock()
         sandbox._prune_remote_skills.return_value = set()
-        with patch("ptc_agent.core.sandbox.assets.run_layout_migrations", run_migrations):
+        with patch("harness.core.sandbox.assets.run_layout_migrations", run_migrations):
             await sandbox.sync_sandbox_assets(
                 reusing_sandbox=True,
                 project=project,

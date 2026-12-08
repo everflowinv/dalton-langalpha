@@ -43,8 +43,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.sandbox.files import FileOverCap
+from harness.core.paths import WorkspaceLayout
+from harness.core.sandbox.files import FileOverCap
 from src.dalton.storage_config import is_wsfiles_write_inline_only
 from src.server.database.blob_keys import INLINE_MAX_BYTES
 from src.server.services.persistence import blobs as _blobs

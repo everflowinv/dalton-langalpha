@@ -1068,7 +1068,7 @@ async def test_federated_all_per_source_capabilities_partial_timeout_and_alphaen
 async def test_everflow_cutover_env_gate_and_legacy_bridge_single_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ptc_agent.config.plugins import bundled_mcp_servers
+    from harness.config.plugins import bundled_mcp_servers
 
     # 1. Pre-cutover Everflow (DALTON_RESEARCH_HOST_URL unset): new Batch 3 servers MUST NOT appear
     _clean_profile_env(monkeypatch, profile="everflow")
@@ -1342,7 +1342,7 @@ def test_connector_transport_workflow_js_and_host_scripts(
     assert wiki_res["ok"] is True
     assert wiki_res["data"]["server"] == "dalton_company_wiki"
 
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
 
     wf_path = REPO_ROOT / "workflows" / "topic-research" / "workflow.js"
     assembled_core = read_assembled_text(wf_path, capabilities=frozenset())
@@ -3790,7 +3790,7 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
 ) -> None:
     """BZ3: Handle unimportable wrapper in connector_transport, missing `tools` in health check,
     and discovered-tool awareness in content_assembly + topic-research/workflow.js."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         compile_check,
@@ -3814,7 +3814,7 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
     monkeypatch.delitem(sys.modules, "tools.dalton_company_wiki", raising=False)
     monkeypatch.setitem(sys.modules, "tools", type(sys)("tools"))
 
-    from ptc_agent.core.sandbox import mcp_client_runtime
+    from harness.core.sandbox import mcp_client_runtime
 
     fake_mcp_call = create_autospec(
         mcp_client_runtime.call_mcp_tool_with_error_flag,
@@ -4085,7 +4085,7 @@ async def test_r2_workflow_server_discovery_overwrites_caller_and_aligns_check_d
       tool-less servers, and explicitly falls back on discovery error.
     - `dalton_check_done` honors the same server-recorded decision from `args.json` (and ignores caller spoofing).
     """
-    from ptc_agent.core.mcp_registry import MCPRegistry, MCPToolInfo
+    from harness.core.mcp_registry import MCPRegistry, MCPToolInfo
     from src.dalton.capabilities import effective_capabilities
     from src.dalton.content_assembly import (
         read_assembled_text,
@@ -4166,7 +4166,7 @@ async def test_r2_workflow_server_discovery_overwrites_caller_and_aligns_check_d
 
     # Item 3: dalton_check_done uses the SAME server-signed decision from args.json
     # Build a minimal backend exposing files for topic-research WITHOUT internal-memory.md
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.content_assembly import sign_topic_research_internal_memory_decision
 
     signed_skip = sign_topic_research_internal_memory_decision(
@@ -4495,17 +4495,17 @@ async def test_r3_internal_memory_decision_forged_and_snapshot_write_failure_ref
     - `RunWorkflow` refuses launch (aborting the admitted run without spawning driver)
       when `args.json` snapshot write fails (exception OR returning False).
     """
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.core.mcp_registry import MCPRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.core.mcp_registry import MCPRegistry
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.content_assembly import (
         resolve_launch_discovered_mcp_servers,
@@ -5030,17 +5030,17 @@ async def test_r4_non_topic_research_workflow_forged_decision_stripped_and_check
       (wrong workflow name, mismatched run_id, or missing status.json) falls back to
       requiring `internal-memory.md`.
     """
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.core.mcp_registry import MCPRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.core.mcp_registry import MCPRegistry
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.content_assembly import (
         resolve_launch_discovered_mcp_servers,
@@ -5256,17 +5256,17 @@ async def test_r4_workflow_snapshot_cancelled_after_admission_finalizes_and_prop
     """
     import asyncio
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
-    from ptc_agent.agent.middleware.background_subagent.registry import (
+    from harness.agent.middleware.background_subagent.registry import (
         BackgroundTask,
         BackgroundTaskRegistry,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.core.mcp_registry import MCPRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.core.mcp_registry import MCPRegistry
     from src.config.models import WorkflowOrchestrationConfig
 
     _clean_profile_env(monkeypatch, profile="core")

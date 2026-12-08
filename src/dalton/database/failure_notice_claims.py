@@ -884,7 +884,7 @@ async def authorize_and_claim_failure_notice(
                             required=require_gateway_epoch,
                             platform="weixin",
                         )
-                    from src.server.database.encryption import get_encryption_key
+                    from src.config.encryption import get_encryption_key
 
                     for acc_row in locked_wx_accounts:
                         if not isinstance(acc_row, Mapping):

@@ -525,7 +525,7 @@ def _gated_send_route():
             return_value=wm_singleton,
         ),
         patch(
-            "src.server.handlers.chat.astream_ptc_workflow",
+            "src.server.handlers.chat.astream_agent_workflow",
             stream,
         ),
         patch(
@@ -541,7 +541,7 @@ def _gated_send_route():
 
 
 def _stub_config():
-    from ptc_agent.config.agent import CredentialSource
+    from harness.config.agent import CredentialSource
 
     cfg = MagicMock()
     cfg.credential_source = CredentialSource.PLATFORM
@@ -652,9 +652,9 @@ async def test_on_owner_publish_and_keep_updated_allowed(
 def test_off_main_agent_registers_no_reply_to_comment() -> None:
     """The tool's absence is the whole guard: it writes to the comments tables
     in its own body, out of the HTTP layer's reach."""
-    from ptc_agent.agent.agent import PTCAgent
-    from ptc_agent.config.agent import Admitted, AgentConfig, LLMConfig
-    from ptc_agent.config.core import (
+    from harness.agent.agent import AgentBuilder
+    from harness.config.agent import Admitted, AgentConfig, LLMConfig
+    from harness.config.core import (
         DaytonaConfig,
         FilesystemConfig,
         LoggingConfig,
@@ -673,15 +673,15 @@ def test_off_main_agent_registers_no_reply_to_comment() -> None:
         filesystem=FilesystemConfig(),
     )
     # DALTON-HOOK(artifact-publishing-off): upstream #741/#746/#749 gates Claude Code on claude_code_admitted and passes (sandbox, admitted).
-    from ptc_agent.agent.claude_code.launcher import LocalLauncher
-    from ptc_agent.core.mcp_registry import MCPRegistry
-    from ptc_agent.core.sandbox.asset_gate import AssetGate
-    from ptc_agent.core.sandbox.drive_mount import NO_DRIVE
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.agent.claude_code.launcher import LocalLauncher
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.sandbox.asset_gate import AssetGate
+    from harness.core.sandbox.drive_mount import NO_DRIVE
+    from harness.core.sandbox.sandbox import Sandbox
 
     config.claude_code_admitted = Admitted()
     target = create_llm("claude-haiku-5-5-code")
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.config = config
     sandbox.assets = AssetGate()
     sandbox.livefs = None
@@ -695,7 +695,7 @@ def test_off_main_agent_registers_no_reply_to_comment() -> None:
     mcp_registry = create_autospec(MCPRegistry, instance=True)
     mcp_registry.get_all_tools.return_value = {}
     with patch.object(AgentConfig, "get_llm_client", return_value=target):
-        graph = PTCAgent(config).create_agent(
+        graph = AgentBuilder(config).build(
             llm=target,
             thread_id="t-switch-1",
             user_id="u-1",

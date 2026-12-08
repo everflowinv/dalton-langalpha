@@ -43,7 +43,7 @@ from src.dalton.services.team_model_catalog.constants import (
     catalog_variant_source_tag,
 )
 from src.dalton.settings import get_fake_ip_networks, get_fake_ip_real_resolvers
-from src.server.utils.egress_guard import (
+from src.utils.egress_guard import (
     EgressBlockedError,
     is_public_address,
 )

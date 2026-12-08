@@ -16,8 +16,8 @@ from typing import Any
 
 from opentelemetry import trace as otel_trace
 
-from ptc_agent.core.sandbox.providers.ssh_errors import SSHConnectError, connect_failure
-from ptc_agent.core.sandbox.runtime import (
+from harness.core.sandbox.providers.ssh_errors import SSHConnectError, connect_failure
+from harness.core.sandbox.runtime import (
     RuntimeState,
     SandboxGoneError,
     SandboxTransientError,
@@ -29,7 +29,7 @@ from src.server.database.computer import (
     reset_abandoned_archiving_computer,
 )
 from src.server.models.computer import ComputerStatus
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ArchivePostSubmitGoneError,
     ArchiveProviderError,
     ArchiveScopeChangedError,
@@ -62,7 +62,7 @@ _PASSTHROUGH_ARCHIVE_ERRORS = (
 
 def _install_daytona_otel_guard() -> None:
     """Idempotently wrap ``daytona._utils.otel_decorator.get_tracer`` via the Daytona provider boundary."""
-    from ptc_agent.core.sandbox.providers._daytona_errors import (
+    from harness.core.sandbox.providers._daytona_errors import (
         install_daytona_otel_guard,
     )
 
@@ -82,7 +82,7 @@ def suppress_daytona_raw_spans():
 
 def _is_daytona_post_submit_refresh_404(exc: BaseException) -> bool:
     """Detect when Daytona SDK's ``archive()`` submitted successfully and its internal ``refresh_data()`` got 404."""
-    from ptc_agent.core.sandbox.providers._daytona_errors import (
+    from harness.core.sandbox.providers._daytona_errors import (
         is_daytona_post_submit_refresh_404,
     )
 
@@ -209,7 +209,7 @@ def classify_archive_provider_error(
             503,
             "Sandbox is temporarily unavailable. Please retry.",
         )
-    from ptc_agent.core.sandbox.providers._daytona_errors import (
+    from harness.core.sandbox.providers._daytona_errors import (
         classify_daytona_archive_error,
     )
 

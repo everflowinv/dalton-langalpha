@@ -74,7 +74,7 @@ from src.dalton.research_host.app import (
     ResearchHostRuntime,
     create_app,
 )
-from src.ptc_agent.agent.prompts.loader import PromptLoader
+from harness.agent.prompts.loader import PromptLoader
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -3063,7 +3063,7 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
         "dalton_community",
         "dalton_discord_history",
     )
-    from ptc_agent.agent.subagents.merge import plugin_definition
+    from harness.agent.subagents.merge import plugin_definition
     from src.server.services.plugins.bundled import bundled_agent_plans
     from src.server.services.subagents.frontmatter import load_frontmatter
 
@@ -3567,12 +3567,12 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from src.ptc_agent.core.mcp_registry import MCPRegistry
-    from src.ptc_agent.core.project_context import ProjectContext
-    from src.ptc_agent.core.sandbox import assets as assets_mod
-    from src.ptc_agent.core.sandbox import tool_overlay as overlay_mod
-    from src.ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
-    from src.ptc_agent.core.tool_generator import ToolFunctionGenerator
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.project_context import ProjectContext
+    from harness.core.sandbox import assets as assets_mod
+    from harness.core.sandbox import tool_overlay as overlay_mod
+    from harness.core.sandbox.sandbox import Sandbox
+    from harness.core.tool_generator import ToolFunctionGenerator
 
     # 1) Verify tool_overlay stamps dalton_profile & dalton_cutover_state into wsConfig
     for state_name, exp_profile, exp_state in (
@@ -3582,7 +3582,7 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
         ("core_split_public", "core", "core_split_public"),
     ):
         _set_state_env(monkeypatch, state_name)
-        sb = create_autospec(PTCSandbox, instance=True)
+        sb = create_autospec(Sandbox, instance=True)
         sb._work_dir = "/workspace"
         sb.config = SimpleNamespace(
             mcp=SimpleNamespace(
@@ -3642,7 +3642,7 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
         assert union_args["wsConfig"]["dalton_cutover_state"] == exp_state
 
     # Verify remote built-in hash changes between b4_forwarding and b4_discord_only
-    sb_hash = create_autospec(PTCSandbox, instance=True)
+    sb_hash = create_autospec(Sandbox, instance=True)
     sb_hash._builtin_servers.return_value = [
         SimpleNamespace(
             name="dalton_alphaengine",

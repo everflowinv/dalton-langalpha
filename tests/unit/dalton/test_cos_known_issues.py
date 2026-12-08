@@ -41,9 +41,9 @@ from fastapi import HTTPException
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.core.path_fold import BACKUP_EXCLUDE_AGENT_SUBDIRS
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.path_fold import BACKUP_EXCLUDE_AGENT_SUBDIRS
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox.sandbox import Sandbox
 from src.dalton import access_tiers as access_tiers_mod
 from src.dalton import auth as dalton_auth_mod
 from src.dalton import colleague_outbound_guard as guard_mod
@@ -1318,7 +1318,7 @@ class TestCopyFileRevocationAtomicity:
         file_bytes: bytes,
         file_path: str = "notes/report.md",
         dest_row: dict[str, Any] = COLLEAGUE_HOME_ROW,
-    ) -> PTCSandbox:
+    ) -> Sandbox:
         ws_map = {
             NORMAL_WS_ID: NORMAL_SHARED_WS_ROW,
             dest_row["workspace_id"]: dest_row,
@@ -1372,7 +1372,7 @@ class TestCopyFileRevocationAtomicity:
             create_autospec(home_ws_mod.get_home_workspace_id, return_value=HOME_WS_ID),
         )
 
-        dest_sandbox = create_autospec(PTCSandbox, instance=True)
+        dest_sandbox = create_autospec(Sandbox, instance=True)
         dest_sandbox.aupload_file_bytes.return_value = True
         dest_sandbox.execute_bash_command.return_value = {"success": True, "exit_code": 0}
 
@@ -2134,7 +2134,7 @@ class TestBinaryCopySecretChecks:
             "get_home_workspace_id",
             create_autospec(home_ws_mod.get_home_workspace_id, return_value=HOME_WS_ID),
         )
-        dest_sandbox = create_autospec(PTCSandbox, instance=True)
+        dest_sandbox = create_autospec(Sandbox, instance=True)
 
         @asynccontextmanager
         async def _acquire(ws_id: str, owner_id: str, cause: Any = "files"):

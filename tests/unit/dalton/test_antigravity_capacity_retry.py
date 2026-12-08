@@ -12,12 +12,12 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
-from ptc_agent.agent.middleware.model_resilience import (
+from harness.agent.middleware.model_resilience import (
     RESILIENCE_TRACE_ATTR,
     ModelResilienceMiddleware,
 )
-from ptc_agent.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.runtime_context.turn import TURN_DEADLINE_KEY
+from harness.agent.middleware.tool.empty_call_retry import (
     EmptyToolCallRetryMiddleware,
 )
 from src.dalton.llm.oauth_refresh import (
@@ -1431,7 +1431,7 @@ class TestAntigravityCapacityRetry:
     ):
         from datetime import datetime, timedelta, timezone
 
-        from ptc_agent.agent.middleware.model_resilience import _RemoteQuotaExhaustedError
+        from harness.agent.middleware.model_resilience import _RemoteQuotaExhaustedError
         from src.dalton.llm.unattended_fallback import ChannelTurnQuotaFallbackController
         from src.llms.provider_errors import ProviderRefusal
 

@@ -26,7 +26,7 @@ from src.dalton.deployment_credentials.catalog import (
 )
 from src.dalton.deployment_credentials.snapshot import _validate_credential_value
 from src.dalton.deployment_credentials.store import _ADVISORY_LOCK_KEY, _secret_fingerprint
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 
 logger = logging.getLogger(__name__)
 

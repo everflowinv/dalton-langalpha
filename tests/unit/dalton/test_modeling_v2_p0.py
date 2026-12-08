@@ -4877,9 +4877,9 @@ async def test_p0b_content_assembly_js_include_confinement_cycles_and_prebuilt_r
     DALTON_CAP pruning, stays confined to workflows/_shared/, detects cycles, passes
     PrebuiltWorkflowRegistry + QuickJS compile_check in Everflow & Core, and keeps
     resume script-snapshot matching consistent."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         PrebuiltWorkflowRegistry,
         read_assembled_workflow_file,
     )
@@ -4985,7 +4985,7 @@ async def test_p0b_content_assembly_js_include_confinement_cycles_and_prebuilt_r
     backend.aglob_paths.side_effect = _aglob
     backend.awrite_text.side_effect = _awrite
 
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
 
     fake_reg = create_autospec(BackgroundTaskRegistry, instance=True)
     fake_reg.run_ledger = None
@@ -5056,12 +5056,12 @@ async def test_p0b_company_model_workflow_pass_two_fix_rounds_and_timeout_fallba
     (3) Stage 3 check timeout before model-check.md is ever created -> short
         writeFallbackLedger child (files ONLY model-verification.json + remaining-issues.md)
         writing real ledger that passes model_check.py verify-done."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -5325,12 +5325,12 @@ async def test_p0b_earnings_deep_update_timeout_before_model_delta_and_report_re
     (2) Report revision triggering shared reviseModelForReport uses label '模型联动修订'
         (isolated from _REVIEW_LABEL_RE), and timeout during report_revision calls
         writeFallbackLedger(kind='report_revision') and passes verify-done."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.tools.check_done_tools import _REVIEW_LABEL_RE
@@ -5656,7 +5656,7 @@ async def test_p0b_check_done_company_model_run_id_manual_exempt_dump_and_sector
       inherits model_path from args.json and applies the sector single-track pass-through."""
     import subprocess
     import shutil
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     import src.dalton.tools.check_done_tools as cd_mod
     import src.dalton.workflows.company_routing as cr_mod
     from src.dalton.coverage.identity import KIND_SECTOR, SOURCE_COMPAT, WorkspaceCoverageIdentity
@@ -5931,7 +5931,7 @@ async def test_p0b_cos_delegate_to_analyst_verbatim_user_request_forwarding(
     cos_tpl = (
         REPO_ROOT
         / "src"
-        / "ptc_agent"
+        / "harness"
         / "agent"
         / "prompts"
         / "templates"
@@ -6032,12 +6032,12 @@ async def test_p0b_r2_fix_round_incremental_preserves_stage2_values_and_expanded
     preserves Stage 2 actuals and expanded columns in the real workbook."""
     import shlex as _shlex
     import subprocess as _sp
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -6288,12 +6288,12 @@ async def test_p0b_r2_downgrade_misjudgment_guards(tmp_path: Path) -> None:
     (b) Fallback ledger child returns None -> ok=False, status=failed_unusable, unconfirmed
         paths excluded from artifacts.
     (c) No readable candidate -> writeFallbackLedger never called (no --candidate 'null')."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -6407,7 +6407,7 @@ async def test_p0b_r2_resume_rebinds_new_run_id_without_replaying_old_run_id(
     """R2 #7: Live run_id probe is never replayed by WorkflowJournal, and a prior
     run's model-verification.json ledger is never replayed under a new run_id so
     resume re-binds the terminal ledger to the new run_id."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.workflows.journal import WorkflowJournal, artifact_records, prompt_digest
 
     ws = tmp_path / "ws_resume"
@@ -6541,12 +6541,12 @@ async def test_p0b_r2_full_coverage_missing_required_sheets_blocks_before_draft(
     """R2 #8: Full-coverage validates required sheets per model-spec.md before memo
     drafting; missing sheets are recorded in C01 actionable + remaining-issues.md
     and full-coverage/workflow.js blocks via gateBlock instead of silently drafting."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -6672,13 +6672,13 @@ async def test_p0b_r2_sector_two_companies_serial_pdd_then_jd_real_cli_and_check
     import shlex as _shlex
     import shutil
     import subprocess as _sp
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     import src.dalton.tools.check_done_tools as cd_mod
@@ -7155,12 +7155,12 @@ async def test_p0b_r3_full_coverage_independent_sheet_gate_complete_missing_unve
     before drafting (ignoring omitted/empty missing_required_sheets from check child
     and check timeouts), classifies complete / missing / unverified, blocks drafting
     and writes remaining-issues.md on missing or unverified, and verify-done re-checks."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -7333,7 +7333,7 @@ async def test_p0b_r3_report_revision_prebinds_next_path_splits_sync_and_records
     """R3 #4: reviseModelForReport pre-computes next path into --out, Dispatch 1 ONLY
     edits/persists model, Dispatch 2 runs consensus diff + report sync, Dispatch 3 checks.
     Timeouts after model publish record the confirmed new candidate & actual failed stages."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -7465,12 +7465,12 @@ async def test_p0b_r3_initial_modeling_published_file_subagent_empty_return_not_
     readable xlsx + coord_map before recalc, and if Stage 2a returns empty/None after
     publishing the file (e.g. timeout during recalc), parent probes disk and degrades
     to delivered_with_open_issues (recalc) instead of failed_unusable."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -7592,7 +7592,7 @@ async def test_p0b_r3_resume_after_real_write_snapshot_replays_without_increment
     write-snapshot before Stage 2b ends, or after Stage 2b completes) replays Stage 2a
     without rebuilding or incrementing the model version; external tampering still invalidates."""
     from types import SimpleNamespace as _NS
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.workflows.journal import WorkflowJournal, prompt_digest
 
     ws = tmp_path / "ws_resume_snap"
@@ -7998,12 +7998,12 @@ async def test_p0b_r4_sheet_gate_real_cli_schema_complete_reaches_draft_and_miss
     4) Missing sheets ALWAYS rewrite `remaining-issues.md` with C01 missing sheet names
        even when `remaining_issues_path` already exists and `failed_stages` lacks `check`."""
     import jsonschema
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -8254,12 +8254,12 @@ async def test_p0b_r4_full_coverage_build_mode_propagates_to_report_revision_and
     verify-done; a build-mode full-coverage revision missing build-only sheets fails
     verify-done instead of downgrading to update's 4 sheets. SKILL.md manual check
     explicitly passes `--mode`."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -8460,12 +8460,12 @@ async def test_p0b_r4_path_binding_gate_old_path_rejection_and_split_disk_eviden
        pre-bound path is absent on disk;
     5) Diff refresh and report sync are dispatched separately and each settled strictly
        by on-disk evidence, with disk-measured `reportSha256`."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -8688,11 +8688,11 @@ async def test_p0b_r4_real_workflow_resume_after_snapshot_and_inplace_rework_pre
     import fnmatch
     import shlex as _shlex
     from types import SimpleNamespace as _NS
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import WorkflowDriver, WorkflowRunSpec
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import read_assembled_workflow_file
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow.driver import WorkflowDriver, WorkflowRunSpec
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import read_assembled_workflow_file
     from src.config.models import WorkflowOrchestrationConfig
 
     ws = tmp_path / "ws_real_resume_rework"
@@ -9256,12 +9256,12 @@ async def test_p0b_r5_1_revise_model_probes_prebound_first_disk_checks_unchanged
     3) When child reports `changed=true` but pre-bound v03 is absent/unreadable, workflow
        writes fallback ledger on readable v02 (`delivered_with_open_issues`, `ok=True`) and
        continues report revision instead of aborting."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -9490,7 +9490,7 @@ async def test_p0b_r5_2_report_sync_probe_executes_real_command_and_requires_rep
     the prompt (never hand-fabricated probe results). Updating only `.memo-model.json`
     or `model-delta.md` while leaving report body without `model:` link or new path
     MUST return `synced=False` and record `report_sync`."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -9641,7 +9641,7 @@ async def test_p0b_r5_3_output_path_restricted_to_workspace_model_and_atomic_no_
        (rejecting sibling dirs, traversal, and symlinks escaping `model/`);
     3) Non-in-place publish atomically refuses to overwrite an existing version file
        both pre-edit AND if created concurrently right before publish."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -9958,7 +9958,7 @@ async def test_p0b_r6_1_per_edit_staging_and_run_id_bound_publish_receipt_blocks
     3) Grok low: on a run-matched readable candidate, `recalc` is recorded ONLY when
        `recalc_status == 'recalc_failed'` or omitted (not when `changed=False` with `recalc_status='ok'`)."""
     import shutil
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -10374,12 +10374,12 @@ async def test_p0b_r6_4_probe_timeout_retries_once_and_degrades_without_aborting
     1) Probe subagent timeout/empty return retries ONCE; if retry succeeds, workflow continues normally;
     2) If retry ALSO fails, treated as unverified (NOT missing/unreadable) -> delegates to fallback
        ledger command which reads current model from disk so report revision does NOT abort early."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -10558,7 +10558,7 @@ async def test_p0b_r6_5_report_sync_probe_ignores_html_comments_and_rejects_suff
     """R6 #5: Executing the REAL read-only python command from `核验报告同步落盘`
     ignores HTML comments and enforces full-path boundaries (rejecting suffix matches
     like `archive/model/PDD-model-v03.xlsx` or `../model/PDD-model-v03.xlsx`)."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -10758,12 +10758,12 @@ async def test_p0b_r7_1_candidate_requires_current_run_receipt_and_run_id_retry(
     3) Reading `run_id` retries once on failure; when `run_id` remains empty, both initial modeling
        and report revision treat the candidate as unverified (never `run_matched=True`) and refuse
        to adopt it."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -11100,7 +11100,7 @@ async def test_p0b_r7_2_report_sync_probe_ignores_unclosed_html_comment_to_eof(
 ) -> None:
     """R7 #2: Unclosed `<!--` in report / extra markdown notes is ignored through EOF,
     so a new model path appearing only after an unclosed `<!--` never passes sync."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
@@ -11239,14 +11239,14 @@ async def test_p0b_r8_1_resume_chain_receipt_adoption_and_fresh_dispatch_strictn
     import shlex as _shlex
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.config.models import WorkflowOrchestrationConfig
@@ -11716,18 +11716,18 @@ async def test_p0b_r8_2_workspace_modeling_lock_excludes_concurrent_launches_and
     import asyncio
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunError,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import PrebuiltWorkflowRegistry
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import PrebuiltWorkflowRegistry
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows import modeling_lock as mlock
     from src.dalton.workflows.modeling_lock import (
@@ -12079,14 +12079,14 @@ async def test_p0b_r9_1_modeling_uses_server_bound_run_id_and_isolates_deep_upda
     import asyncio
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.config.models import WorkflowOrchestrationConfig
@@ -12603,17 +12603,17 @@ async def test_p0b_r9_2_short_lease_heartbeat_startup_cancel_and_delayed_stop_lo
     import asyncio
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import PrebuiltWorkflowRegistry
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import PrebuiltWorkflowRegistry
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows import modeling_lock as mlock
 
@@ -12991,7 +12991,7 @@ async def test_p0b_r9_3_modeling_lock_advisory_fail_rules_and_run_id_holder_iden
     from contextlib import asynccontextmanager
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.workflows import modeling_lock as mlock
     from src.server.database import pool as db_pool
 
@@ -13143,14 +13143,14 @@ async def test_p0b_r9_4_snapshot_receipt_crash_between_writes_and_resume_chain_v
     import os as _os
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.config.models import WorkflowOrchestrationConfig
@@ -13549,13 +13549,13 @@ async def test_p0b_r10_1_nomodel_progress_path_single_resolution_from_tool_to_dr
        ``.progress.no-model.json``."""
     import asyncio
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.dispatch import SubagentDispatcher
-    from ptc_agent.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import WorkflowDriver
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.dispatch import SubagentDispatcher
+    from harness.agent.middleware.background_subagent.middleware import BackgroundSubagentMiddleware
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+    from harness.agent.middleware.background_subagent.workflow.driver import WorkflowDriver
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         PrebuiltWorkflowRegistry,
         read_assembled_workflow_file,
     )
@@ -13750,7 +13750,7 @@ async def test_p0b_r10_2_procps_free_writer_probe_real_shell_missing_binary_aliv
     import os
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
     from src.dalton.workflows import modeling_lock as mlock
 
     mono_clock = {"t": 100.0}
@@ -14001,14 +14001,14 @@ async def test_p0b_r10_3_heartbeat_renew_failure_stops_driver_and_publish_rechec
     import asyncio
     from types import SimpleNamespace as _NS
 
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.agent.middleware.background_subagent.registry import BackgroundTaskRegistry
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunError,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
     from src.config.models import WorkflowOrchestrationConfig
     from src.dalton.workflows import modeling_lock as mlock
 

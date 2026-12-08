@@ -554,7 +554,7 @@ class EffectiveSharePermissions:
 
 def get_public_share_page_budget():
     """Build the default ``PageBudget`` for public share replay."""
-    from src.server.services.history.replay import PageBudget
+    from src.server.services.history.replay.pages import PageBudget
 
     return PageBudget(
         min_turns=PUBLIC_SHARE_MIN_TURNS,
@@ -3247,7 +3247,7 @@ async def _warm_shared_thread_slices_bg(
 ) -> bool:
     """Acquire cross-process Redis lock and warm raw unredacted ``turn_slices``."""
     from src.server.database.conversation.replay_rows import get_replay_thread_data
-    from src.server.services.history.replay import lines_epoch, read_replay_page
+    from src.server.services.history.replay.pages import lines_epoch, read_replay_page
     from src.utils.cache.redis_cache import get_cache_client
 
     epoch = lines_epoch()
@@ -3324,7 +3324,7 @@ async def read_strict_public_replay_page(
     - Schedules non-blocking Redis-locked background ``persist=True`` warming ONLY
       when an actual cache miss occurred (``cold.project_stale`` ran), never on warm hits.
     """
-    from src.server.services.history.replay import lines_epoch, read_replay_page
+    from src.server.services.history.replay.pages import lines_epoch, read_replay_page
 
     effective_budget = budget if budget is not None else get_public_share_page_budget()
     key = (str(rows.thread_id), before_turn, lines_epoch())
@@ -4342,7 +4342,7 @@ async def _build_borrowed_fork_public_replay(
         resolve_thread_media_bindings,
         rewrite_items_for_public_media,
     )
-    from src.server.services.history.replay import finish_lines
+    from src.server.services.history.replay.pages import finish_lines
     from src.server.services.history.replay.borrowed import read_thread_page
 
     viewer = lineage.by if getattr(lineage, "by", None) else rows.owner_id
@@ -4567,7 +4567,7 @@ async def build_public_replay_response(
     from src.server.app import public as public_app
     from src.server.database.pool import DATABASE_UNAVAILABLE
     from src.server.services.forks.model import ForkLineage
-    from src.server.services.history.replay import finish_lines, read_replay_page
+    from src.server.services.history.replay.pages import finish_lines, read_replay_page
     from src.server.utils.api import database_unavailable
 
     get_shared_thread_fn = get_shared_thread_fn or public_app.get_shared_thread

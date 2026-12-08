@@ -37,7 +37,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from psycopg.rows import dict_row
 
-from ptc_agent.core.paths import USER_DATA_DIRS
+from harness.core.paths import USER_DATA_DIRS
 from src.dalton.access_tiers import get_user_tier, is_internal_tier
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import service as coverage_service
@@ -68,8 +68,8 @@ from src.server.database import artifacts as artifacts_db
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
 from src.server.database import conversation as conv_db
-from src.server.database import portfolio as portfolio_db
-from src.server.database import watchlist as watchlist_db
+from src.packs.finance.database import portfolio as portfolio_db
+from src.packs.finance.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
 from src.server.database.home_workspace import is_home_id
 from src.server.database.pool import get_db_connection

@@ -8,9 +8,9 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.agent.subagents.definition import SubagentDefinition
-from ptc_agent.agent.subagents.merge import ResolvedSubagents
-from ptc_agent.config.agent import CredentialSource, SubagentsConfig
+from harness.agent.subagents.definition import SubagentDefinition
+from harness.agent.subagents.merge import ResolvedSubagents
+from harness.config.agent import CredentialSource, SubagentsConfig
 from src.server.services.llm import clients
 from src.server.services.llm.clients import ResolvedClient
 from src.server.services.llm.subagents import demote_clientless, subagent_roles

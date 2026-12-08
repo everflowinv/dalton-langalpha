@@ -30,8 +30,8 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
 
-from ptc_agent.agent.middleware.tool import empty_call_retry
-from ptc_agent.agent.middleware.tool.empty_call_retry import (
+from harness.agent.middleware.tool import empty_call_retry
+from harness.agent.middleware.tool.empty_call_retry import (
     _EMPTY_REPLY_HINT,
     _EMPTY_REPLY_NOTICE,
     _EXHAUSTED_FAILURE_KWARG,
@@ -43,7 +43,7 @@ from ptc_agent.agent.middleware.tool.empty_call_retry import (
     _REMEDIATION_HINT,
     EmptyToolCallRetryMiddleware,
 )
-from ptc_agent.agent.transcript.classify import human_kind
+from harness.agent.transcript.classify import human_kind
 from src.llms.error_classification import UnfinishedReplyError
 
 
@@ -208,7 +208,7 @@ class TestEmptyTurnGuard:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -420,7 +420,7 @@ class TestEmptyTurnGuard:
     def test_between_turns_hand_off_is_never_retried(self, monkeypatch):
         """The model-switch hand-off summary runs between turns; an empty
         answer there is the summarizer's to handle, not a reply to replace."""
-        from ptc_agent.agent.middleware.compaction import between_turns
+        from harness.agent.middleware.compaction import between_turns
 
         _user_turn(monkeypatch, _config(origin="user"))
         monkeypatch.setattr(between_turns, "asked", lambda: object())
@@ -464,7 +464,7 @@ class TestEmptyTurnGuard:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -517,7 +517,7 @@ class TestEmptyTurnGuard:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             mw.wrap_model_call(request, handler)
 
@@ -622,7 +622,7 @@ class TestOutputCapRetry:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -745,7 +745,7 @@ class TestOutputCapRetry:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -947,7 +947,7 @@ class TestOutputCapRetry:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -1228,7 +1228,7 @@ class TestMalformedCallRetry:
 
         with caplog.at_level(
             logging.WARNING,
-            logger="ptc_agent.agent.middleware.tool.empty_call_retry",
+            logger="harness.agent.middleware.tool.empty_call_retry",
         ):
             result = mw.wrap_model_call(request, handler)
 
@@ -1354,7 +1354,7 @@ class TestMalformedCallRetry:
         from langchain.agents import create_agent
         from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
         from langgraph.checkpoint.memory import InMemorySaver
-        from ptc_agent.agent.middleware.model_resilience import RESILIENCE_TRACE_ATTR
+        from harness.agent.middleware.model_resilience import RESILIENCE_TRACE_ATTR
         from src.server.handlers.chat.request_prep import build_graph_config
         from src.server.models.chat import ChatRequest
         from src.server.services.runs.stream_errors import failure_kind_metadata

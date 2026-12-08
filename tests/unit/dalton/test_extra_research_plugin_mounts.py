@@ -1417,7 +1417,7 @@ def register(registry: Any, config: Any) -> None:
         assert extra_trusted_provenance_servers() == frozenset({"dalton_acme_notes"})
         assert extra_image_source_ids() == frozenset({"acme-notes"})
 
-        from ptc_agent.config.plugins import bundled_mcp_servers
+        from harness.config.plugins import bundled_mcp_servers
 
         loaded_mcp_names = {srv.name for srv in bundled_mcp_servers()}
         assert "dalton_acme_notes" in loaded_mcp_names

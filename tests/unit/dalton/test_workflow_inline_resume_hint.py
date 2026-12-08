@@ -16,15 +16,15 @@ from unittest.mock import create_autospec
 import pytest
 from psycopg import AsyncConnection, AsyncCursor
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.background_subagent.tools import (
+from harness.agent.middleware.background_subagent.tools import (
     _compose_missing_reply,
     _settled_text,
 )
-from ptc_agent.agent.middleware.background_subagent.task import BackgroundTask
+from harness.agent.middleware.background_subagent.task import BackgroundTask
 from src.dalton.workflows.journal import (
     ResumeRefused,
     resolve_resume_source,

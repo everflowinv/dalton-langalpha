@@ -24,8 +24,8 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 logger = logging.getLogger(__name__)
 
-from ptc_agent.agent.transcript.classify import human_kind
-from ptc_agent.agent.transcript.render import visible_text
+from harness.agent.transcript.classify import human_kind
+from harness.agent.transcript.render import visible_text
 from src.dalton.channels.deliverable_text import (
     CONTINUED_FROM_KWARG,
     RETRIED_ATTEMPT_KWARG,

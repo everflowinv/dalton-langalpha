@@ -1007,7 +1007,7 @@ class RolePolicyError(DaltonStartupConfigError):
 
 
 def _load_default_agent_config() -> dict[str, Any]:
-    from ptc_agent.config.file_utils import (
+    from harness.config.file_utils import (
         AGENT_CONFIG_FILE,
         _deep_merge,
         _read_yaml,

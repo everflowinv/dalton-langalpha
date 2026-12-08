@@ -9,9 +9,9 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext, current_project, project_bound
-from ptc_agent.core.sandbox import path_resolution
+from harness.core.paths import WorkspaceLayout
+from harness.core.project_context import ProjectContext, current_project, project_bound
+from harness.core.sandbox import path_resolution
 from src.server.services.computer_manager._machine_backup import MachineBackupMixin
 from src.server.services.computer_manager._provisioning import ProvisioningMixin
 from src.server.services.persistence import restore as restore_mod

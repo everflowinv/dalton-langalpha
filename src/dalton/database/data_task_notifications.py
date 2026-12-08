@@ -1685,7 +1685,7 @@ async def authorize_and_claim_data_task_delivery(
                         evaluate_weixin_member_access,
                         get_user_tier,
                     )
-                    from src.server.database.encryption import get_encryption_key
+                    from src.config.encryption import get_encryption_key
 
                     if auth.ops_notify_source:
                         await cur.execute(

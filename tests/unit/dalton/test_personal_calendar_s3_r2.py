@@ -23,7 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 import pytest
 
-from ptc_agent.agent.transcript.render import render_segment
+from harness.agent.transcript.render import render_segment
 from src.dalton.capabilities import CapabilityId
 from src.dalton.database import user_integrations as db_mod
 from src.dalton.database.user_integrations import (

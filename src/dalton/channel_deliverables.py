@@ -40,7 +40,7 @@ from src.dalton.colleague_outbound_guard import (
 )
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
-from src.ptc_agent.core.sandbox.file_version import FileStamp
+from harness.core.sandbox.file_version import FileStamp
 from src.server.database.pool import get_db_connection
 from src.server.services.workspace_file_containment import (
     FileTooLargeToServe,
@@ -551,7 +551,7 @@ async def _default_get_live_sandbox(
     from src.server.database.workspace import get_workspace as db_get_workspace
     from src.server.models.workspace import WorkspaceStatus
     from src.server.services.workspace_files import layout_for
-    from src.server.services.workspace_layout import WorkspaceLayoutUnavailable
+    from src.server.ports.workspace_layout import WorkspaceLayoutUnavailable
     from src.server.services.workspace_manager import WorkspaceManager
 
     def _normalize_ws_status(ws_row: Mapping[str, Any] | None) -> str:

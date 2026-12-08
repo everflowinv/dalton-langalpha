@@ -12,7 +12,7 @@ import pytest
 from src.dalton import network as dalton_network
 from src.dalton import settings as dalton_settings
 from src.dalton.settings import DaltonNetworkConfig
-from src.tools.web.inhouse.guard import (
+from src.utils.guarded_fetch import (
     BlockedAddressError,
     GuardedAsyncTransport,
     _ip_is_blocked,
@@ -155,7 +155,7 @@ def resolvers(monkeypatch):
 
 async def _fetch(url: str, dns: list[str], doh):
     sentinel = httpx.Response(200, content=b"ok")
-    with patch("src.tools.web.inhouse.guard._resolve", autospec=True, return_value=dns), patch.object(
+    with patch("src.utils.guarded_fetch._resolve", autospec=True, return_value=dns), patch.object(
         dalton_network, "doh_query", doh
     ), patch.object(
         httpx.AsyncHTTPTransport, "handle_async_request", autospec=True, return_value=sentinel
@@ -306,7 +306,7 @@ async def test_private_answer_alongside_a_fake_ip_blocks(configured, resolvers, 
     """A fake-IP defers only itself: a non-fake private answer in the same
     response is blocked by the strict check, before any recheck runs."""
     doh = _doh({(R1, "A"): ["8.8.8.8"]})
-    with patch("src.tools.web.inhouse.guard._resolve", autospec=True, return_value=dns), patch.object(
+    with patch("src.utils.guarded_fetch._resolve", autospec=True, return_value=dns), patch.object(
         dalton_network, "doh_query", doh
     ):
         with pytest.raises(BlockedAddressError, match="private/reserved"):
@@ -338,7 +338,7 @@ async def test_an_allowed_fake_ip_dials_the_rechecked_real_ip_pinned_to_the_host
     stream.get_extra_info.return_value = None
 
     with patch(
-        "src.tools.web.inhouse.guard._resolve", autospec=True, return_value=["198.18.1.238"]
+        "src.utils.guarded_fetch._resolve", autospec=True, return_value=["198.18.1.238"]
     ), patch.object(dalton_network, "doh_query", doh), patch.object(
         AutoBackend, "connect_tcp", autospec=True, return_value=stream
     ) as connect_tcp, patch.object(
@@ -381,7 +381,7 @@ async def test_an_ipv6_rechecked_address_is_bracketed_and_dialed(configured, res
     stream.get_extra_info.return_value = None
 
     with patch(
-        "src.tools.web.inhouse.guard._resolve", autospec=True, return_value=["198.18.3.3"]
+        "src.utils.guarded_fetch._resolve", autospec=True, return_value=["198.18.3.3"]
     ), patch.object(dalton_network, "doh_query", doh), patch.object(
         AutoBackend, "connect_tcp", autospec=True, return_value=stream
     ) as connect_tcp, patch.object(
@@ -415,7 +415,7 @@ async def test_a_proxied_transport_refuses_a_fake_ip_target(configured, resolver
     proxy to re-resolve, which the recheck cannot stand behind: refused before
     any lookup, never CONNECTed."""
     doh = _doh({(R1, "A"): ["162.159.1.1"], (R1, "AAAA"): []})
-    with patch("src.tools.web.inhouse.guard._resolve", autospec=True, return_value=["198.18.3.3"]), patch.object(
+    with patch("src.utils.guarded_fetch._resolve", autospec=True, return_value=["198.18.3.3"]), patch.object(
         dalton_network, "doh_query", doh
     ):
         with pytest.raises(BlockedAddressError, match="HTTP proxy"):
@@ -438,7 +438,7 @@ async def test_failover_walks_only_the_rechecked_addresses(configured, resolvers
             raise httpx.ConnectError("refused", request=request)
         return httpx.Response(200, request=request)
 
-    with patch("src.tools.web.inhouse.guard._resolve", autospec=True, return_value=["198.18.3.3"]), patch.object(
+    with patch("src.utils.guarded_fetch._resolve", autospec=True, return_value=["198.18.3.3"]), patch.object(
         dalton_network, "doh_query", doh
     ), patch.object(
         httpx.AsyncHTTPTransport, "handle_async_request", autospec=True, side_effect=connect

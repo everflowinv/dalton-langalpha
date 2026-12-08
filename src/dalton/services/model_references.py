@@ -244,7 +244,7 @@ def _bundled_agent_model_refs(refs: dict[str, list[str]]) -> None:
     per-file parser (`read_agent`) runs, so what counts as a subagent and what
     its `model:` means stay identical to the runtime's own reading.
     """
-    from ptc_agent.config.plugins import bundles
+    from harness.config.plugins import bundles
     from src.server.services.plugins.agents import AGENTS_DIR, read_agent
 
     for bundle in bundles():

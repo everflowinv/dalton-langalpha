@@ -9,11 +9,11 @@ modes receive it, including when the user profile is empty.
 
 import pytest
 
-from ptc_agent.agent.middleware.runtime_context.baseline import (
+from harness.agent.middleware.runtime_context.baseline import (
     BaselineContextMiddleware,
 )
-from ptc_agent.agent.middleware.runtime_context.profile import render_user_profile
-from ptc_agent.agent.prompts import get_loader, reset_loader
+from harness.agent.middleware.runtime_context.profile import render_user_profile
+from harness.agent.prompts import get_loader, reset_loader
 
 USER_VISIBLE = "所有直接面向用户的文字使用用户当前要求的语言"
 

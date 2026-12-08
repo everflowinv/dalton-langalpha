@@ -18,8 +18,8 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,

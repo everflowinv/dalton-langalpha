@@ -715,7 +715,7 @@ def get_connector_providers_summary() -> dict[str, dict[str, Any]]:
     )
     from src.dalton.deployment_credentials.snapshot import get_credential_group
     from src.dalton.settings import get_dalton_public_app_url
-    from src.server.database.encryption import encryption_configured
+    from src.config.encryption import encryption_configured
 
     public_url = get_dalton_public_app_url().strip()
     enc_ok = bool(encryption_configured())
@@ -2320,7 +2320,7 @@ def start_mcp_builtin_reconnect_task(
     Called from ``src/server/app/setup.py`` via a single ``DALTON-HOOK(standalone-core)``
     delegation line so startup gating, filtered target hand-off, and logging live in Dalton.
     """
-    from ptc_agent.core.mcp_registry import get_global_registry, reconnect_builtin_remote
+    from harness.core.mcp_registry import get_global_registry, reconnect_builtin_remote
 
     booted_registry = get_global_registry()
     if booted_registry is None:

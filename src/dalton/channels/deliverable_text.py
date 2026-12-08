@@ -28,13 +28,13 @@ from typing import Any
 
 from langchain_core.messages import AIMessage
 
-from ptc_agent.agent.middleware.image_capture import (
+from harness.agent.middleware.image_capture import (
     IMAGE_MD_RE,
     is_sandbox_image_path,
     recorded_images,
     resolve_image_paths,
 )
-from ptc_agent.agent.middleware.plan_close_out import is_close_out_reply
+from harness.agent.middleware.plan_close_out import is_close_out_reply
 from src.dalton.history_phase import split_content_blocks_by_phase
 from src.server.utils.thinking_leak import visible_assistant_text
 

@@ -34,7 +34,7 @@ import httpx
 from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from ptc_agent.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
+from harness.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
 
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import service as coverage_service
@@ -47,8 +47,8 @@ from src.dalton.sharing import require_workspace_access
 from src.server.app import calendar as calendar_app
 from src.server.app.workspace_files import crud as workspace_files_crud
 from src.server.database import conversation as conv_db
-from src.server.database import portfolio as portfolio_db
-from src.server.database import watchlist as watchlist_db
+from src.packs.finance.database import portfolio as portfolio_db
+from src.packs.finance.database import watchlist as watchlist_db
 from src.server.database import workspace as ws_db
 from src.server.database.computer import get_primary_computer
 from src.server.database.home_workspace import (
@@ -70,7 +70,7 @@ from src.server.dependencies.usage_limits import (
 )
 from src.server.models.workspace import WorkspaceCreate
 from src.server.services import platform_client
-from src.server.services.computer_errors import (
+from src.server.contracts.computer_errors import (
     ComputerArchivingError,
     ComputerNotFoundError,
     ComputerPreparingError,

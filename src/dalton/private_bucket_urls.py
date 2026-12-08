@@ -6,7 +6,7 @@ Everflow and Standalone Core), browsers never receive direct object-storage URLs
 - Workspace file downloads (``download_link.py``) skip presigned bucket URLs so
   ``/files/download-url`` falls back to the 60-second HMAC ``dl_token`` (for
   ``> 8 MiB`` files) or the authenticated ``/files/download`` stream.
-- Sandbox image capture (``ptc_agent.agent.middleware.image_capture`` and
+- Sandbox image capture (``harness.agent.middleware.image_capture`` and
   ``server.services.persistence.image_capture``) still uploads private snapshots
   under ``private-media/response-images/...`` (preserving ``/tmp`` images and
   pre-overwrite snapshots) and records an internal ``private-media/...``

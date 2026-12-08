@@ -34,8 +34,8 @@ import httpx
 import psycopg
 import pytest
 
-from ptc_agent.agent.prompts import loader as prompt_loader_mod
-from ptc_agent.agent.middleware.runtime_context.profile import answer_preferences
+from harness.agent.prompts import loader as prompt_loader_mod
+from harness.agent.middleware.runtime_context.profile import answer_preferences
 from src.dalton.autonomy import system_jobs as system_jobs_mod
 from src.dalton.capabilities import (
     CAPABILITY_SPECS,
@@ -1260,7 +1260,7 @@ def test_ops_jobs_enabled_prompt_gate_and_dalton_hook_markers(
     cos_tpl = (
         REPO_ROOT
         / "src"
-        / "ptc_agent"
+        / "harness"
         / "agent"
         / "prompts"
         / "templates"
@@ -1270,7 +1270,7 @@ def test_ops_jobs_enabled_prompt_gate_and_dalton_hook_markers(
     up_tpl = (
         REPO_ROOT
         / "src"
-        / "ptc_agent"
+        / "harness"
         / "agent"
         / "prompts"
         / "templates"
@@ -1371,7 +1371,7 @@ async def test_ops_jobs_prompt_and_fetch_share_capability_gate(
     sys_line1 = (
         REPO_ROOT
         / "src"
-        / "ptc_agent"
+        / "harness"
         / "agent"
         / "prompts"
         / "templates"

@@ -115,7 +115,7 @@ async def publish_thread_model_switch_events(
 ) -> None:
     """Publish ``thread_model`` (and ``thread_tuning`` when effort was cleared)
     on the user's SSE lifecycle feed after a thread model switch commits."""
-    from src.server.services.thread_lifecycle_feed import (
+    from src.server.services.thread_feed import (
         publish_thread_model,
         publish_thread_tuning,
     )
@@ -154,7 +154,7 @@ async def publish_remembered_thread_model(
     """
     from src.server.database.conversation import threads_read
     from src.server.database.shared_workspaces import is_holder
-    from src.server.services.thread_lifecycle_feed import publish_thread_model
+    from src.server.services.thread_feed import publish_thread_model
 
     try:
         meta = await threads_read.get_thread_auth_meta(thread_id)

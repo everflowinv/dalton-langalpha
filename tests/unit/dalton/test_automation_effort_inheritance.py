@@ -56,8 +56,8 @@ async def test_executor_first_turn_passes_effort_and_stamps_two_state_metadata(m
 
     monkeypatch.setattr(
         chat_handler_mod,
-        "astream_ptc_workflow",
-        create_autospec(chat_handler_mod.astream_ptc_workflow, side_effect=_fake_astream),
+        "astream_agent_workflow",
+        create_autospec(chat_handler_mod.astream_agent_workflow, side_effect=_fake_astream),
     )
     monkeypatch.setattr(
         exec_mod.TurnIdentity,
@@ -797,8 +797,8 @@ async def test_executor_restart_redispatch_preserves_recorded_first_turn_effort_
 
     monkeypatch.setattr(
         chat_handler_mod,
-        "astream_ptc_workflow",
-        create_autospec(chat_handler_mod.astream_ptc_workflow, side_effect=_fake_astream),
+        "astream_agent_workflow",
+        create_autospec(chat_handler_mod.astream_agent_workflow, side_effect=_fake_astream),
     )
     monkeypatch.setattr(
         exec_mod.TurnIdentity,
@@ -877,8 +877,8 @@ async def test_executor_ignores_stale_effort_on_builtin_antigravity_but_keeps_cu
 
     monkeypatch.setattr(
         chat_handler_mod,
-        "astream_ptc_workflow",
-        create_autospec(chat_handler_mod.astream_ptc_workflow, side_effect=_fake_astream),
+        "astream_agent_workflow",
+        create_autospec(chat_handler_mod.astream_agent_workflow, side_effect=_fake_astream),
     )
     monkeypatch.setattr(
         exec_mod.TurnIdentity,

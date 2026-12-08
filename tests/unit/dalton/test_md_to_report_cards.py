@@ -15,8 +15,8 @@ from unittest.mock import create_autospec
 import psycopg
 import pytest
 
-from ptc_agent.agent.middleware.skills import dalton_registry as dr_mod
-from ptc_agent.agent.middleware.skills import registry as skill_reg_mod
+from harness.agent.middleware.skills import dalton_registry as dr_mod
+from harness.agent.middleware.skills import registry as skill_reg_mod
 from src.config.core import clear_config_cache
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.data_jobs.notification_payloads import (

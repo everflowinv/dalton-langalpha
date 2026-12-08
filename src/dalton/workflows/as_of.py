@@ -17,7 +17,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ptc_agent.agent.middleware.runtime_context.clock import get_market_calendar
+from src.packs.finance.market_clock import get_market_calendar
 
 logger = logging.getLogger(__name__)
 

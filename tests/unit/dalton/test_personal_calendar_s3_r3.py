@@ -46,9 +46,9 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command
 import pytest
 
-from ptc_agent.agent.transcript.render import segment_shape
-from ptc_agent.agent.transcript.store import build_directory
-from ptc_agent.agent.middleware.compaction.window import Window
+from harness.agent.transcript.render import segment_shape
+from harness.agent.transcript.store import build_directory
+from harness.agent.middleware.compaction.window import Window
 from src.dalton.capabilities import CapabilityId
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import user_integrations as db_mod

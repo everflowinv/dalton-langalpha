@@ -25,15 +25,15 @@ from deepagents.backends.protocol import ExecuteResponse
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+from harness.agent.middleware.background_subagent.workflow.driver import (
     WorkflowDriver,
     WorkflowRunSpec,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+from harness.agent.middleware.background_subagent.workflow.engine import (
     compile_check,
 )
 from src.config.models import WorkflowOrchestrationConfig
@@ -119,10 +119,10 @@ def make_dispatcher(
     """A spec'd ``SubagentDispatcher`` (create_autospec) with the scripted
     child behaviors installed as ``dispatch``'s side effect — the spec keeps
     the call surface honest, the fake keeps the runs hermetic."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import (
+    from harness.agent.middleware.background_subagent.dispatch import (
         SubagentDispatcher,
     )
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
 
@@ -606,7 +606,7 @@ def make_tool_middleware() -> Any:
     """A spec'd ``BackgroundSubagentMiddleware`` — a ledgered deployment
     always has a checkpointer, which the launch path demands before any
     resume logic runs."""
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
 
@@ -623,7 +623,7 @@ def make_tool_middleware() -> Any:
 
 def make_tool_dispatcher() -> Any:
     """A spec'd ``SubagentDispatcher`` over the spec'd middleware."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import (
+    from harness.agent.middleware.background_subagent.dispatch import (
         SubagentDispatcher,
     )
 
@@ -651,7 +651,7 @@ class CapturingDriver:
 
 def make_prebuilt(workflows: dict[str, str]) -> Any:
     """A spec'd ``PrebuiltWorkflowRegistry`` answering from a dict."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         PrebuiltWorkflowRegistry,
     )
 
@@ -705,7 +705,7 @@ def _tool_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     CapturingDriver.specs = []
     _patch_pool(monkeypatch)
     tool_module = __import__(
-        "ptc_agent.agent.middleware.background_subagent.workflow.tool",
+        "harness.agent.middleware.background_subagent.workflow.tool",
         fromlist=["WorkflowDriver"],
     )
     monkeypatch.setattr(tool_module, "WorkflowDriver", CapturingDriver.capture)
@@ -736,7 +736,7 @@ async def test_workflow_resume_refused_while_old_run_still_open(
     """Two workers must never run the same logical run: an open ledger row
     for the resumed id refuses the launch."""
     _tool_environment(monkeypatch)
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -764,7 +764,7 @@ async def test_workflow_resume_launches_with_journal_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _tool_environment(monkeypatch)
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -800,7 +800,7 @@ async def test_workflow_resume_refused_on_script_mismatch(
     """The old run's launch-time snapshot is the identity of a resume: a
     different script refuses rather than replaying mismatched prompts."""
     _tool_environment(monkeypatch)
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -834,7 +834,7 @@ async def test_workflow_resume_refused_when_another_run_already_resumes_it(
     catch a second resumer: the guard reads each open run's journal for a
     ``resumed_from`` pointing at the same source."""
     _tool_environment(monkeypatch)
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -938,7 +938,7 @@ async def test_unverifiable_artifact_makes_the_entry_non_replayable() -> None:
         "required": ["files"],
     }
 
-    import ptc_agent.agent.middleware.background_subagent.workflow.driver as driver_mod
+    import harness.agent.middleware.background_subagent.workflow.driver as driver_mod
 
     def _extract(result: Any) -> tuple[bool, str]:
         return True, json.dumps(payload)
@@ -990,7 +990,7 @@ async def test_second_resume_refused_even_with_zero_replay_hits(
     first resume may not have dispatched anything yet (the driver here never
     runs), and the second resume of the same old run is still refused."""
     _tool_environment(monkeypatch)
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -1246,7 +1246,7 @@ async def test_resume_after_admission_failure_aborts_the_admitted_run(
     never `discard_unstarted`, which refuses admitted runs."""
     _tool_environment(monkeypatch)
     import src.dalton.workflows.journal as journal_mod
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -1523,7 +1523,7 @@ async def test_schema_retry_success_is_journaled_under_the_original_prompt() -> 
     def fake_extract(result: Any) -> tuple[bool, str]:
         return next(answers)
 
-    import ptc_agent.agent.middleware.background_subagent.workflow.driver as driver_mod
+    import harness.agent.middleware.background_subagent.workflow.driver as driver_mod
 
     original = driver_mod.extract_result_content
     driver_mod.extract_result_content = fake_extract
@@ -1554,7 +1554,7 @@ async def test_schema_retry_success_is_journaled_under_the_original_prompt() -> 
 
 
 def _resume_tool(backend: Any, dispatcher: Any, script: str) -> Any:
-    from ptc_agent.agent.middleware.background_subagent.workflow.tool import (
+    from harness.agent.middleware.background_subagent.workflow.tool import (
         create_run_workflow_tool,
     )
 
@@ -1748,10 +1748,10 @@ def make_label_dispatcher(
     """A spec'd ``SubagentDispatcher`` answering by the dispatch's label;
     callable behaviors receive ``(prompt, backend)`` — sync or async — and
     ``Writes`` behaviors write into the backend before answering."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import (
+    from harness.agent.middleware.background_subagent.dispatch import (
         SubagentDispatcher,
     )
-    from ptc_agent.agent.middleware.background_subagent.middleware import (
+    from harness.agent.middleware.background_subagent.middleware import (
         BackgroundSubagentMiddleware,
     )
 
@@ -1806,12 +1806,12 @@ async def _drive_workflow(
 ) -> tuple[Any, WorkflowDriver, Any, Any]:
     """Run the shipped initial-coverage script through the real engine with
     the real driver as host; children are answered by ``by_label``."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -2903,12 +2903,12 @@ async def test_topic_research_review_re_dispatches_when_number_audit_changes_wit
     digests. On resume with unchanged inputs, 独立审稿 replays; when
     number-audit.md changes (e.g. PASS -> unit error FAIL) while the draft stays
     identical, 独立审稿 MUST re-dispatch instead of reusing the stale pass."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 

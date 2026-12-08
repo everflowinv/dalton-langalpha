@@ -552,7 +552,7 @@ async def test_r4_terminal_ledger_rejects_stale_run_id_and_wrong_version_across_
     check fallback, `model-delta` fallback, and `reviseModelForReport` (normal +
     fallback) directly read `model-verification.json` on disk and refuse `ok: true`
     when a child returns a stale `run_id` or reads another file version."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
@@ -1002,11 +1002,11 @@ async def test_r4_resume_fix_exit_without_write_preserves_verified_pair_and_reje
       and degrades cleanly to `delivered_with_open_issues`.
     - Case B: same resumed run, fix child mutates workbook on disk without producing a
       fresh `run-2` publish receipt -> disk changed -> rejected as `failed_unusable`."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -1204,7 +1204,7 @@ async def test_r4_bound_path_requires_normalized_workspace_root_rejects_same_nam
     """Item 5: `_mSameBoundPath` / `_mHasPath` resolve absolute paths against the
     host-provided `__workspace_root` and compare normalized full paths — never
     matching a same-name file in another workspace or temporary directory."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )

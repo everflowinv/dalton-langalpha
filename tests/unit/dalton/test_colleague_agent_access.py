@@ -38,20 +38,20 @@ from langchain_core.messages import ToolMessage
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 
-from ptc_agent.agent.backends.automations import AutomationsBackend
-from ptc_agent.agent.backends.channels import ChannelsBackend
-from ptc_agent.agent.backends.db_json_route import UserDataValidationError
-from ptc_agent.agent.backends.langgraph_store import ReadOnlyStoreError, StoreBackend
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.agent.backends.subagents import SubagentsBackend
-from ptc_agent.agent.backends.user_data import UserDataBackend
-from ptc_agent.agent.filesystem_routes import (
+from src.server.agent_files.automations import AutomationsBackend
+from src.server.agent_files.channels import ChannelsBackend
+from src.server.agent_files.db_json_route import UserDataValidationError
+from harness.agent.backends.langgraph_store import ReadOnlyStoreError, StoreBackend
+from harness.agent.backends.sandbox import SandboxBackend
+from src.server.agent_files.subagents import SubagentsBackend
+from src.server.agent_files.user_data import UserDataBackend
+from harness.agent.filesystem_routes import (
     IdentityGates,
     build_filesystem_backend,
 )
-from ptc_agent.agent.middleware.provenance.middleware import ProvenanceMiddleware
-from ptc_agent.agent.middleware.runtime_context.baseline import _workspace_block
-from ptc_agent.agent.middleware.runtime_context.epoch import (
+from harness.agent.middleware.provenance.middleware import ProvenanceMiddleware
+from harness.agent.middleware.runtime_context.baseline import _workspace_block
+from harness.agent.middleware.runtime_context.epoch import (
     OTHER_COMPUTERS,
     OTHER_COMPUTERS_WITH_COLLEAGUE_WORKSPACE,
     BaselineEpoch,
@@ -59,12 +59,12 @@ from ptc_agent.agent.middleware.runtime_context.epoch import (
     Workspace,
     _workspace_row,
 )
-from ptc_agent.agent.middleware.runtime_context.profile import render_user_profile
-from ptc_agent.agent.middleware.runtime_context.templates import render_template
-from ptc_agent.agent.middleware.runtime_context.turn import TurnContextMiddleware
-from ptc_agent.core.paths import SandboxLayout
-from ptc_agent.core.sandbox.livefs_mount import CallContext
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.agent.middleware.runtime_context.profile import render_user_profile
+from harness.agent.middleware.runtime_context.templates import render_template
+from harness.agent.middleware.runtime_context.turn import TurnContextMiddleware
+from harness.core.paths import SandboxLayout
+from harness.core.sandbox.livefs_mount import CallContext
+from harness.core.sandbox.sandbox import Sandbox
 from src.dalton import access_tiers as access_tiers_mod
 from src.dalton import colleague_outbound_guard as guard_mod
 from src.dalton import settings as dalton_settings_mod
@@ -266,7 +266,7 @@ class TestStrictUtf8TextCopy:
             create_autospec(redactor_mod.get_vault_secrets_for_redaction, return_value={}),
         )
 
-        dest_sandbox = create_autospec(PTCSandbox, instance=True)
+        dest_sandbox = create_autospec(Sandbox, instance=True)
         dest_sandbox.aupload_file_bytes.return_value = True
         dest_sandbox.execute_bash_command.return_value = {"success": True, "exit_code": 0}
 
@@ -1338,7 +1338,7 @@ class TestKnowledgeToolsRoleScope:
 class TestCrossUserReadOnlyAndLiveFS:
     @pytest.mark.asyncio
     async def test_build_filesystem_backend_locks_all_routes_cross_user(self) -> None:
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         sandbox.working_dir = "/home/workspace"
         sandbox.layout = SandboxLayout(root="/home/workspace")
         sandbox.computer_root = "/home/workspace"
@@ -5197,7 +5197,7 @@ class TestColleagueWorkspaceProvenanceRedactor:
         from types import SimpleNamespace
         from unittest.mock import create_autospec
 
-        from src.ptc_agent.agent.middleware.provenance.middleware import ProvenanceMiddleware
+        from harness.agent.middleware.provenance.middleware import ProvenanceMiddleware
 
         def _redact(text: str | None) -> str | None:
             if text is None:

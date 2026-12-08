@@ -63,10 +63,10 @@ from src.server.auth import jwt_bearer, owner_requests, ws_auth
 from src.server.database.conversation import replay_rows as replay_rows_mod
 from src.server.database.conversation import turn_slices as slices_db
 from src.server.services import activity as activity_svc
-from src.server.services.history import replay as replay_mod
+from src.server.services.history.replay import pages as replay_mod
 from src.server.services.history import slices as slices_mod
 from src.server.services.history.reader import CheckpointHistoryReader, TurnAnchor
-from src.server.services.history.replay import PageBudget
+from src.server.services.history.replay.pages import PageBudget
 from src.server.services.history.replay.lines import encode as encode_lines
 from src.server.services.history.replay.lines import line_of as _line_of
 from src.server.services.preview_base import PreviewBase

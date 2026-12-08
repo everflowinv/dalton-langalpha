@@ -21,9 +21,9 @@ from fastapi import FastAPI, HTTPException
 import httpx
 import pytest
 
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.project_context import ProjectContext
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.core.paths import WorkspaceLayout
+from harness.core.project_context import ProjectContext
+from harness.core.sandbox.sandbox import Sandbox
 from src.dalton import chat_upload_storage
 import src.dalton.app.chat_uploads as chat_uploads_app
 from src.dalton.app.chat_uploads import router as chat_uploads_router
@@ -2252,7 +2252,7 @@ async def test_router_handle_api_exceptions_logger_and_real_sandbox_signatures(
     upload_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify @handle_api_exceptions(..., logger) logs and maps unexpected errors to 500,
-    and _FakeSandbox method signatures match real PTCSandbox parameters."""
+    and _FakeSandbox method signatures match real Sandbox parameters."""
     for method_name in (
         "workspace",
         "normalize_path",
@@ -2263,7 +2263,7 @@ async def test_router_handle_api_exceptions_logger_and_real_sandbox_signatures(
     ):
         real_params = [
             (p.name, p.kind)
-            for p in inspect.signature(getattr(PTCSandbox, method_name)).parameters.values()
+            for p in inspect.signature(getattr(Sandbox, method_name)).parameters.values()
         ]
         fake_params = [
             (p.name, p.kind)
@@ -3736,7 +3736,7 @@ async def test_direct_transfer_concurrent_downloads_and_restore_orphan_sweep_iso
     import subprocess
     import sys
     from pathlib import Path
-    from ptc_agent.core.sandbox import wsfiles_transfer_runtime as rt
+    from harness.core.sandbox import wsfiles_transfer_runtime as rt
 
     blob_slow = b"SLOW_DIRECT_ATTACHMENT_" * (64 * 1024)
     blob_fast = b"FAST_DIRECT_ATTACHMENT_" * (32 * 1024)
@@ -3968,7 +3968,7 @@ async def test_failed_steer_durable_replay_survives_outbox_retention_purge() -> 
     """Failed steer user content, ordered attachments, request_key, turn_index, and error
     survive purge_terminal_jobs via conversation_responses.replay_facts without duplicate entries."""
     from src.server.database.conversation.replay_rows import ThreadRows
-    from src.server.database.runs.outbox import (
+    from src.server.database.runs.steers import (
         _failed_steer_entry,
         merge_failed_steer_entries,
     )
@@ -4720,7 +4720,7 @@ async def test_target_lock_inode_stability_and_multiprocess_flock_coordination(
 
     direct_worker_code = (
         "import json, os, sys\n"
-        "from ptc_agent.core.sandbox import wsfiles_transfer_runtime as rt\n"
+        "from harness.core.sandbox import wsfiles_transfer_runtime as rt\n"
         "tmp_p, final_p, item_json, out_p = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
         "item = json.loads(item_json)\n"
         "res = rt._place(tmp_p, final_p, item, 200)\n"
@@ -5299,8 +5299,8 @@ async def test_crud_delete_requires_remote_grant_revocation_and_retries_cleanly_
 
     backend_worker_script = (
         "import asyncio, json, os, shlex, sys\n"
-        "from ptc_agent.core.paths import WorkspaceLayout\n"
-        "from ptc_agent.core.project_context import ProjectContext\n"
+        "from harness.core.paths import WorkspaceLayout\n"
+        "from harness.core.project_context import ProjectContext\n"
         "from src.dalton import chat_upload_storage\n"
         "from src.dalton.database import chat_uploads as db\n"
         "from src.dalton.services import chat_uploads as svc\n"
@@ -5528,7 +5528,7 @@ async def test_materialize_chat_uploads_direct_and_chunked_revoked_after_bytes_r
 
     direct_worker_code = (
         "import json, os, sys\n"
-        "from ptc_agent.core.sandbox import wsfiles_transfer_runtime as rt\n"
+        "from harness.core.sandbox import wsfiles_transfer_runtime as rt\n"
         "stage_p, target_p, item_json, out_p = sys.argv[1:5]\n"
         "item = json.loads(item_json)\n"
         "res = rt._place(stage_p, target_p, item, 200)\n"

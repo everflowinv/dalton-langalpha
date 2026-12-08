@@ -525,7 +525,7 @@ async def test_r7_langsmith_tracing_only_blocks_calendar_leaving_mail_connect_an
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.example.com")
     monkeypatch.setattr(
-        "src.server.database.encryption.encryption_configured", lambda: True
+        "src.config.encryption.encryption_configured", lambda: True
     )
     monkeypatch.setattr(oauth_mod, "encryption_configured", lambda: True)
 

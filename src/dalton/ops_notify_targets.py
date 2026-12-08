@@ -39,7 +39,7 @@ from src.dalton.deployment_credentials.store import (
     _col,
 )
 from src.dalton.settings import get_dalton_channel_gateway_url
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
 from src.server.services.setup_settings import follow as setup_follow
 

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, create_autospec, patch
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
-from ptc_agent.agent.middleware.plan_close_out import CLOSE_OUT_KEY
+from harness.agent.middleware.plan_close_out import CLOSE_OUT_KEY
 from src.dalton.channels.deliverable_text import (
     AUTOMATION_EMPTY_AFTER_TOOLS_SUMMARY,
     AUTOMATION_FILES_ONLY_EXCERPT,

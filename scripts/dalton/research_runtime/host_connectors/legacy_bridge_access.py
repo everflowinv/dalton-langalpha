@@ -204,7 +204,7 @@ def sanitize_legacy_bridge_tools_for_external(
                 copied["inputSchema"] = input_schema
             return copied
         if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
-            from ptc_agent.core.mcp_schema import MCPToolInfo
+            from harness.core.mcp_schema import MCPToolInfo
 
             return MCPToolInfo(
                 name=tool.name,

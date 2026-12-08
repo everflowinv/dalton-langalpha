@@ -9,8 +9,8 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.config.agent import AgentConfig, LLMConfig
-from ptc_agent.config.core import (
+from harness.config.agent import AgentConfig, LLMConfig
+from harness.config.core import (
     DaytonaConfig,
     FilesystemConfig,
     LoggingConfig,
@@ -190,7 +190,7 @@ async def models_client():
 
 @pytest.mark.asyncio
 async def test_models_endpoint_exposes_antigravity_series_and_keeps_legacy_keys(models_client):
-    from ptc_agent.config import agent as agent_cfg_mod
+    from harness.config import agent as agent_cfg_mod
 
     real_mc = LLM.get_model_config()
     agent_cfg = AgentConfig(
@@ -391,8 +391,8 @@ def _allow_only_policy(*models: str):
 
 
 def test_subagent_roles_antigravity_variant_respects_policy_allowlist():
-    from ptc_agent.agent.subagents.definition import SubagentDefinition
-    from ptc_agent.agent.subagents.merge import ResolvedSubagents
+    from harness.agent.subagents.definition import SubagentDefinition
+    from harness.agent.subagents.merge import ResolvedSubagents
     from src.server.services.llm.subagents import subagent_roles
 
     defn = SubagentDefinition(
@@ -433,7 +433,7 @@ def test_subagent_roles_antigravity_variant_respects_policy_allowlist():
 @pytest.mark.asyncio
 async def test_task_model_gate_variant_policy_and_effort_priority(monkeypatch):
     from types import SimpleNamespace
-    from ptc_agent.config.agent import CredentialSource, TaskAsk, TaskModel, TaskModelRefused
+    from harness.config.agent import CredentialSource, TaskAsk, TaskModel, TaskModelRefused
     from src.server.services.llm import task_model as tm
     from src.server.services.llm import user_models
     from src.server.services.llm.clients import ResolvedClient
@@ -535,7 +535,7 @@ async def test_task_model_gate_variant_policy_and_effort_priority(monkeypatch):
 async def test_resolve_llm_config_antigravity_dispatch_effort_respects_policy(monkeypatch):
     import copy
     from types import SimpleNamespace
-    from ptc_agent.config.agent import LLMConfig
+    from harness.config.agent import LLMConfig
     from src.server.services.llm import config as llm_cfg
     from src.server.services.llm import user_models
 
@@ -605,9 +605,9 @@ async def test_resolve_llm_config_antigravity_dispatch_effort_respects_policy(mo
 @pytest.mark.asyncio
 async def test_role_fallback_re_resolves_effort_in_both_directions(monkeypatch):
     from types import SimpleNamespace
-    from ptc_agent.agent.subagents.definition import SubagentDefinition
-    from ptc_agent.agent.subagents.merge import ResolvedSubagents
-    from ptc_agent.config.agent import CredentialSource
+    from harness.agent.subagents.definition import SubagentDefinition
+    from harness.agent.subagents.merge import ResolvedSubagents
+    from harness.config.agent import CredentialSource
     from src.server.services.llm import clients as llm_clients
     from src.server.services.llm import user_models
     from src.server.services.llm.clients import ResolvedClient
@@ -811,7 +811,7 @@ async def test_dispatch_result_reports_actual_model_separately_from_requested_mo
 @pytest.mark.asyncio
 async def test_task_model_gate_maps_antigravity_effort_to_variant_and_omits_raw_effort(monkeypatch):
     from types import SimpleNamespace
-    from ptc_agent.config.agent import CredentialSource, TaskAsk, TaskModel
+    from harness.config.agent import CredentialSource, TaskAsk, TaskModel
     from src.server.services.llm import task_model as tm
     from src.server.services.llm import user_models
     from src.server.services.llm.clients import ResolvedClient

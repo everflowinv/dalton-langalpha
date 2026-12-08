@@ -18,7 +18,7 @@ import pytest
 
 from src.dalton.data_map import builder as map_builder
 from src.dalton.data_map import health as health_mod
-from src.ptc_agent.agent.prompts.loader import PromptLoader
+from harness.agent.prompts.loader import PromptLoader
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"

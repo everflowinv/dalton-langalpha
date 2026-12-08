@@ -8,12 +8,12 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.core.session import Session
-from src.server.handlers.chat import ptc_run, request_prep
+from harness.config.agent import AgentConfig
+from harness.core.session import Session
+from src.server.handlers.chat import agent_run as ptc_run, request_prep
 from src.server.models.chat import ChatRequest
 from src.server.services import automation_delivery, automation_settlement, user_skills
-from src.server.services.egress.direct_tools import order_ledger_for_turn
+from src.packs.finance.pack import order_ledger_for_turn
 from src.server.services.report_back.handoff import carry
 from src.server.services.shared_workspaces import turn as turn_mod
 from src.server.services.shared_workspaces.turn import TurnIdentity
@@ -22,7 +22,7 @@ from src.server.services.turn_runtime import TurnRoute
 from src.server.services.wakeups import cancel_notice
 from src.server.services.workspace_manager import WorkspaceManager
 
-PTC = "src.server.handlers.chat.ptc_run"
+PTC = "src.server.handlers.chat.agent_run"
 
 
 class _CapturedConfig(Exception):
@@ -113,7 +113,7 @@ async def _capture_graph_config(
             ("build_run_credit_gate", create_autospec(ptc_run.build_run_credit_gate, return_value=None)),
             ("apply_fetch_override", create_autospec(ptc_run.apply_fetch_override, return_value=None)),
             ("update_workspace_activity", create_autospec(ptc_run.update_workspace_activity, return_value=None)),
-            ("build_ptc_graph_with_session", create_autospec(ptc_run.build_ptc_graph_with_session, return_value=object())),
+            ("build_agent_graph_with_session", create_autospec(ptc_run.build_agent_graph_with_session, return_value=object())),
             ("turn_start_checkpoint_id", create_autospec(ptc_run.turn_start_checkpoint_id, return_value=None)),
             (
                 "_fire_and_forget",
@@ -225,7 +225,7 @@ async def _capture_graph_config(
             )
         )
 
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=request,
             thread_id="t-1",
             run_id="r-2",

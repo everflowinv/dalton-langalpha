@@ -18,24 +18,24 @@ import pytest
 from langchain.agents import create_agent as langchain_create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
-from ptc_agent.agent.agent import PTCAgent, task_middleware as real_task_middleware
-from ptc_agent.agent.insight_graph import (
+from harness.agent.agent import AgentBuilder, task_middleware as real_task_middleware
+from src.packs.finance.insight_graph import (
     INSIGHT_RESEARCH_PROMPT,
     background_client as real_insight_background_client,
     build_insight_graph,
     insight_tools,
 )
-from ptc_agent.agent.middleware.compaction import compact as compact_mod
-from ptc_agent.agent.subagents.compiler import SubagentCompiler
-from ptc_agent.agent.subagents.definition import SubagentDefinition
-from ptc_agent.config.agent import AgentConfig
-from ptc_agent.config.file_utils import load_yaml_config
-from ptc_agent.config.loaders import load_from_dict
-from ptc_agent.core.mcp_registry import MCPRegistry
-from ptc_agent.core.paths import SandboxLayout, WorkspaceLayout
-from ptc_agent.core.sandbox.asset_gate import AssetGate
-from ptc_agent.core.sandbox.livefs_mount import MountHandle
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.agent.middleware.compaction import compact as compact_mod
+from harness.agent.subagents.compiler import SubagentCompiler
+from harness.agent.subagents.definition import SubagentDefinition
+from harness.config.agent import AgentConfig
+from harness.config.file_utils import load_yaml_config
+from harness.config.loaders import load_from_dict
+from harness.core.mcp_registry import MCPRegistry
+from harness.core.paths import SandboxLayout, WorkspaceLayout
+from harness.core.sandbox.asset_gate import AssetGate
+from harness.core.sandbox.livefs_mount import MountHandle
+from harness.core.sandbox.sandbox import Sandbox
 from src.config.core import clear_config_cache
 from src.dalton.settings import get_dalton_config
 from src.dalton.web_search_spec import adapt_insight_user_prompt
@@ -90,7 +90,7 @@ def _build_and_capture_tools(
     *,
     role: str = "analyst",
 ) -> tuple[set[str], dict[str, set[str]]]:
-    import ptc_agent.agent.agent as agent_mod
+    import harness.agent.agent as agent_mod
 
     config = _load_real_agent_config()
 
@@ -108,7 +108,7 @@ def _build_and_capture_tools(
         captured_subagents.append(list(subagents))
         return real_task_middleware(subagents, *args, **kwargs)
 
-    sandbox = create_autospec(PTCSandbox, instance=True)
+    sandbox = create_autospec(Sandbox, instance=True)
     sandbox.assets = AssetGate()
     sandbox.config = config.to_core_config()
     sandbox.working_dir = "/home/workspace"
@@ -145,7 +145,7 @@ def _build_and_capture_tools(
         create_autospec(real_task_middleware, side_effect=_spy_task_middleware),
     )
 
-    PTCAgent(config).create_agent(
+    AgentBuilder(config).build(
         llm=fake_llm,
         thread_id="11111111-1111-1111-1111-111111111111",
         sandbox=sandbox,
@@ -164,7 +164,7 @@ def _build_and_capture_tools(
 
 
 def _build_and_capture_insight(monkeypatch: pytest.MonkeyPatch) -> tuple[set[str], str]:
-    from ptc_agent.agent import insight_graph as insight_mod
+    from src.packs.finance import insight_graph as insight_mod
 
     config = _load_real_agent_config()
     fake_llm = GenericFakeChatModel(messages=iter([]))

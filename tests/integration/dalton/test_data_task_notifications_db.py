@@ -1405,7 +1405,7 @@ async def test_unbound_admin_group_delivery_workspace_gate_and_real_vault_startu
                 set_active_snapshot,
             )
             from src.dalton.deployment_credentials.store import read_settings_snapshot
-            from src.server.database.encryption import get_encryption_key
+            from src.config.encryption import get_encryption_key
             from src.server.services.setup_settings import environment as setup_env
             from src.server.services.setup_settings.catalog import key_specs
 

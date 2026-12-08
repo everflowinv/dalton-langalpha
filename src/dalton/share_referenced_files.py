@@ -535,7 +535,7 @@ async def _load_projected_fallback_texts(
     """Best-effort replay projection fallback when a settled turn has no stored ``turn_slices``."""
     try:
         from src.server.database.conversation.replay_rows import get_replay_thread_data
-        from src.server.services.history.replay import read_replay_page
+        from src.server.services.history.replay.pages import read_replay_page
 
         effective = segment
         if segment.borrowed is not None:

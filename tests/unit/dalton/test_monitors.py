@@ -866,7 +866,7 @@ async def test_checklist_6_data_job_publish_dedup_unregistered_and_failure(
 async def test_checklist_7_realtime_data_origin_null_etag_304_and_sandbox_csp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.server.app.setup import _CORSMiddleware
+    from src.server.app.middleware import _CORSMiddleware
     from src.server.database import artifacts as artifacts_db
 
     monitor = _make_monitor(owner_user_id="int-1", visibility="company", acl_revision=1)

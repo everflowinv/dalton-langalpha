@@ -17,7 +17,7 @@ from src.dalton.coverage import dedup as dedup_mod
 from src.dalton.coverage.identity import normalize_ticker_key
 from src.dalton.coverage.locked_recheck import WORKSPACE_COMPANY_TICKER_CONFIG_KEY
 from src.dalton.coverage import units as units_mod
-from src.server.services.computer_errors import DuplicateWorkspaceConflictError
+from src.server.contracts.computer_errors import DuplicateWorkspaceConflictError
 
 logger = logging.getLogger(__name__)
 

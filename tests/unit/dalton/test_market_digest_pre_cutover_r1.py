@@ -1702,7 +1702,7 @@ async def test_b3_render_single_lock_and_pending_remove_before_unlink_recovery(
     import shlex
 
     from src.dalton.conversations import render as render_mod
-    from src.ptc_agent.agent.backends.sandbox import SandboxBackend
+    from harness.agent.backends.sandbox import SandboxBackend
 
     fixed_fence = tmp_path / "b3_fence"
     stage_root = tmp_path / "b3_stage"

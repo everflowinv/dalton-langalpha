@@ -22,7 +22,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+from harness.agent.middleware.background_subagent.workflow.engine import (
     WorkflowLimits,
     run_workflow_script,
 )
@@ -392,7 +392,7 @@ IC_PARAMS: dict[str, Any] = {
 
 
 def _script(name: str) -> str:
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
 
@@ -409,7 +409,7 @@ async def _run(name: str, params: dict[str, Any], host: ScriptedHost) -> Any:
     """
     # The engine sees a create_autospec of the real WorkflowHost Protocol; the
     # scripted host only supplies the answers through side_effect.
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
     )
 
@@ -899,7 +899,7 @@ class _ScreeningHost(CapturingHost):
 @pytest.mark.parametrize("name", sorted(_WORKFLOW_PARAMS))
 @pytest.mark.asyncio
 async def test_every_dispatch_schema_passes_real_validate_dispatch(name: str) -> None:
-    from ptc_agent.agent.middleware.background_subagent.workflow.validation import (
+    from harness.agent.middleware.background_subagent.workflow.validation import (
         validate_dispatch,
     )
     from src.config.models import WorkflowOrchestrationConfig
@@ -1400,7 +1400,7 @@ class DiskHost(ScriptedHost):
 
 
 def test_scripted_hosts_match_the_workflow_host_protocol() -> None:
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowHost,
     )
 

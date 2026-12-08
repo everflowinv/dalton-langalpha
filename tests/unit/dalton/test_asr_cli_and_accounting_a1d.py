@@ -1136,7 +1136,7 @@ def test_cli_smooth_backoff_on_network_errors_and_bridge_restart(
 
 def test_skill_docs_require_main_agent_and_subagent_refuses_run_in_background() -> None:
     """Skill docs explicitly state transcription must be initiated by the main agent via `Bash(run_in_background=True)` because subagents do not support background commands."""
-    from ptc_agent.agent.tools.bash import _SUBAGENT_REFUSED_ARGS
+    from harness.agent.tools.bash import _SUBAGENT_REFUSED_ARGS
 
     assert "run_in_background" in _SUBAGENT_REFUSED_ARGS
 

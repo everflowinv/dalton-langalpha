@@ -434,8 +434,8 @@ async def _resolve_workspace_sandbox_backend(
     conn: Any = None,
 ) -> Any:
     """Resolve a ``SandboxBackend`` for the task's dedicated non-Home workspace."""
-    from ptc_agent.agent.backends.sandbox import SandboxBackend
-    from ptc_agent.core.paths import SandboxLayout
+    from harness.agent.backends.sandbox import SandboxBackend
+    from harness.core.paths import SandboxLayout
     from src.server.database.workspace import get_workspace
     from src.server.services.workspace_manager import WorkspaceManager
 

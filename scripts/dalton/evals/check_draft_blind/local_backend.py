@@ -18,7 +18,7 @@ class LocalDirBackend:
     """Read/write workspace files against a local directory on disk.
 
     Method signatures and not-found semantics match ``SandboxBackend``
-    (``src/ptc_agent/agent/backends/sandbox.py``):
+    (``src/harness/agent/backends/sandbox.py``):
     - ``workspace_dir``: absolute POSIX path to the root directory
     - ``aread_text(file_path) -> str | None``
     - ``adownload_file_bytes(file_path) -> bytes | None``

@@ -47,8 +47,8 @@ if str(REPO_ROOT) not in sys.path:
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from PIL import Image, ImageDraw
 
-from src.ptc_agent.agent.middleware.file_operations.multimodal import build_content_blocks
-from src.ptc_agent.agent.transcript.render import visible_text
+from harness.agent.middleware.file_operations.multimodal import build_content_blocks
+from harness.agent.transcript.render import visible_text
 
 # 5x7 crisp pixel-art digit bitmaps so image rendering never depends on system TTF fonts.
 _DIGIT_BITMAPS: dict[str, tuple[str, ...]] = {
@@ -106,7 +106,7 @@ def _client_secret_values(client: Any) -> tuple[str, ...]:
 
 def _format_safe_error(exc: BaseException, *, secrets: Sequence[str] = ()) -> str:
     """Return a concise, single-line error summary free of headers and tokens."""
-    from src.server.utils.error_sanitization import sanitize_error_text, single_line
+    from src.utils.error_text import sanitize_error_text, single_line
 
     status = getattr(exc, "status_code", None)
     if status is None:

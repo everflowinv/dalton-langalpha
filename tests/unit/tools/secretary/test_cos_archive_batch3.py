@@ -11,13 +11,13 @@ from unittest.mock import create_autospec
 import pytest
 from langchain_core.messages import AIMessage
 
-from ptc_agent.core.sandbox.runtime import SandboxTransientError
+from harness.core.sandbox.runtime import SandboxTransientError
 from src.server.database import computer as computer_db
 from src.server.database import workspace as workspace_db
 from src.server.database import workspace_folders
 from src.server.handlers.checkpoint_handler import _snapshot_matches_action
 from src.server.services import home_placement
-from src.server.services.computer_errors import ArchiveScopeChangedError
+from src.server.contracts.computer_errors import ArchiveScopeChangedError
 from src.server.services.workspace_manager import WorkspaceManager
 from src.tools.secretary import tools as secretary_tools
 from src.tools.secretary._commands import puts_card

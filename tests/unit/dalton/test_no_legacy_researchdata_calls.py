@@ -173,8 +173,8 @@ _INFRA_EXEMPT_FILES: frozenset[str] = frozenset(
         "src/dalton/tools/wiki_tools.py",
         "src/dalton/research_host/app.py",
         "src/dalton/research_host/connector_registry.py",
-        "src/ptc_agent/core/sandbox/execution.py",
-        "src/ptc_agent/agent/prompts/templates/components/tool_guide.md.j2",
+        "src/harness/core/sandbox/execution.py",
+        "src/harness/agent/prompts/templates/components/tool_guide.md.j2",
         # Centralized sandbox script transport adapters (dedicated highest priority, legacy fallback in b3b_steady)
         "plugins/dalton/skills/dalton-conventions/scripts/connector_transport.py",
         "plugins/dalton/skills/dalton-thesis-delta/scripts/collect.py",
@@ -714,7 +714,7 @@ def test_tool_guide_template_uses_batch4_connector_when_enabled() -> None:
     """`tool_guide.md.j2` must point to `dalton_market_regime` when `batch4_connectors_enabled` is True."""
     tpl = (
         REPO_ROOT
-        / "src/ptc_agent/agent/prompts/templates/components/tool_guide.md.j2"
+        / "src/harness/agent/prompts/templates/components/tool_guide.md.j2"
     ).read_text(encoding="utf-8")
     assert "batch4_connectors_enabled" in tpl
     assert "dalton_market_regime" in tpl

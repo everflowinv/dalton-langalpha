@@ -19,7 +19,7 @@ from src.dalton.database import data_map as db_data_map
 from src.dalton.tools import build_dalton_tools
 from src.dalton.web_search import formatting as web_formatting
 from src.dalton.web_search import gemini_grounding as grounding_mod
-from src.ptc_agent.agent.prompts.loader import PromptLoader
+from harness.agent.prompts.loader import PromptLoader
 import src.tools.market_data.implementations as market_impl
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

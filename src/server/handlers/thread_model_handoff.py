@@ -117,7 +117,7 @@ async def inspect_hand_off(
 
 
 async def _brief_handoff_still_owed(thread_id: str) -> bool:
-    from ptc_agent.agent.middleware.compaction.brief import brief_owed
+    from harness.agent.middleware.compaction.brief import brief_owed
     from src.server.services.history.reader import CheckpointHistoryReader
     from src.server.utils.checkpoint_helpers import (
         get_checkpointer,

@@ -19,29 +19,29 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from ptc_agent.agent.middleware.background_subagent import dispatch as dispatch_mod
-from ptc_agent.agent.middleware.background_subagent.middleware import (
+from harness.agent.middleware.background_subagent import dispatch as dispatch_mod
+from harness.agent.middleware.background_subagent.middleware import (
     BackgroundSubagentMiddleware,
 )
-from ptc_agent.agent.middleware.background_subagent.registry import (
+from harness.agent.middleware.background_subagent.registry import (
     BackgroundTask,
     BackgroundTaskRegistry,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
-from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+from harness.agent.middleware.background_subagent.workflow import tool as wf_tool_mod
+from harness.agent.middleware.background_subagent.workflow.driver import (
     WorkflowDriver,
     WorkflowRunError,
     WorkflowRunSpec,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+from harness.agent.middleware.background_subagent.workflow.engine import (
     WorkflowLimits,
     compile_check,
     run_workflow_script,
 )
-from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+from harness.agent.middleware.background_subagent.workflow.prebuilt import (
     PrebuiltWorkflowRegistry,
 )
-from ptc_agent.core.sandbox import wsfiles_transfer_runtime as ws_rt
+from harness.core.sandbox import wsfiles_transfer_runtime as ws_rt
 from src.config.models import WorkflowOrchestrationConfig
 from src.dalton import settings as dalton_settings
 from src.dalton.publish import audit as audit_mod

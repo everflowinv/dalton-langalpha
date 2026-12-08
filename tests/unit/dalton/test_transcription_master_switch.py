@@ -17,7 +17,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from ptc_agent.agent.middleware.skills.dalton_registry import (
+from harness.agent.middleware.skills.dalton_registry import (
     _HIDDEN_DALTON_SKILLS,
     build_dalton_skill_definitions,
 )

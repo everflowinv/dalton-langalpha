@@ -19,7 +19,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from ptc_agent.core.sandbox import mcp_client_runtime
+from harness.core.sandbox import mcp_client_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COLLECT_SCRIPT_PATH = (

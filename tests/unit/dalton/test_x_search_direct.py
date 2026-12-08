@@ -372,9 +372,9 @@ async def test_bad_request_is_a_parameter_error(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_create_agent_mounts_x_search_from_the_switch() -> None:
-    from src.ptc_agent.agent.agent import PTCAgent
+    from harness.agent.agent import AgentBuilder
 
-    source = inspect.getsource(PTCAgent.create_agent)
+    source = inspect.getsource(AgentBuilder.build)
     start = source.index("x_search_tools")
     block = source[start : source.index("crawl_tools", start)]
     assert "x_search_enabled" in block

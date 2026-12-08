@@ -5,7 +5,7 @@
    ``PATCH /api/v1/plugins/{name}/enabled``, ``GET /api/v1/mcp/builtin-servers``,
    and ``resolve_mcp_config`` (including legacy ``('bundle', 'dalton-data')``
    inheritance, re-enable override, re-disable, and capability-gated hiding).
-4. ``src/ptc_agent/config/utils.py`` MCP merge capability filtering.
+4. ``src/harness/config/utils.py`` MCP merge capability filtering.
 5. ``src/dalton/llm/overlay.py`` generic-only pruning when ``native_oauth_sync`` is off.
 """
 
@@ -26,7 +26,7 @@ from psycopg import AsyncConnection, AsyncCursor
 from psycopg.errors import OperationalError, UndefinedTable
 from sqlalchemy.engine import Connection, Result
 
-from ptc_agent.config.utils import create_mcp_config
+from harness.config.utils import create_mcp_config
 from src.config.core import clear_config_cache
 from src.dalton.app import oauth_native as oauth_native_app
 from src.dalton.capabilities import (
@@ -784,7 +784,7 @@ class TestPluginToggleThreeWayConsistency:
 
 
 # ---------------------------------------------------------------------------
-# 4. MCP merge filtering (src/ptc_agent/config/utils.py)
+# 4. MCP merge filtering (src/harness/config/utils.py)
 # ---------------------------------------------------------------------------
 
 

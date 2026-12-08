@@ -21,7 +21,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import psycopg
 import pytest
 
-from ptc_agent.agent.middleware.compaction.utils import (
+from harness.agent.middleware.compaction.utils import (
     COMPACTION_SUMMARY_KEY,
     SIDECAR_KEY,
     SUMMARIZED_KEY,

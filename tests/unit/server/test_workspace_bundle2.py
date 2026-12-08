@@ -17,7 +17,7 @@ from src.server.app import workspaces as workspaces_app
 from src.server.dependencies.principal import Principal
 from src.server.models.computer import ComputerStatus
 from src.server.models.workspace import WorkspaceCreate
-from src.server.services.computer_errors import ComputerArchivingError
+from src.server.contracts.computer_errors import ComputerArchivingError
 from src.server.services.workspace_manager import WorkspaceManager
 
 USER_ID = "user-server-b2"

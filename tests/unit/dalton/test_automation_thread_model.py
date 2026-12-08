@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
-from ptc_agent.config.agent import CredentialSource
+from harness.config.agent import CredentialSource
 from scripts.dalton.ops import automation_thread_models
 from src.dalton.services import automation_thread_model
 from src.server.database import automation as auto_db
@@ -227,7 +227,7 @@ def _send_route_stubs(
             "src.server.services.workspace_manager.WorkspaceManager.get_instance",
             return_value=wm_singleton,
         ),
-        patch("src.server.handlers.chat.astream_ptc_workflow", side_effect=_fake_astream),
+        patch("src.server.handlers.chat.astream_agent_workflow", side_effect=_fake_astream),
         patch(f"{_THREADS_MOD}.observe_chat_stream", side_effect=lambda gen, **_: gen),
         patch("src.server.dependencies.usage_limits.release_burst_slot", AsyncMock()),
         patch(f"{_THREADS_MOD}._assert_stream_transport_ready", AsyncMock()),
@@ -938,7 +938,7 @@ def test_subagent_runs_query_uses_existing_columns():
 
 
 def _make_ptc_agent_config(model_name: str):
-    from ptc_agent.config.agent import AgentConfig, LLMConfig
+    from harness.config.agent import AgentConfig, LLMConfig
 
     cfg = create_autospec(AgentConfig, instance=True)
     llm_cfg = create_autospec(LLMConfig, instance=True)
@@ -1059,7 +1059,7 @@ async def _drive_automation_ptc_through_begin_run(
     from src.server.database import conversation as qr_db
     from src.server.database.runs import lifecycle as tl_db
     from src.server.dependencies import usage_limits
-    from src.server.handlers.chat import ptc_run
+    from src.server.handlers.chat import agent_run as ptc_run
     from src.server.services.llm import config as llm_config_mod
     from src.server.services.report_back.handoff import carry
     from src.server.services.shared_workspaces import turn as _turn_mod
@@ -1199,7 +1199,7 @@ async def _drive_automation_ptc_through_begin_run(
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
-        gen = ptc_run.astream_ptc_workflow(
+        gen = ptc_run.astream_agent_workflow(
             request=request,
             thread_id=_THREAD,
             run_id=_RUN_0,
@@ -1527,7 +1527,7 @@ async def test_reusing_precreated_empty_thread_at_turn_zero_never_writes_model(
 @pytest.mark.asyncio
 async def test_precreated_empty_thread_end_to_end_via_executor_continue_strategy_leaves_llm_model_null():
     """Pre-created empty thread pinned to a thread_strategy='continue' automation gets turn_index=0
-    when AutomationExecutor drives astream_ptc_workflow, yet conversation_threads.llm_model stays NULL."""
+    when AutomationExecutor drives astream_agent_workflow, yet conversation_threads.llm_model stays NULL."""
     from src.dalton.autonomy import preflight as dalton_preflight
     from src.dalton.database import automation_recycle
     from src.server.database import conversation as qr_db
@@ -1674,7 +1674,7 @@ async def test_precreated_empty_thread_end_to_end_via_executor_continue_strategy
             ),
         ),
         patch(
-            "src.server.handlers.chat.astream_ptc_workflow",
+            "src.server.handlers.chat.astream_agent_workflow",
             side_effect=lambda **kw: _run_ptc_turn(**kw),
         ),
     ):

@@ -41,10 +41,10 @@ from src.dalton.public_stdio_metrics import (
     load_public_stdio_metrics_document,
     record_public_stdio_trace_outcomes,
 )
-from src.ptc_agent.agent.middleware.direct_mcp import METADATA_KEY
-from src.ptc_agent.agent.middleware.provenance.middleware import ProvenanceMiddleware
-from src.ptc_agent.agent.provenance.trace import sources_from_trace
-from src.ptc_agent.core.sandbox import mcp_client_runtime
+from harness.agent.middleware.direct_mcp import METADATA_KEY
+from harness.agent.middleware.provenance.middleware import ProvenanceMiddleware
+from harness.agent.provenance.trace import sources_from_trace
+from harness.core.sandbox import mcp_client_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DALTON_DIR = REPO_ROOT / "scripts" / "dalton"

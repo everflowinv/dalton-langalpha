@@ -98,11 +98,13 @@ from src.server.database.pool import (  # noqa: E402
 )
 from src.server.database.runs.lifecycle import workspace_has_live_runs  # noqa: E402
 from src.server.database.runs.outbox import (  # noqa: E402
-    _ALERT_REVIVALS_SQL,
     _REVIVED_OWED_SQL,
     _REVIVED_TYPES_SQL,
-    revive_dead_alerts,
     revive_dead_cleanup_jobs,
+)
+from src.server.database.runs.outbox_alerts import (  # noqa: E402
+    _ALERT_REVIVALS_SQL,
+    revive_dead_alerts,
 )
 from src.server.database.wakeups.contract import (  # noqa: E402
     WAKEUP_OWED_SQL,

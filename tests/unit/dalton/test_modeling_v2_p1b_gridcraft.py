@@ -21,7 +21,7 @@ from lxml import etree
 import openpyxl
 import pytest
 
-from ptc_agent.core.sandbox.toolset_runtime import converge, units
+from harness.core.sandbox.toolset_runtime import converge, units
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL_SCRIPTS_DIR = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-model" / "scripts"

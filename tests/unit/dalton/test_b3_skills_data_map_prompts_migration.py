@@ -13,13 +13,13 @@ import psycopg
 import pytest
 from alembic.operations import Operations
 
-from ptc_agent.agent.backends import automations as automations_backend_mod
-from ptc_agent.agent.middleware.runtime_context.profile import answer_preferences
-from ptc_agent.agent.middleware.skills import content as skill_content_mod
-from ptc_agent.agent.middleware.skills import dalton_registry as dalton_reg_mod
-from ptc_agent.agent.middleware.skills import registry as skill_reg_mod
-from ptc_agent.agent.prompts import loader as prompt_loader_mod
-from ptc_agent.config.core import (
+from src.server.agent_files import automations as automations_backend_mod
+from harness.agent.middleware.runtime_context.profile import answer_preferences
+from harness.agent.middleware.skills import content as skill_content_mod
+from harness.agent.middleware.skills import dalton_registry as dalton_reg_mod
+from harness.agent.middleware.skills import registry as skill_reg_mod
+from harness.agent.prompts import loader as prompt_loader_mod
+from harness.config.core import (
     CoreConfig,
     DaytonaConfig,
     FilesystemConfig,
@@ -28,9 +28,9 @@ from ptc_agent.config.core import (
     SandboxConfig,
     SecurityConfig,
 )
-from ptc_agent.core.sandbox import assets as sandbox_assets_mod
-from ptc_agent.core.sandbox import ptc_sandbox as ptc_sandbox_mod
-from ptc_agent.core.sandbox.runtime import (
+from harness.core.sandbox import assets as sandbox_assets_mod
+from harness.core.sandbox import sandbox as ptc_sandbox_mod
+from harness.core.sandbox.runtime import (
     ExecResult,
     RuntimeState,
     SandboxProvider,
@@ -293,7 +293,7 @@ class TestSkillCapabilityInterceptionAndPrune:
             create_autospec(ptc_sandbox_mod.create_provider, return_value=mock_provider),
         )
 
-        sandbox = ptc_sandbox_mod.PTCSandbox(config=_make_sandbox_config())
+        sandbox = ptc_sandbox_mod.Sandbox(config=_make_sandbox_config())
         sandbox.runtime = mock_runtime
         skills_base = "/home/workspace/.agents/skills"
 
@@ -371,7 +371,7 @@ class TestSkillCapabilityInterceptionAndPrune:
             captured_entries.update(entries)
             return {"version": 1, "skills": dict(entries)}, []
 
-        from ptc_agent.core.sandbox import skill_sync as skill_sync_mod
+        from harness.core.sandbox import skill_sync as skill_sync_mod
 
         monkeypatch.setattr(
             skill_sync_mod,
@@ -431,7 +431,7 @@ class TestSkillCapabilityInterceptionAndPrune:
         import subprocess as _subprocess
         import sys as _sys
 
-        from ptc_agent.core.sandbox import skill_sync as skill_sync_mod
+        from harness.core.sandbox import skill_sync as skill_sync_mod
 
         user_base = tmp_path / ".agents" / "skills"
         ws_base = tmp_path / "ws-a" / ".agents" / "skills"

@@ -152,7 +152,7 @@ def _assert_no_proprietary_terms(text: str, *, label: str) -> None:
 
 
 def _reset_caches() -> None:
-    from ptc_agent.agent.prompts import loader as prompt_loader_mod
+    from harness.agent.prompts import loader as prompt_loader_mod
     from src.config.core import clear_config_cache
     from src.dalton.data_map import builder as map_builder
     from src.dalton.settings import get_dalton_config
@@ -164,8 +164,8 @@ def _reset_caches() -> None:
 
 
 def check_skills_interception() -> dict[str, Any]:
-    from ptc_agent.agent.middleware.skills import content as skill_content
-    from ptc_agent.agent.middleware.skills import dalton_registry, registry
+    from harness.agent.middleware.skills import content as skill_content
+    from harness.agent.middleware.skills import dalton_registry, registry
     from src.dalton.profile import DeploymentProfile, resolve_profile
 
     assert resolve_profile() is DeploymentProfile.CORE, (
@@ -198,10 +198,10 @@ def check_skills_interception() -> dict[str, Any]:
 
 
 async def check_managed_skill_prune() -> dict[str, Any]:
-    from ptc_agent.agent.middleware.skills import dalton_registry
-    from ptc_agent.core.paths import SandboxLayout
-    from ptc_agent.core.sandbox import assets as sandbox_assets
-    from ptc_agent.core.sandbox.runtime import ExecResult
+    from harness.agent.middleware.skills import dalton_registry
+    from harness.core.paths import SandboxLayout
+    from harness.core.sandbox import assets as sandbox_assets
+    from harness.core.sandbox.runtime import ExecResult
 
     class _TempDirRuntime:
         def __init__(self, root: Path) -> None:
@@ -285,8 +285,8 @@ async def check_managed_skill_prune() -> dict[str, Any]:
 
 
 def check_prompts_data_map_automations() -> dict[str, Any]:
-    from ptc_agent.agent.backends.automations import render_automations_readme
-    from ptc_agent.agent.prompts.loader import PromptLoader
+    from src.server.agent_files.automations import render_automations_readme
+    from harness.agent.prompts.loader import PromptLoader
     from src.dalton.data_map import builder as map_builder
 
     map_builder.set_turn_data_map(None)
@@ -349,9 +349,9 @@ def check_prompts_data_map_automations() -> dict[str, Any]:
 
 
 def check_skills_and_workflows() -> dict[str, Any]:
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import compile_check
-    from ptc_agent.agent.middleware.skills import dalton_registry
-    from ptc_agent.agent.middleware.skills import registry as skill_registry
+    from harness.agent.middleware.background_subagent.workflow.engine import compile_check
+    from harness.agent.middleware.skills import dalton_registry
+    from harness.agent.middleware.skills import registry as skill_registry
     from src.dalton.capabilities import effective_capabilities
     from src.dalton.content_assembly import read_assembled_text
     from src.dalton.publish.review import load_agent_body

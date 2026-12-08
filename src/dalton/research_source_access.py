@@ -73,7 +73,7 @@ from src.dalton.settings import (
     has_explicit_research_host_url,
     is_dalton_enabled,
 )
-from src.server.database.encryption import encryption_configured, get_encryption_key
+from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import (
     get_db_connection,
     get_or_create_pool,
@@ -1326,7 +1326,7 @@ def sanitize_federated_tools_for_external(
                 copied["inputSchema"] = input_schema
             return copied
         if hasattr(tool, "to_dict") and hasattr(tool, "server_name"):
-            from ptc_agent.core.mcp_schema import MCPToolInfo
+            from harness.core.mcp_schema import MCPToolInfo
 
             return MCPToolInfo(
                 name=tool.name,

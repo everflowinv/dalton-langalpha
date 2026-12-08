@@ -1721,7 +1721,7 @@ def _scoped_plugin_blueprints() -> tuple[Any, ...]:
     scope = _catalog_eval_scope_var.get()
     if scope is not None and scope.plugin_blueprints is not None:
         return scope.plugin_blueprints
-    from ptc_agent.config.plugins import bundled_deployment_blueprints
+    from harness.config.plugins import bundled_deployment_blueprints
 
     loaded = tuple(bundled_deployment_blueprints(include_disabled=True))
     if scope is not None:
@@ -1766,7 +1766,7 @@ def _safe_enabled_mcp_server_names() -> frozenset[str] | None:
     scope = _catalog_eval_scope_var.get()
     if scope is not None and scope.enabled_mcp_resolved:
         return scope.enabled_mcp_names
-    from ptc_agent.core.mcp_registry import resolve_enabled_mcp_server_names
+    from harness.core.mcp_registry import resolve_enabled_mcp_server_names
 
     try:
         names: frozenset[str] | None = resolve_enabled_mcp_server_names()

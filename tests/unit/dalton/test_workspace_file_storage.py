@@ -36,7 +36,7 @@ from unittest.mock import create_autospec, patch
 import pytest
 from fastapi import HTTPException
 
-from ptc_agent.core.sandbox.runtime import STREAM_CHUNK_BYTES
+from harness.core.sandbox.runtime import STREAM_CHUNK_BYTES
 from src.dalton import company_identity
 from src.dalton import storage_keys
 from src.dalton import streaming_redactor as sr_mod

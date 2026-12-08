@@ -22,13 +22,13 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
-from ptc_agent.config.core import DockerConfig
-from ptc_agent.config.file_utils import load_yaml_config
-from ptc_agent.config.loaders import load_from_dict
-from ptc_agent.core.paths import WorkspaceLayout
-from ptc_agent.core.sandbox import wsfiles_transfer_runtime as transfer_rt
-from ptc_agent.core.sandbox.providers.docker import DockerProvider
-from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+from harness.config.core import DockerConfig
+from harness.config.file_utils import load_yaml_config
+from harness.config.loaders import load_from_dict
+from harness.core.paths import WorkspaceLayout
+from harness.core.sandbox import wsfiles_transfer_runtime as transfer_rt
+from harness.core.sandbox.providers.docker import DockerProvider
+from harness.core.sandbox.sandbox import Sandbox
 from src.dalton import chat_upload_storage as storage
 from src.dalton import transcription_storage as asr_storage
 from src.dalton.app.chat_uploads import (
@@ -577,7 +577,7 @@ class TestPlaceRowProfileRoutingAndTransferHeaders:
 
         payload = b"core-profile-upload-bytes"
         row = _make_ready_row(payload=payload)
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         layout = WorkspaceLayout(root="/home/workspace", dir_name="ws-a")
         rel_path = f"work/uploads/{row['safe_filename']}"
         abs_path = f"/home/workspace/ws-a/{rel_path}"
@@ -669,7 +669,7 @@ class TestPlaceRowProfileRoutingAndTransferHeaders:
 
         payload = b"everflow-profile-upload-bytes"
         row = _make_ready_row(payload=payload)
-        sandbox = create_autospec(PTCSandbox, instance=True)
+        sandbox = create_autospec(Sandbox, instance=True)
         layout = WorkspaceLayout(root="/home/workspace", dir_name="ws-ef")
         rel_path = f"work/uploads/{row['safe_filename']}"
         abs_path = f"/home/workspace/ws-ef/{rel_path}"
@@ -732,7 +732,7 @@ class TestSandboxNetworkAndInitScript:
             captured_cfg.update(container_config)
             raise RuntimeError("stop-after-capture")
 
-        from ptc_agent.core.sandbox.providers import docker as docker_provider_mod
+        from harness.core.sandbox.providers import docker as docker_provider_mod
 
         mock_get_client = create_autospec(provider._get_client, return_value=object())
         mock_ensure_image = create_autospec(docker_provider_mod.ensure_image, return_value=None)
@@ -751,7 +751,7 @@ class TestSandboxNetworkAndInitScript:
     async def test_docker_provider_omits_host_gateway_only_when_core_and_sandbox_network_set(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ptc_agent.core.sandbox.providers import docker as docker_provider_mod
+        from harness.core.sandbox.providers import docker as docker_provider_mod
 
         async def _capture_host_config() -> dict[str, Any]:
             provider = DockerProvider(DockerConfig(network_mode="sandbox-net"))
@@ -791,7 +791,7 @@ class TestSandboxNetworkAndInitScript:
     async def test_docker_provider_keeps_host_gateway_in_everflow_profile(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ptc_agent.core.sandbox.providers import docker as docker_provider_mod
+        from harness.core.sandbox.providers import docker as docker_provider_mod
 
         async def _capture_host_config() -> dict[str, Any]:
             provider = DockerProvider(DockerConfig(network_mode="bridge"))

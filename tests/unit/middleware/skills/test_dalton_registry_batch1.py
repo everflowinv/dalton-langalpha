@@ -11,9 +11,9 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import HumanMessage
 
-from ptc_agent.agent.middleware.skills.discovery import SkillMetadata
-from ptc_agent.agent.middleware.skills.middleware import SkillsMiddleware
-from ptc_agent.agent.middleware.skills.registry import (
+from harness.agent.middleware.skills.discovery import SkillMetadata
+from harness.agent.middleware.skills.middleware import SkillsMiddleware
+from harness.agent.middleware.skills.registry import (
     SKILL_REGISTRY,
     get_skill_registry,
     list_skills,
@@ -65,7 +65,7 @@ async def test_filesystem_discovery_no_longer_claims_the_three(
     the registry owns them, so the discovery filter drops them: they never
     reach state, and the manifest lists them in the platform group while a
     genuinely unregistered skill lands in the untrusted "Your skills" group."""
-    from ptc_agent.agent.middleware.skills import middleware as mw_mod
+    from harness.agent.middleware.skills import middleware as mw_mod
 
     def _meta(name: str) -> SkillMetadata:
         return SkillMetadata(
@@ -112,7 +112,7 @@ def test_manifest_lists_three_as_platform_entries() -> None:
 
 
 def test_registry_spec_tuple_matches_definitions() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         build_dalton_skill_definitions,
     )

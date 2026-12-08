@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from ptc_agent.agent.provenance.types import ProvenanceSource, SNIPPET_MAX_CHARS
+from harness.agent.provenance.types import ProvenanceSource, SNIPPET_MAX_CHARS
 
 _ALLOWED_SERVERS: frozenset[str] = frozenset(
     {

@@ -28,7 +28,7 @@ import src.server.services.llm.service as service_mod
 import src.server.services.llm.user_models as user_models_mod
 import src.server.services.oauth_health as oauth_health_mod
 import src.server.services.user_skills as user_skills_svc
-from ptc_agent.config import (
+from harness.config import (
     AgentConfig,
     DaytonaConfig,
     FilesystemConfig,

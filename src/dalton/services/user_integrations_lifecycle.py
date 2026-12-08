@@ -42,7 +42,7 @@ from src.dalton.integrations.constants import (
 from src.dalton.integrations.lock_guard import track_advisory_lock
 from src.dalton.services.integration_revoke import RemoteRevoker, process_revoke
 from src.dalton.services.purge_fence import merge_turn_range
-from src.server.database.encryption import get_encryption_key
+from src.config.encryption import get_encryption_key
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)

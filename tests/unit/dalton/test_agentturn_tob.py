@@ -194,7 +194,7 @@ def _note(workspace: Path, *extra: str) -> list[str]:
 
 
 def test_skill_frontmatter_and_registry() -> None:
-    from ptc_agent.agent.middleware.skills.dalton_registry import (
+    from harness.agent.middleware.skills.dalton_registry import (
         _DALTON_SKILL_SPECS,
         DALTON_SKILL_DEFINITIONS,
     )

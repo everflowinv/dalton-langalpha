@@ -48,9 +48,9 @@ from src.dalton.services.company_task_approval import (
 from src.dalton.services.company_task_read import scrub_company_agent_row
 from src.dalton.settings import get_dalton_auth_mode
 from src.dalton.tools.knowledge_tools import _extract_run_identity
-from src.server.models.chat import rejection_feedback
+from harness.agent.wire import rejection_feedback
 from src.server.services.automations import lifecycle
-from src.server.services.computer_errors import NeedsComputer
+from src.server.contracts.computer_errors import NeedsComputer
 from src.tools.secretary._commands import (
     InjectedToolCallId,
     decline_command,

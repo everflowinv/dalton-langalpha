@@ -175,11 +175,11 @@ async def test_stage2b_and_fix_never_accept_subagent_reported_path_or_hash(
 ) -> None:
     """Subagent self-reported candidate_path and model_sha256 in Stage 2b or Fix
     can NEVER replace the pre-bound candidate path or disk-verified SHA-256."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.prebuilt import (
+    from harness.agent.middleware.background_subagent.workflow.prebuilt import (
         read_assembled_workflow_file,
     )
     from src.dalton.workflows.modeling_probe import probe_model_candidate
@@ -711,7 +711,7 @@ async def test_quota_fallback_skips_rate_limited_and_reports_empty_fallback_chai
 @pytest.mark.asyncio
 async def test_modeling_host_calls_hidden_from_non_modeling_and_custom_workflows() -> None:
     """Plain / custom workflows must NOT receive probeModelCandidate or lastDispatchError."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
@@ -804,7 +804,7 @@ def test_exchange_rates_sheet_is_not_mistaken_for_changelog(tmp_path: Path) -> N
 async def test_probe_host_boundary_engine_safe_handles_empty_strings_and_empty_exception() -> None:
     """Returning empty strings from probe_model_candidate or raising RuntimeError()
     (str(err) == '') must NOT deadlock quickjs_rs async host marshaling."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import (
+    from harness.agent.middleware.background_subagent.workflow.engine import (
         WorkflowLimits,
         run_workflow_script,
     )
@@ -857,11 +857,11 @@ async def test_probe_host_boundary_engine_safe_handles_empty_strings_and_empty_e
 
 def test_workflow_driver_allow_modeling_host_calls_gating() -> None:
     """Only built-in Dalton modeling workflows enable modeling host bindings on WorkflowDriver."""
-    from ptc_agent.agent.middleware.background_subagent.workflow.driver import (
+    from harness.agent.middleware.background_subagent.workflow.driver import (
         WorkflowDriver,
         WorkflowRunSpec,
     )
-    from ptc_agent.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
+    from harness.agent.middleware.background_subagent.workflow.engine import WorkflowMeta
 
     def _make_driver_stub(name: str, source: str) -> WorkflowDriver:
         spec = WorkflowRunSpec(
@@ -888,10 +888,10 @@ def test_workflow_driver_allow_modeling_host_calls_gating() -> None:
 @pytest.mark.asyncio
 async def test_dispatch_subagent_does_not_fallback_on_rate_limited_reason() -> None:
     """dispatch_background_subagent must raise SpawnError directly on rate_limited without falling back."""
-    from ptc_agent.agent.middleware.background_subagent.dispatch import (
+    from harness.agent.middleware.background_subagent.dispatch import (
         dispatch_background_subagent,
     )
-    from ptc_agent.agent.middleware.background_subagent.spawn import SpawnError
+    from harness.agent.middleware.background_subagent.spawn import SpawnError
 
     called_graph_on: list[Any] = []
 

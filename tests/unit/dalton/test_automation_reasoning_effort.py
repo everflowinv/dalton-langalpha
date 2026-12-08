@@ -13,10 +13,10 @@ import pytest
 from fastapi import HTTPException, Request
 from psycopg import AsyncConnection
 
-from ptc_agent.agent.backends.automations import AutomationsBackend, _README_CONTENT
-from ptc_agent.agent.backends.db_json_route import UserDataValidationError
-from ptc_agent.agent.backends.sandbox import SandboxBackend
-from ptc_agent.core.sandbox.livefs_mount import CallContext
+from src.server.agent_files.automations import AutomationsBackend, _README_CONTENT
+from src.server.agent_files.db_json_route import UserDataValidationError
+from harness.agent.backends.sandbox import SandboxBackend
+from harness.core.sandbox.livefs_mount import CallContext
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.services import automation_recycle, company_agent_writes, company_automations
 from src.dalton.tools.director_tools import build_director_tools
@@ -474,7 +474,7 @@ async def test_sandbox_file_create_update_clear_and_antigravity_refusal(monkeypa
     async def _conn():
         yield db.conn
 
-    from ptc_agent.agent.backends import db_json_route
+    from src.server.agent_files import db_json_route
 
     monkeypatch.setattr(db_json_route, "get_db_connection", _conn)
     monkeypatch.setattr("src.dalton.settings.is_coverage_units_enabled", lambda: False)

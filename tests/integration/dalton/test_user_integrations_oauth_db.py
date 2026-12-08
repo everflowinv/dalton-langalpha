@@ -2741,7 +2741,7 @@ async def test_r6_small_pool_size_2_saturated_concurrency_no_deadlock_db(
     # thread advisory locks and App DB transactions so two slow concurrent purges NEVER timeout.
     from types import SimpleNamespace
 
-    from ptc_agent.core.sandbox.ptc_sandbox import PTCSandbox
+    from harness.core.sandbox.sandbox import Sandbox
     from src.dalton.integrations.lock_guard import (
         advisory_lock_http_guard,
         held_advisory_locks,
@@ -2795,7 +2795,7 @@ async def test_r6_small_pool_size_2_saturated_concurrency_no_deadlock_db(
         )
 
     rm_commands: list[str] = []
-    fake_sandbox = create_autospec(PTCSandbox, instance=True)
+    fake_sandbox = create_autospec(Sandbox, instance=True)
     fake_sandbox.working_dir = "/workspace"
     # autospec does not create attributes assigned only in __init__; SandboxBackend reads it.
     fake_sandbox._work_dir = "/workspace"
