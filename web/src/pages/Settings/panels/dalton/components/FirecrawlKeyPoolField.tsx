@@ -461,7 +461,7 @@ export function FirecrawlKeyPoolField({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 text-xs"
+                className="tap-target h-7 text-xs"
                 data-testid="firecrawl_keys-discard-draft-btn"
                 onClick={handleDiscardDraft}
               >
@@ -471,7 +471,7 @@ export function FirecrawlKeyPoolField({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 text-xs"
+                className="tap-target h-7 text-xs"
                 data-testid="firecrawl_keys-rebase-draft-btn"
                 onClick={handleRebaseDraft}
               >

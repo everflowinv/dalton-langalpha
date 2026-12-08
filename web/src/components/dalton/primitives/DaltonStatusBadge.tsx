@@ -50,7 +50,7 @@ export function DaltonStatusBadge({
       data-testid={testId}
       style={style}
       className={cn(
-        'gap-1.5 border px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap',
+        'gap-1.5 border px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap max-w-full max-md:whitespace-normal',
         className,
       )}
     >

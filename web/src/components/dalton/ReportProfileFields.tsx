@@ -141,7 +141,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         type="button"
         variant="ghost"
         size="sm"
-        className="h-7 px-2 text-xs"
+        className="tap-target h-7 px-2 text-xs"
         onClick={() => {
           setExpanded(true);
           preservedProfileRef.current = '';
@@ -390,7 +390,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           type="button"
           variant="ghost"
           size="sm"
-          className="h-7 px-2 text-xs"
+          className="tap-target h-7 px-2 text-xs"
           onClick={() => {
             setExpanded(false);
             preservedProfileRef.current = '';
