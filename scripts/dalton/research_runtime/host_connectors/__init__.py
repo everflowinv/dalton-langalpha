@@ -48,6 +48,7 @@ from .library_connectors import (
 from .market_digest_internal import MarketDigestInternalRoutes
 from .market_regime import MarketRegimeConnector
 from .office import OfficeConnector
+from .wiki_images import make_wiki_image_post_ingest_hook
 
 # Declared connector classes for source-access discovery (single source of truth).
 CONNECTOR_CLASSES: tuple[type[Any], ...] = (
@@ -547,3 +548,13 @@ def register(
     # 10. Bloomberg read-only terminal export CSV (`/mcp/bbg`)
     if CapabilityId.BBG in caps:
         registry.register_connector(BbgConnector(data_root=data_root))
+
+    # 11. Wiki PDF/DOCX post-ingest image queue hook
+    if CapabilityId.COMPANY_WIKI in caps:
+        registry.register_wiki_post_ingest(
+            make_wiki_image_post_ingest_hook(
+                data_root=data_root,
+                code_root=code_root,
+                host_env_file=host_env_file,
+            )
+        )

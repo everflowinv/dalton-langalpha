@@ -55,6 +55,7 @@ LockHandoffHandler = Callable[[dict[str, Any]], Awaitable[tuple[int, dict[str, A
 LockPrepareHandoffHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict[str, Any]] | tuple[int, dict[str, Any]] | dict[str, Any]]
 InternalRouteHandler = Callable[..., Awaitable[tuple[int, dict[str, Any]] | dict[str, Any]] | tuple[int, dict[str, Any]] | dict[str, Any]]
 HealthFieldProvider = Callable[[frozenset[CapabilityId]], Any]
+WikiPostIngestHook = Callable[[dict[str, Any]], Any]
 
 
 def is_connector_external_readable(connector: Any) -> bool:
@@ -192,6 +193,8 @@ class ConnectorRegistry:
     connector_tool_dispatcher: Callable[..., Awaitable[tuple[int, dict[str, Any]]]] | None = None
     # Optional shutdown hooks (e.g., releasing exclusive file locks)
     shutdown_hooks: list[Callable[[], Awaitable[None] | None]] = field(default_factory=list)
+    # Optional callbacks invoked after a wiki document with an original file is committed
+    wiki_post_ingest_hooks: list[WikiPostIngestHook] = field(default_factory=list)
 
     def register_connector(self, connector: ResearchConnector) -> None:
         norm_route = str(connector.route_id or "").strip().lower()
@@ -336,6 +339,9 @@ class ConnectorRegistry:
     def register_shutdown_hook(self, hook: Callable[[], Awaitable[None] | None]) -> None:
         self.shutdown_hooks.append(hook)
 
+    def register_wiki_post_ingest(self, callback: WikiPostIngestHook) -> None:
+        self.wiki_post_ingest_hooks.append(callback)
+
 
 def load_extra_connector_modules(
     registry: ConnectorRegistry,
@@ -457,6 +463,7 @@ def _commit_staged_registry(target: ConnectorRegistry, staged: ConnectorRegistry
     target.lock_prepare_handoff_handlers.update(staged.lock_prepare_handoff_handlers)
     target.internal_routes.update(staged.internal_routes)
     target.shutdown_hooks.extend(staged.shutdown_hooks)
+    target.wiki_post_ingest_hooks.extend(staged.wiki_post_ingest_hooks)
 
 
 def _restore_sys_module(mod_name: str, *, had_prev_mod: bool, prev_mod: Any) -> None:

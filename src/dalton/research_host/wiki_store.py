@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -23,11 +24,14 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from src.dalton.capabilities import CapabilityId
+
+logger = logging.getLogger("dalton-research-host")
 
 _INDEXED_SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(T[0-9:.+-]+Z?)?$")
 _YMD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -437,6 +441,7 @@ class OpenWikiStore:
         *,
         audit_file: Path | str | None = None,
         code_root: Path | str | None = None,
+        post_ingest_hooks: Sequence[Callable[[dict[str, Any]], Any]] | None = None,
     ) -> None:
         self.data_root = Path(data_root).expanduser().resolve()
         self.code_root = Path(code_root).expanduser().resolve() if code_root else None
@@ -452,6 +457,9 @@ class OpenWikiStore:
         self._write_lock = asyncio.Lock()
         self._cli_module: Any = None
         self._cli_checked: bool = False
+        self._post_ingest_hooks: Sequence[Callable[[dict[str, Any]], Any]] = (
+            post_ingest_hooks if post_ingest_hooks is not None else ()
+        )
 
     def _load_company_wiki_cli(self) -> Any | None:
         if self._cli_checked:
@@ -1198,24 +1206,41 @@ class OpenWikiStore:
                 sha TEXT PRIMARY KEY,
                 path TEXT NOT NULL,
                 preview_path TEXT NOT NULL,
+                mime TEXT NOT NULL,
                 width INTEGER,
                 height INTEGER,
-                mime TEXT NOT NULL,
-                size_bytes INTEGER,
+                bytes INTEGER,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vectors (
+                sha TEXT,
+                model TEXT,
+                dimensions INTEGER,
+                recipe TEXT,
+                embedding BLOB,
+                PRIMARY KEY (sha, model, dimensions, recipe)
             );
             CREATE TABLE IF NOT EXISTS refs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                asset_sha TEXT NOT NULL,
-                source TEXT NOT NULL,
-                doc_key TEXT NOT NULL,
-                title TEXT NOT NULL,
-                date TEXT NOT NULL,
-                metadata TEXT DEFAULT '{}',
-                created_at TEXT NOT NULL
+                id INTEGER PRIMARY KEY,
+                source TEXT,
+                doc_key TEXT,
+                locator TEXT,
+                asset_sha TEXT,
+                title TEXT,
+                date TEXT,
+                metadata TEXT,
+                created_at TEXT,
+                UNIQUE (source, doc_key, locator)
             );
-            CREATE INDEX IF NOT EXISTS idx_refs_source_date ON refs(source, date);
-            CREATE INDEX IF NOT EXISTS idx_refs_asset_sha ON refs(asset_sha);
+            CREATE INDEX IF NOT EXISTS refs_source_date ON refs(source, date);
+            CREATE TABLE IF NOT EXISTS descriptions (
+                sha TEXT,
+                model TEXT,
+                prompt_sha TEXT,
+                content TEXT,
+                created_at TEXT,
+                PRIMARY KEY (sha, model, prompt_sha)
+            );
             """
         )
 
@@ -1347,32 +1372,48 @@ class OpenWikiStore:
         prefix = f"{db_alias}." if db_alias else ""
 
         def _insert_rows(target_conn: sqlite3.Connection) -> str:
+            asset_cols = {
+                row[1]
+                for row in target_conn.execute(f"PRAGMA {prefix}table_info(assets)").fetchall()
+            }
+            size_col = "bytes" if "bytes" in asset_cols else "size_bytes"
             target_conn.execute(
-                f"INSERT OR IGNORE INTO {prefix}assets (sha, path, preview_path, width, height, mime, size_bytes, created_at) "
+                f"INSERT OR IGNORE INTO {prefix}assets (sha, path, preview_path, mime, width, height, {size_col}, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (sha, asset_rel, asset_rel, width, height, mime, len(image_bytes), created_at),
+                (sha, asset_rel, asset_rel, mime, width, height, len(image_bytes), created_at),
             )
-            existing_ref = target_conn.execute(
-                f"SELECT id FROM {prefix}refs WHERE asset_sha = ? AND source = ? AND doc_key = ?",
-                (sha, source, doc_key),
-            ).fetchone()
-            if existing_ref is not None:
-                ref_id = int(existing_ref[0])
-            else:
-                cur = target_conn.execute(
-                    f"INSERT INTO {prefix}refs (asset_sha, source, doc_key, title, date, metadata, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        sha,
-                        source,
-                        doc_key,
-                        title,
-                        doc_date,
-                        json.dumps(metadata, ensure_ascii=False),
-                        created_at,
-                    ),
+            ref_cols = {
+                row[1]
+                for row in target_conn.execute(f"PRAGMA {prefix}table_info(refs)").fetchall()
+            }
+            meta_json = json.dumps(metadata, ensure_ascii=False)
+            if "locator" in ref_cols:
+                target_conn.execute(
+                    f"INSERT INTO {prefix}refs (source, doc_key, locator, asset_sha, title, date, metadata, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(source, doc_key, locator) DO UPDATE SET "
+                    "asset_sha=excluded.asset_sha, title=excluded.title, date=excluded.date, metadata=excluded.metadata",
+                    (source, doc_key, "original", sha, title, doc_date, meta_json, created_at),
                 )
-                ref_id = int(cur.lastrowid)
+                ref_row = target_conn.execute(
+                    f"SELECT id FROM {prefix}refs WHERE source = ? AND doc_key = ? AND locator = ?",
+                    (source, doc_key, "original"),
+                ).fetchone()
+                ref_id = int(ref_row[0])
+            else:
+                existing_ref = target_conn.execute(
+                    f"SELECT id FROM {prefix}refs WHERE asset_sha = ? AND source = ? AND doc_key = ?",
+                    (sha, source, doc_key),
+                ).fetchone()
+                if existing_ref is not None:
+                    ref_id = int(existing_ref[0])
+                else:
+                    cur = target_conn.execute(
+                        f"INSERT INTO {prefix}refs (asset_sha, source, doc_key, title, date, metadata, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (sha, source, doc_key, title, doc_date, meta_json, created_at),
+                    )
+                    ref_id = int(cur.lastrowid)
             return f"image:{ref_id}"
 
         if conn is not None:
@@ -1840,6 +1881,23 @@ class OpenWikiStore:
             conn.close()
 
         self._append_audit(receipt)
+        if orig_written and orig_dest_path is not None and not is_image_ingest and self._post_ingest_hooks:
+            base_info: dict[str, Any] = {
+                "doc_id": doc_id,
+                "original_path": str(orig_dest_path),
+                "original_suffix": orig_binary_suffix,
+                "title": orig_name,
+                "date": doc_date,
+                "target_type": target_type,
+                "target": slug,
+                "source": source,
+                "tags": [content_type],
+            }
+            for callback in tuple(self._post_ingest_hooks):
+                try:
+                    callback({**base_info, "tags": list(base_info["tags"])})
+                except Exception:
+                    logger.exception("Wiki post-ingest callback failed for %s", doc_id)
         return 200, receipt
 
 

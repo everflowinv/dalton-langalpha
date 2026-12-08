@@ -318,7 +318,7 @@ def enqueue(source,doc_key,kind,payload,metadata,root=None,items=None):
     return {'job':key,'status':'queued'}
 
 
-def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None,max_discoveries=None,usage_date=None):
+def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only=False,max_jobs=None,max_discoveries=None,usage_date=None,env=None):
     """Called by existing ingestion CLIs; worker has Pillow/PyMuPDF in wiki venv."""
     import subprocess
     args=['bash',str(CODE_ROOT/'scripts/research_images.sh'),'process','--seconds',str(seconds),'--max-images',str(max_images)]
@@ -335,7 +335,7 @@ def drain(source=None,seconds=120,max_images=48,proxy_ctx=None,legacy_gmail_only
             'session_secret':proxy_ctx['session_secret'],
         },ensure_ascii=False)+'\n'
     try:
-        p=subprocess.run(args,input=stdin_text,capture_output=True,text=True,timeout=seconds+80)
+        p=subprocess.run(args,input=stdin_text,capture_output=True,text=True,timeout=seconds+80,env=env)
         return json.loads(p.stdout)
     except Exception as exc:return {'ok':False,'status':'partial','error':type(exc).__name__,'hint':'原文流程继续；图片队列保留，运行 research_images.sh process 续跑。'}
 
