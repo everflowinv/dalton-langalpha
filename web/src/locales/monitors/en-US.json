@@ -74,6 +74,16 @@
     "savedToast": "Visibility updated",
     "saveFailed": "Failed to update visibility. Please try again."
   },
+  "deleteDialog": {
+    "trigger": "Delete",
+    "deleteAria": "Delete monitor “{{title}}”",
+    "title": "Delete monitor",
+    "message": "“{{title}}” will be removed from the monitors list and existing share links will stop working. Original files in the workspace stay intact.",
+    "confirm": "Delete",
+    "confirming": "Deleting…",
+    "deletedToast": "Deleted",
+    "deleteFailed": "Failed to delete monitor. Please try again."
+  },
   "sharedDocuments": {
     "title": "Shared documents",
     "sharedByMe": "Shared by me",

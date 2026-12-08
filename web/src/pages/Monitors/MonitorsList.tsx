@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ChevronDown, ExternalLink, FileText, Link2Off, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ExternalLink, FileText, Link2Off, RefreshCw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { toast } from '@/components/ui/use-toast';
@@ -16,6 +16,7 @@ import ConfirmDialog from '@/pages/Dashboard/components/ConfirmDialog';
 import { unshareArtifact } from '@/pages/ChatAgent/utils/api/artifacts';
 import { isHtmlFile } from '@/pages/ChatAgent/utils/filePaths';
 import {
+  deleteMonitor,
   listMonitors,
   listSharedDocuments,
   MONITOR_CATEGORIES,
@@ -24,7 +25,12 @@ import {
   type SharedDocumentSummary,
 } from './api';
 import { MonitorVisibilityDialog } from './MonitorVisibilityDialog';
-import { canEditMonitorVisibility } from './monitorVisibility';
+import {
+  canDeleteMonitor,
+  canEditMonitorVisibility,
+  extractMonitorErrorDetail,
+} from './monitorVisibility';
+import './Monitors.css';
 import '../Automations/Automations.css';
 
 export function MonitorsList(): React.ReactElement {
@@ -38,6 +44,8 @@ export function MonitorsList(): React.ReactElement {
   const [revokeTarget, setRevokeTarget] = useState<SharedDocumentSummary | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [visibilityTarget, setVisibilityTarget] = useState<MonitorSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<MonitorSummary | null>(null);
+  const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
   const { data, isLoading, isError, isFetching, refetch } = useQuery<MonitorSummary[]>({
     queryKey: queryKeys.daltonMonitors.list(),
     queryFn: listMonitors,
@@ -105,6 +113,37 @@ export function MonitorsList(): React.ReactElement {
     } finally {
       setRevokingId(null);
       setRevokeTarget(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeletingSlug(target.slug);
+    try {
+      await deleteMonitor(target.slug);
+      queryClient.setQueryData<MonitorSummary[]>(
+        queryKeys.daltonMonitors.list(),
+        (prev) => (prev ?? []).filter((item) => item.monitor_id !== target.monitor_id),
+      );
+      queryClient.removeQueries({ queryKey: queryKeys.daltonMonitors.detail(target.slug) });
+      if (target.artifact_id) {
+        queryClient.setQueryData(queryKeys.daltonMonitors.byArtifact(target.artifact_id), null);
+      }
+      if (target.workspace_id) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.artifacts.pathsIn(target.workspace_id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.shareLinks.byWorkspace(target.workspace_id) });
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.daltonMonitors.all });
+      toast({ description: t('monitors:deleteDialog.deletedToast') });
+    } catch (err) {
+      toast({
+        description: extractMonitorErrorDetail(err) ?? t('monitors:deleteDialog.deleteFailed'),
+        variant: 'destructive',
+      });
+    } finally {
+      setDeletingSlug(null);
+      setDeleteTarget(null);
     }
   };
 
@@ -246,6 +285,7 @@ export function MonitorsList(): React.ReactElement {
                       const pageTime = formatTimestamp(item.updated_at, locale);
                       const dataTime = item.data_as_of ? formatTimestamp(item.data_as_of, locale) : null;
                       const canEditVisibility = canEditMonitorVisibility(item, userId);
+                      const canDelete = canDeleteMonitor(item);
                       const targetPath = `/monitors/${encodeURIComponent(item.slug)}`;
                       return (
                         <div
@@ -256,7 +296,7 @@ export function MonitorsList(): React.ReactElement {
                             if (target?.closest('a, button')) return;
                             navigate(targetPath);
                           }}
-                          className="shell-box relative flex cursor-pointer flex-col justify-between gap-3 rounded-lg p-4 transition-colors hover:bg-(--color-bg-hover)"
+                          className="monitor-card shell-box relative flex cursor-pointer flex-col justify-between gap-3 rounded-lg p-4 transition-colors hover:bg-(--color-bg-hover)"
                           style={{
                             backgroundColor: 'var(--color-shell-fill, var(--color-bg-card))',
                             borderColor: 'var(--color-shell-edge, var(--color-border-muted))',
@@ -272,31 +312,49 @@ export function MonitorsList(): React.ReactElement {
                                 {item.title}
                               </span>
                             </Link>
-                            {canEditVisibility ? (
-                              <button
-                                type="button"
-                                data-testid={`monitor-card-visibility-${item.slug}`}
-                                onClick={() => setVisibilityTarget(item)}
-                                title={t('monitors:visibilityDialog.trigger')}
-                                aria-label={t('monitors:visibilityDialog.editAria', {
-                                  title: item.title,
-                                  visibility: t(`monitors:visibility.${item.visibility}`),
-                                })}
-                                className="tap-target relative z-10 inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors hover:bg-(--color-bg-hover)"
-                                style={{
-                                  borderColor: 'var(--color-border-muted)',
-                                  backgroundColor: 'var(--tag-badge-fill, var(--color-bg-tag))',
-                                  color: 'var(--color-text-secondary)',
-                                }}
-                              >
-                                <span>{t(`monitors:visibility.${item.visibility}`)}</span>
-                                <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-75" />
-                              </button>
-                            ) : (
-                              <TagBadge soft>
-                                {t(`monitors:visibility.${item.visibility}`)}
-                              </TagBadge>
-                            )}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {canEditVisibility ? (
+                                <button
+                                  type="button"
+                                  data-testid={`monitor-card-visibility-${item.slug}`}
+                                  onClick={() => setVisibilityTarget(item)}
+                                  title={t('monitors:visibilityDialog.trigger')}
+                                  aria-label={t('monitors:visibilityDialog.editAria', {
+                                    title: item.title,
+                                    visibility: t(`monitors:visibility.${item.visibility}`),
+                                  })}
+                                  className="tap-target relative z-10 inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors hover:bg-(--color-bg-hover)"
+                                  style={{
+                                    borderColor: 'var(--color-border-muted)',
+                                    backgroundColor: 'var(--tag-badge-fill, var(--color-bg-tag))',
+                                    color: 'var(--color-text-secondary)',
+                                  }}
+                                >
+                                  <span>{t(`monitors:visibility.${item.visibility}`)}</span>
+                                  <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                                </button>
+                              ) : (
+                                <TagBadge soft>
+                                  {t(`monitors:visibility.${item.visibility}`)}
+                                </TagBadge>
+                              )}
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  data-testid={`monitor-card-delete-${item.slug}`}
+                                  onClick={() => setDeleteTarget(item)}
+                                  title={t('monitors:deleteDialog.deleteAria', {
+                                    title: item.title,
+                                  })}
+                                  aria-label={t('monitors:deleteDialog.deleteAria', {
+                                    title: item.title,
+                                  })}
+                                  className="monitor-card-remove relative z-10"
+                                >
+                                  <X size={12} />
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="flex flex-col gap-1">
@@ -402,6 +460,24 @@ export function MonitorsList(): React.ReactElement {
         confirmLabel={t('monitors:sharedDocuments.stopSharingConfirmButton')}
         confirmDisabled={revokingId !== null}
         onConfirm={handleConfirmRevoke}
+      />
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && deletingSlug === null) setDeleteTarget(null);
+        }}
+        title={t('monitors:deleteDialog.title')}
+        message={t('monitors:deleteDialog.message', {
+          title: deleteTarget?.title ?? '',
+        })}
+        confirmLabel={
+          deletingSlug !== null
+            ? t('monitors:deleteDialog.confirming')
+            : t('monitors:deleteDialog.confirm')
+        }
+        confirmDisabled={deletingSlug !== null}
+        onConfirm={handleConfirmDelete}
       />
     </div>
   );

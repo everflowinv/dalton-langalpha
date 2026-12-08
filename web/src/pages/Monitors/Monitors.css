@@ -79,6 +79,59 @@
   overflow: hidden;
 }
 
+.monitor-card-remove {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity var(--motion-quick) var(--ease-out), color var(--motion-quick) var(--ease-out), background var(--motion-quick) var(--ease-out);
+}
+
+.monitor-card-remove::after {
+  content: '';
+  position: absolute;
+  inset: -13px -7px -13px -3px;
+}
+
+.monitor-card-remove:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .monitor-card:hover .monitor-card-remove {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (any-pointer: coarse) {
+  .monitor-card-remove {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.monitor-card-remove:hover,
+.monitor-topbar-remove:hover {
+  color: var(--color-loss);
+  background: var(--color-loss-soft);
+}
+
+.monitor-topbar-remove {
+  color: var(--color-text-secondary);
+}
+
 @media (max-width: 767px) {
   .monitors-scroll {
     padding: 16px 16px 28px;
