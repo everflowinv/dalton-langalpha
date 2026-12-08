@@ -578,7 +578,7 @@ def test_existing_internal_route_keeps_original_empty_body_behavior(
     assert resp.json() == {"ok": False, "error": "Unsupported tracker calendar operation."}
 
 
-def test_feishu_mail_callback_uses_bridge_admin_token_not_research_admin_token(
+def test_feishu_mail_callback_prefers_research_admin_token_with_bridge_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -701,7 +701,7 @@ def test_feishu_mail_callback_uses_bridge_admin_token_not_research_admin_token(
     )
     assert resp_bridge_tok.status_code == 401
 
-    # Inbound with DALTON_RESEARCH_ADMIN_TOKEN -> outbound callback uses DALTON_BRIDGE_ADMIN_TOKEN
+    # Inbound with DALTON_RESEARCH_ADMIN_TOKEN -> outbound callback prefers DALTON_RESEARCH_ADMIN_TOKEN
     resp_prep = client.post(
         "/internal/market-digest/prepare",
         json={
@@ -714,8 +714,8 @@ def test_feishu_mail_callback_uses_bridge_admin_token_not_research_admin_token(
     )
     assert resp_prep.status_code == 200, resp_prep.text
     assert len(recorded_prepare) == 1
-    assert recorded_prepare[0]["admin_token"] == BRIDGE_ADMIN_TOKEN
-    assert recorded_prepare[0]["admin_token"] != ADMIN_TOKEN
+    assert recorded_prepare[0]["admin_token"] == ADMIN_TOKEN
+    assert recorded_prepare[0]["admin_token"] != BRIDGE_ADMIN_TOKEN
 
     resp_shadow = client.post(
         "/internal/market-digest/shadow-compare",
@@ -729,8 +729,12 @@ def test_feishu_mail_callback_uses_bridge_admin_token_not_research_admin_token(
     )
     assert resp_shadow.status_code == 200, resp_shadow.text
     assert len(recorded_shadow) == 1
-    assert recorded_shadow[0]["admin_token"] == BRIDGE_ADMIN_TOKEN
-    assert recorded_shadow[0]["admin_token"] != ADMIN_TOKEN
+    assert recorded_shadow[0]["admin_token"] == ADMIN_TOKEN
+    assert recorded_shadow[0]["admin_token"] != BRIDGE_ADMIN_TOKEN
+
+    # When DALTON_RESEARCH_ADMIN_TOKEN is unset, callback token falls back to DALTON_BRIDGE_ADMIN_TOKEN
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    assert md_mod.MarketDigestInternalRoutes._mail_callback_admin_token() == BRIDGE_ADMIN_TOKEN
 
 
 def test_admin_token_auth_rejects_sandbox_mcp_token_on_all_11_routes(

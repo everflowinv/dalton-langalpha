@@ -34,9 +34,8 @@ from src.dalton.access_tiers import is_internal_or_admin  # noqa: E402
 from src.dalton.database import market_digest as market_digest_db  # noqa: E402
 from src.dalton.database.automation_reports import lock_report_execution  # noqa: E402
 from src.dalton.settings import (  # noqa: E402
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
     get_market_digest_owner_user_id,
+    resolve_fund_automation_internal_target,
 )
 from src.dalton.tools import market_digest_tools as tools  # noqa: E402
 from tests.unit.dalton import test_market_digest_inputs as prep  # noqa: E402
@@ -268,13 +267,11 @@ def _install_tool(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(
         tools,
-        "get_dalton_bridge_admin_token",
-        create_autospec(get_dalton_bridge_admin_token, return_value=ADMIN_TOKEN),
-    )
-    monkeypatch.setattr(
-        tools,
-        "get_dalton_bridge_base_url",
-        create_autospec(get_dalton_bridge_base_url, return_value="http://bridge.invalid"),
+        "resolve_fund_automation_internal_target",
+        create_autospec(
+            resolve_fund_automation_internal_target,
+            return_value=("http://bridge.invalid", ADMIN_TOKEN, "X-Dalton-Bridge-Token"),
+        ),
     )
     monkeypatch.setattr(tools.httpx, "AsyncClient", http)
     return SimpleNamespace(

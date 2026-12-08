@@ -1075,10 +1075,10 @@ class MarketDigestInternalRoutes:
 
     @staticmethod
     def _mail_callback_admin_token() -> str:
-        # Inbound auth uses DALTON_RESEARCH_ADMIN_TOKEN (enforced by research_host/app.py),
-        # while the outbound Feishu mail callback (`/mail-token`) still authenticates with
-        # DALTON_BRIDGE_ADMIN_TOKEN so backend exchange works unchanged before Step 2 cutover.
-        return os.environ.get("DALTON_BRIDGE_ADMIN_TOKEN", "").strip()
+        return (
+            os.environ.get("DALTON_RESEARCH_ADMIN_TOKEN", "").strip()
+            or os.environ.get("DALTON_BRIDGE_ADMIN_TOKEN", "").strip()
+        )
 
     async def handle_prepare(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Handle `POST /internal/market-digest/prepare`."""

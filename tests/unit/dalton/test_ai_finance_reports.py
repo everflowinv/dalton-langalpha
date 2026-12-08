@@ -43,8 +43,7 @@ from src.dalton.database.automation_reports import (  # noqa: E402
 )
 from src.dalton.settings import (  # noqa: E402
     get_ai_finance_owner_user_id,
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
+    resolve_fund_automation_internal_target,
 )
 from src.dalton.tools import ai_finance_report_tools as report_tools  # noqa: E402
 from src.dalton.tools import build_dalton_tools  # noqa: E402
@@ -761,8 +760,14 @@ def _install(monkeypatch: pytest.MonkeyPatch, root: Path, *, through_bridge: boo
     monkeypatch.setattr(report_tools, "authorize_ai_finance_execution", create_autospec(real_auth, side_effect=_auth))
     monkeypatch.setattr(report_tools, "is_internal_or_admin", create_autospec(is_internal_or_admin, side_effect=_internal))
     monkeypatch.setattr(report_tools, "get_ai_finance_owner_user_id", create_autospec(get_ai_finance_owner_user_id, side_effect=lambda: owner_value[0]))
-    monkeypatch.setattr(report_tools, "get_dalton_bridge_admin_token", create_autospec(get_dalton_bridge_admin_token, return_value=ADMIN_TOKEN))
-    monkeypatch.setattr(report_tools, "get_dalton_bridge_base_url", create_autospec(get_dalton_bridge_base_url, return_value="http://bridge.invalid"))
+    monkeypatch.setattr(
+        report_tools,
+        "resolve_fund_automation_internal_target",
+        create_autospec(
+            resolve_fund_automation_internal_target,
+            return_value=("http://bridge.invalid", ADMIN_TOKEN, "X-Dalton-Bridge-Token"),
+        ),
+    )
     monkeypatch.setattr(report_tools.httpx, "AsyncClient", factory)
     monkeypatch.setattr(report_tools, "create_automation_report_tools", lambda: [delivery])
     return SimpleNamespace(

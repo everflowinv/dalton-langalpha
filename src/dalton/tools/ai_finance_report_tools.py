@@ -31,8 +31,7 @@ from src.dalton.database.ai_finance import PROFILE, authorize_ai_finance_executi
 from src.dalton.database.automation_reports import automation_report_content_sha256
 from src.dalton.settings import (
     get_ai_finance_owner_user_id,
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
+    resolve_fund_automation_internal_target,
 )
 from src.dalton.tools.automation_report_tools import (
     _server_identity,
@@ -773,17 +772,17 @@ def _safe_text(value: object) -> str | None:
 async def _post_json(body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+    if not has_capability(CapabilityId.FUND_AUTOMATIONS):
         return 0, {"ok": False, "code": "capability_disabled"}
-    token = get_dalton_bridge_admin_token()
-    base_url = get_dalton_bridge_base_url().rstrip("/")
+    base_url, token, token_header = resolve_fund_automation_internal_target()
+    base_url = base_url.rstrip("/")
     if not token or not base_url:
         return 0, {"ok": False, "code": "bridge_not_configured"}
     url = f"{base_url}{_HOST_PATH}"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
-        "X-Dalton-Bridge-Token": token,
+        token_header: token,
     }
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         async with client.stream("POST", url, json=dict(body), headers=headers) as resp:

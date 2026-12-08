@@ -315,6 +315,7 @@ async def test_mail_token_endpoint_independent_refresh_epoch_check_and_public_on
     exec_id = str(uuid.uuid4())
     admin_tok = "bridge-admin-tok-999"
     monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", admin_tok)
     monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "funda@everflowinv.com")
 

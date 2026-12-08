@@ -140,8 +140,7 @@ def _install(
         "get_market_digest_owner_user_id": owner,
         "is_internal_or_admin": allowed,
         "authorize_market_digest_execution": auth or _AUTH,
-        "get_dalton_bridge_base_url": _BASE,
-        "get_dalton_bridge_admin_token": _TOKEN,
+        "resolve_fund_automation_internal_target": (_BASE, _TOKEN, "X-Dalton-Bridge-Token"),
     }
     for name, value in mocked.items():
         spec = create_autospec(getattr(tools, name), return_value=value)
