@@ -46,7 +46,6 @@ web/src/pages/Settings/hooks/useOpenClaw.ts
 web/src/pages/Settings/hooks/useProviderStatus.ts
 web/src/hooks/useTeamCredentials.ts
 web/src/pages/Settings/utils/daltonApi.ts
-web/src/pages/Setup/steps/connectStep/dalton/
 web/src/pages/ChatAgent/components/dalton/
 web/src/pages/Dashboard/components/dalton/
 web/src/pages/Onboarding/dalton/
@@ -99,43 +98,13 @@ tests/unit/harness/core/sandbox/test_import_name_package_map.py
 web/src/pages/Onboarding/__tests__/deployedTasks.dalton.test.ts
 # Batch 5/F: yfinance fundamentals missing-value output contract (null, not "N/A").
 tests/unit/mcp_servers/test_yf_fundamentals_null.py
-# Backlog A1a: direct upload storage safety (MinIO init script & audio storage guide).
-scripts/dalton/configure_minio.sh
-docs/dalton/dev-guide/AUDIO-STORAGE.md
-# Backlog A1b: transcription job permissions, identity, persistence & fake worker.
-src/dalton/migrations/versions/d022_transcription_jobs.py
-src/dalton/database/transcriptions.py
-src/dalton/services/transcriptions.py
-src/dalton/app/transcriptions.py
-src/dalton/tools/transcription_tools.py
-scripts/dalton/asr_jobs.py
-tests/unit/dalton/test_transcriptions.py
-# Backlog A1c: real Seed-ASR client, ffprobe/ffmpeg segmentation, TOS transfer & merge.
-scripts/dalton/seed_asr_client.py
-tests/unit/dalton/test_seed_asr_a1c.py
-# Backlog A1d: sandbox CLI, background long-command skill docs, recovery & usage accounting.
-plugins/dalton/skills/dalton-transcript-polish/SKILL.md
-plugins/dalton/skills/dalton-transcript-polish/scripts/dalton_asr.py
-scripts/dalton/asr_usage_report.py
-tests/unit/dalton/test_asr_cli_and_accounting_a1d.py
-# Backlog A1e: transcript polish skill references, numeric audit script & ingest receipt ID.
-plugins/dalton/skills/dalton-transcript-polish/references/transcript-editing.md
-plugins/dalton/skills/dalton-transcript-polish/references/numeric-integrity.md
-plugins/dalton/skills/dalton-transcript-polish/references/verification-protocol.md
-plugins/dalton/skills/dalton-transcript-polish/references/pipeline-lessons.md
-plugins/dalton/skills/dalton-transcript-polish/scripts/audit_numeric_units.py
-tests/unit/dalton/test_transcript_polish_and_ingest_receipt_a1e.py
 # P7/A6: plugin JSON budget helper and unit tests.
-src/dalton/plugin_json_budget.py
 tests/unit/server/services/test_plugin_json_budget.py
 # P8: workspace status guard in dalton publications DB layer.
 tests/unit/server/database/test_dalton_publications.py
 # Composer image-attachment thumbnail opens the shared lightbox
 # (FilePreviewCard in web/src/components/ui/chat-input.parts.tsx).
 web/src/components/ui/__tests__/chat-input.filePreview.test.tsx
-# A1 storage split: transcription audio moves to its own DALTON_ASR_STORAGE_* store.
-src/dalton/transcription_storage.py
-tests/unit/dalton/test_transcription_storage.py
 # R1: grouped handoff tallies keep unfinished reports apart.
 web/src/pages/ChatAgent/components/analystHandoff/__tests__/HandoffGroup.unfinished.test.tsx
 # R3a-1: 402/quota-429 classification and the run-scoped bench of exhausted
@@ -158,8 +127,6 @@ tests/unit/server/services/test_task_report_back.py
 web/src/pages/ChatAgent/session/stream/provenanceBatch.ts
 web/src/pages/ChatAgent/session/stream/__tests__/provenanceBatch.test.ts
 web/src/pages/ChatAgent/session/history/__tests__/replayHistory.provenanceBatch.test.ts
-# Notify settings conversational tool for internal/admin members.
-src/dalton/tools/notify_tools.py
 # PW-1: permanent Chinese research judgment and writing rules prompt component.
 src/harness/agent/prompts/templates/components/research_writing.md.j2
 # User-visible text rule shared by the main agent and every subagent prompt.
@@ -168,140 +135,15 @@ src/harness/agent/prompts/templates/components/user_visible_text.md.j2
 src/harness/agent/prompts/templates/components/dense_image_reading.md.j2
 # Subagent delivery rule: final message, file paths, and the file check.
 src/harness/agent/prompts/templates/components/subagent_delivery.md.j2
-# OC-1 Phase 0 PR 0-1: scheduled data jobs layer foundation (migration, manifest,
-# scheduler core, container runner, wrapper process, evaluators & unit tests).
-src/dalton/migrations/versions/d029_data_tasks.py
-src/dalton/data_jobs/__init__.py
-src/dalton/data_jobs/manifest.yaml
-src/dalton/data_jobs/manifest.py
-src/dalton/data_jobs/scheduler.py
-src/dalton/data_jobs/container_runner.py
-src/dalton/data_jobs/host_runner.py
-src/dalton/data_jobs/runner_wrapper.py
-src/dalton/data_jobs/child_site/sitecustomize.py
-src/dalton/data_jobs/evaluators.py
-src/dalton/data_jobs/freeze.py
-scripts/dalton/data_task_run_now.py
-scripts/dalton/seed_openclaw_data.sh
-scripts/dalton/data_assets/scripts/semi_rescue_alert.py
-scripts/dalton/data_assets/scripts/a_share_volume_watch.py
-scripts/dalton/data_assets/scripts/feishu_send_card.py
-tests/unit/dalton/fixtures/oc1_task_baseline.md
-tests/unit/dalton/fixtures/openclaw_feishu_send_card.py
-tests/unit/dalton/test_data_jobs.py
-tests/integration/dalton/test_data_jobs_db.py
-# CH-1 Phase 1: channel gateway schema (d030), internal persistence APIs (I-1..I-9),
-# frontend channel management APIs, and unit/integration tests.
-src/dalton/migrations/versions/d030_channel_gateway.py
-src/dalton/migrations/versions/d031_channel_session_selection.py
-src/dalton/database/channel_gateway.py
-src/dalton/app/channels_router.py
-tests/unit/dalton/test_channel_gateway.py
-tests/integration/dalton/test_channel_gateway_db.py
 # CH-1 Phase 2: channel gateway core framework, 9 /agent/* endpoints, recovery state machine,
 # channel adapter contract & fake adapter, launchd template, and Vitest suite.
 integrations/dalton-channel-gateway/
-integrations/dalton-channel-gateway/src/commands.ts
-scripts/dalton/launchd/com.dalton.channel-gateway.plist.template
-scripts/dalton/gen_channel_gateway_fixtures.py
-# JPX market-wide and Kioxia daily margin monitor CLI overlay and offline regression tests.
-scripts/dalton/data_assets/skills/jp-leverage-monitor/scripts/jp_leverage_monitor_cli.py
-tests/unit/dalton/test_jp_leverage_monitor.py
-# CH-1 Phase 3 (PR 1): shared channel helpers, Feishu adapter, third-party notices, and Vitest suite.
-integrations/dalton-channel-gateway/THIRD_PARTY_NOTICES.md
-integrations/dalton-channel-gateway/src/shared/
-integrations/dalton-channel-gateway/src/channels/feishu/
-integrations/dalton-channel-gateway/test/feishu.test.ts
-# CH-1 Phase 3 (Discord): Discord adapter, gateway/REST clients, and Vitest suite.
-integrations/dalton-channel-gateway/src/channels/discord/
-integrations/dalton-channel-gateway/test/discord.test.ts
-integrations/dalton-channel-gateway/test/discord-thread-persistence.test.ts
-integrations/dalton-channel-gateway/test/real-http-postgres.test.ts
-tests/integration/dalton/test_discord_gateway_db.py
-tests/integration/dalton/test_discord_thread_persistence_db.py
-# Feishu & Discord native slash-command manifest, registration library, standalone CLI, README, and Vitest suite.
-integrations/dalton-channel-gateway/README.md
-integrations/dalton-channel-gateway/src/native-commands/
-integrations/dalton-channel-gateway/test/native-commands.test.ts
-# CH-1 Personal Weixin iLink: d032 state migration, Weixin channel adapter, web QR settings card, and tests.
-src/dalton/migrations/versions/d032_weixin_state.py
-integrations/dalton-channel-gateway/src/channels/weixin/
-integrations/dalton-channel-gateway/test/weixin.test.ts
-integrations/dalton-channel-gateway/test/weixin-real-backend.integration.test.ts
-tests/integration/dalton/weixin_live_backend_harness.py
-tests/integration/dalton/test_weixin_full_stack.py
-web/src/pages/Settings/panels/dalton/__tests__/DaltonWeixinChannelCard.test.tsx
 
-scripts/dalton/data_assets/skills/sentiment-dashboard/scripts/run.sh
-scripts/dalton/data_assets/scripts/sentiment_dashboard_digest.sh
-scripts/dalton/data_assets/skills/kweb-dashboard/SKILL.md
-scripts/dalton/data_assets/skills/kweb-dashboard/scripts/kweb_dashboard_cli.py
-scripts/dalton/check_monitor_conflicts.py
-scripts/dalton/data_assets/scripts/bbg_remote_refresh.sh
 # Chat composer large-file multipart uploads (<=200 MiB) and sandbox materialization.
-src/dalton/migrations/versions/d033_chat_file_uploads.py
-src/dalton/chat_upload_storage.py
-src/dalton/database/chat_uploads.py
-src/dalton/services/chat_uploads.py
-src/dalton/app/chat_uploads.py
-web/src/lib/dalton/chatUploadClient.ts
 web/src/components/ui/__tests__/chat-input.largeUpload.test.tsx
-tests/unit/dalton/test_chat_uploads.py
-tests/integration/dalton/test_chat_large_upload_e2e.py
-scripts/dalton/data_assets/scripts/cron_command_tasks.py
-tests/unit/dalton/test_t26_task_preview.py
-# Sentiment dashboard: per-series observation dates and the missing-volume note.
-scripts/dalton/data_assets/skills/sentiment-dashboard/scripts/us_market_sections.py
-scripts/dalton/data_assets/skills/sentiment-dashboard/scripts/sentiment_dashboard_cli.py
-tests/unit/dalton/test_sentiment_observation_dates.py
-# OC5 PR1 Batch 1: dedicated Bridge Feishu config, atomic installer merge, subprocess env filtering, and archive allowlist.
-scripts/dalton/bridge_subprocess_env.py
-tests/unit/dalton/test_oc5_pr1_batch1.py
-# Dalton data-task report delivery via dedicated channel gateway:
-src/dalton/data_jobs/safe_fs.py
-src/dalton/data_jobs/notification_payloads.py
-src/dalton/notify/channel_transport.py
-src/dalton/database/data_task_notifications.py
-src/dalton/services/channel_vault_credentials.py
-src/dalton/app/data_task_notifications_router.py
-integrations/dalton-channel-gateway/src/data-task-notification-types.ts
-integrations/dalton-channel-gateway/src/data-task-notifications.ts
-integrations/dalton-channel-gateway/src/vault-credentials.ts
-integrations/dalton-channel-gateway/test/data-task-notifications.test.ts
-tests/unit/dalton/test_data_task_notifications.py
-tests/integration/dalton/test_data_task_notifications_db.py
-# OC-5 PR-1 batch 2: generic automation notifications and loopback ops alerts.
-src/dalton/database/automation_notifications.py
-src/dalton/app/automation_notifications_router.py
-integrations/dalton-channel-gateway/src/automation-notifications.ts
-integrations/dalton-channel-gateway/src/ops-alerts.ts
-integrations/dalton-channel-gateway/test/automation-notifications.test.ts
-tests/unit/dalton/test_automation_notify_gateway.py
-# AU1 Batch 1: company automation schema (d035), system identity & budget seed,
-# unified scope classification, read-only scoped listing & modification history, and tests.
-src/dalton/migrations/versions/d035_company_automations.py
-src/dalton/migrations/versions/d036_discord_confirmed_thread.py
-src/dalton/company_identity.py
-src/dalton/autonomy/classification.py
-src/dalton/database/company_automations.py
-src/dalton/services/company_automations.py
-tests/unit/dalton/test_au1_company_foundation.py
-tests/integration/dalton/test_au1_company_foundation_db.py
 
 # Computer-scoped automation execution visibility tests.
 tests/unit/server/database/test_last_execution_reach.py
-# Original-card automation report storage and native delivery.
-src/dalton/database/automation_reports.py
-src/dalton/tools/automation_report_tools.py
-tests/unit/dalton/test_automation_reports.py
-tests/unit/dalton/test_automation_report_tools.py
-tests/unit/dalton/test_automation_report_native.py
-tests/integration/dalton/test_automation_reports_db.py
-
-# Company script schedule writes: locked definition update, pause, and resume.
-src/dalton/services/company_script_writes.py
-tests/unit/dalton/test_company_script_writes.py
-tests/integration/dalton/test_company_script_writes_db.py
 
 # Unified task read hooks: agent and script list, detail, runs, and history.
 web/src/pages/Automations/hooks/useAutomationReads.ts
@@ -321,112 +163,7 @@ web/src/pages/Automations/hooks/useModificationHistory.ts
 web/src/pages/Automations/utils/historyView.ts
 web/src/pages/Automations/__tests__/Automations.recycle.test.tsx
 web/src/pages/Automations/__tests__/Automations.companyTier.test.tsx
-tests/unit/dalton/test_sec_call_observability.py
 
-# T11 AI finance core: batch collection, signal memory, and brief checks.
-scripts/dalton/ai_finance/
-tests/unit/dalton/test_ai_finance_github.py
-tests/unit/dalton/test_ai_finance_earnings.py
-tests/unit/dalton/test_ai_finance_signal_memory.py
-tests/unit/dalton/test_ai_finance_validate.py
-tests/unit/dalton/test_ai_finance_prepare.py
-scripts/dalton/ai_finance/batch_retrieval.py
-tests/unit/dalton/test_ai_finance_retrieval.py
-
-# T11 AI finance inputs: execution identity, operator prepare, and paged read.
-src/dalton/database/ai_finance.py
-src/dalton/tools/ai_finance_inputs_tools.py
-scripts/dalton/ai_finance_access.py
-tests/unit/dalton/test_ai_finance_access.py
-tests/unit/dalton/test_ai_finance_inputs.py
-
-# T11 AI finance signals: reviewed bundles, compare, ingest, and stats.
-scripts/dalton/ai_finance_signals.py
-scripts/dalton/ai_finance_access.py
-scripts/dalton/researchdata_bridge.py
-src/dalton/tools/ai_finance_signals_tools.py
-src/dalton/tools/__init__.py
-tests/unit/dalton/test_ai_finance_signals.py
-tests/unit/dalton/test_ai_finance_signal_schema.py
-
-# Claude Fable 5.2 native API and OAuth routes (overlay only; manifests stay upstream).
-tests/unit/dalton/test_fable52.py
-
-# T11 AI finance report: saved daily, original card, and post-send seen state.
-scripts/dalton/ai_finance_reports.py
-scripts/dalton/ai_finance_signals.py
-scripts/dalton/researchdata_bridge.py
-src/dalton/tools/ai_finance_report_tools.py
-src/dalton/tools/__init__.py
-tests/unit/dalton/test_ai_finance_reports.py
-# T11 AI finance daily execution skill.
-plugins/dalton/skills/dalton-ai-finance-daily/
-tests/unit/dalton/test_ai_finance_daily_skill.py
-
-# OC-1 agent-turn family 1: US weekly movers, X account daily, humanoid weekly.
-plugins/dalton/skills/dalton-us-weekly-movers/
-plugins/dalton/skills/dalton-x-accounts-daily/
-plugins/dalton/skills/dalton-humanoid-robot-weekly/
-plugins/dalton/skills/dalton-china-consumer-weekly/
-plugins/dalton/skills/dalton-global-consumer-weekly/
-tests/unit/dalton/test_agentturn_family2b.py
-src/dalton/database/automation_reports.py
-src/harness/agent/middleware/skills/dalton_registry.py
-tests/unit/dalton/test_agentturn_family1.py
-tests/unit/dalton/test_automation_reports.py
-tests/unit/dalton/test_declared_sources.py
-
-# OC-1 agent-turn family 2a: weekly trend impact scan, CT semiconductor sentiment.
-plugins/dalton/skills/dalton-weekly-trend-impact-scan/
-plugins/dalton/skills/dalton-ct-semi-sentiment/
-tests/unit/dalton/test_agentturn_family2a.py
-# OC-1 daily filing alert.
-plugins/dalton/skills/dalton-daily-filing-alert/
-tests/unit/dalton/test_agentturn_daily_filing.py
-
-# OC-1 agent-turn ToB industry weekly (collect + text report).
-plugins/dalton/skills/dalton-tob-industry-weekly/
-tests/unit/dalton/test_agentturn_tob.py
-
-# OC-1 VIP news alert.
-plugins/dalton/skills/dalton-vip-news-alert/
-tests/unit/dalton/test_agentturn_vip_news.py
-
-# OC-1 Mark new-energy and China-ADR weekly (original + restyle).
-plugins/dalton/skills/dalton-mark-weekly-newenergy/
-tests/unit/dalton/test_agentturn_mark_weekly.py
-
-# OC-1 Tencent Meeting weekly minutes (host tmeet route).
-plugins/dalton/skills/dalton-tmeet-weekly-minutes/
-tests/unit/dalton/test_agentturn_tmeet.py
-# OC-1 AI application weekly monitor (db refresh + change report).
-plugins/dalton/skills/dalton-ai-app-weekly-monitor/
-tests/unit/dalton/test_agentturn_ai_app.py
-
-# OC-1 Richard earnings weekly (host gcal route).
-plugins/dalton/skills/dalton-richard-earnings/
-tests/unit/dalton/test_agentturn_richard_earnings.py
-tests/unit/dalton/test_researchdata_bridge_gcal.py
-
-# OC-5 Richard coverage weekly.
-plugins/dalton/skills/dalton-richard-coverage-weekly/
-tests/unit/dalton/test_richard_coverage_weekly.py
-
-# OpenClaw migration: 13F tracker and option put skew (on-demand skills).
-plugins/dalton/skills/dalton-13f-tracker/
-plugins/dalton/skills/dalton-option-put-skew/
-tests/unit/dalton/test_13f_tracker_skill.py
-tests/unit/dalton/test_option_put_skew_skill.py
-# OpenClaw migration: short screen and BDC analyst (on-demand skills).
-plugins/dalton/skills/dalton-short-screen/
-plugins/dalton/skills/dalton-bdc-analyst/
-tests/unit/dalton/test_short_screen_skill.py
-tests/unit/dalton/test_bdc_analyst_skill.py
-
-# OC-1 Discord wiki auto-ingest (host discord-history route).
-plugins/dalton/skills/dalton-wiki-auto-ingest/
-tests/unit/dalton/test_agentturn_wiki_ingest.py
-tests/unit/dalton/test_researchdata_bridge_discord_history.py
 src/harness/agent/prompts/templates/components/dalton_deliverable.md.j2
 tests/unit/harness/agent/prompts/test_prompt_compaction.py
 
@@ -440,69 +177,21 @@ web/src/components/CommandPalette/__tests__/permissions.test.tsx
 # S3/S4 fix: default-off problem reporting frontend entry gating tests.
 web/src/components/Sidebar/__tests__/ReportGating.test.tsx
 
-# Offsite backup: config git backup & weekly external SSD + rclone Google Drive backup.
-scripts/dalton/ops/
-scripts/dalton/ops/prod/
-tests/unit/dalton/test_offsite_backup.py
-integrations/dalton-channel-gateway/test/ops-alerts.test.ts
-
 # sync5 S5 round 2: wake_context persistence across handoff/refire and resumed turn firing identity.
 tests/unit/server/services/test_dalton_wake_handoff.py
 tests/unit/server/handlers/test_ptc_run_firing_identity.py
 # S6 r5: staged-attachment steer storage failures reach the composer as retryable.
 web/src/pages/ChatAgent/hooks/__tests__/useChatMessages.steerRetryableError.test.tsx
-# OC-1 podcast weekly migration (host pipeline assets + internal LLM router + agentTurn skill).
-src/dalton/app/internal_llm_router.py
-scripts/dalton/data_assets/skills/podcast-weekly-digest/
-plugins/dalton/skills/dalton-podcast-weekly/
-tests/unit/dalton/test_podcast_weekly_migration.py
 
-# Weekly token usage report migration (internal usage router + asset skill/tracker).
-src/dalton/app/internal_usage_router.py
-scripts/dalton/data_assets/skills/model-usage-cost/
-scripts/dalton/data_assets/scripts/token_weekly_usage_tracker.py
-tests/unit/dalton/test_weekly_token_usage.py
-# 11-13 production fixes (vendor nested data, known-crowding carry-over, empty series) kept in data_assets so a reseed preserves them.
-scripts/dalton/data_assets/skills/index-crowding-research/scripts/fetch_history.py
-scripts/dalton/data_assets/skills/index-crowding-research/scripts/official_mirror.py
-scripts/dalton/data_assets/skills/index-crowding-research/scripts/backtest.py
 # Monitors (Round 1: Platform): Dalton monitor module, migration, and frontend pages/API/tests.
-src/dalton/monitors/
-src/dalton/migrations/versions/d038_monitors.py
-src/dalton/migrations/versions/d039_monitor_publish_runs.py
-tests/unit/dalton/test_monitors.py
 web/src/pages/Monitors/
 web/src/pages/ChatAgent/components/__tests__/PublishDialog.monitors.test.tsx
-# Monitors (Round 2: Migrated local dashboards — PM L1/L2, A-share intraday, HK momentum):
-scripts/dalton/monitor_feeds/
-tests/unit/dalton/test_monitor_feeds.py
-tests/unit/dalton/fixtures/monitor_feeds/
 # Self-hosted Everflow documentation site & Dalton link/download hiding tests:
 docs-site/
 web/src/config/__tests__/supportLinks.dalton.test.ts
 web/src/components/Sidebar/__tests__/AccountMenu.dalton.test.tsx
 web/src/pages/Settings/panels/modelAccess/__tests__/ClaudeCodeSheet.dalton.test.tsx
 web/src/pages/Plugins/__tests__/DesktopDownloadLink.dalton.test.tsx
-
-# OpenClaw decoupling batch 2a: host research_runtime code and bridge runtime checks.
-scripts/dalton/research_runtime/
-tests/unit/dalton/test_research_runtime_decoupling.py
-
-# OpenClaw decoupling batch 3: AlphaEngine & Guidepoint host launchd services, watchdog ops alerts, switch script, and tests.
-scripts/dalton/research_runtime/scripts/alphaengine-mcp/desktop-watchdog.sh
-scripts/dalton/research_runtime/scripts/alphaengine-mcp/self-test.sh
-scripts/dalton/research_runtime/scripts/alphaengine-mcp/server.test.mjs
-scripts/dalton/research_runtime/scripts/guidepoint_mcp_proxy.py
-scripts/dalton/research_runtime/scripts/guidepoint_mcp_oauth.py
-scripts/dalton/research_runtime/scripts/guidepoint_mcp_proxy_run.sh
-scripts/dalton/launchd/com.dalton.alphaengine-mcp.plist.template
-scripts/dalton/launchd/com.dalton.alphaengine-desktop-watchdog.plist.template
-scripts/dalton/launchd/com.dalton.guidepoint-mcp-proxy.plist.template
-scripts/dalton/launchd/com.dalton.research-host.plist.template
-scripts/dalton/ops/host_services_switch.sh
-scripts/dalton/ops/ops-alerts.json.example
-tests/unit/dalton/test_guidepoint_cli.py
-tests/unit/dalton/test_host_services_switch.py
 
 # Sync 6 Batch 4: computer_cli_tokens stays off in Dalton, so Chief of Staff
 # retains its server-side workspace/thread tools in tools.py.
@@ -514,7 +203,6 @@ tests/unit/tools/secretary/test_threads_delete_fence.py
 tests/unit/tools/secretary/test_threads_stop.py
 tests/unit/tools/secretary/test_workspaces_create_conflict.py
 web/src/pages/ChatAgent/components/__tests__/ChatView.attachmentCount.test.tsx
-web/src/pages/MarketView/__tests__/MarketView.screenshotCap.test.tsx
 # Agent-triggered current-thread model switch handler-tier handoff orchestrator.
 src/server/handlers/thread_model_handoff.py
 # Dalton setup wizard customization helper & tests
@@ -538,13 +226,6 @@ web/src/pages/Setup/answers/daltonTeamModelsCheck.ts
 web/src/pages/Setup/answers/useTeamModelsAvailable.ts
 # Execution delivery status frontend tests (completed + delivery failed / partial / retrying / delivered / none).
 web/src/pages/Automations/__tests__/Automations.executionDeliveryStatus.test.tsx
-# Per-automation reasoning_effort (d042), Opus backfill ops script, and unit tests
-src/dalton/migrations/versions/d042_automation_reasoning_effort.py
-scripts/dalton/ops/backfill_opus_automation_effort.py
-tests/unit/dalton/test_d042_automation_reasoning_effort.py
-tests/unit/dalton/test_automation_reasoning_effort.py
-tests/unit/dalton/test_automation_effort_inheritance.py
-tests/unit/dalton/test_backfill_opus_automation_effort.py
 web/src/pages/Setup/answers/__tests__/daltonTeamModelsCheck.test.ts
 # Prompt audit v2 & CoS audit v2 on-demand settings map reference under langalpha-doc.
 plugins/langalpha_service/skills/langalpha-doc/references/settings-map.md
@@ -553,30 +234,15 @@ tests/unit/tools/secretary/test_workspace_settings_tools.py
 # Standalone Core Batch 1a: on-demand WebSearch registration & search provider availability tests.
 tests/unit/harness/agent/test_web_search_registration.py
 tests/unit/tools/web/test_search_availability.py
-# Standalone Core Batch 4a: local auth backend, bootstrap, sessions, roles, CLI, migration d047, and unit tests.
-src/dalton/migrations/versions/d047_local_auth_and_roles.py
-src/dalton/auth/
-tests/unit/dalton/test_local_auth_entrypoints.py
-tests/unit/dalton/test_local_auth_sessions_bootstrap.py
-tests/unit/dalton/test_local_auth_roles_credentials_cli.py
-tests/unit/dalton/test_d047_local_auth_migration.py
-# Standalone Core E2E checks (Batch 3+):
-tests/standalone/
 # Standalone Core Batch 3 Part 2: frontend capabilities hook, tests, and docs-site filter
 web/src/hooks/useCapabilities.ts
 web/src/hooks/__tests__/useCapabilities.test.tsx
 web/src/pages/Settings/__tests__/sections.capabilities.test.ts
 web/src/pages/Settings/panels/__tests__/ModelAccessSection.capabilities.test.tsx
 web/src/components/modelAccess/__tests__/SubscriptionChoices.capabilities.test.tsx
-docs-site/src/integrations/profile-filter.mjs
-docs-site/public/favicon-core.svg
 # Standalone Core Batch 4b: local auth frontend, admin bootstrap step, tiered invites (d048), egress policy, and checks.
-src/dalton/migrations/versions/d048_invite_admin_tier.py
-src/dalton/llm/egress_policy.py
 web/src/pages/Setup/AdminBootstrapStep.tsx
 web/src/pages/Setup/__tests__/AdminBootstrapStep.test.tsx
-tests/standalone/checks/b4_local_auth.py
-tests/unit/dalton/test_standalone_b4b_local_invites_roles_egress.py
 # Standalone Core Batch 1b: compose overlay, env template, standalone Caddy/edge & init scripts.
 docker-compose.core.yml
 .env.core.example
@@ -587,7 +253,6 @@ scripts/standalone/
 docker-compose.ci.yml
 .github/workflows/standalone-core-e2e.yml
 tests/fakes/
-tests/standalone/
 # Standalone Core Batch 6: third-party open-source attribution notice.
 NOTICE
 # sync12 (#863): Dalton-only deferred copy namespace for lazy Monitors routes (/monitors, /m/:slug).
@@ -678,6 +343,3 @@ web/src/pages/Settings/panels/__tests__/AppearancePanel.pageTabs.test.tsx
 # Backend drain mode (d066): shared Postgres drain state layer and ops CLI.
 src/server/database/backend_drain.py
 src/server/ops/
-tests/unit/dalton/test_backend_drain.py
-tests/unit/dalton/test_deploy_main_drain.py
-tests/integration/dalton/test_backend_drain_db.py
