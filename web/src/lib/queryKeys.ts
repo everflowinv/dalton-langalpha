@@ -575,6 +575,8 @@ export const queryKeys = {
     feishuGroups:    () => [...queryKeys.dalton.all, 'notify', 'feishu-groups'],
     // DALTON-HOOK(query-keys): global ops notify targets settings query key
     opsNotifyTargets: () => [...queryKeys.dalton.all, 'ops-notify-targets'],
+    // DALTON-HOOK(mandate): odds hurdles settings query key
+    mandate: () => [...queryKeys.dalton.all, 'mandate'],
     // DALTON-HOOK(user-coverage): Dashboard earnings calendar query key scoped by tab ('mine' | 'market') and user
     earningsCalendar: (
       scope: 'mine' | 'market',

@@ -304,6 +304,18 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         swallow_errors=False,
     ),
     DaltonToolRegistration(
+        id="mandate_tools_cos",
+        module="src.dalton.tools.mandate_tools",
+        builder_name="build_mandate_tools",
+        tool_names=("dalton_mandate",),
+        roles=_COS_ONLY,
+        min_tier="any",
+        capability=CORE_CAPABILITY,
+        description="核心：赔率门槛查看与确认卡修改（管理员改团队一套，外部成员改自己的一套）",
+        kwarg_mode="role",
+        swallow_errors=False,
+    ),
+    DaltonToolRegistration(
         id="company_task_tools_cos",
         module="src.dalton.tools.company_task_tools",
         builder_name="create_company_task_tools",

@@ -52,6 +52,7 @@ from src.dalton.services.provider_status import (
 )
 from src.dalton.deployment_credentials.auth import (
     AdminSessionUserId,
+    SessionUserId,
     require_deployment_admin_session,
 )
 from src.dalton.settings import get_dalton_settings, is_dalton_enabled
@@ -4369,19 +4370,35 @@ class UnderwritingMandateUpdateRequest(BaseModel):
 
 @router.get("/mandate")
 @handle_api_exceptions("get underwriting mandate", logger)
-async def get_underwriting_mandate_endpoint(user_id: AdminSessionUserId) -> JSONResponse:
-    """Team odds hurdles: ``dalton.yaml`` defaults, saved team overrides, and the effective values."""
+async def get_underwriting_mandate_endpoint(user_id: CurrentUserId) -> JSONResponse:
+    """Odds hurdles for the settings page: ``dalton.yaml`` defaults, the team set and, for an
+    external member, their own set. Every member reads; ``viewer_tier`` tells the page who edits."""
     _require_dalton_enabled()
     from src.config.encryption import encryption_configured
+    from src.dalton.access_tiers import classify_owner_tier
     from src.dalton.mandate import (
         UNDERWRITING_MANDATE_SETTING_KEY,
         mandate_with_overrides,
         read_mandate_overrides,
+        user_mandate_setting_key,
     )
     from src.dalton.settings import get_dalton_mandate_settings
 
+    viewer_tier = await classify_owner_tier(user_id)
     snapshot = await read_mandate_overrides(UNDERWRITING_MANDATE_SETTING_KEY)
     effective = mandate_with_overrides(snapshot.overrides)
+    own: dict[str, Any] | None = None
+    if viewer_tier == "external":
+        own_snapshot = await read_mandate_overrides(user_mandate_setting_key(user_id))
+        own = {
+            "overrides": own_snapshot.overrides,
+            "effective": mandate_with_overrides(
+                {**snapshot.overrides, **own_snapshot.overrides}
+            ).model_dump(),
+            "updated_at": (
+                own_snapshot.updated_at.isoformat() if own_snapshot.updated_at else None
+            ),
+        }
     return JSONResponse(
         status_code=200,
         content={
@@ -4391,6 +4408,9 @@ async def get_underwriting_mandate_endpoint(user_id: AdminSessionUserId) -> JSON
             "effective": effective.model_dump(),
             "updated_at": snapshot.updated_at.isoformat() if snapshot.updated_at else None,
             "encryption_configured": encryption_configured(),
+            "viewer_user_id": user_id,
+            "viewer_tier": viewer_tier,
+            "own": own,
         },
         headers=_OPS_NOTIFY_NO_STORE_HEADERS,
     )
@@ -4410,6 +4430,62 @@ async def put_underwriting_mandate_endpoint(
 
     try:
         result = await write_team_mandate(
+            body.model_dump(exclude={"expected_revision"}),
+            expected_revision=body.expected_revision,
+            actor_user_id=user_id,
+            client_ip=extract_client_ip(request),
+        )
+    except Exception as exc:
+        err_resp = _ops_notify_error_response(exc)
+        if err_resp is not None:
+            return err_resp
+        raise
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": result.revision,
+            "changed": result.changed,
+            "overrides": result.overrides,
+        },
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
+
+
+@router.put("/mandate/users/{member_id}")
+@handle_api_exceptions("update member underwriting mandate", logger)
+async def put_member_mandate_endpoint(
+    request: Request,
+    member_id: str,
+    body: UnderwritingMandateUpdateRequest,
+    user_id: SessionUserId,
+) -> JSONResponse:
+    """Replace an external member's own odds hurdles (all ``null`` = follow the team set again).
+
+    The external member writes their own set; an administrator may write it for them.
+    Anyone else gets 403.
+    """
+    _require_dalton_enabled()
+    from src.dalton.access_tiers import classify_owner_tier
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.mandate import write_user_mandate
+
+    target = str(member_id or "").strip()
+    # Strict: a failed role lookup reads "unknown" and is refused, never taken as external.
+    caller_tier = await classify_owner_tier(user_id)
+    if not (
+        (target == user_id and caller_tier == "external")
+        or (caller_tier == "admin" and await classify_owner_tier(target) == "external")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "mandate_owner_required",
+                "message": "Only the external member or an administrator can change this set.",
+            },
+        )
+    try:
+        result = await write_user_mandate(
+            target,
             body.model_dump(exclude={"expected_revision"}),
             expected_revision=body.expected_revision,
             actor_user_id=user_id,

@@ -1591,11 +1591,12 @@ settings:
 
   - key: deployment_settings.DALTON_UNDERWRITING_MANDATE
     stored_in: deployment_settings（name = 'DALTON_UNDERWRITING_MANDATE' 为团队赔率门槛；外部成员自己的一套为 'DALTON_UNDERWRITING_MANDATE:user:<user_id>'；pgcrypto 加密，复用 dalton_deployment_settings_audit 审计；未设的项取 dalton.yaml mandate 默认值）
-    web_entry: 设置 → 覆盖结构 → 赔率门槛（设置页区块在第 2 步接入，当前仅管理员接口）
-    cos: missing
+    web_entry: 设置 → 覆盖结构 → 赔率门槛（/settings?tab=coverage#dalton-mandate）
+    cos: tool:dalton_mandate
     profiles: [everflow, core]
     routes:
       - PUT /api/v1/dalton/mandate
+      - PUT /api/v1/dalton/mandate/users/{member_id}
     route_fields:
       - long_hurdle_annual
       - short_hurdle_annual
@@ -1605,7 +1606,7 @@ settings:
       - call_hurdle_annual
       - anchor_stale_days
       - anchor_stale_move
-    note: 研究总监经确认卡修改团队门槛在第 2 步补工具；已保存论点保持保存时的门槛快照
+    note: 管理员改团队一套，外部成员改自己的一套（管理员也可代改）；研究总监经确认卡修改；已保存论点保持保存时的门槛快照
 
   - key: deployment_settings.DALTON_OPS_NOTIFY_TARGETS
     stored_in: deployment_settings（name = 'DALTON_OPS_NOTIFY_TARGETS'，pgcrypto 加密，复用 dalton_deployment_settings_audit 审计）

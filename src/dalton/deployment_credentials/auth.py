@@ -30,7 +30,7 @@ from src.dalton.settings import get_dalton_auth_mode
 from src.server.auth import oauth_resource, pats
 from src.server.database.shared_workspaces import is_holder
 from src.server.services import cli_tokens
-from src.server.utils.api import admit_caller, caller_of, note_caller
+from src.server.utils.api import CurrentUserId, admit_caller, caller_of, note_caller
 
 _optional_bearer = HTTPBearer(auto_error=False)
 
@@ -143,7 +143,36 @@ async def require_deployment_admin_session(
 
 AdminSessionUserId = Annotated[str, Depends(require_deployment_admin_session)]
 
+
+async def require_web_session_user(
+    request: Request,
+    user_id: CurrentUserId,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
+) -> str:
+    """Any member's interactive web session; service tokens, PATs, CLI and OAuth callers,
+    the company identity and credential holders receive ``403 session_auth_required``.
+    Who may act is left to the route."""
+    scope = getattr(request, "scope", None)
+    caller = caller_of(scope) if isinstance(scope, dict) else None
+    if (
+        "x-service-token" in request.headers
+        or _is_non_web_session_token(credentials.credentials if credentials is not None else "")
+        or (caller is not None and caller.auth != "session")
+        or is_company_system_user(user_id)
+        or is_holder(user_id)
+    ):
+        raise _forbid(
+            "session_auth_required",
+            "Interactive web session authentication is required.",
+        )
+    return user_id
+
+
+SessionUserId = Annotated[str, Depends(require_web_session_user)]
+
 __all__ = [
     "AdminSessionUserId",
+    "SessionUserId",
     "require_deployment_admin_session",
+    "require_web_session_user",
 ]

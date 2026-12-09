@@ -28,6 +28,10 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
+from src.dalton.confirm_tokens import (
+    _strip_ascii_whitespace,
+    extract_decision_confirm_token,
+)
 from src.dalton.database import company_data_tasks as company_data_db
 from src.dalton.services import company_agent_writes as writes
 from src.dalton.services.report_delivery import check_verifiable_web_login_session
@@ -140,40 +144,6 @@ def compute_company_task_confirm_token(frozen_plan: Mapping[str, Any]) -> str:
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-_ASCII_WHITESPACE = " \t\r\n\v\f"
-
-
-def _strip_ascii_whitespace(value: str) -> str:
-    """Strip only ASCII whitespace so non-ASCII whitespace (e.g. U+00A0) stays visible as a mismatch."""
-    return value.strip(_ASCII_WHITESPACE)
-
-
-def extract_decision_confirm_token(answer: Any) -> str | None:
-    """Extract non-empty ``confirm_token`` from ``answer.decisions[0]`` (dict or Pydantic model)."""
-    decisions = (
-        answer.get("decisions")
-        if isinstance(answer, Mapping)
-        else getattr(answer, "decisions", None)
-    )
-    if (
-        not isinstance(decisions, Sequence)
-        or isinstance(decisions, (str, bytes))
-        or not decisions
-    ):
-        return None
-    first = decisions[0]
-    raw = (
-        first.get("confirm_token")
-        if isinstance(first, Mapping)
-        else getattr(first, "confirm_token", None)
-    )
-    if isinstance(raw, str):
-        cleaned = _strip_ascii_whitespace(raw)
-        if cleaned:
-            return cleaned
-    return None
 
 
 def _format_routes_display(routes: Sequence[str] | None) -> str:
