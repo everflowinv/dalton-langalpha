@@ -7,9 +7,8 @@ spans, escaped backticks, and technical inline code untouched.
 
 Mirrors ``normalizeFeishuMarkdownInlineCode`` in
 ``integrations/dalton-channel-gateway/src/channels/feishu/card-normalize.ts``
-and is mirrored identically in
-``plugins/dalton/skills/dalton-richard-coverage-weekly/scripts/feishu_markdown_normalize.py``
-so sandbox skill scripts share the exact same normalization logic.
+and is copied identically into the skill scripts that build Feishu cards in the
+sandbox, so they share the exact same normalization logic.
 """
 
 from __future__ import annotations

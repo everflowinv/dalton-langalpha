@@ -1169,8 +1169,14 @@ async def test_seed_script_apply_aligns_sheet_section_and_earnings_group_but_pre
 
 
 def test_standalone_release_excludes_dalton_richard_earnings() -> None:
-    exclusions = (REPO_ROOT / "scripts" / "standalone" / "release_exclusions.py").read_text(encoding="utf-8")
-    assert '"plugins/dalton/skills/dalton-richard-earnings"' in exclusions
+    spec = importlib.util.spec_from_file_location(
+        "_release_exclusions_richard_earnings",
+        REPO_ROOT / "scripts" / "standalone" / "release_exclusions.py",
+    )
+    assert spec is not None and spec.loader is not None
+    exclusions = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exclusions)
+    assert "plugins/dalton/skills/dalton-richard-earnings" in exclusions.RELEASE_DENY_PATHS
 
 
 def test_cos_tool_and_prompt_gate_industry_weekly_radar_on_everflow_profile(
