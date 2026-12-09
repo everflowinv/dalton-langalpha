@@ -16,7 +16,7 @@ import {
   fetchDaltonChannelBindings,
   sendDaltonNotifyTest,
 } from '@/pages/Settings/utils/daltonApi';
-import { resolveNotifyRouteEntry } from './AutomationNotifyTargets';
+import { resolveNotifyRouteEntry } from '@/lib/dalton/notifyRouteEntry';
 import type { Automation } from '@/types/automation';
 import { SettingRow } from '@/pages/Settings/components/SettingsLayout';
 import {

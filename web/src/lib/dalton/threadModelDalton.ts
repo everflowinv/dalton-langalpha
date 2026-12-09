@@ -720,23 +720,3 @@ export function attachComposerModelPickSeq<
   }
   return options;
 }
-
-/**
- * Widget prompt payload helper for MarketChatPanel: in Dalton builds forwards
- * ONLY `model` and `modelPickSeq` (never uncommitted composer effort, fast
- * mode, or subagent settings); in non-Dalton builds returns `{}`.
- */
-export function buildWidgetPromptModelOptions(
-  composerModel: string | null | undefined,
-  threadModel: { sendModel: string | null; sendModelSeq: number | null },
-): { model?: string | null; modelPickSeq?: number } {
-  if (!isDaltonBuild) return {};
-  const model = composerModel ?? threadModel.sendModel;
-  const modelPickSeq = model && model === threadModel.sendModel && threadModel.sendModelSeq != null
-    ? threadModel.sendModelSeq
-    : undefined;
-  return {
-    ...(model !== undefined ? { model } : {}),
-    ...(modelPickSeq !== undefined ? { modelPickSeq } : {}),
-  };
-}

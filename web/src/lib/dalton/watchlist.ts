@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import { queryKeys } from '@/lib/queryKeys';
 import { isDaltonBuild } from '@/config/brand';
@@ -1344,16 +1344,6 @@ export function usePersonalWatchlistMetrics(
   }, [isEnabled, normalizedKey, pendingKey, queryClient]);
 
   return query;
-}
-
-export function useMutatePersonalWatchlist() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: mutateWatchlist,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.watchlist() });
-    },
-  });
 }
 
 /** Build a compact personal watchlist context block (with full-roster summary) for private MarketView chat sessions only. */

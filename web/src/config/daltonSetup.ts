@@ -142,11 +142,6 @@ export function isDaltonToolCallingUnverified(meta: DaltonModelMeta | undefined)
   return meta?.tool_calling !== true && meta?.tool_calling !== false;
 }
 
-/** True unless model metadata explicitly marks the model as non-tool-calling (text-only). */
-export function isDaltonToolCallingModel(meta: DaltonModelMeta | undefined): boolean {
-  return !isDaltonToolCallingRejected(meta);
-}
-
 /**
  * Merge per-model Core `/api/v1/keys/test` recorded tool-calling probe verdicts
  * from configured provider rows into model metadata (only filling entries whose

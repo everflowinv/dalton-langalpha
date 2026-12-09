@@ -16,7 +16,7 @@ import {
   resolveDaltonAutomationNotifyState,
   splitPreferenceWrite,
 } from '@/lib/modelPreferences';
-import { resolveNotifyRouteEntry } from '@/pages/Settings/panels/dalton/AutomationNotifyTargets';
+import { resolveNotifyRouteEntry } from '@/lib/dalton/notifyRouteEntry';
 import {
   fetchDaltonChannelBindings,
   fetchDaltonFeishuGroups,
