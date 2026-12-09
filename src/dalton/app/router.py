@@ -1085,6 +1085,7 @@ async def get_workspace_sharing_endpoint(
     from src.dalton.sharing import (
         can_edit_workspace_sharing,
         get_workspace_sharing,
+        is_former_home_row,
         require_team_reader,
         require_workspace_access,
     )
@@ -1105,7 +1106,7 @@ async def get_workspace_sharing_endpoint(
     owner_id = str(ws.get("user_id") or "").strip()
     if is_home_stand_in_row(ws) and owner_id != uid:
         raise HTTPException(status_code=404, detail="Workspace not found")
-    is_home = is_reserved_row(ws) or bool(ws.get("is_home"))
+    is_home = is_reserved_row(ws) or bool(ws.get("is_home")) or is_former_home_row(ws)
 
     if not has_capability(CapabilityId.COLLEAGUE_SHARING):
         if owner_id != uid:
@@ -1266,6 +1267,7 @@ async def update_workspace_sharing_endpoint(
         VALID_ACCESS_LEVELS,
         can_edit_workspace_sharing,
         get_workspace_sharing,
+        is_former_home_row,
         require_team_reader,
         upsert_workspace_sharing,
     )
@@ -1287,7 +1289,7 @@ async def update_workspace_sharing_endpoint(
     owner_id = str(ws.get("user_id") or "").strip()
     if is_home_stand_in_row(ws) and owner_id != uid:
         raise HTTPException(status_code=404, detail="Workspace not found")
-    is_home = is_reserved_row(ws) or bool(ws.get("is_home"))
+    is_home = is_reserved_row(ws) or bool(ws.get("is_home")) or is_former_home_row(ws)
 
     # Classify the owner exactly once per request and reuse the result below:
     # a non-owner external caller always gets 404 (Home included); internal

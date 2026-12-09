@@ -73,6 +73,17 @@ def _sharing_auth_enabled() -> bool:
 
 logger = logging.getLogger(__name__)
 
+# Workspace config key a member-removal transfer sets on the member's former Home
+# (``member_transfer_sql.transfer_member_data``): it stays private to its new
+# owner on every colleague path, as Home is.
+FORMER_HOME_KEY = "former_home"
+
+
+def is_former_home_row(workspace: Mapping[str, Any] | None) -> bool:
+    """Whether ``workspace`` is a member's former Home handed to an admin."""
+    config = (workspace or {}).get("config")
+    return isinstance(config, Mapping) and bool(config.get(FORMER_HOME_KEY))
+
 VALID_ACCESS_LEVELS: frozenset[str] = frozenset({"rw", "ro", "hidden"})
 VALID_CHANNELS: frozenset[str] = frozenset({"web", "cos"})
 VALID_NEEDS: frozenset[str] = frozenset({"read", "write"})
@@ -183,6 +194,7 @@ def can_edit_workspace_sharing(
     if (
         is_reserved_row(workspace)
         or bool(workspace.get("is_home"))
+        or is_former_home_row(workspace)
         or workspace.get("status") in ("unbound", "deleted")
     ):
         return False
@@ -1310,10 +1322,12 @@ async def require_workspace_access(
     ):
         raise HTTPException(status_code=404, detail="Workspace not found")
 
-    # Personal Home workspaces and deleted/unbound workspaces are never shared with colleagues.
+    # Personal Home workspaces (a former Home included) and deleted/unbound
+    # workspaces are never shared with colleagues.
     if (
         is_reserved_row(ws)
         or bool(ws.get("is_home"))
+        or is_former_home_row(ws)
         or ws.get("status") in ("unbound", "deleted")
     ):
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -1359,6 +1373,13 @@ async def require_workspace_access(
             ws, fetch_if_missing_config=True, conn=conn
         ):
             raise HTTPException(status_code=404, detail="Workspace not found")
+        fetched = (
+            await ws_db.get_workspace(ws_id, conn=conn)
+            if conn is not None
+            else await ws_db.get_workspace(ws_id)
+        )
+        if is_former_home_row(fetched):
+            raise HTTPException(status_code=403, detail="Forbidden")
 
     ws[f"_caller_{cleaned_channel}_access"] = level
     return ws
@@ -2788,7 +2809,9 @@ async def list_team_workspaces(current_user_id: str, *, conn: Any = None) -> lis
             owner_ids = [
                 str(r["user_id"])
                 for r in rows
-                if not (is_reserved_row(r) or bool(r.get("is_home")))
+                if not (
+                    is_reserved_row(r) or bool(r.get("is_home")) or is_former_home_row(r)
+                )
             ]
             owner_tiers = dict(
                 await classify_owner_tiers_batch(owner_ids, conn=owned_conn)
@@ -2797,7 +2820,7 @@ async def list_team_workspaces(current_user_id: str, *, conn: Any = None) -> lis
     grouped: dict[str, dict[str, Any]] = {}
     default_cos = "rw" if dispatch_enabled else DEFAULT_COS_ACCESS
     for row in rows:
-        if is_reserved_row(row) or bool(row.get("is_home")):
+        if is_reserved_row(row) or bool(row.get("is_home")) or is_former_home_row(row):
             continue
         owner_uid = str(row["user_id"])
         owner_tier = owner_tiers.get(owner_uid)
@@ -3001,7 +3024,9 @@ async def list_colleague_cos_workspaces(
             owner_ids = [
                 str(r["user_id"])
                 for r in rows
-                if not (is_reserved_row(r) or bool(r.get("is_home")))
+                if not (
+                    is_reserved_row(r) or bool(r.get("is_home")) or is_former_home_row(r)
+                )
             ]
             owner_tiers = dict(
                 await classify_owner_tiers_batch(owner_ids, conn=conn)
@@ -3014,7 +3039,7 @@ async def list_colleague_cos_workspaces(
     # the joined email (no per-owner lookup).
     default_cos = "rw" if dispatch_enabled else DEFAULT_COS_ACCESS
     for row in rows:
-        if is_reserved_row(row) or bool(row.get("is_home")):
+        if is_reserved_row(row) or bool(row.get("is_home")) or is_former_home_row(row):
             continue
         owner_uid = str(row["user_id"])
         owner_tier = owner_tiers.get(owner_uid)

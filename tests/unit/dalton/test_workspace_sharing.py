@@ -536,6 +536,43 @@ class TestSharingRouterEndpoints:
         assert exc_home_col.value.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_former_home_sharing_is_handled_as_home(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A member's former Home handed to an admin (``config.former_home``) keeps
+        Home's fixed answer: nobody can edit its sharing or open it to colleagues."""
+        _enable_dalton_auth(monkeypatch)
+        former = {
+            **_sample_workspace(user_id="u-richard", name="Dana - Home"),
+            "config": {dalton_sharing.FORMER_HOME_KEY: True},
+        }
+        monkeypatch.setattr(
+            ws_db, "get_workspace", create_autospec(ws_db.get_workspace, return_value=former)
+        )
+        _set_sharing(monkeypatch, cos_access="rw", web_access="rw")
+
+        assert dalton_sharing.can_edit_workspace_sharing(former, "u-richard") is False
+        assert dalton_sharing.can_edit_workspace_sharing(former, "u-pm") is False
+
+        res_owner = await dalton_router.get_workspace_sharing_endpoint(
+            former["workspace_id"], user_id="u-richard"
+        )
+        assert (res_owner["cos_access"], res_owner["web_access"]) == ("hidden", "hidden")
+        assert res_owner["is_home"] is True and res_owner["can_edit"] is False
+        with pytest.raises(HTTPException) as exc_col:
+            await dalton_router.get_workspace_sharing_endpoint(
+                former["workspace_id"], user_id="u-chao"
+            )
+        assert exc_col.value.status_code == 403
+
+        body = dalton_router.WorkspaceSharingUpdateRequest(cos_access="rw", web_access="rw")
+        with pytest.raises(HTTPException) as exc_put:
+            await dalton_router.update_workspace_sharing_endpoint(
+                former["workspace_id"], body=body, user_id="u-richard"
+            )
+        assert exc_put.value.status_code == 400
+
+    @pytest.mark.asyncio
     async def test_partial_update_uses_coalesce_without_overwriting_other_column(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

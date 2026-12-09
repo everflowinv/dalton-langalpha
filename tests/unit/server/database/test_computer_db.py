@@ -589,6 +589,8 @@ class TestOneWriterOfTheBinding:
         "src/server/database/computer.py",  # builds the one bind statement
         "src/server/database/workspace.py",  # the workspace-entry wrapper
         "src/server/database/home_stand_in.py",  # Home's stand-in, placed bound
+        # DALTON-HOOK(member-transfer): a transferred workspace drops its old binding (NULL) to restore from the mirror
+        "src/dalton/database/member_transfer_sql.py",
     }
     # Deliberately newline-insensitive: these statements are multi-line
     # f-strings, so a line-based search walks straight past

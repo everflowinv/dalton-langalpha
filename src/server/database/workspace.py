@@ -670,6 +670,8 @@ SERVER_OWNED_CONFIG_KEYS = (
     "dalton_historical_duplicate_of",
     # DALTON-HOOK(workspace-dedup): preserve server-written company ticker across whole-config replacements and refuse client writes
     "dalton_company_ticker",
+    # DALTON-HOOK(member-transfer): keep a transferred former Home private across whole-config replacements
+    "former_home",
 )
 
 

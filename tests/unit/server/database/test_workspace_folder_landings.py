@@ -188,6 +188,8 @@ async def test_a_config_replace_keeps_the_rows_server_owned_keys():
         "dalton_historical_duplicate_of",
         # DALTON-HOOK(workspace-dedup): keep company ticker in server-owned config keys
         "dalton_company_ticker",
+        # DALTON-HOOK(member-transfer): a transferred Home stays owner-only
+        "former_home",
     ]
     assert params[1] == params[2] == owned
 

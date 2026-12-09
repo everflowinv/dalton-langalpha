@@ -1,4 +1,4 @@
-"""Internal member transfer (``transfer_to_admin``), first half: Lane 245 Step 4c.
+"""Internal member transfer (``transfer_to_admin``): Lane 245 Steps 4c-4d.
 
 Claims ``phase = 'transferring'`` rows (which ``claim_next_member_removal`` never
 selects) under the same generational lease as the other removal work, and drives
@@ -11,8 +11,11 @@ the first two steps of ``docs/dalton/design/member-removal.md`` §3.3:
    retry backoff for it to come back (Phase 1 keeps the member's SSH key and
    tunnels for a transfer so it can still log in then). Each computer's backup
    state is written to the row as its stop starts (``pending``, with a lease long
-   enough for the whole stop) and ends (``complete``, ``missing``, or ``unknown``
-   when the stop reported no skipped count). The step moves on only when every
+   enough for the whole stop and the machine lock it may wait for) and ends
+   (``complete``, ``missing``, or ``unknown`` when the stop reported no skipped
+   count). A computer whose owner has since turned backups off is rewritten to
+   ``backup_off`` at the start of every pass, and a failed write of a state is
+   retried under the short backoff with the lease released. The step moves on only when every
    recorded computer is ``complete`` (or keeps no backups): a stopped computer's
    backup cannot be redone by a retry, so the row is kept at ``stop_and_backup``
    with ``kept:backup_missing`` for an admin to resolve. Computers not yet stopped
@@ -22,9 +25,14 @@ the first two steps of ``docs/dalton/design/member-removal.md`` §3.3:
    using ``workspace_file_blobs.byte_len``; a digest the recipient already holds
    is skipped, so a rerun copies nothing twice.
 
-Before every step the recipient is checked again: an admin who has since been
-removed or demoted stops the transfer with the member's assets untouched. Nothing
-here changes ownership; the row then waits at ``transfer_db`` (Step 4d).
+3. ``transfer_db`` — one transaction (``transfer_sql.transfer_member_data``) hands
+   the member's workspaces, automations, monitors, shared documents, coverage units
+   and threads to the recipient and advances the row; the row then waits at
+   ``transfer_store`` (Step 4e).
+
+Before every step the recipient is checked again (``transfer_db`` under the lock on
+its role row): an admin who has since been removed or demoted stops the transfer
+with the member's assets untouched.
 """
 
 from __future__ import annotations
@@ -54,8 +62,12 @@ _LOG = "[MemberTransfer]"
 
 DEFAULT_TRANSFER_LEASE_SECONDS: int = 120
 COPY_BATCH_SIZE: int = 200
-# How long a row waits that only a later step (transfer_db, Step 4d) or an admin can move on.
+# How long a row waits that only a later step (transfer_store, Step 4e) or an admin can move on.
 PARKED_RETRY_SECONDS: int = 3600
+
+# How long ``stop_computer`` may wait for the machine lock before its own deadline starts
+# (``ComputerManager._acquire_machine_lock``'s default timeout).
+_MACHINE_LOCK_WAIT_S: int = 60
 
 # summary_json key holding each stopped computer's backup state, written as each stop ends.
 BACKUP_STATE_KEY: str = "transfer_backup"
@@ -88,6 +100,10 @@ class BackupMissingError(RuntimeError):
             f"loss) and set their entries in summary_json.{BACKUP_STATE_KEY} to 'complete' "
             "before the transfer continues"
         )
+
+
+class _BackupRecordWriteError(RuntimeError):
+    """Writing a computer's backup state failed (not a fence refusal)."""
 
 
 class _StoppedEarlyError(RuntimeError):
@@ -198,11 +214,28 @@ async def _backup_off_computers(target_uid: str) -> set[str]:
     }
 
 
-def _stop_lease_seconds(lease_seconds: int) -> int:
-    """A lease long enough for one computer's whole stop, its backup included."""
-    from src.server.services.computer_manager._lifecycle import _effective_stop_deadline_s
+async def _stopped_computers(target_uid: str) -> set[str]:
+    """The member's computers that are no longer running or on their way."""
+    from src.server.database.computer import get_computers_for_user
 
-    return max(int(lease_seconds), math.ceil(_effective_stop_deadline_s()) + 60)
+    return {
+        str(c["computer_id"])
+        for c in await get_computers_for_user(target_uid)
+        if str(c.get("status") or "").lower() not in (*_LIVE_COMPUTER_STATUSES, "creating")
+    }
+
+
+def _stop_lease_seconds(lease_seconds: int) -> int:
+    """A lease long enough for one computer's whole stop, its backup and the wait for
+    the machine lock included."""
+    from src.server.services.computer_manager._lifecycle import (
+        _effective_stop_deadline_s,
+    )
+
+    return max(
+        int(lease_seconds),
+        math.ceil(_effective_stop_deadline_s()) + _MACHINE_LOCK_WAIT_S + 60,
+    )
 
 
 async def _step_stop_and_backup(
@@ -232,6 +265,8 @@ async def _step_stop_and_backup(
     earlier = summary.get(BACKUP_STATE_KEY) if isinstance(summary, Mapping) else None
     records: dict[str, str] = dict(earlier) if isinstance(earlier, Mapping) else {}
 
+    write_failed: list[str] = []
+
     async def _record(computer_id: str, state: str) -> bool:
         # Each write also extends the lease to cover the stop that follows it.
         try:
@@ -242,12 +277,29 @@ async def _step_stop_and_backup(
                 state=state,
                 lease_seconds=stop_lease_s,
             )
-        except Exception:
+        except Exception as exc:
             logger.warning("%s recording backup state failed", _LOG, exc_info=True)
+            write_failed.append(_format_error(exc))
             return False
         if ok:
             records[computer_id] = state
         return ok
+
+    def _raise_if_write_failed() -> None:
+        if write_failed:
+            raise _BackupRecordWriteError(
+                f"recording a computer's backup state failed: {write_failed[0]}"
+            )
+
+    # A computer whose backups were turned off after an earlier pass recorded it.
+    for cid in sorted(backup_off):
+        if records.get(cid) in (None, *_RESOLVED_BACKUP_STATES):
+            continue
+        if not await _record(cid, "backup_off"):
+            _raise_if_write_failed()
+            raise TransferLeaseLostError(
+                f"fenced out recording backup_off for removal_id={removal_id}"
+            )
 
     async def _after(computer_id: str, result: str) -> bool:
         return await _record(computer_id, "backup_off" if computer_id in backup_off else result)
@@ -262,6 +314,7 @@ async def _step_stop_and_backup(
             after=_after,
         ),
     )
+    _raise_if_write_failed()
     if report.aborted:
         raise TransferLeaseLostError(
             f"runtime stop aborted because lease/state changed for removal_id={removal_id}"
@@ -269,6 +322,29 @@ async def _step_stop_and_backup(
     # Computers not yet stopped retry under the usual short backoff first.
     if not report.settled:
         raise RuntimeError(report.pending_summary())
+    # A stopped computer whose result never reached the row (``pending``: the write
+    # after its stop failed) or that its stop could not report (``unknown``: a stop
+    # without a skipped count, or one a reconcile settled): its backup ran with that
+    # stop, so its workspaces' last complete backup since the removal tells it.
+    unsettled = sorted(
+        cid
+        for cid, st in records.items()
+        if st in ("pending", "unknown") and cid not in backup_off
+    )
+    stopped = await _stopped_computers(target_uid) if unsettled else set()
+    for cid in unsettled:
+        if cid not in stopped:
+            continue
+        # ``unknown`` lost the stop's skipped-file count, so a fresh backup timestamp
+        # cannot prove oversized files were saved: an admin decides.
+        done = records[cid] == "pending" and await transfer_sql.workspaces_backed_up_since(
+            cid, row.get("removed_at")
+        )
+        if not await _record(cid, "complete" if done else "missing"):
+            _raise_if_write_failed()
+            raise TransferLeaseLostError(
+                f"fenced out recording a stopped computer's backup for removal_id={removal_id}"
+            )
     # A computer whose backup is missing or unknown is stopped by now, and no later pass
     # stops it again to redo the backup, so only an admin can let the transfer on.
     unresolved = {
@@ -355,6 +431,56 @@ async def _step_copy_ws_blobs(
 
 
 # ---------------------------------------------------------------------------
+# Step 3: transfer_db
+# ---------------------------------------------------------------------------
+
+
+def _member_label(row: Mapping[str, Any]) -> str:
+    name = str(row.get("name_snapshot") or "").strip()
+    email = str(row.get("email_snapshot") or "").strip()
+    return name or email.split("@", 1)[0] or str(row["target_user_id"])
+
+
+async def _d3_workspaces_with_seat(target_uid: str, actor_uid: str) -> list[str]:
+    """The shared workspaces holding the member's private threads whose organization
+    the recipient has a seat in, as ``shared_access`` decides it."""
+    from src.server.services.shared_workspaces import access as shared_access_mod
+
+    candidates = await transfer_sql.list_d3_workspace_orgs(target_uid)
+    if not candidates:
+        return []
+    seat = await shared_access_mod.caller_seat(actor_uid)
+    if seat is None:
+        return []
+    return [wid for wid, org in candidates if org == seat.org_id]
+
+
+async def _step_transfer_db(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+    from src.dalton.settings import is_dalton_sharing_auth_enabled
+
+    target_uid = str(row["target_user_id"])
+    actor_uid = str(row["actor_user_id"])
+    try:
+        updated = await transfer_sql.transfer_member_data(
+            removal_id=str(row["removal_id"]),
+            expected_attempt_gen=int(row["attempt_gen"]),
+            target_user_id=target_uid,
+            actor_user_id=actor_uid,
+            member_label=_member_label(row),
+            cross_workspace_threads=is_dalton_sharing_auth_enabled(),
+            d3_workspace_ids=await _d3_workspaces_with_seat(target_uid, actor_uid),
+            lease_seconds=lease_seconds,
+        )
+    except transfer_sql.RecipientNotActiveAdminError as exc:
+        raise RecipientInvalidError(str(exc)) from exc
+    if updated is None:
+        raise TransferLeaseLostError(
+            f"fenced out in transfer_db removal_id={row['removal_id']}; nothing written"
+        )
+    return updated
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -385,8 +511,8 @@ async def run_member_transfer_row(
     stop_retry_s: float = _STOP_RETRY_S,
     stop_event: asyncio.Event | None = None,
 ) -> TransferOutcome:
-    """Drive an already-claimed ``transferring`` row through ``stop_and_backup`` and
-    ``copy_ws_blobs``; it then waits at ``transfer_db``."""
+    """Drive an already-claimed ``transferring`` row through ``stop_and_backup``,
+    ``copy_ws_blobs`` and ``transfer_db``; it then waits at ``transfer_store``."""
     current = dict(row)
     removal_id = str(current["removal_id"])
     mode = str(current.get("mode") or "").strip().lower()
@@ -421,8 +547,10 @@ async def run_member_transfer_row(
                     lease_seconds=lease_seconds,
                     stop_event=stop_event,
                 )
+            elif step == "transfer_db":
+                current = await _step_transfer_db(current, lease_seconds=lease_seconds)
             else:
-                # transfer_db onwards arrives with Step 4d: park the row, no failure strike.
+                # transfer_store onwards arrives with Step 4e: park the row, no failure strike.
                 updated = await _release(
                     current,
                     error_message=None,
