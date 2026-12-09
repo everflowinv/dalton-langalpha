@@ -1,13 +1,15 @@
-"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4d.
+"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4e.
 
 The ledger claim and fenced step advance for ``phase = 'transferring'`` rows, the
-recipient check, the workspace blob listing for ``copy_ws_blobs``, and the one
-transaction of ``transfer_db`` that hands the member's data to the recipient
+recipient check, the workspace blob listing for ``copy_ws_blobs``, the one
+transaction of ``transfer_db`` that hands the member's data to the recipient, and
+the one of ``transfer_store`` that moves their memos and workspace memory
 (``docs/dalton/design/member-removal.md`` §3.3, §11.5).
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -15,6 +17,7 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from harness.agent.wire import store_label
 from src.dalton.database.member_removals import (
     _LEDGER_COLS,
     _normalize_row,
@@ -721,6 +724,162 @@ async def transfer_member_data(
         return None
 
 
+# ``former_memos``' listing row and its "filed in the Drive" mark (``_CATALOG``, ``_MOVED``).
+MEMO_CATALOG_KEY: str = "memo.md"
+MEMO_MOVED_KEY: str = "moved_to"
+
+
+def _key_tag(user_id: str) -> str:
+    """A short tag of the member's id that a store key may carry (``validate_store_key``)."""
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))[:8] or "member"
+
+
+async def _move_store_rows(
+    cur: Any,
+    *,
+    match: str,
+    new_prefix: str,
+    renamed_key: str,
+    value: str,
+    params: Mapping[str, Any],
+) -> tuple[int, int, int]:
+    """Move the ``store`` rows ``match`` picks (alias ``s``) to ``new_prefix``: under
+    their own key where the recipient has none, else under ``renamed_key``. Answers
+    (moved, renamed, left); a row left has both keys taken and stays the member's."""
+    counts: list[int] = []
+    for key in ("s.key", renamed_key):
+        await cur.execute(
+            f"""
+            UPDATE store s
+            SET prefix = {new_prefix}, key = {key}, value = {value}
+            WHERE {match}
+              AND NOT EXISTS (
+                  SELECT 1 FROM store d WHERE d.prefix = {new_prefix} AND d.key = {key}
+              )
+            """,
+            params,
+        )
+        counts.append(cur.rowcount)
+    await cur.execute(f"SELECT count(*) AS n FROM store s WHERE {match}", params)
+    left = int((await cur.fetchone())["n"])
+    return counts[0], counts[1], left
+
+
+async def transfer_member_store(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    target_user_id: str,
+    actor_user_id: str,
+    lease_seconds: int = 120,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Move the member's memos and workspace memory to the recipient's store label in
+    one transaction and advance the row to ``retire_source_user``; ``None`` when
+    fenced out, with nothing written.
+
+    - Workspace memory: every ``<member>.workspaces.<ws>.*`` namespace whose
+      workspace ``transfer_db`` gave the recipient is renamed to
+      ``<recipient>.workspaces.<ws>.*``, where ``/api/v1/memory`` and the agent
+      read it for the workspace's owner. The member's personal memory stays and is
+      deleted by ``retire_source_user`` (D4(a)).
+    - Memos (``former_memos.namespace``): the ``<member>.memos`` rows move to
+      ``<recipient>.memos`` without their ``moved_to`` mark, so the recipient's own
+      pass files them into their Drive once Drive is on. The stored original keeps
+      its object key and stays referenced from the recipient's row.
+    - Drive spaces (``drive_spaces``) are not handed over here: Drive is off, and
+      upstream migration 163 refuses the ``team`` kind the design used for a
+      member's space. That waits until Drive is turned on.
+
+    A key the recipient already holds is moved as ``from-<member>/<key>`` (memory)
+    or ``<key>-from-<member>`` (memos). A rerun finds nothing left to move.
+    """
+    from src.server.services.drive import former_memos
+
+    target = str(target_user_id)
+    actor = str(actor_user_id)
+    tag = _key_tag(target)
+    params = {
+        "target_label": store_label(target),
+        "actor_label": store_label(actor),
+        "ws_root": f"{store_label(target)}.workspaces.",
+        "actor": actor,
+        "memos_from": ".".join(former_memos.namespace(target)),
+        "memos_to": ".".join(former_memos.namespace(actor)),
+        "catalog": MEMO_CATALOG_KEY,
+        "memory_key": f"from-{tag}/",
+        "memo_suffix": f"-from-{tag}",
+        "moved_mark": MEMO_MOVED_KEY,
+    }
+    memory_match = (
+        "left(s.prefix, length(%(ws_root)s)) = %(ws_root)s"
+        " AND EXISTS (SELECT 1 FROM workspaces w"
+        " WHERE w.workspace_id::text = lower(split_part(s.prefix, '.', 3))"
+        " AND w.user_id = %(actor)s)"
+    )
+    memo_match = "s.prefix = %(memos_from)s AND s.key <> %(catalog)s"
+    try:
+        async with get_db_connection(conn) as c, c.transaction():
+            async with c.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SET LOCAL lock_timeout = '5s'")
+                await cur.execute(
+                    """
+                    SELECT 1 FROM dalton_member_removals
+                    WHERE removal_id = %(removal_id)s::uuid
+                      AND attempt_gen = %(gen)s
+                      AND phase = 'transferring'
+                      AND step = 'transfer_store'
+                      AND lease_expires_at > clock_timestamp()
+                    FOR UPDATE
+                    """,
+                    {"removal_id": str(removal_id), "gen": int(expected_attempt_gen)},
+                )
+                if await cur.fetchone() is None:
+                    raise _FencedOut()
+
+                memory = await _move_store_rows(
+                    cur,
+                    match=memory_match,
+                    new_prefix="%(actor_label)s || substr(s.prefix, length(%(target_label)s) + 1)",
+                    renamed_key="%(memory_key)s || s.key",
+                    value="s.value",
+                    params=params,
+                )
+                memos = await _move_store_rows(
+                    cur,
+                    match=memo_match,
+                    new_prefix="%(memos_to)s",
+                    renamed_key="s.key || %(memo_suffix)s",
+                    value="s.value - %(moved_mark)s",
+                    params=params,
+                )
+
+            updated = await advance_member_transfer_step(
+                removal_id=removal_id,
+                expected_attempt_gen=expected_attempt_gen,
+                expected_step="transfer_store",
+                next_step="retire_source_user",
+                summary_patch={
+                    "transfer_store": {
+                        "workspace_memory": memory[0] + memory[1],
+                        "workspace_memory_renamed": memory[1],
+                        "workspace_memory_left": memory[2],
+                        "memos": memos[0] + memos[1],
+                        "memos_renamed": memos[1],
+                        "memos_left": memos[2],
+                        "drive_spaces": "skipped_until_drive_on",
+                    }
+                },
+                lease_seconds=lease_seconds,
+                conn=c,
+            )
+            if updated is None:
+                raise _FencedOut()
+            return updated
+    except _FencedOut:
+        return None
+
+
 __all__ = [
     "TRANSFER_ACTIVE_STEPS",
     "TRANSFER_STEP_ORDER",
@@ -733,5 +892,6 @@ __all__ = [
     "recipient_is_active_admin",
     "record_transfer_computer_backup",
     "transfer_member_data",
+    "transfer_member_store",
     "workspaces_backed_up_since",
 ]

@@ -1,4 +1,4 @@
-"""Internal member transfer (``transfer_to_admin``): Lane 245 Steps 4c-4d.
+"""Internal member transfer (``transfer_to_admin``): Lane 245 Steps 4c-4e.
 
 Claims ``phase = 'transferring'`` rows (which ``claim_next_member_removal`` never
 selects) under the same generational lease as the other removal work, and drives
@@ -27,8 +27,12 @@ the first two steps of ``docs/dalton/design/member-removal.md`` §3.3:
 
 3. ``transfer_db`` — one transaction (``transfer_sql.transfer_member_data``) hands
    the member's workspaces, automations, monitors, shared documents, coverage units
-   and threads to the recipient and advances the row; the row then waits at
-   ``transfer_store`` (Step 4e).
+   and threads to the recipient and advances the row.
+4. ``transfer_store`` — one transaction (``transfer_sql.transfer_member_store``)
+   moves the member's memos and the memory of the workspaces now the recipient's
+   to the recipient's store label. The member's Drive space is not handed over
+   yet: Drive is off, and that waits until it is turned on. The row then waits at
+   ``retire_source_user`` (Step 4f).
 
 Before every step the recipient is checked again (``transfer_db`` under the lock on
 its role row): an admin who has since been removed or demoted stops the transfer
@@ -62,7 +66,7 @@ _LOG = "[MemberTransfer]"
 
 DEFAULT_TRANSFER_LEASE_SECONDS: int = 120
 COPY_BATCH_SIZE: int = 200
-# How long a row waits that only a later step (transfer_store, Step 4e) or an admin can move on.
+# How long a row waits that only a later step (retire_source_user, Step 4f) or an admin can move on.
 PARKED_RETRY_SECONDS: int = 3600
 
 # How long ``stop_computer`` may wait for the machine lock before its own deadline starts
@@ -481,6 +485,29 @@ async def _step_transfer_db(row: dict[str, Any], *, lease_seconds: int) -> dict[
 
 
 # ---------------------------------------------------------------------------
+# Step 4: transfer_store
+# ---------------------------------------------------------------------------
+
+
+async def _step_transfer_store(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+    """Memos and workspace memory go to the recipient's store label; the member's
+    Drive space is not handed over until Drive is turned on (see
+    ``transfer_sql.transfer_member_store``)."""
+    updated = await transfer_sql.transfer_member_store(
+        removal_id=str(row["removal_id"]),
+        expected_attempt_gen=int(row["attempt_gen"]),
+        target_user_id=str(row["target_user_id"]),
+        actor_user_id=str(row["actor_user_id"]),
+        lease_seconds=lease_seconds,
+    )
+    if updated is None:
+        raise TransferLeaseLostError(
+            f"fenced out in transfer_store removal_id={row['removal_id']}; nothing written"
+        )
+    return updated
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -512,7 +539,8 @@ async def run_member_transfer_row(
     stop_event: asyncio.Event | None = None,
 ) -> TransferOutcome:
     """Drive an already-claimed ``transferring`` row through ``stop_and_backup``,
-    ``copy_ws_blobs`` and ``transfer_db``; it then waits at ``transfer_store``."""
+    ``copy_ws_blobs``, ``transfer_db`` and ``transfer_store``; it then waits at
+    ``retire_source_user``."""
     current = dict(row)
     removal_id = str(current["removal_id"])
     mode = str(current.get("mode") or "").strip().lower()
@@ -549,8 +577,11 @@ async def run_member_transfer_row(
                 )
             elif step == "transfer_db":
                 current = await _step_transfer_db(current, lease_seconds=lease_seconds)
+            elif step == "transfer_store":
+                await _require_recipient(current)
+                current = await _step_transfer_store(current, lease_seconds=lease_seconds)
             else:
-                # transfer_store onwards arrives with Step 4e: park the row, no failure strike.
+                # retire_source_user arrives with Step 4f: park the row, no failure strike.
                 updated = await _release(
                     current,
                     error_message=None,
