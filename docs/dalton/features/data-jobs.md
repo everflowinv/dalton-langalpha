@@ -26,6 +26,10 @@
 | `secret_names` / `env` | 要注入的 Vault 密钥名列表与明文环境字典 | URL 等非敏感环境声明在 `env` 里 |
 | `freeze_paths` | 产物冻结路径 glob 列表 | 任务跑完后核对关键数据和 HTML 输出 |
 | `notify_enabled` / `enabled` | 默认通知开关与初始启用状态 | 控制跑完要不要发通知、要不要自动排期 |
+| `payload_source` | `"outbox_file"`（默认）\| `"stdout_json"` \| `"stdout_markdown"` \| `"stdout_text"` \| `"none"` | 通知内容从哪取：脚本写的 outbox 文件、标准输出里的 JSON / Markdown / 纯文本；`"none"` 表示只刷新数据、不发通知 |
+| `text_attachments` | 列表，取值 `".md"`、`".txt"`（默认空） | 通知可附带的非图片文件类型；图片总是可以附带 |
+| `evaluator` | `"bbg_data_pull"` \| `"cn_leverage"` \| `"megacap_relative_signal"` \| `"sentiment_dashboard"` \| `null`（默认） | 退出码 0 之后再做的成败核对，实现登记在 `src/dalton/data_jobs/evaluators.py`；留空时退出码 0 即成功 |
+| `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主机桥接；`"bridge"` 让桥接跑它内置的命令 |
 
 ## 3. 容器执行器与宿主机执行器
 

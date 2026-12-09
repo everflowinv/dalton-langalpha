@@ -22,6 +22,9 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
+    evaluator: "bbg_data_pull"
+    host_command: "bridge"  # the host bridge runs its built-in Bloomberg refresh
     enabled: false
 
   - task_code: "T5"
@@ -47,6 +50,8 @@ tasks:
       - "state/cn-leverage/*.csv"
       - "research-outputs/cn-leverage/index.html"
     notify_enabled: false
+    payload_source: "none"
+    evaluator: "cn_leverage"
     enabled: false
 
   - task_code: "T7"
@@ -68,6 +73,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T8"
@@ -89,6 +95,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T10"
@@ -142,6 +149,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T13"
@@ -187,6 +195,8 @@ tasks:
     freeze_paths:
       - "temp/megacap-relative-signal-monitor/latest.json"
     notify_enabled: false
+    payload_source: "stdout_json"
+    evaluator: "megacap_relative_signal"
     enabled: false
 
   - task_code: "T21"
@@ -208,6 +218,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T22"
@@ -229,6 +240,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T25"
@@ -250,6 +262,8 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
+    evaluator: "sentiment_dashboard"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
@@ -293,6 +307,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_markdown"
     enabled: false
 
   - task_code: "T28"
@@ -318,6 +333,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T29"
@@ -340,6 +356,9 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
+    evaluator: "bbg_data_pull"
+    host_command: "bridge"  # the host bridge runs its built-in Bloomberg refresh
     enabled: false
 
   - task_code: "T32"
@@ -361,6 +380,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_text"
     enabled: false
 
   - task_code: "T40"
@@ -382,6 +402,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T44"
@@ -405,6 +426,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T52"
@@ -474,6 +496,7 @@ tasks:
       - "skills/ai-chain/events/bus.jsonl"
       - "research-outputs/*-ai-chain-daily.md"
     notify_enabled: false
+    text_attachments: [".md"]
     enabled: false
 
   - task_code: "T76"
@@ -519,6 +542,7 @@ tasks:
       - "skills/hedging-analysis/data/snapshots/**/*.parquet"
       - "skills/hedging-analysis/data/regimes/*.parquet"
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T58"
@@ -548,6 +572,7 @@ tasks:
       - "research-outputs/gs-pb-weekly/gs_pb_core_weekly_latest.csv"
       - "research-outputs/gs-pb-weekly/issues/*.json"
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T9"
@@ -574,6 +599,7 @@ tasks:
     freeze_paths:
       - "skills/fde-hiring-tracker/state/snapshots/*.json"
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
   - task_code: "T73"
@@ -595,6 +621,7 @@ tasks:
     freeze_paths:
       - "temp/fde_hiring_weekly.err"
     notify_enabled: false
+    payload_source: "stdout_text"
     enabled: false
 
   - task_code: "T36"
@@ -620,6 +647,7 @@ tasks:
     freeze_paths:
       - "research-outputs/semi-rescue-alert/**/*"
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T16"
@@ -645,6 +673,7 @@ tasks:
     freeze_paths:
       - "research-outputs/semi-rescue-alert/**/*"
     notify_enabled: false
+    payload_source: "stdout_json"
     enabled: false
 
   - task_code: "T83"
@@ -666,6 +695,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_text"
     enabled: false
 
   # OC-1 batch 4. Schedules match the OpenClaw cron export. Scripts run unchanged.
@@ -692,6 +722,7 @@ tasks:
       - "state/e_watch_signal_state.json"
       - "state/e_watch_daily_history.json"
     notify_enabled: false
+    text_attachments: [".txt"]
     enabled: false
 
   - task_code: "T2"
@@ -714,6 +745,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_text"
     enabled: false
 
   - task_code: "T41"
@@ -827,6 +859,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "stdout_text"
     enabled: false
 
   # OC-1 batch 5 host tasks.
@@ -853,6 +886,7 @@ tasks:
     freeze_paths:
       - "research-outputs/kweb-dashboard/index.html"
     notify_enabled: false
+    payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
@@ -890,6 +924,7 @@ tasks:
       - "VOLC_TOS_BUCKET"
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
 
 
@@ -947,6 +982,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
@@ -973,6 +1009,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
@@ -999,6 +1036,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
@@ -1026,4 +1064,5 @@ tasks:
       - "INTERNAL_SERVICE_TOKEN"
     freeze_paths: []
     notify_enabled: false
+    payload_source: "none"
     enabled: false
