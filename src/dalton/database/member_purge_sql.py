@@ -4,12 +4,12 @@ Implements the PostgreSQL ledger claim/fencing queries and ``purge_db``
 single-transaction identity & personal-config cleanup + ``users`` row
 anonymization per ``docs/dalton/design/member-removal.md`` §6.2 and §10:
 
-- Never executes ``DELETE FROM users`` and never deletes any workspaces,
-  threads, checkpoints, LangGraph ``store`` rows, computers/sandboxes,
-  attachments/uploads/transcriptions, storage objects, content-addressed
-  blobs, or channel delivery / inbound-event / automation-run ledgers.
-  All content stays in place owned by the anonymized placeholder account
-  (private content deletion is deferred to Step 4 internal member transfer).
+- Never executes ``DELETE FROM users`` and never deletes attachments/uploads/
+  transcriptions, storage objects, content-addressed blobs, or channel
+  delivery / inbound-event / automation-run ledgers. The member's private
+  workspaces, threads and ``store`` rows go in the earlier ``purge_sandboxes``
+  and ``purge_checkpoints`` steps, from the plan frozen in ``purge_prepare``
+  (design §11.3).
 - Deletes strictly personal credentials, local auth sessions/credentials/roles,
   integrations, secrets, OAuth tokens, MCP personal grants & PATs, personal
   channel identities & bindings, and personal settings, then anonymizes the
@@ -32,7 +32,10 @@ from src.server.database.pool import get_db_connection
 
 PURGE_STEP_ORDER: tuple[str, ...] = (
     "purge_prepare",
+    "purge_sandboxes",
+    "purge_checkpoints",
     "purge_db",
+    "purge_storage",
     "purge_auth",
     "done",
 )
@@ -213,6 +216,40 @@ async def advance_member_purge_step(
             return _normalize_row(await cur.fetchone())
 
 
+async def lock_live_member_purge(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_step: str,
+) -> bool:
+    """Lock the ledger row inside the caller's write transaction if this worker still holds it.
+
+    ``FOR UPDATE`` keeps a takeover (``attempt_gen + 1``) from landing before the
+    caller commits; ``False`` means the claim is gone and the caller must roll back.
+    """
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT removal_id
+            FROM dalton_member_removals
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(expected_attempt_gen)s
+              AND phase = 'purging'
+              AND step = %(expected_step)s
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            {
+                "removal_id": str(removal_id),
+                "expected_attempt_gen": int(expected_attempt_gen),
+                "expected_step": str(expected_step),
+            },
+        )
+        return await cur.fetchone() is not None
+
+
 async def commit_member_purge_done(
     *,
     removal_id: str,
@@ -333,7 +370,7 @@ async def execute_purge_db_in_tx(
 
     Never deletes ``users``, ``workspaces``, threads, attachments/uploads/transcriptions,
     computers, blobs, or any delivery/inbound/automation-run ledgers. Caller MUST hold an
-    open transaction and commit the fenced ledger advance (``purge_db -> purge_auth``)
+    open transaction and commit the fenced ledger advance (``purge_db -> purge_storage``)
     inside the SAME transaction so a lost lease rolls back every change atomically.
     """
     uid = str(target_user_id or "").strip()
@@ -411,4 +448,5 @@ __all__ = [
     "claim_expired_trashed_member_removal",
     "commit_member_purge_done",
     "execute_purge_db_in_tx",
+    "lock_live_member_purge",
 ]

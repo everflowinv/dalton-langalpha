@@ -5,12 +5,14 @@ delete, to be frozen into ``summary_json.content_plan`` so every later step
 works from the same lists however often it is retried. :func:`find_live_references`
 scans everything that survives the plan for object keys and ``upload_id``\\ s
 still in use, and :func:`unreferenced_candidates` keeps only the candidates
-nothing else holds. Both shapes (Everflow and the core install) run it alike.
+nothing else holds. :func:`purge_sandboxes` and :func:`delete_plan_threads`
+carry out the plan's workspaces, computers and threads (4b-1). Both shapes
+(Everflow and the core install) run it alike.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -24,6 +26,7 @@ from src.dalton.storage_refs import (
     user_chat_upload_keys,
     user_transcription_keys,
 )
+from src.server.database.pool import get_db_connection
 
 BUCKET_MAIN = "main"
 BUCKET_CHAT_UPLOAD = "chat_upload"
@@ -196,3 +199,98 @@ async def find_live_references(conn: Any, plan: ContentPlan) -> LiveReferences:
 def unreferenced_candidates(plan: ContentPlan, refs: LiveReferences) -> list[Candidate]:
     """The plan's candidates nothing outside it still holds: the ones the purge may delete."""
     return [c for c in plan.candidates if not refs.holds(c)]
+
+
+Renew = Callable[[], Awaitable[None]]
+Fence = Callable[[Any], Awaitable[None]]
+
+
+def _owners_machine(kind: str | None) -> bool:
+    """A machine its owner brought keeps its folders, as ``WorkspaceManager.delete_workspace`` decides."""
+    from harness.core.sandbox.providers import provider_class
+
+    if not kind:
+        return False
+    try:
+        return not provider_class(kind).recreatable
+    except ValueError:
+        return True
+
+
+async def purge_sandboxes(plan: ContentPlan, *, renew: Renew, fence: Fence) -> dict[str, str]:
+    """Tombstone every workspace in ``W_del``, then remove each planned computer left empty (§11.3).
+
+    The workspaces go through the database delete, which takes Home too and
+    leaves the upload objects to the reference check. A computer still holding
+    a kept workspace stays, stopped. Answers ``{computer_id: retired | gone |
+    kept:<code>}``; a ``busy`` refusal raises, for the step to retry. ``renew``
+    runs before each workspace and computer; ``fence`` runs first and last
+    inside each write's transaction, holding the caller's claim for the commit,
+    and raises once another worker has taken it over or the lease has run out.
+    """
+    from src.server.contracts.computer_errors import ComputerRemovalRefused, Retirement
+    from src.server.database import computer as computer_db
+    from src.server.database import workspace as workspace_db
+
+    async with get_db_connection() as conn:
+        bindings = await sql.select_workspace_computers(conn, plan.delete_workspace_ids)
+    for workspace_id in plan.delete_workspace_ids:
+        await renew()
+        computer_id, kind = bindings.get(workspace_id, (None, None))
+        async with get_db_connection() as conn, conn.transaction():
+            await fence(conn)
+            await workspace_db.delete_workspace(
+                workspace_id, conn=conn, bound_to=computer_id, keep_folder=_owners_machine(kind)
+            )
+            # Again before commit: the lease may have run out while the delete
+            # waited on the workspace's row lock.
+            await fence(conn)
+
+    results: dict[str, str] = {}
+    for computer_id in plan.computer_ids:
+        await renew()
+        computer = await computer_db.get_computer(computer_id)
+        if computer is None:
+            results[computer_id] = Retirement.GONE.value
+            continue
+        async with get_db_connection() as conn:
+            if await sql.computer_holds_workspaces(conn, computer_id, plan.keep_workspace_ids):
+                results[computer_id] = f"kept:{Retirement.PUBLISHED_REPORTS.value}"
+                continue
+            if computer.get("is_primary"):
+                # Committed before the remove, which reads the row afresh and
+                # would refuse a primary as the user's only computer.
+                async with conn.transaction():
+                    await fence(conn)
+                    await sql.clear_primary_computer(conn, computer_id, plan.user_id)
+                    await fence(conn)
+        from src.server.services.workspace_manager import WorkspaceManager
+
+        try:
+            await WorkspaceManager.get_instance().remove_computer_for_owner(
+                computer, named=(), delete_files=False, remove_key=True
+            )
+            results[computer_id] = Retirement.RETIRED.value
+        except ComputerRemovalRefused as exc:
+            if exc.code is Retirement.BUSY:
+                raise
+            results[computer_id] = f"kept:{Retirement(exc.code).value}"
+        except ValueError:
+            results[computer_id] = Retirement.GONE.value
+    return results
+
+
+async def delete_plan_threads(plan: ContentPlan, *, renew: Renew) -> int:
+    """Delete the plan's threads and their checkpoints the way the web delete does; a thread already gone is a no-op."""
+    from src.server.services import pending_work
+    from src.server.services.commands import control
+
+    for thread_id in plan.delete_thread_ids:
+        # Each delete commits on the mutation fence's own session, so the claim
+        # is renewed right before every one rather than once a batch.
+        await renew()
+        await control.delete_thread_ending_commands(
+            thread_id,
+            before_delete=lambda conn, tid=thread_id: pending_work.thread_deleted(tid, conn=conn),
+        )
+    return len(plan.delete_thread_ids)
