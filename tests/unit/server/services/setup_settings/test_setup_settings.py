@@ -676,7 +676,6 @@ class TestDaltonDeploymentSettingsHooks:
 
         from src.dalton import access_tiers
         from src.dalton.deployment_credentials import get_credential_group, hooks, store
-        from src.dalton.services import channel_vault_credentials as vault_creds_mod
 
         monkeypatch.setenv("DALTON_PROFILE", "core")
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
@@ -707,16 +706,11 @@ class TestDaltonDeploymentSettingsHooks:
         assert get_credential_group("google_oauth").ready is True
         assert get_credential_group("feishu_app").source == "unset"
 
-        # Case B: admin exists, Vault has no Feishu pair -> vault_credentials_missing -> source=unset
+        # Case B: admin exists -> feishu_app still reads only env/saved -> source=unset
         monkeypatch.setattr(
             access_tiers,
             "get_primary_admin_user_id_strict",
             create_autospec(orig_strict_admin, return_value="admin-1"),
-        )
-        monkeypatch.setattr(
-            vault_creds_mod,
-            "get_user_secrets_decrypted",
-            create_autospec(vault_creds_mod.get_user_secrets_decrypted, return_value={}),
         )
         await apply.refresh()
         assert get_credential_group("feishu_app").source == "unset"
