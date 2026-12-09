@@ -19,14 +19,10 @@ from langchain_core.tools import BaseTool, tool
 from src.dalton.access_tiers import is_internal_or_admin
 from src.dalton.database.automation_reports import (
     read_automation_report_status,
+    report_card_sender,
     submit_automation_report,
 )
-from src.dalton.notify.card_normalize import normalize_feishu_cards
-from src.dalton.notify.card_validate import (
-    CardValidationError,
-    format_validation_errors_summary,
-    validate_feishu_cards,
-)
+from src.dalton.notify.card_validate import format_validation_errors_summary
 from src.dalton.notify.dispatch import dispatch_automation_report
 
 logger = logging.getLogger(__name__)
@@ -144,14 +140,16 @@ def create_automation_report_tools() -> list[BaseTool]:
             )
         normalized_cards = cards
         card_warnings: list[str] = []
-        if isinstance(cards, list):
-            normalized_cards, card_warnings = normalize_feishu_cards(cards)
+        sender = report_card_sender() if isinstance(cards, list) else None
+        if sender is not None:
+            prepared_cards = sender.prepare_cards(cards)
+            normalized_cards, card_warnings = prepared_cards.cards, prepared_cards.warnings
             has_other_body = (
                 (isinstance(failure_text, str) and bool(failure_text.strip()))
                 or (isinstance(text, str) and bool(text.strip()))
             )
             if material == "yes" and normalized_cards and not has_other_body:
-                card_errors = validate_feishu_cards(normalized_cards, normalize=False)
+                card_errors = prepared_cards.errors
                 if card_errors:
                     return _card_invalid(
                         report_run_id=report_run_id,
@@ -273,7 +271,7 @@ def _refuse(action: str, code: str, error: str) -> str:
 def _card_invalid(
     *,
     report_run_id: str,
-    errors: Sequence[CardValidationError],
+    errors: Sequence[Any],
 ) -> str:
     return json.dumps(
         {
