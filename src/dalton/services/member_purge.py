@@ -62,6 +62,11 @@ DEFAULT_PURGE_BACKOFF_MAX_SECONDS: int = 3600
 
 PurgeOutcome = Literal["processed", "lease_lost", "failed"]
 
+# Step 4b0 (design member-removal.md §11.5): the expired purge is paused as a whole until
+# private-content deletion (4a, 4b-1, 4b-2) ships with it; that release sets this to False.
+# While paused, expired members stay in the trash and remain blocked at every entry point.
+_PURGE_PAUSED_UNTIL_CONTENT_DELETION = True
+
 
 class PurgeLeaseLostError(RuntimeError):
     """Raised when a purge worker loses its ``attempt_gen``, ``phase``, ``step``, or live lease."""
@@ -138,6 +143,9 @@ async def claim_next_member_purge(
     conn: Any = None,
 ) -> dict[str, Any] | None:
     """Claim one due ``purging`` row, or take over one expired ``trashed`` ``trash_30d`` row."""
+    if _PURGE_PAUSED_UNTIL_CONTENT_DELETION:
+        logger.debug("%s expired purge paused until content deletion ships", _LOG)
+        return None
     resumed = await purge_sql.claim_due_purging_member_removal(
         worker_id=worker_id,
         lease_seconds=lease_seconds,
