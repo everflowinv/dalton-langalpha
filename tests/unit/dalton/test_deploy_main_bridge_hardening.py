@@ -1605,15 +1605,22 @@ def test_research_host_and_bridge_self_test_cli_offline_no_writes_and_no_pycache
     monkeypatch.setattr(rh_main.uvicorn, "run", mock_uvicorn_run)
     monkeypatch.setattr(socket, "create_connection", mock_socket_connect)
 
-    rc = rh_main.main(
-        [
-            "--env-file",
-            str(host_env),
-            "--repo-env-file",
-            str(repo_env),
-            "--self-test",
-        ]
-    )
+    # main() loads the env files into os.environ (setdefault); restore it so the admin/host
+    # tokens and DALTON_PROFILE do not leak into later tests in the same worker.
+    saved_environ = dict(os.environ)
+    try:
+        rc = rh_main.main(
+            [
+                "--env-file",
+                str(host_env),
+                "--repo-env-file",
+                str(repo_env),
+                "--self-test",
+            ]
+        )
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_environ)
     assert rc == 0
     assert "host_connectors" in sys.modules
     mock_create_app.assert_not_called()

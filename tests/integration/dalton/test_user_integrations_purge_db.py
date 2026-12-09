@@ -93,7 +93,7 @@ from src.dalton.services.user_integrations_lifecycle import (
     replace_connection_for_account_switch,
 )
 import src.server.database as server_db_pkg
-from src.server.app import setup as server_setup
+from src.server import runtime as server_runtime
 from src.server.database import pool as pool_mod
 from src.server.database import thread_transcripts as tt_db
 from src.server.database import workspace_file_blobs as blobs_db
@@ -226,7 +226,7 @@ async def _open_wired_live_pool(
             patch.object(forks_materialize, "get_checkpointer", lambda: live_checkpointer)
         )
         stack.enter_context(
-            patch.object(server_setup, "checkpointer", live_checkpointer)
+            patch.object(server_runtime, "checkpointer", live_checkpointer)
         )
         stack.enter_context(
             patch.object(transcripts_svc, "schedule_thread_export", autospec=True)
@@ -2442,8 +2442,13 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
        rejected BEFORE writing the sandbox file or updating ``workspace_files``.
     """
     from src.dalton.conversations import render as render_mod
+    from src.server.database.home_workspace import get_home_workspace_id
 
-    uid, wid_home, tid_a = await _seed_user_ws_thread(gws_live_pool)
+    # Home is identified by its derived id (uuid5 of the user id), not by name.
+    seed_uid = f"user-{uuid.uuid4().hex[:8]}"
+    uid, wid_home, tid_a = await _seed_user_ws_thread(
+        gws_live_pool, user_id=seed_uid, workspace_id=get_home_workspace_id(seed_uid)
+    )
     tid_b = str(uuid.uuid4())
     tid_keep = str(uuid.uuid4())
     async with gws_live_pool.connection() as conn:
