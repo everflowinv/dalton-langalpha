@@ -12,7 +12,10 @@ criteria against the real migrated schema (upstream 001..head + Dalton d001..d07
    purge claim returns ``None`` and ``restore_member`` succeeds.
 2. **Full identity & personal-config purge + ``users`` anonymization** (the content steps
    tombstone the member's workspace and delete its thread, checkpoints and ``store`` rows;
-   uploads, attachments, transcriptions and ledgers stay until Step 4b-2):
+   Step 4b-2's ``purge_db`` deletes the plan's workspace files, share links, personal drive
+   space, task, watchlist and daily plan, and ``purge_storage`` the unreferenced attachment,
+   upload and transcription objects and rows, retrying after a failed object delete; a
+   published workspace with its thread, files, bound task and the attachment it shows stays):
    - Deletes personal credentials, local sessions & refresh tokens, roles, MCP
      personal OAuth grants & PATs, personal integrations & OAuth states, API keys,
      vault secrets, OAuth tokens, personal channel identities & bindings (including
@@ -24,13 +27,10 @@ criteria against the real migrated schema (upstream 001..head + Dalton d001..d07
      ``list_active_removal_identities()`` includes ``old_uid``), while email-level
      checks do NOT block ``purged`` so a new UUID with the same email can join
      ``users`` / ``dalton_members`` / ``dalton_user_roles`` normally.
-   - Preserves ALL content & ledgers untouched: workspaces, threads,
-     ``dalton_chat_file_uploads``, ``chat_attachments``, ``dalton_transcription_jobs``,
-     ``dalton_channel_deliveries``, ``dalton_channel_inbound_events``,
-     ``dalton_channel_automation_runs``, ``dalton_channel_weixin_state``,
-     ``computers``, ``workspace_file_blobs`` (``condemned_at IS NULL``),
-     ``automations``, ``dalton_monitors``, ``org_library_items``, LangGraph
-     ``checkpoints`` & ``store``.
+   - Preserves ledgers untouched: ``dalton_channel_deliveries``,
+     ``dalton_channel_inbound_events``, ``dalton_channel_automation_runs``,
+     ``dalton_channel_weixin_state``, ``workspace_file_blobs`` (``condemned_at IS NULL``;
+     the blob GC reclaims them later).
 3. **External Supabase delete failure retries & converges + fenced rollback on ``purge_db``**:
    - Supabase HTTP 503 at ``purge_auth`` leaves ``phase='purging', step='purge_auth'``
      with exponential retry backoff; subsequent pass resumes directly at ``purge_auth``
@@ -67,10 +67,12 @@ import src.dalton.database.chat_uploads as chat_uploads_db
 import src.dalton.database.member_purge_sql as purge_sql
 import src.dalton.database.member_removals as member_removals_db
 import src.dalton.services.chat_uploads as chat_uploads_svc
+import src.dalton.services.member_content_purge as content_purge
 import src.dalton.services.member_purge as purge_mod
 import src.dalton.services.member_restore as restore_mod
 import src.dalton.storage_refs as storage_refs
 import src.server.database.pool as pool_mod
+import src.utils.storage as main_storage
 import src.server.services.writer_guard as writer_guard
 from harness.agent.backends.langgraph_store import store_label
 from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResult
@@ -353,8 +355,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     purge_runtime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Step 4b0 pause lifted explicitly so this case keeps holding once 4b lifts it.
-    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
     live_conn, local_pool = live_get_db_connection
     await _ensure_langgraph_tables(local_pool)
 
@@ -384,6 +384,39 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     reservation_run_ref = str(uuid.uuid4())
     scope_key = f"dm:ou_{uuid.uuid4().hex[:8]}"
     store_prefix = f"{store_label(target_uid)}.memories"
+    # Step 4b-2: a published workspace (kept whole) and the member's private content rows.
+    ws_pub = str(uuid.uuid4())
+    t_pub = str(uuid.uuid4())
+    pr_id = str(uuid.uuid4())
+    auto_pub = str(uuid.uuid4())
+    att_kept = str(uuid.uuid4())
+    space_id = str(uuid.uuid4())
+    link_code = f"m{uuid.uuid4().hex[:11]}"
+    att_key = f"private-media/attachments/{att_id}/doc.pdf"
+    att_kept_key = f"private-media/attachments/{att_kept}/chart.png"
+    upload_key = f"private-media/chat-uploads/{ws_id}/{upload_id}/data.csv"
+    asr_src = f"transcriptions/{ws_id}/{job_id}/src.m4a"
+    asr_res = f"transcriptions/{ws_id}/{job_id}/res.json"
+
+    # The buckets are doubles that record each delete; the result object fails once.
+    deleted_objects: list[tuple[str, str]] = []
+    fail_once = {asr_res}
+
+    def _bucket_deleter(c: content_purge.Candidate) -> Any:
+        def _delete(key: str) -> bool:
+            if key in fail_once:
+                fail_once.discard(key)
+                return False
+            deleted_objects.append((c.bucket, key))
+            return True
+
+        return _delete
+
+    monkeypatch.setattr(
+        content_purge,
+        "_bucket_deleter",
+        create_autospec(content_purge._bucket_deleter, side_effect=_bucket_deleter),
+    )
 
     monkeypatch.setattr(
         purge_mod,
@@ -553,7 +586,7 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         )
                         VALUES (%s, %s, %s, 'data.csv', 'data.csv', 100, 100, 1, %s, 'u1', 'ready', NOW())
                         """,
-                        (upload_id, target_uid, ws_id, f"private-media/chat-uploads/{ws_id}/{upload_id}/data.csv"),
+                        (upload_id, target_uid, ws_id, upload_key),
                     )
                     await cur.execute(
                         """
@@ -563,7 +596,18 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         )
                         VALUES (%s::uuid, %s, 'doc.pdf', 'application/pdf', 100, 'relay', %s, 'ready', NOW() + INTERVAL '1 day', NULL)
                         """,
-                        (att_id, target_uid, f"private-media/attachments/{att_id}/doc.pdf"),
+                        (att_id, target_uid, att_key),
+                    )
+                    # The member's attachment a thread of the kept, published workspace shows.
+                    await cur.execute(
+                        """
+                        INSERT INTO chat_attachments (
+                            attachment_id, user_id, name, mime_type, size, mode,
+                            object_key, state, expires_at, sent_at
+                        )
+                        VALUES (%s::uuid, %s, 'chart.png', 'image/png', 100, 'relay', %s, 'ready', NOW() + INTERVAL '1 day', NOW())
+                        """,
+                        (att_kept, target_uid, att_kept_key),
                     )
                     await cur.execute(
                         """
@@ -579,9 +623,9 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                             target_uid,
                             ws_id,
                             tid,
-                            f"transcriptions/{ws_id}/{job_id}/src.m4a",
+                            asr_src,
                             "a" * 64,
-                            f"transcriptions/{ws_id}/{job_id}/res.json",
+                            asr_res,
                             f"idem-{job_id}",
                         ),
                     )
@@ -594,6 +638,87 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         VALUES (%s::uuid, %s, 'Personal Brief', 'cron', '0 8 * * *', 'check news', 'personal', 'paused')
                         """,
                         (auto_id, target_uid),
+                    )
+                    # The published workspace, its thread, files and bound task stay (D2(a)).
+                    await cur.execute(
+                        """
+                        INSERT INTO workspaces (workspace_id, user_id, name, status)
+                        VALUES (%s::uuid, %s, 'Published WS', 'stopped')
+                        """,
+                        (ws_pub, target_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_threads (
+                            conversation_thread_id, workspace_id, current_status, thread_index,
+                            title, user_id, is_shared, metadata
+                        )
+                        VALUES (%s::uuid, %s::uuid, 'completed', 1, 'Published Thread', %s, FALSE, '{}'::jsonb)
+                        """,
+                        (t_pub, ws_pub, target_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_queries (
+                            conversation_thread_id, turn_index, content, type, metadata, created_at
+                        )
+                        VALUES (%s::uuid, 0, 'q', 'initial', %s::jsonb, NOW())
+                        """,
+                        (t_pub, json.dumps({"attachments": [{"object_key": att_kept_key}]})),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_publish_requests (
+                            publish_request_id, user_id, workspace_id, conversation_thread_id, tool_call_id,
+                            ticker, kind, title, slug, draft_path, bundle_sha256, status
+                        )
+                        VALUES (%s::uuid, %s, %s::uuid, %s::uuid, 'tc', 'NVDA', 'topic', 'T', 'note-purge',
+                                'drafts/a.md', %s, 'published')
+                        """,
+                        (pr_id, target_uid, ws_pub, t_pub, "0" * 64),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_publications (
+                            publish_request_id, user_id, workspace_id, ticker, kind, title,
+                            bundle_sha256, approver_user_id
+                        )
+                        VALUES (%s::uuid, %s, %s::uuid, 'NVDA', 'topic', 'T', %s, %s)
+                        """,
+                        (pr_id, target_uid, ws_pub, "0" * 64, admin_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO automations (
+                            automation_id, user_id, name, trigger_type, cron_expression,
+                            instruction, scope, status, workspace_id
+                        )
+                        VALUES (%s::uuid, %s, 'Published Brief', 'cron', '0 9 * * *', 'refresh', 'personal', 'paused', %s::uuid)
+                        """,
+                        (auto_pub, target_uid, ws_pub),
+                    )
+                    for ws in (ws_id, ws_pub):
+                        await cur.execute(
+                            "INSERT INTO workspace_files (workspace_id, file_path, file_name, file_size) "
+                            "VALUES (%s::uuid, 'notes.md', 'notes.md', 1)",
+                            (ws,),
+                        )
+                    await cur.execute(
+                        "INSERT INTO share_links (code, workspace_id, kind, path) "
+                        "VALUES (%s, %s::uuid, 'file', 'out/report.html')",
+                        (link_code, ws_id),
+                    )
+                    await cur.execute(
+                        "INSERT INTO drive_spaces (space_id, kind, user_id) VALUES (%s::uuid, 'personal', %s)",
+                        (space_id, target_uid),
+                    )
+                    await cur.execute(
+                        "INSERT INTO dalton_coverage (user_id, ticker, name) VALUES (%s, 'NVDA', 'Nvidia')",
+                        (target_uid,),
+                    )
+                    await cur.execute(
+                        "INSERT INTO dalton_daily_plans (user_id, plan_date) VALUES (%s, CURRENT_DATE)",
+                        (target_uid,),
                     )
                     await cur.execute(
                         """
@@ -676,15 +801,45 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         (rid, target_uid, admin_uid, target_email),
                     )
 
-        # Claim & execute full 3-step purge (purge_prepare -> purge_db -> purge_auth -> done).
+        # Claim & run the purge; one object delete fails, so purge_storage backs off
+        # before deleting any row.
         claimed = await claim_next_member_purge(worker_id="w-pg-e2e")
         assert claimed is not None
         assert claimed["removal_id"] == rid
         assert claimed["step"] == "purge_prepare"
 
+        assert await run_member_purge_row(claimed) == "failed"
+        assert "purge_storage" in await _last_error(live_conn, rid)
+        async with live_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "SELECT COUNT(*) AS n FROM dalton_transcription_jobs WHERE job_id = %s", (job_id,)
+                )
+                assert (await cur.fetchone())["n"] == 1
+                await cur.execute(
+                    "UPDATE dalton_member_removals SET next_retry_at = clock_timestamp() "
+                    "WHERE removal_id = %s::uuid",
+                    (rid,),
+                )
+        first_pass = list(deleted_objects)
+        deleted_objects.clear()
+
+        # The retry rechecks and deletes the whole frozen list again, then finishes.
+        claimed = await claim_next_member_purge(worker_id="w-pg-e2e-2")
+        assert claimed is not None and claimed["step"] == "purge_storage"
         outcome = await run_member_purge_row(claimed)
         assert outcome == "processed", await _last_error(live_conn, rid)
         del_sb_mock.assert_awaited_once_with(target_uid)
+
+        private_objects = {
+            ("main", att_key),
+            ("chat_upload", upload_key),
+            ("asr", asr_src),
+            ("asr", asr_res),
+        }
+        assert set(deleted_objects) == private_objects
+        assert set(first_pass) <= private_objects
+        assert ("main", att_kept_key) not in set(first_pass) | set(deleted_objects)
 
         async with live_conn() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -773,14 +928,42 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                     (tid,),
                 )
                 assert (await cur.fetchone())["n"] == 0
-                await cur.execute("SELECT COUNT(*) AS n FROM dalton_chat_file_uploads WHERE upload_id = %s", (upload_id,))
-                assert (await cur.fetchone())["n"] == 1
-                await cur.execute("SELECT COUNT(*) AS n FROM chat_attachments WHERE attachment_id = %s::uuid", (att_id,))
-                assert (await cur.fetchone())["n"] == 1
-                await cur.execute("SELECT COUNT(*) AS n FROM dalton_transcription_jobs WHERE job_id = %s", (job_id,))
-                assert (await cur.fetchone())["n"] == 1
-                await cur.execute("SELECT COUNT(*) AS n FROM automations WHERE automation_id = %s::uuid", (auto_id,))
-                assert (await cur.fetchone())["n"] == 1
+                # Step 4b-2: the private rows whose objects went are deleted; the published
+                # workspace, its thread, files, bound task and the attachment it shows stay.
+                for sql, key in (
+                    ("SELECT COUNT(*) AS n FROM dalton_chat_file_uploads WHERE upload_id = %s", upload_id),
+                    ("SELECT COUNT(*) AS n FROM chat_attachments WHERE attachment_id = %s::uuid", att_id),
+                    ("SELECT COUNT(*) AS n FROM dalton_transcription_jobs WHERE job_id = %s", job_id),
+                    ("SELECT COUNT(*) AS n FROM automations WHERE automation_id = %s::uuid", auto_id),
+                    ("SELECT COUNT(*) AS n FROM workspace_files WHERE workspace_id = %s::uuid", ws_id),
+                    ("SELECT COUNT(*) AS n FROM share_links WHERE code = %s", link_code),
+                    ("SELECT COUNT(*) AS n FROM drive_spaces WHERE space_id = %s::uuid", space_id),
+                    ("SELECT COUNT(*) AS n FROM dalton_coverage WHERE user_id = %s", target_uid),
+                    ("SELECT COUNT(*) AS n FROM dalton_daily_plans WHERE user_id = %s", target_uid),
+                ):
+                    await cur.execute(sql, (key,))
+                    assert (await cur.fetchone())["n"] == 0, sql
+                for sql, key in (
+                    ("SELECT COUNT(*) AS n FROM chat_attachments WHERE attachment_id = %s::uuid", att_kept),
+                    ("SELECT COUNT(*) AS n FROM automations WHERE automation_id = %s::uuid", auto_pub),
+                    ("SELECT COUNT(*) AS n FROM workspace_files WHERE workspace_id = %s::uuid", ws_pub),
+                    (
+                        "SELECT COUNT(*) AS n FROM conversation_threads WHERE conversation_thread_id = %s::uuid",
+                        t_pub,
+                    ),
+                    (
+                        "SELECT COUNT(*) AS n FROM workspaces WHERE workspace_id = %s::uuid AND status <> 'deleted'",
+                        ws_pub,
+                    ),
+                ):
+                    await cur.execute(sql, (key,))
+                    assert (await cur.fetchone())["n"] == 1, sql
+                await cur.execute(
+                    "SELECT summary_json -> 'purge_storage_stats' AS s FROM dalton_member_removals "
+                    "WHERE removal_id = %s::uuid",
+                    (rid,),
+                )
+                assert (await cur.fetchone())["s"] == {"candidates": 5, "deleted": 4, "kept": 1, "rows": 3}
                 await cur.execute(
                     "SELECT weixin_account_id::text AS wx_id FROM dalton_channel_inbound_events WHERE message_id = %s",
                     (msg_id,),
@@ -841,6 +1024,9 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE upload_id = %s", (upload_id,))
                 await cur.execute("DELETE FROM chat_attachments WHERE attachment_id = %s::uuid", (att_id,))
                 await cur.execute("DELETE FROM automations WHERE automation_id = %s::uuid", (auto_id,))
+                await cur.execute("DELETE FROM chat_attachments WHERE attachment_id = %s::uuid", (att_kept,))
+                await cur.execute("DELETE FROM dalton_coverage WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM dalton_daily_plans WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM workspace_file_blobs WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,))
                 await cur.execute(
@@ -1100,6 +1286,14 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
     other_prefix = f"{store_label(colleague_uid)}.memory"
     all_ws = [ws_own, home, ws_shared, ws_pub]
     all_threads = [t_own, t_coll, t_sh_private, t_sh_shared, t_pub_pi]
+    # Attachments: one only the kept personal-integration thread names, one only the member's own.
+    att_pi, att_own = _u(), _u()
+    attkey_pi = f"private-media/attachments/{att_pi}/pi.png"
+    attkey_own = f"private-media/attachments/{att_own}/own.png"
+    # Artifacts in the member's workspace: one the colleague's thread made and nobody
+    # published, one it made that the member published, and one the member's thread made.
+    link_coll, link_pub, link_own = f"lc-{_u()[:12]}", f"lp-{_u()[:12]}", f"lo-{_u()[:12]}"
+    all_links = [link_coll, link_pub, link_own]
 
     for name in ("invalidate_member_removal_cache", "publish_member_removal_changed"):
         monkeypatch.setattr(purge_mod, name, create_autospec(getattr(purge_mod, name)))
@@ -1135,6 +1329,14 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
         chat_upload_storage,
         "delete_object",
         create_autospec(chat_upload_storage.delete_object, side_effect=_delete_object),
+    )
+    monkeypatch.setattr(
+        main_storage, "is_storage_enabled", create_autospec(main_storage.is_storage_enabled, return_value=True)
+    )
+    monkeypatch.setattr(
+        main_storage,
+        "delete_object",
+        create_autospec(main_storage.delete_object, side_effect=_delete_object),
     )
 
     # The sweep runs as purge_storage begins: after the tombstone, before 4b-2's object step.
@@ -1248,6 +1450,66 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
                     await _thread(cur, t_own, ws_own, user_id=target_uid)
                     # A colleague's thread in the member's workspace: it outlives the tombstone.
                     await _thread(cur, t_coll, ws_own, user_id=colleague_uid)
+                    for aid, key, tid in ((att_pi, attkey_pi, t_pub_pi), (att_own, attkey_own, t_own)):
+                        await cur.execute(
+                            """
+                            INSERT INTO chat_attachments (
+                                attachment_id, user_id, name, mime_type, size, mode, object_key,
+                                state, expires_at
+                            )
+                            VALUES (%s::uuid, %s, 'f', 'image/png', 1, 'relay', %s, 'ready',
+                                    NOW() + INTERVAL '1 day')
+                            """,
+                            (aid, target_uid, key),
+                        )
+                        await cur.execute(
+                            """
+                            INSERT INTO conversation_queries (
+                                conversation_thread_id, turn_index, content, type, metadata, created_at
+                            )
+                            VALUES (%s::uuid, 1, 'q', 'follow_up', %s::jsonb, NOW())
+                            """,
+                            (tid, json.dumps({"attachments": [{"object_key": key}]})),
+                        )
+                    for code, tid, published in (
+                        (link_coll, t_coll, False),
+                        (link_pub, t_coll, True),
+                        (link_own, t_own, True),
+                    ):
+                        path = f"out/{code}.html"
+                        # Published under the workspace's owner, the member: shared, one version.
+                        await cur.execute(
+                            """
+                            INSERT INTO share_links (
+                                code, workspace_id, kind, path, created_thread_id, shared_at, files,
+                                latest_seq, shared_seq, last_comment_number
+                            )
+                            VALUES (%s, %s::uuid, 'file', %s, %s::uuid,
+                                    CASE WHEN %s THEN NOW() END, CASE WHEN %s THEN ARRAY[%s] END,
+                                    %s, %s, 1)
+                            RETURNING artifact_id
+                            """,
+                            (
+                                code, ws_own, path, tid, published, published, path,
+                                int(published), int(published),
+                            ),
+                        )
+                        artifact_id = (await cur.fetchone())["artifact_id"]
+                        if published:
+                            await cur.execute(
+                                """
+                                INSERT INTO artifact_versions (artifact_id, seq, entry_path, origin, byte_len)
+                                VALUES (%s, 1, %s, 'owner', 1)
+                                """,
+                                (artifact_id, path),
+                            )
+                        await cur.execute(
+                            """
+                            INSERT INTO artifact_comments (artifact_id, user_id, number, path, anchor)
+                            VALUES (%s, %s, 1, %s, '{}'::jsonb)
+                            """,
+                            (artifact_id, colleague_uid, f"out/{code}.html"),
+                        )
                     await _thread(cur, t_sh_private, ws_shared, user_id=target_uid, created_by=target_uid)
                     await _thread(
                         cur, t_sh_shared, ws_shared, user_id=target_uid, created_by=target_uid, shared=True
@@ -1392,6 +1654,31 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
                 assert uploads[up_kept]["cleaned_at"] is None
                 assert uploads[up_own]["state"] == "aborted"
                 assert uploads[up_own]["cleaned_at"] is not None
+
+                # The kept workspace's personal-integration thread keeps the attachment
+                # only it names, row and object; the member's own thread's goes.
+                await cur.execute(
+                    "SELECT attachment_id::text AS id FROM chat_attachments "
+                    "WHERE attachment_id = ANY(%s::uuid[])",
+                    ([att_pi, att_own],),
+                )
+                assert {r["id"] for r in await cur.fetchall()} == {att_pi}
+                assert attkey_own in deleted_keys
+                assert attkey_pi not in deleted_keys
+
+                # The colleague's thread's unpublished artifact stays with its comment; the one
+                # the member published from that thread, and the member's own thread's, are deleted.
+                await cur.execute(
+                    """
+                    SELECT l.code,
+                           (SELECT COUNT(*) FROM artifact_versions v WHERE v.artifact_id = l.artifact_id) AS versions,
+                           (SELECT COUNT(*) FROM artifact_comments c WHERE c.artifact_id = l.artifact_id) AS comments
+                      FROM share_links l WHERE l.code = ANY(%s::text[])
+                    """,
+                    (all_links,),
+                )
+                links = {r["code"]: (r["versions"], r["comments"]) for r in await cur.fetchall()}
+                assert links == {link_coll: (0, 1)}
     finally:
         async with live_conn() as conn:
             async with conn.cursor() as cur:
@@ -1403,6 +1690,12 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
                     "DELETE FROM conversation_threads WHERE workspace_id = ANY(%s::uuid[])", (all_ws,)
                 )
                 await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE user_id = %s", (target_uid,))
+                await cur.execute(
+                    "DELETE FROM chat_attachments WHERE attachment_id = ANY(%s::uuid[])", ([att_pi, att_own],)
+                )
+                await cur.execute(
+                    "DELETE FROM share_links WHERE code = ANY(%s::text[])", (all_links,)
+                )
                 await cur.execute("DELETE FROM automations WHERE automation_id = %s::uuid", (auto_kept,))
                 await cur.execute("DELETE FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,))
                 await cur.execute("DELETE FROM shared_workspaces WHERE workspace_id = %s::uuid", (ws_shared,))

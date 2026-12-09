@@ -352,7 +352,8 @@ async def serves_public_links(owner_id: str | None) -> bool:
     """
     if not owner_id:
         return False
-    # DALTON-HOOK(member-removal): close public links while owner is sealed/trashed/purging
+    # DALTON-HOOK(member-removal): close public links of an owner being removed or removed
+    # (transferring/sealed/trashed/purging/purged, the UUID-blocking phases)
     from src.dalton.services.member_removal_state import (
         get_user_active_removal_phase,
     )
@@ -368,7 +369,7 @@ async def serves_public_links(owner_id: str | None) -> bool:
                 exc_info=True,
             )
             return False
-        if removal_phase in ("sealed", "trashed", "purging"):
+        if removal_phase is not None:
             return False
     # Not refused when suspended: a suspended owner's links are the
     # organization's published content now, and keep serving under its

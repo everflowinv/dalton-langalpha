@@ -5,11 +5,12 @@ single-transaction identity & personal-config cleanup + ``users`` row
 anonymization per ``docs/dalton/design/member-removal.md`` §6.2 and §10:
 
 - Never executes ``DELETE FROM users`` and never deletes attachments/uploads/
-  transcriptions, storage objects, content-addressed blobs, or channel
-  delivery / inbound-event / automation-run ledgers. The member's private
-  workspaces, threads and ``store`` rows go in the earlier ``purge_sandboxes``
-  and ``purge_checkpoints`` steps, from the plan frozen in ``purge_prepare``
-  (design §11.3).
+  transcriptions (``purge_storage`` takes those with their objects), storage
+  objects, content-addressed blobs, or channel delivery / inbound-event /
+  automation-run ledgers. The member's private workspaces, threads and
+  ``store`` rows go in the earlier ``purge_sandboxes`` and ``purge_checkpoints``
+  steps; ``execute_purge_content_in_tx`` deletes the content rows the plan
+  frozen in ``purge_prepare`` lists (design §11.3).
 - Deletes strictly personal credentials, local auth sessions/credentials/roles,
   integrations, secrets, OAuth tokens, MCP personal grants & PATs, personal
   channel identities & bindings, and personal settings, then anonymizes the
@@ -18,7 +19,7 @@ anonymization per ``docs/dalton/design/member-removal.md`` §6.2 and §10:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -440,6 +441,88 @@ async def execute_purge_db_in_tx(
     return stats
 
 
+# Per-user tables the expired purge deletes outright (design §3.2 row 8, §11.1 P7):
+# personal watchlist (``dalton_coverage`` before ``dalton_coverage_groups``) and daily plans.
+_PERSONAL_CONTENT_TABLES_IN_ORDER: tuple[str, ...] = (
+    "dalton_coverage",
+    "dalton_coverage_groups",
+    "dalton_earnings_calendar_mirror",
+    "dalton_watchlist_tier_policies",
+    "dalton_watchlist_reconcile_jobs",
+    "dalton_watchlist_custom_columns",
+    "dalton_watchlist_views",
+    "dalton_watchlist_user_state",
+    "dalton_watchlist_confirm_snapshots",
+    "dalton_daily_plans",
+)
+
+
+async def execute_purge_content_in_tx(
+    conn: Any,
+    *,
+    target_user_id: str,
+    workspace_ids: Sequence[str],
+    thread_ids: Sequence[str],
+    drive_space_ids: Sequence[str],
+    automation_ids: Sequence[str],
+) -> dict[str, int]:
+    """Delete the frozen plan's content rows (design §11.3 ``purge_db``) in the caller's transaction.
+
+    ``workspace_files`` and ``share_links`` of the plan's workspaces (``W_del``;
+    the links cascade to artifacts, comments, monitors, shared documents and
+    org library items) except those a colleague's thread made and the member
+    never published: a link whose ``created_thread_id`` names a thread still
+    there and outside the plan's ``thread_ids`` (``T_del``), never shared and
+    with no version cut, stays with its comments. A link in the member's
+    workspace is published under the member as its owner, so a shared or
+    versioned one is the member's share and goes (D1(a)). The plan's personal
+    drive spaces (cascading their entries, contents and versions) and automations (cascading executions), and
+    the member's personal watchlist and daily plans. Attachment, upload and
+    transcription rows wait for ``purge_storage``. Rows already gone delete
+    nothing, so a retried step converges.
+    """
+    uid = str(target_user_id or "").strip()
+    stats: dict[str, int] = {}
+    async with conn.cursor() as cur:
+        for name, sql, ids, *extra in (
+            (
+                "workspace_files",
+                "DELETE FROM workspace_files WHERE workspace_id = ANY(%s::uuid[])",
+                workspace_ids,
+            ),
+            (
+                "share_links",
+                "DELETE FROM share_links sl WHERE sl.workspace_id = ANY(%s::uuid[]) "
+                "AND NOT (sl.shared_at IS NULL AND sl.latest_seq = 0 "
+                "AND EXISTS (SELECT 1 FROM conversation_threads t "
+                "WHERE t.conversation_thread_id = sl.created_thread_id "
+                "AND NOT (t.conversation_thread_id = ANY(%s::uuid[]))))",
+                workspace_ids,
+                list(thread_ids),
+            ),
+            (
+                "drive_spaces",
+                "DELETE FROM drive_spaces WHERE space_id = ANY(%s::uuid[])",
+                drive_space_ids,
+            ),
+            (
+                "automations",
+                "DELETE FROM automations WHERE automation_id = ANY(%s::uuid[])",
+                automation_ids,
+            ),
+        ):
+            stats[name] = 0
+            if ids:
+                await cur.execute(sql, (list(ids), *extra))
+                stats[name] = max(0, int(cur.rowcount or 0))
+        personal = 0
+        for table_name in _PERSONAL_CONTENT_TABLES_IN_ORDER:
+            await cur.execute(f"DELETE FROM {table_name} WHERE user_id = %s", (uid,))
+            personal += max(0, int(cur.rowcount or 0))
+        stats["personal_content_rows"] = personal
+    return stats
+
+
 __all__ = [
     "PURGE_ACTIVE_STEPS",
     "PURGE_STEP_ORDER",
@@ -447,6 +530,7 @@ __all__ = [
     "claim_due_purging_member_removal",
     "claim_expired_trashed_member_removal",
     "commit_member_purge_done",
+    "execute_purge_content_in_tx",
     "execute_purge_db_in_tx",
     "lock_live_member_purge",
 ]

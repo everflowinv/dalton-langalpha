@@ -14,11 +14,15 @@ the fixed purge state machine of ``docs/dalton/design/member-removal.md`` §6.2 
 3. ``purge_checkpoints`` — deletes the plan's threads with their checkpoints, then the
    frozen ``store`` prefixes in the transaction that advances to ``purge_db``.
 4. ``purge_db`` — inside one PostgreSQL transaction serialized on
-   ``account_advisory_lock_key(target_uid)``, deletes strictly personal credentials,
-   sessions, integrations, secrets, personal channel identities and settings (never
-   delivery / inbound-event / automation-run ledgers), anonymizes the ``users`` row in
-   place, and atomically advances to ``purge_storage``.
-5. ``purge_storage`` — passes straight on to ``purge_auth`` until Step 4b-2 fills it in.
+   ``account_advisory_lock_key(target_uid)``, deletes the plan's content rows
+   (``workspace_files`` and share links of its workspaces, its personal drive spaces and
+   automations, the member's personal watchlist and daily plans), strictly personal
+   credentials, sessions, integrations, secrets, personal channel identities and settings
+   (never delivery / inbound-event / automation-run ledgers), anonymizes the ``users`` row
+   in place, and atomically advances to ``purge_storage``.
+5. ``purge_storage`` — rechecks the plan's candidate objects against everything that
+   survives, deletes the unreferenced ones bucket by bucket, then their attachment, upload
+   and transcription rows in the transaction that advances to ``purge_auth``.
 6. ``purge_auth`` — under ``dalton_supabase_sync:<uid>``, calls ``delete_supabase_user``
    in ``supabase`` mode (200/204/404 succeed; skipped in ``local`` mode) and atomically
    transitions to ``phase='purged', step='done', supabase_synced=TRUE``.
@@ -68,10 +72,11 @@ DEFAULT_PURGE_BACKOFF_MAX_SECONDS: int = 3600
 
 PurgeOutcome = Literal["processed", "lease_lost", "failed"]
 
-# Step 4b0 (design member-removal.md §11.5): the expired purge is paused as a whole until
-# private-content deletion (4a, 4b-1, 4b-2) ships with it; that release sets this to False.
-# While paused, expired members stay in the trash and remain blocked at every entry point.
-_PURGE_PAUSED_UNTIL_CONTENT_DELETION = True
+# Step 4b0 (design member-removal.md §11.5) paused the expired purge as a whole until
+# private-content deletion shipped; 4a, 4b-1 and 4b-2 ship together and lift it. Setting
+# this back to True pauses it again: expired members then stay in the trash, blocked at
+# every entry point, and rows already purging wait where they are.
+_PURGE_PAUSED_UNTIL_CONTENT_DELETION = False
 
 
 class PurgeLeaseLostError(RuntimeError):
@@ -341,9 +346,20 @@ async def _step_purge_db(
                 "SELECT pg_advisory_xact_lock(%s)",
                 (account_advisory_lock_key(target_uid),),
             )
-            db_stats = await purge_sql.execute_purge_db_in_tx(
+            plan = _frozen_plan(row)
+            db_stats = await purge_sql.execute_purge_content_in_tx(
                 conn,
                 target_user_id=target_uid,
+                workspace_ids=plan.delete_workspace_ids,
+                thread_ids=plan.delete_thread_ids,
+                drive_space_ids=plan.drive_space_ids,
+                automation_ids=plan.automation_ids,
+            )
+            db_stats.update(
+                await purge_sql.execute_purge_db_in_tx(
+                    conn,
+                    target_user_id=target_uid,
+                )
             )
             updated = await purge_sql.advance_member_purge_step(
                 removal_id=removal_id,
@@ -367,8 +383,21 @@ async def _step_purge_storage(
     *,
     lease_seconds: int,
 ) -> dict[str, Any]:
-    # Step 4b-2 deletes the unreferenced objects here; until then it passes on.
-    return await _advance_or_raise(row, next_step="purge_auth", lease_seconds=lease_seconds)
+    plan = _frozen_plan(row)
+    rows, stats = await content_purge.delete_unreferenced_objects(
+        plan,
+        renew=lambda: _renew_purge_lease_or_raise(row, lease_seconds=lease_seconds),
+    )
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            stats["rows"] = await content_sql.delete_candidate_rows(conn, plan.user_id, rows)
+            return await _advance_or_raise(
+                row,
+                next_step="purge_auth",
+                summary_patch={"purge_storage_stats": stats},
+                lease_seconds=lease_seconds,
+                conn=conn,
+            )
 
 
 # ---------------------------------------------------------------------------

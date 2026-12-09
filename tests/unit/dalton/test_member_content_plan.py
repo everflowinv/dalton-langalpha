@@ -189,3 +189,75 @@ async def test_compute_plan_dedupes_history_against_rows_and_freezes_lists(
     sql.select_member_threads.assert_awaited_once_with(
         conn, uid, ["wk"], personal_integration_only=False
     )
+
+
+class _FakeConn:
+    """Just enough of a connection for the storage step's read-only snapshot."""
+
+    async def execute(self, sql_text: str) -> None:
+        return None
+
+    def transaction(self) -> _FakeConn:
+        return self
+
+    async def __aenter__(self) -> _FakeConn:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_rows_sharing_one_object_are_all_deleted_and_the_object_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uid = "user-1"
+
+    def stub(module, name, value):
+        monkeypatch.setattr(module, name, create_autospec(getattr(module, name), return_value=value))
+
+    stub(sql, "select_member_workspaces", ([], ["wd"]))
+    stub(sql, "select_member_threads", ["t1"])
+    stub(sql, "select_store_prefixes", [])
+    stub(sql, "select_member_computers", [])
+    stub(sql, "select_personal_drive_spaces", [])
+    stub(sql, "select_personal_automations", [])
+    stub(sql, "select_upload_keys_by_id", [])
+    stub(mcp, "user_chat_attachment_keys", [])
+    stub(mcp, "user_chat_upload_keys", [])
+    # Two transcription jobs on the same source audio, each with its own result.
+    stub(
+        mcp,
+        "user_transcription_keys",
+        [("j1", "asr/shared.m4a"), ("j1", "asr/j1.json"), ("j2", "asr/shared.m4a"), ("j2", "asr/j2.json")],
+    )
+    stub(mcp, "thread_attachment_refs", set())
+    stub(mcp, "thread_chart_snapshot_keys", [])
+    stub(mcp, "memo_binary_keys", [])
+
+    plan = await mcp.compute_content_plan(object(), uid)
+    shared = sorted(c.row for c in plan.candidates if c.key == "asr/shared.m4a")
+    assert shared == ["j1", "j2"]
+
+    deleted: list[str] = []
+
+    def _delete(key: str) -> bool:
+        deleted.append(key)
+        return True
+
+    stub(mcp, "find_live_references", LiveReferences())
+    monkeypatch.setattr(
+        mcp, "get_db_connection", create_autospec(mcp.get_db_connection, return_value=_FakeConn())
+    )
+    monkeypatch.setattr(
+        mcp, "_bucket_deleter", create_autospec(mcp._bucket_deleter, return_value=_delete)
+    )
+
+    async def _renew() -> None:
+        return None
+
+    rows, stats = await mcp.delete_unreferenced_objects(plan, renew=_renew)
+
+    assert sorted(deleted) == ["asr/j1.json", "asr/j2.json", "asr/shared.m4a"]
+    assert sorted(rows["transcription"]) == ["j1", "j2"]
+    assert stats == {"candidates": 3, "deleted": 3, "kept": 0}
