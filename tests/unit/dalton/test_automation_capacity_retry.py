@@ -1896,13 +1896,13 @@ async def test_capacity_failure_notify_dedups_with_failure_receipts_when_enabled
 
     # 2. Inside deliver_settled_failure_notification with switch ON, after reconciling
     #    held target feishu:@me, on_automation_settle_in_tx receives that delivery so
-    #    feishu:user:ou_1 is covered (no duplicate DM) while uncovered DM targets remain.
+    #    feishu:user:ou_001 is covered (no duplicate DM) while uncovered DM targets remain.
     held = delivery_mod.Delivery(
         id=_EXEC,
         targets=[delivery_mod.Target(entry="feishu", address="feishu:@me", name="DM", ok=True)],
     )
     covered = fr_mod.extract_held_delivery_covered_targets(held)
-    assert fr_mod._target_is_covered("feishu", "feishu:user:ou_1", covered) is True
+    assert fr_mod._target_is_covered("feishu", "feishu:user:ou_001", covered) is True
     assert fr_mod._target_is_covered("weixin", "weixin:user:wx_1", covered) is False
 
     claimed = {

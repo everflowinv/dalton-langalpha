@@ -18,7 +18,6 @@ from datetime import datetime
 import json
 import logging
 import os
-import re
 from typing import Any
 
 import httpx
@@ -38,6 +37,7 @@ from src.dalton.deployment_credentials.store import (
     _ADVISORY_LOCK_KEY,
     _col,
 )
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.settings import get_dalton_channel_gateway_url
 from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import get_db_connection
@@ -47,12 +47,6 @@ logger = logging.getLogger(__name__)
 
 OPS_NOTIFY_TARGETS_SETTING_KEY = "DALTON_OPS_NOTIFY_TARGETS"
 MAX_OPS_NOTIFY_TARGETS = 10
-
-_FEISHU_CHAT_RE = re.compile(r"^feishu:chat:oc_[A-Za-z0-9_-]{3,128}$")
-_FEISHU_USER_RE = re.compile(r"^feishu:user:ou_[A-Za-z0-9_-]{3,128}$")
-_DISCORD_CHANNEL_RE = re.compile(r"^discord:channel:[0-9]{5,32}$")
-_DISCORD_USER_RE = re.compile(r"^discord:user:[0-9]{5,32}$")
-_WEIXIN_USER_RE = re.compile(r"^weixin:user:[^\s:]{1,255}$")
 
 _TEST_MESSAGE_TEXT = "Dalton 运维通知测试：该接收位置可正常接收系统与任务异常告警。"
 _GATEWAY_TEST_TIMEOUT_S = 15.0
@@ -84,19 +78,18 @@ class OpsNotifyTargetsWriteResult:
 
 def classify_ops_notify_target(target: str) -> tuple[str, str] | None:
     """Return ``(platform, kind)`` for a canonical ops notify target, or ``None`` if invalid."""
-    if not isinstance(target, str) or not target or "\x00" in target or not target.isprintable():
+    parsed = parse_channel_target(target)
+    if parsed is None or parsed.is_self or parsed.canonical != target:
         return None
-    if _FEISHU_CHAT_RE.fullmatch(target):
-        return ("feishu", "group")
-    if _FEISHU_USER_RE.fullmatch(target):
-        return ("feishu", "dm")
-    if _DISCORD_CHANNEL_RE.fullmatch(target):
-        return ("discord", "group")
-    if _DISCORD_USER_RE.fullmatch(target):
-        return ("discord", "dm")
-    if _WEIXIN_USER_RE.fullmatch(target):
-        return ("weixin", "dm")
-    return None
+    return (parsed.platform, parsed.kind)
+
+
+def _canonical_ops_notify_target(raw_target: str) -> str:
+    """Canonical form of a stored or entered target; ops targets name a recipient, never ``@me``."""
+    parsed = parse_channel_target(raw_target)
+    if parsed is None or parsed.is_self:
+        return raw_target.strip()
+    return parsed.canonical
 
 
 def is_valid_ops_notify_target_format(target: str) -> bool:
@@ -115,7 +108,7 @@ def validate_single_ops_notify_target(
         raise DeploymentSettingValidationError(
             [{"setting_name": setting_name, "reason": "invalid_target"}]
         )
-    cleaned = raw_target.strip()
+    cleaned = _canonical_ops_notify_target(raw_target)
     if not is_valid_ops_notify_target_format(cleaned):
         raise DeploymentSettingValidationError(
             [{"setting_name": setting_name, "reason": "invalid_target"}]
@@ -148,7 +141,7 @@ def validate_ops_notify_targets(
                 {"setting_name": OPS_NOTIFY_TARGETS_SETTING_KEY, "reason": "invalid_target"}
             )
             continue
-        cleaned = item.strip()
+        cleaned = _canonical_ops_notify_target(item)
         if not is_valid_ops_notify_target_format(cleaned):
             errors.append(
                 {"setting_name": OPS_NOTIFY_TARGETS_SETTING_KEY, "reason": "invalid_target"}
@@ -192,7 +185,7 @@ def parse_ops_notify_targets_json(raw: str | None) -> list[str]:
     for item in parsed:
         if not isinstance(item, str):
             continue
-        cleaned = item.strip()
+        cleaned = _canonical_ops_notify_target(item)
         if not cleaned or cleaned in seen or not is_valid_ops_notify_target_format(cleaned):
             continue
         seen.add(cleaned)
@@ -510,7 +503,7 @@ def _canonicalize_chat_binding_target(platform: str, chat_address: str) -> str |
         if rest.startswith("chat:"):
             rest = rest[len("chat:") :]
         candidate = f"feishu:chat:{rest}"
-        return candidate if _FEISHU_CHAT_RE.fullmatch(candidate) else None
+        return candidate if classify_ops_notify_target(candidate) == ("feishu", "group") else None
     if plat == "discord":
         rest = raw[len("discord:") :] if raw.startswith("discord:") else raw
         rest = rest.split(":thread:", 1)[0]
@@ -519,7 +512,7 @@ def _canonicalize_chat_binding_target(platform: str, chat_address: str) -> str |
         if "/" in rest:
             rest = rest.rsplit("/", 1)[-1]
         candidate = f"discord:channel:{rest}"
-        return candidate if _DISCORD_CHANNEL_RE.fullmatch(candidate) else None
+        return candidate if classify_ops_notify_target(candidate) == ("discord", "group") else None
     return None
 
 

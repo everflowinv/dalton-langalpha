@@ -34,6 +34,7 @@ from src.dalton.capabilities import (
     has_capability,
     is_channel_target_enabled,
 )
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.notify.channel_transport import (
     is_uncertain_notify_error_code,
@@ -134,12 +135,6 @@ _TWO_PART_STABLE_PREFIXES: frozenset[str] = frozenset(
         "sentiment_stale_panel_not_updated",
     }
 )
-
-_FEISHU_USER_RE = re.compile(r"^feishu:user:(ou_[A-Za-z0-9_-]+)$")
-_FEISHU_CHAT_RE = re.compile(r"^feishu:chat:(oc_[A-Za-z0-9_-]+)$")
-_DISCORD_USER_RE = re.compile(r"^discord:user:([0-9]+)$")
-_DISCORD_CHANNEL_RE = re.compile(r"^discord:channel:([0-9]{5,32})$")
-_WEIXIN_USER_RE = re.compile(r"^weixin:user:([^\s:]{1,255})$")
 
 _REASON_LABELS_ZH: dict[str, str] = {
     "usage_limit": "模型使用额度已达上限",
@@ -674,32 +669,15 @@ def _retry_backoff_seconds(attempt_count: int) -> int:
 
 def normalize_channel_target(raw_target: str | None) -> tuple[str, str] | None:
     """Parse a channel target into ``(channel, canonical_target)`` or ``None``."""
-    cleaned = str(raw_target or "").strip()
-    if not cleaned:
+    parsed = parse_channel_target(raw_target)
+    if parsed is None:
         return None
-    lowered = cleaned.lower()
-    if lowered in ("feishu:@me", "discord:@me", "weixin:@me", "wechat:@me"):
-        ch = "weixin" if lowered.startswith("wechat:") else lowered.split(":", 1)[0]
-        return ch, f"{ch}:@me"
-    if _FEISHU_USER_RE.match(cleaned) or _FEISHU_CHAT_RE.match(cleaned):
-        return "feishu", cleaned
-    if _DISCORD_USER_RE.match(cleaned) or _DISCORD_CHANNEL_RE.match(cleaned):
-        return "discord", cleaned
-    if _WEIXIN_USER_RE.match(cleaned):
-        return "weixin", cleaned
-    if lowered.startswith("wechat:user:"):
-        suffix = cleaned.split(":", 2)[2].strip()
-        if suffix and _WEIXIN_USER_RE.match(f"weixin:user:{suffix}"):
-            return "weixin", f"weixin:user:{suffix}"
-    return None
+    return parsed.platform, parsed.canonical
 
 
 def _is_dm_target(target: str) -> bool:
-    return (
-        bool(_FEISHU_USER_RE.match(target))
-        or bool(_DISCORD_USER_RE.match(target))
-        or bool(_WEIXIN_USER_RE.match(target))
-    )
+    parsed = parse_channel_target(target)
+    return parsed is not None and parsed.kind == "dm" and not parsed.is_self
 
 
 def extract_held_delivery_covered_targets(delivery: Any) -> set[tuple[str, str]]:
@@ -735,13 +713,8 @@ def extract_held_delivery_covered_targets(delivery: Any) -> set[tuple[str, str]]
         if not ok or not addr:
             continue
         parsed = normalize_channel_target(str(addr))
-        if parsed is None:
-            cleaned_addr = str(addr).strip()
-            low_addr = cleaned_addr.lower()
-            if cleaned_addr.startswith("feishu:ou_"):
-                parsed = ("feishu", f"feishu:user:{cleaned_addr[len('feishu:'):]}")
-            elif low_addr.startswith("weixin:dm:"):
-                parsed = ("weixin", "weixin:@me")
+        if parsed is None and str(addr).strip().lower().startswith("weixin:dm:"):
+            parsed = ("weixin", "weixin:@me")
         if parsed is None:
             continue
         ch, canon = parsed
@@ -941,15 +914,6 @@ async def evaluate_data_task_failure_notice_eligibility(
         if parsed_r is not None:
             r_ch, r_canon = parsed_r
             return None if r_canon == f"{r_ch}:@me" else (r_ch, r_canon)
-        cleaned_r = str(raw_t or "").strip()
-        if cleaned_r.startswith("feishu:oc_"):
-            ident = cleaned_r.split(":", 1)[1].strip()
-            if _FEISHU_CHAT_RE.match(f"feishu:chat:{ident}"):
-                return ("feishu", f"feishu:chat:{ident}")
-        if cleaned_r.startswith("discord:") and cleaned_r.count(":") == 1:
-            ident = cleaned_r.split(":", 1)[1].strip()
-            if _DISCORD_CHANNEL_RE.match(f"discord:channel:{ident}"):
-                return ("discord", f"discord:channel:{ident}")
         return None
 
     ops_read_failed = False
