@@ -53,15 +53,12 @@ logger = logging.getLogger(__name__)
 
 
 def _without_hurdles(doc: Any) -> Any:
-    """A copy of ``doc`` without the server-owned ``underwriting.hurdles`` (an ``underwriting``
-    left empty is dropped too), so ``{hurdles: null}``, ``{}`` and no key compare equal."""
+    """A copy of ``doc`` without the server-owned ``underwriting.hurdles``, so
+    ``{hurdles: null}`` and ``{}`` compare equal (an added empty ``underwriting`` is still an edit)."""
     if not isinstance(doc, dict) or not isinstance(doc.get("underwriting"), dict):
         return doc
     uw = {k: v for k, v in doc["underwriting"].items() if k != "hurdles"}
-    out = {k: v for k, v in doc.items() if k != "underwriting"}
-    if uw:
-        out["underwriting"] = uw
-    return out
+    return {**doc, "underwriting": uw}
 
 
 async def _apply_thesis_hurdles(doc: dict[str, Any], workspace_id: str) -> None:

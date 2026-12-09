@@ -370,6 +370,9 @@ def test_reconcile_comparison_ignores_the_snapshot() -> None:
     file_doc["one_liner"] = "Edited."
     assert not reconcile._same_file_content(file_doc, saved)
 
+    # An empty ``underwriting`` added to a document without one is still an edit.
+    assert not reconcile._same_file_content({"one_liner": "x", "underwriting": {}}, {"one_liner": "x"})
+
 
 @pytest.mark.asyncio
 async def test_unreadable_rows_raise_and_are_not_cached(store: _Store) -> None:
