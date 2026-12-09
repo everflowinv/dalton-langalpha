@@ -1,7 +1,6 @@
 """Per-task core success/failure evaluators and registry for OC-1 data tasks (§3.4.3).
 
-PR 0-1 implements the registry framework plus the T5 (`cn-leverage-daily`) and
-T18 (`megacap-relative-signal-monitor`) evaluators to lock the interface contract.
+A manifest task names its evaluator with ``evaluator:``; tasks without one succeed on exit code 0.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from src.dalton.data_jobs.manifest import EvaluatorName, find_manifest_entry
 from src.dalton.data_jobs.runner_wrapper import (
     DEFAULT_WORKSPACE_DIR,
     EXIT_CODE_NO_OUTPUT_TIMEOUT,
@@ -26,11 +26,6 @@ from src.dalton.market_calendar import previous_market_trading_day
 TerminalRunStatus = Literal["succeeded", "failed", "timed_out"]
 TimeoutKind = Literal["total", "no_output"]
 
-T1_JOB_KEY = "bbg-data-pull-asia"
-T5_JOB_KEY = "cn-leverage-daily"
-T18_JOB_KEY = "megacap-relative-signal-monitor"
-T29_JOB_KEY = "bbg-data-pull-us"
-SENTIMENT_DASHBOARD_JOB_KEY = "sentiment-dashboard-refresh"
 SENTIMENT_DASHBOARD_PANEL_SLUGS: tuple[str, ...] = (
     "market-overview",
     "us-market",
@@ -122,37 +117,29 @@ class TaskEvaluationResult:
 
 EvaluatorFn = Callable[[TaskEvaluationContext], TaskEvaluationResult]
 
+# Keyed by evaluator name (``EvaluatorName``); a manifest task picks one with ``evaluator:``.
 EVALUATOR_REGISTRY: dict[str, EvaluatorFn] = {}
-_TASK_CODE_ALIASES: dict[str, str] = {
-    "T1": T1_JOB_KEY,
-    "T5": T5_JOB_KEY,
-    "T18": T18_JOB_KEY,
-    "T29": T29_JOB_KEY,
-}
 
 
-def register_evaluator(*keys: str) -> Callable[[EvaluatorFn], EvaluatorFn]:
-    """Register a core evaluator function for one or more ``job_key`` / ``task_code`` identifiers."""
+def register_evaluator(name: EvaluatorName) -> Callable[[EvaluatorFn], EvaluatorFn]:
+    """Register a core evaluator under the name manifest entries use in ``evaluator:``."""
 
     def _decorator(fn: EvaluatorFn) -> EvaluatorFn:
-        for key in keys:
-            normalized = str(key).strip()
-            if normalized:
-                EVALUATOR_REGISTRY[normalized] = fn
+        EVALUATOR_REGISTRY[name] = fn
         return fn
 
     return _decorator
 
 
+def _manifest_evaluator_name(job_key_or_code: str) -> str | None:
+    entry = find_manifest_entry(job_key_or_code)
+    return entry.evaluator if entry is not None else None
+
+
 def get_evaluator(job_key_or_code: str) -> EvaluatorFn | None:
-    """Look up the registered evaluator for ``job_key`` (or task code like ``T5``)."""
-    key = str(job_key_or_code or "").strip()
-    if key in EVALUATOR_REGISTRY:
-        return EVALUATOR_REGISTRY[key]
-    canonical = _TASK_CODE_ALIASES.get(key.upper())
-    if canonical and canonical in EVALUATOR_REGISTRY:
-        return EVALUATOR_REGISTRY[canonical]
-    return None
+    """Look up the evaluator the manifest names for ``job_key`` (or task code like ``T5``)."""
+    name = _manifest_evaluator_name(job_key_or_code)
+    return EVALUATOR_REGISTRY.get(name) if name else None
 
 
 def extract_all_json_objects(text: str) -> list[dict[str, Any]]:
@@ -193,9 +180,9 @@ def resolve_data_root_path(raw_path: str | Path, data_root: Path) -> Path:
     return candidate
 
 
-@register_evaluator(T5_JOB_KEY, "T5")
+@register_evaluator("cn_leverage")
 def evaluate_t5_cn_leverage_daily(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
-    """Core evaluator for T5 (`cn-leverage-daily`, §3.4.3).
+    """Core evaluator ``cn_leverage`` for the A-share leverage refresh (§3.4.3).
 
     Rules:
     1. In `update_all()` output, only fail if any of the 6 top-level keys
@@ -386,11 +373,11 @@ def evaluate_t5_cn_leverage_daily(ctx: TaskEvaluationContext) -> TaskEvaluationR
     )
 
 
-@register_evaluator(T18_JOB_KEY, "T18")
+@register_evaluator("megacap_relative_signal")
 def evaluate_t18_megacap_relative_signal_monitor(
     ctx: TaskEvaluationContext,
 ) -> TaskEvaluationResult:
-    """Core evaluator for T18 (`megacap-relative-signal-monitor`, §3.4.3).
+    """Core evaluator ``megacap_relative_signal`` (§3.4.3).
 
     Parses ``stdout`` as a whole text to extract the last complete JSON object
     (supporting both single-line and multi-line ``indent=2`` JSON), verifies
@@ -436,11 +423,11 @@ def evaluate_t18_megacap_relative_signal_monitor(
     )
 
 
-@register_evaluator(T1_JOB_KEY, "T1", T29_JOB_KEY, "T29")
+@register_evaluator("bbg_data_pull")
 def evaluate_t1_t29_bbg_data_pull(
     ctx: TaskEvaluationContext,
 ) -> TaskEvaluationResult:
-    """Core evaluator for T1 (`bbg-data-pull-asia`) and T29 (`bbg-data-pull-us`, §3.4.3).
+    """Core evaluator ``bbg_data_pull`` for the Bloomberg data pulls (§3.4.3).
 
     Checks that the last JSON object in ``stdout`` has ``ok == true`` and ``lines >= 252``.
     """
@@ -485,11 +472,11 @@ def evaluate_t1_t29_bbg_data_pull(
     )
 
 
-@register_evaluator(SENTIMENT_DASHBOARD_JOB_KEY)
+@register_evaluator("sentiment_dashboard")
 def evaluate_sentiment_dashboard_refresh(
     ctx: TaskEvaluationContext,
 ) -> TaskEvaluationResult:
-    """Output completeness and freshness evaluator for ``sentiment-dashboard-refresh``."""
+    """Core evaluator ``sentiment_dashboard``: output completeness and freshness of the sentiment dashboard."""
     warnings: list[str] = []
     payload = extract_last_json_object(ctx.stdout)
     if isinstance(payload, dict) and payload.get("ok") is False:
@@ -710,7 +697,7 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
                     failure_code=f"exit_code_{ctx.exit_code}",
                     details={"index_dates": clean_index_dates, **source_lag_meta},
                 )
-        if ctx.job_key in (T1_JOB_KEY, T29_JOB_KEY, "T1", "T29"):
+        if _manifest_evaluator_name(ctx.job_key) == "bbg_data_pull":
             if "openclaw_not_updated" in (ctx.stdout or ""):
                 return TaskEvaluationResult(
                     ok=False,

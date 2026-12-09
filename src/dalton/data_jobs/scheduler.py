@@ -54,6 +54,7 @@ from src.dalton.data_jobs.host_runner import (
 from src.dalton.data_jobs.manifest import (
     DEFAULT_TIMEOUT_SECONDS,
     DataTaskManifestEntry,
+    find_manifest_entry,
     load_data_task_manifest,
     sync_manifest_to_db,
 )
@@ -4410,12 +4411,12 @@ async def recover_on_takeover(
     active_run_id = str(active_run_id_raw) if active_run_id_raw else None
     recovery_outcome: str | None = None
 
-    host_job_keys: set[str] = {"bbg-data-pull-asia", "bbg-data-pull-us", "T1", "T29"}
+    host_job_keys: set[str] = set()
     try:
-        for entry in load_data_task_manifest():
+        for entry in load_data_task_manifest().tasks:
             if entry.runner == "host":
                 host_job_keys.add(entry.job_key)
-                host_job_keys.add(entry.task_id)
+                host_job_keys.add(entry.task_code)
     except Exception:
         pass
 
@@ -5009,9 +5010,6 @@ async def execute_claimed_container_run(
     )
 
 
-_BBG_HOST_JOB_KEYS = frozenset({"bbg-data-pull-asia", "bbg-data-pull-us"})
-
-
 def _manifest_host_command(job_key: str) -> tuple[list[str], str] | None:
     """Return the manifest host argv and cwd, so a stale DB row cannot drift."""
     try:
@@ -5086,7 +5084,7 @@ async def execute_claimed_host_run(
     host_mode = "run" if claimed.is_trial else claimed.host_mode
     if not host_mode:
         try:
-            for entry in load_data_task_manifest():
+            for entry in load_data_task_manifest().tasks:
                 if entry.job_key == claimed.job_key and entry.host_mode:
                     host_mode = entry.host_mode
                     break
@@ -5131,7 +5129,8 @@ async def execute_claimed_host_run(
     async def _run_once_with_heartbeats(gen: int) -> tuple[HostRunOutcome | None, bool]:
         await check_scheduler_lock(lock_conn)
         host_command_kwargs: dict[str, Any] = {}
-        if claimed.job_key not in _BBG_HOST_JOB_KEYS:
+        host_entry = find_manifest_entry(claimed.job_key)
+        if host_entry is None or host_entry.host_command != "bridge":
             manifest_command = _manifest_host_command(claimed.job_key)
             if manifest_command is not None:
                 host_command_kwargs["command_argv"] = manifest_command[0]
@@ -5508,16 +5507,6 @@ def build_data_task_notify_automation(
     return automation
 
 
-_STDOUT_NOTIFY_FALLBACK_JOB_KEYS: frozenset[str] = frozenset(
-    {
-        "asia-leverage-crossview-daily",
-        "quantum-ew-monitor",
-        "T27",
-        "T32",
-    }
-)
-
-
 def _resolve_run_notify_payload(
     run_id: str,
     job_key: str,
@@ -5530,8 +5519,8 @@ def _resolve_run_notify_payload(
 
     Persisted ``db_outbox_payload`` is authoritative and performs zero disk metadata reads.
     When absent, reads only ``outbox.json`` (never ``frozen_manifest.json``) with bounded,
-    descriptor-based validation. Only T27 (``asia-leverage-crossview-daily``) and T32
-    (``quantum-ew-monitor``) may fall back to ``log_tail`` when ``outbox.json`` is genuinely absent.
+    descriptor-based validation. Only tasks whose manifest ``payload_source`` is ``stdout_markdown``
+    or ``stdout_text`` may fall back to ``log_tail`` when ``outbox.json`` is genuinely absent.
     """
     cleaned_key = str(job_key).strip()
     if cleaned_key.lower().startswith("data:"):
@@ -5570,10 +5559,7 @@ def _resolve_run_notify_payload(
     if (
         raw_payload is None
         and metadata_error_code is None
-        and (
-            cleaned_key in _STDOUT_NOTIFY_FALLBACK_JOB_KEYS
-            or resolve_task_payload_source(cleaned_key) in ("stdout_markdown", "stdout_text")
-        )
+        and resolve_task_payload_source(cleaned_key) in ("stdout_markdown", "stdout_text")
     ):
         if log_tail and log_tail.strip():
             parsed_stdout = extract_last_json_object(log_tail)

@@ -32,7 +32,11 @@ import tempfile
 import time
 from typing import Any, TextIO
 
-from src.dalton.data_jobs.manifest import CONTAINER_PYTHON_BIN, DEFAULT_TIMEOUT_SECONDS
+from src.dalton.data_jobs.manifest import (
+    CONTAINER_PYTHON_BIN,
+    DEFAULT_TIMEOUT_SECONDS,
+    find_manifest_entry,
+)
 from src.dalton.data_jobs.safe_fs import (
     SafeFsError,
     _open_verified_dir_chain,
@@ -59,103 +63,11 @@ EXIT_CODE_TOTAL_TIMEOUT = 124
 EXIT_CODE_NO_OUTPUT_TIMEOUT = 125
 TIMEOUT_EXIT_CODE = EXIT_CODE_TOTAL_TIMEOUT
 
-# Notification payload source per task (§5.1.3):
-# - "outbox_file": child script writes structured card/items JSON to $DALTON_OUTBOX_FILE (tmpfs)
-# - "stdout_json": child script prints structured JSON object to stdout
-# - "stdout_markdown": child script prints Markdown report to stdout (T27)
-# - "stdout_text": child script prints plain-text report to stdout (T32)
-# - "none": silent data refresh task (notify_enabled=False)
-TASK_NOTIFY_PAYLOAD_SOURCES: dict[str, str] = {
-    "bbg-data-pull-asia": "none",  # T1
-    "cn-leverage-daily": "none",  # T5
-    "jp-leverage-daily": "none",  # T7
-    "kr-leverage-daily": "none",  # T8
-    "index-crowding-html-daily": "none",  # T10
-    "sentiment-dashboard-digest": "outbox_file",  # T13
-    "megacap-relative-signal-monitor": "stdout_json",  # T18
-    "us-bottom-monitor": "stdout_json",  # T21
-    "us-top-monitor": "stdout_json",  # T22
-    "sentiment-dashboard-refresh": "none",  # T25
-    "us-topbottom-dm-v23": "outbox_file",  # T26
-    "asia-leverage-crossview-daily": "stdout_markdown",  # T27
-    "tw-leverage-daily": "none",  # T28
-    "bbg-data-pull-us": "none",  # T29
-    "quantum-ew-monitor": "stdout_text",  # T32
-    "ah-premium-am": "stdout_json",  # T40
-    "ah-premium-pm": "stdout_json",  # T44
-    "softbank-nav-monitor": "outbox_file",  # T52
-    "tsmc-adr-premium": "outbox_file",  # T54
-    "ai-chain-daily": "outbox_file",  # T20
-    "us-etf-monthly-flows": "outbox_file",  # T76
-    "vol-surface-daily-snapshot": "none",  # T42
-    "gs-pb-weekly-rundown": "none",  # T58
-    "fde-hiring-snapshot-daily": "none",  # T9
-    "fde-hiring-weekly-report": "stdout_text",  # T73
-    "semi-rescue-alert-am": "stdout_json",  # T36
-    "semi-rescue-alert-pm": "stdout_json",  # T16
-    "semi-bottom-checklist-1030et": "stdout_text",  # T83
-    "e-watch-daily": "outbox_file",  # T35
-    "e-watch-intraday": "stdout_text",  # T2
-    "pt-watchlist-asia": "outbox_file",  # T41
-    "pt-watchlist-us": "outbox_file",  # T23
-    "china-2c-hk-monitor": "outbox_file",  # T43
-    "china-2c-us-monitor": "outbox_file",  # T24
-    "a-share-bottom-volume-watch": "stdout_text",  # T38
-    "richard-relative-dashboard-refresh": "none",  # T34
-    "podcast-weekly-pipeline": "none",  # T60
-    "weekly-token-usage": "outbox_file",  # T61
-    "pm-market-state": "none",  # T84
-    "cn-intraday": "none",  # T85
-    "hk-momentum": "none",  # T86
-    "model-availability-watch": "none",  # T87
-}
-
-_TASK_ID_PAYLOAD_SOURCE_ALIASES: dict[str, str] = {
-    "T27": "stdout_markdown",
-    "T32": "stdout_text",
-    "T18": "stdout_json",
-    "T21": "stdout_json",
-    "T22": "stdout_json",
-    "T40": "stdout_json",
-    "T44": "stdout_json",
-    "T13": "outbox_file",
-    "T26": "outbox_file",
-    "T52": "outbox_file",
-    "T54": "outbox_file",
-    "T20": "outbox_file",
-    "T76": "outbox_file",
-    "T42": "none",
-    "T58": "none",
-    "T9": "none",
-    "T73": "stdout_text",
-    "T36": "stdout_json",
-    "T16": "stdout_json",
-    "T83": "stdout_text",
-    "T35": "outbox_file",
-    "T2": "stdout_text",
-    "T41": "outbox_file",
-    "T23": "outbox_file",
-    "T43": "outbox_file",
-    "T24": "outbox_file",
-    "T38": "stdout_text",
-    "T34": "none",
-    "T60": "none",
-    "T61": "outbox_file",
-    "T84": "none",
-    "T85": "none",
-    "T86": "none",
-    "T87": "none",
-}
-
 
 def resolve_task_payload_source(job_key: str) -> str:
-    """Return the notification payload source configured for ``job_key`` per §5.1.3."""
-    key = str(job_key or "").strip()
-    if key in TASK_NOTIFY_PAYLOAD_SOURCES:
-        return TASK_NOTIFY_PAYLOAD_SOURCES[key]
-    if key in _TASK_ID_PAYLOAD_SOURCE_ALIASES:
-        return _TASK_ID_PAYLOAD_SOURCE_ALIASES[key]
-    return "outbox_file"
+    """Return the manifest ``payload_source`` for ``job_key`` (or task code); ``outbox_file`` when unlisted."""
+    entry = find_manifest_entry(job_key)
+    return entry.payload_source if entry is not None else "outbox_file"
 
 
 def _collect_secret_strings(value: Any, out: set[str]) -> None:
@@ -380,8 +292,8 @@ def persist_redacted_outbox(
     (``/run/dalton-outbox/outbox.json``). This function reads from ``staging_outbox_path`` (or
     falls back to ``outbox_path`` when invoked directly in unit tests), deletes the staging file,
     redacts all secrets in memory, and only then atomically writes ``.dalton-runs/<run_id>/outbox.json``.
-    For stdout-driven tasks per §5.1.3 (JSON tasks T18/T21/T22/T40/T44, Markdown task T27, and
-    plain-text task T32), it extracts the payload from ``stdout_text`` when no staging file was written.
+    For stdout-driven tasks per §5.1.3 (manifest ``payload_source`` ``stdout_json``, ``stdout_markdown``
+    or ``stdout_text``), it extracts the payload from ``stdout_text`` when no staging file was written.
     """
     raw_payload: Any = explicit_payload
     source_file = staging_outbox_path if staging_outbox_path is not None else outbox_path

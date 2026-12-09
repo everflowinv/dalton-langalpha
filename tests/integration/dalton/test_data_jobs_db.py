@@ -25,11 +25,7 @@ from src.dalton.data_jobs.container_runner import (
     DataTaskDockerClient,
     build_path_map,
 )
-from src.dalton.data_jobs.evaluators import (
-    T5_JOB_KEY,
-    T18_JOB_KEY,
-    TaskEvaluationResult,
-)
+from src.dalton.data_jobs.evaluators import TaskEvaluationResult
 from src.dalton.data_jobs.host_runner import (
     DataTaskHostBridgeClient,
     HostRunOutcome,
@@ -48,6 +44,9 @@ from src.dalton.data_jobs.scheduler import (
 )
 
 pytestmark = pytest.mark.integration
+
+T5_JOB_KEY = "cn-leverage-daily"
+T18_JOB_KEY = "megacap-relative-signal-monitor"
 
 
 @pytest.fixture(scope="session", autouse=True)
