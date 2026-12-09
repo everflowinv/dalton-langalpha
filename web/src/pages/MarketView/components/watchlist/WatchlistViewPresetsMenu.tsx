@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Bookmark, Check, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { focusIsLost } from '@/lib/inputModality';
 import type { WatchlistViewPreset } from '@/lib/dalton/watchlist';
 
 export interface WatchlistViewPresetsMenuProps {
@@ -30,14 +31,15 @@ export function WatchlistViewPresetsMenu({
   const pickedViewRef = useRef(false);
 
   // Inside the phone More menu, picking a preset hands focus back to this
-  // button so the next key press starts from here.
+  // button so the next key press starts from here, unless another control
+  // (the Columns panel opened during the exit animation) already holds it.
   const handleCloseAutoFocus = (event: Event) => {
     const picked = pickedViewRef.current;
     pickedViewRef.current = false;
     const trigger = triggerRef.current;
     if (picked && trigger?.closest('[data-slot="popover"]')) {
       event.preventDefault();
-      trigger.focus();
+      if (focusIsLost()) trigger.focus();
     }
   };
 
