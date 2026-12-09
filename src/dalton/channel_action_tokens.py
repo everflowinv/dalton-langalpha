@@ -53,11 +53,6 @@ from src.dalton.capabilities import (
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
-from src.dalton.settings import (
-    is_channel_bt2_link_recovery_enabled,
-    is_channel_interactive_actions_enabled,
-    is_channel_interrupt_ledger_enabled,
-)
 from src.server.contracts.status import (
     INTERRUPT_REASON_CREDIT_PAUSE,
     asked_for,
@@ -681,7 +676,7 @@ async def read_effective_interrupt_runtime_config_in_tx(
     for_update: bool = False,
 ) -> dict[str, Any]:
     """Lock ``dalton_channel_interrupt_runtime_config (singleton_id = 1)`` at Level 7b-0
-    and return both raw DB values and effective (static AND DB) booleans."""
+    and return both raw DB values and effective booleans (buttons need the ledger)."""
     lock_clause = "FOR UPDATE" if for_update else "FOR SHARE"
     await cur.execute(
         f"""
@@ -726,29 +721,18 @@ async def read_effective_interrupt_runtime_config_in_tx(
         "config_revision": 1,
         "updated_at": None,
     }
-    static_interactive = is_channel_interactive_actions_enabled()
-    static_ledger = is_channel_interrupt_ledger_enabled()
-    static_bt2 = is_channel_bt2_link_recovery_enabled()
-
     db_interactive = bool(row["interactive_actions_enabled"])
     db_ledger = bool(row["interrupt_ledger_enabled"])
     db_bt2 = bool(row["bt2_link_recovery_enabled"])
-
-    eff_ledger = static_ledger and db_ledger
-    eff_interactive = static_interactive and db_interactive and eff_ledger
-    eff_bt2 = static_bt2 and db_bt2
 
     return {
         "config_revision": int(row["config_revision"]),
         "db_interactive_actions_enabled": db_interactive,
         "db_interrupt_ledger_enabled": db_ledger,
         "db_bt2_link_recovery_enabled": db_bt2,
-        "static_interactive_actions_enabled": static_interactive,
-        "static_interrupt_ledger_enabled": static_ledger,
-        "static_bt2_link_recovery_enabled": static_bt2,
-        "interactive_actions_enabled": eff_interactive,
-        "interrupt_ledger_enabled": eff_ledger,
-        "bt2_link_recovery_enabled": eff_bt2,
+        "interactive_actions_enabled": db_interactive and db_ledger,
+        "interrupt_ledger_enabled": db_ledger,
+        "bt2_link_recovery_enabled": db_bt2,
         "updated_at": _iso(row.get("updated_at")),
     }
 

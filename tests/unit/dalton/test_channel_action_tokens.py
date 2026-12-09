@@ -43,12 +43,7 @@ from src.dalton.capabilities import (
 )
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
-from src.dalton.settings import (
-    get_dalton_config,
-    is_channel_bt2_link_recovery_enabled,
-    is_channel_interactive_actions_enabled,
-    is_channel_interrupt_ledger_enabled,
-)
+from src.dalton.settings import get_dalton_config
 from src.server.database import pool as db_pool
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1469,12 +1464,6 @@ def _install_db(
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "true")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
-    for var in (
-        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
-        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
-        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
-    ):
-        monkeypatch.delenv(var, raising=False)
     get_dalton_config.cache_clear()
 
 
@@ -1608,42 +1597,23 @@ def test_d058_alembic_offline_sql_upgrade_and_downgrade() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_barrier_static_and_db_and_resolution(
+async def test_runtime_barrier_db_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = _InMemoryBatch3DB()
     _install_db(monkeypatch, db)
 
-    assert is_channel_interactive_actions_enabled() is True
-    assert is_channel_interrupt_ledger_enabled() is True
-    assert is_channel_bt2_link_recovery_enabled() is True
-
-    # Static AND DB = all True
     eff = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
     assert eff["interactive_actions_enabled"] is True
     assert eff["interrupt_ledger_enabled"] is True
     assert eff["bt2_link_recovery_enabled"] is True
 
-    # Static interactive=false AND DB=true -> effective False
-    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "false")
+    # DB ledger=false forces interactive=false even when DB interactive=true
+    db.runtime_config["interrupt_ledger_enabled"] = False
     eff2 = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
+    assert eff2["interrupt_ledger_enabled"] is False
     assert eff2["interactive_actions_enabled"] is False
-    assert eff2["interrupt_ledger_enabled"] is True
     assert eff2["bt2_link_recovery_enabled"] is True
-
-    # Static ledger=false forces interactive=false even when static interactive=true
-    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "true")
-    monkeypatch.setenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "false")
-    eff3 = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
-    assert eff3["interrupt_ledger_enabled"] is False
-    assert eff3["interactive_actions_enabled"] is False
-
-    # Static bt2=false AND DB=true -> effective bt2=False
-    monkeypatch.delenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", raising=False)
-    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "false")
-    eff4 = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
-    assert eff4["bt2_link_recovery_enabled"] is False
-    assert eff4["interrupt_ledger_enabled"] is True
 
 
 # ===========================================================================

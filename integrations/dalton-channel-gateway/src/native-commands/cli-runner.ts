@@ -63,7 +63,7 @@ export const NATIVE_COMMANDS_CLI_HELP = `用法:
   Discord:
     DALTON_DISCORD_BOT_TOKEN       Discord 机器人 Token
     DALTON_DISCORD_APPLICATION_ID  Discord 应用 ID（执行前通过 /oauth2/applications/@me 校验）
-    BRAND_NAME / DALTON_PROFILE    品牌名解析（默认 core=Dalton，其余=Everflow）
+    BRAND_NAME / DALTON_PROFILE    品牌名：优先 BRAND_NAME，未设置时取部署形态（DALTON_PROFILE / APP_ENV）的默认品牌
 
 退出码:
   0  预览完成或变更已确认生效
