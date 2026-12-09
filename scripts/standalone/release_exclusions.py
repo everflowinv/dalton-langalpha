@@ -145,14 +145,8 @@ LEAK_REGEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # skills or their report profiles. Test files are skipped (CI test-path rules in
 # check_core_release_package.py). The names come from `core_source_skill_name_terms`.
 CORE_SOURCE_SCAN_DIRS: tuple[str, ...] = ("src/harness", "web/src")
-# Known exceptions until the frontend reads report profiles and their display names
-# from the backend instead of its own tables (planned next step).
-CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS: tuple[str, ...] = (
-    "web/src/lib/dalton/industryReportRadar.ts",
-    "web/src/lib/dalton/reportProfileUtils.ts",
-    "web/src/locales/automation/en-US.json",
-    "web/src/locales/automation/zh-CN.json",
-)
+# Paths the scan skips; empty now that the app reads report profiles from the backend.
+CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS: tuple[str, ...] = ()
 
 # File suffixes skipped by content scans.
 BINARY_SUFFIXES: frozenset[str] = frozenset(

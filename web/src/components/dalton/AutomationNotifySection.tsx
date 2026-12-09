@@ -27,6 +27,12 @@ import {
   GENERAL_CARD_REPORT_PROFILE,
   KNOWN_REPORT_PROFILE_IDS,
 } from '@/lib/dalton/reportProfileUtils';
+import {
+  catalogProfileLabel,
+  getReportProfileCatalog,
+  type ReportProfileCatalog,
+} from '@/lib/dalton/reportProfileCatalog';
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import type { Automation } from '@/types/automation';
 
 const NOTIFY_CHANNEL_CAPABILITIES = [
@@ -115,10 +121,13 @@ export function formatReportProfileLabel(
   profileId: string,
   translate: (key: string, opts?: Record<string, unknown>) => string = (key, opts) =>
     i18n.t(key, opts),
+  catalog: ReportProfileCatalog = getReportProfileCatalog(),
 ): string {
   const cleaned = profileId.trim();
   if (!cleaned) return cleaned;
   const lower = cleaned.toLowerCase();
+  const declared = catalogProfileLabel(lower, catalog);
+  if (declared) return declared;
   if (KNOWN_REPORT_PROFILE_IDS.has(lower)) {
     return translate(`automation:notifyReportProfiles.${lower}`, { defaultValue: cleaned });
   }
@@ -156,6 +165,7 @@ export function AutomationNotifySection({
   expectedConfigVersion = null,
 }: AutomationNotifySectionProps): React.ReactElement | null {
   const { t } = useTranslation();
+  const reportProfileCatalog = useReportProfileCatalog();
   const { hasCapability } = useCapabilities();
   const canNotifyChannels = hasCapability(NOTIFY_CHANNEL_CAPABILITIES);
   const canFeishu = hasCapability('channel_feishu');
@@ -436,7 +446,7 @@ export function AutomationNotifySection({
       ? t('automation:notifyContentGeneralCardReport', '推送内容：按任务指令生成的通用飞书卡片')
       : validProfileId
         ? t('automation:notifyContentReportProfile', {
-            name: formatReportProfileLabel(validProfileId, t),
+            name: formatReportProfileLabel(validProfileId, t, reportProfileCatalog),
           })
         : t('automation:notifyContentSummaryCard');
 

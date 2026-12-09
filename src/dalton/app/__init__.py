@@ -28,6 +28,7 @@ from src.dalton.app.integrations_router import router as _integrations_router
 from src.dalton.app.market_digest_mail_router import (
     router as _market_digest_mail_router,
 )
+from src.dalton.app.report_profiles_router import router as _report_profiles_router
 from src.dalton.app.tracker_calendar_router import router as _tracker_calendar_router
 from src.dalton.profile import is_core_profile
 from src.dalton.settings import log_dalton_startup_warnings
@@ -52,6 +53,7 @@ dalton_router.include_router(_deployment_credentials_router)
 dalton_router.include_router(_integrations_router)
 dalton_router.include_router(_market_digest_mail_router)
 dalton_router.include_router(_tracker_calendar_router)
+dalton_router.include_router(_report_profiles_router)
 register_local_auth_routers(dalton_router)
 
 __all__ = ["dalton_router"]

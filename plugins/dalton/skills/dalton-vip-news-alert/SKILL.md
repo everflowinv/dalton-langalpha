@@ -2,6 +2,7 @@
 name: dalton-vip-news-alert
 description: "无人值守的 VIP 动态速递：汇总七位人物过去 24 小时的采访、新闻与社交动态，并用 automation_report 提交卡片。"
 report_profiles: [vip-news-alert]
+report_profile_labels: {vip-news-alert: {zh-CN: "重要资讯快讯", en-US: "VIP News Alert"}}
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

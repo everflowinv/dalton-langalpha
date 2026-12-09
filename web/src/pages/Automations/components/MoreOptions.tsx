@@ -38,6 +38,8 @@ import { triggerView } from '../triggerViews';
 import { ALL_WORKSPACES, type FormPatch, type FormState } from '../utils/form';
 // DALTON-HOOK(watchlist): gate metadata.watchlist_owner_user_id binding input strictly on Richard owner-watchlist tasks
 import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
+// DALTON-HOOK(report-profiles): Radar kinds come from the skills' report-profile catalog
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import CountInput from './CountInput';
 import DeliveryPicker, { DeliveryProblems } from './DeliveryPicker';
 import FormRow from './FormRow';
@@ -90,6 +92,7 @@ export default function MoreOptions({
   automation = null,
 }: MoreOptionsProps) {
   const { t } = useTranslation();
+  const reportProfileCatalog = useReportProfileCatalog(); // DALTON-HOOK(report-profiles)
   // DALTON-HOOK(report-delivery): gate report_profile configuration on channel_gateway capability
   const { hasCapability } = useCapabilities();
   // DALTON-HOOK(dalton-notify): built-in dalton-* tasks and routed custom tasks manage delivery via Dalton notify settings
@@ -453,7 +456,7 @@ export default function MoreOptions({
         </FormRow>
 
         {/* DALTON-HOOK(watchlist): admin binding for Richard company automation metadata.watchlist_owner_user_id */}
-        {omitDelivery && isOwnerWatchlistCompanyTask(automation) && (
+        {omitDelivery && isOwnerWatchlistCompanyTask(automation, reportProfileCatalog) && (
           <FormRow
             label={t('automation:watchlistOwnerLabel', '观察名单负责人')}
             htmlFor={ids.watchlistOwner}

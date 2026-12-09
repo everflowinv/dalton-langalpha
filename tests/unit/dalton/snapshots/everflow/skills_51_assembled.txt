@@ -640,6 +640,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 name: dalton-ai-app-weekly-monitor
 description: "AI 应用周度监控：补库与变化周报，四表筛选、原话与专家口径入库，飞书成稿并提交文字摘要。"
 report_profiles: [ai-app-weekly]
+report_profile_labels: {ai-app-weekly: {zh-CN: "AI 应用周报", en-US: "AI Apps Weekly"}}
+report_radar: industry_weekly
 requires_capabilities: [fund_automations]
 release: everflow_only
 ---
@@ -5264,6 +5266,7 @@ Palantir、Cloudflare 这类公司的问题不是没被收进池子，是**卡�
 name: dalton-ai-finance-daily
 description: "为已运行的 AI 金融日报读完本批输入并写固定栏目，再由 ai_finance_report 保存、发送并完成 seen。"
 report_profiles: [ai-finance-daily]
+report_profile_labels: {ai-finance-daily: {zh-CN: "AI + 金融日报", en-US: "AI + Finance Daily"}}
 requires_capabilities: [fund_automations]
 ---
 
@@ -5748,6 +5751,7 @@ GitHub 的 `record_key` 是 `github:<owner/repo>:<YYYY-MM-DD>`。日期是该条
 ---
 name: dalton-bdc-analyst
 description: "解析 BDC 10-K/10-Q 投资明细表（Schedule of Investments）并对比两期公允价值/面值比率变化，按恶化程度排序定位信用风险持仓；内置 24Q1–25Q4 种子库，支持增量抓取新季度。"
+report_radar: industry_weekly
 ---
 
 # BDC 投资组合与信用恶化分析（`dalton-bdc-analyst`）
@@ -6475,6 +6479,7 @@ report_profile_inference: ticker
 unsupported_ticker_explainer: "src.dalton.bullbear_tickers:explain_unsupported_bullbear_ticker"
 shared_helper_scripts: [scripts/md_to_report_cards.py]
 helper_report_profiles: [market-alert-ta-screen]
+report_profile_labels: {market-alert-ta-screen: {zh-CN: "技术面异动筛选", en-US: "Technical Alert Screen"}}
 depends_on_skills: [dalton-thesis-delta, dalton-conventions, dalton-model]
 requires_capabilities: [fund_automations]
 ---
@@ -8283,6 +8288,8 @@ Group the log by owner at the end of the report, so each owner's list is a task 
 name: dalton-china-consumer-weekly
 description: "无人值守的中国消费周报：按超额中位数与证据门槛采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [china-consumer-weekly]
+report_profile_labels: {china-consumer-weekly: {zh-CN: "中国消费周报", en-US: "China Consumer Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -13230,6 +13237,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 name: dalton-ct-semi-sentiment
 description: "无人值守的 CT 半导体情绪日报：汇总十个固定账号过去二十四小时的观点和温度，并用 automation_report 提交纯文本。"
 report_profiles: [ct-semi-sentiment]
+report_profile_labels: {ct-semi-sentiment: {zh-CN: "半导体情绪周报", en-US: "Semiconductor Sentiment Weekly"}}
 requires_capabilities: [fund_automations]
 ---
 
@@ -13433,6 +13441,7 @@ automation_report(
 name: dalton-daily-filing-alert
 description: "无人值守的覆盖池公告日报：扫描美股 SEC 与中港公告，分层摘要，并用 automation_report 提交卡片。"
 report_profiles: [daily-filing-alert]
+report_profile_labels: {daily-filing-alert: {zh-CN: "每日公告提醒", en-US: "Daily Filing Alert"}}
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -17221,6 +17230,8 @@ EV（企业价值）/ 当前核心估值倍数（如 NTM P/E）/ 30 日均成交
 name: dalton-global-consumer-weekly
 description: "无人值守的美国与日本消费周报：按本币超额、跨市场背离与证据门槛采集并成稿，并用 automation_report 提交卡片。"
 report_profiles: [global-consumer-weekly]
+report_profile_labels: {global-consumer-weekly: {zh-CN: "全球消费周报", en-US: "Global Consumer Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -19613,6 +19624,8 @@ automation_report(
 name: dalton-humanoid-robot-weekly
 description: "无人值守的人形机器人行业周报：按证据门槛扫描模型、部署、经济性与社区信号，并用 automation_report 提交卡片。"
 report_profiles: [humanoid-robot-weekly]
+report_profile_labels: {humanoid-robot-weekly: {zh-CN: "人形机器人周报", en-US: "Humanoid Robotics Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -22320,6 +22333,8 @@ Original:
 name: dalton-mark-weekly-newenergy
 description: "无人值守的新能源与中概股周报：按35家公司取数、校验并发布飞书文档，改写模式再提交纯文本摘要。"
 report_profiles: [mark-weekly-newenergy]
+report_profile_labels: {mark-weekly-newenergy: {zh-CN: "新能源与中概周报", en-US: "New Energy & China ADR Weekly"}}
+report_radar: industry_weekly
 requires_capabilities: [fund_automations]
 release: everflow_only
 ---
@@ -22867,6 +22882,7 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 name: dalton-market-digest
 description: "为已运行的晨报或晚报准备并读完本轮输入，按固定栏目写完整中文稿，再由 market_digest_output 保存、发送并完成索引。"
 report_profiles: [market-digest-am, market-digest-pm]
+report_profile_labels: {market-digest-am: {zh-CN: "盘前市场摘要", en-US: "Pre-Market Digest"}, market-digest-pm: {zh-CN: "盘后市场摘要", en-US: "Post-Market Digest"}}
 report_profile_inference: am_pm
 requires_capabilities: [fund_automations]
 ---
@@ -24107,6 +24123,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 name: dalton-podcast-weekly
 description: Execute podcast weekly secondary proofreading, Feishu doc publishing, and tracking report delivery.
 report_profiles: [podcast-weekly]
+report_profile_labels: {podcast-weekly: {zh-CN: "播客周报", en-US: "Podcast Weekly"}}
 requires_capabilities: [fund_automations]
 ---
 
@@ -24605,6 +24622,7 @@ python3 .agents/skills/dalton-research-director/scripts/render_coverage.py \
 name: dalton-richard-coverage-weekly
 description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按相对同组异动筛选），生成飞书文档并在定时模式下提交简报"
 report_profiles: [richard-coverage-weekly]
+report_profile_labels: {richard-coverage-weekly: {zh-CN: "重点覆盖周报", en-US: "Core Coverage Weekly"}}
 reads_owner_watchlist: true
 requires_capabilities: [fund_automations]
 release: everflow_only
@@ -26412,6 +26430,7 @@ automation_report(
 name: dalton-richard-earnings
 description: "无人值守的 Richard 财报日期周扫：按本轮输入名单核查官方披露日期，写入日历并提交纯文本汇总。"
 report_profiles: [richard-earnings]
+report_profile_labels: {richard-earnings: {zh-CN: "财报日程周报", en-US: "Earnings Calendar Weekly"}}
 reads_owner_watchlist: true
 requires_capabilities: [fund_automations]
 release: everflow_only
@@ -27750,6 +27769,7 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py commit \
 name: dalton-tmeet-weekly-minutes
 description: "无人值守的腾讯会议周会纪要：只读拉取录制与转写，写成纪要并提交纯文本。"
 report_profiles: [tmeet-weekly-minutes]
+report_profile_labels: {tmeet-weekly-minutes: {zh-CN: "周会纪要", en-US: "Weekly Meeting Minutes"}}
 requires_capabilities: [fund_automations, feishu_docs]
 release: everflow_only
 ---
@@ -28046,6 +28066,8 @@ ETF（交易型开放式指数基金）代码、方向或数量听不清时保�
 name: dalton-tob-industry-weekly
 description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [tob-industry-weekly]
+report_profile_labels: {tob-industry-weekly: {zh-CN: "ToB 行业周报", en-US: "ToB Industry Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -30236,6 +30258,8 @@ ASR 转写、飞书文档写入或 `ingest_research` 入库遇到边界问题时
 name: dalton-us-weekly-movers
 description: "无人值守的美股周涨跌幅共性周报：按脚本榜单合并主题、核对催化，并用 automation_report 提交卡片。"
 report_profiles: [us-weekly-movers]
+report_profile_labels: {us-weekly-movers: {zh-CN: "美股周度异动", en-US: "US Weekly Movers"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -30418,6 +30442,7 @@ automation_report(
 name: dalton-vip-news-alert
 description: "无人值守的 VIP 动态速递：汇总七位人物过去 24 小时的采访、新闻与社交动态，并用 automation_report 提交卡片。"
 report_profiles: [vip-news-alert]
+report_profile_labels: {vip-news-alert: {zh-CN: "重要资讯快讯", en-US: "VIP News Alert"}}
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
@@ -31115,6 +31140,7 @@ $$w(t) = \text{clamp}\left(\frac{\text{本财年结束日} - t}{365}, \; 0.0, \;
 name: dalton-weekly-trend-impact-scan
 description: "无人值守的趋势影响周扫：找出过去一周三到五项趋势，判断谁承压、谁受益，并用 automation_report 提交纯文本。"
 report_profiles: [weekly-trend-impact-scan]
+report_profile_labels: {weekly-trend-impact-scan: {zh-CN: "周度趋势影响扫描", en-US: "Weekly Trend Impact Scan"}}
 requires_capabilities: [fund_automations]
 ---
 
@@ -31237,6 +31263,7 @@ automation_report(
 name: dalton-wiki-auto-ingest
 description: "无人值守的 Discord wiki（知识库）资料入库：按频道与发送者策略读取新消息，写入公司 wiki。"
 report_profiles: [wiki-auto-ingest]
+report_profile_labels: {wiki-auto-ingest: {zh-CN: "知识库入库日报", en-US: "Wiki Auto-Ingest Daily"}}
 depends_on_skills: [dalton-conventions]
 requires_capabilities: [company_wiki, channel_discord]
 ---
@@ -31386,6 +31413,7 @@ automation_report(
 name: dalton-x-accounts-daily
 description: "无人值守的 X 账号日报：读取四个固定账号过去 24 小时推文，逐条中文摘要，并用 automation_report 提交卡片。"
 report_profiles: [x-accounts-daily]
+report_profile_labels: {x-accounts-daily: {zh-CN: "X 账号日报", en-US: "X Accounts Daily"}}
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

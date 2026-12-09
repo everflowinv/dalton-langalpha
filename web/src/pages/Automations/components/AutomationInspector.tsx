@@ -12,6 +12,8 @@ import { useNow } from '@/hooks/useNow';
 import { effortLabelFor } from '@/lib/modelTuning';
 // DALTON-HOOK(watchlist): extract highlighted tickers from vertical industry weekly runs for one-click Radar add
 import { extractIndustryReportTickers, isIndustryWeeklyAutomation } from '@/lib/dalton/industryReportRadar';
+// DALTON-HOOK(report-profiles): Radar kinds come from the skills' report-profile catalog
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import { scrollMotion } from '@/lib/reducedMotion';
 import { cn } from '@/lib/utils';
 import type { Automation, AutomationExecution, DeliveryAttempt } from '@/types/automation';
@@ -98,6 +100,7 @@ export default function AutomationInspector({
   onRestored,
 }: AutomationInspectorProps) {
   const { t } = useTranslation();
+  const reportProfileCatalog = useReportProfileCatalog(); // DALTON-HOOK(report-profiles)
   const { deliveryDismissSupported = false } = useCapabilities(); // DALTON-HOOK(automations-ux)
   const locale = useLocale();
   const modelName = useModelName();
@@ -300,7 +303,7 @@ export default function AutomationInspector({
                 : undefined
             }
             // DALTON-HOOK(watchlist): offer one-click Radar add for highlighted companies in vertical industry weekly reports
-            radarTickers={isIndustryWeeklyAutomation(a) ? extractIndustryReportTickers(shownRun.excerpt) : undefined}
+            radarTickers={isIndustryWeeklyAutomation(a, reportProfileCatalog) ? extractIndustryReportTickers(shownRun.excerpt) : undefined}
           />
         ) : (
           <p className="automations-quiet-note">{t('automation:noRunsForThis')}</p>

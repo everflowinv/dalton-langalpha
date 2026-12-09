@@ -2,6 +2,8 @@
 name: dalton-tob-industry-weekly
 description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [tob-industry-weekly]
+report_profile_labels: {tob-industry-weekly: {zh-CN: "ToB 行业周报", en-US: "ToB Industry Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

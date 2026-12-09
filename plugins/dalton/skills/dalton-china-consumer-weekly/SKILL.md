@@ -2,6 +2,8 @@
 name: dalton-china-consumer-weekly
 description: "无人值守的中国消费周报：按超额中位数与证据门槛采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [china-consumer-weekly]
+report_profile_labels: {china-consumer-weekly: {zh-CN: "中国消费周报", en-US: "China Consumer Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

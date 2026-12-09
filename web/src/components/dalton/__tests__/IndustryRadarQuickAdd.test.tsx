@@ -14,6 +14,8 @@ import {
   isFormChanged,
 } from '@/pages/Automations/utils/form';
 import type { Automation } from '@/types/automation';
+import { setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
+import { EVERFLOW_REPORT_PROFILE_CATALOG } from '@/lib/dalton/__tests__/reportProfileCatalogFixture';
 
 const mocks = vi.hoisted(() => ({
   previewMock: vi.fn(),
@@ -45,6 +47,10 @@ function renderWithClient(ui: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
+
+beforeEach(() => {
+  setReportProfileCatalog(EVERFLOW_REPORT_PROFILE_CATALOG);
+});
 
 describe('industryReportRadar helpers', () => {
   it('detects vertical industry weekly automations by report_profile or skill name', () => {

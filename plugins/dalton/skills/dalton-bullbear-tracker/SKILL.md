@@ -6,6 +6,7 @@ report_profile_inference: ticker
 unsupported_ticker_explainer: "src.dalton.bullbear_tickers:explain_unsupported_bullbear_ticker"
 shared_helper_scripts: [scripts/md_to_report_cards.py]
 helper_report_profiles: [market-alert-ta-screen]
+report_profile_labels: {market-alert-ta-screen: {zh-CN: "技术面异动筛选", en-US: "Technical Alert Screen"}}
 depends_on_skills: [dalton-thesis-delta, dalton-conventions, dalton-model]
 requires_capabilities: [fund_automations]
 ---

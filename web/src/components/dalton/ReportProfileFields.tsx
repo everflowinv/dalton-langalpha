@@ -4,9 +4,10 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import {
   GENERAL_CARD_REPORT_PROFILE,
-  STATIC_REPORT_PROFILE_IDS,
+  selectableReportProfileIds,
 } from '@/lib/dalton/reportProfileUtils';
 import type { ReportProfileConfig } from '@/types/automation';
 import { formatReportProfileLabel } from './AutomationNotifySection';
@@ -48,13 +49,11 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
   const { isAdmin } = useCallerIdentity();
   const { hasCapability } = useCapabilities();
   const canGeneralCardReport = hasCapability('fund_automations');
-  const selectableProfileIds = useMemo(
-    () =>
-      canGeneralCardReport
-        ? STATIC_REPORT_PROFILE_IDS
-        : STATIC_REPORT_PROFILE_IDS.filter((id) => id !== GENERAL_CARD_REPORT_PROFILE),
-    [canGeneralCardReport],
-  );
+  const reportProfileCatalog = useReportProfileCatalog();
+  const selectableProfileIds = useMemo(() => {
+    const ids = selectableReportProfileIds(reportProfileCatalog);
+    return canGeneralCardReport ? ids : ids.filter((id) => id !== GENERAL_CARD_REPORT_PROFILE);
+  }, [canGeneralCardReport, reportProfileCatalog]);
   const selectableProfileSet = useMemo(() => new Set<string>(selectableProfileIds), [selectableProfileIds]);
   const uid = useId();
   const [expanded, setExpanded] = useState(!!value);
@@ -274,7 +273,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           </option>
           {selectableProfileIds.map((profileId) => (
             <option key={profileId} value={profileId}>
-              {formatReportProfileLabel(profileId, t)}
+              {formatReportProfileLabel(profileId, t, reportProfileCatalog)}
             </option>
           ))}
           <option value={CUSTOM_PROFILE_OPTION}>

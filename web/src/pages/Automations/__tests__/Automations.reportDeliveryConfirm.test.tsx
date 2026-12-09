@@ -5,6 +5,8 @@ import { renderWithProviders } from '@/test/utils';
 import type { Automation, DeliveryOptions } from '@/types/automation';
 import * as api from '../utils/api';
 import Automations from '../Automations';
+import { setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
+import { EVERFLOW_REPORT_PROFILE_CATALOG } from '@/lib/dalton/__tests__/reportProfileCatalogFixture';
 
 const confirmMocks = vi.hoisted(() => ({
   precheck: vi.fn(),
@@ -167,6 +169,10 @@ async function pickManualTargets(groupName: string, rawTargets: string) {
   fireEvent.click(screen.getByRole('button', { name: label('automation:channelTargetManualAdd') }));
   fireEvent.click(trigger);
 }
+
+beforeEach(() => {
+  setReportProfileCatalog(EVERFLOW_REPORT_PROFILE_CATALOG);
+});
 
 describe('Automations report delivery confirmation dialog (AD5)', () => {
   it('shows confirmation dialog for group targets, issues one-time token on confirm, and aborts on cancel', async () => {
