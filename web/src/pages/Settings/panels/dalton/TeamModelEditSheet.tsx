@@ -1020,7 +1020,7 @@ export function TeamModelEditSheet({
     const isEdit = mode === 'edit';
 
     try {
-      const cleanDisplayName = displayName.trim() || cleanKey;
+      const cleanDisplayName = displayName.trim();
       const payload: TeamCatalogModelUpsertPayload = {
         expected_revision: targetExpectedRev,
         comment: comment.trim() || undefined,
@@ -1029,7 +1029,9 @@ export function TeamModelEditSheet({
         payload.model_key = cleanKey;
         payload.model_id = cleanModelId;
         payload.provider = cleanProvider;
-        payload.display_name = cleanDisplayName;
+        if (cleanDisplayName) {
+          payload.display_name = cleanDisplayName;
+        }
         payload.visible = visible;
       } else {
         if (cleanModelId !== baseline.modelId.trim()) {
@@ -1038,8 +1040,8 @@ export function TeamModelEditSheet({
         if (cleanProvider !== baseline.provider.trim()) {
           payload.provider = cleanProvider;
         }
-        if (cleanDisplayName !== (baseline.displayName.trim() || cleanKey)) {
-          payload.display_name = cleanDisplayName;
+        if (cleanDisplayName !== baseline.displayName.trim()) {
+          payload.display_name = cleanDisplayName || null;
         }
         if (visible !== baseline.visible) {
           payload.visible = visible;

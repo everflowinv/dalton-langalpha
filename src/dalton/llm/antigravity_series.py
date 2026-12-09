@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 ANTIGRAVITY_PROVIDER = "antigravity-oauth"
 MUSE_PROVIDER = "muse-oauth"
+DERIVED_DISPLAY_NAME_MARKER = "_dalton_display_name_derived"
 
 # Single source of truth for Antigravity upstream vendor quota pools
 # (user decision 2026-11-21: models from the same vendor under one Antigravity
@@ -51,6 +52,17 @@ REASONING_LEVELS: tuple[str, ...] = (
     "xhigh",
     "max",
 )
+
+# English display labels for reasoning effort levels (aligned with web/src/locales/en-US.json).
+EFFORT_DISPLAY_LABELS: dict[str, str] = {
+    "none": "Off",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+    "max": "Max",
+}
 
 _OAUTH_SUFFIX = "-oauth"
 _VERSION_PAIR_RE = re.compile(r"-(\d+)-(\d+)(?=-|$)")
@@ -515,6 +527,137 @@ def _clean_str(value: Any) -> str | None:
     return None
 
 
+def format_effort_display_label(effort: str) -> str:
+    """Format a reasoning effort level into its canonical display word (e.g. ``xhigh`` -> ``Extra High``)."""
+    cleaned = _clean_str(effort)
+    if not cleaned:
+        return ""
+    return EFFORT_DISPLAY_LABELS.get(cleaned.lower(), cleaned[0].upper() + cleaned[1:])
+
+
+def _strip_effort_suffix(display_name: str, effort: str | None) -> str:
+    """Strip a trailing `` · <Effort>`` suffix when it matches ``effort``."""
+    if not effort:
+        return display_name
+    label = format_effort_display_label(effort)
+    suffix = f" · {label}" if label else ""
+    if suffix and display_name.endswith(suffix) and len(display_name) > len(suffix):
+        return display_name[: -len(suffix)].strip()
+    return display_name
+
+
+def derive_catalog_model_display_name(
+    key: str,
+    entry: Mapping[str, Any] | None,
+    llm_config: Any = None,
+    *,
+    provider: str | None = None,
+    series_overrides: Mapping[str, Any] | None = None,
+    dalton_meta: Mapping[str, Any] | None = None,
+    include_effort: bool = True,
+) -> str:
+    """Pure display-name derivation rule shared by catalog compilation and display helpers.
+
+    Precedence:
+    1. Explicit non-empty ``entry["display_name"]`` wins (stripping the trailing
+       `` · <Effort>`` suffix when ``include_effort`` is False on an Antigravity variant).
+    2. For ``antigravity-oauth`` keys, derive ``(series_prefix, parsed_effort)`` via
+       ``parse_antigravity_series`` (honoring ``dalton_meta.<key>.series`` and
+       ``series_overrides.<prefix>.display_name``), inherit any base entry's
+       ``display_name``, else format the series prefix. When ``include_effort`` is
+       True and ``parsed_effort`` is present, format as ``"<Series> · <Effort>"``.
+    3. For ``muse-oauth`` keys, inherit a cross-provider base entry's ``display_name``
+       by ``model_id`` (or ``-oauth``-stripped key), else format the stem.
+    4. For all other models, inherit a cross-provider base entry's ``display_name``
+       by ``model_id`` when present, else format ``model_id`` (or ``key`` with
+       trailing ``-oauth`` stripped).
+    """
+    entry_map = entry if isinstance(entry, Mapping) else {}
+    resolved_provider = _clean_str(provider) or _clean_str(entry_map.get("provider"))
+    raw_entry_display = _clean_str(entry_map.get("display_name"))
+    entry_display = (
+        None
+        if raw_entry_display is None or raw_entry_display == key
+        else raw_entry_display
+    )
+
+    if entry_display is not None:
+        if not include_effort and resolved_provider == ANTIGRAVITY_PROVIDER:
+            parsed = parse_antigravity_series(key)
+            if parsed is not None and parsed[1] is not None:
+                return _strip_effort_suffix(entry_display, parsed[1])
+        return entry_display
+
+    if resolved_provider == ANTIGRAVITY_PROVIDER:
+        parsed = parse_antigravity_series(key)
+        if parsed is not None:
+            series_prefix, parsed_effort = parsed
+            meta_entry = dalton_meta.get(key) if isinstance(dalton_meta, Mapping) else None
+            if isinstance(meta_entry, Mapping) and isinstance(meta_entry.get("series"), str):
+                explicit_series = meta_entry["series"].strip()
+                if explicit_series:
+                    series_prefix = explicit_series
+            ov_cfg = (
+                series_overrides.get(series_prefix)
+                if isinstance(series_overrides, Mapping)
+                else None
+            )
+            custom_series_name = (
+                _clean_str(ov_cfg.get("display_name")) if isinstance(ov_cfg, Mapping) else None
+            )
+            if custom_series_name:
+                series_name = custom_series_name
+            else:
+                base_entry = _lookup_catalog_entry(llm_config, series_prefix)
+                base_display = (
+                    _clean_str(base_entry.get("display_name"))
+                    if base_entry is not None
+                    else None
+                )
+                series_name = base_display or format_series_display_name(series_prefix)
+            if include_effort and parsed_effort is not None:
+                effort_label = format_effort_display_label(parsed_effort)
+                return f"{series_name} · {effort_label}" if effort_label else series_name
+            return series_name
+
+    if resolved_provider == MUSE_PROVIDER:
+        stem = _clean_str(entry_map.get("model_id"))
+        if stem is None and key.endswith(_OAUTH_SUFFIX):
+            stem = _clean_str(key[: -len(_OAUTH_SUFFIX)])
+        if stem:
+            if stem != key:
+                base_entry = _lookup_catalog_entry(llm_config, stem)
+                base_prov = (
+                    _clean_str(base_entry.get("provider")) if base_entry is not None else None
+                )
+                base_display = (
+                    _clean_str(base_entry.get("display_name"))
+                    if base_entry is not None and base_prov != resolved_provider
+                    else None
+                )
+                if base_display and base_display != stem:
+                    return base_display
+            return format_series_display_name(stem)
+
+    model_id = _clean_str(entry_map.get("model_id"))
+    same_provider_collision = False
+    if model_id and model_id != key:
+        base_entry = _lookup_catalog_entry(llm_config, model_id)
+        base_prov = _clean_str(base_entry.get("provider")) if base_entry is not None else None
+        if base_entry is not None and base_prov == resolved_provider:
+            same_provider_collision = True
+        elif base_entry is not None:
+            base_display = _clean_str(base_entry.get("display_name"))
+            # A stored name equal to the base entry's own key is a placeholder, not a name.
+            if base_display and base_display != model_id:
+                return base_display
+
+    stem = (_clean_str(key) if same_provider_collision else (model_id or _clean_str(key))) or ""
+    if stem.endswith(_OAUTH_SUFFIX) and len(stem) > len(_OAUTH_SUFFIX):
+        stem = stem[: -len(_OAUTH_SUFFIX)]
+    return format_series_display_name(stem) if stem else key
+
+
 def resolve_catalog_model_display(
     key: str,
     *,
@@ -526,19 +669,10 @@ def resolve_catalog_model_display(
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve ``(provider, effort, display_name)`` for a catalog model key.
 
-    Reuses ``model_config`` entries and ``antigravity_series`` parsing/formatting
-    rules without maintaining a duplicate name table:
-    - Explicit ``display_name`` on the input or catalog entry wins.
-    - For ``antigravity-oauth`` keys (e.g. ``gemini-4-hydrogen-high-oauth``),
-      derives ``(series_prefix, parsed_effort)`` via ``parse_antigravity_series``,
-      fills missing ``effort`` from the variant suffix, checks any base catalog
-      entry's ``display_name``, and falls back to ``format_series_display_name``.
-    - For ``muse-oauth`` keys whose catalog entry lacks ``display_name``,
-      derives the name from the catalog entry's ``model_id`` (or ``-oauth``-stripped
-      key) via ``format_series_display_name``.
-    - When ``only_when_catalog_lacks_visible_name`` is True (admission ``model``),
-      omits ``display_name`` if the catalog already ships a visible entry with an
-      explicit ``display_name`` (the frontend catalog already carries it).
+    Delegates display-name derivation to ``derive_catalog_model_display_name``
+    with ``include_effort=False`` (since ``effort`` is returned separately).
+    When ``only_when_catalog_lacks_visible_name`` is True, omits ``display_name``
+    if the catalog already ships a visible entry with a ``display_name``.
     """
     resolved_provider = _clean_str(provider)
     resolved_effort = _clean_str(effort)
@@ -558,58 +692,32 @@ def resolve_catalog_model_display(
         resolved_provider = _clean_str(entry.get("provider"))
 
     entry_display = _clean_str(entry.get("display_name")) if entry is not None else None
+    entry_has_authored_display = (
+        entry_display is not None
+        and entry_display != key
+        and not bool(entry.get(DERIVED_DISPLAY_NAME_MARKER))
+    )
     entry_visible = entry.get("visible") is not False if entry is not None else False
 
     if resolved_provider == ANTIGRAVITY_PROVIDER:
         parsed = parse_antigravity_series(key)
-        if parsed is not None:
-            series_prefix, parsed_effort = parsed
-            if resolved_effort is None and parsed_effort is not None:
-                resolved_effort = parsed_effort
-            if resolved_display is None:
-                if entry_display is not None:
-                    resolved_display = entry_display
-                else:
-                    base_entry = _lookup_catalog_entry(mc, series_prefix)
-                    base_display = (
-                        _clean_str(base_entry.get("display_name"))
-                        if base_entry is not None
-                        else None
-                    )
-                    resolved_display = base_display or format_series_display_name(series_prefix)
+        if parsed is not None and resolved_effort is None and parsed[1] is not None:
+            resolved_effort = parsed[1]
 
     if resolved_display is None:
-        if entry_display is not None:
-            if not (only_when_catalog_lacks_visible_name and entry_visible):
-                resolved_display = entry_display
-        elif resolved_provider == MUSE_PROVIDER:
-            stem = _clean_str(entry.get("model_id")) if entry is not None else None
-            if stem is None and key.endswith(_OAUTH_SUFFIX):
-                stem = _clean_str(key[: -len(_OAUTH_SUFFIX)])
-            if stem:
-                base_entry = _lookup_catalog_entry(mc, stem)
-                base_display = (
-                    _clean_str(base_entry.get("display_name"))
-                    if base_entry is not None
-                    else None
-                )
-                resolved_display = base_display or format_series_display_name(stem)
-        elif entry is not None:
-            model_id = _clean_str(entry.get("model_id"))
-            if model_id and model_id != key:
-                base_entry = _lookup_catalog_entry(mc, model_id)
-                base_display = (
-                    _clean_str(base_entry.get("display_name"))
-                    if base_entry is not None
-                    else None
-                )
-                if base_display:
-                    resolved_display = base_display
+        if entry is not None or resolved_provider in (ANTIGRAVITY_PROVIDER, MUSE_PROVIDER):
+            resolved_display = derive_catalog_model_display_name(
+                key,
+                entry,
+                mc,
+                provider=resolved_provider,
+                include_effort=False,
+            )
 
     if (
         only_when_catalog_lacks_visible_name
         and _clean_str(display_name) is None
-        and entry_display is not None
+        and entry_has_authored_display
         and entry_visible
     ):
         resolved_display = None

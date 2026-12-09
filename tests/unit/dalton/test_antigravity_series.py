@@ -230,6 +230,12 @@ async def test_models_endpoint_exposes_antigravity_series_and_keeps_legacy_keys(
     ]
     assert "gemini-4-neon-high-oauth" in body["model_metadata"]
     assert "gemini-4-neon-medium-oauth" in body["model_metadata"]
+    assert body["model_metadata"]["gemini-4-neon-high-oauth"]["display_name"] == "Gemini 4 Neon · High"
+    assert body["model_metadata"]["gemini-4-neon-medium-oauth"]["display_name"] == "Gemini 4 Neon · Medium"
+    assert all(
+        isinstance(meta.get("display_name"), str) and meta["display_name"].strip()
+        for meta in body["model_metadata"].values()
+    )
     assert agent_cfg_mod.COMPACTION_PROFILES is not None
 
 
@@ -909,14 +915,14 @@ class TestResolveCatalogModelDisplay:
             model_config=mc,
             only_when_catalog_lacks_visible_name=True,
         ) == ("z-ai-cn", "high", None)
-        # Admission mode still provides display_name for Antigravity/Muse entries lacking one
+        # Derived compiled Antigravity display_name still counts as lacking an authored catalog name
         assert resolve_catalog_model_display(
             "gemini-4-hydrogen-high-oauth",
             provider="antigravity-oauth",
             model_config=mc,
             only_when_catalog_lacks_visible_name=True,
         ) == ("antigravity-oauth", "high", "Gemini 4 Hydrogen")
-        # Muse entries now carry their own display_name in the catalog, so admission mode leaves it to the frontend
+        # Muse entries carry an authored display_name in the catalog, so admission mode leaves it to the frontend
         assert resolve_catalog_model_display(
             "muse-spark-1.3-oauth",
             provider="muse-oauth",

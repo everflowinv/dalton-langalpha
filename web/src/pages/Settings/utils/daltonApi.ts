@@ -1369,7 +1369,7 @@ export interface TeamCatalogModelUpsertPayload {
   model_key?: string;
   model_id?: string;
   provider?: string;
-  display_name?: string;
+  display_name?: string | null;
   visible?: boolean;
   prompt_guidance?: string | null;
   intelligence?: number | null;

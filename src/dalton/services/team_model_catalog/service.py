@@ -665,7 +665,7 @@ async def get_team_catalog_overview() -> dict[str, Any]:
                 "provider_display_name": prov_info.get("display_name") or prov,
                 "provider_connected": prov in connected_providers,
                 "catalog_defined_provider": is_variant,
-                "display_name": entry.get("display_name") or key,
+                "display_name": entry["display_name"],
                 "visible": entry.get("visible", True) is not False,
                 "source": source,
                 "status": "visible" if entry.get("visible", True) is not False else "hidden",
@@ -1126,9 +1126,11 @@ async def create_catalog_model(
             model_entry: dict[str, Any] = {
                 "model_id": data.model_id.strip(),
                 "provider": data.provider.strip(),
-                "display_name": (data.display_name or model_key).strip(),
                 "visible": True if data.visible is None else bool(data.visible),
             }
+            clean_display_name = (data.display_name or "").strip()
+            if clean_display_name and clean_display_name != model_key:
+                model_entry["display_name"] = clean_display_name
             for fname in (
                 "prompt_guidance",
                 "intelligence",
@@ -1175,7 +1177,7 @@ async def create_catalog_model(
             next_payload.setdefault("models", {})[model_key] = model_entry
 
             card_obj = _build_pricing_card_dict(
-                model_entry["model_id"], model_entry["display_name"], data
+                model_entry["model_id"], model_entry.get("display_name") or model_key, data
             )
             if card_obj is not None:
                 prov_models = next_payload.setdefault("providers", {}).setdefault("models", {})

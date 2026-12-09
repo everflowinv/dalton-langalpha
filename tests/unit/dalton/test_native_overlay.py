@@ -1570,8 +1570,12 @@ async def test_muse_ember_client_wire_payload_contributor_zero_and_tool_calling(
         assert resp_tool.tool_calls[0]["args"] == {"a": 2, "b": 3}
 
 
-# Carbon carries no display_name: like Argon and Flash, the picker shows the key.
-_CARBON_BY_EFFORT = {"low": None, "medium": None, "high": None}
+# Compiled catalog normalizes Antigravity Carbon variants to "<Series> · <Effort>".
+_CARBON_BY_EFFORT = {
+    "low": "Gemini 4 Carbon · Low",
+    "medium": "Gemini 4 Carbon · Medium",
+    "high": "Gemini 4 Carbon · High",
+}
 # 2M prompt with 1M cached, plus 1M output: fresh input $2, cache $0.10, output $10.
 _CARBON_USAGE = {
     "input_tokens": 2_000_000,
@@ -1787,7 +1791,11 @@ def test_gemini_4_hydrogen_catalog_xhigh_request_and_estimated_notional_price(mo
         }
         assert mc.get_input_modalities(key) == ["text", "image", "pdf", "video"]
         surfaced = catalog[key]
-        assert surfaced.get("display_name") is None
+        from src.dalton.llm.antigravity_series import format_effort_display_label
+
+        assert surfaced.get("display_name") == (
+            f"Gemini 4 Hydrogen · {format_effort_display_label(effort)}"
+        )
         assert family_of(key) == "google-gemini"
         assert is_text_only(key) is False
 

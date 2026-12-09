@@ -394,4 +394,72 @@ describe('ChatInput Antigravity series collapsing & effort pill', () => {
       fastMode: false,
     });
   });
+
+  it('keeps showing series name without effort suffix in composer pill and picker when variant metadata carries "Series · Effort" display_name', () => {
+    const compiledMeta: Record<string, ModelMetadataEntry> = {
+      'gemini-4-neon-low-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Neon · Low',
+        reasoning_efforts: ['low'],
+      },
+      'gemini-4-neon-medium-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Neon · Medium',
+        reasoning_efforts: ['medium'],
+      },
+      'gemini-4-neon-high-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Neon · High',
+        reasoning_efforts: ['high'],
+      },
+      'gemini-4-neon-xhigh-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Neon · Extra High',
+        reasoning_efforts: ['xhigh'],
+      },
+      'gemini-4-carbon-low-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Carbon · Low',
+        reasoning_efforts: ['low'],
+      },
+      'gemini-4-carbon-medium-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Carbon · Medium',
+        reasoning_efforts: ['medium'],
+      },
+      'gemini-4-carbon-high-oauth': {
+        provider: 'antigravity-oauth',
+        display_name: 'Gemini 4 Carbon · High',
+        reasoning_efforts: ['high'],
+      },
+    };
+    h.metadata = compiledMeta;
+    const onPickModel = vi.fn();
+
+    const { container } = renderComposer({
+      model: 'gemini-4-carbon-low-oauth',
+      onPickModel,
+      threadModels: ['gemini-4-carbon-low-oauth', 'gemini-4-carbon-high-oauth'],
+    });
+
+    // Composer pill displays the series name and effort separately, never "Gemini 4 Carbon · Low"
+    const modelPill = container.querySelector('button[data-pill="model"]')!;
+    expect(modelPill).toHaveTextContent('Gemini 4 Carbon');
+    expect(modelPill).toHaveTextContent('Low');
+    expect(modelPill.textContent).not.toContain('·');
+
+    // Open picker: rows list only the series name (never "· Low" / "· High"), while Reasoning menu selects effort separately
+    fireEvent.click(modelPill);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: 'Google Antigravity' }));
+    expect(within(dialog).getAllByText('Gemini 4 Carbon')).toHaveLength(1);
+    expect(within(dialog).getAllByText('Gemini 4 Neon')).toHaveLength(1);
+    expect(within(dialog).queryByText(/Gemini 4 Carbon ·/)).toBeNull();
+    expect(within(dialog).queryByText(/Gemini 4 Neon ·/)).toBeNull();
+
+    // Effort is picked separately in the Reasoning menu
+    const menu = within(dialog).getByRole('menu', { name: 'Reasoning' });
+    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /^High/i }));
+    expect(onPickModel).toHaveBeenCalledWith('gemini-4-carbon-high-oauth');
+  });
 });

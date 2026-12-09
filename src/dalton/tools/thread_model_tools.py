@@ -223,8 +223,7 @@ def _catalog_entries(pref: dict[str, Any]) -> list[tuple[str, str | None]]:
         ]
     )
     for key, info in source_items:
-        dn = info.get("display_name") if isinstance(info, dict) else None
-        entries[key] = str(dn) if isinstance(dn, str) and dn.strip() else None
+        entries[key] = info.get("display_name") if isinstance(info, dict) else None
 
     for cm in pref.get("custom_models") or []:
         if not isinstance(cm, dict) or not isinstance(cm.get("name"), str):
@@ -241,11 +240,14 @@ def _catalog_entries(pref: dict[str, Any]) -> list[tuple[str, str | None]]:
 def _display_label(pref: dict[str, Any], key: str) -> str:
     """Human-readable label for a resolved model key."""
     custom = custom_model(pref, key)
-    entry = custom if custom is not None else (LLMFactory.get_model_config().get_model_config(key) or {})
+    if custom is not None:
+        dn = custom.get("display_name")
+        if isinstance(dn, str) and dn.strip() and dn.strip() != key:
+            return f"{dn.strip()} ({key})"
+        return key
+    entry = LLMFactory.get_model_config().get_model_config(key)
     dn = entry.get("display_name") if isinstance(entry, dict) else None
-    if isinstance(dn, str) and dn.strip() and dn.strip() != key:
-        return f"{dn.strip()} ({key})"
-    return key
+    return f"{dn} ({key})" if dn and dn != key else key
 
 
 def _format_candidate(key: str, display_name: str | None) -> str:

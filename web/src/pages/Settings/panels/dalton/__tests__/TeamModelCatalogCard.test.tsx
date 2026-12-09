@@ -438,6 +438,27 @@ describe('TeamModelCatalogCard', () => {
     });
   });
 
+  it('omits display_name instead of falling back to model_key when left blank on create', async () => {
+    renderCard();
+    await waitFor(() => expect(screen.getByTestId('catalog-model-row-gpt-5')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('team-catalog-add-model-btn'));
+    expect(await screen.findByTestId('team-model-edit-sheet')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('edit-model-provider-select'), { target: { value: 'openai' } });
+    fireEvent.change(screen.getByTestId('edit-model-key-input'), { target: { value: 'gpt-5-mini' } });
+    fireEvent.change(screen.getByTestId('edit-model-id-input'), { target: { value: 'gpt-5-mini' } });
+    fireEvent.change(screen.getByTestId('edit-model-display-name-input'), { target: { value: '   ' } });
+    fireEvent.change(screen.getByTestId('edit-model-cash-input'), { target: { value: '0.5' } });
+    fireEvent.change(screen.getByTestId('edit-model-cash-output'), { target: { value: '2' } });
+
+    fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
+    await waitFor(() => expect(h.createTeamCatalogModel).toHaveBeenCalledTimes(1));
+    const submitted = h.createTeamCatalogModel.mock.calls[0][0];
+    expect(submitted.model_key).toBe('gpt-5-mini');
+    expect(submitted.display_name).toBeUndefined();
+  });
+
   it('creates a catalog provider variant with HTTPS URL and write-only API key', async () => {
     renderCard();
     await waitFor(() => expect(screen.getByTestId('catalog-model-row-gpt-5')).toBeInTheDocument());
