@@ -17,7 +17,12 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
+from src.dalton.automations.report_continuation import (
+    REPORT_CONTINUATION_KEY,
+    read_report_continuation,
+)
 from src.dalton.channels.outbound_gate import outbound_refusal
+from src.dalton.company_identity import is_company_system_user
 from src.dalton.database.automation_reports import (
     read_automation_report_status,
     report_card_sender,
@@ -79,7 +84,11 @@ def create_automation_report_tools() -> list[BaseTool]:
                 "not_automation_run",
                 "This turn is not a server-started automation run.",
             )
-        if not await is_internal_or_admin(identity["user_id"]):
+        # A company task runs as the company identity, which reports as itself.
+        if not (
+            is_company_system_user(identity["user_id"])
+            or await is_internal_or_admin(identity["user_id"])
+        ):
             return _refuse(
                 chosen or "submit",
                 "not_allowed",
@@ -95,6 +104,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                     automation_id=identity["turn_origin_automation_id"],
                     execution_id=identity["automation_execution_id"],
                     report_run_id=report_run_id,
+                    **_continuation_kwargs(identity),
                 )
             except asyncio.CancelledError:
                 raise
@@ -149,6 +159,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                 automation_id=identity["turn_origin_automation_id"],
                 execution_id=identity["automation_execution_id"],
                 report_run_id=report_run_id,
+                **_continuation_kwargs(identity),
                 material=material,
                 cards=normalized_cards,
                 failure_text=failure_text,
@@ -192,6 +203,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                 automation_id=identity["turn_origin_automation_id"],
                 execution_id=identity["automation_execution_id"],
                 report_run_id=report_run_id,
+                **_continuation_kwargs(identity),
             )
         except asyncio.CancelledError:
             raise
@@ -222,22 +234,41 @@ def create_automation_report_tools() -> list[BaseTool]:
 def _server_identity(config: RunnableConfig | None) -> dict[str, str] | None:
     """Return the six server fields, or None when any one is missing.
 
-    ``run_id`` may also be carried as ``response_id``. Nothing is read from
-    the database, and caller arguments are not consulted.
+    ``run_id`` may also be carried as ``response_id``. A retry or approval
+    resume of an automation turn names the execution it continues
+    (``REPORT_CONTINUATION_KEY``) and adds ``continues_run_id``. Nothing is
+    read from the database, and caller arguments are not consulted.
     """
     raw_config = config if isinstance(config, Mapping) else {}
     configurable = raw_config.get("configurable")
     cfg = configurable if isinstance(configurable, Mapping) else {}
+    continuation = read_report_continuation(cfg.get(REPORT_CONTINUATION_KEY))
     identity: dict[str, str] = {}
     for key in _IDENTITY_FIELDS:
         value = cfg.get(key)
         if key == "run_id" and not str(value or "").strip():
             value = cfg.get("response_id")
         text = str(value or "").strip()
+        if not text and continuation is not None:
+            if key == "turn_origin_automation_id":
+                text = continuation["automation_id"]
+            elif key == "automation_execution_id":
+                text = continuation["execution_id"]
         if not text:
             return None
         identity[key] = text
+    if (
+        continuation is not None
+        and identity["automation_execution_id"] == continuation["execution_id"]
+        and identity["turn_origin_automation_id"] == continuation["automation_id"]
+    ):
+        identity["continues_run_id"] = continuation["run_id"]
     return identity
+
+
+def _continuation_kwargs(identity: Mapping[str, str]) -> dict[str, str]:
+    run = identity.get("continues_run_id")
+    return {"continues_run_id": run} if run else {}
 
 
 def _refuse(action: str, code: str, error: str) -> str:

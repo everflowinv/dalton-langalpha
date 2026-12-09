@@ -7222,7 +7222,14 @@ class TestR8Fixes:
             "turn_route",
             create_autospec(tr_mod.turn_route, return_value=mock_route),
         )
-        mock_identity = create_autospec(TurnIdentity, instance=True)
+        # Spec a real instance so the dataclass fields (``recorded_as``) exist.
+        mock_identity = create_autospec(
+            TurnIdentity("u-r9-retry", "u-r9-retry", "u-r9-retry"), instance=True
+        )
+        mock_identity.sender = "u-r9-retry"
+        mock_identity.owner = "u-r9-retry"
+        mock_identity.recorded_as = "u-r9-retry"
+        mock_identity.shared_row = None
         monkeypatch.setattr(
             TurnIdentity,
             "of",

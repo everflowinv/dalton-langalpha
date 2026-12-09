@@ -732,6 +732,9 @@ def _attempt_is_automation(attempt: Mapping[str, Any] | None) -> bool:
         return True
     if meta.get("automation_id") or meta.get("automation_execution_id"):
         return True
+    # A retry or approval resume that continues an automation's report run.
+    if meta.get("automation_report_continues"):
+        return True
     if meta.get("automation_source_execution_id") and run_origin in (None, "turn"):
         return True
     raw_origin = meta.get("origin")
