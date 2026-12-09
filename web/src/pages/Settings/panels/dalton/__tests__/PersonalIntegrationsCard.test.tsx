@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api/client';
@@ -1657,5 +1657,105 @@ describe('PersonalIntegrationsCard', () => {
       }),
     );
     rendered.unmount();
+  });
+  it('shows read-only / writable calendar status and requests write access from the grant button', async () => {
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [makeConnector('google', 'calendar'), makeConnector('feishu', 'calendar')],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events.readonly',
+            ],
+            has_calendar_write_scope: false,
+          }),
+          makeConnection('feishu', 'calendar', {
+            granted_scopes: [
+              'offline_access',
+              'calendar:calendar:readonly',
+              'calendar:calendar.event:read',
+              'calendar:calendar.event:create',
+              'calendar:calendar.event:update',
+              'calendar:calendar.event:delete',
+            ],
+            has_calendar_write_scope: true,
+            preferences: { calendar_write_authorized: true },
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    h.apiPost.mockResolvedValue({
+      data: {
+        authorize_url: '',
+        provider: 'google',
+        service: 'calendar',
+        intent: 'connect',
+        expires_in: 600,
+      },
+    });
+
+    renderCard();
+
+    const googleRow = await screen.findByTestId('personal-integration-row-google-calendar');
+    const feishuRow = screen.getByTestId('personal-integration-row-feishu-calendar');
+    expect(within(googleRow).getByText('Read-only')).toBeInTheDocument();
+    expect(within(feishuRow).getByText('Can edit')).toBeInTheDocument();
+    expect(within(feishuRow).queryByTestId('calendar-write-grant')).not.toBeInTheDocument();
+
+    fireEvent.click(within(googleRow).getByTestId('calendar-write-grant'));
+    await waitFor(() =>
+      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar/authorize', {
+        switch_account: false,
+        allow_calendar_write: true,
+        return_to: '/settings?tab=integrations',
+      }),
+    );
+  });
+  it('shows a Feishu partial write grant as read-only and keeps the grant button', async () => {
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [makeConnector('feishu', 'calendar')],
+        connections: [
+          makeConnection('feishu', 'calendar', {
+            granted_scopes: [
+              'offline_access',
+              'calendar:calendar:readonly',
+              'calendar:calendar.event:read',
+              'calendar:calendar.event:create',
+            ],
+            has_calendar_write_scope: false,
+            preferences: { calendar_write_authorized: false },
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+    h.apiPost.mockResolvedValue({
+      data: {
+        authorize_url: '',
+        provider: 'feishu',
+        service: 'calendar',
+        intent: 'reauth',
+        expires_in: 600,
+      },
+    });
+
+    renderCard();
+
+    const feishuRow = await screen.findByTestId('personal-integration-row-feishu-calendar');
+    expect(within(feishuRow).getByText('Read-only')).toBeInTheDocument();
+    expect(within(feishuRow).queryByText('Can edit')).not.toBeInTheDocument();
+    fireEvent.click(within(feishuRow).getByTestId('calendar-write-grant'));
+    await waitFor(() =>
+      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/feishu/calendar/authorize', {
+        switch_account: false,
+        allow_calendar_write: true,
+        return_to: '/settings?tab=integrations',
+      }),
+    );
   });
 });

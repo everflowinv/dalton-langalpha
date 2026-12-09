@@ -1005,6 +1005,13 @@
     "notifyTargetsDesc": "Control the push switch for automated tasks and pick which linked accounts receive messages.",
     "personalIntegrationsLabel": "Personal calendars & mail",
     "personalIntegrationsDesc": "Connect your personal Google Calendar or Feishu Calendar to view events, check availability, and create or update events with confirmation in private chats.",
+    "personalCalendarWrite": {
+      "readOnly": "Read-only",
+      "writable": "Can edit",
+      "grantButton": "Allow creating, editing, and deleting events",
+      "readOnlyHint": "This connection is read-only. Click \"Allow creating, editing, and deleting events\" to manage events in private chats after you confirm each change.",
+      "writableHint": "Events can be created, edited, or deleted in private chats after you confirm each change. Disconnecting also removes this permission."
+    },
     "channelBindingsLabel": "Feishu & Discord account links",
     "channelBindingsDesc": "Link your own Feishu or Discord account. Generate a one-time code here and send the /bind command in a private DM to the Dalton bot—never in a group chat.",
     "channelBindingsLabelFeishu": "Feishu account link",

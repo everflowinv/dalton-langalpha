@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useTranslation } from 'react-i18next';
 import { ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { getPrivacyUrl } from '@/config/supportLinks';
@@ -313,6 +314,7 @@ const REDIRECT_LEAVE_GRACE_MS = 5_000;
 export function PersonalIntegrationsCard() {
   const queryClient = useQueryClient();
   const locale = useLocale();
+  const { t } = useTranslation('settings');
   const { hasCapability, profile } = useCapabilities();
   const anyCapEnabled = hasCapability(PERSONAL_INTEGRATION_CAPABILITIES);
   const { data, isLoading, isFetching, error, refetch } = usePersonalIntegrationsQuery(true);
@@ -505,6 +507,7 @@ export function PersonalIntegrationsCard() {
       service: PersonalIntegrationService;
       switchAccount?: boolean;
       allowTrackerCalendarWrite?: boolean;
+      allowCalendarWrite?: boolean;
     }) => {
       const payload: AuthorizePersonalIntegrationRequest = {
         switch_account: Boolean(vars.switchAccount),
@@ -512,6 +515,9 @@ export function PersonalIntegrationsCard() {
       };
       if (vars.allowTrackerCalendarWrite) {
         payload.allow_tracker_calendar_write = true;
+      }
+      if (vars.allowCalendarWrite) {
+        payload.allow_calendar_write = true;
       }
       const res = await authorizePersonalIntegration(vars.provider, vars.service, payload);
       return res;
@@ -1070,6 +1076,15 @@ export function PersonalIntegrationsCard() {
                 !conn.client_rotated &&
                 !trackerWriteGranted,
             );
+            const calendarWriteGranted = Boolean(
+              row.service === 'calendar' && conn?.has_calendar_write_scope,
+            );
+            const showCalendarWriteState = Boolean(
+              row.service === 'calendar' && row.capOn && conn && conn.status === 'connected',
+            );
+            const showCalendarWriteGrantBtn = Boolean(
+              showCalendarWriteState && !conn?.client_rotated && !calendarWriteGranted,
+            );
             const showSwitch = Boolean(
               conn && row.capOn && row.provider === 'google' && conn.status === 'connected',
             );
@@ -1079,7 +1094,12 @@ export function PersonalIntegrationsCard() {
                 conn.status !== 'revoked_purging',
             );
             const hasActions =
-              showConnect || showReauth || showTrackerWriteGrantBtn || showSwitch || showDisconnect;
+              showConnect ||
+              showReauth ||
+              showCalendarWriteGrantBtn ||
+              showTrackerWriteGrantBtn ||
+              showSwitch ||
+              showDisconnect;
             const showLangsmithNote = Boolean(
               row.connector?.langsmith_tracing_enabled && row.service === 'calendar',
             );
@@ -1100,6 +1120,16 @@ export function PersonalIntegrationsCard() {
                     <DaltonStatusBadge tone={badge.tone} label={badge.label} />
                     {!row.capOn && conn && (
                       <DaltonStatusBadge tone="neutral" label="历史连接" />
+                    )}
+                    {showCalendarWriteState && (
+                      <DaltonStatusBadge
+                        tone={calendarWriteGranted ? 'success' : 'neutral'}
+                        label={
+                          calendarWriteGranted
+                            ? t('settings:dalton.personalCalendarWrite.writable')
+                            : t('settings:dalton.personalCalendarWrite.readOnly')
+                        }
+                      />
                     )}
                     {trackerWriteGranted && (
                       <DaltonStatusBadge tone="success" label="已授财报写入权限" />
@@ -1143,6 +1173,16 @@ export function PersonalIntegrationsCard() {
                       {conn && isGmailPartialGrant(conn) && (
                         <span className="block">
                           当前为只读授权，如需创建邮件草稿可重新授权并勾选草稿权限。
+                        </span>
+                      )}
+                      {showCalendarWriteState && (
+                        <span
+                          className="block text-(--color-text-secondary)"
+                          data-testid="calendar-write-status-hint"
+                        >
+                          {calendarWriteGranted
+                            ? t('settings:dalton.personalCalendarWrite.writableHint')
+                            : t('settings:dalton.personalCalendarWrite.readOnlyHint')}
                         </span>
                       )}
                       {showTrackerWriteCheckbox && (
@@ -1264,10 +1304,31 @@ export function PersonalIntegrationsCard() {
                               service: row.service,
                               allowTrackerCalendarWrite:
                                 showTrackerWriteCheckbox && grantTrackerWrite,
+                              allowCalendarWrite: calendarWriteGranted,
                             })
                           }
                         >
                           重新授权
+                        </Button>
+                      )}
+
+                      {showCalendarWriteGrantBtn && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 px-2 text-xs"
+                          disabled={!canConnect || isBusy}
+                          data-testid="calendar-write-grant"
+                          onClick={() =>
+                            authorizeMutation.mutate({
+                              provider: row.provider,
+                              service: row.service,
+                              allowCalendarWrite: true,
+                            })
+                          }
+                        >
+                          {t('settings:dalton.personalCalendarWrite.grantButton')}
                         </Button>
                       )}
 
