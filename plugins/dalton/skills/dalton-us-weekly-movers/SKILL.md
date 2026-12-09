@@ -1,6 +1,7 @@
 ---
 name: dalton-us-weekly-movers
 description: "无人值守的美股周涨跌幅共性周报：按脚本榜单合并主题、核对催化，并用 automation_report 提交卡片。"
+report_profiles: [us-weekly-movers]
 ---
 
 # 美股周涨跌幅共性周报

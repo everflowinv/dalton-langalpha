@@ -1,6 +1,7 @@
 ---
 name: dalton-x-accounts-daily
 description: "无人值守的 X 账号日报：读取四个固定账号过去 24 小时推文，逐条中文摘要，并用 automation_report 提交卡片。"
+report_profiles: [x-accounts-daily]
 ---
 
 # X 账号日报

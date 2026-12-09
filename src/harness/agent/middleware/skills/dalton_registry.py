@@ -193,8 +193,8 @@ _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
 )
 
 
-def read_skill_description(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -> str:
-    """Read and validate ``description`` from ``<skills_dir>/<name>/SKILL.md`` frontmatter."""
+def read_skill_frontmatter(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -> dict:
+    """Read and parse the YAML frontmatter of ``<skills_dir>/<name>/SKILL.md``."""
     skill_md = skills_dir / name / "SKILL.md"
     if not skill_md.is_file():
         raise FileNotFoundError(f"Missing Dalton SKILL.md for '{name}': {skill_md}")
@@ -205,6 +205,13 @@ def read_skill_description(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -
     meta = yaml.safe_load(match.group(1))
     if not isinstance(meta, dict):
         raise ValueError(f"Invalid YAML frontmatter in {skill_md}")
+    return meta
+
+
+def read_skill_description(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -> str:
+    """Read and validate ``description`` from ``<skills_dir>/<name>/SKILL.md`` frontmatter."""
+    skill_md = skills_dir / name / "SKILL.md"
+    meta = read_skill_frontmatter(name, skills_dir=skills_dir)
     desc = meta.get("description")
     if not isinstance(desc, str) or not desc.strip():
         raise ValueError(f"Missing or empty 'description' in {skill_md}")
@@ -344,21 +351,36 @@ def _skill_capability_gate(name: str) -> Callable[[], bool] | None:
     return partial(is_dalton_skill_enabled, name)
 
 
+def _is_stripped_from_core_package(name: str, skills_dir: Path) -> bool:
+    # The core release package strips Everflow-only skills
+    # (scripts/standalone/package_release.sh DENY_PATHS); only under the
+    # core profile is a stripped capability-gated skill omitted. Core
+    # skills and Everflow deployments still fail loud on missing SKILL.md.
+    return (
+        is_core_profile()
+        and DALTON_SKILL_CAPABILITY_MAP.get(name) is not None
+        and not (skills_dir / name / "SKILL.md").is_file()
+    )
+
+
+def loaded_dalton_skill_frontmatter(
+    skills_dir: Path = DALTON_SKILLS_DIR,
+) -> dict[str, dict]:
+    """Return ``{skill name: SKILL.md frontmatter}`` for every Dalton skill this install loads."""
+    return {
+        name: read_skill_frontmatter(name, skills_dir=skills_dir)
+        for name, _command, _requires in _DALTON_SKILL_SPECS
+        if not _is_stripped_from_core_package(name, skills_dir)
+    }
+
+
 def build_dalton_skill_definitions(
     skills_dir: Path = DALTON_SKILLS_DIR,
 ) -> dict[str, SkillDefinition]:
     """Build ``SkillDefinition`` entries for all Dalton skills from ``SKILL.md`` frontmatter."""
     definitions: dict[str, SkillDefinition] = {}
     for name, command, requires in _DALTON_SKILL_SPECS:
-        if (
-            is_core_profile()
-            and DALTON_SKILL_CAPABILITY_MAP.get(name) is not None
-            and not (skills_dir / name / "SKILL.md").is_file()
-        ):
-            # The core release package strips Everflow-only skills
-            # (scripts/standalone/package_release.sh DENY_PATHS); only under the
-            # core profile is a stripped capability-gated skill omitted. Core
-            # skills and Everflow deployments still fail loud on missing SKILL.md.
+        if _is_stripped_from_core_package(name, skills_dir):
             continue
         definitions[name] = SkillDefinition(
             name=name,

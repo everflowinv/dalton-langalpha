@@ -1,6 +1,8 @@
 ---
 name: dalton-richard-earnings
 description: "无人值守的 Richard 财报日期周扫：按本轮输入名单核查官方披露日期，写入日历并提交纯文本汇总。"
+report_profiles: [richard-earnings]
+reads_owner_watchlist: true
 ---
 
 # Richard 财报日期周扫
