@@ -1,6 +1,5 @@
 """Unit tests for Channel Phase 2 Batch 4 Step 2 (Backend):
 - Migration d069_channel_context_menu_drafts (single head, offline SQL upgrade/downgrade)
-- Settings switch DALTON_CHANNEL_CONTEXT_MENU_ENABLED + YAML configs
 - Capability gating for /internal/context-menu/prepare & /consume
 - prepare_discord_context_menu_draft (GuildText / PublicThread allow_public_thread,
   Announcement / PrivateThread / Forum / DM -> False, unlinked / external veto)
@@ -38,7 +37,6 @@ from src.dalton.capabilities import (
 )
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
-from src.dalton.settings import is_channel_context_menu_enabled
 from src.server.database.home_workspace import get_home_workspace_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -586,7 +584,7 @@ def _seed_base_db() -> _InMemoryContextMenuDB:
     return db
 
 
-def _patch_common(monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True) -> None:
+def _patch_common(monkeypatch: pytest.MonkeyPatch) -> None:
     verify_epoch = create_autospec(wx_db.verify_gateway_epoch_in_tx, return_value=1)
     monkeypatch.setattr(wx_db, "verify_gateway_epoch_in_tx", verify_epoch)
     recheck_epoch = create_autospec(wx_db.recheck_gateway_epoch_in_tx, return_value=1)
@@ -597,13 +595,12 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, enabled: bool = True) -> N
 
     tier_mock = create_autospec(cg_db.get_user_tier, side_effect=_fake_tier)
     monkeypatch.setattr(cg_db, "get_user_tier", tier_mock)
-    monkeypatch.setenv("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", "true" if enabled else "false")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("BRAND_NAME", "Everflow")
 
 
 # ---------------------------------------------------------------------------
-# 1. Migration d069, settings switch, and capability registry
+# 1. Migration d069 and capability registry
 # ---------------------------------------------------------------------------
 
 
@@ -671,26 +668,13 @@ def test_d069_migration_single_head_no_business_imports_and_offline_sql() -> Non
     assert "DROP TABLE IF EXISTS dalton_channel_context_menu_drafts" in down_sql
 
 
-def test_context_menu_settings_switch_and_capability_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_context_menu_capability_registry() -> None:
     assert DALTON_ROUTE_CAPABILITY_REGISTRY[
         ("channels_router.py", "internal_context_menu_prepare_endpoint")
     ] == (CapabilityId.CHANNEL_GATEWAY, CapabilityId.CHANNEL_DISCORD)
     assert DALTON_ROUTE_CAPABILITY_REGISTRY[
         ("channels_router.py", "internal_context_menu_consume_endpoint")
     ] == (CapabilityId.CHANNEL_GATEWAY, CapabilityId.CHANNEL_DISCORD)
-
-    monkeypatch.delenv("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", raising=False)
-    monkeypatch.setenv("DALTON_PROFILE", "everflow")
-    assert is_channel_context_menu_enabled() is True
-    monkeypatch.setenv("DALTON_PROFILE", "core")
-    assert is_channel_context_menu_enabled() is True
-
-    monkeypatch.setenv("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", "false")
-    assert is_channel_context_menu_enabled() is False
-    monkeypatch.setenv("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", "1")
-    assert is_channel_context_menu_enabled() is True
 
 
 def test_context_menu_routes_return_404_when_discord_capability_disabled(
@@ -743,7 +727,7 @@ def test_context_menu_routes_return_404_when_discord_capability_disabled(
 async def test_prepare_allow_public_thread_rules_and_access_checks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 
@@ -879,7 +863,7 @@ async def test_prepare_allow_public_thread_rules_and_access_checks(
 async def test_consume_atomic_inbound_insert_multi_click_and_rollback_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 
@@ -997,10 +981,10 @@ async def test_consume_atomic_inbound_insert_multi_click_and_rollback_guards(
 
 
 @pytest.mark.asyncio
-async def test_consume_falls_back_to_home_when_workspace_write_revoked_and_switch_blocks_new_drafts(
+async def test_consume_falls_back_to_home_when_workspace_write_revoked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 
@@ -1036,27 +1020,6 @@ async def test_consume_falls_back_to_home_when_workspace_write_revoked_and_switc
     assert c["workspace_id"] == get_home_workspace_id(USER_ALICE)
     assert c["generation"] == 3
 
-    # Disabling switch blocks both prepare and consume
-    monkeypatch.setenv("DALTON_CHANNEL_CONTEXT_MENU_ENABLED", "false")
-    p_off = await cg_db.prepare_discord_context_menu_draft(
-        clicker_platform_user_id=DISCORD_ALICE,
-        source_chat_type="dm",
-        source_chat_address="discord:@me",
-        source_channel_id="999",
-        target_message_id=MSG_ID,
-        conn=conn,
-    )
-    assert p_off["ok"] is False
-    assert p_off["deny_reason"] == "context_menu_disabled"
-    c_off = await cg_db.consume_discord_context_menu_draft(
-        draft_nonce=p["draft_nonce"],
-        clicker_platform_user_id=DISCORD_ALICE,
-        delivery_mode="dm",
-        conn=conn,
-    )
-    assert c_off["ok"] is False
-    assert c_off["deny_reason"] == "context_menu_disabled"
-
 
 # ---------------------------------------------------------------------------
 # 4. I-1 replay & recover_channel_state for ctx: rows and expired drafts
@@ -1067,7 +1030,7 @@ async def test_consume_falls_back_to_home_when_workspace_write_revoked_and_switc
 async def test_i1_replay_and_startup_recovery_backfill_expire_and_cleanup_drafts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 
@@ -1232,7 +1195,7 @@ async def test_topic_scope_parser_recognizes_ctx_inbound_and_i6_rechecks_parent_
     assert cg_db._parse_topic_root_from_scope_key("chat:1/2:topic:foo:bar") is None
     assert cg_db._parse_topic_root_from_scope_key("chat:1/2:topic:ctx:") is None
 
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 
@@ -1343,7 +1306,7 @@ async def test_lock_order_identity_for_share_clock_timestamp_and_not_exists_guar
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     orig_verify = wx_db.verify_gateway_epoch_in_tx
-    _patch_common(monkeypatch, enabled=True)
+    _patch_common(monkeypatch)
     db = _seed_base_db()
     conn = db.make_conn()
 

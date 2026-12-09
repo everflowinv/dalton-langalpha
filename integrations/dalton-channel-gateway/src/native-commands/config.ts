@@ -28,13 +28,10 @@ export function resolveNativeCommandBrandName(
   if (explicit) {
     return explicit;
   }
+  // Empty DALTON_PROFILE counts as unset, matching backend `src.dalton.profile`.
   const profile = (
-    env[DALTON_PROFILE_ENV] ??
-    env[APP_ENV_ENV] ??
-    ""
-  )
-    .trim()
-    .toLowerCase();
+    (env[DALTON_PROFILE_ENV] ?? "").trim() || (env[APP_ENV_ENV] ?? "").trim()
+  ).toLowerCase();
   return profile === "core" ? "Dalton" : "Everflow";
 }
 

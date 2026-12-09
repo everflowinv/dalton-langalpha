@@ -59,6 +59,7 @@ describe("Discord message context menu: native-commands composite key & --revoke
     expect(resolveNativeCommandBrandName({})).toBe("Everflow");
     expect(resolveNativeCommandBrandName({ DALTON_PROFILE: "core" })).toBe("Dalton");
     expect(resolveNativeCommandBrandName({ APP_ENV: "core" })).toBe("Dalton");
+    expect(resolveNativeCommandBrandName({ DALTON_PROFILE: "", APP_ENV: "core" })).toBe("Dalton");
     expect(
       resolveNativeCommandBrandName({ DALTON_PROFILE: "core", BRAND_NAME: "AcmeResearch" }),
     ).toBe("AcmeResearch");
@@ -685,6 +686,7 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
     publicThreadCreate50013?: boolean;
     publicThreadMessageSend50013?: boolean;
     failEphemeralPatch?: boolean;
+    omitPrepareBrandName?: boolean;
   }) {
     const callbacks: Array<{ url: string; method: string; body: unknown }> = [];
     const restCalls: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -792,7 +794,7 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         allowed: true,
         draft_nonce: "draft_nonce_e2e",
         allow_public_thread: true,
-        brand_name: "Everflow",
+        ...(opts.omitPrepareBrandName ? {} : { brand_name: "Everflow" }),
       })),
       consumeDiscordContextMenuDraft: vi.fn(async () => {
         const isPublic = opts.deliveryMode === "public_thread";
@@ -1049,6 +1051,37 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
         );
       }),
     ).toBe(true);
+  });
+
+  it("titles the Modal with the resolved deployment brand when prepare omits brand_name", async () => {
+    vi.stubEnv("BRAND_NAME", "");
+    vi.stubEnv("DALTON_PROFILE", "");
+    vi.stubEnv("APP_ENV", "core");
+    try {
+      const h = buildOrchestratorHarness({ omitPrepareBrandName: true });
+      await h.adapter.handleDispatch("INTERACTION_CREATE", {
+        id: "inter_ctx_brand",
+        application_id: APP_ID,
+        type: 2,
+        token: "tok_ctx_brand",
+        guild_id: GUILD_ID,
+        channel_id: TEXT_CH_ID,
+        channel: { id: TEXT_CH_ID, type: 0, guild_id: GUILD_ID },
+        member: { user: { id: CLICKER_ID, username: "alice" } },
+        data: {
+          id: "cmd_ctx_1",
+          name: "转入 Dalton 研判",
+          type: 3,
+          target_id: TARGET_MSG_ID,
+        },
+      });
+      expect(h.callbacks).toHaveLength(1);
+      const body = h.callbacks[0]!.body as { type: number; data: { title: string } };
+      expect(body.type).toBe(9);
+      expect(body.data.title).toBe("转入 Dalton 研判");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("marks ctx: inbound row failed via I-7 and prompts user when source message verification fails", async () => {

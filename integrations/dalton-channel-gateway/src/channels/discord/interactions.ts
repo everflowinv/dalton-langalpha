@@ -4,6 +4,7 @@ import {
   type CoreSessionCommand,
   type ParsedSlashCommand,
 } from "../../commands.js";
+import { resolveNativeCommandBrandName } from "../../native-commands/config.js";
 import { isManagedNativeCommandName } from "../../native-commands/manifest.js";
 import type { NativeCommandName } from "../../native-commands/types.js";
 import { truncateUtf16Safe } from "../../shared/text.js";
@@ -1055,7 +1056,7 @@ export function buildDiscordContextMenuModalPayload(params: {
   custom_id: string;
   components: Array<Record<string, unknown>>;
 } {
-  const brand = params.brandName.trim() || "Everflow";
+  const brand = params.brandName.trim() || resolveNativeCommandBrandName();
   const title = truncateUtf16Safe(
     `转入 ${brand} 研判`,
     DISCORD_MODAL_TITLE_MAX_CHARS,
