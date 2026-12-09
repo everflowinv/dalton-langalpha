@@ -326,6 +326,8 @@ WEB_CONFIRM_ACTION_TYPES: frozenset[str] = frozenset(
         "dalton_company_task_write",
         # DALTON-HOOK(mandate-cos): odds hurdle changes via Chief of Staff require web-session confirmation by the initiator
         "dalton_mandate_set",
+        # DALTON-HOOK(card-push): pushing cards from a chat requires web-session confirmation
+        "dalton_card_push",
     }
 )
 

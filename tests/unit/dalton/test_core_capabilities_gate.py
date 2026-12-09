@@ -115,6 +115,7 @@ EXPLICIT_PROPRIETARY_TOOLS: frozenset[str] = frozenset(
         "conversation_search",
         "dalton_notify_settings",
         "dalton_report_delivery",
+        "dalton_card_push",
         "automation_report",
         "market_digest_inputs",
         "market_digest_output",

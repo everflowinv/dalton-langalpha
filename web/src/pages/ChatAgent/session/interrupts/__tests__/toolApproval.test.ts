@@ -230,6 +230,20 @@ describe('live projection', () => {
         click: { approved: true as const },
         expectedDecision: { type: 'approve', confirm_token: 'tok-report-delivery-999' },
       },
+      // DALTON-HOOK(card-push): card push from a chat shows sender, targets and a plain-text preview.
+      {
+        type: 'dalton_card_push',
+        name: '推送卡片',
+        args: {
+          发送方: 'Sender Example',
+          目标: ['Research Group 1（群）', '本人私信'],
+          卡片张数: 1,
+          '卡片 1 预览': 'Daily / line 1',
+        },
+        confirm_token: 'tok-card-push-1',
+        click: { approved: true as const },
+        expectedDecision: { type: 'approve', confirm_token: 'tok-card-push-1' },
+      },
     ];
 
     for (const item of cases) {
