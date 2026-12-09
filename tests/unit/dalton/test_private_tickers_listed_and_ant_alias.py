@@ -198,14 +198,17 @@ def test_ai_app_weekly_monitor_universe_moves_anthropic_from_private_watchlist_t
 
 
 def test_core_release_packaging_excludes_richard_exclusive_weekly_skill(tmp_path: Path) -> None:
-    """Separation principle: package_release.sh denylist excludes FUND_AUTOMATIONS-bound Everflow
+    """Separation principle: the shared release denylist excludes FUND_AUTOMATIONS-bound Everflow
     skills (dalton-richard-coverage-weekly & dalton-ai-app-weekly-monitor) and verify_release_tarball rejects them."""
     import io
     import tarfile
 
-    pkg_sh = (REPO_ROOT / "scripts" / "standalone" / "package_release.sh").read_text(encoding="utf-8")
-    assert '"plugins/dalton/skills/dalton-richard-coverage-weekly"' in pkg_sh
-    assert '"plugins/dalton/skills/dalton-ai-app-weekly-monitor"' in pkg_sh
+    exclusions = _load_module(
+        "release_exclusions_sep_check",
+        "scripts/standalone/release_exclusions.py",
+    )
+    assert "plugins/dalton/skills/dalton-richard-coverage-weekly" in exclusions.RELEASE_DENY_PATHS
+    assert "plugins/dalton/skills/dalton-ai-app-weekly-monitor" in exclusions.RELEASE_DENY_PATHS
 
     verify_mod = _load_module(
         "verify_release_tarball_sep_check",

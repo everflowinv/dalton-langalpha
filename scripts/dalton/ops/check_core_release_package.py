@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Out-of-package Standalone Core release verification gate (§6.4b (2) #2).
 
-Lives exclusively under `scripts/dalton/ops/` (physically excluded from Standalone Core
-release exports via `DENY_PATHS`), keeping proprietary scan terms out of customer releases.
+Lives under `scripts/dalton/ops/`; the deny list and scan rules it enforces come from
+`scripts/standalone/release_exclusions.py`, which is itself excluded from Core releases.
 
 Enforces three gates:
   1. Zero case-insensitive proprietary-term hits across migrated public source directories
@@ -20,79 +20,40 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from typing import Iterable
 
-PROPRIETARY_SCAN_TERMS: tuple[str, ...] = (
-    "guidepoint",
-    "alphaengine",
-    "researchdata_bridge",
-    "everflowinv",
-    "Proprietary",
-    "clapi.guidepoint.io",
-    "auth0.guidepoint.com",
-    "LegacyBridgeAlphaEngineProxy",
-    "GuidepointTokenManager",
-    "GuidepointOwnerLock",
-    "com.dalton.guidepoint-mcp-proxy",
-)
 
+def _load_release_exclusions():
+    """Load the shared deny list and leak-scan rules from scripts/standalone/."""
+    mod_name = "_dalton_release_exclusions"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        path = Path(__file__).resolve().parents[2] / "standalone" / "release_exclusions.py"
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Failed to load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+_RELEASE_EXCLUSIONS = _load_release_exclusions()
+
+PROPRIETARY_SCAN_TERMS: tuple[str, ...] = _RELEASE_EXCLUSIONS.PROPRIETARY_SCAN_TERMS
 WHOLE_PACKAGE_FORBIDDEN_COMMERCIAL_TERMS: tuple[str, ...] = (
-    "clapi.guidepoint.io",
-    "auth0.guidepoint.com",
-    "LegacyBridgeAlphaEngineProxy",
-    "GuidepointTokenManager",
-    "GuidepointOwnerLock",
-    "AlphaEngineOwnerLock",
-    "AlphaEngineConnector",
-    "com.dalton.guidepoint-mcp-proxy",
+    _RELEASE_EXCLUSIONS.WHOLE_PACKAGE_FORBIDDEN_COMMERCIAL_TERMS
 )
-
-# Regex rules for Everflow proprietary values (company domain, personal/Everflow home paths,
-# Windows paths, Feishu/Discord long IDs) that must NEVER ship in Standalone Core.
 WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("everflow_company_domain", re.compile(r"everflowinv", re.IGNORECASE)),
-    ("personal_home_path", re.compile(r"/Users/richardlu", re.IGNORECASE)),
-    ("everflow_home_path", re.compile(r"/Users/everflow", re.IGNORECASE)),
-    (
-        "windows_eve_path",
-        re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\]Eve(?![A-Za-z0-9_])", re.IGNORECASE),
-    ),
-    ("feishu_chat_id", re.compile(r"oc_[0-9a-f]{20,}", re.IGNORECASE)),
-    ("feishu_user_id", re.compile(r"ou_[0-9a-f]{20,}", re.IGNORECASE)),
-    ("discord_target_id", re.compile(r"(?:user|channel):[0-9]{15,}", re.IGNORECASE)),
+    _RELEASE_EXCLUSIONS.LEAK_REGEX_PATTERNS
 )
-
-_BINARY_SUFFIXES: frozenset[str] = frozenset(
-    {
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".webp",
-        ".ico",
-        ".bmp",
-        ".pdf",
-        ".zip",
-        ".gz",
-        ".tgz",
-        ".tar",
-        ".woff",
-        ".woff2",
-        ".ttf",
-        ".otf",
-        ".eot",
-        ".parquet",
-        ".pyc",
-        ".pyo",
-        ".so",
-        ".dylib",
-        ".wasm",
-    }
-)
+_BINARY_SUFFIXES: frozenset[str] = _RELEASE_EXCLUSIONS.BINARY_SUFFIXES
 
 PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "src/dalton/research_host",
@@ -104,18 +65,10 @@ PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "plugins/dalton_discord_history",
 )
 
-EXPORT_FORBIDDEN_PATHS: tuple[str, ...] = (
-    "plugins/dalton_data",
-    "scripts/dalton/research_runtime",
-    "scripts/dalton/researchdata_bridge.py",
-    "scripts/dalton/ops",
-    "scripts/dalton/launchd",
-    "scripts/dalton/data_assets/skills",
+# The shared deny list, plus `everflow_only.txt`, which ships in the git archive and is
+# removed by package_release.sh's data_assets strip step rather than the deny list.
+EXPORT_FORBIDDEN_PATHS: tuple[str, ...] = _RELEASE_EXCLUSIONS.RELEASE_DENY_PATHS + (
     "scripts/dalton/data_assets/everflow_only.txt",
-    "scripts/standalone/package_release.sh",
-    "scripts/standalone/verify_release_tarball.py",
-    "src/dalton/data_jobs/everflow_defaults.yaml",
-    "web/.env.dalton",
 )
 
 EXPORT_MIGRATED_TARGETS: tuple[str, ...] = (

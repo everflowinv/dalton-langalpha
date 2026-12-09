@@ -3110,9 +3110,9 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
         finally:
             fcntl.flock(held_fh.fileno(), fcntl.LOCK_UN)
 
-    # 4. Item #4: package_release.sh excludes docs-site/src/content/docs/everflow/
-    pkg_src = (REPO_ROOT / "scripts" / "standalone" / "package_release.sh").read_text(encoding="utf-8")
-    assert '"docs-site/src/content/docs/everflow"' in pkg_src
+    # 4. Item #4: the shared release denylist excludes docs-site/src/content/docs/everflow/
+    exclusions_src = (REPO_ROOT / "scripts" / "standalone" / "release_exclusions.py").read_text(encoding="utf-8")
+    assert '"docs-site/src/content/docs/everflow"' in exclusions_src
     # Run package_release.sh against current repo working tree (or HEAD when clean) to verify exported dir
     source_repo = _snapshot_working_tree_repo(tmp_path)
     pkg_out = tmp_path / "core_release_export"

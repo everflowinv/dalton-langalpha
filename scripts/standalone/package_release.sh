@@ -296,26 +296,13 @@ mkdir -p "$EXPORT_ROOT"
 git archive --format=tar "$COMMIT_SHA" -- "${ARCHIVE_PATHS[@]}" | tar ${TAR_EXTRACT_FLAGS[@]+"${TAR_EXTRACT_FLAGS[@]}"} -xf - -C "$EXPORT_ROOT"
 
 # Defense-in-depth post-extract denylist inside allowlisted parent directories
-# (e.g. `web/`, `src/`, `docs-site/`). Never touches the working tree.
-# `docs-site/astro.config.mjs` omits the Everflow sidebar section and Feishu guide
-# under Core, so stripping them keeps the Core release clean.
-DENY_PATHS=(
-  "plugins/dalton_data"
-  "plugins/dalton/skills/dalton-richard-coverage-weekly"
-  "plugins/dalton/skills/dalton-richard-earnings"
-  "plugins/dalton/skills/dalton-ai-app-weekly-monitor"
-  "scripts/dalton/researchdata_bridge.py"
-  "scripts/dalton/research_runtime"
-  "scripts/dalton/ops"
-  "scripts/dalton/launchd"
-  "scripts/standalone/package_release.sh"
-  "scripts/standalone/verify_release_tarball.py"
-  "src/dalton/data_jobs/everflow_defaults.yaml"
-  "web/.env.dalton"
-  "docs-site/src/content/docs/everflow"
-  "docs-site/src/content/docs/explore/deliver-to-feishu.mdx"
-  "docs-site/src/content/docs/explore/deliver-to-feishu.md"
-)
+# (e.g. `web/`, `src/`, `docs-site/`). Never touches the working tree. The list
+# lives in release_exclusions.py (shared with the tarball and export gates).
+DENY_LIST="$(python3 "${SCRIPT_DIR}/release_exclusions.py")"
+DENY_PATHS=()
+while IFS= read -r deny; do
+  [[ -n "$deny" ]] && DENY_PATHS+=("$deny")
+done <<< "$DENY_LIST"
 
 for deny in "${DENY_PATHS[@]}"; do
   if [[ -e "${EXPORT_ROOT}/${deny}" ]]; then
