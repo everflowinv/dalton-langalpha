@@ -59,6 +59,7 @@ from src.server.database.home_workspace import (
 )
 from src.server.services.workspace_manager import WorkspaceManager
 from src.tools.secretary.chief_of_staff import chief_of_staff_workspaces
+from src.server.database.user import get_user_preferences as _REAL_GET_USER_PREFERENCES
 from src.tools.secretary.tools import hitl_confirm, workspaces_create
 from tests.conftest import create_test_app
 
@@ -1731,7 +1732,7 @@ async def test_custom_shadowed_model_and_forbidden_role_model_never_selected(
     monkeypatch.setattr(
         model_prefs_mod,
         "get_user_preferences",
-        create_autospec(model_prefs_mod._DEFAULT_GET_USER_PREFERENCES, side_effect=_prefs_shadow_primary),
+        create_autospec(_REAL_GET_USER_PREFERENCES, side_effect=_prefs_shadow_primary),
     )
 
     calls: list[dict[str, Any]] = []
@@ -2545,7 +2546,7 @@ async def test_internal_caller_ignores_byok_base_url_and_uses_server_credentials
         return {"model_preference": {}}
 
     prefs_stub = create_autospec(
-        model_prefs_mod._DEFAULT_GET_USER_PREFERENCES, side_effect=_empty_prefs
+        _REAL_GET_USER_PREFERENCES, side_effect=_empty_prefs
     )
     monkeypatch.setattr(model_prefs_mod, "get_user_preferences", prefs_stub)
     monkeypatch.setattr(user_db, "get_user_preferences", prefs_stub)
@@ -2732,7 +2733,7 @@ async def test_external_caller_uses_team_shared_credentials_and_own_candidates_o
         return {"model_preference": {}}
 
     prefs_stub = create_autospec(
-        model_prefs_mod._DEFAULT_GET_USER_PREFERENCES, side_effect=_empty_prefs
+        _REAL_GET_USER_PREFERENCES, side_effect=_empty_prefs
     )
     monkeypatch.setattr(model_prefs_mod, "get_user_preferences", prefs_stub)
     monkeypatch.setattr(user_db, "get_user_preferences", prefs_stub)
@@ -2999,7 +3000,7 @@ async def test_dedup_llm_error_text_never_written_to_provider_status_or_logs(
     monkeypatch.setattr(
         model_prefs_mod,
         "get_user_preferences",
-        create_autospec(model_prefs_mod._DEFAULT_GET_USER_PREFERENCES, side_effect=_prefs_cash),
+        create_autospec(_REAL_GET_USER_PREFERENCES, side_effect=_prefs_cash),
     )
 
     caplog.clear()
@@ -3541,7 +3542,7 @@ async def test_personal_assist_model_preferences_do_not_affect_dedup_models(
     # Both caller and team credential holder configure personal dalton_assist_model
     # and dalton_assist_fallback_models pointing to another provider (moonshot / gpt).
     user_prefs_spy = create_autospec(
-        model_prefs_mod._DEFAULT_GET_USER_PREFERENCES,
+        _REAL_GET_USER_PREFERENCES,
         return_value={
             "model_preference": {
                 "dalton_assist_model": "moonshot-kimi-k2.5",
@@ -3640,7 +3641,7 @@ async def test_external_caller_follows_normal_chat_platform_fallback_when_sharin
         create_autospec(ptc_cfg_mod.load_from_files, return_value=fake_cfg),
     )
     prefs_stub = create_autospec(
-        model_prefs_mod._DEFAULT_GET_USER_PREFERENCES,
+        _REAL_GET_USER_PREFERENCES,
         return_value={"model_preference": {}},
     )
     monkeypatch.setattr(model_prefs_mod, "get_user_preferences", prefs_stub)

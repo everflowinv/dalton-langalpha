@@ -108,6 +108,7 @@ def _language_sidecar_json(draft_text: str, *, include_round2: bool = True, over
 
 from src.dalton import credentials as _cred_mod_orig
 from src.server.database import api_keys as _db_api_keys_orig
+from src.server.database.user import get_user_preferences as _ORIG_GET_USER_PREFERENCES
 
 _ORIG_GET_HOLDER = _cred_mod_orig.get_team_credential_holder_id
 _ORIG_GET_USER_API_KEYS = _db_api_keys_orig.get_user_api_keys
@@ -126,7 +127,7 @@ def _mock_user_prefs(
     monkeypatch.setattr(
         mp_mod,
         "get_user_preferences",
-        create_autospec(mp_mod._DEFAULT_GET_USER_PREFERENCES, side_effect=_fake_get_prefs),
+        create_autospec(_ORIG_GET_USER_PREFERENCES, side_effect=_fake_get_prefs),
     )
     monkeypatch.setattr(
         mp_mod,

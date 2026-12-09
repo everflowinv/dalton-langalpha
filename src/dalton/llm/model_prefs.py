@@ -24,8 +24,6 @@ from src.dalton.settings import get_assist_fallback_models, get_dalton_settings
 from src.llms.preferences import TuningError
 from src.server.database.user import get_user_preferences
 
-_DEFAULT_GET_USER_PREFERENCES = get_user_preferences
-
 logger = logging.getLogger(__name__)
 
 DALTON_SINGLE_MODEL_KEYS: tuple[str, ...] = (
@@ -1535,8 +1533,6 @@ async def _assert_no_route_held_delivery_conflicts_in_tx(
     after ``lock_user_preferences``, matching the lock order used by automation updates
     and recycle-bin restore.
     """
-    from unittest.mock import NonCallableMock
-
     from fastapi import HTTPException
     from psycopg.rows import dict_row
 
@@ -1551,7 +1547,6 @@ async def _assert_no_route_held_delivery_conflicts_in_tx(
         or not isinstance(submitted_routes, Mapping)
         or conn is None
         or not hasattr(conn, "cursor")
-        or isinstance(conn, NonCallableMock)
     ):
         return
 
@@ -1891,12 +1886,7 @@ async def apply_dalton_notify_preference_patch(
     )
 
     async def _read_unlocked_routes() -> Mapping[str, Any] | None:
-        if get_user_preferences is not _DEFAULT_GET_USER_PREFERENCES:
-            unlocked = await get_user_preferences(user_id)
-        else:
-            from src.server.database import user as user_db
-
-            unlocked = await user_db.get_user_preferences(user_id)
+        unlocked = await get_user_preferences(user_id)
         unlocked_mp = (
             (unlocked or {}).get("model_preference")
             if isinstance(unlocked, Mapping)
