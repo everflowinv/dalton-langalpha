@@ -358,3 +358,52 @@ def test_broken_builders_file_is_logged_and_core_builders_still_work(
     fresh = load_batch3_with_data_jobs_dir(broken)
     assert any("builders failed to load" in r.message for r in caplog.records)
     _core_check(fresh, tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_writeback_kind_without_a_handler_is_failed_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the deployment's builders.py did not load, a pending writeback stays retryable."""
+    from src.dalton.data_jobs import scheduler
+    from src.dalton.data_jobs.container_runner import build_path_map
+
+    monkeypatch.delitem(DELIVERY_WRITEBACKS, "semi_rescue_alert")
+    path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
+    path_map.backend_data_root.mkdir(parents=True, exist_ok=True)
+    outbox = {"delivery_writeback": {"kind": "semi_rescue_alert", "dir": "x"}, "writeback_status": "pending"}
+    with pytest.raises(ValueError, match="未知写回类型"):
+        batch3_messages.apply_confirmed_delivery_writeback(
+            outbox, path_map.backend_data_root, "dispatched", run_artifacts_dir=tmp_path / "run"
+        )
+    status = await scheduler._complete_confirmed_delivery_writeback(
+        None,
+        run_id="00000000-0000-0000-0000-000000000001",
+        job_key="semi-rescue-alert-am",
+        db_outbox_payload=outbox,
+        path_map=path_map,
+    )
+    assert status == "failed"
+
+
+def test_bad_manifest_does_not_block_a_feishu_text_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+
+    bad = tmp_path / "manifest.yaml"
+    bad.write_text("tasks: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(manifest_mod, "DEPLOYMENT_MANIFEST_PATH", bad)
+    manifest_mod.load_data_task_manifest.cache_clear()
+    try:
+        plan = build_data_task_delivery_plan(
+            run_id=str(uuid.uuid4()),
+            job_key="us-etf-monthly-flows",
+            raw_outbox={"text": "飞书正文"},
+            run_artifacts_dir=tmp_path / "run",
+            delivery_platform="feishu",
+            delivery_target="feishu:chat:oc_x",
+        )
+    finally:
+        manifest_mod.load_data_task_manifest.cache_clear()
+    assert [item.text for item in plan.items] == ["飞书正文"]

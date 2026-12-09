@@ -2336,8 +2336,8 @@ def build_data_task_delivery_plan(
         raise DataTaskNotificationError("Run has no persisted notification outbox payload", code="empty_payload")
 
     if (
-        discord_mirror_enabled(cleaned_job_key)
-        and str(delivery_platform or "").strip().lower() == "discord"
+        str(delivery_platform or "").strip().lower() == "discord"
+        and discord_mirror_enabled(cleaned_job_key)
         and _etf_discord_mirror_applies(raw_outbox, run_artifacts_dir, delivery_target)
     ):
         return _build_etf_discord_mirror_plan(

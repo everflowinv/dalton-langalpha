@@ -504,7 +504,8 @@ def apply_confirmed_delivery_writeback(
     root = _workspace_root(Path(workspace))
     handlers = DELIVERY_WRITEBACKS.get(kind)
     if handlers is None:
-        return []
+        # e.g. the deployment's builders.py failed to load: fail so the retry scan picks it up.
+        raise ValueError(f"未知写回类型：{kind}")
     return list(handlers[1](root, spec, run_artifacts_dir) or [])
 
 
