@@ -17,6 +17,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
+from src.dalton.channels.outbound_gate import outbound_refusal
 from src.dalton.database.automation_reports import (
     read_automation_report_status,
     report_card_sender,
@@ -113,24 +114,9 @@ def create_automation_report_tools() -> list[BaseTool]:
                 "invalid_action",
                 "action must be submit or status.",
             )
-        from src.dalton.settings import is_dalton_sharing_auth_enabled
-
-        if is_dalton_sharing_auth_enabled():
-            from src.dalton.colleague_outbound_guard import (
-                OUTBOUND_GUARD_REFUSAL_MESSAGE,
-                is_run_outbound_blocked,
-            )
-
-            if await is_run_outbound_blocked(config):
-                return _refuse("submit", "colleague_outbound_blocked", OUTBOUND_GUARD_REFUSAL_MESSAGE)
-        from src.dalton.services.personal_integration_guard import is_thread_personal_private
-
-        if await is_thread_personal_private(identity["thread_id"]):
-            return _refuse(
-                "submit",
-                "personal_integration_private_only",
-                "该对话包含个人日历私密数据，不支持通过自动报告对外投递。",
-            )
+        refusal = await outbound_refusal(config, identity["thread_id"])
+        if refusal is not None:
+            return _refuse("submit", *refusal)
         if not isinstance(material, str):
             return _refuse(
                 "submit",

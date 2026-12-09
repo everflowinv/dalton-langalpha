@@ -32,6 +32,23 @@ class PreparedCards:
     errors: list[Any] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class TargetOption:
+    """A target a sender can offer: ``kind`` is ``"dm"`` or ``"group"``."""
+
+    target: str
+    label: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class GroupSenderDenial:
+    """Why a member may not send to a group; ``code`` is the refusal code callers return."""
+
+    code: str
+    message: str
+
+
 class ChannelCardSender(Protocol):
     platform: str
     capability: CapabilityId
@@ -43,6 +60,16 @@ class ChannelCardSender(Protocol):
 
     def is_card(self, card: Mapping[str, Any]) -> bool:
         """Minimal shape every stored card must have (full checks are in ``prepare_cards``)."""
+        ...
+
+    async def list_group_targets(self) -> list[TargetOption]:
+        """Groups of this channel that are open for reports."""
+        ...
+
+    async def check_group_sender(
+        self, user_id: str, target: ChannelTarget
+    ) -> GroupSenderDenial | None:
+        """Whether a non-admin member may send to ``target``; ``None`` means yes."""
         ...
 
 
@@ -83,7 +110,9 @@ def card_sender_for(
 
 __all__ = [
     "ChannelCardSender",
+    "GroupSenderDenial",
     "PreparedCards",
+    "TargetOption",
     "card_sender_for",
     "card_senders",
 ]

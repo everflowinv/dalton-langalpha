@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import get_user_tier
 from src.dalton.channel_targets import parse_channel_target
+from src.dalton.channels.card_sender import card_sender_for
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
     GENERAL_CARD_REPORT_PROFILE,
@@ -2548,6 +2549,151 @@ async def consume_report_delivery_confirmation(
     return str(row["confirmation_id"])
 
 
+@dataclass
+class TargetCheckContext:
+    """What ``check_target_for_sender`` reads once per actor and owner."""
+
+    caller_tier: str
+    caller_dm_set: set[str]
+    owner_dm_set: set[str]
+    bindings_by_target: dict[str, dict[str, Any]]
+    owner_tier: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckedTarget:
+    """A target that passed ``check_target_for_sender``; ``kind`` is ``"dm"`` or ``"group"``."""
+
+    canonical: str
+    kind: str
+    label: str
+    binding: dict[str, Any] | None = None
+    caller_dm: bool = False
+
+
+async def load_target_check_context(
+    actor: str,
+    owner: str | None = None,
+    *,
+    caller_tier: str | None = None,
+    get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
+    list_dm_identities_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+    list_group_bindings_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+) -> TargetCheckContext:
+    """Load the actor's tier, the actor's and owner's DMs, and the groups open for reports."""
+    owner_id = owner or actor
+    if caller_tier is None:
+        caller_tier = await _require_internal_or_admin(actor, get_tier_fn=get_tier_fn)
+    eff_list_dm = list_dm_identities_fn or list_caller_dm_identities
+    caller_dm_set = {item["target"] for item in await eff_list_dm(actor)}
+    owner_dm_set = (
+        caller_dm_set
+        if owner_id == actor
+        else {item["target"] for item in await eff_list_dm(owner_id)}
+    )
+    eff_list_groups = list_group_bindings_fn or list_authorized_group_bindings
+    bindings = await eff_list_groups()
+    return TargetCheckContext(
+        caller_tier=caller_tier,
+        caller_dm_set=caller_dm_set,
+        owner_dm_set=owner_dm_set,
+        bindings_by_target={b["target"]: b for b in bindings},
+    )
+
+
+async def check_target_for_sender(
+    actor: str,
+    target: str,
+    owner: str | None = None,
+    *,
+    context: TargetCheckContext | None = None,
+    via_rest: bool = False,
+    conn: Any = None,
+    get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
+    group_check_overrides: Mapping[str, Any] | None = None,
+) -> CheckedTarget:
+    """Check that ``actor`` may send to ``target`` on behalf of ``owner`` (default: ``actor``).
+
+    A DM must be bound to the actor (an admin may also use the owner's). A group
+    must be open for reports, the owner needs write access to its bound
+    workspace, and a non-admin must pass the channel sender's
+    ``check_group_sender``; a channel without a sender is admin-only. Raises
+    ``ReportDeliveryError`` with the refusal code.
+    """
+    owner_id = owner or actor
+    ctx = context or await load_target_check_context(actor, owner_id, get_tier_fn=get_tier_fn)
+    caller_tier = ctx.caller_tier
+    canonical, plat, kind, _ident = parse_delivery_target(target)
+
+    if kind == "dm":
+        if caller_tier != "admin" and canonical not in ctx.caller_dm_set:
+            raise ReportDeliveryError(
+                f"私信目标 {canonical} 未绑定在你的账号下，只能发送到你本人已绑定的私信渠道。",
+                code="dm_not_bound",
+            )
+        if caller_tier == "admin" and canonical not in (ctx.caller_dm_set | ctx.owner_dm_set):
+            raise ReportDeliveryError(
+                f"私信目标 {canonical} 未绑定在调用者或任务属主的账号下。",
+                code="dm_not_bound",
+            )
+        if canonical not in ctx.caller_dm_set:
+            return CheckedTarget(canonical, "dm", f"{canonical}（非本人私信）")
+        return CheckedTarget(canonical, "dm", f"{canonical}（本人私信）", caller_dm=True)
+
+    if via_rest and caller_tier != "admin":
+        raise ReportDeliveryError(
+            REST_GROUP_TARGET_FORBIDDEN_MESSAGE,
+            code="rest_group_target_forbidden",
+        )
+
+    if caller_tier == "admin" and owner_id != actor:
+        if ctx.owner_tier is None:
+            ctx.owner_tier = await (get_tier_fn or get_user_tier)(owner_id)
+        if ctx.owner_tier not in {"internal", "admin"}:
+            raise ReportDeliveryError(
+                "外部成员的任务不能设置群发送目标。",
+                code="owner_tier_forbidden",
+            )
+
+    binding = ctx.bindings_by_target.get(canonical)
+    if not binding:
+        raise ReportDeliveryError(UNAUTHORIZED_GROUP_MESSAGE, code="unauthorized_group")
+
+    if binding.get("workspace_id"):
+        async with _use_conn(conn) as db_conn:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                ok_ws, _, _ = await _verify_workspace_write_permission(
+                    cur, str(binding["workspace_id"]), owner_id, conn=db_conn
+                )
+                if not ok_ws:
+                    raise ReportDeliveryError(
+                        f"任务属主对群 {binding['chat_name']} 绑定的工作区没有写权限。",
+                        code="workspace_forbidden",
+                    )
+
+    if caller_tier != "admin":
+        parsed = parse_channel_target(canonical)
+        # Checking a saved target does not depend on the channel switch.
+        sender = card_sender_for(parsed, enabled_only=False) if parsed else None
+        if sender is None:
+            raise ReportDeliveryError(
+                "该渠道类型的群/频道暂无法核对成员资格，目前仅允许管理员设置。",
+                code="admin_only_channel",
+            )
+        denial = await sender.check_group_sender(actor, parsed, **(group_check_overrides or {}))
+        if denial is not None:
+            raise ReportDeliveryError(denial.message, code=denial.code)
+
+    chat_name = str(binding.get("chat_name") or "").strip()
+    kind_label = "群" if plat == "feishu" else "频道"
+    label = (
+        f"{chat_name}（{kind_label}，{canonical}）"
+        if chat_name and chat_name != canonical
+        else f"{canonical}（{kind_label}）"
+    )
+    return CheckedTarget(canonical, "group", label, binding=binding)
+
+
 async def precheck_report_profile_change(
     actor: str,
     automation: Mapping[str, Any] | None,
@@ -2570,7 +2716,8 @@ async def precheck_report_profile_change(
 
     Validates caller tier, ownership, owner tier for group targets, profile schema & skill
     compatibility, DM binding ownership, REST non-admin group restriction, authorized group
-    bindings, workspace write access, and Feishu membership without mutating state.
+    bindings, workspace write access, and group membership (via
+    ``check_target_for_sender``) without mutating state.
     Sets ``needs_confirmation=True`` when any target is a group/channel (``kind != "dm"``)
     or a DM not belonging to ``actor`` (``kind == "dm" and canonical not in caller_dm_set``).
     """
@@ -2678,18 +2825,13 @@ async def precheck_report_profile_change(
                 code="profile_skill_mismatch",
             )
 
-    eff_list_dm = list_dm_identities_fn or list_caller_dm_identities
-    caller_identities = await eff_list_dm(actor)
-    caller_dm_set = {item["target"] for item in caller_identities}
-    owner_dm_set = (
-        caller_dm_set
-        if owner_user_id == actor
-        else {item["target"] for item in await eff_list_dm(owner_user_id)}
+    target_ctx = await load_target_check_context(
+        actor,
+        owner_user_id,
+        caller_tier=caller_tier,
+        list_dm_identities_fn=list_dm_identities_fn,
+        list_group_bindings_fn=list_group_bindings_fn,
     )
-
-    eff_list_groups = list_group_bindings_fn or list_authorized_group_bindings
-    bindings = await eff_list_groups()
-    bindings_by_target = {b["target"]: b for b in bindings}
     authorized_group_bindings: list[dict[str, Any]] = []
 
     norm_report = list(parsed_ok.get("report_targets") or [])
@@ -2722,98 +2864,40 @@ async def precheck_report_profile_change(
     group_targets: list[str] = []
     non_caller_dm_targets: list[str] = []
     target_labels: dict[str, str] = {}
-    caller_open_id: str | None = None
-    owner_tier_checked: str | None = None
-    eff_verify = verify_member_fn or verify_feishu_chat_member
-    eff_get_open_id = get_feishu_open_id_fn or get_feishu_open_id_for_user
+    group_check_overrides = {
+        name: fn
+        for name, fn in (
+            ("verify_member_fn", verify_member_fn),
+            ("get_feishu_open_id_fn", get_feishu_open_id_fn),
+        )
+        if fn is not None
+    }
 
     for raw in all_raw_targets:
-        canonical, plat, kind, ident = parse_delivery_target(raw)
+        canonical, plat, kind, _ = parse_delivery_target(raw)
         if canonical in checked_targets:
             continue
         checked_targets.add(canonical)
-
-        if kind == "dm":
-            if plat == "weixin" and canonical in prev_weixin_dm_targets:
-                continue
-            if caller_tier != "admin" and canonical not in caller_dm_set:
-                raise ReportDeliveryError(
-                    f"私信目标 {canonical} 未绑定在你的账号下，只能发送到你本人已绑定的私信渠道。",
-                    code="dm_not_bound",
-                )
-            if caller_tier == "admin" and canonical not in (caller_dm_set | owner_dm_set):
-                raise ReportDeliveryError(
-                    f"私信目标 {canonical} 未绑定在调用者或任务属主的账号下。",
-                    code="dm_not_bound",
-                )
-            if canonical not in caller_dm_set:
-                non_caller_dm_targets.append(canonical)
-                target_labels[canonical] = f"{canonical}（非本人私信）"
-            else:
-                target_labels[canonical] = f"{canonical}（本人私信）"
+        if kind == "dm" and plat == "weixin" and canonical in prev_weixin_dm_targets:
             continue
 
-        # Group / channel target checks:
-        if via_rest and caller_tier != "admin":
-            raise ReportDeliveryError(
-                REST_GROUP_TARGET_FORBIDDEN_MESSAGE,
-                code="rest_group_target_forbidden",
-            )
-
-        if caller_tier == "admin" and owner_user_id != actor:
-            if owner_tier_checked is None:
-                owner_tier_checked = await eff_get_tier(owner_user_id)
-            if owner_tier_checked not in {"internal", "admin"}:
-                raise ReportDeliveryError(
-                    "外部成员的任务不能设置群发送目标。",
-                    code="owner_tier_forbidden",
-                )
-
-        binding = bindings_by_target.get(canonical)
-        if not binding:
-            raise ReportDeliveryError(UNAUTHORIZED_GROUP_MESSAGE, code="unauthorized_group")
-
-        if binding.get("workspace_id"):
-            async with _use_conn(conn) as db_conn:
-                async with db_conn.cursor(row_factory=dict_row) as cur:
-                    ok_ws, _, _ = await _verify_workspace_write_permission(
-                        cur, str(binding["workspace_id"]), owner_user_id, conn=db_conn
-                    )
-                    if not ok_ws:
-                        raise ReportDeliveryError(
-                            f"任务属主对群 {binding['chat_name']} 绑定的工作区没有写权限。",
-                            code="workspace_forbidden",
-                        )
-
-        if caller_tier != "admin":
-            if plat != "feishu":
-                raise ReportDeliveryError(
-                    "该渠道类型的群/频道暂无法核对成员资格，目前仅允许管理员设置。",
-                    code="admin_only_channel",
-                )
-            if caller_open_id is None:
-                caller_open_id = await eff_get_open_id(actor)
-            if not caller_open_id:
-                raise ReportDeliveryError(
-                    "你尚未绑定飞书账号（open_id），无法核对飞书群成员资格。",
-                    code="feishu_not_bound",
-                )
-            is_member, member_err = await eff_verify(ident, caller_open_id)
-            if not is_member:
-                raise ReportDeliveryError(
-                    member_err or "你不是该飞书群成员，不能设置发送到此群。",
-                    code="not_group_member",
-                )
-
-        group_targets.append(canonical)
-        chat_name = str(binding.get("chat_name") or "").strip()
-        kind_label = "群" if plat == "feishu" else "频道"
-        target_labels[canonical] = (
-            f"{chat_name}（{kind_label}，{canonical}）"
-            if chat_name and chat_name != canonical
-            else f"{canonical}（{kind_label}）"
+        checked = await check_target_for_sender(
+            actor,
+            raw,
+            owner_user_id,
+            context=target_ctx,
+            via_rest=via_rest,
+            conn=conn,
+            get_tier_fn=eff_get_tier,
+            group_check_overrides=group_check_overrides,
         )
-        authorized_group_bindings.append(binding)
+        target_labels[canonical] = checked.label
+        if checked.kind == "dm":
+            if not checked.caller_dm:
+                non_caller_dm_targets.append(canonical)
+            continue
+        group_targets.append(canonical)
+        authorized_group_bindings.append(checked.binding)
 
     stored_profile: dict[str, Any] = {
         "profile": parsed_ok["profile"],
