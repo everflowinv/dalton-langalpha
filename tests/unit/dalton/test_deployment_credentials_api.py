@@ -42,7 +42,6 @@ from src.dalton.integrations.constants import (
     build_feishu_integration_events_url,
     build_integration_redirect_uri,
 )
-from src.server.services import vault_invalidation
 from src.server.services.setup_settings import apply as setup_apply
 from src.server.services.setup_settings import environment as setup_env
 from src.server.services.setup_settings import follow as setup_follow
@@ -1377,54 +1376,6 @@ class TestRedirectUriRedactionAndVaultHooks:
         assert longer_secret not in redacted_overlap
         assert shorter_secret not in redacted_overlap
         assert "extended-0012" not in redacted_overlap
-
-    @pytest.mark.asyncio
-    async def test_vault_invalidation_hook_refreshes_on_feishu_keys_and_ignores_errors(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        monkeypatch.setattr(
-            vault_invalidation,
-            "_invalidate_mcp",
-            create_autospec(vault_invalidation._invalidate_mcp, return_value=None),
-        )
-        monkeypatch.setattr(
-            vault_invalidation,
-            "_push_secrets",
-            create_autospec(vault_invalidation._push_secrets, return_value=None),
-        )
-        orig_refresh = setup_apply.refresh
-        orig_publish = setup_follow.publish_changed
-        refresh_mock = create_autospec(orig_refresh, return_value={})
-        publish_mock = create_autospec(orig_publish, return_value=None)
-        monkeypatch.setattr(setup_apply, "refresh", refresh_mock)
-        monkeypatch.setattr(setup_follow, "publish_changed", publish_mock)
-
-        # Unrelated secret does not trigger setup_settings refresh
-        await vault_invalidation.after_secret_change("u1", "SOME_OTHER_SECRET")
-        refresh_mock.assert_not_awaited()
-        publish_mock.assert_not_awaited()
-
-        # Dedicated Feishu secret triggers refresh + publish_changed
-        await vault_invalidation.after_secret_change("u1", "DALTON_FEISHU_APP_SECRET")
-        refresh_mock.assert_awaited_once()
-        publish_mock.assert_awaited_once()
-
-        # Batch mutation triggers refresh + publish_changed; errors are logged without failing caller
-        refresh_fail = create_autospec(
-            orig_refresh,
-            side_effect=RuntimeError(f"refresh failed near {FAKE_FEISHU_SECRET}"),
-        )
-        publish_mock2 = create_autospec(orig_publish, return_value=None)
-        monkeypatch.setattr(setup_apply, "refresh", refresh_fail)
-        monkeypatch.setattr(setup_follow, "publish_changed", publish_mock2)
-        with caplog.at_level(logging.DEBUG):
-            await vault_invalidation.after_secrets_changed(
-                "u1", ["OTHER", "DALTON_FEISHU_APP_ID"]
-            )
-        refresh_fail.assert_awaited_once()
-        publish_mock2.assert_awaited_once()
-        _assert_no_secrets_leaked(caplog.text)
-        assert dc_hooks.on_vault_secrets_changed is not None
 
 
 class TestDeploymentCredentialProbes:

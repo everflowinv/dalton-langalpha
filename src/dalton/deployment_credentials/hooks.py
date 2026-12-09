@@ -32,17 +32,16 @@ from src.dalton.deployment_credentials.snapshot import (
     get_credential_group,
     get_marketplace_credentials,
     mark_applied_revision,
+    resolve_credential_group_state,
     set_active_snapshot,
 )
 from src.dalton.deployment_credentials.store import read_settings_snapshot
 from src.dalton.deployment_credentials.worker_status import report_worker_applied_state
 from src.dalton.sec_identity import resolve_sec_user_agent
-from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT_KEYS
 from src.dalton.settings import get_dalton_config, is_dalton_enabled
 
 logger = logging.getLogger(__name__)
 
-_DEDICATED_FEISHU_KEY_SET = frozenset(DEDICATED_FEISHU_VAULT_KEYS)
 _APNS_KEYS = frozenset(APNS_ENV_LOCK_KEYS)
 _MARKETPLACE_KEYS = frozenset({PLUGIN_MARKETPLACE_URL_KEY, PLUGIN_MARKETPLACE_TOKEN_KEY})
 _DALTON_CONFIG_CACHE_KEYS = frozenset({DALTON_TIMEZONE_KEY, BRAND_NAME_KEY})
@@ -180,6 +179,49 @@ def filter_dalton_saved_rows(rows: Mapping[str, str]) -> Mapping[str, str]:
     return {k: v for k, v in rows.items() if k in allowed}
 
 
+def _apply_group_env_locks(
+    values: dict[str, str | None],
+    rows: Mapping[str, str],
+    at_start: Mapping[str, str],
+) -> None:
+    """Steps 1–4 of ``apply_dalton_effective_overrides``: env over saved, per credential group.
+
+    The source of each group comes from ``resolve_credential_group_state``, the one
+    resolver the admin page and runtime reads use, so a group shown as env-locked is
+    the group exported from env. An env-locked group exports only its startup env
+    values; Firecrawl exports trimmed values from whichever source holds the pool,
+    and SEC exports the validated identity or the default.
+    """
+    from src.dalton.deployment_credentials.catalog import (
+        FIRECRAWL_WEB_POOL_KEYS,
+        iter_credential_group_specs,
+    )
+    from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
+
+    for group_name, spec in iter_credential_group_specs().items():
+        state = resolve_credential_group_state(
+            group_name, at_start=at_start, saved_rows=rows
+        )
+        if group_name == "sec_identity":
+            if SEC_USER_AGENT_KEY in values:
+                values[SEC_USER_AGENT_KEY] = (
+                    state.values.get(SEC_USER_AGENT_KEY) or DEFAULT_SEC_USER_AGENT
+                )
+            continue
+        if group_name == "firecrawl_keys":
+            source = at_start if state.source == "env" else rows
+            for key in FIRECRAWL_WEB_POOL_KEYS:
+                if key in values:
+                    raw = source.get(key)
+                    values[key] = (raw.strip() if isinstance(raw, str) else "") or None
+            continue
+        if state.source == "env":
+            for key in spec.keys:
+                if key in values:
+                    raw_env = at_start.get(key)
+                    values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+
+
 def apply_dalton_effective_overrides(
     values: dict[str, str | None],
     rows: Mapping[str, str],
@@ -190,94 +232,18 @@ def apply_dalton_effective_overrides(
         return values
 
     from src.dalton.deployment_credentials.catalog import (
-        APNS_ENV_LOCK_KEYS,
-        CREDENTIAL_GROUP_SPECS,
         FIRECRAWL_WEB_POOL_KEYS,
         LlmProviderOwner,
-        SEC_IDENTITY_ENV_KEYS,
-        SEC_USER_AGENT_KEY,
         catalog_dependent_llm_env_names,
         embedding_shared_llm_env_keys,
         get_field_specs,
         is_field_owner_enabled,
-        is_firecrawl_pool_key,
         is_owner_filter_active,
         iter_credential_group_specs,
     )
     from src.dalton.profile import resolve_profile
-    from src.dalton.sec_identity import DEFAULT_SEC_USER_AGENT
 
-    # 1. Firecrawl whole-pool trimmed non-empty env lock (blank .env placeholders count as unset).
-    fc_env_locked = any(
-        is_firecrawl_pool_key(k) and isinstance(v, str) and v.strip()
-        for k, v in at_start.items()
-    )
-    for key in FIRECRAWL_WEB_POOL_KEYS:
-        if key not in values:
-            continue
-        if fc_env_locked:
-            raw_env = at_start.get(key)
-            cleaned = raw_env.strip() if isinstance(raw_env, str) else ""
-            values[key] = cleaned or None
-        else:
-            raw_db = rows.get(key)
-            cleaned_db = raw_db.strip() if isinstance(raw_db, str) else ""
-            values[key] = cleaned_db or None
-
-    # 2. SEC 4-alias env lock & derived value alignment with sync_sec_identity_env().
-    if SEC_USER_AGENT_KEY in values:
-        from src.dalton.sec_identity import validate_sec_user_agent_header
-
-        sec_env_val: str | None = None
-        sec_env_locked = False
-        for alias in SEC_IDENTITY_ENV_KEYS:
-            raw = at_start.get(alias)
-            if not isinstance(raw, str):
-                continue
-            cleaned, header_err = validate_sec_user_agent_header(raw)
-            if header_err is not None:
-                sec_env_locked = True
-                sec_env_val = None
-                break
-            if cleaned is not None:
-                sec_env_locked = True
-                sec_env_val = cleaned
-                break
-        if sec_env_locked:
-            values[SEC_USER_AGENT_KEY] = sec_env_val or DEFAULT_SEC_USER_AGENT
-        elif SEC_USER_AGENT_KEY in rows:
-            cleaned_saved, saved_err = validate_sec_user_agent_header(
-                rows[SEC_USER_AGENT_KEY]
-            )
-            values[SEC_USER_AGENT_KEY] = (
-                cleaned_saved if (saved_err is None and cleaned_saved) else DEFAULT_SEC_USER_AGENT
-            )
-        else:
-            values[SEC_USER_AGENT_KEY] = DEFAULT_SEC_USER_AGENT
-
-    # 3. APNs 5-key env lock (including APNS_PRIVATE_KEY_PATH).
-    if any(
-        isinstance(at_start.get(k), str) and at_start[k].strip()
-        for k in APNS_ENV_LOCK_KEYS
-    ):
-        for key in CREDENTIAL_GROUP_SPECS["apns"].keys:
-            if key in values:
-                raw_env = at_start.get(key)
-                values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
-
-    # 4. General group env lock (static + dynamic *_llm groups):
-    #    if any lock key is set in at_start, ignore DB rows for all members of that group.
-    for group_name, spec in iter_credential_group_specs().items():
-        if group_name in ("firecrawl_keys", "sec_identity", "apns"):
-            continue
-        if any(
-            isinstance(at_start.get(k), str) and at_start[k].strip()
-            for k in spec.lock_keys
-        ):
-            for key in spec.keys:
-                if key in values:
-                    raw_env = at_start.get(key)
-                    values[key] = raw_env if (isinstance(raw_env, str) and raw_env.strip()) else None
+    _apply_group_env_locks(values, rows, at_start)
 
     # 4b. When the team model catalog failed to load on a cold worker, keep
     #     existing process/startup env values for catalog-dependent Class d LLM
@@ -519,33 +485,3 @@ async def notify_dalton_refreshed(
     mark_applied_revision(state.revision)
     await report_worker_applied_state(applied_revision=state.revision, unapplied=False)
 
-
-async def on_vault_secrets_changed(secret_names: Iterable[str]) -> None:
-    """Refresh deployment settings and broadcast when dedicated Feishu Vault keys mutate.
-
-    Never raises so the caller's vault invalidation pipeline continues unimpeded.
-    """
-    if not is_dalton_enabled():
-        return
-    touched = _DEDICATED_FEISHU_KEY_SET & set(secret_names)
-    if not touched:
-        return
-
-    from src.server.services.setup_settings import apply as setup_apply
-    from src.server.services.setup_settings import follow as setup_follow
-
-    try:
-        await setup_apply.refresh()
-    except Exception as exc:
-        logger.warning(
-            "Refreshing deployment settings after Vault change failed (%s)",
-            type(exc).__name__,
-        )
-    finally:
-        try:
-            await setup_follow.publish_changed()
-        except Exception as exc:
-            logger.warning(
-                "Publishing deployment settings change after Vault mutation failed (%s)",
-                type(exc).__name__,
-            )
