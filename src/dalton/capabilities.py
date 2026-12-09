@@ -2596,6 +2596,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("router.py", "put_ops_notify_targets_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "get_underwriting_mandate_endpoint"): CORE_CAPABILITY,
         ("router.py", "put_underwriting_mandate_endpoint"): CORE_CAPABILITY,
+        ("router.py", "put_member_mandate_endpoint"): CORE_CAPABILITY,
         ("router.py", "test_ops_notify_target_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "report_delivery_precheck_endpoint"): CapabilityId.CHANNEL_GATEWAY,
         ("router.py", "issue_report_delivery_confirmation_endpoint"): CapabilityId.CHANNEL_GATEWAY,
