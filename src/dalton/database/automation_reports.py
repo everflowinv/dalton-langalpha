@@ -2219,8 +2219,9 @@ def native_items_from_report_payload(
 
     Cards stay in stored order and carry no images and no artifact; their item
     kind comes from ``target``'s registered card sender (``invalid_target``
-    when no channel registers one). A text report and a failure text are each one text item. The
-    digest is not rebuilt from jsonb.
+    when no channel registers one, or when it is not the report card sender).
+    A text report and a failure text are each one text item. The digest is
+    not rebuilt from jsonb.
     """
     if not is_automation_report_payload(payload):
         return None, "payload_invalid"
