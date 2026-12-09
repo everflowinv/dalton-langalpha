@@ -26,7 +26,7 @@ python3 .agents/skills/dalton-bullbear-tracker/scripts/state.py rules-path \
 
 ## 1. 先恢复未完成的运行
 
-读工作底稿，确认文件存在。然后列出尚未写入 `research/tracker/updates.log` 的运行：
+本轮开始时记下时间，第 3 节按共用规则「模型要不要动」判断时从这个时间算本轮用时（从第 3 节恢复的运行同样从本轮开始算）。读工作底稿，确认文件存在。然后列出尚未写入 `research/tracker/updates.log` 的运行：
 
 ```bash
 python3 .agents/skills/dalton-bullbear-tracker/scripts/state.py open-runs \
@@ -154,7 +154,7 @@ python3 .agents/skills/dalton-bullbear-tracker/scripts/collect.py collect \
 
 AlphaEngine 先看摘要，全文篇数和停止条件按本公司规则，`doc_id` 保持完整。SEC 新公告核对 8-K 条目号（item）、99.1 新闻稿附件和本公司规则里的 10-Q 关键词。X 帖子先判断作者身份，再更新专家记录、观点池和待核实线索。
 
-用编辑工具修改工作底稿里有变化的章节。然后判断 `material`。
+用编辑工具修改工作底稿里有变化的章节。然后按共用规则「模型要不要动」判断要不要改模型。本轮顺序是：恢复与采集 → 读材料与判断 → 需要时定点修改本方模型 → 判断 `material` → 按第 4、5 节本地提交或写卡片，20 分钟内结束。
 
 保存本轮评审恢复记录（`review.json`）。记录只含运行标识、判断、工作底稿路径和哈希、卡片路径和发送状态，不写凭据、工具完整返回或第二份正文。有重要变化时，可以先记下即将写入的卡片路径，再构造卡片。
 
