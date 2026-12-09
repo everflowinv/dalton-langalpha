@@ -11,7 +11,7 @@ import { useModificationHistory } from '../hooks/useModificationHistory';
 import { useAutomationExecutionReads } from '../hooks/useAutomationReads';
 import { useAutomationMutations } from '../hooks/useAutomationMutations';
 import { cronToHuman } from '../utils/cron'; // DALTON-HOOK(ui-unify)
-import { formatDeliveryFailureReason } from '../utils/delivery';
+import { formatDeliveryFailureReason } from '@/lib/dalton/executionDelivery';
 import { scriptDeliveryPollMs } from '../utils/polling';
 import { formatDateTimeShort } from '../utils/time';
 import { isCompanyTask, isDeletedTask, isForbiddenError, runStatusKey, scriptCanDismiss, scriptStatusLabelKey } from '../utils/taskKind'; // DALTON-HOOK(automations-ux)

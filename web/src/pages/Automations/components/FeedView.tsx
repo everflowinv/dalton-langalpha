@@ -11,8 +11,9 @@ import { type AutomationPlace, useAutomationPlace } from '../hooks/useAutomation
 import { useOpenThread } from '../hooks/useOpenThread';
 import { useRecentRuns } from '../hooks/useRecentRuns';
 import type { TemplateId } from '../utils/templates';
+import { deliveryAttemptLabel } from '../utils/delivery';
 // DALTON-HOOK(execution-delivery-status): align feed per-target labels with delivery_summary
-import { deliveryAttemptLabel, deliveryTargetName, matchAttemptForTarget } from '../utils/delivery';
+import { deliveryTargetName, matchAttemptForTarget } from '@/lib/dalton/executionDelivery';
 // DALTON-HOOK(watchlist): extract highlighted tickers from vertical industry weekly runs for one-click Radar add
 import { extractIndustryReportTickers, isIndustryWeeklyAutomation } from '@/lib/dalton/industryReportRadar';
 import { groupRunsByDay, nearDayKeys, runTime } from '../utils/feed';

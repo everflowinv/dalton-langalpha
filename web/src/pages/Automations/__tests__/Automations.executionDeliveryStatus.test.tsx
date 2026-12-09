@@ -11,12 +11,12 @@ import type {
   ScriptAutomationRunRead,
 } from '@/types/automation';
 import * as api from '../utils/api';
+import { deliveryOutcome } from '../utils/delivery';
 import {
-  deliveryOutcome,
   deliveryTargetName,
   matchAttemptForTarget,
   resolveExecutionDelivery,
-} from '../utils/delivery';
+} from '@/lib/dalton/executionDelivery';
 import {
   DELIVERY_SETTLE_MS,
   IDLE_POLL_MS,

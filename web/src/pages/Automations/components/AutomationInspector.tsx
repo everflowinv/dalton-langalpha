@@ -32,10 +32,9 @@ import {
   deliveryMethodName,
   deliveryNames,
   deliveryOutcome, // DALTON-HOOK(execution-delivery-status)
-  deliveryTargetName,
-  formatDeliveryFailureReason,
-  matchAttemptForTarget,
 } from '../utils/delivery';
+// DALTON-HOOK(execution-delivery-status): per-target delivery status and failure reason helpers
+import { deliveryTargetName, formatDeliveryFailureReason, matchAttemptForTarget } from '@/lib/dalton/executionDelivery';
 import { scheduleSentence } from '../utils/schedule';
 import { attentionLinks, automationActions, automationStatusUi, describeRun } from '../utils/status';
 import { isDeletedTask, isForbiddenError } from '../utils/taskKind';
