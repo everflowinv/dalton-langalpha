@@ -1,4 +1,4 @@
-"""Lane 245 Step 4c: internal member transfer, first half (claim, stop and back up, blob copy).
+"""Lane 245 Steps 4c-4d: internal member transfer (claim, stop and back up, blob copy, transfer_db).
 
 Test doubles are ``create_autospec`` throughout; the ledger and the blob registry are
 small in-memory models behind the SQL functions' own signatures.
@@ -76,6 +76,14 @@ class World:
         self.record_leases: list[int] = []
         self.offline: list[str] = []
         self.taken_over_after_copies: int | None = None
+        self.record_raises = False
+        self.transfer_db_calls: list[dict[str, Any]] = []
+        self.transfer_db_fenced = False
+        # States whose first write raises once (a write that fails after the stop).
+        self.raise_once_on: set[str] = set()
+        self.stopped: set[str] = set()
+        self.backed_up = True
+        self.d3: list[tuple[str, str]] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         world = self
@@ -141,6 +149,11 @@ class World:
             return world.stop_report
 
         async def _record(**kw: Any) -> bool:
+            if world.record_raises:
+                raise OSError("connection reset")
+            if kw["state"] in world.raise_once_on:
+                world.raise_once_on.discard(kw["state"])
+                raise OSError("connection reset")
             if (
                 kw["expected_attempt_gen"] != world.row["attempt_gen"]
                 or world.row["step"] != "stop_and_backup"
@@ -159,6 +172,45 @@ class World:
             await renew()
             return list(world.offline)
 
+        async def _transfer_db(**kw: Any) -> dict[str, Any] | None:
+            world.transfer_db_calls.append(kw)
+            if not world.admin_ok:
+                raise transfer_sql.RecipientNotActiveAdminError("recipient is no longer an active admin")
+            if world.transfer_db_fenced or kw["expected_attempt_gen"] != world.row["attempt_gen"]:
+                return None
+            world.row["step"] = "transfer_store"
+            world.row["summary_json"]["transfer_db"] = {"workspaces": 1}
+            return copy.deepcopy(world.row)
+
+        async def _stopped(target_uid: str) -> set[str]:
+            return set(world.stopped)
+
+        async def _backed_up(computer_id: str, since: Any, **_: Any) -> bool:
+            return world.backed_up
+
+        async def _d3(target_user_id: str, **_: Any) -> list[tuple[str, str]]:
+            return list(world.d3)
+
+        monkeypatch.setattr(
+            transfer_mod,
+            "_stopped_computers",
+            create_autospec(transfer_mod._stopped_computers, side_effect=_stopped),
+        )
+        monkeypatch.setattr(
+            transfer_sql,
+            "workspaces_backed_up_since",
+            create_autospec(transfer_sql.workspaces_backed_up_since, side_effect=_backed_up),
+        )
+        monkeypatch.setattr(
+            transfer_sql,
+            "list_d3_workspace_orgs",
+            create_autospec(transfer_sql.list_d3_workspace_orgs, side_effect=_d3),
+        )
+        monkeypatch.setattr(
+            transfer_sql,
+            "transfer_member_data",
+            create_autospec(transfer_sql.transfer_member_data, side_effect=_transfer_db),
+        )
         monkeypatch.setattr(
             transfer_sql,
             "advance_member_transfer_step",
@@ -317,15 +369,23 @@ async def test_worker_skips_transfer_claim_when_normal_claim_has_work(
 # ---------------------------------------------------------------------------
 
 
-async def test_full_pass_stops_copies_by_byte_len_and_parks_at_transfer_db(world: World) -> None:
+async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(world: World) -> None:
+    from src.server.services.computer_manager._lifecycle import (
+        _effective_stop_deadline_s,
+    )
+
+    world.row["name_snapshot"] = "Dana Lee"
     assert await _run(world) == "processed"
 
     assert world.stop_calls == 1
     assert world.row["runtime_stopped"] is True
-    assert world.row["step"] == "transfer_db"
+    assert world.row["step"] == "transfer_store"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
-    # The lease written with each record covers a whole stop, its backup included.
-    assert min(world.record_leases) >= 25 * 60
+    # The lease written with each record covers a whole stop, its backup and the
+    # wait for the machine lock included.
+    assert min(world.record_leases) >= (
+        _effective_stop_deadline_s() + transfer_mod._MACHINE_LOCK_WAIT_S
+    )
     assert sorted(world.copies) == sorted(
         [
             (ADMIN, SHA_LOOSE, blob_key(TARGET, SHA_LOOSE), 1234),
@@ -333,9 +393,15 @@ async def test_full_pass_stops_copies_by_byte_len_and_parks_at_transfer_db(world
         ]
     )
     assert world.row["summary_json"]["transfer_blobs"] == {"copied": 2, "bytes": 9_001_234}
-    # Parked at transfer_db (Step 4d) without a failure strike.
+    (call,) = world.transfer_db_calls
+    assert (call["target_user_id"], call["actor_user_id"], call["member_label"]) == (
+        TARGET,
+        ADMIN,
+        "Dana Lee",
+    )
+    # Parked at transfer_store (Step 4e) without a failure strike.
     assert len(world.failures) == 1
-    assert world.failures[0]["expected_step"] == "transfer_db"
+    assert world.failures[0]["expected_step"] == "transfer_store"
     assert world.failures[0]["increment_attempt"] is False
     # Source blobs untouched.
     assert world.blobs[(TARGET, SHA_LOOSE)] == 1234
@@ -352,7 +418,7 @@ async def test_rerun_of_copy_step_copies_nothing_twice(world: World) -> None:
     world.copies.clear()
     assert await _run(world) == "processed"
     assert world.copies == []
-    assert world.row["step"] == "transfer_db"
+    assert world.row["step"] == "transfer_store"
 
 
 async def test_recipient_removed_halts_before_touching_anything(world: World) -> None:
@@ -486,7 +552,174 @@ async def test_computer_without_backups_does_not_hold_the_step(world: World) -> 
     world.backup_off = {"comp-off"}
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
+    assert world.row["step"] == "transfer_store"
+
+
+@pytest.mark.parametrize("earlier", ["pending", "missing", "unknown"])
+async def test_backups_turned_off_later_rewrite_the_earlier_record(
+    world: World, earlier: str
+) -> None:
+    world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] = {"comp-off": earlier}
+    world.backup_off = {"comp-off"}
+    world.stops = []  # stopped by the earlier pass
+    assert await _run(world) == "processed"
+    assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
+    assert world.row["step"] == "transfer_store"
+
+
+async def test_failed_backup_record_write_releases_with_short_backoff(world: World) -> None:
+    world.record_raises = True
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "stop_and_backup"
+    fail = world.failures[-1]
+    assert "recording a computer's backup state failed" in fail["error_message"]
+    assert fail["backoff_seconds"] < transfer_mod.PARKED_RETRY_SECONDS
+    assert world.row["lease_expires_at"] is None  # released, so the next pass need not wait
+
+
+async def test_result_lost_after_the_stop_is_settled_by_the_next_pass(world: World) -> None:
+    # The stop backs the computer up, then writing ``complete`` fails once.
+    world.raise_once_on = {"complete"}
+    assert await _run(world) == "failed"
+    assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "pending"}
+    assert world.failures[-1]["backoff_seconds"] < transfer_mod.PARKED_RETRY_SECONDS
+
+    # Next pass: the computer is stopped and is not stopped again; its workspaces'
+    # last complete backup settles the record.
+    world.row.update(attempt_gen=2, lease_expires_at=datetime.now(timezone.utc))
+    world.stops = []
+    world.stopped = {"comp-1"}
+    assert await _run(world) == "processed"
+    assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
+    assert world.row["step"] == "transfer_store"
+
+
+async def test_stopped_pending_computer_without_a_backup_is_held_as_missing(
+    world: World,
+) -> None:
+    world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] = {"comp-1": "pending"}
+    world.stops = []
+    world.stopped = {"comp-1"}
+    world.backed_up = False
+    assert await _run(world) == "failed"
+    assert "comp-1=missing" in world.failures[-1]["error_message"]
+    assert world.failures[-1]["backoff_seconds"] == transfer_mod.PARKED_RETRY_SECONDS
+
+
+@pytest.mark.parametrize("backed_up", [True, False])
+async def test_unknown_result_of_a_stopped_computer_is_held_for_an_admin(
+    world: World, backed_up: bool
+) -> None:
+    # The stop (or a reconcile of one left stopping) reports no skipped count, so a
+    # fresh backup timestamp cannot prove oversized files were saved.
+    world.stops = [("comp-1", "unknown")]
+    world.stopped = {"comp-1"}
+    world.backed_up = backed_up
+    outcome = await _run(world)
+    assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "missing"}
+    assert outcome == "failed"
+    assert "comp-1=missing" in world.failures[-1]["error_message"]
+
+
+async def test_transfer_db_passes_sharing_and_seated_d3_workspaces(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.dalton import settings as dalton_settings
+    from src.server.services.shared_workspaces import access as shared_access_mod
+
+    world.row["step"] = "transfer_db"
+    world.d3 = [("ws-same-org", "org-a"), ("ws-other-org", "org-b")]
+    monkeypatch.setattr(
+        dalton_settings,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(dalton_settings.is_dalton_sharing_auth_enabled, return_value=False),
+    )
+    monkeypatch.setattr(
+        shared_access_mod,
+        "caller_seat",
+        create_autospec(
+            shared_access_mod.caller_seat, return_value=shared_access_mod.Seat("org-a")
+        ),
+    )
+    assert await _run(world) == "processed"
+    (call,) = world.transfer_db_calls
+    assert call["cross_workspace_threads"] is False
+    assert call["d3_workspace_ids"] == ["ws-same-org"]
+
+    # No seat at all: no D3 workspace is handed over.
+    world.row.update(step="transfer_db", attempt_gen=2, lease_expires_at=datetime.now(timezone.utc))
+    shared_access_mod.caller_seat.return_value = None
+    world.transfer_db_calls.clear()
+    assert await _run(world) == "processed"
+    assert world.transfer_db_calls[0]["d3_workspace_ids"] == []
+
+
+async def test_transfer_db_fenced_out_stands_down(world: World) -> None:
+    world.row["step"] = "transfer_db"
+    world.transfer_db_fenced = True
+    assert await _run(world) == "lease_lost"
     assert world.row["step"] == "transfer_db"
+    assert world.failures == []
+
+
+async def test_transfer_db_recipient_no_longer_admin_fails(world: World) -> None:
+    world.row["step"] = "transfer_db"
+    world.admin_ok = False
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "transfer_db"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+# ---------------------------------------------------------------------------
+# transfer_db: what each workspace becomes
+# ---------------------------------------------------------------------------
+
+
+def _ws(wid: str, name: str, *, status: str = "stopped", **over: Any) -> dict[str, Any]:
+    return {"workspace_id": wid, "user_id": TARGET, "name": name, "status": status,
+            "config": {}, "has_content": True, **over}
+
+
+async def test_plan_renames_clashing_names_and_hands_home_a_name_of_its_own() -> None:
+    from src.server.database.home_workspace import (
+        get_home_stand_in_id,
+        get_home_workspace_id,
+    )
+
+    home = get_home_workspace_id(TARGET)
+    rows = [
+        _ws(home, "Home", status="unbound"),
+        _ws("ws-a", "Research"),
+        _ws("ws-b", "Notes"),
+        _ws(get_home_stand_in_id(TARGET), ".home-stand-in"),
+    ]
+    plans = {
+        p["workspace_id"]: p
+        for p in transfer_sql.plan_workspace_moves(
+            rows, member_label="Dana", taken_keys={"home", "research", "dana - home"}
+        )
+    }
+    assert plans["ws-a"]["name"] == "Research (2)" and plans["ws-a"]["renamed"]
+    assert plans["ws-b"]["name"] == "Notes" and not plans["ws-b"]["renamed"]
+    assert plans[home]["name"] == "Dana - Home (2)"
+    assert plans[home]["name_key"] == "dana - home (2)"
+    assert plans[home]["status"] == "stopped"
+    assert plans[get_home_stand_in_id(TARGET)]["action"] == "tombstone"
+
+
+async def test_plan_tombstones_an_empty_home_and_marked_stand_in() -> None:
+    from src.server.database.home_workspace import get_home_workspace_id
+
+    home = get_home_workspace_id(TARGET)
+    rows = [
+        _ws(home, "Home", status="unbound", has_content=False),
+        _ws("ws-s", "x", config={"home_stand_in": True}),
+    ]
+    plans = transfer_sql.plan_workspace_moves(rows, member_label="Dana", taken_keys=set())
+    assert {p["workspace_id"]: p["action"] for p in plans} == {
+        home: "tombstone",
+        "ws-s": "tombstone",
+    }
 
 
 async def test_copy_stops_at_once_when_another_worker_takes_the_row(world: World) -> None:

@@ -41,3 +41,33 @@ async def test_someone_elses_home_is_not_private() -> None:
         ws_config={},
         caller_user_id="someone-else",
     )
+
+
+@pytest.mark.asyncio
+async def test_owners_former_home_is_private_with_dispatch_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A former Home handed over by a member removal is private to its new owner,
+    as Home is, even where colleague dispatch would open their workspaces (rw)."""
+    from src.dalton.services import personal_integration_guard as guard
+    from src.dalton.sharing import FORMER_HOME_KEY
+
+    monkeypatch.setattr(
+        guard,
+        "is_colleague_dispatch_enabled",
+        create_autospec(guard.is_colleague_dispatch_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        guard,
+        "is_dalton_sharing_auth_enabled",
+        create_autospec(guard.is_dalton_sharing_auth_enabled, return_value=True),
+    )
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    assert await _is_workspace_effectively_private_tx(
+        conn,
+        workspace_id="7c1f0000-0000-4000-8000-000000000001",
+        ws_owner=USER,
+        ws_config={FORMER_HOME_KEY: True},
+        caller_user_id=USER,
+    )
+    conn.cursor.assert_not_called()

@@ -556,7 +556,10 @@ async def _is_workspace_effectively_private_tx(
 
     # is_home_row needs the workspace id: without it Home never matched and fell through to the sharing checks.
     ws_stub = {"user_id": ws_owner, "workspace_id": workspace_id, "config": ws_config}
-    if is_home_row(ws_stub) or is_home_stand_in_row(ws_stub):
+    # A former Home handed over by a member removal stays private as Home is.
+    from src.dalton.sharing import is_former_home_row
+
+    if is_home_row(ws_stub) or is_home_stand_in_row(ws_stub) or is_former_home_row(ws_stub):
         return True
 
     async with conn.cursor(row_factory=dict_row) as cur:
