@@ -581,7 +581,6 @@ async def test_r6_private_completion_notify_blocks_unbound_or_other_users_dm_in_
         "_parent_is_deleted",
         create_autospec(auto_notify_db._parent_is_deleted, return_value=False),
     )
-    monkeypatch.setattr(notify_dispatch_mod, "notify_via_gateway_enabled", lambda: False)
 
     # Automation configured with someone else's Feishu DM (`ou_other_person`)
     other_dm = "feishu:user:ou_other_person"
@@ -741,8 +740,6 @@ async def test_r6_private_group_only_automation_authorizes_bound_dm_redirect_wit
         "_parent_is_deleted",
         create_autospec(auto_notify_db._parent_is_deleted, return_value=False),
     )
-    # Run the real production gateway transport path!
-    monkeypatch.setattr(notify_dispatch_mod, "notify_via_gateway_enabled", lambda: True)
 
     automation = {
         "automation_id": auto_id,

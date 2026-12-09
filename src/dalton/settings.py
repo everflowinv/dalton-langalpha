@@ -647,21 +647,6 @@ def resolve_runtime_boolean_setting(
         if cap_id is not None:
             return cap_id in effective_capabilities(profile=profile, environ=env)
 
-    if name == "DALTON_NOTIFY_VIA_GATEWAY":
-        from src.dalton.capabilities import CapabilityId, effective_capabilities
-
-        if CapabilityId.CHANNEL_GATEWAY not in effective_capabilities(
-            profile=profile, environ=env
-        ):
-            return False
-        raw_notify = env.get(name)
-        return raw_notify is not None and raw_notify.strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-
     if name in (
         "DALTON_STATUS_FEEDBACK_ENABLED",
         "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED",
@@ -2336,21 +2321,6 @@ def get_dalton_channel_gateway_url(host: str | None = None) -> str:
         return expanded
     port = os.getenv("GATEWAY_PORT", "8962").strip() or "8962"
     return f"http://{default_host}:{port}"
-
-
-def notify_via_gateway_enabled() -> bool:
-    """Return whether generic automation notifications use the channel gateway.
-
-    ``DALTON_NOTIFY_VIA_GATEWAY`` defaults to off. Off keeps ``post_bridge_notify``.
-    On sends newly claimed completion and test rows through the gateway. Always
-    False when ``channel_gateway`` capability is disabled.
-    """
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
-        return False
-    raw = os.getenv("DALTON_NOTIFY_VIA_GATEWAY", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
 
 
 _LEGACY_TRACKING_CHAT_ID_WARNED: bool = False
