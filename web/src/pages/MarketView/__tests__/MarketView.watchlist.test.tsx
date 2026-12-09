@@ -744,20 +744,20 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     const seen = vi.fn();
     scrollArea.addEventListener('touchstart', seen);
 
-    fireEvent.touchStart(textarea, { touches: [{ clientY: 10 }] });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
     expect(seen).toHaveBeenCalledTimes(1);
 
     fireEvent.change(textarea, { target: { value: 'PLTR' } });
     fireEvent.submit(textarea.closest('form')!);
     await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
-    fireEvent.touchStart(textarea, { touches: [{ clientY: 10 }] });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
     expect(seen).toHaveBeenCalledTimes(1);
 
     // A failed request gives the swipe back, and the form can be sent again
     await act(async () => {
       rejectPreview(new Error('boom'));
     });
-    fireEvent.touchStart(textarea, { touches: [{ clientY: 10 }] });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
     expect(seen).toHaveBeenCalledTimes(2);
     expect((screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement).disabled).toBe(false);
   });
@@ -817,19 +817,19 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
 
     // The finger goes down while busy, the request fails, then the same finger pulls down and lifts
-    fireEvent.touchStart(textarea, { touches: [{ clientY: 10 }] });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
     await act(async () => {
       rejectPreview(new Error('boom'));
     });
     expect((screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.touchMove(textarea, { touches: [{ clientY: 400 }] });
+    fireEvent.touchMove(textarea, { touches: [{ clientX: 0, clientY: 400 }], changedTouches: [{ clientX: 0, clientY: 400 }] });
     fireEvent.touchEnd(textarea, { touches: [] });
     expect(seen).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog')).toBeTruthy();
 
     // The next gesture reaches the swipe again
-    fireEvent.touchStart(textarea, { touches: [{ clientY: 10 }] });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
     expect(seen).toHaveBeenCalledTimes(1);
   });
 
