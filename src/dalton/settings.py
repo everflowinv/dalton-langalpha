@@ -2764,25 +2764,6 @@ def is_redis_diagnostics_enabled() -> bool:
     )
 
 
-def is_strict_deliverable_text_enabled() -> bool:
-    """Switch for unified strict deliverable-text extraction (``DALTON_STRICT_DELIVERABLE_TEXT``)."""
-    return _parse_bool_env_or_channels_yaml(
-        "DALTON_STRICT_DELIVERABLE_TEXT",
-        "strict_deliverable_text_enabled",
-        default=True,
-    )
-
-
-def is_near_empty_retry_enabled() -> bool:
-    """Switch for near-empty reply retry detection (``DALTON_NEAR_EMPTY_RETRY_ENABLED``)."""
-    return _parse_bool_env_or_section_yaml(
-        "DALTON_NEAR_EMPTY_RETRY_ENABLED",
-        "llm",
-        "near_empty_retry_enabled",
-        default=True,
-    )
-
-
 BUNDLED_DEFAULT_MODEL_TEMPLATE_RELPATH = (
     "plugins/dalton/skills/dalton-model/assets/default_model_template.xlsx"
 )
@@ -2830,16 +2811,6 @@ def get_redis_diag_ops_dir() -> Path:
     if raw:
         return Path(raw).expanduser()
     return REPO_ROOT / "var" / "dalton" / "ops"
-
-
-def is_monitor_verify_readback_enabled() -> bool:
-    """Switch for 3-stage monitor publish verification & readback (``DALTON_MONITOR_VERIFY_READBACK_ENABLED``)."""
-    return _parse_bool_env_or_section_yaml(
-        "DALTON_MONITOR_VERIFY_READBACK_ENABLED",
-        "monitors",
-        "verify_readback_enabled",
-        default=True,
-    )
 
 
 def get_monitor_multi_binding_publish_mode() -> Literal["per_panel", "all_or_nothing"]:

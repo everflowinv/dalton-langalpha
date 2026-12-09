@@ -72,7 +72,6 @@ from src.dalton.services.member_removal_state import is_user_access_revoked
 from src.dalton.settings import (
     get_monitor_multi_binding_publish_mode,
     is_artifact_publishing_enabled,
-    is_monitor_verify_readback_enabled,
 )
 from src.server.database import artifacts as artifacts_db
 from src.server.database.artifacts import VersionFile
@@ -118,9 +117,7 @@ _REAL_MIGRATE_DATA_JOB_MONITOR_AND_CUT_TX = monitor_db.migrate_data_job_monitor_
 
 
 def _should_use_verified_publish_flow(legacy_fn: Any, real_legacy_fn: Any) -> bool:
-    """Use the 3-stage verified publish pipeline unless disabled or a test mocked the legacy tx."""
-    if not is_monitor_verify_readback_enabled():
-        return False
+    """Use the 3-stage verified publish pipeline unless a test mocked the legacy tx."""
     if (
         legacy_fn is not real_legacy_fn
         and monitor_db.stage_monitor_candidate_version_tx is _REAL_STAGE_MONITOR_CANDIDATE_VERSION_TX

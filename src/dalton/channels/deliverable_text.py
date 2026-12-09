@@ -519,20 +519,14 @@ def build_channel_empty_delivery_notice(
 
 
 def resolve_automation_final_text(answer: Any) -> str | None:
-    """Order automation fallback text: ``extracted_text -> RunAnswer.sent -> None`` under strict mode (§5.3)."""
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-
+    """Order automation fallback text: ``extracted_text -> RunAnswer.sent -> None`` (§5.3)."""
     ans_text = getattr(answer, "text", None)
     ans_sent = getattr(answer, "sent", None)
-    has_text = isinstance(ans_text, str) and bool(ans_text.strip())
-    has_sent = isinstance(ans_sent, str) and bool(ans_sent.strip())
-    if is_strict_deliverable_text_enabled():
-        if has_text:
-            return ans_text
-        if has_sent:
-            return ans_sent
-        return None
-    return ans_sent or ans_text
+    if isinstance(ans_text, str) and ans_text.strip():
+        return ans_text
+    if isinstance(ans_sent, str) and ans_sent.strip():
+        return ans_sent
+    return None
 
 
 def extract_delivered_send_text_from_messages(
@@ -834,11 +828,8 @@ async def resolve_completed_automation_excerpt_from_db(
 ) -> str | None:
     """Populate automation ``result_excerpt`` from ``dalton_channel_deliveries`` when
     ``extracted_text`` is empty (§5.3 item 5)."""
-    from src.dalton.settings import is_strict_deliverable_text_enabled
     from src.server.services.automation_excerpt import plain_excerpt
 
-    if not is_strict_deliverable_text_enabled():
-        return excerpt
     if excerpt:
         return excerpt
     answer_text = getattr(answer, "text", None)

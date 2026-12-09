@@ -255,7 +255,6 @@ async def test_first_time_publish_failure_leaves_no_shell_row_and_success_promot
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
-    monkeypatch.setenv("DALTON_MONITOR_VERIFY_READBACK_ENABLED", "1")
 
     entry_html = b"<!doctype html><html><head><title>First</title></head><body>v1</body></html>"
     entry_vf = _make_version_file("index.html", entry_html)
@@ -937,14 +936,10 @@ def test_freeze_monitor_artifacts_isolates_run_and_ops_export_excludes_supersede
 def test_settings_accessors_and_d06y_migration_placeholder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("DALTON_MONITOR_VERIFY_READBACK_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_MONITOR_MULTI_BINDING_PUBLISH_MODE", raising=False)
-    assert dalton_settings.is_monitor_verify_readback_enabled() is True
     assert dalton_settings.get_monitor_multi_binding_publish_mode() == "per_panel"
 
-    monkeypatch.setenv("DALTON_MONITOR_VERIFY_READBACK_ENABLED", "0")
     monkeypatch.setenv("DALTON_MONITOR_MULTI_BINDING_PUBLISH_MODE", "all_or_nothing")
-    assert dalton_settings.is_monitor_verify_readback_enabled() is False
     assert dalton_settings.get_monitor_multi_binding_publish_mode() == "all_or_nothing"
 
     # Migration metadata check (anchored on d060 main head)
@@ -2200,7 +2195,6 @@ async def test_legacy_index_html_migration_runs_stage_verify_and_fenced_promote(
 ) -> None:
     """Legacy bare index.html data-job auto-migration MUST go through Stage 1 -> Stage 2 verify -> Stage 3 fenced promote."""
     monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
-    monkeypatch.setenv("DALTON_MONITOR_VERIFY_READBACK_ENABLED", "1")
     monkeypatch.setattr(monitor_service, "has_capability", lambda _cap: True)
 
     panel_dir = tmp_path / "research-outputs" / "cn-intraday"
@@ -2864,7 +2858,6 @@ async def test_record_monitor_publish_failure_fenced_by_claim_epoch_blocks_late_
 
     # 2. service.republish_data_job_monitor forwards run_id + expected_claim_epoch on Stage 2 failure
     monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
-    monkeypatch.setenv("DALTON_MONITOR_VERIFY_READBACK_ENABLED", "1")
     monkeypatch.setattr(monitor_service, "has_capability", lambda _cap: True)
 
     panel_dir = tmp_path / "research-outputs" / "cn-intraday"

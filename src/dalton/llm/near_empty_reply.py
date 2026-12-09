@@ -36,7 +36,6 @@ from src.dalton.middleware.refusal_fallback import (
     handle_refusal_exhausted,
     is_refusal_reply,
 )
-from src.dalton.settings import is_near_empty_retry_enabled
 from src.server.utils.text_phase import block_phase
 
 #: Shared retry sub-budget for non-refusal ``empty_reply`` + ``near_empty_reply`` (§6.3).
@@ -523,8 +522,6 @@ def is_near_empty_reply(ai_msg: AIMessage, turn_messages: Sequence[Any]) -> bool
     """
     # First line: always defer safety refusals to HF2's empty_reply / refusal branch.
     if is_refusal_reply(ai_msg):
-        return False
-    if not is_near_empty_retry_enabled():
         return False
     if getattr(ai_msg, "tool_calls", None) or getattr(ai_msg, "invalid_tool_calls", None):
         return False
@@ -1153,11 +1150,6 @@ async def aattach_retry_send_dedup(
     """Async version used by ``tools.py``: checks in-process cache, then durable Postgres
     ``conversation_responses.metadata``, then checkpoint ``AIMessage.additional_kwargs``,
     and attaches delivery-time ``source_message_id`` + ``captured_images`` for ``:imgfix``."""
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-
-    if not is_near_empty_retry_enabled() and not is_strict_deliverable_text_enabled():
-        return body
-
     from src.dalton.channels.deliverable_text import (
         alookup_agent_send_image_context,
         contains_unresolved_sandbox_image_path,

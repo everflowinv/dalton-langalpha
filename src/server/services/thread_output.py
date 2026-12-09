@@ -572,8 +572,7 @@ async def _extract_from_redis(thread_id: str, run_id: str) -> str:
     chunks: list[str] = []
     # DALTON-HOOK(deliverable-text): accumulate final deliverable text from Redis stream events
     from src.dalton.channels.deliverable_text import DeliverableTextAccumulator
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-    strict_acc = DeliverableTextAccumulator() if is_strict_deliverable_text_enabled() else None
+    acc = DeliverableTextAccumulator()
     # XREVRANGE returns newest first; reverse so chunks concatenate in order.
     for _entry_id, fields in reversed(entries or []):
         raw = fields.get(b"event")
@@ -587,9 +586,8 @@ async def _extract_from_redis(thread_id: str, run_id: str) -> str:
         if parsed is None:
             continue
         event_type, data = parsed
-        if strict_acc is not None:
-            strict_acc.push_event(event_type, data)
-            continue
+        acc.push_event(event_type, data)  # DALTON-HOOK(deliverable-text)
+        continue
         if (
             event_type == "message_chunk"
             and isinstance(data, dict)
@@ -599,8 +597,8 @@ async def _extract_from_redis(thread_id: str, run_id: str) -> str:
             if content:
                 chunks.append(content)
 
-    # DALTON-HOOK(deliverable-text): return accumulated strict deliverable text when enabled
-    return strict_acc.result().text if strict_acc is not None else "".join(chunks)
+    return acc.result().text  # DALTON-HOOK(deliverable-text)
+    return "".join(chunks)
 
 
 async def _with_main_text(
@@ -641,9 +639,9 @@ async def _runs_to_read(thread_id: str, turns: int = 1) -> list[dict[str, Any]]:
     runs = await _with_main_text(
         thread_id, await get_recent_responses_for_thread(thread_id, limit=1)
     )
-    # DALTON-HOOK(deliverable-text): under strict mode never attach an earlier turn's text onto an empty current turn
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-    if not runs or runs[0]["main_text"] or is_strict_deliverable_text_enabled():
+    # DALTON-HOOK(deliverable-text): never attach an earlier turn's text onto an empty current turn
+    return runs
+    if not runs or runs[0]["main_text"]:
         return runs
     window = await _with_main_text(
         thread_id,

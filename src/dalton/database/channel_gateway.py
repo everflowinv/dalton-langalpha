@@ -2714,8 +2714,6 @@ async def register_and_resolve_inbound(
     conn: Any = None,
 ) -> dict[str, Any]:
     """I-1: Idempotently register inbound event and resolve identity, tier, workspace, and generation."""
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-
     if str(platform or "").strip().lower() == "weixin":
         result = await _register_and_resolve_weixin_inbound(
             platform_user_id=platform_user_id,
@@ -2760,8 +2758,6 @@ async def register_and_resolve_inbound(
                 conn=attempt_conn,
             ),
         )
-    if isinstance(result, dict):
-        result["strict_deliverable_text_enabled"] = is_strict_deliverable_text_enabled()
     return result
 
 
@@ -17064,8 +17060,6 @@ async def _update_inbound_progress_once(
                                 exc_info=True,
                             )
 
-                from src.dalton.settings import is_strict_deliverable_text_enabled
-
                 progress_result: dict[str, Any] = {
                     "ok": True,
                     "run_id": effective_run_id,
@@ -17081,7 +17075,6 @@ async def _update_inbound_progress_once(
                     "resolved_run_images": resolved_run_images,
                     "resolved_run_images_by_message": resolved_run_images_by_message,
                     "session_is_current_for_interrupt": session_is_current_for_interrupt,
-                    "strict_deliverable_text_enabled": is_strict_deliverable_text_enabled(),
                 }
                 if channel_fallback_notice:
                     progress_result["channel_fallback_notice"] = channel_fallback_notice
@@ -18627,14 +18620,10 @@ async def _recover_channel_state_once(
                 if "discord" in enabled_platforms:
                     await _cleanup_expired_context_menu_drafts_in_tx(cur)
 
-                from src.dalton.settings import (
-                    is_failure_notice_enabled,
-                    is_strict_deliverable_text_enabled,
-                )
+                from src.dalton.settings import is_failure_notice_enabled
 
                 return {
                     "mode": "startup",
-                    "strict_deliverable_text_enabled": is_strict_deliverable_text_enabled(),
                     "failure_notice_enabled": is_failure_notice_enabled(),
                     "inbound_events": _json_safe_rows(inbound_events),
                     "background_runs": _json_safe_rows(background_runs),
@@ -19109,12 +19098,8 @@ async def _load_finishing_automation_runs_in_tx(
     settled_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Load and enrich all `dalton_channel_automation_runs` rows currently in `status = 'finishing'`."""
-    from src.dalton.settings import (
-        is_failure_notice_enabled,
-        is_strict_deliverable_text_enabled,
-    )
+    from src.dalton.settings import is_failure_notice_enabled
 
-    strict_on = is_strict_deliverable_text_enabled()
     failure_notice_on = is_failure_notice_enabled()
 
     await cur.execute(
@@ -19176,7 +19161,6 @@ async def _load_finishing_automation_runs_in_tx(
         auto_row["chart_snapshots"] = auto_snaps
         if auto_blocked is not None:
             auto_row["outbound_blocked"] = auto_blocked
-        auto_row["strict_deliverable_text_enabled"] = strict_on
         auto_row["failure_notice_enabled"] = failure_notice_on
         auto_is_priv, _ = await _read_thread_personal_privacy_in_tx(
             cur, eff_tid
@@ -19192,17 +19176,12 @@ async def list_finishing_automation_runs(
     conn: Any = None,
 ) -> dict[str, Any]:
     """I-8 read-only helper: list automation runs currently stuck in `status = 'finishing'`."""
-    from src.dalton.settings import (
-        is_failure_notice_enabled,
-        is_strict_deliverable_text_enabled,
-    )
+    from src.dalton.settings import is_failure_notice_enabled
 
-    strict_on = is_strict_deliverable_text_enabled()
     failure_notice_on = is_failure_notice_enabled()
     if not failure_notice_on:
         return {
             "automation_runs": [],
-            "strict_deliverable_text_enabled": strict_on,
             "failure_notice_enabled": False,
         }
 
@@ -19220,7 +19199,6 @@ async def list_finishing_automation_runs(
                 )
                 return {
                     "automation_runs": _json_safe_rows(automation_runs),
-                    "strict_deliverable_text_enabled": strict_on,
                     "failure_notice_enabled": True,
                 }
 
@@ -19565,10 +19543,7 @@ async def finish_automation_run(
                             norm_exec_id,
                             exc_info=True,
                         )
-                from src.dalton.settings import (
-                    is_failure_notice_enabled,
-                    is_strict_deliverable_text_enabled,
-                )
+                from src.dalton.settings import is_failure_notice_enabled
 
                 return {
                     "execution_id": norm_exec_id,
@@ -19592,7 +19567,6 @@ async def finish_automation_run(
                     "finish_status": updated.get("finish_status"),
                     "final_text": updated.get("final_text"),
                     "targets": enriched_targets,
-                    "strict_deliverable_text_enabled": is_strict_deliverable_text_enabled(),
                     "failure_notice_enabled": is_failure_notice_enabled(),
                     "has_personal_integration_data": bool(auto_is_priv),
                 }

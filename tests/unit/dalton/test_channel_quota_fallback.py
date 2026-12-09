@@ -2038,15 +2038,14 @@ async def test_chained_fallback_preserves_original_model_reset_time_when_b_cools
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["feishu", "weixin", "discord"])
-async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_files_only(
+async def test_send_message_standalone_notice_two_switches_dedup_and_files_only(
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
 ) -> None:
     """Standalone fallback notice contract across Feishu / Weixin / Discord:
     1. Two model switches in one turn emit two independent notice messages with distinct keys, leaving body untouched.
-    2. With DALTON_NEAR_EMPTY_RETRY_ENABLED=0 and DALTON_STRICT_DELIVERABLE_TEXT=0, body payload & digest match no-notice.
-    3. Body dedup hit (`duplicate: true`) never blocks notice delivery or falsifies notice completion.
-    4. Pure-attachment send emits standalone notice first while keeping attachment `text == ""` untouched.
+    2. Body dedup hit (`duplicate: true`) never blocks notice delivery or falsifies notice completion.
+    3. Pure-attachment send emits standalone notice first while keeping attachment `text == ""` untouched.
     """
     monkeypatch.setattr(config_env, "CHANNEL_GATEWAY_URL", "http://gateway.test")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "svc-token-0123456789abcdef0123456789abcdef")
@@ -2087,8 +2086,6 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
     )
 
     # 1. Two switches in one turn (B -> C): emits two standalone notices; repeated send on B does not re-emit B
-    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "1")
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
     ctrl = uf.ChannelTurnQuotaFallbackController(
         user_id="user-1",
         platform=platform,
@@ -2154,55 +2151,7 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
     assert captured_payloads[4]["text"] == "C 最终答复正文"
     assert captured_payloads[4]["tool_call_id"] == "tc-c1"
 
-    # 2. Both DALTON_NEAR_EMPTY_RETRY_ENABLED=0 and DALTON_STRICT_DELIVERABLE_TEXT=0:
-    #    body payload and computed digest match no-notice byte-for-byte
-    captured_payloads.clear()
-    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "0")
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "0")
-    original_text = "| 指标 | 数值 |\n| --- | --- |\n| 营收 | 100 亿 |"
-    responses_queue.extend(
-        [
-            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
-            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
-            httpx.Response(200, json={"status": "sent", "duplicate": False, "address": f"{platform}:@me", "current": True}),
-        ]
-    )
-    await send_tool.ainvoke(
-        {"name": "send_message", "args": {"text": original_text}, "id": "tc-flags-off-plain", "type": "tool_call"},
-        config={"configurable": dict(base_cfg)},
-    )
-    ctrl_flags_off = uf.ChannelTurnQuotaFallbackController(
-        user_id="user-1",
-        platform=platform,
-        original_model="claude-opus-5-5-oauth",
-        initial_record={
-            "scope": "channel_chat",
-            "platform": platform,
-            "original_model": "claude-opus-5-5-oauth",
-            "fallback_model": "gemini-4-hydrogen-high-oauth",
-            "notice": notice_b,
-        },
-    )
-    await send_tool.ainvoke(
-        {"name": "send_message", "args": {"text": original_text}, "id": "tc-flags-off-fb", "type": "tool_call"},
-        config={"configurable": {**base_cfg, "dalton_channel_quota_fallback": ctrl_flags_off}},
-    )
-    plain_body = captured_payloads[0]
-    fb_notice_body = captured_payloads[1]
-    fb_actual_body = captured_payloads[2]
-    assert fb_notice_body["idempotency_key"] == key_b
-    assert fb_notice_body["text"] == notice_b
-    assert plain_body["text"] == original_text
-    assert fb_actual_body["text"] == original_text
-    assert "payload_digest" not in plain_body
-    assert "payload_digest" not in fb_actual_body
-    assert near_empty_mod.compute_send_payload_digest(
-        fb_actual_body["text"], fb_actual_body["files"], default_workspace_id="ws-1"
-    ) == near_empty_mod.compute_send_payload_digest(
-        plain_body["text"], plain_body["files"], default_workspace_id="ws-1"
-    )
-
-    # 3. Body dedup hit (`duplicate: true`) does NOT suppress notice retry when notice failed or hit duplicate
+    # 2. Body dedup hit (`duplicate: true`) does NOT suppress notice retry when notice failed or hit duplicate
     captured_payloads.clear()
     ctrl_dedup = uf.ChannelTurnQuotaFallbackController(
         user_id="user-1",
@@ -2262,10 +2211,8 @@ async def test_send_message_standalone_notice_two_switches_flags_off_dedup_and_f
         "后续正文 3",
     ]
 
-    # 4. Pure-attachment send emits standalone notice first and keeps attachment `text == ""` untouched
+    # 3. Pure-attachment send emits standalone notice first and keeps attachment `text == ""` untouched
     captured_payloads.clear()
-    monkeypatch.setenv("DALTON_NEAR_EMPTY_RETRY_ENABLED", "1")
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
     ctrl_files = uf.ChannelTurnQuotaFallbackController(
         user_id="user-1",
         platform=platform,
