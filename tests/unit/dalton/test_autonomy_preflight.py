@@ -148,6 +148,12 @@ async def test_automation_naming_templates_and_schedule_helper(monkeypatch):
     from src.server.database import workspace as ws_db
 
     lock_conn = create_autospec(AsyncConnection, instance=True)
+    # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
+    monkeypatch.setattr(
+        schedule_mod,
+        "_conn_supports_sql_locks",
+        create_autospec(schedule_mod._conn_supports_sql_locks, return_value=False),
+    )
 
     @asynccontextmanager
     async def _fake_tx(*args: Any, **kwargs: Any):

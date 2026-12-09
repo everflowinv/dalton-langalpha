@@ -9,7 +9,6 @@ execution settles immediately as `Outcome.PRECHECK_SKIPPED` (`status='skipped'`,
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -795,16 +794,7 @@ async def _sync_home_coverage_for_preflight(
         yaml_text = await render_coverage_yaml(user_id)
         sync_kwargs: dict[str, Any] = {"yaml_text": yaml_text}
         if rendered_revision is not None:
-            import inspect as _inspect
-
-            try:
-                _sync_params = _inspect.signature(sync_user_coverage_to_home).parameters
-                if "roster_revision" in _sync_params or any(
-                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sync_params.values()
-                ):
-                    sync_kwargs["roster_revision"] = rendered_revision
-            except (TypeError, ValueError):
-                sync_kwargs["roster_revision"] = rendered_revision
+            sync_kwargs["roster_revision"] = rendered_revision
         return bool(await sync_user_coverage_to_home(user_id, **sync_kwargs))
 
     try:
@@ -1575,11 +1565,6 @@ async def _conclude_preflight(
             and bool(valid_auto_uuid)
             and not is_company_system_user(user_id)
         )
-        claim_sig = inspect.signature(watch_db.claim_signals_woken)
-        accepts_conn = "conn" in claim_sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD
-            for p in claim_sig.parameters.values()
-        )
         try:
             if use_unit_tx:
                 from psycopg.rows import dict_row
@@ -1665,19 +1650,12 @@ async def _conclude_preflight(
                                 signals=[],
                                 wake_context=None,
                             )
-                    if accepts_conn:
-                        claimed_raw = await watch_db.claim_signals_woken(
-                            signal_ids_to_mark,
-                            execution_id,
-                            workspace_id=workspace_id,
-                            conn=tx_conn,
-                        )
-                    else:
-                        claimed_raw = await watch_db.claim_signals_woken(
-                            signal_ids_to_mark,
-                            execution_id,
-                            workspace_id=workspace_id,
-                        )
+                    claimed_raw = await watch_db.claim_signals_woken(
+                        signal_ids_to_mark,
+                        execution_id,
+                        workspace_id=workspace_id,
+                        conn=tx_conn,
+                    )
             else:
                 claimed_raw = await watch_db.claim_signals_woken(
                     signal_ids_to_mark,
@@ -2208,7 +2186,6 @@ async def _preflight_check_inner(
                     ).strip()
         t_sym = ticker or "UNKNOWN"
         eff_ws_id = workspace_id if persist else None
-        sec_supports_user_id = "user_id" in inspect.signature(probe_sec).parameters
         if isinstance(probe_progress, dict):
             probe_progress["pending"] = list(_COMPANY_PROBE_ORDER)
         local_runners = [
@@ -2234,21 +2211,12 @@ async def _preflight_check_inner(
         network_runners = [
             (
                 "sec",
-                lambda st: (
-                    probe_sec(
-                        ticker=t_sym,
-                        watch_state=st,
-                        workspace_id=eff_ws_id,
-                        allow_network=persist,
-                        user_id=user_id,
-                    )
-                    if sec_supports_user_id
-                    else probe_sec(
-                        ticker=t_sym,
-                        watch_state=st,
-                        workspace_id=eff_ws_id,
-                        allow_network=persist,
-                    )
+                lambda st: probe_sec(
+                    ticker=t_sym,
+                    watch_state=st,
+                    workspace_id=eff_ws_id,
+                    allow_network=persist,
+                    user_id=user_id,
                 ),
             ),
             (
