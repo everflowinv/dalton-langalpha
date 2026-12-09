@@ -81,6 +81,24 @@ class BudgetExhaustedError(JournalError):
     """Daily cash budget or scoped task cap is exhausted."""
 
 
+def ensure_agent_runtime() -> None:
+    """Install the agent parts in a process the server did not start.
+
+    The installed packs decide which subagents ``agent_config.yaml`` may
+    enable, so upstream installs them where a process starts, before it loads
+    its config (``install_agent_runtime``). The server does that at import of
+    its app; a standalone process that calls ``load_from_files()`` (a script,
+    a ``python -c`` job, the host bridge) has to do it first, or a subagent
+    that only a pack defines reads as undefined.
+    """
+    from harness.agent import parts
+
+    if not parts.installed():
+        from src.server.agent_runtime import install_agent_runtime
+
+        install_agent_runtime()
+
+
 @dataclass
 class DaltonCompleteResult:
     """Result envelope returned by `dalton_complete` / `journaled_complete`."""
@@ -2285,6 +2303,7 @@ async def _dalton_complete_impl(
             from harness.config import load_from_files
             from src.server.services.llm.service import LLMService
 
+            ensure_agent_runtime()
             agent_cfg = await load_from_files()
             llm_service = LLMService(agent_config=agent_cfg, logger=logger)
 

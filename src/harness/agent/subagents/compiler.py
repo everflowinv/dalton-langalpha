@@ -217,6 +217,7 @@ class SubagentCompiler:
         research_writing_enabled: bool = False,  # DALTON-HOOK(research-writing)
         prompt_vars: Mapping[str, bool] | None = None,
         drive: bool = False,
+        drive_shared: bool = False,
     ) -> None:
         self._sandbox = sandbox
         # What the prompts may point at of the person's own
@@ -226,6 +227,9 @@ class SubagentCompiler:
         # Whether the build has the Drive route, which a subagent's prompt
         # names only to one with the file tools.
         self._drive = drive
+        # Whether that section names the team and organization spaces, as
+        # the main agent's does.
+        self._drive_shared = drive and drive_shared
         # What each subagent's runtime-context baseline is built from. Without
         # it (bare and test construction) a subagent gets no baseline, and its
         # prompt says nothing that would point at one.
@@ -436,7 +440,7 @@ class SubagentCompiler:
                 skills=frozenset(self._skill_registry or ()),
                 research_writing=self._research_writing_enabled,  # DALTON-HOOK(research-writing)
             )
-            template_kwargs.update(self._prompt_vars)
+            template_kwargs.update(self._prompt_vars, drive_shared=self._drive_shared)
             # Resolve the turn's own folder so workspace_paths renders it
             if self._sandbox is not None and hasattr(self._sandbox, "config"):
                 template_kwargs.update(

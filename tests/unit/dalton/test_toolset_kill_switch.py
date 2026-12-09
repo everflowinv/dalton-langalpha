@@ -191,6 +191,8 @@ def test_target_version_distinguishes_filtered_subset_from_full_table(
         "chrome-for-testing",
         "--exclude",
         "chrome-policy",
+        "--exclude",
+        "pyav",
     )
     assert on_args == ()
 
@@ -272,7 +274,7 @@ async def test_converge_and_stamp_filters_browser_units_when_browser_off(
     stamp_stub.assert_awaited_once_with("computer-1", "sb-1", filtered_target)
 
     argv = _argv(runtime.exec_as_root.await_args.args[0])
-    assert argv[-7:] == [
+    assert argv[-9:] == [
         "converge",
         "--exclude",
         "agent-browser",
@@ -280,6 +282,8 @@ async def test_converge_and_stamp_filters_browser_units_when_browser_off(
         "chrome-for-testing",
         "--exclude",
         "chrome-policy",
+        "--exclude",
+        "pyav",
     ]
 
     # A computer already stamped at the filtered subset skips; one stamped at the
