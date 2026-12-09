@@ -32,10 +32,29 @@ class PreparedCards:
     errors: list[Any] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class TargetOption:
+    """A target a sender can offer: ``kind`` is ``"dm"`` or ``"group"``."""
+
+    target: str
+    label: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class GroupSenderDenial:
+    """Why a member may not send to a group; ``code`` is the refusal code callers return."""
+
+    code: str
+    message: str
+
+
 class ChannelCardSender(Protocol):
     platform: str
     capability: CapabilityId
     card_item_kind: str
+    group_label: str  # how a group of this channel is named in labels
+    unbound_status: str  # listing status when the member has no account here
 
     def supports_cards(self, target: ChannelTarget) -> bool: ...
 
@@ -43,6 +62,31 @@ class ChannelCardSender(Protocol):
 
     def is_card(self, card: Mapping[str, Any]) -> bool:
         """Minimal shape every stored card must have (full checks are in ``prepare_cards``)."""
+        ...
+
+    async def list_group_targets(self) -> list[TargetOption]:
+        """Groups of this channel that are open for reports."""
+        ...
+
+    async def member_identity(self, user_id: str) -> str:
+        """The member's account id on this channel, or ``""`` when none is bound."""
+        ...
+
+    async def check_group_sender(
+        self, identity: str, target: ChannelTarget
+    ) -> GroupSenderDenial | None:
+        """Whether the member (``member_identity``) may send to ``target``; ``None`` means yes."""
+        ...
+
+    async def group_membership_statuses(
+        self,
+        identity: str,
+        targets: Sequence[ChannelTarget],
+        *,
+        concurrency: int,
+        total_timeout_s: float,
+    ) -> dict[str, tuple[bool, str, str | None]]:
+        """``{canonical: (is_member, status_code, message)}`` for a target listing."""
         ...
 
 
@@ -83,7 +127,9 @@ def card_sender_for(
 
 __all__ = [
     "ChannelCardSender",
+    "GroupSenderDenial",
     "PreparedCards",
+    "TargetOption",
     "card_sender_for",
     "card_senders",
 ]
