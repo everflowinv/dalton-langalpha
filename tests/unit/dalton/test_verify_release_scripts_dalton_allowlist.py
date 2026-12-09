@@ -196,3 +196,14 @@ def test_packaging_reads_the_exported_tree(tmp_path: Path) -> None:
     violations = _load_verifier().inspect_tarball(fileobj=buf)
     assert [v for v in violations if "only-here" in v]
     assert not [v for v in violations if "kept" in v]
+
+
+def test_core_dalton_code_names_no_person_named_task() -> None:
+    """Person-named tasks are declared in the deployment's plugins; ``src/dalton`` names none."""
+    checker = _load("check_core_release_package_under_test", CHECKER)
+    terms = ("richard-", "mark-weekly")
+    assert set(terms) <= set(checker.PROPRIETARY_SCAN_TERMS)
+    hits = checker._scan_files_for_terms(
+        REPO_ROOT, checker._iter_text_files(REPO_ROOT, ("src/dalton",)), terms
+    )
+    assert hits == []

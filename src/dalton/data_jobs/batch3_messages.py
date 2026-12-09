@@ -16,9 +16,10 @@ from pathlib import Path
 import re
 import time
 from datetime import date, datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+from src.dalton.data_jobs.manifest import DataTaskManifestEntry, find_manifest_entry
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskNotificationPrepError,
     is_feishu_card_within_envelope,
@@ -32,18 +33,12 @@ from src.dalton.data_jobs.task_config import (
 
 logger = logging.getLogger(__name__)
 
-# OpenClaw cron ``delivery.to`` for announce tasks. ai-chain and ETF keep using
-# the overlay constants DEV and TRACKING. Batch 4 personal targets stay in the
-# OpenClaw ``user:`` / ``ou_`` form here; ``canonical_route_target`` is what the
-# notification route and the binding check consume.
-# Delivery targets resolve in priority order:
-#   1) DALTON_DATA_TASK_* env var
+# A task names its message builder and target in the task manifest
+# (``message_builder`` / ``message_target``); the target field holds the name of the
+# setting whose value is the chat or user id. That value resolves in priority order:
+#   1) the environment variable
 #   2) $DALTON_DATA_TASKS_CONFIG or <workspace>/config/data_tasks.env
 #   3) the deployment's everflow_defaults.yaml (plugins/dalton_data/data_jobs/, read when present)
-ENV_FDE_WEEKLY_DISCORD_TARGET = "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"
-ENV_SEMI_BOTTOM_DISCORD_TARGET = "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL"
-ENV_E_WATCH_DISCORD_DM = "DALTON_DATA_TASK_DISCORD_DM_TARGET"
-ENV_A_SHARE_FEISHU_DM = "DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET"
 
 
 def _read_data_task_config_file(config_path: Path) -> dict[str, str]:
@@ -103,21 +98,8 @@ def _require_target(
     return target
 
 
-FDE_WEEKLY_DISCORD_TARGET = _resolve_target_from_config(ENV_FDE_WEEKLY_DISCORD_TARGET)
-SEMI_BOTTOM_DISCORD_TARGET = _resolve_target_from_config(ENV_SEMI_BOTTOM_DISCORD_TARGET)
-E_WATCH_DISCORD_DM = _resolve_target_from_config(ENV_E_WATCH_DISCORD_DM)
-A_SHARE_FEISHU_DM = _resolve_target_from_config(ENV_A_SHARE_FEISHU_DM)
-E_WATCH_INTRADAY_JOB_KEY = "e-watch-intraday"
-A_SHARE_VOLUME_JOB_KEY = "a-share-bottom-volume-watch"
-_ANNOUNCE_STDOUT_TARGET_SPECS: dict[str, tuple[str, str]] = {
-    E_WATCH_INTRADAY_JOB_KEY: ("discord", ENV_E_WATCH_DISCORD_DM),
-    "T2": ("discord", ENV_E_WATCH_DISCORD_DM),
-    A_SHARE_VOLUME_JOB_KEY: ("feishu", ENV_A_SHARE_FEISHU_DM),
-    "T38": ("feishu", ENV_A_SHARE_FEISHU_DM),
-}
 FDE_WEEKLY_FAILURE_PREFIX = "⚠️ FDE 周报生成失败（"
 
-SEMI_RESCUE_JOB_KEYS = frozenset({"semi-rescue-alert-am", "semi-rescue-alert-pm"})
 _ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _HKT = ZoneInfo("Asia/Hong_Kong")
 
@@ -259,14 +241,6 @@ def canonical_route_target(channel: str, openclaw_target: str) -> str:
     raise ValueError(f"无法转换成通知路由目标：{platform} {target}")
 
 
-def _canonical_announce_job_key(job_key: str) -> str:
-    if job_key in {E_WATCH_INTRADAY_JOB_KEY, "T2"}:
-        return E_WATCH_INTRADAY_JOB_KEY
-    if job_key in {A_SHARE_VOLUME_JOB_KEY, "T38"}:
-        return A_SHARE_VOLUME_JOB_KEY
-    return job_key
-
-
 def adjust_batch3_payload(
     *,
     job_key: str,
@@ -276,38 +250,112 @@ def adjust_batch3_payload(
     config_workspace_dir: Path | None = None,
     run_artifacts_dir: Path | None = None,
 ) -> dict[str, Any] | _SuppressOutbox | None:
-    """Return a replacement outbox, ``SUPPRESS_OUTBOX``, or None to keep ``payload``."""
-    key = str(job_key or "").strip()
-    cfg_ws = config_workspace_dir if config_workspace_dir is not None else workspace_dir
-    if key in SEMI_RESCUE_JOB_KEYS:
-        return _adjust_semi_rescue(
-            key,
-            payload,
-            workspace_dir=workspace_dir,
-            run_artifacts_dir=run_artifacts_dir,
-        )
-    if key == "semi-bottom-checklist-1030et":
-        return _adjust_plain_discord(
-            payload,
-            stdout_text,
-            job_key=key,
-            target_env_key=ENV_SEMI_BOTTOM_DISCORD_TARGET,
-            workspace_dir=cfg_ws,
-            suppress_no_reply=True,
-        )
-    if key == "fde-hiring-weekly-report":
-        return _adjust_fde_weekly(payload, stdout_text, workspace_dir=cfg_ws)
-    if key in _ANNOUNCE_STDOUT_TARGET_SPECS:
-        channel, env_key = _ANNOUNCE_STDOUT_TARGET_SPECS[key]
-        return _adjust_announce_stdout(
-            payload,
-            stdout_text,
-            job_key=key,
-            channel=channel,
-            target_env_key=env_key,
-            workspace_dir=cfg_ws,
-        )
-    return None
+    """Return a replacement outbox, ``SUPPRESS_OUTBOX``, or None to keep ``payload``.
+
+    The task's ``message_builder`` in the manifest picks the builder; a task without
+    one keeps its payload.
+    """
+    entry = find_manifest_entry(job_key)
+    if entry is None or entry.message_builder is None:
+        return None
+    builder = MESSAGE_BUILDERS[entry.message_builder]
+    return builder(
+        entry,
+        payload,
+        stdout_text,
+        workspace_dir=workspace_dir,
+        config_workspace_dir=config_workspace_dir if config_workspace_dir is not None else workspace_dir,
+        run_artifacts_dir=run_artifacts_dir,
+    )
+
+
+def _target_spec(entry: DataTaskManifestEntry) -> tuple[str, str]:
+    target = entry.message_target
+    if target is None:
+        raise DataTaskNotificationPrepError(f"任务 {entry.job_key} 未在任务清单里声明 message_target")
+    return target.channel, target.env
+
+
+def _build_plain_text(
+    entry: DataTaskManifestEntry,
+    payload: dict[str, Any] | None,
+    stdout_text: str,
+    *,
+    config_workspace_dir: Path | None,
+    **_: Any,
+) -> dict[str, Any] | _SuppressOutbox | None:
+    channel, env_key = _target_spec(entry)
+    return _adjust_plain_discord(
+        payload,
+        stdout_text,
+        job_key=entry.job_key,
+        target_env_key=env_key,
+        workspace_dir=config_workspace_dir,
+        suppress_no_reply=True,
+        channel=channel,
+    )
+
+
+def _build_announce_stdout(
+    entry: DataTaskManifestEntry,
+    payload: dict[str, Any] | None,
+    stdout_text: str,
+    *,
+    config_workspace_dir: Path | None,
+    **_: Any,
+) -> dict[str, Any] | _SuppressOutbox | None:
+    channel, env_key = _target_spec(entry)
+    return _adjust_announce_stdout(
+        payload,
+        stdout_text,
+        job_key=entry.job_key,
+        channel=channel,
+        target_env_key=env_key,
+        workspace_dir=config_workspace_dir,
+    )
+
+
+def _build_fde_weekly(
+    entry: DataTaskManifestEntry,
+    payload: dict[str, Any] | None,
+    stdout_text: str,
+    *,
+    config_workspace_dir: Path | None,
+    **_: Any,
+) -> dict[str, Any] | _SuppressOutbox | None:
+    channel, env_key = _target_spec(entry)
+    adjusted = _adjust_plain_discord(
+        payload,
+        stdout_text,
+        job_key=entry.job_key,
+        target_env_key=env_key,
+        workspace_dir=config_workspace_dir,
+        suppress_no_reply=False,
+        channel=channel,
+    )
+    if adjusted is SUPPRESS_OUTBOX or not isinstance(adjusted, dict):
+        return adjusted
+    text = str(adjusted.get("text") or "")
+    if text.startswith(FDE_WEEKLY_FAILURE_PREFIX):
+        adjusted["notify_on_failure"] = True
+    return adjusted
+
+
+def _build_semi_rescue(
+    entry: DataTaskManifestEntry,
+    payload: dict[str, Any] | None,
+    stdout_text: str,
+    *,
+    workspace_dir: Path | None,
+    run_artifacts_dir: Path | None,
+    **_: Any,
+) -> dict[str, Any] | _SuppressOutbox | None:
+    return _adjust_semi_rescue(
+        entry.job_key,
+        payload,
+        workspace_dir=workspace_dir,
+        run_artifacts_dir=run_artifacts_dir,
+    )
 
 
 def _adjust_plain_discord(
@@ -367,7 +415,7 @@ def _adjust_announce_stdout(
     adjusted = _adjust_plain_discord(
         payload,
         stdout_text,
-        job_key=_canonical_announce_job_key(job_key),
+        job_key=job_key,
         target=target,
         target_env_key=target_env_key,
         fallback_target=fallback_target,
@@ -379,28 +427,6 @@ def _adjust_announce_stdout(
         return adjusted
     adjusted["route_target"] = canonical_route_target(channel, str(adjusted["target"]))
     adjusted["notify_on_failure"] = True
-    return adjusted
-
-
-def _adjust_fde_weekly(
-    payload: dict[str, Any] | None,
-    stdout_text: str,
-    *,
-    workspace_dir: Path | None = None,
-) -> dict[str, Any] | _SuppressOutbox | None:
-    adjusted = _adjust_plain_discord(
-        payload,
-        stdout_text,
-        job_key="fde-hiring-weekly-report",
-        target_env_key=ENV_FDE_WEEKLY_DISCORD_TARGET,
-        workspace_dir=workspace_dir,
-        suppress_no_reply=False,
-    )
-    if adjusted is SUPPRESS_OUTBOX or not isinstance(adjusted, dict):
-        return adjusted
-    text = str(adjusted.get("text") or "")
-    if text.startswith(FDE_WEEKLY_FAILURE_PREFIX):
-        adjusted["notify_on_failure"] = True
     return adjusted
 
 
@@ -1101,3 +1127,12 @@ def _update_news_seen(path: Path, news: Mapping[str, Any], *, now: float) -> Non
     if not changed:
         return
     _atomic_write_bytes(path, _openclaw_json_bytes(seen, default=str))
+
+
+# Builders a task may name in the manifest's ``message_builder`` (``MessageBuilderName``).
+MESSAGE_BUILDERS: dict[str, Callable[..., dict[str, Any] | _SuppressOutbox | None]] = {
+    "plain_text": _build_plain_text,
+    "announce_stdout": _build_announce_stdout,
+    "fde_weekly": _build_fde_weekly,
+    "semi_rescue": _build_semi_rescue,
+}

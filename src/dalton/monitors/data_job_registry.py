@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat as stat_mod
 from collections.abc import Callable, Iterator
@@ -10,9 +11,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from html import escape as html_escape
 from pathlib import Path
+from typing import cast
 
-from src.dalton.monitors.models import MonitorCategory, MonitorVisibility
+from src.dalton.data_jobs.manifest import load_manifest_entries
+from src.dalton.monitors.models import (
+    MONITOR_CATEGORIES,
+    MONITOR_VISIBILITIES,
+    MonitorCategory,
+    MonitorVisibility,
+)
 from src.server.services.served_paths import may_be_artifact
+
+logger = logging.getLogger(__name__)
 
 MAX_HOST_FILE_BYTES = 25 * 1024 * 1024
 _DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -70,81 +80,38 @@ class MonitorDataJobBinding:
     source_health_check: Callable[[Path], tuple[bool, str | None]] | None = None
 
 
-SENTIMENT_DASHBOARD_JOB_KEY = "sentiment-dashboard-refresh"
-SENTIMENT_SHARED_REL_DIR = "research-outputs/sentiment-dashboard/panels/_shared"
-
-SENTIMENT_DASHBOARD_PANELS: tuple[MonitorDataJobBinding, ...] = (
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="market-overview",
-        title="市场情绪总览",
-        category="overview",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/market-overview",
-        entry_file="index.html",
-        sort_order=10,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="us-market",
-        title="美股市场情绪与监控",
-        category="us",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/us-market",
-        entry_file="index.html",
-        sort_order=20,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="cn-market",
-        title="A股情绪、资金流与拥挤度",
-        category="cn",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/cn-market",
-        entry_file="index.html",
-        sort_order=30,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="hk-market",
-        title="港股AH溢价与板块强弱",
-        category="hk",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/hk-market",
-        entry_file="index.html",
-        sort_order=40,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="asia-leverage",
-        title="日韩台融资杠杆",
-        category="asia",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/asia-leverage",
-        entry_file="index.html",
-        sort_order=50,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-    MonitorDataJobBinding(
-        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
-        slug="stocks",
-        title="美股与中国个股监控",
-        category="stocks",
-        visibility="company",
-        rel_dir="research-outputs/sentiment-dashboard/panels/stocks",
-        entry_file="index.html",
-        sort_order=60,
-        shared_rel_dir=SENTIMENT_SHARED_REL_DIR,
-    ),
-)
+def _bindings_from_manifest() -> dict[str, tuple[MonitorDataJobBinding, ...]]:
+    """Panels each data task declares under ``monitor_panels`` in the task manifest."""
+    out: dict[str, tuple[MonitorDataJobBinding, ...]] = {}
+    for entry in load_manifest_entries():
+        if not entry.monitor_panels:
+            continue
+        out[entry.job_key] = tuple(
+            MonitorDataJobBinding(
+                job_key=entry.job_key,
+                slug=panel.slug,
+                title=panel.title,
+                category=cast(MonitorCategory, panel.category),
+                visibility=cast(MonitorVisibility, panel.visibility),
+                rel_dir=panel.rel_dir,
+                entry_file=panel.entry_file,
+                data_keys=tuple(panel.data_keys),
+                sort_order=panel.sort_order,
+                shared_rel_dir=panel.shared_rel_dir,
+                approved_by_admin_user_id=panel.approved_by_admin_user_id,
+                dependencies_only=panel.dependencies_only,
+                status_rel_path=panel.status_rel_path,
+                required_status_sources=tuple(panel.required_status_sources),
+            )
+            for panel in entry.monitor_panels
+        )
+    return out
 
 
 # Only pre-registered job_keys and their fixed relative output folders under
 # ``data_root`` may be published by data tasks. Arbitrary caller paths are rejected.
+# Core registers its demo; each task's own panels come from the task manifest
+# (added by ``_register_manifest_panels`` below).
 MONITOR_DATA_JOB_REGISTRY: dict[
     str, MonitorDataJobBinding | tuple[MonitorDataJobBinding, ...]
 ] = {
@@ -157,68 +124,6 @@ MONITOR_DATA_JOB_REGISTRY: dict[
         rel_dir="research-outputs/monitor-demo",
         entry_file="index.html",
         data_keys=("metrics",),
-    ),
-    SENTIMENT_DASHBOARD_JOB_KEY: SENTIMENT_DASHBOARD_PANELS,
-    "richard-relative-dashboard-refresh": (
-        MonitorDataJobBinding(
-            job_key="richard-relative-dashboard-refresh",
-            slug="relative-strength",
-            title="相对强弱看板（中概 / 美股金融 / ETF）",
-            category="stocks",
-            visibility="company",
-            rel_dir="research-outputs/kweb-dashboard",
-            entry_file="index.html",
-            sort_order=65,
-            dependencies_only=True,
-        ),
-    ),
-    "pm-market-state": (
-        MonitorDataJobBinding(
-            job_key="pm-market-state",
-            slug="pm-market-state",
-            title="市场状态与板块强弱",
-            category="us",
-            visibility="company",
-            rel_dir="research-outputs/pm-market-state/pm-market-state",
-            entry_file="index.html",
-            sort_order=25,
-            status_rel_path="state/monitor-feeds/pm_cockpit/status.json",
-            required_status_sources=("us",),
-        ),
-        MonitorDataJobBinding(
-            job_key="pm-market-state",
-            slug="cn-sector-rotation",
-            title="A股申万行业强弱与估值",
-            category="cn",
-            visibility="company",
-            rel_dir="research-outputs/pm-market-state/cn-sector-rotation",
-            entry_file="index.html",
-            sort_order=35,
-            status_rel_path="state/monitor-feeds/pm_cockpit/status.json",
-            required_status_sources=("cn", "cn_valuation"),
-        ),
-    ),
-    "cn-intraday": MonitorDataJobBinding(
-        job_key="cn-intraday",
-        slug="cn-intraday",
-        title="A股盘中监测",
-        category="cn",
-        visibility="company",
-        rel_dir="research-outputs/cn-intraday",
-        entry_file="index.html",
-        data_keys=("snapshot",),
-        sort_order=32,
-    ),
-    "hk-momentum": MonitorDataJobBinding(
-        job_key="hk-momentum",
-        slug="hk-momentum",
-        title="港股动量指数",
-        category="hk",
-        visibility="company",
-        rel_dir="research-outputs/hk-momentum",
-        entry_file="index.html",
-        data_keys=("intraday",),
-        sort_order=45,
     ),
 }
 
@@ -376,11 +281,14 @@ def check_binding_source_health(
     return bool(info["ok"]), info["error"] if isinstance(info["error"], str) else None
 
 
-def validate_monitor_data_job_registry() -> None:
+def validate_monitor_data_job_registry(
+    registry: dict[str, MonitorDataJobBinding | tuple[MonitorDataJobBinding, ...]] | None = None,
+) -> None:
     """Ensure every registered data-job binding has a globally unique slug and entry path."""
     seen_slugs: dict[str, str] = {}
     seen_entry_paths: dict[str, str] = {}
-    for reg_key, entry in MONITOR_DATA_JOB_REGISTRY.items():
+    target = MONITOR_DATA_JOB_REGISTRY if registry is None else registry
+    for reg_key, entry in target.items():
         bindings = (entry,) if isinstance(entry, MonitorDataJobBinding) else tuple(entry)
         if not bindings:
             raise ValueError(f"Empty binding list for data job {reg_key!r}")
@@ -389,6 +297,10 @@ def validate_monitor_data_job_registry() -> None:
                 raise ValueError(
                     f"Binding job_key mismatch: registry={reg_key!r}, binding={binding.job_key!r}"
                 )
+            if binding.category not in MONITOR_CATEGORIES:
+                raise ValueError(f"Unknown monitor category {binding.category!r} in {reg_key!r}")
+            if binding.visibility not in MONITOR_VISIBILITIES:
+                raise ValueError(f"Unknown monitor visibility {binding.visibility!r} in {reg_key!r}")
             if binding.slug in seen_slugs:
                 raise ValueError(
                     f"Duplicate monitor slug {binding.slug!r} in {reg_key!r} and {seen_slugs[binding.slug]!r}"
@@ -402,7 +314,20 @@ def validate_monitor_data_job_registry() -> None:
             seen_entry_paths[entry_path] = reg_key
 
 
+
+def _register_manifest_panels() -> None:
+    """Add the manifest's panels; a bad manifest leaves Core's panels only, so the backend still starts."""
+    try:
+        candidate = {**MONITOR_DATA_JOB_REGISTRY, **_bindings_from_manifest()}
+        validate_monitor_data_job_registry(candidate)
+    except Exception:
+        logger.exception("Data-task manifest monitor panels unusable; registering Core panels only")
+        return
+    MONITOR_DATA_JOB_REGISTRY.update(candidate)
+
+
 validate_monitor_data_job_registry()
+_register_manifest_panels()
 
 
 def _split_clean_rel_parts(raw_rel: str, *, allow_leading_slash: bool = False) -> list[str] | None:
