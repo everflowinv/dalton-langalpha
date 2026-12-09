@@ -927,3 +927,97 @@ async def test_deferred_takeover_retry_persisted_when_blocked_and_enqueued_once_
     assert inserts[0]["triggered_by_user_id"] == "system:takeover_retry"
     assert "pm-market-state" not in intent_file.read_text(encoding="utf-8")
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rerun_used_up", [False, True])
+async def test_takeover_abort_queues_final_failure_notice_only_when_rerun_used_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rerun_used_up: bool,
+) -> None:
+    """A takeover abort that schedules a rerun queues no failure notice; aborting the takeover
+    rerun itself ends the slot and queues the same notice as finalize_task_run."""
+    import src.dalton.data_jobs.scheduler as sched_mod
+    from src.dalton.notify import failure_receipts as fr_mod
+
+    path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
+    now = datetime(2026, 4, 21, 9, 15, 0, tzinfo=timezone.utc)
+    slot_utc = datetime(2026, 4, 21, 9, 0, 0, tzinfo=timezone.utc)
+    deadline_utc = slot_utc + timedelta(minutes=30)
+
+    monkeypatch.setattr(
+        monitor_service,
+        "maybe_publish_data_job_monitor",
+        create_autospec(monitor_service.maybe_publish_data_job_monitor),
+    )
+    notice_spy = create_autospec(sched_mod._enqueue_data_task_failure_notice_in_tx, return_value=None)
+    monkeypatch.setattr(sched_mod, "_enqueue_data_task_failure_notice_in_tx", notice_spy)
+    wake_spy = create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None)
+    monkeypatch.setattr(fr_mod, "wake_failure_notice_dispatcher", wake_spy)
+
+    docker_client = create_autospec(DataTaskDockerClient, instance=True)
+    docker_client.list_data_task_containers.return_value = []
+    run_id = "run-x-retry" if rerun_used_up else "run-x-1"
+    run_row = {
+        "run_id": run_id,
+        "job_key": "job-x",
+        "status": "running",
+        "container_id": "cid-x",
+        "runner": "container",
+        "trigger_source": "manual" if rerun_used_up else "cron",
+        "scheduled_slot_utc": slot_utc,
+        "deadline_utc": deadline_utc,
+        "triggered_by_user_id": "system:takeover_retry" if rerun_used_up else None,
+        "enabled": True,
+        "paused_by_user": False,
+        "deleted_at": None,
+        "timeout_seconds": 1800,
+    }
+    slot_row = {
+        "slot_id": 1,
+        "generation": 13,
+        "slot_state": "running",
+        "active_run_id": run_id,
+        "active_job_key": "job-x",
+    }
+    if rerun_used_up:
+        steps = [
+            {"fetchone": slot_row},
+            {"fetchone": run_row},
+            {"rowcount": 1},  # UPDATE runs -> aborted
+            {"rowcount": 1},  # UPDATE slot -> idle
+        ]
+    else:
+        steps = [
+            {"fetchone": slot_row},
+            {"fetchone": run_row},
+            {"rowcount": 1},  # UPDATE runs -> aborted
+            {"rowcount": 1},  # UPDATE defs consecutive_failures
+            {"fetchone": None},  # no prior takeover retry
+            {"rowcount": 1, "fetchone": {"run_id": "run-x-retry"}},  # INSERT rerun
+            {"rowcount": 1},  # UPDATE slot -> idle
+        ]
+    lock_conn, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(10)])
+    conn, _state = _make_autospec_db(steps)
+
+    outcome = await recover_on_takeover(
+        conn,
+        lock_conn=lock_conn,
+        docker_client=docker_client,
+        path_map=path_map,
+        now_utc=now,
+    )
+    assert outcome == "aborted"
+    if rerun_used_up:
+        notice_spy.assert_awaited_once()
+        kwargs = notice_spy.await_args.kwargs
+        assert kwargs["job_key"] == "job-x"
+        assert kwargs["run_id"] == run_id
+        assert kwargs["terminal_status"] == "aborted"
+        assert kwargs["scheduled_slot_utc"] == slot_utc
+        assert "scheduler_takeover_aborted" in str(kwargs["failure_reason"])
+        wake_spy.assert_called_once()
+    else:
+        notice_spy.assert_not_awaited()
+        wake_spy.assert_not_called()

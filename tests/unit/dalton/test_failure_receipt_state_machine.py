@@ -5684,3 +5684,288 @@ async def test_data_task_r3_real_write_empty_filtered_empty_legacy_dm_claim_rout
     )
     assert b_claim["claim_status"] == "claimed"
 
+
+
+# ---------------------------------------------------------------------------
+# final_failure_alert (manifest, on by default): ops alert, at most once per task per day
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_declared_final_failure_alert_goes_to_ops_targets_once_per_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task with its own push off and ``final_failure_alert`` on alerts the ops targets once
+    per day; the claim authorizes it; without ops targets nothing is sent."""
+    monkeypatch.setenv("DALTON_FAILURE_NOTICE_ENABLED", "1")
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-final-failure-001")
+    monkeypatch.setattr(
+        claims_mod,
+        "final_failure_alert_enabled",
+        create_autospec(
+            claims_mod.final_failure_alert_enabled,
+            side_effect=lambda job_key: job_key == "job-declared",
+        ),
+    )
+    db = _InMemoryFailureNoticeDB(now=NOW)
+    admin_uid = "admin-primary-1"
+    db.add_identity(admin_uid, "feishu", "ou_admin_final")
+    ops_group = "feishu:chat:oc_example_ops_group"
+    db.ops_notify_targets = [ops_group]
+    db.ops_notify_revision = 1
+    db.data_task_defs["job-declared"] = {"enabled": True, "notify_enabled": False}
+    conn = db.make_conn()
+
+    async def _enqueue(job_key: str, day: str) -> dict[str, Any] | None:
+        return await fr_mod.enqueue_failure_notice_in_tx(
+            conn,
+            subject_kind="data_task",
+            subject_id=str(uuid4()),
+            source_key=job_key,
+            recipient_user_id=admin_uid,
+            failure_reason="exit_code_1",
+            dedup_window_key=f"final_failure_day:{day}",
+            metadata={"job_key": job_key, "run_date": day, "view_hint": "运行记录"},
+            data_task_notify_enabled=False,
+            data_task_notify_status="skipped",
+            data_task_ops_only=True,
+        )
+
+    # 1. Final failure -> one notice to the ops group only.
+    first = await _enqueue("job-declared", "2026-11-27")
+    assert first is not None and first["aggregate_status"] == "retrying"
+    assert [db.targets[t]["target"] for t in first["target_receipt_ids"]] == [ops_group]
+    text = db.targets[first["target_receipt_ids"][0]]["payload_json"]
+    text = (json.loads(text) if isinstance(text, str) else text)["text"]
+    assert "日期：2026-11-27" in text and "查看：运行记录" in text
+
+    claimed_rows = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    row = next(r for r in claimed_rows if r["target"] == ops_group)
+    plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=row["target_receipt_id"],
+        claim_token=row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert plan["authorized"] is True
+
+    # 2. Another failed run the same day -> suppressed, no new targets.
+    again = await _enqueue("job-declared", "2026-11-27")
+    assert again is not None and again["suppressed"] is True
+    assert again["target_receipt_ids"] == []
+
+    # 3. The next day alerts again.
+    next_day = await _enqueue("job-declared", "2026-11-28")
+    assert next_day is not None and len(next_day["target_receipt_ids"]) == 1
+
+    # 3b. A group receipt without the persisted ops source falls back to the task's push
+    # switch (off here), so the claim is denied.
+    nd_tr_id = next_day["target_receipt_ids"][0]
+    db.targets[nd_tr_id]["payload_json"].pop("targets_source", None)
+    nd_rows = await fr_mod.claim_due_failure_notice_targets(limit=5, conn=conn)
+    nd_row = next(r for r in nd_rows if r["target_receipt_id"] == nd_tr_id)
+    nd_plan = await claims_mod.authorize_failure_notice_plan(
+        target_receipt_id=nd_tr_id,
+        claim_token=nd_row["claim_token"],
+        conn=conn,
+        now=db.now,
+    )
+    assert nd_plan["authorized"] is False
+    assert nd_plan["code"] == "task_notify_disabled"
+
+    # 4. No ops targets configured -> not sent, no fallback to the admin's DM.
+    db.ops_notify_targets = None
+    db.data_task_defs["job-declared-2"] = {"enabled": True, "notify_enabled": False}
+    no_targets = await _enqueue("job-declared-2", "2026-11-27")
+    assert no_targets is not None
+    assert no_targets["aggregate_status"] == "not_applicable"
+    assert no_targets["target_receipt_ids"] == []
+
+
+def _final_failure_finalize_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    retry_crons: list[str],
+    final_failure_alert: bool | None = None,
+) -> tuple[Any, list[dict[str, Any]], Any]:
+    from src.dalton.data_jobs import container_runner as cr_mod
+    from src.dalton.data_jobs import manifest as manifest_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+
+    enq_calls: list[dict[str, Any]] = []
+
+    async def _fake_enq(conn: Any, **kwargs: Any) -> dict[str, Any]:
+        enq_calls.append(kwargs)
+        return {"notice_id": str(uuid4()), "aggregate_status": "retrying"}
+
+    monkeypatch.setattr(
+        fr_mod,
+        "enqueue_failure_notice_in_tx",
+        create_autospec(fr_mod.enqueue_failure_notice_in_tx, side_effect=_fake_enq),
+    )
+    monkeypatch.setattr(
+        fr_mod,
+        "bump_failure_notice_recovery_epoch_in_tx",
+        create_autospec(fr_mod.bump_failure_notice_recovery_epoch_in_tx, return_value=1),
+    )
+    monkeypatch.setattr(
+        fr_mod,
+        "wake_failure_notice_dispatcher",
+        create_autospec(fr_mod.wake_failure_notice_dispatcher, return_value=None),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "check_scheduler_lock",
+        create_autospec(sched_mod.check_scheduler_lock, return_value=None),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "freeze_task_run_artifacts",
+        create_autospec(sched_mod.freeze_task_run_artifacts, return_value=None),
+    )
+    # ``None`` leaves the field out, so the entry takes the manifest default.
+    extra = {} if final_failure_alert is None else {"final_failure_alert": final_failure_alert}
+    entry = manifest_mod.DataTaskManifestEntry(
+        task_code="TX1",
+        job_key="job-declared",
+        title="declared",
+        batch_no=1,
+        cron="0 6 * * *",
+        timezone="Asia/Shanghai",
+        source_lag_retry_crons=retry_crons,
+        command="true",
+        command_argv=["true"],
+        **extra,
+    )
+    fake_manifest = manifest_mod.DataTaskManifest(tasks=[entry])
+    monkeypatch.setattr(
+        sched_mod,
+        "load_data_task_manifest",
+        create_autospec(manifest_mod.load_data_task_manifest, return_value=fake_manifest),
+    )
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+
+    @asynccontextmanager
+    async def _tx():
+        yield
+
+    @asynccontextmanager
+    async def _cur(*_a: Any, **_kw: Any):
+        cur = create_autospec(psycopg.AsyncCursor, instance=True)
+        cur.rowcount = 1
+        cur.fetchone.return_value = {"consecutive_failures": 1}
+        yield cur
+
+    conn.transaction.side_effect = _tx
+    conn.cursor.side_effect = _cur
+    paths = cr_mod.DataTaskPathMap(host_var_dir=tmp_path, backend_var_dir=tmp_path)
+
+    async def _finalize(*, ok: bool, details: dict[str, Any] | None = None) -> None:
+        from src.dalton.data_jobs import evaluators as eval_mod
+
+        slot = datetime.now(timezone.utc)
+        claimed = sched_mod.ClaimedTaskRun(
+            run_id=str(uuid4()),
+            job_key="job-declared",
+            generation=1,
+            runner="container",
+            command_argv=["true"],
+            workdir="/tmp",
+            timeout_seconds=300,
+            no_output_timeout_seconds=120,
+            required_secrets=[],
+            notify_enabled=False,
+            scheduled_slot_utc=slot,
+            deadline_utc=slot + timedelta(minutes=10),
+            timezone="Asia/Shanghai",
+            is_trial=False,
+            trigger_source="cron",
+        )
+        await sched_mod.finalize_task_run(
+            conn,
+            lock_conn=create_autospec(psycopg.AsyncConnection, instance=True),
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=cr_mod.ContainerInspectionOutcome(
+                container_id=None,
+                running=False,
+                exit_code=0 if ok else 1,
+                oom_killed=False,
+                log_tail="",
+            ),
+            evaluation=eval_mod.TaskEvaluationResult(
+                ok=ok,
+                status="succeeded" if ok else "failed",
+                failure_reason=None if ok else "exit_code_1",
+                details=details or {},
+            ),
+            path_map=paths,
+        )
+
+    return _finalize, enq_calls, sched_mod
+
+
+@pytest.mark.asyncio
+async def test_finalize_default_task_failure_enqueues_ops_only_daily_alert(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A task that does not mention ``final_failure_alert`` alerts by default."""
+    finalize, enq_calls, _ = _final_failure_finalize_fixture(monkeypatch, tmp_path, retry_crons=[])
+
+    await finalize(ok=True)
+    assert enq_calls == []
+
+    await finalize(ok=False)
+    assert len(enq_calls) == 1
+    call = enq_calls[0]
+    assert call["data_task_ops_only"] is True
+    assert call["dedup_window_key"].startswith("final_failure_day:")
+    assert call["metadata"]["run_date"] == call["dedup_window_key"].split(":", 1)[1]
+    assert call["metadata"]["view_hint"]
+
+
+@pytest.mark.asyncio
+async def test_finalize_waits_for_same_day_source_lag_retry_before_alerting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    finalize, enq_calls, sched_mod = _final_failure_finalize_fixture(
+        monkeypatch, tmp_path, retry_crons=["30 18 * * *"]
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "compute_remaining_source_lag_retry_slots_utc",
+        create_autospec(
+            sched_mod.compute_remaining_source_lag_retry_slots_utc,
+            return_value=[datetime.now(timezone.utc) + timedelta(hours=1)],
+        ),
+    )
+    await finalize(ok=False, details={"source_lag_only": True})
+    assert enq_calls == []
+
+    await finalize(ok=False, details={"source_lag_only": False})
+    assert len(enq_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_finalize_task_declaring_final_failure_alert_off_sends_no_ops_alert(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``final_failure_alert: false`` keeps the old path: with the task's own push off the
+    notice is recorded as not applicable and nothing is sent."""
+    finalize, enq_calls, _ = _final_failure_finalize_fixture(
+        monkeypatch, tmp_path, retry_crons=[], final_failure_alert=False
+    )
+    await finalize(ok=False)
+    assert len(enq_calls) == 1
+    call = enq_calls[0]
+    assert call["data_task_ops_only"] is False
+    assert call["dedup_window_key"] is None
+    assert call["data_task_notify_enabled"] is False
+    # With these arguments enqueue records "not_applicable" and sends nothing
+    # (step 1 of test_data_task_enqueue_and_claim_respect_push_settings_and_exclude_notify_on_failure).

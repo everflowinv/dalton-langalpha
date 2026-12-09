@@ -812,6 +812,7 @@ async def evaluate_data_task_failure_notice_eligibility(
     notify_status: str | None = None,
     evaluate_eligibility_fn: Callable[..., Awaitable[tuple[bool, str | None, list[str]]]] | None = None,
     source_out: list[str] | None = None,
+    ops_targets_only: bool = False,
 ) -> tuple[bool, str | None, list[tuple[str, str]], set[tuple[str, str]]]:
     """Evaluate data-task push settings, ops/fallback targets, and ``notify_on_failure`` overlap.
 
@@ -832,7 +833,9 @@ async def evaluate_data_task_failure_notice_eligibility(
     if not cleaned_job_key:
         return (False, "toggle_off", [], set())
 
-    if task_notify_enabled is False:
+    # ``ops_targets_only``: the task's manifest ``final_failure_alert`` is on, so the notice
+    # goes to the deployment's ops notify targets only, whether or not the task's own push is on.
+    if task_notify_enabled is False and not ops_targets_only:
         return (False, "task_notify_disabled", [], set())
 
     def_storage_mode: str | None = None
@@ -1000,6 +1003,9 @@ async def evaluate_data_task_failure_notice_eligibility(
         )
         return (False, "ops_targets_silenced", [], set())
 
+    if ops_targets_only:
+        return (False, "ops_targets_unconfigured", [], set())
+
     if not ops_read_failed:
         if ops_snapshot is not None and ops_snapshot.configured and raw_ops_count > 0:
             logger.warning(
@@ -1111,7 +1117,16 @@ def _build_failure_notice_payload(
     safe_detail = _sanitize_text(detail, max_chars=260) if detail else ""
     safe_meta: dict[str, Any] = {}
     if isinstance(metadata, Mapping):
-        for k in ("automation_name", "job_key", "thread_id", "workspace_id", "reset_at", "cooldown_key"):
+        for k in (
+            "automation_name",
+            "job_key",
+            "thread_id",
+            "workspace_id",
+            "reset_at",
+            "cooldown_key",
+            "run_date",
+            "view_hint",
+        ):
             val = metadata.get(k)
             if val is not None and str(val).strip():
                 safe_meta[k] = _sanitize_text(val, max_chars=160)
@@ -1121,10 +1136,14 @@ def _build_failure_notice_payload(
         lines.insert(1, f"任务：{safe_meta['automation_name']}")
     elif safe_meta.get("job_key"):
         lines.insert(1, f"任务：{safe_meta['job_key']}")
+    if safe_meta.get("run_date"):
+        lines.insert(2, f"日期：{safe_meta['run_date']}")
     if safe_meta.get("reset_at"):
         lines.append(f"预计恢复：{safe_meta['reset_at']}")
     if safe_detail and safe_detail != reason_zh:
         lines.append(f"详情：{safe_detail}")
+    if safe_meta.get("view_hint"):
+        lines.append(f"查看：{safe_meta['view_hint']}")
     plain_text = "\n".join(lines)
 
     payload: dict[str, Any] = {
@@ -1143,10 +1162,14 @@ def _build_failure_notice_payload(
             md_lines.insert(0, f"**任务**：{safe_meta['automation_name']}")
         elif safe_meta.get("job_key"):
             md_lines.insert(0, f"**任务**：{safe_meta['job_key']}")
+        if safe_meta.get("run_date"):
+            md_lines.insert(1, f"**日期**：{safe_meta['run_date']}")
         if safe_meta.get("reset_at"):
             md_lines.append(f"**预计恢复**：{safe_meta['reset_at']}")
         if safe_detail and safe_detail != reason_zh:
             md_lines.append(f"**详情**：{safe_detail}")
+        if safe_meta.get("view_hint"):
+            md_lines.append(f"**查看**：{safe_meta['view_hint']}")
         payload["card"] = {
             "schema": "2.0",
             "config": {"wide_screen_mode": True},
@@ -1220,6 +1243,7 @@ async def enqueue_failure_notice_in_tx(
     data_task_notify_enabled: bool | None = None,
     data_task_notify_status: str | None = None,
     data_task_failure_code: str | None = None,
+    data_task_ops_only: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically enqueue one failure notice + per-target receipts inside the caller's tx.
 
@@ -1319,6 +1343,7 @@ async def enqueue_failure_notice_in_tx(
                 task_notify_enabled=data_task_notify_enabled,
                 notify_status=data_task_notify_status,
                 source_out=dt_source_out,
+                ops_targets_only=data_task_ops_only,
             )
         )
         if dt_source_out:
@@ -1370,6 +1395,7 @@ async def enqueue_failure_notice_in_tx(
             "toggle_off",
             "unknown_task",
             "ops_targets_silenced",
+            "ops_targets_unconfigured",
         ):
             terminal_agg = "not_applicable"
         elif (candidate_targets and len(uncovered_targets) == 0) or (not candidate_targets and covered):
