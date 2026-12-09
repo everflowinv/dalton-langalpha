@@ -551,6 +551,14 @@ def declare_model_basis(
         "confirmed_by": "declared",
         "evidence": ev_str or "",
     }
+    if fiscal_year_end_month is not None:
+        sheet_entry["fiscal_year_end_month"] = int(fiscal_year_end_month)
+    elif (
+        isinstance(prev_entry.get("fiscal_year_end_month"), int)
+        and not isinstance(prev_entry.get("fiscal_year_end_month"), bool)
+        and str(prev_entry.get("confirmed_by") or "").strip().lower() != "value_match"
+    ):
+        sheet_entry["fiscal_year_end_month"] = int(prev_entry["fiscal_year_end_month"])
     sheets[target_key] = sheet_entry
 
     mpath.parent.mkdir(parents=True, exist_ok=True)

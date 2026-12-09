@@ -2601,6 +2601,11 @@ def _apply_edit_plan_core(
     for sh_n, notes_list in sorted(sheet_disclosure_notes.items()):
         if notes_list:
             collected_source_notes[sh_n] = " ; ".join(notes_list)
+    plan_source_notes = plan.get("source_notes")
+    if isinstance(plan_source_notes, dict):
+        for raw_k, raw_v in plan_source_notes.items():
+            if isinstance(raw_k, str) and isinstance(raw_v, str) and raw_k.strip() and raw_v.strip():
+                collected_source_notes[raw_k.strip()] = raw_v.strip()
     if collected_source_notes:
         coord_map["source_notes"] = dict(sorted(collected_source_notes.items()))
 
