@@ -25,6 +25,7 @@ function createWrapper() {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
   vi.resetModules();
@@ -324,5 +325,213 @@ describe('useCapabilities build-time initial state and server authority', () => 
       expect(mockApiGet).toHaveBeenCalledTimes(2);
       expect(screen.getByTestId('feishu-cap')).toHaveTextContent('true');
     });
+  });
+});
+
+describe('useCapabilities status, capabilityState and saved answer', () => {
+  type Probe = {
+    status: string;
+    state: (id: string) => string;
+    has: (id: string) => boolean;
+    retry: () => void;
+  };
+
+  async function renderProbe(daltonUi: string): Promise<{ current: Probe }> {
+    vi.stubEnv('VITE_DALTON_UI', daltonUi);
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.resetModules();
+    const { useCapabilities } = await import('../useCapabilities');
+    const ref = { current: null as unknown as Probe };
+    function Probe() {
+      const caps = useCapabilities();
+      ref.current = {
+        status: caps.status,
+        state: (id) => caps.capabilityState(id as never),
+        has: (id) => caps.hasCapability(id as never),
+        retry: caps.retry,
+      };
+      return <span data-testid="status">{caps.status}</span>;
+    }
+    render(<Probe />, { wrapper: createWrapper() });
+    return ref;
+  }
+
+  function saveEntry(fingerprint: string, capabilities: string[]) {
+    window.localStorage.setItem('dalton.capabilities.last', fingerprint);
+    window.localStorage.setItem(
+      `dalton.capabilities.${fingerprint}`,
+      JSON.stringify({ profile: 'everflow', capabilities, fingerprint }),
+    );
+  }
+
+  it('reports loading with unknown capabilities while the first request is in flight', async () => {
+    mockApiGet.mockImplementation(() => new Promise(() => {}) as ReturnType<typeof api.get>);
+    const probe = await renderProbe('true');
+
+    expect(screen.getByTestId('status')).toHaveTextContent('loading');
+    expect(probe.current.state('data_jobs')).toBe('unknown');
+    // Existing callers keep the build default table until step 2.
+    expect(probe.current.has('data_jobs')).toBe(true);
+    expect(mockApiGet).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
+  });
+
+  it('reports ready from the server answer and saves it under its fingerprint', async () => {
+    mockApiGet.mockResolvedValue({
+      data: { profile: 'everflow', capabilities: ['transcription'], fingerprint: 'fpA' },
+    } as Awaited<ReturnType<typeof api.get>>);
+    const probe = await renderProbe('true');
+
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('ready'));
+    expect(probe.current.state('transcription')).toBe('on');
+    expect(probe.current.state('data_jobs')).toBe('off');
+    expect(probe.current.has('data_jobs')).toBe(false);
+    expect(window.localStorage.getItem('dalton.capabilities.last')).toBe('fpA');
+    expect(JSON.parse(window.localStorage.getItem('dalton.capabilities.fpA') ?? '{}')).toEqual({
+      capabilities: ['transcription'],
+      fingerprint: 'fpA',
+    });
+  });
+
+  it('uses the saved answer at once and keeps it when the refresh fails', async () => {
+    saveEntry('fpA', ['data_jobs']);
+    mockApiGet.mockRejectedValue(new Error('503'));
+    const probe = await renderProbe('true');
+
+    expect(screen.getByTestId('status')).toHaveTextContent('cached');
+    expect(probe.current.state('data_jobs')).toBe('on');
+    expect(probe.current.state('channel_feishu')).toBe('off');
+
+    await waitFor(() => expect(mockApiGet).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByTestId('status')).toHaveTextContent('cached');
+    expect(probe.current.state('data_jobs')).toBe('on');
+  });
+
+  it('reports failed with unknown capabilities when retries run out and nothing is saved, and retry asks again', async () => {
+    mockApiGet.mockRejectedValue(new Error('503'));
+    const probe = await renderProbe('true');
+
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('failed'), {
+      timeout: 4000,
+    });
+    expect(probe.current.state('data_jobs')).toBe('unknown');
+    expect(probe.current.state('native_oauth_sync')).toBe('unknown');
+
+    mockApiGet.mockResolvedValue({
+      data: { profile: 'everflow', capabilities: ['native_oauth_sync'], fingerprint: 'fpB' },
+    } as Awaited<ReturnType<typeof api.get>>);
+    probe.current.retry();
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('ready'));
+    expect(probe.current.state('native_oauth_sync')).toBe('on');
+  });
+
+  it('sends no request in an upstream build: upstream features on, Dalton-only capabilities off', async () => {
+    saveEntry('fpA', ['data_jobs']);
+    const probe = await renderProbe('false');
+
+    expect(screen.getByTestId('status')).toHaveTextContent('upstream');
+    expect(probe.current.state('native_oauth_sync')).toBe('on');
+    expect(probe.current.state('data_jobs')).toBe('off');
+    probe.current.retry();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockApiGet).not.toHaveBeenCalled();
+  });
+
+  it('takes only the capability set from a saved entry, never its profile or brand', async () => {
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    vi.stubEnv('VITE_BRAND_NAME', '');
+    vi.resetModules();
+    window.localStorage.setItem('dalton.capabilities.last', 'fpA');
+    window.localStorage.setItem(
+      'dalton.capabilities.fpA',
+      JSON.stringify({
+        profile: 'everflow',
+        capabilities: ['data_jobs'],
+        fingerprint: 'fpA',
+        brand_name: 'Everflow',
+        ticker_logos: true,
+      }),
+    );
+    mockApiGet.mockImplementation(() => new Promise(() => {}) as ReturnType<typeof api.get>);
+    const { useCapabilities } = await import('../useCapabilities');
+
+    function SavedProbe() {
+      const caps = useCapabilities();
+      return (
+        <div>
+          <span data-testid="status">{caps.status}</span>
+          <span data-testid="profile">{caps.profile}</span>
+          <span data-testid="brand">{caps.brandName}</span>
+          <span data-testid="ticker">{String(caps.tickerLogosEnabled)}</span>
+          <span data-testid="loaded">{String(caps.isLoaded)}</span>
+          <span data-testid="loading">{String(caps.isLoading)}</span>
+          <span data-testid="jobs">{caps.capabilityState('data_jobs')}</span>
+        </div>
+      );
+    }
+    render(<SavedProbe />, { wrapper: createWrapper() });
+
+    expect(screen.getByTestId('status')).toHaveTextContent('cached');
+    expect(screen.getByTestId('jobs')).toHaveTextContent('on');
+    expect(screen.getByTestId('profile')).toHaveTextContent('core');
+    expect(screen.getByTestId('brand')).toHaveTextContent('Dalton');
+    expect(screen.getByTestId('ticker')).toHaveTextContent('false');
+    expect(screen.getByTestId('loaded')).toHaveTextContent('false');
+    // A saved set shows only as `cached`; the Core loading placeholder still waits for the server.
+    expect(screen.getByTestId('loading')).toHaveTextContent('true');
+  });
+
+  it('ignores a corrupt saved entry without throwing', async () => {
+    window.localStorage.setItem('dalton.capabilities.last', 'fpA');
+    window.localStorage.setItem(
+      'dalton.capabilities.fpA',
+      JSON.stringify({ capabilities: ['data_jobs', 42], fingerprint: 'fpA', brand_name: { bad: 1 } }),
+    );
+    mockApiGet.mockImplementation(() => new Promise(() => {}) as ReturnType<typeof api.get>);
+    const probe = await renderProbe('true');
+
+    expect(screen.getByTestId('status')).toHaveTextContent('loading');
+    expect(probe.current.state('data_jobs')).toBe('unknown');
+  });
+
+  it('keeps a well-formed saved set even when its other fields are odd', async () => {
+    window.localStorage.setItem('dalton.capabilities.last', 'fpA');
+    window.localStorage.setItem(
+      'dalton.capabilities.fpA',
+      JSON.stringify({ capabilities: ['data_jobs'], fingerprint: 'fpA', brand_name: 7, profile: 3 }),
+    );
+    mockApiGet.mockImplementation(() => new Promise(() => {}) as ReturnType<typeof api.get>);
+    const probe = await renderProbe('true');
+
+    expect(screen.getByTestId('status')).toHaveTextContent('cached');
+    expect(probe.current.state('data_jobs')).toBe('on');
+  });
+
+  it('only reads the entry that matches the saved fingerprint and drops the old entry on a new fingerprint', async () => {
+    window.localStorage.setItem('dalton.capabilities.last', 'fpOld');
+    window.localStorage.setItem(
+      'dalton.capabilities.fpOld',
+      JSON.stringify({ profile: 'everflow', capabilities: ['data_jobs'], fingerprint: 'fpOther' }),
+    );
+    let resolveFetch!: (val: unknown) => void;
+    mockApiGet.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve as (val: unknown) => void;
+        }) as ReturnType<typeof api.get>,
+    );
+    const probe = await renderProbe('true');
+
+    // The stored entry belongs to another fingerprint, so nothing is reused.
+    expect(screen.getByTestId('status')).toHaveTextContent('loading');
+
+    saveEntry('fpOld', ['data_jobs']);
+    resolveFetch({ data: { profile: 'everflow', capabilities: ['bbg'], fingerprint: 'fpNew' } });
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('ready'));
+    expect(probe.current.state('bbg')).toBe('on');
+    expect(window.localStorage.getItem('dalton.capabilities.last')).toBe('fpNew');
+    expect(window.localStorage.getItem('dalton.capabilities.fpOld')).toBeNull();
+    expect(window.localStorage.getItem('dalton.capabilities.fpNew')).not.toBeNull();
   });
 });

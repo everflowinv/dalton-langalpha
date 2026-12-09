@@ -1,10 +1,11 @@
-import { useContext, useEffect, useMemo } from 'react';
+import { useCallback, useContext, useEffect, useMemo } from 'react';
 import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query';
 import { api } from '@/api/client';
 import {
   BRAND_NAME,
   DALTON_PROFILE,
   isCoreProfileBuild,
+  isDaltonBuild,
   type DaltonProfile,
 } from '@/config/brand';
 import { setRuntimeBrandName, syncDocumentTitle } from '@/config/publicConfig';
@@ -155,10 +156,97 @@ export async function fetchDaltonCapabilities(): Promise<CapabilitiesApiResponse
   return data;
 }
 
+/**
+ * Where the capability answer comes from:
+ * - `ready`: the server answered in this session (a background refresh may be running).
+ * - `loading`: first request in flight, nothing saved to fall back on.
+ * - `cached`: the last good capability set (this session's or saved in the browser)
+ *   is in use because this session has no answer yet, or its last refresh failed.
+ * - `failed`: retries are used up and nothing is saved.
+ * - `upstream`: not a Dalton build; no request is sent.
+ */
+export type CapabilitiesStatus = 'ready' | 'loading' | 'cached' | 'failed' | 'upstream';
+
+/** `unknown` while capabilities are `loading` or `failed`. */
+export type CapabilityState = 'on' | 'off' | 'unknown';
+
+/** Features the upstream build already ships; Dalton-only capabilities are off there. */
+const UPSTREAM_CAPABILITY_SET: ReadonlySet<CapabilityId> = new Set<CapabilityId>([
+  'native_oauth_sync',
+]);
+
+const CACHE_POINTER_KEY = 'dalton.capabilities.last';
+const cacheEntryKey = (fingerprint: string) => `dalton.capabilities.${fingerprint}`;
+
+/**
+ * Only the capability set is saved: profile and brand come from brand.ts or this
+ * session's server answer, so a saved entry from another deployment on the same
+ * origin never changes the deployment form.
+ */
+interface SavedCapabilities {
+  capabilities: CapabilityId[];
+  fingerprint: string;
+}
+
+let savedCapabilities: SavedCapabilities | null | undefined;
+
+function readSavedCapabilities(): SavedCapabilities | null {
+  if (savedCapabilities !== undefined) return savedCapabilities;
+  let found: SavedCapabilities | null = null;
+  try {
+    const fingerprint = window.localStorage.getItem(CACHE_POINTER_KEY);
+    const raw = fingerprint ? window.localStorage.getItem(cacheEntryKey(fingerprint)) : null;
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object') {
+      const { capabilities, fingerprint: savedFingerprint } = parsed as Record<string, unknown>;
+      if (
+        fingerprint &&
+        savedFingerprint === fingerprint &&
+        Array.isArray(capabilities) &&
+        capabilities.every((cap) => typeof cap === 'string')
+      ) {
+        found = { capabilities: capabilities as CapabilityId[], fingerprint };
+      }
+    }
+  } catch {
+    // Storage unavailable or corrupt: run without a saved answer.
+  }
+  savedCapabilities = found;
+  return found;
+}
+
+function saveCapabilities(data: CapabilitiesApiResponse): void {
+  const fingerprint = data.fingerprint;
+  if (!fingerprint || !Array.isArray(data.capabilities)) return;
+  const entry: SavedCapabilities = { capabilities: data.capabilities, fingerprint };
+  savedCapabilities = entry;
+  try {
+    const previous = window.localStorage.getItem(CACHE_POINTER_KEY);
+    window.localStorage.setItem(cacheEntryKey(fingerprint), JSON.stringify(entry));
+    window.localStorage.setItem(CACHE_POINTER_KEY, fingerprint);
+    if (previous && previous !== fingerprint) {
+      window.localStorage.removeItem(cacheEntryKey(previous));
+    }
+  } catch {
+    // Storage full or blocked: the in-memory copy still serves this page.
+  }
+}
+
+async function fetchAndSaveCapabilities(): Promise<CapabilitiesApiResponse> {
+  const data = await fetchDaltonCapabilities();
+  saveCapabilities(data);
+  return data;
+}
+
 export interface UseCapabilitiesResult {
   profile: DaltonProfile;
   capabilities: ReadonlySet<CapabilityId>;
   hasCapability: (required: CapabilityRequirement) => boolean;
+  /** On / off / unknown for one capability; unknown while `loading` or `failed`. */
+  capabilityState: (id: CapabilityId) => CapabilityState;
+  status: CapabilitiesStatus;
+  /** Ask the server again (for a "retry" button on a `failed` placeholder). */
+  retry: () => void;
   brandName: string;
   fingerprint: string | null;
   /** Whether `/api/v1/market-data/logos/{symbol}` is backed by Ginlix Data. */
@@ -192,12 +280,13 @@ const FALLBACK_QUERY_CLIENT = new QueryClient({
 export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabilitiesResult {
   const { enabled = true } = options;
   const contextClient = useContext(QueryClientContext);
-  const queryEnabled = enabled && contextClient !== undefined;
+  const upstream = !isDaltonBuild;
+  const queryEnabled = enabled && contextClient !== undefined && !upstream;
 
   const query = useQuery<CapabilitiesApiResponse>(
     {
       queryKey: queryKeys.dalton.capabilities(),
-      queryFn: fetchDaltonCapabilities,
+      queryFn: fetchAndSaveCapabilities,
       enabled: queryEnabled,
       staleTime: 60_000,
       refetchOnWindowFocus: true,
@@ -206,12 +295,27 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
     contextClient ?? FALLBACK_QUERY_CLIENT,
   );
 
+  const saved = upstream ? null : readSavedCapabilities();
+  // The saved set only stands in for the capability list; everything else below
+  // reads this session's answer or the build values, as before.
+  const knownCapabilities: readonly CapabilityId[] | undefined =
+    query.data?.capabilities ?? saved?.capabilities;
+
+  let status: CapabilitiesStatus;
+  if (upstream) status = 'upstream';
+  else if (query.data && !query.isError) status = 'ready';
+  else if (knownCapabilities) status = 'cached';
+  else if (query.isError) status = 'failed';
+  else status = 'loading';
+
+  // Until step 2 removes the build default table, `hasCapability` keeps falling
+  // back to it when nothing is known; `capabilityState` reports unknown instead.
   const capabilities = useMemo<ReadonlySet<CapabilityId>>(() => {
-    if (query.data?.capabilities) {
-      return new Set(query.data.capabilities);
+    if (knownCapabilities) {
+      return new Set(knownCapabilities);
     }
     return getBuildDefaultCapabilitySet();
-  }, [query.data?.capabilities]);
+  }, [knownCapabilities]);
 
   const profile: DaltonProfile = query.data?.profile ?? DALTON_PROFILE;
   const serverBrandName =
@@ -246,10 +350,28 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
     [capabilities],
   );
 
+  const capabilityState = useMemo(
+    () =>
+      (id: CapabilityId): CapabilityState => {
+        if (status === 'upstream') return UPSTREAM_CAPABILITY_SET.has(id) ? 'on' : 'off';
+        if (!knownCapabilities) return 'unknown';
+        return capabilities.has(id) ? 'on' : 'off';
+      },
+    [status, knownCapabilities, capabilities],
+  );
+
+  const { refetch } = query;
+  const retry = useCallback(() => {
+    if (queryEnabled) void refetch();
+  }, [queryEnabled, refetch]);
+
   return {
     profile,
     capabilities,
     hasCapability,
+    capabilityState,
+    status,
+    retry,
     brandName,
     fingerprint: query.data?.fingerprint ?? null,
     tickerLogosEnabled,
