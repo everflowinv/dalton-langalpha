@@ -27,6 +27,11 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+try:
+    from scripts.dalton import log_redaction as _log_redaction
+except ImportError:
+    import log_redaction as _log_redaction  # type: ignore[no-redef]
+
 logger = logging.getLogger("researchdata_bridge")
 
 CACHE_KEY_VERSION = 4
@@ -1117,11 +1122,23 @@ class AlphaEngineSearchCache:
     def _warn_degraded(self, action: str, exc: BaseException) -> None:
         if not self._degraded_warned:
             self._degraded_warned = True
-            logger.warning(
-                "AlphaEngine search cache degraded to passthrough (%s: %s)",
-                action,
-                type(exc).__name__,
-            )
+            raw_path = getattr(exc, "filename", None) if isinstance(exc, OSError) else None
+            safe_path = _log_redaction.sanitize_log_path(raw_path or self.db_path)
+            if isinstance(exc, OSError) and exc.errno is not None:
+                logger.warning(
+                    "AlphaEngine search cache degraded to passthrough (%s: %s errno=%s path=%s)",
+                    action,
+                    type(exc).__name__,
+                    exc.errno,
+                    safe_path,
+                )
+            else:
+                logger.warning(
+                    "AlphaEngine search cache degraded to passthrough (%s: %s path=%s)",
+                    action,
+                    type(exc).__name__,
+                    safe_path,
+                )
 
     def _chmod_secure(self) -> None:
         for suffix in ("", "-wal", "-shm"):
@@ -3401,6 +3418,7 @@ class AlphaEngineTeamQueryLogger:
             with self._lock:
                 if not self._can_write_locked():
                     return False
+                log_file: Path = self.log_dir
                 try:
                     today_str = str(entry.get("day") or self._today_fn()).strip()
                     payload = dict(entry)
@@ -3429,7 +3447,21 @@ class AlphaEngineTeamQueryLogger:
                     self._cleanup_old_files(today_str)
                     return True
                 except (OSError, TypeError, ValueError) as exc:
-                    logger.warning("Failed to write alphaengine query log: %s", type(exc).__name__)
+                    raw_path = getattr(exc, "filename", None) if isinstance(exc, OSError) else None
+                    safe_path = _log_redaction.sanitize_log_path(raw_path or log_file)
+                    if isinstance(exc, OSError) and exc.errno is not None:
+                        logger.warning(
+                            "Failed to write alphaengine query log: %s errno=%s path=%s",
+                            type(exc).__name__,
+                            exc.errno,
+                            safe_path,
+                        )
+                    else:
+                        logger.warning(
+                            "Failed to write alphaengine query log: %s path=%s",
+                            type(exc).__name__,
+                            safe_path,
+                        )
                     return False
         finally:
             with self._write_threads_lock:

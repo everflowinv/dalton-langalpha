@@ -52,9 +52,12 @@ HOST_TASK_DAEMON_DRAIN_TIMEOUT="${DALTON_HOST_TASK_DAEMON_DRAIN_TIMEOUT:-60}"
 HOST_TASK_DAEMON_WAIT_TIMEOUT="${DALTON_HOST_TASK_DAEMON_WAIT_TIMEOUT:-30}"
 HOST_TASK_DAEMON_POLL_INTERVAL="${DALTON_HOST_TASK_DAEMON_POLL_INTERVAL:-1}"
 BRIDGE_PORT="${DALTON_BRIDGE_PORT:-8960}"
+BRIDGE_ENV_FILE="${DALTON_BRIDGE_ENV_FILE:-${HOME:-/tmp}/.config/dalton/researchdata-bridge.env}"
+BRIDGE_DRAIN_TIMEOUT="${DALTON_BRIDGE_DRAIN_TIMEOUT:-240}"
 BRIDGE_WAIT_TIMEOUT="${DALTON_BRIDGE_WAIT_TIMEOUT:-300}"
 BRIDGE_HEALTH_REQUEST_TIMEOUT="${DALTON_BRIDGE_HEALTH_REQUEST_TIMEOUT:-35}"
 BRIDGE_POLL_INTERVAL="${DALTON_BRIDGE_POLL_INTERVAL:-1}"
+BRIDGE_DRAIN_POLL_INTERVAL="${DALTON_BRIDGE_DRAIN_POLL_INTERVAL:-$BRIDGE_POLL_INTERVAL}"
 ALPHAENGINE_MCP_PORT="${DALTON_ALPHAENGINE_MCP_PORT:-8950}"
 ALPHAENGINE_MCP_WAIT_TIMEOUT="${DALTON_ALPHAENGINE_MCP_WAIT_TIMEOUT:-30}"
 ALPHAENGINE_MCP_POLL_INTERVAL="${DALTON_ALPHAENGINE_MCP_POLL_INTERVAL:-1}"
@@ -1701,6 +1704,192 @@ _backend_image_inputs_changed() {
     return 1
   fi
   return 2
+}
+
+# Broad path matcher for all three host-resident Python daemons (research-host,
+# researchdata-bridge, host-task-daemon): any non-doc, non-test file under src/
+# or scripts/dalton/ (including src/dalton/migrations/versions/), plus pyproject.toml / uv.lock.
+# Prefer over-restarting over leaving stale code resident.
+_is_python_host_daemon_affected_path() {
+  local p="${1:-}"
+  [ -n "$p" ] || return 1
+  case "$p" in
+    pyproject.toml|uv.lock)
+      return 0
+      ;;
+    src/dalton/migrations/versions/*.py)
+      return 0
+      ;;
+    src/*|scripts/dalton/*)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  case "$p" in
+    *.md|*.MD) return 1 ;;
+    docs/*|*/docs/*) return 1 ;;
+    web/*) return 1 ;;
+    tests/*|*/tests/*|*/test_*.py|*_test.py|*/conftest.py) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+_is_research_host_affected_path() {
+  _is_python_host_daemon_affected_path "${1:-}"
+}
+
+_is_bridge_affected_path() {
+  _is_python_host_daemon_affected_path "${1:-}"
+}
+
+_is_host_task_daemon_affected_path() {
+  _is_python_host_daemon_affected_path "${1:-}"
+}
+
+# Resident Node service com.dalton.alphaengine-mcp (:8950).
+# desktop-watchdog.sh runs periodically via launchd StartInterval=120, not as a resident daemon.
+_is_alphaengine_mcp_affected_path() {
+  local p="${1:-}"
+  [ -n "$p" ] || return 1
+  case "$p" in
+    scripts/dalton/research_runtime/scripts/alphaengine-mcp/desktop-watchdog.sh)
+      return 1
+      ;;
+    scripts/dalton/research_runtime/scripts/alphaengine-mcp/*.md|scripts/dalton/research_runtime/scripts/alphaengine-mcp/*.MD)
+      return 1
+      ;;
+    scripts/dalton/research_runtime/scripts/alphaengine-mcp/*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Enumerate changed paths with NUL delimiters and --no-renames so non-ASCII paths are
+# never escaped and git mv out of scope still emits the original source path.
+# Returns: 0 = affected files changed, 1 = unchanged, 2 = git diff error / missing base ref.
+_host_daemon_code_changed() {
+  local matcher="${1:-}" base_ref="${2:-${PRE_FF:-}}" head_ref="${3:-HEAD}"
+  local tmp_out="" rc=0 p=""
+  [ -n "$matcher" ] || return 2
+  [ -n "$base_ref" ] || return 2
+  tmp_out=$(mktemp "${TMPDIR:-/tmp}/dalton-diff-paths.XXXXXX") || return 2
+  git diff -z --no-renames --name-only "$base_ref" "$head_ref" >"$tmp_out" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp_out"
+    return 2
+  fi
+  while IFS= read -r -d '' p; do
+    [ -n "$p" ] || continue
+    if "$matcher" "$p"; then
+      rm -f "$tmp_out"
+      return 0
+    fi
+  done <"$tmp_out"
+  rm -f "$tmp_out"
+  return 1
+}
+
+_research_host_code_changed() {
+  _host_daemon_code_changed _is_research_host_affected_path "${1:-${PRE_FF:-}}" "${2:-HEAD}"
+}
+
+_bridge_code_changed() {
+  _host_daemon_code_changed _is_bridge_affected_path "${1:-${PRE_FF:-}}" "${2:-HEAD}"
+}
+
+_host_task_daemon_code_changed() {
+  _host_daemon_code_changed _is_host_task_daemon_affected_path "${1:-${PRE_FF:-}}" "${2:-HEAD}"
+}
+
+_alphaengine_mcp_code_changed() {
+  _host_daemon_code_changed _is_alphaengine_mcp_affected_path "${1:-${PRE_FF:-}}" "${2:-HEAD}"
+}
+
+# Pending host daemon restart state file: records daemons skipped on drain timeout or
+# unconfirmed undrain so the next deploy automatically retries even without new code changes.
+_pending_host_restarts_file() {
+  if [ -n "${DALTON_PENDING_HOST_RESTARTS_FILE:-}" ]; then
+    printf '%s' "$DALTON_PENDING_HOST_RESTARTS_FILE"
+  else
+    printf '%s/deploy_pending_host_restarts.state' "$(dirname "$DEPLOY_LOCK_FILE")"
+  fi
+}
+
+_has_pending_host_restart() {
+  local svc="${1:-}" f="" line=""
+  [ -n "$svc" ] || return 1
+  f=$(_pending_host_restarts_file)
+  [ -f "$f" ] || return 1
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [ "$line" = "$svc" ]; then
+      return 0
+    fi
+  done <"$f"
+  return 1
+}
+
+_add_pending_host_restart() {
+  local svc="${1:-}" f="" dir="" tmp_f="" line=""
+  [ -n "$svc" ] || return 1
+  f=$(_pending_host_restarts_file)
+  dir=$(dirname "$f")
+  mkdir -p "$dir" || return 1
+  tmp_f=$(mktemp "${dir}/.deploy_pending_host_restarts.XXXXXX") || return 1
+  {
+    if [ -f "$f" ]; then
+      while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -n "$line" ] && printf '%s\n' "$line"
+      done <"$f"
+    fi
+    printf '%s\n' "$svc"
+  } | LC_ALL=C sort -u >"$tmp_f" || { rm -f "$tmp_f"; return 1; }
+  mv -f "$tmp_f" "$f" || { rm -f "$tmp_f"; return 1; }
+  return 0
+}
+
+_clear_pending_host_restart() {
+  local svc="${1:-}" f="" dir="" tmp_f="" line="" kept=0
+  [ -n "$svc" ] || return 1
+  f=$(_pending_host_restarts_file)
+  [ -f "$f" ] || return 0
+  dir=$(dirname "$f")
+  tmp_f=$(mktemp "${dir}/.deploy_pending_host_restarts.XXXXXX") || return 1
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [ -n "$line" ] && [ "$line" != "$svc" ]; then
+      printf '%s\n' "$line" >>"$tmp_f"
+      kept=1
+    fi
+  done <"$f"
+  if [ "$kept" = "1" ]; then
+    mv -f "$tmp_f" "$f" || { rm -f "$tmp_f"; return 1; }
+  else
+    rm -f "$tmp_f" "$f"
+  fi
+  return 0
+}
+
+_list_pending_host_restarts() {
+  local f="" line="" out=""
+  f=$(_pending_host_restarts_file)
+  if [ -f "$f" ]; then
+    while IFS= read -r line; do
+      line="${line%$'\r'}"
+      [ -n "$line" ] || continue
+      if [ -n "$out" ]; then
+        out="${out},${line}"
+      else
+        out="$line"
+      fi
+    done <"$f"
+  fi
+  printf '%s' "${out:-none}"
 }
 
 _restore_backend_image_tag() {
@@ -3400,6 +3589,7 @@ _on_deploy_interrupt_signal() {
     ACTIVE_CANDIDATE_OVERRIDE_FILE=""
   fi
   if [ "${RESEARCH_HOST_DRAINED:-0}" = "1" ] || [ "${RESEARCH_HOST_RESTART_INITIATED:-0}" = "1" ]; then
+    _add_pending_host_restart "research_host" 2>/dev/null || true
     if _ensure_research_host_not_draining; then
       if [ "${RESEARCH_HOST_UNDRAIN_STATE:-none}" = "ok" ]; then
         echo "research-host restored to accepting requests after SIG${sig}" >&2
@@ -3410,7 +3600,18 @@ _on_deploy_interrupt_signal() {
       echo "     curl -fsS -m5 http://127.0.0.1:${RESEARCH_HOST_PORT}/healthz" >&2
     fi
   fi
+  if [ "${BRIDGE_DRAINED:-0}" = "1" ]; then
+    _add_pending_host_restart "bridge" 2>/dev/null || true
+    if undrain_bridge; then
+      echo "researchdata-bridge restored to accepting requests after SIG${sig}" >&2
+    else
+      echo "ERROR: failed to confirm researchdata-bridge accepting requests after SIG${sig}; run manually:" >&2
+      echo "     DALTON_REPO_ROOT=\"${REPO_ROOT}\" DALTON_DEPLOY_LIB_ONLY=1 bash -c 'source scripts/dalton/ops/prod/deploy_main.sh && undrain_bridge'" >&2
+      echo "     curl -fsS -m5 http://127.0.0.1:${BRIDGE_PORT}/healthz" >&2
+    fi
+  fi
   if [ "${HOST_TASK_DAEMON_DRAINED:-0}" = "1" ] && [ "${HOST_TASK_DAEMON_RESTARTED:-0}" = "0" ]; then
+    _add_pending_host_restart "host_task_daemon" 2>/dev/null || true
     if undrain_host_task_daemon; then
       echo "host-task-daemon restored to accepting requests after SIG${sig}" >&2
     else
@@ -4354,6 +4555,10 @@ _is_launchd_service_loaded() {
   launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1
 }
 
+_is_bridge_loaded() {
+  _is_launchd_service_loaded "com.dalton.researchdata-bridge"
+}
+
 _is_research_host_loaded() {
   _is_launchd_service_loaded "com.dalton.research-host"
 }
@@ -4498,6 +4703,11 @@ _ensure_research_host_not_draining() {
       sleep "$sleep_s"
     fi
   done
+  echo "$(date '+%T') research-host :${RESEARCH_HOST_PORT}/admin/drain status unknown after ${timeout}s; sending drain=false once anyway"
+  if undrain_research_host; then
+    RESEARCH_HOST_UNDRAIN_STATE="ok"
+    return 0
+  fi
   RESEARCH_HOST_UNDRAIN_STATE="unknown"
   echo "ERROR: research-host :${RESEARCH_HOST_PORT}/admin/drain status remained unknown after ${timeout}s; cannot confirm accepting requests" >&2
   return 1
@@ -5809,7 +6019,7 @@ drain_research_host() {
   fi
   echo "ERROR: research-host drain timed out after ${timeout}s (in_flight did not reach 0)" >&2
   if [ "$_xtrace_was_on" = "1" ]; then set -x; fi
-  return 1
+  return 2
 }
 
 undrain_research_host() {
@@ -5900,6 +6110,312 @@ wait_research_host_health() {
   fi
   echo "research-host health: failed (not ready within ${timeout}s)"
   return 1
+}
+
+_resolve_bridge_env_file() {
+  local py="" resolved=""
+  py=$(_resolve_deploy_python) || {
+    printf '%s' "$BRIDGE_ENV_FILE"
+    return 0
+  }
+  resolved=$("$py" -B - "$BRIDGE_PLIST_FILE" "$BRIDGE_ENV_FILE" "$REPO_ROOT" <<'PY'
+import os, plistlib, sys
+
+plist_path, default_env, repo_root = sys.argv[1:4]
+eff_home = os.path.expanduser("~")
+workdir = os.path.join(repo_root, "scripts", "dalton", "research_runtime")
+env_raw = ""
+if plist_path and os.path.isfile(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            raw_wd = data.get("WorkingDirectory")
+            if isinstance(raw_wd, str) and raw_wd.strip():
+                workdir = raw_wd.strip()
+            env_vars = data.get("EnvironmentVariables")
+            if isinstance(env_vars, dict):
+                raw_h = env_vars.get("HOME")
+                if isinstance(raw_h, str) and raw_h.strip():
+                    eff_home = raw_h.strip()
+                raw_e = env_vars.get("DALTON_BRIDGE_ENV_FILE")
+                if isinstance(raw_e, str) and raw_e.strip():
+                    env_raw = raw_e.strip()
+    except Exception:
+        pass
+
+cand = env_raw or default_env
+if cand == "~":
+    cand = eff_home
+elif cand.startswith("~/"):
+    cand = os.path.join(eff_home, cand[2:])
+if not os.path.isabs(cand):
+    cand = os.path.join(workdir, cand)
+print(os.path.abspath(cand), end="")
+PY
+  ) || resolved="$BRIDGE_ENV_FILE"
+  printf '%s' "${resolved:-$BRIDGE_ENV_FILE}"
+}
+
+_read_bridge_admin_token() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local py="" resolved_env_file="" token=""
+  py=$(_resolve_deploy_python) || {
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  }
+  resolved_env_file=$(_resolve_bridge_env_file)
+  token=$("$py" -B - "$BRIDGE_PLIST_FILE" "$resolved_env_file" <<'PY'
+import os, plistlib, sys
+
+plist_path, env_path = sys.argv[1:3]
+if plist_path and os.path.isfile(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        env_vars = data.get("EnvironmentVariables") if isinstance(data, dict) else None
+        if isinstance(env_vars, dict):
+            tok = str(env_vars.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+            if tok:
+                print(tok, end="")
+                sys.exit(0)
+    except Exception:
+        pass
+
+vals = {}
+if env_path and os.path.isfile(env_path):
+    try:
+        with open(env_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                if k:
+                    vals[k] = v
+    except OSError:
+        pass
+tok = str(vals.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+if tok:
+    print(tok, end="")
+    sys.exit(0)
+sys.exit(1)
+PY
+  ) || {
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  }
+  if [ -z "$token" ]; then
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  printf '%s' "$token"
+  token=""
+  [ "$_xtrace_was_on" = "1" ] && set -x
+  return 0
+}
+
+_bridge_drain_body_drained() {
+  local body="${1:-}" py=""
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("draining") is not True:
+    sys.exit(1)
+for key in ("inflight", "queued", "ingest_inflight"):
+    v = data.get(key)
+    if isinstance(v, bool) or not isinstance(v, int) or v != 0:
+        sys.exit(1)
+sys.exit(0)
+' <<<"$body" 2>/dev/null
+}
+
+_bridge_drain_body_active() {
+  local body="${1:-}" py=""
+  py=$(_resolve_deploy_python) || return 1
+  "$py" -B -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+sys.exit(0 if data.get("draining") is False else 1)
+' <<<"$body" 2>/dev/null
+}
+
+# Drain researchdata-bridge (:8960/admin/drain) matching rh_drain_bridge / preflight.py drain-bridge:
+# POST {"drain":true}, then poll GET /admin/drain until draining==true and inflight/queued/ingest_inflight==0.
+# Returns: 0 = drained, 1 = auth/transport/config error, 2 = drain timeout (work still in flight).
+drain_bridge() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local timeout="${1:-$BRIDGE_DRAIN_TIMEOUT}"
+  if ! [[ "$timeout" =~ ^[1-9][0-9]*$ ]]; then
+    timeout=240
+  fi
+  local token="" raw_resp="" body="" http_code="" rc=0 ok=0 deadline=0 now=0 remaining=0 max_time=5 sleep_s=0
+  if ! token=$(_read_bridge_admin_token); then
+    echo "ERROR: cannot read DALTON_BRIDGE_ADMIN_TOKEN (checked plist ${BRIDGE_PLIST_FILE} and $(_resolve_bridge_env_file))" >&2
+    token=""
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  BRIDGE_DRAINED=1
+  deadline=$(( $(date +%s) + timeout ))
+  max_time=5
+  if [ "$timeout" -lt "$max_time" ] 2>/dev/null; then
+    max_time="$timeout"
+  fi
+  if [ "$max_time" -lt 1 ] 2>/dev/null; then
+    max_time=1
+  fi
+  rc=0
+  raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d '{"drain":true}' "http://127.0.0.1:${BRIDGE_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: researchdata-bridge POST /admin/drain failed (exit=${rc})" >&2
+    token=""
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    echo "ERROR: researchdata-bridge POST /admin/drain returned HTTP ${http_code} (unauthorized)" >&2
+    BRIDGE_DRAINED=0
+    token=""
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  if [ "$http_code" != "200" ]; then
+    echo "ERROR: researchdata-bridge POST /admin/drain returned HTTP ${http_code:-unknown}" >&2
+    token=""
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  if _bridge_drain_body_drained "$body"; then
+    token=""
+    echo "researchdata-bridge drained (inflight=0, queued=0, ingest_inflight=0)"
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 0
+  fi
+  while :; do
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    max_time=5
+    if [ "$remaining" -lt "$max_time" ]; then
+      max_time="$remaining"
+    fi
+    rc=0
+    raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -H @- "http://127.0.0.1:${BRIDGE_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      _split_curl_body_and_code "$raw_resp"
+      body="$CURL_RESP_BODY"
+      http_code="$CURL_RESP_CODE"
+      if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+        echo "ERROR: researchdata-bridge GET /admin/drain returned HTTP ${http_code} (unauthorized)" >&2
+        token=""
+        [ "$_xtrace_was_on" = "1" ] && set -x
+        return 1
+      fi
+      if [ "$http_code" = "200" ] && _bridge_drain_body_drained "$body"; then
+        ok=1
+        break
+      fi
+    fi
+    now=$(date +%s)
+    remaining=$(( deadline - now ))
+    if [ "$remaining" -le 0 ]; then
+      break
+    fi
+    sleep_s="${BRIDGE_DRAIN_POLL_INTERVAL}"
+    if [ "$sleep_s" -gt 0 ] 2>/dev/null; then
+      if [ "$remaining" -lt "$sleep_s" ]; then
+        sleep_s="$remaining"
+      fi
+      sleep "$sleep_s" &
+      ACTIVE_SLEEP_PID=$!
+      wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+      ACTIVE_SLEEP_PID=""
+    fi
+  done
+  token=""
+  if [ "$ok" = "1" ]; then
+    echo "researchdata-bridge drained (inflight=0, queued=0, ingest_inflight=0)"
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 0
+  fi
+  echo "ERROR: researchdata-bridge drain timed out after ${timeout}s (inflight/queued/ingest_inflight did not reach 0)" >&2
+  [ "$_xtrace_was_on" = "1" ] && set -x
+  return 2
+}
+
+undrain_bridge() {
+  local _xtrace_was_on=0
+  case "$-" in
+    *x*) _xtrace_was_on=1; set +x ;;
+  esac
+  local timeout="${1:-30}"
+  local token="" raw_resp="" body="" http_code="" rc=0 max_time=5
+  if ! token=$(_read_bridge_admin_token); then
+    echo "ERROR: cannot read DALTON_BRIDGE_ADMIN_TOKEN to restore researchdata-bridge drain=false" >&2
+    token=""
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  if [ "$timeout" -lt "$max_time" ] 2>/dev/null; then
+    max_time="$timeout"
+  fi
+  if [ "$max_time" -lt 1 ] 2>/dev/null; then
+    max_time=1
+  fi
+  rc=0
+  raw_resp=$(curl -q -sS --max-time "$max_time" --noproxy '*' -w '\n%{http_code}' -X POST -H "Content-Type: application/json" -H @- -d '{"drain":false}' "http://127.0.0.1:${BRIDGE_PORT}/admin/drain" <<<"Authorization: Bearer ${token}" 2>/dev/null) || rc=$?
+  token=""
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: researchdata-bridge POST /admin/drain (drain=false) failed (exit=${rc})" >&2
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  _split_curl_body_and_code "$raw_resp"
+  body="$CURL_RESP_BODY"
+  http_code="$CURL_RESP_CODE"
+  if [ "$http_code" != "200" ] || ! _bridge_drain_body_active "$body"; then
+    echo "ERROR: researchdata-bridge POST /admin/drain (drain=false) did not confirm active state (http=${http_code:-unknown})" >&2
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  if ! wait_bridge_health "$timeout"; then
+    echo "ERROR: researchdata-bridge did not confirm accepting requests on /healthz after drain=false" >&2
+    [ "$_xtrace_was_on" = "1" ] && set -x
+    return 1
+  fi
+  BRIDGE_DRAINED=0
+  echo "researchdata-bridge undrained and accepting requests"
+  [ "$_xtrace_was_on" = "1" ] && set -x
+  return 0
 }
 
 wait_bridge_health() {
@@ -6365,7 +6881,9 @@ wait_host_task_daemon_health() {
 _format_deploy_record() {
   local cur_head="${1:-unknown}" extra="${2:-}"
   local target_ref="${TARGET:-$cur_head}"
-  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, host_task_daemon_touched=${HOST_TASK_DAEMON_TOUCHED}, host_task_daemon_skipped=${HOST_TASK_DAEMON_SKIPPED}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
+  local pending_restarts=""
+  pending_restarts=$(_list_pending_host_restarts)
+  local rec="部署记录: PRE_FF=${PRE_FF:-未知}, TARGET=${target_ref:-未知}, HEAD=${cur_head}, backend_touched=${BACKEND_TOUCHED}, crawler_touched=${CRAWLER_TOUCHED}, edge_touched=${EDGE_TOUCHED}, bridge_touched=${BRIDGE_TOUCHED}, bridge_skipped=${BRIDGE_SKIPPED:-0}, research_host_touched=${RESEARCH_HOST_TOUCHED}, research_host_skipped=${RESEARCH_HOST_SKIPPED:-0}, research_host_drained=${RESEARCH_HOST_DRAINED}, research_host_restart_initiated=${RESEARCH_HOST_RESTART_INITIATED:-0}, research_host_replaced=${RESEARCH_HOST_REPLACED:-0}, research_host_replacement_state=${RESEARCH_HOST_REPLACEMENT_STATE:-none}, research_host_restarted=${RESEARCH_HOST_RESTARTED}, alphaengine_mcp_touched=${ALPHAENGINE_MCP_TOUCHED}, host_task_daemon_touched=${HOST_TASK_DAEMON_TOUCHED}, host_task_daemon_skipped=${HOST_TASK_DAEMON_SKIPPED}, pending_host_restarts=${pending_restarts}, image_rebuilt=${IMAGE_REBUILT}, gateway_switched=${GATEWAY_SWITCHED}"
   if [ -n "$extra" ]; then
     rec="${rec}, ${extra}"
   fi
@@ -6591,16 +7109,20 @@ BACKEND_TOUCHED="${BACKEND_TOUCHED:-0}"
 CRAWLER_TOUCHED="${CRAWLER_TOUCHED:-0}"
 EDGE_TOUCHED="${EDGE_TOUCHED:-0}"
 BRIDGE_TOUCHED="${BRIDGE_TOUCHED:-0}"
+BRIDGE_DRAINED="${BRIDGE_DRAINED:-0}"
+BRIDGE_SKIPPED="${BRIDGE_SKIPPED:-0}"
 ALPHAENGINE_MCP_TOUCHED="${ALPHAENGINE_MCP_TOUCHED:-0}"
 HOST_TASK_DAEMON_TOUCHED="${HOST_TASK_DAEMON_TOUCHED:-0}"
 HOST_TASK_DAEMON_DRAINED="${HOST_TASK_DAEMON_DRAINED:-0}"
 HOST_TASK_DAEMON_RESTARTED="${HOST_TASK_DAEMON_RESTARTED:-0}"
 HOST_TASK_DAEMON_SKIPPED="${HOST_TASK_DAEMON_SKIPPED:-0}"
 RESEARCH_HOST_TOUCHED="${RESEARCH_HOST_TOUCHED:-0}"
+RESEARCH_HOST_SKIPPED="${RESEARCH_HOST_SKIPPED:-0}"
 RESEARCH_HOST_DRAINED="${RESEARCH_HOST_DRAINED:-0}"
 RESEARCH_HOST_RESTARTED="${RESEARCH_HOST_RESTARTED:-0}"
 RESEARCH_HOST_POST_RESTART_PID="${RESEARCH_HOST_POST_RESTART_PID:-}"
 RESEARCH_HOST_UNDRAIN_STATE="${RESEARCH_HOST_UNDRAIN_STATE:-none}"
+HOST_DAEMON_UNDRAIN_FAILED="${HOST_DAEMON_UNDRAIN_FAILED:-0}"
 IMAGE_REBUILD_NEEDED="${IMAGE_REBUILD_NEEDED:-0}"
 IMAGE_REBUILT="${IMAGE_REBUILT:-0}"
 IMAGE_PRE_BUILD_ID="${IMAGE_PRE_BUILD_ID:-}"
@@ -7051,6 +7573,12 @@ revert_deploy() {
       research_host_undrain_failed=1
       post_ok=0
       failed_steps+=("research_host_undrain")
+    fi
+  fi
+  if [ "${BRIDGE_DRAINED:-0}" = "1" ]; then
+    if ! undrain_bridge; then
+      post_ok=0
+      failed_steps+=("bridge_undrain")
     fi
   fi
   if [ "${HOST_TASK_DAEMON_DRAINED:-0}" = "1" ] && [ "${HOST_TASK_DAEMON_RESTARTED:-0}" = "0" ]; then
@@ -9724,12 +10252,15 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    BRIDGE_DRAINED=0
+    BRIDGE_SKIPPED=0
     ALPHAENGINE_MCP_TOUCHED=0
     HOST_TASK_DAEMON_TOUCHED=0
     HOST_TASK_DAEMON_DRAINED=0
     HOST_TASK_DAEMON_RESTARTED=0
     HOST_TASK_DAEMON_SKIPPED=0
     RESEARCH_HOST_TOUCHED=0
+    RESEARCH_HOST_SKIPPED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
     RESEARCH_HOST_REPLACED=0
@@ -9738,6 +10269,7 @@ run_deploy_main() {
     RESEARCH_HOST_PRE_RESTART_PID=""
     RESEARCH_HOST_POST_RESTART_PID=""
     RESEARCH_HOST_UNDRAIN_STATE="none"
+    HOST_DAEMON_UNDRAIN_FAILED=0
     EXPECTED_GUIDEPOINT_OWNER=""
     IMAGE_REBUILD_NEEDED=0
     IMAGE_REBUILT=0
@@ -9884,12 +10416,15 @@ run_deploy_main() {
     CRAWLER_TOUCHED=0
     EDGE_TOUCHED=0
     BRIDGE_TOUCHED=0
+    BRIDGE_DRAINED=0
+    BRIDGE_SKIPPED=0
     ALPHAENGINE_MCP_TOUCHED=0
     HOST_TASK_DAEMON_TOUCHED=0
     HOST_TASK_DAEMON_DRAINED=0
     HOST_TASK_DAEMON_RESTARTED=0
     HOST_TASK_DAEMON_SKIPPED=0
     RESEARCH_HOST_TOUCHED=0
+    RESEARCH_HOST_SKIPPED=0
     RESEARCH_HOST_DRAINED=0
     RESEARCH_HOST_RESTART_INITIATED=0
     RESEARCH_HOST_REPLACED=0
@@ -9898,6 +10433,7 @@ run_deploy_main() {
     RESEARCH_HOST_PRE_RESTART_PID=""
     RESEARCH_HOST_POST_RESTART_PID=""
     RESEARCH_HOST_UNDRAIN_STATE="none"
+    HOST_DAEMON_UNDRAIN_FAILED=0
     EXPECTED_GUIDEPOINT_OWNER=""
     IMAGE_REBUILD_NEEDED=0
     IMAGE_REBUILT=0
@@ -10175,6 +10711,40 @@ run_deploy_main() {
      || _edge_live_mount_mismatches_target; then
     RECREATE_EDGE=1
   fi
+  AUTO_RESEARCH_HOST=0
+  AUTO_BRIDGE=0
+  AUTO_HOST_TASK_DAEMON=0
+  AUTO_ALPHAENGINE_MCP=0
+  local _py_daemon_diff_rc=0 _ae_mcp_diff_rc=0 _pending_restarts_pre=""
+  _host_daemon_code_changed _is_python_host_daemon_affected_path "$PRE_FF" HEAD || _py_daemon_diff_rc=$?
+  if [ "$_py_daemon_diff_rc" -eq 0 ]; then
+    AUTO_RESEARCH_HOST=1
+    AUTO_BRIDGE=1
+    AUTO_HOST_TASK_DAEMON=1
+  elif [ "$_py_daemon_diff_rc" -eq 2 ]; then
+    echo "WARN: git diff failed while checking host daemon affected paths; treating all Python host daemons as affected" >&2
+    AUTO_RESEARCH_HOST=1
+    AUTO_BRIDGE=1
+    AUTO_HOST_TASK_DAEMON=1
+  fi
+  _alphaengine_mcp_code_changed "$PRE_FF" HEAD || _ae_mcp_diff_rc=$?
+  if [ "$_ae_mcp_diff_rc" -eq 0 ]; then
+    AUTO_ALPHAENGINE_MCP=1
+  elif [ "$_ae_mcp_diff_rc" -eq 2 ]; then
+    echo "WARN: git diff failed while checking alphaengine-mcp affected paths; treating alphaengine-mcp as affected" >&2
+    AUTO_ALPHAENGINE_MCP=1
+  fi
+  _pending_restarts_pre=$(_list_pending_host_restarts)
+  if [ "$_pending_restarts_pre" != "none" ]; then
+    echo "$(date '+%T') pending host daemon restarts found in $(_pending_host_restarts_file): ${_pending_restarts_pre}"
+    _has_pending_host_restart "research_host" && AUTO_RESEARCH_HOST=1
+    _has_pending_host_restart "bridge" && AUTO_BRIDGE=1
+    _has_pending_host_restart "host_task_daemon" && AUTO_HOST_TASK_DAEMON=1
+    _has_pending_host_restart "alphaengine_mcp" && AUTO_ALPHAENGINE_MCP=1
+  fi
+  if [ "$AUTO_RESEARCH_HOST" = "1" ] || [ "$AUTO_BRIDGE" = "1" ] || [ "$AUTO_HOST_TASK_DAEMON" = "1" ] || [ "$AUTO_ALPHAENGINE_MCP" = "1" ]; then
+    echo "$(date '+%T') host daemon restart triggers (PRE_FF..HEAD + pending): research_host=${AUTO_RESEARCH_HOST}, bridge=${AUTO_BRIDGE}, host_task_daemon=${AUTO_HOST_TASK_DAEMON}, alphaengine_mcp=${AUTO_ALPHAENGINE_MCP}"
+  fi
   # Initialize web/releases/current from legacy web/dist on first rollout (leaving web/dist intact).
   if ! ensure_frontend_releases_initialized; then
     echo "ERROR: failed to initialize web/releases/: reverting (backend not restarted)" >&2
@@ -10184,13 +10754,17 @@ run_deploy_main() {
   fi
   # Host jobs (conversation archive) and host research services run on this checkout's .venv, not
   # the container: keep it on the lockfile, and fail/revert when --bridge or self-test uses .venv.
-  local uv_sync_out="" uv_sync_rc=0 research_host_loaded=0 host_task_daemon_loaded=0
+  local uv_sync_out="" uv_sync_rc=0 research_host_loaded=0 bridge_should_restart=0 host_task_daemon_loaded=0
   uv_sync_out=$(uv sync --frozen -q 2>&1) || uv_sync_rc=$?
   if [ -n "$uv_sync_out" ]; then
     printf '%s\n' "$uv_sync_out" | tail -2
   fi
   if [ "$uv_sync_rc" -ne 0 ]; then
-    if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] || _self_test_uses_repo_venv; then
+    if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] \
+       || { [ "$AUTO_RESEARCH_HOST" = "1" ] && _is_research_host_loaded; } \
+       || { [ "$AUTO_BRIDGE" = "1" ] && _is_bridge_loaded; } \
+       || { [ "$AUTO_HOST_TASK_DAEMON" = "1" ] && _is_host_task_daemon_loaded; } \
+       || _self_test_uses_repo_venv; then
       echo "ERROR: host venv sync failed (exit=${uv_sync_rc}): reverting (backend not restarted)" >&2
       revert_deploy
       release_deploy_lock || true
@@ -10200,14 +10774,15 @@ run_deploy_main() {
     fi
   fi
   # Pre-deploy offline import & config self-test: always check researchdata-bridge (backend /health
-  # depends on it), and check research-host as well when --bridge or --research-host is passed.
+  # depends on it), and check research-host / host-task-daemon when requested via flags or affected
+  # by PRE_FF..HEAD changes and loaded in launchd.
   if ! run_bridge_self_test; then
     echo "ERROR: researchdata-bridge pre-deploy self-test failed: reverting (backend not restarted)" >&2
     revert_deploy
     release_deploy_lock || true
     exit 1
   fi
-  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] || [ "$AUTO_RESEARCH_HOST" = "1" ]; then
     if _is_research_host_loaded; then
       research_host_loaded=1
       if ! run_research_host_self_test; then
@@ -10227,6 +10802,16 @@ run_deploy_main() {
     fi
   fi
   if [ "$BRIDGE" = "1" ]; then
+    bridge_should_restart=1
+  elif [ "$AUTO_BRIDGE" = "1" ]; then
+    if _is_bridge_loaded; then
+      bridge_should_restart=1
+    else
+      bridge_should_restart=0
+      echo "researchdata-bridge (com.dalton.researchdata-bridge) is not loaded in launchd; skipping restart"
+    fi
+  fi
+  if [ "$BRIDGE" = "1" ] || [ "$AUTO_HOST_TASK_DAEMON" = "1" ]; then
     if _is_host_task_daemon_loaded; then
       host_task_daemon_loaded=1
       _validate_host_task_daemon_timeouts
@@ -10427,7 +11012,7 @@ run_deploy_main() {
     exit 1
   fi
 
-  if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ]; then
+  if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ] || [ "$bridge_should_restart" = "1" ] || [ "$host_task_daemon_loaded" = "1" ] || [ "${AUTO_ALPHAENGINE_MCP:-0}" = "1" ]; then
     if [ "$research_host_loaded" = "1" ]; then
       if ! EXPECTED_GUIDEPOINT_OWNER=$(_resolve_expected_guidepoint_owner); then
         echo "ERROR: cannot confirm Guidepoint ownership before restarting research-host: reverting (backend not restarted)" >&2
@@ -10437,64 +11022,74 @@ run_deploy_main() {
       fi
       echo "$(date '+%T') draining and restarting research-host (expected_guidepoint_owner=${EXPECTED_GUIDEPOINT_OWNER})"
       RESEARCH_HOST_PRE_RESTART_PID=$(_get_launchd_service_pid "com.dalton.research-host" || true)
-      if ! drain_research_host; then
-        echo "ERROR: research-host drain failed: reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-      RESEARCH_HOST_RESTART_INITIATED=1
-      RESEARCH_HOST_TOUCHED=1
-      local _ks_rc=0 _post_ks_pid="" _pid_wait_rc=0
-      launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host" || _ks_rc=$?
-      if [ "$_ks_rc" -ne 0 ]; then
-        _post_ks_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
-        if [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ -n "$_post_ks_pid" ] && [ "$_post_ks_pid" != "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
-          RESEARCH_HOST_REPLACED=1
-          RESEARCH_HOST_REPLACEMENT_STATE="replaced"
-          RESEARCH_HOST_RESTARTED=1
-        elif [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ "$_post_ks_pid" = "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
+      local _rh_drain_rc=0
+      drain_research_host || _rh_drain_rc=$?
+      if [ "$_rh_drain_rc" -ne 0 ]; then
+        if [ "${RESEARCH_HOST_DRAINED:-0}" = "1" ]; then
+          if ! _ensure_research_host_not_draining; then
+            HOST_DAEMON_UNDRAIN_FAILED=1
+            echo "ERROR: research-host undrain could not be confirmed after drain failure (state=${RESEARCH_HOST_UNDRAIN_STATE:-unknown}); recorded pending restart" >&2
+          fi
+        fi
+        _add_pending_host_restart "research_host" || echo "WARN: failed to record pending restart for research_host" >&2
+        RESEARCH_HOST_TOUCHED=0
+        RESEARCH_HOST_SKIPPED=1
+        echo "WARN: 研究宿主排空失败或超时（rc=${_rh_drain_rc}），本次跳过重启（仍运行旧代码），已记录待重启（$(_pending_host_restarts_file)），下次部署将自动重试"
+      else
+        RESEARCH_HOST_RESTART_INITIATED=1
+        RESEARCH_HOST_TOUCHED=1
+        local _ks_rc=0 _post_ks_pid="" _pid_wait_rc=0
+        launchctl kickstart -k "gui/$(id -u)/com.dalton.research-host" || _ks_rc=$?
+        if [ "$_ks_rc" -ne 0 ]; then
+          _post_ks_pid=$(_get_launchd_service_pid "com.dalton.research-host" || true)
+          if [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ -n "$_post_ks_pid" ] && [ "$_post_ks_pid" != "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
+            RESEARCH_HOST_REPLACED=1
+            RESEARCH_HOST_REPLACEMENT_STATE="replaced"
+            RESEARCH_HOST_RESTARTED=1
+          elif [ -n "$RESEARCH_HOST_PRE_RESTART_PID" ] && [ "$_post_ks_pid" = "$RESEARCH_HOST_PRE_RESTART_PID" ]; then
+            RESEARCH_HOST_REPLACED=0
+            RESEARCH_HOST_REPLACEMENT_STATE="unchanged"
+          else
+            RESEARCH_HOST_REPLACED=0
+            RESEARCH_HOST_REPLACEMENT_STATE="unknown"
+          fi
+          echo "ERROR: research-host kickstart failed (exit=${_ks_rc}, replaced=${RESEARCH_HOST_REPLACED}, state=${RESEARCH_HOST_REPLACEMENT_STATE}): reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        _pid_wait_rc=0
+        _post_ks_pid=$(_wait_research_host_new_pid "$RESEARCH_HOST_PRE_RESTART_PID") || _pid_wait_rc=$?
+        if [ "$_pid_wait_rc" -eq 1 ]; then
           RESEARCH_HOST_REPLACED=0
           RESEARCH_HOST_REPLACEMENT_STATE="unchanged"
-        else
+          echo "ERROR: research-host kickstart returned 0 but process PID did not change (still ${RESEARCH_HOST_PRE_RESTART_PID}): reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        elif [ "$_pid_wait_rc" -ne 0 ] || [ -z "$_post_ks_pid" ]; then
           RESEARCH_HOST_REPLACED=0
           RESEARCH_HOST_REPLACEMENT_STATE="unknown"
+          echo "ERROR: research-host kickstart returned 0 but could not confirm a new PID (pre_pid=${RESEARCH_HOST_PRE_RESTART_PID:-unknown}, state=unknown): reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
         fi
-        echo "ERROR: research-host kickstart failed (exit=${_ks_rc}, replaced=${RESEARCH_HOST_REPLACED}, state=${RESEARCH_HOST_REPLACEMENT_STATE}): reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-      _pid_wait_rc=0
-      _post_ks_pid=$(_wait_research_host_new_pid "$RESEARCH_HOST_PRE_RESTART_PID") || _pid_wait_rc=$?
-      if [ "$_pid_wait_rc" -eq 1 ]; then
-        RESEARCH_HOST_REPLACED=0
-        RESEARCH_HOST_REPLACEMENT_STATE="unchanged"
-        echo "ERROR: research-host kickstart returned 0 but process PID did not change (still ${RESEARCH_HOST_PRE_RESTART_PID}): reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      elif [ "$_pid_wait_rc" -ne 0 ] || [ -z "$_post_ks_pid" ]; then
-        RESEARCH_HOST_REPLACED=0
-        RESEARCH_HOST_REPLACEMENT_STATE="unknown"
-        echo "ERROR: research-host kickstart returned 0 but could not confirm a new PID (pre_pid=${RESEARCH_HOST_PRE_RESTART_PID:-unknown}, state=unknown): reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-      RESEARCH_HOST_REPLACED=1
-      RESEARCH_HOST_REPLACEMENT_STATE="replaced"
-      RESEARCH_HOST_RESTARTED=1
-      RESEARCH_HOST_POST_RESTART_PID="$_post_ks_pid"
-      RESEARCH_HOST_DRAINED=0
-      if ! wait_research_host_health; then
-        echo "ERROR: research-host health check failed: reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
+        RESEARCH_HOST_REPLACED=1
+        RESEARCH_HOST_REPLACEMENT_STATE="replaced"
+        RESEARCH_HOST_RESTARTED=1
+        RESEARCH_HOST_POST_RESTART_PID="$_post_ks_pid"
+        RESEARCH_HOST_DRAINED=0
+        if ! wait_research_host_health; then
+          echo "ERROR: research-host health check failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        _clear_pending_host_restart "research_host" || true
       fi
     fi
-    if [ "$BRIDGE" = "1" ]; then
+    if [ "$BRIDGE" = "1" ] || [ "${AUTO_ALPHAENGINE_MCP:-0}" = "1" ]; then
       if _is_launchd_service_loaded "com.dalton.alphaengine-mcp"; then
         echo "$(date '+%T') restarting alphaengine-mcp"
         ALPHAENGINE_MCP_TOUCHED=1
@@ -10510,53 +11105,94 @@ run_deploy_main() {
           release_deploy_lock || true
           exit 1
         fi
+        _clear_pending_host_restart "alphaengine_mcp" || true
         launchctl list | grep alphaengine-mcp || true
       fi
-      echo "$(date '+%T') restarting researchdata-bridge"
-      BRIDGE_TOUCHED=1
-      if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge"; then
-        echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-      if ! wait_bridge_health; then
-        echo "ERROR: researchdata-bridge health check failed: reverting" >&2
-        revert_deploy
-        release_deploy_lock || true
-        exit 1
-      fi
-      launchctl list | grep researchdata-bridge || true
-      if [ "$host_task_daemon_loaded" = "1" ]; then
-        echo "$(date '+%T') draining and restarting host-task-daemon"
-        if ! drain_host_task_daemon; then
-          if ! undrain_host_task_daemon; then
-            echo "WARN: host-task-daemon undrain did not confirm active state; check :${HOST_TASK_DAEMON_PORT}/healthz" >&2
+    fi
+    if [ "$bridge_should_restart" = "1" ]; then
+      echo "$(date '+%T') draining and restarting researchdata-bridge"
+      local _br_pre_pid="" _br_drain_rc=0
+      _br_pre_pid=$(_get_launchd_service_pid "com.dalton.researchdata-bridge" || true)
+      drain_bridge || _br_drain_rc=$?
+      if [ "$_br_drain_rc" -ne 0 ]; then
+        if [ "${BRIDGE_DRAINED:-0}" = "1" ]; then
+          if ! undrain_bridge; then
+            HOST_DAEMON_UNDRAIN_FAILED=1
+            echo "ERROR: researchdata-bridge undrain did not confirm active state; check :${BRIDGE_PORT}/healthz" >&2
           fi
-          HOST_TASK_DAEMON_TOUCHED=0
-          HOST_TASK_DAEMON_SKIPPED=1
-          echo "WARN: 宿主数据任务守护进程有任务在跑，本次不重启，仍运行旧代码"
-        else
-          if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.host-task-daemon"; then
-            echo "ERROR: host-task-daemon kickstart failed: reverting" >&2
-            revert_deploy
-            release_deploy_lock || true
-            exit 1
-          fi
-          HOST_TASK_DAEMON_TOUCHED=1
-          HOST_TASK_DAEMON_RESTARTED=1
-          HOST_TASK_DAEMON_DRAINED=0
-          if ! wait_host_task_daemon_health; then
-            echo "ERROR: host-task-daemon health check failed: reverting" >&2
-            revert_deploy
-            release_deploy_lock || true
-            exit 1
-          fi
-          launchctl list | grep host-task-daemon || true
         fi
+        _add_pending_host_restart "bridge" || echo "WARN: failed to record pending restart for bridge" >&2
+        BRIDGE_TOUCHED=0
+        BRIDGE_SKIPPED=1
+        echo "WARN: 研究数据桥排空失败或超时，本次跳过重启（仍运行旧代码），已记录待重启（$(_pending_host_restarts_file)），下次部署将自动重试"
+      else
+        BRIDGE_TOUCHED=1
+        local _br_ks_rc=0 _br_post_pid="" _br_still_alive=0
+        launchctl kickstart -k "gui/$(id -u)/com.dalton.researchdata-bridge" || _br_ks_rc=$?
+        if [ "$_br_ks_rc" -ne 0 ]; then
+          _br_post_pid=$(_get_launchd_service_pid "com.dalton.researchdata-bridge" || true)
+          if [ -n "$_br_post_pid" ] && { [ -z "$_br_pre_pid" ] || [ "$_br_post_pid" = "$_br_pre_pid" ]; }; then
+            _br_still_alive=1
+          elif curl -q -sS --max-time 3 --noproxy '*' "http://127.0.0.1:${BRIDGE_PORT}/healthz" >/dev/null 2>&1; then
+            _br_still_alive=1
+          fi
+          if [ "$_br_still_alive" = "1" ]; then
+            if ! undrain_bridge; then
+              echo "WARN: researchdata-bridge undrain after failed kickstart did not confirm active state" >&2
+            fi
+          fi
+          _add_pending_host_restart "bridge" || echo "WARN: failed to record pending restart for bridge" >&2
+          echo "WARN: researchdata-bridge kickstart failed (exit=${_br_ks_rc}); recorded bridge as pending restart ($(_pending_host_restarts_file))" >&2
+          echo "ERROR: researchdata-bridge kickstart failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        BRIDGE_DRAINED=0
+        if ! wait_bridge_health; then
+          echo "ERROR: researchdata-bridge health check failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        _clear_pending_host_restart "bridge" || true
+        launchctl list | grep researchdata-bridge || true
       fi
     fi
-    if [ "$WAIT_FULL_IDLE" = "1" ] && { [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ]; }; then
+    if [ "$host_task_daemon_loaded" = "1" ]; then
+      echo "$(date '+%T') draining and restarting host-task-daemon"
+      if ! drain_host_task_daemon; then
+        if [ "${HOST_TASK_DAEMON_DRAINED:-0}" = "0" ]; then
+          echo "WARN: host-task-daemon drain request was not accepted; skipping undrain" >&2
+        elif ! undrain_host_task_daemon; then
+          HOST_DAEMON_UNDRAIN_FAILED=1
+          echo "ERROR: host-task-daemon undrain did not confirm active state; check :${HOST_TASK_DAEMON_PORT}/healthz" >&2
+        fi
+        _add_pending_host_restart "host_task_daemon" || echo "WARN: failed to record pending restart for host_task_daemon" >&2
+        HOST_TASK_DAEMON_TOUCHED=0
+        HOST_TASK_DAEMON_SKIPPED=1
+        echo "WARN: 宿主数据任务守护进程有任务在跑，本次不重启，仍运行旧代码（已记录待重启: $(_pending_host_restarts_file)，下次部署将自动重试）"
+      else
+        if ! launchctl kickstart -k "gui/$(id -u)/com.dalton.host-task-daemon"; then
+          echo "ERROR: host-task-daemon kickstart failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        HOST_TASK_DAEMON_TOUCHED=1
+        HOST_TASK_DAEMON_RESTARTED=1
+        HOST_TASK_DAEMON_DRAINED=0
+        if ! wait_host_task_daemon_health; then
+          echo "ERROR: host-task-daemon health check failed: reverting" >&2
+          revert_deploy
+          release_deploy_lock || true
+          exit 1
+        fi
+        _clear_pending_host_restart "host_task_daemon" || true
+        launchctl list | grep host-task-daemon || true
+      fi
+    fi
+    if [ "$WAIT_FULL_IDLE" = "1" ] && { [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ] || [ "$bridge_should_restart" = "1" ] || [ "$host_task_daemon_loaded" = "1" ] || [ "${AUTO_ALPHAENGINE_MCP:-0}" = "1" ]; }; then
       # Re-check backend idle AFTER research-host & researchdata-bridge are ready and BEFORE touching backend
       # (legacy --wait-full-idle mode only; in drain mode backend drain is already active).
       while busy; do
@@ -10797,10 +11433,16 @@ run_deploy_main() {
   if [ "${BACKEND_DRAIN_STARTED:-0}" = "1" ]; then
     _stop_backend_drain || true
   fi
+  if [ "${RESEARCH_HOST_SKIPPED:-0}" = "1" ] || [ "${BRIDGE_SKIPPED:-0}" = "1" ] || [ "${HOST_TASK_DAEMON_SKIPPED:-0}" = "1" ]; then
+    echo "WARN: 本次部署跳过部分宿主机常驻进程重启，待重启列表=$(_list_pending_host_restarts)（状态文件: $(_pending_host_restarts_file)），下次部署将自动重试"
+  fi
+  if [ "${HOST_DAEMON_UNDRAIN_FAILED:-0}" = "1" ]; then
+    echo "ERROR: 部署未完全成功 — 至少一个宿主机常驻进程解除排空未确认，已记入待重启（$(_pending_host_restarts_file)），请立即核验 /healthz 与 /admin/drain 状态" >&2
+  fi
   _format_deploy_record "$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   release_deploy_lock || true
   trap - EXIT INT TERM
-  if [ "$_state_cleanup_failed" = "1" ]; then
+  if [ "$_state_cleanup_failed" = "1" ] || [ "${HOST_DAEMON_UNDRAIN_FAILED:-0}" = "1" ]; then
     exit 1
   fi
 }

@@ -475,6 +475,12 @@ exit 0
         env_dir.mkdir(parents=True, exist_ok=True)
         (env_dir / "channel-gateway.env").write_text('INTERNAL_SERVICE_TOKEN="test-token-123"\n')
 
+    bridge_env_dir = tmp_path / ".config/dalton"
+    bridge_env_dir.mkdir(parents=True, exist_ok=True)
+    (bridge_env_dir / "researchdata-bridge.env").write_text(
+        'DALTON_BRIDGE_ADMIN_TOKEN="test-bridge-admin-token"\n'
+    )
+
     # Stage v2 build script and optional gateway/migration changes in seed
     (seed / "scripts/dalton/build_frontend_prod.sh").write_text(
         _make_fake_build_script(
@@ -723,6 +729,10 @@ if [[ "$*" == *":8000/health"* ]]; then
     exit 22
   fi
   echo "200"
+  exit 0
+fi
+if [[ "$*" == *":8960/admin/drain"* ]]; then
+  printf '{{"ok":true,"draining":true,"inflight":0,"queued":0,"ingest_inflight":0}}\\n200\\n'
   exit 0
 fi
 if [[ "$*" == *":8960/healthz"* ]]; then
@@ -1486,7 +1496,7 @@ def test_reexec_handshake_runs_updated_script_once_under_same_lock(tmp_path: Pat
     assert Path(ctx["incr_trace"]).read_text().splitlines() == ["--incremental --tag deploy"]
     launchctl_lines = Path(ctx["launchctl_trace"]).read_text().splitlines()
     assert not [line for line in launchctl_lines if "com.dalton.pg-backup" in line]
-    assert len([line for line in launchctl_lines if "com.dalton.researchdata-bridge" in line]) == 1
+    assert len([line for line in launchctl_lines if "kickstart" in line and "com.dalton.researchdata-bridge" in line]) == 1
     assert list((tmp_path / "reexec-tmpdir").glob("dalton-deploy-reexec.*")) == []
     assert not _is_lock_held(Path(ctx["lock_file"]))
 

@@ -150,6 +150,9 @@ exit 0
 
     (fake_bin / "launchctl").write_text(
         f"""#!/bin/bash
+if [ "${{1:-}}" = "print" ]; then
+  exit 113
+fi
 echo "$*" >> "{launchctl_trace}"
 if [ "$1" = "kickstart" ]; then
   _nid_file="${{DALTON_PG_BACKUP_NEXT_ID_FILE:-$HOME/Library/Logs/.dalton-pg-backup.next-set-id}}"
