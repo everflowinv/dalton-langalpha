@@ -3,6 +3,7 @@
 ---
 name: dalton-13f-tracker
 description: "查询美股机构 SEC（美国证监会）13F 季度持仓、对比持仓变化并按 China Book / AI/Semi/US SaaS / Other US Book 分类生成固定格式中文报告，适用于机构持仓追踪与组合拆解"
+requires_capabilities: [fund_automations]
 ---
 
 # 13F 机构持仓追踪（dalton-13f-tracker）
@@ -421,6 +422,7 @@ python3 .agents/skills/dalton-13f-tracker/scripts/audit_13f_run.py \
 ---
 name: dalton-agenda
 description: "完成每次研究会话的收尾三步：追加事件五词判断日志、更新待验证问题与跟踪议程，并为明确日期的验证节点配置自动唤醒任务。任何研究任务形成结论或更新认知后收尾时使用；直接调用工具，快速完成。"
+depends_on_skills: [dalton-conventions]
 ---
 
 # dalton-agenda — 研究议程与收尾闭环技能（PK.14）
@@ -638,6 +640,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 name: dalton-ai-app-weekly-monitor
 description: "AI 应用周度监控：补库与变化周报，四表筛选、原话与专家口径入库，飞书成稿并提交文字摘要。"
 report_profiles: [ai-app-weekly]
+requires_capabilities: [fund_automations]
 ---
 
 # AI 应用行业周度监控
@@ -5260,6 +5263,7 @@ Palantir、Cloudflare 这类公司的问题不是没被收进池子，是**卡�
 name: dalton-ai-finance-daily
 description: "为已运行的 AI 金融日报读完本批输入并写固定栏目，再由 ai_finance_report 保存、发送并完成 seen。"
 report_profiles: [ai-finance-daily]
+requires_capabilities: [fund_automations]
 ---
 
 # AI 金融日报
@@ -5939,6 +5943,8 @@ If filing formats change again in **2027**, these `target_year >= 2026` branches
 ---
 name: dalton-bullbear
 description: "梳理个股市场共识、2–3 个核心多空分歧、盈利预测修正轨迹与隐含费用空间、近期催化剂及改判条件。用户想弄清市场对某只股票在争什么、预期差在哪时使用；对话快速版几分钟可完成，若要求完整 v4.2 长稿则启动多阶段深度工作流。"
+command: bullbear
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # Dalton 个股多空讨论（`dalton-bullbear`）
@@ -6468,6 +6474,8 @@ report_profile_inference: ticker
 unsupported_ticker_explainer: "src.dalton.bullbear_tickers:explain_unsupported_bullbear_ticker"
 shared_helper_scripts: [scripts/md_to_report_cards.py]
 helper_report_profiles: [market-alert-ta-screen]
+depends_on_skills: [dalton-thesis-delta, dalton-conventions, dalton-model]
+requires_capabilities: [fund_automations]
 ---
 
 # 公司日常多空跟踪（`dalton-bullbear-tracker`）
@@ -7312,6 +7320,9 @@ X 重点跟踪 Elon Musk（`@elonmusk`）、xAI 官方账号（`@xai`）及 Spac
 ---
 name: dalton-call
 description: "经六条证据门禁硬检后产出高确信度投资建议：含驱动级预期差三问、可证伪主张、三情景赔率卡与胜率裁决、仓位与对冲及退出条件（未达门禁则附赔率卡如实汇报缺口）。用户需要将研究转化为建仓/加仓/做空建议时使用；几分钟内可完成。"
+command: dalton-call
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [trade-pitch]
 ---
 
 # 高确信度投资建议（Conviction Call）
@@ -7534,6 +7545,9 @@ Conviction Call（高确信度投资建议）是 Dalton 研究体系的最高级
 ---
 name: dalton-check-deck
 description: "发布前审校投资演示文稿（.pptx）：核对数字一致性、图表与正文匹配、来源覆盖与语言表达，并给出可否外发裁决。路演或汇报前审稿时使用。"
+command: dalton-check-deck
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [check-deck]
 ---
 
 # Deck Check
@@ -8015,6 +8029,8 @@ Severity is about consequence; confidence is about proof. A finding carries both
 ---
 name: dalton-check-model
 description: "只读审计现有财务模型：检查结构、公式、三表勾稽、来源核对与假设合理性，并输出分级问题清单（不改动原模型）。需要核查外部或已有模型时使用。"
+command: dalton-check-model
+depends_on_skills: [dalton-conventions]
 ---
 
 # Model Checker
@@ -8268,6 +8284,8 @@ Group the log by owner at the end of the report, so each owner's list is a task 
 name: dalton-china-consumer-weekly
 description: "无人值守的中国消费周报：按超额中位数与证据门槛采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [china-consumer-weekly]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # 中国消费周报
@@ -10923,6 +10941,8 @@ weekly_quant_checklist:
 ---
 name: dalton-company-background
 description: "产出事实与观点分离的九节文字公司基本面速览，不跑重型工作流，几分钟内完成；只需一页 pptx 概览卡片且不给观点时用 dalton-company-profile。"
+command: dalton-company-background
+depends_on_skills: [dalton-conventions]
 ---
 
 # dalton-company-background — 公司背景速览（PS.3）
@@ -10999,6 +11019,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-company-profile
 description: "制作一页公司概览 pptx（业务、财务、股价图与关键事实四象限）或紧凑简介段，只做事实基线不给观点；需九节文字基本面速览用 dalton-company-background。"
+command: dalton-company-profile
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [company-profile]
 ---
 
 # Company Profile
@@ -11300,6 +11323,9 @@ Content, before the render is looked at:
 ---
 name: dalton-competitive-analysis
 description: "竞争格局分析：梳理竞争定位、多维评分卡、护城河评估与市场份额变化趋势。需要评估同业竞争优势与格局演变时使用。"
+command: dalton-competitive-analysis
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [competitive-analysis]
 ---
 
 # Competitive Landscape Mapping
@@ -11730,6 +11756,8 @@ Show it twice, in dollars and indexed to Year 0 equals 100%. The dollar view siz
 ---
 name: dalton-comps-analysis
 description: "可比公司估值分析：筛选可比组、对齐经营指标与估值倍数、统计分布并推导隐含估值区间。需要横向对比同业估值或做可比表时使用。"
+command: dalton-comps-analysis
+depends_on_skills: [dalton-conventions]
 ---
 
 # Comparable Company Analysis
@@ -13205,6 +13233,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 name: dalton-ct-semi-sentiment
 description: "无人值守的 CT 半导体情绪日报：汇总十个固定账号过去二十四小时的观点和温度，并用 automation_report 提交纯文本。"
 report_profiles: [ct-semi-sentiment]
+requires_capabilities: [fund_automations]
 ---
 
 # CT 半导体情绪日报
@@ -13407,6 +13436,8 @@ automation_report(
 name: dalton-daily-filing-alert
 description: "无人值守的覆盖池公告日报：扫描美股 SEC 与中港公告，分层摘要，并用 automation_report 提交卡片。"
 report_profiles: [daily-filing-alert]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # 覆盖池公告日报
@@ -13661,6 +13692,9 @@ automation_report(
 ---
 name: dalton-earnings-calendar
 description: "逐家核实覆盖名单下一次财报的公司官方披露日期，维护三态台账并为已确认标的自动排程财报前瞻、快讯与次日深度链任务。定期巡检或需要确认覆盖公司财报日期并排定跟踪计划时使用；几分钟内可完成。"
+command: dalton-earnings-calendar
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [catalyst-calendar]
 ---
 
 # Dalton 财报日历维护（`dalton-earnings-calendar`）
@@ -14087,6 +14121,8 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 ---
 name: dalton-earnings-deep
 description: "财报后并行产出八节深度点评报告与更新后的 Excel 财务模型，逐条对账财报前瞻预测、校准核心论点支柱并更新管理层指引兑现记录。卖方点评与电话会到齐后需要完整复盘季报并滚动模型与认知时使用；属于完整深度研究工作流。"
+command: dalton-earnings-deep
+depends_on_skills: [dalton-conventions, dalton-model, run-workflow]
 ---
 
 # Dalton 财报深度链与八节点评（`dalton-earnings-deep`）
@@ -14659,6 +14695,9 @@ Workflow 结束后（或独立模式完成后），由当前主智能体读取 `
 ---
 name: dalton-earnings-flash
 description: "在财报发布后快速产出业绩快讯：对比头条业绩与上季增速、关键 KPI、指引变化、电话会 Q&A 要点、卖方初评与交易台反馈，并对照前瞻给出事件五词初判。刚出财报、用户急需知道业绩成色与初步结论时使用；几分钟内可完成。"
+command: dalton-earnings-flash
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [earnings-analysis]
 ---
 
 # Dalton 财报快讯（`dalton-earnings-flash`）
@@ -14863,6 +14902,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-earnings-preview
 description: "产出财报前瞻报告与可对账的结构化预测清单：厘清五类预期门槛（含买方 bogey）与高频数据、EPS 质量与指引隐含门槛、核心分歧及三情景反应框架。公司临近发榜、用户想明确预期门槛与看点时使用；需多源检索，几分钟内可完成。"
+command: dalton-earnings-preview
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [earnings-preview]
 ---
 
 # Dalton 财报前瞻（`dalton-earnings-preview`）
@@ -15158,6 +15200,8 @@ researchdata.finance(route="estimates", ticker="<TICKER>")
 ---
 name: dalton-filing-review
 description: "审阅公司最新监管公告（SEC 10-Q/10-K/8-K 及港股/A 股定期报告、重大事项、融资与股权变动），比对数字与风险措辞变化，给出五词结论并更新知识层。公司披露新公告、需核查细节与判断投资影响时使用；几分钟内可完成。"
+command: dalton-filing-review
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 公司公告审阅（`dalton-filing-review`）
@@ -15438,6 +15482,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-financial-lenses
 description: "在同一报告期、汇率与市值锚点下，拉取一手财报计算基础/严格净现金、折前/折后隐含资产、股东回报 R1/R2/R3 评分与盈利质量指标。用户需要严谨核验公司真实资产底垫、现金成色或股东回报力度时使用；需查财报附注并跑脚本，数分钟可完成。"
+command: dalton-financial-lenses
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 财务镜头（`dalton-financial-lenses`）
@@ -16247,6 +16293,8 @@ SBC 年稀释比例 (%) = 当年因员工股权计划新发或再发行的股份
 ---
 name: dalton-full-coverage
 description: "完成一手数字底表、四支线并行取证、15 页动态公式 Excel 三表与 DCF 模型、深度投资备忘录（一位写手成稿）及双审稿发布。对重点标的开展立项级深度建仓研究、需要完整估值模型与正式备忘录时使用；属于最重度完整深度研究。"
+command: full-coverage
+depends_on_skills: [dalton-conventions, dalton-model, dalton-comps-analysis, run-workflow]
 ---
 
 # Dalton 买方完整覆盖（`dalton-full-coverage`）
@@ -17176,6 +17224,8 @@ EV（企业价值）/ 当前核心估值倍数（如 NTM P/E）/ 30 日均成交
 name: dalton-global-consumer-weekly
 description: "无人值守的美国与日本消费周报：按本币超额、跨市场背离与证据门槛采集并成稿，并用 automation_report 提交卡片。"
 report_profiles: [global-consumer-weekly]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # 美国与日本消费周报
@@ -19566,6 +19616,8 @@ automation_report(
 name: dalton-humanoid-robot-weekly
 description: "无人值守的人形机器人行业周报：按证据门槛扫描模型、部署、经济性与社区信号，并用 automation_report 提交卡片。"
 report_profiles: [humanoid-robot-weekly]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # 人形机器人行业周报
@@ -19824,6 +19876,9 @@ deployment_languages:
 ---
 name: dalton-idea-generation
 description: "跨股票池筛选多空候选标的：校验研究范围与股票池、运行原型筛选与主题扫描、分级筛选并产出想法卡。尚未锁定标的、需要找新机会时使用。"
+command: dalton-idea-generation
+depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [idea-generation]
 ---
 
 # Idea Generation
@@ -20181,6 +20236,9 @@ One rule sits above the table: a single multiple applied across sectors ranks th
 ---
 name: dalton-impact-analysis
 description: "将宏观、政策、利率、大宗商品、地缘或行业冲击沿明确传导渠道翻译为个股与板块财务敞口。分析关税、降息、油价或新规对标的影响时使用。"
+command: dalton-impact-analysis
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [impact-analysis]
 ---
 
 # Impact Analysis
@@ -20408,6 +20466,8 @@ Build the entry with the same four fields before writing the claim: name the fir
 ---
 name: dalton-init-company
 description: "初始化或升级覆盖公司的标准工作区目录骨架（含带托管摘要块的 agent.md、各目录说明及幂等清单），不覆盖分析师已改文件。新建覆盖公司工作区或补齐缺失目录结构时使用；运行本地脚本即可快速完成。"
+command: dalton-init-company
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 公司工作区骨架初始化（`dalton-init-company`）
@@ -20621,6 +20681,8 @@ python3 .agents/skills/dalton-init-company/scripts/init_company.py \
 ---
 name: dalton-init-sector
 description: "为已绑定行业覆盖单元的工作区初始化行业知识层：创建 sector 文档与行业版 thesis / agenda / drivers，全部经 knowledge_update 落库。开始覆盖一个行业、主题或产业链时使用。"
+depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [sector-overview]
 ---
 
 # Dalton 行业覆盖初始化（`dalton-init-sector`）
@@ -20772,6 +20834,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-initial-coverage
 description: "并行执行公司背景、行业竞争、三把财务镜头与估值历史四条支线，产出一份买方 12 问初筛报告并建立公司初始知识层。将新标的纳入覆盖、需要在深入建模前全面评估商业质量与多空焦点时使用；属于多支线并行深度研究，耗时较长。"
+command: initial-coverage
+depends_on_skills: [dalton-conventions, dalton-comps-analysis, run-workflow]
+supersedes_upstream: [initiating-coverage]
 ---
 
 # Dalton 买方初次覆盖（`dalton-initial-coverage`）
@@ -21200,6 +21265,7 @@ $$\ln\left(\frac{P_1}{P_0}\right) = \ln\left(\frac{\text{EPS}_1}{\text{EPS}_0}\r
 ---
 name: dalton-knowledge
 description: "维护覆盖公司或行业工作区的结构化知识层（公司/行业画像、核心论点、多空焦点、经营驱动、经验教训、研究议程、模型登记与判断日志）并保持读写一致。需要查阅既有认知或通过受控工具更新知识文档时使用；按需读写，轻量快速。"
+depends_on_skills: [dalton-conventions, dalton-idea-generation]
 ---
 
 # Dalton 知识层维护（Knowledge Layer）
@@ -22257,6 +22323,7 @@ Original:
 name: dalton-mark-weekly-newenergy
 description: "无人值守的新能源与中概股周报：按35家公司取数、校验并发布飞书文档，改写模式再提交纯文本摘要。"
 report_profiles: [mark-weekly-newenergy]
+requires_capabilities: [fund_automations]
 ---
 
 # 新能源与中概股周度动态
@@ -22803,6 +22870,7 @@ name: dalton-market-digest
 description: "为已运行的晨报或晚报准备并读完本轮输入，按固定栏目写完整中文稿，再由 market_digest_output 保存、发送并完成索引。"
 report_profiles: [market-digest-am, market-digest-pm]
 report_profile_inference: am_pm
+requires_capabilities: [fund_automations]
 ---
 
 # 市场晨报 / 晚报
@@ -22979,6 +23047,9 @@ FUNDA AI 按主题并入同一套栏目，引用末尾标「（FUNDA AI）」。
 ---
 name: dalton-market-watch
 description: "跟踪当前研究核心标的的实时行情：登记代码以接收最新报价，并在引用价格前复核数据新鲜度。需持续盯盘或跟踪报价变动时使用。"
+command: dalton-market-watch
+depends_on_skills: [dalton-conventions]
+feature: market_watch
 ---
 
 # Market Watch
@@ -23073,6 +23144,8 @@ it needs no watch, because the server checks the price itself.
 ---
 name: dalton-model
 description: "建立或维护公司财务模型（Excel）：在用户模型上滚动更新或按基金标准格式新建，并对照一致预期（consensus）。用户要求建模型、更新模型、加季度、改预测、核对模型、对比一致预期时使用。"
+command: dalton-model
+depends_on_skills: [dalton-conventions]
 ---
 
 # 公司财务建模（`dalton-model`）
@@ -23682,6 +23755,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-onboarding
 description: First-time user onboarding interview — collect holdings, markets, style, risk, and answer preferences.
+hidden: true
 ---
 
 # Dalton Onboarding
@@ -23940,6 +24014,8 @@ description: "评估卖出看跌期权（put）应选 ETF 还是成分股、开�
 ---
 name: dalton-pm-qa
 description: "基于覆盖公司既有知识层并按需补查实时数据，围绕五项核心要素（结论、依据、与现有观点关系、改判条件、下一步，可合并成段）回答关于已覆盖公司的日常提问并同步判断日志。用户针对已覆盖公司追问观点、假设或边际变化时使用；快速或几分钟内完成。"
+command: pm-qa
+depends_on_skills: [dalton-conventions]
 ---
 
 # 投资经理日常互动问答（Q&A）
@@ -24033,6 +24109,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 name: dalton-podcast-weekly
 description: Execute podcast weekly secondary proofreading, Feishu doc publishing, and tracking report delivery.
 report_profiles: [podcast-weekly]
+requires_capabilities: [fund_automations]
 ---
 
 # dalton-podcast-weekly
@@ -24229,6 +24306,8 @@ podcast_weekly_write(action="mark_reported", report_run_id="<report_run_id>", su
 ---
 name: dalton-portfolio-diagnosis
 description: "对照用户投资画像体检个人持仓组合：诊断集中度、行业/地区/资产敞口、现金与币种结构、波动率/贝塔/回撤匹配度，并给出后续建议。"
+command: dalton-portfolio-diagnosis
+depends_on_skills: [dalton-conventions]
 ---
 
 # Portfolio Diagnosis
@@ -24306,6 +24385,8 @@ Deliver in Chinese by default per `.agents/skills/dalton-conventions/SKILL.md` (
 ---
 name: dalton-publish
 description: "执行研究草稿的数字核验（check_draft）及正式发布流程（publish_report：数字核验、跨模型家族独立审稿、PM 审批与不可变归档）。研究成稿准备数字核验或提交正式发布时使用；视审稿轮次需数分钟。"
+command: dalton-publish
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 发布治理与数字核验（Publication Governance）
@@ -24374,6 +24455,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-research-director
 description: "在 Home 运行全覆盖池巡检：按确定性公式为覆盖公司紧迫度评分，在预算内将高优研究委派给对应公司分析师，并更新全局看板与调度日志。需要统筹全覆盖名单每日/每周研究排程与跨公司任务分配时使用；需数分钟完成巡检与派单。"
+command: dalton-director
+depends_on_skills: [dalton-conventions]
 ---
 
 # dalton-research-director — 自主研究总监技能
@@ -24525,6 +24608,7 @@ name: dalton-richard-coverage-weekly
 description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按相对同组异动筛选），生成飞书文档并在定时模式下提交简报"
 report_profiles: [richard-coverage-weekly]
 reads_owner_watchlist: true
+requires_capabilities: [fund_automations]
 ---
 
 # Richard 覆盖周报（Core 逐家深查 + Watch 异动筛选）
@@ -26330,6 +26414,7 @@ name: dalton-richard-earnings
 description: "无人值守的 Richard 财报日期周扫：按本轮输入名单核查官方披露日期，写入日历并提交纯文本汇总。"
 report_profiles: [richard-earnings]
 reads_owner_watchlist: true
+requires_capabilities: [fund_automations]
 ---
 
 # Richard 财报日期周扫
@@ -26665,6 +26750,7 @@ automation_report(
 ---
 name: dalton-sector-delta
 description: "行业覆盖单元的每周资料增量扫描：以行业名与成员公司名检索内部研究库，对照行业知识层判断是否构成实质性变化；无实质变化时记 `NO_CHANGE` 直接收尾。由行业自动任务每周唤醒，或手动检查行业边际变化时使用。"
+depends_on_skills: [dalton-conventions, dalton-knowledge, dalton-agenda]
 ---
 
 # Dalton 行业资料增量跟踪（`dalton-sector-delta`）
@@ -27149,6 +27235,8 @@ get_company_overview(symbol="{TICKER}")
 ---
 name: dalton-stock-move
 description: "解释某只股票一段时间内的大幅涨跌：先量化分解、读 thesis / debate 并冻结竞争解释，再查一手公告、新闻、同业与卖方，最后查社媒，给出对投资逻辑的含义与五词结论。用户想知道股票为什么涨跌时使用，不要求先有覆盖工作区。"
+command: dalton-stock-move
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 股价异动归因（`dalton-stock-move`）
@@ -27465,6 +27553,9 @@ python3 .agents/skills/dalton-stock-move/scripts/make_price_triggers.py \
 ---
 name: dalton-thesis-delta
 description: "采集覆盖公司最新一致预期变化、新公告、内部研究库与卖方增量，对照现有知识层判断是否构成实质性变化，仅在有重要变化时写增量笔记并更新知识层。用于覆盖公司的日常增量跟踪或检查近期基本面有无边际变化；无实质变化时快速短路完成，有变化时需几分钟。"
+command: dalton-thesis-delta
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [thesis-tracker, morning-note]
 ---
 
 # Dalton 每日 Thesis 增量跟踪（`dalton-thesis-delta`）
@@ -27659,6 +27750,7 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py commit \
 name: dalton-tmeet-weekly-minutes
 description: "无人值守的腾讯会议周会纪要：只读拉取录制与转写，写成纪要并提交纯文本。"
 report_profiles: [tmeet-weekly-minutes]
+requires_capabilities: [fund_automations, feishu_docs]
 ---
 
 # 腾讯会议周会纪要
@@ -27953,6 +28045,8 @@ ETF（交易型开放式指数基金）代码、方向或数量听不清时保�
 name: dalton-tob-industry-weekly
 description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交卡片。"
 report_profiles: [tob-industry-weekly]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # China & Global ToB Tracker
@@ -29349,6 +29443,8 @@ delivery:
 ---
 name: dalton-topic-research
 description: "围绕跨公司产业趋势、竞争格局、监管或技术专题，按多信息集群并行搜集一手披露、卖方研报与专家访谈证据，经盲区检查与独立审稿产出深度专题报告并回写相关公司知识层。用户想深挖某个行业或技术关键问题时使用；属于完整深度研究工作流。"
+command: topic-research
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # 专题研究（Topic Research）
@@ -29604,6 +29700,10 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ---
 name: dalton-transcript-polish
 description: "录音转写、逐字稿纪要整理与入库：主代理调用 Seed-ASR 转写音频，按句对句原则保真整理纪要、核对数字量级与专名，交付工作区（或按要求写飞书）并由 ingest_research 分流入库。"
+command: transcribe
+depends_on_skills: [dalton-conventions]
+requires_capabilities: [transcription]
+visible_with_capabilities: [transcription]
 ---
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.
@@ -30135,6 +30235,8 @@ ASR 转写、飞书文档写入或 `ingest_research` 入库遇到边界问题时
 name: dalton-us-weekly-movers
 description: "无人值守的美股周涨跌幅共性周报：按脚本榜单合并主题、核对催化，并用 automation_report 提交卡片。"
 report_profiles: [us-weekly-movers]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # 美股周涨跌幅共性周报
@@ -30315,6 +30417,8 @@ automation_report(
 name: dalton-vip-news-alert
 description: "无人值守的 VIP 动态速递：汇总七位人物过去 24 小时的采访、新闻与社交动态，并用 automation_report 提交卡片。"
 report_profiles: [vip-news-alert]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # VIP 动态速递
@@ -30669,6 +30773,8 @@ automation_report(
 ---
 name: dalton-weekly-review
 description: "在 Home 对全覆盖名单做周度异动筛选及盈利修正与估值归因，对核心覆盖逐家五源深挖、观察名单按命中定向检索，汇总一周观点变化与投资建议。用于每周复盘全组合覆盖标的的边际变化与投资机会；属于跨公司多支线深度工作流，耗时较长。"
+command: weekly-review
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # Dalton 覆盖周报与周会启动器（`dalton-weekly-review`）
@@ -31008,6 +31114,7 @@ $$w(t) = \text{clamp}\left(\frac{\text{本财年结束日} - t}{365}, \; 0.0, \;
 name: dalton-weekly-trend-impact-scan
 description: "无人值守的趋势影响周扫：找出过去一周三到五项趋势，判断谁承压、谁受益，并用 automation_report 提交纯文本。"
 report_profiles: [weekly-trend-impact-scan]
+requires_capabilities: [fund_automations]
 ---
 
 # 趋势影响周扫
@@ -31129,6 +31236,8 @@ automation_report(
 name: dalton-wiki-auto-ingest
 description: "无人值守的 Discord wiki（知识库）资料入库：按频道与发送者策略读取新消息，写入公司 wiki。"
 report_profiles: [wiki-auto-ingest]
+depends_on_skills: [dalton-conventions]
+requires_capabilities: [company_wiki, channel_discord]
 ---
 
 # Discord wiki 资料自动入库
@@ -31276,6 +31385,8 @@ automation_report(
 name: dalton-x-accounts-daily
 description: "无人值守的 X 账号日报：读取四个固定账号过去 24 小时推文，逐条中文摘要，并用 automation_report 提交卡片。"
 report_profiles: [x-accounts-daily]
+depends_on_skills: [dalton-bullbear-tracker]
+requires_capabilities: [fund_automations]
 ---
 
 # X 账号日报

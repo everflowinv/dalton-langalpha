@@ -3,6 +3,7 @@ name: dalton-market-digest
 description: "为已运行的晨报或晚报准备并读完本轮输入，按固定栏目写完整中文稿，再由 market_digest_output 保存、发送并完成索引。"
 report_profiles: [market-digest-am, market-digest-pm]
 report_profile_inference: am_pm
+requires_capabilities: [fund_automations]
 ---
 
 # 市场晨报 / 晚报

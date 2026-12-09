@@ -1,6 +1,8 @@
 ---
 name: dalton-init-company
 description: "初始化或升级覆盖公司的标准工作区目录骨架（含带托管摘要块的 agent.md、各目录说明及幂等清单），不覆盖分析师已改文件。新建覆盖公司工作区或补齐缺失目录结构时使用；运行本地脚本即可快速完成。"
+command: dalton-init-company
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 公司工作区骨架初始化（`dalton-init-company`）

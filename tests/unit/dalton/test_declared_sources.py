@@ -1329,6 +1329,7 @@ class TestDaltonSkillRegistrySingleSource:
         with pytest.raises(FileNotFoundError, match="Missing Dalton SKILL.md"):
             read_skill_description("dalton-nonexistent", skills_dir=tmp_path)
 
+        (tmp_path / "dalton-nonexistent").mkdir()
         with pytest.raises(FileNotFoundError, match="Missing Dalton SKILL.md"):
             build_dalton_skill_definitions(skills_dir=tmp_path)
 

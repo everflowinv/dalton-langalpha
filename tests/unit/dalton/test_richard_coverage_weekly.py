@@ -205,7 +205,7 @@ def test_registry_report_profile_paths_and_skill_tree() -> None:
     assert skill_md.startswith("---\n")
     end_idx = skill_md.find("\n---\n", 4)
     meta = yaml.safe_load(skill_md[4:end_idx])
-    assert set(meta) == {"name", "description", "report_profiles", "reads_owner_watchlist"}
+    assert set(meta) == {"name", "description", "report_profiles", "reads_owner_watchlist", "requires_capabilities"}
     assert meta["name"] == SKILL_NAME
     desc = meta["description"].strip()
     assert len(desc) <= 120

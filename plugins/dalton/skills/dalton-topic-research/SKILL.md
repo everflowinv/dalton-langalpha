@@ -1,6 +1,8 @@
 ---
 name: dalton-topic-research
 description: "围绕跨公司产业趋势、竞争格局、监管或技术专题，按多信息集群并行搜集一手披露、卖方研报与专家访谈证据，经盲区检查与独立审稿产出深度专题报告并回写相关公司知识层。用户想深挖某个行业或技术关键问题时使用；属于完整深度研究工作流。"
+command: topic-research
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # 专题研究（Topic Research）

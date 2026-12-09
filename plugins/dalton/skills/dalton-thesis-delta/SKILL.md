@@ -1,6 +1,9 @@
 ---
 name: dalton-thesis-delta
 description: "采集覆盖公司最新一致预期变化、新公告、内部研究库与卖方增量，对照现有知识层判断是否构成实质性变化，仅在有重要变化时写增量笔记并更新知识层。用于覆盖公司的日常增量跟踪或检查近期基本面有无边际变化；无实质变化时快速短路完成，有变化时需几分钟。"
+command: dalton-thesis-delta
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [thesis-tracker, morning-note]
 ---
 
 # Dalton 每日 Thesis 增量跟踪（`dalton-thesis-delta`）

@@ -1,6 +1,7 @@
 ---
 name: dalton-onboarding
 description: First-time user onboarding interview — collect holdings, markets, style, risk, and answer preferences.
+hidden: true
 ---
 
 # Dalton Onboarding

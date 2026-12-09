@@ -1,6 +1,8 @@
 ---
 name: dalton-publish
 description: "执行研究草稿的数字核验（check_draft）及正式发布流程（publish_report：数字核验、跨模型家族独立审稿、PM 审批与不可变归档）。研究成稿准备数字核验或提交正式发布时使用；视审稿轮次需数分钟。"
+command: dalton-publish
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 发布治理与数字核验（Publication Governance）
