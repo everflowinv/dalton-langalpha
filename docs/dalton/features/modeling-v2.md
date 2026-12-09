@@ -27,7 +27,7 @@
 
 - **P0（母本验真与模板同步 + 指纹与语义优先行项推断 + `openpyxl` 受控编辑、落盘前原子母本缓存恢复与复算选择性写回 + 本轮范围四分类检查与一致预期对照 + 超时短子任务补写账本、可读即交付与共享报告改模入口 + 行业工作区单列放行、一轮一家 + `Home`〔主空间〕附原话）**：启用「准备 → 建模/更新与一致预期对照（候选落盘前先从保存前母本包原子恢复豁免格与非目标表缓存，并由子任务回传 `run_id`） → 本轮范围格式结构检查（含 `LibreOffice` 临时副本单引擎复算与非错误值选择性写回）→ 最多两轮修改 → 交付（超时或返回空时单派短子任务补写终态账本）」，机器产物统一落 `<R>/model_dump/`，保持工作流宿主 `tool.py` 原状。
 - **P1（`gridcraft` 写值与双引擎核验已合入现行脚本 + 服务端数字核验 + 注入只读审查摘录包的零工具异族独立审查）**：`gridcraft` 单元格写值（遇 `clone_columns`、显式 `edit_engine="openpyxl"`、缺少 `gridcraft-cli`、无单元格写入或执行失败时回退 `openpyxl`，单元格级 `style_from` / `style_role` 不阻止写值）与第二引擎核验已启用（修订 `L14`；仅当 `LibreOffice` 复算未失败、未跳过且未不完整，同时 `gridcraft-cli check` 打开成功、`checked > 0` 且差异明细未被截断时记 `calc_engine="libreoffice+gridcraft"` 与 `independent_verify: true`，其余情况记为 `LibreOffice` 单引擎）+ 子任务调用服务端 `check_model_numbers` 写 `<R>/model_dump/model-audit.json` 并返回计数（兼容报告联动改模版本衔接）+ 工作流驱动 `driver.py` 只读注入检查/核验报告与绑定候选哈希的只读审查摘录 `<R>/model_dump/model-review-pack.md` 供零工具异族审查，并入两轮修改回路。
-- **P2（历史披露数据结构化自动填充）**：法定财报 `XBRL`（可扩展商业报告语言）与财报表格结构化提取 → 行项映射持久化缓存 → 历史实际值与累计拆单季确定性回填。
+- **P2（新季报实际值结构化自动填充）**：新增离线脚本 `model_actuals_autofill.py` 与量纲模块 `model_basis.py`，作为独立失败边界的可选辅助步骤按「独立准备取披露 → `snapshot` → `map` → `plan` → `model_edit.py apply --staging --skip-recalc` 写中间预填稿 → 增量建模落盘最终候选并复算 → 交付前一次性 `reconcile-pending` 同步 `pending_cells` 与独立只读 `verify` 合计核对（`verify` 不改写映射；剩余时间不足时记为跳过，执行超时记为失败，都不影响建模结论）→ `status` 写入 `actuals_through`」执行；核心安装使用公开 `dalton_sec` 与工作区披露文件，Everflow 形态按 `cn_hk` 能力补充港 A 股法定公告原文。
 
 ---
 
@@ -369,7 +369,7 @@ flowchart TD
 2. **模型文件链接 + 约 10 行「关键数字变更摘要」**（由 `model_check.py --summary` 基于最新模型与 `<R>/model_dump/consensus-diff.json` 生成）：
    - 第 1–2 行：新版本文件路径、所基于的基线版本与哈希前 8 位、本次完成动作；
    - 第 3–7 行：核心指标新旧版本及一致预期对比简表（`上一版 → 本版（变动%） | 一致预期（差异%）`）；
-   - 第 8–10 行：本轮调整的 2–3 个关键驱动假设，以及每项超阈值明显差异的一句支撑理由。
+   - 第 8–10 行：本轮调整的 2–3 个关键驱动假设，以及每项超阈值明显差异的一句支撑理由；本轮使用实际值自动填充时，补充 2–3 行说明自动填充的期间、写入格数（含差分格数）、填充报告路径及待分析师确认的行项清单。
 3. **代码生成的检查报告（及 P1 数字核验表摘要）**：折叠附于回复末尾（含四类问题统计表、复算引擎说明〔P0 写明「本轮复算只用一个引擎」〕与可算公式覆盖率、扩展条件格式或图形部件变动的可选一行提示）。
 
 ---
@@ -384,7 +384,7 @@ flowchart TD
 |---|---|---|---|---|
 | **P0** | 1. 准备（母本验真与模板同步 + 指纹 + 语义优先行项推断）<br/>2. 建模/更新（`openpyxl` 只改目标格 + `insert.py` 保 `calcPr` + 候选落盘前由 `restore_donor_cache` 原子恢复母本缓存 + 子任务 `Bash` 读进度文件回传 `run_id`）与一致预期对照<br/>3. 本轮范围检查（`LibreOffice` 临时副本单引擎复算仅合并非错误值 + `C01–C14` 四分类，`C14` 以扩列后母本公式为预期值并核对 `coord_map` 引用平移）<br/>4. 修改与复查（仅 `actionable` 交回，≤ 2 轮）与共享报告联动改模入口（`kind: "report_revision"` 共用阶段失败规则）<br/>5. 交付（检查/复查超时或返空时单派短子任务补写账本；可读候选一律可交付：`pass` 或 `delivered_with_open_issues`，`fix_rounds` 0–2 放行；**不含数字核验与独立审查**） | **三条契约建模阶段静态必检产物**：<br/>- 统一仅列 `<R>/model_dump/model-verification.json`（深度链 `mapping.md` 与 `model-delta.md` 移交 `verify-done` 按终态核对，已生成笔记照常两轮语言审查）<br/>**由 `model_check.py verify-done` 按终态账本核对的证据**：<br/>- 初次建模与 `report_revision` 共用阶段失败核对：已完成阶段核对 `model-check.md`、`consensus-diff.md/.json` 实物与哈希；超时/失败阶段核对账本 `failed_stages` 与 `remaining-issues.md` 记录<br/>- 深度链（保留 `requires_param: "model_path"`）与完整覆盖均移除 `model/{ticker}-model-v*.xlsx` glob 与 `ls` 校验，三条契约统一跑 `verify-done` + `check_done_tools.py` 核对 `run_id` / `manual=true` | 零新增服务端 `LLM`（大语言模型）工具、零新增子智能体、**保持工作流宿主 `tool.py` 原状**；<br/>在 `company_routing.py` 为行业工作区本工作区整本 `model_path` 单列放行；<br/>在 `chief_of_staff.py` / `dispatch.py` 增强 `delegate_to_analyst` 附用户原话；<br/>在 `check_done_tools.py` 接入 `"company-model"` | `recover_baseline_model.sh`、`extract_default_template.py`、`default_model_template.xlsx`、`model_fingerprint.py`、`model_edit.py`、`model_consensus.py`、`model_check.py`、`insert.py`（`DALTON-HOOK`）、**`recalc.py`（`DALTON-HOOK`）**、`content_assembly.py`、`company_routing.py`、`check_done_tools.py`、`workflows/_shared/modeling_stages.js`、`workflows/{company-model,earnings-deep-update,full-coverage}/{workflow.js,contract.json}`、`dalton-model` / `dalton-earnings-deep` / `dalton-full-coverage` 技能文档、`chief_of_staff.*`、`test_company_routing.py`、`test_modeling_v2_p0.py` |
 | **P1** | 在 P0 基础上启用：<br/>- 编辑主路径切换至 `gridcraft`（无则回退 P0），启用双引擎独立复算（双引擎完整核验且差异明细未被截断时记 `independent_verify: true`，否则记 `false` 并回退标注单引擎）<br/>- **阶段 4：服务端数字核验**（子任务调工具落盘并返回计数，兼容报告改模版本衔接）<br/>- **阶段 5：零工具异族独立审查**（驱动只读注入报告与 `model-review-pack.md` 模型摘录包，按实际建模模型选异族）<br/>三处 `actionable` 合并进入 ≤ 2 轮回路，可读候选仍一律支持 `pass` 与 `delivered_with_open_issues` | 契约静态必检产物仍为终态账本 `model-verification.json`；<br/>`verify-done` 升级按终态账本核对 `enabled_stages: ["check", "consensus", "audit", "review"]`：已完成阶段核对 `<R>/model_dump/model-audit.md/.json` 与 `model-review-pack.md` 哈希及计数（支持 `report_revision` 版本衔接），首次核验超时未生成报告文件时核对 `failed_stages` 与 `remaining-issues.md` 放行 | 1. 新增服务端工具 `check_model_numbers`（注册于 `src/dalton/tools/__init__.py` 并在 `agent.py` 挂载给工作流子智能体）<br/>2. 新增零工具审查定义 `plugins/dalton/agents/dalton-model-reviewer.md`（`merge.py` 零工具编译 + `config.py`/`subagents.py` 按实际建模模型异步选异族）<br/>3. 驱动 `driver.py` 支持只读附件注入 | `Dockerfile.sandbox` + `_image_recipe.py` + `_defaults.py`（或服务端 `gridcraft` 封装）、`docs/dalton/archive/dev-guide/README.md`（修订 `L14`）、`src/dalton/tools/model_audit_tools.py`、`src/dalton/tools/__init__.py`、`src/ptc_agent/agent/agent.py`、`src/ptc_agent/agent/subagents/merge.py`、**`src/ptc_agent/agent/middleware/background_subagent/workflow/{driver.py,validation.py}`（`DALTON-HOOK(workflow-attach-files)`）**、`src/server/services/llm/{config.py,subagents.py}`、`plugins/dalton/agents/dalton-model-reviewer.md`、`modeling_stages.js` 及三条 `contract.json`、`test_modeling_v2_p1.py` |
-| **P2** | 在 P1 阶段 2a（写入实际值）前增加结构化预填：自动解析一手 `XBRL` 与公告表格回填刚披露季度与累计拆单季实际值，再交 P1 全链路检查、核验与审查 | 沿用 P1 契约产物；工作区新增可选持久化行项映射缓存 `data/model_line_mapping_<TICKER>.json` | 复用现有公开 `dalton_sec` 与（Everflow 启用时）`researchdata` 能力，零新增后台守护进程 | `plugins/dalton/skills/dalton-model/scripts/model_actuals_autofill.py`、`modeling_stages.js`、`dalton-model/{SKILL.md,references/rollforward.md}`、`test_modeling_v2_p2_autofill.py` |
+| **P2** | 必需准备与可选自动填充准备（`snapshot` → `map` → `plan`）分开失败边界；阶段 2a 有预填计划时先用 `model_edit.py apply --staging --skip-recalc` 写中间预填稿（`<R>/model_dump/actuals_prefill.xlsx`，不占 `model/` 版本号与发布回执），再以它为起点合并坐标映射落盘到绑定候选路径并复算（预填中途失败或超时自动回退从起点原模型手工落盘）；最终落盘后同步清理已手工补实格的 `pending_cells`；流水线返回值新增 `actuals` 字段（以最终候选实际合入为准） | 沿用 P1 契约产物；工作区新增可选持久化文件 `data/model_line_mapping_<TICKER>.json`（`model_basis` 单位声明）、`data/actuals/<TICKER>/<期间>.snapshot.json`（披露快照）与 `data/actuals/<TICKER>/mapping.json`（行项映射），预填计划、中间预填稿与填充报告落在免语言审查目录 `<R>/model_dump/`；`data/models.json` 版本记录新增可选新鲜度字段 `actuals_through` | 复用公开 `dalton_sec` 与工作区披露文件（Everflow 启用 `cn_hk` 能力时补充 `dalton_cnhk.filings` 港 A 股法定公告原文）；脚本纯本地读盘执行，零新增后台进程 | `plugins/dalton/skills/dalton-model/scripts/{model_basis.py,model_actuals_autofill.py,model_consensus.py,model_fingerprint.py,model_edit.py}`、`src/dalton/knowledge/schemas/models.schema.json`、`src/dalton/workflows/modeling_probe.py`、`workflows/_shared/modeling_stages.js`、`dalton-model/{SKILL.md,references/rollforward.md,references/sanity-check.md}`、`tests/unit/dalton/test_modeling_v2_p2_{basis,snapshot,mapping,autofill,workflow_integration}.py` |
 
 ### 7.1 P0 详细交付清单与验收标准
 
@@ -436,15 +436,31 @@ flowchart TD
   2. 注入历史实数与出处原文不一致样本，子任务调 `check_model_numbers` 写出 `model_dump/model-audit.json/.md` 并返回 `POSSIBLE_MISMATCH` 计数（附单元格、所标出处、模型值、原文值与原文摘录），验证核验结果注入独立审查只读附件、交付时列入 `remaining-issues.md` 且保持 `fix_rounds == 0`（独立审查明确给出 `must_fix` 时照常进入修改回路）；验证首次数字核验超时（`model-audit.json` 从未生成）时契约按终态账本顺畅以 `delivered_with_open_issues` 交付；验证报告联动改模（仅改预测驱动 vs 改历史格）两种场景的 `model-audit.json` 版本衔接闭合；
   3. 验证 `dalton-model-reviewer` 工具列表为空（`tools == []`），驱动只读注入 `model-review-pack.md`（含关键变更摘要、驱动假设与待抽查动态引用公式及依赖）与三份报告并在超长样本下受控截断注明，缺证据事项记入 `missing_evidence`，按实际建模子任务模型选出异族模型；`DALTON_PROFILE=core` 单家族、无专有桥接、无 `gridcraft` 环境下全链路与带问题交付均顺畅通过。
 
-### 7.3 P2 详细交付清单与验收标准（历史披露数据结构化自动填充）
+### 7.3 P2 详细交付清单与验收标准（新季报实际值结构化自动填充）
+
+P2 作为可选辅助步骤接入建模流水线：有披露文件且映射就绪时先自动预填已确认实际值，再由建模智能体补齐待定行项与预测；遇到无披露文件、映射待定或脚本跳过时，流水线沿既有手工路径直接交付，全程保持零额外确认步骤。
 
 - **实际改动与新增文件**：
-  - `plugins/dalton/skills/dalton-model/scripts/model_actuals_autofill.py`（新建）：按 `src.dalton.capabilities` 读取公开 `dalton_sec`（`SEC EDGAR`〔美国证券交易委员会企业电子信息披露系统〕`XBRL` 与财报表格）及上传财报 `PDF`/`HTML` 表格（`researchdata_bridge` 启用时补充标准化路由），维护持久化映射 `data/model_line_mapping_<TICKER>.json`，生成 `model_edit.py` 指令批量回填当季实际数、累计拆单季衍生值与最右备注列法定出处；
-  - `workflows/_shared/modeling_stages.js`、`plugins/dalton/skills/dalton-model/{SKILL.md,references/rollforward.md}`（修改）：阶段 2a 优先调用结构化预填；
-  - `tests/unit/dalton/test_modeling_v2_p2_autofill.py`（新建）。
+  1. **量纲与单位声明**：
+     - `plugins/dalton/skills/dalton-model/scripts/model_basis.py`（新建）：维护工作区 `data/model_line_mapping_<TICKER>.json` 中的 `model_basis`（币种、金额量级 `unit_scale`、百分比存法 `percent_storage`、财年截止月），按「已确认声明 → 表头文字 → `unknown`（冲突报 `conflict`）」提供 `resolve_model_basis` 及命令行 `show` / `declare`；
+     - `plugins/dalton/skills/dalton-model/scripts/model_fingerprint.py`、`model_consensus.py`、`references/sanity-check.md`（修改）：表头单位扫描扩至前 4 行前 10 列，一致预期比对改用 `resolve_model_basis`，遇到单位缺失时先运行 `model_basis.py show` 再按证据 `declare`。
+  2. **披露快照、行项映射、预填计划、合计核对与新鲜度状态**：
+     - `plugins/dalton/skills/dalton-model/scripts/model_actuals_autofill.py`（新建，标准库纯本地读盘）：
+       - `snapshot`：把工作区 `data/filings/<TICKER>/<期间>/` 下的结构化 `XBRL` 导出（`get_financials`、`get_company_facts`）与财报/新闻稿表格整理为统一快照 `data/actuals/<TICKER>/<期间>.snapshot.json`；
+       - `map`：结合历史数值比对与通用中英报表标签生成或复核 `data/actuals/<TICKER>/mapping.json`（按工作表、分节、标签定位，多期数值唯一吻合记为 `confirmed`，其余列入待定清单），同步推断缺失的工作表金额单位并写入 `model_basis`；
+       - `plan`：只读读取模型与映射，按行类型执行取值与拆单季（流量行支持 `Q2 = 6M − Q1`、`Q3 = 9M − 6M`、`Q4 = FY − 9M`、`H2 = FY − H1` 差分并写明衍生出处，期末余额取期末时点，每股/比率/均值/去重指标仅取直接披露值）、按单位与 `percent_storage` 换算并校验币种与现有值，输出 `model_edit.py apply` 可执行的预填计划 `<R>/model_dump/actuals_plan.json` 与填充报告 `<R>/model_dump/actuals-fill-report.md`；
+       - `verify`：复算落盘后比对 `role: check` 合计公式行与披露合计数，将核对结果追加到填充报告作提示；
+       - `status`：读取模型表头期间轴输出最新实际期间 `actuals_through`、单位声明状态与映射统计；
+     - `plugins/dalton/skills/dalton-model/scripts/model_edit.py`（修改）：把预填计划顶层 `source_notes` 并入 `coord_map.json`；
+     - `src/dalton/knowledge/schemas/models.schema.json`（修改）：版本记录增加可选 `actuals_through`（`period`、`period_end`、`source`）。
+  3. **工作流、技能说明与对外接口接入**：
+     - `plugins/dalton/skills/dalton-model/scripts/model_edit.py`、`model_actuals_autofill.py` 与 `src/dalton/workflows/modeling_probe.py`（修改）：`model_edit.py apply` 支持 `--staging` 将中间预填稿写入 `<R>/model_dump/actuals_prefill.xlsx`（不占 `model/` 版本号、不写发布回执、保持 `<calcPr>`）；`plan` 与 `verify` 均不改写 `mapping.json`；交付前由 `modeling_probe.py` 统一按最终模型核对预填计划数值是否仍保留（`check_actuals_used`，至少一格保留即判定 `actuals.used=true`）、用最终候选与累计坐标图一次性迁移并重算 `mapping.json` 的 `pending_cells`（`reconcile_actuals_pending`，不论 `actuals.used` 真假均执行），并独立执行可选 `verify_actuals`（超时或失败仅记 `actuals.verify` 原因，不影响建模与 `pass` 判定）；
+     - `workflows/_shared/modeling_stages.js`（修改）：新增 `_mActualsSourceHint()`（按 `cn_hk`、`batch4_connectors` 与 `researchdata_bridge` 能力输出取数提示：核心安装只列公开 `dalton_sec` 与工作区披露文件，Everflow 形态增加港 A 股法定公告原文）；将可选自动填充准备拆为独立阶段边界（超时或报错只置 `actuals.used=false`，不影响必需准备）；阶段 2a 有预填计划时先写中间预填稿再增量落盘绑定候选路径，预填中途失败或超时回退手工路径；`runModelingPipeline` 返回值新增 `actuals` 字段（以最终候选实际合入为准）；
+     - `plugins/dalton/skills/dalton-model/{SKILL.md,references/rollforward.md}`（修改）：第 2、3 步按「有预填稿 / 无预填或预填失败」两支给出完整命令与 PDF 转保留表格 Markdown/HTML 写法；收尾登记写入 `status` 输出的 `actuals_through`（`status` 报错或为空时省略并照常登记）；回复的「关键数字变更摘要」补充 2–3 行自动填充结果与待定清单（列出即可，不等待确认）。
 - **P2 验收标准**：
-  1. 新季报与半年报/年报拆单季场景自动完成量纲换算、差分计算与备注写入，一次通过 `C08`、`C09` 与服务端 `check_model_numbers`；
-  2. `DALTON_PROFILE=core` 与 `DALTON_PROFILE=everflow` 双形态回归与专有词清零检查全绿。
+  1. 离线三家样本（美股 `10-Q`/`8-K` 现金流 `Q3 = 9M − 6M` 差分与单位推断、年报 `Q4 = FY − 9M` 差分、非 12 月财年表格与小数比率写入）跑通 `snapshot → map → plan → model_edit.py apply → model_check.py check → verify → status`，写入格与期望值逐格一致、`C03`/`C08`/`C09` 在写入范围内零可修问题、重复运行产出一致；
+  2. `DALTON_PROFILE=core` 装配出的工作流与技能提示仅含公开来源且通过专有词清零检查，Everflow 形态按 `cn_hk` 能力多出港 A 股公告原文一句；
+  3. 缺少披露文件或跳过预填时，流水线沿手工路径完整交付且 `actuals.used` 为 `false` 并写明原因；`knowledge_update(doc="models")` 同时接受带 `actuals_through` 的新版本记录与旧格式版本记录。
 
 ---
 

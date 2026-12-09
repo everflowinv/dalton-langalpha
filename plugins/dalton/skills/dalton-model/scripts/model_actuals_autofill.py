@@ -8708,6 +8708,7 @@ def build_plan(
     header_notices: list[str] = []
     sheet_basis_summary: dict[str, dict[str, Any]] = {}
     matched_period_labels: list[str] = []
+    latest_period_end: date | None = None
 
     for sname in target_sheets:
         try:
@@ -8862,6 +8863,9 @@ def build_plan(
                     continue
                 if per_label not in matched_period_labels:
                     matched_period_labels.append(per_label)
+                t_end = tcol.get("end_date")
+                if isinstance(t_end, date) and (latest_period_end is None or t_end > latest_period_end):
+                    latest_period_end = t_end
                 prev_act_col = _select_prev_actual_col(cols, tcol)
 
                 # For forecast columns, verify header can be converted to an editor-recognized actual header
@@ -9191,7 +9195,7 @@ def build_plan(
 
                     cell_edits.extend(col_data_edits)
 
-                    if str(mode or "update").strip().lower() != "backfill":
+                    if tcol["is_forecast"] and str(mode or "update").strip().lower() != "backfill":
                         rollover_actual_cols.setdefault(sname, [])
                         if tcol_l not in rollover_actual_cols[sname]:
                             rollover_actual_cols[sname].append(tcol_l)
@@ -9245,18 +9249,7 @@ def build_plan(
     )
 
     sorted_pending_cells = sorted(updated_pending_cells)
-    if sorted_pending_cells != sorted(existing_pending_cells) and eff_mapping_path is not None and eff_mapping_path.is_file():
-        try:
-            updated_map_doc = dict(mapping_doc)
-            if sorted_pending_cells:
-                updated_map_doc["pending_cells"] = sorted_pending_cells
-            else:
-                updated_map_doc.pop("pending_cells", None)
-            tmp_mp = eff_mapping_path.with_name(f".{eff_mapping_path.name}.{os.getpid()}.tmp")
-            tmp_mp.write_text(json.dumps(updated_map_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp_mp, eff_mapping_path)
-        except Exception as exc:
-            warnings.append(f"更新 mapping.json 的 pending_cells 失败（{exc}）")
+    latest_period_end_iso = latest_period_end.isoformat() if latest_period_end is not None else None
 
     if not cell_edits:
         skip_reason = "all_cells_already_match" if skipped_same_items else "no_cells_to_fill"
@@ -9266,6 +9259,7 @@ def build_plan(
             "plan": None,
             "report_md": report_md,
             "periods": matched_period_labels,
+            "period_end": latest_period_end_iso,
             "filled_cells": 0,
             "derived_cells": 0,
             "pending_items": pending_cnt,
@@ -9291,6 +9285,7 @@ def build_plan(
         "plan": plan_doc,
         "report_md": report_md,
         "periods": matched_period_labels,
+        "period_end": latest_period_end_iso,
         "filled_cells": len(filled_items),
         "derived_cells": derived_cnt,
         "pending_items": pending_cnt,
@@ -9299,6 +9294,371 @@ def build_plan(
         "conflict_existing_value": len(conflict_existing_items),
         "filled_items": filled_items,
         "warnings": warnings,
+    }
+
+
+def reconcile_pending_cells(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    fingerprint: dict[str, Any],
+    coord_map: dict[str, Any] | None = None,
+    mapping_path: Path | None = None,
+) -> dict[str, Any]:
+    """Settle ``mapping.json["pending_cells"]`` ONCE against the final saved model.
+
+    1) Shifts existing ``pending_cells`` ONCE through cumulative ``coord_map`` ops,
+       removing cells that now hold a confirmed actual numeric constant (and, when
+       ``coord_map`` is provided, were touched during the round) while keeping
+       formulas, empty cells, untouched forecast constants, or forecast columns.
+    2) Inspects rolled-over columns in ``coord_map["rollover_actual_cols"]`` on the
+       final model and marks any mapped ``role == "fill"`` row that was not filled
+       with a touched actual numeric constant as pending so next quarter's diff
+       never uses it as an actual subtrahend.
+    """
+    tk = str(ticker or "").strip().upper()
+    # Fingerprint mapping.json BEFORE parsing it: if a newer run rewrites the
+    # file at any point after this, the check right before our write fails and
+    # the write is dropped instead of overwriting the newer file.
+    _pre_doc, _pre_path, _ = _load_mapping_file_for_autofill(workspace_dir, tk, mapping_path)
+    try:
+        read_digest = (
+            hashlib.sha256(_pre_path.read_bytes()).hexdigest()
+            if _pre_path is not None and _pre_path.is_file()
+            else None
+        )
+    except OSError:
+        read_digest = None
+    mapping_doc, eff_mapping_path, map_err = _load_mapping_file_for_autofill(
+        workspace_dir, tk, mapping_path
+    )
+    if mapping_doc is None or eff_mapping_path is None:
+        return {
+            "ok": True,
+            "ticker": tk,
+            "updated": False,
+            "cleared": [],
+            "added": [],
+            "remaining": [],
+            "note": map_err or "no_mapping",
+        }
+
+    raw_pending = mapping_doc.get("pending_cells")
+    existing_pending = sorted(
+        {str(c).strip() for c in raw_pending if isinstance(c, str) and str(c).strip()}
+    ) if isinstance(raw_pending, list) else []
+
+    rollover_cols_map: dict[str, list[str]] = {}
+    if isinstance(coord_map, dict) and isinstance(coord_map.get("rollover_actual_cols"), dict):
+        for sh, cols_raw in coord_map["rollover_actual_cols"].items():
+            cleaned = [str(c).strip().upper() for c in (cols_raw or ()) if isinstance(c, str) and str(c).strip()]
+            if cleaned:
+                rollover_cols_map[str(sh)] = cleaned
+
+    if not existing_pending and not rollover_cols_map:
+        return {
+            "ok": True,
+            "ticker": tk,
+            "updated": False,
+            "cleared": [],
+            "added": [],
+            "remaining": [],
+        }
+
+    scripts_dir = Path(__file__).resolve().parent
+    map_coord_str_fn: Any = None
+    map_coord_fn: Any = None
+    has_cm_ops = bool(isinstance(coord_map, dict) and coord_map.get("ops"))
+    if has_cm_ops:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            import model_edit as _me  # lazy local import
+
+            map_coord_str_fn = _me.map_coord_str
+            map_coord_fn = _me.map_coord
+        except Exception:
+            map_coord_str_fn = None
+            map_coord_fn = None
+
+    touched_by_sheet: dict[str, set[str]] = {}
+    has_coord_map = isinstance(coord_map, dict)
+    if has_coord_map:
+        for key in ("touched_cells", "rollover_actual_cells"):
+            raw_map = coord_map.get(key)
+            if isinstance(raw_map, dict):
+                for sh, coords in raw_map.items():
+                    s_set = touched_by_sheet.setdefault(str(sh), set())
+                    for c in coords or ():
+                        if isinstance(c, str) and c.strip():
+                            s_set.add(c.strip().upper())
+
+    sheets_fp = fingerprint.get("sheets") if isinstance(fingerprint, dict) else {}
+    if not isinstance(sheets_fp, dict):
+        sheets_fp = {}
+
+    def _cell_is_confirmed_actual(sh_name: str, sh_data: dict[str, Any], col_l: str, coord: str) -> bool:
+        p_axis = sh_data.get("period_axis") if isinstance(sh_data.get("period_axis"), dict) else {}
+        cols_map = p_axis.get("columns") if isinstance(p_axis.get("columns"), dict) else {}
+        col_meta = cols_map.get(col_l)
+        if not isinstance(col_meta, dict) or bool(col_meta.get("is_forecast", True)):
+            return False
+        cells_map = sh_data.get("cells") if isinstance(sh_data.get("cells"), dict) else {}
+        cmeta = cells_map.get(coord)
+        if not isinstance(cmeta, dict):
+            return False
+        formula_val = cmeta.get("formula")
+        cat = str(cmeta.get("category") or "").strip().lower()
+        subcat = str(cmeta.get("subcategory") or "").strip().lower()
+        cval = _normalize_number(cmeta.get("cached_value"))
+        is_actual_const = (
+            (formula_val is None or str(formula_val).strip() == "")
+            and cat != "formula"
+            and subcat not in ("driver_input", "consensus_snapshot", "hist_estimate", "guidance_input")
+            and cval is not None
+        )
+        if not is_actual_const:
+            return False
+        if has_coord_map:
+            return coord in touched_by_sheet.get(sh_name, set())
+        return True
+
+    cleared: list[str] = []
+    added: set[str] = set()
+    remaining: set[str] = set()
+    coord_re = re.compile(r"^([A-Za-z]+)(\d+)$")
+
+    # Part A: Migrate & re-evaluate existing pending_cells ONCE via cumulative coord_map
+    for raw_ref in existing_pending:
+        if "!" not in raw_ref:
+            remaining.add(raw_ref)
+            continue
+        sh_name, raw_coord = raw_ref.split("!", 1)
+        sh_name = sh_name.strip()
+        orig_coord = raw_coord.strip().upper()
+        eff_coord = orig_coord
+        if has_cm_ops and map_coord_str_fn is not None:
+            mapped = map_coord_str_fn(coord_map, sh_name, orig_coord)
+            if mapped is None:
+                # Row/column was deleted in the final model; drop stale pending ref
+                cleared.append(raw_ref)
+                continue
+            eff_coord = str(mapped).strip().upper()
+
+        eff_ref = f"{sh_name}!{eff_coord}"
+        m_c = coord_re.match(eff_coord)
+        sh_data = sheets_fp.get(sh_name)
+        if not m_c or not isinstance(sh_data, dict):
+            remaining.add(eff_ref)
+            continue
+        col_l = m_c.group(1).upper()
+        if _cell_is_confirmed_actual(sh_name, sh_data, col_l, eff_coord):
+            cleared.append(raw_ref)
+        else:
+            remaining.add(eff_ref)
+
+    # Part B: Recompute pending_cells for columns rolled over in this round (final-model coords)
+    if rollover_cols_map:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import model_basis  # lazy local import
+
+        mb_doc = mapping_doc.get("model_basis") if isinstance(mapping_doc.get("model_basis"), dict) else {}
+        doc_pct_storage = (
+            model_basis.normalize_percent_storage(mb_doc.get("percent_storage")) or "fraction"
+        )
+        all_map_rows = [
+            r for r in (mapping_doc.get("rows") or [])
+            if isinstance(r, dict) and str(r.get("role") or "fill").strip().lower() == "fill"
+        ]
+        existing_set = set(existing_pending)
+        for sh_name, col_letters in rollover_cols_map.items():
+            sh_data = sheets_fp.get(sh_name)
+            if not isinstance(sh_data, dict):
+                continue
+            sh_fill_rows = [r for r in all_map_rows if str(r.get("sheet") or "").strip() == sh_name]
+            if not sh_fill_rows:
+                continue
+            p_axis = sh_data.get("period_axis") if isinstance(sh_data.get("period_axis"), dict) else {}
+            cols_map = p_axis.get("columns") if isinstance(p_axis.get("columns"), dict) else {}
+            actual_cols = [
+                {"col": cl, **(cm if isinstance(cm, dict) else {})}
+                for cl, cm in cols_map.items()
+                if isinstance(cm, dict) and not bool(cm.get("is_forecast", True))
+            ]
+            mrows = _extract_model_rows(sh_name, sh_data, actual_cols, doc_pct_storage, warnings=[])
+            mrows_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for mr in mrows:
+                mrows_by_key[mr["row_key"]].append(mr)
+
+            matched_row_nums: set[int] = {
+                int(mr["row_hint"]) for mr in mrows if mr.get("role") == "fill" and isinstance(mr.get("row_hint"), int)
+            }
+            for r in sh_fill_rows:
+                rk = str(r.get("row_key") or "")
+                hits = mrows_by_key.get(rk) or []
+                if len(hits) == 1:
+                    matched_row_nums.add(int(hits[0]["row_hint"]))
+                else:
+                    raw_hint = r.get("row_hint")
+                    eff_hint: int | None = int(raw_hint) if isinstance(raw_hint, int) else None
+                    if eff_hint is not None and has_cm_ops and map_coord_fn is not None:
+                        shifted = map_coord_fn(coord_map, sh_name, eff_hint, 1)
+                        eff_hint = shifted[0] if shifted is not None else None
+                    if eff_hint is not None:
+                        matched_row_nums.add(eff_hint)
+
+            for col_l in col_letters:
+                col_meta = cols_map.get(col_l)
+                if not isinstance(col_meta, dict) or bool(col_meta.get("is_forecast", True)):
+                    continue
+                for rn in sorted(matched_row_nums):
+                    coord = f"{col_l}{rn}"
+                    if not _cell_is_confirmed_actual(sh_name, sh_data, col_l, coord):
+                        ref = f"{sh_name}!{coord}"
+                        if ref not in remaining:
+                            remaining.add(ref)
+                            if ref not in existing_set:
+                                added.add(ref)
+
+    sorted_remaining = sorted(remaining)
+    updated = sorted_remaining != existing_pending
+    if updated and eff_mapping_path.is_file():
+        updated_doc = dict(mapping_doc)
+        if sorted_remaining:
+            updated_doc["pending_cells"] = sorted_remaining
+        else:
+            updated_doc.pop("pending_cells", None)
+        try:
+            current_digest = hashlib.sha256(eff_mapping_path.read_bytes()).hexdigest()
+        except OSError:
+            current_digest = None
+        if read_digest is None or current_digest != read_digest:
+            return {
+                "ok": False,
+                "ticker": tk,
+                "updated": False,
+                "cleared": [],
+                "added": [],
+                "remaining": existing_pending,
+                "error": "mapping.json changed since it was read; pending_cells left as is",
+            }
+        tmp_mp = eff_mapping_path.with_name(f".{eff_mapping_path.name}.{os.getpid()}.tmp")
+        tmp_mp.write_text(json.dumps(updated_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_mp, eff_mapping_path)
+
+    return {
+        "ok": True,
+        "ticker": tk,
+        "updated": updated,
+        "cleared": sorted(cleared),
+        "added": sorted(added),
+        "remaining": sorted_remaining,
+    }
+
+
+def check_prefill_applied(
+    *,
+    model_path: Path,
+    plan_path: Path,
+    coord_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Determine at delivery whether at least one numeric prefill cell from
+    ``plan_path`` still holds its prefilled value in the final ``model_path``."""
+    try:
+        plan_doc = _load_json_file(plan_path)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "used": False,
+            "matched_cells": 0,
+            "total_planned_cells": 0,
+            "reason": f"读取预填计划失败：{exc}",
+        }
+    if not isinstance(plan_doc, dict) or not isinstance(plan_doc.get("cell_edits"), list):
+        return {
+            "ok": False,
+            "used": False,
+            "matched_cells": 0,
+            "total_planned_cells": 0,
+            "reason": "预填计划格式无效（缺少 cell_edits）",
+        }
+
+    numeric_edits: list[tuple[str, str, float]] = []
+    for edit in plan_doc["cell_edits"]:
+        if not isinstance(edit, dict):
+            continue
+        sh_name = str(edit.get("sheet") or "").strip()
+        cell_ref = str(edit.get("cell") or "").strip().upper()
+        val_num = _normalize_number(edit.get("value"))
+        if sh_name and cell_ref and val_num is not None:
+            numeric_edits.append((sh_name, cell_ref, val_num))
+
+    if not numeric_edits:
+        return {
+            "ok": True,
+            "used": False,
+            "matched_cells": 0,
+            "total_planned_cells": 0,
+            "reason": "预填计划不包含数值单元格写入",
+        }
+
+    scripts_dir = Path(__file__).resolve().parent
+    map_coord_str_fn: Any = None
+    has_cm_ops = bool(isinstance(coord_map, dict) and coord_map.get("ops"))
+    if has_cm_ops:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        try:
+            import model_edit as _me  # lazy local import
+
+            map_coord_str_fn = _me.map_coord_str
+        except Exception:
+            map_coord_str_fn = None
+
+    try:
+        import openpyxl  # lazy local import
+
+        wb = openpyxl.load_workbook(model_path, data_only=False)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "used": False,
+            "matched_cells": 0,
+            "total_planned_cells": len(numeric_edits),
+            "reason": f"读取最终模型失败：{exc}",
+        }
+
+    matched = 0
+    try:
+        for sh_name, orig_coord, planned_val in numeric_edits:
+            if sh_name not in wb.sheetnames:
+                continue
+            eff_coord = orig_coord
+            if has_cm_ops and map_coord_str_fn is not None:
+                mapped = map_coord_str_fn(coord_map, sh_name, orig_coord)
+                if mapped is None:
+                    continue
+                eff_coord = str(mapped).strip().upper()
+            raw_val = wb[sh_name][eff_coord].value
+            if isinstance(raw_val, str) and raw_val.strip().startswith("="):
+                continue
+            actual_val = _normalize_number(raw_val)
+            if actual_val is None:
+                continue
+            tol = max(1e-9, 1e-6 * max(1.0, abs(planned_val)))
+            if abs(actual_val - planned_val) <= tol:
+                matched += 1
+    finally:
+        wb.close()
+
+    used = matched > 0
+    return {
+        "ok": True,
+        "used": used,
+        "matched_cells": matched,
+        "total_planned_cells": len(numeric_edits),
+        "reason": None if used else "最终模型未保留预填计划写入的数值",
     }
 
 
@@ -9927,6 +10287,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         "report_path": report_rel,
         "ticker": str(args.ticker or "").strip().upper(),
         "periods": result.get("periods") or [],
+        "period_end": result.get("period_end"),
         "filled_cells": result["filled_cells"],
         "derived_cells": result["derived_cells"],
         "pending_items": result["pending_items"],
@@ -10004,6 +10365,64 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "items": result["items"],
     }
     print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+def _cmd_check_applied(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    model_p = _resolve_workspace_file_arg(args.model, workspace_dir) if args.model else None
+    plan_p = _resolve_workspace_file_arg(args.plan, workspace_dir) if args.plan else None
+    cm_p = _resolve_workspace_file_arg(args.coord_map, workspace_dir) if args.coord_map else None
+
+    if model_p is None or not model_p.is_file():
+        print(json.dumps({"ok": False, "used": False, "reason": "最终模型文件不存在"}, ensure_ascii=False))
+        return 0
+    if plan_p is None or not plan_p.is_file():
+        print(json.dumps({"ok": False, "used": False, "reason": "预填计划文件不存在"}, ensure_ascii=False))
+        return 0
+    cm_doc: dict[str, Any] | None = None
+    if cm_p is not None and cm_p.is_file():
+        try:
+            loaded_cm = _load_json_file(cm_p)
+            if isinstance(loaded_cm, dict):
+                cm_doc = loaded_cm
+        except Exception:
+            cm_doc = None
+    out = check_prefill_applied(model_path=model_p, plan_path=plan_p, coord_map=cm_doc)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def _cmd_reconcile_pending(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    mapping_p = _resolve_workspace_file_arg(args.mapping, workspace_dir) if args.mapping else None
+    model_p = _resolve_workspace_file_arg(args.model, workspace_dir) if args.model else None
+    fp_p = _resolve_workspace_file_arg(args.fingerprint, workspace_dir) if args.fingerprint else None
+    cm_p = _resolve_workspace_file_arg(args.coord_map, workspace_dir) if args.coord_map else None
+
+    try:
+        fp = _load_fingerprint_for_map(
+            fingerprint_path=str(fp_p) if fp_p else None,
+            model_path=str(model_p) if model_p else None,
+            ticker=args.ticker,
+        )
+        cm_doc: dict[str, Any] | None = None
+        if cm_p is not None and cm_p.is_file():
+            loaded_cm = _load_json_file(cm_p)
+            if isinstance(loaded_cm, dict):
+                cm_doc = loaded_cm
+        out = reconcile_pending_cells(
+            workspace_dir=workspace_dir,
+            ticker=args.ticker,
+            fingerprint=fp,
+            coord_map=cm_doc,
+            mapping_path=mapping_p,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 0
+
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
@@ -10234,11 +10653,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Target period(s) to verify (e.g. FY2026Q3); repeatable",
     )
     sp_verify.add_argument(
+        "--coord-map",
+        default=None,
+        help="Accepted for compatibility (verify never modifies mapping.json; use reconcile-pending at delivery)",
+    )
+    sp_verify.add_argument(
         "--report",
         default=None,
         help="Fill report Markdown path to append results to (default: <workspace-dir>/data/actuals/<TICKER>/actuals-fill-report.md)",
     )
     sp_verify.set_defaults(func=_cmd_verify)
+
+    # Subcommand: reconcile-pending (settles mapping.json pending_cells once at delivery)
+    sp_rec = subparsers.add_parser(
+        "reconcile-pending",
+        help="Settle mapping.json pending_cells once against the final model and cumulative coord_map",
+    )
+    sp_rec.add_argument("--workspace-dir", "--workspace", dest="workspace_dir", default=".")
+    sp_rec.add_argument("--ticker", required=True)
+    sp_rec.add_argument("--model", default=None)
+    sp_rec.add_argument("--fingerprint", default=None)
+    sp_rec.add_argument("--coord-map", default=None)
+    sp_rec.add_argument("--mapping", default=None)
+    sp_rec.set_defaults(func=_cmd_reconcile_pending)
+
+    # Subcommand: check-applied (determines at delivery whether prefill values remain in final model)
+    sp_chk = subparsers.add_parser(
+        "check-applied",
+        help="Check whether at least one prefill-planned numeric cell still holds its value in the final model",
+    )
+    sp_chk.add_argument("--workspace-dir", "--workspace", dest="workspace_dir", default=".")
+    sp_chk.add_argument("--model", required=True)
+    sp_chk.add_argument("--plan", required=True)
+    sp_chk.add_argument("--coord-map", default=None)
+    sp_chk.set_defaults(func=_cmd_check_applied)
 
     # Subcommand: status (implemented in P2 step 4)
     sp_status = subparsers.add_parser(
