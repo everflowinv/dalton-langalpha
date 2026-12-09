@@ -48,6 +48,18 @@ class FeishuCardSender:
         elements = body.get("elements")
         return isinstance(elements, list) and bool(elements)
 
+    def preview_lines(self, card: Mapping[str, Any]) -> list[str]:
+        """Header title, then text from the body in order (Markdown kept as typed)."""
+        lines: list[str] = []
+        header = card.get("header")
+        title = header.get("title") if isinstance(header, Mapping) else None
+        if isinstance(title, Mapping):
+            _collect_text(title, lines)
+        body = card.get("body")
+        if isinstance(body, Mapping):
+            _collect_text(body.get("elements"), lines)
+        return lines
+
     async def list_group_targets(self) -> list[TargetOption]:
         """Feishu groups bound for reports, labelled with the group name."""
         from src.dalton.services import report_delivery
@@ -94,6 +106,20 @@ class FeishuCardSender:
             concurrency=concurrency,
             total_timeout_s=total_timeout_s,
         )
+
+
+def _collect_text(node: Any, lines: list[str]) -> None:
+    """Append every ``content`` string under ``node`` (depth first), one entry per line."""
+    if isinstance(node, Mapping):
+        content = node.get("content")
+        if isinstance(content, str):
+            lines.extend(line.strip() for line in content.splitlines() if line.strip())
+        for key, value in node.items():
+            if key != "content" and isinstance(value, (Mapping, list)):
+                _collect_text(value, lines)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_text(item, lines)
 
 
 SENDER = FeishuCardSender()

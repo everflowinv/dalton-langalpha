@@ -13,13 +13,17 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from psycopg.rows import dict_row
 
-from src.dalton.channels.card_sender import card_sender_for
+from src.dalton.channels.card_sender import ChannelCardSender, card_sender_for
 from src.server.database.pool import get_db_connection
+
+if TYPE_CHECKING:
+    from src.dalton.services.report_delivery import CheckedTarget
 
 logger = logging.getLogger(__name__)
 
@@ -115,50 +119,46 @@ async def load_card_push_rows(push_id: str, *, conn: Any = None) -> list[dict[st
     return [dict(row) for row in fetched if isinstance(row, Mapping)]
 
 
-async def save_card_push(
+@dataclass(frozen=True)
+class CheckedCardPush:
+    """A push that passed every save-time check, before anything is written."""
+
+    sender: ChannelCardSender
+    cards: list[dict[str, Any]]
+    content_sha256: str
+    targets: list[CheckedTarget]
+    tier: str
+    owner_user_id: str | None = None
+    origin_automation: dict[str, Any] | None = None
+
+
+async def check_card_push(
     *,
-    push_id: str,
     sender_user_id: str,
     thread_id: str,
     targets: Sequence[str],
     cards: Any,
     workspace_id: str | None = None,
     origin_automation_id: str | None = None,
-    origin_report_run_id: str | None = None,
-    confirmed_at: str | None = None,
     conn: Any = None,
-) -> dict[str, Any]:
-    """Save one confirmed push, or return the push already saved under ``push_id``.
+) -> CheckedCardPush | dict[str, Any]:
+    """Run every save-time check; the checked push, or an error dict.
 
     The sender must be an internal member or an admin; each target must pass
     ``check_target_for_sender`` with the sender as owner (a group open for
     reports that the sender is a member of, admins included, or the sender's
-    own DM). The same ``push_id`` with the same body
-    returns the saved status; a different body returns ``content_conflict``.
-    When resuming (``origin_*`` given) and the original run already saved its
-    report under that ``report_run_id``, nothing is written and that batch's
-    status is returned. The original execution's delivery state is not changed.
+    own DM). When resuming (``origin_automation_id``) and ``targets`` is
+    empty, the task's ``report_targets`` are used.
     """
     from src.dalton.database import automation_reports as reports
     from src.dalton.services import report_delivery
 
-    pid = str(push_id or "").strip().lower()
-    try:
-        pid = str(uuid.UUID(pid))
-    except ValueError:
-        return _error("invalid_push_id", "push_id must be a UUID.")
     sender_uid = str(sender_user_id or "").strip()
     tid = str(thread_id or "").strip()
     if not sender_uid or not tid:
         return _error("invalid_request", "sender_user_id and thread_id are required.")
     origin_aid = str(origin_automation_id or "").strip() or None
-    origin_rrid = str(origin_report_run_id or "").strip() or None
-    if bool(origin_aid) != bool(origin_rrid):
-        return _error(
-            "invalid_request",
-            "origin_automation_id and origin_report_run_id go together.",
-        )
-
+    automation: dict[str, Any] | None = None
     try:
         tier = await report_delivery._require_internal_or_admin(sender_uid)
         owner_uid: str | None = None
@@ -167,11 +167,13 @@ async def save_card_push(
                 origin_aid, sender_uid, tier
             )
             owner_uid = str(automation.get("user_id") or "").strip()
-            origin_aid = str(automation.get("automation_id") or origin_aid).strip()
     except report_delivery.ReportDeliveryError as exc:
         return _error(exc.code, exc.message)
 
     raw_targets = [str(t or "").strip() for t in targets or [] if str(t or "").strip()]
+    if not raw_targets and automation is not None:
+        profile, _err = reports.parse_report_profile(automation.get("metadata"))
+        raw_targets = [str(t) for t in (profile or {}).get("report_targets") or []]
     if not raw_targets:
         return _error("no_target", "At least one target is required.")
     sender = card_sender_for(raw_targets[0])
@@ -204,17 +206,83 @@ async def save_card_push(
         failure_text=None,
     )
 
-    checked_targets: list[str] = []
+    checked_targets: list[CheckedTarget] = []
     try:
         ctx = await report_delivery.load_target_check_context(sender_uid, caller_tier=tier)
         for raw in raw_targets:
             checked = await report_delivery.check_target_for_sender(
                 sender_uid, raw, context=ctx, require_group_membership=True, conn=conn
             )
-            if checked.canonical not in checked_targets:
-                checked_targets.append(checked.canonical)
+            if all(c.canonical != checked.canonical for c in checked_targets):
+                checked_targets.append(checked)
     except report_delivery.ReportDeliveryError as exc:
         return _error(exc.code, exc.message)
+    return CheckedCardPush(
+        sender=sender,
+        cards=stored,
+        content_sha256=digest,
+        targets=checked_targets,
+        tier=tier,
+        owner_user_id=owner_uid,
+        origin_automation=automation,
+    )
+
+
+async def save_card_push(
+    *,
+    push_id: str,
+    sender_user_id: str,
+    thread_id: str,
+    targets: Sequence[str],
+    cards: Any,
+    workspace_id: str | None = None,
+    origin_automation_id: str | None = None,
+    origin_report_run_id: str | None = None,
+    confirmed_at: str | None = None,
+    conn: Any = None,
+) -> dict[str, Any]:
+    """Save one confirmed push, or return the push already saved under ``push_id``.
+
+    Runs ``check_card_push`` first. The same ``push_id`` with the same body
+    returns the saved status; a different body returns ``content_conflict``.
+    When resuming (``origin_*`` given) and the original run already saved its
+    report under that ``report_run_id``, nothing is written and that batch's
+    status is returned. The original execution's delivery state is not changed.
+    """
+    from src.dalton.database import automation_reports as reports
+
+    pid = str(push_id or "").strip().lower()
+    try:
+        pid = str(uuid.UUID(pid))
+    except ValueError:
+        return _error("invalid_push_id", "push_id must be a UUID.")
+    sender_uid = str(sender_user_id or "").strip()
+    tid = str(thread_id or "").strip()
+    origin_aid = str(origin_automation_id or "").strip() or None
+    origin_rrid = str(origin_report_run_id or "").strip() or None
+    if bool(origin_aid) != bool(origin_rrid):
+        return _error(
+            "invalid_request",
+            "origin_automation_id and origin_report_run_id go together.",
+        )
+
+    checked = await check_card_push(
+        sender_user_id=sender_uid,
+        thread_id=tid,
+        targets=targets,
+        cards=cards,
+        workspace_id=workspace_id,
+        origin_automation_id=origin_aid,
+        conn=conn,
+    )
+    if isinstance(checked, dict):
+        return checked
+    if checked.origin_automation is not None:
+        origin_aid = str(checked.origin_automation.get("automation_id") or origin_aid).strip()
+    owner_uid = checked.owner_user_id
+    stored = checked.cards
+    digest = checked.content_sha256
+    checked_targets = [t.canonical for t in checked.targets]
 
     payload: dict[str, Any] = {
         "source": CARD_PUSH_SOURCE,
@@ -263,7 +331,7 @@ async def save_card_push(
                 )
                 await cur.execute(
                     """
-                    SELECT delivery_id::text AS delivery_id, payload_json
+                    SELECT delivery_id::text AS delivery_id, user_id, target, payload_json
                     FROM dalton_notify_deliveries
                     WHERE lower(execution_id) = lower(%s)
                     FOR UPDATE
@@ -282,6 +350,15 @@ async def save_card_push(
                         return _error(
                             "content_conflict",
                             "This push id is already saved with a different body.",
+                            push_id=pid,
+                        )
+                    if {str(r.get("user_id") or "") for r in existing} != {sender_uid} or {
+                        str(r.get("target") or "") for r in existing
+                    } != set(checked_targets):
+                        return _error(
+                            "scope_changed",
+                            "Targets or cards changed before confirmation; nothing was sent. "
+                            "Call push again to request a new confirmation.",
                             push_id=pid,
                         )
                 else:
@@ -436,8 +513,10 @@ async def authorize_card_push_target(
 
 __all__ = [
     "CARD_PUSH_SOURCE",
+    "CheckedCardPush",
     "authorize_card_push_target",
     "card_push_id",
+    "check_card_push",
     "dispatch_card_push",
     "is_card_push_payload",
     "load_card_push_rows",
