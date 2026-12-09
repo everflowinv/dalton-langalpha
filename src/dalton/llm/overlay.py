@@ -11,8 +11,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from src.dalton.llm.native_catalog import NATIVE_SYNC_OVERLAY_PATH
-
 logger = logging.getLogger(__name__)
 
 NATIVE_OVERLAY_PATH = Path(__file__).resolve().parent / "native_overlay.json"
@@ -22,19 +20,16 @@ NATIVE_OVERLAY_PATH = Path(__file__).resolve().parent / "native_overlay.json"
 # `grok-oauth` (api.x.ai); Dalton's SuperGrok subscription rides its own
 # `xai-oauth` provider and the CLI proxy, so for exactly these keys the
 # Dalton overlay's definition replaces the manifest's. Any other name
-# collision remains an error, and the checked-in overlay has the last word:
-# a runtime-sync overlay cannot repoint or drop this route.
+# collision remains an error, and the checked-in overlay has the last word on
+# the routing fields.
 PINNED_OVERLAY_MODEL_KEYS = frozenset({"grok-4.7-oauth"})
 
-# Merge order: checked-in native overlay → runtime native-sync overlay
-# (var/dalton/catalog, written by the settings-page card).
-# The OpenClaw broker overlay (`ocb-*`) was removed in OC-5.
+# Checked-in factory overlay source. Dynamic team/subscription catalog entries
+# live in PostgreSQL (`dalton_team_model_catalog`).
 OVERLAY_SOURCES: list[tuple[str, Path]] = [
     ("native", NATIVE_OVERLAY_PATH),
-    ("native_sync", NATIVE_SYNC_OVERLAY_PATH),
 ]
 
-_DEFAULT_NATIVE_SYNC_OVERLAY_PATH: Path = NATIVE_SYNC_OVERLAY_PATH
 _DEFAULT_OVERLAY_SOURCES: tuple[tuple[str, Path], ...] = tuple(OVERLAY_SOURCES)
 
 _LAST_STAT_AT: float = 0.0
@@ -45,11 +40,8 @@ _STAT_TTL_SECONDS: float = 2.0
 
 
 def _has_disk_overlay_test_override() -> bool:
-    """Return True when a test redirected ``NATIVE_SYNC_OVERLAY_PATH`` or ``OVERLAY_SOURCES``."""
-    return (
-        NATIVE_SYNC_OVERLAY_PATH != _DEFAULT_NATIVE_SYNC_OVERLAY_PATH
-        or tuple(OVERLAY_SOURCES) != _DEFAULT_OVERLAY_SOURCES
-    )
+    """Return True when a test redirected ``OVERLAY_SOURCES``."""
+    return tuple(OVERLAY_SOURCES) != _DEFAULT_OVERLAY_SOURCES
 
 
 def _is_native_oauth_sync_enabled() -> bool:
@@ -197,7 +189,7 @@ def _stat_part(path: Path) -> str:
 
 
 def current_overlay_stamp(path: Path | None = None, *, force: bool = False) -> str | None:
-    """Return combined stamp `'native:<mtime>:<size>|native_sync:<…>'` (throttled to 1 stat / 2s)."""
+    """Return overlay stamp `'native:<mtime>:<size>'` (throttled to 1 stat / 2s)."""
     global _LAST_STAT_AT, _LAST_STAMP, _LAST_STAMP_OAUTH_ON, _LAST_STAMP_SOURCES
     if path is not None:
         part = _stat_part(path)
@@ -570,13 +562,10 @@ def apply_model_overlay(
     manifest: dict[str, Any],
     path: Path | None = None,
 ) -> str | None:
-    """Merge Dalton overlays (`native_overlay.json` → native-sync runtime overlay) into `llm_config` and `manifest`.
+    """Merge the checked-in Dalton overlay (`native_overlay.json`) into `llm_config` and `manifest`.
 
     Never overwrites existing upstream model keys or provider_config groups; logs an error and skips on collision.
-    Afterwards the native overlays' retired keys are dropped (see
-    `_drop_retired_models`), so they stay hidden wherever they were defined —
-    the checked-in overlay retires keys for good (upstream lines Dalton does
-    not offer), the runtime sync overlay retires PM-retired keys.
+    Afterwards retired keys are dropped (see `_drop_retired_models`), so they stay hidden wherever they were defined.
     """
     if path is None and _in_upstream_raw_manifest_test():
         return None
@@ -687,18 +676,6 @@ def load_dalton_meta(
     _merge_meta_block(load_overlay_data(NATIVE_OVERLAY_PATH))
     if db_payload is not None:
         _merge_meta_block(db_payload)
-    elif oauth_on:
-        if NATIVE_SYNC_OVERLAY_PATH != _DEFAULT_NATIVE_SYNC_OVERLAY_PATH:
-            sync_path: Path | None = NATIVE_SYNC_OVERLAY_PATH
-        elif tuple(OVERLAY_SOURCES) != _DEFAULT_OVERLAY_SOURCES:
-            sync_path = next(
-                (src for name, src in OVERLAY_SOURCES if name == "native_sync"),
-                None,
-            )
-        else:
-            sync_path = NATIVE_SYNC_OVERLAY_PATH
-        if sync_path is not None:
-            _merge_meta_block(load_overlay_data(sync_path))
 
     for rk in retired_keys:
         meta.pop(rk, None)

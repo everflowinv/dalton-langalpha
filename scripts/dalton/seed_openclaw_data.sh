@@ -716,7 +716,6 @@ spec.loader.exec_module(ag_mod)
 series = usage_sources.build_antigravity_series_from_overlays(
     (
         repo_root / "src" / "dalton" / "llm" / "native_overlay.json",
-        repo_root / "var" / "dalton" / "catalog" / "native_sync_overlay.json",
     ),
     dalton_yaml_path=repo_root / "src" / "dalton" / "dalton.yaml",
     ag_mod=ag_mod,

@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import inspect
 import json
-import pathlib
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
@@ -31,93 +30,39 @@ from src.dalton.llm.native_catalog import (
     fetch_antigravity_models,
     fetch_claude_models,
     fetch_codex_models,
-    restore_native_models,
-    retire_native_models,
     suggest_native_model_key,
-    write_native_sync_overlay,
 )
 from src.dalton.llm.overlay import load_dalton_meta
 
 # ---------------------------------------------------------------------------
-# Overlay merge position + stamp coverage
+# Overlay source & merge coverage
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
-def _isolated_native_sync_overlay(tmp_path, monkeypatch):
-    """Never read the deployment's runtime overlay: `var/` can be the live
-    directory (a symlinked checkout), where real retirements would hide keys
-    these tests expect."""
-    import src.dalton.llm.overlay as overlay_mod
+def _reset_catalog_caches():
     from src.dalton.services.team_model_catalog.compiled import reset_catalog_caches_for_tests
 
     reset_catalog_caches_for_tests()
-    path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", path)
-    monkeypatch.setattr(overlay_mod, "NATIVE_SYNC_OVERLAY_PATH", path)
-    monkeypatch.setattr(
-        overlay_mod,
-        "OVERLAY_SOURCES",
-        [(name, path if name == "native_sync" else src) for name, src in overlay_mod.OVERLAY_SOURCES],
-    )
     try:
-        yield path
+        yield
     finally:
         reset_catalog_caches_for_tests()
 
 
-def test_overlay_sources_merge_order_is_native_then_native_sync():
+def test_overlay_sources_contains_checked_in_native_only():
     from src.dalton.llm.overlay import OVERLAY_SOURCES
 
     names = [name for name, _path in OVERLAY_SOURCES]
-    assert names == ["native", "native_sync"]
+    assert names == ["native"]
 
 
-def test_native_sync_overlay_merges_models_and_dalton_meta(tmp_path, monkeypatch):
-    import src.dalton.llm.overlay as overlay_mod
-
-    sync_overlay_path = tmp_path / "native_sync_overlay.json"
-    sync_overlay_path.write_text(
-        json.dumps(
-            {
-                "schema": "dalton-native-sync-overlay/1",
-                "models": {
-                    "claude-bravo-6-0-oauth": {
-                        "model_id": "claude-bravo-6-0",
-                        "provider": "claude-oauth",
-                        "visible": True,
-                    }
-                },
-                "dalton_meta": {
-                    "claude-bravo-6-0-oauth": {
-                        "family": "anthropic-claude",
-                        "billing": "subscription",
-                        "tool_calling": True,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(overlay_mod, "NATIVE_SYNC_OVERLAY_PATH", sync_overlay_path)
-
-    llm_cfg: dict[str, Any] = {"claude-opus-5-5": {"model_id": "original", "provider": "anthropic"}}
-    manifest: dict[str, Any] = {"provider_config": {}, "models": {}}
-    overlay_data = overlay_mod.load_overlay_data(sync_overlay_path)
-    assert overlay_data is not None
-    overlay_mod._merge_single_overlay(overlay_data, "native_sync", llm_cfg, manifest)
-    assert llm_cfg["claude-bravo-6-0-oauth"]["model_id"] == "claude-bravo-6-0"
-
-    meta = load_dalton_meta()
-    assert meta["claude-bravo-6-0-oauth"]["family"] == "anthropic-claude"
-
-
-def test_native_sync_overlay_collision_is_skipped():
+def test_overlay_model_collision_is_skipped():
     from src.dalton.llm.overlay import _merge_single_overlay
 
     llm_cfg = {"grok-4.7": {"model_id": "original", "provider": "xai"}}
     fake_overlay = {"models": {"grok-4.7": {"model_id": "hacked", "provider": "xai"}}}
-    _merge_single_overlay(fake_overlay, "native_sync", llm_cfg, {"provider_config": {}})
+    _merge_single_overlay(fake_overlay, "native", llm_cfg, {"provider_config": {}})
     assert llm_cfg["grok-4.7"]["model_id"] == "original"
 
 
@@ -631,121 +576,19 @@ def test_native_catalog_build_entries_write_xai_capability_fields(monkeypatch):
     assert fast["display_name"] == "grok-5.0-build-fast"
 
 
-def test_native_catalog_write_overlay_is_add_only_and_skips_existing(tmp_path):
-    target = tmp_path / "native_sync_overlay.json"
-    first_models = {
-        "claude-bravo-6-0-oauth": {"model_id": "claude-bravo-6-0", "provider": "claude-oauth"}
-    }
-    first_meta = {"claude-bravo-6-0-oauth": {"family": "anthropic-claude", "billing": "subscription"}}
-
-    stamp1 = write_native_sync_overlay(first_models, first_meta, added_keys=["claude-bravo-6-0-oauth"], path=target)
-    assert ":" in stamp1
-    assert not (tmp_path / "native_sync_overlay.json.tmp").exists()
-
-    # Re-syncing the same key with different content must not overwrite it.
-    write_native_sync_overlay(
-        {"claude-bravo-6-0-oauth": {"model_id": "tampered", "provider": "claude-oauth"}},
-        {"claude-bravo-6-0-oauth": {"family": "wrong", "billing": "cash"}},
-        added_keys=["claude-bravo-6-0-oauth"],
-        path=target,
-    )
-    write_native_sync_overlay(
-        {"grok-4.9-oauth": {"model_id": "grok-4.9", "provider": "xai-oauth"}},
-        {},
-        added_keys=["grok-4.9-oauth"],
-        path=target,
-    )
-
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert set(data["models"]) == {"claude-bravo-6-0-oauth", "grok-4.9-oauth"}
-    assert data["models"]["claude-bravo-6-0-oauth"]["model_id"] == "claude-bravo-6-0"
-    assert data["dalton_meta"]["claude-bravo-6-0-oauth"]["family"] == "anthropic-claude"
-    assert data["schema"] == "dalton-native-sync-overlay/1"
-    assert [h["added_keys"] for h in data["meta"]["history"]] == [
-        ["claude-bravo-6-0-oauth"],
-        ["claude-bravo-6-0-oauth"],
-        ["grok-4.9-oauth"],
-    ]
-
-    with pytest.raises(ValueError):
-        write_native_sync_overlay(
-            {"bad-oauth": {"model_id": "bad", "provider": "x", "token": "leak"}},
-            {},
-            added_keys=["bad-oauth"],
-            path=target,
-        )
-
-
 # ---------------------------------------------------------------------------
-# Retire / restore: runtime-overlay writes, merge filtering, diff behavior
+# Retire / restore: merge filtering and diff behavior
 # ---------------------------------------------------------------------------
-
-
-def test_retire_and_restore_overlay_roundtrip(tmp_path):
-    target = tmp_path / "native_sync_overlay.json"
-    write_native_sync_overlay(
-        {"grok-4.3-oauth": {"model_id": "grok-4.3", "provider": "xai-oauth"}},
-        {"grok-4.3-oauth": {"family": "xai-grok", "billing": "subscription"}},
-        added_keys=["grok-4.3-oauth"],
-        path=target,
-    )
-
-    retire_native_models(
-        [
-            {
-                "key": "grok-4.3-oauth",
-                "provider": "xai-oauth",
-                "retired_at": "2026-10-23T00:00:00Z",
-                "retired_by": "pm-user",
-            }
-        ],
-        path=target,
-    )
-    # Retiring the same key again is idempotent — the original record stands.
-    retire_native_models(
-        [{"key": "grok-4.3-oauth", "provider": "xai-oauth", "retired_at": "2099-01-01T00:00:00Z", "retired_by": "other"}],
-        path=target,
-    )
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["retired"] == [
-        {
-            "key": "grok-4.3-oauth",
-            "provider": "xai-oauth",
-            "retired_at": "2026-10-23T00:00:00Z",
-            "retired_by": "pm-user",
-        }
-    ]
-    # The model entry itself is never deleted, so a restore is lossless.
-    assert data["models"]["grok-4.3-oauth"]["model_id"] == "grok-4.3"
-    assert data["dalton_meta"]["grok-4.3-oauth"]["family"] == "xai-grok"
-    assert not (tmp_path / "native_sync_overlay.json.tmp").exists()
-
-    stamp, restored = restore_native_models(["grok-4.3-oauth", "never-retired-oauth"], path=target)
-    assert ":" in stamp
-    assert restored == ["grok-4.3-oauth"]
-    data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["retired"] == []
-    assert data["models"]["grok-4.3-oauth"]["model_id"] == "grok-4.3"
-    assert [h["retired_keys"] for h in data["meta"]["history"] if "retired_keys" in h] == [
-        ["grok-4.3-oauth"]
-    ]
-    assert [h["restored_keys"] for h in data["meta"]["history"] if "restored_keys" in h] == [
-        ["grok-4.3-oauth"]
-    ]
-
-    with pytest.raises(ValueError):
-        retire_native_models([{"key": "bad-oauth", "token": "leak"}], path=target)
 
 
 def test_retired_keys_hidden_from_merged_catalog(tmp_path, monkeypatch):
     """Retired keys vanish from llm_config and manifest pricing wherever defined."""
     import src.dalton.llm.overlay as overlay_mod
 
-    sync_overlay_path = tmp_path / "native_sync_overlay.json"
-    sync_overlay_path.write_text(
+    test_overlay_path = tmp_path / "test_overlay.json"
+    test_overlay_path.write_text(
         json.dumps(
             {
-                "schema": "dalton-native-sync-overlay/1",
                 "models": {
                     "synced-oauth": {"model_id": "gpt-6.1-sync", "provider": "codex-oauth", "visible": True}
                 },
@@ -759,7 +602,7 @@ def test_retired_keys_hidden_from_merged_catalog(tmp_path, monkeypatch):
                         "retired_by": "pm-user",
                     },
                     {
-                        # Defined by the runtime overlay itself (synced in earlier).
+                        # Defined by the overlay itself.
                         "key": "synced-oauth",
                         "provider": "codex-oauth",
                         "retired_at": "2026-10-23T00:00:00Z",
@@ -770,9 +613,8 @@ def test_retired_keys_hidden_from_merged_catalog(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(overlay_mod, "NATIVE_SYNC_OVERLAY_PATH", sync_overlay_path)
     monkeypatch.setattr(
-        overlay_mod, "OVERLAY_SOURCES", [("native_sync", sync_overlay_path)]
+        overlay_mod, "OVERLAY_SOURCES", [("test_overlay", test_overlay_path)]
     )
 
     llm_config = {
@@ -805,11 +647,10 @@ def test_retired_pricing_row_kept_while_sibling_key_survives(tmp_path, monkeypat
     """Two keys on one `model_id`: retiring one must not price-strip the other."""
     import src.dalton.llm.overlay as overlay_mod
 
-    sync_overlay_path = tmp_path / "native_sync_overlay.json"
-    sync_overlay_path.write_text(
+    test_overlay_path = tmp_path / "test_overlay.json"
+    test_overlay_path.write_text(
         json.dumps(
             {
-                "schema": "dalton-native-sync-overlay/1",
                 "retired": [
                     {
                         "key": "gpt-6.2-sol-lite-oauth",
@@ -822,8 +663,7 @@ def test_retired_pricing_row_kept_while_sibling_key_survives(tmp_path, monkeypat
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(overlay_mod, "NATIVE_SYNC_OVERLAY_PATH", sync_overlay_path)
-    monkeypatch.setattr(overlay_mod, "OVERLAY_SOURCES", [("native_sync", sync_overlay_path)])
+    monkeypatch.setattr(overlay_mod, "OVERLAY_SOURCES", [("test_overlay", test_overlay_path)])
 
     llm_config = {
         # Both keys serve the same model_id; only the lite one is retired.
@@ -1297,8 +1137,6 @@ async def test_native_model_retire_rejects_when_dalton_agent_config_file_unreada
 
     executed, fake_db = _make_fake_db(monkeypatch)
     monkeypatch.setattr(na, "get_db_connection", fake_db)
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
     monkeypatch.setattr(
         na,
         "fetch_last_succeeded_native_check",
@@ -1322,7 +1160,6 @@ async def test_native_model_retire_rejects_when_dalton_agent_config_file_unreada
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["error"] == "reference_check_failed"
     assert exc_info.value.detail["source"] == "agent_config"
-    assert not overlay_path.exists()
     assert _recorded_statuses(executed) == ["failed"]
 
 
@@ -1361,8 +1198,6 @@ async def test_native_model_retire_rejects_on_unreadable_agent_config(
 
     executed, fake_db = _make_fake_db(monkeypatch)
     monkeypatch.setattr(na, "get_db_connection", fake_db)
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
     monkeypatch.setattr(
         na,
         "fetch_last_succeeded_native_check",
@@ -1386,7 +1221,6 @@ async def test_native_model_retire_rejects_on_unreadable_agent_config(
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["error"] == "reference_check_failed"
     assert exc_info.value.detail["source"] == "agent_config"
-    assert not overlay_path.exists()
     assert _recorded_statuses(executed) == ["failed"]
 
 
@@ -1430,8 +1264,6 @@ async def test_native_model_retire_rejects_on_unreadable_dalton_yaml(
 
     executed, fake_db = _make_fake_db(monkeypatch)
     monkeypatch.setattr(na, "get_db_connection", fake_db)
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
     monkeypatch.setattr(
         na,
         "fetch_last_succeeded_native_check",
@@ -1454,7 +1286,6 @@ async def test_native_model_retire_rejects_on_unreadable_dalton_yaml(
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["source"] == "dalton_settings"
-    assert not overlay_path.exists()
     assert _recorded_statuses(executed) == ["failed"]
 
 
@@ -1703,9 +1534,6 @@ async def test_native_model_retire_rejects_when_reference_source_unavailable(
     monkeypatch.setattr(na, "publish_catalog_changed", publish_spy)
     monkeypatch.setattr(na, "invalidate_catalog_redis_caches", invalidate_spy)
 
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
-
     last_check = {
         "run_id": "00000000-0000-0000-0000-0000000000f9",
         "diff": {
@@ -1727,8 +1555,7 @@ async def test_native_model_retire_rejects_when_reference_source_unavailable(
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["error"] == "reference_check_failed"
     assert exc_info.value.detail["source"] == source_label
-    # Rejected before any write: no catalog update, no overlay file, no cache invalidation.
-    assert not overlay_path.exists()
+    # Rejected before any write: no catalog update, no cache invalidation.
     assert not any("UPDATE dalton_team_model_catalog" in sql for sql, _ in executed)
     cache_spy.assert_not_called()
     publish_spy.assert_not_called()
@@ -1772,8 +1599,6 @@ async def test_native_model_retire_reference_failure_is_sanitized(monkeypatch, t
 
     executed, fake_db = _make_fake_db(monkeypatch)
     monkeypatch.setattr(na, "get_db_connection", fake_db)
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
     monkeypatch.setattr(
         na,
         "fetch_last_succeeded_native_check",
@@ -1808,7 +1633,6 @@ async def test_native_model_retire_reference_failure_is_sanitized(monkeypatch, t
     )
     assert secret not in str(recorded_error)
     assert "reference_check_failed" in str(recorded_error)
-    assert not overlay_path.exists()
 
 
 @pytest.mark.asyncio
@@ -1820,7 +1644,6 @@ async def test_native_model_retire_reads_last_check_after_lock(monkeypatch, tmp_
     monkeypatch.setattr(
         na, "invalidate_catalog_redis_caches", create_autospec(na.invalidate_catalog_redis_caches, return_value=None)
     )
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", tmp_path / "native_sync_overlay.json")
 
     last_check = {
         "run_id": "00000000-0000-0000-0000-0000000000fa",
@@ -1863,9 +1686,6 @@ async def test_native_model_sync_applies_selected_keys_add_only(monkeypatch, tmp
     monkeypatch.setattr(na, "cache_compiled_catalog", cache_spy)
     monkeypatch.setattr(na, "publish_catalog_changed", publish_spy)
     monkeypatch.setattr(na, "invalidate_catalog_redis_caches", invalidate_spy)
-
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
 
     last_check = {
         "run_id": "00000000-0000-0000-0000-0000000000aa",
@@ -1918,7 +1738,6 @@ async def test_native_model_sync_applies_selected_keys_add_only(monkeypatch, tmp
     saved_payload = fake_db.catalog_state["payload"]
     assert "claude-bravo-6-0-oauth" in saved_payload["models"]
     assert saved_payload["models"]["claude-bravo-6-0-oauth"]["model_id"] == "claude-bravo-6-0"
-    assert not overlay_path.exists()
 
     # Add-only: re-syncing the same already-present key skips it without bumping revision.
     second = await na.run_native_sync(user_id="pm-user", model_keys=["claude-bravo-6-0-oauth"])
@@ -2002,59 +1821,6 @@ async def test_native_model_sync_rejects_previously_retired(monkeypatch, tmp_pat
     assert _recorded_statuses(executed) == []
 
 
-@pytest.mark.parametrize("overlay_content", ["not json {", "[]\n"], ids=["corrupt", "not_object"])
-@pytest.mark.asyncio
-async def test_native_model_sync_rejects_when_retired_list_unreadable(
-    monkeypatch, tmp_path, overlay_content
-):
-    """A broken legacy overlay (or failed legacy import) must not read as "nothing retired"."""
-    from fastapi import HTTPException
-
-    executed, fake_db = _make_fake_db(monkeypatch, legacy_sync_import_status="pending")
-    monkeypatch.setattr(na, "get_db_connection", fake_db)
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    overlay_path.write_text(overlay_content, encoding="utf-8")
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
-    monkeypatch.setattr(
-        na,
-        "fetch_last_succeeded_native_check",
-        create_autospec(
-            na.fetch_last_succeeded_native_check,
-            return_value={
-                "run_id": "00000000-0000-0000-0000-0000000000ff",
-                "diff": {
-                    "added": [
-                        {
-                            "provider": "xai-oauth",
-                            "upstream_id": "grok-4.9",
-                            "display_name": "Grok 4.9",
-                            "suggested_key": "grok-4.9-oauth",
-                            "conflict": False,
-                        }
-                    ]
-                },
-            },
-        ),
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        await na.run_native_sync(user_id="pm-user", model_keys=["grok-4.9-oauth"])
-
-    assert exc_info.value.status_code == 503
-    assert exc_info.value.detail["code"] == "retired_list_unreadable"
-    # Refused before a run row or any overlay write: the file is untouched.
-    assert _recorded_statuses(executed) == []
-    assert overlay_path.read_text(encoding="utf-8") == overlay_content
-
-    # Once startup legacy import marks 'failed', sync is also blocked 503 without creating a run row.
-    fake_db.catalog_state["legacy_sync_import_status"] = "failed"
-    with pytest.raises(HTTPException) as exc_failed:
-        await na.run_native_sync(user_id="pm-user", model_keys=["grok-4.9-oauth"])
-    assert exc_failed.value.status_code == 503
-    assert exc_failed.value.detail["code"] == "legacy_overlay_import_failed"
-    assert _recorded_statuses(executed) == []
-
-
 @pytest.mark.asyncio
 async def test_native_model_retire_per_key_results_and_overlay_write(monkeypatch, tmp_path):
     executed, fake_db = _make_fake_db(monkeypatch)
@@ -2065,9 +1831,6 @@ async def test_native_model_retire_per_key_results_and_overlay_write(monkeypatch
     monkeypatch.setattr(na, "cache_compiled_catalog", cache_spy)
     monkeypatch.setattr(na, "publish_catalog_changed", publish_spy)
     monkeypatch.setattr(na, "invalidate_catalog_redis_caches", invalidate_spy)
-
-    overlay_path = tmp_path / "native_sync_overlay.json"
-    monkeypatch.setattr(nc, "NATIVE_SYNC_OVERLAY_PATH", overlay_path)
 
     monkeypatch.setattr(
         na,
@@ -2119,7 +1882,6 @@ async def test_native_model_retire_per_key_results_and_overlay_write(monkeypatch
             "retired_by": "pm-user",
         }
     ]
-    assert not overlay_path.exists()
     cache_spy.assert_called_once()
     publish_spy.assert_awaited_once_with(1)
     invalidate_spy.assert_awaited_once()
@@ -2191,14 +1953,6 @@ async def test_native_model_restore_removes_retired_records(monkeypatch, tmp_pat
         await na.run_native_restore(user_id="pm-user", model_keys=["grok-4.3-oauth"])
     assert exc_factory.value.status_code == 400
     assert exc_factory.value.detail["code"] == "factory_retired_immutable"
-
-    # Readonly legacy retired keys cannot be restored while import status is 'failed' (409).
-    fake_db.catalog_state["legacy_sync_import_status"] = "failed"
-    fake_db.catalog_state["last_known_legacy_retired"] = ["grok-4.7-build-fast-oauth"]
-    with pytest.raises(HTTPException) as exc_legacy:
-        await na.run_native_restore(user_id="pm-user", model_keys=["grok-4.7-build-fast-oauth"])
-    assert exc_legacy.value.status_code == 409
-    assert exc_legacy.value.detail["code"] == "legacy_retired_locked_until_import_resolved"
 
 
 @pytest.mark.asyncio
@@ -2427,7 +2181,7 @@ def native_client(monkeypatch: pytest.MonkeyPatch):
                 "last_sync": None,
                 "diff": {"added": [], "deprecated": [], "unchanged": 0},
                 "retired": [],
-                "overlay": {"exists": False, "generated_at": None, "model_count": 0, "path": "var/dalton/catalog/native_sync_overlay.json"},
+                "overlay": {"exists": False, "generated_at": None, "model_count": 0, "path": "postgresql:dalton_team_model_catalog"},
             },
         ),
     )
@@ -2574,23 +2328,6 @@ async def test_reference_map_calls_real_sync_collectors(monkeypatch: pytest.Monk
     refs = await na._collect_reference_map(strict=True)
 
     assert refs, "agent_config / dalton_settings references should be collected"
-
-
-
-
-def test_read_retired_keys_strict_missing_file_is_empty(tmp_path):
-    assert nc.read_retired_keys_strict(tmp_path / "missing.json") == set()
-
-
-def test_read_retired_keys_strict_raises_on_permission_error(tmp_path, monkeypatch):
-    target = tmp_path / "native_sync_overlay.json"
-    target.write_text("{}", encoding="utf-8")
-    denied = create_autospec(pathlib.Path.read_text, side_effect=PermissionError("denied"))
-    monkeypatch.setattr(pathlib.Path, "read_text", denied)
-
-    with pytest.raises(ValueError):
-        nc.read_retired_keys_strict(target)
-    assert denied.call_count == 1
 
 
 @pytest.mark.asyncio
