@@ -514,6 +514,21 @@ class FakePurgeDB:
                     )
                     return cur
 
+                # --- Skill archive keys, read before their rows go ---
+                if sql.startswith("SELECT DISTINCT archive_key FROM user_skills"):
+                    uid = str(params[0])
+                    cur._rows = [
+                        {"archive_key": k}
+                        for k in sorted(
+                            {
+                                r["archive_key"]
+                                for r in db.personal_tables["user_skills"]
+                                if r.get("user_id") == uid and r.get("archive_key")
+                            }
+                        )
+                    ]
+                    return cur
+
                 # --- Personal identity & config table deletes ---
                 for tbl, col in purge_sql._PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER:
                     if sql == f"DELETE FROM {tbl} WHERE {col} = %s":
@@ -661,6 +676,8 @@ class ContentStubs:
         monkeypatch.setattr(content_purge, "find_live_references", self.live_refs)
         monkeypatch.setattr(content_purge, "_bucket_deleter", self.bucket_deleter)
         monkeypatch.setattr(content_sql, "delete_candidate_rows", self.delete_rows)
+        self.drop_archives = create_autospec(content_purge.drop_skill_archives)
+        monkeypatch.setattr(content_purge, "drop_skill_archives", self.drop_archives)
 
     async def _compute(self, conn: Any, user_id: str, *, transfer: bool = False) -> ContentPlan:
         return ContentPlan.from_dict(self.plan.to_dict())
@@ -778,6 +795,10 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     db.personal_tables["user_oauth_tokens"].append({"user_id": TARGET_ID})
     db.personal_tables["user_vault_secrets"].append({"user_id": TARGET_ID})
     db.personal_tables["user_preferences"].append({"user_id": TARGET_ID})
+    skill_key = f"user-skills/{TARGET_ID}/abc.zip"
+    db.personal_tables["user_skills"].append({"user_id": TARGET_ID, "archive_key": skill_key})
+    db.personal_tables["user_skills"].append({"user_id": TARGET_ID, "archive_key": None})
+    db.personal_tables["user_plugins"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_user_settings"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_channel_identities"].append(
         {"user_id": TARGET_ID, "platform": "weixin", "platform_user_id": "wx-u1"}
@@ -861,6 +882,8 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     del_sb_mock.assert_awaited_once_with(TARGET_ID)
     inv_mock.assert_called_once_with(TARGET_ID)
     pub_mock.assert_awaited_once_with(TARGET_ID)
+    # Personal skills and plugins go with the rest; the skill's archive object after commit.
+    content_stubs.drop_archives.assert_awaited_once_with(TARGET_ID, [skill_key])
 
     # All personal credentials / integrations / channel identities & weixin tokens / settings deleted.
     for tbl_name, rows in db.personal_tables.items():

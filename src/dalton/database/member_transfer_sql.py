@@ -1,10 +1,11 @@
-"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4e.
+"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4f.
 
 The ledger claim and fenced step advance for ``phase = 'transferring'`` rows, the
 recipient check, the workspace blob listing for ``copy_ws_blobs``, the one
 transaction of ``transfer_db`` that hands the member's data to the recipient, and
-the one of ``transfer_store`` that moves their memos and workspace memory
-(``docs/dalton/design/member-removal.md`` §3.3, §11.5).
+the one of ``transfer_store`` that moves their memos and workspace memory, and the
+fenced writes of ``retire_source_user`` that end with the ``users`` row deleted
+(``docs/dalton/design/member-removal.md`` §3.3, §11.3, §11.5).
 """
 
 from __future__ import annotations
@@ -18,6 +19,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from harness.agent.wire import store_label
+from src.dalton.auth.sessions import account_advisory_lock_key
+from src.dalton.database import member_content_sql as content_sql
+from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database.member_removals import (
     _LEDGER_COLS,
     _normalize_row,
@@ -896,17 +900,164 @@ async def transfer_member_store(
         return None
 
 
+# ---------------------------------------------------------------------------
+# retire_source_user (Step 4f)
+# ---------------------------------------------------------------------------
+
+
+async def lock_live_member_transfer(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_step: str,
+) -> bool:
+    """Lock the ledger row in the caller's write transaction if this worker still holds
+    it at ``expected_step`` with a live lease; ``False`` means roll back."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT 1 FROM dalton_member_removals
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(gen)s
+              AND phase = 'transferring'
+              AND step = %(step)s
+              AND lease_expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            {
+                "removal_id": str(removal_id),
+                "gen": int(expected_attempt_gen),
+                "step": str(expected_step),
+            },
+        )
+        return await cur.fetchone() is not None
+
+
+async def lock_retire_or_fenced(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    target_user_id: str,
+    actor_user_id: str,
+) -> bool:
+    """Open a ``retire_source_user`` write: the member's Supabase-sync and account
+    locks (taken before any role row, as Phase 1 takes them), then the recipient's
+    role row with the same check ``transfer_db`` makes (raises
+    ``RecipientNotActiveAdminError``), then the ledger row. ``False`` when fenced out."""
+    target = str(target_user_id)
+    await conn.execute("SET LOCAL lock_timeout = '5s'")
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('dalton_supabase_sync:' || %s))", (target,)
+    )
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(%s)", (account_advisory_lock_key(target),)
+    )
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await _lock_active_recipient(cur, str(actor_user_id))
+    return await lock_live_member_transfer(
+        conn,
+        removal_id=removal_id,
+        expected_attempt_gen=expected_attempt_gen,
+        expected_step="retire_source_user",
+    )
+
+
+async def retire_source_user_rows(
+    conn: Any,
+    *,
+    target_user_id: str,
+    workspace_ids: list[str],
+    thread_ids: list[str],
+    automation_ids: list[str],
+    store_prefixes: list[str],
+    candidate_rows: dict[str, list[str]],
+) -> dict[str, int]:
+    """The last writes of a transfer, in the caller's fenced transaction: the frozen
+    plan's leftover content rows, its ``store`` prefixes and the attachment / upload /
+    transcription rows whose objects are gone, the member's personal settings and
+    credentials (the expired purge's own deletes), then the ``users`` row itself.
+
+    Deleting ``users`` cascades what still hangs off it (§3.1), the member's personal
+    Drive space included: Drive is off and its handover waits until Drive is turned
+    on, so no Drive row is touched here by name.
+    """
+    target = str(target_user_id)
+    stats = await purge_sql.execute_purge_content_in_tx(
+        conn,
+        target_user_id=target,
+        workspace_ids=workspace_ids,
+        thread_ids=thread_ids,
+        drive_space_ids=[],
+        automation_ids=automation_ids,
+    )
+    stats["store_rows"] = await content_sql.delete_store_prefixes(conn, store_prefixes)
+    stats["candidate_rows"] = await content_sql.delete_candidate_rows(
+        conn, target, candidate_rows
+    )
+    stats.update(await purge_sql.execute_purge_db_in_tx(conn, target_user_id=target))
+    stats.pop("users_anonymized", None)
+    async with conn.cursor() as cur:
+        await cur.execute("DELETE FROM users WHERE user_id = %s", (target,))
+        stats["users_deleted"] = max(0, int(cur.rowcount or 0))
+    return stats
+
+
+async def commit_member_transfer_done(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    summary_patch: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """``transferring / retire_source_user`` -> ``completed / done`` under the generation
+    and live-lease fence; ``None`` when fenced out."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""
+            UPDATE dalton_member_removals
+            SET phase = 'completed',
+                step = 'done',
+                supabase_synced = TRUE,
+                settled_at = clock_timestamp(),
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                attempt_count = 0,
+                last_error = NULL,
+                summary_json = COALESCE(summary_json, '{{}}'::jsonb) || %(patch)s::jsonb,
+                updated_at = clock_timestamp()
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(gen)s
+              AND phase = 'transferring'
+              AND step = 'retire_source_user'
+              AND lease_expires_at > clock_timestamp()
+            RETURNING {_LEDGER_COLS}
+            """,
+            {
+                "removal_id": str(removal_id),
+                "gen": int(expected_attempt_gen),
+                "patch": Jsonb(dict(summary_patch or {})),
+            },
+        )
+        return _normalize_row(await cur.fetchone())
+
+
 __all__ = [
     "TRANSFER_ACTIVE_STEPS",
     "TRANSFER_STEP_ORDER",
     "RecipientNotActiveAdminError",
     "advance_member_transfer_step",
     "claim_due_transferring_member_removal",
+    "commit_member_transfer_done",
     "list_d3_workspace_orgs",
     "list_uncopied_workspace_blobs",
+    "lock_live_member_transfer",
+    "lock_retire_or_fenced",
     "plan_workspace_moves",
     "recipient_is_active_admin",
     "record_transfer_computer_backup",
+    "retire_source_user_rows",
     "transfer_member_data",
     "transfer_member_store",
     "workspaces_backed_up_since",
