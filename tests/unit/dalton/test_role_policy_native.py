@@ -5,10 +5,10 @@ from __future__ import annotations
 import pytest
 
 from src.dalton.llm.role_policy import (
+    _select_independent_reviewer_from_candidates,
     check_roles,
     family_of,
     is_forbidden_for_roles,
-    select_independent_reviewer,
 )
 
 
@@ -31,8 +31,7 @@ def test_family_of_native_models():
     assert family_of("minimax-m2") == "minimax"
 
 
-@pytest.mark.asyncio
-async def test_select_independent_reviewer_across_lead_families():
+def test_select_independent_reviewer_across_lead_families():
     """P0N.5 N11: reviewer family always differs from lead family, including Antigravity-hosted Claude."""
     candidates = [
         "gpt-6.1-sol-oauth",
@@ -41,12 +40,12 @@ async def test_select_independent_reviewer_across_lead_families():
         "claude-opus-5-5-oauth",
     ]
     # 1. Lead = claude-opus-5-5-oauth -> picks gpt-6.1-sol-oauth
-    rev1 = await select_independent_reviewer("claude-opus-5-5-oauth", candidates)
+    rev1 = _select_independent_reviewer_from_candidates("claude-opus-5-5-oauth", candidates)
     assert rev1 == "gpt-6.1-sol-oauth"
     assert family_of(rev1) != family_of("claude-opus-5-5-oauth")
 
     # 2. Lead = gpt-6-astra-oauth -> skips gpt-6.1-sol-oauth, picks gemini-4-neon-high-oauth
-    rev2 = await select_independent_reviewer("gpt-6-astra-oauth", candidates)
+    rev2 = _select_independent_reviewer_from_candidates("gpt-6-astra-oauth", candidates)
     assert rev2 == "gemini-4-neon-high-oauth"
     assert family_of(rev2) != family_of("gpt-6-astra-oauth")
 
@@ -57,13 +56,13 @@ async def test_select_independent_reviewer_across_lead_families():
         "gpt-6.1-sol-oauth",
         "gemini-4-neon-high-oauth",
     ]
-    rev3 = await select_independent_reviewer("claude-opus-5-5-high-oauth", candidates_claude_first)
+    rev3 = _select_independent_reviewer_from_candidates("claude-opus-5-5-high-oauth", candidates_claude_first)
     assert rev3 == "gpt-6.1-sol-oauth"
     assert family_of(rev3) != "anthropic-claude"
 
     # 4. When gpt-6.1-sol-oauth is unavailable (e.g. ChatGPT disconnected), skips to gemini-4-neon-high-oauth
     available = {"gemini-4-neon-high-oauth", "grok-4.7", "claude-opus-5-5-oauth"}
-    rev4 = await select_independent_reviewer(
+    rev4 = _select_independent_reviewer_from_candidates(
         "claude-opus-5-5-oauth", candidates, available_models=available
     )
     assert rev4 == "gemini-4-neon-high-oauth"
@@ -77,7 +76,7 @@ async def test_contributor_models_forbidden_for_all_roles():
     assert is_forbidden_for_roles("muse-spark-1.3-oauth") is False
 
     # Cannot be selected as reviewer even if listed first
-    rev = await select_independent_reviewer(
+    rev = _select_independent_reviewer_from_candidates(
         "claude-opus-5-5-oauth",
         ["muse-spark-1.3-contributor-oauth", "grok-4.7"],
     )

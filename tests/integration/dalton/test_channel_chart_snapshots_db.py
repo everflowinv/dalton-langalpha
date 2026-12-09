@@ -40,7 +40,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -59,6 +58,7 @@ from src.dalton import channel_snapshot_storage as css
 from src.dalton import colleague_outbound_guard as cog
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
+from src.packs.finance.command_outbox import StagedLayers
 from src.packs.finance.database import chart_annotation as ca_db
 from src.server.database import pool as db_pool
 from src.config.encryption import get_encryption_key
@@ -725,11 +725,12 @@ async def test_command_finalize_report_back_pinning_and_at_me_download_real_pg(
         layers=(ref.artifact("NVDA BG Layer", None, None),),
         unsaved_report="Unsaved",
     )
+    # finalize takes what the settle staged (``StagedOutbox``), as upstream's command_runs test does.
     ended = await cr_db.finalize(
         cmd_row,
         cr_db.Outcome.exited(0, up=True),
         tail="ok",
-        outbox=outbox,
+        outbox=StagedLayers(chart_layers_mod.Staged(), outbox),
     )
     assert ended is not None
     pending_snaps = ended.get("_pending_chart_snapshots")

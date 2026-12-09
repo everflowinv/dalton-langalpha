@@ -226,55 +226,6 @@ def resolve_eligible_channel_quota_fallback_platform(
     return chan_platform if is_channel_quota_fallback_enabled(platform=chan_platform) else None
 
 
-def resolve_quota_fallback_scope(
-    request: Any = None,
-    *,
-    run_metadata: Mapping[str, Any] | None = None,
-    run_row: Mapping[str, Any] | None = None,
-    query_type: str | None = None,
-    platform: str | None = None,
-    from_service: bool | None = None,
-    service_token_verified: bool | None = None,
-    internal_endpoint: bool = False,
-    assist_call: bool = False,
-) -> Literal["unattended", "channel_chat"] | None:
-    """Return which quota-fallback scope applies to this turn, or ``None``.
-
-    - ``"unattended"`` when ``is_unattended_turn`` and ``is_unattended_quota_fallback_enabled()``.
-    - ``"channel_chat"`` when ``resolve_eligible_channel_quota_fallback_platform`` returns
-      a channel platform (strictly gated on ``service_token_verified is True``).
-    - ``None`` for web human turns, spoofed clients, unkeyed OSS local requests, or disabled switches.
-    """
-    from src.dalton.settings import is_unattended_quota_fallback_enabled
-
-    if is_unattended_turn(
-        request,
-        run_metadata=run_metadata,
-        run_row=run_row,
-        query_type=query_type,
-        platform=platform,
-        from_service=from_service,
-        internal_endpoint=internal_endpoint,
-        assist_call=assist_call,
-    ):
-        return "unattended" if is_unattended_quota_fallback_enabled() else None
-
-    if (
-        resolve_eligible_channel_quota_fallback_platform(
-            request,
-            run_metadata=run_metadata,
-            run_row=run_row,
-            query_type=query_type,
-            platform=platform,
-            service_token_verified=service_token_verified,
-        )
-        is not None
-    ):
-        return "channel_chat"
-
-    return None
-
-
 def is_unattended_turn(
     request: Any = None,
     *,
