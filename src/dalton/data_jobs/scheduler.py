@@ -5084,7 +5084,7 @@ async def execute_claimed_host_run(
     host_mode = "run" if claimed.is_trial else claimed.host_mode
     if not host_mode:
         try:
-            for entry in load_data_task_manifest():
+            for entry in load_data_task_manifest().tasks:
                 if entry.job_key == claimed.job_key and entry.host_mode:
                     host_mode = entry.host_mode
                     break
