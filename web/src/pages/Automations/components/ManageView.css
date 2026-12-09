@@ -140,6 +140,20 @@
   color: var(--color-text-tertiary);
 }
 
+/* Under a finger the clear button takes the input's right end, which the
+   input's padding leaves free of text, so it never covers where one types. */
+@media (pointer: coarse) {
+  .automations-search-input {
+    padding-right: 36px;
+  }
+
+  .automations-search-clear {
+    right: 1px;
+    width: 34px;
+    height: 28px;
+  }
+}
+
 .automations-search-clear:hover {
   color: var(--color-text-primary);
   background-color: var(--color-bg-hover);

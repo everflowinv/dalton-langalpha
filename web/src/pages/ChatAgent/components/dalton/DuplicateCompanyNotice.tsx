@@ -138,7 +138,7 @@ export function DuplicateCompanyNotice({
                     <button
                       type="button"
                       {...buttonSlot('outline')}
-                      className="cwm-dup-open-btn"
+                      className="cwm-dup-open-btn tap-target"
                       onClick={() =>
                         handleOpenExistingWorkspace(
                           match.workspace_id!,
@@ -163,7 +163,7 @@ export function DuplicateCompanyNotice({
         <button
           type="button"
           {...buttonSlot('outline')}
-          className="cwm-dup-anyway-btn"
+          className="cwm-dup-anyway-btn tap-target"
           disabled={disabled}
           onClick={() => onCreateAnyway(requestedName)}
         >

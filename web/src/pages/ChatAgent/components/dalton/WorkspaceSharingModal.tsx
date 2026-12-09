@@ -798,8 +798,8 @@ export function WorkspaceSharingModal({
         data-compact={compact ? 'true' : undefined}
         className={cn(
           TOOLBAR_CHIP_CLASS,
-          'press cursor-pointer hover:bg-(--color-bg-subtle)',
-          compact && 'tap-target w-8 justify-center px-0',
+          'press cursor-pointer hover:bg-(--color-bg-subtle) tap-target',
+          compact && 'w-8 justify-center px-0',
         )}
         style={toolbarChipStyle('neutral')}
         title={t('dalton.sharing.title')}

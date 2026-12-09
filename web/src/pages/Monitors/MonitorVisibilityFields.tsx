@@ -153,7 +153,7 @@ export function MonitorVisibilityFields({
             </p>
           ) : (
             <div
-              className="max-h-32 overflow-y-auto rounded-md border divide-y"
+              className="max-h-32 pointer-coarse:max-h-56 overflow-y-auto rounded-md border divide-y"
               style={{ borderColor: 'var(--color-border-muted)' }}
             >
               {companyMembers.map((member) => {
@@ -168,7 +168,7 @@ export function MonitorVisibilityFields({
                     onClick={() => onToggleMember(member.user_id)}
                     disabled={disabled}
                     aria-pressed={selected}
-                    className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-(--color-bg-hover) disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 pointer-coarse:py-3 text-left text-xs hover:bg-(--color-bg-hover) disabled:opacity-50 disabled:cursor-not-allowed"
                     style={{ color: 'var(--color-text-primary)' }}
                   >
                     <span className="truncate">{labelText}</span>

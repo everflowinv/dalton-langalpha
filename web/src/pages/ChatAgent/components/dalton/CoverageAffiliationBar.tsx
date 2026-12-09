@@ -22,7 +22,7 @@ function EnterableChip({ label, workspaceId }: { label: string; workspaceId: str
       data-testid="coverage-affiliation-chip"
       data-bracket="chip"
       onClick={() => navigate(`/chat/${workspaceId}`)}
-      className={`${CHIP_CLASS} cursor-pointer hover:bg-foreground/5`}
+      className={`${CHIP_CLASS} pointer-coarse:py-2 cursor-pointer hover:bg-foreground/5`}
       style={{ color: 'var(--color-text-secondary)' }}
     >
       {label}
@@ -79,7 +79,7 @@ export function CoverageAffiliationBar({
     return (
       <div
         data-testid="coverage-affiliation-bar"
-        className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-xs"
+        className="mt-2 flex flex-wrap items-center justify-center gap-1.5 pointer-coarse:gap-y-3 text-xs"
         style={{ color: 'var(--color-text-tertiary)' }}
       >
         <span className="inline-flex items-center gap-1">
@@ -114,7 +114,7 @@ export function CoverageAffiliationBar({
     return (
       <div
         data-testid="coverage-affiliation-bar"
-        className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-xs"
+        className="mt-2 flex flex-wrap items-center justify-center gap-1.5 pointer-coarse:gap-y-3 text-xs"
         style={{ color: 'var(--color-text-tertiary)' }}
       >
         <span>{t('dalton.coverage.belongsTo')}</span>

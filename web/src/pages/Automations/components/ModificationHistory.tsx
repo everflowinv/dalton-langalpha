@@ -20,10 +20,10 @@ export function RecordTabs({
   const { t } = useTranslation();
   return (
     <div className="automation-record-tabs" role="tablist" aria-label={t('automation:records')}>
-      <button type="button" role="tab" aria-selected={value === 'runs'} onClick={() => onChange('runs')}>
+      <button type="button" role="tab" className="tap-target" aria-selected={value === 'runs'} onClick={() => onChange('runs')}>
         {t('automation:runHistory')}
       </button>
-      <button type="button" role="tab" aria-selected={value === 'history'} onClick={() => onChange('history')}>
+      <button type="button" role="tab" className="tap-target" aria-selected={value === 'history'} onClick={() => onChange('history')}>
         {t('automation:modificationHistory')}
       </button>
     </div>
