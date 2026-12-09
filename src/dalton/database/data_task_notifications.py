@@ -1969,8 +1969,7 @@ async def load_authorized_data_task_artifact(
             run_artifacts_dir=run_art_dir,
         )
     except DataTaskArtifactNotFoundError:
-        writeback = raw_outbox.get("delivery_writeback") if isinstance(raw_outbox, Mapping) else None
-        if not isinstance(writeback, Mapping) or writeback.get("kind") != "etf_discord_mirror":
+        if job_key != "us-etf-monthly-flows":
             raise
         mirror_target = etf_discord_mirror_plan_target(raw_outbox, run_art_dir)
         if mirror_target is None:

@@ -11,6 +11,7 @@ read by file presence, not by profile, so this holds under both profiles.
 from __future__ import annotations
 
 import dataclasses
+import sys
 from pathlib import Path
 
 import pytest
@@ -163,3 +164,46 @@ def test_failure_detail_reads_declared_state_dir(tmp_path: Path) -> None:
 
 def test_core_manifest_declares_nothing() -> None:
     assert load_data_task_manifest(CORE_MANIFEST_PATH).tasks == []
+
+
+_BAD_PANEL_MANIFEST = """
+tasks:
+  - task_code: "T1"
+    job_key: "job-a"
+    title: "a"
+    batch_no: 1
+    cron: "0 1 * * *"
+    timezone: "UTC"
+    command: "true"
+    command_argv: ["true"]
+    monitor_panels:
+      - slug: "panel-a"
+        title: "A"
+        category: "not-a-category"
+        rel_dir: "research-outputs/a"
+"""
+
+
+@pytest.mark.parametrize("text", [_BAD_PANEL_MANIFEST, "tasks: [unclosed\n"])
+def test_bad_manifest_keeps_core_panels_and_module_importable(
+    text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+
+    bad = tmp_path / "manifest.yaml"
+    bad.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(manifest_mod, "DEPLOYMENT_MANIFEST_PATH", bad)
+    manifest_mod.load_data_task_manifest.cache_clear()
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_data_job_registry_bad_manifest", data_job_registry.__file__
+        )
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, fresh)  # dataclasses look the module up
+        spec.loader.exec_module(fresh)
+    finally:
+        manifest_mod.load_data_task_manifest.cache_clear()
+    assert list(fresh.MONITOR_DATA_JOB_REGISTRY) == ["monitor-live-demo"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat as stat_mod
 from collections.abc import Callable, Iterator
@@ -20,6 +21,8 @@ from src.dalton.monitors.models import (
     MonitorVisibility,
 )
 from src.server.services.served_paths import may_be_artifact
+
+logger = logging.getLogger(__name__)
 
 MAX_HOST_FILE_BYTES = 25 * 1024 * 1024
 _DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -107,7 +110,8 @@ def _bindings_from_manifest() -> dict[str, tuple[MonitorDataJobBinding, ...]]:
 
 # Only pre-registered job_keys and their fixed relative output folders under
 # ``data_root`` may be published by data tasks. Arbitrary caller paths are rejected.
-# Core registers its demo; each task's own panels come from the task manifest.
+# Core registers its demo; each task's own panels come from the task manifest
+# (added by ``_register_manifest_panels`` below).
 MONITOR_DATA_JOB_REGISTRY: dict[
     str, MonitorDataJobBinding | tuple[MonitorDataJobBinding, ...]
 ] = {
@@ -121,7 +125,6 @@ MONITOR_DATA_JOB_REGISTRY: dict[
         entry_file="index.html",
         data_keys=("metrics",),
     ),
-    **_bindings_from_manifest(),
 }
 
 
@@ -278,11 +281,14 @@ def check_binding_source_health(
     return bool(info["ok"]), info["error"] if isinstance(info["error"], str) else None
 
 
-def validate_monitor_data_job_registry() -> None:
+def validate_monitor_data_job_registry(
+    registry: dict[str, MonitorDataJobBinding | tuple[MonitorDataJobBinding, ...]] | None = None,
+) -> None:
     """Ensure every registered data-job binding has a globally unique slug and entry path."""
     seen_slugs: dict[str, str] = {}
     seen_entry_paths: dict[str, str] = {}
-    for reg_key, entry in MONITOR_DATA_JOB_REGISTRY.items():
+    target = MONITOR_DATA_JOB_REGISTRY if registry is None else registry
+    for reg_key, entry in target.items():
         bindings = (entry,) if isinstance(entry, MonitorDataJobBinding) else tuple(entry)
         if not bindings:
             raise ValueError(f"Empty binding list for data job {reg_key!r}")
@@ -308,7 +314,20 @@ def validate_monitor_data_job_registry() -> None:
             seen_entry_paths[entry_path] = reg_key
 
 
+
+def _register_manifest_panels() -> None:
+    """Add the manifest's panels; a bad manifest leaves Core's panels only, so the backend still starts."""
+    try:
+        candidate = {**MONITOR_DATA_JOB_REGISTRY, **_bindings_from_manifest()}
+        validate_monitor_data_job_registry(candidate)
+    except Exception:
+        logger.exception("Data-task manifest monitor panels unusable; registering Core panels only")
+        return
+    MONITOR_DATA_JOB_REGISTRY.update(candidate)
+
+
 validate_monitor_data_job_registry()
+_register_manifest_panels()
 
 
 def _split_clean_rel_parts(raw_rel: str, *, allow_leading_slash: bool = False) -> list[str] | None:
