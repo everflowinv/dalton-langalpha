@@ -88,8 +88,8 @@ def ensure_agent_runtime() -> None:
     enable, so upstream installs them where a process starts, before it loads
     its config (``install_agent_runtime``). The server does that at import of
     its app; a standalone process that calls ``load_from_files()`` (a script,
-    a ``python -c`` job, the host bridge) has to do it first, or a pack's
-    subagent such as ``data-prep`` reads as undefined.
+    a ``python -c`` job, the host bridge) has to do it first, or a subagent
+    that only a pack defines reads as undefined.
     """
     from harness.agent import parts
 
