@@ -78,6 +78,8 @@ from src.dalton.deployment_credentials.catalog import (
     FEISHU_SEND_CARD_TIMEOUT_S_KEY,
     FIRECRAWL_API_KEY,
     GEMINI_API_KEY,
+    GOOGLE_OAUTH_CLIENT_ID_KEY,
+    GOOGLE_OAUTH_CLIENT_SECRET_KEY,
     MAX_FIRECRAWL_WEB_POOL_SIZE,
     OPENAI_API_KEY,
     PLUGIN_MARKETPLACE_TOKEN_KEY,
@@ -97,6 +99,7 @@ from src.dalton.deployment_credentials.catalog import (
     parse_firecrawl_slot,
     writable_field_names,
 )
+from src.dalton.deployment_credentials.redirect_uri import google_redirect_uri_eligible
 from src.dalton.deployment_credentials.snapshot import (
     _evaluate_group_from_mapping,
     _validate_credential_value,
@@ -111,6 +114,7 @@ from src.dalton.deployment_credentials.snapshot import (
 from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.sec_identity import validate_sec_user_agent_value
+from src.dalton.settings import get_dalton_public_app_url
 from src.dalton.transcription_service.whisper_worker import (
     is_official_openai_whisper_base_url,
 )
@@ -1095,7 +1099,7 @@ async def write_settings(
     Follows §2.3 steps 1–6:
     1. Transactional advisory lock ``pg_advisory_xact_lock(hashtext('dalton_deployment_settings'))``
     2. ``FOR UPDATE`` lock on ``dalton_deployment_settings_meta`` + ``expected_revision`` check
-    3. ``env_locked`` / ``feishu_bot_readonly_in_batch1`` / ``incomplete_credential_group`` /
+    3. ``env_locked`` / ``incomplete_credential_group`` /
        Firecrawl pool compaction / marketplace URL rebind / cloud sandbox key & rotation /
        prerequisite capability checks
     4. Per-row encrypted upsert or ``DELETE``
@@ -1220,6 +1224,24 @@ async def write_settings(
                 at_start = setup_env._snapshot()
                 merged_env = _build_merged_env_for_validation(merged_rows, at_start)
 
+                # Restoring colleague sharing to a default that is off also restores a saved
+                # dispatch switch, as switching sharing off from the panel does. The implied
+                # clear is exempt from the owner check below; an env-held dispatch keeps its row.
+                implied_clears: set[str] = set()
+                if (
+                    DALTON_CAP_COLLEAGUE_SHARING_KEY in normalized
+                    and normalized[DALTON_CAP_COLLEAGUE_SHARING_KEY] is None
+                    and DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY not in normalized
+                    and DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY in merged_rows
+                    and not setup_env.set_outside_app(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
+                    and CapabilityId.COLLEAGUE_SHARING
+                    not in effective_capabilities(profile=active_profile, environ=merged_env)
+                ):
+                    normalized[DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY] = None
+                    implied_clears.add(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
+                    merged_rows.pop(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY, None)
+                    merged_env = _build_merged_env_for_validation(merged_rows, at_start)
+
                 # Colleague dispatch prerequisite capability validation (§2.3):
                 # Keeping DALTON_COLLEAGUE_DISPATCH_ENABLED active while COLLEAGUE_SHARING
                 # is disabled (whether enabling dispatch or disabling sharing alone) returns
@@ -1309,6 +1331,8 @@ async def write_settings(
                 pre_env = _build_merged_env_for_validation(existing_values, at_start)
                 owner_errors: list[dict[str, str]] = []
                 for name in normalized:
+                    if name in implied_clears:
+                        continue
                     spec = get_field_spec(
                         name, profile=active_profile, include_inactive_llm=True
                     )
@@ -1945,6 +1969,16 @@ async def write_settings(
                     "Cross-worker deployment settings notification failed (%s)",
                     type(exc).__name__,
                 )
+
+    # Saving the Google client stays allowed; the admin is told when this deployment's
+    # callback address cannot be registered with Google so member connects would fail.
+    if any(
+        name in changed_names and str(changes.get(name) or "").strip()
+        for name in (GOOGLE_OAUTH_CLIENT_ID_KEY, GOOGLE_OAUTH_CLIENT_SECRET_KEY)
+    ):
+        eligible, _reason = google_redirect_uri_eligible(get_dalton_public_app_url())
+        if not eligible:
+            warnings.append("google_redirect_uri_ineligible")
 
     applied_revision, any_worker_unapplied = await aggregate_worker_applied_state(
         local_applied_revision=get_applied_revision(),

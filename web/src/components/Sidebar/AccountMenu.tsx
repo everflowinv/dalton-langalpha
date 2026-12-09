@@ -1,5 +1,5 @@
 import { User, Settings, LogOut, CreditCard, ChevronRight, Plug, MessageSquareWarning, BookOpen, CircleHelp, Sparkles, History, LifeBuoy, Building2 } from 'lucide-react';
-import React, { lazy, useEffect, useMemo, useState } from 'react';
+import React, { lazy, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../../contexts/AuthContext';
@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import ConfirmDialog from '@/components/ui/confirm-dialog';
 import { DOCS_URL, INTEGRATIONS_URL, PLATFORM_URL, SUPPORT_URL } from '@/config/supportLinks';
+import { getDaltonPublicConfig, subscribePublicConfig } from '@/config/publicConfig'; // DALTON-HOOK(help)
 import { useLocale } from '@/hooks/useLocale';
 import type { ReportSubject } from '@/components/report/ReportDialog';
 import { useReportsEnabled } from '@/hooks/useReportsEnabled';
@@ -41,6 +42,11 @@ const CONSOLE_ITEMS = [
   { href: PLATFORM_URL, icon: CreditCard, labelKey: 'sidebar.account' },
   { href: INTEGRATIONS_URL, icon: Plug, labelKey: 'sidebar.integrations' },
 ];
+
+// DALTON-HOOK(help): the first contact address from the runtime public config.
+function runtimeSupportEmail(): string | null {
+  return getDaltonPublicConfig().contact_emails?.[0] ?? null;
+}
 
 /** The sidebar's bottom row: the avatar and name, opening the account menu. */
 const AccountMenu: React.FC = () => {
@@ -105,7 +111,12 @@ const AccountMenu: React.FC = () => {
 
   // The portal picks the support channels for the language it is told, and
   // it has no cookie of this app's to read.
-  const supportHref = SUPPORT_URL && (locale === 'zh-CN' ? `${SUPPORT_URL}?lang=zh-CN` : SUPPORT_URL);
+  // DALTON-HOOK(help): without the portal's support page, Help offers the contact address
+  // the running deployment publishes in its public config.
+  const supportEmail = useSyncExternalStore(subscribePublicConfig, runtimeSupportEmail, runtimeSupportEmail);
+  const supportHref = SUPPORT_URL
+    ? (locale === 'zh-CN' ? `${SUPPORT_URL}?lang=zh-CN` : SUPPORT_URL)
+    : supportEmail && `mailto:${supportEmail}`;
 
   const isSettingsActive = location.pathname === '/settings';
   const isTriggerActive = open || isSettingsActive;

@@ -89,7 +89,7 @@ async def _mint_namespaces(rows: Mapping[str, str]) -> bool:
 
 
 async def _read_rows() -> tuple[dict[str, str], object | None]:
-    # DALTON-HOOK(deployment-credentials): use single REPEATABLE READ snapshot + Feishu Vault preload in Dalton mode
+    # DALTON-HOOK(deployment-credentials): use single REPEATABLE READ snapshot in Dalton mode
     from src.dalton.deployment_credentials.hooks import read_dalton_snapshot_state
 
     dalton_state = await read_dalton_snapshot_state()

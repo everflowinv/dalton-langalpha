@@ -706,6 +706,103 @@ describe('DaltonDeploymentCredentialsPanel', () => {
     });
   });
 
+  it('drops the Google save warning once a refresh finds the callback address eligible', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const ineligible = {
+      google_redirect_uri_eligible: false,
+      google_redirect_uri_reason: 'raw_ip_not_allowed',
+    };
+    mocks.fetchMock
+      .mockResolvedValueOnce(
+        makeResponse({ revision: 5, applied_revision: 5, pending_apply: false, ...ineligible }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({ revision: 6, applied_revision: 6, pending_apply: false, ...ineligible }),
+      )
+      .mockResolvedValue(
+        makeResponse({ revision: 6, applied_revision: 6, pending_apply: false }),
+      );
+
+    renderPanel();
+    await screen.findByTestId('google-oauth-card');
+    fireEvent.change(screen.getByTestId('input-google-client-id'), {
+      target: { value: 'google-client-id-fix' },
+    });
+    fireEvent.change(screen.getByTestId('input-google-client-secret'), {
+      target: { value: 'test-secret-not-real-fix-0001' },
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 6,
+      changed: ['DALTON_GOOGLE_OAUTH_CLIENT_ID', 'DALTON_GOOGLE_OAUTH_CLIENT_SECRET'],
+      pending_apply: true,
+      warnings: ['google_redirect_uri_ineligible'],
+    });
+    fireEvent.click(screen.getByTestId('save-google-oauth-btn'));
+    await screen.findByTestId('deployment-credentials-google-save-warning');
+    await waitFor(() => {
+      expect(mocks.fetchMock).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId('deployment-credentials-google-save-warning')).toBeInTheDocument();
+
+    // The admin fixes the address; the next refresh reports it eligible.
+    fireEvent.click(screen.getByTestId('deployment-credentials-refresh'));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId('deployment-credentials-google-save-warning'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('saves Google credentials on an ineligible callback address and keeps the reason after the revision applies', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const ineligible = {
+      google_redirect_uri_eligible: false,
+      google_redirect_uri_reason: 'raw_ip_not_allowed',
+    };
+    mocks.fetchMock
+      .mockResolvedValueOnce(
+        makeResponse({ revision: 5, applied_revision: 5, pending_apply: false, ...ineligible }),
+      )
+      .mockResolvedValue(
+        makeResponse({ revision: 6, applied_revision: 6, pending_apply: false, ...ineligible }),
+      );
+
+    renderPanel();
+    await screen.findByTestId('google-oauth-card');
+    fireEvent.change(screen.getByTestId('input-google-client-id'), {
+      target: { value: 'google-client-id-ip' },
+    });
+    fireEvent.change(screen.getByTestId('input-google-client-secret'), {
+      target: { value: 'test-secret-not-real-ip-0001' },
+    });
+    mocks.updateMock.mockResolvedValueOnce({
+      revision: 6,
+      changed: ['DALTON_GOOGLE_OAUTH_CLIENT_ID', 'DALTON_GOOGLE_OAUTH_CLIENT_SECRET'],
+      pending_apply: true,
+      warnings: ['google_redirect_uri_ineligible'],
+    });
+    fireEvent.click(screen.getByTestId('save-google-oauth-btn'));
+
+    const warning = await screen.findByTestId('deployment-credentials-google-save-warning');
+    expect(warning.textContent).toContain(
+      i18n.t('settings:dalton.deploymentCredentials.googleSavedIneligible'),
+    );
+    expect(warning.textContent).toContain(
+      i18n.t('settings:dalton.deploymentCredentials.googleReasonRawIp'),
+    );
+
+    // The refetch confirms applied_revision >= 6: the status notice turns to success,
+    // and the Google reason stays on screen.
+    await waitFor(() => {
+      expect(screen.getByTestId('deployment-credentials-notice').textContent).toContain(
+        i18n.t('settings:dalton.deploymentCredentials.saveSuccess', { revision: 6 }),
+      );
+    });
+    expect(screen.getByTestId('deployment-credentials-google-save-warning').textContent).toContain(
+      i18n.t('settings:dalton.deploymentCredentials.googleSavedIneligible'),
+    );
+  });
+
   it('shares Save/Test draft resolution, clears stale probe verdicts on edit or revision change, and shows dedicated probe timeout/error messages', async () => {
     await i18n.changeLanguage('zh-CN');
     mocks.fetchMock
