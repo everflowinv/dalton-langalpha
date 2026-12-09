@@ -254,6 +254,8 @@ describe('ModelAccessSection, MethodStep & SubscriptionSummary native_oauth_sync
 
   it('keeps Subscriptions group, Connect Subscription button, MethodStep OAuth, and OAuth queries unchanged in Everflow even when native_oauth_sync is false', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    // Dalton build: upstream builds send no capabilities request.
+    vi.stubEnv('VITE_DALTON_UI', 'true');
     apiGetMock.mockResolvedValue({
       data: {
         profile: 'everflow',
