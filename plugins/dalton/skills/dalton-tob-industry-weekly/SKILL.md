@@ -1,6 +1,7 @@
 ---
 name: dalton-tob-industry-weekly
 description: "无人值守的中美 ToB 软件与信息服务周报：按 120 家业绩五要素采集事实并成稿，并用 automation_report 提交卡片。"
+report_profiles: [tob-industry-weekly]
 ---
 
 # China & Global ToB Tracker

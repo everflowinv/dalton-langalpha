@@ -95,8 +95,6 @@ from src.dalton.watchlist.service import (
 )
 from src.dalton.watchlist.task_owner import (
     ISOLATED_WATCHLIST_INPUT_DIR,
-    OWNER_WATCHLIST_REPORT_PROFILES,
-    OWNER_WATCHLIST_SKILLS,
     WATCHLIST_OWNER_METADATA_KEY,
     WATCHLIST_OWNER_REBIND_NOTICE_SOURCE,
     TaskWatchlistPrepResult,
@@ -133,8 +131,6 @@ __all__ = [
     "MAX_WATCHLIST_VIEWS_PER_USER",
     "MAX_WINDOW_DAYS",
     "MIN_WINDOW_DAYS",
-    "OWNER_WATCHLIST_REPORT_PROFILES",
-    "OWNER_WATCHLIST_SKILLS",
     "ParsedFormulaSpec",
     "STANDARD_TASK_SUFFIXES",
     "TABLE_BUILTIN_COLUMNS",

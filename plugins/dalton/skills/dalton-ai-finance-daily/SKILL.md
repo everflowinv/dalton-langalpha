@@ -1,6 +1,7 @@
 ---
 name: dalton-ai-finance-daily
 description: "为已运行的 AI 金融日报读完本批输入并写固定栏目，再由 ai_finance_report 保存、发送并完成 seen。"
+report_profiles: [ai-finance-daily]
 ---
 
 # AI 金融日报

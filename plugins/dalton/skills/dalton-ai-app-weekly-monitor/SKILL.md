@@ -1,6 +1,7 @@
 ---
 name: dalton-ai-app-weekly-monitor
 description: "AI 应用周度监控：补库与变化周报，四表筛选、原话与专家口径入库，飞书成稿并提交文字摘要。"
+report_profiles: [ai-app-weekly]
 ---
 
 # AI 应用行业周度监控
