@@ -265,6 +265,43 @@ tasks:
     payload_source: "none"
     evaluator: "sentiment_dashboard"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
+    monitor_panels:
+      - slug: "market-overview"
+        title: "市场情绪总览"
+        category: "overview"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/market-overview"
+        sort_order: 10
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
+      - slug: "us-market"
+        title: "美股市场情绪与监控"
+        category: "us"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/us-market"
+        sort_order: 20
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
+      - slug: "cn-market"
+        title: "A股情绪、资金流与拥挤度"
+        category: "cn"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/cn-market"
+        sort_order: 30
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
+      - slug: "hk-market"
+        title: "港股AH溢价与板块强弱"
+        category: "hk"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/hk-market"
+        sort_order: 40
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
+      - slug: "asia-leverage"
+        title: "日韩台融资杠杆"
+        category: "asia"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/asia-leverage"
+        sort_order: 50
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
+      - slug: "stocks"
+        title: "美股与中国个股监控"
+        category: "stocks"
+        rel_dir: "research-outputs/sentiment-dashboard/panels/stocks"
+        sort_order: 60
+        shared_rel_dir: "research-outputs/sentiment-dashboard/panels/_shared"
     enabled: false
 
   - task_code: "T26"
@@ -622,6 +659,8 @@ tasks:
       - "temp/fde_hiring_weekly.err"
     notify_enabled: false
     payload_source: "stdout_text"
+    message_builder: "fde_weekly"
+    message_target: {channel: "discord", env: "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"}
     enabled: false
 
   - task_code: "T36"
@@ -648,6 +687,7 @@ tasks:
       - "research-outputs/semi-rescue-alert/**/*"
     notify_enabled: false
     payload_source: "stdout_json"
+    message_builder: "semi_rescue"
     enabled: false
 
   - task_code: "T16"
@@ -674,6 +714,7 @@ tasks:
       - "research-outputs/semi-rescue-alert/**/*"
     notify_enabled: false
     payload_source: "stdout_json"
+    message_builder: "semi_rescue"
     enabled: false
 
   - task_code: "T83"
@@ -696,6 +737,8 @@ tasks:
     freeze_paths: []
     notify_enabled: false
     payload_source: "stdout_text"
+    message_builder: "plain_text"
+    message_target: {channel: "discord", env: "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL"}
     enabled: false
 
   # OC-1 batch 4. Schedules match the OpenClaw cron export. Scripts run unchanged.
@@ -746,6 +789,8 @@ tasks:
     freeze_paths: []
     notify_enabled: false
     payload_source: "stdout_text"
+    message_builder: "announce_stdout"
+    message_target: {channel: "discord", env: "DALTON_DATA_TASK_DISCORD_DM_TARGET"}
     enabled: false
 
   - task_code: "T41"
@@ -860,6 +905,8 @@ tasks:
     freeze_paths: []
     notify_enabled: false
     payload_source: "stdout_text"
+    message_builder: "announce_stdout"
+    message_target: {channel: "feishu", env: "DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET"}
     enabled: false
 
   # OC-1 batch 5 host tasks.
@@ -888,6 +935,13 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
+    monitor_panels:
+      - slug: "relative-strength"
+        title: "相对强弱看板（中概 / 美股金融 / ETF）"
+        category: "stocks"
+        rel_dir: "research-outputs/kweb-dashboard"
+        sort_order: 65
+        dependencies_only: true
     enabled: false
 
   - task_code: "T60"
@@ -984,6 +1038,21 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
+    monitor_panels:
+      - slug: "pm-market-state"
+        title: "市场状态与板块强弱"
+        category: "us"
+        rel_dir: "research-outputs/pm-market-state/pm-market-state"
+        sort_order: 25
+        status_rel_path: "state/monitor-feeds/pm_cockpit/status.json"
+        required_status_sources: ["us"]
+      - slug: "cn-sector-rotation"
+        title: "A股申万行业强弱与估值"
+        category: "cn"
+        rel_dir: "research-outputs/pm-market-state/cn-sector-rotation"
+        sort_order: 35
+        status_rel_path: "state/monitor-feeds/pm_cockpit/status.json"
+        required_status_sources: ["cn", "cn_valuation"]
     enabled: false
 
   - task_code: "T85"
@@ -1011,6 +1080,13 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
+    monitor_panels:
+      - slug: "cn-intraday"
+        title: "A股盘中监测"
+        category: "cn"
+        rel_dir: "research-outputs/cn-intraday"
+        sort_order: 32
+        data_keys: ["snapshot"]
     enabled: false
 
   - task_code: "T86"
@@ -1038,6 +1114,14 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
+    monitor_panels:
+      - slug: "hk-momentum"
+        title: "港股动量指数"
+        category: "hk"
+        rel_dir: "research-outputs/hk-momentum"
+        sort_order: 45
+        data_keys: ["intraday"]
+    monitor_failure_state_dir: "state/monitor-feeds/hk_momentum"
     enabled: false
 
   - task_code: "T87"

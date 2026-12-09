@@ -260,7 +260,7 @@ def _load_persisted_run_raw_outbox(
         return dict(disk_outbox)
 
     cleaned_key = str(job_key or "").strip()
-    if cleaned_key == "quantum-ew-monitor" or resolve_task_payload_source(cleaned_key) == "stdout_text":
+    if resolve_task_payload_source(cleaned_key) == "stdout_text":
         tail_str = str(log_tail or "").strip()
         if tail_str:
             parsed_obj = extract_last_json_object(tail_str)
@@ -1969,7 +1969,8 @@ async def load_authorized_data_task_artifact(
             run_artifacts_dir=run_art_dir,
         )
     except DataTaskArtifactNotFoundError:
-        if job_key != "us-etf-monthly-flows":
+        writeback = raw_outbox.get("delivery_writeback") if isinstance(raw_outbox, Mapping) else None
+        if not isinstance(writeback, Mapping) or writeback.get("kind") != "etf_discord_mirror":
             raise
         mirror_target = etf_discord_mirror_plan_target(raw_outbox, run_art_dir)
         if mirror_target is None:

@@ -109,3 +109,14 @@ def test_release_gates_share_one_exclusion_list() -> None:
     assert checker.EXPORT_FORBIDDEN_PATHS[: len(deny)] == deny
     assert checker.WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS is exclusions.LEAK_REGEX_PATTERNS
     assert checker.PROPRIETARY_SCAN_TERMS is exclusions.PROPRIETARY_SCAN_TERMS
+
+
+def test_core_dalton_code_names_no_person_named_task() -> None:
+    """Person-named tasks are declared in the deployment's plugins; ``src/dalton`` names none."""
+    checker = _load("check_core_release_package_under_test", CHECKER)
+    terms = ("richard-", "mark-weekly")
+    assert set(terms) <= set(checker.PROPRIETARY_SCAN_TERMS)
+    hits = checker._scan_files_for_terms(
+        REPO_ROOT, checker._iter_text_files(REPO_ROOT, ("src/dalton",)), terms
+    )
+    assert hits == []

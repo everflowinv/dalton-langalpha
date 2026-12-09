@@ -4,7 +4,7 @@
 
 ## 1. 拆分为 6 个全公司可见面板
 
-通过 `src/dalton/monitors/data_job_registry.py` 里的 `SENTIMENT_DASHBOARD_PANELS` 和生成器 `scripts/dalton/data_assets/skills/sentiment-dashboard/scripts/sentiment_dashboard_cli.py:write_split_panels`，数据任务 `sentiment-dashboard-refresh` 会把产物拆成 6 个独立面板发布，全部默认 `visibility="company"`（仅公司内部和管理员能看）：
+通过任务清单（`plugins/dalton_data/data_jobs/manifest.yaml`）里该任务的 `monitor_panels` 和生成器 `scripts/dalton/data_assets/skills/sentiment-dashboard/scripts/sentiment_dashboard_cli.py:write_split_panels`，数据任务 `sentiment-dashboard-refresh` 会把产物拆成 6 个独立面板发布，全部默认 `visibility="company"`（仅公司内部和管理员能看）：
 
 | 面板 Slug | 分类（`category`） | 排序权重 | 定位与对照单页差异 |
 |---|---|---|---|
@@ -19,7 +19,7 @@
 
 - 跑完 `write_split_panels` 后，所有拆分 HTML 写进 `research-outputs/sentiment-dashboard/panels/<slug>/index.html`。
 - 六个面板共用的样式和前端交互脚本抽到了 `research-outputs/sentiment-dashboard/panels/_shared/`（包括 `panel.css` 和 `panel.js`）。
-- 在 `MONITOR_DATA_JOB_REGISTRY` 里，六个绑定条目的 `shared_rel_dir` 都指向这个 `_shared` 目录。前端通过签名 `grant` 路由加载各面板时，`monitors` 服务会一并安全托管同一个快照版本下的 `_shared` 资产，拦住越界和符号链接读取。
+- 任务清单里六个面板的 `shared_rel_dir` 都指向这个 `_shared` 目录。前端通过签名 `grant` 路由加载各面板时，`monitors` 服务会一并安全托管同一个快照版本下的 `_shared` 资产，拦住越界和符号链接读取。
 
 ## 3. 数据资产脚本如何装入运行期数据卷
 
