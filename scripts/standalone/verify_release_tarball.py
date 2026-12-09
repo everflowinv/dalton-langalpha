@@ -100,8 +100,16 @@ FORBIDDEN_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _BINARY_SUFFIXES: frozenset[str] = _RELEASE_EXCLUSIONS.BINARY_SUFFIXES
 
 
-def _matches_forbidden_subpath(rel_parts: tuple[str, ...]) -> tuple[str, ...] | None:
-    for forbidden in FORBIDDEN_RELEASE_SUBPATHS:
+_TRIMMED_SKILLS_FILE_PARTS: tuple[str, ...] = tuple(
+    _RELEASE_EXCLUSIONS.TRIMMED_SKILLS_FILE.split("/")
+)
+_SKILLS_DIR_PARTS: tuple[str, ...] = tuple(_RELEASE_EXCLUSIONS.SKILLS_DIR.strip("/").split("/"))
+
+
+def _matches_forbidden_subpath(
+    rel_parts: tuple[str, ...], extra: tuple[tuple[str, ...], ...] = ()
+) -> tuple[str, ...] | None:
+    for forbidden in FORBIDDEN_RELEASE_SUBPATHS + extra:
         if len(rel_parts) >= len(forbidden) and rel_parts[: len(forbidden)] == forbidden:
             return forbidden
     prefix_len = len(CORE_SCRIPTS_DALTON_PREFIX)
@@ -172,7 +180,25 @@ def inspect_tarball(
     nested_file_count = 0
 
     open_kwargs = {"fileobj": fileobj, "mode": "r:*"} if fileobj is not None else {"name": Path(tar_path), "mode": "r:*"}
+    def _rel(parts: tuple[str, ...]) -> tuple[str, ...]:
+        if expected_top_dir is not None and parts and parts[0] == expected_top_dir:
+            return parts[1:]
+        return parts
+
     with tarfile.open(**open_kwargs) as tf:
+        # The skills this package trims (its `.release_trimmed`) are forbidden too.
+        packaged_trimmed: tuple[tuple[str, ...], ...] = ()
+        for member in tf.getmembers():
+            if member.isfile() and _rel(_normalized_parts(member.name)) == _TRIMMED_SKILLS_FILE_PARTS:
+                extracted = tf.extractfile(member)
+                if extracted is not None:
+                    packaged_trimmed = tuple(
+                        _SKILLS_DIR_PARTS + (line.strip(),)
+                        for line in extracted.read().decode("utf-8", errors="replace").splitlines()
+                        if line.strip()
+                    )
+                break
+
         global_pax = getattr(tf, "pax_headers", None) or {}
         for key in sorted(global_pax):
             if _is_forbidden_pax_key(key):
@@ -191,12 +217,8 @@ def inspect_tarball(
                     violations.append(f"forbidden .DS_Store member: {member.name}")
                     break
 
-            rel_parts = (
-                parts[1:]
-                if expected_top_dir is not None and parts and parts[0] == expected_top_dir
-                else parts
-            )
-            matched_forbidden = _matches_forbidden_subpath(rel_parts)
+            rel_parts = _rel(parts)
+            matched_forbidden = _matches_forbidden_subpath(rel_parts, packaged_trimmed)
             if (
                 matched_forbidden is None
                 and not member.isdir()

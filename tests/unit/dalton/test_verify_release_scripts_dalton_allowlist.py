@@ -109,3 +109,90 @@ def test_release_gates_share_one_exclusion_list() -> None:
     assert checker.EXPORT_FORBIDDEN_PATHS[: len(deny)] == deny
     assert checker.WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS is exclusions.LEAK_REGEX_PATTERNS
     assert checker.PROPRIETARY_SCAN_TERMS is exclusions.PROPRIETARY_SCAN_TERMS
+
+
+def test_trimmed_skills_come_from_skill_declarations() -> None:
+    """Skills declaring `release: everflow_only` are the ones the Core package trims:
+    the four the deny list named before the declaration existed, plus
+    dalton-tmeet-weekly-minutes, added on purpose (its meeting connector is not in Core)."""
+    exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
+    expected = (
+        "dalton-ai-app-weekly-monitor",
+        "dalton-mark-weekly-newenergy",
+        "dalton-richard-coverage-weekly",
+        "dalton-richard-earnings",
+        "dalton-tmeet-weekly-minutes",
+    )
+    assert exclusions.trimmed_skill_names() == expected
+    deny_skills = tuple(
+        p[len(exclusions.SKILLS_DIR):] for p in exclusions.RELEASE_DENY_PATHS
+        if p.startswith(exclusions.SKILLS_DIR)
+    )
+    assert deny_skills == expected
+
+
+def test_core_source_scan_finds_everflow_skill_names(tmp_path: Path) -> None:
+    checker = _load("check_core_release_package_under_test", CHECKER)
+    assert checker.check_core_release_package(repo_root=REPO_ROOT).core_source_skill_name_hits == []
+
+    (tmp_path / "src/harness").mkdir(parents=True)
+    (tmp_path / "src/harness/x.py").write_text('NAME = "dalton-richard-earnings"\n', encoding="utf-8")
+    (tmp_path / "web/src/__tests__").mkdir(parents=True)
+    (tmp_path / "web/src/__tests__/a.test.ts").write_text("'mark-weekly-newenergy'\n", encoding="utf-8")
+    hits = checker.check_core_release_package(repo_root=tmp_path).core_source_skill_name_hits
+    assert [(h["path"], h["line"]) for h in hits] == [("src/harness/x.py", 1)]
+
+    # Names come from the declarations: a trimmed skill's report profile is caught too.
+    skill = tmp_path / "plugins/dalton/skills/dalton-ai-app-weekly-monitor"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: dalton-ai-app-weekly-monitor\nreport_profiles: [ai-app-weekly]\n"
+        "release: everflow_only\n---\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "web/src/radar.ts").write_text("const p = 'ai-app-weekly';\n", encoding="utf-8")
+    hits = checker.check_core_release_package(repo_root=tmp_path).core_source_skill_name_hits
+    assert ("web/src/radar.ts", 1) in [(h["path"], h["line"]) for h in hits]
+
+
+def test_packaging_reads_the_exported_tree(tmp_path: Path) -> None:
+    """The deny list and `.release_trimmed` come from the exported tree's own SKILL.md
+    files, and the tarball gate rejects what the package's list names."""
+    import io
+    import tarfile
+
+    exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
+    skills = tmp_path / exclusions.SKILLS_DIR
+    (skills / "only-here").mkdir(parents=True)
+    (skills / "only-here" / "SKILL.md").write_text(
+        '---\nname: only-here\n"release": "everflow_only"\n---\n', encoding="utf-8"
+    )
+    (skills / "kept").mkdir()
+    (skills / "kept" / "SKILL.md").write_text("---\nname: kept\n---\n", encoding="utf-8")
+
+    printed = subprocess.run(
+        [sys.executable, str(EXCLUSIONS), str(tmp_path)], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert [p for p in printed if p.startswith(exclusions.SKILLS_DIR)] == [
+        exclusions.SKILLS_DIR + "only-here"
+    ]
+    subprocess.run(
+        [sys.executable, str(EXCLUSIONS), "--write-trimmed-skills", str(tmp_path)], check=True
+    )
+    trimmed = (tmp_path / exclusions.TRIMMED_SKILLS_FILE).read_text(encoding="utf-8")
+    assert trimmed == "only-here\n"
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in (
+            (exclusions.TRIMMED_SKILLS_FILE, trimmed.encode()),
+            (exclusions.SKILLS_DIR + "only-here/SKILL.md", b"x\n"),
+            (exclusions.SKILLS_DIR + "kept/SKILL.md", b"x\n"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    buf.seek(0)
+    violations = _load_verifier().inspect_tarball(fileobj=buf)
+    assert [v for v in violations if "only-here" in v]
+    assert not [v for v in violations if "kept" in v]
