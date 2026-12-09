@@ -644,7 +644,6 @@ def _load_catalog_maps(
 
     for overlay_rel in (
         Path("src/dalton/llm/native_overlay.json"),
-        Path("var/dalton/catalog/native_sync_overlay.json"),
     ):
         ov = _read_json_dict(root / overlay_rel)
         ov_providers = ov.get("providers")

@@ -2691,25 +2691,11 @@ async def restore_catalog_model(
                     extra={"expected_revision": data.expected_revision, "current_revision": cur_rev},
                 )
 
-            from src.dalton.database.team_model_catalog import fetch_legacy_retired_history
-            from src.dalton.services.team_model_catalog.legacy_import import (
-                extract_disk_legacy_retired_readonly,
-            )
-
-            extra_readonly: set[str] = set()
-            if row["legacy_sync_import_status"] == "failed":
-                extra_readonly |= extract_disk_legacy_retired_readonly()
-                try:
-                    extra_readonly |= await fetch_legacy_retired_history(conn=conn)
-                except Exception:
-                    pass
-
             current_compiled = compile_catalog_from_payload(
                 row["payload"],
                 revision=cur_rev,
                 legacy_sync_import_status=row["legacy_sync_import_status"],
                 last_known_legacy_retired=row["last_known_legacy_retired"],
-                extra_readonly_legacy_retired=extra_readonly,
             )
             if key in current_compiled.factory_retired_keys:
                 raise CatalogValidationError(

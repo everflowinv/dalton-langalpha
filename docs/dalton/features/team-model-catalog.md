@@ -8,7 +8,7 @@
 ## 一页摘要
 
 1. **解决什么问题**：日常上线新模型、修订输入/缓存/输出费率、调整上下文窗口与思考档位、维护"智能 / 速度 / 说人话"评分，原先需要手工修改代码仓库内的 `src/dalton/llm/native_overlay.json`（或受门禁保护的上游清单）并重新发版部署（如智谱 `GLM 5.4` 近期由独立静态配置 PR 先行接入）。本方案将日常模型目录运维收敛到网页管理端，与代码发布解耦。
-2. **核心架构**：保留上游 `src/llms/manifest/*.json` 与 `src/dalton/llm/native_overlay.json` 作为随镜像发布的**出厂默认基线**；在 PostgreSQL 建立单行当前目录表 `dalton_team_model_catalog`（迁移预置 `revision = 0` 初始空目录）、事务审计与回滚表 `dalton_team_model_catalog_revisions`（含基于配置版本号的关联任务改写明细 `side_effects`）以及目录变体专属加密凭据表 `dalton_catalog_provider_credentials`；并将原本地文件 `native_sync_overlay.json` 在第一批一次性收口入库，形成清晰的**三层系统目录**。
+2. **核心架构**：保留上游 `src/llms/manifest/*.json` 与 `src/dalton/llm/native_overlay.json` 作为随镜像发布的**出厂默认基线**；在 PostgreSQL 建立单行当前目录表 `dalton_team_model_catalog`（迁移预置 `revision = 0` 初始空目录）、事务审计与回滚表 `dalton_team_model_catalog_revisions`（含基于配置版本号的关联任务改写明细 `side_effects`）以及目录变体专属加密凭据表 `dalton_catalog_provider_credentials`，形成清晰的**三层系统目录**（上游内置清单 + 出厂叠加层 + PostgreSQL 团队模型目录）。
 3. **版本真相、回合快照与恢复路由比对**：PostgreSQL 是当前目录版本号 `revision` 的唯一真相源，进程内存仅按不可变版本号缓存派生结果（`revision → CompiledCatalog`），Redis Pub/Sub 与 60 秒定时轮询负责后台单调预热；每个对话回合和子智能体启动时将所涉模型的**有效配置快照（`effective_catalog_snapshot`：费率、模态、思考参数、固定路由，以及目录变体原绑定的非密钥标识 `bound_base_url` 与 `key_fingerprint`）**随运行记录持久化用于回合内结算与审计。恢复已中断运行时，系统按当前目录正常解析模型与路由，在构造客户端前经统一入口 `verify_resume_route` 与原运行快照的路由指纹（模型键、提供商、型号、绑定地址、凭据指纹、计费方式）逐项比对：一致则按当前目录继续执行（路由与计费均与快照一致），任一项变更则直接返回错误码 `catalog_route_changed` 拒绝恢复并提示用户重新发送消息，避免在多恢复入口上为旧配置重建历史客户端引入复杂分支。
 4. **目录变体凭据隔离与全路径出站校验**：目录新增提供商变体只能通过系统目录条目、使用其绑定至完整授权 `bound_base_url` 的专属只写凭据调用（成员个人 `custom_models` 在保存与调用时按**解析后的提供商与地址**检查，含从凭据持有人继承的 `base_url`，凡落在目录变体或其 `bound_base_url` 上一律拒绝，且剥离父组 `env_key`）；在客户端构造期与实际发包期对全部 5 条出站路径双重校验，两种安装形态统一读取 `network.fake_ip_cidrs` 配置自动衔接 Fake-IP DoH 真实公网 IP 直连（保留原主机名做 TLS 证书校验）或 `HeldTransport` 公网单播校验，并固定设置 `follow_redirects=False`。
 
@@ -23,8 +23,8 @@
 ```mermaid
 flowchart TD
     U1["1. 上游内置清单 (出厂底座)<br/>src/llms/manifest/{models,providers,task_costs}.json"] --> M1["ModelConfig.__init__()<br/>src/llms/llm.py:51-70"]
-    U2["2a. Dalton 静态覆盖层<br/>src/dalton/llm/native_overlay.json"] --> M2["apply_model_overlay() + load_dalton_meta()<br/>src/dalton/llm/overlay.py:526-613"]
-    U3["2b. 原生订阅运行时文件 (仅 native_oauth_sync 开启)<br/>var/dalton/catalog/native_sync_overlay.json"] --> M2
+    U2["2. Dalton 出厂静态覆盖层<br/>src/dalton/llm/native_overlay.json"] --> M2["CompiledCatalog 编译管线<br/>src/dalton/services/team_model_catalog/compiled.py"]
+    U3["3. PostgreSQL 团队模型目录<br/>dalton_team_model_catalog"] --> M2
     M2 --> M1
     M1 --> SYS["系统模型目录 (ModelSource.SYSTEM)<br/>LLM.get_model_config() 进程缓存"]
     U4["3. 用户自定义服务商与自定义模型<br/>user_preferences.model_preference.{custom_providers,custom_models}"] --> REQ["请求期模型解析 classify_model()<br/>src/server/services/llm/user_models.py:259-292"]
@@ -38,7 +38,7 @@ flowchart TD
 | 层级 | 核心代码位置（`文件:行号`） | 现行加载与合并机制 | 现行边界与待演进点 |
 |---|---|---|---|
 | **① 内置模型清单** | `src/llms/llm.py:51-70,101-153`<br>`src/llms/manifest/models.json:452-579`<br>`src/llms/manifest/providers.json:469-540,992-1026`<br>`src/llms/task_costs.py:52,169-179` | `ModelConfig.__init__` 读取 `models.json` 与 `providers.json`，经 `_flatten_providers`（`src/llms/llm.py:101-153`）将品牌组字段（含 `env_key`）合入组内各 `variants` 并展平至 `flat_providers`；`task_costs.json` 由 `_shipped()`（`src/llms/task_costs.py:169-179`）通过 `@lru_cache(maxsize=1)` 加载。 | 受 `scripts/dalton/check_hooks.sh:6-7` 保护只读；修改其余上游文件须在改动块上下 25 行窗口内附带已注册的 `DALTON-HOOK` 标记（`check_hooks.sh:638-648`）。 |
-| **② Dalton 覆盖层（静态 + 原生同步文件）** | `src/llms/llm.py:62-65,658-664`<br>`src/dalton/llm/overlay.py:18-47,234-380,404-613`<br>`src/dalton/llm/native_overlay.json:1-1644`<br>`src/dalton/llm/notional_pricing.py:121-166,203-228` | • `apply_model_overlay` 在 `CapabilityId.NATIVE_OAUTH_SYNC`（`src/dalton/llm/overlay.py:43-47`）开启时合并 `native_overlay.json` 与 `native_sync_overlay.json`，随后执行 `_drop_retired_models`（`:404-448`）、`_enforce_pinned_overlay_routes`（`:450-475`）与 `inherit_antigravity_gemini_ratings`（`:493-523`）；关闭时经 `_filter_generic_overlay`（`:54-163,551-575`）剥离全部 `*-oauth` 条目。<br>• `load_dalton_meta()`（`:594-613`）独立读取两份文件并整条替换字典；`build_notional_price_index`（`notional_pricing.py:121-165`）以裸模型键和裸 `model_id` 建表。 | 1) 同名 `models` 键与同 `id` 价格卡默认跳过（`:242-254,326-344`），改已有项须走 `model_overrides`；<br>2) `load_dalton_meta` 整条替换会丢失未重申的子字段，名义价格以裸 `model_id` 建索引在多渠道同名型号下会产生碰撞；<br>3) `z-ai-cn-coding` 与 `muse-oauth` 无列表接口（`src/dalton/llm/native_catalog.py:114-128`）。 |
+| **② Dalton 出厂覆盖层 + 团队目录库** | `src/llms/llm.py:62-65,658-664`<br>`src/dalton/llm/overlay.py`<br>`src/dalton/llm/native_overlay.json`<br>`src/dalton/services/team_model_catalog/compiled.py`<br>`src/dalton/llm/notional_pricing.py` | • 编译管线依次合并上游内置清单、出厂静态覆盖层 `native_overlay.json` 与 PostgreSQL `dalton_team_model_catalog`；开启 `CapabilityId.NATIVE_OAUTH_SYNC` 时保留 OAuth 订阅条目并执行 `_enforce_narrow_pinned_routes` 与 `inherit_antigravity_gemini_ratings`，关闭时经 `_filter_generic_overlay` 裁剪全部 `*-oauth` 条目。<br>• `load_dalton_meta()` 优先读取当前 `CompiledCatalog.dalton_meta`，并支持按 `native_overlay.json` 与数据库载荷深度合并；`build_catalog_notional_pricing` 按 `(provider, norm_id(model_id))` 解析名义价格。 | `z-ai-cn-coding` 与 `muse-oauth` 无上游列表接口（`src/dalton/llm/native_catalog.py:114-128`），通过静态基线或网页目录维护。 |
 | **③ 用户自定义服务商与模型** | `web/src/components/modelAccess/useCustomProviderForm.ts:114-155`<br>`src/server/services/llm/user_models.py:100-135,259-292`<br>`src/server/services/llm/custom_catalog.py:13-25,342-421` | 存储在个人 `user_preferences.model_preference` 中。`classify_model`（`user_models.py:259-292`）优先匹配个人 `custom_models` 再查系统目录；同名个人条目通过 `inherited_declarations`（`src/llms/model_spec.py:287-316`）继承内置同名模型的引导、压缩档位、窗口及同协议思考声明。 | 仅作用于单个用户自身，模态限于 `{"text", "image", "pdf"}`（`custom_catalog.py:13`）；在团队凭据共享模式下，个人自定义模型仍解析至团队凭据持有人的密钥并受 #485 端点规则约束。 |
 | **④ 团队凭据、直接调用分支与容器网络代理** | `src/dalton/credentials.py:252-289,427-531`<br>`src/server/database/api_keys.py:340-367`<br>`src/server/services/llm/byok.py:13-73`<br>`src/server/services/llm/clients.py:497-551`<br>`src/server/services/llm/service.py:82-115`<br>`src/server/app/api_keys.py:525-570`<br>`src/dalton/dalton.yaml:46-60`<br>`src/tools/web/inhouse/guard.py:60-185` | • **凭据与 #485 保护**：团队共享开启时，`get_byok_config_for_provider`（`api_keys.py:350`）通过 `credential_user_id()` 读取持有人密钥；`key_fits`（`byok.py:44-53`）在密钥附带 `has_base_url` 时默认放行；`enforce_shared_byok_endpoint_policy`（`credentials.py:427-531`）只允许连向持有人保存的 `base_url` 或 `mc.get_provider_info` 中的 `manifest_base_url`。<br>• **旁路构造点**：`LLMService.complete`（`service.py:82-115`）在 `user_id=None` 或未拿到客户端时直接调 `create_llm`（`src/llms/llm.py:1502-1539` → `_resolve_api_key` `:1006-1021` 读取 `env_key`）；旧 `/api/v1/keys/test`（`api_keys.py:525-570`）在 `egress.enforced()` 为假时默认无受控传输。<br>• **Fake-IP 网络**：Everflow 容器配置了 `network.fake_ip_cidrs: ["198.18.0.0/15"]`（`dalton.yaml:46-60`），`egress_guard.py:163-172` 会拒绝该段地址，站内抓取守卫通过 `src/dalton/network.py:35-145` 与 `guard.py:60-185` 用 DoH 解析真实公网 IP 后直连。 | 目录新增变体必须阻断 `env_key` 继承、`key_fits` 放行、个人 `custom_models` 借道及 `manifest_base_url` 信任，在全部客户端构造与发送路径强制核验专属凭据，并兼容 `network.fake_ip_cidrs` 的 DoH 真实地址校验。 |
 | **⑤ 首次设置 `deployment_settings`** | `migrations/versions/148_deployment_settings.py:20-25`<br>`src/server/services/setup_settings/__init__.py:23-33`<br>`src/server/services/setup_settings/apply.py:162-205`<br>`src/server/services/setup_settings/follow.py:18-90` | 单机向导将沙箱/搜索/行情密钥加密存入 `deployment_settings`，通过 Redis `setup_settings:changed` 与 60 秒轮询同步各进程；Dalton 下该向导路由关闭（`setup_settings/__init__.py:23-33`）。 | 复用其 Redis Pub/Sub + 60 秒轮询做后台缓存预热，同时遵循 `src/server/AGENTS.md:38-47`，新请求以 PostgreSQL 版本号为真相。 |
@@ -243,11 +243,10 @@ Batch 1 迁移 `d051_team_model_catalog.py` 创建团队模型目录核心表并
    每次构建 `CompiledCatalog` 时按以下顺序收尾：
    - **步骤 A（三层正向合并）**：依次合并第 1 层内置清单 → 第 2 层 `native_overlay.json` → 第 3 层数据库载荷（含 `models`、`model_overrides`、`providers`、`dalton_meta`、`task_costs`、`series_overrides`）；
    - **步骤 B（专有固定路由窄字段锁定）**：对 `PINNED_OVERLAY_MODEL_KEYS`（`grok-4.7-oauth`，`src/dalton/llm/overlay.py:27,450-475`）仅锁定底层路由与协议连接字段（`provider = "xai-oauth"`、`model_id` 及核心连接参数），保留管理员在数据库 `model_overrides` 与 `dalton_meta` 中对其展示名、`visible`、三项评分、默认思考档位及名义价格所做的修订；
-   - **步骤 C（出厂硬退役、只读遗产退役集与团队可恢复退役）**：
+   - **步骤 C（出厂硬退役与团队可恢复退役）**：
      - **出厂硬退役名单**（`native_overlay.json` 的 `retired` 数组）属于不可逆平台基线，管理列表默认隐藏，恢复接口对其返回 `400 factory_retired_immutable`；
-     - **只读遗产退役集**（`legacy_sync_import_status == 'failed'` 期间汇总的遗产退役键，详见 §2.6）：在该故障未解除期间处于冻结下线态，普通「恢复」操作对其直接返回 `409 legacy_retired_locked_until_import_resolved`、模型保持下线；只有执行 `retry_import` 成功或 `abandon_legacy_file` 完成后才允许按普通退役项恢复；
-     - **团队退役名单**（数据库 `dalton_team_model_catalog.retired` 数组，且不在上述只读遗产冻结集内）承载管理员手动退役及已入库的原生同步下线模型，管理员点击「恢复」即从数据库 `retired` 移除该键并即时生效；
-     - `_drop_retired_models` 对上述三类退役集合的并集统一执行移除；
+     - **团队退役名单**（数据库 `dalton_team_model_catalog.retired` 数组）承载管理员手动退役及在线订阅同步下线的模型，管理员点击「恢复」即从数据库 `retired` 移除该键并即时生效；
+     - `_drop_retired_models` 对上述两类退役集合的并集统一执行移除；
    - **步骤 D（能力门禁最终裁剪与评分继承）**：无论触发源是常规合并、启动导入还是历史版本回滚，当 `CapabilityId.NATIVE_OAUTH_SYNC` 关闭时，统一强制剥离全部 `*-oauth` 模型键、`*-oauth` 提供商及对应 `dalton_meta`；开启时最后执行 `inherit_antigravity_gemini_ratings`。
 
 ### 2.3 多 Worker 版本确认、只读派生缓存与写锁防覆盖
@@ -323,25 +322,12 @@ sequenceDiagram
    - 管理员修改目录变体的 `base_url`（或轮换其凭据）时，`dalton_catalog_provider_credentials[provider_slug]` 更新为新的 `(canonical_bound_url, key_fingerprint)`，旧绑定立即撤销；
    - 同进程在途回合在每次发包前，将 `effective_catalog_snapshot` 中持久化的原绑定非密钥标识 `(canonical_url_key(bound_base_url), key_fingerprint)` 与数据库当前 `dalton_catalog_provider_credentials[provider_slug]` 的 `(canonical_bound_url, key_fingerprint)` 精确比对，发现凭据删除、地址更改或密钥轮换时立即以 `CatalogVariantCredentialRevokedError` 终止发包；跨部署恢复的回合与子智能体在构造客户端前先经 `verify_resume_route` 比对路由与凭据指纹，发现变更直接返回 `catalog_route_changed` 拒绝恢复。
 
-### 2.6 原生模型同步（`NativeModelsCard`）收口、导入顺序与损坏修复
+### 2.6 原生模型在线同步（`NativeModelsCard`）与数据库收口
 
-在 **Batch 1 同一发布批次**内完成 `NativeModelsCard` 的读取、写入、退役、恢复及历史本地文件导入：
+`NativeModelsCard` 的在线订阅模型检查、同步、退役与恢复全部以 PostgreSQL 团队模型目录为唯一持久化来源：
 
-1. **读写同批切换**：`src/dalton/services/native_admin.py` 的 `run_native_check`、`run_native_sync`（`:233-363`）、`run_native_retire`（`:365-481`）与 `run_native_restore`（`:483-520`）统一改为在 `dalton_team_model_catalog` 排他锁内读写数据库并记录 `revisions` 审计行（保留写入 `dalton_openclaw_sync_runs` 供前端展示历史状态）。
-2. **识别"曾使用旧目录文件的部署"与先提交再归档的崩溃安全顺序**：
-   - **旧目录使用历史判定（`used_legacy_sync`）**：满足以下任一条件即识别为"曾使用旧目录文件的部署"：① 数据库 `dalton_openclaw_sync_runs`（`src/dalton/database/native_sync.py:53-58`、`src/dalton/services/native_admin.py:335-342,449-460`）中存在 `source = 'native'` 且 `dry_run = FALSE`（即 `sync`、`retire` 或 `restore`）且 `status = 'succeeded'` 的历史记录；② 磁盘存在 `var/dalton/catalog/native_sync_overlay.json`、临时文件 `.json.tmp` 或历史归档/备份标记（`.migrated.*` / `.corrupt.*`）；③ `dalton_team_model_catalog` 中 `legacy_sync_imported_at IS NOT NULL` 或 `last_known_legacy_retired` 非空；
-   - 旧版进程滚动退出后，新版进程在 `setup.py` 启动阶段于 `dalton_team_model_catalog` 排他锁内按显式状态列推进：
-     - 若 `legacy_sync_import_status == 'imported'` 或 `'abandoned'`：导入已终结；若原路径仍残留 `native_sync_overlay.json`（如上次事务提交后进程中断未完成重命名），幂等补做归档重命名；
-     - 若 `legacy_sync_import_status == 'pending'`：
-       - **仅在确认 `used_legacy_sync == False`（从未使用过旧目录文件）时**，才在事务内提交 `legacy_sync_import_status = 'not_applicable'`；若磁盘缺失原文件但 `used_legacy_sync == True`（如数据库已有成功退役/同步记录而挂载卷丢失），转入 `'failed'` 状态以保护历史退役模型；
-       - 当 `native_sync_overlay.json` 存在且通过 JSON、Schema 与 `assert_no_credentials` 校验时，**第一步先在单个 PostgreSQL 事务内原子提交合并后的 `models` / `dalton_meta` / `retired`、`last_known_legacy_retired`、`revisions(action='bootstrap_import')` 审计行以及 `legacy_sync_import_status = 'imported', legacy_sync_imported_at = NOW()`**；**第二步在事务 `COMMIT` 成功之后**，再执行幂等可重试的文件归档重命名（`native_sync_overlay.json.migrated.<timestamp>`），归档完成后本地文件退出运行时读取。
-3. **退役名单无法确认或文件损坏时的降级准入、恢复锁定与修复出口**：
-   - 当识别为 `used_legacy_sync == True` 的部署遇到旧文件缺失、截断（如在 `retired` 段前截断，`src/dalton/llm/native_catalog.py:856-881`）或校验失败时，事务将 `legacy_sync_import_status` 记为 `'failed'` 并保存脱敏错误摘要，执行严格降级保护：
-     - **已知退役汇总与保守模型准入**：汇总 `dalton_openclaw_sync_runs` 历史成功 `retire`/`restore` 记录（`native_admin.py:449-460,507-513`）、`last_known_legacy_retired` 及旧文件只读可解析的退役项形成**只读遗产退役集**；在退役名单无法从旧文件完整确认期间，**所有由原生同步新增的模型一律暂停服务，系统仅允许调用出厂可用（内置清单与 `native_overlay.json` 中非出厂退役）且不在任何已知退役记录里的模型**；
-     - **锁定原生同步写入与只读遗产键恢复**：`'failed'` 期间，`NativeModelsCard` 的同步写入接口返回 `503 legacy_overlay_import_failed`；对仍处于只读遗产退役集内的模型键，任何普通「恢复」请求（团队目录恢复或原生恢复接口）均返回明确的 `409 legacy_retired_locked_until_import_resolved` 错误，**模型保持下线**，只有下述 `retry_import` 成功或 `abandon_legacy_file` 完成后才可恢复；
-     - **离开 `failed` 状态的管理员修复入口**（`POST /api/v1/dalton/team-models/legacy-import/resolve`）：
-       - **`retry_import`（修复文件后重试导入）**：管理员修复或补回磁盘文件后触发，锁内重读校验通过后提交 `bootstrap_import` 修订，状态由 `'failed'` 转为 `'imported'` 并归档文件；
-       - **`abandon_legacy_file`（确认放弃损坏旧文件）**：管理员核实后确认放弃旧文件（默认将已知退役记录一并固化写入数据库 `retired`），同一事务写入 `action = 'abandon_legacy_file'` 审计行并将状态由 `'failed'` 转为终态 `'abandoned'`，若存在损坏文件则重命名为 `.corrupt.<timestamp>`，系统解除冻结恢复正常读写。
+1. **统一数据库读写**：`src/dalton/services/native_admin.py` 的 `run_native_check`、`run_native_sync`、`run_native_retire` 与 `run_native_restore` 统一在 `dalton_team_model_catalog` 排他锁内读写数据库并记录 `dalton_team_model_catalog_revisions` 审计行，同时写入 `dalton_openclaw_sync_runs` 供设置页展示最近检查与同步状态。
+2. **编译来源单一化**：`CompiledCatalog` 仅读取上游内置清单、出厂静态叠加层 `src/dalton/llm/native_overlay.json` 与 PostgreSQL `dalton_team_model_catalog`。历史一次性导入已完成（生产 `legacy_sync_import_status = 'imported'`），数据库表列与迁移保持不变以维护结构兼容。
 
 ### 2.7 "隐藏"与"退役"：六源引用分类、最外层锁顺序与默认模型行为
 
@@ -439,8 +425,8 @@ sequenceDiagram
 ### 5.2 列表与五分组编辑抽屉设计
 
 1. **目录列表卡片（`TeamModelCatalogCard`）**：
-   - 顶部设搜索框、提供商筛选、状态胶囊（`全部` / `可见` / `已隐藏` / `团队已退役` / `团队新增或改写`）、「版本历史（当前 `vN` · 一键回滚）」、「+ 新增提供商变体」与「+ 新增模型」；当 `legacy_sync_import_status == 'failed'` 时，首行展示带修复动作按钮（「重试导入」/「确认放弃旧文件」）的告警横幅；
-   - 行内展示提供商与凭据就绪徽标、显示名与 `model_key`、现金/名义单价及来源徽标（`官方` / `估算` / `第三方`）、窗口与模态、思考档位与三项评分，行尾提供 `编辑`、`复制新建`、`隐藏/显示`、`退役/恢复`（处于 `'failed'` 只读遗产退役集内的行将「恢复」置为禁用并提示先完成旧文件修复）。
+   - 顶部设搜索框、提供商筛选、状态胶囊（`全部` / `可见` / `已隐藏` / `团队已退役` / `团队新增或改写`）、「版本历史（当前 `vN` · 一键回滚）」、「+ 新增提供商变体」与「+ 新增模型」；
+   - 行内展示提供商与凭据就绪徽标、显示名与 `model_key`、现金/名义单价及来源徽标（`官方` / `估算` / `第三方`）、窗口与模态、思考档位与三项评分，行尾提供 `编辑`、`复制新建`、`隐藏/显示`、`退役/恢复`。
 2. **新增 / 编辑抽屉（同提供商复制默认值 + 5 大分组）**：
    - 选择提供商后自动匹配同提供商现有同族模型预填窗口、输出上限、模态、思考协议写法、计费类型与家族；
    - 分设 **① 身份与提供商**（目录变体内嵌只写凭据输入框与 `https://` 绑定地址框）、**② 价格、来源与任务成本**、**③ 窗口与输入模态**、**④ 思考强度与协议写法**、**⑤ 三项评分、所属系列与引导精选**（扩展 `src/dalton/llm/antigravity_series.py:192-250` 优先读取目录 `series_overrides` / `dalton_meta.<key>.series`）；底部固定「测试调用」、「恢复出厂默认」与「保存生效」。

@@ -862,34 +862,7 @@ class TestModelOverlayCorePruning:
     def test_core_profile_keeps_generic_entries_and_drops_private_oauth_entries(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
     ) -> None:
-        # Plant a fake runtime native-sync overlay to prove Core ignores it completely
-        fake_sync = tmp_path / "native_sync_overlay.json"
-        fake_sync.write_text(
-            json.dumps(
-                {
-                    "models": {
-                        "secret-runtime-oauth": {
-                            "model_id": "secret-runtime",
-                            "provider": "antigravity-oauth",
-                            "visible": True,
-                        }
-                    },
-                    "dalton_meta": {
-                        "secret-runtime-oauth": {"family": "google-gemini", "billing": "subscription"}
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(overlay_mod, "NATIVE_SYNC_OVERLAY_PATH", fake_sync)
-        monkeypatch.setattr(
-            overlay_mod,
-            "OVERLAY_SOURCES",
-            [("native", overlay_mod.NATIVE_OVERLAY_PATH), ("native_sync", fake_sync)],
-        )
-
         _set_env(monkeypatch, app_env="core")
         assert has_capability(CapabilityId.NATIVE_OAUTH_SYNC) is False
 
@@ -953,7 +926,7 @@ class TestModelOverlayCorePruning:
         assert has_capability(CapabilityId.NATIVE_OAUTH_SYNC) is True
         ef_stamp = overlay_mod.current_overlay_stamp()
         assert ef_stamp is not None and ef_stamp != core_stamp
-        assert "native_sync:" in ef_stamp
+        assert ef_stamp.startswith("native:")
 
         mc_ef = ModelConfig()
         assert mc_ef.get_model_config("grok-4.7-oauth")["provider"] == "xai-oauth"

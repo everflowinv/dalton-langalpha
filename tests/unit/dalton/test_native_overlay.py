@@ -2273,40 +2273,34 @@ def test_five_onboarding_series_ratings_and_metadata_plain_language(monkeypatch)
             assert "plain_language" not in metadata[other], other
 
 
-def test_runtime_sync_antigravity_gemini_inherits_static_overlay_ratings(tmp_path, monkeypatch):
-    """A runtime-synced Antigravity Gemini variant inherits calibrated intelligence/speed/plain_language
-    from the static overlay's direct Gemini entry while keeping explicit ratings intact."""
-    from src.dalton.llm import overlay as overlay_mod
+def test_db_catalog_antigravity_gemini_inherits_static_overlay_ratings():
+    """An Antigravity Gemini variant in the DB team catalog inherits calibrated
+    intelligence/speed/plain_language from the static overlay's direct Gemini
+    entry while keeping explicit ratings intact."""
+    from src.dalton.services.team_model_catalog.compiled import compile_catalog_from_payload
+    from src.dalton.services.team_model_catalog.constants import CATALOG_SCHEMA
 
-    runtime_sync_path = tmp_path / "native_sync_overlay.json"
-    runtime_sync_path.write_text(
-        json.dumps(
-            {
-                "schema": "dalton-native-sync-overlay/1",
-                "models": {
-                    "gemini-4-neon-minimal-oauth": {
-                        "model_id": "gemini-4-neon-minimal",
-                        "provider": "antigravity-oauth",
-                        "visible": True,
-                    },
-                    "gemini-4-carbon-xhigh-oauth": {
-                        "model_id": "gemini-4-carbon-xhigh",
-                        "provider": "antigravity-oauth",
-                        "visible": True,
-                        "speed": 2,
-                    },
+    compiled = compile_catalog_from_payload(
+        {
+            "schema": CATALOG_SCHEMA,
+            "models": {
+                "gemini-4-neon-minimal-oauth": {
+                    "model_id": "gemini-4-neon-minimal",
+                    "provider": "antigravity-oauth",
+                    "visible": True,
                 },
-            }
-        ),
-        encoding="utf-8",
+                "gemini-4-carbon-xhigh-oauth": {
+                    "model_id": "gemini-4-carbon-xhigh",
+                    "provider": "antigravity-oauth",
+                    "visible": True,
+                    "speed": 2,
+                },
+            },
+        },
+        revision=1,
+        oauth_sync_enabled=True,
     )
-    monkeypatch.setattr(
-        overlay_mod,
-        "OVERLAY_SOURCES",
-        [("native", NATIVE_OVERLAY_PATH), ("native_sync", runtime_sync_path)],
-    )
-    monkeypatch.setattr(LLM, "_model_config", None)
-    mc = LLM.get_model_config()
+    mc = compiled.model_config
 
     neon_min = mc.get_model_config("gemini-4-neon-minimal-oauth")
     assert neon_min is not None

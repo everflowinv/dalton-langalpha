@@ -27,17 +27,14 @@ from src.dalton.database.native_sync import (
 from src.dalton.database.provider_events import sanitize_error_text
 from src.dalton.database.team_model_catalog import (
     acquire_catalog_exclusive_lock,
-    fetch_legacy_retired_history,
     get_catalog_row,
     save_catalog_revision,
 )
 from src.dalton.llm.native_catalog import (
     NATIVE_LISTING_PROVIDERS,
-    NATIVE_SYNC_OVERLAY_PATH,
     build_native_diff,
     build_overlay_entries,
     collect_native_listings,
-    read_retired_keys_strict,
 )
 from src.dalton.services import model_references
 from src.dalton.services.model_references import ReferenceSourceUnavailable
@@ -50,9 +47,6 @@ from src.dalton.services.team_model_catalog.constants import CATALOG_SCHEMA
 from src.dalton.services.team_model_catalog.follow import (
     invalidate_catalog_redis_caches,
     publish_catalog_changed,
-)
-from src.dalton.services.team_model_catalog.legacy_import import (
-    extract_disk_legacy_retired_readonly,
 )
 from src.dalton.services.team_model_catalog.validation import trial_compile_and_validate_catalog
 from src.server.database.pool import get_db_connection
@@ -294,8 +288,8 @@ async def run_native_sync(*, user_id: str, model_keys: list[str]) -> dict[str, A
                 )
 
             # Pre-flight fail-closed check before creating a sync run row:
-            # missing catalog row, failed legacy import, unreadable pending legacy file,
-            # or a key retired since the last check must reject without polluting run history.
+            # missing catalog row or a key retired since the last check must
+            # reject without polluting run history.
             cat_preview = await get_catalog_row(conn=conn)
             if cat_preview is None:
                 raise HTTPException(
@@ -305,26 +299,6 @@ async def run_native_sync(*, user_id: str, model_keys: list[str]) -> dict[str, A
                         "message": "无法读取团队模型目录的已下线名单（dalton_team_model_catalog 缺失），已拒绝同步。",
                     },
                 )
-            if cat_preview["legacy_sync_import_status"] == "failed":
-                raise HTTPException(
-                    status_code=503,
-                    detail={
-                        "code": "legacy_overlay_import_failed",
-                        "message": "旧目录文件导入失败，已暂停原生模型同步写入；请先在团队模型目录中完成修复（重试导入或确认放弃旧文件）。",
-                    },
-                )
-            pending_disk_retired: set[str] = set()
-            if cat_preview["legacy_sync_import_status"] == "pending":
-                try:
-                    pending_disk_retired = read_retired_keys_strict()
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={
-                            "code": "retired_list_unreadable",
-                            "message": "无法读取旧同步文件的已下线名单，已拒绝同步；请先检查或修复旧目录文件。",
-                        },
-                    ) from exc
 
             preview_compiled = compile_catalog_from_payload(
                 cat_preview["payload"],
@@ -334,9 +308,7 @@ async def run_native_sync(*, user_id: str, model_keys: list[str]) -> dict[str, A
             )
             preview_retired = (
                 preview_compiled.factory_retired_keys
-                | preview_compiled.readonly_legacy_retired_keys
                 | preview_compiled.team_retired_keys
-                | pending_disk_retired
             )
             previously_retired_preview = [k for k in model_keys if k in preview_retired]
             if previously_retired_preview:
@@ -362,16 +334,6 @@ async def run_native_sync(*, user_id: str, model_keys: list[str]) -> dict[str, A
                                 "message": "无法读取团队模型目录的已下线名单（dalton_team_model_catalog 缺失），已拒绝同步。",
                             },
                         )
-                    # §2.6 #3: lock native sync writes while legacy import is in 'failed' state
-                    if cat_row["legacy_sync_import_status"] == "failed":
-                        raise HTTPException(
-                            status_code=503,
-                            detail={
-                                "code": "legacy_overlay_import_failed",
-                                "message": "旧目录文件导入失败，已暂停原生模型同步写入；请先在团队模型目录中完成修复（重试导入或确认放弃旧文件）。",
-                            },
-                        )
-
                     cur_rev = int(cat_row["revision"])
                     current_compiled = compile_catalog_from_payload(
                         cat_row["payload"],
@@ -381,9 +343,7 @@ async def run_native_sync(*, user_id: str, model_keys: list[str]) -> dict[str, A
                     )
                     live_retired = (
                         current_compiled.factory_retired_keys
-                        | current_compiled.readonly_legacy_retired_keys
                         | current_compiled.team_retired_keys
-                        | pending_disk_retired
                     )
                     previously_retired = [
                         k
@@ -676,21 +636,11 @@ async def run_native_restore(*, user_id: str, model_keys: list[str]) -> dict[str
                             },
                         )
                     cur_rev = int(cat_row["revision"])
-
-                    extra_readonly: set[str] = set()
-                    if cat_row["legacy_sync_import_status"] == "failed":
-                        extra_readonly |= extract_disk_legacy_retired_readonly()
-                        try:
-                            extra_readonly |= await fetch_legacy_retired_history(conn=conn)
-                        except Exception:
-                            pass
-
                     current_compiled = compile_catalog_from_payload(
                         cat_row["payload"],
                         revision=cur_rev,
                         legacy_sync_import_status=cat_row["legacy_sync_import_status"],
                         last_known_legacy_retired=cat_row["last_known_legacy_retired"],
-                        extra_readonly_legacy_retired=extra_readonly,
                     )
 
                     # §2.2 Step C & §2.6 #3: readonly legacy keys cannot be restored until import resolved
@@ -860,7 +810,7 @@ async def get_native_status() -> dict[str, Any]:
             "exists": bool(compiled.payload.get("models")),
             "generated_at": (cat_row or {}).get("updated_at"),
             "model_count": len(compiled.payload.get("models") or {}),
-            "path": str(NATIVE_SYNC_OVERLAY_PATH),
+            "path": "postgresql:dalton_team_model_catalog",
             "storage": "postgresql:dalton_team_model_catalog",
         },
     }

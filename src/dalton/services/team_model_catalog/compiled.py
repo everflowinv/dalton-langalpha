@@ -677,48 +677,28 @@ def compile_catalog_from_payload(
                 if isinstance(v, Mapping):
                     dalton_meta[str(k)] = copy.deepcopy(dict(v))
 
-    # Track factory-available keys BEFORE Layer 3 (needed for failed-import degraded admission §2.6)
+    # Track factory-available keys BEFORE Layer 3
     factory_available_keys = frozenset(
         str(k) for k in llm_config if str(k) not in factory_retired_keys
     )
 
-    # Step A: Layer 3 DB payload merge (when failed import, pause native-sync-added models)
+    # Step A: Layer 3 DB payload merge
     db_layer = (
         normalized_payload if oauth_on else _filter_payload_for_oauth_disabled(normalized_payload)
     )
-    if legacy_sync_import_status == "failed":
-        # §2.6: while legacy retired list cannot be confirmed, pause native-sync added models
-        # and only allow factory-available (builtin + native_overlay non-factory-retired) models
-        # not in any known retired set.
-        catalog_variants: dict[str, dict[str, Any]] = {}
-    else:
-        catalog_variants = _merge_db_payload_layer(db_layer, llm_config, manifest, dalton_meta)
+    catalog_variants = _merge_db_payload_layer(db_layer, llm_config, manifest, dalton_meta)
 
     # Step B: Narrow-field lock on PINNED_OVERLAY_MODEL_KEYS (when OAuth enabled)
     if oauth_on:
         _enforce_narrow_pinned_routes(llm_config, native_overlay)
 
-    # Step C: Three-tier retirement union (factory hard + readonly legacy + team DB)
-    readonly_legacy_retired: set[str] = set()
-    if legacy_sync_import_status == "failed":
-        readonly_legacy_retired.update(
-            str(k).strip() for k in (last_known_legacy_retired or []) if str(k).strip()
-        )
-        readonly_legacy_retired.update(
-            str(k).strip() for k in (extra_readonly_legacy_retired or ()) if str(k).strip()
-        )
+    # Step C: Two-tier retirement union (factory hard + team DB)
     team_retired_keys: set[str] = set()
     for rec in normalized_payload.get("retired") or []:
         if isinstance(rec, Mapping) and rec.get("key"):
             team_retired_keys.add(str(rec["key"]).strip())
 
-    all_retired_keys = factory_retired_keys | readonly_legacy_retired | team_retired_keys
-    if legacy_sync_import_status == "failed":
-        # Strictly exclude any non-factory model keys while degraded
-        non_factory = [k for k in list(llm_config) if k not in factory_available_keys]
-        for k in non_factory:
-            llm_config.pop(k, None)
-            dalton_meta.pop(k, None)
+    all_retired_keys = factory_retired_keys | team_retired_keys
 
     if all_retired_keys:
         _drop_retired_models(
@@ -828,7 +808,7 @@ def compile_catalog_from_payload(
         provider_variants=catalog_variants,
         variant_bound_urls=variant_bound_urls,
         factory_retired_keys=frozenset(factory_retired_keys),
-        readonly_legacy_retired_keys=frozenset(readonly_legacy_retired),
+        readonly_legacy_retired_keys=frozenset(),
         team_retired_keys=frozenset(team_retired_keys),
         curated_setup=curated_setup,
         payload=normalized_payload,
@@ -990,19 +970,6 @@ def _get_cached(
         return found
 
 
-def _extra_readonly_retired_for_failed(
-    status: str,
-    last_known_legacy_retired: list[str],
-) -> set[str]:
-    if status != "failed":
-        return set()
-    from src.dalton.services.team_model_catalog.legacy_import import (
-        extract_disk_legacy_retired_readonly,
-    )
-
-    return set(last_known_legacy_retired) | extract_disk_legacy_retired_readonly()
-
-
 def _get_last_db_cached(stamp: str, oauth_on: bool) -> CompiledCatalog | None:
     """Return the most recently loaded DB-backed ``CompiledCatalog`` for ``(stamp, oauth_on)``."""
     with _CACHE_LOCK:
@@ -1027,7 +994,6 @@ async def get_compiled_catalog_async(
 ) -> CompiledCatalog:
     """Confirm current revision from PostgreSQL and return its cached/compiled ``CompiledCatalog``."""
     from src.dalton.database.team_model_catalog import (
-        fetch_legacy_retired_history,
         get_catalog_head,
         get_catalog_row,
     )
@@ -1074,13 +1040,7 @@ async def get_compiled_catalog_async(
     rev = int(head["revision"])
     status = str(head["legacy_sync_import_status"])
     known_retired = list(head.get("last_known_legacy_retired") or [])
-    extra_readonly = _extra_readonly_retired_for_failed(status, known_retired)
-    if status == "failed":
-        try:
-            extra_readonly |= await fetch_legacy_retired_history(conn=conn)
-        except Exception:
-            pass
-    legacy_fp = _compute_retired_fingerprint(status, known_retired, extra_readonly)
+    legacy_fp = _compute_retired_fingerprint(status, known_retired)
 
     if not force_reload:
         cached = _get_cached(rev, stamp, oauth_on, legacy_fp, from_db=True)
@@ -1124,13 +1084,7 @@ async def get_compiled_catalog_async(
         if "last_known_legacy_retired" in row
         else known_retired
     )
-    row_extra_readonly = _extra_readonly_retired_for_failed(row_status, row_known_retired)
-    if row_status == "failed":
-        try:
-            row_extra_readonly |= await fetch_legacy_retired_history(conn=conn)
-        except Exception:
-            pass
-    row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired, row_extra_readonly)
+    row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired)
     if not force_reload:
         cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp, from_db=True)
         if cached is not None:
@@ -1144,7 +1098,6 @@ async def get_compiled_catalog_async(
         oauth_sync_enabled=oauth_on,
         legacy_sync_import_status=row_status,
         last_known_legacy_retired=row_known_retired,
-        extra_readonly_legacy_retired=row_extra_readonly,
     )
     cache_compiled_catalog(compiled)
     return compiled
@@ -1247,8 +1200,7 @@ def get_compiled_catalog_sync(
     rev = int(head["revision"])
     status = str(head["legacy_sync_import_status"])
     known_retired = list(head.get("last_known_legacy_retired") or [])
-    extra_readonly = _extra_readonly_retired_for_failed(status, known_retired)
-    legacy_fp = _compute_retired_fingerprint(status, known_retired, extra_readonly)
+    legacy_fp = _compute_retired_fingerprint(status, known_retired)
 
     if not force_reload:
         cached = _get_cached(rev, stamp, oauth_on, legacy_fp, from_db=True)
@@ -1292,8 +1244,7 @@ def get_compiled_catalog_sync(
         if "last_known_legacy_retired" in row
         else known_retired
     )
-    row_extra_readonly = _extra_readonly_retired_for_failed(row_status, row_known_retired)
-    row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired, row_extra_readonly)
+    row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired)
     if not force_reload:
         cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp, from_db=True)
         if cached is not None:
@@ -1307,7 +1258,6 @@ def get_compiled_catalog_sync(
         oauth_sync_enabled=oauth_on,
         legacy_sync_import_status=row_status,
         last_known_legacy_retired=row_known_retired,
-        extra_readonly_legacy_retired=row_extra_readonly,
     )
     cache_compiled_catalog(compiled)
     return compiled

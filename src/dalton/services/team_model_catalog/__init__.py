@@ -43,8 +43,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "run_catalog_follow_loop": ("src.dalton.services.team_model_catalog.follow", "run_catalog_follow_loop"),
     "start_following": ("src.dalton.services.team_model_catalog.follow", "start_following"),
     "stop_following": ("src.dalton.services.team_model_catalog.follow", "stop_following"),
-    "detect_used_legacy_sync": ("src.dalton.services.team_model_catalog.legacy_import", "detect_used_legacy_sync"),
-    "extract_disk_legacy_retired_readonly": ("src.dalton.services.team_model_catalog.legacy_import", "extract_disk_legacy_retired_readonly"),
     "resolve_legacy_import": ("src.dalton.services.team_model_catalog.legacy_import", "resolve_legacy_import"),
     "run_startup_legacy_sync_import": ("src.dalton.services.team_model_catalog.legacy_import", "run_startup_legacy_sync_import"),
     "RouteFingerprint": ("src.dalton.services.team_model_catalog.snapshot", "RouteFingerprint"),

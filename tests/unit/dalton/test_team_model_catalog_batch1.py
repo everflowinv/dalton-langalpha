@@ -10,8 +10,8 @@ Covers all 5 Batch 1 acceptance scenario groups from
 4. Cash & notional pricing ``(provider, norm_id(model_id))`` unique key, 400 ambiguity
    rejection, deep-merge null-delete, narrow pinned route, and upgrade same-name promotion.
 5. Outermost retire lock ordering, chained ``A -> B -> C`` rollback, path-only rollback
-   ``409 variant_credential_required``, and legacy native_sync_overlay import / degraded
-   protection / readonly retired restore lock.
+   ``409 variant_credential_required``, and factory-retired immutability / retired
+   one-time import stubs.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from src.dalton.services.team_model_catalog.constants import (
     make_key_fingerprint,
 )
 from src.dalton.services.team_model_catalog.legacy_import import (
-    extract_disk_legacy_retired_readonly,
+    resolve_legacy_import,
     run_startup_legacy_sync_import,
 )
 from src.dalton.services.team_model_catalog.service import (
@@ -1104,20 +1104,11 @@ class TestChainedRollbackAndLegacyImport:
         assert exc_info.value.status_code == 409
         assert exc_info.value.code == "variant_credential_required"
 
-    def test_legacy_import_degraded_admission_and_readonly_retired_lock(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_compile_always_merges_db_payload_and_factory_retired_is_immutable(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # 1. Truncated JSON before/inside retired section -> regex extracts what's readable
-        truncated = tmp_path / "native_sync_overlay.json"
-        truncated.write_text(
-            '{"schema":"dalton-native-sync-overlay/1","models":{"synced-new":{"model_id":"s1","provider":"openai"}},"retired":[{"key":"model-b","provider":"openai"',
-            encoding="utf-8",
-        )
-        extracted = extract_disk_legacy_retired_readonly(truncated)
-        assert "model-b" in extracted
-
-        # 2. Failed import state: pauses native-sync-added models, allows ONLY factory non-retired models
-        cat_failed = _compile_test_catalog(
+        # Compilation always merges DB payload + factory overlay (no failed-import degradation).
+        compiled = _compile_test_catalog(
             {
                 "schema": CATALOG_SCHEMA,
                 "models": {
@@ -1131,17 +1122,12 @@ class TestChainedRollbackAndLegacyImport:
             },
             revision=1,
             oauth_sync_enabled=True,
-            legacy_sync_import_status="failed",
-            last_known_legacy_retired=["model-a"],
-            extra_readonly_legacy_retired={"model-b"},
+            legacy_sync_import_status="imported",
         )
-        assert "synced-new-model" not in cat_failed.model_config.llm_config
-        assert "model-a" not in cat_failed.model_config.llm_config
-        assert "model-b" not in cat_failed.model_config.llm_config
-        assert "gpt-test" in cat_failed.model_config.llm_config
-        assert "model-c" in cat_failed.model_config.llm_config
+        assert "synced-new-model" in compiled.model_config.llm_config
+        assert compiled.readonly_legacy_retired_keys == frozenset()
+        assert "factory-dead-model" not in compiled.model_config.llm_config
 
-        # 3. Normal restore on readonly legacy retired key returns 409; factory retired returns 400
         class _FakeConn:
             @asynccontextmanager
             async def transaction(self):
@@ -1151,7 +1137,6 @@ class TestChainedRollbackAndLegacyImport:
         async def _fake_get_db(_conn=None):
             yield _FakeConn()
 
-        from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.services.team_model_catalog import service as tmc_service
 
         monkeypatch.setattr(
@@ -1167,20 +1152,12 @@ class TestChainedRollbackAndLegacyImport:
                 tmc_service.get_catalog_row,
                 return_value={
                     "revision": 1,
-                    "payload": {"schema": CATALOG_SCHEMA, "retired": [{"key": "model-a"}]},
+                    "payload": {"schema": CATALOG_SCHEMA, "retired": []},
                     "payload_sha256": "sha1",
-                    "legacy_sync_import_status": "failed",
-                    "last_known_legacy_retired": ["model-a"],
+                    "legacy_sync_import_status": "imported",
+                    "last_known_legacy_retired": [],
                 },
             ),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.extract_disk_legacy_retired_readonly",
-            lambda legacy_path=None: set(),
-        )
-        monkeypatch.setattr(
-            "src.dalton.database.team_model_catalog.fetch_legacy_retired_history",
-            create_autospec(tmc_db.fetch_legacy_retired_history, return_value=set()),
         )
         monkeypatch.setattr(
             "src.dalton.services.team_model_catalog.compiled._load_json_dict",
@@ -1192,17 +1169,6 @@ class TestChainedRollbackAndLegacyImport:
             "src.dalton.llm.overlay.load_overlay_data",
             lambda path=None: _base_native_overlay(),
         )
-
-        with pytest.raises(CatalogConflictError) as leg_exc:
-            asyncio.run(
-                restore_catalog_model(
-                    actor_user_id="admin-1",
-                    model_key="model-a",
-                    data=ModelRestoreInput(expected_revision=1),
-                )
-            )
-        assert leg_exc.value.status_code == 409
-        assert leg_exc.value.code == "legacy_retired_locked_until_import_resolved"
 
         with pytest.raises(CatalogValidationError) as fac_exc:
             asyncio.run(
@@ -1215,137 +1181,20 @@ class TestChainedRollbackAndLegacyImport:
         assert fac_exc.value.status_code == 400
         assert fac_exc.value.code == "factory_retired_immutable"
 
-    def test_startup_legacy_import_commits_before_archive_and_handles_missing_file_with_history(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        events: list[str] = []
+    def test_retired_legacy_import_entrypoints_report_imported(self) -> None:
+        res = asyncio.run(run_startup_legacy_sync_import())
+        assert res == {"status": "imported", "revision": None, "archived_to": None}
 
-        class _FakeConn:
-            @asynccontextmanager
-            async def transaction(self):
-                yield
-                events.append("db_commit")
-
-        @asynccontextmanager
-        async def _fake_get_db(_conn=None):
-            yield _FakeConn()
-
-        from src.dalton.services.team_model_catalog import legacy_import as legacy_import_mod
-
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.get_db_connection", _fake_get_db
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.acquire_catalog_exclusive_lock",
-            create_autospec(legacy_import_mod.acquire_catalog_exclusive_lock),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.publish_catalog_changed",
-            create_autospec(legacy_import_mod.publish_catalog_changed),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.invalidate_catalog_redis_caches",
-            create_autospec(legacy_import_mod.invalidate_catalog_redis_caches),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.compiled._load_json_dict",
-            lambda p: _base_upstream_models()
-            if "models.json" in str(p)
-            else (_base_upstream_providers() if "providers.json" in str(p) else {}),
-        )
-        monkeypatch.setattr(
-            "src.dalton.llm.overlay.load_overlay_data",
-            lambda path=None: _base_native_overlay(),
-        )
-
-        # Case A: valid file commits FIRST, then archives file
-        valid_file = tmp_path / "native_sync_overlay.json"
-        valid_file.write_text(
-            json.dumps(
-                {
-                    "schema": "dalton-native-sync-overlay/1",
-                    "models": {
-                        "imported-m1": {
-                            "model_id": "imported-m1",
-                            "provider": "openai",
-                            "display_name": "Imported M1",
-                            "visible": True,
-                        }
-                    },
-                    "dalton_meta": {"imported-m1": {"tool_calling": True}},
-                    "retired": [{"key": "model-b", "provider": "openai"}],
-                }
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.get_catalog_row",
-            create_autospec(
-                legacy_import_mod.get_catalog_row,
-                return_value={
-                    "revision": 0,
-                    "payload": {"schema": CATALOG_SCHEMA},
-                    "payload_sha256": "sha0",
-                    "legacy_sync_import_status": "pending",
-                    "legacy_sync_imported_at": None,
-                    "last_known_legacy_retired": [],
-                },
-            ),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.save_catalog_revision",
-            create_autospec(
-                legacy_import_mod.save_catalog_revision,
-                return_value={
-                    "catalog": {"revision": 1, "legacy_sync_import_status": "imported"},
-                    "revision_record": {"revision": 1},
-                },
-            ),
-        )
-        orig_archive = __import__(
-            "src.dalton.services.team_model_catalog.legacy_import",
-            fromlist=["_archive_legacy_file"],
-        )._archive_legacy_file
-
-        def _tracked_archive(path: Path, *, suffix_kind: str = "migrated"):
-            events.append(f"archive:{suffix_kind}")
-            return orig_archive(path, suffix_kind=suffix_kind)
-
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import._archive_legacy_file",
-            _tracked_archive,
-        )
-
-        res = asyncio.run(run_startup_legacy_sync_import(legacy_path=valid_file))
-        assert res["status"] == "imported"
-        assert events == ["db_commit", "archive:migrated"]
-        assert not valid_file.exists()
-
-        # Case B: missing file on deployment WITH native sync history -> enters 'failed', NOT 'not_applicable'
-        missing_file = tmp_path / "missing_dir" / "native_sync_overlay.json"
-        state_updates: list[str] = []
-
-        async def _fake_update_state(conn, *, status: str, **kwargs):
-            state_updates.append(status)
-            return {"legacy_sync_import_status": status}
-
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.has_legacy_native_sync_history",
-            create_autospec(legacy_import_mod.has_legacy_native_sync_history, return_value=True),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.fetch_legacy_retired_history",
-            create_autospec(
-                legacy_import_mod.fetch_legacy_retired_history, return_value={"model-a"}
-            ),
-        )
-        monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.legacy_import.update_legacy_import_state_only",
-            _fake_update_state,
-        )
-        res_b = asyncio.run(run_startup_legacy_sync_import(legacy_path=missing_file))
-        assert res_b["status"] == "failed"
-        assert state_updates == ["failed"]
+        with pytest.raises(CatalogConflictError) as exc_info:
+            asyncio.run(
+                resolve_legacy_import(
+                    actor_user_id="admin-1",
+                    action="retry_import",
+                )
+            )
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == "legacy_import_not_failed"
+        assert exc_info.value.extra.get("legacy_sync_import_status") == "imported"
 
     def test_outermost_shared_lock_order_and_in_lock_retired_rejection(
         self, monkeypatch: pytest.MonkeyPatch

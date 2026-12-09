@@ -182,7 +182,6 @@ def _collect_seed_generated_signatures(
         series = usage_mod.build_antigravity_series_from_overlays(
             (
                 root / "src" / "dalton" / "llm" / "native_overlay.json",
-                root / "var" / "dalton" / "catalog" / "native_sync_overlay.json",
             ),
             dalton_yaml_path=root / "src" / "dalton" / "dalton.yaml",
             ag_mod=ag_mod,

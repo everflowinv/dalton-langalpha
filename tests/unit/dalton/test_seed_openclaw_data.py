@@ -169,7 +169,7 @@ class SeedOpenClawDataTests(unittest.TestCase):
             ov1 = root / "native_overlay.json"
             ov1.write_text(json.dumps(base_overlay), encoding="utf-8")
             # Retire all variants of gemini-4-carbon and one variant (xhigh) of gemini-4-neon
-            ov2 = root / "native_sync_overlay.json"
+            ov2 = root / "extra_overlay.json"
             ov2.write_text(
                 json.dumps({
                     "models": {},

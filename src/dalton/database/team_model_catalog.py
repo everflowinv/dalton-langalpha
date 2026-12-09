@@ -354,55 +354,6 @@ async def save_catalog_revision(
     return {"catalog": updated_row, "revision_record": rev_row}
 
 
-async def update_legacy_import_state_only(
-    conn: Any,
-    *,
-    status: str,
-    error: str | None = None,
-    last_known_legacy_retired: list[str] | None = None,
-    updated_by: str = "system:startup",
-) -> dict[str, Any]:
-    """Update legacy import metadata columns without bumping revision (used for ``not_applicable`` / ``failed``)."""
-    async with conn.cursor(row_factory=dict_row) as cur:
-        if last_known_legacy_retired is not None:
-            cleaned = sorted({str(k).strip() for k in last_known_legacy_retired if str(k).strip()})
-            await cur.execute(
-                """
-                UPDATE dalton_team_model_catalog
-                SET legacy_sync_import_status = %s,
-                    legacy_sync_import_error = %s,
-                    last_known_legacy_retired = %s,
-                    updated_by = %s,
-                    updated_at = NOW()
-                WHERE singleton_id = 1
-                RETURNING singleton_id, revision, schema_version, payload, payload_sha256,
-                          legacy_sync_import_status, legacy_sync_imported_at,
-                          legacy_sync_import_error, last_known_legacy_retired,
-                          updated_by, updated_at
-                """,
-                (status, error, cleaned, updated_by),
-            )
-        else:
-            await cur.execute(
-                """
-                UPDATE dalton_team_model_catalog
-                SET legacy_sync_import_status = %s,
-                    legacy_sync_import_error = %s,
-                    updated_by = %s,
-                    updated_at = NOW()
-                WHERE singleton_id = 1
-                RETURNING singleton_id, revision, schema_version, payload, payload_sha256,
-                          legacy_sync_import_status, legacy_sync_imported_at,
-                          legacy_sync_import_error, last_known_legacy_retired,
-                          updated_by, updated_at
-                """,
-                (status, error, updated_by),
-            )
-        row = _normalize_catalog_row(await cur.fetchone())
-        assert row is not None
-        return row
-
-
 def _normalize_revision_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
     if not row:
         return None
@@ -673,67 +624,6 @@ async def delete_catalog_provider_credential(conn: Any, provider_slug: str) -> b
             (str(provider_slug).strip(),),
         )
         return cur.rowcount > 0
-
-
-# ---------------------------------------------------------------------------
-# Legacy native_sync_overlay history detection (dalton_openclaw_sync_runs)
-# ---------------------------------------------------------------------------
-
-
-async def has_legacy_native_sync_history(*, conn: Any = None) -> bool:
-    """Return True if ``dalton_openclaw_sync_runs`` holds any succeeded non-dry-run native write."""
-    async with get_db_connection(conn) as db:
-        async with db.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM dalton_openclaw_sync_runs
-                    WHERE source = 'native'
-                      AND dry_run = FALSE
-                      AND status = 'succeeded'
-                )
-                """
-            )
-            row = await cur.fetchone()
-            return bool(row and row[0])
-
-
-async def fetch_legacy_retired_history(*, conn: Any = None) -> set[str]:
-    """Reconstruct known retired model keys from succeeded native retire/restore runs."""
-    retired: set[str] = set()
-    async with get_db_connection(conn) as db:
-        async with db.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                SELECT diff
-                FROM dalton_openclaw_sync_runs
-                WHERE source = 'native'
-                  AND dry_run = FALSE
-                  AND status = 'succeeded'
-                  AND COALESCE(diff->>'kind', '') IN ('retire', 'restore')
-                ORDER BY started_at ASC, finished_at ASC NULLS LAST
-                """
-            )
-            for row in await cur.fetchall():
-                diff = row.get("diff")
-                if not isinstance(diff, dict):
-                    continue
-                kind = str(diff.get("kind") or "")
-                results = diff.get("results") or []
-                if not isinstance(results, list):
-                    continue
-                for item in results:
-                    if not isinstance(item, dict):
-                        continue
-                    key = str(item.get("key") or "").strip()
-                    status = str(item.get("status") or "").strip()
-                    if not key:
-                        continue
-                    if kind == "retire" and status == "retired":
-                        retired.add(key)
-                    elif kind == "restore" and status == "restored":
-                        retired.discard(key)
-    return retired
 
 
 # ---------------------------------------------------------------------------
