@@ -357,7 +357,8 @@ async def save_card_push(
                     } != set(checked_targets):
                         return _error(
                             "scope_changed",
-                            "This push id is already saved for another sender or other targets.",
+                            "Targets or cards changed before confirmation; nothing was sent. "
+                            "Call push again to request a new confirmation.",
                             push_id=pid,
                         )
                 else:

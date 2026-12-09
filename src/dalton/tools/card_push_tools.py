@@ -45,8 +45,8 @@ PREVIEW_MAX_LINES = 8
 PREVIEW_MAX_CHARS = 300
 
 _UNCONFIRMED_HINT = (
-    "Delivery is not confirmed. Ask the user to check the targets; to send again, "
-    "call push with this push_id and the same targets and cards (items already sent are not repeated)."
+    "Delivery is not confirmed. Ask the user to check the targets; to resend, call action=\"push\" "
+    "with this push_id and the same targets and cards (already-delivered items are skipped)."
 )
 
 
@@ -98,7 +98,7 @@ async def _card_args(
         args[f"卡片 {index} 预览"] = _preview(checked, card)
     if checked.origin_automation is not None:
         name = str(checked.origin_automation.get("name") or checked.origin_automation.get("automation_id"))
-        args["补发"] = f"{name} / {report_run_id}"
+        args["补发任务"] = f"{name} / {report_run_id}"
     return args
 
 
@@ -146,19 +146,19 @@ def create_card_push_tools() -> list[BaseTool]:
         config: RunnableConfig = None,  # type: ignore[assignment]
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """Send cards from this chat to a group open for reports or the user's own DM; every push first asks the user to confirm on a web card.
+        """Push cards from this chat to a group open for reports or the user's own DM; every push first asks the user to confirm on a web card.
         Server-started automation runs use `automation_report` instead.
 
         Args:
-            action: "targets" lists where the user can send cards; "push" sends.
-            targets: Targets from "targets". When resuming, defaults to the task's report targets.
+            action: "targets" lists available targets for this user; "push" pushes cards.
+            targets: Target values returned by action="targets". When resuming an interrupted automation run, omit to use that automation's report targets.
             cards: Channel-native cards (the same format `automation_report` takes).
-            resume_automation_id: To finish an interrupted automation run: its task id, with that run's report_run_id.
+            resume_automation_id: To resume an interrupted automation run: pass its automation id together with report_run_id.
             report_run_id: The interrupted run's report_run_id.
-            push_id: To send again a push whose delivery was not confirmed: the push_id it returned.
+            push_id: To resend an unconfirmed push: pass the push_id returned earlier, with the same targets and cards.
 
         Returns:
-            JSON. "push" returns push_id, per-target results and `delivery_confirmed`; "status": "unknown" means the user should check before sending again.
+            JSON. "push" returns push_id, per-target results, and `delivery_confirmed`; when "status" is "unknown", ask the user to check the targets before resending with the same push_id.
         """
         cfg = (config or {}).get("configurable") or {}
         user_id = str(cfg.get("user_id") or "").strip()
@@ -189,7 +189,7 @@ def create_card_push_tools() -> list[BaseTool]:
         rrid = str(report_run_id or "").strip() or None
         if bool(resume_aid) != bool(rrid):
             return _refuse(
-                "invalid_request", "resume_automation_id and report_run_id go together."
+                "invalid_request", "Provide resume_automation_id and report_run_id together."
             )
         if push_id:
             try:
@@ -221,7 +221,7 @@ def create_card_push_tools() -> list[BaseTool]:
             {
                 "name": "推送卡片",
                 "args": await _card_args(checked, user_id, rrid),
-                "description": f"确认把 {len(checked.cards)} 张卡片发到 {len(canonical)} 个目标",
+                "description": f"确认把 {len(checked.cards)} 张卡片推送到 {len(canonical)} 个目标",
                 "tool_call_id": tool_call_id,
                 "confirm_token": token,
             },
@@ -236,7 +236,8 @@ def create_card_push_tools() -> list[BaseTool]:
         ):
             return _refuse(
                 "scope_changed",
-                "Targets or cards changed before the confirmation; nothing was sent. Start again.",
+                "Targets or cards changed before confirmation; nothing was sent. "
+                "Call push again to request a new confirmation.",
             )
 
         saved = await save_card_push(
