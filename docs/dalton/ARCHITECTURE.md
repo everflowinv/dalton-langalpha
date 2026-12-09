@@ -50,7 +50,7 @@ Dalton 靠**双形态配置叠加 + 能力注册表 + 目录隔离 + Hook 标记
 ### 2.4 自主运行、数据任务、监控面板、渠道与可观测性
 
 - `src/dalton/autonomy/` & `src/dalton/automations/`：系统任务聚合视图（`system_jobs.py`，运维任务状态由宿主机定时导出 JSON 文件供后端读取）、定时与股价异动唤醒、前瞻预检与报告恢复投递。
-- `src/dalton/data_jobs/`：确定性定时数据任务层，解析 `src/dalton/data_jobs/manifest.yaml`，脚本资产收拢在 `scripts/dalton/data_assets/`，支持临时 Docker 容器与宿主机双执行器、内存水位检查与完成后自动触发面板发布。
+- `src/dalton/data_jobs/`：确定性定时数据任务层，解析 `plugins/dalton_data/data_jobs/manifest.yaml`，脚本资产收拢在 `scripts/dalton/data_assets/`，支持临时 Docker 容器与宿主机双执行器、内存水位检查与完成后自动触发面板发布。
 - `src/dalton/monitors/`：团队监控面板平台（[monitors.md](./features/monitors.md)），含四档权限控制、`MONITOR_DATA_JOB_REGISTRY` 数据任务绑定、发布前候选版本递归核验（`d061`）、实时数据内部写入与 HMAC 短时访问授权。
 - `src/dalton/notify/` & `src/dalton/channels/`：通知路由（飞书/Discord/个人微信）、卡片格式规整与超大卡片自动拆分、团队运维通知目标（`src/dalton/ops_notify_targets.py`）以及多账号微信、群聊自动开话题、处理中状态反馈、私聊自动附产出文件与系统图表快照、交互动作令牌。
 - `src/dalton/services/` & `src/dalton/workflows/` & `src/dalton/conversations/` & `src/dalton/database/` & `src/dalton/observability/`：自动化配置生命周期与乐观锁、渠道与自动化订阅冷却回退、执行历史投递状态聚合、Redis 写入超时与事件循环诊断（`observability/`）、历史团队对话只读归档检索（`conversations/`）与原始 `psycopg3` 异步 SQL 事务层（`database/`）。

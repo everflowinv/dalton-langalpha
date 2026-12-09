@@ -1717,7 +1717,8 @@ _backend_image_inputs_changed() {
 
 # Broad path matcher for all three host-resident Python daemons (research-host,
 # researchdata-bridge, host-task-daemon): any non-doc, non-test file under src/
-# or scripts/dalton/ (including src/dalton/migrations/versions/), plus pyproject.toml / uv.lock.
+# or scripts/dalton/ (including src/dalton/migrations/versions/), plus pyproject.toml / uv.lock
+# and the data-task manifest files under plugins/dalton_data/data_jobs/.
 # Prefer over-restarting over leaving stale code resident.
 _is_python_host_daemon_affected_path() {
   local p="${1:-}"
@@ -1727,6 +1728,9 @@ _is_python_host_daemon_affected_path() {
       return 0
       ;;
     src/dalton/migrations/versions/*.py)
+      return 0
+      ;;
+    plugins/dalton_data/data_jobs/*)
       return 0
       ;;
     src/*|scripts/dalton/*)

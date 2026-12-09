@@ -89,6 +89,16 @@ class DataTaskPathMap:
             return Path(override)
         return self.host_var_dir.parent.parent / "scripts" / "dalton"
 
+    @property
+    def host_deployment_data_jobs_dir(self) -> Path:
+        """Host ``plugins/dalton_data/data_jobs/`` mounted read-only at the same path under ``/app``.
+
+        Same reason as ``host_src_dir``, beside which it sits: the wrapper reads the
+        deployment's workspace overlay and defaults (``task_config.py``) from there,
+        and the image copy only changes on a rebuild.
+        """
+        return self.host_src_dir.parent / "plugins" / "dalton_data" / "data_jobs"
+
     def host_run_secrets_dir(self, run_id: str | UUID) -> Path:
         return self.host_var_dir / "run-secrets" / str(run_id)
 
@@ -112,6 +122,7 @@ class DataTaskPathMap:
             f"{self.host_run_secrets_dir(run_id)}:{self.container_secrets_dir}:ro",
             f"{self.host_src_dir}:/app/src:ro",
             f"{self.host_scripts_dir}:/app/scripts/dalton:ro",
+            f"{self.host_deployment_data_jobs_dir}:/app/plugins/dalton_data/data_jobs:ro",
         ]
 
     def docker_tmpfs(self) -> dict[str, str]:

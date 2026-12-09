@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # Delivery targets resolve in priority order:
 #   1) DALTON_DATA_TASK_* env var
 #   2) $DALTON_DATA_TASKS_CONFIG or <workspace>/config/data_tasks.env
-#   3) Everflow-only everflow_defaults.yaml (loaded ONLY when src.dalton.profile is Everflow)
+#   3) the deployment's everflow_defaults.yaml (plugins/dalton_data/data_jobs/, read when present)
 ENV_FDE_WEEKLY_DISCORD_TARGET = "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"
 ENV_SEMI_BOTTOM_DISCORD_TARGET = "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL"
 ENV_E_WATCH_DISCORD_DM = "DALTON_DATA_TASK_DISCORD_DM_TARGET"

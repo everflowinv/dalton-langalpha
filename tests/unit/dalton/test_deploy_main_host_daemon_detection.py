@@ -114,6 +114,7 @@ def _init_git_commit_pair(tmp_path: Path, changed_files: dict[str, str]) -> tupl
         # src/ or scripts/dalton/ non-doc files -> all 3 Python daemons affected
         ({"src/dalton/capabilities.py": "x = 2\n"}, (True, True, True, False)),
         ({"src/dalton/data_jobs/manifest.yaml": "jobs: []\n"}, (True, True, True, False)),
+        ({"plugins/dalton_data/data_jobs/manifest.yaml": "tasks: []\n"}, (True, True, True, False)),
         ({"scripts/dalton/research_runtime/host_connectors/alphaengine.py": "# v2\n"}, (True, True, True, False)),
         ({"scripts/dalton/researchdata_bridge.py": "# v2\n"}, (True, True, True, False)),
         ({"scripts/dalton/ops/prod/host_task_daemon.py": "# v2\n"}, (True, True, True, False)),
