@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
-import { X, AlertTriangle, Plus } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useSheetSwipeHold } from '@/lib/dalton/sheetSwipeHold';
 import {
   WATCHLIST_TIERS,
   previewWatchlistMutation,
@@ -26,15 +28,32 @@ export function WatchlistAddModal({
   open,
   onClose,
   onSuccess,
-}: WatchlistAddModalProps): React.ReactElement | null {
+}: WatchlistAddModalProps): React.ReactElement {
   const { t } = useTranslation();
   const [tickersInput, setTickersInput] = useState('');
   const [tier, setTier] = useState<WatchlistTier>('watch');
   const [preview, setPreview] = useState<WatchlistPreviewResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const swipeHold = useSheetSwipeHold(submitting);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Every request and every close takes a new number; a reply whose number is
+  // no longer current belongs to a closed dialog and is dropped.
+  const requestSeqRef = useRef(0);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (open) return;
+    requestSeqRef.current += 1;
+    setTickersInput('');
+    setTier('watch');
+    setPreview(null);
+    setErrorMsg(null);
+    setSubmitting(false);
+  }, [open]);
+
+  // A request still out when the page goes away must not go on to change the list.
+  useEffect(() => () => {
+    requestSeqRef.current += 1;
+  }, []);
 
   const parsedTickers = Array.from(
     new Set(
@@ -47,16 +66,25 @@ export function WatchlistAddModal({
   const isBatchInput = /[\r\n]/.test(tickersInput) || parsedTickers.length > 1;
 
   const resetAndClose = () => {
+    requestSeqRef.current += 1;
     setTickersInput('');
     setTier('watch');
     setPreview(null);
     setErrorMsg(null);
+    setSubmitting(false);
     onClose();
+  };
+
+  // The person's own ways out (Esc, X, overlay, swipe, Cancel) wait for a
+  // request in flight; a success closes through resetAndClose directly.
+  const requestClose = () => {
+    if (!submitting) resetAndClose();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!parsedTickers.length) return;
+    const seq = ++requestSeqRef.current;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -65,6 +93,7 @@ export function WatchlistAddModal({
         tickers: parsedTickers,
         tier,
       });
+      if (seq !== requestSeqRef.current) return;
       if (!prev.ok || prev.precheck_error) {
         setErrorMsg(prev.precheck_error || t('marketView:watchlist.errors.previewFailed'));
         return;
@@ -79,9 +108,11 @@ export function WatchlistAddModal({
         tickers: prev.target_tickers.length > 0 ? prev.target_tickers : parsedTickers,
         tier,
       });
+      if (seq !== requestSeqRef.current) return;
       onSuccess();
       resetAndClose();
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       const status = apiErrorStatus(err);
       const detail = apiErrorDetailMessage(err);
       if (status === 409) {
@@ -91,12 +122,13 @@ export function WatchlistAddModal({
         setErrorMsg(detail || t('marketView:watchlist.errors.mutateFailed'));
       }
     } finally {
-      setSubmitting(false);
+      if (seq === requestSeqRef.current) setSubmitting(false);
     }
   };
 
   const handleConfirmPreview = async () => {
     if (!preview) return;
+    const seq = ++requestSeqRef.current;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -112,9 +144,11 @@ export function WatchlistAddModal({
               tier,
             };
       await mutateWatchlist(payload);
+      if (seq !== requestSeqRef.current) return;
       onSuccess();
       resetAndClose();
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       const status = apiErrorStatus(err);
       if (status === 409) {
         setPreview(null);
@@ -123,43 +157,27 @@ export function WatchlistAddModal({
         setErrorMsg(apiErrorDetailMessage(err) || t('marketView:watchlist.errors.mutateFailed'));
       }
     } finally {
-      setSubmitting(false);
+      if (seq === requestSeqRef.current) setSubmitting(false);
     }
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t('marketView:watchlist.addModal.title')}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'var(--color-bg-overlay)' }}
-      onClick={resetAndClose}
-    >
-      <div
-        className="w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden rounded-xl border p-5 shadow-xl"
+    <Dialog open={open} onOpenChange={(next) => !next && requestClose()}>
+      <DialogContent
+        {...swipeHold}
+        className="sm:max-w-md"
         style={{
           backgroundColor: 'var(--color-bg-card)',
           borderColor: 'var(--color-border-muted)',
         }}
-        onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between mb-4 shrink-0">
-          <h2 className="text-base font-semibold" style={{ color: 'var(--color-text-primary)' }}>
+        <DialogHeader className="text-left">
+          <DialogTitle className="text-base" style={{ color: 'var(--color-text-primary)' }}>
             {t('marketView:watchlist.addModal.title')}
-          </h2>
-          <button
-            type="button"
-            onClick={resetAndClose}
-            aria-label={t('common.close')}
-            className="p-1 rounded hover:bg-(--color-bg-hover)"
-            style={{ color: 'var(--color-text-tertiary)' }}
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+          </DialogTitle>
+        </DialogHeader>
 
-        <div className="overflow-y-auto flex-1 min-h-0">
+        <div>
         {!preview ? (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
@@ -241,8 +259,9 @@ export function WatchlistAddModal({
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={resetAndClose}
-                className="px-3.5 py-2 rounded-md text-xs font-medium"
+                disabled={submitting}
+                onClick={requestClose}
+                className="px-3.5 py-2 rounded-md text-xs font-medium disabled:opacity-50"
                 style={{ backgroundColor: 'var(--color-bg-hover)', color: 'var(--color-text-secondary)' }}
               >
                 {t('common.cancel')}
@@ -309,8 +328,9 @@ export function WatchlistAddModal({
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => setPreview(null)}
-                className="px-3.5 py-2 rounded-md text-xs font-medium"
+                className="px-3.5 py-2 rounded-md text-xs font-medium disabled:opacity-50"
                 style={{ backgroundColor: 'var(--color-bg-hover)', color: 'var(--color-text-secondary)' }}
               >
                 {t('common.back')}
@@ -328,7 +348,7 @@ export function WatchlistAddModal({
           </div>
         )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

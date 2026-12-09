@@ -651,6 +651,188 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     });
   });
 
+  it('WatchlistAddModal stays open while a request is in flight and still closes on success', async () => {
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+    let resolvePreview: (value: unknown) => void = () => {};
+    mocks.previewMutateMock.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve; }));
+    mocks.mutateWatchlistMock.mockResolvedValueOnce({ ok: true, added_tickers: ['PLTR'] });
+
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    render(<WatchlistAddModal open={true} onClose={onClose} onSuccess={onSuccess} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'PLTR' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
+
+    // Esc, X and Cancel all wait for the request
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    fireEvent.click(screen.getByRole('button', { name: /^(关闭|Close)$/i }));
+    const cancelBtn = screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    fireEvent.click(cancelBtn);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    await act(async () => {
+      resolvePreview({
+        ok: true,
+        action: null,
+        raw_action: 'add',
+        snapshot_id: null,
+        requires_confirmation: false,
+        target_tickers: ['PLTR'],
+        target_tier: 'watch',
+        affected_tickers: [{ ticker: 'PLTR', new_tier: 'watch' }],
+        affected_workspaces: [],
+        task_summary: {},
+      });
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('WatchlistAddModal drops the reply to a request made before the dialog was closed and reopened', async () => {
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+    let resolvePreview: (value: unknown) => void = () => {};
+    mocks.previewMutateMock.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve; }));
+
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(<WatchlistAddModal open={true} onClose={onClose} onSuccess={onSuccess} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'PLTR' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
+
+    rerender(<WatchlistAddModal open={false} onClose={onClose} onSuccess={onSuccess} />);
+    rerender(<WatchlistAddModal open={true} onClose={onClose} onSuccess={onSuccess} />);
+    await act(async () => {
+      resolvePreview({
+        ok: true,
+        action: null,
+        raw_action: 'add',
+        snapshot_id: null,
+        requires_confirmation: false,
+        target_tickers: ['PLTR'],
+        target_tier: 'watch',
+        affected_tickers: [{ ticker: 'PLTR', new_tier: 'watch' }],
+        affected_workspaces: [],
+        task_summary: {},
+      });
+    });
+
+    expect(mocks.mutateWatchlistMock).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+    expect((screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('WatchlistAddModal on phones keeps touches from reaching the sheet swipe only while a request is in flight', async () => {
+    mocks.isMobile = true;
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+    let rejectPreview: (reason: unknown) => void = () => {};
+    mocks.previewMutateMock.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectPreview = reject; }));
+
+    render(<WatchlistAddModal open={true} onClose={vi.fn()} onSuccess={vi.fn()} />);
+    const textarea = screen.getByRole('textbox');
+    // The sheet's swipe listens on its scroll area, the textarea's ancestor inside the sheet
+    const scrollArea = textarea.closest('[data-slot="dialog"] > div:nth-child(2)') as HTMLElement;
+    expect(scrollArea).toBeTruthy();
+    const seen = vi.fn();
+    scrollArea.addEventListener('touchstart', seen);
+
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
+    expect(seen).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(textarea, { target: { value: 'PLTR' } });
+    fireEvent.submit(textarea.closest('form')!);
+    await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
+    expect(seen).toHaveBeenCalledTimes(1);
+
+    // A failed request gives the swipe back, and the form can be sent again
+    await act(async () => {
+      rejectPreview(new Error('boom'));
+    });
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
+    expect(seen).toHaveBeenCalledTimes(2);
+    expect((screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('WatchlistAddModal sends nothing after it unmounts with a preview still out', async () => {
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+    let resolvePreview: (value: unknown) => void = () => {};
+    mocks.previewMutateMock.mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve; }));
+    mocks.mutateWatchlistMock.mockResolvedValue({ ok: true, added_tickers: ['PLTR'] });
+
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    const { unmount } = render(<WatchlistAddModal open={true} onClose={onClose} onSuccess={onSuccess} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'PLTR' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
+
+    unmount();
+    await act(async () => {
+      resolvePreview({
+        ok: true,
+        action: null,
+        raw_action: 'add',
+        snapshot_id: null,
+        requires_confirmation: false,
+        target_tickers: ['PLTR'],
+        target_tier: 'watch',
+        affected_tickers: [{ ticker: 'PLTR', new_tier: 'watch' }],
+        affected_workspaces: [],
+        task_summary: {},
+      });
+    });
+
+    expect(mocks.mutateWatchlistMock).not.toHaveBeenCalled();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('WatchlistAddModal on phones keeps stopping a touch begun while busy until it ends, though the request ends first', async () => {
+    mocks.isMobile = true;
+    mocks.previewMutateMock.mockReset();
+    mocks.mutateWatchlistMock.mockReset();
+    let rejectPreview: (reason: unknown) => void = () => {};
+    mocks.previewMutateMock.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectPreview = reject; }));
+
+    const onClose = vi.fn();
+    render(<WatchlistAddModal open={true} onClose={onClose} onSuccess={vi.fn()} />);
+    const textarea = screen.getByRole('textbox');
+    const scrollArea = textarea.closest('[data-slot="dialog"] > div:nth-child(2)') as HTMLElement;
+    expect(scrollArea).toBeTruthy();
+    const seen = vi.fn();
+    for (const type of ['touchstart', 'touchmove', 'touchend']) scrollArea.addEventListener(type, seen);
+
+    fireEvent.change(textarea, { target: { value: 'PLTR' } });
+    fireEvent.submit(textarea.closest('form')!);
+    await waitFor(() => expect(mocks.previewMutateMock).toHaveBeenCalledTimes(1));
+
+    // The finger goes down while busy, the request fails, then the same finger pulls down and lifts
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
+    await act(async () => {
+      rejectPreview(new Error('boom'));
+    });
+    expect((screen.getByRole('button', { name: /取消|Cancel/i }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.touchMove(textarea, { touches: [{ clientX: 0, clientY: 400 }], changedTouches: [{ clientX: 0, clientY: 400 }] });
+    fireEvent.touchEnd(textarea, { touches: [] });
+    expect(seen).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    // The next gesture reaches the swipe again
+    fireEvent.touchStart(textarea, { touches: [{ clientX: 0, clientY: 10 }], changedTouches: [{ clientX: 0, clientY: 10 }] });
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
   it('b2: toolbar Tier Policies button navigates to /settings?tab=coverage#dalton-tier-policies and renders all 7 valuation states', async () => {
     const prevSummary = mocks.watchlistSummary;
     const prevMetrics = mocks.watchlistMetrics;
@@ -1951,6 +2133,62 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
       expect(screen.queryByRole('dialog', { name: /显示列|Visible columns/i })).toBeNull();
       expect(screen.queryByTestId('watchlist-more-menu')).toBeNull();
     });
+  });
+
+  it('on phones leaves focus with the Columns control when it takes focus before the picked preset menu finishes closing', async () => {
+    mocks.isMobile = true;
+    mocks.savedViewsList = [{
+      view_id: 'view-a',
+      name: 'Saved A',
+      is_default: false,
+      columns: ['tier', 'price'],
+      view_state: { tier_filter: 'all', sort_field: null, sort_dir: 'desc' },
+    }];
+    const user = userEvent.setup();
+    renderAt(['/market']);
+    await screen.findByTestId('watchlist-workspace');
+
+    await user.click(screen.getByTestId('watchlist-more-button'));
+    const menu = await screen.findByTestId('watchlist-more-menu');
+    await user.click(within(menu).getByTestId('watchlist-presets-button'));
+    const item = await screen.findByTestId('watchlist-preset-item-view-a');
+
+    // Radix hands focus back a tick after the menu unmounts; Columns takes it first
+    fireEvent.click(item);
+    const columnsBtn = within(screen.getByTestId('watchlist-more-menu')).getByRole('button', { name: /列配置|Columns/i });
+    columnsBtn.focus();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByTestId('watchlist-preset-name-input')).toBeNull();
+    expect(document.activeElement).toBe(columnsBtn);
+  });
+
+  it('on phones keeps More open for a tap inside popover content outside its React tree, and closes it for a tap elsewhere', async () => {
+    mocks.isMobile = true;
+    const user = userEvent.setup();
+    renderAt(['/market']);
+    await screen.findByTestId('watchlist-workspace');
+
+    await user.click(screen.getByTestId('watchlist-more-button'));
+    await screen.findByTestId('watchlist-more-menu');
+
+    // A popover rendered outside More's React tree, so only More's onInteractOutside keeps it open.
+    const foreignPopover = document.createElement('div');
+    foreignPopover.setAttribute('data-slot', 'popover');
+    const foreignButton = document.createElement('button');
+    foreignButton.textContent = 'inside another popover';
+    foreignPopover.appendChild(foreignButton);
+    document.body.appendChild(foreignPopover);
+    try {
+      await user.click(foreignButton);
+      expect(screen.getByTestId('watchlist-more-menu')).toBeTruthy();
+
+      await user.click(screen.getByTestId('loc-display'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('watchlist-more-menu')).toBeNull();
+      });
+    } finally {
+      foreignPopover.remove();
+    }
   });
 
   it('on desktop shows every toolbar control inline with no More button', async () => {

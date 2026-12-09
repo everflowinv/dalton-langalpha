@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Plus, Layers, Search, MessageSquare, AlertTriangle, RefreshCw, Sliders, Download, MoreHorizontal } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useSheetSwipeHold } from '@/lib/dalton/sheetSwipeHold';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import type { ComposerScope } from '@/components/ui/chat-input.types';
 import type { Workspace } from '@/types/api';
@@ -61,8 +63,9 @@ import { WatchlistAddModal } from './WatchlistAddModal';
 import { WatchlistFullTable, type WatchlistSortField } from './WatchlistFullTable';
 
 // Chat and More sit side by side on phones: each touch box reaches half the
-// gap (gap-2) past its button, so the two boxes meet without overlapping.
-const MOBILE_ADJACENT_TAP_TARGET = { '--tap-target-w': 'calc(100% + 0.5rem)' } as React.CSSProperties;
+// gap (gap-2) past its button, so the two boxes meet without overlapping. The
+// box is sized from the padding box, so the 1px border on each side is added back.
+const MOBILE_ADJACENT_TAP_TARGET = { '--tap-target-w': 'calc(100% + 0.5rem + 2px)' } as React.CSSProperties;
 
 // Presets and Columns open their own popover from inside More; working in that
 // inner popover keeps More open. Clicks anywhere else still close it.
@@ -343,6 +346,7 @@ export function WatchlistWorkspace({
   const [chatOpen, setChatOpen] = useState(!isMobile);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const [confirmSubmitting, setConfirmSubmitting] = useState(false);
+  const swipeHold = useSheetSwipeHold(confirmSubmitting);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [prefillMessage, setPrefillMessage] = useState('');
 
@@ -1215,7 +1219,13 @@ export function WatchlistWorkspace({
         <>
           {!isMobile && <div className="market-resize-handle" onMouseDown={onDragStart} />}
           <div
-            className={isMobile ? 'fixed inset-0 z-40 flex flex-col' : 'market-right-panel'}
+            // Above the phone tab bar (z-1000) and below popovers and dialogs (z-1030),
+            // the layer MobileBottomSheet uses; clear of the notch and home indicator.
+            className={
+              isMobile
+                ? 'fixed inset-0 z-1010 flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]'
+                : 'market-right-panel'
+            }
             style={
               isMobile
                 ? { backgroundColor: 'var(--color-bg-card)' }
@@ -1230,7 +1240,7 @@ export function WatchlistWorkspace({
                 <button
                   type="button"
                   onClick={() => setChatOpen(false)}
-                  className="text-xs px-2 py-1 rounded"
+                  className="tap-target text-xs px-2 py-1 rounded"
                   style={{ color: 'var(--color-text-secondary)' }}
                 >
                   {t('common.close')}
@@ -1278,25 +1288,20 @@ export function WatchlistWorkspace({
 
       {/* Tier change / Remove preview confirmation modal */}
       {pendingConfirm && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('marketView:watchlist.confirmModal.title')}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: 'var(--color-bg-overlay)' }}
-          onClick={() => !confirmSubmitting && setPendingConfirm(null)}
-        >
-          <div
-            className="w-full max-w-md rounded-xl border p-5 shadow-xl space-y-3"
+        <Dialog open onOpenChange={(next) => !next && !confirmSubmitting && setPendingConfirm(null)}>
+          <DialogContent
+            {...swipeHold}
+            className="sm:max-w-md gap-3"
             style={{
               backgroundColor: 'var(--color-bg-card)',
               borderColor: 'var(--color-border-muted)',
             }}
-            onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-              {pendingConfirm.preview.card_title || t('marketView:watchlist.confirmModal.title')}
-            </h3>
+            <DialogHeader className="text-left">
+              <DialogTitle className="text-sm" style={{ color: 'var(--color-text-primary)' }}>
+                {pendingConfirm.preview.card_title || t('marketView:watchlist.confirmModal.title')}
+              </DialogTitle>
+            </DialogHeader>
             {pendingConfirm.preview.card_description && (
               <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
                 {pendingConfirm.preview.card_description}
@@ -1352,8 +1357,8 @@ export function WatchlistWorkspace({
                 {confirmSubmitting ? t('marketView:watchlist.submitting') : t('marketView:watchlist.confirmModal.confirm')}
               </button>
             </div>
-          </div>
-        </div>
+          </DialogContent>
+        </Dialog>
       )}
     </div>
   );
