@@ -26,6 +26,7 @@ import httpx
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.database.verdicts import get_verdict_for_execution
 from src.dalton.llm.model_prefs import (
     resolve_dalton_notify_enabled,
@@ -2564,13 +2565,12 @@ def _split_target_channel(raw_target: str) -> tuple[str, str]:
 
 def _is_personal_dm_notify_target(raw_target: str) -> bool:
     """True when ``raw_target`` is a personal DM target (``feishu:user:``, ``discord:user:``, ``weixin:user:``)."""
-    from src.dalton.llm.model_prefs import is_valid_dalton_personal_target
-
     cleaned = (raw_target or "").strip()
     if not cleaned:
         return False
-    if is_valid_dalton_personal_target(cleaned):
-        return True
+    parsed = parse_channel_target(cleaned)
+    if parsed is not None:
+        return parsed.kind == "dm"
     lowered = cleaned.lower()
     return (
         lowered.startswith("feishu:user:")
@@ -2582,16 +2582,12 @@ def _is_personal_dm_notify_target(raw_target: str) -> bool:
 
 def _is_group_notify_target(raw_target: str) -> bool:
     """True when ``raw_target`` is a group/channel target (``feishu:chat:``, ``discord:channel:``)."""
-    from src.dalton.llm.model_prefs import (
-        is_dalton_chat_target,
-        is_dalton_discord_channel_target,
-    )
-
     cleaned = (raw_target or "").strip()
     if not cleaned or _is_personal_dm_notify_target(cleaned):
         return False
-    if is_dalton_chat_target(cleaned) or is_dalton_discord_channel_target(cleaned):
-        return True
+    parsed = parse_channel_target(cleaned)
+    if parsed is not None:
+        return parsed.kind == "group"
     lowered = cleaned.lower()
     if lowered.startswith("feishu:chat:") or lowered.startswith("discord:channel:"):
         return True

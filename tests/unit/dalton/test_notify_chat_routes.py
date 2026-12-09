@@ -265,6 +265,8 @@ async def test_route_and_label_preferences_read_back_through_resolvers(
         "task-a": ["feishu:chat:oc_group_1"],
         # [] is an explicit deliver-nowhere route and survives normalization.
         "task-b": [],
+        # A stored route whose entries are all invalid keeps its key as [].
+        "task-c": [],
     }
     assert await resolve_dalton_notify_target_labels("u-1") == {
         "feishu:user:ou_me_1": "我本人"
@@ -415,37 +417,37 @@ async def test_route_write_gates_only_groups_added_to_the_route(
 
 def test_resolve_notify_route_targets_personal_and_chat_split() -> None:
     automation = {"name": "dalton-googl-earn-2026q1-t0"}
-    personal = ["feishu:user:ou_a", "feishu:user:ou_b"]
+    personal = ["feishu:user:ou_a_id", "feishu:user:ou_b_id"]
 
     # No routes -> None (personal targets only, groups never default).
     assert resolve_notify_route_targets(automation, None, personal) is None
     assert resolve_notify_route_targets(automation, {}, personal) is None
 
-    routes = {"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g", "feishu:user:ou_b"]}
+    routes = {"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_b_id"]}
     # Personal side intersects configured order; the group rides only for an admin.
     assert resolve_notify_route_targets(automation, routes, personal) == [
-        "feishu:user:ou_b"
+        "feishu:user:ou_b_id"
     ]
     assert (
         resolve_notify_route_targets(
             automation, routes, personal, include_chat_targets=True
         )
-        == ["feishu:user:ou_b", "feishu:chat:oc_g"]
+        == ["feishu:user:ou_b_id", "feishu:chat:oc_g_id"]
     )
     # A route holding only groups: personal intersection empty, admin still gets the group.
-    only_group = {"category:earnings_t0": ["feishu:chat:oc_g"]}
+    only_group = {"category:earnings_t0": ["feishu:chat:oc_g_id"]}
     assert (
         resolve_notify_route_targets(
             automation, only_group, personal, include_chat_targets=True
         )
-        == ["feishu:chat:oc_g"]
+        == ["feishu:chat:oc_g_id"]
     )
     # Deleted personal targets drop out on their own.
     assert resolve_notify_route_targets(
         automation,
-        {"dalton-googl-earn-2026q1-t0": ["feishu:user:ou_gone", "feishu:user:ou_a"]},
+        {"dalton-googl-earn-2026q1-t0": ["feishu:user:ou_gone", "feishu:user:ou_a_id"]},
         personal,
-    ) == ["feishu:user:ou_a"]
+    ) == ["feishu:user:ou_a_id"]
 
 
 def _route_test_fns(
@@ -466,9 +468,9 @@ async def test_eligibility_group_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"}
-    personal = ["feishu:user:ou_a"]
+    personal = ["feishu:user:ou_a_id"]
     routes = {
-        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g", "feishu:user:ou_a"]
+        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_a_id"]
     }
     admin_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
@@ -500,7 +502,7 @@ async def test_eligibility_group_rules(
     assert (allowed, reason, effective) == (
         True,
         None,
-        ["feishu:user:ou_a", "feishu:chat:oc_g"],
+        ["feishu:user:ou_a_id", "feishu:chat:oc_g_id"],
     )
 
     # Non-admin owner: the group is dropped; the personal side still applies.
@@ -513,11 +515,11 @@ async def test_eligibility_group_rules(
         resolve_routes_fn=fns[3],
         is_admin_fn=member_fn,
     )
-    assert (allowed, reason, effective) == (True, None, ["feishu:user:ou_a"])
+    assert (allowed, reason, effective) == (True, None, ["feishu:user:ou_a_id"])
 
     # Route holding only groups, non-admin owner: empty result skips.
     group_only = _route_test_fns(
-        targets=personal, routes={"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g"]}
+        targets=personal, routes={"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id"]}
     )
     with caplog.at_level(logging.INFO, logger="src.dalton.notify.dispatch"):
         allowed, reason, effective = await evaluate_user_notify_eligibility(
@@ -534,10 +536,37 @@ async def test_eligibility_group_rules(
 
 
 @pytest.mark.asyncio
+async def test_stored_route_keeps_its_key_when_an_entry_is_no_longer_valid() -> None:
+    """A stored route with an id now outside the bounds drops that entry, not the route."""
+    key = model_prefs_mod.DALTON_NOTIFY_ROUTES_KEY
+    stored = {
+        "task-mixed": ["feishu:user:ou_1", "feishu:chat:oc_g_id"],
+        "task-stale": ["feishu:user:ou_1", "discord:user:123"],
+    }
+    routes = model_prefs_mod._normalize_stored_value(key, stored)
+    assert routes == {"task-mixed": ["feishu:chat:oc_g_id"], "task-stale": []}
+
+    # The emptied route still means "deliver nowhere": no fallback to personal targets.
+    automation = {"name": "task-stale", "user_id": "u-1"}
+    fns = _route_test_fns(targets=["feishu:user:ou_a_id"], routes=routes)
+    allowed, reason, effective = await evaluate_user_notify_eligibility(
+        "u-1",
+        automation,
+        resolve_enabled_fn=fns[0],
+        resolve_overrides_fn=fns[1],
+        resolve_targets_fn=fns[2],
+        resolve_routes_fn=fns[3],
+        is_admin_fn=create_autospec(resolve_dalton_notify_enabled, return_value=True),
+    )
+    assert allowed is False
+    assert effective == []
+
+
+@pytest.mark.asyncio
 async def test_on_automation_settled_delivers_route_personal_plus_group() -> None:
-    personal = ["feishu:user:ou_a", "feishu:user:ou_b"]
+    personal = ["feishu:user:ou_a_id", "feishu:user:ou_b_id"]
     routes = {
-        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g", "feishu:user:ou_b"]
+        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_b_id"]
     }
     fns = _route_test_fns(targets=personal, routes=routes)
     verdict_fn = create_autospec(
@@ -576,9 +605,9 @@ async def test_on_automation_settled_delivers_route_personal_plus_group() -> Non
         frontend_url_fn=url_fn,
     )
     assert pushed is True
-    assert posted == [["feishu:user:ou_b"], ["feishu:chat:oc_g"]]
+    assert posted == [["feishu:user:ou_b_id"], ["feishu:chat:oc_g_id"]]
     claimed = {call.args[2] for call in claim_fn.await_args_list}
-    assert claimed == {"feishu:user:ou_b", "feishu:chat:oc_g"}
+    assert claimed == {"feishu:user:ou_b_id", "feishu:chat:oc_g_id"}
 
 
 @pytest.mark.asyncio
@@ -597,7 +626,7 @@ async def test_retry_path_applies_the_same_route_rule(
             "automation_id": "auto-1",
             "user_id": "u-member",
             "channel": "feishu",
-            "target": "feishu:chat:oc_g",
+            "target": "feishu:chat:oc_g_id",
             "payload_json": {
                 "text": "GOOGL · 财报 T0 快讯",
                 "automation_name": "dalton-googl-earn-2026q1-t0",
@@ -654,8 +683,8 @@ async def test_retry_path_applies_the_same_route_rule(
     post_fn = create_autospec(post_bridge_notify, return_value={"ok": True})
 
     fns = _route_test_fns(
-        targets=["feishu:user:ou_a"],
-        routes={"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g", "feishu:user:ou_a"]},
+        targets=["feishu:user:ou_a_id"],
+        routes={"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_a_id"]},
     )
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
     sent = await retry_failed_notify_deliveries(
@@ -670,7 +699,7 @@ async def test_retry_path_applies_the_same_route_rule(
     assert sent == 0
     post_fn.assert_not_called()
     # The group row is skipped for a non-admin owner.
-    assert marks == [("skipped", "feishu:chat:oc_g", "target_removed")]
+    assert marks == [("skipped", "feishu:chat:oc_g_id", "target_removed")]
 
 
 # ---------------------------------------------------------------------------
@@ -878,7 +907,7 @@ def test_list_bot_chats_paginates_and_returns_only_id_and_name(
                 "data": {
                     "items": [
                         {
-                            "chat_id": "oc_g3",
+                            "chat_id": "oc_g3_id",
                             "name": "群三",
                             "owner_id": "ou_owner_secret",
                             "member_count": 42,
@@ -890,7 +919,7 @@ def test_list_bot_chats_paginates_and_returns_only_id_and_name(
         return 200, {
             "code": 0,
             "data": {
-                "items": [{"chat_id": "oc_g1", "name": "群一", "owner_id": "ou_x"}],
+                "items": [{"chat_id": "oc_g1_id", "name": "群一", "owner_id": "ou_x_id"}],
                 "has_more": True,
                 "page_token": "p2",
             },
@@ -900,8 +929,8 @@ def test_list_bot_chats_paginates_and_returns_only_id_and_name(
     client = rb.FeishuClient("fake-app-id", "fake-app-secret", timeout_s=1.0)
     chats = client.list_bot_chats()
     assert chats == [
-        {"chat_id": "oc_g1", "name": "群一"},
-        {"chat_id": "oc_g3", "name": "群三"},
+        {"chat_id": "oc_g1_id", "name": "群一"},
+        {"chat_id": "oc_g3_id", "name": "群三"},
     ]
     assert len([c for c in calls if "im/v1/chats" in c["url"]]) == 2
 
@@ -918,7 +947,7 @@ async def test_handle_feishu_chats_paths(
             "code": 0,
             "data": {
                 "items": [
-                    {"chat_id": "oc_g1", "name": "投研群", "owner_id": "ou_owner"}
+                    {"chat_id": "oc_g1_id", "name": "投研群", "owner_id": "ou_owner"}
                 ]
             },
         }
@@ -928,7 +957,7 @@ async def test_handle_feishu_chats_paths(
     code, resp = await bridge.handle_feishu_chats({})
     assert code == 200
     # Only chat_id and name leave the bridge — no owner ids or counts.
-    assert resp == {"ok": True, "chats": [{"chat_id": "oc_g1", "name": "投研群"}]}
+    assert resp == {"ok": True, "chats": [{"chat_id": "oc_g1_id", "name": "投研群"}]}
 
     # No credentials -> 503.
     bridge_off = _make_bridge(tmp_path, monkeypatch, feishu_creds=False)
@@ -1010,14 +1039,14 @@ async def test_discover_feishu_notify_groups_caches_success_only(
         _ = body
         assert route == "chats"
         calls["n"] += 1
-        return {"ok": True, "chats": [{"chat_id": "oc_g1", "name": "投研群", "extra": "x"}]}
+        return {"ok": True, "chats": [{"chat_id": "oc_g1_id", "name": "投研群", "extra": "x"}]}
 
     monkeypatch.setattr(groups_mod, "post_bridge_feishu", _fake_bridge)
     monkeypatch.setattr(groups_mod, "_groups_cache", None)
 
     g1 = await groups_mod.discover_feishu_notify_groups()
     g2 = await groups_mod.discover_feishu_notify_groups()
-    assert g1 == [{"chat_id": "oc_g1", "name": "投研群"}]
+    assert g1 == [{"chat_id": "oc_g1_id", "name": "投研群"}]
     assert g2 == g1
     assert calls["n"] == 1
 
@@ -1059,11 +1088,11 @@ async def test_feishu_groups_endpoint_pm_only(
 
     async def _fake_bridge(route: str, body: dict[str, Any]) -> dict[str, Any]:
         _ = (route, body)
-        return {"ok": True, "chats": [{"chat_id": "oc_g1", "name": "投研群"}]}
+        return {"ok": True, "chats": [{"chat_id": "oc_g1_id", "name": "投研群"}]}
 
     monkeypatch.setattr(groups_mod, "post_bridge_feishu", _fake_bridge)
     res = await dalton_notify_feishu_groups_endpoint(user_id="u-pm")
-    assert res == {"ok": True, "groups": [{"chat_id": "oc_g1", "name": "投研群"}]}
+    assert res == {"ok": True, "groups": [{"chat_id": "oc_g1_id", "name": "投研群"}]}
 
 
 @pytest.mark.asyncio
@@ -1330,7 +1359,7 @@ async def test_admin_with_no_personal_targets_still_delivers_routed_groups() -> 
     """r6 #1: an admin who configured only groups (no personal targets) still
     gets a group-routed task delivered; a non-admin in the same shape skips."""
     automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-owner"}
-    routes = {"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g"]}
+    routes = {"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id"]}
     admin_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
 
@@ -1344,7 +1373,7 @@ async def test_admin_with_no_personal_targets_still_delivers_routed_groups() -> 
         resolve_routes_fn=fns[3],
         is_admin_fn=admin_fn,
     )
-    assert (allowed, reason, effective) == (True, None, ["feishu:chat:oc_g"])
+    assert (allowed, reason, effective) == (True, None, ["feishu:chat:oc_g_id"])
 
     allowed_member, reason_member, effective_member = await evaluate_user_notify_eligibility(
         "u-owner",
@@ -1385,23 +1414,23 @@ async def test_deleting_the_only_routed_personal_target_stops_delivery() -> None
     task_name = "dalton-googl-earn-2026q1-t0"
     automation = {"name": task_name, "user_id": "u-1"}
     effective = {
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"],
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
         DALTON_NOTIFY_ROUTES_KEY: {
-            task_name: ["feishu:user:ou_a"],
-            "task-other": ["feishu:user:ou_a", "feishu:user:ou_b"],
+            task_name: ["feishu:user:ou_a_id"],
+            "task-other": ["feishu:user:ou_a_id", "feishu:user:ou_b_id"],
         },
     }
-    patch = {DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"]}
+    patch = {DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"]}
     validate_dalton_model_preferences(patch, effective_model_preference=effective)
     assert patch[DALTON_NOTIFY_ROUTES_KEY] == {
         task_name: [],
-        "task-other": ["feishu:user:ou_b"],
+        "task-other": ["feishu:user:ou_b_id"],
     }
 
     # A stored [] resolves to deliver-nowhere, whatever the role.
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
     fns = _route_test_fns(
-        targets=["feishu:user:ou_b"], routes={task_name: []}
+        targets=["feishu:user:ou_b_id"], routes={task_name: []}
     )
     allowed, reason, effective_targets = await evaluate_user_notify_eligibility(
         "u-1",
@@ -1446,16 +1475,16 @@ def test_partial_route_patch_cleans_stored_entries_too() -> None:
     target must also clean the same target out of stored routes the patch
     never named (the one-level effective bag cannot show them)."""
     stored = {
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a", "feishu:user:ou_b"],
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a_id", "feishu:user:ou_b_id"],
         DALTON_NOTIFY_ROUTES_KEY: {
-            "task-named": ["feishu:user:ou_a"],
-            "task-stored": ["feishu:user:ou_a"],
+            "task-named": ["feishu:user:ou_a_id"],
+            "task-stored": ["feishu:user:ou_a_id"],
         },
     }
     patch = {
-        # The user removed ou_a AND rewrote task-named in one request.
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"],
-        DALTON_NOTIFY_ROUTES_KEY: {"task-named": ["feishu:user:ou_b"]},
+        # The user removed ou_a_id AND rewrote task-named in one request.
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
+        DALTON_NOTIFY_ROUTES_KEY: {"task-named": ["feishu:user:ou_b_id"]},
     }
     # The effective bag users.py builds is a one-level merge: the patch's own
     # targets and routes replace the stored ones whole, so `task-stored` is
@@ -1463,8 +1492,8 @@ def test_partial_route_patch_cleans_stored_entries_too() -> None:
     validate_dalton_model_preferences(
         patch,
         effective_model_preference={
-            DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"],
-            DALTON_NOTIFY_ROUTES_KEY: {"task-named": ["feishu:user:ou_b"]},
+            DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
+            DALTON_NOTIFY_ROUTES_KEY: {"task-named": ["feishu:user:ou_b_id"]},
         },
         stored_model_preference=stored,
     )
@@ -1505,10 +1534,10 @@ async def test_deleting_a_personal_target_survives_group_discovery_failures(
     # group into the patch, then the gate sees the original submission.
     patch = {DALTON_NOTIFY_TARGETS_KEY: []}
     stored = {
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a"],
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a_id"],
         DALTON_NOTIFY_ROUTES_KEY: {
-            "task-keep": ["feishu:user:ou_a", "feishu:chat:oc_gone_group"],
-            "task-only-b": ["feishu:user:ou_a"],
+            "task-keep": ["feishu:user:ou_a_id", "feishu:chat:oc_gone_group"],
+            "task-only-b": ["feishu:user:ou_a_id"],
         },
     }
     submitted_routes = patch.get(DALTON_NOTIFY_ROUTES_KEY)
@@ -1567,36 +1596,36 @@ def test_cleanup_merges_on_normalized_route_keys() -> None:
     stored `T` after normalization — not coexist with it and let the stale
     stored value survive the cleanup."""
     stored = {
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a", "feishu:user:ou_b"],
-        DALTON_NOTIFY_ROUTES_KEY: {"T": ["feishu:user:ou_a"]},
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_a_id", "feishu:user:ou_b_id"],
+        DALTON_NOTIFY_ROUTES_KEY: {"T": ["feishu:user:ou_a_id"]},
         # Label keys are target-shaped; the submitted copy pads with spaces.
-        DALTON_NOTIFY_TARGET_LABELS_KEY: {"feishu:user:ou_a": "旧别名"},
+        DALTON_NOTIFY_TARGET_LABELS_KEY: {"feishu:user:ou_a_id": "旧别名"},
     }
-    # The user deletes ou_a, rewrites task T (spelled " T ") to ou_b, and
-    # clears ou_a's label (its key spelled with padding spaces).
+    # The user deletes ou_a_id, rewrites task T (spelled " T ") to ou_b_id, and
+    # clears ou_a_id's label (its key spelled with padding spaces).
     patch = {
-        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"],
-        DALTON_NOTIFY_ROUTES_KEY: {" T ": ["feishu:user:ou_b"]},
-        DALTON_NOTIFY_TARGET_LABELS_KEY: {" feishu:user:ou_a ": None},
+        DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
+        DALTON_NOTIFY_ROUTES_KEY: {" T ": ["feishu:user:ou_b_id"]},
+        DALTON_NOTIFY_TARGET_LABELS_KEY: {" feishu:user:ou_a_id ": None},
     }
     validate_dalton_model_preferences(
         patch,
         effective_model_preference={
-            DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b"],
-            DALTON_NOTIFY_ROUTES_KEY: {" T ": ["feishu:user:ou_b"]},
-            DALTON_NOTIFY_TARGET_LABELS_KEY: {" feishu:user:ou_a ": None},
+            DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
+            DALTON_NOTIFY_ROUTES_KEY: {" T ": ["feishu:user:ou_b_id"]},
+            DALTON_NOTIFY_TARGET_LABELS_KEY: {" feishu:user:ou_a_id ": None},
         },
         stored_model_preference=stored,
     )
     # One T entry, the submitted one — the stored T (naming the deleted
-    # ou_a) did not come back through an unnormalized key.
+    # ou_a_id) did not come back through an unnormalized key.
     routes = patch[DALTON_NOTIFY_ROUTES_KEY]
-    assert routes["T"] == ["feishu:user:ou_b"]
+    assert routes["T"] == ["feishu:user:ou_b_id"]
     assert " T " not in routes
     # Labels merge on the normalized key too: the stored alias is deleted,
     # not duplicated under both spellings.
     labels = patch[DALTON_NOTIFY_TARGET_LABELS_KEY]
-    assert labels == {"feishu:user:ou_a": None}
+    assert labels == {"feishu:user:ou_a_id": None}
 
 
 # ---------------------------------------------------------------------------
@@ -1715,9 +1744,9 @@ async def test_dispatch_group_targets_follow_owner_tier_internal_vs_external(
     import src.dalton.access_tiers as access_tiers_mod
 
     automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-internal"}
-    personal = ["feishu:user:ou_a"]
+    personal = ["feishu:user:ou_a_id"]
     routes = {
-        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g", "feishu:user:ou_a"]
+        "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_a_id"]
     }
     fns = _route_test_fns(targets=personal, routes=routes)
 
@@ -1749,7 +1778,7 @@ async def test_dispatch_group_targets_follow_owner_tier_internal_vs_external(
         assert (allowed, reason, effective) == (
             True,
             None,
-            ["feishu:user:ou_a", "feishu:chat:oc_g"],
+            ["feishu:user:ou_a_id", "feishu:chat:oc_g_id"],
         )
 
     for uid in ("u-external", "u-boom"):
@@ -1764,7 +1793,7 @@ async def test_dispatch_group_targets_follow_owner_tier_internal_vs_external(
         assert (allowed, reason, effective) == (
             True,
             None,
-            ["feishu:user:ou_a"],
+            ["feishu:user:ou_a_id"],
         )
 
 
@@ -1838,7 +1867,7 @@ async def test_dalton_notify_settings_list_returns_targets_groups_routes_and_swi
         "resolve_dalton_notify_routes",
         create_autospec(
             resolve_dalton_notify_routes,
-            return_value={"dalton-nvda-earn-2026q1-t0": ["feishu:chat:oc_g1"]},
+            return_value={"dalton-nvda-earn-2026q1-t0": ["feishu:chat:oc_g1_id"]},
         ),
     )
     monkeypatch.setattr(
@@ -1861,7 +1890,7 @@ async def test_dalton_notify_settings_list_returns_targets_groups_routes_and_swi
         "discover_feishu_notify_groups",
         create_autospec(
             groups_mod.discover_feishu_notify_groups,
-            return_value=[{"chat_id": "oc_g1", "name": "半导体投研群"}],
+            return_value=[{"chat_id": "oc_g1_id", "name": "半导体投研群"}],
         ),
     )
 
@@ -1879,8 +1908,8 @@ async def test_dalton_notify_settings_list_returns_targets_groups_routes_and_swi
     assert payload["groups_available"] is True
     assert payload["groups"] == [
         {
-            "chat_id": "oc_g1",
-            "target": "feishu:chat:oc_g1",
+            "chat_id": "oc_g1_id",
+            "target": "feishu:chat:oc_g1_id",
             "name": "半导体投研群",
         }
     ]
@@ -1889,9 +1918,9 @@ async def test_dalton_notify_settings_list_returns_targets_groups_routes_and_swi
     assert auto_item["automation_id"] == "auto-nvda-1"
     assert auto_item["name"] == "dalton-nvda-earn-2026q1-t0"
     assert auto_item["notify_enabled"] is True
-    assert auto_item["route_targets"] == ["feishu:chat:oc_g1"]
+    assert auto_item["route_targets"] == ["feishu:chat:oc_g1_id"]
     assert auto_item["effective_targets"] == [
-        {"target": "feishu:chat:oc_g1", "display": "半导体投研群 (feishu:chat:oc_g1)"}
+        {"target": "feishu:chat:oc_g1_id", "display": "半导体投研群 (feishu:chat:oc_g1_id)"}
     ]
 
     # When group discovery is unavailable, list still succeeds and reports groups_available=False.
@@ -1955,7 +1984,7 @@ async def test_dalton_notify_settings_set_route_rejects_foreign_task_unconfigure
         "discover_feishu_notify_groups",
         create_autospec(
             groups_mod.discover_feishu_notify_groups,
-            return_value=[{"chat_id": "oc_g1", "name": "半导体投研群"}],
+            return_value=[{"chat_id": "oc_g1_id", "name": "半导体投研群"}],
         ),
     )
     confirm_spy = create_autospec(
@@ -1973,7 +2002,7 @@ async def test_dalton_notify_settings_set_route_rejects_foreign_task_unconfigure
             {
                 "action": "set_route",
                 "automation": "someone-elses-task",
-                "targets": ["feishu:chat:oc_g1"],
+                "targets": ["feishu:chat:oc_g1_id"],
             }
         ),
         config=cfg,
@@ -2051,7 +2080,7 @@ async def test_dalton_notify_settings_set_route_confirm_writes_via_shared_valida
     upserted_patches: list[dict[str, Any]] = []
     _mock_locked_prefs_db(monkeypatch, stored_prefs, upserted_patches)
 
-    discovered_groups = [{"chat_id": "oc_g1", "name": "半导体投研群"}]
+    discovered_groups = [{"chat_id": "oc_g1_id", "name": "半导体投研群"}]
     monkeypatch.setattr(
         notify_tools_mod,
         "discover_feishu_notify_groups",
@@ -2109,7 +2138,7 @@ async def test_dalton_notify_settings_set_route_confirm_writes_via_shared_valida
     assert confirm_payload["name"] == "设置定时任务推送"
     assert confirm_payload["args"] == {
         "任务": "dalton-nvda-earn-2026q1-t0",
-        "推送到": ["我本人（个人，feishu:user:ou_me_1）", "半导体投研群（群，oc_g1）"],
+        "推送到": ["我本人（个人，feishu:user:ou_me_1）", "半导体投研群（群，oc_g1_id）"],
         "提示": "你的推送总开关目前是关的：请在设置的「消息与渠道」中打开「自动推送与接收账号」（搜索名：消息推送与接收账号）里的「自动推送总开关」后才会推送",
     }
     assert "dalton-nvda-earn-2026q1-t0 →" in confirm_payload["summary"]
@@ -2133,7 +2162,7 @@ async def test_dalton_notify_settings_set_route_confirm_writes_via_shared_valida
     )
     res_approved = json.loads(cmd_approved.update["messages"][0].content)
     assert res_approved["success"] is True
-    assert res_approved["targets"] == ["feishu:user:ou_me_1", "feishu:chat:oc_g1"]
+    assert res_approved["targets"] == ["feishu:user:ou_me_1", "feishu:chat:oc_g1_id"]
     assert res_approved["notify_enabled"] is False
     assert "你的推送总开关目前是关的：请在设置的「消息与渠道」中打开「自动推送与接收账号」（搜索名：消息推送与接收账号）里的「自动推送总开关」后才会推送" in res_approved["note"]
     assert "你的推送总开关目前是关的：请在设置的「消息与渠道」中打开「自动推送与接收账号」（搜索名：消息推送与接收账号）里的「自动推送总开关」后才会推送" in res_approved["summary"]
@@ -2142,7 +2171,7 @@ async def test_dalton_notify_settings_set_route_confirm_writes_via_shared_valida
     assert len(upserted_patches) == 1
     written = upserted_patches[0]
     assert written["dalton_notify_routes"] == {
-        "automation:a-1": ["feishu:user:ou_me_1", "feishu:chat:oc_g1"]
+        "automation:a-1": ["feishu:user:ou_me_1", "feishu:chat:oc_g1_id"]
     }
     assert "dalton_notify_enabled" not in written
     assert written["dalton_notify_overrides"] == {
@@ -2351,15 +2380,15 @@ async def test_dalton_notify_settings_test_sends_only_to_routed_targets(
         ),
     )
     # User has 2 personal targets and 2 discovered groups, but the automation route
-    # only includes ou_a and oc_g1.
-    personal_list = ["feishu:user:ou_a", "feishu:user:ou_b"]
-    labels_map = {"feishu:user:ou_a": "分析师A", "feishu:user:ou_b": "分析师B"}
+    # only includes ou_a_id and oc_g1_id.
+    personal_list = ["feishu:user:ou_a_id", "feishu:user:ou_b_id"]
+    labels_map = {"feishu:user:ou_a_id": "分析师A", "feishu:user:ou_b_id": "分析师B"}
     routes_map = {
-        "dalton-nvda-earn-2026q1-t0": ["feishu:user:ou_a", "feishu:chat:oc_g1"]
+        "dalton-nvda-earn-2026q1-t0": ["feishu:user:ou_a_id", "feishu:chat:oc_g1_id"]
     }
     groups_list = [
-        {"chat_id": "oc_g1", "name": "核心群1"},
-        {"chat_id": "oc_g2", "name": "其他群2"},
+        {"chat_id": "oc_g1_id", "name": "核心群1"},
+        {"chat_id": "oc_g2_id", "name": "其他群2"},
     ]
 
     monkeypatch.setattr(
@@ -2432,10 +2461,10 @@ async def test_dalton_notify_settings_test_sends_only_to_routed_targets(
     )
     payload = json.loads(cmd.update["messages"][0].content)
     assert payload["success"] is True
-    assert sent_targets == ["feishu:user:ou_a", "feishu:chat:oc_g1"]
+    assert sent_targets == ["feishu:user:ou_a_id", "feishu:chat:oc_g1_id"]
     assert [r["target"] for r in payload["results"]] == [
-        "feishu:user:ou_a",
-        "feishu:chat:oc_g1",
+        "feishu:user:ou_a_id",
+        "feishu:chat:oc_g1_id",
     ]
     assert all(r["ok"] is True for r in payload["results"])
 
@@ -2612,7 +2641,7 @@ async def test_custom_automation_with_group_route_pushes_on_settled_and_unrouted
         "name": "Morning Macro Digest",
         "user_id": "u-pm",
     }
-    personal = ["feishu:user:ou_pm"]
+    personal = ["feishu:user:ou_pm_id"]
     verdict_fn = create_autospec(get_verdict_for_execution, return_value=None)
     url_fn = create_autospec(
         get_dalton_frontend_url, return_value="https://dalton.example.com"
@@ -2720,7 +2749,7 @@ async def test_set_route_rejects_excluded_automations_and_test_requires_explicit
         notify_tools_mod,
         "resolve_dalton_notify_targets",
         create_autospec(
-            resolve_dalton_notify_targets, return_value=["feishu:user:ou_me"]
+            resolve_dalton_notify_targets, return_value=["feishu:user:ou_me_id"]
         ),
     )
     monkeypatch.setattr(
@@ -2728,7 +2757,7 @@ async def test_set_route_rejects_excluded_automations_and_test_requires_explicit
         "resolve_dalton_notify_target_labels",
         create_autospec(
             resolve_dalton_notify_target_labels,
-            return_value={"feishu:user:ou_me": "我本人"},
+            return_value={"feishu:user:ou_me_id": "我本人"},
         ),
     )
     monkeypatch.setattr(
@@ -2826,7 +2855,7 @@ async def test_set_route_concurrent_modification_preserves_other_task_route(
     upserted_patches: list[dict[str, Any]] = []
     _mock_locked_prefs_db(monkeypatch, stored_prefs, upserted_patches)
 
-    discovered_groups = [{"chat_id": "oc_g1", "name": "半导体投研群"}]
+    discovered_groups = [{"chat_id": "oc_g1_id", "name": "半导体投研群"}]
     monkeypatch.setattr(
         notify_tools_mod,
         "discover_feishu_notify_groups",
@@ -2851,7 +2880,7 @@ async def test_set_route_concurrent_modification_preserves_other_task_route(
         # Another writer updates Morning Macro Digest while this tool call is paused on HITL.
         stored_prefs["model_preference"]["dalton_notify_routes"][
             "Morning Macro Digest"
-        ] = ["feishu:chat:oc_g1"]
+        ] = ["feishu:chat:oc_g1_id"]
         stored_prefs["model_preference"]["dalton_notify_overrides"][
             "Morning Macro Digest"
         ] = True
@@ -2902,7 +2931,7 @@ async def test_set_route_concurrent_modification_preserves_other_task_route(
     }
     # Deep merge preserved the concurrent change to Morning Macro Digest:
     assert stored_prefs["model_preference"]["dalton_notify_routes"] == {
-        "Morning Macro Digest": ["feishu:chat:oc_g1"],
+        "Morning Macro Digest": ["feishu:chat:oc_g1_id"],
         "automation:a-1": ["feishu:user:ou_me_1"],
     }
     assert stored_prefs["model_preference"]["dalton_notify_overrides"] == {
@@ -3058,8 +3087,8 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
     _mock_locked_prefs_db(monkeypatch, stored_prefs, upserted)
 
     discovered_groups = [
-        {"chat_id": "oc_g1", "name": "宏观投研群"},
-        {"chat_id": "oc_g2", "name": "策略复盘群"},
+        {"chat_id": "oc_g1_id", "name": "宏观投研群"},
+        {"chat_id": "oc_g2_id", "name": "策略复盘群"},
     ]
     discover_mock = create_autospec(
         groups_mod.discover_feishu_notify_groups,
@@ -3124,7 +3153,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
     assert res_dup1["automation_id"] == "auto-dup-1"
     assert res_dup1["route_key"] == "automation:auto-dup-1"
     assert stored_prefs["model_preference"]["dalton_notify_routes"] == {
-        "automation:auto-dup-1": ["feishu:chat:oc_g1"],
+        "automation:auto-dup-1": ["feishu:chat:oc_g1_id"],
     }
     assert (
         stored_prefs["model_preference"]["dalton_notify_overrides"][
@@ -3180,7 +3209,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
         frontend_url_fn=url_fn,
     )
     assert pushed_1 is True
-    assert posted_targets == [["feishu:chat:oc_g1"]]
+    assert posted_targets == [["feishu:chat:oc_g1_id"]]
 
     pushed_2 = await on_automation_settled(
         automation=user_automations[1],
@@ -3199,7 +3228,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
         frontend_url_fn=url_fn,
     )
     assert pushed_2 is False
-    assert posted_targets == [["feishu:chat:oc_g1"]]
+    assert posted_targets == [["feishu:chat:oc_g1_id"]]
 
     # 4. Two tasks differing only by case ("Macro Digest" vs "macro digest"):
     #    Configure "Macro Digest" by exact name -> matches only auto-case-upper,
@@ -3247,7 +3276,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
         frontend_url_fn=url_fn,
     )
     assert pushed_upper is True
-    assert posted_targets == [["feishu:chat:oc_g2"]]
+    assert posted_targets == [["feishu:chat:oc_g2_id"]]
 
     pushed_lower = await on_automation_settled(
         automation=user_automations[3],
@@ -3266,7 +3295,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
         frontend_url_fn=url_fn,
     )
     assert pushed_lower is False
-    assert posted_targets == [["feishu:chat:oc_g2"]]
+    assert posted_targets == [["feishu:chat:oc_g2_id"]]
 
 
 @pytest.mark.asyncio
@@ -3317,7 +3346,7 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
             },
             "dalton_notify_overrides": {},
             "dalton_notify_routes": {
-                "automation:a-snap-1": ["feishu:chat:oc_g1"],
+                "automation:a-snap-1": ["feishu:chat:oc_g1_id"],
             },
         },
         "other_preference": {},
@@ -3326,8 +3355,8 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     _mock_locked_prefs_db(monkeypatch, stored_prefs, upserted)
 
     discovered_groups = [
-        {"chat_id": "oc_g1", "name": "核心群1"},
-        {"chat_id": "oc_g2", "name": "其他群2"},
+        {"chat_id": "oc_g1_id", "name": "核心群1"},
+        {"chat_id": "oc_g2_id", "name": "其他群2"},
     ]
     discover_mock = create_autospec(
         groups_mod.discover_feishu_notify_groups,
@@ -3406,15 +3435,15 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     assert "old_targets" not in res_label_changed
     assert upserted == []
 
-    # 2. Waiting for test confirmation, route is changed from oc_g1 to oc_g2 -> approve refuses send
+    # 2. Waiting for test confirmation, route is changed from oc_g1_id to oc_g2_id -> approve refuses send
     def _confirm_with_route_swap(
         action_type: str, payload: dict[str, Any]
     ) -> tuple[bool, dict[str, Any]]:
         _ = action_type
-        assert payload["args"]["推送到"] == ["核心群1（群，oc_g1）"]
+        assert payload["args"]["推送到"] == ["核心群1（群，oc_g1_id）"]
         stored_prefs["model_preference"]["dalton_notify_routes"][
             "automation:a-snap-1"
-        ] = ["feishu:chat:oc_g2"]
+        ] = ["feishu:chat:oc_g2_id"]
         return (
             True,
             {"decisions": [{"type": "approve", "confirm_token": payload["confirm_token"]}]},
@@ -3439,11 +3468,11 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     assert res_test_changed["success"] is False
     assert (
         res_test_changed["error"]
-        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-snap-1）→ 目标：feishu:chat:oc_g2。如需继续请重新发起。"
+        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-snap-1）→ 目标：feishu:chat:oc_g2_id。如需继续请重新发起。"
     )
     assert "原目标" not in res_test_changed["error"]
     assert "原任务" not in res_test_changed["error"]
-    assert res_test_changed["current_targets"] == ["feishu:chat:oc_g2"]
+    assert res_test_changed["current_targets"] == ["feishu:chat:oc_g2_id"]
     assert "old_targets" not in res_test_changed
     assert sent_targets == []
 
@@ -3484,7 +3513,7 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     assert res_task_recreated["success"] is False
     assert (
         res_task_recreated["error"]
-        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-snap-2）→ 目标：feishu:chat:oc_g1。如需继续请重新发起。"
+        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-snap-2）→ 目标：feishu:chat:oc_g1_id。如需继续请重新发起。"
     )
     assert "原任务" not in res_task_recreated["error"]
     assert "原目标" not in res_task_recreated["error"]
@@ -3562,7 +3591,7 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     assert res_unchanged["success"] is True
     assert res_unchanged["targets"] == [
         "feishu:user:ou_imposter",
-        "feishu:chat:oc_g1",
+        "feishu:chat:oc_g1_id",
     ]
     assert len(upserted) == 1
 
@@ -3641,7 +3670,7 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
             },
             "dalton_notify_overrides": {},
             "dalton_notify_routes": {
-                "automation:a-rerun-1": ["feishu:chat:oc_g1"],
+                "automation:a-rerun-1": ["feishu:chat:oc_g1_id"],
             },
         },
         "other_preference": {},
@@ -3650,8 +3679,8 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
     _mock_locked_prefs_db(monkeypatch, stored_prefs, upserted)
 
     discovered_groups = [
-        {"chat_id": "oc_g1", "name": "群A"},
-        {"chat_id": "oc_g2", "name": "群B"},
+        {"chat_id": "oc_g1_id", "name": "群A"},
+        {"chat_id": "oc_g2_id", "name": "群B"},
     ]
     discover_mock = create_autospec(
         groups_mod.discover_feishu_notify_groups,
@@ -3682,7 +3711,7 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
         _ = action_type
         raise _PausedForConfirm(payload)
 
-    # Case A: test action — 1st call pauses on route [oc_g1]; route changes to [oc_g2];
+    # Case A: test action — 1st call pauses on route [oc_g1_id]; route changes to [oc_g2_id];
     # 2nd call re-runs from top carrying 1st call's confirm_token
     monkeypatch.setattr(
         notify_tools_mod,
@@ -3698,12 +3727,12 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
             config=cfg,
         )
     old_test_token = paused_test.value.payload["confirm_token"]
-    assert paused_test.value.payload["targets"] == ["feishu:chat:oc_g1"]
+    assert paused_test.value.payload["targets"] == ["feishu:chat:oc_g1_id"]
 
     # State changes while waiting for confirmation
     stored_prefs["model_preference"]["dalton_notify_routes"][
         "automation:a-rerun-1"
-    ] = ["feishu:chat:oc_g2"]
+    ] = ["feishu:chat:oc_g2_id"]
 
     # 2nd call (resume): re-runs from top and brings back old_test_token
     monkeypatch.setattr(
@@ -3729,14 +3758,14 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
     assert sent_targets == []
     assert (
         res_resume_test["error"]
-        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-rerun-1）→ 目标：feishu:chat:oc_g2。如需继续请重新发起。"
+        == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-rerun-1）→ 目标：feishu:chat:oc_g2_id。如需继续请重新发起。"
     )
     assert "原目标" not in res_resume_test["error"]
     assert "原任务" not in res_resume_test["error"]
-    assert "oc_g1" not in res_resume_test["error"]
+    assert "oc_g1_id" not in res_resume_test["error"]
     assert "old_targets" not in res_resume_test
     assert "old_automation" not in res_resume_test
-    assert res_resume_test["current_targets"] == ["feishu:chat:oc_g2"]
+    assert res_resume_test["current_targets"] == ["feishu:chat:oc_g2_id"]
 
     # Case B: set_route action — 1st call pauses on task a-rerun-1 and label "张三" -> ou_zhang;
     # while waiting, task is recreated as a-rerun-2 and label "张三" is reassigned to ou_imposter;
@@ -3838,7 +3867,7 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
         "model_preference": {
             "dalton_notify_targets": ["feishu:user:ou_me_1"],
             "dalton_notify_routes": {
-                "automation:a-1": ["feishu:chat:oc_g1", "feishu:chat:oc_g2"]
+                "automation:a-1": ["feishu:chat:oc_g1_id", "feishu:chat:oc_g2_id"]
             },
         },
         "other_preference": {},
@@ -3853,23 +3882,23 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
     )
     monkeypatch.setattr(groups_mod, "discover_feishu_notify_groups", unavailable_spy)
 
-    # Pure deletion: [oc_g1, oc_g2] -> [oc_g1]
+    # Pure deletion: [oc_g1_id, oc_g2_id] -> [oc_g1_id]
     res_del = await apply_dalton_notify_preference_patch(
         "u-internal",
-        {"dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1"]}},
+        {"dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1_id"]}},
     )
     assert res_del["model_preference"]["dalton_notify_routes"]["automation:a-1"] == [
-        "feishu:chat:oc_g1"
+        "feishu:chat:oc_g1_id"
     ]
     assert unavailable_spy.await_count == 0
 
-    # Unchanged keep: [oc_g1] -> [oc_g1]
+    # Unchanged keep: [oc_g1_id] -> [oc_g1_id]
     res_keep = await apply_dalton_notify_preference_patch(
         "u-internal",
-        {"dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1"]}},
+        {"dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1_id"]}},
     )
     assert res_keep["model_preference"]["dalton_notify_routes"]["automation:a-1"] == [
-        "feishu:chat:oc_g1"
+        "feishu:chat:oc_g1_id"
     ]
     assert unavailable_spy.await_count == 0
 
@@ -3879,15 +3908,15 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
             "u-internal",
             {
                 "dalton_notify_routes": {
-                    "automation:a-1": ["feishu:chat:oc_g1", "feishu:chat:oc_new"]
+                    "automation:a-1": ["feishu:chat:oc_g1_id", "feishu:chat:oc_new"]
                 }
             },
         )
     assert exc_503.value.status_code == 503
     assert unavailable_spy.await_count == 1
 
-    # 3. Pre-lock routes stale (get_user_preferences sees [oc_g1, oc_g2], but
-    # lock_user_preferences sees [oc_g1]): attempt 1 discovers outside the lock
+    # 3. Pre-lock routes stale (get_user_preferences sees [oc_g1_id, oc_g2_id], but
+    # lock_user_preferences sees [oc_g1_id]): attempt 1 discovers outside the lock
     # was skipped, raises FeishuGroupsPrefetchRequired inside the lock, rolls back,
     # prefetches outside the lock, and succeeds on attempt 2.
     order_events: list[str] = []
@@ -3900,7 +3929,7 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
             "model_preference": {
                 "dalton_notify_targets": ["feishu:user:ou_me_1"],
                 "dalton_notify_routes": {
-                    "automation:a-1": ["feishu:chat:oc_g1", "feishu:chat:oc_g2"]
+                    "automation:a-1": ["feishu:chat:oc_g1_id", "feishu:chat:oc_g2_id"]
                 },
             },
             "other_preference": {},
@@ -3914,7 +3943,7 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
         return {
             "model_preference": {
                 "dalton_notify_targets": ["feishu:user:ou_me_1"],
-                "dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1"]},
+                "dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1_id"]},
             },
             "other_preference": {},
         }
@@ -3923,8 +3952,8 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
         assert in_lock is False, "discover_feishu_notify_groups must not run inside the lock"
         order_events.append("discover_feishu_notify_groups")
         return [
-            {"chat_id": "oc_g1", "name": "群1"},
-            {"chat_id": "oc_g2", "name": "群2"},
+            {"chat_id": "oc_g1_id", "name": "群1"},
+            {"chat_id": "oc_g2_id", "name": "群2"},
         ]
 
     fake_tx = create_autospec(psycopg.AsyncTransaction, instance=True)
@@ -3957,13 +3986,13 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
         "u-internal",
         {
             "dalton_notify_routes": {
-                "automation:a-1": ["feishu:chat:oc_g1", "feishu:chat:oc_g2"]
+                "automation:a-1": ["feishu:chat:oc_g1_id", "feishu:chat:oc_g2_id"]
             }
         },
     )
     assert res_redo["model_preference"]["dalton_notify_routes"]["automation:a-1"] == [
-        "feishu:chat:oc_g1",
-        "feishu:chat:oc_g2",
+        "feishu:chat:oc_g1_id",
+        "feishu:chat:oc_g2_id",
     ]
     assert order_events == [
         "get_user_preferences",
@@ -3985,7 +4014,7 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
             return {
                 "model_preference": {
                     "dalton_notify_targets": ["feishu:user:ou_me_1"],
-                    "dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1"]},
+                    "dalton_notify_routes": {"automation:a-1": ["feishu:chat:oc_g1_id"]},
                 },
                 "other_preference": {},
             }
@@ -4003,7 +4032,7 @@ async def test_apply_dalton_notify_preference_patch_prefetch_redo_and_conflict(
             "u-internal",
             {
                 "dalton_notify_routes": {
-                    "automation:a-1": ["feishu:chat:oc_g1", "feishu:chat:oc_g2"]
+                    "automation:a-1": ["feishu:chat:oc_g1_id", "feishu:chat:oc_g2_id"]
                 }
             },
         )

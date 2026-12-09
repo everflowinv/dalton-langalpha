@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.colleague_outbound_guard import (
     OUTBOUND_GUARD_REFUSAL_MESSAGE,
     is_run_outbound_blocked,
@@ -1230,16 +1231,10 @@ async def get_thread_creator_user_id(
 
 def _parse_dm_notify_target(target: str) -> tuple[str, str] | None:
     """Parse ``feishu:user:<id>``, ``discord:user:<id>``, or ``weixin:user:<id>``."""
-    cleaned = str(target or "").strip()
-    parts = cleaned.split(":", 2)
-    if len(parts) != 3:
+    parsed = parse_channel_target(target)
+    if parsed is None or parsed.kind != "dm" or parsed.is_self:
         return None
-    platform, kind, recipient = parts[0].strip().lower(), parts[1].strip().lower(), parts[2].strip()
-    if kind != "user" or not recipient:
-        return None
-    if platform not in ("feishu", "discord", "weixin"):
-        return None
-    return platform, recipient
+    return parsed.platform, parsed.ident
 
 
 async def verify_personal_dm_target_bound(
