@@ -103,7 +103,7 @@ const APNS_TEAM_ID_KEY = 'APNS_TEAM_ID';
 const APNS_PRIVATE_KEY_KEY = 'APNS_PRIVATE_KEY';
 const APNS_BUNDLE_IDS_KEY = 'APNS_BUNDLE_IDS';
 
-// ── Batch 3 keys (B5: channel bots & runtime toggles, EVERFLOW only) ────────
+// ── Batch 3 keys (B5: channel bots & runtime toggles, follow channel capabilities) ─
 const DALTON_CAP_CHANNEL_GATEWAY_KEY = 'DALTON_CAP_CHANNEL_GATEWAY';
 const DALTON_CAP_CHANNEL_FEISHU_KEY = 'DALTON_CAP_CHANNEL_FEISHU';
 const DALTON_CAP_CHANNEL_DISCORD_KEY = 'DALTON_CAP_CHANNEL_DISCORD';
@@ -1120,6 +1120,9 @@ export default function DaltonDeploymentCredentialsPanel() {
     text: string;
     showRefresh?: boolean;
   } | null>(null);
+  // Set by the last save; kept apart from statusNotice so the applied-revision success
+  // message that replaces that notice leaves it in place.
+  const [googleSaveWarning, setGoogleSaveWarning] = useState<string | null>(null);
   const [pendingApplyTarget, setPendingApplyTarget] = useState<{
     revision: number;
     savedAtSeq: number;
@@ -1261,6 +1264,11 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
   }, [pendingApplyTarget, settingsQuery.data, settingsQuery.isError, snapshotSeq, t]);
 
+  // A refetch that finds the callback address eligible retires the save-time Google warning.
+  useEffect(() => {
+    if (settingsQuery.data?.google_redirect_uri_eligible === true) setGoogleSaveWarning(null);
+  }, [settingsQuery.data]);
+
   const saveMutation = useMutation({
     mutationFn: (payload: DeploymentSettingsUpdatePayload) =>
       updateDeploymentSettings(payload),
@@ -1356,6 +1364,11 @@ export default function DaltonDeploymentCredentialsPanel() {
           revision: targetRevision,
         }),
       });
+      setGoogleSaveWarning(
+        res.warnings?.includes('google_redirect_uri_ineligible')
+          ? `${t('settings:dalton.deploymentCredentials.googleSavedIneligible')} ${redirectReasonMessage(settingsQuery.data?.google_redirect_uri_reason ?? null, t)}`
+          : null,
+      );
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.deploymentSettings() });
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.capabilities() });
     },
@@ -1538,7 +1551,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   const apnsLockedEnvKey = resolveGroupLockedEnvKey(fields, 'apns');
   const apnsReadonly = apnsSource === 'env';
 
-  // Batch 3 Card F fields (channels, EVERFLOW only)
+  // Batch 3 Card F fields (channels; listed when the channel capabilities allow)
   const discordBotTokenField = findField(fields, DALTON_DISCORD_BOT_TOKEN_KEY);
   const discordAppIdField = findField(fields, DALTON_DISCORD_APPLICATION_ID_KEY);
   const discordBotSource = resolveGroupSource(fields, 'discord_bot');
@@ -2908,6 +2921,13 @@ export default function DaltonDeploymentCredentialsPanel() {
               }
             >
               {statusNotice.text}
+            </DaltonInlineNotice>
+          </div>
+        )}
+        {googleSaveWarning && (
+          <div className="mt-3">
+            <DaltonInlineNotice tone="warning" testId="deployment-credentials-google-save-warning">
+              {googleSaveWarning}
             </DaltonInlineNotice>
           </div>
         )}
@@ -4816,7 +4836,7 @@ export default function DaltonDeploymentCredentialsPanel() {
         </DaltonSettingsCard>
       )}
 
-      {/* ── Batch 3 · Card F: Channel Bots & Notification Delivery (`channels`, EVERFLOW only) ── */}
+      {/* ── Batch 3 · Card F: Channel Bots & Notification Delivery (`channels`, follows channel capabilities) ── */}
       {hasChannelsSection && (
         <DaltonSettingsCard
           id="deployment-credentials-channels"

@@ -650,6 +650,7 @@
       "googleDesc": "Create a Web application client in Google Cloud Console, add the redirect URI below, and save the Client ID and Client Secret.",
       "googleCallbackLabel": "Google OAuth Redirect URI",
       "googleIneligibleTitle": "Current site URL does not meet Google OAuth redirect URI requirements",
+      "googleSavedIneligible": "Google credentials saved. Members can connect Google once this site's callback address meets Google OAuth requirements.",
       "googleReasonRawIp": "Google OAuth requires an HTTPS domain with a public top-level suffix (or loopback http://localhost / http://127.0.0.1). Rerun init.sh with a compliant domain to update PUBLIC_APP_URL; Google connector toggles remain disabled.",
       "googleReasonPrivateTld": "The current domain uses a private suffix (such as .internal or .local). Use a subdomain under a public corporate domain and rerun init.sh to update PUBLIC_APP_URL; Google connector toggles remain disabled.",
       "googleReasonHttpsRequired": "Google OAuth requires HTTPS for non-loopback addresses. Configure an HTTPS domain and rerun init.sh to update PUBLIC_APP_URL; Google connector toggles remain disabled.",

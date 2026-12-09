@@ -610,6 +610,60 @@ class TestReadWriteValidationAndConflicts:
         # Confirm zero SQL touched user_vault_secrets
         assert all("user_vault_secrets" not in sql.lower() for sql in fake_db.executed_sql)
 
+    def test_google_save_on_ineligible_callback_saves_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_db = _FakeEncryptedStore()
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        monkeypatch.setattr(
+            setup_apply,
+            "refresh",
+            create_autospec(setup_apply.refresh, return_value={}),
+        )
+        monkeypatch.setattr(
+            setup_follow,
+            "publish_changed",
+            create_autospec(setup_follow.publish_changed, return_value=None),
+        )
+        monkeypatch.setenv("PUBLIC_APP_URL", "https://192.168.1.10")
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        put1 = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {
+                    "DALTON_GOOGLE_OAUTH_CLIENT_ID": "g-cid-1",
+                    "DALTON_GOOGLE_OAUTH_CLIENT_SECRET": FAKE_GOOGLE_SECRET,
+                    "DALTON_FEISHU_APP_ID": "cli_feishu_1",
+                    "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
+                },
+            },
+        )
+        assert put1.status_code == 200
+        assert put1.json()["revision"] == 1
+        assert set(put1.json()["changed"]) == {
+            "DALTON_GOOGLE_OAUTH_CLIENT_ID",
+            "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",
+            "DALTON_FEISHU_APP_ID",
+            "DALTON_FEISHU_APP_SECRET",
+        }
+        assert put1.json()["warnings"] == ["google_redirect_uri_ineligible"]
+
+        # Saving only non-Google fields carries no Google warning.
+        put2 = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_FEISHU_APP_ID": "cli_feishu_2"},
+            },
+        )
+        assert put2.status_code == 200
+        assert put2.json()["warnings"] == []
+
     def test_unknown_setting_half_group_and_sanitized_422_errors(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -2486,6 +2540,104 @@ class TestBatch2DeploymentCredentials:
 
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         assert dalton_settings.is_colleague_dispatch_enabled() is True
+
+    def test_restore_default_sharing_also_restores_dispatch_when_default_is_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Core: sharing defaults off, so restoring it also restores the saved dispatch switch.
+        client, store = self._setup_batch2_env(
+            monkeypatch,
+            profile="core",
+            rows={
+                "DALTON_CAP_COLLEAGUE_SHARING": "true",
+                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "true",
+            },
+        )
+        res = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_COLLEAGUE_SHARING": None},
+            },
+        )
+        assert res.status_code == 200
+        assert set(res.json()["changed"]) == {
+            "DALTON_CAP_COLLEAGUE_SHARING",
+            "DALTON_COLLEAGUE_DISPATCH_ENABLED",
+        }
+        assert "DALTON_CAP_COLLEAGUE_SHARING" not in store.rows
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in store.rows
+
+        # Everflow: sharing defaults on, so the saved dispatch switch stays.
+        client_ef, store_ef = self._setup_batch2_env(
+            monkeypatch,
+            profile="everflow",
+            rows={
+                "DALTON_CAP_COLLEAGUE_SHARING": "true",
+                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "true",
+            },
+        )
+        res_ef = client_ef.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_COLLEAGUE_SHARING": None},
+            },
+        )
+        assert res_ef.status_code == 200
+        assert res_ef.json()["changed"] == ["DALTON_CAP_COLLEAGUE_SHARING"]
+        assert store_ef.rows["DALTON_COLLEAGUE_DISPATCH_ENABLED"] == "true"
+
+    def test_restore_default_sharing_already_off_clears_saved_dispatch_false(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Core: sharing saved off and dispatch saved false; restoring sharing clears both.
+        client, store = self._setup_batch2_env(
+            monkeypatch,
+            profile="core",
+            rows={
+                "DALTON_CAP_COLLEAGUE_SHARING": "false",
+                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "false",
+            },
+        )
+        res = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_COLLEAGUE_SHARING": None},
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert set(res.json()["changed"]) == {
+            "DALTON_CAP_COLLEAGUE_SHARING",
+            "DALTON_COLLEAGUE_DISPATCH_ENABLED",
+        }
+        assert "DALTON_CAP_COLLEAGUE_SHARING" not in store.rows
+        assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in store.rows
+
+    def test_restore_default_sharing_keeps_env_held_dispatch_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Dispatch held by the server environment keeps its saved row.
+        client, store = self._setup_batch2_env(
+            monkeypatch,
+            profile="core",
+            rows={
+                "DALTON_CAP_COLLEAGUE_SHARING": "true",
+                "DALTON_COLLEAGUE_DISPATCH_ENABLED": "false",
+            },
+            env_at_start={"DALTON_COLLEAGUE_DISPATCH_ENABLED": "false"},
+        )
+        res = client.put(
+            ENDPOINT,
+            json={
+                "expected_revision": 1,
+                "values": {"DALTON_CAP_COLLEAGUE_SHARING": None},
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["changed"] == ["DALTON_CAP_COLLEAGUE_SHARING"]
+        assert store.rows["DALTON_COLLEAGUE_DISPATCH_ENABLED"] == "false"
 
     def test_all_ten_batch2_probes_with_autospec_doubles_and_zero_secret_leak(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -6059,7 +6211,8 @@ class TestStep4cPrimeOwnerGating:
         client = _make_client()
 
         # 1. Core default hides Batch 4 disabled embedding & whisper credentials;
-        #    Batch 3 channel keys stay Everflow-only until Step 4d frontend wiring.
+        #    Batch 3 channel keys follow the channel capabilities: the gateway URL
+        #    shows the master switch, Discord stays hidden while its capability is off.
         g0 = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g0.status_code == 200
         by_name0 = {f["name"]: f for f in g0.json()["fields"]}
@@ -6068,7 +6221,7 @@ class TestStep4cPrimeOwnerGating:
         assert by_name0["DALTON_CAP_CONVERSATION_ARCHIVE"]["owner_enabled"] is True
         assert "DALTON_EMBEDDING_API_KEY" not in by_name0
         assert "DALTON_WHISPER_API_KEY" not in by_name0
-        assert "DALTON_CAP_CHANNEL_GATEWAY" not in by_name0
+        assert "DALTON_CAP_CHANNEL_GATEWAY" in by_name0
         assert "DALTON_DISCORD_BOT_TOKEN" not in by_name0
 
         # 2. Submitting Batch 4 fields whose owner remains disabled returns 422 owner_disabled.

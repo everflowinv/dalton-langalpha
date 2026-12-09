@@ -61,9 +61,6 @@ ALL_PROFILES: frozenset[DeploymentProfile] = frozenset(
 CORE_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
     {DeploymentProfile.CORE}
 )
-EVERFLOW_ONLY_PROFILES: frozenset[DeploymentProfile] = frozenset(
-    {DeploymentProfile.EVERFLOW}
-)
 
 PlatformPredicate = Literal["local_auth", "channel_gateway_topology"]
 CapabilityPredicate = Literal["whisper_worker"]
@@ -1075,7 +1072,7 @@ BATCH2_STATIC_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
 )
 
 BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
-    # B5: Channel capability tri-state toggles (4 open fields; EVERFLOW_ONLY_PROFILES until Step 4d UI wiring)
+    # B5: Channel capability tri-state toggles (4 open fields; shown where the channel capabilities can be on)
     DaltonDeploymentFieldSpec(
         name=DALTON_CAP_CHANNEL_GATEWAY_KEY,
         group="channels",
@@ -1087,7 +1084,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_TOPOLOGY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1102,7 +1099,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1117,7 +1114,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1132,7 +1129,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1148,7 +1145,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind=None,
     ),
@@ -1163,7 +1160,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="text",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="none",
         test_kind=None,
     ),
@@ -1180,7 +1177,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         pair_with=DALTON_DISCORD_APPLICATION_ID_KEY,
         input_kind="secret",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind="discord_bot",
     ),
@@ -1196,7 +1193,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         pair_with=DALTON_DISCORD_BOT_TOKEN_KEY,
         input_kind="text",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind="discord_bot",
     ),
@@ -1212,7 +1209,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="url",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1227,7 +1224,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1242,7 +1239,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1257,7 +1254,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1272,7 +1269,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1287,7 +1284,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_FEISHU_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1302,7 +1299,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_DISCORD_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),
@@ -1317,7 +1314,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="boolean",
         owner=_CHANNEL_WEIXIN_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
+        profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,
     ),

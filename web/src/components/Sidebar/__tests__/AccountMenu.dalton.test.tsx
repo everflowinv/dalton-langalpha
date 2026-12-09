@@ -1,6 +1,6 @@
 import type React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
 import { renderWithProviders } from '@/test/utils';
 import type { useAuth } from '@/contexts/AuthContext';
 import type { useUser } from '@/hooks/useUser';
@@ -50,5 +50,33 @@ describe('AccountMenu help links in Dalton build', () => {
     for (const href of hrefs) {
       expect(href).not.toContain('langalpha.ai');
     }
+  });
+
+  it('offers only the runtime contact address under Help and follows a public-config update', async () => {
+    vi.stubEnv('VITE_BRAND_MARK', 'everflow');
+    // A build-time address stays out of Help; only the running deployment's address shows.
+    vi.stubEnv('VITE_CONTACT_EMAILS', 'build@build.example.com');
+    vi.resetModules();
+
+    const { applyDaltonPublicConfig, resetDaltonPublicConfig } = await import('@/config/publicConfig');
+    resetDaltonPublicConfig();
+    const { default: AccountMenu } = await import('../AccountMenu');
+    renderWithProviders(<AccountMenu />);
+
+    const mailtoLinks = () =>
+      screen
+        .getAllByRole('link')
+        .map((el) => el.getAttribute('href'))
+        .filter((href) => href?.startsWith('mailto:'));
+    expect(mailtoLinks()).toEqual([]);
+
+    act(() => {
+      applyDaltonPublicConfig({ contact_emails: ['help@runtime.example.com'] });
+    });
+    expect(mailtoLinks()).toEqual(['mailto:help@runtime.example.com']);
+
+    act(() => {
+      resetDaltonPublicConfig();
+    });
   });
 });

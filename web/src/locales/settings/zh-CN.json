@@ -741,6 +741,7 @@
       "googleDesc": "在 Google Cloud Console 创建 Web 应用客户端后，将下方回调地址加入已授权重定向 URI，再填入客户端 ID 与密钥。",
       "googleCallbackLabel": "Google 授权回调地址（Redirect URI）",
       "googleIneligibleTitle": "当前站点地址尚不满足 Google OAuth 回调条件",
+      "googleSavedIneligible": "Google 凭据已保存；成员要连接 Google，还需让站点回调地址符合 Google OAuth 条件。",
       "googleReasonRawIp": "Google OAuth 要求使用具备公共顶级域名后缀的 HTTPS 域名（或本机回环 http://localhost / http://127.0.0.1），请改用合规域名重跑 init.sh 更新 PUBLIC_APP_URL；相关 Google 连接器开关暂置灰。",
       "googleReasonPrivateTld": "当前站点域名使用私有后缀（如 .internal / .local），请改用企业公网主域名下的子域并重跑 init.sh 更新 PUBLIC_APP_URL；相关 Google 连接器开关暂置灰。",
       "googleReasonHttpsRequired": "非本机回环地址启用 Google OAuth 需要使用 HTTPS 协议，请配置 HTTPS 域名并重跑 init.sh 更新 PUBLIC_APP_URL；相关 Google 连接器开关暂置灰。",
