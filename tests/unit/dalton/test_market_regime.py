@@ -329,9 +329,8 @@ async def test_market_regime_holidays_and_us_cn_staleness_isolation(
     assert snap_tg["cn_a"]["stale"] is False
 
     # 3. CN National Day Holiday — October 1 (Thursday 2026-10-01) and October 5 (Monday 2026-10-05):
-    #    Oct 1-3 are in `_cn_fixed_holidays(2026)`.
-    #    On 2026-10-01, latest CN trading day is 2026-09-30 and minus 1 is 2026-09-29.
-    #    On 2026-10-05, latest CN trading day is 2026-10-05 and minus 1 skips Oct 1-3 to 2026-09-30.
+    #    Both fall in the SSE (XSHG) National Day holiday closure (Oct 1-7).
+    #    On 2026-10-01 and 2026-10-05, latest CN trading day is 2026-09-30 and minus 1 is 2026-09-29.
     bridge_oct1, paths_oct1 = _make_fixture_bridge(monkeypatch, tmp_path, ref_date=date(2026, 10, 1))
     crowd_oct1 = json.loads(paths_oct1["crowding"].read_text(encoding="utf-8"))
     crowd_oct1["trade_date"] = "2026-09-29"

@@ -68,7 +68,6 @@ from research_runtime.market_calendar import (  # noqa: E402,F401
     _last_weekday,
     _nth_weekday,
     _observed,
-    cn_fixed_holidays as _cn_fixed_holidays,
     is_cn_trading_day as _is_cn_trading_day,
     is_us_trading_day as _is_us_trading_day,
     latest_cn_trading_day as _latest_cn_trading_day,

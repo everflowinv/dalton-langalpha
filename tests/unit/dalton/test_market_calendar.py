@@ -235,3 +235,134 @@ def test_monitor_feeds_common_preserves_original_behavior_and_error_handling(
     )
     with pytest.raises(feeds_common.CalendarLookupError):
         feeds_common.is_trading_day("cn", date(2026, 11, 16))
+
+
+def test_research_runtime_market_calendar_cn_uses_unified_entry_and_us_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """research_runtime.market_calendar delegates CN to src.dalton.market_calendar and keeps US stdlib logic intact."""
+    from scripts.dalton.research_runtime import market_calendar as rr_cal
+
+    assert not hasattr(rr_cal, "cn_fixed_holidays")
+    assert "cn_fixed_holidays" not in rr_cal.__all__
+
+    # 2027-02-12 (Spring Festival, closed) & 2027-02-15 (re-open -> prev CN trading day is 2027-02-04)
+    assert rr_cal.is_cn_trading_day(date(2027, 2, 12)) is False
+    assert rr_cal.latest_cn_trading_day(date(2027, 2, 12)) == date(2027, 2, 4)
+    assert rr_cal.is_cn_trading_day(date(2027, 2, 15)) is True
+    assert rr_cal.latest_cn_trading_day(date(2027, 2, 15)) == date(2027, 2, 15)
+    assert rr_cal.prev_cn_trading_day(date(2027, 2, 15)) == date(2027, 2, 4)
+    assert rr_cal.prev_cn_trading_day(date(2027, 2, 15), 2) == date(2027, 2, 3)
+
+    # 2027-04-05 (Qingming, closed)
+    assert rr_cal.is_cn_trading_day(date(2027, 4, 5)) is False
+    assert rr_cal.latest_cn_trading_day(date(2027, 4, 5)) == date(2027, 4, 2)
+    assert rr_cal.prev_cn_trading_day(date(2027, 4, 6)) == date(2027, 4, 2)
+
+    # 2027-01-01 (New Year's Day, closed)
+    assert rr_cal.is_cn_trading_day(date(2027, 1, 1)) is False
+    assert rr_cal.latest_cn_trading_day(date(2027, 1, 1)) == date(2026, 12, 31)
+    assert rr_cal.prev_cn_trading_day(date(2027, 1, 4)) == date(2026, 12, 31)
+
+    # US NYSE helpers stay unchanged and independent of supplemental holidays JSON
+    us_2027 = rr_cal.us_nyse_holidays(2027)
+    assert date(2027, 1, 1) in us_2027
+    assert date(2027, 2, 15) in us_2027  # Washington's Birthday
+    assert date(2027, 3, 26) in us_2027  # Good Friday
+    assert date(2027, 11, 25) in us_2027  # Thanksgiving
+    assert date(2027, 2, 12) not in us_2027
+    assert date(2027, 4, 5) not in us_2027
+
+    assert rr_cal.is_us_trading_day(date(2027, 1, 1)) is False
+    assert rr_cal.latest_us_trading_day(date(2027, 1, 1)) == date(2026, 12, 31)
+    assert rr_cal.is_us_trading_day(date(2027, 2, 12)) is True
+    assert rr_cal.is_us_trading_day(date(2027, 2, 15)) is False
+    assert rr_cal.latest_us_trading_day(date(2027, 2, 15)) == date(2027, 2, 12)
+    assert rr_cal.is_us_trading_day(date(2027, 4, 5)) is True
+
+    custom_holidays = tmp_path / "us_override.json"
+    custom_holidays.write_text(
+        json.dumps({"cn": {}, "hk": {}, "us": {"2027-02-12": "synthetic override"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DALTON_MONITOR_HOLIDAYS_PATH", str(custom_holidays))
+    assert rr_cal.is_us_trading_day(date(2027, 2, 12)) is True
+
+
+def test_t5_cn_leverage_evaluator_uses_cn_trading_day_across_2027_holidays(
+    tmp_path: Path,
+) -> None:
+    """T5 (`cn-leverage-daily`) freshness check uses CN previous trading day across 2027 holidays."""
+    from src.dalton.data_jobs.evaluators import (
+        T5_JOB_KEY,
+        TaskEvaluationContext,
+        evaluate_task_run,
+    )
+
+    state_dir = tmp_path / "state" / "cn-leverage"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "pipeline_status.json").write_text(
+        json.dumps(
+            {
+                "两融核心": {"status": "completed"},
+                "股指期货基差": {"status": "completed"},
+                "宽基ETF份额": {"status": "completed"},
+                "量化中性拥挤/Unwind": {"status": "completed"},
+                "北向资金": {"status": "completed"},
+                "微盘股相对强弱": {"status": "completed"},
+                "可转债估值": {"status": "completed"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    dash_html = tmp_path / "research-outputs" / "cn-leverage" / "index.html"
+    dash_html.parent.mkdir(parents=True, exist_ok=True)
+    dash_html.write_text("<html><body>ok</body></html>", encoding="utf-8")
+
+    t5_stdout = json.dumps(
+        {
+            "core": {"rows": 10},
+            "futures": {"rows": 10},
+            "etf": {"rows": 10},
+            "limit_up": {"rows": 10},
+            "aux": {},
+            "quant_unwind": {"rows": 10},
+        }
+    )
+    unwind_csv = state_dir / "quant_unwind_signals.csv"
+
+    # (reference_date, valid_prev_cn_td, stale_date)
+    cases = [
+        (date(2027, 2, 12), "2027-02-04", "2027-02-03"),  # Spring Festival holiday
+        (date(2027, 2, 15), "2027-02-04", "2027-02-03"),  # First trading day after Spring Festival
+        (date(2027, 4, 6), "2027-04-02", "2027-04-01"),   # Day after Qingming (2027-04-05)
+        (date(2027, 1, 4), "2026-12-31", "2026-12-30"),   # First trading day after 2027-01-01
+    ]
+    for ref_day, valid_date, stale_date in cases:
+        unwind_csv.write_text(f"date,signal\n{valid_date},0.12\n", encoding="utf-8")
+        res_ok = evaluate_task_run(
+            TaskEvaluationContext(
+                job_key=T5_JOB_KEY,
+                exit_code=0,
+                stdout=t5_stdout,
+                data_root=tmp_path,
+                reference_date=ref_day,
+            )
+        )
+        assert res_ok.ok is True, f"expected ok for ref={ref_day} latest={valid_date}: {res_ok}"
+
+        unwind_csv.write_text(f"date,signal\n{stale_date},0.12\n", encoding="utf-8")
+        res_stale = evaluate_task_run(
+            TaskEvaluationContext(
+                job_key=T5_JOB_KEY,
+                exit_code=0,
+                stdout=t5_stdout,
+                data_root=tmp_path,
+                reference_date=ref_day,
+            )
+        )
+        assert res_stale.ok is False, f"expected stale for ref={ref_day} latest={stale_date}"
+        assert f"t5_stale_unwind_date:{stale_date}:ref={ref_day.isoformat()}:min={valid_date}" == (
+            res_stale.failure_reason
+        )
