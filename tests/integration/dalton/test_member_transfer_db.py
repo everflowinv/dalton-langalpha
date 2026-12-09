@@ -1,4 +1,4 @@
-"""Real PostgreSQL tests for the internal member transfer (Lane 245 Steps 4c-4d).
+"""Real PostgreSQL tests for the internal member transfer (Lane 245 Steps 4c-4e).
 
 A member (Dana) is moved to an admin (Ada) with "keep data". After ``transfer_db``
 the thread detail and replay gates are asked, with colleague sharing on and off:
@@ -17,6 +17,10 @@ the thread detail and replay gates are asked, with colleague sharing on and off:
 - A fence failure at the end of ``transfer_db`` rolls everything back, the new
   member row included.
 
+- ``transfer_store`` moves Dana's memos and the memory of the workspaces Ada now
+  holds to Ada's store label (a clashing key under a ``from-`` name), leaves her
+  personal memory and the memo listing for Step 4f, and moves nothing twice.
+
 Also covers the Step 4c SQL: the transfer claim and the per-computer backup record.
 """
 
@@ -33,11 +37,13 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from psycopg.rows import dict_row, tuple_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 import src.dalton.database.member_transfer_sql as transfer_sql
 import src.dalton.services.member_transfer as transfer_mod
 import src.server.database.pool as pool_mod
+from harness.agent.wire import store_label
 from src.server.database.home_workspace import get_home_workspace_id
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -344,7 +350,7 @@ async def test_transfer_db_hands_data_to_admin_and_opens_only_what_it_should(
         "SELECT step, summary_json FROM dalton_member_removals WHERE removal_id = %s::uuid",
         (s.removal_id,),
     )
-    assert ledger["step"] == "transfer_store"
+    assert ledger["step"] == "retire_source_user"
     done = ledger["summary_json"]["transfer_db"]
     assert done["shared_memberships_added"] == 1
     assert done["shared_private_threads"] == 1
@@ -532,6 +538,186 @@ async def test_recipient_demoted_before_transfer_db_writes_nothing(live_conn: An
         live_conn, "SELECT user_id FROM workspaces WHERE workspace_id = %s::uuid", (s.own_ws,)
     )
     assert own["user_id"] == s.target
+
+
+# ---------------------------------------------------------------------------
+# Step 4e: transfer_store
+# ---------------------------------------------------------------------------
+
+
+async def _store(live_conn: Any, *labels: str) -> dict[tuple[str, str], dict[str, Any]]:
+    rows = await _fetch(
+        live_conn,
+        "SELECT prefix, key, value FROM store WHERE split_part(prefix, '.', 1) = ANY(%s)",
+        (list(labels),),
+    )
+    return {(r["prefix"], r["key"]): r["value"] for r in rows}
+
+
+async def test_transfer_store_moves_memos_and_workspace_memory_once(live_conn: Any) -> None:
+    s = await _seed(live_conn)
+    dana, ada = store_label(s.target), store_label(s.admin)
+    gone_ws = str(uuid.uuid4())  # a workspace that did not go to Ada
+    memo = {
+        "content": "Q3 thesis",
+        "sha256": "abc",
+        "binary_ref": {"key": f"memos/{s.target}/q3.pdf"},
+        "moved_to": {"entry_id": "e-1", "sha256": "abc"},
+    }
+    seeded = [
+        (f"{dana}.memory", "prefs.md", {"content": "personal"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "notes.md", {"content": "dana notes"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "clash.md", {"content": "dana clash"}),
+        (f"{dana}.workspaces.{s.home}.memory", "home.md", {"content": "home"}),
+        (f"{dana}.workspaces.{gone_ws}.memory", "x.md", {"content": "stays"}),
+        (f"{ada}.workspaces.{s.own_ws}.memory", "clash.md", {"content": "ada clash"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "twice.md", {"content": "dana twice"}),
+        (f"{ada}.workspaces.{s.own_ws}.memory", "twice.md", {"content": "ada twice"}),
+        (
+            f"{ada}.workspaces.{s.own_ws}.memory",
+            f"from-{s.target[:8]}/twice.md",
+            {"content": "ada twice 2"},
+        ),
+        (f"{dana}.memos", "q3", memo),
+        (f"{dana}.memos", "dup", {"content": "dana dup"}),
+        (f"{dana}.memos", "memo.md", {"content": "listing"}),
+        (f"{ada}.memos", "dup", {"content": "ada dup"}),
+        (f"{dana}.memos", "dup2", {"content": "dana dup2"}),
+        (f"{ada}.memos", "dup2", {"content": "ada dup2"}),
+        (f"{ada}.memos", f"dup2-from-{s.target[:8]}", {"content": "ada dup2 b"}),
+    ]
+    async with live_conn() as conn, conn.cursor() as cur:
+        for prefix, key, value in seeded:
+            await cur.execute(
+                "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s::jsonb)",
+                (prefix, key, Jsonb(value)),
+            )
+    try:
+        assert await _claim_and_run(live_conn, s.removal_id) == "processed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step, summary_json FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "retire_source_user"
+        assert ledger["summary_json"]["transfer_store"] == {
+            "workspace_memory": 4,
+            "workspace_memory_renamed": 2,
+            "memos": 3,
+            "memos_renamed": 2,
+            "drive_spaces": "skipped_until_drive_on",
+        }
+        tag = s.target[:8]
+        after = await _store(live_conn, dana, ada)
+        moved_memo = {k: v for k, v in memo.items() if k != "moved_to"}
+        assert after == {
+            # Left for Step 4f: personal memory, the memo listing, memory of a
+            # workspace Ada did not get.
+            (f"{dana}.memory", "prefs.md"): {"content": "personal"},
+            (f"{dana}.memos", "memo.md"): {"content": "listing"},
+            (f"{dana}.workspaces.{gone_ws}.memory", "x.md"): {"content": "stays"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", "notes.md"): {"content": "dana notes"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", "clash.md"): {"content": "ada clash"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{tag}/clash.md"): {
+                "content": "dana clash"
+            },
+            (f"{ada}.workspaces.{s.home}.memory", "home.md"): {"content": "home"},
+            # The mark is dropped, so Ada's own pass files it once Drive is on.
+            (f"{ada}.memos", "q3"): moved_memo,
+            (f"{ada}.memos", "dup"): {"content": "ada dup"},
+            (f"{ada}.memos", f"dup-from-{tag}"): {"content": "dana dup"},
+            # Both names taken: the member's whole id, so nothing is left for 4f to delete.
+            (f"{ada}.workspaces.{s.own_ws}.memory", "twice.md"): {"content": "ada twice"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{tag}/twice.md"): {
+                "content": "ada twice 2"
+            },
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{s.target}/twice.md"): {
+                "content": "dana twice"
+            },
+            (f"{ada}.memos", "dup2"): {"content": "ada dup2"},
+            (f"{ada}.memos", f"dup2-from-{tag}"): {"content": "ada dup2 b"},
+            (f"{ada}.memos", f"dup2-from-{s.target}"): {"content": "dana dup2"},
+        }
+
+        # A rerun of the step (as after a crash past the commit) moves nothing twice.
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET step = 'transfer_store',"
+                " lease_expires_at = clock_timestamp() + INTERVAL '60 seconds'"
+                " WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+        (gen,) = await _fetch(
+            live_conn,
+            "SELECT attempt_gen FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        again = await transfer_sql.transfer_member_store(
+            removal_id=s.removal_id,
+            expected_attempt_gen=int(gen["attempt_gen"]),
+            target_user_id=s.target,
+            actor_user_id=s.admin,
+        )
+        assert again is not None and again["step"] == "retire_source_user"
+        assert again["summary_json"]["transfer_store"]["workspace_memory"] == 0
+        assert again["summary_json"]["transfer_store"]["memos"] == 0
+        assert await _store(live_conn, dana, ada) == after
+
+        # A stale generation is fenced out and writes nothing.
+        assert (
+            await transfer_sql.transfer_member_store(
+                removal_id=s.removal_id,
+                expected_attempt_gen=int(gen["attempt_gen"]) - 1,
+                target_user_id=s.target,
+                actor_user_id=s.admin,
+            )
+            is None
+        )
+    finally:
+        async with live_conn() as conn:
+            await conn.execute(
+                "DELETE FROM store WHERE split_part(prefix, '.', 1) = ANY(%s)", ([dana, ada],)
+            )
+
+
+async def test_recipient_demoted_before_transfer_store_commits_writes_nothing(
+    live_conn: Any,
+) -> None:
+    s = await _seed(live_conn)
+    dana = store_label(s.target)
+    async with live_conn() as conn:
+        await conn.execute(
+            "INSERT INTO store (prefix, key, value) VALUES (%s, 'm.md', '{}'::jsonb)",
+            (f"{dana}.memos",),
+        )
+        await conn.execute(
+            "UPDATE dalton_member_removals SET step = 'transfer_store',"
+            " lease_expires_at = clock_timestamp() + INTERVAL '60 seconds'"
+            " WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        # Demoted after the runner's own check, before the step's transaction.
+        await conn.execute(
+            "UPDATE dalton_user_roles SET tier = 'internal' WHERE user_id = %s", (s.admin,)
+        )
+    try:
+        with pytest.raises(transfer_sql.RecipientNotActiveAdminError):
+            await transfer_sql.transfer_member_store(
+                removal_id=s.removal_id,
+                expected_attempt_gen=0,
+                target_user_id=s.target,
+                actor_user_id=s.admin,
+            )
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "transfer_store"
+        assert list(await _store(live_conn, dana)) == [(f"{dana}.memos", "m.md")]
+    finally:
+        async with live_conn() as conn:
+            await conn.execute("DELETE FROM store WHERE split_part(prefix, '.', 1) = %s", (dana,))
 
 
 # ---------------------------------------------------------------------------

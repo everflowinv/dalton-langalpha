@@ -1,4 +1,5 @@
-"""Lane 245 Steps 4c-4d: internal member transfer (claim, stop and back up, blob copy, transfer_db).
+"""Lane 245 Steps 4c-4e: internal member transfer (claim, stop and back up, blob copy,
+transfer_db, transfer_store).
 
 Test doubles are ``create_autospec`` throughout; the ledger and the blob registry are
 small in-memory models behind the SQL functions' own signatures.
@@ -79,6 +80,10 @@ class World:
         self.record_raises = False
         self.transfer_db_calls: list[dict[str, Any]] = []
         self.transfer_db_fenced = False
+        self.transfer_store_calls: list[dict[str, Any]] = []
+        self.transfer_store_fenced = False
+        # Demoted after the pre-step check, as the store transaction's own lock sees it.
+        self.demoted_in_store = False
         # States whose first write raises once (a write that fails after the stop).
         self.raise_once_on: set[str] = set()
         self.stopped: set[str] = set()
@@ -182,6 +187,16 @@ class World:
             world.row["summary_json"]["transfer_db"] = {"workspaces": 1}
             return copy.deepcopy(world.row)
 
+        async def _transfer_store(**kw: Any) -> dict[str, Any] | None:
+            world.transfer_store_calls.append(kw)
+            if world.demoted_in_store:
+                raise transfer_sql.RecipientNotActiveAdminError("recipient is no longer an active admin")
+            if world.transfer_store_fenced or kw["expected_attempt_gen"] != world.row["attempt_gen"]:
+                return None
+            world.row["step"] = "retire_source_user"
+            world.row["summary_json"]["transfer_store"] = {"memos": 1}
+            return copy.deepcopy(world.row)
+
         async def _stopped(target_uid: str) -> set[str]:
             return set(world.stopped)
 
@@ -210,6 +225,11 @@ class World:
             transfer_sql,
             "transfer_member_data",
             create_autospec(transfer_sql.transfer_member_data, side_effect=_transfer_db),
+        )
+        monkeypatch.setattr(
+            transfer_sql,
+            "transfer_member_store",
+            create_autospec(transfer_sql.transfer_member_store, side_effect=_transfer_store),
         )
         monkeypatch.setattr(
             transfer_sql,
@@ -369,7 +389,9 @@ async def test_worker_skips_transfer_claim_when_normal_claim_has_work(
 # ---------------------------------------------------------------------------
 
 
-async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(world: World) -> None:
+async def test_full_pass_stops_copies_transfers_and_parks_at_retire_source_user(
+    world: World,
+) -> None:
     from src.server.services.computer_manager._lifecycle import (
         _effective_stop_deadline_s,
     )
@@ -379,7 +401,6 @@ async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(worl
 
     assert world.stop_calls == 1
     assert world.row["runtime_stopped"] is True
-    assert world.row["step"] == "transfer_store"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
     # The lease written with each record covers a whole stop, its backup and the
     # wait for the machine lock included.
@@ -399,9 +420,12 @@ async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(worl
         ADMIN,
         "Dana Lee",
     )
-    # Parked at transfer_store (Step 4e) without a failure strike.
+    (store_call,) = world.transfer_store_calls
+    assert (store_call["target_user_id"], store_call["actor_user_id"]) == (TARGET, ADMIN)
+    assert world.row["step"] == "retire_source_user"
+    # Parked at retire_source_user (Step 4f) without a failure strike.
     assert len(world.failures) == 1
-    assert world.failures[0]["expected_step"] == "transfer_store"
+    assert world.failures[0]["expected_step"] == "retire_source_user"
     assert world.failures[0]["increment_attempt"] is False
     # Source blobs untouched.
     assert world.blobs[(TARGET, SHA_LOOSE)] == 1234
@@ -418,7 +442,7 @@ async def test_rerun_of_copy_step_copies_nothing_twice(world: World) -> None:
     world.copies.clear()
     assert await _run(world) == "processed"
     assert world.copies == []
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "retire_source_user"
 
 
 async def test_recipient_removed_halts_before_touching_anything(world: World) -> None:
@@ -552,7 +576,7 @@ async def test_computer_without_backups_does_not_hold_the_step(world: World) -> 
     world.backup_off = {"comp-off"}
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "retire_source_user"
 
 
 @pytest.mark.parametrize("earlier", ["pending", "missing", "unknown"])
@@ -564,7 +588,7 @@ async def test_backups_turned_off_later_rewrite_the_earlier_record(
     world.stops = []  # stopped by the earlier pass
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "retire_source_user"
 
 
 async def test_failed_backup_record_write_releases_with_short_backoff(world: World) -> None:
@@ -591,7 +615,7 @@ async def test_result_lost_after_the_stop_is_settled_by_the_next_pass(world: Wor
     world.stopped = {"comp-1"}
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "retire_source_user"
 
 
 async def test_stopped_pending_computer_without_a_backup_is_held_as_missing(
@@ -668,6 +692,48 @@ async def test_transfer_db_recipient_no_longer_admin_fails(world: World) -> None
     assert await _run(world) == "failed"
     assert world.row["step"] == "transfer_db"
     assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+async def test_transfer_store_fenced_out_stands_down(world: World) -> None:
+    world.row["step"] = "transfer_store"
+    world.transfer_store_fenced = True
+    assert await _run(world) == "lease_lost"
+    assert world.row["step"] == "transfer_store"
+    assert world.failures == []
+
+
+async def test_transfer_store_recipient_no_longer_admin_fails_before_moving(
+    world: World,
+) -> None:
+    world.row["step"] = "transfer_store"
+    world.admin_ok = False
+    assert await _run(world) == "failed"
+    assert world.transfer_store_calls == []
+    assert world.row["step"] == "transfer_store"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+async def test_transfer_store_recipient_demoted_inside_its_transaction_fails(
+    world: World,
+) -> None:
+    world.row["step"] = "transfer_store"
+    world.demoted_in_store = True
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "transfer_store"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+    assert world.failures[-1]["increment_attempt"] is True
+
+
+async def test_memo_keys_match_former_memos() -> None:
+    """The listing row left behind and the mark stripped are ``former_memos``' own."""
+    from src.server.services.drive import former_memos
+
+    assert transfer_sql.MEMO_CATALOG_KEY == former_memos._CATALOG
+    assert transfer_sql.MEMO_MOVED_KEY == former_memos._MOVED
+    assert transfer_sql._key_tag("a.b%c-d_e12345") == "abc-d_e1"
+    assert transfer_sql._key_tag("...") == "member"
+    assert transfer_sql._key_tag("dana.lee@x.com", size=None) == "dana.lee@x.com"
+    assert transfer_sql._key_tag("a%2Eb/c", size=None) == "a2Ebc"
 
 
 # ---------------------------------------------------------------------------
