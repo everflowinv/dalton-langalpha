@@ -25,16 +25,9 @@
 
 ## 3. 数据任务绑定登记（`MONITOR_DATA_JOB_REGISTRY`）
 
-确定性数据任务生成的静态 HTML 面板，必须在 `src/dalton/monitors/data_job_registry.py:MONITOR_DATA_JOB_REGISTRY` 显式登记绑定，调度器才会在任务跑完后调 `src/dalton/data_jobs/scheduler.py:maybe_publish_data_job_monitor` 自动发布更新：
+确定性数据任务生成的静态 HTML 面板，登记在 `src/dalton/monitors/data_job_registry.py:MONITOR_DATA_JOB_REGISTRY`，调度器在任务跑完后调 `src/dalton/data_jobs/scheduler.py:maybe_publish_data_job_monitor` 自动发布更新。核心自带示例绑定 `monitor-live-demo`（`live-demo`，`research-outputs/monitor-demo`，`data_keys=("metrics",)`）；其余面板由任务清单条目的 `monitor_panels` 声明（字段见 [data-jobs.md](./data-jobs.md) §2），加载时逐条生成绑定。Everflow 部署的面板写在 `plugins/dalton_data/data_jobs/manifest.yaml`。
 
-| 数据任务 ID | 绑定 Slug | 分类与排序权重 | 静态目录 / 共享目录 | 实时 `data_keys` |
-|---|---|---|---|---|
-| `monitor-live-demo` | `live-demo` | `overview`(0)（示例验证绑定） | `research-outputs/monitor-demo` | `("metrics",)` |
-| `sentiment-dashboard-refresh` | 6 项面板（`SENTIMENT_DASHBOARD_PANELS`） | `overview`(10) / `us`(20) / `cn`(30) / `hk`(40) / `asia`(50) / `stocks`(60) | `research-outputs/sentiment-dashboard/panels/<slug>` + `_shared` | 无（静态重建） |
-| `richard-relative-dashboard-refresh` | `relative-strength` | `stocks`(65) | `research-outputs/kweb-dashboard` | 无 |
-| `pm-market-state` | `pm-market-state`、`cn-sector-rotation` | `us`(25)、`cn`(35) | `research-outputs/pm-market-state/pm-market-state`、`research-outputs/pm-market-state/cn-sector-rotation` | 无 |
-| `cn-intraday` | `cn-intraday` | `cn`(32) | `research-outputs/cn-intraday` | `("snapshot",)` |
-| `hk-momentum` | `hk-momentum` | `hk`(45) | `research-outputs/hk-momentum` | `("intraday",)` |
+每个面板可声明：`slug`、`title`、`category`、`visibility`（默认 `company`）、`rel_dir`、`entry_file`（默认 `index.html`）、`data_keys`、`sort_order`、`shared_rel_dir`（几个面板共用的资源目录）、`dependencies_only`（只快照入口文件引用到的文件）、`status_rel_path` 与 `required_status_sources`（发布前按数据源状态文件核对来源是否更新）。slug 与入口路径全局唯一，加载时核对。
 
 文件读取器 `HostDirFileSource` 和 `ScopedMountFileSource` 及其单文件上限 **`MAX_HOST_FILE_BYTES = 25 MiB`** 都定义在 `src/dalton/monitors/data_job_registry.py`（由 `src/dalton/monitors/service.py` 导入），打开目录时带 `O_DIRECTORY | O_NOFOLLOW`，拒绝任何符号链接逃逸。
 

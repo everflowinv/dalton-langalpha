@@ -260,7 +260,7 @@ def _load_persisted_run_raw_outbox(
         return dict(disk_outbox)
 
     cleaned_key = str(job_key or "").strip()
-    if cleaned_key == "quantum-ew-monitor" or resolve_task_payload_source(cleaned_key) == "stdout_text":
+    if resolve_task_payload_source(cleaned_key) == "stdout_text":
         tail_str = str(log_tail or "").strip()
         if tail_str:
             parsed_obj = extract_last_json_object(tail_str)

@@ -50,6 +50,9 @@ PROPRIETARY_SCAN_TERMS: tuple[str, ...] = (
     "GuidepointTokenManager",
     "GuidepointOwnerLock",
     "com.dalton.guidepoint-mcp-proxy",
+    # Everflow person-named tasks and skills; their declarations live in the deployment's plugins.
+    "richard-",
+    "mark-weekly",
 )
 
 # Commercial host classes/domains that must have zero hits across the whole export.
