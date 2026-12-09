@@ -30,10 +30,6 @@ from src.dalton.data_jobs.container_runner import (
 )
 from src.dalton.data_jobs.evaluators import (
     EVALUATOR_REGISTRY,
-    T1_JOB_KEY,
-    T5_JOB_KEY,
-    T18_JOB_KEY,
-    T29_JOB_KEY,
     TaskEvaluationContext,
     evaluate_t1_t29_bbg_data_pull,
     evaluate_task_run,
@@ -56,7 +52,6 @@ from src.dalton.data_jobs.runner_wrapper import (
     CHILD_SITE_DIR,
     EXIT_CODE_NO_OUTPUT_TIMEOUT,
     EXIT_CODE_TOTAL_TIMEOUT,
-    TASK_NOTIFY_PAYLOAD_SOURCES,
     TIMEOUT_EXIT_CODE,
     SecretRedactor,
     build_child_env,
@@ -90,6 +85,12 @@ from src.dalton.settings import (
     get_data_task_min_free_mem_mb,
     is_data_jobs_enabled,
 )
+
+# Everflow manifest job keys used throughout these tests.
+T1_JOB_KEY = "bbg-data-pull-asia"
+T5_JOB_KEY = "cn-leverage-daily"
+T18_JOB_KEY = "megacap-relative-signal-monitor"
+T29_JOB_KEY = "bbg-data-pull-us"
 
 BASELINE_DOC_PATH = Path(__file__).resolve().parent / "fixtures" / "oc1_task_baseline.md"
 
@@ -1371,9 +1372,9 @@ async def test_wrapper_enforces_timeout_and_no_output_timeout_with_distinct_exit
 @pytest.mark.asyncio
 async def test_t27_and_t32_stdout_notification_payload_extraction(tmp_path: Path) -> None:
     manifest = load_data_task_manifest()
-    assert set(TASK_NOTIFY_PAYLOAD_SOURCES.keys()) == {t.job_key for t in manifest.tasks}
-    assert TASK_NOTIFY_PAYLOAD_SOURCES["asia-leverage-crossview-daily"] == "stdout_markdown"
-    assert TASK_NOTIFY_PAYLOAD_SOURCES["quantum-ew-monitor"] == "stdout_text"
+    by_key = manifest.by_job_key()
+    assert by_key["asia-leverage-crossview-daily"].payload_source == "stdout_markdown"
+    assert by_key["quantum-ew-monitor"].payload_source == "stdout_text"
 
     secrets_dir = tmp_path / "secrets"
     secrets_dir.mkdir()
@@ -1481,8 +1482,8 @@ async def test_t27_and_t32_stdout_notification_payload_extraction(tmp_path: Path
 
 
 def test_evaluators_registry_and_t5_t18(tmp_path: Path) -> None:
-    assert T5_JOB_KEY in EVALUATOR_REGISTRY
-    assert T18_JOB_KEY in EVALUATOR_REGISTRY
+    assert "cn_leverage" in EVALUATOR_REGISTRY
+    assert "megacap_relative_signal" in EVALUATOR_REGISTRY
     assert get_evaluator("T5") is not None
     assert get_evaluator("T18") is not None
 
@@ -2359,8 +2360,7 @@ def test_bridge_secret_redactor_matches_runner_wrapper_redactor() -> None:
 
 
 def test_t1_and_t29_evaluator_registration_and_validation() -> None:
-    assert T1_JOB_KEY in EVALUATOR_REGISTRY
-    assert T29_JOB_KEY in EVALUATOR_REGISTRY
+    assert EVALUATOR_REGISTRY["bbg_data_pull"] is evaluate_t1_t29_bbg_data_pull
     assert get_evaluator("T1") is evaluate_t1_t29_bbg_data_pull
     assert get_evaluator("T29") is evaluate_t1_t29_bbg_data_pull
 

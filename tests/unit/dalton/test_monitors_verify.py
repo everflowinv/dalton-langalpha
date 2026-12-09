@@ -25,7 +25,6 @@ from scripts.dalton.monitor_feeds.pm_cockpit import run as pm_run
 from scripts.dalton.monitor_feeds.run_feeds import FeedDaemon
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.data_jobs.evaluators import (
-    SENTIMENT_DASHBOARD_JOB_KEY,
     SENTIMENT_DASHBOARD_PANEL_SLUGS,
     TaskEvaluationContext,
     evaluate_task_run,
@@ -844,7 +843,7 @@ def test_sentiment_dashboard_evaluator_and_kweb_no_upload_failure(
 
     res_ok = evaluate_task_run(
         TaskEvaluationContext(
-            job_key=SENTIMENT_DASHBOARD_JOB_KEY,
+            job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
             exit_code=0,
             stdout='{"ok": true}',
             data_root=tmp_path,
@@ -857,7 +856,7 @@ def test_sentiment_dashboard_evaluator_and_kweb_no_upload_failure(
     (base / "signals.json").write_text(json.dumps({"date": "2026-11-10"}), encoding="utf-8")
     res_stale = evaluate_task_run(
         TaskEvaluationContext(
-            job_key=SENTIMENT_DASHBOARD_JOB_KEY,
+            job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
             exit_code=0,
             stdout='{"ok": true}',
             data_root=tmp_path,

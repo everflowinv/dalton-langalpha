@@ -16,6 +16,7 @@ import re
 from typing import Any
 from uuid import UUID
 
+from src.dalton.data_jobs.manifest import find_manifest_entry
 from src.dalton.data_jobs.runner_wrapper import DEFAULT_WORKSPACE_DIR, SecretRedactor
 from src.dalton.data_jobs.safe_fs import (
     SafeFsError,
@@ -62,14 +63,6 @@ ALLOWED_IMAGE_EXTENSIONS: dict[str, str] = {
 }
 MARKDOWN_ARTIFACT_MIME = "text/markdown"
 PLAIN_TEXT_ARTIFACT_MIME = "text/plain"
-
-# Only these jobs may attach a non-image file. T26 and every other chart stay images.
-_TEXT_ARTIFACT_SUFFIXES_BY_JOB: dict[str, frozenset[str]] = {
-    "ai-chain-daily": frozenset({".md"}),
-    "T20": frozenset({".md"}),
-    "e-watch-daily": frozenset({".txt"}),
-    "T35": frozenset({".txt"}),
-}
 
 CARD_MARKDOWN_MAX_CHARS = 2000
 IMG_LINE_RE = re.compile(r"^IMG:(\S+)\s*$")
@@ -1565,8 +1558,9 @@ def _detect_validated_image_mime(data: bytes, filename: str, *, max_bytes: int =
 
 
 def _text_artifact_suffixes(job_key: str) -> frozenset[str]:
-    """Return the non-image suffixes one job may attach. Unknown jobs get none."""
-    return _TEXT_ARTIFACT_SUFFIXES_BY_JOB.get(str(job_key or "").strip(), frozenset())
+    """Return the non-image suffixes the job's manifest ``text_attachments`` allows. Unknown jobs get none."""
+    entry = find_manifest_entry(job_key)
+    return frozenset(entry.text_attachments) if entry is not None else frozenset()
 
 
 def _detect_validated_artifact_mime(

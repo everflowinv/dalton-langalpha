@@ -47,6 +47,16 @@ MANIFEST_PATH = default_manifest_path()
 DEFAULT_TIMEOUT_SECONDS = 1800
 CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
 
+# Where a run's notification payload comes from (§5.1.3):
+# - "outbox_file": the script writes card/items JSON to $DALTON_OUTBOX_FILE (default)
+# - "stdout_json": the script prints a JSON object to stdout
+# - "stdout_markdown": the script prints a Markdown report to stdout
+# - "stdout_text": the script prints a plain-text report to stdout
+# - "none": silent data refresh; stdout is never a notification
+PayloadSource = Literal["outbox_file", "stdout_json", "stdout_markdown", "stdout_text", "none"]
+# Core success/failure checks a task may name; ``src/dalton/data_jobs/evaluators.py`` registers each.
+EvaluatorName = Literal["bbg_data_pull", "cn_leverage", "megacap_relative_signal", "sentiment_dashboard"]
+
 
 class DataTaskManifestEntry(BaseModel):
     """Single deterministic data task definition loaded from ``manifest.yaml``."""
@@ -76,6 +86,13 @@ class DataTaskManifestEntry(BaseModel):
     # One ops-notify alert per task per day when a run ends in failure (after any same-day
     # retries). Set ``false`` for a task that already raises its own failure alert.
     final_failure_alert: bool = True
+    payload_source: PayloadSource = "outbox_file"
+    # Non-image files a report may attach (images are always allowed).
+    text_attachments: list[Literal[".md", ".txt"]] = Field(default_factory=list)
+    evaluator: EvaluatorName | None = None
+    # Host tasks: "bridge" lets the host bridge pick its built-in command instead of
+    # sending the manifest argv and cwd.
+    host_command: Literal["manifest", "bridge"] = "manifest"
     enabled: bool = False
 
     @model_validator(mode="before")
@@ -136,6 +153,15 @@ class DataTaskManifest(BaseModel):
 
     def by_task_code(self) -> dict[str, DataTaskManifestEntry]:
         return {t.task_code: t for t in self.tasks}
+
+
+def find_manifest_entry(job_key_or_code: str) -> DataTaskManifestEntry | None:
+    """Return the manifest entry for a ``job_key`` or task code such as ``T5``."""
+    key = str(job_key_or_code or "").strip()
+    if not key:
+        return None
+    manifest = load_data_task_manifest()
+    return manifest.by_job_key().get(key) or manifest.by_task_code().get(key.upper())
 
 
 def final_failure_alert_enabled(job_key: str) -> bool:
