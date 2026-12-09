@@ -52,7 +52,6 @@ from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_frontend_url,
     get_notify_http_timeout_s,
-    notify_via_gateway_enabled,
 )
 from src.server.database.pool import get_db_connection
 
@@ -3810,7 +3809,7 @@ async def send_dalton_notify_test(
     user_id: str | None,
     target: str,
 ) -> dict[str, Any]:
-    """Validate ``target`` for ``user_id`` and send one test notification card via bridge ``/notify``.
+    """Validate ``target`` for ``user_id`` and send one test notification card via the channel gateway.
 
     Shared by ``POST /api/v1/dalton/notify/test`` and ``dalton_notify_settings(action="test")``.
     Raises ``HTTPException`` when ``target`` is unauthorized, missing from the user's
@@ -3886,50 +3885,12 @@ async def send_dalton_notify_test(
     }
     text_msg = f"Dalton 推送测试\n这是一条测试推送，用于确认该目标可用。目标：{display}"
 
-    if cleaned.startswith("weixin:") or notify_via_gateway_enabled():
-        return await _send_claimed_notify_test(
-            user_id=user_id,
-            target=cleaned,
-            text=text_msg,
-            card=card,
-        )
-
-    res = await post_bridge_notify([cleaned], text_msg, card)
-    results = res.get("results") if isinstance(res, dict) else None
-    item = (
-        next(
-            (
-                r
-                for r in results
-                if isinstance(r, dict) and str(r.get("target") or "") == cleaned
-            ),
-            None,
-        )
-        if isinstance(results, list)
-        else None
+    return await _send_claimed_notify_test(
+        user_id=user_id,
+        target=cleaned,
+        text=text_msg,
+        card=card,
     )
-    if item is not None and item.get("ok") is True:
-        return {"ok": True, "detail": None, "error_code": None}
-
-    error_code = "send_failed"
-    feishu_code = ""
-    feishu_msg = ""
-    log_id = ""
-    if isinstance(item, dict):
-        error_code = str(item.get("error") or error_code)
-        feishu_code = str(item.get("feishu_code") or "")
-        feishu_msg = str(item.get("feishu_msg") or "")
-        log_id = str(item.get("log_id") or "")
-    elif isinstance(res, dict):
-        error_code = str(res.get("error_code") or error_code)
-    detail = f"发送失败（{error_code}）"
-    if feishu_code:
-        detail = f"发送失败（飞书错误码 {feishu_code}）"
-    if feishu_msg:
-        detail = f"{detail}：{feishu_msg}"
-    if log_id:
-        detail = f"{detail}（log_id: {log_id}）"
-    return {"ok": False, "detail": detail, "error_code": error_code}
 
 
 async def _send_claimed_notify_test(
@@ -7356,10 +7317,7 @@ async def on_automation_settled(
                 len(empty_targets),
             )
             if claim_execution_fn is None:
-                skip_via_gateway = (
-                    notify_via_gateway_enabled()
-                    and _post_notify_is_bridge(post_notify_fn)
-                )
+                skip_via_gateway = _post_notify_is_bridge(post_notify_fn)
                 skip_auto_id = (
                     str(automation.get("automation_id") or "").strip() or None
                 )
@@ -7442,9 +7400,7 @@ async def on_automation_settled(
         )
         card_dict, _ = normalize_feishu_card(card_dict, strip_inline_code=True)
         via_gateway = (
-            notify_via_gateway_enabled()
-            and _post_notify_is_bridge(post_notify_fn)
-            and claim_execution_fn is None
+            _post_notify_is_bridge(post_notify_fn) and claim_execution_fn is None
         )
         base_payload_record = {
             "text": message_text,

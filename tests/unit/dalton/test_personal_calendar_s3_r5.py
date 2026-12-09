@@ -437,11 +437,6 @@ async def test_r5_notify_distinguishes_personal_dm_and_group_targets_and_gates_g
             return_value=(True, "ok", personal_targets),
         ),
     )
-    monkeypatch.setattr(
-        notify_dispatch_mod,
-        "notify_via_gateway_enabled",
-        lambda: False,
-    )
 
     gw_claimed: list[dict[str, Any]] = []
 

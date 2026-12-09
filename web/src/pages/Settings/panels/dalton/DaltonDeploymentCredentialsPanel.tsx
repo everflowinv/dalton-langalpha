@@ -109,7 +109,6 @@ const DALTON_CAP_CHANNEL_FEISHU_KEY = 'DALTON_CAP_CHANNEL_FEISHU';
 const DALTON_CAP_CHANNEL_DISCORD_KEY = 'DALTON_CAP_CHANNEL_DISCORD';
 const DALTON_CAP_CHANNEL_WEIXIN_KEY = 'DALTON_CAP_CHANNEL_WEIXIN';
 
-const DALTON_NOTIFY_VIA_GATEWAY_KEY = 'DALTON_NOTIFY_VIA_GATEWAY';
 const FEISHU_SEND_CARD_TIMEOUT_S_KEY = 'FEISHU_SEND_CARD_TIMEOUT_S';
 const DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY = 'DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS';
 
@@ -1667,14 +1666,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       section === 'channels' ? resolveChannelSubordinateSavedState(name, false) : false,
     );
 
-  const effectiveNotifyViaGatewayField = channelGatewayReady
-    ? resolveSubordinateField(
-        DALTON_NOTIFY_VIA_GATEWAY_KEY,
-        'channels',
-        '经渠道网关推送通知',
-        'Notify via Channel Gateway',
-      )
-    : undefined;
   const effectiveFeishuSendCardTimeoutField = channelFeishuEffectiveEnabled
     ? resolveSubordinateField(
         FEISHU_SEND_CARD_TIMEOUT_S_KEY,
@@ -2563,7 +2554,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       return extra;
     }
     const isChannelKey =
-      key === DALTON_NOTIFY_VIA_GATEWAY_KEY ||
       key === FEISHU_SEND_CARD_TIMEOUT_S_KEY ||
       key === DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY ||
       key === WEB_BASE_URL_KEY ||
@@ -4979,7 +4969,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               <>
                 <hr className="border-[var(--color-border-muted)]" />
 
-                {/* Sub-section 2: Pure backend immediate channel settings (3 fields) */}
+                {/* Sub-section 2: Pure backend immediate channel settings (2 fields) */}
                 <div className="space-y-4" data-testid="channels-backend-runtime-section">
                   <div>
                     <div className="text-xs font-medium text-[var(--color-text-primary)]">
@@ -4989,65 +4979,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                       {t('settings:dalton.deploymentCredentials.channelsBackendRuntimeDesc')}
                     </p>
                   </div>
-
-                  {effectiveNotifyViaGatewayField && (
-                    <div
-                      className="settings-row is-inline"
-                      data-testid={`switch-row-${DALTON_NOTIFY_VIA_GATEWAY_KEY}`}
-                    >
-                      <div className="settings-row-text">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="settings-row-label">
-                            {isZh
-                              ? effectiveNotifyViaGatewayField.label_zh
-                              : effectiveNotifyViaGatewayField.label_en}
-                          </span>
-                          <DaltonStatusBadge
-                            tone={SOURCE_TONE[effectiveNotifyViaGatewayField.source]}
-                            label={sourceBadgeLabel(effectiveNotifyViaGatewayField.source, t)}
-                            testId={`source-badge-${DALTON_NOTIFY_VIA_GATEWAY_KEY}`}
-                          />
-                        </div>
-                        {effectiveNotifyViaGatewayField.source === 'env' && (
-                          <p className="settings-row-desc">
-                            {t('settings:dalton.deploymentCredentials.envLockedHint')}
-                          </p>
-                        )}
-                      </div>
-                      <div className="settings-row-control flex items-center gap-2">
-                        {effectiveNotifyViaGatewayField.source === 'saved' && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            disabled={saveMutation.isPending}
-                            onClick={() => handleResetBoolean(effectiveNotifyViaGatewayField)}
-                            data-testid={`reset-switch-${DALTON_NOTIFY_VIA_GATEWAY_KEY}`}
-                          >
-                            {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                          </Button>
-                        )}
-                        <ToggleSwitch
-                          id={`${baseId}-sw-${DALTON_NOTIFY_VIA_GATEWAY_KEY}`}
-                          checked={Boolean(effectiveNotifyViaGatewayField.effective_value)}
-                          disabled={
-                            effectiveNotifyViaGatewayField.readonly || saveMutation.isPending
-                          }
-                          ariaLabel={
-                            isZh
-                              ? effectiveNotifyViaGatewayField.label_zh
-                              : effectiveNotifyViaGatewayField.label_en
-                          }
-                          onChange={() =>
-                            handleToggleBoolean(
-                              effectiveNotifyViaGatewayField,
-                              !effectiveNotifyViaGatewayField.effective_value,
-                            )
-                          }
-                        />
-                      </div>
-                    </div>
-                  )}
 
                   <div className="grid gap-4 sm:grid-cols-2">
                     {effectiveFeishuSendCardTimeoutField && (

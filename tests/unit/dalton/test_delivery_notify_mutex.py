@@ -113,10 +113,6 @@ def _wire_real_settlement_send_spies(
         notify_dispatch.get_verdict_for_execution,
         return_value=None,
     )
-    via_gateway_mock = create_autospec(
-        notify_dispatch.notify_via_gateway_enabled,
-        return_value=True,
-    )
 
     monkeypatch.setattr(recycle_db, "automation_is_soft_deleted", soft_deleted_mock)
     monkeypatch.setattr(messaging, "gateway_request", gateway_request_mock)
@@ -131,7 +127,6 @@ def _wire_real_settlement_send_spies(
     monkeypatch.setattr(notify_dispatch, "_invoke_post_notify", dalton_bridge_send_mock)
     monkeypatch.setattr(notify_dispatch, "_invoke_mark_delivery", mark_target_mock)
     monkeypatch.setattr(notify_dispatch, "get_verdict_for_execution", verdict_mock)
-    monkeypatch.setattr(notify_dispatch, "notify_via_gateway_enabled", via_gateway_mock)
     # Keep on_automation_settled's keyword-only default get_verdict_fn from touching DB
     monkeypatch.setitem(
         notify_dispatch.on_automation_settled.__kwdefaults__,

@@ -65,7 +65,6 @@ from src.dalton.settings import (
     get_dalton_channel_gateway_url,
     get_dalton_config,
     get_dalton_researchdata_url,
-    notify_via_gateway_enabled,
 )
 from src.dalton.tools import DALTON_TOOL_REGISTRY, build_dalton_tools
 from src.dalton.tools import conversation_tools as conversation_tools_mod
@@ -160,7 +159,6 @@ _CLEAR_CAP_ENV_VARS: tuple[str, ...] = (
     "CHANNEL_GATEWAY_URL",
     "GATEWAY_PORT",
     "INTERNAL_SERVICE_TOKEN",
-    "DALTON_NOTIFY_VIA_GATEWAY",
     "DALTON_TRANSCRIPTION_ENABLED",
     "DALTON_TRANSCRIPTION_RECONCILE_ENABLED",
     "DALTON_ASR_STORAGE_ENDPOINT_URL",
@@ -2004,14 +2002,10 @@ class TestBackendCapabilityPruning:
         assert get_dalton_researchdata_url() == ""
         assert get_dalton_bridge_base_url() == ""
         assert get_dalton_channel_gateway_url() == ""
-        assert notify_via_gateway_enabled() is False
         assert cnhk_mod._resolve_bridge_url() == ""
         rd_url, rd_tok, _ = health_mod.resolve_researchdata_endpoint_and_token()
         assert rd_url == ""
         assert rd_tok == ""
-
-        monkeypatch.setenv("DALTON_NOTIFY_VIA_GATEWAY", "1")
-        assert notify_via_gateway_enabled() is False
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         assert ":8960" in get_dalton_bridge_base_url()

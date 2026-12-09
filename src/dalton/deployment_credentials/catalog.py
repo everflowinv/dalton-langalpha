@@ -244,7 +244,6 @@ DALTON_CAP_CHANNEL_GATEWAY_KEY = "DALTON_CAP_CHANNEL_GATEWAY"
 DALTON_CAP_CHANNEL_FEISHU_KEY = "DALTON_CAP_CHANNEL_FEISHU"
 DALTON_CAP_CHANNEL_DISCORD_KEY = "DALTON_CAP_CHANNEL_DISCORD"
 DALTON_CAP_CHANNEL_WEIXIN_KEY = "DALTON_CAP_CHANNEL_WEIXIN"
-DALTON_NOTIFY_VIA_GATEWAY_KEY = "DALTON_NOTIFY_VIA_GATEWAY"
 FEISHU_SEND_CARD_TIMEOUT_S_KEY = "FEISHU_SEND_CARD_TIMEOUT_S"
 DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY = "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS"
 DALTON_DISCORD_BOT_TOKEN_KEY = "DALTON_DISCORD_BOT_TOKEN"
@@ -1137,22 +1136,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         requires_restart="gateway_hint",
         test_kind=None,
     ),
-    # B5: Pure backend runtime channel settings (3 open fields)
-    DaltonDeploymentFieldSpec(
-        name=DALTON_NOTIFY_VIA_GATEWAY_KEY,
-        group="channels",
-        provider="channel_gateway",
-        section="channels",
-        label_zh="通知统一经由渠道网关投递",
-        label_en="Deliver Notifications via Channel Gateway",
-        secret=False,
-        credential_group=None,
-        input_kind="boolean",
-        owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=EVERFLOW_ONLY_PROFILES,
-        requires_restart="none",
-        test_kind=None,
-    ),
+    # B5: Pure backend runtime channel settings (2 open fields)
     DaltonDeploymentFieldSpec(
         name=FEISHU_SEND_CARD_TIMEOUT_S_KEY,
         group="channels",

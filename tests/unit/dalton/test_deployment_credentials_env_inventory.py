@@ -382,7 +382,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
             assert overlap == set(), f"Categories {left} and {right} overlap: {sorted(overlap)}"
 
     baseline_total = sum(len(inv[c]) for c in categories)
-    assert baseline_total == 463, f"Expected 463 baseline env keys across A/B/C/D, got {baseline_total}"
+    assert baseline_total == 462, f"Expected 462 baseline env keys across A/B/C/D, got {baseline_total}"
 
     # §1.7 incremental ledger: 29 standalone A6 + 173 ops C3 (+3 incremental-backup deploy keys, lane 174) + 57 src/gateway/plugin additions (+6 MCP gateway lane 187, +3 Whisper tuning & +4 alias-scan fallback keys lane 236, +2 Discord history gateway lane 277) = 261
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
@@ -395,7 +395,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 734
+    assert len(baseline_all | inv["1_7"]) == 733
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 10
@@ -410,9 +410,9 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     )
 
     b3_catalog_names = {spec.name for spec in BATCH3_FIELD_SPECS}
-    assert len(b3_catalog_names) == 17
+    assert len(b3_catalog_names) == 16
     b5_env_kept = frozenset({"DALTON_WEIXIN_API_BASE_URL", "DALTON_WEIXIN_CDN_BASE_URL"})
-    assert len(inv["B5"]) == 19
+    assert len(inv["B5"]) == 18
     assert b3_catalog_names | b5_env_kept == inv["B5"], (
         f"Batch 3 catalog + 2 kept Weixin URLs differ from §1.3 B5: "
         f"extra={sorted((b3_catalog_names | b5_env_kept) - inv['B5'])}, "

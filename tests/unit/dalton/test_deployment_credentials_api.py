@@ -561,10 +561,10 @@ class TestReadWriteValidationAndConflicts:
             b1_names = {s.name for s in dc_catalog.BATCH1_FIELD_SPECS}
             assert len([f for f in data0["fields"] if f["name"] in b1_names]) == 10
             # Everflow:
-            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
+            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 16 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
-            # + 1 transcription cap = 75
-            assert len(data0["fields"]) == 75
+            # + 1 transcription cap = 74
+            assert len(data0["fields"]) == 74
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -2027,7 +2027,7 @@ class TestBatch2DeploymentCredentials:
         assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
         assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
         assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
-        assert len(ef_names) == 75
+        assert len(ef_names) == 74
 
     def test_batch2_local_validators_and_apns_pem_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4219,7 +4219,7 @@ class TestBatch3Step3aDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # Core profile hides all 17 Batch 3 fields in Core profile
+        # Core profile hides all 16 Batch 3 fields in Core profile
         monkeypatch.setenv("DALTON_PROFILE", "core")
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
@@ -4227,7 +4227,7 @@ class TestBatch3Step3aDeploymentCredentials:
         for spec in dc_catalog.BATCH3_FIELD_SPECS:
             assert spec.name not in core_names
 
-        # Everflow profile exposes all 17 Batch 3 fields
+        # Everflow profile exposes all 16 Batch 3 fields
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200

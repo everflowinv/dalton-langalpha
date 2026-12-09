@@ -78,6 +78,46 @@ from src.dalton.settings import get_dalton_frontend_url  # noqa: E402
 from src.llms.preferences import TuningError  # noqa: E402
 import src.server.database.pool as pool_mod  # noqa: E402
 
+_REAL_CLAIM_WITH_ATTEMPT = dispatch_mod.claim_target_delivery_with_attempt
+_REAL_GATEWAY_NOTIFY = dispatch_mod.post_automation_gateway_notify
+_REAL_MARK_TARGET = dispatch_mod.mark_target_delivery
+
+
+def _route_notify_test_via_gateway(
+    monkeypatch: pytest.MonkeyPatch, post: Any
+) -> None:
+    """Send notify-test rows to ``post(targets, text, card)`` at the gateway seam."""
+    payloads: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    async def _claim(
+        execution_id: str, channel: str, target: str, **kwargs: Any
+    ) -> Any:
+        _ = (execution_id, channel)
+        delivery_id = f"delivery-{len(payloads)}"
+        payloads[delivery_id] = (target, dict(kwargs.get("payload") or {}))
+        return dispatch_mod.ClaimAttempt(True, 1, delivery_id)
+
+    async def _gateway(delivery_id: str, **kwargs: Any) -> Any:
+        _ = kwargs
+        target, payload = payloads[delivery_id]
+        return await post([target], payload["text"], payload["card"])
+
+    monkeypatch.setattr(
+        dispatch_mod,
+        "claim_target_delivery_with_attempt",
+        create_autospec(_REAL_CLAIM_WITH_ATTEMPT, side_effect=_claim),
+    )
+    monkeypatch.setattr(
+        dispatch_mod,
+        "post_automation_gateway_notify",
+        create_autospec(_REAL_GATEWAY_NOTIFY, side_effect=_gateway),
+    )
+    monkeypatch.setattr(
+        dispatch_mod,
+        "mark_target_delivery",
+        create_autospec(_REAL_MARK_TARGET, return_value=True),
+    )
+
 
 # ---------------------------------------------------------------------------
 # preference layer
@@ -1218,7 +1258,7 @@ async def test_notify_test_endpoint_group_permissions(
         assert "投研群" in text
         return {"ok": True, "results": [{"target": send_targets[0], "ok": True}]}
 
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _ok_post)
+    _route_notify_test_via_gateway(monkeypatch, _ok_post)
     res = await dalton_notify_test_endpoint(
         DaltonNotifyTestRequest(target="feishu:chat:oc_group_1"), user_id="u-pm"
     )
@@ -1226,7 +1266,7 @@ async def test_notify_test_endpoint_group_permissions(
 
 
 @pytest.mark.asyncio
-async def test_notify_test_endpoint_personal_target_and_bridge_failure(
+async def test_notify_test_endpoint_personal_target_and_send_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from src.dalton.app.router import DaltonNotifyTestRequest, dalton_notify_test_endpoint
@@ -1256,7 +1296,7 @@ async def test_notify_test_endpoint_personal_target_and_bridge_failure(
 
     monkeypatch.setattr(model_prefs_mod, "resolve_dalton_notify_targets", _targets)
     monkeypatch.setattr(model_prefs_mod, "resolve_dalton_notify_target_labels", _labels)
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _fail_post)
+    _route_notify_test_via_gateway(monkeypatch, _fail_post)
 
     res = await dalton_notify_test_endpoint(
         DaltonNotifyTestRequest(target="feishu:user:ou_me_1"), user_id="u-1"
@@ -1273,7 +1313,7 @@ async def test_notify_test_endpoint_personal_target_and_bridge_failure(
         assert card is not None and card["schema"] == "2.0"
         return {"ok": True, "results": [{"target": send_targets[0], "ok": True}]}
 
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _ok_post)
+    _route_notify_test_via_gateway(monkeypatch, _ok_post)
     res_ok = await dalton_notify_test_endpoint(
         DaltonNotifyTestRequest(target="feishu:user:ou_me_1"), user_id="u-1"
     )
@@ -1596,7 +1636,7 @@ async def test_group_notify_permissions_by_user_tier_and_error_fallback(
 
     monkeypatch.setattr(groups_mod, "discover_feishu_notify_groups", _discovered)
     monkeypatch.setattr(router_mod, "_resolve_feishu_bot_name", _bot_name)
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _ok_post)
+    _route_notify_test_via_gateway(monkeypatch, _ok_post)
 
     tier_map: dict[str, str] = {
         "u-admin": "admin",
@@ -2378,9 +2418,8 @@ async def test_dalton_notify_settings_test_sends_only_to_routed_targets(
         sent_targets.extend(targets)
         return {"ok": True, "results": [{"target": t, "ok": True} for t in targets]}
 
-    monkeypatch.setattr(
-        dispatch_mod,
-        "post_bridge_notify",
+    _route_notify_test_via_gateway(
+        monkeypatch,
         create_autospec(post_bridge_notify, side_effect=_fake_bridge_post),
     )
 
@@ -2449,9 +2488,8 @@ async def test_hitl_confirm_payload_shape_and_decision_approve_reject_for_all_th
     )
     monkeypatch.setattr(groups_mod, "discover_feishu_notify_groups", discover_mock)
     monkeypatch.setattr(notify_tools_mod, "discover_feishu_notify_groups", discover_mock)
-    monkeypatch.setattr(
-        dispatch_mod,
-        "post_bridge_notify",
+    _route_notify_test_via_gateway(
+        monkeypatch,
         create_autospec(
             post_bridge_notify,
             return_value={

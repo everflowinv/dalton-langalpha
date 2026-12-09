@@ -528,12 +528,9 @@ def _settlement_kwargs(post: Any, claim: Any, mark: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_settlement_flag_off_uses_bridge_and_flag_on_posts_delivery_id(
+async def test_settlement_unmarked_sender_uses_bridge_and_bridge_sender_posts_delivery_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        notify_dispatch, "notify_via_gateway_enabled", lambda: False
-    )
     bridge = create_autospec(
         post_bridge_notify,
         return_value={
@@ -553,7 +550,6 @@ async def test_settlement_flag_off_uses_bridge_and_flag_on_posts_delivery_id(
     assert payload["source"] == "automation_completion"
     assert payload["transport"] == "bridge"
 
-    monkeypatch.setattr(notify_dispatch, "notify_via_gateway_enabled", lambda: True)
     marked_bridge = create_autospec(
         post_bridge_notify,
         return_value={"ok": True, "results": [{"target": FEISHU_TARGET, "ok": True}]},
@@ -601,7 +597,6 @@ async def test_settlement_flag_off_uses_bridge_and_flag_on_posts_delivery_id(
 async def test_gateway_settlement_keeps_connect_failure_and_uncertain_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(notify_dispatch, "notify_via_gateway_enabled", lambda: True)
     bridge = create_autospec(post_bridge_notify)
     bridge.__dalton_bridge_notify__ = True
     claim = create_autospec(
@@ -665,7 +660,6 @@ async def test_gateway_settlement_keeps_connect_failure_and_uncertain_results(
 async def test_notify_test_via_gateway_keeps_the_three_field_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(notify_dispatch, "notify_via_gateway_enabled", lambda: True)
     targets = create_autospec(
         resolve_dalton_notify_targets, return_value=[FEISHU_TARGET]
     )

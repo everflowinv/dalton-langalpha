@@ -2568,10 +2568,9 @@ async def test_report_text_targets_notify_test_plan_and_per_target_completion_tr
     assert plan["items"][0]["kind"] == "text"
     assert plan["items"][0]["text"] == "测试推送内容"
 
-    # 3. send_dalton_notify_test forces weixin: target onto _send_claimed_notify_test even when notify_via_gateway_enabled() is False
+    # 3. send_dalton_notify_test sends a weixin: target through _send_claimed_notify_test
     from src.dalton.llm import model_prefs as model_prefs_mod
 
-    monkeypatch.setattr(dispatch_mod, "notify_via_gateway_enabled", lambda: False)
     monkeypatch.setattr(
         model_prefs_mod,
         "resolve_dalton_notify_targets",
@@ -2600,7 +2599,7 @@ async def test_report_text_targets_notify_test_plan_and_per_target_completion_tr
     assert res_test["ok"] is True
     assert mock_claimed_test.call_count == 1
 
-    # 4. Completion dispatch splits per-target: weixin -> gateway, feishu -> bridge in same batch
+    # 4. With an injected (unmarked) sender, weixin -> gateway, feishu -> injected sender in same batch
     gw_calls: list[tuple[str, str]] = []
     bridge_calls: list[list[str]] = []
     marked: list[tuple[str, str, str]] = []
@@ -2635,7 +2634,6 @@ async def test_report_text_targets_notify_test_plan_and_per_target_completion_tr
     monkeypatch.setattr(dispatch_mod, "claim_target_delivery_with_attempt", _fake_claim_gw)
     monkeypatch.setattr(dispatch_mod, "post_automation_gateway_notify", _fake_gw_post)
     monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _fake_bridge_post)
-    monkeypatch.setattr(dispatch_mod, "_post_notify_is_bridge", lambda fn: True)
     monkeypatch.setattr(
         dispatch_mod,
         "resolve_active_dalton_weixin_targets",
