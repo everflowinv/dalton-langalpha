@@ -109,14 +109,17 @@ class _SpyDriveService:
         self.reach_calls: list[tuple[str, str]] = []
         self.files: dict[str, bytes] = {"notes/secret.md": b"owner confidential memo\n"}
 
-    async def reach(self, user_id: str, space_ref: str) -> Space:
-        self.reach_calls.append((user_id, space_ref))
+    async def reach_folder(self, user_id: str, folder: str) -> Space:
+        self.reach_calls.append((user_id, folder))
         return Space(
             space_id="space-owner",
             kind="personal",
             user_id=user_id,
             created_at=T0,
         )
+
+    async def spaces(self, user_id: str) -> list[Space]:
+        return [Space(space_id="space-owner", kind="personal", user_id=user_id, created_at=T0)]
 
     async def stat(self, space: Space, path: str | None = None) -> Entry:
         if path in self.files:
@@ -336,6 +339,7 @@ async def test_drive_route_blocks_cross_user_caller_when_drive_enabled():
     )
     assert await owner_route.aread_text(SECRET_PATH) == "owner confidential memo\n"
     assert await owner_route.aglob_paths("**/*.md", f"{ROOT}/.agents/drive") == [SECRET_PATH]
+    # The glob lists through spaces(); only the read reaches a folder.
     assert svc.reach_calls == [(OWNER, "personal")]
 
 
@@ -432,20 +436,20 @@ async def test_mount_guard_blocks_colleague_shell_access_to_drive_even_when_on_d
 
 @pytest.mark.asyncio
 async def test_drive_mount_due_and_converge_block_and_unmount_on_colleague_turn(monkeypatch):
-    """With Drive enabled for the owner, colleague turns report due=False and stop any mount."""
+    """With Drive enabled for the owner, colleague turns report NotDue.OFF and stop any mount."""
     sandbox = SimpleNamespace(
         mounts_livefs=True,
         runtime=object(),
         layout=SandboxLayout.for_root(ROOT),
         sandbox_id="sb-1",
     )
-    monkeypatch.setattr(livefs_drive_mount, "wanted", AsyncMock(return_value=True))
+    monkeypatch.setattr(livefs_drive_mount, "wanted", AsyncMock(return_value="digest"))
 
     assert (
         await livefs_drive_mount.due(
             sandbox, OWNER, computer_id=COMPUTER, caller_user_id=COLLEAGUE
         )
-        is False
+        is livefs_drive_mount.NotDue.OFF
     )
 
     with (
@@ -458,7 +462,10 @@ async def test_drive_mount_due_and_converge_block_and_unmount_on_colleague_turn(
             AsyncMock(return_value=True),
         ),
     ):
-        assert await livefs_drive_mount.due(sandbox, OWNER, computer_id=COMPUTER) is False
+        assert (
+            await livefs_drive_mount.due(sandbox, OWNER, computer_id=COMPUTER)
+            is livefs_drive_mount.NotDue.OFF
+        )
 
     store: dict[str, object] = {}
 
