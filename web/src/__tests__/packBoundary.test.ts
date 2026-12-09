@@ -186,12 +186,12 @@ describe('what imports a pack', () => {
       'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/lib/bars',
       'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/lib/quotes',
       'src/components/dalton/ExtendedHours.tsx (base) reaches finance: @/packs/finance/chat/TermMarks',
+      'src/components/dalton/MobileHtmlOverflowMenu.tsx (base) reaches finance: @/lib/dashboards',
       'src/lib/dalton/industryReportRadar.ts (base) reaches finance: @/lib/bars/exchanges',
       'src/lib/dalton/quotes/deriveQuoteDisplay.ts (base) reaches finance: @/lib/bars/exchanges',
       'src/lib/dalton/quotes/quoteMerge.ts (base) reaches finance: @/lib/quotes/quoteBatcher',
       'src/lib/dalton/quotes/quoteMerge.ts (base) reaches finance: @/lib/quotes/quoteWriteThrough',
       'src/lib/dalton/watchlist.ts (base) reaches finance: @/lib/quotes',
-      'src/pages/ChatAgent/components/FileHeaderActions.tsx (base) reaches finance: @/lib/dashboards',
       'src/pages/ChatAgent/components/chatView/useChannelDeepLinks.ts (base) reaches finance: @/pages/MarketView/stores/layerViewStore',
       'src/pages/ChatAgent/components/chatView/useChannelDeepLinks.ts (base) reaches finance: @/lib/bars/chartId',
     ]);

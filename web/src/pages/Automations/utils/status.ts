@@ -20,7 +20,7 @@ import type {
   WaitReason,
 } from '@/types/automation';
 import { buildRateLimitError, type PageLinkSpec } from '@/utils/rateLimitError';
-import { resolveExecutionDelivery } from './delivery'; // DALTON-HOOK(execution-delivery-status)
+import { resolveExecutionDelivery } from '@/lib/dalton/executionDelivery'; // DALTON-HOOK(execution-delivery-status)
 import { listens } from './triggerKinds';
 
 export function isRunLive(status: ExecutionStatus): boolean {

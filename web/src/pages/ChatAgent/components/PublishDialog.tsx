@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Check, Copy, ExternalLink, Link2, Lock } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -20,7 +20,6 @@ import { cn } from '@/lib/utils';
 import { formatBytes, shortMonthDay } from '@/lib/format';
 import { apiErrorDetail, formatApiErrorDetail, isForbiddenError } from '@/api/errors'; // DALTON-HOOK(external-share-guard)
 import { queryKeys } from '@/lib/queryKeys';
-import { registerAuthReset } from '@/lib/authResets';
 import { useCopyShareLink } from '@/hooks/useCopyShareLink';
 import { useIsMobile } from '@/hooks/useIsMobile'; // DALTON-HOOK(mobile-web)
 import { isCoarsePointer } from '@/lib/dalton/pointer'; // DALTON-HOOK(mobile-web)
@@ -61,6 +60,14 @@ import {
   type SharedDocumentSummary,
 } from '@/pages/Monitors/api';
 import { resolvePublishStatus } from '@/lib/dalton/publishStatus';
+// DALTON-HOOK(colleague-access): publish-response auto-publish pause tokens kept for this browser session
+import {
+  deletePendingPauseToken,
+  detailWorkspaceIdFromKey,
+  getPendingPauseToken,
+  setPendingPauseToken,
+  subscribePendingPauseTokens,
+} from '@/lib/dalton/pendingPauseTokens';
 import { isHtmlFile } from '../utils/filePaths';
 import { pageLoadsOf } from '@/lib/pageLoads';
 import { usePageScout } from './viewers/html/usePageScout';
@@ -86,68 +93,6 @@ import type { ShareAudience } from '@/types/api';
 
 /** The server takes a label of 1 to 200 characters. */
 const LABEL_MAX = 200;
-
-/**
- * DALTON-HOOK(colleague-access): browser-session execution context (not server
- * state). Holds a publish response's CAS pause token only while the workspace
- * detail cache is empty (for example, while the first detail GET is in flight
- * or when `/credentials/status` fails), so closing and reopening the dialog
- * within this tab still sends the token on the next submit. Removed as soon as
- * workspace detail data is written to the cache, and cleared on sign-out.
- */
-const pendingPauseTokens = new Map<string, string>();
-const pendingPauseTokenListeners = new Set<() => void>();
-const watchedPauseQueryClients = new WeakSet<QueryClient>();
-
-function detailWorkspaceIdFromKey(key: readonly unknown[]): string | null {
-  const prefix = queryKeys.workspaces.details();
-  if (key.length !== prefix.length + 1) return null;
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (key[i] !== prefix[i]) return null;
-  }
-  const id = key[prefix.length];
-  return typeof id === 'string' ? id : null;
-}
-
-function notifyPendingPauseTokens(): void {
-  pendingPauseTokenListeners.forEach((listener) => listener());
-}
-
-function subscribePendingPauseTokens(listener: () => void): () => void {
-  pendingPauseTokenListeners.add(listener);
-  return () => pendingPauseTokenListeners.delete(listener);
-}
-
-function deletePendingPauseToken(workspaceId: string): void {
-  if (pendingPauseTokens.delete(workspaceId)) {
-    notifyPendingPauseTokens();
-  }
-}
-
-function ensureDetailCacheWatcher(qc: QueryClient): void {
-  if (watchedPauseQueryClients.has(qc)) return;
-  watchedPauseQueryClients.add(qc);
-  qc.getQueryCache().subscribe((event) => {
-    if (pendingPauseTokens.size === 0) return;
-    if (event.type !== 'updated' && event.type !== 'added') return;
-    if (event.query.state.data === undefined) return;
-    const wsId = detailWorkspaceIdFromKey(event.query.queryKey);
-    if (wsId) deletePendingPauseToken(wsId);
-  });
-}
-
-function setPendingPauseToken(qc: QueryClient, workspaceId: string, token: string): void {
-  ensureDetailCacheWatcher(qc);
-  if (pendingPauseTokens.get(workspaceId) === token) return;
-  pendingPauseTokens.set(workspaceId, token);
-  notifyPendingPauseTokens();
-}
-
-registerAuthReset(() => {
-  if (pendingPauseTokens.size === 0) return;
-  pendingPauseTokens.clear();
-  notifyPendingPauseTokens();
-});
 
 interface PublishDialogProps {
   open: boolean;
@@ -611,7 +556,7 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
   );
   const pendingPauseToken = useSyncExternalStore(
     subscribePendingPauseTokens,
-    () => (trackPublishResponsePause ? (pendingPauseTokens.get(workspaceId) ?? null) : null),
+    () => (trackPublishResponsePause ? (getPendingPauseToken(workspaceId) ?? null) : null),
   );
   // Placeholder data (useWorkspace seeds Home's detail from the Home query) is not
   // the workspace's detail yet, so it neither supersedes nor clears a pending token.

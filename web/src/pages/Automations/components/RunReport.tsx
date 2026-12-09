@@ -6,13 +6,13 @@ import { ErrorLink } from '@/components/ui/error-banner';
 import type { AutomationExecution } from '@/types/automation';
 import type { PageLinkSpec } from '@/utils/rateLimitError';
 // DALTON-HOOK(execution-delivery-status): per-target delivery status and failure reason helpers
+import type { DeliveryNames } from '../utils/delivery';
 import {
-  type DeliveryNames,
   deliveryTargetName,
   formatDeliveryFailureReason,
   matchAttemptForTarget,
   stripSyncedDeliveryExcerptSuffix,
-} from '../utils/delivery';
+} from '@/lib/dalton/executionDelivery';
 // DALTON-HOOK(watchlist): one-click Radar quick-add strip for vertical industry weekly run excerpts
 import { IndustryRadarQuickAdd } from '@/components/dalton/IndustryRadarQuickAdd';
 import type { RunView } from '../utils/status';
