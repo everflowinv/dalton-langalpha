@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 from harness.agent.transcript.classify import human_kind
 from harness.agent.transcript.render import visible_text
+from src.dalton.channel_targets import normalize_channel_target
 from src.dalton.channels.deliverable_text import (
     CONTINUED_FROM_KWARG,
     RETRIED_ATTEMPT_KWARG,
@@ -277,7 +278,8 @@ def compute_send_payload_digest(
 def _normalize_send_target(target: Any) -> str:
     if not isinstance(target, str):
         return ""
-    return target.strip().lower()
+    lowered = target.strip().lower()
+    return normalize_channel_target(lowered) or lowered
 
 
 def _is_explicit_delivery_tool(name: str | None) -> bool:

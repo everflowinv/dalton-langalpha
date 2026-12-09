@@ -17,6 +17,7 @@ import logging
 import re
 from typing import Any, TypeVar
 
+from src.dalton.channel_targets import ChannelTarget, parse_channel_target
 from src.dalton.credentials import get_team_credential_holder_id
 from src.dalton.profile import is_core_profile
 from src.dalton.settings import get_assist_fallback_models, get_dalton_settings
@@ -61,25 +62,23 @@ DALTON_AUDIT_TIMEOUT_MIN = 60
 DALTON_AUDIT_TIMEOUT_MAX = 1800
 DALTON_NOTIFY_LABEL_MAX_CHARS = 40
 
-_FEISHU_NOTIFY_TARGET_RE = re.compile(r"^feishu:user:ou_[A-Za-z0-9_-]+$")
-_FEISHU_CHAT_NOTIFY_TARGET_RE = re.compile(r"^feishu:chat:oc_[A-Za-z0-9_-]+$")
-_DISCORD_NOTIFY_TARGET_RE = re.compile(r"^discord:user:[0-9]+$")
-_DISCORD_CHANNEL_NOTIFY_TARGET_RE = re.compile(r"^discord:channel:[0-9]{5,32}$")
-_WEIXIN_NOTIFY_TARGET_RE = re.compile(r"^weixin:user:[^\s:]{1,255}$")
+def _canonical_notify_target(target: object) -> ChannelTarget | None:
+    """The target ``target`` names when it is already written in canonical form.
+
+    Stored lists are read by prefix elsewhere, so a shorthand is not saved here.
+    """
+    if not isinstance(target, str):
+        return None
+    cleaned = target.strip()
+    parsed = parse_channel_target(cleaned)
+    if parsed is None or parsed.is_self or parsed.canonical != cleaned:
+        return None
+    return parsed
 
 
 def is_valid_dalton_notify_target(target: str) -> bool:
     """Return True for a Feishu, Discord, or personal Weixin notify target."""
-    if not isinstance(target, str):
-        return False
-    cleaned = target.strip()
-    return bool(
-        _FEISHU_NOTIFY_TARGET_RE.match(cleaned)
-        or _FEISHU_CHAT_NOTIFY_TARGET_RE.match(cleaned)
-        or _DISCORD_NOTIFY_TARGET_RE.match(cleaned)
-        or _DISCORD_CHANNEL_NOTIFY_TARGET_RE.match(cleaned)
-        or _WEIXIN_NOTIFY_TARGET_RE.match(cleaned)
-    )
+    return _canonical_notify_target(target) is not None
 
 
 def is_dalton_chat_target(target: str) -> bool:
@@ -88,23 +87,20 @@ def is_dalton_chat_target(target: str) -> bool:
     Discord channels are valid route targets, but they are not Feishu groups:
     naming one must not start Feishu group discovery.
     """
-    if not isinstance(target, str):
-        return False
-    return bool(_FEISHU_CHAT_NOTIFY_TARGET_RE.match(target.strip()))
+    parsed = _canonical_notify_target(target)
+    return parsed is not None and parsed.platform == "feishu" and parsed.kind == "group"
 
 
 def is_dalton_discord_channel_target(target: str) -> bool:
     """True for ``discord:channel:<5-32 digits>`` (an OpenClaw Discord channel id)."""
-    if not isinstance(target, str):
-        return False
-    return bool(_DISCORD_CHANNEL_NOTIFY_TARGET_RE.match(target.strip()))
+    parsed = _canonical_notify_target(target)
+    return parsed is not None and parsed.platform == "discord" and parsed.kind == "group"
 
 
 def is_dalton_weixin_user_target(target: str) -> bool:
     """True for ``weixin:user:<id>`` (a personal Weixin DM target)."""
-    if not isinstance(target, str):
-        return False
-    return bool(_WEIXIN_NOTIFY_TARGET_RE.match(target.strip()))
+    parsed = _canonical_notify_target(target)
+    return parsed is not None and parsed.platform == "weixin"
 
 
 def _route_target_skips_personal_list(target: str) -> bool:
@@ -198,13 +194,13 @@ def _normalize_stored_value(key: str, raw: Any) -> Any:
             routes: dict[str, list[str]] = {}
             for k, v in raw.items():
                 if isinstance(k, str) and k.strip() and isinstance(v, list):
-                    kept = _dedup_str_list(v)
-                    if all(is_valid_dalton_notify_target(t) for t in kept):
-                        # An empty list is kept on purpose: it is an explicit
-                        # "deliver nowhere" route, distinct from a missing key
-                        # (no route → all personal targets, or the category
-                        # route underneath).
-                        routes[k.strip()] = kept
+                    # A stored entry that is no longer a valid target is dropped,
+                    # never the route: an empty list is an explicit "deliver
+                    # nowhere" route, distinct from a missing key (no route →
+                    # all personal targets, or the category route underneath).
+                    routes[k.strip()] = [
+                        t for t in _dedup_str_list(v) if is_valid_dalton_notify_target(t)
+                    ]
             return routes or None
         return None
     return raw

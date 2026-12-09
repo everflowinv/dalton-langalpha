@@ -642,7 +642,7 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
-                    "dalton_notify_targets": ["feishu:user:ou_1", "feishu:user:ou_2"]
+                    "dalton_notify_targets": ["feishu:user:ou_1_id", "feishu:user:ou_2_id"]
                 },
                 conn=admin_conn,
             )
@@ -709,18 +709,18 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
             "discover_feishu_notify_groups",
             create_autospec(
                 groups_mod.discover_feishu_notify_groups,
-                return_value=[{"chat_id": "oc_g1", "name": "测试群"}],
+                return_value=[{"chat_id": "oc_g1_id", "name": "测试群"}],
             ),
         )
 
         # 1) Seed baseline v1 and verify two concurrent connections modifying `cn-leverage-daily`
         # serialize on `lock_user_preferences` + `SELECT ... FOR UPDATE` without losing versions:
-        # First update brings task to v2 (`enabled=True`, `routes=["feishu:user:ou_1"]`).
+        # First update brings task to v2 (`enabled=True`, `routes=["feishu:user:ou_1_id"]`).
         res_v2 = await system_jobs_mod.toggle_system_job(
             pm_user_id,
             "data:cn-leverage-daily",
             enabled=True,
-            notify_routes=["feishu:user:ou_1"],
+            notify_routes=["feishu:user:ou_1_id"],
             actor_user_id="internal-user-1",
         )
         assert res_v2["config_version"] == 2
@@ -739,7 +739,7 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
                         pm_user_id,
                         "data:cn-leverage-daily",
                         enabled=True,
-                        notify_routes=["feishu:user:ou_1", "feishu:chat:oc_g1"],
+                        notify_routes=["feishu:user:ou_1_id", "feishu:chat:oc_g1_id"],
                         actor_user_id="internal-user-2",
                     )
                 )
@@ -748,7 +748,7 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
                         pm_user_id,
                         "data:cn-leverage-daily",
                         enabled=True,
-                        notify_routes=["feishu:user:ou_2"],
+                        notify_routes=["feishu:user:ou_2_id"],
                         actor_user_id="internal-user-3",
                     )
                 )
@@ -827,7 +827,7 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
         assert rb2["active_version"] == 6
         assert rb2["restored_from_version"] == 2
         assert rb2["job"]["enabled"] is True
-        assert rb2["job"]["notify_routes"] == ["feishu:user:ou_1"]
+        assert rb2["job"]["notify_routes"] == ["feishu:user:ou_1_id"]
 
         rb3 = await system_jobs_mod.rollback_data_task_config(
             "internal-user-3", "cn-leverage-daily"
@@ -1626,7 +1626,7 @@ async def test_trial_run_blocks_enabling_until_finished(
             await upsert_user_preferences(
                 user_id=pm_user_id,
                 model_preference={
-                    "dalton_notify_targets": ["feishu:user:ou_1", "feishu:user:ou_2"]
+                    "dalton_notify_targets": ["feishu:user:ou_1_id", "feishu:user:ou_2_id"]
                 },
                 conn=admin_conn,
             )
@@ -1686,7 +1686,7 @@ async def test_trial_run_blocks_enabling_until_finished(
             "discover_feishu_notify_groups",
             create_autospec(
                 groups_mod.discover_feishu_notify_groups,
-                return_value=[{"chat_id": "oc_g1", "name": "测试群"}],
+                return_value=[{"chat_id": "oc_g1_id", "name": "测试群"}],
             ),
         )
 
@@ -1709,7 +1709,7 @@ async def test_trial_run_blocks_enabling_until_finished(
                 pm_user_id,
                 "data:softbank-nav-monitor",
                 enabled=True,
-                notify_routes=["feishu:user:ou_1"],
+                notify_routes=["feishu:user:ou_1_id"],
             )
 
         async with admin_conn.cursor(row_factory=dict_row) as cur:
@@ -1772,7 +1772,7 @@ async def test_trial_run_blocks_enabling_until_finished(
             pm_user_id,
             "data:softbank-nav-monitor",
             enabled=True,
-            notify_routes=["feishu:user:ou_1"],
+            notify_routes=["feishu:user:ou_1_id"],
         )
         assert enabled_res["enabled"] is True
 

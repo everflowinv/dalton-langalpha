@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from psycopg.rows import dict_row
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
 from src.dalton.notify.dispatch import (
     CARD_LIMIT_EXCEEDED_ERROR_CODE,
@@ -57,7 +58,6 @@ _CARD_BYTE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 _FEISHU_OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
-_FEISHU_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 _DISCORD_SNOWFLAKE_RE = re.compile(r"^[0-9]{5,32}$")
 
 CARD_ELEMENT_LIMIT_ERROR_CODE = "card_element_limit_exceeded"
@@ -676,34 +676,19 @@ def _parse_normalized_target(
         platform = str(fallback_channel or "").strip().lower()
         if not platform:
             return None
-        ident = parts[0].strip()
-        if not ident:
-            return None
-        if ident == "@me":
-            return (platform, "dm", "@me")
-        if platform == "feishu" and _FEISHU_OPEN_ID_RE.match(ident):
-            return ("feishu", "dm", ident)
-        if platform == "feishu" and _FEISHU_CHAT_ID_RE.match(ident):
-            return ("feishu", "group", ident)
-        if platform == "discord" and _DISCORD_SNOWFLAKE_RE.match(ident):
-            return ("discord", "group", ident)
-        return (platform, "raw", ident)
-
+        parts = [platform, *parts]
     platform = parts[0].strip().lower()
     if not platform:
         return None
+    parsed = parse_channel_target(":".join(parts))
+    if parsed is not None:
+        return (parsed.platform, parsed.kind, parsed.ident)
     if len(parts) == 2:
         second = parts[1].strip()
         if not second:
             return None
         if second == "@me":
             return (platform, "dm", "@me")
-        if platform == "feishu" and _FEISHU_OPEN_ID_RE.match(second):
-            return ("feishu", "dm", second)
-        if platform == "feishu" and _FEISHU_CHAT_ID_RE.match(second):
-            return ("feishu", "group", second)
-        if platform == "discord" and _DISCORD_SNOWFLAKE_RE.match(second):
-            return ("discord", "group", second)
         return (platform, "raw", second)
 
     subkind = parts[1].strip().lower()

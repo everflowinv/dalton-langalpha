@@ -26,6 +26,7 @@ from src.dalton.bullbear_tickers import (
     explain_unsupported_bullbear_ticker,
     supported_bullbear_tickers,
 )
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
     GENERAL_CARD_REPORT_PROFILE,
@@ -186,7 +187,6 @@ _SHARED_REPORT_HELPER_SCRIPT_RE = re.compile(
     r"(?<![a-z0-9-])dalton-bullbear-tracker/scripts/md_to_report_cards\.py(?![a-z0-9_.-])",
     re.IGNORECASE,
 )
-_DISCORD_ID_RE = re.compile(r"^\d+$")
 _FEISHU_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 _FEISHU_USER_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
 
@@ -426,22 +426,20 @@ def _format_dm_target(platform: str, platform_user_id: str) -> str | None:
 
 def _binding_to_notify_target(platform: str, chat_address: str) -> str | None:
     plat = str(platform or "").strip().lower()
-    addr = str(chat_address or "").strip()
-    if plat == "feishu":
-        if addr.startswith("feishu:chat:"):
-            return addr
-        if addr.startswith("feishu:"):
-            ident = addr[len("feishu:") :]
-            if _FEISHU_CHAT_ID_RE.fullmatch(ident):
-                return f"feishu:chat:{ident}"
-    elif plat == "discord":
-        if addr.startswith("discord:channel:"):
-            return addr
-        if addr.startswith("discord:"):
-            ident = addr[len("discord:") :]
-            if _DISCORD_ID_RE.fullmatch(ident):
-                return f"discord:channel:{ident}"
-    return None
+    parsed = parse_channel_target(chat_address)
+    if parsed is None or parsed.platform != plat or parsed.kind != "group":
+        return None
+    return parsed.canonical
+
+
+_MALFORMED_TARGET_LABELS = (
+    ("feishu:oc_", "飞书群"),
+    ("feishu:chat:", "飞书群"),
+    ("feishu:user:", "飞书私信"),
+    ("discord:channel:", "Discord 频道"),
+    ("discord:user:", "Discord 私信"),
+    ("weixin:user:", "微信私信"),
+)
 
 
 def parse_delivery_target(raw_target: str) -> tuple[str, str, str, str]:
@@ -453,39 +451,12 @@ def parse_delivery_target(raw_target: str) -> tuple[str, str, str, str]:
     if not cleaned:
         raise ReportDeliveryError("发送目标不能为空", code="invalid_target")
 
-    # Normalize shorthand Feishu chat IDs (`feishu:oc_...` or `oc_...`) before matching.
-    if cleaned.startswith("feishu:oc_"):
-        cleaned = f"feishu:chat:{cleaned[len('feishu:'):]}"
-    elif _FEISHU_CHAT_ID_RE.fullmatch(cleaned):
-        cleaned = f"feishu:chat:{cleaned}"
-
-    if cleaned.startswith("feishu:chat:"):
-        ident = cleaned[len("feishu:chat:") :]
-        if not _FEISHU_CHAT_ID_RE.fullmatch(ident):
-            raise ReportDeliveryError(f"非法的飞书群目标格式: {raw_target!r}", code="invalid_target")
-        return cleaned, "feishu", "group", ident
-    if cleaned.startswith("feishu:user:"):
-        ident = cleaned[len("feishu:user:") :]
-        if not _FEISHU_USER_ID_RE.fullmatch(ident):
-            raise ReportDeliveryError(f"非法的飞书私信目标格式: {raw_target!r}", code="invalid_target")
-        return cleaned, "feishu", "dm", ident
-    if cleaned.startswith("discord:channel:"):
-        ident = cleaned[len("discord:channel:") :]
-        if not _DISCORD_ID_RE.fullmatch(ident):
-            raise ReportDeliveryError(f"非法的 Discord 频道目标格式: {raw_target!r}", code="invalid_target")
-        return cleaned, "discord", "group", ident
-    if cleaned.startswith("discord:user:"):
-        ident = cleaned[len("discord:user:") :]
-        if not _DISCORD_ID_RE.fullmatch(ident):
-            raise ReportDeliveryError(f"非法的 Discord 私信目标格式: {raw_target!r}", code="invalid_target")
-        return cleaned, "discord", "dm", ident
-    if cleaned.startswith("weixin:user:"):
-        ident = cleaned[len("weixin:user:") :]
-        if not ident or len(ident) > 255 or any(ch.isspace() for ch in ident) or ":" in ident:
-            raise ReportDeliveryError(
-                f"非法的微信私信目标格式: {raw_target!r}", code="invalid_target"
-            )
-        return cleaned, "weixin", "dm", ident
+    parsed = parse_channel_target(cleaned)
+    if parsed is not None and not parsed.is_self:
+        return parsed.canonical, parsed.platform, parsed.kind, parsed.ident
+    for prefix, label in _MALFORMED_TARGET_LABELS:
+        if cleaned.startswith(prefix):
+            raise ReportDeliveryError(f"非法的{label}目标格式: {raw_target!r}", code="invalid_target")
 
     # Group-shaped identifiers from unsupported or generic channels must not be
     # treated as authorized groups.

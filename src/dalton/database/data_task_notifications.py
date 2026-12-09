@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.data_jobs.container_runner import (
     DataTaskPathMap,
     build_path_map,
@@ -55,13 +56,9 @@ from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-FEISHU_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]{3,128}$")
-FEISHU_OPEN_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]{3,128}$")
 DISCORD_SNOWFLAKE_RE = re.compile(r"^[0-9]{5,32}$")
 DISCORD_CHANNEL_SNOWFLAKE_RE = re.compile(r"^[0-9]{17,20}$")
 DISCORD_MAX_SNOWFLAKE_INT = (1 << 64) - 1
-WEIXIN_USER_ID_RE = re.compile(r"^[^\s:]{1,255}$")
-SUPPORTED_NOTIFY_PLATFORMS: frozenset[str] = frozenset({"feishu", "discord", "weixin"})
 
 
 def is_valid_discord_channel_snowflake(raw: str | None) -> bool:
@@ -213,41 +210,10 @@ def _parse_requested_notify_target(raw_target: str) -> tuple[str, str, str] | No
     if "://" in cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
         return None
 
-    parts = cleaned.split(":")
-    if len(parts) < 2:
+    parsed = parse_channel_target(cleaned)
+    if parsed is None:
         return None
-    platform = parts[0].strip().lower()
-    if platform not in SUPPORTED_NOTIFY_PLATFORMS:
-        return None
-
-    if len(parts) == 2:
-        second = parts[1].strip()
-        if second == "@me":
-            return (platform, "dm", "@me")
-        if platform == "feishu" and FEISHU_CHAT_ID_RE.match(second):
-            return ("feishu", "group", second)
-        if platform == "discord" and DISCORD_SNOWFLAKE_RE.match(second):
-            return ("discord", "group", second)
-        return None
-
-    if len(parts) == 3:
-        subkind = parts[1].strip().lower()
-        ident = parts[2].strip()
-        if subkind == "user":
-            if platform == "feishu" and FEISHU_OPEN_ID_RE.match(ident):
-                return ("feishu", "dm", ident)
-            if platform == "discord" and DISCORD_SNOWFLAKE_RE.match(ident):
-                return ("discord", "dm", ident)
-            if platform == "weixin" and WEIXIN_USER_ID_RE.match(ident):
-                return ("weixin", "dm", ident)
-            return None
-        if subkind in ("chat", "channel", "group"):
-            if platform == "feishu" and FEISHU_CHAT_ID_RE.match(ident):
-                return ("feishu", "group", ident)
-            if platform == "discord" and DISCORD_SNOWFLAKE_RE.match(ident):
-                return ("discord", "group", ident)
-            return None
-    return None
+    return (parsed.platform, parsed.kind, parsed.ident)
 
 
 def _load_persisted_run_raw_outbox(
