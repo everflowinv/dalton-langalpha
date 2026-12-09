@@ -16,6 +16,8 @@ import { deliveryAttemptLabel } from '../utils/delivery';
 import { deliveryTargetName, matchAttemptForTarget } from '@/lib/dalton/executionDelivery';
 // DALTON-HOOK(watchlist): extract highlighted tickers from vertical industry weekly runs for one-click Radar add
 import { extractIndustryReportTickers, isIndustryWeeklyAutomation } from '@/lib/dalton/industryReportRadar';
+// DALTON-HOOK(report-profiles): Radar kinds come from the skills' report-profile catalog
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import { groupRunsByDay, nearDayKeys, runTime } from '../utils/feed';
 import { automationActions, describeRun, isRunFailed } from '../utils/status'; // DALTON-HOOK(execution-delivery-status)
 import { formatClock, formatDayHeading, formatDuration } from '../utils/time';
@@ -179,6 +181,7 @@ function RunEntry({
   onOpenRun: (automationId: string, runId: string) => void;
 }) {
   const { t } = useTranslation();
+  const reportProfileCatalog = useReportProfileCatalog(); // DALTON-HOOK(report-profiles)
   const locale = useLocale();
   const openThread = useOpenThread();
   const view = describeRun(run);
@@ -259,7 +262,7 @@ function RunEntry({
           onRetry={remedy === 'retry' ? () => mutations.trigger.mutate(run.automation_id) : undefined}
           onResume={remedy === 'resume' ? () => mutations.resume.mutate(run.automation_id) : undefined}
           // DALTON-HOOK(watchlist): offer one-click Radar add for vertical industry weekly run excerpts
-          radarTickers={isIndustryWeeklyAutomation(automation) ? extractIndustryReportTickers(run.excerpt) : undefined}
+          radarTickers={isIndustryWeeklyAutomation(automation, reportProfileCatalog) ? extractIndustryReportTickers(run.excerpt) : undefined}
         />
       </div>
     </article>

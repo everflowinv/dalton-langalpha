@@ -2,6 +2,8 @@
 name: dalton-global-consumer-weekly
 description: "无人值守的美国与日本消费周报：按本币超额、跨市场背离与证据门槛采集并成稿，并用 automation_report 提交卡片。"
 report_profiles: [global-consumer-weekly]
+report_profile_labels: {global-consumer-weekly: {zh-CN: "全球消费周报", en-US: "Global Consumer Weekly"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

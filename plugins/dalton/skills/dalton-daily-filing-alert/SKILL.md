@@ -2,6 +2,7 @@
 name: dalton-daily-filing-alert
 description: "无人值守的覆盖池公告日报：扫描美股 SEC 与中港公告，分层摘要，并用 automation_report 提交卡片。"
 report_profiles: [daily-filing-alert]
+report_profile_labels: {daily-filing-alert: {zh-CN: "每日公告提醒", en-US: "Daily Filing Alert"}}
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---

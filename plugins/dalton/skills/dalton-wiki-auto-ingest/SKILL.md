@@ -2,6 +2,7 @@
 name: dalton-wiki-auto-ingest
 description: "无人值守的 Discord wiki（知识库）资料入库：按频道与发送者策略读取新消息，写入公司 wiki。"
 report_profiles: [wiki-auto-ingest]
+report_profile_labels: {wiki-auto-ingest: {zh-CN: "知识库入库日报", en-US: "Wiki Auto-Ingest Daily"}}
 depends_on_skills: [dalton-conventions]
 requires_capabilities: [company_wiki, channel_discord]
 ---

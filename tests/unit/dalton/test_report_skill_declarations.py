@@ -273,3 +273,115 @@ def test_owner_watchlist_follows_declaration() -> None:
     assert not task_owner.automation_uses_owner_watchlist(
         {**base, "metadata": {"report_profile": {"profile": "daily-filing-alert"}}}
     )
+
+
+# One-time expectation: the app's former tables (`reportProfileUtils.ts`,
+# `industryReportRadar.ts`, `locales/automation/*.json`) these declarations replaced.
+_FORMER_APP_SKILL_PROFILES = _FORMER_STATIC_REPORT_PROFILES
+_FORMER_APP_LABELS = {
+    "market-digest-am": ("盘前市场摘要", "Pre-Market Digest"),
+    "market-digest-pm": ("盘后市场摘要", "Post-Market Digest"),
+    "ai-finance-daily": ("AI + 金融日报", "AI + Finance Daily"),
+    "us-weekly-movers": ("美股周度异动", "US Weekly Movers"),
+    "x-accounts-daily": ("X 账号日报", "X Accounts Daily"),
+    "humanoid-robot-weekly": ("人形机器人周报", "Humanoid Robotics Weekly"),
+    "weekly-trend-impact-scan": ("周度趋势影响扫描", "Weekly Trend Impact Scan"),
+    "ct-semi-sentiment": ("半导体情绪周报", "Semiconductor Sentiment Weekly"),
+    "china-consumer-weekly": ("中国消费周报", "China Consumer Weekly"),
+    "global-consumer-weekly": ("全球消费周报", "Global Consumer Weekly"),
+    "daily-filing-alert": ("每日公告提醒", "Daily Filing Alert"),
+    "tob-industry-weekly": ("ToB 行业周报", "ToB Industry Weekly"),
+    "vip-news-alert": ("重要资讯快讯", "VIP News Alert"),
+    "mark-weekly-newenergy": ("新能源与中概周报", "New Energy & China ADR Weekly"),
+    "tmeet-weekly-minutes": ("周会纪要", "Weekly Meeting Minutes"),
+    "ai-app-weekly": ("AI 应用周报", "AI Apps Weekly"),
+    "richard-earnings": ("财报日程周报", "Earnings Calendar Weekly"),
+    "richard-coverage-weekly": ("重点覆盖周报", "Core Coverage Weekly"),
+    "wiki-auto-ingest": ("知识库入库日报", "Wiki Auto-Ingest Daily"),
+    "podcast-weekly": ("播客周报", "Podcast Weekly"),
+    "market-alert-ta-screen": ("技术面异动筛选", "Technical Alert Screen"),
+}
+_FORMER_INDUSTRY_WEEKLY_PROFILES = {
+    "ai-app-weekly",
+    "tob-industry-weekly",
+    "china-consumer-weekly",
+    "global-consumer-weekly",
+    "mark-weekly-newenergy",
+    "humanoid-robot-weekly",
+    "us-weekly-movers",
+}
+_FORMER_INDUSTRY_WEEKLY_SKILLS = {
+    "dalton-ai-app-weekly-monitor",
+    "dalton-tob-industry-weekly",
+    "dalton-china-consumer-weekly",
+    "dalton-global-consumer-weekly",
+    "dalton-mark-weekly-newenergy",
+    "dalton-bdc-analyst",
+    "dalton-humanoid-robot-weekly",
+    "dalton-us-weekly-movers",
+}
+
+
+def _radar(catalog: dict, kind: str) -> tuple[set[str], set[str]]:
+    return (
+        {p["profile"] for p in catalog["profiles"] if p["radar"] == kind},
+        {s["skill"] for s in catalog["radar_skills"] if s["radar"] == kind},
+    )
+
+
+def test_catalog_matches_former_app_tables_in_everflow() -> None:
+    from src.dalton.report_skills import report_profile_catalog
+
+    catalog = report_profile_catalog()
+    profiles = {p["profile"]: p for p in catalog["profiles"]}
+    assert len(profiles) == len(catalog["profiles"])
+    # The picker lists these plus the static general-card-report, as before.
+    assert set(profiles) == _FORMER_APP_SKILL_PROFILES
+    assert {
+        name: (entry["label"]["zh-CN"], entry["label"]["en-US"]) for name, entry in profiles.items()
+    } == _FORMER_APP_LABELS
+    assert _radar(catalog, "industry_weekly") == (
+        _FORMER_INDUSTRY_WEEKLY_PROFILES,
+        _FORMER_INDUSTRY_WEEKLY_SKILLS,
+    )
+    assert _radar(catalog, "owner_watchlist") == (
+        _FORMER_OWNER_WATCHLIST_REPORT_PROFILES,
+        _FORMER_OWNER_WATCHLIST_SKILLS,
+    )
+
+
+def test_catalog_leaves_out_trimmed_and_disabled_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.dalton.report_skills import report_profile_catalog
+
+    _core_profile(monkeypatch)
+    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
+    skills_dir = tmp_path / "skills"
+    shutil.copytree(dalton_registry.DALTON_SKILLS_DIR, skills_dir)
+    shutil.rmtree(skills_dir / _STRIPPED)
+    monkeypatch.setattr(dalton_registry, "DALTON_SKILLS_DIR", skills_dir)
+    catalog = report_profile_catalog()
+    assert "ai-app-weekly" not in {p["profile"] for p in catalog["profiles"]}
+    assert _STRIPPED not in {s["skill"] for s in catalog["radar_skills"]}
+    assert "ai-finance-daily" in {p["profile"] for p in catalog["profiles"]}
+
+    clear_report_skills_cache()
+    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "false")
+    assert "dalton-market-digest" not in {p["skill"] for p in report_profile_catalog()["profiles"]}
+
+
+def test_report_profiles_route_returns_catalog() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.dalton.app.report_profiles_router import router
+    from src.dalton.report_skills import report_profile_catalog
+    from src.server.utils.api import get_current_user_id
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user_id] = lambda: "user-1"
+    response = TestClient(app).get("/api/v1/dalton/report-profiles")
+    assert response.status_code == 200
+    assert response.json() == report_profile_catalog()

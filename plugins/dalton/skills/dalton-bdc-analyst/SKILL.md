@@ -1,6 +1,7 @@
 ---
 name: dalton-bdc-analyst
 description: "解析 BDC 10-K/10-Q 投资明细表（Schedule of Investments）并对比两期公允价值/面值比率变化，按恶化程度排序定位信用风险持仓；内置 24Q1–25Q4 种子库，支持增量抓取新季度。"
+report_radar: industry_weekly
 ---
 
 # BDC 投资组合与信用恶化分析（`dalton-bdc-analyst`）
