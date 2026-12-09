@@ -192,6 +192,11 @@ if "--self-test" in sys.argv:
 
     cfg_dir = tmp_path / ".config/dalton"
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    bridge_env_file = cfg_dir / "researchdata-bridge.env"
+    bridge_env_file.write_text(
+        f'DALTON_BRIDGE_ADMIN_TOKEN="{_TEST_FALLBACK_TOKEN}"\n',
+        encoding="utf-8",
+    )
     daemon_env_file = cfg_dir / "host-task-daemon.env"
     if daemon_env_content is not None:
         daemon_env_file.write_text(daemon_env_content, encoding="utf-8")
@@ -555,6 +560,20 @@ if [[ "$*" == *":8952/healthz"* ]]; then
   fi
   exit 0
 fi
+if [[ "$*" == *":8960/admin/drain"* ]]; then
+  echo "curl:bridge_drain" >> "{events_trace}"
+  if [[ "$*" == *'"drain":false'* ]]; then
+    body='{{"ok":true,"draining":false,"inflight":0,"queued":0,"ingest_inflight":0}}'
+  else
+    body='{{"ok":true,"draining":true,"inflight":0,"queued":0,"ingest_inflight":0}}'
+  fi
+  if [ "$has_write_code" = "1" ]; then
+    printf '%s\\n200\\n' "$body"
+  else
+    printf '%s\\n' "$body"
+  fi
+  exit 0
+fi
 if [[ "$*" == *":8960/healthz"* ]]; then
   echo "curl:bridge_healthz" >> "{events_trace}"
   echo '{{"ok":true,"draining":false,"server_version":"test-bridge-1"}}'
@@ -832,7 +851,13 @@ def test_bridge_deploy_drain_401_403_and_curl_failure_undrains_skips_and_continu
     assert head == env_info["v2"]
 
     events = env_info["events_trace"].read_text(encoding="utf-8").splitlines()
-    assert "curl:host_task_daemon_undrain_post" in events
+    if drain_mode in ("401", "403"):
+        # The drain request was refused, so nothing was drained: no undrain, no failure flag.
+        assert "curl:host_task_daemon_undrain_post" not in events
+        assert "skipping undrain" in res.stderr
+        assert "host-task-daemon undrain did not confirm active state" not in res.stderr
+    else:
+        assert "curl:host_task_daemon_undrain_post" in events
     assert not any("launchctl:kickstart:host-task-daemon" in ev for ev in events), events
     assert "git:reset" not in events
     assert "host_task_daemon_touched=0, host_task_daemon_skipped=1" in res.stdout

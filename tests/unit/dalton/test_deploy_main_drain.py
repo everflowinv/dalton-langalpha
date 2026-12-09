@@ -82,6 +82,7 @@ exit 0
         rh_env_dir = tmp_path / ".config/dalton"
         rh_env_dir.mkdir(parents=True, exist_ok=True)
         (rh_env_dir / "research-host.env").write_text("DALTON_RESEARCH_ADMIN_TOKEN=test-token\n")
+        (rh_env_dir / "researchdata-bridge.env").write_text("DALTON_BRIDGE_ADMIN_TOKEN=test-bridge-token\n")
         (tmp_path / "rh.pid").write_text("501\n")
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "v1"], check=True)
@@ -353,6 +354,15 @@ fi
 if echo "$*" | grep -q ":8950/mcp"; then
   echo "curl:alphaengine_mcp_health" >> "{events_trace}"
   echo '{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"search"}}]}} }}'
+  exit 0
+fi
+if echo "$*" | grep -q ":8960/admin/drain"; then
+  echo "curl:bridge_drain" >> "{events_trace}"
+  if echo "$*" | grep -q -- "-w"; then
+    printf '{{"ok":true,"draining":true,"inflight":0,"queued":0,"ingest_inflight":0}}\\n200\\n'
+  else
+    echo '{{"ok":true,"draining":true,"inflight":0,"queued":0,"ingest_inflight":0}}'
+  fi
   exit 0
 fi
 if echo "$*" | grep -q ":8960/healthz"; then

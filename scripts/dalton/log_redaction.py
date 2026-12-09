@@ -45,7 +45,7 @@ FAILURE_LOG_URL_RE = re.compile(r"(?i)(?:https?|ftp)://[^\s\"'<>]+")
 FAILURE_LOG_QUERY_PAIR_RE = re.compile(r"([?&][^\s=&#?\"'<>]+=)[^\s&#\"'<>]*")
 FAILURE_LOG_COOKIE_RE = re.compile(r"(?i)(\b(?:set-)?cookie\b\s*[:=]\s*)[^\r\n]*")
 FAILURE_LOG_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-FAILURE_LOG_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+FAILURE_LOG_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86)?1[3-9]\d{9}(?!\d)")
 
 
 def redact_url_query(url: str) -> str:
@@ -191,6 +191,43 @@ def clean_log_field(value: object, *, max_len: int) -> str:
         return ""
     text = redact_text(raw)
     text = _CONTROL_CHARS_RE.sub(" ", text)
+    return text.strip()[:max_len]
+
+
+# Path-specific redaction: redact tokens, emails, and query strings while preserving
+# filenames and keeping the first 8 hex characters of long hash filenames (e.g. SHA1/SHA256).
+_PATH_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    *STDERR_SECRET_PATTERNS[:-2],
+    (AWS_KEY_ID_RE, "[REDACTED]"),
+    (SLACK_TOKEN_RE, "[REDACTED]"),
+)
+_LONG_HEX_HASH_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{8})[0-9a-fA-F]{24,}(?![0-9a-fA-F])")
+
+
+def sanitize_log_path(raw_path: object, *, max_len: int = 200) -> str:
+    """Sanitize a filesystem path for error logs.
+
+    Redacts tokens, emails, and query-string values while preserving ordinary directory
+    and file names; long hex hashes (32+ chars) keep their first 8 hex characters.
+    """
+    if raw_path is None:
+        return ""
+    if isinstance(raw_path, (bytes, bytearray)):
+        text = raw_path.decode("utf-8", errors="replace")
+    else:
+        text = str(raw_path)
+    text = _CONTROL_CHARS_RE.sub(" ", text).strip()
+    if not text:
+        return ""
+    text = FAILURE_LOG_URL_RE.sub(lambda m: redact_url_query(m.group(0)), text)
+    text = FAILURE_LOG_QUERY_PAIR_RE.sub(lambda m: m.group(1) + "…", text)
+    text = MCP_PATH_RE.sub("/mcp/<redacted>", text)
+    text = WSFILES_GRANT_PATH_RE.sub("/wsfiles/g/<redacted>", text)
+    text = FAILURE_LOG_EMAIL_RE.sub("[REDACTED]", text)
+    text = FAILURE_LOG_PHONE_RE.sub("[REDACTED]", text)
+    for pattern, replacement in _PATH_TOKEN_PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = _LONG_HEX_HASH_RE.sub(r"\1…", text)
     return text.strip()[:max_len]
 
 

@@ -38,6 +38,7 @@ _DEPLOY_SCRIPT = _REPO_ROOT / "scripts/dalton/ops/prod/deploy_main.sh"
 _TEST_ADMIN_TOKEN = "rh-admin-secret-9f8e7d6c5b4a3210"
 _TEST_HOST_TOKEN = "rh-mcp-secret-1122334455667788"
 _TEST_BRIDGE_TOKEN = "br-mcp-secret-aabbccddeeff9900"
+_TEST_BRIDGE_ADMIN_TOKEN = "br-admin-secret-0011223344556677"
 _TEST_REPO_SERVICE_TOKEN = "repo-svc-secret-5566778899aabbcc"
 
 
@@ -91,6 +92,7 @@ def _setup_bridge_deploy_env(
     compose_config_secret: str = "",
     launchctl_print_secret: str = "",
     drain_get_fail_polls_after_ks: int = 0,
+    undrain_post_fail: bool = False,
     host_pid_old_then_missing_after_ks: bool = False,
     revert_host_kickstart_no_pid_change: bool = False,
     revert_host_pid_missing: bool = False,
@@ -259,7 +261,11 @@ if "--self-test" in sys.argv:
     bridge_env_file = alt_plist_bridge_env_file or (cfg_dir / "researchdata-bridge.env")
     if not bridge_env_file.exists():
         bridge_env_file.parent.mkdir(parents=True, exist_ok=True)
-        bridge_env_file.write_text(f'DALTON_BRIDGE_TOKEN="{_TEST_BRIDGE_TOKEN}"\n', encoding="utf-8")
+        bridge_env_file.write_text(
+            f'DALTON_BRIDGE_TOKEN="{_TEST_BRIDGE_TOKEN}"\n'
+            f'DALTON_BRIDGE_ADMIN_TOKEN="{_TEST_BRIDGE_ADMIN_TOKEN}"\n',
+            encoding="utf-8",
+        )
     (repo / ".env").write_text("DALTON_HOST_PLATFORM=macos\n", encoding="utf-8")
 
     plist_host_env = alt_plist_host_env_file or host_env_file
@@ -715,6 +721,10 @@ if [[ "$*" == *":8951/admin/drain"* ]]; then
   fi
   if [[ "$*" == *"-X POST"* ]]; then
     if [[ "$*" == *'"drain":false'* ]]; then
+      if [ "{1 if undrain_post_fail else 0}" = "1" ]; then
+        echo "curl:research_host_undrain_post:timeout" >> "{events_trace}"
+        exit 28
+      fi
       echo "0" > "{drain_state_file}"
       echo "curl:research_host_undrain_post" >> "{events_trace}"
       if [ "$has_write_code" = "1" ]; then
@@ -807,6 +817,30 @@ if [[ "$*" == *":8951/healthz"* ]]; then
     echo '{{"ok":false,"draining":true,"in_flight":2}}'
   else
     echo '{{"ok":true,"draining":false,"in_flight":0}}'
+  fi
+  exit 0
+fi
+if [[ "$*" == *":8960/admin/drain"* ]]; then
+  hdr="$(cat)"
+  if [ "$hdr" != "Authorization: Bearer {_TEST_BRIDGE_ADMIN_TOKEN}" ]; then
+    echo "curl:bridge_drain:401" >> "{events_trace}"
+    if [ "$has_write_code" = "1" ]; then
+      printf '{{"ok":false,"error":"Unauthorized"}}\\n401\\n'
+      exit 0
+    fi
+    exit 22
+  fi
+  if [[ "$*" == *'"drain":false'* ]]; then
+    echo "curl:bridge_undrain_post" >> "{events_trace}"
+    body='{{"ok":true,"draining":false,"inflight":0,"queued":0,"ingest_inflight":0}}'
+  else
+    echo "curl:bridge_drain_post" >> "{events_trace}"
+    body='{{"ok":true,"draining":true,"inflight":0,"queued":0,"ingest_inflight":0}}'
+  fi
+  if [ "$has_write_code" = "1" ]; then
+    printf '%s\\n200\\n' "$body"
+  else
+    printf '%s\\n' "$body"
   fi
   exit 0
 fi
@@ -936,7 +970,14 @@ def _run_deploy(
 
 def _assert_no_test_tokens(res: subprocess.CompletedProcess[str], extra_secrets: tuple[str, ...] = ()) -> None:
     combined = res.stdout + "\n" + res.stderr
-    for secret in (_TEST_ADMIN_TOKEN, _TEST_HOST_TOKEN, _TEST_BRIDGE_TOKEN, _TEST_REPO_SERVICE_TOKEN, *extra_secrets):
+    for secret in (
+        _TEST_ADMIN_TOKEN,
+        _TEST_HOST_TOKEN,
+        _TEST_BRIDGE_TOKEN,
+        _TEST_BRIDGE_ADMIN_TOKEN,
+        _TEST_REPO_SERVICE_TOKEN,
+        *extra_secrets,
+    ):
         assert secret not in combined, f"Secret token leaked in output: {secret}"
 
 
@@ -1130,37 +1171,44 @@ def test_bridge_flag_restarts_research_host_then_bridge_before_backend_health(tm
 
 
 def test_research_host_drain_timeout_undrains_without_kickstart(tmp_path: Path) -> None:
-    """When :8951/admin/drain never reaches in_flight == 0 before timeout, deploy stops,
-    sends drain:false to the still-running old process and verifies /healthz recovers,
-    NEVER calls launchctl kickstart -k (preserving in-flight requests), reverts code, and
-    does not touch bridge or backend."""
+    """When :8951/admin/drain never reaches in_flight == 0 before timeout, deploy sends
+    drain:false to the still-running old process and verifies /healthz recovers,
+    NEVER calls launchctl kickstart -k (preserving in-flight requests), records
+    research_host in the pending-restart state file, and continues deploying without
+    reverting the backend."""
     ctx = _setup_bridge_deploy_env(
         tmp_path,
         research_host_loaded=True,
         drain_timeout=True,
     )
     res = _run_deploy(ctx, tmp_path, args=["--bridge"])
-    assert res.returncode != 0
+    assert res.returncode == 0, res.stdout + res.stderr
     _assert_no_test_tokens(res)
     assert "research-host drain timed out" in res.stderr
     assert "research-host undrained and accepting requests" in res.stdout
-    assert subprocess.check_output(["git", "-C", str(ctx["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx["v1"]
+    assert "research_host_skipped=1" in res.stdout
+    assert "pending_host_restarts=research_host" in res.stdout
+    assert subprocess.check_output(["git", "-C", str(ctx["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx["v2"]
     assert Path(ctx["drain_state_file"]).read_text().strip() == "0"
+    pending_file = Path(ctx["lock_file"]).parent / "deploy_pending_host_restarts.state"
+    assert pending_file.is_file()
+    assert "research_host" in pending_file.read_text(encoding="utf-8").splitlines()
 
     events = Path(ctx["events_trace"]).read_text().splitlines()
     idx_drain_post = events.index("curl:research_host_drain_post")
     idx_undrain_post = events.index("curl:research_host_undrain_post")
     idx_host_hz = events.index("curl:research_host_healthz")
-    idx_reset = events.index("git:reset")
-    assert idx_drain_post < idx_undrain_post < idx_host_hz < idx_reset
+    assert idx_drain_post < idx_undrain_post < idx_host_hz
     assert not any("kickstart:research-host" in e for e in events)
-    assert not any("kickstart:bridge" in e for e in events)
-    assert not any(e.startswith("docker:restart") for e in events)
+    assert "git:reset" not in events
+    assert any("kickstart:bridge" in e for e in events)
+    assert any(e.startswith("docker:restart") for e in events)
 
 
 def test_research_host_drain_timeout_migrating_deploy_still_undrains(tmp_path: Path) -> None:
-    """Even when migration protection blocks auto-revert, a pre-restart drain timeout still
-    restores drain=false and verifies /healthz on the running old research-host."""
+    """On a migrating deploy, a pre-restart drain timeout still restores drain=false and
+    verifies /healthz on the running old research-host, records pending restart without
+    reverting, and lets the migration deploy complete."""
     ctx = _setup_bridge_deploy_env(
         tmp_path,
         research_host_loaded=True,
@@ -1168,10 +1216,10 @@ def test_research_host_drain_timeout_migrating_deploy_still_undrains(tmp_path: P
         with_migration_change=True,
     )
     res = _run_deploy(ctx, tmp_path, args=["--bridge"])
-    assert res.returncode != 0
+    assert res.returncode == 0, res.stdout + res.stderr
     _assert_no_test_tokens(res)
-    assert "AUTO-REVERT ABORTED" in res.stdout
     assert "research-host undrained and accepting requests" in res.stdout
+    assert "pending_host_restarts=research_host" in res.stdout
     assert Path(ctx["drain_state_file"]).read_text().strip() == "0"
 
     events = Path(ctx["events_trace"]).read_text().splitlines()
@@ -1277,7 +1325,7 @@ def test_admin_token_dotenv_comments_alt_plist_path_and_401(tmp_path: Path) -> N
     assert "curl:research_host_drain_post" in events1
     assert "launchctl:kickstart:research-host:#1" in events1
 
-    # Case 2: HTTP 401 on /admin/drain aborts without kickstart and reverts code
+    # Case 2: HTTP 401 on /admin/drain skips kickstart, records pending restart, does not revert, and never leaks tokens
     c2 = tmp_path / "drain_401"
     c2.mkdir()
     ctx2 = _setup_bridge_deploy_env(
@@ -1287,15 +1335,18 @@ def test_admin_token_dotenv_comments_alt_plist_path_and_401(tmp_path: Path) -> N
         drain_return_401=True,
     )
     res2 = _run_deploy(ctx2, c2, args=["--bridge"])
-    assert res2.returncode != 0
+    assert res2.returncode == 0, res2.stdout + res2.stderr
     _assert_no_test_tokens(res2)
     assert "401" in res2.stderr
-    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v1"]
+    assert "research_host_skipped=1" in res2.stdout
+    assert "pending_host_restarts=research_host" in res2.stdout
+    assert subprocess.check_output(["git", "-C", str(ctx2["repo"]), "rev-parse", "HEAD"], text=True).strip() == ctx2["v2"]
     events2 = Path(ctx2["events_trace"]).read_text().splitlines()
     assert "curl:research_host_drain:401" in events2
     assert not any("kickstart:research-host" in e for e in events2)
-    assert not any("kickstart:bridge" in e for e in events2)
-    assert not any(e.startswith("docker:restart") for e in events2)
+    assert "git:reset" not in events2
+    assert any("kickstart:bridge" in e for e in events2)
+    assert any(e.startswith("docker:restart") for e in events2)
 
 
 def test_research_host_health_requires_guidepoint_lock_when_target_owner_is_research_host(tmp_path: Path) -> None:
@@ -2229,6 +2280,9 @@ def test_real_bridge_config_expands_tilde_with_process_home_and_preserves_litera
 
     monkeypatch.setenv("HOME", str(proc_home))
     monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", "~/bridge-cfg/bridge.env")
+    # Ensure BridgeConfig().setdefault(...) writes to os.environ are always restored on teardown.
+    monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "")
     monkeypatch.delenv("DALTON_BRIDGE_TOKEN", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
 
@@ -2469,6 +2523,7 @@ def test_research_host_tristate_drain_unknown_retries_and_records_undrain_failur
         research_host_loaded=True,
         host_kickstart_fail=True,
         drain_get_fail_polls_after_ks=99,
+        undrain_post_fail=True,
         bridge_clock_step_s=1,
     )
     res2 = _run_deploy(
@@ -2486,6 +2541,8 @@ def test_research_host_tristate_drain_unknown_retries_and_records_undrain_failur
     events2 = Path(ctx2["events_trace"]).read_text().splitlines()
     assert "curl:research_host_drain_get:timeout#1" in events2
     assert "curl:research_host_drain_get:timeout#2" in events2
+    # Unknown status still gets one drain=false attempt before giving up.
+    assert "curl:research_host_undrain_post:timeout" in events2
 
     # Case 3: persistent unknown on migrating deploy -> manual instructions include recovery cmd
     c3 = tmp_path / "persistent_unknown_migrating"
@@ -2495,6 +2552,7 @@ def test_research_host_tristate_drain_unknown_retries_and_records_undrain_failur
         research_host_loaded=True,
         host_kickstart_fail=True,
         drain_get_fail_polls_after_ks=99,
+        undrain_post_fail=True,
         with_migration_change=True,
         bridge_clock_step_s=1,
     )
@@ -2509,6 +2567,33 @@ def test_research_host_tristate_drain_unknown_retries_and_records_undrain_failur
     assert "AUTO-REVERT ABORTED" in res3.stdout
     assert "research_host_undrain" in res3.stdout
     assert "undrain_research_host" in res3.stdout
+
+
+def test_research_host_drain_status_unknown_still_sends_drain_false(tmp_path: Path) -> None:
+    """GET /admin/drain keeps timing out, but POST drain=false works: the recovery sends it once
+    after the status budget runs out and the old process accepts requests again."""
+    ctx = _setup_bridge_deploy_env(
+        tmp_path,
+        research_host_loaded=True,
+        host_kickstart_fail=True,
+        drain_get_fail_polls_after_ks=99,
+        bridge_clock_step_s=1,
+    )
+    res = _run_deploy(
+        ctx,
+        tmp_path,
+        args=["--bridge"],
+        extra_env={"DALTON_RESEARCH_HOST_DRAIN_CHECK_TIMEOUT": "3"},
+    )
+    assert res.returncode != 0
+    _assert_no_test_tokens(res)
+    assert "sending drain=false once anyway" in res.stdout
+    assert "research-host undrained and accepting requests" in res.stdout
+    assert "status remained unknown after 3s" not in res.stderr
+    assert Path(ctx["drain_state_file"]).read_text().strip() == "0"
+    events = Path(ctx["events_trace"]).read_text().splitlines()
+    assert "curl:research_host_drain_get:timeout#1" in events
+    assert "curl:research_host_undrain_post" in events
 
 
 def test_research_host_pid_poll_uses_deadline_observation_for_unknown_vs_unchanged(

@@ -1340,7 +1340,7 @@ exit 0
     wait_idle = tmp_path / "wait_idle.sh"
     wait_idle.write_text("#!/bin/bash\nexit 0\n")
     wait_idle.chmod(0o755)
-    (fake_bin / "launchctl").write_text("#!/bin/bash\nexit 0\n")
+    (fake_bin / "launchctl").write_text('#!/bin/bash\nif [ "${1:-}" = "print" ]; then exit 113; fi\nexit 0\n')
     (fake_bin / "curl").write_text("#!/bin/bash\necho 200\nexit 0\n")
     (fake_bin / "uv").write_text("#!/bin/bash\nexit 0\n")
     (fake_bin / "pnpm").write_text("#!/bin/bash\nexit 0\n")

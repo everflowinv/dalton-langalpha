@@ -40,6 +40,7 @@ for _p in (_RUNTIME_DIR, _SCRIPTS_DALTON_DIR):
 
 import alphaengine_search_cache as _ae_cache  # noqa: E402
 import legacy_shared as _legacy_shared  # noqa: E402
+import log_redaction as _log_redaction  # noqa: E402
 from alphaengine_lock import (  # noqa: E402
     AlphaEngineLockBusyError,
     AlphaEngineOwnerLock,
@@ -135,6 +136,25 @@ def _is_quota_error(payload: Mapping[str, Any]) -> bool:
         return False
     is_q, _reason = _legacy_shared.classify_ae_search_breaker_signal("", payload)
     return is_q
+
+
+def _format_os_error_detail(exc: OSError, *, fallback_path: object = None) -> str:
+    """Format errno and path-sanitized filename(s) for filesystem OSError logs.
+
+    Never emits freeform exception text so user queries cannot leak into logs.
+    """
+    parts: list[str] = []
+    if exc.errno is not None:
+        parts.append(f"errno={exc.errno}")
+    safe_fn = _log_redaction.sanitize_log_path(getattr(exc, "filename", None))
+    if not safe_fn and fallback_path is not None:
+        safe_fn = _log_redaction.sanitize_log_path(fallback_path)
+    safe_fn2 = _log_redaction.sanitize_log_path(getattr(exc, "filename2", None))
+    if safe_fn:
+        parts.append(f"path={safe_fn}")
+    if safe_fn2:
+        parts.append(f"path2={safe_fn2}")
+    return " ".join(parts)
 
 
 class FairConcurrencyLimiter:
@@ -554,10 +574,18 @@ class AlphaEngineConnector:
                 self._owner_lock.release()
                 self._standby = True
                 self._recovery_failed = True
-                logger.error(
-                    "ALERT: AlphaEngine acquire-lock WAL recovery failed (%s)",
-                    type(exc).__name__,
-                )
+                os_detail = _format_os_error_detail(exc, fallback_path=self.cache_db) if isinstance(exc, OSError) else ""
+                if os_detail:
+                    logger.error(
+                        "ALERT: AlphaEngine acquire-lock WAL recovery failed (%s %s)",
+                        type(exc).__name__,
+                        os_detail,
+                    )
+                else:
+                    logger.error(
+                        "ALERT: AlphaEngine acquire-lock WAL recovery failed (%s)",
+                        type(exc).__name__,
+                    )
                 return 503, {
                     "ok": False,
                     "status": "wal_recovery_failed",
@@ -839,7 +867,19 @@ class AlphaEngineConnector:
                 finally:
                     os.close(fd)
         except Exception as exc:
-            logger.warning("Failed to append alphaengine usage ledger: %s", type(exc).__name__)
+            os_detail = (
+                _format_os_error_detail(exc, fallback_path=self.alphaengine_usage_file)
+                if isinstance(exc, OSError)
+                else ""
+            )
+            if os_detail:
+                logger.warning(
+                    "Failed to append alphaengine usage ledger: %s %s",
+                    type(exc).__name__,
+                    os_detail,
+                )
+            else:
+                logger.warning("Failed to append alphaengine usage ledger: %s", type(exc).__name__)
         finally:
             with self._usage_jsonl_write_lock:
                 self._usage_jsonl_write_threads = max(0, self._usage_jsonl_write_threads - 1)
@@ -1329,7 +1369,15 @@ class AlphaEngineConnector:
             if advice_res.previous_docs:
                 res["advice_previous_docs"] = list(advice_res.previous_docs)
         except Exception as exc:
-            logger.warning("AlphaEngine soft reminder evaluation failed: %s", type(exc).__name__)
+            os_detail = _format_os_error_detail(exc) if isinstance(exc, OSError) else ""
+            if os_detail:
+                logger.warning(
+                    "AlphaEngine soft reminder evaluation failed: %s %s",
+                    type(exc).__name__,
+                    os_detail,
+                )
+            else:
+                logger.warning("AlphaEngine soft reminder evaluation failed: %s", type(exc).__name__)
         return res
 
     async def _run_search_library_cached(
@@ -1727,11 +1775,20 @@ class AlphaEngineConnector:
                     last_ok = False
                     last_page_cursor = None
                     page_errors.append({"page": page + 1, "error_code": "upstream_transport_error"})
-                    logger.warning(
-                        "AlphaEngine transcript page %d transport error: %s",
-                        page + 1,
-                        type(exc).__name__,
-                    )
+                    os_detail = _format_os_error_detail(exc) if isinstance(exc, OSError) else ""
+                    if os_detail:
+                        logger.warning(
+                            "AlphaEngine transcript page %d transport error: %s %s",
+                            page + 1,
+                            type(exc).__name__,
+                            os_detail,
+                        )
+                    else:
+                        logger.warning(
+                            "AlphaEngine transcript page %d transport error: %s",
+                            page + 1,
+                            type(exc).__name__,
+                        )
                     if items or pages_succeeded > 0:
                         warnings.append("后续检索页失败，当前结果不完整")
                     break
@@ -2207,7 +2264,20 @@ class AlphaEngineConnector:
         except (asyncio.TimeoutError, httpx.TimeoutException):
             return {"ok": False, "status": "timeout", "error_code": "upstream_timeout", "error": f"AlphaEngine {op} timed out"}
         except Exception as exc:
-            logger.warning("AlphaEngine call_tool error op=%s exc_type=%s", op, type(exc).__name__)
+            os_detail = _format_os_error_detail(exc) if isinstance(exc, OSError) else ""
+            if os_detail:
+                logger.warning(
+                    "AlphaEngine call_tool error op=%s exc_type=%s %s",
+                    op,
+                    type(exc).__name__,
+                    os_detail,
+                )
+            else:
+                logger.warning(
+                    "AlphaEngine call_tool error op=%s exc_type=%s",
+                    op,
+                    type(exc).__name__,
+                )
             return {
                 "ok": False,
                 "status": "error",
