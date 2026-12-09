@@ -3,7 +3,7 @@
 Implements `docs/dalton/features/researchdata-connectors.md` §7.1 #6:
 Scans:
   - `src/` (including `src/**/*.j2` Jinja2 templates)
-  - `plugins/` (excluding `plugins/dalton_data/`, physically retired in Step C)
+  - `plugins/` (excluding `plugins/dalton_data/`: its legacy bridge declarations are retired in Step C; `data_jobs/` stays as the live task manifest)
   - `workflows/`
   - `web/src/`
   - `scripts/dalton/`
@@ -121,7 +121,7 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", "node_modules", ".venv", "venv", ".git", ".pytest_cache", "dist"}
 )
 
-# Only the legacy bridge plugin directory itself (physically retired in Step C) is a prefix exemption.
+# Only the legacy bridge plugin directory is a prefix exemption (its bridge declarations are retired in Step C; `data_jobs/` stays).
 # No `scripts/dalton/*/` directory prefixes are exempted.
 _INFRA_EXEMPT_PREFIXES: tuple[str, ...] = (
     "plugins/dalton_data/",
