@@ -2680,11 +2680,9 @@ async def test_data_jobs_notify_route_preference_guard_and_auto_prune_audit(
         data_store.user_model_prefs[user_id] = mp
         return {"user_id": user_id, "model_preference": mp, "other_preference": {}}
 
-    monkeypatch.setattr(
-        user_db_mod,
-        "get_user_preferences",
-        create_autospec(user_db_mod.get_user_preferences, side_effect=_fake_lock_prefs),
-    )
+    fake_get_prefs = create_autospec(user_db_mod.get_user_preferences, side_effect=_fake_lock_prefs)
+    monkeypatch.setattr(user_db_mod, "get_user_preferences", fake_get_prefs)
+    monkeypatch.setattr(model_prefs_mod, "get_user_preferences", fake_get_prefs)
     monkeypatch.setattr(
         user_db_mod,
         "lock_user_preferences",
