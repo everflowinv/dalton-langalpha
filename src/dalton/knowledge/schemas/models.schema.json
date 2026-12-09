@@ -9,7 +9,7 @@
                      "sha256": {"type": "string", "description": "服务端读文件计算"}, "created_at": {"$ref": "common#/$defs/isoTime"},
                      "reason": {"type": "string"}, "recalculated": {"type": "boolean", "description": "是否已跑 xlsx skill 的 recalc.py"},
                      "actuals_through": {"type": "object", "additionalProperties": false, "description": "模型已落格的实际财报截止期间",
-                       "properties": {"period": {"$ref": "common#/$defs/period"}, "period_end": {"$ref": "common#/$defs/isoDate"}, "source": {"type": "string"}},
+                       "properties": {"period": {"anyOf": [{"$ref": "common#/$defs/period"}, {"type": "string", "pattern": "^(?:FY(?:\\d{2}|\\d{4})Q[1-4]|[1-4]QFY(?:\\d{2}|\\d{4}))$"}]}, "period_end": {"$ref": "common#/$defs/isoDate"}, "source": {"type": "string"}},
                        "required": ["period"]},
                      "key_outputs": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                        "properties": {"name": {"type": "string"}, "cell": {"type": "string"}, "value": {"type": "number"}, "unit": {"$ref": "common#/$defs/unit"}, "period": {"$ref": "common#/$defs/period"}},

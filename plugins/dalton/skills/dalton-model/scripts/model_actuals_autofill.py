@@ -12,8 +12,14 @@ plus generic bilingual label similarity, infers missing sheet monetary units via
 ``model_basis.py``, re-verifies existing confirmed mappings on reuse, writes
 ``data/actuals/<TICKER>/mapping.json``, and emits an optional Markdown report.
 
-Future steps will add ``plan``, ``verify``, and ``status`` subcommands
-on this CLI.
+Step 4 implements the ``plan``, ``verify``, and ``status`` subcommands:
+- ``plan``: read-only edit plan generator emitting ``model_edit.py apply`` JSON
+  and a Markdown fill report (with quarterly flow derivation, unit/percent
+  conversion, existing-value conflict checks, header suffix stripping, and
+  derived citation notes).
+- ``verify``: read-only post-recalc subtotal/total check comparing ``role: check``
+  rows against disclosed totals and appending results to the fill report.
+- ``status``: read-only model freshness, basis, and mapping status summary.
 
 Standalone standard-library script: reads workspace files only, contains no
 deployment-profile or capability checks, and makes no network calls.
@@ -24,6 +30,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import date, timedelta
+import hashlib
 from html.parser import HTMLParser
 import json
 import math
@@ -761,23 +768,54 @@ def _extract_company_facts(
             seen_keys.add(dedup_key)
 
             statement = _infer_xbrl_statement(concept_full, period_obj["type"])
-            facts.append(
-                {
-                    "source_id": source_id,
-                    "concept": concept_full,
-                    "label": label,
-                    "statement": statement,
-                    "dimension": None,
-                    "period": period_obj,
-                    "value": val,
-                    "unit_scale": 1,
-                    "currency": currency,
-                    "value_kind": value_kind,
-                    "derived": derived,
-                    "restated": restated,
-                    "locator": {"table": None, "row": None, "col": None},
-                }
-            )
+            fact_entry: dict[str, Any] = {
+                "source_id": source_id,
+                "concept": concept_full,
+                "label": label,
+                "statement": statement,
+                "dimension": None,
+                "period": period_obj,
+                "value": val,
+                "unit_scale": 1,
+                "currency": currency,
+                "value_kind": value_kind,
+                "derived": derived,
+                "restated": restated,
+                "locator": {"table": None, "row": None, "col": None},
+            }
+            if derived:
+                deriv_method = _clean_optional_str(
+                    frow.get("derivation_method") or entry.get("derivation_method")
+                )
+                if deriv_method:
+                    fact_entry["derivation_method"] = deriv_method
+                raw_comps = (
+                    frow.get("components")
+                    if isinstance(frow.get("components"), list)
+                    else (entry.get("components") if isinstance(entry.get("components"), list) else None)
+                )
+                if raw_comps:
+                    norm_comps: list[dict[str, Any]] = []
+                    for comp in raw_comps:
+                        if not isinstance(comp, dict):
+                            continue
+                        c_val = _normalize_number(comp.get("val"))
+                        if c_val is None:
+                            continue
+                        norm_comps.append(
+                            {
+                                "period": _clean_optional_str(comp.get("period")),
+                                "val": c_val,
+                                "start": _clean_optional_str(comp.get("start")),
+                                "end": _clean_optional_str(comp.get("end")),
+                                "form": _clean_optional_str(comp.get("form")),
+                                "filed": _clean_optional_str(comp.get("filed")),
+                                "accession_no": _clean_optional_str(comp.get("accession_no")),
+                            }
+                        )
+                    if norm_comps:
+                        fact_entry["components"] = norm_comps
+            facts.append(fact_entry)
 
     if not facts:
         detail = ", ".join(f"{v} {k}" for k, v in sorted(status_counts.items())) or "empty"
@@ -3236,6 +3274,16 @@ def default_mapping_report_path(workspace_dir: Path, ticker: str) -> Path:
     return workspace_dir / "data" / "actuals" / safe_ticker / "mapping-report.md"
 
 
+def default_plan_path(workspace_dir: Path, ticker: str) -> Path:
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+    return workspace_dir / "data" / "actuals" / safe_ticker / "actuals_plan.json"
+
+
+def default_fill_report_path(workspace_dir: Path, ticker: str) -> Path:
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]", "_", ticker.strip().upper())
+    return workspace_dir / "data" / "actuals" / safe_ticker / "actuals-fill-report.md"
+
+
 # ---------------------------------------------------------------------------
 # P2 Step 3: Line-item mapping (`map` subcommand, §3.4 & §4.2–§4.5)
 # ---------------------------------------------------------------------------
@@ -4962,6 +5010,7 @@ def _extract_sheet_columns(
                 "normalized": str(cmeta.get("normalized") or cmeta.get("raw") or col_l),
                 "kind": str(cmeta.get("kind")),
                 "is_forecast": bool(cmeta.get("is_forecast", False)),
+                "is_fiscal_labeled": bool(cmeta.get("is_fiscal_labeled", False)),
                 "start_date": start_d,
                 "end_date": end_d,
                 "duration_span": span,
@@ -5056,6 +5105,9 @@ def _extract_model_rows(
                         "end_date": col_info["end_date"],
                         "span": p_span,
                         "value": float(val),
+                        "category": cmeta.get("category"),
+                        "subcategory": cmeta.get("subcategory"),
+                        "formula": cmeta.get("formula"),
                     }
                 )
 
@@ -5651,9 +5703,13 @@ def _source_ref_matches_fact(
     sheet_currency: str | None,
     *,
     fact_table_index: int | None = None,
+    require_known_currency: bool = False,
 ) -> bool:
     """Return True iff ``fact`` (from ``src_meta``) satisfies a mapping ``sources`` entry."""
     kind = str(src_ref.get("kind") or "")
+    needs_ccy = fact.get("value_kind") in ("money", "per_share")
+    fact_ccy = str(fact.get("currency") or "").strip().upper() or None
+    sheet_ccy = str(sheet_currency or "").strip().upper() or None
     if kind == "xbrl":
         if str(src_meta.get("kind") or "") != "xbrl" and not fact.get("concept"):
             return False
@@ -5663,8 +5719,11 @@ def _source_ref_matches_fact(
         fact_dim = fact.get("dimension") or None
         if ref_dim != fact_dim:
             return False
-        if sheet_currency and fact.get("value_kind") in ("money", "per_share") and fact.get("currency"):
-            if str(fact["currency"]).upper() != sheet_currency.upper():
+        if needs_ccy:
+            if require_known_currency:
+                if not sheet_ccy or not fact_ccy or fact_ccy != sheet_ccy:
+                    return False
+            elif sheet_ccy and fact_ccy and fact_ccy != sheet_ccy:
                 return False
         return True
     if kind == "table":
@@ -5699,8 +5758,11 @@ def _source_ref_matches_fact(
             str(src_ref.get("label") or "")
         ):
             return False
-        if sheet_currency and fact.get("value_kind") in ("money", "per_share") and fact.get("currency"):
-            if str(fact["currency"]).upper() != sheet_currency.upper():
+        if needs_ccy:
+            if require_known_currency:
+                if not sheet_ccy or not fact_ccy or fact_ccy != sheet_ccy:
+                    return False
+            elif sheet_ccy and fact_ccy and fact_ccy != sheet_ccy:
                 return False
         return True
     return False
@@ -6130,10 +6192,11 @@ def build_mapping(
     candidates = _build_logical_candidates(loaded_snapshots)
     latest_only_candidates = _build_logical_candidates([loaded_snapshots[-1]])
 
-    # Load existing mapping file if present (for §4.5 reuse & manual override preservation)
+    # Load existing mapping file if present (for §4.5 reuse, manual overrides & pending_cells preservation)
     eff_mapping_path = mapping_path or default_mapping_path(workspace_dir, tk)
     existing_rows_by_key: dict[str, dict[str, Any]] = {}
     existing_row_order: list[str] = []
+    prev_pending_cells: list[str] = []
     if eff_mapping_path.is_file():
         try:
             prev_doc = _load_json_file(eff_mapping_path)
@@ -6143,6 +6206,10 @@ def build_mapping(
                         rk = str(pr["row_key"])
                         existing_rows_by_key[rk] = pr
                         existing_row_order.append(rk)
+            if isinstance(prev_doc, dict) and isinstance(prev_doc.get("pending_cells"), list):
+                prev_pending_cells = sorted(
+                    {str(c).strip() for c in prev_doc["pending_cells"] if isinstance(c, str) and str(c).strip()}
+                )
         except Exception as exc:
             warnings.append(f"{_rel_workspace_path(eff_mapping_path, workspace_dir)}: failed to read existing mapping ({exc}); rebuilding fresh")
 
@@ -6166,16 +6233,22 @@ def build_mapping(
             resolved = model_basis.resolve_model_basis(workspace_dir, tk, sname, fingerprint)
             hdr_fy_explicit = bool(p_axis.get("fiscal_year_end_explicit"))
 
-            # Resolve effective FYE month: declared > explicit header > snapshot FYE > default 12
-            if resolved["status"] == "declared" and resolved.get("fiscal_year_end_month"):
-                eff_fye = int(resolved["fiscal_year_end_month"])
+            # Resolve effective FYE month: explicitly declared > explicit header > snapshot FYE > default 12
+            explicit_decl_fye = _get_explicitly_declared_fye(workspace_dir, tk, sheet=sname)
+            fye_known = False
+            if explicit_decl_fye is not None:
+                eff_fye = explicit_decl_fye
+                fye_known = True
             elif hdr_fy_explicit and p_axis.get("fiscal_year_end_month"):
                 eff_fye = int(p_axis["fiscal_year_end_month"])
+                fye_known = True
             elif snapshot_fye is not None:
                 eff_fye = snapshot_fye
+                fye_known = True
             else:
                 eff_fye = int(resolved.get("fiscal_year_end_month") or 12)
-            doc_fye = eff_fye
+            if fye_known:
+                doc_fye = eff_fye
 
             if resolved.get("percent_storage"):
                 doc_pct_storage = str(resolved["percent_storage"])
@@ -6246,7 +6319,7 @@ def build_mapping(
                             currency=eff_ccy,
                             unit_scale=eff_scale,
                             evidence=inferred["evidence"],
-                            fiscal_year_end_month=eff_fye,
+                            fiscal_year_end_month=(eff_fye if fye_known else None),
                             percent_storage=doc_pct_storage,
                         )
                     except Exception as exc:
@@ -6646,6 +6719,8 @@ def build_mapping(
         },
         "rows": final_rows,
     }
+    if prev_pending_cells:
+        mapping_doc["pending_cells"] = prev_pending_cells
 
     report_md = _render_mapping_report(
         ticker=tk,
@@ -6778,7 +6853,3187 @@ def _cmd_map(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# CLI entry point (subcommand structure ready for plan / verify / status)
+# P2 Step 4: Edit plan (`plan`), subtotal check (`verify`), freshness (`status`)
+# ---------------------------------------------------------------------------
+
+
+def _col_index_to_letter(col_idx: int) -> str:
+    """Convert 1-based Excel column index to column letter (pure stdlib)."""
+    n = int(col_idx)
+    if n <= 0:
+        raise ValueError(f"column index must be >= 1, got {col_idx}")
+    chars: list[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _date_to_fiscal_period(end_d: date, kind: str, fye_month: int) -> str:
+    """Format a period end date as canonical fiscal period ``FY2026Q3`` or ``FY2025``."""
+    eff_y, eff_m = _effective_year_month(end_d)
+    fy = eff_y if eff_m <= fye_month else eff_y + 1
+    if kind == "annual":
+        return f"FY{fy}"
+    elapsed = (eff_m - fye_month - 1) % 12 + 1
+    fq = (elapsed - 1) // 3 + 1
+    return f"FY{fy}Q{fq}"
+
+
+def _expand_short_year(raw: str) -> int:
+    v = int(raw)
+    if len(raw) == 4:
+        return v
+    return 2000 + v if v <= 79 else 1900 + v
+
+
+def _parse_single_period_token(raw_tok: str) -> dict[str, Any] | None:
+    """Parse one period token such as ``FY2026Q3``, ``3Q26``, ``2QFY27``, ``FY2025``, ``2025``."""
+    tok = _clean_ws(str(raw_tok or "")).rstrip("EeFfPp").strip()
+    if not tok:
+        return None
+    m = re.fullmatch(r"(FY|CY)?\s*'?(\d{2}|\d{4})\s*[-/\s]?Q([1-4])", tok, re.IGNORECASE)
+    if m:
+        prefix = (m.group(1) or "").upper()
+        return {
+            "kind": "quarter",
+            "year": _expand_short_year(m.group(2)),
+            "quarter": int(m.group(3)),
+            "is_fiscal": prefix == "FY",
+            "is_calendar": prefix == "CY",
+            "raw": tok,
+        }
+    m = re.fullmatch(r"([1-4])Q\s*FY\s*'?(\d{2}|\d{4})", tok, re.IGNORECASE)
+    if m:
+        return {
+            "kind": "quarter",
+            "year": _expand_short_year(m.group(2)),
+            "quarter": int(m.group(1)),
+            "is_fiscal": True,
+            "is_calendar": False,
+            "raw": tok,
+        }
+    m = re.fullmatch(r"FQ\s*([1-4])\s*[-/\s]?(?:FY)?\s*'?(\d{2}|\d{4})", tok, re.IGNORECASE)
+    if m:
+        return {
+            "kind": "quarter",
+            "year": _expand_short_year(m.group(2)),
+            "quarter": int(m.group(1)),
+            "is_fiscal": True,
+            "is_calendar": False,
+            "raw": tok,
+        }
+    m = re.fullmatch(r"([1-4])Q\s*['\-/\s]?(\d{2}|\d{4})", tok, re.IGNORECASE)
+    if m:
+        return {
+            "kind": "quarter",
+            "year": _expand_short_year(m.group(2)),
+            "quarter": int(m.group(1)),
+            "is_fiscal": False,
+            "is_calendar": False,
+            "raw": tok,
+        }
+    m = re.fullmatch(r"Q([1-4])\s*['\-/\s]?(FY|CY)?\s*'?(\d{2}|\d{4})", tok, re.IGNORECASE)
+    if m:
+        prefix = (m.group(2) or "").upper()
+        return {
+            "kind": "quarter",
+            "year": _expand_short_year(m.group(3)),
+            "quarter": int(m.group(1)),
+            "is_fiscal": prefix == "FY",
+            "is_calendar": prefix == "CY",
+            "raw": tok,
+        }
+    m = re.fullmatch(r"(FY|CY)?\s*'?((?:19|20)\d{2}|\d{2})", tok, re.IGNORECASE)
+    if m:
+        prefix = (m.group(1) or "").upper()
+        yr_s = m.group(2)
+        if len(yr_s) == 2 and not prefix:
+            return None
+        yr = _expand_short_year(yr_s)
+        if 1990 <= yr <= 2100:
+            return {
+                "kind": "annual",
+                "year": yr,
+                "quarter": None,
+                "is_fiscal": prefix != "CY",
+                "is_calendar": prefix == "CY",
+                "raw": tok,
+            }
+    return None
+
+
+def _period_token_to_range(tok_info: dict[str, Any], fye_month: int, *, force_calendar: bool = False) -> tuple[date, date, str]:
+    eff_fye = 12 if force_calendar else fye_month
+    yr = int(tok_info["year"])
+    if tok_info["kind"] == "annual":
+        end_d = _month_last_day(yr, eff_fye)
+        start_d = _start_date_for_span(end_d, 12)
+        return start_d, end_d, "12M"
+    q = int(tok_info["quarter"])
+    total_m = yr * 12 + (eff_fye - 1) - (4 - q) * 3
+    end_d = _month_last_day(total_m // 12, total_m % 12 + 1)
+    start_d = _start_date_for_span(end_d, 3)
+    return start_d, end_d, "3M"
+
+
+def _expand_period_specs(periods_args: list[str], fye_month: int) -> tuple[list[dict[str, Any]], list[str]]:
+    """Expand ``--periods`` CLI tokens (single periods and ``start..end`` ranges)."""
+    specs: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen_keys: set[tuple[str, date, date]] = set()
+
+    def _add_token(tok_info: dict[str, Any]) -> None:
+        use_cal = bool(tok_info.get("is_calendar"))
+        s_d, e_d, span = _period_token_to_range(tok_info, fye_month, force_calendar=use_cal)
+        alt_range: tuple[date, date, str] | None = None
+        if fye_month != 12 and not tok_info.get("is_fiscal") and not tok_info.get("is_calendar"):
+            alt_range = _period_token_to_range(tok_info, 12, force_calendar=True)
+            if alt_range == (s_d, e_d, span):
+                alt_range = None
+        key = (tok_info["kind"], s_d, e_d)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        canonical = _date_to_fiscal_period(e_d, tok_info["kind"], fye_month)
+        specs.append(
+            {
+                "kind": tok_info["kind"],
+                "start_date": s_d,
+                "end_date": e_d,
+                "span": span,
+                "canonical": canonical,
+                "raw": tok_info["raw"],
+                "alt_range": alt_range,
+            }
+        )
+
+    raw_items: list[str] = []
+    for arg in periods_args or []:
+        for part in str(arg or "").split(","):
+            p = part.strip()
+            if p:
+                raw_items.append(p)
+
+    for item in raw_items:
+        if ".." in item:
+            lhs_s, rhs_s = item.split("..", 1)
+            lhs = _parse_single_period_token(lhs_s)
+            rhs = _parse_single_period_token(rhs_s)
+            if lhs is None or rhs is None or lhs["kind"] != rhs["kind"]:
+                warnings.append(f"无法解析期间区间 '{item}'，已跳过")
+                continue
+            if lhs["kind"] == "annual":
+                y0, y1 = int(lhs["year"]), int(rhs["year"])
+                if y0 > y1 or (y1 - y0) > 40:
+                    warnings.append(f"期间区间 '{item}' 无效，已跳过")
+                    continue
+                for y in range(y0, y1 + 1):
+                    _add_token(
+                        {
+                            "kind": "annual",
+                            "year": y,
+                            "quarter": None,
+                            "is_fiscal": lhs["is_fiscal"],
+                            "is_calendar": lhs["is_calendar"],
+                            "raw": f"FY{y}",
+                        }
+                    )
+            else:
+                q0 = int(lhs["year"]) * 4 + (int(lhs["quarter"]) - 1)
+                q1 = int(rhs["year"]) * 4 + (int(rhs["quarter"]) - 1)
+                if q0 > q1 or (q1 - q0) > 80:
+                    warnings.append(f"期间区间 '{item}' 无效，已跳过")
+                    continue
+                for qi in range(q0, q1 + 1):
+                    y = qi // 4
+                    q = (qi % 4) + 1
+                    _add_token(
+                        {
+                            "kind": "quarter",
+                            "year": y,
+                            "quarter": q,
+                            "is_fiscal": lhs["is_fiscal"],
+                            "is_calendar": lhs["is_calendar"],
+                            "raw": f"FY{y}Q{q}" if lhs["is_fiscal"] else f"{y}Q{q}",
+                        }
+                    )
+        else:
+            tok = _parse_single_period_token(item)
+            if tok is None:
+                warnings.append(f"无法解析期间 '{item}'，已跳过")
+                continue
+            _add_token(tok)
+
+    return specs, warnings
+
+
+def _preindex_snapshots(loaded_snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach ``sources_by_id`` and ``fact_table_indices`` once per loaded snapshot."""
+    indexed: list[dict[str, Any]] = []
+    for snap_idx, snap_wrap in enumerate(loaded_snapshots):
+        sdata = snap_wrap["data"]
+        sources_by_id = {
+            str(s.get("source_id")): s
+            for s in (sdata.get("sources") or [])
+            if isinstance(s, dict) and s.get("source_id")
+        }
+        snap_facts = sdata.get("facts") or []
+        fact_table_indices = _assign_snapshot_table_indices(snap_facts, sources_by_id)
+        indexed.append(
+            {
+                "snap_idx": snap_idx,
+                "path": snap_wrap["path"],
+                "rel_path": snap_wrap["rel_path"],
+                "period": snap_wrap["period"],
+                "data": sdata,
+                "sources_by_id": sources_by_id,
+                "fact_table_indices": fact_table_indices,
+            }
+        )
+    return indexed
+
+
+def _get_explicitly_declared_fye(
+    workspace_dir: Path,
+    ticker: str,
+    *,
+    sheet: str | None = None,
+) -> int | None:
+    """Return ``fiscal_year_end_month`` ONLY when explicitly declared on THIS sheet's own ``model_basis`` entry.
+
+    Never returns fallback ``12``, ignores global / other-sheet values, and ignores entries written
+    by automatic numeric value-matching inference (``confirmed_by == "value_match"``).
+    """
+    if not sheet or not str(sheet).strip():
+        return None
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import
+
+    try:
+        mpath = model_basis.mapping_file_path(workspace_dir, ticker)
+        doc = model_basis._load_mapping_doc(mpath)
+        mb = doc.get("model_basis") if isinstance(doc, dict) and isinstance(doc.get("model_basis"), dict) else {}
+        mb_sheets = mb.get("sheets")
+        if not isinstance(mb_sheets, dict) or not mb_sheets:
+            return None
+        _, sh_entry = model_basis._find_sheet_entry(mb_sheets, sheet)
+        if not isinstance(sh_entry, dict):
+            return None
+        if str(sh_entry.get("status") or "confirmed").strip().lower() != "confirmed":
+            return None
+        if str(sh_entry.get("confirmed_by") or "").strip().lower() == "value_match":
+            return None
+        raw = sh_entry.get("fiscal_year_end_month")
+        if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 12:
+            return int(raw)
+    except Exception:
+        pass
+    return None
+
+
+def _collect_facts_for_row_sources_detailed(
+    sources: list[dict[str, Any]],
+    indexed_snapshots: list[dict[str, Any]],
+    sheet_currency: str | None,
+    *,
+    require_known_currency: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return ``(currency_matched_items, currency_mismatched_items, currency_unknown_items)`` for a row's ``sources``.
+
+    Each item carries ``fact``, ``src_meta``, ``snap_idx``, ``source_order``, ``source_kind``.
+    When ``require_known_currency=True``, monetary/per-share facts with missing ``currency`` (or missing
+    ``sheet_currency``) are routed to ``currency_unknown_items`` and never to ``matched``.
+    """
+    if not sources or not indexed_snapshots:
+        return [], [], []
+    matched: list[dict[str, Any]] = []
+    mismatched_ccy: list[dict[str, Any]] = []
+    unknown_ccy: list[dict[str, Any]] = []
+    sheet_ccy = str(sheet_currency or "").strip().upper() or None
+
+    for snap in indexed_snapshots:
+        sources_by_id = snap["sources_by_id"]
+        fact_table_indices = snap["fact_table_indices"]
+        for fact_pos, fact in enumerate(snap["data"].get("facts") or []):
+            if not isinstance(fact, dict):
+                continue
+            src_meta = sources_by_id.get(str(fact.get("source_id") or ""), {})
+            tidx = fact_table_indices[fact_pos]
+            for s_order, sref in enumerate(sources):
+                if not isinstance(sref, dict):
+                    continue
+                if _source_ref_matches_fact(
+                    sref,
+                    fact,
+                    src_meta,
+                    sheet_ccy,
+                    fact_table_index=tidx,
+                    require_known_currency=require_known_currency,
+                ):
+                    matched.append(
+                        {
+                            "fact": fact,
+                            "src_meta": src_meta,
+                            "snap_idx": snap["snap_idx"],
+                            "snap_rel_path": str(snap.get("rel_path") or snap.get("period") or f"snapshot#{snap['snap_idx']}"),
+                            "source_order": s_order,
+                            "source_kind": str(sref.get("kind") or src_meta.get("kind") or ""),
+                        }
+                    )
+                    break
+                if fact.get("value_kind") in ("money", "per_share") and _source_ref_matches_fact(
+                    sref,
+                    fact,
+                    src_meta,
+                    None,
+                    fact_table_index=tidx,
+                    require_known_currency=False,
+                ):
+                    fact_ccy = str(fact.get("currency") or "").strip().upper() or None
+                    item_rec = {
+                        "fact": fact,
+                        "src_meta": src_meta,
+                        "snap_idx": snap["snap_idx"],
+                        "snap_rel_path": str(snap.get("rel_path") or snap.get("period") or f"snapshot#{snap['snap_idx']}"),
+                        "source_order": s_order,
+                        "source_kind": str(sref.get("kind") or src_meta.get("kind") or ""),
+                    }
+                    if sheet_ccy and fact_ccy and fact_ccy != sheet_ccy:
+                        mismatched_ccy.append(item_rec)
+                    else:
+                        unknown_ccy.append(item_rec)
+                    break
+    return matched, mismatched_ccy, unknown_ccy
+
+
+def _fmt_cite_num(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val)):,}"
+    s = f"{val:,.4f}".rstrip("0").rstrip(".")
+    return s
+
+
+def _fmt_source_tag(src_meta: dict[str, Any], *, form_override: str | None = None, accn_override: str | None = None) -> str:
+    form = str(form_override or src_meta.get("form") or "").strip()
+    doc_type = str(src_meta.get("document_type") or "").strip()
+    accn = str(accn_override or src_meta.get("accession_no") or "").strip()
+    head = f"{form} {doc_type}".strip() if doc_type and doc_type not in form else form
+    if not head:
+        head = str(src_meta.get("source_id") or Path(str(src_meta.get("path") or "disclosure")).name)
+    if accn:
+        return f"{head}, acc {accn}"
+    return head
+
+
+def _fmt_period_short(span: str, end_d: date, fye_month: int) -> str:
+    eff_y, eff_m = _effective_year_month(end_d)
+    fy = eff_y if eff_m <= fye_month else eff_y + 1
+    yy = fy % 100
+    if span == "12M":
+        return f"FY{fy}"
+    if span == "9M":
+        return f"9M{yy:02d}"
+    if span == "6M":
+        return f"6M{yy:02d}"
+    elapsed = (eff_m - fye_month - 1) % 12 + 1
+    fq = (elapsed - 1) // 3 + 1
+    return f"{fq}Q{yy:02d}"
+
+
+def _derivation_recipe(
+    target_col: dict[str, Any],
+    fye_month: int,
+) -> dict[str, Any] | None:
+    """Return cumulative subtraction recipe per §5 for Q2/Q3/Q4 or H2, else None."""
+    span = target_col["duration_span"]
+    end_d: date = target_col["end_date"]
+    eff_y, eff_m = _effective_year_month(end_d)
+    elapsed = (eff_m - fye_month - 1) % 12 + 1
+    fy_start = _start_date_for_span(end_d, elapsed)
+
+    if span == "3M":
+        if elapsed == 6:
+            q1_end = _start_date_for_span(end_d, 3) - timedelta(days=1)
+            return {
+                "formula_label": "Q2 = 6M − Q1",
+                "min_span": "6M",
+                "min_start": fy_start,
+                "min_end": end_d,
+                "sub_span": "3M",
+                "sub_start": fy_start,
+                "sub_end": q1_end,
+                "prior_quarter_ends": [q1_end],
+            }
+        if elapsed == 9:
+            q2_end = _start_date_for_span(end_d, 3) - timedelta(days=1)
+            q1_end = _start_date_for_span(end_d, 6) - timedelta(days=1)
+            return {
+                "formula_label": "Q3 = 9M − 6M",
+                "min_span": "9M",
+                "min_start": fy_start,
+                "min_end": end_d,
+                "sub_span": "6M",
+                "sub_start": fy_start,
+                "sub_end": q2_end,
+                "prior_quarter_ends": [q1_end, q2_end],
+            }
+        if elapsed == 12:
+            q3_end = _start_date_for_span(end_d, 3) - timedelta(days=1)
+            q2_end = _start_date_for_span(end_d, 6) - timedelta(days=1)
+            q1_end = _start_date_for_span(end_d, 9) - timedelta(days=1)
+            return {
+                "formula_label": "Q4 = FY − 9M",
+                "min_span": "12M",
+                "min_start": fy_start,
+                "min_end": end_d,
+                "sub_span": "9M",
+                "sub_start": fy_start,
+                "sub_end": q3_end,
+                "prior_quarter_ends": [q1_end, q2_end, q3_end],
+            }
+    if span == "6M" and elapsed == 12:
+        h1_end = _start_date_for_span(end_d, 6) - timedelta(days=1)
+        return {
+            "formula_label": "H2 = FY − H1",
+            "min_span": "12M",
+            "min_start": fy_start,
+            "min_end": end_d,
+            "sub_span": "6M",
+            "sub_start": fy_start,
+            "sub_end": h1_end,
+            "prior_quarter_ends": [h1_end],
+        }
+    return None
+
+
+def _derivation_formula_from_method(method: str | None, fallback: str | None) -> str:
+    m = str(method or "").strip().lower()
+    if m == "fy_minus_9m":
+        return "Q4 = FY − 9M"
+    if m in ("9m_minus_h1", "9m_minus_6m"):
+        return "Q3 = 9M − 6M"
+    if m in ("h1_minus_q1", "6m_minus_q1"):
+        return "Q2 = 6M − Q1"
+    if m == "fy_minus_h1":
+        return "H2 = FY − H1"
+    return fallback or "累计拆单季"
+
+
+def _compute_row_conversion_params(
+    *,
+    row_rec: dict[str, Any],
+    sheet_scale: int | float | None,
+    doc_percent_storage: str,
+) -> tuple[float | None, int, str | None, str | None]:
+    """Return ``(row_scale_or_none, sign, pct_storage_or_none, error_reason_or_none)``."""
+    vkind = str(row_rec.get("value_kind") or "money")
+    sign_raw = row_rec.get("sign")
+    sign = int(sign_raw) if sign_raw in (1, -1) else 1
+
+    if vkind == "percent":
+        scripts_dir = Path(__file__).resolve().parent
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import model_basis  # lazy local import
+
+        pct_st = model_basis.normalize_percent_storage(
+            row_rec.get("percent_storage") or doc_percent_storage
+        ) or "fraction"
+        return 1.0, sign, pct_st, None
+
+    if vkind == "per_share":
+        sc = row_rec.get("scale")
+        eff_sc = float(sc) if sc is not None and float(sc) > 0 else 1.0
+        return eff_sc, sign, None, None
+
+    if vkind in ("shares", "count"):
+        sc = row_rec.get("scale")
+        if sc is None or float(sc) <= 0:
+            return None, sign, None, f"{vkind} 行缺少量纲（scale），无法换算"
+        return float(sc), sign, None, None
+
+    # money
+    sc = row_rec.get("scale") if row_rec.get("scale") is not None else sheet_scale
+    if sc is None or float(sc) <= 0:
+        return None, sign, None, "缺少工作表或行金额量纲（unit_scale），无法换算"
+    return float(sc), sign, None, None
+
+
+def _convert_base_to_model_value(
+    base_val: float,
+    *,
+    value_kind: str,
+    row_scale: float,
+    sign: int,
+    pct_storage: str | None,
+) -> float:
+    if value_kind == "percent":
+        val = (base_val * 100.0 if pct_storage == "points" else base_val) * float(sign)
+    else:
+        val = (base_val / float(row_scale)) * float(sign)
+    out = round(float(val), 6)
+    return 0.0 if out == 0.0 else out
+
+
+def _pick_best_fact_item(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not items:
+        return None
+    # Prefer earliest source_order (explicit mapping priority), then newest snapshot, then non-derived
+    return max(
+        items,
+        key=lambda it: (-it["source_order"], it["snap_idx"], 0 if it["fact"].get("derived") else 1),
+    )
+
+
+def _build_xbrl_derived_note(
+    *,
+    fact: dict[str, Any],
+    src_meta: dict[str, Any],
+    formula_label: str,
+    row_scale: float,
+    sign: int,
+    value_kind: str,
+    pct_storage: str | None,
+    fye_month: int,
+) -> str:
+    comps = fact.get("components")
+    if isinstance(comps, list) and len(comps) >= 2:
+        c0, c1 = comps[0], comps[1]
+        v0 = _convert_base_to_model_value(
+            float(c0["val"]) * float(fact.get("unit_scale") or 1.0),
+            value_kind=value_kind,
+            row_scale=row_scale,
+            sign=sign,
+            pct_storage=pct_storage,
+        )
+        v1 = _convert_base_to_model_value(
+            float(c1["val"]) * float(fact.get("unit_scale") or 1.0),
+            value_kind=value_kind,
+            row_scale=row_scale,
+            sign=sign,
+            pct_storage=pct_storage,
+        )
+        p0_end = _parse_iso_date(c0.get("end"))
+        p1_end = _parse_iso_date(c1.get("end"))
+        p0_s = str(c0.get("period") or "")
+        p1_s = str(c1.get("period") or "")
+        if p0_end and (not p0_s or p0_s.endswith("9M") or p0_s.endswith("H1")):
+            d0_days = (p0_end - _parse_iso_date(c0.get("start"))).days if _parse_iso_date(c0.get("start")) else 365
+            sp0 = _span_from_days(d0_days) or "12M"
+            p0_s = _fmt_period_short(sp0, p0_end, fye_month)
+        if p1_end and (not p1_s or p1_s.endswith("9M") or p1_s.endswith("H1")):
+            d1_days = (p1_end - _parse_iso_date(c1.get("start"))).days if _parse_iso_date(c1.get("start")) else 270
+            sp1 = _span_from_days(d1_days) or "9M"
+            p1_s = _fmt_period_short(sp1, p1_end, fye_month)
+        t0 = _fmt_source_tag(src_meta, form_override=c0.get("form"), accn_override=c0.get("accession_no"))
+        t1 = _fmt_source_tag(src_meta, form_override=c1.get("form"), accn_override=c1.get("accession_no"))
+        return f"< 披露衍生值 {formula_label}：{p0_s} {_fmt_cite_num(v0)}（{t0}）− {p1_s} {_fmt_cite_num(v1)}（{t1}）"
+    tag = _fmt_source_tag(src_meta)
+    return f"< 披露衍生值 {formula_label}（{tag}）"
+
+
+def _normalize_pending_cell_key(ref: str) -> tuple[str, str] | None:
+    s = str(ref or "").strip()
+    if "!" not in s:
+        return None
+    sh, cell = s.rsplit("!", 1)
+    sh_clean = sh.strip()
+    cell_clean = cell.strip().upper()
+    if not sh_clean or not cell_clean:
+        return None
+    return (sh_clean, cell_clean)
+
+
+def _resolve_value_for_row_period(
+    *,
+    row_rec: dict[str, Any],
+    target_col: dict[str, Any],
+    eff_fye: int,
+    sheet_currency: str | None,
+    sheet_scale: int | float | None,
+    doc_percent_storage: str,
+    indexed_snapshots: list[dict[str, Any]],
+    model_row_actuals: list[dict[str, Any]],
+    pending_cells: set[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve disclosed or derived value for one mapped row and one target column (§5, §6.1)."""
+    vkind = str(row_rec.get("value_kind") or "money")
+    row_type = str(row_rec.get("row_type") or "flow")
+    section = str(row_rec.get("section") or "general")
+    label = str(row_rec.get("label") or "")
+    row_sheet = str(row_rec.get("sheet") or "").strip()
+
+    pending_key_set: set[tuple[str, str]] = set()
+    for p_ref in pending_cells or set():
+        pk = _normalize_pending_cell_key(p_ref)
+        if pk is not None:
+            pending_key_set.add(pk)
+
+    row_scale, sign, pct_storage, conv_err = _compute_row_conversion_params(
+        row_rec=row_rec,
+        sheet_scale=sheet_scale,
+        doc_percent_storage=doc_percent_storage,
+    )
+    if conv_err is not None or row_scale is None:
+        return {"status": "missing_scale", "reason": conv_err or "缺少量纲"}
+
+    is_weighted_shares = _is_weighted_avg_shares_row(vkind, section, label)
+    is_instant = row_type == "ending_balance" and not is_weighted_shares and vkind not in ("per_share", "percent")
+    is_direct_only = (
+        row_type in ("eps", "average", "dedup_kpi", "ratio")
+        or vkind in ("per_share", "percent")
+        or is_weighted_shares
+    )
+
+    if vkind in ("money", "per_share") and not (sheet_currency and str(sheet_currency).strip()):
+        return {"status": "currency_unknown", "reason": "模型工作表币种未知，金额/每股行不写入，列入待定"}
+
+    matched, mismatched_ccy, unknown_ccy = _collect_facts_for_row_sources_detailed(
+        row_rec.get("sources") or [],
+        indexed_snapshots,
+        sheet_currency,
+        require_known_currency=True,
+    )
+
+    t_start: date = target_col["start_date"]
+    t_end: date = target_col["end_date"]
+    t_span: str = target_col["duration_span"]
+    t_ptype = "instant" if is_instant else "duration"
+    sheet_ccy_u = str(sheet_currency or "").strip().upper() or None
+
+    def _matches_target(item: dict[str, Any], *, allow_derived: bool) -> bool:
+        fact = item["fact"]
+        if not allow_derived and fact.get("derived"):
+            return False
+        fp = fact.get("period")
+        if not isinstance(fp, dict):
+            return False
+        return _period_matches(t_ptype, None if is_instant else t_start, t_end, "instant" if is_instant else t_span, fp)
+
+    def _matches_span(item: dict[str, Any], want_start: date, want_end: date, want_span: str) -> bool:
+        fact = item["fact"]
+        if fact.get("derived"):
+            return False
+        fp = fact.get("period")
+        if not isinstance(fp, dict):
+            return False
+        return _period_matches("duration", want_start, want_end, want_span, fp)
+
+    def _fact_currency_ok(fact: dict[str, Any]) -> bool:
+        if vkind not in ("money", "per_share"):
+            return True
+        fccy = str(fact.get("currency") or "").strip().upper() or None
+        return bool(sheet_ccy_u and fccy and fccy == sheet_ccy_u)
+
+    def _item_snap_label(item: dict[str, Any]) -> str:
+        rel = str(item.get("snap_rel_path") or "").strip()
+        if rel:
+            return Path(rel).name
+        return f"snapshot#{item.get('snap_idx', 0)}"
+
+    def _make_direct_ok(item: dict[str, Any]) -> dict[str, Any]:
+        fact = item["fact"]
+        if not _fact_currency_ok(fact):
+            return {
+                "status": "currency_unknown",
+                "reason": f"披露数值币种未知或与模型币种不一致（模型={sheet_ccy_u or '未知'}，披露={fact.get('currency') or '未知'}），不写入",
+            }
+        raw_val = float(fact["value"])
+        raw_sc = float(fact["unit_scale"])
+        base_val = raw_val * raw_sc
+        write_val = _convert_base_to_model_value(
+            base_val,
+            value_kind=vkind,
+            row_scale=row_scale,
+            sign=sign,
+            pct_storage=pct_storage,
+        )
+        return {
+            "status": "ok",
+            "derived": False,
+            "write_value": write_val,
+            "disclosed_value": raw_val,
+            "disclosed_unit_scale": raw_sc,
+            "disclosed_currency": fact.get("currency"),
+            "source_id": str(fact.get("source_id") or ""),
+            "src_meta": item["src_meta"],
+            "fact": fact,
+            "formula_label": None,
+            "derived_note": None,
+            "used_model_subtrahend": False,
+            "snap_idx": int(item["snap_idx"]),
+        }
+
+    def _make_prederived_ok(item: dict[str, Any], rec: dict[str, Any] | None) -> dict[str, Any]:
+        df = item["fact"]
+        raw_val = float(df["value"])
+        raw_sc = float(df["unit_scale"])
+        base_val = raw_val * raw_sc
+        write_val = _convert_base_to_model_value(
+            base_val,
+            value_kind=vkind,
+            row_scale=row_scale,
+            sign=sign,
+            pct_storage=pct_storage,
+        )
+        flbl = _derivation_formula_from_method(
+            df.get("derivation_method"),
+            rec["formula_label"] if rec else None,
+        )
+        dnote = _build_xbrl_derived_note(
+            fact=df,
+            src_meta=item["src_meta"],
+            formula_label=flbl,
+            row_scale=row_scale,
+            sign=sign,
+            value_kind=vkind,
+            pct_storage=pct_storage,
+            fye_month=eff_fye,
+        )
+        return {
+            "status": "ok",
+            "derived": True,
+            "write_value": write_val,
+            "disclosed_value": raw_val,
+            "disclosed_unit_scale": raw_sc,
+            "disclosed_currency": df.get("currency"),
+            "source_id": str(df.get("source_id") or ""),
+            "src_meta": item["src_meta"],
+            "fact": df,
+            "formula_label": flbl,
+            "derived_note": dnote,
+            "used_model_subtrahend": False,
+            "snap_idx": int(item["snap_idx"]),
+        }
+
+    def _reconcile_candidates(cands: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compare ALL obtainable candidates across sources & snapshots before deciding.
+
+        - If all collected values agree within tolerance: return the newest snapshot's value
+          (breaking same-snapshot ties by tier priority and mapping source_order).
+        - If any two collected values disagree: do NOT write; return ``snapshot_conflict``
+          listing every distinct candidate value with its kind, source_id, and snapshot.
+        """
+        assert cands
+        vals = [float(c["res"]["write_value"]) for c in cands]
+        v_min = min(vals)
+        v_max = max(vals)
+        tol = max(1e-4, 1e-5 * max(abs(v_min), abs(v_max)))
+        if abs(v_max - v_min) > tol:
+            ordered = sorted(
+                cands,
+                key=lambda c: (int(c["snap_idx"]), int(c["tier_priority"]), int(c["source_order"])),
+            )
+            seen_desc: set[tuple[float, str, str, str]] = set()
+            desc_parts: list[str] = []
+            cand_records: list[dict[str, Any]] = []
+            for c in ordered:
+                v_num = float(c["res"]["write_value"])
+                ckind = str(c["cand_kind"])
+                sid = str(c.get("source_id") or "-")
+                slbl = str(c.get("snap_label") or "-")
+                sig = (round(v_num, 6), ckind, sid, slbl)
+                if sig in seen_desc:
+                    continue
+                seen_desc.add(sig)
+                desc_parts.append(f"{v_num:g}（{ckind}，来源={sid}，快照={slbl}）")
+                cand_records.append(
+                    {
+                        "value": v_num,
+                        "kind": ckind,
+                        "source_id": sid,
+                        "snapshot": slbl,
+                        "snap_idx": int(c["snap_idx"]),
+                    }
+                )
+            return {
+                "status": "snapshot_conflict",
+                "candidates": cand_records,
+                "reason": "同期间多来源/多快照取值不一致，列入待定：" + " vs ".join(desc_parts),
+            }
+        # All collected candidates agree within tolerance -> prefer newest snapshot,
+        # then highest-priority tier (XBRL direct > XBRL pre-derived > XBRL diff > table), then source_order.
+        best = max(
+            cands,
+            key=lambda c: (int(c["snap_idx"]), -int(c["tier_priority"]), -int(c["source_order"])),
+        )
+        return best["res"]
+
+    def _check_ccy_issue_target() -> dict[str, Any] | None:
+        ccy_hits = [it for it in mismatched_ccy if _matches_target(it, allow_derived=not is_direct_only)]
+        if ccy_hits:
+            best_mm = _pick_best_fact_item(ccy_hits)
+            assert best_mm is not None
+            d_ccy = best_mm["fact"].get("currency")
+            return {
+                "status": "currency_mismatch",
+                "model_currency": sheet_currency,
+                "disclosed_currency": d_ccy,
+                "disclosed_value": best_mm["fact"].get("value"),
+                "disclosed_unit_scale": best_mm["fact"].get("unit_scale"),
+                "source_id": str(best_mm["fact"].get("source_id") or ""),
+                "reason": f"币种不同（模型为 {sheet_currency}，披露为 {d_ccy}），不写入",
+            }
+        unk_hits = [it for it in unknown_ccy if _matches_target(it, allow_derived=not is_direct_only)]
+        if not unk_hits and not is_instant and not is_direct_only:
+            rec_tmp = _derivation_recipe(target_col, eff_fye)
+            if rec_tmp is not None:
+                unk_hits = [
+                    it
+                    for it in unknown_ccy
+                    if _matches_span(it, rec_tmp["min_start"], rec_tmp["min_end"], rec_tmp["min_span"])
+                ]
+        if unk_hits:
+            best_u = _pick_best_fact_item(unk_hits)
+            assert best_u is not None
+            return {
+                "status": "currency_unknown",
+                "model_currency": sheet_currency,
+                "disclosed_currency": None,
+                "disclosed_value": best_u["fact"].get("value"),
+                "disclosed_unit_scale": best_u["fact"].get("unit_scale"),
+                "source_id": str(best_u["fact"].get("source_id") or ""),
+                "reason": f"披露数值缺少币种（currency 为空，模型为 {sheet_currency or '未知'}），无法确认币种一致，不写入",
+            }
+        return None
+
+    # 1. Ending balance (instant): collect all direct facts across all sources & snapshots, then compare
+    if is_instant:
+        inst_cands: list[dict[str, Any]] = []
+        for it in matched:
+            if _matches_target(it, allow_derived=False) and _fact_currency_ok(it["fact"]):
+                res_obj = _make_direct_ok(it)
+                if res_obj.get("status") == "ok":
+                    inst_cands.append(
+                        {
+                            "res": res_obj,
+                            "snap_idx": int(it["snap_idx"]),
+                            "tier_priority": 0 if it["source_kind"] == "xbrl" else 3,
+                            "source_order": int(it["source_order"]),
+                            "cand_kind": "直接披露",
+                            "source_id": res_obj["source_id"],
+                            "snap_label": _item_snap_label(it),
+                        }
+                    )
+        if inst_cands:
+            return _reconcile_candidates(inst_cands)
+        mm = _check_ccy_issue_target()
+        if mm is not None:
+            return mm
+        return {"status": "missing", "reason": f"快照中缺少期末时点数（{t_end.isoformat()}）"}
+
+    recipe = _derivation_recipe(target_col, eff_fye)
+
+    def _build_diff_candidate(
+        min_it: dict[str, Any],
+        sub_it: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        assert recipe is not None
+        min_f, sub_f = min_it["fact"], sub_it["fact"]
+        if not (_fact_currency_ok(min_f) and _fact_currency_ok(sub_f)):
+            return None
+        if vkind in ("money", "per_share") and min_f.get("currency") != sub_f.get("currency"):
+            return None
+        min_base = float(min_f["value"]) * float(min_f["unit_scale"])
+        sub_base = float(sub_f["value"]) * float(sub_f["unit_scale"])
+        diff_base = min_base - sub_base
+        write_val = _convert_base_to_model_value(
+            diff_base,
+            value_kind=vkind,
+            row_scale=row_scale,
+            sign=sign,
+            pct_storage=pct_storage,
+        )
+        min_disp = _convert_base_to_model_value(
+            min_base, value_kind=vkind, row_scale=row_scale, sign=sign, pct_storage=pct_storage
+        )
+        sub_disp = _convert_base_to_model_value(
+            sub_base, value_kind=vkind, row_scale=row_scale, sign=sign, pct_storage=pct_storage
+        )
+        p_min = _fmt_period_short(recipe["min_span"], recipe["min_end"], eff_fye)
+        p_sub = _fmt_period_short(recipe["sub_span"], recipe["sub_end"], eff_fye)
+        t_min = _fmt_source_tag(min_it["src_meta"])
+        t_sub = _fmt_source_tag(sub_it["src_meta"])
+        flbl = recipe["formula_label"]
+        dnote = f"< 披露衍生值 {flbl}：{p_min} {_fmt_cite_num(min_disp)}（{t_min}）− {p_sub} {_fmt_cite_num(sub_disp)}（{t_sub}）"
+        min_sidx = int(min_it["snap_idx"])
+        sub_sidx = int(sub_it["snap_idx"])
+        diff_snap_idx = max(min_sidx, sub_sidx)
+        min_snap_lbl = _item_snap_label(min_it)
+        sub_snap_lbl = _item_snap_label(sub_it)
+        snap_lbl = min_snap_lbl if min_snap_lbl == sub_snap_lbl else f"{min_snap_lbl}−{sub_snap_lbl}"
+        min_sid = str(min_f.get("source_id") or "")
+        sub_sid = str(sub_f.get("source_id") or "")
+        pair_sid = min_sid if min_sid == sub_sid or not sub_sid else f"{min_sid}−{sub_sid}"
+        same_src = int(min_it["source_order"]) == int(sub_it["source_order"])
+        if same_src and min_it["source_kind"] == "xbrl":
+            tier_p = 2
+        elif same_src:
+            tier_p = 5
+        else:
+            tier_p = 6
+        res_obj = {
+            "status": "ok",
+            "derived": True,
+            "write_value": write_val,
+            "disclosed_value": round(diff_base / float(min_f["unit_scale"]), 6),
+            "disclosed_unit_scale": float(min_f["unit_scale"]),
+            "disclosed_currency": min_f.get("currency"),
+            "source_id": min_sid,
+            "src_meta": min_it["src_meta"],
+            "fact": min_f,
+            "formula_label": flbl,
+            "derived_note": dnote,
+            "used_model_subtrahend": False,
+            "snap_idx": diff_snap_idx,
+        }
+        return {
+            "res": res_obj,
+            "snap_idx": diff_snap_idx,
+            "tier_priority": tier_p,
+            "source_order": int(min_it["source_order"]),
+            "cand_kind": "累计差分",
+            "source_id": pair_sid,
+            "snap_label": snap_lbl,
+        }
+
+    # Helper to collect ALL pairable snapshot cumulative diff candidates across ALL sources & ALL snapshots
+    def _collect_snapshot_diffs(items_pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if recipe is None:
+            return []
+        mins = [
+            it
+            for it in items_pool
+            if _matches_span(it, recipe["min_start"], recipe["min_end"], recipe["min_span"])
+            and _fact_currency_ok(it["fact"])
+        ]
+        subs = [
+            it
+            for it in items_pool
+            if _matches_span(it, recipe["sub_start"], recipe["sub_end"], recipe["sub_span"])
+            and _fact_currency_ok(it["fact"])
+        ]
+        if not mins or not subs:
+            return []
+        out: list[dict[str, Any]] = []
+        emitted_pairs: set[tuple[int, int, str, float, str, float, int, int]] = set()
+        for min_it in mins:
+            for sub_it in subs:
+                pair_k = (
+                    int(min_it["snap_idx"]),
+                    int(sub_it["snap_idx"]),
+                    str(min_it["fact"].get("source_id") or ""),
+                    float(min_it["fact"]["value"]),
+                    str(sub_it["fact"].get("source_id") or ""),
+                    float(sub_it["fact"]["value"]),
+                    int(min_it["source_order"]),
+                    int(sub_it["source_order"]),
+                )
+                if pair_k in emitted_pairs:
+                    continue
+                emitted_pairs.add(pair_k)
+                dc = _build_diff_candidate(min_it, sub_it)
+                if dc is not None:
+                    out.append(dc)
+        return out
+
+    _NON_ACTUAL_SUBCATS = frozenset({"hist_estimate", "driver_input", "guidance_input", "consensus_snapshot"})
+
+    # Helper to collect ALL model-actuals fallback subtraction candidates (§5) across all minuends:
+    # - Subtrahends MUST be verified actual-column constants (category == "input", not in _NON_ACTUAL_SUBCATS)
+    #   and NOT listed in ``pending_cells``.
+    # - Formula cells (whether cached or uncached) are NEVER accepted as diff subtrahends (deliberately strict,
+    #   because manually rolled-over legacy models can leave forecast formulas inside actual columns).
+    def _collect_model_subtrahend_diffs(
+        items_pool: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        if recipe is None or not model_row_actuals:
+            return [], None
+        mins = [
+            it
+            for it in items_pool
+            if _matches_span(it, recipe["min_start"], recipe["min_end"], recipe["min_span"])
+            and _fact_currency_ok(it["fact"])
+        ]
+        if not mins:
+            return [], None
+        prior_vals: list[tuple[str, float]] = []
+        want_span = "6M" if target_col["duration_span"] == "6M" else "3M"
+        for pq_end in recipe["prior_quarter_ends"]:
+            found_av: dict[str, Any] | None = None
+            for av in model_row_actuals:
+                if av.get("ptype") == "duration" and av.get("span") == want_span:
+                    av_end = av.get("end_date")
+                    if isinstance(av_end, date) and abs((av_end - pq_end).days) <= 6:
+                        found_av = av
+                        break
+            if found_av is None:
+                return [], None
+            av_cell = str(found_av.get("cell") or "").strip().upper()
+            if row_sheet and av_cell and (row_sheet, av_cell) in pending_key_set:
+                return [], {
+                    "status": "uncertain_subtrahend",
+                    "reason": (
+                        f"差分减数格 {found_av.get('cell')}（{found_av.get('period_raw')}）位于上轮待定格清单"
+                        f" pending_cells 中（原预测值保留），不得作为实际减数，列入待定"
+                    ),
+                }
+            av_cat = found_av.get("category")
+            av_sub = found_av.get("subcategory")
+            if av_cat == "formula":
+                return [], {
+                    "status": "uncertain_subtrahend",
+                    "reason": (
+                        f"差分减数格 {found_av.get('cell')}（{found_av.get('period_raw')}）为公式"
+                        f"（{found_av.get('formula') or '='}），无论有无缓存均不作差分减数，列入待定"
+                    ),
+                }
+            if av_cat != "input" or (av_sub in _NON_ACTUAL_SUBCATS):
+                return [], {
+                    "status": "uncertain_subtrahend",
+                    "reason": (
+                        f"差分减数格 {found_av.get('cell')}（{found_av.get('period_raw')}）不是已确认实际常量"
+                        f"（category={av_cat}, subcategory={av_sub}），列入待定"
+                    ),
+                }
+            prior_vals.append((str(found_av.get("period_raw") or pq_end.isoformat()), float(found_av["value"])))
+
+        sub_model = sum(v for _, v in prior_vals)
+        p_min = _fmt_period_short(recipe["min_span"], recipe["min_end"], eff_fye)
+        p_sub = _fmt_period_short(recipe["sub_span"], recipe["sub_end"], eff_fye)
+        prior_lbls = "+".join(pl for pl, _ in prior_vals)
+        flbl = recipe["formula_label"]
+
+        out: list[dict[str, Any]] = []
+        emitted_mins: set[tuple[int, str, float, int]] = set()
+        for min_it in mins:
+            min_f = min_it["fact"]
+            mk = (
+                int(min_it["snap_idx"]),
+                str(min_f.get("source_id") or ""),
+                float(min_f["value"]),
+                int(min_it["source_order"]),
+            )
+            if mk in emitted_mins:
+                continue
+            emitted_mins.add(mk)
+            min_base = float(min_f["value"]) * float(min_f["unit_scale"])
+            min_model = _convert_base_to_model_value(
+                min_base, value_kind=vkind, row_scale=row_scale, sign=sign, pct_storage=pct_storage
+            )
+            write_val = round(min_model - sub_model, 6)
+            if write_val == 0.0:
+                write_val = 0.0
+            t_min = _fmt_source_tag(min_it["src_meta"])
+            dnote = (
+                f"< 披露衍生值 {flbl}：{p_min} {_fmt_cite_num(min_model)}（{t_min}）− "
+                f"{p_sub} {_fmt_cite_num(sub_model)}（减数取自模型已有实际值：{prior_lbls}）"
+            )
+            res_obj = {
+                "status": "ok",
+                "derived": True,
+                "write_value": write_val,
+                "disclosed_value": float(min_f["value"]),
+                "disclosed_unit_scale": float(min_f["unit_scale"]),
+                "disclosed_currency": min_f.get("currency"),
+                "source_id": str(min_f.get("source_id") or ""),
+                "src_meta": min_it["src_meta"],
+                "fact": min_f,
+                "formula_label": flbl,
+                "derived_note": dnote,
+                "used_model_subtrahend": True,
+                "snap_idx": int(min_it["snap_idx"]),
+            }
+            out.append(
+                {
+                    "res": res_obj,
+                    "snap_idx": int(min_it["snap_idx"]),
+                    "tier_priority": 7,
+                    "source_order": int(min_it["source_order"]),
+                    "cand_kind": "模型减数差分",
+                    "source_id": res_obj["source_id"],
+                    "snap_label": _item_snap_label(min_it),
+                }
+            )
+        return out, None
+
+    # 2. Direct-only rows (EPS, weighted-avg shares, ratios, averages, dedup KPIs) per §5:
+    #    collect ALL direct facts across all sources & snapshots, then compare before returning.
+    if is_direct_only:
+        direct_cands: list[dict[str, Any]] = []
+        for it in matched:
+            if _matches_target(it, allow_derived=False) and _fact_currency_ok(it["fact"]):
+                res_obj = _make_direct_ok(it)
+                if res_obj.get("status") == "ok":
+                    direct_cands.append(
+                        {
+                            "res": res_obj,
+                            "snap_idx": int(it["snap_idx"]),
+                            "tier_priority": 0 if it["source_kind"] == "xbrl" else 3,
+                            "source_order": int(it["source_order"]),
+                            "cand_kind": "直接披露",
+                            "source_id": res_obj["source_id"],
+                            "snap_label": _item_snap_label(it),
+                        }
+                    )
+        if direct_cands:
+            return _reconcile_candidates(direct_cands)
+        mm = _check_ccy_issue_target()
+        if mm is not None:
+            return mm
+        # Compute reference value (from XBRL derived=True or cumulative diff) without writing
+        ref_val: float | None = None
+        ref_formula: str | None = None
+        derived_hits = [it for it in matched if it["fact"].get("derived") and _matches_target(it, allow_derived=True)]
+        best_der = _pick_best_fact_item(derived_hits)
+        if best_der is not None:
+            df = best_der["fact"]
+            ref_val = _convert_base_to_model_value(
+                float(df["value"]) * float(df["unit_scale"]),
+                value_kind=vkind,
+                row_scale=row_scale,
+                sign=sign,
+                pct_storage=pct_storage,
+            )
+            ref_formula = _derivation_formula_from_method(
+                df.get("derivation_method"),
+                recipe["formula_label"] if recipe else None,
+            )
+        else:
+            snap_diffs = _collect_snapshot_diffs(matched)
+            model_diffs_ref, _ = _collect_model_subtrahend_diffs(matched)
+            all_ref_diffs = snap_diffs or model_diffs_ref
+            diff_ref = (
+                max(all_ref_diffs, key=lambda c: (int(c["snap_idx"]), -int(c["tier_priority"]), -int(c["source_order"])))["res"]
+                if all_ref_diffs
+                else None
+            )
+            if diff_ref is not None and diff_ref.get("status") == "ok":
+                ref_val = diff_ref["write_value"]
+                ref_formula = diff_ref["formula_label"]
+        return {
+            "status": "pending_direct_only",
+            "reference_value": ref_val,
+            "reference_formula": ref_formula,
+            "reason": (
+                f"非流量行（{row_type}/{vkind}）无直接披露单期值，交回手工"
+                + (f"（差分参考数 {ref_val:g}，{ref_formula}）" if ref_val is not None else "")
+            ),
+        }
+
+    # 3. Flow rows: collect ALL obtainable snapshot-based values across ALL sources and ALL snapshots
+    #    (direct disclosed + pre-derived + snapshot cumulative diffs) BEFORE deciding; never early-return.
+    flow_cands: list[dict[str, Any]] = []
+
+    for it in matched:
+        if not _fact_currency_ok(it["fact"]):
+            continue
+        is_xbrl = it["source_kind"] == "xbrl"
+        if not it["fact"].get("derived") and _matches_target(it, allow_derived=False):
+            res_obj = _make_direct_ok(it)
+            if res_obj.get("status") == "ok":
+                flow_cands.append(
+                    {
+                        "res": res_obj,
+                        "snap_idx": int(it["snap_idx"]),
+                        "tier_priority": 0 if is_xbrl else 3,
+                        "source_order": int(it["source_order"]),
+                        "cand_kind": "直接披露",
+                        "source_id": res_obj["source_id"],
+                        "snap_label": _item_snap_label(it),
+                    }
+                )
+        elif it["fact"].get("derived") and _matches_target(it, allow_derived=True):
+            res_obj = _make_prederived_ok(it, recipe)
+            flow_cands.append(
+                {
+                    "res": res_obj,
+                    "snap_idx": int(it["snap_idx"]),
+                    "tier_priority": 1 if is_xbrl else 4,
+                    "source_order": int(it["source_order"]),
+                    "cand_kind": "预先衍生",
+                    "source_id": res_obj["source_id"],
+                    "snap_label": _item_snap_label(it),
+                }
+            )
+
+    flow_cands.extend(_collect_snapshot_diffs(matched))
+    model_diff_cands, model_diff_err = _collect_model_subtrahend_diffs(matched)
+    flow_cands.extend(model_diff_cands)
+
+    if flow_cands:
+        return _reconcile_candidates(flow_cands)
+
+    if model_diff_err is not None:
+        return model_diff_err
+
+    mm = _check_ccy_issue_target()
+    if mm is not None:
+        return mm
+    return {"status": "missing", "reason": f"快照中缺少目标期间数据（{t_start.isoformat()}..{t_end.isoformat()}）"}
+
+
+def _try_strip_forecast_header(
+    sh_data: dict[str, Any],
+    col_info: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Return ``(stripped_header_or_none, notice_or_none)`` for a forecast column (§6.2)."""
+    if not col_info.get("is_forecast"):
+        return None, None
+    p_axis = sh_data.get("period_axis") or {}
+    header_row = int(p_axis.get("header_row") or 1)
+    coord = f"{col_info['col']}{header_row}"
+    cells = sh_data.get("cells") or {}
+    hcell = cells.get(coord)
+    if isinstance(hcell, dict):
+        if hcell.get("category") == "formula":
+            return (
+                None,
+                f"列 {col_info['col']} 表头（{coord}）为公式（{hcell.get('formula')}），不是带预测后缀的文字，未修改表头，该列列入待定",
+            )
+        raw_val = hcell.get("cached_value")
+        if not isinstance(raw_val, str):
+            return (
+                None,
+                f"列 {col_info['col']} 表头（{coord}）不是带预测后缀的文字（值={raw_val!r}），未修改表头，该列列入待定",
+            )
+    else:
+        raw_val = col_info.get("raw")
+        if not isinstance(raw_val, str):
+            return (
+                None,
+                f"列 {col_info['col']} 表头不是带预测后缀的文字，未修改表头，该列列入待定",
+            )
+
+    raw_s = raw_val.strip()
+    m = re.match(r"^(.+?)\s*([EeFfPp])$", raw_s)
+    if not m:
+        return (
+            None,
+            f"列 {col_info['col']} 表头 '{raw_s}' 不含可去除的预测后缀（E/F/P），未修改表头，该列列入待定",
+        )
+    stripped = m.group(1).strip()
+    if not stripped:
+        return (
+            None,
+            f"列 {col_info['col']} 表头 '{raw_s}' 去除后缀后为空，未修改表头，该列列入待定",
+        )
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_fingerprint  # lazy local import
+
+    parsed = model_fingerprint.parse_period_header(stripped)
+    if parsed is not None and not parsed.get("is_forecast") and parsed.get("kind") == col_info.get("kind"):
+        return stripped, None
+
+    # Annual 2-digit headers (e.g. "26E" / "'26E") strip to "26", which model_edit/parse_period_header
+    # rejects without "FY". Emit editor-recognized annual form ("FY26" / "FY2026") instead.
+    if col_info.get("kind") == "annual":
+        m_2yr = re.fullmatch(r"'?(\d{2})", stripped)
+        cand_headers: list[str] = []
+        if m_2yr:
+            cand_headers.append(f"FY{m_2yr.group(1)}")
+        norm_hdr = str(col_info.get("normalized") or "").strip()
+        if norm_hdr and norm_hdr not in cand_headers:
+            cand_headers.append(norm_hdr)
+        orig_end = col_info.get("end_date")
+        orig_yr = orig_end.year if isinstance(orig_end, date) else None
+        for cand_hdr in cand_headers:
+            p_cand = model_fingerprint.parse_period_header(cand_hdr)
+            if (
+                p_cand is not None
+                and not p_cand.get("is_forecast")
+                and p_cand.get("kind") == "annual"
+                and (orig_yr is None or abs(int(p_cand["year"]) - int(orig_yr)) <= 1)
+            ):
+                return cand_hdr, None
+
+    return (
+        None,
+        f"列 {col_info['col']} 表头 '{raw_s}' 去除后缀后 '{stripped}' 无法识别为同类型实际期间，未修改表头，该列列入待定",
+    )
+
+
+def _select_prev_actual_col(
+    all_cols: list[dict[str, Any]],
+    target_col: dict[str, Any],
+) -> str | None:
+    """Pick the closest preceding actual column (same kind preferred) for ``style_from`` (§6.2)."""
+    t_idx = int(target_col["col_index"])
+    t_kind = target_col["kind"]
+    actuals = [c for c in all_cols if not c["is_forecast"] and c["col"] != target_col["col"]]
+    if not actuals:
+        return None
+    same_before = [c for c in actuals if c["kind"] == t_kind and int(c["col_index"]) < t_idx]
+    if same_before:
+        return max(same_before, key=lambda c: int(c["col_index"]))["col"]
+    any_before = [c for c in actuals if int(c["col_index"]) < t_idx]
+    if any_before:
+        return max(any_before, key=lambda c: int(c["col_index"]))["col"]
+    same_any = [c for c in actuals if c["kind"] == t_kind]
+    if same_any:
+        return min(same_any, key=lambda c: abs(int(c["col_index"]) - t_idx))["col"]
+    return min(actuals, key=lambda c: abs(int(c["col_index"]) - t_idx))["col"]
+
+
+def _resolve_sheet_columns_checked(
+    *,
+    sname: str,
+    sh_data: dict[str, Any],
+    eff_fye: int,
+    fye_explicit_or_declared: bool,
+    sheet_rows_mapping: list[dict[str, Any]],
+    sheet_currency: str | None,
+    sheet_scale: int | float | None,
+    doc_percent_storage: str,
+    indexed_snapshots: list[dict[str, Any]],
+    warnings: list[str],
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Resolve sheet period columns, verifying non-Dec FYE via historical values when header omits FYE (§6.1 #1)."""
+    cols = _extract_sheet_columns(sh_data, eff_fye, sheet_name=sname, warnings=warnings)
+    if eff_fye == 12 or fye_explicit_or_declared:
+        return cols, True, None
+
+    # Non-December FYE and header did not explicitly declare FYE: verify via historical actual values
+    actual_cols = [c for c in cols if not c["is_forecast"]]
+    if not actual_cols or not sheet_rows_mapping or not indexed_snapshots:
+        return (
+            cols,
+            False,
+            f"工作表 {sname}：表头未标明财年截止月（披露为 {eff_fye} 月），且缺少可比历史数据验证列与日期对应关系，整表交回手工",
+        )
+
+    mrows = _extract_model_rows(sname, sh_data, actual_cols, doc_percent_storage)
+    mrow_by_key = {mr["row_key"]: mr for mr in mrows}
+
+    def _score_fye(cand_fye: int) -> int:
+        cand_cols = _extract_sheet_columns(sh_data, cand_fye)
+        cand_actual = [c for c in cand_cols if not c["is_forecast"]]
+        cand_mrows = _extract_model_rows(sname, sh_data, cand_actual, doc_percent_storage)
+        cm_by_key = {mr["row_key"]: mr for mr in cand_mrows}
+        hits = 0
+        for r in sheet_rows_mapping:
+            if r.get("status") != "confirmed" or not r.get("sources"):
+                continue
+            mr = cm_by_key.get(r["row_key"])
+            if mr is None or not mr["actual_values"]:
+                continue
+            row_scale, sign, pct_st, cerr = _compute_row_conversion_params(
+                row_rec=r, sheet_scale=sheet_scale, doc_percent_storage=doc_percent_storage
+            )
+            if cerr is not None or row_scale is None:
+                continue
+            mfacts, _, _ = _collect_facts_for_row_sources_detailed(
+                r["sources"], indexed_snapshots, sheet_currency, require_known_currency=False
+            )
+            for av in mr["actual_values"]:
+                for it in mfacts:
+                    fp = it["fact"].get("period")
+                    if isinstance(fp, dict) and _period_matches(
+                        av["ptype"], av["start_date"], av["end_date"], av["span"], fp
+                    ):
+                        exp_v = _convert_base_to_model_value(
+                            float(it["fact"]["value"]) * float(it["fact"]["unit_scale"]),
+                            value_kind=str(r.get("value_kind") or "money"),
+                            row_scale=row_scale,
+                            sign=sign,
+                            pct_storage=pct_st,
+                        )
+                        tol = max(abs(exp_v) * 0.005, 1.0 if r.get("value_kind") == "money" else 0.01)
+                        if abs(float(av["value"]) - exp_v) <= tol:
+                            hits += 1
+                            break
+        return hits
+
+    fiscal_hits = _score_fye(eff_fye)
+    cal_hits = _score_fye(12)
+    if fiscal_hits >= 2 and fiscal_hits > cal_hits:
+        return cols, True, None
+    if cal_hits >= 2 and cal_hits > fiscal_hits and all(
+        not bool((sh_data.get("period_axis", {}).get("columns", {}).get(c["col"]) or {}).get("is_fiscal_labeled"))
+        for c in cols
+    ):
+        return _extract_sheet_columns(sh_data, 12, sheet_name=sname, warnings=warnings), True, None
+
+    # Also allow confirmation if existing confirmed rows have >=1 match uniquely on fiscal_fye and 0 on calendar
+    if fiscal_hits >= 1 and cal_hits == 0 and any(mrow_by_key.get(r["row_key"]) for r in sheet_rows_mapping):
+        return cols, True, None
+
+    return (
+        cols,
+        False,
+        f"工作表 {sname}：表头未标明财年截止月（披露为 {eff_fye} 月），历史数值比对无法唯一确认列与日期对应（财年命中={fiscal_hits}, 自然年命中={cal_hits}），交回手工",
+    )
+
+
+def _match_target_columns(
+    cols: list[dict[str, Any]],
+    period_specs: list[dict[str, Any]],
+    *,
+    fye_month: int = 12,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[dict[str, Any]]]:
+    """Match requested ``period_specs`` to sheet columns by date (±6d) and span.
+
+    Returns ``(matched_pairs, ambiguous_items)``. When a bare quarter on a non-December
+    FYE company matches distinct columns under fiscal vs calendar interpretations, it is
+    reported in ``ambiguous_items`` instead of guessing.
+    """
+    matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    ambiguous: list[dict[str, Any]] = []
+    seen_cols: set[str] = set()
+    for pspec in period_specs:
+        primary_cols: dict[str, dict[str, Any]] = {}
+        for col in cols:
+            if col["duration_span"] == pspec["span"] and abs((col["end_date"] - pspec["end_date"]).days) <= 6:
+                if abs((col["start_date"] - pspec["start_date"]).days) <= 6:
+                    primary_cols[col["col"]] = col
+
+        alt_cols: dict[str, dict[str, Any]] = {}
+        if pspec.get("alt_range") is not None:
+            alt_s, alt_e, alt_span = pspec["alt_range"]
+            for col in cols:
+                if col["duration_span"] == alt_span and abs((col["end_date"] - alt_e).days) <= 6:
+                    if abs((col["start_date"] - alt_s).days) <= 6:
+                        alt_cols[col["col"]] = col
+
+        if primary_cols and alt_cols and set(primary_cols.keys()) != set(alt_cols.keys()):
+            p_desc = ", ".join(f"{c}({col['raw']})" for c, col in primary_cols.items())
+            a_desc = ", ".join(f"{c}({col['raw']})" for c, col in alt_cols.items())
+            ambiguous.append(
+                {
+                    "period": str(pspec.get("raw") or pspec["canonical"]),
+                    "reason": (
+                        f"无前缀期间 '{pspec.get('raw')}' 在财年截止月 {fye_month} 月下同时匹配财年口径列 {p_desc} "
+                        f"与自然季口径列 {a_desc}，存在歧义不猜测，整列列入待定"
+                    ),
+                }
+            )
+            continue
+
+        chosen_map = primary_cols or alt_cols
+        if len(chosen_map) > 1:
+            c_desc = ", ".join(f"{c}({col['raw']})" for c, col in chosen_map.items())
+            ambiguous.append(
+                {
+                    "period": str(pspec.get("raw") or pspec["canonical"]),
+                    "reason": f"期间 '{pspec.get('raw')}' 同时匹配多列（{c_desc}），存在歧义不猜测，整列列入待定",
+                }
+            )
+            continue
+        if len(chosen_map) == 1:
+            hit_col = next(iter(chosen_map.values()))
+            if hit_col["col"] not in seen_cols:
+                seen_cols.add(hit_col["col"])
+                eff_pspec = dict(pspec)
+                eff_pspec["canonical"] = _date_to_fiscal_period(hit_col["end_date"], hit_col["kind"], fye_month)
+                matched.append((eff_pspec, hit_col))
+    return matched, ambiguous
+
+
+def _load_mapping_file_for_autofill(
+    workspace_dir: Path,
+    ticker: str,
+    mapping_path: Path | None,
+) -> tuple[dict[str, Any] | None, Path | None, str | None]:
+    """Load ``mapping.json`` (default ``data/actuals/<TICKER>/mapping.json``)."""
+    mpath = mapping_path or default_mapping_path(workspace_dir, ticker)
+    if not mpath.is_file():
+        return None, mpath, f"未找到映射文件 {_rel_workspace_path(mpath, workspace_dir)}"
+    try:
+        doc = _load_json_file(mpath)
+    except Exception as exc:
+        return None, mpath, f"读取映射文件失败（{exc}）"
+    if not isinstance(doc, dict) or not isinstance(doc.get("rows"), list):
+        return None, mpath, "映射文件结构无效（缺少 rows 列表）"
+    return doc, mpath, None
+
+
+def _render_fill_report(
+    *,
+    ticker: str,
+    periods_labels: list[str],
+    filled_items: list[dict[str, Any]],
+    skipped_same_items: list[dict[str, Any]],
+    conflict_existing_items: list[dict[str, Any]],
+    currency_mismatch_items: list[dict[str, Any]],
+    direct_only_pending_items: list[dict[str, Any]],
+    other_pending_items: list[dict[str, Any]],
+    unconfirmed_mapping_rows: list[dict[str, Any]],
+    stale_mapping_rows: list[dict[str, Any]],
+    header_notices: list[str],
+    sheet_basis_summary: dict[str, dict[str, Any]],
+    warnings: list[str],
+    skipped_reason: str | None = None,
+) -> str:
+    """Render Markdown fill report per §8."""
+    derived_cnt = sum(1 for it in filled_items if it.get("derived"))
+    pending_total = (
+        len(unconfirmed_mapping_rows)
+        + len(stale_mapping_rows)
+        + len(currency_mismatch_items)
+        + len(conflict_existing_items)
+        + len(direct_only_pending_items)
+        + len(other_pending_items)
+    )
+    per_str = ", ".join(periods_labels) if periods_labels else "-"
+
+    lines: list[str] = [f"# Actuals Autofill Report ({ticker})", ""]
+    if skipped_reason:
+        lines.extend(
+            [
+                "## 结论",
+                f"- 本轮未使用自动填充：{skipped_reason}（按手工路径继续）。",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "## 结论",
+                f"- 期间：{per_str}；计划写入 **{len(filled_items)}** 格（其中 **{derived_cnt}** 格为披露衍生差分得出）；"
+                f"跳过已有相同值 **{len(skipped_same_items)}** 格；待定/交回手工 **{pending_total}** 项。",
+                "",
+            ]
+        )
+
+    # 2. Basis summary
+    lines.append("## 单位声明与证据（model_basis）")
+    if sheet_basis_summary:
+        for sname, binfo in sheet_basis_summary.items():
+            lines.append(
+                f"- **{sname}**：currency={binfo.get('currency') or '-'}, "
+                f"unit_scale={binfo.get('unit_scale') or '-'}, "
+                f"status={binfo.get('status') or '-'}, "
+                f"percent_storage={binfo.get('percent_storage') or 'fraction'}, "
+                f"fiscal_year_end_month={binfo.get('fiscal_year_end_month') or 12}"
+                + (f" — {binfo['detail']}" if binfo.get("detail") else "")
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    # 3. Filled cells table
+    lines.append(f"## 写入明细（{len(filled_items)}）")
+    if filled_items:
+        lines.append("| 工作表 | 单元格 | 行标签 | 期间 | 写入值 | 披露原值与单位 | 来源 | 是否差分 |")
+        lines.append("| --- | --- | --- | --- | ---: | --- | --- | --- |")
+        for it in filled_items:
+            raw_unit_str = (
+                f"{it['disclosed_value']:g} × {it['disclosed_unit_scale']:g}"
+                + (f" {it['disclosed_currency']}" if it.get("disclosed_currency") else "")
+            )
+            der_str = f"是（{it['formula_label']}）" if it.get("derived") else "否"
+            lines.append(
+                f"| {it['sheet']} | {it['cell']} | {it['label']} | {it['period']} | "
+                f"{it['write_value']:g} | {raw_unit_str} | {it['source_tag']} | {der_str} |"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    if skipped_same_items:
+        lines.append(f"## 跳过（目标格已有相同值，{len(skipped_same_items)}）")
+        for it in skipped_same_items:
+            lines.append(f"- `{it['sheet']}!{it['cell']}` {it['label']}（{it['period']}）：现有值 {it['existing_value']:g} == 披露值 {it['write_value']:g}")
+        lines.append("")
+
+    # 4. Pending list (§8 item 4)
+    lines.append(f"## 待定清单（{pending_total}）")
+
+    lines.append(f"### 待确认映射（{len(unconfirmed_mapping_rows)}）")
+    if unconfirmed_mapping_rows:
+        for r in unconfirmed_mapping_rows:
+            cands = r.get("candidates") or []
+            c_txt = "；".join(str(c.get("label") or "") for c in cands[:3]) or "无候选"
+            lines.append(f"- **[{r.get('status')}]** `{r.get('row_key')}` → {c_txt}")
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append(f"### 失效映射（stale，{len(stale_mapping_rows)}）")
+    if stale_mapping_rows:
+        for r in stale_mapping_rows:
+            cands = r.get("candidates") or []
+            c_txt = "；".join(str(c.get("label") or "") for c in cands[:3]) or "无新候选"
+            lines.append(f"- `{r.get('row_key')}` → 新候选：{c_txt}")
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append(f"### 币种不同（{len(currency_mismatch_items)}）")
+    if currency_mismatch_items:
+        for it in currency_mismatch_items:
+            lines.append(
+                f"- `{it['sheet']}!{it['cell']}` {it['label']}（{it['period']}）：{it['reason']}"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append(f"### 与模型现有值不同（{len(conflict_existing_items)}）")
+    if conflict_existing_items:
+        lines.append("| 工作表 | 单元格 | 行标签 | 期间 | 模型现有值 | 披露换算值 | 说明 |")
+        lines.append("| --- | --- | --- | --- | ---: | ---: | --- |")
+        for it in conflict_existing_items:
+            lines.append(
+                f"| {it['sheet']} | {it['cell']} | {it['label']} | {it['period']} | "
+                f"{it['existing_value']} | {it['write_value']:g} | 不覆盖，请人工核对 |"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    lines.append(f"### 非流量行无直接披露（附参考数，{len(direct_only_pending_items)}）")
+    if direct_only_pending_items:
+        for it in direct_only_pending_items:
+            ref_part = (
+                f"；参考数（{it['reference_formula'] or '差分'}）：{it['reference_value']:g}"
+                if it.get("reference_value") is not None
+                else "；无可用参考数"
+            )
+            lines.append(
+                f"- `{it['sheet']}!{it['cell']}` {it['label']}（{it['period']}）：{it['reason']}{ref_part}"
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    if other_pending_items:
+        lines.append(f"### 其他交回手工项（{len(other_pending_items)}）")
+        for it in other_pending_items:
+            loc = f"`{it['sheet']}!{it['cell']}` " if it.get("cell") else f"`{it.get('row_key') or it.get('sheet')}` "
+            lines.append(f"- {loc}{it.get('label') or ''}（{it.get('period') or '-'}）：{it['reason']}")
+        lines.append("")
+
+    if header_notices:
+        lines.append(f"## 表头提示（{len(header_notices)}）")
+        for hn in header_notices:
+            lines.append(f"- {hn}")
+        lines.append("")
+
+    if warnings:
+        lines.append("## 提示与警告")
+        for w in warnings:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_plan(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    fingerprint: dict[str, Any],
+    periods_args: list[str] | None = None,
+    snapshots_args: list[str] | None = None,
+    mapping_path: Path | None = None,
+    mode: str = "update",
+) -> dict[str, Any]:
+    """Generate a ``model_edit.py apply`` edit plan and fill report without touching ``.xlsx`` (§5, §6.1–§6.2)."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import
+
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        raise ValueError("ticker must be non-empty")
+
+    loaded_snapshots, warnings = _load_snapshots(
+        workspace_dir=workspace_dir,
+        ticker=tk,
+        snapshots_args=snapshots_args,
+    )
+    if not loaded_snapshots:
+        reason = "暂无披露快照"
+        rep = _render_fill_report(
+            ticker=tk,
+            periods_labels=[],
+            filled_items=[],
+            skipped_same_items=[],
+            conflict_existing_items=[],
+            currency_mismatch_items=[],
+            direct_only_pending_items=[],
+            other_pending_items=[],
+            unconfirmed_mapping_rows=[],
+            stale_mapping_rows=[],
+            header_notices=[],
+            sheet_basis_summary={},
+            warnings=warnings,
+            skipped_reason=reason,
+        )
+        return {
+            "skipped": True,
+            "reason": "no_snapshots",
+            "plan": None,
+            "report_md": rep,
+            "filled_cells": 0,
+            "derived_cells": 0,
+            "pending_items": 0,
+            "skipped_same_value": 0,
+            "conflict_existing_value": 0,
+            "warnings": warnings,
+        }
+
+    mapping_doc, eff_mapping_path, map_err = _load_mapping_file_for_autofill(workspace_dir, tk, mapping_path)
+    if mapping_doc is None:
+        reason = map_err or "未找到映射文件"
+        rep = _render_fill_report(
+            ticker=tk,
+            periods_labels=[],
+            filled_items=[],
+            skipped_same_items=[],
+            conflict_existing_items=[],
+            currency_mismatch_items=[],
+            direct_only_pending_items=[],
+            other_pending_items=[],
+            unconfirmed_mapping_rows=[],
+            stale_mapping_rows=[],
+            header_notices=[],
+            sheet_basis_summary={},
+            warnings=warnings,
+            skipped_reason=reason,
+        )
+        return {
+            "skipped": True,
+            "reason": "no_mapping",
+            "plan": None,
+            "report_md": rep,
+            "filled_cells": 0,
+            "derived_cells": 0,
+            "pending_items": 0,
+            "skipped_same_value": 0,
+            "conflict_existing_value": 0,
+            "warnings": warnings,
+        }
+
+    all_mapping_rows = [r for r in (mapping_doc.get("rows") or []) if isinstance(r, dict)]
+    fill_rows = [r for r in all_mapping_rows if str(r.get("role") or "fill") == "fill"]
+    confirmed_fill_rows = [r for r in fill_rows if str(r.get("status") or "") == "confirmed"]
+    unconfirmed_mapping_rows = [
+        r for r in fill_rows if str(r.get("status") or "") in ("proposed", "ambiguous", "unmapped")
+    ]
+    stale_mapping_rows = [r for r in fill_rows if str(r.get("status") or "") == "stale"]
+
+    if not confirmed_fill_rows:
+        reason = "映射中没有 status=confirmed 的可填充行"
+        rep = _render_fill_report(
+            ticker=tk,
+            periods_labels=[],
+            filled_items=[],
+            skipped_same_items=[],
+            conflict_existing_items=[],
+            currency_mismatch_items=[],
+            direct_only_pending_items=[],
+            other_pending_items=[],
+            unconfirmed_mapping_rows=unconfirmed_mapping_rows,
+            stale_mapping_rows=stale_mapping_rows,
+            header_notices=[],
+            sheet_basis_summary={},
+            warnings=warnings,
+            skipped_reason=reason,
+        )
+        return {
+            "skipped": True,
+            "reason": "no_confirmed_rows",
+            "plan": None,
+            "report_md": rep,
+            "filled_cells": 0,
+            "derived_cells": 0,
+            "pending_items": len(unconfirmed_mapping_rows) + len(stale_mapping_rows),
+            "skipped_same_value": 0,
+            "conflict_existing_value": 0,
+            "warnings": warnings,
+        }
+
+    indexed_snapshots = _preindex_snapshots(loaded_snapshots)
+    snap_fyes = [
+        int(s["data"]["fiscal_year_end_month"])
+        for s in loaded_snapshots
+        if isinstance(s["data"].get("fiscal_year_end_month"), int)
+        and 1 <= int(s["data"]["fiscal_year_end_month"]) <= 12
+    ]
+    snapshot_fye: int | None = snap_fyes[-1] if snap_fyes else None
+
+    mb_doc = mapping_doc.get("model_basis") if isinstance(mapping_doc.get("model_basis"), dict) else {}
+    mb_doc_fye = mb_doc.get("fiscal_year_end_month")
+    doc_pct_storage = (
+        model_basis.normalize_percent_storage(mb_doc.get("percent_storage")) or "fraction"
+    )
+    default_fye = (
+        int(mb_doc_fye)
+        if isinstance(mb_doc_fye, int) and not isinstance(mb_doc_fye, bool) and 1 <= mb_doc_fye <= 12
+        else (snapshot_fye if snapshot_fye is not None else 12)
+    )
+
+    eff_periods_args = list(periods_args or [])
+    if not eff_periods_args:
+        latest_snap_period = str(loaded_snapshots[-1].get("period") or "").strip()
+        if latest_snap_period:
+            eff_periods_args = [latest_snap_period]
+
+    existing_pending_cells: set[str] = {
+        f"{pk[0]}!{pk[1]}"
+        for raw_ref in (mapping_doc.get("pending_cells") or [])
+        if isinstance(raw_ref, str)
+        for pk in [_normalize_pending_cell_key(raw_ref)]
+        if pk is not None
+    }
+    updated_pending_cells: set[str] = set(existing_pending_cells)
+
+    target_sheets = _select_model_sheets(fingerprint, tk)
+    cell_edits: list[dict[str, Any]] = []
+    rollover_actual_cols: dict[str, list[str]] = {}
+    plan_source_notes: dict[str, str] = {}
+
+    filled_items: list[dict[str, Any]] = []
+    skipped_same_items: list[dict[str, Any]] = []
+    conflict_existing_items: list[dict[str, Any]] = []
+    currency_mismatch_items: list[dict[str, Any]] = []
+    direct_only_pending_items: list[dict[str, Any]] = []
+    other_pending_items: list[dict[str, Any]] = []
+    header_notices: list[str] = []
+    sheet_basis_summary: dict[str, dict[str, Any]] = {}
+    matched_period_labels: list[str] = []
+
+    for sname in target_sheets:
+        try:
+            sh_data = (fingerprint.get("sheets") or {}).get(sname) or {}
+            p_axis = sh_data.get("period_axis") or {}
+            cells = sh_data.get("cells") or {}
+            header_row = int(p_axis.get("header_row") or 1)
+            source_note_col = p_axis.get("source_note_col")
+            note_col_letter = (
+                _col_index_to_letter(int(source_note_col))
+                if isinstance(source_note_col, int) and source_note_col > 0
+                else (str(source_note_col).upper() if isinstance(source_note_col, str) and source_note_col.strip() else None)
+            )
+
+            resolved = model_basis.resolve_model_basis(workspace_dir, tk, sname, fingerprint)
+            mb_sheets = mb_doc.get("sheets") if isinstance(mb_doc.get("sheets"), dict) else {}
+            _, map_sheet_basis = model_basis._find_sheet_entry(mb_sheets, sname)
+
+            eff_ccy = resolved.get("currency")
+            eff_scale = resolved.get("unit_scale")
+            basis_status = resolved.get("status")
+            if basis_status == "unknown" and isinstance(map_sheet_basis, dict) and str(map_sheet_basis.get("status") or "").lower() == "confirmed":
+                eff_ccy = map_sheet_basis.get("currency")
+                eff_scale = map_sheet_basis.get("unit_scale")
+                basis_status = "declared"
+
+            hdr_fy_explicit = bool(p_axis.get("fiscal_year_end_explicit")) and p_axis.get("fiscal_year_end_month") is not None
+            explicit_decl_fye = _get_explicitly_declared_fye(workspace_dir, tk, sheet=sname)
+            decl_fye_present = explicit_decl_fye is not None
+            fye_known = bool(decl_fye_present or hdr_fy_explicit or snapshot_fye is not None)
+            if decl_fye_present:
+                eff_fye = explicit_decl_fye
+            elif hdr_fy_explicit:
+                eff_fye = int(p_axis["fiscal_year_end_month"])
+            elif snapshot_fye is not None:
+                eff_fye = snapshot_fye
+            else:
+                eff_fye = default_fye
+
+            eff_pct_storage = (
+                model_basis.normalize_percent_storage(resolved.get("percent_storage")) or doc_pct_storage
+            )
+
+            sheet_basis_summary[sname] = {
+                "currency": eff_ccy,
+                "unit_scale": eff_scale,
+                "status": basis_status,
+                "percent_storage": eff_pct_storage,
+                "fiscal_year_end_month": eff_fye,
+                "detail": resolved.get("detail") or "",
+            }
+
+            if basis_status == "conflict":
+                warnings.append(f"工作表 {sname}：单位声明与表头冲突（{resolved.get('detail')}），跳过该工作表")
+                other_pending_items.append(
+                    {"sheet": sname, "cell": None, "label": "(整表)", "period": "-", "reason": str(resolved.get("detail") or "单位冲突")}
+                )
+                continue
+
+            period_specs, p_warns = _expand_period_specs(eff_periods_args, eff_fye)
+            warnings.extend(p_warns)
+
+            sheet_confirmed_fill = [r for r in confirmed_fill_rows if str(r.get("sheet") or "") == sname]
+            if not sheet_confirmed_fill:
+                continue
+
+            cols, cols_ok, col_err = _resolve_sheet_columns_checked(
+                sname=sname,
+                sh_data=sh_data,
+                eff_fye=eff_fye,
+                fye_explicit_or_declared=(hdr_fy_explicit or decl_fye_present),
+                sheet_rows_mapping=sheet_confirmed_fill,
+                sheet_currency=eff_ccy,
+                sheet_scale=eff_scale,
+                doc_percent_storage=eff_pct_storage,
+                indexed_snapshots=indexed_snapshots,
+                warnings=warnings,
+            )
+            if not cols_ok:
+                warnings.append(col_err or f"工作表 {sname}：期间列与日期无法确认，交回手工")
+                other_pending_items.append(
+                    {"sheet": sname, "cell": None, "label": "(整表期间列)", "period": "-", "reason": col_err or "期间列无法确认"}
+                )
+                continue
+
+            target_pairs, amb_period_items = _match_target_columns(cols, period_specs, fye_month=eff_fye)
+            for amb in amb_period_items:
+                warnings.append(f"工作表 {sname}：{amb['reason']}")
+                other_pending_items.append(
+                    {
+                        "sheet": sname,
+                        "cell": None,
+                        "label": f"(期间 {amb['period']})",
+                        "period": amb["period"],
+                        "reason": amb["reason"],
+                    }
+                )
+            if not target_pairs:
+                if not amb_period_items:
+                    if not fye_known and any(c.get("is_fiscal_labeled") for c in cols):
+                        fl_cols = ", ".join(f"{c['col']}({c['raw']})" for c in cols if c.get("is_fiscal_labeled"))
+                        msg = (
+                            f"工作表 {sname}：快照、表头与声明均未提供财年截止月，"
+                            f"财年写法表头（{fl_cols}）不假定 12 月，相关列列入待定"
+                        )
+                        warnings.append(msg)
+                        other_pending_items.append(
+                            {
+                                "sheet": sname,
+                                "cell": None,
+                                "label": "(财年表头列)",
+                                "period": ", ".join(p["canonical"] for p in period_specs),
+                                "reason": msg,
+                            }
+                        )
+                    else:
+                        warnings.append(
+                            f"工作表 {sname}：未找到匹配目标期间 {', '.join(p['canonical'] for p in period_specs)} 的列"
+                        )
+                continue
+
+            import model_fingerprint  # lazy local import for ratio-formula detection
+
+            actual_cols = [c for c in cols if not c["is_forecast"]]
+            mrows = _extract_model_rows(sname, sh_data, actual_cols, eff_pct_storage, warnings=warnings)
+            mrows_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for mr in mrows:
+                mrows_by_key[mr["row_key"]].append(mr)
+            sheet_fill_row_nums: set[int] = {int(mr["row_hint"]) for mr in mrows if mr.get("role") == "fill"}
+            for r_fill in fill_rows:
+                if str(r_fill.get("sheet") or "") == sname and isinstance(r_fill.get("row_hint"), int):
+                    sheet_fill_row_nums.add(int(r_fill["row_hint"]))
+
+            for pspec, tcol in target_pairs:
+                tcol_l = tcol["col"]
+                per_label = pspec["canonical"]
+                if not fye_known and tcol.get("is_fiscal_labeled"):
+                    msg = (
+                        f"工作表 {sname} 列 {tcol_l}（{tcol['raw']}）：快照、表头与声明均未提供财年截止月，"
+                        f"财年写法表头不假定 12 月，该列列入待定"
+                    )
+                    warnings.append(msg)
+                    other_pending_items.append(
+                        {
+                            "sheet": sname,
+                            "cell": f"{tcol_l}{header_row}",
+                            "label": f"(整列 {tcol_l} {tcol['raw']})",
+                            "period": per_label,
+                            "reason": msg,
+                        }
+                    )
+                    continue
+                if per_label not in matched_period_labels:
+                    matched_period_labels.append(per_label)
+                prev_act_col = _select_prev_actual_col(cols, tcol)
+
+                # For forecast columns, verify header can be converted to an editor-recognized actual header
+                # BEFORE emitting any data edits (otherwise model_edit skips rollover_actual_cells -> C03).
+                stripped_hdr: str | None = None
+                if tcol["is_forecast"]:
+                    stripped_hdr, hdr_notice = _try_strip_forecast_header(sh_data, tcol)
+                    if stripped_hdr is None:
+                        msg = hdr_notice or f"列 {tcol_l} 表头无法转为实际期间，未修改表头，该列列入待定"
+                        header_notices.append(msg)
+                        other_pending_items.append(
+                            {
+                                "sheet": sname,
+                                "cell": f"{tcol_l}{header_row}",
+                                "label": f"(整列 {tcol_l})",
+                                "period": per_label,
+                                "reason": msg,
+                            }
+                        )
+                        continue
+
+                col_data_edits: list[dict[str, Any]] = []
+                col_sources_used: list[dict[str, Any]] = []
+                col_seen_src_ids: set[str] = set()
+                col_written_rows: set[int] = set()
+                col_same_rows: set[int] = set()
+
+                for r in sheet_confirmed_fill:
+                    try:
+                        rk = str(r.get("row_key") or "")
+                        lbl = str(r.get("label") or "")
+                        srcs = r.get("sources") or []
+                        if not srcs:
+                            other_pending_items.append(
+                                {
+                                    "sheet": sname,
+                                    "cell": None,
+                                    "row_key": rk,
+                                    "label": lbl,
+                                    "period": per_label,
+                                    "reason": "已确认行但 sources 为空，已跳过",
+                                }
+                            )
+                            continue
+
+                        fp_hits = mrows_by_key.get(rk) or []
+                        mr: dict[str, Any] | None = None
+                        if len(fp_hits) == 1:
+                            mr = fp_hits[0]
+                        elif len(fp_hits) > 1:
+                            hint = r.get("row_hint")
+                            by_hint = [m for m in fp_hits if m["row_hint"] == hint]
+                            if len(by_hint) == 1:
+                                mr = by_hint[0]
+                            else:
+                                other_pending_items.append(
+                                    {
+                                        "sheet": sname,
+                                        "cell": None,
+                                        "row_key": rk,
+                                        "label": lbl,
+                                        "period": per_label,
+                                        "reason": f"当前模型中按 row_key 匹配到 {len(fp_hits)} 行，无法唯一定位",
+                                    }
+                                )
+                                continue
+                        else:
+                            other_pending_items.append(
+                                {
+                                    "sheet": sname,
+                                    "cell": None,
+                                    "row_key": rk,
+                                    "label": lbl,
+                                    "period": per_label,
+                                    "reason": "当前模型中未找到该行，交回手工",
+                                }
+                            )
+                            continue
+
+                        row_num = int(mr["row_hint"])
+                        coord = f"{tcol_l}{row_num}"
+
+                        val_res = _resolve_value_for_row_period(
+                            row_rec=r,
+                            target_col=tcol,
+                            eff_fye=eff_fye,
+                            sheet_currency=eff_ccy,
+                            sheet_scale=eff_scale,
+                            doc_percent_storage=eff_pct_storage,
+                            indexed_snapshots=indexed_snapshots,
+                            model_row_actuals=mr.get("actual_values") or [],
+                            pending_cells=existing_pending_cells,
+                        )
+                        vst = val_res["status"]
+                        if vst == "currency_mismatch":
+                            currency_mismatch_items.append(
+                                {
+                                    "sheet": sname,
+                                    "cell": coord,
+                                    "row_key": rk,
+                                    "label": lbl,
+                                    "period": per_label,
+                                    "reason": val_res["reason"],
+                                }
+                            )
+                            continue
+                        if vst == "pending_direct_only":
+                            direct_only_pending_items.append(
+                                {
+                                    "sheet": sname,
+                                    "cell": coord,
+                                    "row_key": rk,
+                                    "label": lbl,
+                                    "period": per_label,
+                                    "reference_value": val_res.get("reference_value"),
+                                    "reference_formula": val_res.get("reference_formula"),
+                                    "reason": val_res["reason"],
+                                }
+                            )
+                            continue
+                        if vst != "ok":
+                            other_pending_items.append(
+                                {
+                                    "sheet": sname,
+                                    "cell": coord,
+                                    "row_key": rk,
+                                    "label": lbl,
+                                    "period": per_label,
+                                    "reason": val_res.get("reason") or "未获取到披露数值",
+                                }
+                            )
+                            continue
+
+                        write_val = val_res["write_value"]
+                        ex_cell = cells.get(coord)
+
+                        # Formula-cell overwrite policy (§6.1 & §6.3):
+                        # 1. Rolling-over forecast column (tcol["is_forecast"] == True, header suffix stripped):
+                        #    - Detail (role: fill, non-ratio) forecast formulas ARE replaced by disclosed actual values
+                        #      per §6.3 (model_edit.py registers them in rollover_actual_cells so C03 auto-exempts).
+                        #    - Ratio-row forecast formulas are NOT overwritten (preserved & put in pending, because
+                        #      model_edit.py excludes ratio cells from rollover_actual_cells and overwriting trips C03).
+                        # 2. Already-actual column (not tcol["is_forecast"]):
+                        #    - ANY formula cell (category == "formula", whether cached or uncached) is NEVER overwritten;
+                        #      it is treated as an existing value and routed to conflict_existing_items / pending.
+                        #      Only empty cells are filled in an already-actual column.
+                        if tcol["is_forecast"] and isinstance(ex_cell, dict) and ex_cell.get("category") == "formula":
+                            ex_nf = str((ex_cell.get("role_norm") or {}).get("num_fmt") or "")
+                            row_nf = str(mr.get("num_fmt") or "")
+                            is_ratio_target = (
+                                str(r.get("row_type") or "") == "ratio"
+                                or str(r.get("value_kind") or "") == "percent"
+                                or bool(model_fingerprint._RATIO_FMT_RE.search(ex_nf))
+                                or bool(model_fingerprint._RATIO_FMT_RE.search(row_nf))
+                                or model_fingerprint.is_ratio_formula(ex_cell.get("formula"))
+                            )
+                            if is_ratio_target:
+                                other_pending_items.append(
+                                    {
+                                        "sheet": sname,
+                                        "cell": coord,
+                                        "row_key": rk,
+                                        "label": lbl,
+                                        "period": per_label,
+                                        "reason": (
+                                            f"比率行目标格当前为预测公式（{ex_cell.get('formula')}），"
+                                            f"保留公式不覆盖（披露值 {write_val:g}），列入待定"
+                                        ),
+                                    }
+                                )
+                                continue
+
+                        # Already-actual column (not tcol["is_forecast"]): never overwrite any formula cell
+                        # (cached or uncached) or differing constant; skip identical constants.
+                        if not tcol["is_forecast"] and isinstance(ex_cell, dict):
+                            if ex_cell.get("category") == "formula":
+                                f_txt = str(ex_cell.get("formula") or "<formula>")
+                                cv = ex_cell.get("cached_value")
+                                ex_desc = f"{f_txt} (cached={cv})" if cv is not None else f"{f_txt} (未缓存)"
+                                conflict_existing_items.append(
+                                    {
+                                        "sheet": sname,
+                                        "cell": coord,
+                                        "row_key": rk,
+                                        "label": lbl,
+                                        "period": per_label,
+                                        "existing_value": ex_desc,
+                                        "write_value": write_val,
+                                    }
+                                )
+                                continue
+                            if ex_cell.get("cached_value") is not None:
+                                ex_num = _normalize_number(ex_cell.get("cached_value"))
+                                if ex_num is not None:
+                                    tol_eq = max(1e-6, 1e-5 * max(abs(float(ex_num)), abs(float(write_val))))
+                                    if abs(float(ex_num) - float(write_val)) <= tol_eq:
+                                        col_same_rows.add(row_num)
+                                        skipped_same_items.append(
+                                            {
+                                                "sheet": sname,
+                                                "cell": coord,
+                                                "row_key": rk,
+                                                "label": lbl,
+                                                "period": per_label,
+                                                "existing_value": float(ex_num),
+                                                "write_value": write_val,
+                                            }
+                                        )
+                                        continue
+                                    conflict_existing_items.append(
+                                        {
+                                            "sheet": sname,
+                                            "cell": coord,
+                                            "row_key": rk,
+                                            "label": lbl,
+                                            "period": per_label,
+                                            "existing_value": float(ex_num),
+                                            "write_value": write_val,
+                                        }
+                                    )
+                                    continue
+                                else:
+                                    conflict_existing_items.append(
+                                        {
+                                            "sheet": sname,
+                                            "cell": coord,
+                                            "row_key": rk,
+                                            "label": lbl,
+                                            "period": per_label,
+                                            "existing_value": str(ex_cell.get("cached_value")),
+                                            "write_value": write_val,
+                                        }
+                                    )
+                                    continue
+
+                        edit_obj: dict[str, Any] = {
+                            "sheet": sname,
+                            "cell": coord,
+                            "value": write_val,
+                        }
+                        if prev_act_col:
+                            edit_obj["style_from"] = f"{prev_act_col}{row_num}"
+
+                        src_meta = val_res.get("src_meta") or {}
+                        src_tag = _fmt_source_tag(src_meta)
+                        src_id = val_res.get("source_id") or ""
+                        if src_id and src_id not in col_seen_src_ids:
+                            col_seen_src_ids.add(src_id)
+                            col_sources_used.append(src_meta)
+
+                        if val_res.get("derived") and val_res.get("derived_note"):
+                            dnote = str(val_res["derived_note"])
+                            # §5: write note to row's note column ONLY if empty or already a source note (`< ...`)
+                            existing_note = ""
+                            if note_col_letter:
+                                ncell = cells.get(f"{note_col_letter}{row_num}")
+                                if isinstance(ncell, dict) and ncell.get("cached_value") is not None:
+                                    existing_note = str(ncell.get("cached_value") or "").strip()
+                            if not existing_note or existing_note.startswith(("<", "＜")):
+                                edit_obj["note"] = dnote
+                            # Always record full derived citation in plan-level source_notes
+                            plan_source_notes[f"{sname}!{coord}"] = dnote.lstrip("<＜ ").strip()
+                        else:
+                            # Record cell-level note when from a non-primary source (e.g. table when col also uses XBRL)
+                            if src_meta.get("kind") == "table":
+                                tbl_name = (val_res.get("fact") or {}).get("locator", {}).get("table")
+                                path_s = str(src_meta.get("path") or "").strip()
+                                cell_cite = f"{src_tag}" + (f", table={tbl_name}" if tbl_name else "") + (f"; {path_s}" if path_s else "")
+                                plan_source_notes[f"{sname}!{coord}"] = cell_cite
+
+                        col_data_edits.append(edit_obj)
+                        col_written_rows.add(row_num)
+                        filled_items.append(
+                            {
+                                "sheet": sname,
+                                "cell": coord,
+                                "row_key": rk,
+                                "label": lbl,
+                                "period": per_label,
+                                "write_value": write_val,
+                                "disclosed_value": val_res["disclosed_value"],
+                                "disclosed_unit_scale": val_res["disclosed_unit_scale"],
+                                "disclosed_currency": val_res.get("disclosed_currency"),
+                                "source_id": src_id,
+                                "source_tag": src_tag,
+                                "derived": bool(val_res.get("derived")),
+                                "formula_label": val_res.get("formula_label"),
+                                "derived_note": val_res.get("derived_note"),
+                            }
+                        )
+                    except Exception as exc:
+                        warnings.append(f"row {r.get('row_key')}: skipped due to error ({exc})")
+                        other_pending_items.append(
+                            {
+                                "sheet": sname,
+                                "cell": None,
+                                "row_key": str(r.get("row_key") or ""),
+                                "label": str(r.get("label") or ""),
+                                "period": per_label,
+                                "reason": f"处理异常：{exc}",
+                            }
+                        )
+
+                # Maintain pending_cells for rolled-over forecast columns:
+                # - Any cell written or confirmed equal is cleared from pending_cells.
+                # - Any unwritten fill row in a forecast column that rolls over to actual keeps its
+                #   original forecast value/formula and is recorded in pending_cells so future diff
+                #   calculations never treat it as a confirmed actual subtrahend.
+                for done_rn in col_written_rows | col_same_rows:
+                    updated_pending_cells.discard(f"{sname}!{tcol_l.upper()}{done_rn}")
+
+                if col_data_edits:
+                    # Header suffix stripping for forecast columns (§6.2, already verified above)
+                    if tcol["is_forecast"] and stripped_hdr is not None:
+                        hdr_edit: dict[str, Any] = {
+                            "sheet": sname,
+                            "cell": f"{tcol_l}{header_row}",
+                            "value": stripped_hdr,
+                        }
+                        if prev_act_col:
+                            hdr_edit["style_from"] = f"{prev_act_col}{header_row}"
+                        cell_edits.append(hdr_edit)
+
+                        for fill_rn in sorted(sheet_fill_row_nums):
+                            if fill_rn not in col_written_rows:
+                                updated_pending_cells.add(f"{sname}!{tcol_l.upper()}{fill_rn}")
+
+                    cell_edits.extend(col_data_edits)
+
+                    if str(mode or "update").strip().lower() != "backfill":
+                        rollover_actual_cols.setdefault(sname, [])
+                        if tcol_l not in rollover_actual_cols[sname]:
+                            rollover_actual_cols[sname].append(tcol_l)
+
+                    # Column-level source_notes entry (§6.2)
+                    col_sources_sorted = sorted(
+                        col_sources_used,
+                        key=lambda s: (0 if s.get("kind") == "xbrl" else 1, str(s.get("source_id") or "")),
+                    )
+                    src_bits: list[str] = []
+                    for sm in col_sources_sorted:
+                        tag = _fmt_source_tag(sm)
+                        p_rel = str(sm.get("path") or "").strip()
+                        bit = f"{tag} ({p_rel})" if p_rel else tag
+                        if bit not in src_bits:
+                            src_bits.append(bit)
+                    col_note_parts = [
+                        f"{per_label}, {tcol['start_date'].isoformat()}..{tcol['end_date'].isoformat()}"
+                        + (f", {eff_ccy}" if eff_ccy else ""),
+                    ]
+                    if src_bits:
+                        col_note_parts.append("; ".join(src_bits))
+                    plan_source_notes[f"{sname}!{tcol_l}"] = "; ".join(col_note_parts)
+        except Exception as exc:
+            warnings.append(f"sheet {sname}: skipped due to error ({exc})")
+
+    report_md = _render_fill_report(
+        ticker=tk,
+        periods_labels=matched_period_labels or eff_periods_args,
+        filled_items=filled_items,
+        skipped_same_items=skipped_same_items,
+        conflict_existing_items=conflict_existing_items,
+        currency_mismatch_items=currency_mismatch_items,
+        direct_only_pending_items=direct_only_pending_items,
+        other_pending_items=other_pending_items,
+        unconfirmed_mapping_rows=unconfirmed_mapping_rows,
+        stale_mapping_rows=stale_mapping_rows,
+        header_notices=header_notices,
+        sheet_basis_summary=sheet_basis_summary,
+        warnings=warnings,
+    )
+
+    derived_cnt = sum(1 for it in filled_items if it.get("derived"))
+    pending_cnt = (
+        len(unconfirmed_mapping_rows)
+        + len(stale_mapping_rows)
+        + len(currency_mismatch_items)
+        + len(conflict_existing_items)
+        + len(direct_only_pending_items)
+        + len(other_pending_items)
+    )
+
+    sorted_pending_cells = sorted(updated_pending_cells)
+    if sorted_pending_cells != sorted(existing_pending_cells) and eff_mapping_path is not None and eff_mapping_path.is_file():
+        try:
+            updated_map_doc = dict(mapping_doc)
+            if sorted_pending_cells:
+                updated_map_doc["pending_cells"] = sorted_pending_cells
+            else:
+                updated_map_doc.pop("pending_cells", None)
+            tmp_mp = eff_mapping_path.with_name(f".{eff_mapping_path.name}.{os.getpid()}.tmp")
+            tmp_mp.write_text(json.dumps(updated_map_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_mp, eff_mapping_path)
+        except Exception as exc:
+            warnings.append(f"更新 mapping.json 的 pending_cells 失败（{exc}）")
+
+    if not cell_edits:
+        skip_reason = "all_cells_already_match" if skipped_same_items else "no_cells_to_fill"
+        return {
+            "skipped": True,
+            "reason": skip_reason,
+            "plan": None,
+            "report_md": report_md,
+            "periods": matched_period_labels,
+            "filled_cells": 0,
+            "derived_cells": 0,
+            "pending_items": pending_cnt,
+            "pending_cells": sorted_pending_cells,
+            "skipped_same_value": len(skipped_same_items),
+            "conflict_existing_value": len(conflict_existing_items),
+            "filled_items": filled_items,
+            "warnings": warnings,
+        }
+
+    plan_doc: dict[str, Any] = {
+        "mode": "update",
+        "cell_edits": cell_edits,
+    }
+    if rollover_actual_cols:
+        plan_doc["rollover_actual_cols"] = {sh: cols_l for sh, cols_l in sorted(rollover_actual_cols.items())}
+    if plan_source_notes:
+        plan_doc["source_notes"] = dict(sorted(plan_source_notes.items()))
+
+    return {
+        "skipped": False,
+        "reason": None,
+        "plan": plan_doc,
+        "report_md": report_md,
+        "periods": matched_period_labels,
+        "filled_cells": len(filled_items),
+        "derived_cells": derived_cnt,
+        "pending_items": pending_cnt,
+        "pending_cells": sorted_pending_cells,
+        "skipped_same_value": len(skipped_same_items),
+        "conflict_existing_value": len(conflict_existing_items),
+        "filled_items": filled_items,
+        "warnings": warnings,
+    }
+
+
+def _render_verify_section(
+    *,
+    periods_labels: list[str],
+    items: list[dict[str, Any]],
+    warnings: list[str],
+    note_msg: str | None = None,
+) -> str:
+    matched = sum(1 for it in items if it["status"] == "match")
+    mismatched = sum(1 for it in items if it["status"] == "mismatch")
+    uncalc = sum(1 for it in items if it["status"] == "uncalculated")
+    missing = sum(1 for it in items if it["status"] in ("missing_disclosed", "currency_mismatch", "missing_scale", "row_missing"))
+
+    lines: list[str] = [f"## 合计行比对结果（verify，期间：{', '.join(periods_labels) if periods_labels else '-'}）"]
+    if note_msg:
+        lines.append(f"- {note_msg}")
+    else:
+        lines.append(
+            f"- 共核对 **{len(items)}** 项：吻合 **{matched}**、差异 **{mismatched}**、未复算 **{uncalc}**、缺失/跳过 **{missing}**（仅作提示，不阻断流程）。"
+        )
+    if items:
+        lines.append("")
+        lines.append("| 工作表 | 单元格 | 合计/核对行 | 期间 | 模型计算值 | 披露合计数 | 差异 | 结论 |")
+        lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | --- |")
+        for it in items:
+            mv = f"{it['model_value']:g}" if it.get("model_value") is not None else "-"
+            dv = f"{it['disclosed_value']:g}" if it.get("disclosed_value") is not None else "-"
+            df = f"{it['diff']:+g}" if it.get("diff") is not None else "-"
+            status_cn = {
+                "match": "吻合",
+                "mismatch": "差异（请核对明细/符号/映射）",
+                "uncalculated": "未复算/无缓存值",
+                "missing_disclosed": "快照无对应披露数",
+                "currency_mismatch": "币种不同",
+                "missing_scale": "缺少量纲",
+                "row_missing": "模型未找到该行",
+            }.get(it["status"], it["status"])
+            lines.append(
+                f"| {it['sheet']} | {it.get('cell') or '-'} | {it['label']} | {it['period']} | "
+                f"{mv} | {dv} | {df} | {status_cn} |"
+            )
+    if warnings:
+        lines.append("")
+        for w in warnings:
+            lines.append(f"- 提示：{w}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _upsert_verify_section_in_report(report_path: Path, ticker: str, verify_section_md: str) -> None:
+    """Append or replace the ``## 合计行比对结果`` section in ``report_path``."""
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    if not report_path.is_file():
+        content = f"# Actuals Autofill Report ({ticker})\n\n" + verify_section_md
+        report_path.write_text(content, encoding="utf-8")
+        return
+
+    existing = report_path.read_text(encoding="utf-8")
+    marker = "## 合计行比对结果"
+    idx = existing.find(marker)
+    if idx != -1:
+        after = existing[idx + len(marker) :]
+        next_h = re.search(r"\n## ", after)
+        if next_h is not None:
+            end_idx = idx + len(marker) + next_h.start() + 1
+            updated = existing[:idx].rstrip() + "\n\n" + verify_section_md.rstrip() + "\n\n" + existing[end_idx:].lstrip()
+        else:
+            updated = existing[:idx].rstrip() + "\n\n" + verify_section_md.rstrip() + "\n"
+    else:
+        updated = existing.rstrip() + "\n\n" + verify_section_md.rstrip() + "\n"
+    report_path.write_text(updated, encoding="utf-8")
+
+
+def run_verify(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    fingerprint: dict[str, Any],
+    periods_args: list[str] | None = None,
+    snapshots_args: list[str] | None = None,
+    mapping_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compare recalculated ``role: check`` rows in candidate workbook against disclosed totals (§7.1).
+
+    Advisory only: never modifies the workbook and never fails on discrepancies.
+    """
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import
+
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        raise ValueError("ticker must be non-empty")
+
+    loaded_snapshots, warnings = _load_snapshots(
+        workspace_dir=workspace_dir,
+        ticker=tk,
+        snapshots_args=snapshots_args,
+    )
+    if not loaded_snapshots:
+        sec_md = _render_verify_section(
+            periods_labels=list(periods_args or []),
+            items=[],
+            warnings=warnings,
+            note_msg="暂无披露快照，跳过合计行核对。",
+        )
+        return {
+            "ok": True,
+            "ticker": tk,
+            "periods": list(periods_args or []),
+            "checked": 0,
+            "matched": 0,
+            "mismatched": 0,
+            "uncalculated": 0,
+            "missing_disclosed": 0,
+            "items": [],
+            "section_md": sec_md,
+            "warnings": warnings,
+        }
+
+    mapping_doc, eff_mapping_path, map_err = _load_mapping_file_for_autofill(workspace_dir, tk, mapping_path)
+    if mapping_doc is None:
+        sec_md = _render_verify_section(
+            periods_labels=list(periods_args or []),
+            items=[],
+            warnings=warnings,
+            note_msg=f"{map_err or '未找到映射文件'}，跳过合计行核对。",
+        )
+        return {
+            "ok": True,
+            "ticker": tk,
+            "periods": list(periods_args or []),
+            "checked": 0,
+            "matched": 0,
+            "mismatched": 0,
+            "uncalculated": 0,
+            "missing_disclosed": 0,
+            "items": [],
+            "section_md": sec_md,
+            "warnings": warnings,
+        }
+
+    check_rows = [
+        r
+        for r in (mapping_doc.get("rows") or [])
+        if isinstance(r, dict)
+        and str(r.get("role") or "") == "check"
+        and str(r.get("status") or "") == "confirmed"
+        and (r.get("sources") or [])
+    ]
+    if not check_rows:
+        sec_md = _render_verify_section(
+            periods_labels=list(periods_args or []),
+            items=[],
+            warnings=warnings,
+            note_msg="映射中没有已确认的 role=check 核对行。",
+        )
+        return {
+            "ok": True,
+            "ticker": tk,
+            "periods": list(periods_args or []),
+            "checked": 0,
+            "matched": 0,
+            "mismatched": 0,
+            "uncalculated": 0,
+            "missing_disclosed": 0,
+            "items": [],
+            "section_md": sec_md,
+            "warnings": warnings,
+        }
+
+    indexed_snapshots = _preindex_snapshots(loaded_snapshots)
+    snap_fyes = [
+        int(s["data"]["fiscal_year_end_month"])
+        for s in loaded_snapshots
+        if isinstance(s["data"].get("fiscal_year_end_month"), int)
+        and 1 <= int(s["data"]["fiscal_year_end_month"]) <= 12
+    ]
+    snapshot_fye: int | None = snap_fyes[-1] if snap_fyes else None
+    mb_doc = mapping_doc.get("model_basis") if isinstance(mapping_doc.get("model_basis"), dict) else {}
+    mb_doc_fye = mb_doc.get("fiscal_year_end_month")
+    doc_pct_storage = (
+        model_basis.normalize_percent_storage(mb_doc.get("percent_storage")) or "fraction"
+    )
+    default_fye = (
+        int(mb_doc_fye)
+        if isinstance(mb_doc_fye, int) and not isinstance(mb_doc_fye, bool) and 1 <= mb_doc_fye <= 12
+        else (snapshot_fye if snapshot_fye is not None else 12)
+    )
+
+    eff_periods_args = list(periods_args or [])
+    if not eff_periods_args:
+        latest_snap_period = str(loaded_snapshots[-1].get("period") or "").strip()
+        if latest_snap_period:
+            eff_periods_args = [latest_snap_period]
+
+    target_sheets = _select_model_sheets(fingerprint, tk)
+    verify_pending_cells: set[str] = {
+        f"{pk[0]}!{pk[1]}"
+        for raw_ref in (mapping_doc.get("pending_cells") or [])
+        if isinstance(raw_ref, str)
+        for pk in [_normalize_pending_cell_key(raw_ref)]
+        if pk is not None
+    }
+    items: list[dict[str, Any]] = []
+    matched_period_labels: list[str] = []
+
+    for sname in target_sheets:
+        sheet_checks = [r for r in check_rows if str(r.get("sheet") or "") == sname]
+        if not sheet_checks:
+            continue
+        try:
+            sh_data = (fingerprint.get("sheets") or {}).get(sname) or {}
+            p_axis = sh_data.get("period_axis") or {}
+            cells = sh_data.get("cells") or {}
+            resolved = model_basis.resolve_model_basis(workspace_dir, tk, sname, fingerprint)
+            mb_sheets = mb_doc.get("sheets") if isinstance(mb_doc.get("sheets"), dict) else {}
+            _, map_sheet_basis = model_basis._find_sheet_entry(mb_sheets, sname)
+
+            eff_ccy = resolved.get("currency")
+            eff_scale = resolved.get("unit_scale")
+            if resolved.get("status") == "unknown" and isinstance(map_sheet_basis, dict) and str(map_sheet_basis.get("status") or "").lower() == "confirmed":
+                eff_ccy = map_sheet_basis.get("currency")
+                eff_scale = map_sheet_basis.get("unit_scale")
+
+            hdr_fy_explicit = bool(p_axis.get("fiscal_year_end_explicit")) and p_axis.get("fiscal_year_end_month") is not None
+            explicit_decl_fye = _get_explicitly_declared_fye(workspace_dir, tk, sheet=sname)
+            if explicit_decl_fye is not None:
+                eff_fye = explicit_decl_fye
+            elif hdr_fy_explicit:
+                eff_fye = int(p_axis["fiscal_year_end_month"])
+            elif snapshot_fye is not None:
+                eff_fye = snapshot_fye
+            else:
+                eff_fye = default_fye
+
+            eff_pct_storage = (
+                model_basis.normalize_percent_storage(resolved.get("percent_storage")) or doc_pct_storage
+            )
+            period_specs, p_warns = _expand_period_specs(eff_periods_args, eff_fye)
+            warnings.extend(p_warns)
+
+            cols = _extract_sheet_columns(sh_data, eff_fye, sheet_name=sname, warnings=warnings)
+            target_pairs, amb_v = _match_target_columns(cols, period_specs, fye_month=eff_fye)
+            for amb in amb_v:
+                warnings.append(f"工作表 {sname}：{amb['reason']}")
+            actual_cols = [c for c in cols if not c["is_forecast"]]
+            mrows = _extract_model_rows(sname, sh_data, actual_cols, eff_pct_storage, warnings=warnings)
+            mrows_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for mr in mrows:
+                mrows_by_key[mr["row_key"]].append(mr)
+
+            for pspec, tcol in target_pairs:
+                tcol_l = tcol["col"]
+                per_label = pspec["canonical"]
+                if per_label not in matched_period_labels:
+                    matched_period_labels.append(per_label)
+
+                for r in sheet_checks:
+                    rk = str(r.get("row_key") or "")
+                    lbl = str(r.get("label") or "")
+                    fp_hits = mrows_by_key.get(rk) or []
+                    mr: dict[str, Any] | None = None
+                    if len(fp_hits) == 1:
+                        mr = fp_hits[0]
+                    elif len(fp_hits) > 1:
+                        hint = r.get("row_hint")
+                        by_hint = [m for m in fp_hits if m["row_hint"] == hint]
+                        if len(by_hint) == 1:
+                            mr = by_hint[0]
+                    if mr is None:
+                        items.append(
+                            {
+                                "sheet": sname,
+                                "cell": None,
+                                "row_key": rk,
+                                "label": lbl,
+                                "period": per_label,
+                                "model_value": None,
+                                "disclosed_value": None,
+                                "diff": None,
+                                "rel_diff": None,
+                                "status": "row_missing",
+                            }
+                        )
+                        continue
+
+                    row_num = int(mr["row_hint"])
+                    coord = f"{tcol_l}{row_num}"
+                    cmeta = cells.get(coord)
+                    model_val = _normalize_number(cmeta.get("cached_value")) if isinstance(cmeta, dict) else None
+
+                    val_res = _resolve_value_for_row_period(
+                        row_rec=r,
+                        target_col=tcol,
+                        eff_fye=eff_fye,
+                        sheet_currency=eff_ccy,
+                        sheet_scale=eff_scale,
+                        doc_percent_storage=eff_pct_storage,
+                        indexed_snapshots=indexed_snapshots,
+                        model_row_actuals=mr.get("actual_values") or [],
+                        pending_cells=verify_pending_cells,
+                    )
+                    if val_res["status"] != "ok":
+                        st_map = {
+                            "currency_mismatch": "currency_mismatch",
+                            "missing_scale": "missing_scale",
+                        }
+                        items.append(
+                            {
+                                "sheet": sname,
+                                "cell": coord,
+                                "row_key": rk,
+                                "label": lbl,
+                                "period": per_label,
+                                "model_value": float(model_val) if model_val is not None else None,
+                                "disclosed_value": None,
+                                "diff": None,
+                                "rel_diff": None,
+                                "status": st_map.get(val_res["status"], "missing_disclosed"),
+                            }
+                        )
+                        continue
+
+                    disc_val = float(val_res["write_value"])
+                    if model_val is None:
+                        items.append(
+                            {
+                                "sheet": sname,
+                                "cell": coord,
+                                "row_key": rk,
+                                "label": lbl,
+                                "period": per_label,
+                                "model_value": None,
+                                "disclosed_value": disc_val,
+                                "diff": None,
+                                "rel_diff": None,
+                                "status": "uncalculated",
+                            }
+                        )
+                        continue
+
+                    f_mv = float(model_val)
+                    diff = round(f_mv - disc_val, 6)
+                    rel_diff = round(abs(diff) / max(abs(disc_val), 1e-9), 6) if abs(disc_val) > 1e-9 else 0.0
+                    vkind = str(r.get("value_kind") or "money")
+                    raw_d = val_res.get("disclosed_value")
+                    if vkind == "percent":
+                        pct_st = model_basis.normalize_percent_storage(
+                            r.get("percent_storage") or eff_pct_storage
+                        ) or "fraction"
+                        mult = 100.0 if pct_st == "points" else 1.0
+                        base_tol = (
+                            0.005 if (raw_d is not None and float(raw_d).is_integer()) else 0.001
+                        ) * mult
+                        tol = max(abs(disc_val) * 0.005, base_tol)
+                    elif vkind == "per_share":
+                        tol = max(abs(disc_val) * 0.005, 0.01)
+                    else:
+                        tol = max(abs(disc_val) * 0.005, 1.0)
+
+                    status = "match" if abs(diff) <= tol else "mismatch"
+                    items.append(
+                        {
+                            "sheet": sname,
+                            "cell": coord,
+                            "row_key": rk,
+                            "label": lbl,
+                            "period": per_label,
+                            "model_value": f_mv,
+                            "disclosed_value": disc_val,
+                            "diff": diff,
+                            "rel_diff": rel_diff,
+                            "status": status,
+                            "source_id": val_res.get("source_id"),
+                        }
+                    )
+        except Exception as exc:
+            warnings.append(f"sheet {sname}: verify skipped due to error ({exc})")
+
+    sec_md = _render_verify_section(
+        periods_labels=matched_period_labels or eff_periods_args,
+        items=items,
+        warnings=warnings,
+    )
+    return {
+        "ok": True,
+        "ticker": tk,
+        "periods": matched_period_labels or eff_periods_args,
+        "checked": len(items),
+        "matched": sum(1 for it in items if it["status"] == "match"),
+        "mismatched": sum(1 for it in items if it["status"] == "mismatch"),
+        "uncalculated": sum(1 for it in items if it["status"] == "uncalculated"),
+        "missing_disclosed": sum(
+            1 for it in items if it["status"] in ("missing_disclosed", "currency_mismatch", "missing_scale", "row_missing")
+        ),
+        "items": items,
+        "section_md": sec_md,
+        "warnings": warnings,
+    }
+
+
+def _resolve_model_path_from_models_json(workspace_dir: Path) -> Path | None:
+    models_json = workspace_dir / "data" / "models.json"
+    if not models_json.is_file():
+        return None
+    try:
+        doc = _load_json_file(models_json)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    versions = doc.get("versions")
+    if not isinstance(versions, list) or not versions:
+        return None
+    cur_id = str(doc.get("current") or "").strip()
+    chosen: dict[str, Any] | None = None
+    if cur_id:
+        for v in versions:
+            if isinstance(v, dict) and str(v.get("id") or "").strip() == cur_id:
+                chosen = v
+                break
+    if chosen is None:
+        for v in reversed(versions):
+            if isinstance(v, dict) and v.get("path"):
+                chosen = v
+                break
+    if chosen is None or not chosen.get("path"):
+        return None
+    p = Path(str(chosen["path"])).expanduser()
+    return p.resolve() if p.is_absolute() else (workspace_dir / p).resolve()
+
+
+def build_status(
+    *,
+    workspace_dir: Path,
+    ticker: str,
+    model_path: Path | None = None,
+    fingerprint: dict[str, Any] | None = None,
+    mapping_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compute model freshness (``actuals_through``), ``basis``, and ``mapping`` counts (§9.3)."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import model_basis  # lazy local import
+
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        raise ValueError("ticker must be non-empty")
+
+    eff_model_path = model_path
+    if eff_model_path is None:
+        eff_model_path = _resolve_model_path_from_models_json(workspace_dir)
+
+    if fingerprint is None:
+        if eff_model_path is None or not eff_model_path.is_file():
+            raise FileNotFoundError(
+                "Model workbook not found (pass --model or register current version in data/models.json)"
+            )
+        import model_fingerprint  # lazy local import
+
+        fingerprint = model_fingerprint.build_fingerprint(eff_model_path, ticker=tk)
+
+    if eff_model_path is not None and eff_model_path.is_file():
+        model_rel = _rel_workspace_path(eff_model_path, workspace_dir)
+        model_sha = _file_sha256(eff_model_path)
+    else:
+        src_p = fingerprint.get("source_path")
+        model_rel = _rel_workspace_path(Path(str(src_p)), workspace_dir) if src_p else None
+        model_sha = str(fingerprint.get("source_sha256") or "") or None
+
+    mapping_doc, _, _ = _load_mapping_file_for_autofill(workspace_dir, tk, mapping_path)
+    mb_doc = mapping_doc.get("model_basis") if isinstance(mapping_doc, dict) and isinstance(mapping_doc.get("model_basis"), dict) else {}
+
+    target_sheets = _select_model_sheets(fingerprint, tk)
+    primary_sheet = target_sheets[0] if target_sheets else model_basis._select_target_model_sheet(fingerprint, tk)
+
+    basis_out: dict[str, Any] = {"currency": None, "unit_scale": None, "status": "unknown"}
+    actuals_through: dict[str, str] | None = None
+
+    if primary_sheet:
+        resolved = model_basis.resolve_model_basis(workspace_dir, tk, primary_sheet, fingerprint)
+        basis_out = {
+            "currency": resolved.get("currency"),
+            "unit_scale": resolved.get("unit_scale"),
+            "status": resolved.get("status") or "unknown",
+        }
+        sh_data = (fingerprint.get("sheets") or {}).get(primary_sheet) or {}
+        p_axis = sh_data.get("period_axis") or {}
+        hdr_fy_explicit = bool(p_axis.get("fiscal_year_end_explicit")) and p_axis.get("fiscal_year_end_month") is not None
+        explicit_decl_fye = _get_explicitly_declared_fye(workspace_dir, tk)
+        mb_fye = mb_doc.get("fiscal_year_end_month")
+        if explicit_decl_fye is not None:
+            eff_fye = explicit_decl_fye
+        elif hdr_fy_explicit:
+            eff_fye = int(p_axis["fiscal_year_end_month"])
+        elif isinstance(mb_fye, int) and not isinstance(mb_fye, bool) and 1 <= mb_fye <= 12:
+            eff_fye = int(mb_fye)
+        else:
+            eff_fye = int(resolved.get("fiscal_year_end_month") or 12)
+
+        cols = _extract_sheet_columns(sh_data, eff_fye)
+        actual_cols = [c for c in cols if not c["is_forecast"]]
+        actual_q = [c for c in actual_cols if c["kind"] == "quarter"]
+        actual_a = [c for c in actual_cols if c["kind"] == "annual"]
+        last_col: dict[str, Any] | None = None
+        if actual_q:
+            last_col = max(actual_q, key=lambda c: (c["end_date"], c["col_index"]))
+        elif actual_a:
+            last_col = max(actual_a, key=lambda c: (c["end_date"], c["col_index"]))
+        if last_col is not None:
+            actuals_through = {
+                "period": _date_to_fiscal_period(last_col["end_date"], last_col["kind"], eff_fye),
+                "period_end": last_col["end_date"].isoformat(),
+            }
+
+    mapping_counts = {"confirmed": 0, "pending": 0, "skip": 0}
+    if isinstance(mapping_doc, dict) and isinstance(mapping_doc.get("rows"), list):
+        for r in mapping_doc["rows"]:
+            if not isinstance(r, dict):
+                continue
+            st = str(r.get("status") or "").strip().lower()
+            if st == "confirmed":
+                mapping_counts["confirmed"] += 1
+            elif st == "skip":
+                mapping_counts["skip"] += 1
+            else:
+                mapping_counts["pending"] += 1
+
+    return {
+        "ticker": tk,
+        "model_path": model_rel,
+        "model_sha256": model_sha,
+        "actuals_through": actuals_through,
+        "basis": basis_out,
+        "mapping": mapping_counts,
+    }
+
+
+def _resolve_workspace_file_arg(raw_path: str | None, workspace_dir: Path) -> Path | None:
+    if not raw_path:
+        return None
+    p = Path(raw_path).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+    ws_p = (workspace_dir / p).resolve()
+    return ws_p if ws_p.exists() else p.resolve()
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    out_path = (
+        Path(args.out).expanduser()
+        if args.out
+        else default_plan_path(workspace_dir, args.ticker)
+    )
+    if not out_path.is_absolute():
+        out_path = (workspace_dir / out_path).resolve()
+    else:
+        out_path = out_path.resolve()
+
+    if args.report:
+        rep_path = Path(args.report).expanduser()
+        rep_path = rep_path.resolve() if rep_path.is_absolute() else (workspace_dir / rep_path).resolve()
+    else:
+        rep_path = default_fill_report_path(workspace_dir, args.ticker)
+
+    mapping_p = _resolve_workspace_file_arg(args.mapping, workspace_dir) if args.mapping else None
+    model_p = _resolve_workspace_file_arg(args.model, workspace_dir) if args.model else None
+    fp_p = _resolve_workspace_file_arg(args.fingerprint, workspace_dir) if args.fingerprint else None
+
+    try:
+        fp = _load_fingerprint_for_map(
+            fingerprint_path=str(fp_p) if fp_p else None,
+            model_path=str(model_p) if model_p else None,
+            ticker=args.ticker,
+        )
+        result = build_plan(
+            workspace_dir=workspace_dir,
+            ticker=args.ticker,
+            fingerprint=fp,
+            periods_args=args.periods or None,
+            snapshots_args=args.snapshots or None,
+            mapping_path=mapping_p,
+            mode=args.mode,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    rep_path.parent.mkdir(parents=True, exist_ok=True)
+    rep_path.write_text(result["report_md"], encoding="utf-8")
+    report_rel = _rel_workspace_path(rep_path, workspace_dir)
+
+    if result.get("skipped") or result.get("plan") is None:
+        summary = {
+            "ok": True,
+            "skipped": True,
+            "reason": result.get("reason") or "no_cells_to_fill",
+            "plan_path": None,
+            "report_path": report_rel,
+            "ticker": str(args.ticker or "").strip().upper(),
+            "filled_cells": 0,
+            "derived_cells": 0,
+            "pending_items": result.get("pending_items", 0),
+            "skipped_same_value": result.get("skipped_same_value", 0),
+            "conflict_existing_value": result.get("conflict_existing_value", 0),
+            "warnings": len(result.get("warnings") or []),
+        }
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(result["plan"], indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(rendered, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+
+    summary = {
+        "ok": True,
+        "skipped": False,
+        "plan_path": _rel_workspace_path(out_path, workspace_dir),
+        "report_path": report_rel,
+        "ticker": str(args.ticker or "").strip().upper(),
+        "periods": result.get("periods") or [],
+        "filled_cells": result["filled_cells"],
+        "derived_cells": result["derived_cells"],
+        "pending_items": result["pending_items"],
+        "skipped_same_value": result["skipped_same_value"],
+        "conflict_existing_value": result["conflict_existing_value"],
+        "warnings": len(result.get("warnings") or []),
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    if args.report:
+        rep_path = Path(args.report).expanduser()
+        rep_path = rep_path.resolve() if rep_path.is_absolute() else (workspace_dir / rep_path).resolve()
+    else:
+        rep_path = default_fill_report_path(workspace_dir, args.ticker)
+
+    mapping_p = _resolve_workspace_file_arg(args.mapping, workspace_dir) if args.mapping else None
+    model_p = _resolve_workspace_file_arg(args.model, workspace_dir) if args.model else None
+    fp_p = _resolve_workspace_file_arg(args.fingerprint, workspace_dir) if args.fingerprint else None
+
+    try:
+        fp = _load_fingerprint_for_map(
+            fingerprint_path=str(fp_p) if fp_p else None,
+            model_path=str(model_p) if model_p else None,
+            ticker=args.ticker,
+        )
+        result = run_verify(
+            workspace_dir=workspace_dir,
+            ticker=args.ticker,
+            fingerprint=fp,
+            periods_args=args.periods or None,
+            snapshots_args=args.snapshots or None,
+            mapping_path=mapping_p,
+        )
+    except Exception as exc:
+        # Advisory-only (§7.1): record notice and return 0 without blocking workflow
+        tk = str(args.ticker or "").strip().upper()
+        notice_md = _render_verify_section(
+            periods_labels=list(args.periods or []),
+            items=[],
+            warnings=[str(exc)],
+            note_msg=f"合计行核对未能执行（{exc}），仅作提示，不阻断流程。",
+        )
+        _upsert_verify_section_in_report(rep_path, tk, notice_md)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "ticker": tk,
+                    "report_path": _rel_workspace_path(rep_path, workspace_dir),
+                    "checked": 0,
+                    "matched": 0,
+                    "mismatched": 0,
+                    "warning": str(exc),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    _upsert_verify_section_in_report(rep_path, result["ticker"], result["section_md"])
+    summary = {
+        "ok": True,
+        "ticker": result["ticker"],
+        "periods": result["periods"],
+        "report_path": _rel_workspace_path(rep_path, workspace_dir),
+        "checked": result["checked"],
+        "matched": result["matched"],
+        "mismatched": result["mismatched"],
+        "uncalculated": result["uncalculated"],
+        "missing_disclosed": result["missing_disclosed"],
+        "items": result["items"],
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    workspace_dir = Path(args.workspace_dir).expanduser().resolve()
+    model_p = _resolve_workspace_file_arg(args.model, workspace_dir) if args.model else None
+    fp_p = _resolve_workspace_file_arg(args.fingerprint, workspace_dir) if args.fingerprint else None
+    mapping_p = _resolve_workspace_file_arg(args.mapping, workspace_dir) if args.mapping else None
+
+    try:
+        fp: dict[str, Any] | None = None
+        if fp_p is not None:
+            fp = _load_fingerprint_for_map(fingerprint_path=str(fp_p), model_path=None, ticker=args.ticker)
+        out = build_status(
+            workspace_dir=workspace_dir,
+            ticker=args.ticker,
+            model_path=model_p,
+            fingerprint=fp,
+            mapping_path=mapping_p,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point (snapshot / map / plan / verify / status)
 # ---------------------------------------------------------------------------
 
 
@@ -6827,12 +10082,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Subcommand: snapshot (implemented in P2 step 2)
-    # Future subcommands (map, plan, verify, status) will be registered here in steps 3-4.
     sp_snap = subparsers.add_parser(
         "snapshot",
         help="Normalize local disclosure files into data/actuals/<TICKER>/<PERIOD>.snapshot.json",
     )
-    sp_snap.add_argument("--workspace-dir", default=".", help="Workspace root directory (default: .)")
+    sp_snap.add_argument("--workspace-dir", "--workspace", dest="workspace_dir", default=".", help="Workspace root directory (default: .)")
     sp_snap.add_argument("--ticker", required=True, help="Issuer ticker symbol")
     sp_snap.add_argument("--period", required=True, help="Target disclosure period label (e.g. 2026Q3, FY2025Q4)")
     sp_snap.add_argument(
@@ -6896,6 +10150,121 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output mapping JSON path (default: <workspace-dir>/data/actuals/<TICKER>/mapping.json)",
     )
     sp_map.set_defaults(func=_cmd_map)
+
+    # Subcommand: plan (implemented in P2 step 4)
+    sp_plan = subparsers.add_parser(
+        "plan",
+        help="Generate model_edit.py edit plan JSON and Markdown fill report (read-only on workbook)",
+    )
+    sp_plan.add_argument(
+        "--workspace-dir",
+        "--workspace",
+        dest="workspace_dir",
+        default=".",
+        help="Workspace root directory (default: .)",
+    )
+    sp_plan.add_argument("--ticker", required=True, help="Issuer ticker symbol")
+    sp_plan.add_argument("--model", default=None, help="Path to baseline or candidate .xlsx workbook")
+    sp_plan.add_argument("--fingerprint", default=None, help="Path to model fingerprint JSON")
+    sp_plan.add_argument(
+        "--mapping",
+        default=None,
+        help="Path to mapping.json (default: <workspace-dir>/data/actuals/<TICKER>/mapping.json)",
+    )
+    sp_plan.add_argument(
+        "--snapshots",
+        action="append",
+        default=[],
+        help="Snapshot directory or .snapshot.json file (default: <workspace-dir>/data/actuals/<TICKER>/)",
+    )
+    sp_plan.add_argument(
+        "--periods",
+        action="append",
+        default=[],
+        help="Target period(s) or range (e.g. FY2026Q3, 2024Q1..2026Q2); repeatable",
+    )
+    sp_plan.add_argument(
+        "--mode",
+        choices=["update", "backfill"],
+        default="update",
+        help="update declares rollover_actual_cols; backfill omits it (default: update)",
+    )
+    sp_plan.add_argument(
+        "--out",
+        default=None,
+        help="Output edit plan JSON path (default: <workspace-dir>/data/actuals/<TICKER>/actuals_plan.json)",
+    )
+    sp_plan.add_argument(
+        "--report",
+        default=None,
+        help="Output fill report Markdown path (default: <workspace-dir>/data/actuals/<TICKER>/actuals-fill-report.md)",
+    )
+    sp_plan.set_defaults(func=_cmd_plan)
+
+    # Subcommand: verify (implemented in P2 step 4)
+    sp_verify = subparsers.add_parser(
+        "verify",
+        help="Compare recalculated check rows against disclosed totals and append to fill report (advisory)",
+    )
+    sp_verify.add_argument(
+        "--workspace-dir",
+        "--workspace",
+        dest="workspace_dir",
+        default=".",
+        help="Workspace root directory (default: .)",
+    )
+    sp_verify.add_argument("--ticker", required=True, help="Issuer ticker symbol")
+    sp_verify.add_argument("--model", default=None, help="Path to recalculated candidate .xlsx workbook")
+    sp_verify.add_argument("--fingerprint", default=None, help="Path to candidate fingerprint JSON")
+    sp_verify.add_argument(
+        "--mapping",
+        default=None,
+        help="Path to mapping.json (default: <workspace-dir>/data/actuals/<TICKER>/mapping.json)",
+    )
+    sp_verify.add_argument(
+        "--snapshots",
+        action="append",
+        default=[],
+        help="Snapshot directory or .snapshot.json file (default: <workspace-dir>/data/actuals/<TICKER>/)",
+    )
+    sp_verify.add_argument(
+        "--periods",
+        action="append",
+        default=[],
+        help="Target period(s) to verify (e.g. FY2026Q3); repeatable",
+    )
+    sp_verify.add_argument(
+        "--report",
+        default=None,
+        help="Fill report Markdown path to append results to (default: <workspace-dir>/data/actuals/<TICKER>/actuals-fill-report.md)",
+    )
+    sp_verify.set_defaults(func=_cmd_verify)
+
+    # Subcommand: status (implemented in P2 step 4)
+    sp_status = subparsers.add_parser(
+        "status",
+        help="Report model path, sha256, actuals_through freshness, model_basis status, and mapping counts",
+    )
+    sp_status.add_argument(
+        "--workspace-dir",
+        "--workspace",
+        dest="workspace_dir",
+        default=".",
+        help="Workspace root directory (default: .)",
+    )
+    sp_status.add_argument("--ticker", required=True, help="Issuer ticker symbol")
+    sp_status.add_argument(
+        "--model",
+        default=None,
+        help="Path to model .xlsx workbook (default: current version from data/models.json)",
+    )
+    sp_status.add_argument("--fingerprint", default=None, help="Path to model fingerprint JSON")
+    sp_status.add_argument(
+        "--mapping",
+        default=None,
+        help="Path to mapping.json (default: <workspace-dir>/data/actuals/<TICKER>/mapping.json)",
+    )
+    sp_status.set_defaults(func=_cmd_status)
 
     return parser
 
