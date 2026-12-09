@@ -3178,15 +3178,21 @@ class TestR4Fixes:
             create_autospec(orig_get_cred_async, return_value=bound_row),
         )
 
-        assert platform_key_configured("corp-model") is True
+        with monkeypatch.context() as pool_open:
+            pool_open.setattr(
+                tmc_db,
+                "is_conversation_db_pool_open",
+                create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True),
+            )
+            assert platform_key_configured("corp-model") is True
 
-        # Missing credential -> False (never raises CatalogVariantSecurityError!)
-        monkeypatch.setattr(
-            tmc_db,
-            "get_catalog_provider_credential_sync",
-            create_autospec(orig_get_cred_sync, return_value=None),
-        )
-        assert platform_key_configured("corp-model") is False
+            # Missing credential -> False (never raises CatalogVariantSecurityError!)
+            monkeypatch.setattr(
+                tmc_db,
+                "get_catalog_provider_credential_sync",
+                create_autospec(orig_get_cred_sync, return_value=None),
+            )
+            assert platform_key_configured("corp-model") is False
 
         # SubagentContext.model_has_key & GET /subagents list endpoint succeed (200) after saving variant model
         from datetime import datetime, timezone

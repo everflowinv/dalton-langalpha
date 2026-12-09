@@ -556,21 +556,15 @@ def has_valid_catalog_variant_binding_sync(
     prov_info: Mapping[str, Any] | None = None,
 ) -> bool:
     """Synchronous credential-binding availability check for ``platform_key_configured``."""
-    from unittest.mock import NonCallableMock
-
     from src.dalton.database import team_model_catalog as tmc_db
 
     slug = str(provider_slug or "").strip()
     if not slug:
         return False
-    reader = tmc_db.get_catalog_provider_credential_sync
-    is_mocked = isinstance(reader, NonCallableMock) or (
-        getattr(reader, "__module__", None) != tmc_db.__name__
-    )
-    if not is_mocked and not tmc_db.is_conversation_db_pool_open():
+    if not tmc_db.is_conversation_db_pool_open():
         return False
     try:
-        cred = reader(slug, decrypt=False)
+        cred = tmc_db.get_catalog_provider_credential_sync(slug, decrypt=False)
     except Exception:
         return False
     return _binding_matches_provider_info(cred, prov_info)
