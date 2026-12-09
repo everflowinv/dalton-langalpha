@@ -43,7 +43,7 @@ from src.dalton.services.team_model_catalog.compiled import (
     CompiledCatalog,
     cache_compiled_catalog,
     compile_catalog_from_payload,
-    get_compiled_catalog_async,
+    confirmed_catalog,
 )
 from src.dalton.services.team_model_catalog.constants import (
     CATALOG_SCHEMA,
@@ -275,7 +275,7 @@ async def assert_model_not_retired_under_lock(
     cleaned = str(model_key or "").strip()
     if not cleaned:
         return None
-    compiled = await get_compiled_catalog_async(conn=conn)
+    compiled = await confirmed_catalog(conn=conn)
     if not compiled.from_db:
         return None
     # Personal custom models/providers shadow team catalog names (matching classify_model);
@@ -581,7 +581,7 @@ def derive_curated_setup_for_catalog(compiled: CompiledCatalog) -> dict[str, Any
 
 async def get_team_catalog_overview() -> dict[str, Any]:
     """Return full admin view of the team model catalog at the current PostgreSQL revision."""
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     mc = compiled.model_config
     creds = await list_catalog_provider_credentials()
     row = await get_catalog_row()
@@ -770,7 +770,7 @@ async def get_team_catalog_overview() -> dict[str, Any]:
 
 
 async def list_revisions_view(*, limit: int = 50, offset: int = 0) -> dict[str, Any]:
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     revs = await list_catalog_revisions(limit=limit, offset=offset)
     sanitized = [
         sanitize_revision_record_for_capabilities(
@@ -3426,7 +3426,7 @@ async def run_catalog_test_call(
             headers={"Retry-After": "10"},
         )
 
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     mc = compiled.model_config
     provider = data.provider.strip()
     prov_info = mc.get_provider_info(provider)

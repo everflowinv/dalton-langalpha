@@ -410,6 +410,14 @@ async def start_run(
     """
     created_at = created_at or datetime.now(timezone.utc)
     conflict: Optional[str] = None
+    # DALTON-HOOK(team-model-catalog): take the catalog the turn's model was resolved against
+    # (confirmed at the request entry) before the START transaction holds a connection.
+    try:
+        from src.dalton.services.team_model_catalog.compiled import current_catalog
+
+        turn_catalog = current_catalog()
+    except Exception:
+        turn_catalog = None  # the snapshot step below skips on its own errors
 
     try:
         async with _lifecycle_connection(conn) as conn:
@@ -639,7 +647,9 @@ async def start_run(
                                 str(x).strip() for x in fb_list if isinstance(x, str) and x.strip()
                             )
                         if snap_candidates:
-                            snap = build_effective_catalog_snapshot(snap_candidates)
+                            snap = build_effective_catalog_snapshot(
+                                snap_candidates, compiled=turn_catalog
+                            )
                             if snap and snap.get("models"):
                                 run_metadata["catalog_revision"] = snap["catalog_revision"]
                                 run_metadata["effective_catalog_snapshot"] = snap

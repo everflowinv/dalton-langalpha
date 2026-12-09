@@ -23,8 +23,8 @@ from src.server.services.llm.egress import EndpointRefused
 from src.server.services.llm.provider_catalog import (
     build_key_candidates,
     build_provider_catalog,
-    key_candidates,
-    provider_catalog,
+    key_candidates,  # noqa: F401 - upstream name, still patched by upstream tests
+    provider_catalog,  # noqa: F401 - upstream name, still patched by upstream tests
 )  # DALTON-HOOK(team-model-catalog): derive provider_catalog/key_candidates from pinned compiled ModelConfig
 from src.server.utils.api import CurrentUserId
 from src.utils.cache.throttle import throttle
@@ -794,7 +794,7 @@ async def list_models(response: Response):
     # DALTON-HOOK(team-model-catalog): confirm live PG catalog revision on every GET /api/v1/models,
     # expose X-Dalton-Catalog-Revision header when enabled, and serve version-aligned curated setup candidates.
     from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
     from src.dalton.services.team_model_catalog.constants import CATALOG_REVISION_HEADER
     from src.dalton.services.team_model_catalog.service import (
         annotate_model_metadata_price_source,
@@ -803,21 +803,12 @@ async def list_models(response: Response):
     from src.dalton.settings import is_dalton_enabled
 
     team_catalog_enabled = is_dalton_enabled()
-    compiled_catalog = await get_compiled_catalog_async()
-    prev_rev = getattr(LLM._model_config, "catalog_revision", None)
-    if LLM._model_config is None or prev_rev != compiled_catalog.revision:
-        LLM._model_config = compiled_catalog.model_config
-        provider_catalog.cache_clear()
-        key_candidates.cache_clear()
+    # provider_catalog / key_candidates key their caches on the ModelConfig object, so the
+    # confirmed catalog becoming current is enough to refresh them.
+    compiled_catalog = await confirmed_catalog()
     if team_catalog_enabled:
         response.headers[CATALOG_REVISION_HEADER] = str(compiled_catalog.revision)
     curated_setup_fields = derive_curated_setup_for_catalog(compiled_catalog)
-
-    # DALTON-HOOK(catalog-cache): clear provider catalog caches when the OpenClaw overlay changes
-    from src.dalton.llm.overlay import overlay_changed
-    if LLM._model_config is None or overlay_changed(getattr(LLM._model_config, "overlay_stamp", None)):
-        provider_catalog.cache_clear()
-        key_candidates.cache_clear()
 
     # DALTON-HOOK(team-model-catalog): derive models list directly from compiled_catalog.model_config
     # so X-Dalton-Catalog-Revision header and response body always match atomically

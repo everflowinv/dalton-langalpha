@@ -6465,7 +6465,6 @@ class TestStep4cPrimeOwnerGating:
         import copy
         import psycopg
 
-        from src.dalton.database import team_model_catalog as tmc_db
         from src.dalton.deployment_credentials import router as dc_router
         from src.dalton.services.team_model_catalog import compiled as tmc_compiled
         from src.llms.llm import ModelConfig
@@ -6477,8 +6476,6 @@ class TestStep4cPrimeOwnerGating:
         def _forbid_db(*args: Any, **kwargs: Any) -> Any:
             raise AssertionError("Batch 4 request/export path must not open a DB connection or query catalog")
 
-        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", _forbid_db)
-        monkeypatch.setattr(tmc_db, "get_catalog_row_sync", _forbid_db)
         monkeypatch.setattr(psycopg, "connect", _forbid_db)
 
         fake_db = _FakeEncryptedStore(revision=1, rows={})
@@ -6527,7 +6524,7 @@ class TestStep4cPrimeOwnerGating:
             assert eff.get("OPENAI_API_KEY") == "sk-openai-cached-no-db-0001"
 
             # 2. Refreshing the in-memory compiled catalog updates cached LLM field specs immediately.
-            base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+            base_compiled = tmc_compiled.current_catalog()
             new_manifest = copy.deepcopy(base_compiled.model_config.manifest)
             new_manifest.setdefault("provider_config", {})["acme_llm"] = {
                 "display_name": "Acme LLM",
@@ -6684,26 +6681,14 @@ class TestStep4cPrimeOwnerGating:
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         key_specs.cache_clear()
 
-        sync_head_spy = create_autospec(
-            tmc_db.get_catalog_head_sync,
-            spec_set=True,
-            side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not query sync DB"),
-        )
-        sync_row_spy = create_autospec(
-            tmc_db.get_catalog_row_sync,
-            spec_set=True,
-            side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not query sync DB"),
-        )
         psycopg_spy = create_autospec(
             psycopg.connect,
             spec_set=True,
             side_effect=AssertionError("PUT DALTON_ASSIST_FALLBACK_MODEL must not open sync psycopg conn"),
         )
-        monkeypatch.setattr(tmc_db, "get_catalog_head_sync", sync_head_spy)
-        monkeypatch.setattr(tmc_db, "get_catalog_row_sync", sync_row_spy)
         monkeypatch.setattr(psycopg, "connect", psycopg_spy)
 
-        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        base_compiled = tmc_compiled.current_catalog()
         sample_model = next(iter(base_compiled.model_config.llm_config.keys()))
         forbidden_model = "team-forbidden-assist-test"
         custom_llm_cfg = {
@@ -6748,11 +6733,11 @@ class TestStep4cPrimeOwnerGating:
             return async_compiled
 
         async_cat_spy = create_autospec(
-            tmc_compiled.get_compiled_catalog_async,
+            tmc_compiled.confirmed_catalog,
             side_effect=_fake_async_catalog,
         )
         pool_open_spy = create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True)
-        monkeypatch.setattr(tmc_compiled, "get_compiled_catalog_async", async_cat_spy)
+        monkeypatch.setattr(tmc_compiled, "confirmed_catalog", async_cat_spy)
         monkeypatch.setattr(tmc_db, "is_conversation_db_pool_open", pool_open_spy)
 
         fake_db = _FakeEncryptedStore(revision=1, rows={})
@@ -6792,8 +6777,6 @@ class TestStep4cPrimeOwnerGating:
                     "reason": "forbidden_model_variant",
                 }
             ]
-            assert sync_head_spy.call_count == 0
-            assert sync_row_spy.call_count == 0
             assert psycopg_spy.call_count == 0
             assert async_cat_spy.await_count >= 1
 
@@ -6809,8 +6792,6 @@ class TestStep4cPrimeOwnerGating:
             )
             assert r_ok.status_code == 200
             assert fake_db.rows["DALTON_ASSIST_FALLBACK_MODEL"] == sample_model
-            assert sync_head_spy.call_count == 0
-            assert sync_row_spy.call_count == 0
             assert psycopg_spy.call_count == 0
         finally:
             tmc_compiled.reset_catalog_caches_for_tests()
@@ -6849,7 +6830,7 @@ class TestStep4cPrimeOwnerGating:
         )
 
         # Build a DB-backed compiled catalog where deepseek has all its models delisted.
-        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        base_compiled = tmc_compiled.current_catalog()
         delisted_llm_config = {
             k: v
             for k, v in base_compiled.model_config.llm_config.items()
@@ -6895,17 +6876,12 @@ class TestStep4cPrimeOwnerGating:
                 tmc_db.get_catalog_head,
                 side_effect=RuntimeError("transient PG timeout"),
             )
-            failing_head_sync = create_autospec(
-                tmc_db.get_catalog_head_sync,
-                side_effect=RuntimeError("transient PG timeout"),
-            )
             monkeypatch.setattr(tmc_db, "is_conversation_db_pool_open", pool_open_spy)
             monkeypatch.setattr(tmc_db, "get_catalog_head", failing_head_async)
-            monkeypatch.setattr(tmc_db, "get_catalog_head_sync", failing_head_sync)
 
             # Part A (warm worker): transient DB failure retains last known DB catalog rev 7.
-            retained_async = asyncio.run(tmc_compiled.get_compiled_catalog_async(fail_on_db_error=True))
-            retained_sync = tmc_compiled.get_compiled_catalog_sync(fail_on_db_error=True)
+            retained_async = asyncio.run(tmc_compiled.confirmed_catalog(fail_on_db_error=True))
+            retained_sync = tmc_compiled.current_catalog()
             assert retained_async.revision == 7 and retained_async.from_db is True
             assert retained_sync.revision == 7 and retained_sync.from_db is True
 
@@ -7129,7 +7105,7 @@ class TestStep4cPrimeOwnerGating:
             ),
         )
 
-        base_compiled = tmc_compiled.get_compiled_catalog_sync(allow_db=False)
+        base_compiled = tmc_compiled.current_catalog()
         rev1_mc = ModelConfig.from_compiled(
             llm_config=copy.deepcopy(base_compiled.model_config.llm_config),
             manifest=copy.deepcopy(base_compiled.model_config.manifest),
@@ -7201,7 +7177,7 @@ class TestStep4cPrimeOwnerGating:
             tmc_compiled.cache_compiled_catalog(rev2_compiled)
             tmc_compiled.cache_compiled_catalog(rev1_compiled)
 
-            assert tmc_compiled.get_cached_compiled_catalog_no_io() is rev2_compiled
+            assert tmc_compiled.current_catalog() is rev2_compiled
             assert dc_catalog.get_in_memory_model_config() is rev2_mc
 
             # Confirm DB head at rev 2 hits cache and continues using rev 2 for GET and export.
@@ -7222,7 +7198,7 @@ class TestStep4cPrimeOwnerGating:
                     },
                 ),
             )
-            hit = asyncio.run(tmc_compiled.get_compiled_catalog_async(fail_on_db_error=True))
+            hit = asyncio.run(tmc_compiled.confirmed_catalog(fail_on_db_error=True))
             assert hit is rev2_compiled
             assert dc_catalog.get_in_memory_model_config() is rev2_mc
 

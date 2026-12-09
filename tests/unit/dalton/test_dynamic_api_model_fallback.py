@@ -566,16 +566,16 @@ def test_resolve_first_available_api_model_loads_catalog_once_not_per_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Full candidate scan checks catalog revision in O(1) calls (zero when caller supplies catalog)."""
-    from src.dalton.database import team_model_catalog as db_catalog_mod
+    from src.dalton.services.team_model_catalog import compiled as compiled_mod
     from src.dalton.services.team_model_catalog.compiled import compile_catalog_from_payload
     from src.dalton.services.team_model_catalog.constants import empty_catalog_payload
 
     head_spy = create_autospec(
-        db_catalog_mod.get_catalog_head_sync,
+        compiled_mod.current_catalog,
         spec_set=True,
-        return_value=None,
+        side_effect=compiled_mod.current_catalog,
     )
-    monkeypatch.setattr(db_catalog_mod, "get_catalog_head_sync", head_spy)
+    monkeypatch.setattr(compiled_mod, "current_catalog", head_spy)
 
     # No API keys configured -> scans every visible catalog model, still O(1) catalog head reads.
     assert resolve_first_available_api_model() is None

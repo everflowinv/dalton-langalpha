@@ -633,9 +633,9 @@ def _mount_models_test_client(
     monkeypatch.setattr(LLM, "_model_config", LLM._model_config)
     monkeypatch.setattr(
         compiled_mod,
-        "get_compiled_catalog_async",
+        "confirmed_catalog",
         create_autospec(
-            compiled_mod.get_compiled_catalog_async,
+            compiled_mod.confirmed_catalog,
             spec_set=True,
             side_effect=AsyncMock(return_value=compiled),
         ),
@@ -696,7 +696,6 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     and reflect revision changes immediately without recomputing."""
     import psycopg
 
-    from src.dalton.database import team_model_catalog as db_catalog_mod
     from src.dalton.llm.role_policy import clear_tool_capability_cache
     from src.dalton.services.team_model_catalog import service as catalog_service_mod
     from src.server.database import pool as pool_mod
@@ -706,11 +705,11 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     compiled_v8 = _build_b3_compiled_catalog(revision=8, cash_source_kind="official")
     current_compiled = {"value": compiled_v7}
 
-    real_get_compiled_async = compiled_mod.get_compiled_catalog_async
+    real_get_compiled_async = compiled_mod.confirmed_catalog
     client = _mount_models_test_client(monkeypatch, compiled=compiled_v7, dalton_enabled=True)
     monkeypatch.setattr(
         compiled_mod,
-        "get_compiled_catalog_async",
+        "confirmed_catalog",
         create_autospec(
             real_get_compiled_async,
             spec_set=True,
@@ -724,24 +723,12 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
         spec_set=True,
         side_effect=AssertionError("unexpected sync DB connect during GET /api/v1/models"),
     )
-    head_sync_spy = create_autospec(
-        db_catalog_mod.get_catalog_head_sync,
-        spec_set=True,
-        side_effect=AssertionError("unexpected get_catalog_head_sync during GET /api/v1/models"),
-    )
-    row_sync_spy = create_autospec(
-        db_catalog_mod.get_catalog_row_sync,
-        spec_set=True,
-        side_effect=AssertionError("unexpected get_catalog_row_sync during GET /api/v1/models"),
-    )
     pool_conn_spy = create_autospec(
         pool_mod.get_db_connection,
         spec_set=True,
         side_effect=AssertionError("unexpected get_db_connection during GET /api/v1/models"),
     )
     monkeypatch.setattr(psycopg, "connect", psycopg_connect_spy)
-    monkeypatch.setattr(db_catalog_mod, "get_catalog_head_sync", head_sync_spy)
-    monkeypatch.setattr(db_catalog_mod, "get_catalog_row_sync", row_sync_spy)
     monkeypatch.setattr(pool_mod, "get_db_connection", pool_conn_spy)
 
     real_compute = catalog_service_mod._compute_price_source_for_entries
@@ -761,8 +748,6 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     }
     assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
-    assert head_sync_spy.call_count == 0
-    assert row_sync_spy.call_count == 0
     assert pool_conn_spy.call_count == 0
 
     # 2nd request on same revision 7: still 0 recomputations, 0 DB calls
@@ -774,8 +759,6 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     }
     assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
-    assert head_sync_spy.call_count == 0
-    assert row_sync_spy.call_count == 0
     assert pool_conn_spy.call_count == 0
 
     # 3rd request on revision 8: reflects compiled_v8.model_view immediately (0 recomputations, 0 DB calls)
@@ -788,8 +771,6 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     }
     assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
-    assert head_sync_spy.call_count == 0
-    assert row_sync_spy.call_count == 0
     assert pool_conn_spy.call_count == 0
 
 

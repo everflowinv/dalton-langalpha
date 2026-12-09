@@ -687,9 +687,9 @@ def build_notional_price_index(
         and not _overlay_mod._has_disk_overlay_test_override()
     ):
         try:
-            from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_sync
+            from src.dalton.services.team_model_catalog.compiled import current_catalog
 
-            compiled = get_compiled_catalog_sync()
+            compiled = current_catalog()
             if compiled is not None and isinstance(compiled.notional_price_index, dict):
                 return copy.deepcopy(compiled.notional_price_index)
         except Exception:

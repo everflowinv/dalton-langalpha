@@ -199,10 +199,10 @@ def resolve_xai_supports_reasoning_effort(
 
     try:
         from src.dalton.services.team_model_catalog.compiled import (
-            get_in_memory_compiled_catalog,
+            current_catalog,
         )
 
-        compiled = get_in_memory_compiled_catalog()
+        compiled = current_catalog()
         mc = compiled.model_config
         models_map = (mc.llm_config if mc is not None else None) or {}
         for cand in candidates:

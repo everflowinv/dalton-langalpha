@@ -23,7 +23,7 @@ import uuid  # DALTON-HOOK(xai-oauth): _normalize_uuids below
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
-from unittest.mock import MagicMock, create_autospec, patch  # DALTON-HOOK(test-isolation): autospec catalog stub
+from unittest.mock import MagicMock, patch
 
 import aiohttp
 import httpx
@@ -170,18 +170,9 @@ def _graph_build_of(model_name: str, client: Any) -> dict[str, Any]:
 
 def capture(model_name: str, *, graph_build: bool = True) -> dict[str, Any]:
     """The model's pin; without ``graph_build``, its client and request alone."""
-    # DALTON-HOOK(test-isolation): no DB catalog lookup and no keepalive socket probe while capturing
-    from src.dalton.database import team_model_catalog as tmc_db
     from src.llms.llm import create_llm
 
-    with (
-        patch.dict(os.environ),
-        patch.object(
-            tmc_db,
-            "get_catalog_head_sync",
-            create_autospec(tmc_db.get_catalog_head_sync, return_value=None),
-        ),
-    ):
+    with patch.dict(os.environ):
         for name in _ENDPOINT_ENV:
             os.environ.pop(name, None)
         os.environ["LANGCHAIN_OPENAI_TCP_KEEPALIVE"] = "0"  # DALTON-HOOK(test-isolation): keepalive probe off

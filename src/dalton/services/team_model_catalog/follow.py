@@ -180,8 +180,17 @@ def _should_stamp_catalog_revision_path(path: str) -> bool:
     )
 
 
+def _should_confirm_catalog_first(method: str, path: str) -> bool:
+    if method.upper() == "GET":
+        return False
+    return path == "/api/v1/users/me/preferences" or path.startswith("/api/v1/threads/")
+
+
 class CatalogRevisionHeaderMiddleware:
     """Pure-ASGI middleware emitting ``X-Dalton-Catalog-Revision`` on chat and preferences routes.
+
+    Non-GET requests under ``/api/v1/threads/`` and on preferences first confirm the
+    catalog revision with PostgreSQL.
 
     Non-buffering so SSE ``StreamingResponse`` streams are never delayed; no-op when
     Dalton is disabled.
@@ -191,9 +200,12 @@ class CatalogRevisionHeaderMiddleware:
         self.app = app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or not _should_stamp_catalog_revision_path(
-            str(scope.get("path") or "")
-        ):
+        path = str(scope.get("path") or "")
+        stamp = _should_stamp_catalog_revision_path(path)
+        confirm_first = _should_confirm_catalog_first(
+            str(scope.get("method") or "GET"), path
+        )
+        if scope.get("type") != "http" or not (stamp or confirm_first):
             await self.app(scope, receive, send)
             return
 
@@ -204,13 +216,25 @@ class CatalogRevisionHeaderMiddleware:
             return
 
         from src.dalton.services.team_model_catalog.compiled import (
-            get_compiled_catalog_async,
+            confirmed_catalog,
+            current_catalog,
         )
         from src.dalton.services.team_model_catalog.constants import (
             CATALOG_REVISION_HEADER,
         )
 
         header_key = CATALOG_REVISION_HEADER.lower().encode("ascii")
+
+        # Thread and preference writes validate model names against this worker's
+        # catalog, so confirm the PG revision before the handler runs.
+        if confirm_first:
+            try:
+                await confirmed_catalog()
+            except Exception as exc:
+                logger.debug("[team_model_catalog] pre-request catalog confirm failed: %s", exc)
+        if not stamp:
+            await self.app(scope, receive, send)
+            return
 
         async def _send_with_revision(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
@@ -222,14 +246,10 @@ class CatalogRevisionHeaderMiddleware:
                 if not has_header:
                     rev_value: int | None = None
                     try:
-                        compiled = await get_compiled_catalog_async()
+                        compiled = await confirmed_catalog()
                         rev_value = int(compiled.revision)
                     except Exception:
-                        from src.llms.llm import LLM
-
-                        raw_rev = getattr(LLM._model_config, "catalog_revision", None)
-                        if isinstance(raw_rev, int):
-                            rev_value = raw_rev
+                        rev_value = int(current_catalog().revision)
                     if rev_value is not None:
                         raw_headers.append(
                             (header_key, str(rev_value).encode("ascii"))

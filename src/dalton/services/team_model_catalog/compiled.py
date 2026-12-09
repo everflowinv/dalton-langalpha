@@ -986,7 +986,7 @@ def _get_last_db_cached(stamp: str, oauth_on: bool) -> CompiledCatalog | None:
     return None
 
 
-async def get_compiled_catalog_async(
+async def confirmed_catalog(
     *,
     conn: Any = None,
     force_reload: bool = False,
@@ -1103,12 +1103,14 @@ async def get_compiled_catalog_async(
     return compiled
 
 
-def get_cached_compiled_catalog_no_io() -> CompiledCatalog | None:
-    """Return the most recently compiled catalog in worker memory with zero DB or network I/O.
+def current_catalog() -> CompiledCatalog:
+    """Return this worker's newest known ``CompiledCatalog`` from memory, with zero DB or network I/O.
 
-    Always prefers a DB-backed (``from_db=True``) catalog over a factory-only
-    fallback (``from_db=False``) so transient fallback compilations cannot
-    re-expose providers delisted by the team catalog.
+    Request entry points move the pointer forward with ``confirmed_catalog()`` and the
+    follow loop does so in the background (Redis nudge, 60s poll), so sync readers never
+    open a database connection. A DB-backed catalog always wins over a factory-only
+    fallback so a transient fallback cannot re-expose providers delisted by the team
+    catalog; a cold worker compiles and caches the factory catalog.
     """
     from src.dalton.llm.overlay import _is_native_oauth_sync_enabled, current_overlay_stamp
 
@@ -1125,139 +1127,14 @@ def get_cached_compiled_catalog_no_io() -> CompiledCatalog | None:
                     return cached
                 if fallback is None:
                     fallback = cached
-    return fallback
-
-
-def get_in_memory_compiled_catalog() -> CompiledCatalog:
-    """Return the worker's in-memory ``CompiledCatalog`` with zero DB I/O."""
-    compiled = get_cached_compiled_catalog_no_io()
-    if compiled is None:
-        compiled = get_compiled_catalog_sync(allow_db=False)
-    return compiled
-
-
-def get_compiled_catalog_sync(
-    *,
-    force_reload: bool = False,
-    allow_db: bool = True,
-    fail_on_db_error: bool = False,
-) -> CompiledCatalog:
-    """Synchronous PG-confirmed catalog lookup for sync call sites (e.g. ``LLM.get_model_config``)."""
-    from src.dalton.database.team_model_catalog import (
-        get_catalog_head_sync,
-        get_catalog_row_sync,
-        is_conversation_db_pool_open,
-    )
-    from src.dalton.llm.overlay import _is_native_oauth_sync_enabled, current_overlay_stamp
-
-    oauth_on = _is_native_oauth_sync_enabled()
-    stamp = current_overlay_stamp(force=False) or "-"
-
-    head: dict[str, Any] | None = None
-    head_error: Exception | None = None
-    if allow_db:
-        try:
-            head = get_catalog_head_sync()
-        except Exception as exc:
-            head_error = exc
-            logger.debug("[team_model_catalog] sync DB head check skipped: %s", exc)
-
-    if head is None:
-        if head_error is not None:
-            last_db = _get_last_db_cached(stamp, oauth_on)
-            if last_db is not None:
-                logger.warning(
-                    "[team_model_catalog] sync DB head check failed transiently (%s); retaining cached DB catalog rev %d",
-                    type(head_error).__name__,
-                    last_db.revision,
-                )
-                return last_db
-            if fail_on_db_error:
-                raise head_error
-        if not allow_db or not is_conversation_db_pool_open():
-            last_db = _get_last_db_cached(stamp, oauth_on)
-            if last_db is not None:
-                return last_db
-        if not allow_db and not force_reload:
-            in_mem = get_cached_compiled_catalog_no_io()
-            if in_mem is not None:
-                return in_mem
-        legacy_fp = _compute_retired_fingerprint("not_applicable", [])
-        if not force_reload:
-            cached = _get_cached(0, stamp, oauth_on, legacy_fp, from_db=False)
-            if cached is not None:
-                return cached
-        compiled = compile_catalog_from_payload(
-            empty_catalog_payload(),
-            revision=0,
-            oauth_sync_enabled=oauth_on,
-            legacy_sync_import_status="not_applicable",
-            from_db=False,
-        )
-        cache_compiled_catalog(compiled)
-        return compiled
-
-    rev = int(head["revision"])
-    status = str(head["legacy_sync_import_status"])
-    known_retired = list(head.get("last_known_legacy_retired") or [])
-    legacy_fp = _compute_retired_fingerprint(status, known_retired)
-
-    if not force_reload:
-        cached = _get_cached(rev, stamp, oauth_on, legacy_fp, from_db=True)
-        if cached is not None:
-            return _sync_db_catalog_on_cache_hit(cached)
-
-    try:
-        row = get_catalog_row_sync()
-    except Exception as exc:
-        last_db = _get_last_db_cached(stamp, oauth_on)
-        if last_db is not None:
-            logger.warning(
-                "[team_model_catalog] sync DB row fetch failed transiently (%s); retaining cached DB catalog rev %d",
-                type(exc).__name__,
-                last_db.revision,
-            )
-            return last_db
-        if fail_on_db_error:
-            raise
-        row = None
-    if row is None:
-        fallback_fp = _compute_retired_fingerprint("not_applicable", [])
-        if not force_reload:
-            cached = _get_cached(0, stamp, oauth_on, fallback_fp, from_db=False)
-            if cached is not None:
-                return cached
-        compiled = compile_catalog_from_payload(
-            empty_catalog_payload(),
-            revision=0,
-            oauth_sync_enabled=oauth_on,
-            legacy_sync_import_status="not_applicable",
-            from_db=False,
-        )
-        cache_compiled_catalog(compiled)
-        return compiled
-
-    row_rev = int(row["revision"]) if "revision" in row else rev
-    row_status = str(row.get("legacy_sync_import_status") or status)
-    row_known_retired = (
-        list(row.get("last_known_legacy_retired") or [])
-        if "last_known_legacy_retired" in row
-        else known_retired
-    )
-    row_legacy_fp = _compute_retired_fingerprint(row_status, row_known_retired)
-    if not force_reload:
-        cached = _get_cached(row_rev, stamp, oauth_on, row_legacy_fp, from_db=True)
-        if cached is not None:
-            return _sync_db_catalog_on_cache_hit(cached)
-
-    payload = row.get("payload") or empty_catalog_payload()
+    if fallback is not None:
+        return fallback
     compiled = compile_catalog_from_payload(
-        payload,
-        revision=row_rev,
-        payload_sha256=row.get("payload_sha256"),
+        empty_catalog_payload(),
+        revision=0,
         oauth_sync_enabled=oauth_on,
-        legacy_sync_import_status=row_status,
-        last_known_legacy_retired=row_known_retired,
+        legacy_sync_import_status="not_applicable",
+        from_db=False,
     )
     cache_compiled_catalog(compiled)
     return compiled
@@ -1279,7 +1156,7 @@ async def prewarm_compiled_catalog(expected_min_revision: int | None = None) -> 
         if db_rev <= _HIGHEST_PREWARMED_REVISION:
             if expected_min_revision is None or _HIGHEST_PREWARMED_REVISION >= expected_min_revision:
                 return None
-    return await get_compiled_catalog_async()
+    return await confirmed_catalog()
 
 
 class _HiddenOnlyModelConfig:
