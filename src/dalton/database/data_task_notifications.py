@@ -452,8 +452,18 @@ async def _authorize_saved_report_in_tx(
     resolve_routes_fn: Callable[[str | None], Awaitable[dict[str, list[str]]]] | None = None,
     is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
 ) -> AuthorizedDataTaskTarget | None:
-    """Return a report decision, or None when this execution saved no report."""
+    """Return a saved card batch decision, or None when this run saved none.
+
+    A card push (``source="card_push"``) is checked first, then a saved report.
+    """
     from src.dalton.database.automation_reports import authorize_saved_report_target
+    from src.dalton.services.card_push import authorize_card_push_target
+
+    push_decision = await authorize_card_push_target(
+        cur, conn, run_id=execution_id, target=target
+    )
+    if push_decision is not None:
+        return _authorized_target_from_report(push_decision)
 
     decision = await authorize_saved_report_target(
         cur,
@@ -962,6 +972,7 @@ def _is_candidate_outer_delivery_row(
     if isinstance(row_payload, Mapping) and str(row_payload.get("source") or "") in {
         "automation_report",
         "automation_report_failure_alert",
+        "card_push",
     }:
         return row_target == requested_target.strip()
     if row_target in (requested_target.strip(), canonical_target_address.strip()):

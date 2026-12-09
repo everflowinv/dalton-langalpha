@@ -5176,7 +5176,8 @@ async def retry_failed_notify_deliveries(
                       AND COALESCE(d.payload_json ->> 'source', '') NOT IN (
                           'report_delivery_admin_notice',
                           'report_delivery_missing_profile_notice',
-                          'watchlist_owner_rebind_notice'
+                          'watchlist_owner_rebind_notice',
+                          'card_push'
                       )
                       AND d.created_at >= NOW() - make_interval(hours => %s)
                       AND (
@@ -6306,6 +6307,7 @@ async def _load_saved_report_rows(
 _CLAIMABLE_DELIVERY_SOURCES = {
     "automation_report": "automation_report",
     "automation_report_failure_alert": "automation_report_failure_alert",
+    "card_push": "card_push",
 }
 
 
@@ -6445,6 +6447,27 @@ async def claim_saved_failure_alert(
         channel,
         target,
         source="automation_report_failure_alert",
+        max_attempts=max_attempts,
+        stale_pending_minutes=stale_pending_minutes,
+        conn=conn,
+    )
+
+
+async def claim_saved_card_push(
+    execution_id: str,
+    channel: str,
+    target: str,
+    *,
+    max_attempts: int = 3,
+    stale_pending_minutes: int = 10,
+    conn: Any = None,
+) -> tuple[bool, int | None]:
+    """Claim one saved card-push row (``execution_id`` is the push id)."""
+    return await _claim_saved_delivery_source(
+        execution_id,
+        channel,
+        target,
+        source="card_push",
         max_attempts=max_attempts,
         stale_pending_minutes=stale_pending_minutes,
         conn=conn,
@@ -6811,15 +6834,107 @@ async def dispatch_automation_report(
     failure notice. Injected loaders and failure-notice sends do not.
     """
     from src.dalton.database import automation_reports as automation_reports
+
+    exec_id = str(execution_id or "").strip()
+    loader = load_rows_fn or automation_reports.load_execution_report_rows
+    bounded_attempts = max(1, int(max_attempts))
+
+    async def _after_send() -> None:
+        if create_failure_alert and load_rows_fn is None:
+            try:
+                await automation_reports.ensure_report_failure_alert(
+                    exec_id,
+                    max_attempts=bounded_attempts,
+                    conn=conn,
+                    reconcile_row_fn=reconcile_row_fn,
+                )
+                await sync_terminal_undelivered_execution(
+                    exec_id,
+                    max_attempts=bounded_attempts,
+                    conn=conn,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "[DALTON_NOTIFY] Report failure alert was not saved for execution_id=%s",
+                    exec_id,
+                    exc_info=True,
+                )
+        elif create_failure_alert and load_rows_fn is not None and _notify_id_is_uuid(exec_id):
+            try:
+                latest_rows = await _load_saved_report_rows(loader, exec_id, conn)
+                await sync_terminal_undelivered_execution(
+                    exec_id,
+                    max_attempts=bounded_attempts,
+                    conn=conn,
+                    rows=latest_rows,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    return await dispatch_saved_card_batch(
+        exec_id,
+        load_rows_fn=loader,
+        claim_fn=claim_fn or claim_saved_report_delivery,
+        after_send=_after_send,
+        conn=conn,
+        notify_fn=notify_fn,
+        reconcile_row_fn=reconcile_row_fn,
+        mark_fn=mark_fn,
+        authorize_fn=authorize_fn,
+        max_attempts=bounded_attempts,
+        stale_pending_minutes=stale_pending_minutes,
+        resolve_enabled_fn=resolve_enabled_fn,
+        resolve_overrides_fn=resolve_overrides_fn,
+        resolve_targets_fn=resolve_targets_fn,
+        resolve_routes_fn=resolve_routes_fn,
+        is_admin_fn=is_admin_fn,
+        started_at=started_at,
+        max_duration_s=max_duration_s,
+    )
+
+
+async def dispatch_saved_card_batch(
+    execution_id: str,
+    *,
+    load_rows_fn: Callable[..., Awaitable[Any]],
+    claim_fn: Callable[..., Awaitable[Any]],
+    after_send: Callable[[], Awaitable[None]] | None = None,
+    conn: Any = None,
+    notify_fn: Callable[..., Awaitable[Any]] | None = None,
+    reconcile_row_fn: Callable[..., Awaitable[Any]] | None = None,
+    mark_fn: Callable[..., Awaitable[Any]] | None = None,
+    authorize_fn: Callable[..., Awaitable[Any]] | None = None,
+    max_attempts: int = 3,
+    stale_pending_minutes: int = 10,
+    resolve_enabled_fn: Callable[[str | None], Awaitable[bool]] | None = None,
+    resolve_overrides_fn: Callable[[str | None], Awaitable[Mapping[str, bool]]] | None = None,
+    resolve_targets_fn: Callable[[str | None], Awaitable[Sequence[str]]] | None = None,
+    resolve_routes_fn: Callable[[str | None], Awaitable[Mapping[str, Sequence[str]]]] | None = None,
+    is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
+    started_at: float | None = None,
+    max_duration_s: float | None = None,
+) -> dict[str, Any]:
+    """Send every target of one saved card batch, then return its status view.
+
+    ``load_rows_fn`` loads the batch rows (``execution_id`` = batch id) and
+    ``claim_fn`` claims one row of that source. Saved reports and card pushes
+    both go through here. ``after_send`` runs once after the targets, before
+    the final reload.
+    """
+    from src.dalton.database import automation_reports as automation_reports
     from src.dalton.database.data_task_notifications import (
         authorize_data_task_notification_plan,
         reconcile_single_data_task_delivery_row,
     )
 
     exec_id = str(execution_id or "").strip()
-    loader = load_rows_fn or automation_reports.load_execution_report_rows
+    loader = load_rows_fn
     authorizer = authorize_fn or authorize_data_task_notification_plan
-    claimer = claim_fn or claim_saved_report_delivery
+    claimer = claim_fn
     marker = mark_fn or mark_target_delivery
     reconciler = reconcile_row_fn or reconcile_single_data_task_delivery_row
     notifier = notify_fn or post_data_task_gateway_notify
@@ -6884,40 +6999,8 @@ async def dispatch_automation_report(
             continue
         if stop:
             break
-    if create_failure_alert and load_rows_fn is None:
-        try:
-            await automation_reports.ensure_report_failure_alert(
-                exec_id,
-                max_attempts=bounded_attempts,
-                conn=conn,
-                reconcile_row_fn=reconcile_row_fn,
-            )
-            await sync_terminal_undelivered_execution(
-                exec_id,
-                max_attempts=bounded_attempts,
-                conn=conn,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "[DALTON_NOTIFY] Report failure alert was not saved for execution_id=%s",
-                exec_id,
-                exc_info=True,
-            )
-    elif create_failure_alert and load_rows_fn is not None and _notify_id_is_uuid(exec_id):
-        try:
-            latest_rows = await _load_saved_report_rows(loader, exec_id, conn)
-            await sync_terminal_undelivered_execution(
-                exec_id,
-                max_attempts=bounded_attempts,
-                conn=conn,
-                rows=latest_rows,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+    if after_send is not None:
+        await after_send()
     try:
         return await _saved_view()
     except asyncio.CancelledError:

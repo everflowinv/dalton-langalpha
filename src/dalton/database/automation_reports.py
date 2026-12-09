@@ -882,11 +882,37 @@ def prepare_automation_report_content(
             "expected_item_count": 1,
         }, None
     assert card_list is not None
+    stored, card_err = prepare_card_batch(card_list, report_card_sender())
+    if card_err or stored is None:
+        return None, card_err or "invalid_card"
+    digest = automation_report_content_sha256(
+        profile=profile,
+        content_kind="cards",
+        cards=stored,
+        failure_text=None,
+    )
+    return {
+        "content_kind": "cards",
+        "cards": stored,
+        "failure_text": None,
+        "content_sha256": digest,
+        "expected_item_count": len(stored),
+    }, None
+
+
+def prepare_card_batch(
+    card_list: Sequence[Any],
+    sender: ChannelCardSender | None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Check one card batch against ``sender`` and the batch limits; split oversized cards.
+
+    Returns ``(stored_cards, None)`` or ``(None, code)``. Shared by saved
+    reports and card pushes so both store the same bytes.
+    """
     if len(card_list) == 1 and isinstance(card_list[0], list):
         card_list = card_list[0]
     if not card_list or len(card_list) > MAX_CARDS:
         return None, "invalid_card"
-    sender = report_card_sender()
     if sender is None:
         return None, "invalid_card"
     stored: list[dict[str, Any]] = []
@@ -917,19 +943,7 @@ def prepare_automation_report_content(
         return None, "invalid_card"
     if len(encoded) > MAX_CARD_JSON_BYTES:
         return None, "content_too_large"
-    digest = automation_report_content_sha256(
-        profile=profile,
-        content_kind="cards",
-        cards=stored,
-        failure_text=None,
-    )
-    return {
-        "content_kind": "cards",
-        "cards": stored,
-        "failure_text": None,
-        "content_sha256": digest,
-        "expected_item_count": len(stored),
-    }, None
+    return stored, None
 
 
 def aggregate_report_delivery(
@@ -1114,6 +1128,25 @@ async def submit_automation_report(
                         lock=True,
                     )
                     upgrade_delete_ids: list[str] = []
+                    if not existing:
+                        resent = await _load_resent_card_push_rows(
+                            cur,
+                            automation_id=str(row["automation_id"]),
+                            report_run_id=cleaned_run,
+                        )
+                        if resent:
+                            resent_result = _resent_in_chat_result(
+                                resent,
+                                report_run_id=cleaned_run,
+                                profile=str(parsed["profile"]),
+                            )
+                            if resent_result["content_sha256"] != prepared["content_sha256"]:
+                                return _error(
+                                    action,
+                                    "content_conflict",
+                                    "This report_run_id was already resent from a chat with a different body.",
+                                )
+                            return resent_result
                     if existing:
                         if _same_saved_body(
                             existing,
@@ -1358,6 +1391,22 @@ async def read_automation_report_status(
                     lock=False,
                 )
                 if not existing:
+                    resent = await _load_resent_card_push_rows(
+                        cur,
+                        automation_id=str(row["automation_id"]),
+                        report_run_id=cleaned_run,
+                    )
+                    if resent:
+                        parsed, _ = parse_report_profile(row.get("metadata"))
+                        result = _resent_in_chat_result(
+                            resent,
+                            report_run_id=cleaned_run,
+                            profile=str((parsed or {}).get("profile") or ""),
+                            action=action,
+                        )
+                        result["found"] = True
+                        result.pop("created", None)
+                        return result
                     return {
                         "ok": True,
                         "action": action,
@@ -2023,6 +2072,85 @@ async def _load_report_rows(
     if not isinstance(fetched, list):
         return []
     return [dict(row) for row in fetched if isinstance(row, Mapping)]
+
+
+async def _load_resent_card_push_rows(
+    cur: Any,
+    *,
+    automation_id: str,
+    report_run_id: str,
+) -> list[dict[str, Any]]:
+    """Rows of a card push that already resent this report run from a chat."""
+    await cur.execute(
+        """
+        SELECT delivery_id::text AS delivery_id,
+               execution_id,
+               automation_id,
+               user_id,
+               channel,
+               target,
+               status,
+               error_code,
+               attempt_count,
+               payload_json
+        FROM dalton_notify_deliveries
+        WHERE COALESCE(payload_json->>'source', '') = 'card_push'
+          AND lower(COALESCE(payload_json->>'origin_automation_id', '')) = lower(%s)
+          AND COALESCE(payload_json->>'origin_report_run_id', '') = %s
+        ORDER BY target ASC, delivery_id ASC
+        """,
+        (automation_id, report_run_id),
+    )
+    fetched = await cur.fetchall()
+    if not isinstance(fetched, list):
+        return []
+    return [dict(r) for r in fetched if isinstance(r, Mapping)]
+
+
+def _resent_in_chat_result(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    report_run_id: str,
+    profile: str,
+    action: str = "submit",
+) -> dict[str, Any]:
+    """The run's report was already resent from a chat: report that push, send nothing.
+
+    ``content_sha256`` is the push's cards hashed under this report's
+    ``profile``, so callers can compare it with the body they meant to send.
+    No ``execution_id`` is returned, so the caller does not dispatch; the
+    original execution's delivery state is left as it is.
+    """
+    view = report_status_view(rows)
+    payload = view.get("payload") if isinstance(view.get("payload"), Mapping) else {}
+    cards = payload.get("cards")
+    digest = (
+        automation_report_content_sha256(
+            profile=profile,
+            content_kind="cards",
+            cards=cards,
+            failure_text=None,
+        )
+        if isinstance(cards, list) and cards
+        else ""
+    )
+    return {
+        "ok": True,
+        "action": action,
+        "quiet": False,
+        "code": "resent_in_chat",
+        "report_run_id": report_run_id,
+        "profile": profile,
+        "push_id": str(rows[0].get("execution_id") or "") if rows else "",
+        "content_kind": view.get("content_kind", ""),
+        "content_sha256": digest,
+        "delivery_confirmed": bool(view.get("delivery_confirmed")),
+        "status": view.get("status"),
+        "targets": view.get("targets", []),
+        "results": view.get("results", []),
+        "payload": payload,
+        "created": False,
+    }
 
 
 async def _execution_has_other_report(
