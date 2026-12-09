@@ -21,6 +21,7 @@ from src.dalton.data_jobs.runner_wrapper import (
     EXIT_CODE_TOTAL_TIMEOUT,
     extract_last_json_object,
 )
+from src.dalton.market_calendar import previous_market_trading_day
 
 TerminalRunStatus = Literal["succeeded", "failed", "timed_out"]
 TimeoutKind = Literal["total", "no_output"]
@@ -347,7 +348,7 @@ def evaluate_t5_cn_leverage_daily(ctx: TaskEvaluationContext) -> TaskEvaluationR
         if base_dt.tzinfo is None:
             base_dt = base_dt.replace(tzinfo=timezone.utc)
         ref_date = base_dt.astimezone(ZoneInfo("Asia/Shanghai")).date()
-    min_valid_date = previous_weekday(ref_date)
+    min_valid_date = previous_market_trading_day("cn", ref_date) or previous_weekday(ref_date)
     if latest_date < min_valid_date or latest_date > ref_date:
         return TaskEvaluationResult(
             ok=False,
