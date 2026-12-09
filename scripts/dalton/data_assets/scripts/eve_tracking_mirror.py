@@ -259,8 +259,11 @@ def mirror_card(card, label='', config=None, sender=None):
     run_dir = STATE / 'receipts' / (datetime.now().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:6])
     entry.update(messages_total=len(messages), media_total=len(media), sent=[])
     try:
-        import cron_command_tasks as cct  # 复用 cron 那套 openclaw message send 回执校验
-        send = sender or cct.send
+        import cron_command_tasks as cct  # 复用 message() 的附件校验
+        if sender is None:
+            # OpenClaw 命令行直发已删除；Dalton 数据任务由后端渠道网关同步 Discord。
+            raise RuntimeError('没有可用的 Discord 发送方式')
+        send = sender
         for target in config.get('targets') or []:
             items = [cct.message(target['channel'], target['target'], m) for m in messages]
             items += [cct.message(target['channel'], target['target'], '', str(p)) for p in media]
