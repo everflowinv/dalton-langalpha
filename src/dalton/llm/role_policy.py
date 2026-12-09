@@ -40,7 +40,7 @@ _FIRST_PARTY_PROVIDER_FAMILIES: dict[str, str] = {
     "minimax": "minimax",
 }
 
-_CAPABILITY_CACHE_KEY: tuple[str | None, str] | None = None
+_CAPABILITY_CACHE_KEY: tuple[Any, ...] | None = None
 _CAPABILITY_CACHE_VALUE: tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, bool]] | None = None
 _SMOKE_CACHE_KEY: str | None = None
 _SMOKE_CACHE_VALUE: dict[str, Any] | None = None
@@ -101,7 +101,15 @@ def _load_tool_capability_snapshot() -> tuple[
                 resolved[key] = True
         return (meta_map, native_smoke, resolved)
 
-    cache_key = (current_overlay_stamp(), _file_stat_stamp(LATEST_NATIVE_SMOKE_PATH))
+    from src.dalton.services.team_model_catalog.compiled import current_catalog
+
+    catalog = current_catalog()
+    cache_key = (
+        current_overlay_stamp(),
+        _file_stat_stamp(LATEST_NATIVE_SMOKE_PATH),
+        catalog.revision,
+        catalog.payload_sha256,
+    )
     if _CAPABILITY_CACHE_KEY == cache_key and _CAPABILITY_CACHE_VALUE is not None:
         return _CAPABILITY_CACHE_VALUE
 
@@ -829,9 +837,9 @@ async def explain_model_availability(
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-    mc = (await get_compiled_catalog_async()).model_config
+    mc = (await confirmed_catalog()).model_config
     llm_cfg = mc.llm_config or {}
     flat_providers = mc.flat_providers or {}
     disabled = get_disabled_providers()

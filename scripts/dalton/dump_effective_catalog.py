@@ -15,9 +15,9 @@ if str(REPO_ROOT) not in sys.path:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-    cfg = (await get_compiled_catalog_async()).model_config
+    cfg = (await confirmed_catalog()).model_config
     prefix = args.exclude_prefix.strip()
 
     llm_config = {

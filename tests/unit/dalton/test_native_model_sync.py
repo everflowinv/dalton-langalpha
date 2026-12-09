@@ -2105,8 +2105,8 @@ async def test_native_model_status_keeps_succeeded_diff_after_failed_check(monke
     )
     monkeypatch.setattr(
         na,
-        "get_compiled_catalog_async",
-        create_autospec(na.get_compiled_catalog_async, return_value=empty_compiled),
+        "confirmed_catalog",
+        create_autospec(na.confirmed_catalog, return_value=empty_compiled),
     )
     monkeypatch.setattr(
         na,

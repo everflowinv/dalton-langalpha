@@ -2137,36 +2137,10 @@ def _is_llm_get_model_config_overridden(llm_cls: Any) -> bool:
 
 
 def get_in_memory_model_config() -> Any:
-    """Return the worker's in-memory ``ModelConfig`` with zero DB connections or PG queries.
-
-    Uses the process-local compiled catalog cache (updated on prewarm and every
-    ``cache_compiled_catalog`` refresh), falling back to a DB-free local manifest
-    compilation (``allow_db=False``). Only invokes ``LLM.get_model_config()`` when
-    a unit test explicitly monkeypatched it or enabled a disk-overlay test hook.
-    """
-    from src.dalton.llm.overlay import (
-        _has_disk_overlay_test_override,
-        _in_upstream_raw_manifest_test,
-    )
-    from src.dalton.services.team_model_catalog.compiled import (
-        get_cached_compiled_catalog_no_io,
-        get_compiled_catalog_sync,
-    )
+    """Return the worker's in-memory ``ModelConfig`` with zero DB connections or PG queries."""
     from src.llms.llm import LLM
 
-    if (
-        _is_llm_get_model_config_overridden(LLM)
-        or _in_upstream_raw_manifest_test()
-        or _has_disk_overlay_test_override()
-    ):
-        return LLM.get_model_config()
-
-    cached = get_cached_compiled_catalog_no_io()
-    if cached is not None and cached.model_config is not None:
-        return cached.model_config
-    if LLM._model_config is not None:
-        return LLM._model_config
-    return get_compiled_catalog_sync(allow_db=False).model_config
+    return LLM.get_model_config()
 
 
 async def ensure_team_catalog_loaded_for_deployment_credentials() -> Any | None:
@@ -2184,7 +2158,7 @@ async def ensure_team_catalog_loaded_for_deployment_credentials() -> Any | None:
         _in_upstream_raw_manifest_test,
     )
     from src.dalton.services.team_model_catalog.compiled import (
-        get_compiled_catalog_async,
+        confirmed_catalog,
     )
     from src.llms.llm import LLM
 
@@ -2196,7 +2170,7 @@ async def ensure_team_catalog_loaded_for_deployment_credentials() -> Any | None:
         return None
     if not is_conversation_db_pool_open():
         return None
-    return await get_compiled_catalog_async(fail_on_db_error=True)
+    return await confirmed_catalog(fail_on_db_error=True)
 
 
 async def try_ensure_team_catalog_loaded_for_deployment_credentials() -> tuple[Any | None, bool]:

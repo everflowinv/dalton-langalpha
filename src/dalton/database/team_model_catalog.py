@@ -157,35 +157,6 @@ def is_conversation_db_pool_open() -> bool:
     return pool is not None and not pool.closed
 
 
-def get_catalog_head_sync() -> dict[str, Any] | None:
-    """Synchronous lightweight head check for non-async callers (e.g. ``LLM.get_model_config``)."""
-    if not is_conversation_db_pool_open():
-        return None
-    import psycopg
-
-    with psycopg.connect(get_db_connection_string(), connect_timeout=2) as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """
-                SELECT revision, payload_sha256, legacy_sync_import_status,
-                       last_known_legacy_retired
-                FROM dalton_team_model_catalog
-                WHERE singleton_id = 1
-                """
-            )
-            row = cur.fetchone()
-            if not row:
-                return None
-            return {
-                "revision": int(row["revision"]),
-                "payload_sha256": str(row["payload_sha256"]),
-                "legacy_sync_import_status": str(row["legacy_sync_import_status"]),
-                "last_known_legacy_retired": [
-                    str(k) for k in (row.get("last_known_legacy_retired") or []) if str(k).strip()
-                ],
-            }
-
-
 async def get_catalog_row(
     *, conn: Any = None, for_update: bool = False
 ) -> dict[str, Any] | None:
@@ -204,27 +175,6 @@ async def get_catalog_row(
                 """
             )
             return _normalize_catalog_row(await cur.fetchone())
-
-
-def get_catalog_row_sync() -> dict[str, Any] | None:
-    """Synchronous full singleton row read for sync cache miss compilation."""
-    if not is_conversation_db_pool_open():
-        return None
-    import psycopg
-
-    with psycopg.connect(get_db_connection_string(), connect_timeout=2) as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """
-                SELECT singleton_id, revision, schema_version, payload, payload_sha256,
-                       legacy_sync_import_status, legacy_sync_imported_at,
-                       legacy_sync_import_error, last_known_legacy_retired,
-                       updated_by, updated_at
-                FROM dalton_team_model_catalog
-                WHERE singleton_id = 1
-                """
-            )
-            return _normalize_catalog_row(cur.fetchone())
 
 
 # ---------------------------------------------------------------------------

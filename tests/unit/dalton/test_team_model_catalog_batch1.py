@@ -42,7 +42,7 @@ from src.dalton.llm.notional_pricing import (
 )
 from src.dalton.services.team_model_catalog.compiled import (
     compile_catalog_from_payload,
-    get_compiled_catalog_async,
+    confirmed_catalog,
     invalidate_compiled_catalog_cache,
     reset_catalog_caches_for_tests,
 )
@@ -375,14 +375,14 @@ class TestAuthModesAndRevisionCache:
         )
         monkeypatch.setattr("src.dalton.llm.overlay._is_native_oauth_sync_enabled", lambda: False)
 
-        cat1 = asyncio.run(get_compiled_catalog_async())
+        cat1 = asyncio.run(confirmed_catalog())
         assert cat1.revision == 1
         assert cat1.model_config.get_model_info("openai", "gpt-test")["pricing"]["input"] == 2.0
 
         # Simulate another worker committing revision 2
         rev_state["rev"] = 2
         rev_state["price"] = 9.5
-        cat2 = asyncio.run(get_compiled_catalog_async())
+        cat2 = asyncio.run(confirmed_catalog())
         assert cat2.revision == 2
         assert cat2.model_config.get_model_info("openai", "gpt-test")["pricing"]["input"] == 9.5
         invalidate_compiled_catalog_cache()
@@ -538,7 +538,7 @@ class TestTurnSnapshotAndCrossDeployRecovery:
             return True
 
         monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.compiled.get_compiled_catalog_async",
+            "src.dalton.services.team_model_catalog.compiled.confirmed_catalog",
             _fake_compiled,
         )
         monkeypatch.setattr(
@@ -1226,8 +1226,8 @@ class TestChainedRollbackAndLegacyImport:
         from src.dalton.services.team_model_catalog import service as tmc_service
 
         monkeypatch.setattr(
-            "src.dalton.services.team_model_catalog.service.get_compiled_catalog_async",
-            create_autospec(tmc_service.get_compiled_catalog_async, return_value=cat_retired),
+            "src.dalton.services.team_model_catalog.service.confirmed_catalog",
+            create_autospec(tmc_service.confirmed_catalog, return_value=cat_retired),
         )
         with pytest.raises(HTTPException) as ret_exc:
             asyncio.run(assert_model_not_retired_under_lock(_FakeConn(), "model-b"))
@@ -1968,8 +1968,8 @@ class TestR2Fixes:
         cat_live = _compile_test_catalog({"schema": CATALOG_SCHEMA}, revision=3)
         monkeypatch.setattr(
             tmc_service,
-            "get_compiled_catalog_async",
-            create_autospec(tmc_service.get_compiled_catalog_async, return_value=cat_live),
+            "confirmed_catalog",
+            create_autospec(tmc_service.confirmed_catalog, return_value=cat_live),
         )
 
         # 1. Rollback-deleted team model (not in retired list, absent from active catalog) -> 400 model_unavailable
@@ -2136,7 +2136,7 @@ class TestR2Fixes:
             ),
         )
 
-        compiled = asyncio.run(get_compiled_catalog_async())
+        compiled = asyncio.run(confirmed_catalog())
         # Must compile & cache under row's ACTUAL revision (2), NEVER stale head revision (1)
         assert compiled.revision == 2
         assert "r2-only-model" in compiled.model_config.llm_config
@@ -2176,8 +2176,8 @@ class TestR2Fixes:
         )
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_async",
-            create_autospec(compiled_mod.get_compiled_catalog_async, return_value=cat_rev5),
+            "confirmed_catalog",
+            create_autospec(compiled_mod.confirmed_catalog, return_value=cat_rev5),
         )
         # Even if global LLM.get_model_config() returns rev6 due to concurrent worker update,
         # list_models must strictly use compiled_catalog.model_config (rev5)!
@@ -2980,8 +2980,8 @@ class TestR4Fixes:
         )
         monkeypatch.setattr(
             tmc_service,
-            "get_compiled_catalog_async",
-            create_autospec(tmc_service.get_compiled_catalog_async, return_value=cat_retired),
+            "confirmed_catalog",
+            create_autospec(tmc_service.confirmed_catalog, return_value=cat_retired),
         )
         monkeypatch.setattr(
             recycle_db,
@@ -3505,8 +3505,8 @@ class TestR4Fixes:
         # even if global live catalog already flipped to revision=2 (9.0 / 27.0)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_async",
-            create_autospec(compiled_mod.get_compiled_catalog_async, return_value=cat_v1),
+            "confirmed_catalog",
+            create_autospec(compiled_mod.confirmed_catalog, return_value=cat_v1),
         )
         resp = Response()
         body = asyncio.run(api_keys_router.list_models(resp))
@@ -3662,10 +3662,10 @@ class TestR5Fixes:
         }
         compiled = compile_catalog_from_payload(payload, revision=20)
         cache_compiled_catalog(compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled.model_config)
@@ -3795,10 +3795,10 @@ class TestR5Fixes:
         payload_rev2["models"]["team-shared"]["model_id"] = "m-b"
         compiled_rev2 = compile_catalog_from_payload(payload_rev2, revision=31)
         cache_compiled_catalog(compiled_rev2)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled_rev2),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled_rev2.model_config)
@@ -3976,10 +3976,10 @@ class TestR5Fixes:
         }
         compiled = compile_catalog_from_payload(payload, revision=40)
         cache_compiled_catalog(compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled.model_config)
@@ -4260,10 +4260,10 @@ class TestR5Fixes:
         )
         assert compiled_off.model_config.get_model_config("grok-4.7-oauth") is None
         cache_compiled_catalog(compiled_off)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled_off),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled_off.model_config)
@@ -4395,10 +4395,10 @@ class TestR6Fixes:
         # 2) Legacy mixed data already in catalog: each model settles strictly by its OWN key
         legacy_compiled = compile_catalog_from_payload(mixed_payload, revision=71)
         cache_compiled_catalog(legacy_compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=legacy_compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", legacy_compiled.model_config)
@@ -4523,10 +4523,10 @@ class TestR6Fixes:
         }
         compiled = compile_catalog_from_payload(payload, revision=80)
         cache_compiled_catalog(compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled.model_config)
@@ -4665,10 +4665,10 @@ class TestR6Fixes:
         }
         compiled = compile_catalog_from_payload(payload, revision=90)
         cache_compiled_catalog(compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled.model_config)
@@ -4967,10 +4967,10 @@ class TestR6Fixes:
         }
         compiled = compile_catalog_from_payload(payload, revision=95)
         cache_compiled_catalog(compiled)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=compiled),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", compiled.model_config)
@@ -5357,10 +5357,10 @@ class TestR7Fixes:
 
         # Case A: unchanged live catalog -> verify_resume_route passes and resolve_clients IS called
         cache_compiled_catalog(cat_v1)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=cat_v1),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat_v1.model_config)
@@ -5389,7 +5389,7 @@ class TestR7Fixes:
         cache_compiled_catalog(cat_v2)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=cat_v2),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat_v2.model_config)
@@ -5522,10 +5522,10 @@ class TestR7Fixes:
         }
         cat = compile_catalog_from_payload(payload, revision=120)
         cache_compiled_catalog(cat)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=cat),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat.model_config)
@@ -5718,10 +5718,10 @@ class TestR7Fixes:
         }
         cat = compile_catalog_from_payload(payload, revision=130, oauth_sync_enabled=True)
         cache_compiled_catalog(cat)
-        orig_get_compiled = compiled_mod.get_compiled_catalog_sync
+        orig_get_compiled = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_compiled, return_value=cat),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat.model_config)
@@ -6089,10 +6089,10 @@ class TestR8Fixes:
             revision=2,
         )
         current_cat = {"cat": cat_r1}
-        orig_get_sync = compiled_mod.get_compiled_catalog_sync
+        orig_get_sync = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_sync, side_effect=lambda **_kw: current_cat["cat"]),
         )
         kc_r1 = pc_mod.key_candidates()
@@ -6250,10 +6250,10 @@ class TestR8Fixes:
             },
         }
         cat = compile_catalog_from_payload(payload, revision=140, oauth_sync_enabled=True)
-        orig_get_sync = compiled_mod.get_compiled_catalog_sync
+        orig_get_sync = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_sync, return_value=cat),
         )
         monkeypatch.setattr(LLM, "_model_config", cat.model_config)
@@ -6403,8 +6403,8 @@ class TestR8Fixes:
         assert "gpt-test" in retired_cat.team_retired_keys
         monkeypatch.setattr(
             tmc_service,
-            "get_compiled_catalog_async",
-            create_autospec(tmc_service.get_compiled_catalog_async, return_value=retired_cat),
+            "confirmed_catalog",
+            create_autospec(tmc_service.confirmed_catalog, return_value=retired_cat),
         )
 
         # User with personal custom model named "gpt-test" is ALLOWED even though team retired "gpt-test"
@@ -6523,10 +6523,10 @@ class TestR8Fixes:
         assert plain_snap is not None and "gpt-test" in plain_snap["models"]
 
         # 2) resolve_live_route_fingerprint raises 503 on DB error instead of false catalog_route_changed
-        orig_get_sync = compiled_mod.get_compiled_catalog_sync
+        orig_get_sync = compiled_mod.current_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_sync, return_value=cat),
         )
         monkeypatch.setattr(LLM, "_model_config", cat.model_config)
@@ -6696,7 +6696,7 @@ class TestR8Fixes:
         assert live_card["input"] == 2.0
 
         # E) complete.py resolves actual BYOK credential route (z-ai-cn -> z-ai-cn-coding)
-        orig_get_sync = compiled_mod.get_compiled_catalog_sync
+        orig_get_sync = compiled_mod.current_catalog
         cat_zai = compile_catalog_from_payload(
             {
                 "schema": CATALOG_SCHEMA,
@@ -6725,7 +6725,7 @@ class TestR8Fixes:
         )
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(orig_get_sync, return_value=cat_zai),
         )
         monkeypatch.setattr(LLM, "_model_config", cat_zai.model_config)
@@ -6829,8 +6829,8 @@ class TestR8Fixes:
         cache_compiled_catalog(cat)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
-            create_autospec(compiled_mod.get_compiled_catalog_sync, return_value=cat),
+            "current_catalog",
+            create_autospec(compiled_mod.current_catalog, return_value=cat),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat.model_config)
         monkeypatch.setattr(
@@ -7503,13 +7503,13 @@ class TestR11Fixes:
         cache_compiled_catalog(cat)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
-            create_autospec(compiled_mod.get_compiled_catalog_sync, return_value=cat),
+            "current_catalog",
+            create_autospec(compiled_mod.current_catalog, return_value=cat),
         )
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_async",
-            create_autospec(compiled_mod.get_compiled_catalog_async, return_value=cat),
+            "confirmed_catalog",
+            create_autospec(compiled_mod.confirmed_catalog, return_value=cat),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat.model_config)
         monkeypatch.setattr(
@@ -7808,8 +7808,8 @@ class TestR11Fixes:
         cache_compiled_catalog(cat)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
-            create_autospec(compiled_mod.get_compiled_catalog_sync, return_value=cat),
+            "current_catalog",
+            create_autospec(compiled_mod.current_catalog, return_value=cat),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat.model_config)
         monkeypatch.setattr(
@@ -7999,16 +7999,16 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
             revision=190,
         )
         cache_compiled_catalog(cat_v1)
-        real_get_compiled_sync = compiled_mod.get_compiled_catalog_sync
-        real_get_compiled_async = compiled_mod.get_compiled_catalog_async
+        real_get_compiled_sync = compiled_mod.current_catalog
+        real_get_compiled_async = compiled_mod.confirmed_catalog
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(real_get_compiled_sync, return_value=cat_v1),
         )
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_async",
+            "confirmed_catalog",
             create_autospec(real_get_compiled_async, return_value=cat_v1),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat_v1.model_config)
@@ -8329,12 +8329,12 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
         cache_compiled_catalog(cat_v2)
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_sync",
+            "current_catalog",
             create_autospec(real_get_compiled_sync, return_value=cat_v2),
         )
         monkeypatch.setattr(
             compiled_mod,
-            "get_compiled_catalog_async",
+            "confirmed_catalog",
             create_autospec(real_get_compiled_async, return_value=cat_v2),
         )
         monkeypatch.setattr(LLMFactory, "_model_config", cat_v2.model_config)
@@ -8424,14 +8424,14 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
         )
 
         # Save references to the real functions before monkeypatching.
-        real_get_compiled = compiled_mod.get_compiled_catalog_async
+        real_get_compiled = compiled_mod.confirmed_catalog
         real_list_user_subagents = subagent_fanout.list_user_subagents
 
         # 1) Update (check_overrides=True): incoming omits model or writes model: inherit,
         #    while user's still-active override points to a retired team model -> must reject.
         compiled_spy = create_autospec(real_get_compiled, return_value=cat_retired)
-        monkeypatch.setattr(compiled_mod, "get_compiled_catalog_async", compiled_spy)
-        monkeypatch.setattr(tmc_service, "get_compiled_catalog_async", compiled_spy)
+        monkeypatch.setattr(compiled_mod, "confirmed_catalog", compiled_spy)
+        monkeypatch.setattr(tmc_service, "confirmed_catalog", compiled_spy)
         monkeypatch.setattr(
             subagent_fanout,
             "list_user_subagents",
@@ -8483,8 +8483,8 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
         #    override queries completely; declared retired model still rejects without override read.
         compiled_spy_install = create_autospec(real_get_compiled, return_value=cat_retired)
         list_spy_install = create_autospec(real_list_user_subagents, return_value=[])
-        monkeypatch.setattr(compiled_mod, "get_compiled_catalog_async", compiled_spy_install)
-        monkeypatch.setattr(tmc_service, "get_compiled_catalog_async", compiled_spy_install)
+        monkeypatch.setattr(compiled_mod, "confirmed_catalog", compiled_spy_install)
+        monkeypatch.setattr(tmc_service, "confirmed_catalog", compiled_spy_install)
         monkeypatch.setattr(subagent_fanout, "list_user_subagents", list_spy_install)
         asyncio.run(
             subagent_fanout._validate_plugin_subagent_models_under_lock(
@@ -8508,8 +8508,8 @@ class TestR12AllowlistSourceAndPluginOverrideValidation:
         #    list_user_subagents query (keeps test_plugin_subagent_lifecycle.py free of extra SQL).
         compiled_spy_nodb = create_autospec(real_get_compiled, return_value=cat_no_db)
         list_spy_nodb = create_autospec(real_list_user_subagents, return_value=[])
-        monkeypatch.setattr(compiled_mod, "get_compiled_catalog_async", compiled_spy_nodb)
-        monkeypatch.setattr(tmc_service, "get_compiled_catalog_async", compiled_spy_nodb)
+        monkeypatch.setattr(compiled_mod, "confirmed_catalog", compiled_spy_nodb)
+        monkeypatch.setattr(tmc_service, "confirmed_catalog", compiled_spy_nodb)
         monkeypatch.setattr(subagent_fanout, "list_user_subagents", list_spy_nodb)
         asyncio.run(
             subagent_fanout._validate_plugin_subagent_models_under_lock(

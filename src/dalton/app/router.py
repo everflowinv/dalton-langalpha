@@ -679,7 +679,7 @@ async def get_team_model_revision_endpoint(
 ) -> dict[str, Any]:
     await _require_catalog_admin(user_id)
     from src.dalton.database.team_model_catalog import get_catalog_revision
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
     from src.dalton.services.team_model_catalog.constants import CATALOG_REVISION_HEADER
     from src.dalton.services.team_model_catalog.service import (
         sanitize_revision_record_for_capabilities,
@@ -691,7 +691,7 @@ async def get_team_model_revision_endpoint(
             status_code=404,
             detail={"code": "revision_not_found", "message": f"Revision {revision} not found."},
         )
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     response.headers[CATALOG_REVISION_HEADER] = str(compiled.revision)
     sanitized_row = sanitize_revision_record_for_capabilities(
         row, oauth_sync_enabled=compiled.oauth_sync_enabled

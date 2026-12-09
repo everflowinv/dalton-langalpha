@@ -94,14 +94,14 @@ async def _validate_plugin_subagent_models_under_lock(
             return
 
     from src.dalton.services.team_model_catalog.compiled import (
-        get_compiled_catalog_async,
+        confirmed_catalog,
     )
     from src.dalton.services.team_model_catalog.service import (
         assert_model_not_retired_under_lock,
     )
     from src.server.database.plugin_subagents import plugin_key
 
-    compiled = await get_compiled_catalog_async(conn=conn)
+    compiled = await confirmed_catalog(conn=conn)
     if not compiled.from_db:
         return
 

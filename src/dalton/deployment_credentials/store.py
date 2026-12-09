@@ -380,15 +380,9 @@ def _validate_apns_private_key_pem(pem_text: str) -> bool:
 
 def _resolve_in_memory_dalton_meta() -> Mapping[str, Any]:
     """Return ``dalton_meta`` from the in-memory compiled catalog with zero sync DB I/O."""
-    from src.dalton.services.team_model_catalog.compiled import (
-        get_cached_compiled_catalog_no_io,
-        get_compiled_catalog_sync,
-    )
+    from src.dalton.services.team_model_catalog.compiled import current_catalog
 
-    cached = get_cached_compiled_catalog_no_io()
-    if cached is not None and isinstance(cached.dalton_meta, Mapping):
-        return cached.dalton_meta
-    compiled = get_compiled_catalog_sync(allow_db=False)
+    compiled = current_catalog()
     return compiled.dalton_meta if isinstance(compiled.dalton_meta, Mapping) else {}
 
 
@@ -1128,15 +1122,11 @@ async def write_settings(
 
         if loaded_catalog is None:
             from src.dalton.database.team_model_catalog import is_conversation_db_pool_open
-            from src.dalton.services.team_model_catalog.compiled import (
-                get_cached_compiled_catalog_no_io,
-                get_compiled_catalog_async,
-            )
+            from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-            loaded_catalog = get_cached_compiled_catalog_no_io()
-            if loaded_catalog is None and is_conversation_db_pool_open():
+            if is_conversation_db_pool_open():
                 try:
-                    loaded_catalog = await get_compiled_catalog_async(fail_on_db_error=True)
+                    loaded_catalog = await confirmed_catalog(fail_on_db_error=True)
                 except Exception as exc:
                     raise DeploymentSettingCatalogUnavailableError(
                         "Team model catalog is temporarily unavailable"

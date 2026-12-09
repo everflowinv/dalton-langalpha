@@ -121,7 +121,7 @@ def _sample_upstream_providers() -> dict[str, Any]:
     }
 
 
-_ORIG_GET_COMPILED_CATALOG_ASYNC = compiled_mod.get_compiled_catalog_async
+_ORIG_GET_COMPILED_CATALOG_ASYNC = compiled_mod.confirmed_catalog
 _ORIG_LIST_CATALOG_PROVIDER_CREDENTIALS = service_mod.list_catalog_provider_credentials
 _ORIG_GET_CATALOG_ROW = service_mod.get_catalog_row
 
@@ -153,7 +153,7 @@ def _patch_overview_dependencies(
             "updated_at": None,
         },
     )
-    monkeypatch.setattr(service_mod, "get_compiled_catalog_async", get_compiled_mock)
+    monkeypatch.setattr(service_mod, "confirmed_catalog", get_compiled_mock)
     monkeypatch.setattr(service_mod, "list_catalog_provider_credentials", list_creds_mock)
     monkeypatch.setattr(service_mod, "get_catalog_row", get_row_mock)
 
@@ -630,7 +630,7 @@ def test_list_revisions_view_prunes_oauth_fields_when_native_oauth_sync_disabled
         upstream_providers_override=_sample_upstream_providers(),
     )
     get_compiled_mock = create_autospec(
-        compiled_mod.get_compiled_catalog_async, return_value=compiled
+        compiled_mod.confirmed_catalog, return_value=compiled
     )
     list_revs_mock = create_autospec(
         service_mod.list_catalog_revisions,
@@ -667,7 +667,7 @@ def test_list_revisions_view_prunes_oauth_fields_when_native_oauth_sync_disabled
             }
         ],
     )
-    monkeypatch.setattr(service_mod, "get_compiled_catalog_async", get_compiled_mock)
+    monkeypatch.setattr(service_mod, "confirmed_catalog", get_compiled_mock)
     monkeypatch.setattr(service_mod, "list_catalog_revisions", list_revs_mock)
 
     view = asyncio.run(service_mod.list_revisions_view())
@@ -696,9 +696,9 @@ def test_catalog_revision_header_middleware_emits_only_when_dalton_enabled(
         upstream_providers_override=_sample_upstream_providers(),
     )
     get_compiled_mock = create_autospec(
-        compiled_mod.get_compiled_catalog_async, return_value=compiled
+        compiled_mod.confirmed_catalog, return_value=compiled
     )
-    monkeypatch.setattr(compiled_mod, "get_compiled_catalog_async", get_compiled_mock)
+    monkeypatch.setattr(compiled_mod, "confirmed_catalog", get_compiled_mock)
 
     async def _dummy_app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -781,7 +781,7 @@ def test_revision_detail_omits_historical_payload_and_secrets_while_preserving_u
 
     orig_require_admin = dalton_router._require_catalog_admin
     orig_get_revision = db_catalog.get_catalog_revision
-    orig_get_compiled = compiled_mod.get_compiled_catalog_async
+    orig_get_compiled = compiled_mod.confirmed_catalog
 
     for oauth_enabled in (True, False):
         compiled = compile_catalog_from_payload(
@@ -797,7 +797,7 @@ def test_revision_detail_omits_historical_payload_and_secrets_while_preserving_u
         get_compiled_mock = create_autospec(orig_get_compiled, return_value=compiled)
         monkeypatch.setattr(dalton_router, "_require_catalog_admin", require_admin_mock)
         monkeypatch.setattr(db_catalog, "get_catalog_revision", get_rev_mock)
-        monkeypatch.setattr(compiled_mod, "get_compiled_catalog_async", get_compiled_mock)
+        monkeypatch.setattr(compiled_mod, "confirmed_catalog", get_compiled_mock)
 
         resp = Response()
         result = asyncio.run(
@@ -1741,3 +1741,184 @@ def test_whitespace_notional_ref_preserves_legacy_lookup_order_and_snapshot_cost
         "output": 18.0,
         "cached_input": 0.9,
     }
+
+
+def test_catalog_middleware_confirms_catalog_before_write_handlers_on_stale_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker still holding an older revision sees the new team model inside chat/preference writes."""
+    from src.dalton import settings as dalton_settings
+    from src.dalton.database import team_model_catalog as tmc_db
+    from src.llms.llm import LLM
+
+    new_key = "team-added-step5-model"
+    new_payload = compiled_mod.empty_catalog_payload()
+    new_payload["models"] = {
+        new_key: {"provider": "openai", "model_id": new_key, "visible": True}
+    }
+    head = {
+        "revision": 2,
+        "payload_sha256": "sha-2",
+        "legacy_sync_import_status": "not_applicable",
+        "last_known_legacy_retired": [],
+    }
+    monkeypatch.setattr(
+        tmc_db, "get_catalog_head", create_autospec(tmc_db.get_catalog_head, return_value=head)
+    )
+    monkeypatch.setattr(
+        tmc_db,
+        "get_catalog_row",
+        create_autospec(tmc_db.get_catalog_row, return_value={**head, "payload": new_payload}),
+    )
+    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
+
+    seen: dict[str, bool] = {}
+
+    async def _handler(scope, receive, send):
+        seen[scope["method"]] = new_key in LLM.get_model_config().llm_config
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw = follow_mod.CatalogRevisionHeaderMiddleware(_handler)
+
+    async def _invoke(method: str, path: str) -> None:
+        async def _receive():
+            return {"type": "http.request", "body": b""}
+
+        async def _send(_msg):
+            return None
+
+        await mw({"type": "http", "method": method, "path": path}, _receive, _send)
+
+    compiled_mod.reset_catalog_caches_for_tests()
+    try:
+        compiled_mod.cache_compiled_catalog(
+            compile_catalog_from_payload(compiled_mod.empty_catalog_payload(), revision=1)
+        )
+        assert new_key not in LLM.get_model_config().llm_config
+
+        asyncio.run(_invoke("PUT", "/api/v1/users/me/preferences"))
+        assert seen["PUT"] is True
+        assert compiled_mod.current_catalog().revision == 2
+
+        compiled_mod.reset_catalog_caches_for_tests()
+        compiled_mod.cache_compiled_catalog(
+            compile_catalog_from_payload(compiled_mod.empty_catalog_payload(), revision=1)
+        )
+        asyncio.run(_invoke("POST", "/api/v1/threads/th-1/messages"))
+        assert seen["POST"] is True
+    finally:
+        compiled_mod.reset_catalog_caches_for_tests()
+
+
+def test_stale_worker_chat_write_keeps_preference_for_new_team_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a worker still holding the older revision, a chat write does not scrub a pref naming the new team model."""
+    from src.dalton import settings as dalton_settings
+    from src.dalton.database import team_model_catalog as tmc_db
+    from src.server.database import user as user_db
+    from src.server.services.llm import availability, user_models
+
+    new_key = "team-added-step5-pref-model"
+    new_payload = compiled_mod.empty_catalog_payload()
+    new_payload["models"] = {
+        new_key: {"provider": "openai", "model_id": new_key, "visible": True}
+    }
+    head = {
+        "revision": 2,
+        "payload_sha256": "sha-2",
+        "legacy_sync_import_status": "not_applicable",
+        "last_known_legacy_retired": [],
+    }
+    monkeypatch.setattr(
+        tmc_db, "get_catalog_head", create_autospec(tmc_db.get_catalog_head, return_value=head)
+    )
+    monkeypatch.setattr(
+        tmc_db,
+        "get_catalog_row",
+        create_autospec(tmc_db.get_catalog_row, return_value={**head, "payload": new_payload}),
+    )
+    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
+    monkeypatch.setattr(
+        user_models,
+        "get_model_preference",
+        create_autospec(
+            user_models.get_model_preference, return_value={"preferred_model": new_key}
+        ),
+    )
+    monkeypatch.setattr(
+        user_db,
+        "invalidate_user_prefs_cache",
+        create_autospec(user_db.invalidate_user_prefs_cache, return_value=None),
+    )
+    upsert_spy = create_autospec(user_db.upsert_user_preferences, return_value=None)
+    monkeypatch.setattr(user_db, "upsert_user_preferences", upsert_spy)
+
+    removed_seen: list[list[tuple[str, str]]] = []
+
+    async def _chat_handler(scope, receive, send):
+        removed_seen.append(await availability.cleanup_stale_model_preferences("u-1"))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw = follow_mod.CatalogRevisionHeaderMiddleware(_chat_handler)
+
+    async def _receive():
+        return {"type": "http.request", "body": b""}
+
+    async def _send(_msg):
+        return None
+
+    compiled_mod.reset_catalog_caches_for_tests()
+    try:
+        compiled_mod.cache_compiled_catalog(
+            compile_catalog_from_payload(compiled_mod.empty_catalog_payload(), revision=1)
+        )
+        asyncio.run(
+            mw(
+                {"type": "http", "method": "POST", "path": "/api/v1/threads/th-1/messages"},
+                _receive,
+                _send,
+            )
+        )
+        assert removed_seen == [[]]
+        upsert_spy.assert_not_called()
+    finally:
+        compiled_mod.reset_catalog_caches_for_tests()
+
+
+def test_catalog_middleware_confirms_on_thread_and_preference_writes_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every non-GET under /api/v1/threads/ and on preferences confirms first; GET does not."""
+    from src.dalton import settings as dalton_settings
+
+    compiled = compile_catalog_from_payload(compiled_mod.empty_catalog_payload(), revision=3)
+    confirm_spy = create_autospec(compiled_mod.confirmed_catalog, return_value=compiled)
+    monkeypatch.setattr(compiled_mod, "confirmed_catalog", confirm_spy)
+    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
+
+    async def _handler(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw = follow_mod.CatalogRevisionHeaderMiddleware(_handler)
+
+    def _confirm_calls(method: str, path: str) -> int:
+        confirm_spy.reset_mock()
+
+        async def _receive():
+            return {"type": "http.request", "body": b""}
+
+        async def _send(_msg):
+            return None
+
+        asyncio.run(mw({"type": "http", "method": method, "path": path}, _receive, _send))
+        return confirm_spy.await_count
+
+    assert _confirm_calls("PATCH", "/api/v1/threads/th-1") == 1
+    assert _confirm_calls("POST", "/api/v1/threads/th-1/summarize") == 1
+    assert _confirm_calls("PUT", "/api/v1/users/me/preferences") >= 1
+    assert _confirm_calls("GET", "/api/v1/threads/th-1") == 0
+    assert _confirm_calls("POST", "/api/v1/workspaces") == 0

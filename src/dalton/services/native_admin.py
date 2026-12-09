@@ -41,7 +41,7 @@ from src.dalton.services.model_references import ReferenceSourceUnavailable
 from src.dalton.services.team_model_catalog.compiled import (
     cache_compiled_catalog,
     compile_catalog_from_payload,
-    get_compiled_catalog_async,
+    confirmed_catalog,
 )
 from src.dalton.services.team_model_catalog.constants import CATALOG_SCHEMA
 from src.dalton.services.team_model_catalog.follow import (
@@ -121,7 +121,7 @@ async def run_native_check(*, user_id: str) -> dict[str, Any]:
             try:
                 listings = await collect_native_listings(user_id)
 
-                compiled = await get_compiled_catalog_async(conn=conn)
+                compiled = await confirmed_catalog(conn=conn)
                 llm_config = compiled.model_config.llm_config or {}
                 awaiting_keys = {
                     key
@@ -755,7 +755,7 @@ async def get_native_status() -> dict[str, Any]:
     """Last check/sync runs, per-provider rows, and DB-backed retired models (no fetch)."""
     last_check, last_sync = await fetch_recent_native_runs()
     last_succeeded = await fetch_last_succeeded_native_check()
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     cat_row = await get_catalog_row()
     check_diff = (last_succeeded or {}).get("diff") or {}
 

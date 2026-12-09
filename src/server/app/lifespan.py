@@ -290,6 +290,8 @@ class FenceSetupFailed(RuntimeError):
 #: Tries, and how long each waits for its first connection, before a start
 #: the configuration fences refuses to go on unfenced.
 _FENCE_ATTEMPTS = 3
+# DALTON-HOOK(team-model-catalog): bound the startup catalog prewarm
+_TEAM_CATALOG_PREWARM_TIMEOUT_S = 15
 _FENCE_WAIT_S = 10.0
 
 
@@ -947,6 +949,19 @@ async def _lifespan(
             )
     except Exception as e:
         logger.warning(f"Failed to clear stale backend drain state on startup: {e}")
+
+    # DALTON-HOOK(team-model-catalog): load the confirmed team catalog before due automations resolve models
+    try:
+        from src.dalton.settings import is_dalton_enabled
+
+        if is_dalton_enabled():
+            from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
+
+            await asyncio.wait_for(
+                confirmed_catalog(), timeout=_TEAM_CATALOG_PREWARM_TIMEOUT_S
+            )
+    except Exception as exc:  # includes TimeoutError: start serving on the in-memory catalog
+        logger.warning(f"Team model catalog startup prewarm failed: {exc!r}")
 
     # Start AutomationScheduler (polling loop for time-based triggers)
     try:

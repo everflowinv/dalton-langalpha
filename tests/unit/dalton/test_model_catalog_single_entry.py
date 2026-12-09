@@ -19,18 +19,14 @@ PERMANENT_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
-# Temporary allowlist: files cleared in Steps 4–6 of the lean model registry refactor.
-TEMP_ALLOWLIST_STEPS_4_TO_6: frozenset[str] = frozenset(
+# Temporary allowlist: files cleared in Step 6 of the lean model registry refactor.
+TEMP_ALLOWLIST_STEP_6: frozenset[str] = frozenset(
     {
-        "src/dalton/llm/role_policy.py",  # Step 4: remove ModelConfig() fallback
-        "src/dalton/deployment_credentials/catalog.py",  # Step 5: LLM._model_config
-        "src/dalton/services/openclaw_admin.py",  # Step 5: LLM._model_config
-        "src/dalton/services/team_model_catalog/follow.py",  # Step 5: LLM._model_config
         "src/dalton/llm/notional_pricing.py",  # Step 6: NATIVE_OVERLAY_PATH fallback
     }
 )
 
-ALLOWED_FILES: frozenset[str] = PERMANENT_ALLOWLIST | TEMP_ALLOWLIST_STEPS_4_TO_6
+ALLOWED_FILES: frozenset[str] = PERMANENT_ALLOWLIST | TEMP_ALLOWLIST_STEP_6
 
 
 def _scan_bypass_patterns(path: Path) -> set[str]:
@@ -72,7 +68,7 @@ def test_catalog_entry_guard_no_bypass_reads() -> None:
 
     unexpected = {p: hits for p, hits in found.items() if p not in ALLOWED_FILES}
     assert not unexpected, (
-        "Dalton files must read the model catalog via LLM.get_model_config() / "
-        "get_compiled_catalog_async() / load_dalton_meta(), not bypass it: "
+        "Dalton files must read the model catalog via current_catalog() / "
+        "confirmed_catalog() (or LLM.get_model_config() / load_dalton_meta()), not bypass it: "
         f"{unexpected}"
     )

@@ -677,9 +677,9 @@ def build_effective_catalog_snapshot(
     snapshot instead of writing one with ``key_fingerprint=None``).
     """
     from src.dalton.llm.notional_pricing import resolve_notional_card
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_sync
+    from src.dalton.services.team_model_catalog.compiled import current_catalog
 
-    cat = compiled if compiled is not None else get_compiled_catalog_sync()
+    cat = compiled if compiled is not None else current_catalog()
     mc = cat.model_config
     llm_cfg = mc.llm_config or {}
     meta_map = cat.dalton_meta or {}
@@ -1137,9 +1137,9 @@ async def ensure_run_catalog_snapshot(
         backfill_run_catalog_snapshot,
         list_catalog_provider_credentials,
     )
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-    compiled = await get_compiled_catalog_async(conn=conn)
+    compiled = await confirmed_catalog(conn=conn)
     llm_cfg = compiled.model_config.llm_config or {}
     needs_variant_creds = any(
         isinstance(llm_cfg.get(k), Mapping)

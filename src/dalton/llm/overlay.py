@@ -634,8 +634,8 @@ def load_dalton_meta(
     ``*-oauth`` keys whenever ``CapabilityId.NATIVE_OAUTH_SYNC`` is disabled (§2.2 #1).
     """
     from src.dalton.services.team_model_catalog.compiled import (
+        current_catalog,
         deep_merge_patch_with_null_delete,
-        get_compiled_catalog_sync,
     )
 
     oauth_on = _is_native_oauth_sync_enabled()
@@ -646,12 +646,8 @@ def load_dalton_meta(
         and not _in_upstream_raw_manifest_test()
         and not _has_disk_overlay_test_override()
     ):
-        try:
-            compiled = get_compiled_catalog_sync()
-            if compiled is not None and isinstance(compiled.dalton_meta, dict):
-                return copy.deepcopy(compiled.dalton_meta)
-        except Exception as exc:
-            logger.debug("CompiledCatalog dalton_meta read skipped; falling back to disk: %s", exc)
+        # Read-only view of the compiled catalog: callers that mutate it copy first.
+        return current_catalog().dalton_meta
 
     meta: dict[str, dict[str, Any]] = {}
     retired_keys: set[str] = set()

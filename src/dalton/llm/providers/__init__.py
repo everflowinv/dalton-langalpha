@@ -79,10 +79,10 @@ def ensure_provider_enabled(provider: str, parent_provider: str | None = None) -
     if not parent_norm:
         try:
             from src.dalton.services.team_model_catalog.compiled import (
-                get_in_memory_compiled_catalog,
+                current_catalog,
             )
 
-            mc = get_in_memory_compiled_catalog().model_config
+            mc = current_catalog().model_config
             if mc is not None:
                 parent_norm = (mc.get_parent_provider(provider) or "").strip().lower()
         except Exception:

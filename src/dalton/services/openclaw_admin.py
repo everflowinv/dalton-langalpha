@@ -273,14 +273,7 @@ async def probe_health(user_id: str | None = None) -> dict[str, Any]:
 
 
 def _invalidate_local_worker_model_caches() -> None:
-    """Clear `LLM._model_config` and the provider-catalog caches on the current worker."""
-    try:
-        from src.llms.llm import LLM
-
-        LLM._model_config = None
-    except Exception:
-        pass
-
+    """Clear the provider-catalog caches on the current worker."""
     # DALTON-HOOK(catalog-cache): the published catalog, its key-candidate map
     # and the per-user available-models cache all derive from the overlay.
     try:

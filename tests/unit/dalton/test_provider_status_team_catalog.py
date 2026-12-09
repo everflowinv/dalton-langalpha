@@ -8,7 +8,6 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from src.dalton.database import team_model_catalog as tmc_db
 from src.dalton.llm import complete as complete_mod
 from src.dalton.llm import model_prefs as model_prefs_mod
 from src.dalton.llm import providers as providers_mod
@@ -66,8 +65,8 @@ def _stub_provider_status_io(
 
     monkeypatch.setattr(
         compiled_mod,
-        "get_compiled_catalog_async",
-        create_autospec(compiled_mod.get_compiled_catalog_async, return_value=compiled),
+        "confirmed_catalog",
+        create_autospec(compiled_mod.confirmed_catalog, return_value=compiled),
     )
     monkeypatch.setattr(
         ps_mod,
@@ -256,45 +255,23 @@ async def test_provider_status_catalog_variant_configured_uses_team_binding_only
     assert row_unbound["configured"] is False
 
 
-def test_catalog_entry_hot_path_readers_never_call_get_catalog_head_sync(
+def test_catalog_entry_hot_path_readers_read_current_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hot-path sync readers read in-memory compiled catalog and never call get_catalog_head_sync."""
+    """Hot-path sync readers read the worker's in-memory compiled catalog."""
     compiled = _build_team_compiled_catalog()
-    head_sync_spy = create_autospec(
-        tmc_db.get_catalog_head_sync,
-        side_effect=AssertionError("hot-path reader must not query DB synchronously"),
-    )
-    monkeypatch.setattr(tmc_db, "get_catalog_head_sync", head_sync_spy)
-    monkeypatch.setattr(
-        tmc_db,
-        "is_conversation_db_pool_open",
-        create_autospec(tmc_db.is_conversation_db_pool_open, return_value=True),
-    )
-
-    # 1. Warm in-memory cache
-    cached_no_io_spy = create_autospec(
-        compiled_mod.get_cached_compiled_catalog_no_io, return_value=compiled
-    )
+    current_spy = create_autospec(compiled_mod.current_catalog, return_value=compiled)
     disabled_spy = create_autospec(
         providers_mod.get_disabled_providers, return_value={"openai"}
     )
-    monkeypatch.setattr(compiled_mod, "get_cached_compiled_catalog_no_io", cached_no_io_spy)
+    monkeypatch.setattr(compiled_mod, "current_catalog", current_spy)
     monkeypatch.setattr(providers_mod, "get_disabled_providers", disabled_spy)
 
     assert xai_client_mod.resolve_xai_supports_reasoning_effort("grok-4.7-oauth") is True
     assert xai_client_mod.resolve_xai_supports_reasoning_effort("grok-unknown-no-entry") is True
     with pytest.raises(providers_mod.ProviderDisabledError):
         providers_mod.ensure_provider_enabled("openai-team-relay")
-
-    # 2. Cold in-memory cache -> falls back to get_compiled_catalog_sync(allow_db=False), still no DB
-    cached_no_io_spy.return_value = None
-    disabled_spy.return_value = {"deepseek"}
-
-    assert xai_client_mod.resolve_xai_supports_reasoning_effort("grok-4.7-build-fast-oauth") is False
-    providers_mod.ensure_provider_enabled("xai")
-
-    head_sync_spy.assert_not_called()
+    assert current_spy.call_count >= 1
 
 
 def test_catalog_entry_sync_readers_honor_compiled_catalog(
@@ -353,13 +330,8 @@ def test_catalog_entry_sync_readers_honor_compiled_catalog(
     monkeypatch.setattr(LLM, "_model_config", None)
     monkeypatch.setattr(
         compiled_mod,
-        "get_cached_compiled_catalog_no_io",
-        create_autospec(compiled_mod.get_cached_compiled_catalog_no_io, return_value=compiled),
-    )
-    monkeypatch.setattr(
-        compiled_mod,
-        "get_compiled_catalog_sync",
-        create_autospec(compiled_mod.get_compiled_catalog_sync, return_value=compiled),
+        "current_catalog",
+        create_autospec(compiled_mod.current_catalog, return_value=compiled),
     )
 
     # A4: _build_catalog_model_set(None) sees team-added model via in-memory compiled catalog

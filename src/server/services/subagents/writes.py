@@ -320,24 +320,16 @@ async def _validate_subagent_model_under_lock(
         )
         raise SubagentInvalid([FieldError("model", msg)]) from None
 
+    # The in-lock confirmed catalog is already this worker's current catalog.
     if ctx is not None and compiled is not None:
-        from src.llms.llm import LLM as LLMFactory
-
-        # Ensure model_on_plan evaluates against the live in-lock compiled catalog.
-        prev_mc = LLMFactory._model_config
-        LLMFactory._model_config = compiled.model_config
-        try:
-            if not await ctx.model_on_plan(model_name):
-                raise SubagentInvalid([
-                    FieldError(
-                        "model",
-                        f"{model_name} isn't on your plan. Add your own key for its provider, "
-                        "or pick another model.",
-                    )
-                ])
-        finally:
-            if prev_mc is not None and getattr(prev_mc, "catalog_revision", None) == compiled.revision:
-                LLMFactory._model_config = prev_mc
+        if not await ctx.model_on_plan(model_name):
+            raise SubagentInvalid([
+                FieldError(
+                    "model",
+                    f"{model_name} isn't on your plan. Add your own key for its provider, "
+                    "or pick another model.",
+                )
+            ])
 
 
 async def apply_save(

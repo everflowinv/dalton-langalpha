@@ -52,9 +52,9 @@ def test_catalog_added_model_is_reported_and_catalog_hidden_model_is_not_availab
     monkeypatch.setenv("ACME_API_KEY", "k")
     monkeypatch.setattr(
         compiled_mod,
-        "get_compiled_catalog_async",
+        "confirmed_catalog",
         create_autospec(
-            compiled_mod.get_compiled_catalog_async,
+            compiled_mod.confirmed_catalog,
             return_value=_compiled(llm_config, providers),
         ),
     )
@@ -95,9 +95,9 @@ def test_catalog_defined_provider_requires_team_credential_key(
     monkeypatch.setenv("OPENAI_API_KEY", "parent-env-key")
     monkeypatch.setattr(
         compiled_mod,
-        "get_compiled_catalog_async",
+        "confirmed_catalog",
         create_autospec(
-            compiled_mod.get_compiled_catalog_async,
+            compiled_mod.confirmed_catalog,
             return_value=_compiled(llm_config, providers),
         ),
     )

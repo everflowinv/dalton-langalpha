@@ -178,9 +178,9 @@ async def get_providers_status(*, user_id: str) -> dict[str, Any]:
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     mc = compiled.model_config
     llm_cfg = (mc.llm_config if mc is not None else None) or {}
     flat_providers = (mc.flat_providers if mc is not None else None) or {}
@@ -610,9 +610,9 @@ async def probe_provider(
     if not user_id or not str(user_id).strip():
         raise ValueError("user_id is required")
     user_id = str(user_id).strip()
-    from src.dalton.services.team_model_catalog.compiled import get_compiled_catalog_async
+    from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-    compiled = await get_compiled_catalog_async()
+    compiled = await confirmed_catalog()
     mc = compiled.model_config
     llm_cfg = (mc.llm_config if mc is not None else None) or {}
     compiled_meta = getattr(compiled, "dalton_meta", None)
