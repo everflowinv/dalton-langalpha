@@ -26,6 +26,9 @@ from src.dalton.services.report_delivery import (
     set_report_delivery_config,
 )
 from src.dalton.tools.knowledge_tools import _extract_run_identity
+from src.dalton.turn_origin import (
+    is_unattended_automation_turn as _is_unattended_automation_turn,
+)
 from src.tools.secretary._commands import (
     InjectedToolCallId,
     hitl_confirm,
@@ -72,26 +75,6 @@ def _error_command(
     }
     payload.update(extra)
     return _tool_command(payload, tool_call_id)
-
-
-def _is_unattended_automation_turn(config: RunnableConfig | None) -> bool:
-    """True when invoked inside an unattended background automation turn."""
-    if not isinstance(config, Mapping):
-        return False
-    cfg = config.get("configurable")
-    if not isinstance(cfg, Mapping):
-        return False
-    if str(cfg.get("automation_execution_id") or "").strip():
-        return True
-    if str(cfg.get("platform") or "").strip().lower() == "automation":
-        return True
-    surface = cfg.get("surface")
-    if (
-        isinstance(surface, Mapping)
-        and str(surface.get("platform") or "").strip().lower() == "automation"
-    ):
-        return True
-    return False
 
 
 def _extract_confirm_token(response: Any) -> str | None:

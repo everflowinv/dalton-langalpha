@@ -414,3 +414,69 @@ def test_push_payload_is_not_a_report_payload() -> None:
     assert card_push.is_card_push_payload(payload)
     assert not reports.is_automation_report_payload(payload)
     json.dumps(payload)
+
+
+# --- same push id, another sender or other targets ---------------------------
+
+
+class _Conn:
+    def __init__(self, cur: Any) -> None:
+        self.cur = cur
+
+    def transaction(self) -> Any:
+        return _Ctx(None)
+
+    def cursor(self, row_factory: Any = None) -> Any:
+        return _Ctx(self.cur)
+
+
+class _Ctx:
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    async def __aenter__(self) -> Any:
+        return self.value
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("row_user", "row_target"),
+    [("someone-else", _GROUP), (_SENDER_UID, "feishu:chat:oc_example_other_group")],
+)
+@pytest.mark.asyncio
+async def test_same_push_id_for_another_sender_or_targets_is_refused(
+    monkeypatch: pytest.MonkeyPatch, row_user: str, row_target: str
+) -> None:
+    _patch_world(monkeypatch)
+    thread = str(uuid4())
+    checked = await card_push.check_card_push(
+        sender_user_id=_SENDER_UID, thread_id=thread, targets=[_GROUP], cards=[_card()]
+    )
+    assert isinstance(checked, card_push.CheckedCardPush)
+    cur = _Cursor(
+        [
+            {
+                "delivery_id": str(uuid4()),
+                "user_id": row_user,
+                "target": row_target,
+                "payload_json": {"source": "card_push", "content_sha256": checked.content_sha256},
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        card_push,
+        "get_db_connection",
+        create_autospec(card_push.get_db_connection, side_effect=lambda *a, **k: _Ctx(_Conn(cur))),
+    )
+    result = await card_push.save_card_push(
+        push_id=str(uuid4()),
+        sender_user_id=_SENDER_UID,
+        thread_id=thread,
+        targets=[_GROUP],
+        cards=[_card()],
+    )
+    assert result["ok"] is False
+    assert result["code"] == "scope_changed"
+    assert not any("INSERT" in sql for sql in cur.statements)

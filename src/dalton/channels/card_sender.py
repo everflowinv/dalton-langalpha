@@ -64,6 +64,10 @@ class ChannelCardSender(Protocol):
         """Minimal shape every stored card must have (full checks are in ``prepare_cards``)."""
         ...
 
+    def preview_lines(self, card: Mapping[str, Any]) -> list[str]:
+        """Plain-text preview for a confirmation card: the title, then the first lines of text."""
+        ...
+
     async def list_group_targets(self) -> list[TargetOption]:
         """Groups of this channel that are open for reports."""
         ...
