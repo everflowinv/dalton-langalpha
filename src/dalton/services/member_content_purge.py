@@ -6,12 +6,14 @@ works from the same lists however often it is retried. :func:`find_live_referenc
 scans everything that survives the plan for object keys and ``upload_id``\\ s
 still in use, and :func:`unreferenced_candidates` keeps only the candidates
 nothing else holds. :func:`purge_sandboxes` and :func:`delete_plan_threads`
-carry out the plan's workspaces, computers and threads (4b-1). Both shapes
+carry out the plan's workspaces, computers and threads (4b-1);
+:func:`delete_unreferenced_objects` its objects (4b-2). Both shapes
 (Everflow and the core install) run it alike.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -128,14 +130,22 @@ async def compute_content_plan(conn: Any, user_id: str, *, transfer: bool = Fals
         automation_ids=await sql.select_personal_automations(conn, user_id, keep),
     )
 
-    found: dict[tuple[str, str], Candidate] = {}
+    # One entry per object, holding every plan record that names it: rows
+    # sharing a key (two transcription jobs on one source) are all deleted,
+    # the object once.
+    found: dict[tuple[str, str], list[Candidate]] = {}
 
     def add(c: Candidate) -> None:
         if not c.key:
             return
-        held = found.get((c.bucket, _ref_key(c.key)))
-        if held is None or (held.row is None and c.row is not None):
-            found[(c.bucket, _ref_key(c.key))] = c
+        held = found.setdefault((c.bucket, _ref_key(c.key)), [])
+        if c.row is None:
+            if not held:
+                held.append(c)
+            return
+        held[:] = [h for h in held if h.row is not None]
+        if all((h.role, h.row) != (c.role, c.row) for h in held):
+            held.append(c)
 
     for rid, key in await user_chat_attachment_keys(conn, user_id):
         add(Candidate("attachment", BUCKET_MAIN, key, rid))
@@ -156,7 +166,9 @@ async def compute_content_plan(conn: Any, user_id: str, *, transfer: bool = Fals
         for rid, key in await memo_binary_keys(conn, label):
             add(Candidate("memo", BUCKET_MAIN, key, rid))
 
-    plan.candidates = sorted(found.values(), key=lambda c: (c.role, c.key))
+    plan.candidates = sorted(
+        (c for held in found.values() for c in held), key=lambda c: (c.role, c.key, c.row or "")
+    )
     return plan
 
 
@@ -294,3 +306,85 @@ async def delete_plan_threads(plan: ContentPlan, *, renew: Renew) -> int:
             before_delete=lambda conn, tid=thread_id: pending_work.thread_deleted(tid, conn=conn),
         )
     return len(plan.delete_thread_ids)
+
+
+OBJECTS_PER_RENEW = 50
+
+# Plan records that hold a candidate's object; deleted once their objects are.
+_ROW_ROLES = frozenset({"attachment", "chat_upload", "transcription"})
+
+
+def _bucket_deleter(c: Candidate) -> Callable[[str], bool] | None:
+    """The existing delete for the candidate's bucket, or ``None`` when that bucket is not configured.
+
+    The main bucket's delete is a stub answering ``False`` with storage off,
+    so an unconfigured bucket holds nothing to delete.
+    """
+    if c.role == "chart_snapshot":
+        from src.dalton import channel_snapshot_storage
+
+        if not channel_snapshot_storage.is_snapshot_storage_configured():
+            return None
+        return channel_snapshot_storage.delete_snapshot_object
+    if c.bucket == BUCKET_CHAT_UPLOAD:
+        from src.dalton import chat_upload_storage
+
+        if not chat_upload_storage.is_chat_upload_storage_configured():
+            return None
+        return chat_upload_storage.delete_object
+    if c.bucket == BUCKET_ASR:
+        from src.dalton import transcription_storage
+
+        if not transcription_storage.is_transcription_storage_configured():
+            return None
+        return transcription_storage.delete_object
+    from src.utils import storage
+
+    if not storage.is_storage_enabled():
+        return None
+    return storage.delete_object
+
+
+async def delete_unreferenced_objects(
+    plan: ContentPlan, *, renew: Renew
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """Recheck the plan's candidates and delete the objects nothing outside it holds (§11.4).
+
+    The check reads everything surviving in one read-only snapshot. Each
+    unreferenced object goes through its bucket's delete; a delete answering
+    ``False`` (bucket configured) or raising raises, for the step to retry the
+    whole frozen list. Answers ``(rows, stats)``: the plan records whose
+    objects are all deleted and none still referenced, ``{role: [row ids]}``,
+    for the caller to delete; and counts for ``summary_json``.
+    """
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            refs = await find_live_references(conn, plan)
+    free = unreferenced_candidates(plan, refs)
+    held = {(c.role, c.row) for c in plan.candidates if refs.holds(c)}
+    objects = list({(c.bucket, _ref_key(c.key)): c for c in free}.values())
+
+    for i, c in enumerate(objects):
+        if i % OBJECTS_PER_RENEW == 0:
+            await renew()
+        delete = _bucket_deleter(c)
+        if delete is None:
+            continue
+        if not await asyncio.to_thread(delete, c.key):
+            raise RuntimeError(f"could not delete {c.role} object {c.key!r} in bucket {c.bucket}")
+
+    rows: dict[str, list[str]] = {}
+    for c in free:
+        if c.role in _ROW_ROLES and c.row and (c.role, c.row) not in held:
+            ids = rows.setdefault(c.role, [])
+            if c.row not in ids:
+                ids.append(c.row)
+    # Counted per object, as deleted: rows sharing one key count once.
+    planned = len({(c.bucket, _ref_key(c.key)) for c in plan.candidates})
+    stats = {
+        "candidates": planned,
+        "deleted": len(objects),
+        "kept": planned - len(objects),
+    }
+    return rows, stats

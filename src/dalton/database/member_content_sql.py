@@ -2,8 +2,8 @@
 
 Every query runs on the caller's connection and transaction, so the plan is
 computed in the same transaction that freezes it into ``summary_json``.
-The reads are the plan's; the writes at the end are the purge steps' (4b-1),
-each over a list the plan froze.
+The reads are the plan's; the writes at the end are the purge steps' (4b-1,
+4b-2), each over a list the plan froze.
 """
 
 from __future__ import annotations
@@ -295,3 +295,25 @@ async def delete_store_prefixes(conn: Any, prefixes: Sequence[str]) -> int:
     async with conn.cursor() as cur:
         await cur.execute("DELETE FROM store WHERE prefix = ANY(%s::text[])", (list(prefixes),))
         return max(0, int(cur.rowcount or 0))
+
+
+_CANDIDATE_ROW_DELETES: dict[str, str] = {
+    "attachment": "DELETE FROM chat_attachments "
+    "WHERE user_id = %s AND attachment_id = ANY(%s::uuid[])",
+    "chat_upload": "DELETE FROM dalton_chat_file_uploads "
+    "WHERE user_id = %s AND upload_id = ANY(%s::text[])",
+    "transcription": "DELETE FROM dalton_transcription_jobs "
+    "WHERE created_by_user_id = %s AND job_id = ANY(%s::text[])",
+}
+
+
+async def delete_candidate_rows(conn: Any, user_id: str, rows: dict[str, list[str]]) -> int:
+    """Delete the member's attachment, upload and transcription rows whose objects are gone; answers the rows deleted."""
+    deleted = 0
+    async with conn.cursor() as cur:
+        for role, sql in _CANDIDATE_ROW_DELETES.items():
+            ids = rows.get(role) or []
+            if ids:
+                await cur.execute(sql, (user_id, list(ids)))
+                deleted += max(0, int(cur.rowcount or 0))
+    return deleted

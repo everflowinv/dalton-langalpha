@@ -28,6 +28,9 @@ network calls. Covers:
    none), drops the primary mark and removes the computer; a computer holding a
    published workspace is kept with its workspace memory; a retried step redoes the
    frozen plan; a worker that lost its lease is fenced before touching anything.
+7. Content rows and objects (Step 4b-2): ``purge_db`` deletes the frozen plan's content
+   rows; ``purge_storage`` deletes only unreferenced objects, then their rows, and a
+   failed object delete backs off and retries the whole frozen candidate list.
 """
 
 from __future__ import annotations
@@ -58,7 +61,7 @@ from src.dalton.services import member_content_purge as content_purge
 from src.dalton.services import member_purge as purge_mod
 from src.dalton.services import member_removal_state as removal_state
 from src.dalton.services import member_removal_worker as worker_mod
-from src.dalton.services.member_content_purge import ContentPlan
+from src.dalton.services.member_content_purge import Candidate, ContentPlan, LiveReferences
 from src.dalton.services.member_purge import claim_next_member_purge, run_member_purge_row
 from src.dalton.services.member_runtime_stop import RuntimeStopReport
 from src.server.auth import jwt_bearer
@@ -229,7 +232,11 @@ class FakePurgeDB:
                 cur._rows = []
                 cur.rowcount = 0
 
-                if sql.startswith("SET LOCAL") or "pg_advisory_xact_lock" in sql:
+                if (
+                    sql.startswith("SET LOCAL")
+                    or sql.startswith("SET TRANSACTION")
+                    or "pg_advisory_xact_lock" in sql
+                ):
                     return cur
 
                 # --- claim expired trashed ---
@@ -625,15 +632,54 @@ class ContentStubs:
         self.delete_store = create_autospec(
             content_sql.delete_store_prefixes, side_effect=self._delete_store
         )
+        # purge_db's content rows and purge_storage's objects and rows (Step 4b-2).
+        self.purge_content = create_autospec(
+            purge_sql.execute_purge_content_in_tx,
+            side_effect=lambda conn, **kw: {"workspace_files": len(kw["workspace_ids"])},
+        )
+        self.refs = LiveReferences()
+        self.live_refs = create_autospec(
+            content_purge.find_live_references, side_effect=lambda conn, plan: self.refs
+        )
+        self.objects: set[tuple[str, str]] = set()
+        self.object_deletes: list[str] = []
+        self.fail_key_once: str | None = None
+        self.bucket_deleter = create_autospec(
+            content_purge._bucket_deleter, side_effect=self._bucket_deleter
+        )
+        self.deleted_rows: dict[str, list[str]] = {}
+        self.delete_rows = create_autospec(
+            content_sql.delete_candidate_rows, side_effect=self._delete_rows
+        )
         monkeypatch.setattr(content_purge, "compute_content_plan", self.compute)
         monkeypatch.setattr(purge_mod, "stop_removed_member_work", self.stop)
         monkeypatch.setattr(
             coverage_units_db, "unbind_member_coverage_units_for_removal", self.unbind
         )
         monkeypatch.setattr(content_sql, "delete_store_prefixes", self.delete_store)
+        monkeypatch.setattr(purge_sql, "execute_purge_content_in_tx", self.purge_content)
+        monkeypatch.setattr(content_purge, "find_live_references", self.live_refs)
+        monkeypatch.setattr(content_purge, "_bucket_deleter", self.bucket_deleter)
+        monkeypatch.setattr(content_sql, "delete_candidate_rows", self.delete_rows)
 
     async def _compute(self, conn: Any, user_id: str, *, transfer: bool = False) -> ContentPlan:
         return ContentPlan.from_dict(self.plan.to_dict())
+
+    def _bucket_deleter(self, c: Candidate) -> Any:
+        def _delete(key: str) -> bool:
+            self.object_deletes.append(key)
+            if self.fail_key_once == key:
+                self.fail_key_once = None
+                return False
+            self.objects.discard((c.bucket, key))
+            return True
+
+        return _delete
+
+    async def _delete_rows(self, conn: Any, user_id: str, rows: dict[str, list[str]]) -> int:
+        for role, ids in rows.items():
+            self.deleted_rows.setdefault(role, []).extend(ids)
+        return sum(len(ids) for ids in rows.values())
 
     async def _delete_store(self, conn: Any, prefixes: Any) -> int:
         before = len(self.store_rows)
@@ -1065,6 +1111,7 @@ async def test_fenced_rollback_on_purge_db_preserves_state_when_lease_lost(
         step="purge_db",
         lease_owner=None,
         lease_expires_at=None,
+        summary_json={"content_plan": ContentPlan(user_id=TARGET_ID).to_dict()},
     )
     db.fail_next_advance_on_step = "purge_db"
 
@@ -1446,7 +1493,7 @@ async def test_worker_that_lost_its_lease_is_fenced_before_purge_sandboxes(
 
 
 # ---------------------------------------------------------------------------
-# Step 4b0: expired purge paused as a whole
+# Step 4b0: expired purge paused as a whole (lifted by 4b-2, still settable)
 # ---------------------------------------------------------------------------
 
 
@@ -1454,7 +1501,9 @@ async def test_worker_that_lost_its_lease_is_fenced_before_purge_sandboxes(
 async def test_paused_purge_leaves_expired_trashed_and_purging_rows_untouched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert purge_mod._PURGE_PAUSED_UNTIL_CONTENT_DELETION is True
+    # 4b-2 ships the content deletion and lifts the pause; setting it again still holds.
+    assert purge_mod._PURGE_PAUSED_UNTIL_CONTENT_DELETION is False
+    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", True)
     db = FakePurgeDB()
     _wire_db(monkeypatch, db)
     db.add_user(TARGET_ID, SHARED_EMAIL)
@@ -1483,6 +1532,166 @@ async def test_paused_purge_leaves_expired_trashed_and_purging_rows_untouched(
     assert db.removals == before
     assert db.removals[expired["removal_id"]]["phase"] == "trashed"
     assert db.removals[purging["removal_id"]]["step"] == "purge_db"
+
+
+# ---------------------------------------------------------------------------
+# 7. Content rows and objects (Step 4b-2)
+# ---------------------------------------------------------------------------
+
+ATT_KEY = "private-media/attachments/a-1/photo.png"
+HELD_KEY = "private-media/attachments/a-2/shared.png"
+UPLOAD_KEY = "private-media/chat-uploads/ws/u-1/deck.pdf"
+ASR_SRC = "transcriptions/j-1/source.m4a"
+ASR_RES = "transcriptions/j-1/result.json"
+SNAP_KEY = "channel-snapshots/t-1/layer.png"
+MEMO_KEY = "memo/u-1/note.bin"
+
+
+def _storage_plan() -> ContentPlan:
+    return ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[PLAIN_WS],
+        drive_space_ids=["eeeeeeee-0000-4000-8000-000000000001"],
+        automation_ids=["ffffffff-0000-4000-8000-000000000001"],
+        candidates=[
+            Candidate("attachment", content_purge.BUCKET_MAIN, ATT_KEY, "a-1"),
+            Candidate("attachment", content_purge.BUCKET_MAIN, HELD_KEY, "a-2"),
+            Candidate(
+                "chat_upload", content_purge.BUCKET_CHAT_UPLOAD, UPLOAD_KEY, "u-1", upload_id="u-1"
+            ),
+            Candidate("transcription", content_purge.BUCKET_ASR, ASR_SRC, "j-1"),
+            Candidate("transcription", content_purge.BUCKET_ASR, ASR_RES, "j-1"),
+            Candidate("chart_snapshot", content_purge.BUCKET_CHAT_UPLOAD, SNAP_KEY, "r-1:layer"),
+            Candidate("memo", content_purge.BUCKET_MAIN, MEMO_KEY, f"{LABEL}.memos:n1"),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_purge_db_deletes_the_frozen_plan_content_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    content_stubs.plan = _storage_plan()
+    SandboxWorld(monkeypatch, content_stubs, bindings={})
+    row = db.add_removal(target_user_id=TARGET_ID, purge_after=db.now - timedelta(minutes=1))
+
+    claimed = await claim_next_member_purge(worker_id="w-1")
+    assert claimed is not None
+    assert await run_member_purge_row(claimed) == "processed"
+
+    plan = content_stubs.plan
+    content_stubs.purge_content.assert_awaited_once()
+    kwargs = content_stubs.purge_content.await_args.kwargs
+    assert kwargs == {
+        "target_user_id": TARGET_ID,
+        "workspace_ids": plan.delete_workspace_ids,
+        "thread_ids": plan.delete_thread_ids,
+        "drive_space_ids": plan.drive_space_ids,
+        "automation_ids": plan.automation_ids,
+    }
+    stats = db.removals[row["removal_id"]]["summary_json"]["purge_db_stats"]
+    assert stats["workspace_files"] == 1 and stats["users_anonymized"] == 1
+
+
+@pytest.mark.asyncio
+async def test_purge_storage_deletes_only_unreferenced_objects_then_their_rows_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    plan = _storage_plan()
+    content_stubs.objects = {(c.bucket, c.key) for c in plan.candidates}
+    content_stubs.refs.add(content_purge.BUCKET_MAIN, HELD_KEY)  # a colleague's thread names it
+    content_stubs.fail_key_once = ASR_RES
+    row = db.add_removal(
+        target_user_id=TARGET_ID,
+        phase="purging",
+        step="purge_storage",
+        purge_after=db.now - timedelta(days=1),
+        summary_json={"content_plan": plan.to_dict()},
+    )
+    rid = row["removal_id"]
+
+    # Pass 1: one object delete fails, so the step backs off before deleting any row.
+    c1 = await claim_next_member_purge(worker_id="w-1")
+    assert c1 is not None and c1["step"] == "purge_storage"
+    assert await run_member_purge_row(c1) == "failed"
+    assert db.removals[rid]["step"] == "purge_storage"
+    assert db.removals[rid]["attempt_count"] == 1
+    assert content_stubs.deleted_rows == {}
+    assert (content_purge.BUCKET_ASR, ASR_RES) in content_stubs.objects
+
+    # Pass 2: the whole frozen list is rechecked and deleted again; the step finishes.
+    content_stubs.object_deletes.clear()
+    db.now = db.removals[rid]["next_retry_at"] + timedelta(seconds=1)
+    c2 = await claim_next_member_purge(worker_id="w-2")
+    assert c2 is not None and c2["step"] == "purge_storage"
+    assert await run_member_purge_row(c2) == "processed"
+
+    assert sorted(content_stubs.object_deletes) == sorted(
+        [ATT_KEY, UPLOAD_KEY, ASR_SRC, ASR_RES, SNAP_KEY, MEMO_KEY]
+    )
+    assert content_stubs.objects == {(content_purge.BUCKET_MAIN, HELD_KEY)}
+    assert content_stubs.deleted_rows == {
+        "attachment": ["a-1"],
+        "chat_upload": ["u-1"],
+        "transcription": ["j-1"],
+    }
+    final = db.removals[rid]
+    assert (final["phase"], final["step"]) == ("purged", "done")
+    assert final["summary_json"]["purge_storage_stats"] == {
+        "candidates": 7,
+        "deleted": 6,
+        "kept": 1,
+        "rows": 3,
+    }
+
+
+@pytest.mark.parametrize(
+    ("phase", "serves"),
+    [
+        (None, True),
+        ("transferring", False),
+        ("sealed", False),
+        ("trashed", False),
+        ("purging", False),
+        ("purged", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_public_links_close_for_every_removal_phase(
+    monkeypatch: pytest.MonkeyPatch, phase: str | None, serves: bool
+) -> None:
+    from src.dalton import settings as dalton_settings
+    from src.server.services import account
+    from src.server.services.policy import Policy
+
+    monkeypatch.setattr(
+        dalton_settings,
+        "is_dalton_enabled",
+        create_autospec(dalton_settings.is_dalton_enabled, return_value=True),
+    )
+    monkeypatch.setattr(
+        removal_state,
+        "get_user_active_removal_phase",
+        create_autospec(removal_state.get_user_active_removal_phase, return_value=phase),
+    )
+    monkeypatch.setattr(
+        account,
+        "policy_for",
+        create_autospec(account.policy_for, return_value=Policy()),
+    )
+    assert await account.serves_public_links(TARGET_ID) is serves
 
 
 @pytest.mark.asyncio

@@ -805,15 +805,14 @@ async def test_serves_public_links_closes_for_hidden_owner_and_fails_closed(
     # Empty ledger: unchanged (True)
     assert await account_service.serves_public_links(OWNER_ID) is True
 
-    # sealed / trashed / purging: False
-    for phase in HIDDEN_PHASES:
+    # Every phase of a removal in progress or done closes them (4b-2), transferring included
+    for phase in (*HIDDEN_PHASES, "transferring"):
         fake_ledger.set_phase(OWNER_ID, phase)
         assert await account_service.serves_public_links(OWNER_ID) is False
 
-    # transferring / restored: True
-    for phase in ("transferring", "restored"):
-        fake_ledger.set_phase(OWNER_ID, phase)
-        assert await account_service.serves_public_links(OWNER_ID) is True
+    # restored: links serve again
+    fake_ledger.set_phase(OWNER_ID, "restored")
+    assert await account_service.serves_public_links(OWNER_ID) is True
 
     # DB outage fails closed (False)
     fake_ledger.clear()
