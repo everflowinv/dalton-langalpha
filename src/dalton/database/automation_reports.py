@@ -1135,11 +1135,18 @@ async def submit_automation_report(
                             report_run_id=cleaned_run,
                         )
                         if resent:
-                            return _resent_in_chat_result(
+                            resent_result = _resent_in_chat_result(
                                 resent,
                                 report_run_id=cleaned_run,
                                 profile=str(parsed["profile"]),
                             )
+                            if resent_result["content_sha256"] != prepared["content_sha256"]:
+                                return _error(
+                                    action,
+                                    "content_conflict",
+                                    "This report_run_id was already resent from a chat with a different body.",
+                                )
+                            return resent_result
                     if existing:
                         if _same_saved_body(
                             existing,

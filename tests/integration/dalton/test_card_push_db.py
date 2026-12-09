@@ -166,14 +166,14 @@ async def test_original_run_does_not_resend_a_report_already_pushed_from_chat(
         origin_report_run_id="digest-2026-11-10",
     )
     assert pushed["ok"] is True and pushed["created"] is True
+    pushed_cards = (await _push_rows(world, push_id))[0]["payload_json"]["cards"]
 
-    resumed_run = await _submit(world)
+    resumed_run = await _submit(world, cards=pushed_cards)
     assert resumed_run["ok"] is True
     assert resumed_run["code"] == "resent_in_chat"
     assert resumed_run["push_id"] == push_id
     assert resumed_run["created"] is False
     assert not resumed_run.get("execution_id")
-    pushed_cards = (await _push_rows(world, push_id))[0]["payload_json"]["cards"]
     expected_digest = reports.automation_report_content_sha256(
         profile="market-digest-am", content_kind="cards", cards=pushed_cards, failure_text=None
     )
@@ -189,6 +189,39 @@ async def test_original_run_does_not_resend_a_report_already_pushed_from_chat(
     assert status["report_run_id"] == "digest-2026-11-10"
     assert status["status"] == "pending"
     assert status["delivery_confirmed"] is False
+    async with world.pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT count(*) AS n FROM dalton_notify_deliveries
+                WHERE automation_id = %s
+                  AND COALESCE(payload_json->>'source', '') = 'automation_report'
+                """,
+                (world.automation_id,),
+            )
+            assert (await cur.fetchone())["n"] == 0
+
+
+@pytest.mark.asyncio
+async def test_original_run_with_a_different_body_conflicts_with_the_chat_resend(
+    world: World,
+) -> None:
+    push_id = card_push.card_push_id(
+        automation_id=world.automation_id, report_run_id="digest-2026-11-10"
+    )
+    world.execution_ids.append(push_id)
+    pushed = await _save(
+        world,
+        push_id,
+        cards=[_card("Card B")],
+        origin_automation_id=world.automation_id,
+        origin_report_run_id="digest-2026-11-10",
+    )
+    assert pushed["ok"] is True
+
+    resumed_run = await _submit(world, cards=[_card("Card A")])
+    assert resumed_run["ok"] is False
+    assert resumed_run["code"] == "content_conflict"
     async with world.pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
