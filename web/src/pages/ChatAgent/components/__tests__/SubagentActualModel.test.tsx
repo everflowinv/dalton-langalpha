@@ -526,7 +526,8 @@ describe('resolveSubagentModelValue, taskRunFromWire & describeMember', () => {
     );
     const agRender = renderWithCatalog(<SubagentRow view={agView!} now={4_000} />);
     const agLabel = within(agRender.container).getByTestId('run-model');
-    expect(within(agLabel).getByText('4 Hydrogen')).toBeInTheDocument();
+    // Antigravity wears its own mark, so the Gemini word stays in the name.
+    expect(within(agLabel).getByText('Gemini 4 Hydrogen')).toBeInTheDocument();
     expect(within(agLabel).getByText('High')).toBeInTheDocument();
     expect(agLabel).toHaveAttribute('title', expect.stringContaining('Gemini 4 Hydrogen'));
     agRender.unmount();
