@@ -36,14 +36,28 @@ FORBIDDEN_PAX_KEYS: frozenset[str] = frozenset(
     }
 )
 
+
+def _load_release_exclusions():
+    """Load the shared deny list and leak-scan rules that sit beside this script."""
+    mod_name = "_dalton_release_exclusions"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(
+            mod_name, Path(__file__).resolve().parent / "release_exclusions.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Failed to load release_exclusions.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+_RELEASE_EXCLUSIONS = _load_release_exclusions()
+
 # Everflow-only subpaths that must never ship inside a Standalone Core archive.
-FORBIDDEN_RELEASE_SUBPATHS: tuple[tuple[str, ...], ...] = (
-    ("plugins", "dalton_data"),
-    ("plugins", "dalton", "skills", "dalton-richard-coverage-weekly"),
-    ("plugins", "dalton", "skills", "dalton-richard-earnings"),
-    ("plugins", "dalton", "skills", "dalton-ai-app-weekly-monitor"),
-    ("src", "dalton", "data_jobs", "everflow_defaults.yaml"),
-    ("web", ".env.dalton"),
+FORBIDDEN_RELEASE_SUBPATHS: tuple[tuple[str, ...], ...] = tuple(
+    tuple(path.split("/")) for path in _RELEASE_EXCLUSIONS.RELEASE_DENY_PATHS
 )
 
 # `scripts/dalton/` is default-deny: only these paths ship in Core (they must
@@ -81,45 +95,9 @@ _CORE_SCRIPTS_DALTON_PARENT_DIRS: frozenset[tuple[str, ...]] = frozenset(
 
 # Post-package content gate matching out-of-package checker (zero proprietary leaks).
 FORBIDDEN_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("everflow_company_domain", re.compile(r"everflowinv", re.IGNORECASE)),
-    ("personal_home_path", re.compile(r"/Users/richardlu", re.IGNORECASE)),
-    ("everflow_home_path", re.compile(r"/Users/everflow", re.IGNORECASE)),
-    (
-        "windows_eve_path",
-        re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\]Eve(?![A-Za-z0-9_])", re.IGNORECASE),
-    ),
-    ("feishu_chat_id", re.compile(r"oc_[0-9a-f]{20,}", re.IGNORECASE)),
-    ("feishu_user_id", re.compile(r"ou_[0-9a-f]{20,}", re.IGNORECASE)),
-    ("discord_target_id", re.compile(r"(?:user|channel):[0-9]{15,}", re.IGNORECASE)),
+    _RELEASE_EXCLUSIONS.LEAK_REGEX_PATTERNS
 )
-
-_BINARY_SUFFIXES: frozenset[str] = frozenset(
-    {
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".webp",
-        ".ico",
-        ".bmp",
-        ".pdf",
-        ".zip",
-        ".gz",
-        ".tgz",
-        ".tar",
-        ".woff",
-        ".woff2",
-        ".ttf",
-        ".otf",
-        ".eot",
-        ".parquet",
-        ".pyc",
-        ".pyo",
-        ".so",
-        ".dylib",
-        ".wasm",
-    }
-)
+_BINARY_SUFFIXES: frozenset[str] = _RELEASE_EXCLUSIONS.BINARY_SUFFIXES
 
 
 def _matches_forbidden_subpath(rel_parts: tuple[str, ...]) -> tuple[str, ...] | None:
