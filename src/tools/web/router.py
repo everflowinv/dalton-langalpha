@@ -405,7 +405,7 @@ class FetchRouter:
             firecrawl_all_cooled = False
             firecrawl_resets_at: Optional[str] = None
             if is_dalton_enabled() and entry.adapter.name == "firecrawl":
-                from src.tools.web.providers.firecrawl import (
+                from src.dalton.web.firecrawl_dalton import (
                     get_firecrawl_pool_cooldown_state,
                     load_firecrawl_api_keys,
                 )
@@ -520,7 +520,7 @@ class FetchRouter:
                             budget_402s[0] if budget_402s else None,
                         )
                         if exhausted_err is not None:
-                            from src.tools.web.providers.firecrawl import (
+                            from src.dalton.web.firecrawl_dalton import (
                                 get_firecrawl_pool_cooldown_state,
                                 load_firecrawl_api_keys,
                             )
