@@ -187,7 +187,7 @@ async def test_team_write_versions_audits_and_changes_new_snapshot(store: _Store
 
 
 @pytest.mark.asyncio
-async def test_saved_thesis_keeps_its_snapshot(store: _Store) -> None:
+async def test_saved_version_keeps_snapshot_next_update_takes_effective(store: _Store) -> None:
     doc, _ = apply_ops(
         "thesis", None, [{"op": "create", "value": _sample_v2_thesis()}], reason="init", now=_NOW
     )
@@ -208,7 +208,9 @@ async def test_saved_thesis_keeps_its_snapshot(store: _Store) -> None:
         now=_NOW,
         mandate=effective,
     )
-    assert updated["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.15)
+    # User decision 12-09: the next update uses the hurdles in effect now; the saved version is untouched.
+    assert updated["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.30)
+    assert doc["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.15)
 
 
 def test_old_snapshot_missing_keys_fall_back_to_yaml() -> None:
@@ -270,7 +272,7 @@ def _thesis_with_old_snapshot(hurdles: dict[str, Any] | None) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_old_four_key_snapshot_edit_fills_from_yaml_not_team(store: _Store) -> None:
+async def test_old_four_key_snapshot_edit_takes_effective_values(store: _Store) -> None:
     old = _thesis_with_old_snapshot(
         {
             "long_hurdle_annual": 0.15,
@@ -296,14 +298,15 @@ async def test_old_four_key_snapshot_edit_fills_from_yaml_not_team(store: _Store
         mandate=team,
     )
     hurdles = edited["underwriting"]["hurdles"]
-    assert hurdles["anchor_stale_days"] == _yaml_mandate_defaults()["anchor_stale_days"]
-    assert hurdles["long_hurdle_annual"] == pytest.approx(0.15)
-    after = evaluate_underwriting(edited)
-    assert after["hurdles"]["H_L"] == pytest.approx(before["hurdles"]["H_L"])
-    assert after["staleness"] == before["staleness"]
+    assert hurdles["anchor_stale_days"] == 3
+    assert hurdles["long_hurdle_annual"] == pytest.approx(0.30)
+    assert set(DaltonMandateSettings.model_fields) <= set(hurdles)
+    # P0 = 100, T = 12m: the edit is judged by the team's 30%; the old version still by its 15%.
+    assert evaluate_underwriting(edited)["hurdles"]["H_L"] == pytest.approx(130.0)
+    assert evaluate_underwriting(old)["hurdles"]["H_L"] == pytest.approx(before["hurdles"]["H_L"])
 
 
-def test_existing_thesis_without_hurdles_gets_yaml_table() -> None:
+def test_existing_thesis_without_hurdles_gets_effective_table() -> None:
     old = _thesis_with_old_snapshot(None)
     team = DaltonMandateSettings.model_validate({"long_hurdle_annual": 0.3})
     edited, _ = apply_ops(
@@ -315,7 +318,7 @@ def test_existing_thesis_without_hurdles_gets_yaml_table() -> None:
         mandate=team,
     )
     assert {k: v for k, v in edited["underwriting"]["hurdles"].items() if k != "horizon_months"} == (
-        _yaml_mandate_defaults()
+        team.model_dump()
     )
 
 
@@ -335,6 +338,7 @@ def test_submitted_hurdles_are_ignored() -> None:
         [{"op": "set", "path": "/underwriting/hurdles/long_hurdle_annual", "value": 0.01}],
         reason="loosen",
         now=_NOW,
+        mandate=team,
     )
     assert edited["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.2)
 
@@ -349,15 +353,22 @@ async def test_reconcile_direct_edit_uses_same_rule(monkeypatch: pytest.MonkeyPa
     old["underwriting"]["hurdles"] = {"long_hurdle_annual": 0.12, "horizon_months": 12}
     edited = json.loads(json.dumps(old))
     edited["underwriting"]["hurdles"]["long_hurdle_annual"] = 0.01
-    await reconcile._apply_thesis_hurdles(edited, {"content": old}, None, "ws-1")
-    assert edited["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.12)
-    get_eff.assert_not_called()
-
-    new_doc = _sample_v2_thesis()
-    new_doc["underwriting"]["hurdles"] = {"long_hurdle_annual": 0.01}
-    await reconcile._apply_thesis_hurdles(new_doc, None, None, "ws-1")
-    assert new_doc["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.2)
+    await reconcile._apply_thesis_hurdles(edited, "ws-1")
+    assert edited["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.2)
     get_eff.assert_awaited_once_with("ws-1")
+
+
+def test_reconcile_comparison_ignores_the_snapshot() -> None:
+    """A file differing only in its hurdles (hand edit, or a team value changed since) is not an edit,
+    so repeated passes over the same content record nothing new."""
+    saved = _thesis_with_old_snapshot({"long_hurdle_annual": 0.12, "horizon_months": 12})
+    file_doc = json.loads(json.dumps(saved))
+    file_doc["underwriting"]["hurdles"] = {"long_hurdle_annual": 0.3}
+    assert reconcile.same_content(reconcile._with_hurdles_of(file_doc, saved), saved)
+    assert file_doc["underwriting"]["hurdles"] == {"long_hurdle_annual": 0.3}  # input not mutated
+
+    file_doc["one_liner"] = "Edited."
+    assert not reconcile.same_content(reconcile._with_hurdles_of(file_doc, saved), saved)
 
 
 @pytest.mark.asyncio
@@ -425,44 +436,20 @@ def test_upper_bounds_keep_compounding_finite() -> None:
 # --- round 3 -----------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_baseline_is_latest_valid_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.dalton.database import knowledge as db_knowledge
-    from src.dalton.knowledge import service
-
-    valid_old = _thesis_with_old_snapshot({"long_hurdle_annual": 0.12, "horizon_months": 12})
-    latest_valid = create_autospec(
-        db_knowledge.latest_valid_version, return_value={"content": valid_old}
-    )
-    monkeypatch.setattr(db_knowledge, "latest_valid_version", latest_valid)
-    get_eff = create_autospec(_REAL_GET_EFFECTIVE)
-    monkeypatch.setattr(mod, "get_effective_mandate", get_eff)
-
-    base, mandate = await service.thesis_hurdles_baseline("ws-1")
-    assert base is valid_old and mandate is None
-    get_eff.assert_not_called()
-
-    # An invalid latest version (base for ops) must not reset the snapshot.
-    invalid_latest = json.loads(json.dumps(valid_old))
-    invalid_latest["underwriting"].pop("hurdles")
+def test_update_from_invalid_base_takes_effective_values() -> None:
+    """An update whose base lacks a snapshot (an invalid latest version) still snapshots the effective values."""
+    team = DaltonMandateSettings.model_validate({"long_hurdle_annual": 0.2})
+    base = _thesis_with_old_snapshot({"long_hurdle_annual": 0.12, "horizon_months": 12})
+    base["underwriting"].pop("hurdles")
     edited, _ = apply_ops(
         "thesis",
-        invalid_latest,
+        base,
         [{"op": "set", "path": "/one_liner", "value": "Edited."}],
         reason="edit",
         now=_NOW,
+        mandate=team,
     )
-    from src.dalton.knowledge.ops import apply_hurdles_snapshot
-
-    apply_hurdles_snapshot(edited, base, mandate)
-    assert edited["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.12)
-
-    team = DaltonMandateSettings.model_validate({"long_hurdle_annual": 0.2})
-    latest_valid.return_value = None
-    get_eff.return_value = team
-    base, mandate = await service.thesis_hurdles_baseline("ws-1")
-    assert base is None and mandate is team
-    get_eff.assert_awaited_once_with("ws-1")
+    assert edited["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.2)
 
 
 @pytest.mark.asyncio
@@ -523,7 +510,7 @@ def test_non_integer_horizon_does_not_abort_snapshot() -> None:
 
     doc = _sample_v2_thesis()
     doc["house_view"]["horizon_months"] = "twelve"
-    apply_hurdles_snapshot(doc, None, None)
+    apply_hurdles_snapshot(doc, None)
     assert doc["underwriting"]["hurdles"]["horizon_months"] == 12
 
 
@@ -584,14 +571,32 @@ def test_summary_shows_hurdles_and_judges_call_by_call_hurdle() -> None:
         "max_adverse_move_act_now": 0.3,
     }
     same = _format_underwriting_summary(doc)
-    assert "本论点使用的门槛：看多年化 15.0%" in same
-    assert "立即行动不利波动上限 30.0%" in same
-    assert "做多高确信推荐年化 15.0%（与看多门槛相同" in same
+    assert "本论点使用的门槛：看多年化 15%" in same
+    assert "立即行动不利波动上限 30%" in same
+    assert "做多高确信推荐年化 15%（与看多门槛相同" in same
     assert "- 做多高确信推荐（按年化" not in same
 
     doc["underwriting"]["hurdles"]["call_hurdle_annual"] = 0.4
     higher = _format_underwriting_summary(doc)
-    call_line = next(line for line in higher.splitlines() if line.startswith("- 做多高确信推荐（按年化 40.0%）"))
+    call_line = next(line for line in higher.splitlines() if line.startswith("- 做多高确信推荐（按年化 40%）"))
     expected_h = evaluate_underwriting(doc, mandate_overrides={"long_hurdle_annual": 0.4})["hurdles"]["H_L"]
     assert f"达标终值 {expected_h:.2f}" in call_line
     assert expected_h > evaluate_underwriting(doc)["hurdles"]["H_L"]
+
+
+def test_hurdle_precision_matches_settings_page() -> None:
+    """A two-decimal hurdle (23.45%) shows the same in the hurdle line, the detail and the validation error."""
+    from src.dalton.knowledge.validate import validate_update
+    from src.dalton.tools.knowledge_tools import _format_underwriting_summary
+
+    doc = _sample_v2_thesis()
+    doc["underwriting"]["hurdles"] = {
+        **get_dalton_mandate_settings().snapshot_hurdles(horizon_months=12),
+        "max_adverse_move_act_now": 0.2345,
+    }
+    assert evaluate_underwriting(doc)["adverse_move"]["adverse_move"] > 0.2345
+    summary = _format_underwriting_summary(doc)
+    assert "立即行动不利波动上限 23.45%" in summary
+    assert "（上限 23.45%，满足立即行动要求：否）" in summary
+    res = validate_update("thesis", None, doc, reason="act_now beyond a two-decimal limit")
+    assert any("不得超过 23.45%" in e["message"] for e in res.errors)

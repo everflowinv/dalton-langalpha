@@ -16,7 +16,7 @@ from src.dalton.database import knowledge as db_knowledge
 from src.dalton.database import verdicts as db_verdicts
 from src.dalton.knowledge.paths import ALL_DOC_KEYS, data_path
 from src.dalton.knowledge.reconcile import apply_pending
-from src.dalton.knowledge.scenario_math import evaluate_underwriting
+from src.dalton.knowledge.scenario_math import evaluate_underwriting, format_hurdle_pct
 from src.dalton.knowledge.service import append_verdict, apply_update
 from src.server.database.pool import get_db_connection
 from src.tools.secretary._commands import InjectedToolCallId
@@ -349,12 +349,12 @@ def _format_underwriting_summary(
     if stance == "long":
         adv_str = (
             f"最不利情景（bear 区间下沿，含现金回报）相对基准股价的跌幅：{adv_val:.1%}"
-            f"（上限 {adv_lim:.0%}，满足立即行动要求：{'是' if adv_ok else '否'}）"
+            f"（上限 {format_hurdle_pct(adv_lim)}，满足立即行动要求：{'是' if adv_ok else '否'}）"
         )
     elif stance == "short":
         adv_str = (
             f"最不利情景（bull 区间上沿）相对基准股价的涨幅：{adv_val:.1%}"
-            f"（上限 {adv_lim:.0%}，满足立即行动要求：{'是' if adv_ok else '否'}）"
+            f"（上限 {format_hurdle_pct(adv_lim)}，满足立即行动要求：{'是' if adv_ok else '否'}）"
         )
     else:
         adv_str = "最不利情景不利变动：中性或暂不表态时不计算"
@@ -396,11 +396,11 @@ def _format_underwriting_summary(
     same_call = abs(call_annual - float(hurdles["long_hurdle_annual"])) <= 1e-9
     lines.extend(
         [
-            f"- 本论点使用的门槛：看多年化 {float(hurdles['long_hurdle_annual']):.1%}"
-            f"（期限较短时最低总回报 {float(hurdles['min_total_return']):.1%}）、"
-            f"看空年化 {float(hurdles['short_hurdle_annual']):.1%}、"
-            f"立即行动不利波动上限 {adv_lim:.1%}、等待买点偏离上限 {float(hurdles['max_entry_distance']):.1%}、"
-            f"做多高确信推荐年化 {call_annual:.1%}"
+            f"- 本论点使用的门槛：看多年化 {format_hurdle_pct(hurdles['long_hurdle_annual'])}"
+            f"（期限较短时最低总回报 {format_hurdle_pct(hurdles['min_total_return'])}）、"
+            f"看空年化 {format_hurdle_pct(hurdles['short_hurdle_annual'])}、"
+            f"立即行动不利波动上限 {format_hurdle_pct(adv_lim)}、等待买点偏离上限 {format_hurdle_pct(hurdles['max_entry_distance'])}、"
+            f"做多高确信推荐年化 {format_hurdle_pct(call_annual)}"
             + ("（与看多门槛相同，按下面的看多结果判断）" if same_call else ""),
             f"- 三情景价格区间：{states_line}",
             f"- 盈亏平衡所需概率（测试权重，不是主观预测）：看多：{long_be_str}（价格区间下端也无需 bull 即可达标：{'是' if no_bull_lo else '否'}）｜"
@@ -419,7 +419,7 @@ def _format_underwriting_summary(
             else "未检查"
         )
         lines.append(
-            f"- 做多高确信推荐（按年化 {call_annual:.1%}）：达标终值 {float(ev_call['hurdles']['H_L']):.2f}，"
+            f"- 做多高确信推荐（按年化 {format_hurdle_pct(call_annual)}）：达标终值 {float(ev_call['hurdles']['H_L']):.2f}，"
             f"{_fmt_be_rows((ev_call.get('breakeven') or {}).get('long') or [], 'bull')}"
             f"（价格区间下端也无需 bull 即可达标：{'是' if ev_call.get('no_bull_needed_all_lo') else '否'}）｜"
             f"全部权重组合都过：{call_wb_str}"

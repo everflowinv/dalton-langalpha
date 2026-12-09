@@ -45,14 +45,14 @@
 
 ## Gate 5：赔率裁决达标且下行受控（Breakeven Verdict & High Conviction Paths）
 - **通过标准（直接取 `knowledge_update(doc="thesis", dry_run=True)` 返回的赔率计算摘要，严禁心算）**：
-  - 做多看摘要里「做多高确信推荐」一行的所需胜率、价格区间下端是否无需 bull 即达标、全部权重组合是否都过；摘要没有这一行时，高确信推荐门槛与看多门槛相同，看「盈亏平衡所需概率」里的看多结果。做空看看空结果；
-  - 所主张方向的 `thesis.underwriting.breakeven_verdict` 中每条 `verdict` 为 **`"clearly_above"`（显著高于门槛）**；
+  - **判定看哪一行**：做多一律看摘要里「做多高确信推荐」那一行（所需胜率、达标终值、价格区间下端是否无需 bull 即达标、全部权重组合是否都过）；摘要没有这一行，说明它的门槛与看多门槛相同，看「盈亏平衡所需概率」里的看多结果。做空看看空结果。本门禁的每一条通过与不通过都按这一行判断，`conviction` 填 `high` 或 `medium` 都一样；
+  - 按上面那一行，所主张方向两行测试权重的胜率裁决都**显著高于门槛**（`thesis.underwriting.breakeven_verdict` 中每条 `verdict` 填 **`"clearly_above"`**）；
   - 不利方向价带端点相对基准股价的亏损幅度不超过摘要里的立即行动不利波动上限（`max_adverse_move_act_now`；多头看 `bear` 价带下沿，空头看 `bull` 价带上沿且须同时具备逼空压力情景 `underwriting.stress` 与已知借券成本 `underwriting.borrow_cost_annual`）；
   - 若给出 `conviction = "high"`（高确信），还必须满足以下两条路径之一（且估值倍数变动占目标回报比例 > 50% 时重估机制必须已在现金流中兑现，即 `underwriting.rerating_observed=true` 并附 `rerating_sources`）：
-    1. **路径 ①（有来源支撑的权重区间整体达标）**：`underwriting.weight_bounds` 有历史基率或二元事件来源支撑（`rationale` 不得为风险中性期权隐含概率口径），且赔率计算摘要显示**全部权重组合（含对所主张方向最不利的那组权重）期望终值都越过回报门槛**；
-    2. **路径 ②（不需要乐观情景兑现即可达标）**：在两行固定测试权重（`b = 25%` 和 `b = 50%`）下，赔率计算摘要显示**价格区间下端（多头）或上端（空头）也无需 bull/bear 即可达标**，且满足立即行动的不利波动上限。
+    1. **路径 ①（有来源支撑的权重区间整体达标）**：`underwriting.weight_bounds` 有历史基率或二元事件来源支撑（`rationale` 不得为风险中性期权隐含概率口径），且上面那一行显示**全部权重组合（含对所主张方向最不利的那组权重）都过**；
+    2. **路径 ②（不需要乐观情景兑现即可达标）**：在两行固定测试权重（`b = 25%` 和 `b = 50%`）下，上面那一行显示**价格区间下端（多头）或上端（空头）也无需 bull/bear 即可达标**，且满足立即行动的不利波动上限。
   - 若投资逻辑依赖尚未落地的外部融资，须在本门禁同步通过 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的五项核查（缺任一项即判 Gate 5 未通过，走 `passed=false` 门禁未通过分支）。
-- **不通过（FAIL）情形**：`breakeven_verdict[].verdict` 不是 `"clearly_above"`（如 `"around"` / `"below"` / `"cannot_judge"`），或不利方向波动超过立即行动不利波动上限，或拟给 `high` 确信却不满足上述两条路径之一，或依赖尚未落地外部融资却缺少 `risk-reward.md` §6 五项核查中的任一项。
+- **不通过（FAIL）情形**：按上面那一行，任一行测试权重的胜率裁决不是显著高于门槛（`breakeven_verdict[].verdict` 为 `"around"` / `"below"` / `"cannot_judge"`），或不利方向波动超过立即行动不利波动上限，或拟给 `high` 确信却不满足上述两条路径之一，或依赖尚未落地外部融资却缺少 `risk-reward.md` §6 五项核查中的任一项。
 
 ---
 

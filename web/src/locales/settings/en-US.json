@@ -1127,7 +1127,7 @@
       "scopeReadOnly": "Team values, set by an admin.",
       "scopeOwn": "My own values: used only for theses in my workspaces. Saving updates only the values you changed; to go back to the team values, choose Follow team values again.",
       "scopeOwnFollowing": "Following the team values. Change any value and save to keep your own set.",
-      "snapshotNote": "Saved theses keep the hurdles they were saved with; new values apply the next time a thesis is updated.",
+      "snapshotNote": "Saved versions keep the hurdles they were saved with; a thesis uses the hurdles in effect at its next update.",
       "invalid": "Enter valid numbers: percentages between 0 and 100, days as a whole number from 1 to 365.",
       "save": "Save",
       "followTeam": "Follow team values again",

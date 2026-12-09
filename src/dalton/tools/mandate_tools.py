@@ -33,6 +33,7 @@ from src.dalton.deployment_credentials.store import (
     DeploymentSettingEncryptionUnavailableError,
     DeploymentSettingValidationError,
 )
+from src.dalton.knowledge.scenario_math import format_hurdle_pct
 from src.dalton.mandate import (
     UNDERWRITING_MANDATE_SETTING_KEY,
     MandateReadError,
@@ -76,7 +77,7 @@ _SCOPE_CHANGED_MESSAGE = "门槛在确认前已被修改，本次没有写入，
 def _fmt(field: str, value: Any) -> str:
     if field == "anchor_stale_days":
         return f"{int(value)} 天"
-    return f"{round(float(value) * 100, 2):g}%"
+    return format_hurdle_pct(value)
 
 
 def _confirm_token(scope_key: str, revision: int, stored: dict[str, Any], shown: dict[str, Any]) -> str:
@@ -109,7 +110,7 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
         - `get`：查看当前生效的门槛（按当前工作区的属主取值：内部成员与公司工作区用团队一套，外部成员的工作区用他自己的一套，没设过的项沿用团队值），并返回默认值、团队一套和（外部成员）自己的一套。
         - `set`：只改 `values` 里给出的项，某项传 `null` 表示该项恢复默认（外部成员恢复为沿用团队值）。
         - `reset`：整套恢复默认（外部成员恢复为整套沿用团队值）。
-        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的论点继续用保存时的门槛，下次更新论点时才用新门槛。
+        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的版本保留保存时的门槛；论点下次更新时用当前生效的门槛。
 
         Args:
             action: `"get"`、`"set"` 或 `"reset"`。

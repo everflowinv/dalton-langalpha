@@ -52,26 +52,27 @@ from src.server.services.persistence.resolve import resolve_file_text_or_none
 logger = logging.getLogger(__name__)
 
 
-async def _apply_thesis_hurdles(
-    doc: dict[str, Any],
-    latest_valid: dict[str, Any] | None,
-    latest: dict[str, Any] | None,
-    workspace_id: str,
-) -> None:
+def _with_hurdles_of(doc: dict[str, Any], other: Any) -> dict[str, Any]:
+    """``doc`` carrying ``other``'s hurdles snapshot, so a comparison ignores the server-owned snapshot."""
+    uw = doc.get("underwriting")
+    if not isinstance(uw, dict):
+        return doc
+    other_uw = other.get("underwriting") if isinstance(other, dict) else None
+    other_h = other_uw.get("hurdles") if isinstance(other_uw, dict) else None
+    uw = {k: v for k, v in uw.items() if k != "hurdles"}
+    if other_h is not None:
+        uw["hurdles"] = other_h
+    return {**doc, "underwriting": uw}
+
+
+async def _apply_thesis_hurdles(doc: dict[str, Any], workspace_id: str) -> None:
+    """A direct edit is an update: snapshot the hurdles in effect now (§12.9)."""
+    if not isinstance(doc.get("underwriting"), dict):
+        return
     from src.dalton.knowledge.ops import apply_hurdles_snapshot
+    from src.dalton.mandate import get_effective_mandate
 
-    old_doc = None
-    for row in (latest_valid, latest):
-        content = row.get("content") if isinstance(row, dict) else None
-        if isinstance(content, dict) and "_raw" not in content:
-            old_doc = content
-            break
-    mandate = None
-    if old_doc is None and isinstance(doc.get("underwriting"), dict):
-        from src.dalton.mandate import get_effective_mandate
-
-        mandate = await get_effective_mandate(workspace_id)
-    apply_hurdles_snapshot(doc, old_doc, mandate)
+    apply_hurdles_snapshot(doc, await get_effective_mandate(workspace_id))
 
 
 def same_content(a: Any, b: Any) -> bool:
@@ -322,20 +323,22 @@ async def detect_direct_edits(
                         )
 
                     if parse_error is None:
-                        if doc_key == "thesis":
-                            # The hurdles snapshot is server-owned here as in
-                            # knowledge_update, applied before hashing and the
-                            # comparison so a hand-edited snapshot is not
-                            # re-recorded every pass. A mandate read failure
-                            # propagates (retried next pass).
-                            await _apply_thesis_hurdles(
-                                parsed, latest_valid, latest, workspace_id
-                            )
+                        latest_content = latest.get("content") if latest is not None else None
+                        # The hurdles snapshot is server-owned: the comparison
+                        # ignores it (a changed team value or a hand-edited
+                        # snapshot is not an edit), and a real edit snapshots
+                        # the hurdles in effect now, as knowledge_update does.
+                        # A mandate read failure propagates (retried next pass).
+                        unchanged = latest is not None and same_content(
+                            _with_hurdles_of(parsed, latest_content)
+                            if doc_key == "thesis"
+                            else parsed,
+                            latest_content,
+                        )
+                        if doc_key == "thesis" and not unchanged:
+                            await _apply_thesis_hurdles(parsed, workspace_id)
                         # Canonical, so the hash names the content, not the file's bytes.
                         _, store_sha = canonical_json(parsed)
-                        unchanged = latest is not None and same_content(
-                            parsed, latest.get("content")
-                        )
 
                     if unchanged:
                         # Only the bytes differ (key order, whitespace, or a hash taken
