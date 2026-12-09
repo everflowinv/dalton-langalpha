@@ -33,9 +33,29 @@ DEFAULT_WORKSPACE_DIR: str = _TASK_CONFIG.DEFAULT_WORKSPACE_DIR
 WORKSPACE_PLACEHOLDER: str = _TASK_CONFIG.WORKSPACE_PLACEHOLDER
 resolve_default_workspace_dir = _TASK_CONFIG.resolve_default_workspace_dir
 
-MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.yaml"
+# Core ships an empty manifest; a deployment's own manifest replaces it when present.
+CORE_MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.yaml"
+DEPLOYMENT_MANIFEST_PATH: Path = _TASK_CONFIG.DEPLOYMENT_DATA_JOBS_DIR / "manifest.yaml"
+
+
+def default_manifest_path() -> Path:
+    """Return the deployment manifest when it exists, else Core's empty one."""
+    return DEPLOYMENT_MANIFEST_PATH if DEPLOYMENT_MANIFEST_PATH.is_file() else CORE_MANIFEST_PATH
+
+
+MANIFEST_PATH = default_manifest_path()
 DEFAULT_TIMEOUT_SECONDS = 1800
 CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
+
+# Where a run's notification payload comes from (§5.1.3):
+# - "outbox_file": the script writes card/items JSON to $DALTON_OUTBOX_FILE (default)
+# - "stdout_json": the script prints a JSON object to stdout
+# - "stdout_markdown": the script prints a Markdown report to stdout
+# - "stdout_text": the script prints a plain-text report to stdout
+# - "none": silent data refresh; stdout is never a notification
+PayloadSource = Literal["outbox_file", "stdout_json", "stdout_markdown", "stdout_text", "none"]
+# Core success/failure checks a task may name; ``src/dalton/data_jobs/evaluators.py`` registers each.
+EvaluatorName = Literal["bbg_data_pull", "cn_leverage", "megacap_relative_signal", "sentiment_dashboard"]
 
 
 class DataTaskManifestEntry(BaseModel):
@@ -66,6 +86,13 @@ class DataTaskManifestEntry(BaseModel):
     # One ops-notify alert per task per day when a run ends in failure (after any same-day
     # retries). Set ``false`` for a task that already raises its own failure alert.
     final_failure_alert: bool = True
+    payload_source: PayloadSource = "outbox_file"
+    # Non-image files a report may attach (images are always allowed).
+    text_attachments: list[Literal[".md", ".txt"]] = Field(default_factory=list)
+    evaluator: EvaluatorName | None = None
+    # Host tasks: "bridge" lets the host bridge pick its built-in command instead of
+    # sending the manifest argv and cwd.
+    host_command: Literal["manifest", "bridge"] = "manifest"
     enabled: bool = False
 
     @model_validator(mode="before")
@@ -128,6 +155,15 @@ class DataTaskManifest(BaseModel):
         return {t.task_code: t for t in self.tasks}
 
 
+def find_manifest_entry(job_key_or_code: str) -> DataTaskManifestEntry | None:
+    """Return the manifest entry for a ``job_key`` or task code such as ``T5``."""
+    key = str(job_key_or_code or "").strip()
+    if not key:
+        return None
+    manifest = load_data_task_manifest()
+    return manifest.by_job_key().get(key) or manifest.by_task_code().get(key.upper())
+
+
 def final_failure_alert_enabled(job_key: str) -> bool:
     """Return True when ``job_key`` is a manifest task whose ``final_failure_alert`` is on."""
     entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
@@ -136,8 +172,8 @@ def final_failure_alert_enabled(job_key: str) -> bool:
 
 @lru_cache(maxsize=4)
 def load_data_task_manifest(path: Path | str | None = None) -> DataTaskManifest:
-    """Load and validate ``src/dalton/data_jobs/manifest.yaml``."""
-    target = Path(path) if path is not None else MANIFEST_PATH
+    """Load and validate the data-task manifest (``default_manifest_path()`` unless ``path`` is given)."""
+    target = Path(path) if path is not None else default_manifest_path()
     raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
     return DataTaskManifest.model_validate(raw)
 

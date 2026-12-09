@@ -64,12 +64,9 @@ def test_scripts_dalton_default_deny() -> None:
         "data_assets",
         "other.txt",
     )
-    assert match(("src", "dalton", "data_jobs", "everflow_defaults.yaml")) == (
-        "src",
-        "dalton",
-        "data_jobs",
-        "everflow_defaults.yaml",
-    )
+    assert match(("src", "dalton", "data_jobs", "manifest.yaml")) is None
+    for name in ("manifest.yaml", "everflow_defaults.yaml", "workspace.dalton.yaml"):
+        assert match(("plugins", "dalton_data", "data_jobs", name)) == ("plugins", "dalton_data")
     assert match(("plugins", "dalton_data", "a.py")) == ("plugins", "dalton_data")
     assert match(("scripts", "standalone", "init.sh")) is None
 

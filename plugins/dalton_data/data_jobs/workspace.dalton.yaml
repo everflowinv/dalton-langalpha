@@ -1,0 +1,6 @@
+# Everflow deployment container workspace & home overlay, read by
+# src/dalton/data_jobs/task_config.py when this file exists. plugins/dalton_data
+# is stripped from Standalone Core releases (scripts/standalone/release_exclusions.py).
+# Existing Everflow production var/dalton/openclaw-data/scripts/ and skills/ mount at this path inside task containers.
+container_home: /Users/everflow
+container_workspace_dir: /Users/everflow/.openclaw/workspace
