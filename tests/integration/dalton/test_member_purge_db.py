@@ -10,7 +10,9 @@ criteria against the real migrated schema (upstream 001..head + Dalton d001..d07
    atomically takes over the row (``phase='purging', step='purge_prepare', attempt_gen+1``),
    fencing out any stale worker lease. When ``purge_after > clock_timestamp()``,
    purge claim returns ``None`` and ``restore_member`` succeeds.
-2. **Full 3-step identity & personal-config purge + ``users`` anonymization + full content retention**:
+2. **Full identity & personal-config purge + ``users`` anonymization** (the content steps
+   tombstone the member's workspace and delete its thread, checkpoints and ``store`` rows;
+   uploads, attachments, transcriptions and ledgers stay until Step 4b-2):
    - Deletes personal credentials, local sessions & refresh tokens, roles, MCP
      personal OAuth grants & PATs, personal integrations & OAuth states, API keys,
      vault secrets, OAuth tokens, personal channel identities & bindings (including
@@ -35,10 +37,16 @@ criteria against the real migrated schema (upstream 001..head + Dalton d001..d07
      and converges to ``phase='purged', step='done', supabase_synced=TRUE``.
    - Fenced lease loss during ``purge_db`` rolls back all personal table deletes
      and ``users`` anonymization atomically.
+4. **Content steps (Step 4b-1)**: the member's own and shared-workspace private threads,
+   their checkpoints and the frozen ``store`` prefixes are deleted while a colleague's
+   thread in the member's workspace and a shared thread stay; a chat-upload sweep run
+   after the tombstone and before ``purge_storage`` keeps the large upload steered into
+   the colleague's thread and cleans the one only the member's own thread named.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from contextlib import ExitStack, asynccontextmanager
@@ -54,16 +62,25 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 import src.dalton.auth.supabase_admin as supabase_admin_mod
+import src.dalton.chat_upload_storage as chat_upload_storage
+import src.dalton.database.chat_uploads as chat_uploads_db
 import src.dalton.database.member_purge_sql as purge_sql
 import src.dalton.database.member_removals as member_removals_db
+import src.dalton.services.chat_uploads as chat_uploads_svc
 import src.dalton.services.member_purge as purge_mod
 import src.dalton.services.member_restore as restore_mod
+import src.dalton.storage_refs as storage_refs
 import src.server.database.pool as pool_mod
+import src.server.services.writer_guard as writer_guard
 from harness.agent.backends.langgraph_store import store_label
 from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResult
 from src.dalton.services.member_purge import claim_next_member_purge, run_member_purge_row
 from src.dalton.services.member_removal_worker import MemberRemovalWorker
 from src.dalton.services.member_restore import MemberRestoreConflictError, restore_member
+from src.dalton.settings import DaltonConfig
+from src.server.database.home_workspace import get_home_workspace_id
+from src.server.services.history.replay import lines as replay_lines
+from src.server.services.workspace_manager import WorkspaceManager
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -122,6 +139,51 @@ async def live_get_db_connection(
             yield (_live_conn, local_pool)
         finally:
             await local_pool.close()
+
+
+@pytest_asyncio.fixture
+async def purge_runtime(test_db_uri: str, live_get_db_connection, monkeypatch: pytest.MonkeyPatch):
+    """Thread deletes go through the real mutation fence on a writer pool shaped like the
+    server's (autocommit, tuple rows); a computer's removal (provider teardown) is a double
+    that marks its row deleted."""
+    live_conn, _local_pool = live_get_db_connection
+    writer_pool = AsyncConnectionPool(
+        conninfo=test_db_uri,
+        min_size=1,
+        max_size=4,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=False,
+    )
+    await writer_pool.open()
+    monkeypatch.setattr(writer_guard, "_writer_pool", writer_pool)
+    manager = create_autospec(WorkspaceManager, instance=True)
+
+    async def _remove(computer: dict[str, Any], named: Any = (), **_: Any) -> None:
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE computers SET status = 'deleted' WHERE computer_id = %s::uuid",
+                (str(computer["computer_id"]),),
+            )
+
+    manager.remove_computer_for_owner.side_effect = _remove
+    monkeypatch.setattr(
+        WorkspaceManager,
+        "get_instance",
+        create_autospec(WorkspaceManager.get_instance, return_value=manager),
+    )
+    try:
+        yield manager
+    finally:
+        await writer_pool.close()
+
+
+async def _last_error(live_conn: Any, rid: str) -> str:
+    async with live_conn() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT step, last_error FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,)
+            )
+            return str(await cur.fetchone())
 
 
 async def _ensure_langgraph_tables(pool: AsyncConnectionPool) -> None:
@@ -288,6 +350,7 @@ async def test_pg_boundary_mutual_exclusion_between_restore_and_expiry_purge(
 
 async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves_all_content(
     live_get_db_connection,
+    purge_runtime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Step 4b0 pause lifted explicitly so this case keeps holding once 4b lifts it.
@@ -620,7 +683,7 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
         assert claimed["step"] == "purge_prepare"
 
         outcome = await run_member_purge_row(claimed)
-        assert outcome == "processed"
+        assert outcome == "processed", await _last_error(live_conn, rid)
         del_sb_mock.assert_awaited_once_with(target_uid)
 
         async with live_conn() as conn:
@@ -696,15 +759,20 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                     (reservation_id,),
                 )
                 assert (await cur.fetchone())["n"] == 1
-                await cur.execute("SELECT COUNT(*) AS n FROM workspaces WHERE workspace_id = %s::uuid", (ws_id,))
-                assert (await cur.fetchone())["n"] == 1
-                await cur.execute("SELECT COUNT(*) AS n FROM computers WHERE computer_id = %s::uuid", (comp_id,))
-                assert (await cur.fetchone())["n"] == 1
+                # The member's workspace is tombstoned, the computer emptied and removed,
+                # and the member's own thread is gone (Step 4b-1).
+                await cur.execute("SELECT status FROM workspaces WHERE workspace_id = %s::uuid", (ws_id,))
+                assert (await cur.fetchone())["status"] == "deleted"
+                await cur.execute(
+                    "SELECT status, is_primary FROM computers WHERE computer_id = %s::uuid", (comp_id,)
+                )
+                crow = await cur.fetchone()
+                assert crow["status"] == "deleted" and crow["is_primary"] is False
                 await cur.execute(
                     "SELECT COUNT(*) AS n FROM conversation_threads WHERE conversation_thread_id = %s::uuid",
                     (tid,),
                 )
-                assert (await cur.fetchone())["n"] == 1
+                assert (await cur.fetchone())["n"] == 0
                 await cur.execute("SELECT COUNT(*) AS n FROM dalton_chat_file_uploads WHERE upload_id = %s", (upload_id,))
                 assert (await cur.fetchone())["n"] == 1
                 await cur.execute("SELECT COUNT(*) AS n FROM chat_attachments WHERE attachment_id = %s::uuid", (att_id,))
@@ -732,9 +800,15 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 brow = await cur.fetchone()
                 assert brow is not None and brow["condemned_at"] is None
                 await cur.execute("SELECT COUNT(*) AS n FROM checkpoints WHERE thread_id = %s", (tid,))
-                assert (await cur.fetchone())["n"] == 1
+                assert (await cur.fetchone())["n"] == 0
                 await cur.execute("SELECT COUNT(*) AS n FROM store WHERE prefix = %s", (store_prefix,))
-                assert (await cur.fetchone())["n"] == 1
+                assert (await cur.fetchone())["n"] == 0
+                await cur.execute(
+                    "SELECT summary_json -> 'sandbox_results' AS r FROM dalton_member_removals "
+                    "WHERE removal_id = %s::uuid",
+                    (rid,),
+                )
+                assert (await cur.fetchone())["r"] == {comp_id: "retired"}
 
                 # 5. UUID gate continuously rejects old UUID; email gate allows new UUID with same email
                 assert await member_removals_db.get_active_removal_phase(target_uid, conn=conn) == "purged"
@@ -786,11 +860,13 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
 
 async def test_pg_supabase_503_retries_and_fenced_purge_db_rolls_back(
     live_get_db_connection,
+    purge_runtime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Step 4b0 pause lifted explicitly so this case keeps holding once 4b lifts it.
     monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
     live_conn, _pool = live_get_db_connection
+    await _ensure_langgraph_tables(_pool)
     admin_uid = f"test-admin-{uuid.uuid4()}"
     target_uid = f"test-retry-{uuid.uuid4()}"
     admin_email = f"{admin_uid}@example.com"
@@ -990,4 +1066,454 @@ async def test_pg_fenced_purge_db_rolls_back_atomically(
                 await cur.execute(
                     "DELETE FROM users WHERE user_id = ANY(%s::text[])",
                     ([admin_uid, target_uid],),
+                )
+
+
+# ---------------------------------------------------------------------------
+# 4. Content steps (Step 4b-1) and the chat-upload sweep between tombstone and purge_storage
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague_upload(
+    live_get_db_connection,
+    purge_runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live_conn, local_pool = live_get_db_connection
+    await _ensure_langgraph_tables(local_pool)
+    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
+
+    def _u() -> str:
+        return str(uuid.uuid4())
+
+    admin_uid, target_uid = f"test-admin-{_u()}", f"test-content-{_u()}"
+    colleague_uid, holder_uid = f"test-coll-{_u()}", f"shared-{_u()}"
+    label = store_label(target_uid)
+    rid = _u()
+    ws_own, ws_shared, ws_pub, comp = _u(), _u(), _u(), _u()
+    home = get_home_workspace_id(target_uid)
+    t_own, t_coll, t_sh_private, t_sh_shared, t_pub_pi = _u(), _u(), _u(), _u(), _u()
+    auto_kept, pr_id = _u(), _u()
+    up_kept, up_own = _u(), _u()
+    upkey_kept = f"private-media/chat-uploads/{ws_own}/{up_kept}/kept.zip"
+    upkey_own = f"private-media/chat-uploads/{ws_own}/{up_own}/own.zip"
+    other_prefix = f"{store_label(colleague_uid)}.memory"
+    all_ws = [ws_own, home, ws_shared, ws_pub]
+    all_threads = [t_own, t_coll, t_sh_private, t_sh_shared, t_pub_pi]
+
+    for name in ("invalidate_member_removal_cache", "publish_member_removal_changed"):
+        monkeypatch.setattr(purge_mod, name, create_autospec(getattr(purge_mod, name)))
+    monkeypatch.setattr(
+        purge_mod,
+        "is_supabase_admin_mode",
+        create_autospec(purge_mod.is_supabase_admin_mode, return_value=False),
+    )
+
+    # The chat-upload sweep, run for real against the database; only the bucket is a double.
+    deleted_keys: list[str] = []
+
+    def _delete_object(object_key: str) -> bool:
+        deleted_keys.append(object_key)
+        return True
+
+    monkeypatch.setattr(
+        chat_uploads_svc,
+        "get_dalton_settings",
+        create_autospec(chat_uploads_svc.get_dalton_settings, return_value=DaltonConfig(enabled=True)),
+    )
+    monkeypatch.setattr(
+        chat_upload_storage,
+        "is_chat_upload_storage_configured",
+        create_autospec(chat_upload_storage.is_chat_upload_storage_configured, return_value=True),
+    )
+    monkeypatch.setattr(
+        chat_upload_storage,
+        "abort_multipart_upload",
+        create_autospec(chat_upload_storage.abort_multipart_upload, return_value=True),
+    )
+    monkeypatch.setattr(
+        chat_upload_storage,
+        "delete_object",
+        create_autospec(chat_upload_storage.delete_object, side_effect=_delete_object),
+    )
+
+    # The sweep runs as purge_storage begins: after the tombstone, before 4b-2's object step.
+    seen_at_storage: dict[str, Any] = {}
+    real_storage_step = purge_mod._step_purge_storage
+
+    async def _sweep_then_storage(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+        async with live_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SELECT status FROM workspaces WHERE workspace_id = %s::uuid", (ws_own,))
+                seen_at_storage["ws_status"] = (await cur.fetchone())["status"]
+        seen_at_storage["swept"] = await chat_uploads_svc.sweep_expired_chat_uploads_once()
+        return await real_storage_step(row, lease_seconds=lease_seconds)
+
+    monkeypatch.setattr(
+        purge_mod,
+        "_step_purge_storage",
+        create_autospec(real_storage_step, side_effect=_sweep_then_storage),
+    )
+
+    index = iter(range(1, 100))
+
+    async def _thread(
+        cur: Any, tid: str, ws: str, *, user_id: str | None, created_by=None, shared=False, personal=False
+    ) -> None:
+        await cur.execute(
+            """
+            INSERT INTO conversation_threads (
+                conversation_thread_id, workspace_id, current_status, thread_index,
+                title, user_id, created_by, workspace_shared_at, has_personal_integration_data
+            )
+            VALUES (%s::uuid, %s::uuid, 'completed', %s, 't', %s, %s, CASE WHEN %s THEN NOW() END, %s)
+            """,
+            (tid, ws, next(index), user_id, created_by, shared, personal),
+        )
+        await cur.execute(
+            """
+            INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata)
+            VALUES (%s, '', 'cp-1', '{}'::jsonb, '{}'::jsonb)
+            """,
+            (tid,),
+        )
+
+    try:
+        async with live_conn() as conn:
+            async with conn.transaction():
+                await _seed_user(conn, admin_uid, f"{admin_uid}@example.com", tier="admin")
+                await _seed_user(conn, target_uid, f"{target_uid}@example.com", name="Content Member")
+                await _seed_user(conn, colleague_uid, f"{colleague_uid}@example.com", name="Colleague")
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "INSERT INTO users (user_id, auth_provider) VALUES (%s, 'shared_workspace')",
+                        (holder_uid,),
+                    )
+                    await cur.execute(
+                        "INSERT INTO computers (computer_id, user_id, name, kind, status, is_primary) "
+                        "VALUES (%s::uuid, %s, 'Cloud', 'daytona', 'stopped', TRUE)",
+                        (comp, target_uid),
+                    )
+                    for ws, owner, computer in (
+                        (ws_own, target_uid, comp),
+                        (home, target_uid, comp),
+                        (ws_shared, holder_uid, None),
+                        (ws_pub, target_uid, None),
+                    ):
+                        await cur.execute(
+                            "INSERT INTO workspaces (workspace_id, user_id, name, status, computer_id, dir_name) "
+                            "VALUES (%s::uuid, %s, %s, 'stopped', %s::uuid, %s)",
+                            (ws, owner, f"ws-{ws[:8]}", computer, f"ws-{ws[:8]}" if computer else None),
+                        )
+                    await cur.execute(
+                        "INSERT INTO shared_workspaces (workspace_id, holder_id, org_id, created_by) "
+                        "VALUES (%s::uuid, %s, 'org', %s)",
+                        (ws_shared, holder_uid, admin_uid),
+                    )
+                    # A workspace holding a publication stays whole (D2(a)), including its
+                    # personal-integration thread and the automation pinned to that thread.
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_publish_requests (
+                            publish_request_id, user_id, workspace_id, conversation_thread_id, tool_call_id,
+                            ticker, kind, title, slug, draft_path, bundle_sha256, status
+                        )
+                        VALUES (%s::uuid, %s, %s::uuid, %s::uuid, 'tc', 'NVDA', 'topic', 'T', %s,
+                                'drafts/a.md', %s, 'published')
+                        """,
+                        (pr_id, target_uid, ws_pub, t_pub_pi, f"note-{pr_id[:8]}", "0" * 64),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_publications (
+                            publish_request_id, user_id, workspace_id, ticker, kind, title,
+                            bundle_sha256, approver_user_id
+                        )
+                        VALUES (%s::uuid, %s, %s::uuid, 'NVDA', 'topic', 'T', %s, %s)
+                        """,
+                        (pr_id, target_uid, ws_pub, "0" * 64, admin_uid),
+                    )
+                    await _thread(cur, t_pub_pi, ws_pub, user_id=target_uid, personal=True)
+                    await cur.execute(
+                        """
+                        INSERT INTO automations (
+                            automation_id, user_id, name, trigger_type, cron_expression,
+                            instruction, scope, status, workspace_id, thread_strategy, conversation_thread_id
+                        )
+                        VALUES (%s::uuid, %s, 'kept', 'cron', '0 8 * * *', 'x', 'personal', 'paused',
+                                %s::uuid, 'continue', %s::uuid)
+                        """,
+                        (auto_kept, target_uid, ws_pub, t_pub_pi),
+                    )
+                    await _thread(cur, t_own, ws_own, user_id=target_uid)
+                    # A colleague's thread in the member's workspace: it outlives the tombstone.
+                    await _thread(cur, t_coll, ws_own, user_id=colleague_uid)
+                    await _thread(cur, t_sh_private, ws_shared, user_id=target_uid, created_by=target_uid)
+                    await _thread(
+                        cur, t_sh_shared, ws_shared, user_id=target_uid, created_by=target_uid, shared=True
+                    )
+                    for up, key in ((up_kept, upkey_kept), (up_own, upkey_own)):
+                        await cur.execute(
+                            """
+                            INSERT INTO dalton_chat_file_uploads (
+                                upload_id, user_id, workspace_id, filename, safe_filename,
+                                size_bytes, part_size, part_count, object_key, store_upload_id,
+                                state, used_at
+                            )
+                            VALUES (%s, %s, %s, 'f.zip', 'f.zip', 1, 1, 1, %s, 's', 'ready', NOW())
+                            """,
+                            (up, target_uid, ws_own, key),
+                        )
+                    # The member's own thread names its upload in the query's attachments.
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_queries (
+                            conversation_thread_id, turn_index, content, type, metadata, created_at
+                        )
+                        VALUES (%s::uuid, 0, 'q', 'initial', %s::jsonb, NOW())
+                        """,
+                        (t_own, json.dumps({"attachments": [{"upload_id": up_own}]})),
+                    )
+                    # The member steered the other large upload into the colleague's running turn;
+                    # it lives only in the turn slice's replay lines.
+                    resp_id = _u()
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_responses (
+                            conversation_response_id, conversation_thread_id, turn_index, status,
+                            metadata, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, 0, 'in_progress', '{}'::jsonb, NOW())
+                        """,
+                        (resp_id, t_coll),
+                    )
+                    # The turn has ended; a live run would hold the workspace's delete.
+                    await cur.execute(
+                        "UPDATE conversation_responses SET status = 'completed' "
+                        "WHERE conversation_response_id = %s::uuid",
+                        (resp_id,),
+                    )
+                    steer = {
+                        "event": "steering_delivered",
+                        "data": {"messages": [{"attachments": [{"upload_id": up_kept}]}]},
+                    }
+                    await cur.execute(
+                        """
+                        INSERT INTO turn_slices (
+                            conversation_response_id, conversation_thread_id, input_checkpoint_id,
+                            tail_checkpoint_id, slice_key, slice_codec, slice, lines_key, lines
+                        )
+                        VALUES (%s::uuid, %s::uuid, 'in', 'tail', 'k', 'none', ''::bytea, 'lk', %s)
+                        """,
+                        (resp_id, t_coll, replay_lines.encode([replay_lines.line_of(steer)])),
+                    )
+                    for prefix in (f"{label}.memory", other_prefix):
+                        await cur.execute(
+                            "INSERT INTO store (prefix, key, value) VALUES (%s, 'm.md', '{\"v\":1}'::jsonb)",
+                            (prefix,),
+                        )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_member_removals (
+                            removal_id, target_user_id, actor_user_id, mode, phase, step,
+                            previous_tier, email_snapshot, purge_after,
+                            runtime_stopped, supabase_synced, coverage_unbound, coverage_restored
+                        )
+                        VALUES (
+                            %s::uuid, %s, %s, 'trash_30d', 'trashed', 'done',
+                            'internal', %s, clock_timestamp() - INTERVAL '5 minutes',
+                            TRUE, TRUE, TRUE, TRUE
+                        )
+                        """,
+                        (rid, target_uid, admin_uid, f"{target_uid}@example.com"),
+                    )
+
+        claimed = await claim_next_member_purge(worker_id="w-pg-content")
+        assert claimed is not None and claimed["removal_id"] == rid
+        assert await run_member_purge_row(claimed) == "processed", await _last_error(live_conn, rid)
+
+        # The sweep ran with the workspace already tombstoned.
+        assert seen_at_storage["ws_status"] == "deleted"
+        assert upkey_own in deleted_keys
+        assert upkey_kept not in deleted_keys
+
+        async with live_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "SELECT phase, step, summary_json FROM dalton_member_removals WHERE removal_id = %s::uuid",
+                    (rid,),
+                )
+                lrow = await cur.fetchone()
+                assert (lrow["phase"], lrow["step"]) == ("purged", "done")
+                plan = lrow["summary_json"]["content_plan"]
+                assert sorted(plan["delete_thread_ids"]) == sorted([t_own, t_sh_private])
+                assert plan["keep_workspace_ids"] == [ws_pub]
+                assert lrow["summary_json"]["sandbox_results"] == {comp: "retired"}
+                await cur.execute(
+                    "SELECT conversation_thread_id::text AS tid FROM automations WHERE automation_id = %s::uuid",
+                    (auto_kept,),
+                )
+                assert (await cur.fetchone())["tid"] == t_pub_pi
+
+                await cur.execute(
+                    "SELECT conversation_thread_id::text AS id FROM conversation_threads "
+                    "WHERE conversation_thread_id = ANY(%s::uuid[])",
+                    (all_threads,),
+                )
+                assert {r["id"] for r in await cur.fetchall()} == {t_coll, t_sh_shared, t_pub_pi}
+                await cur.execute(
+                    "SELECT DISTINCT thread_id FROM checkpoints WHERE thread_id = ANY(%s::text[])",
+                    (all_threads,),
+                )
+                assert {r["thread_id"] for r in await cur.fetchall()} == {t_coll, t_sh_shared, t_pub_pi}
+                await cur.execute(
+                    "SELECT prefix FROM store WHERE prefix = ANY(%s::text[])",
+                    ([f"{label}.memory", other_prefix],),
+                )
+                assert [r["prefix"] for r in await cur.fetchall()] == [other_prefix]
+                await cur.execute(
+                    "SELECT workspace_id::text AS id, status FROM workspaces WHERE workspace_id = ANY(%s::uuid[])",
+                    (all_ws,),
+                )
+                statuses = {r["id"]: r["status"] for r in await cur.fetchall()}
+                assert statuses[ws_own] == "deleted" and statuses[home] == "deleted"
+                assert statuses[ws_shared] != "deleted"
+                assert statuses[ws_pub] != "deleted"
+
+                # The upload the colleague's surviving thread replays keeps its row and object;
+                # the one only the member's own thread named is cleaned as before.
+                await cur.execute(
+                    "SELECT upload_id, state, cleaned_at FROM dalton_chat_file_uploads "
+                    "WHERE upload_id = ANY(%s::text[])",
+                    ([up_kept, up_own],),
+                )
+                uploads = {r["upload_id"]: r for r in await cur.fetchall()}
+                assert uploads[up_kept]["state"] == "ready"
+                assert uploads[up_kept]["cleaned_at"] is None
+                assert uploads[up_own]["state"] == "aborted"
+                assert uploads[up_own]["cleaned_at"] is not None
+    finally:
+        async with live_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM checkpoints WHERE thread_id = ANY(%s::text[])", (all_threads,))
+                await cur.execute(
+                    "DELETE FROM store WHERE prefix = ANY(%s::text[])", ([f"{label}.memory", other_prefix],)
+                )
+                await cur.execute(
+                    "DELETE FROM conversation_threads WHERE workspace_id = ANY(%s::uuid[])", (all_ws,)
+                )
+                await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM automations WHERE automation_id = %s::uuid", (auto_kept,))
+                await cur.execute("DELETE FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,))
+                await cur.execute("DELETE FROM shared_workspaces WHERE workspace_id = %s::uuid", (ws_shared,))
+                await cur.execute("DELETE FROM workspaces WHERE workspace_id = ANY(%s::uuid[])", (all_ws,))
+                await cur.execute("DELETE FROM computers WHERE computer_id = %s::uuid", (comp,))
+                await cur.execute(
+                    "DELETE FROM dalton_members WHERE LOWER(BTRIM(email)) = ANY(%s::text[])",
+                    ([f"{admin_uid}@example.com", f"{target_uid}@example.com", f"{colleague_uid}@example.com"],),
+                )
+                await cur.execute(
+                    "DELETE FROM users WHERE user_id = ANY(%s::text[])",
+                    ([admin_uid, target_uid, colleague_uid, holder_uid],),
+                )
+
+
+async def test_pg_upload_claim_and_hold_read_share_one_snapshot_across_a_tombstone_commit(
+    live_get_db_connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two connections: the sweep reads its hold while the workspace is live, the tombstone
+    commits on another connection, then the sweep claims. The claim must not see the
+    tombstone its hold read missed, and the next sweep holds the upload outright."""
+    live_conn, _pool = live_get_db_connection
+    target_uid, colleague_uid = f"test-race-{uuid.uuid4()}", f"test-race-coll-{uuid.uuid4()}"
+    ws, t_coll, up = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+
+    real_refs = storage_refs.thread_attachment_refs
+    tombstoned_between = False
+
+    async def _refs_then_tombstone(conn: Any, thread_ids: Any, **kw: Any) -> Any:
+        nonlocal tombstoned_between
+        refs = await real_refs(conn, thread_ids, **kw)
+        if not tombstoned_between:
+            tombstoned_between = True
+            async with live_conn() as other:
+                await other.execute(
+                    "UPDATE workspaces SET status = 'deleted' WHERE workspace_id = %s::uuid", (ws,)
+                )
+        return refs
+
+    monkeypatch.setattr(
+        storage_refs,
+        "thread_attachment_refs",
+        create_autospec(real_refs, side_effect=_refs_then_tombstone),
+    )
+
+    try:
+        async with live_conn() as conn:
+            async with conn.transaction():
+                await _seed_user(conn, target_uid, f"{target_uid}@example.com")
+                await _seed_user(conn, colleague_uid, f"{colleague_uid}@example.com")
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "INSERT INTO workspaces (workspace_id, user_id, name, status) "
+                        "VALUES (%s::uuid, %s, 'race', 'stopped')",
+                        (ws, target_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_threads (
+                            conversation_thread_id, workspace_id, current_status, thread_index, title, user_id
+                        )
+                        VALUES (%s::uuid, %s::uuid, 'completed', 1, 't', %s)
+                        """,
+                        (t_coll, ws, colleague_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO conversation_queries (
+                            conversation_thread_id, turn_index, content, type, metadata, created_at
+                        )
+                        VALUES (%s::uuid, 0, 'q', 'initial', %s::jsonb, NOW())
+                        """,
+                        (t_coll, json.dumps({"attachments": [{"upload_id": up}]})),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_chat_file_uploads (
+                            upload_id, user_id, workspace_id, filename, safe_filename,
+                            size_bytes, part_size, part_count, object_key, store_upload_id,
+                            state, used_at
+                        )
+                        VALUES (%s, %s, %s, 'f.zip', 'f.zip', 1, 1, 1, %s, 's', 'ready', NOW())
+                        """,
+                        (up, target_uid, ws, f"private-media/chat-uploads/{ws}/{up}/f.zip"),
+                    )
+
+        first = await chat_uploads_db.claim_cleanup_batch(limit=100)
+        assert tombstoned_between
+        assert up not in {str(r["upload_id"]) for r in first}
+        # A fresh snapshot sees the tombstone and the colleague's thread, and holds it.
+        second = await chat_uploads_db.claim_cleanup_batch(limit=100)
+        assert up not in {str(r["upload_id"]) for r in second}
+
+        async with live_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "SELECT state, claim_token, cleaned_at FROM dalton_chat_file_uploads WHERE upload_id = %s",
+                    (up,),
+                )
+                urow = await cur.fetchone()
+        assert urow["state"] == "ready"
+        assert urow["claim_token"] is None and urow["cleaned_at"] is None
+    finally:
+        async with live_conn() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE upload_id = %s", (up,))
+                await cur.execute(
+                    "DELETE FROM conversation_threads WHERE conversation_thread_id = %s::uuid", (t_coll,)
+                )
+                await cur.execute("DELETE FROM workspaces WHERE workspace_id = %s::uuid", (ws,))
+                await cur.execute(
+                    "DELETE FROM users WHERE user_id = ANY(%s::text[])", ([target_uid, colleague_uid],)
                 )

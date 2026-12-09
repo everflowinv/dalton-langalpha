@@ -4,7 +4,8 @@ All test doubles use ``unittest.mock.create_autospec`` and make no real DB or
 network calls. Covers:
 
 1. Boundary-time mutual exclusion between restore and expiry claim.
-2. Full 3-step purge (``purge_prepare -> purge_db -> purge_auth -> done``):
+2. Full purge (``purge_prepare -> purge_sandboxes -> purge_checkpoints -> purge_db
+   -> purge_storage -> purge_auth -> done``), here with an empty content plan:
    - Personal credentials, local sessions/refresh tokens/roles, personal
      integrations & OAuth states, secrets, OAuth tokens, MCP personal grants &
      PATs, personal channel identities & bindings, and personal settings are
@@ -14,7 +15,7 @@ network calls. Covers:
      ``store``, computers, and ``workspace_file_blobs`` are all preserved
      untouched.
    - ``purge_prepare`` finishes missing ``coverage_unbound`` and
-     ``runtime_stopped`` before advancing to ``purge_db``.
+     ``runtime_stopped`` and freezes the content plan before advancing.
 3. Continuous UUID rejection after purge:
    - Purged old UUID is rejected by auth gates (including stale JWT minted
      before purge), while a new UUID with the same email passes email/sync/
@@ -23,6 +24,10 @@ network calls. Covers:
    ``purged/done``; ``local`` mode skips ``delete_supabase_user``.
 5. Mid-step crash resume from ``purge_auth`` & fenced rollback on ``purge_db``
    when lease/``attempt_gen`` is lost.
+6. Content steps (Step 4b-1): ``purge_sandboxes`` tombstones Home (on a computer or
+   none), drops the primary mark and removes the computer; a computer holding a
+   published workspace is kept with its workspace memory; a retried step redoes the
+   frozen plan; a worker that lost its lease is fenced before touching anything.
 """
 
 from __future__ import annotations
@@ -44,16 +49,26 @@ from src.dalton import auth as dalton_auth
 from src.dalton import invites as invites_mod
 from src.dalton.auth import supabase_admin as supabase_admin_mod
 from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResult
+from src.dalton.database import coverage_units as coverage_units_db
+from src.dalton.database import member_content_sql as content_sql
 from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import members as members_db
+from src.dalton.services import member_content_purge as content_purge
 from src.dalton.services import member_purge as purge_mod
 from src.dalton.services import member_removal_state as removal_state
 from src.dalton.services import member_removal_worker as worker_mod
+from src.dalton.services.member_content_purge import ContentPlan
 from src.dalton.services.member_purge import claim_next_member_purge, run_member_purge_row
+from src.dalton.services.member_runtime_stop import RuntimeStopReport
 from src.server.auth import jwt_bearer
 from src.server.auth.jwt_bearer import AuthInfo
+from src.server.contracts.computer_errors import ComputerRemovalRefused, Retirement
+from src.server.database import computer as computer_db
+from src.server.database import workspace as workspace_db
 from src.server.database.pool import get_db_connection as _REAL_GET_DB_CONNECTION
+from src.server.services.commands import control as commands_control
+from src.server.services.workspace_manager import WorkspaceManager
 
 pytestmark = pytest.mark.real_member_removal_ledger
 
@@ -110,6 +125,8 @@ class FakePurgeDB:
         self.executed_sqls: list[str] = []
         self.fail_next_advance_on_step: str | None = None
         self.fail_next_done: bool = False
+        # Runs once right after the next successful lease renewal (a takeover landing there).
+        self.after_renew: Any = None
 
     def add_user(self, uid: str, email: str, name: str = "Target User") -> None:
         self.users[uid] = {
@@ -342,6 +359,9 @@ class FakePurgeDB:
                         )
                         cur._rows = [{"removal_id": r["removal_id"]}]
                         cur.rowcount = 1
+                        if db.after_renew is not None:
+                            hook, db.after_renew = db.after_renew, None
+                            hook(r)
                     return cur
 
                 # --- record_member_removal_failure ---
@@ -381,6 +401,22 @@ class FakePurgeDB:
                                 ),
                             }
                         ]
+                    return cur
+
+                # --- lock_live_member_purge (content write fence) ---
+                if sql.startswith("SELECT removal_id FROM dalton_member_removals") and sql.endswith(
+                    "FOR UPDATE"
+                ):
+                    r = db.removals.get(params["removal_id"])
+                    if (
+                        r is not None
+                        and r["attempt_gen"] == params["expected_attempt_gen"]
+                        and r["phase"] == "purging"
+                        and r["step"] == params["expected_step"]
+                        and r["lease_expires_at"] is not None
+                        and r["lease_expires_at"] > db.now
+                    ):
+                        cur._rows = [{"removal_id": r["removal_id"]}]
                     return cur
 
                 # --- get_active_removal_phase / by_email / list_active_removal_identities ---
@@ -566,6 +602,48 @@ def _wire_db(monkeypatch: pytest.MonkeyPatch, db: FakePurgeDB) -> None:
     monkeypatch.setattr(purge_sql, "get_db_connection", fake_get_conn)
     monkeypatch.setattr(purge_mod, "get_db_connection", fake_get_conn)
     monkeypatch.setattr(member_removals_db, "get_db_connection", fake_get_conn)
+    monkeypatch.setattr(content_purge, "get_db_connection", fake_get_conn)
+
+
+class ContentStubs:
+    """Autospec doubles for what the content steps reach outside the ledger."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.plan = ContentPlan(user_id=TARGET_ID)
+        self.calls: list[tuple[str, Any]] = []
+        self.store_rows: list[str] = []
+        self.compute = create_autospec(
+            content_purge.compute_content_plan, side_effect=self._compute
+        )
+        self.stop = create_autospec(
+            purge_mod.stop_removed_member_work,
+            side_effect=lambda uid, **_: RuntimeStopReport(user_id=uid),
+        )
+        self.unbind = create_autospec(
+            coverage_units_db.unbind_member_coverage_units_for_removal, return_value=[]
+        )
+        self.delete_store = create_autospec(
+            content_sql.delete_store_prefixes, side_effect=self._delete_store
+        )
+        monkeypatch.setattr(content_purge, "compute_content_plan", self.compute)
+        monkeypatch.setattr(purge_mod, "stop_removed_member_work", self.stop)
+        monkeypatch.setattr(
+            coverage_units_db, "unbind_member_coverage_units_for_removal", self.unbind
+        )
+        monkeypatch.setattr(content_sql, "delete_store_prefixes", self.delete_store)
+
+    async def _compute(self, conn: Any, user_id: str, *, transfer: bool = False) -> ContentPlan:
+        return ContentPlan.from_dict(self.plan.to_dict())
+
+    async def _delete_store(self, conn: Any, prefixes: Any) -> int:
+        before = len(self.store_rows)
+        self.store_rows = [p for p in self.store_rows if p not in set(prefixes)]
+        return before - len(self.store_rows)
+
+
+@pytest.fixture(autouse=True)
+def content_stubs(monkeypatch: pytest.MonkeyPatch) -> ContentStubs:
+    return ContentStubs(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +711,7 @@ async def test_boundary_mutual_exclusion_between_restore_and_expiry_claim(
 @pytest.mark.asyncio
 async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
     purge_unpaused: None,
 ) -> None:
     db = FakePurgeDB()
@@ -727,9 +806,12 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     assert final_row["phase"] == "purged"
     assert final_row["step"] == "done"
     assert final_row["supabase_synced"] is True
-    # Identity-only purge does not trigger coverage unbind or runtime stop in purge_prepare.
-    assert final_row["coverage_unbound"] is False
-    assert final_row["runtime_stopped"] is False
+    # purge_prepare finishes the runtime stop and the coverage unbind the worker left.
+    assert final_row["coverage_unbound"] is True
+    assert final_row["runtime_stopped"] is True
+    assert final_row["summary_json"]["content_plan"]["user_id"] == TARGET_ID
+    content_stubs.stop.assert_awaited_once()
+    content_stubs.unbind.assert_awaited_once()
     del_sb_mock.assert_awaited_once_with(TARGET_ID)
     inv_mock.assert_called_once_with(TARGET_ID)
     pub_mock.assert_awaited_once_with(TARGET_ID)
@@ -1041,6 +1123,329 @@ async def test_worker_poll_claims_and_runs_expired_trash_row(
 
 
 # ---------------------------------------------------------------------------
+# 6. Content steps (Step 4b-1): sandboxes, threads, store
+# ---------------------------------------------------------------------------
+
+HOME_WS = "aaaaaaaa-0000-4000-8000-000000000001"
+LOOSE_HOME_WS = "aaaaaaaa-0000-4000-8000-000000000002"
+PLAIN_WS = "aaaaaaaa-0000-4000-8000-000000000003"
+PUBLISHED_WS = "aaaaaaaa-0000-4000-8000-000000000004"
+COMPUTER = "cccccccc-0000-4000-8000-000000000001"
+THREAD_A = "dddddddd-0000-4000-8000-000000000001"
+THREAD_B = "dddddddd-0000-4000-8000-000000000002"
+LABEL = f"u:{TARGET_ID}"
+
+
+class SandboxWorld:
+    """Doubles for the workspace delete, the computer row and its removal, recording their order."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stubs: ContentStubs,
+        *,
+        bindings: dict[str, tuple[str | None, str | None]],
+        holds_kept: bool = False,
+    ) -> None:
+        self.calls = stubs.calls
+        self.tombstoned: set[str] = set()
+        self.computer: dict[str, Any] | None = {
+            "computer_id": COMPUTER,
+            "user_id": TARGET_ID,
+            "kind": "daytona",
+            "is_primary": True,
+            "status": "stopped",
+        }
+        self.busy_once = False
+        self.manager = create_autospec(WorkspaceManager, instance=True)
+        self.manager.remove_computer_for_owner.side_effect = self._remove
+        self.delete_workspace = create_autospec(
+            workspace_db.delete_workspace, side_effect=self._delete_ws
+        )
+        self.delete_thread = create_autospec(
+            commands_control.delete_thread_ending_commands, side_effect=self._delete_thread
+        )
+        self.fail_thread_once: str | None = None
+        monkeypatch.setattr(workspace_db, "delete_workspace", self.delete_workspace)
+        monkeypatch.setattr(
+            computer_db,
+            "get_computer",
+            create_autospec(computer_db.get_computer, side_effect=self._get_computer),
+        )
+        monkeypatch.setattr(
+            WorkspaceManager,
+            "get_instance",
+            create_autospec(WorkspaceManager.get_instance, return_value=self.manager),
+        )
+        monkeypatch.setattr(commands_control, "delete_thread_ending_commands", self.delete_thread)
+        monkeypatch.setattr(
+            content_sql,
+            "select_workspace_computers",
+            create_autospec(content_sql.select_workspace_computers, return_value=bindings),
+        )
+        monkeypatch.setattr(
+            content_sql,
+            "computer_holds_workspaces",
+            create_autospec(content_sql.computer_holds_workspaces, return_value=holds_kept),
+        )
+        monkeypatch.setattr(
+            content_sql,
+            "clear_primary_computer",
+            create_autospec(content_sql.clear_primary_computer, side_effect=self._clear_primary),
+        )
+        self.deleted_threads: set[str] = set()
+
+    async def _delete_ws(self, workspace_id: str, conn: Any = None, **kw: Any) -> bool:
+        self.calls.append(("delete_workspace", (workspace_id, kw.get("bound_to"), kw.get("keep_folder"))))
+        if workspace_id in self.tombstoned:
+            return False
+        self.tombstoned.add(workspace_id)
+        return True
+
+    async def _get_computer(self, computer_id: str, **_: Any) -> dict[str, Any] | None:
+        return dict(self.computer) if self.computer is not None else None
+
+    async def _clear_primary(self, conn: Any, computer_id: str, user_id: str) -> None:
+        self.calls.append(("clear_primary", computer_id))
+        if self.computer is not None:
+            self.computer["is_primary"] = False
+
+    async def _remove(self, computer: dict[str, Any], named: Any = (), **kw: Any) -> Any:
+        self.calls.append(("remove_computer", (computer["computer_id"], tuple(named), kw)))
+        if self.busy_once:
+            self.busy_once = False
+            raise ComputerRemovalRefused(Retirement.BUSY)
+        if self.computer is None:
+            raise ValueError("gone")
+        if self.computer["is_primary"]:
+            raise ComputerRemovalRefused(Retirement.ONLY_COMPUTER)
+        self.computer = None
+        return None
+
+    async def _delete_thread(self, thread_id: str, *, before_delete: Any = None) -> None:
+        self.calls.append(("delete_thread", thread_id))
+        if self.fail_thread_once == thread_id:
+            self.fail_thread_once = None
+            raise RuntimeError("mutation conflict")
+        self.deleted_threads.add(thread_id)
+
+
+def _quiet_purge_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        purge_mod,
+        "is_supabase_admin_mode",
+        create_autospec(supabase_admin_mod.is_supabase_admin_mode, return_value=False),
+    )
+    monkeypatch.setattr(
+        purge_mod,
+        "invalidate_member_removal_cache",
+        create_autospec(purge_mod.invalidate_member_removal_cache),
+    )
+    monkeypatch.setattr(
+        purge_mod,
+        "publish_member_removal_changed",
+        create_autospec(purge_mod.publish_member_removal_changed),
+    )
+
+
+@pytest.mark.asyncio
+async def test_purge_sandboxes_retires_only_primary_computer_with_home_and_loose_home(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    content_stubs.plan = ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[HOME_WS, LOOSE_HOME_WS],
+        delete_thread_ids=[THREAD_A],
+        computer_ids=[COMPUTER],
+        store_prefixes=[LABEL, f"{LABEL}.memos"],
+    )
+    content_stubs.store_rows = [LABEL, f"{LABEL}.memos"]
+    world = SandboxWorld(
+        monkeypatch,
+        content_stubs,
+        bindings={HOME_WS: (COMPUTER, "daytona"), LOOSE_HOME_WS: (None, None)},
+    )
+    row = db.add_removal(target_user_id=TARGET_ID, purge_after=db.now - timedelta(minutes=1))
+
+    claimed = await claim_next_member_purge(worker_id="w-1")
+    assert claimed is not None
+    assert await run_member_purge_row(claimed) == "processed"
+
+    final = db.removals[row["removal_id"]]
+    assert (final["phase"], final["step"]) == ("purged", "done")
+    assert final["summary_json"]["sandbox_results"] == {COMPUTER: "retired"}
+    # Home on the computer and the Home on no computer are both tombstoned.
+    assert world.tombstoned == {HOME_WS, LOOSE_HOME_WS}
+    assert ("delete_workspace", (HOME_WS, COMPUTER, False)) in world.calls
+    assert ("delete_workspace", (LOOSE_HOME_WS, None, False)) in world.calls
+    # The primary mark is dropped before the remove, which then succeeds.
+    names = [c[0] for c in world.calls]
+    assert names.index("clear_primary") < names.index("remove_computer")
+    remove_call = next(c for c in world.calls if c[0] == "remove_computer")
+    assert remove_call[1] == (
+        COMPUTER,
+        (),
+        {"delete_files": False, "remove_key": True},
+    )
+    assert world.computer is None
+    # Threads and the frozen store prefixes went in purge_checkpoints.
+    assert world.deleted_threads == {THREAD_A}
+    assert content_stubs.store_rows == []
+
+
+@pytest.mark.asyncio
+async def test_purge_sandboxes_keeps_computer_with_published_workspace_and_its_memory(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    kept_memory = f"{LABEL}.workspaces.ws-published.memory"
+    plain_memory = f"{LABEL}.workspaces.ws-plain.memory"
+    # The 4a plan already leaves the kept workspace, its memory and its automation out.
+    content_stubs.plan = ContentPlan(
+        user_id=TARGET_ID,
+        keep_workspace_ids=[PUBLISHED_WS],
+        delete_workspace_ids=[HOME_WS, PLAIN_WS],
+        computer_ids=[COMPUTER],
+        store_prefixes=[f"{LABEL}.memory", plain_memory],
+        automation_ids=[],
+    )
+    content_stubs.store_rows = [f"{LABEL}.memory", plain_memory, kept_memory]
+    world = SandboxWorld(
+        monkeypatch,
+        content_stubs,
+        bindings={HOME_WS: (COMPUTER, "daytona"), PLAIN_WS: (COMPUTER, "daytona")},
+        holds_kept=True,
+    )
+    row = db.add_removal(target_user_id=TARGET_ID, purge_after=db.now - timedelta(minutes=1))
+
+    claimed = await claim_next_member_purge(worker_id="w-1")
+    assert claimed is not None
+    assert await run_member_purge_row(claimed) == "processed"
+
+    final = db.removals[row["removal_id"]]
+    assert final["phase"] == "purged"
+    assert final["summary_json"]["sandbox_results"] == {COMPUTER: "kept:published_reports"}
+    assert world.tombstoned == {HOME_WS, PLAIN_WS}
+    assert PUBLISHED_WS not in {c[1][0] for c in world.calls if c[0] == "delete_workspace"}
+    assert all(c[0] not in ("clear_primary", "remove_computer") for c in world.calls)
+    assert world.computer is not None and world.computer["is_primary"] is True
+    assert content_stubs.store_rows == [kept_memory]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_content_steps_redo_the_frozen_plan_to_the_same_result(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    content_stubs.plan = ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[HOME_WS],
+        delete_thread_ids=[THREAD_A, THREAD_B],
+        computer_ids=[COMPUTER],
+        store_prefixes=[LABEL],
+    )
+    content_stubs.store_rows = [LABEL]
+    world = SandboxWorld(monkeypatch, content_stubs, bindings={HOME_WS: (COMPUTER, "daytona")})
+    world.busy_once = True
+    world.fail_thread_once = THREAD_B
+    row = db.add_removal(target_user_id=TARGET_ID, purge_after=db.now - timedelta(minutes=1))
+    rid = row["removal_id"]
+
+    # Pass 1: the computer is busy, so purge_sandboxes backs off and stays.
+    c1 = await claim_next_member_purge(worker_id="w-1")
+    assert c1 is not None
+    assert await run_member_purge_row(c1) == "failed"
+    assert db.removals[rid]["step"] == "purge_sandboxes"
+    assert "sandbox_results" not in db.removals[rid]["summary_json"]
+    frozen = copy.deepcopy(db.removals[rid]["summary_json"]["content_plan"])
+
+    # A plan computed now would differ; the retry must not read it.
+    content_stubs.plan = ContentPlan(user_id=TARGET_ID, delete_workspace_ids=[PLAIN_WS])
+
+    # Pass 2: the computer goes; a thread delete fails, so purge_checkpoints stays.
+    db.now = db.removals[rid]["next_retry_at"] + timedelta(seconds=1)
+    c2 = await claim_next_member_purge(worker_id="w-2")
+    assert c2 is not None and c2["step"] == "purge_sandboxes"
+    assert await run_member_purge_row(c2) == "failed"
+    assert db.removals[rid]["step"] == "purge_checkpoints"
+    assert db.removals[rid]["summary_json"]["sandbox_results"] == {COMPUTER: "retired"}
+    assert content_stubs.store_rows == [LABEL]
+
+    # Pass 3: redoing the whole step deletes the rest and finishes.
+    db.now = db.removals[rid]["next_retry_at"] + timedelta(seconds=1)
+    c3 = await claim_next_member_purge(worker_id="w-3")
+    assert c3 is not None and c3["step"] == "purge_checkpoints"
+    assert await run_member_purge_row(c3) == "processed"
+
+    final = db.removals[rid]
+    assert (final["phase"], final["step"]) == ("purged", "done")
+    assert final["summary_json"]["content_plan"] == frozen
+    assert content_stubs.compute.await_count == 1
+    assert world.tombstoned == {HOME_WS}
+    assert PLAIN_WS not in {c[1][0] for c in world.calls if c[0] == "delete_workspace"}
+    assert world.deleted_threads == {THREAD_A, THREAD_B}
+    assert content_stubs.store_rows == []
+
+
+@pytest.mark.asyncio
+async def test_worker_that_lost_its_lease_is_fenced_before_purge_sandboxes(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+) -> None:
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    content_stubs.plan = ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[HOME_WS],
+        delete_thread_ids=[THREAD_A],
+        computer_ids=[COMPUTER],
+    )
+    world = SandboxWorld(monkeypatch, content_stubs, bindings={HOME_WS: (COMPUTER, "daytona")})
+    row = db.add_removal(
+        target_user_id=TARGET_ID,
+        phase="purging",
+        step="purge_sandboxes",
+        summary_json={"content_plan": content_stubs.plan.to_dict()},
+        lease_owner=None,
+        lease_expires_at=None,
+    )
+    stale = await claim_next_member_purge(worker_id="w-stale")
+    assert stale is not None
+
+    # The stale worker's lease lapses and another worker takes the row over.
+    db.now = db.now + timedelta(seconds=purge_mod.DEFAULT_PURGE_LEASE_SECONDS + 1)
+    fresh = await claim_next_member_purge(worker_id="w-fresh")
+    assert fresh is not None and fresh["attempt_gen"] == stale["attempt_gen"] + 1
+
+    assert await run_member_purge_row(stale) == "lease_lost"
+    assert world.calls == []
+    assert db.removals[row["removal_id"]]["step"] == "purge_sandboxes"
+
+    assert await run_member_purge_row(fresh) == "processed"
+    assert world.tombstoned == {HOME_WS}
+    assert world.deleted_threads == {THREAD_A}
+
+
+# ---------------------------------------------------------------------------
 # Step 4b0: expired purge paused as a whole
 # ---------------------------------------------------------------------------
 
@@ -1078,3 +1483,105 @@ async def test_paused_purge_leaves_expired_trashed_and_purging_rows_untouched(
     assert db.removals == before
     assert db.removals[expired["removal_id"]]["phase"] == "trashed"
     assert db.removals[purging["removal_id"]]["step"] == "purge_db"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["tombstone", "clear_primary"])
+async def test_takeover_after_renew_and_before_write_commits_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+    write: str,
+) -> None:
+    """The renew succeeds, another worker takes the row over, then the write's own
+    transaction finds the claim gone and rolls back."""
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    plan = ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[HOME_WS] if write == "tombstone" else [],
+        computer_ids=[COMPUTER],
+    )
+    world = SandboxWorld(monkeypatch, content_stubs, bindings={HOME_WS: (COMPUTER, "daytona")})
+    row = db.add_removal(
+        target_user_id=TARGET_ID,
+        phase="purging",
+        step="purge_sandboxes",
+        summary_json={"content_plan": plan.to_dict()},
+        lease_owner=None,
+        lease_expires_at=None,
+    )
+    claimed = await claim_next_member_purge(worker_id="w-old")
+    assert claimed is not None
+
+    def _take_over(r: dict[str, Any]) -> None:
+        r["attempt_gen"] += 1
+        r["lease_owner"] = "w-new"
+
+    db.after_renew = _take_over
+
+    assert await run_member_purge_row(claimed) == "lease_lost"
+    assert world.calls == []
+    assert world.tombstoned == set()
+    assert world.computer is not None and world.computer["is_primary"] is True
+    assert db.removals[row["removal_id"]]["step"] == "purge_sandboxes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["tombstone", "clear_primary"])
+async def test_lease_running_out_while_a_write_waits_on_its_lock_rolls_it_back(
+    monkeypatch: pytest.MonkeyPatch,
+    content_stubs: ContentStubs,
+    purge_unpaused: None,
+    write: str,
+) -> None:
+    """The write passes its first check, waits on a row lock past the lease, and the
+    check before commit rolls it back."""
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    _quiet_purge_effects(monkeypatch)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    db.preserved_tables["workspaces"] = [{"workspace_id": HOME_WS, "status": "stopped"}]
+    db.preserved_tables["computers"] = [{"computer_id": COMPUTER, "is_primary": True}]
+    plan = ContentPlan(
+        user_id=TARGET_ID,
+        delete_workspace_ids=[HOME_WS] if write == "tombstone" else [],
+        computer_ids=[COMPUTER],
+    )
+    world = SandboxWorld(monkeypatch, content_stubs, bindings={HOME_WS: (COMPUTER, "daytona")})
+    row = db.add_removal(
+        target_user_id=TARGET_ID,
+        phase="purging",
+        step="purge_sandboxes",
+        summary_json={"content_plan": plan.to_dict()},
+        lease_owner=None,
+        lease_expires_at=None,
+    )
+    rid = row["removal_id"]
+
+    def _lease_runs_out() -> None:
+        db.removals[rid]["lease_expires_at"] = db.now - timedelta(seconds=1)
+
+    async def _slow_tombstone(workspace_id: str, conn: Any = None, **_: Any) -> bool:
+        db.preserved_tables["workspaces"][0]["status"] = "deleted"
+        _lease_runs_out()
+        return True
+
+    async def _slow_clear(conn: Any, computer_id: str, user_id: str) -> None:
+        db.preserved_tables["computers"][0]["is_primary"] = False
+        _lease_runs_out()
+
+    # SandboxWorld already put autospec doubles in place; only their behaviour changes here.
+    world.delete_workspace.side_effect = _slow_tombstone
+    content_sql.clear_primary_computer.side_effect = _slow_clear
+    claimed = await claim_next_member_purge(worker_id="w-slow")
+    assert claimed is not None
+
+    assert await run_member_purge_row(claimed) == "lease_lost"
+    # Rolled back: the tombstone and the primary mark are as they were, nothing removed.
+    assert db.preserved_tables["workspaces"][0]["status"] == "stopped"
+    assert db.preserved_tables["computers"][0]["is_primary"] is True
+    assert all(c[0] != "remove_computer" for c in world.calls)
+    assert db.removals[rid]["step"] == "purge_sandboxes"

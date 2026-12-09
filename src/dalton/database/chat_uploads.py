@@ -928,14 +928,48 @@ async def claim_cleanup_batch(
 
     Accepted uploads (``state = 'ready' AND used_at IS NOT NULL``) in live workspaces
     are intentionally excluded so >100 MiB source objects remain durable across
-    cold sandbox recreation until explicit file or workspace deletion.
+    cold sandbox recreation until explicit file or workspace deletion. In a deleted
+    workspace, an upload a colleague's thread there still replays is held as well:
+    that thread outlives the tombstone (member-removal design §11.3), and the
+    member purge's reference check decides the upload's fate instead.
     """
+    from src.dalton.storage_refs import thread_attachment_refs
+
     capped = max(1, min(int(limit), 100))
     token = str(claim_token).strip() if claim_token else str(uuid.uuid4())
     now_expr = "COALESCE(%(now)s::timestamptz, NOW())"
     async with get_db_connection() as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
+                # One snapshot for the hold and the claim: a tombstone committed
+                # between them would otherwise be claimed with no hold read for it.
+                await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                # Threads that stay readable in a deleted workspace: those whose
+                # owner is not the workspace's (``get_thread_auth_meta`` still admits them).
+                await cur.execute(
+                    """
+                    SELECT t.conversation_thread_id::text AS id
+                    FROM conversation_threads AS t
+                    JOIN workspaces AS w ON w.workspace_id = t.workspace_id
+                    WHERE w.status = 'deleted'
+                      AND t.user_id IS NOT NULL
+                      AND t.user_id <> w.user_id
+                      AND EXISTS (
+                          SELECT 1
+                          FROM dalton_chat_file_uploads AS u
+                          WHERE u.workspace_id = w.workspace_id::text
+                            AND u.cleaned_at IS NULL
+                      )
+                    """
+                )
+                surviving = [str(r["id"]) for r in await cur.fetchall()]
+                held = sorted(
+                    {
+                        ref.upload_id
+                        for ref in await thread_attachment_refs(conn, surviving)
+                        if ref.upload_id
+                    }
+                )
                 await cur.execute(
                     f"""
                     WITH due AS (
@@ -960,11 +994,14 @@ async def claim_cleanup_batch(
                                   AND u.expires_at <= {now_expr}
                                   AND NOT {_live_provisional_sql("u", now_expr)}
                               )
-                              OR EXISTS (
-                                  SELECT 1
-                                  FROM workspaces AS w
-                                  WHERE w.workspace_id::text = u.workspace_id
-                                    AND w.status = 'deleted'
+                              OR (
+                                  EXISTS (
+                                      SELECT 1
+                                      FROM workspaces AS w
+                                      WHERE w.workspace_id::text = u.workspace_id
+                                        AND w.status = 'deleted'
+                                  )
+                                  AND NOT (u.upload_id = ANY(%(held)s::text[]))
                               )
                           )
                         ORDER BY COALESCE(u.expires_at, u.updated_at) ASC
@@ -989,6 +1026,7 @@ async def claim_cleanup_batch(
                         "limit": capped,
                         "claim_lease": claim_lease,
                         "claim_token": token,
+                        "held": held,
                     },
                 )
                 return list(await cur.fetchall())

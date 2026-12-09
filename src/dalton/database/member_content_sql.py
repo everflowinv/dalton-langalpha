@@ -2,7 +2,8 @@
 
 Every query runs on the caller's connection and transaction, so the plan is
 computed in the same transaction that freezes it into ``summary_json``.
-Nothing here writes.
+The reads are the plan's; the writes at the end are the purge steps' (4b-1),
+each over a list the plan froze.
 """
 
 from __future__ import annotations
@@ -55,16 +56,16 @@ async def select_member_threads(
 
     An ordinary workspace's thread belongs to ``COALESCE(t.user_id, w.user_id)``;
     a shared workspace's thread to its ``created_by`` while still private
-    (``t.user_id`` there may be the member, the holder or null). Threads in a
-    kept workspace stay, except those holding personal integration data,
-    which only their owner may read. ``personal_integration_only`` (the
-    transfer plan) keeps to those alone.
+    (``t.user_id`` there may be the member, the holder or null). A kept
+    workspace stays whole (D2(a)): none of its threads is deleted, so no
+    automation bound there is unpinned. ``personal_integration_only`` (the
+    transfer plan) keeps to the threads holding personal integration data,
+    which only their owner may read.
     """
     scope = (
         "COALESCE(t.has_personal_integration_data, FALSE)"
         if personal_integration_only
-        else "(NOT (t.workspace_id = ANY(%(keep)s::uuid[])) "
-        "OR COALESCE(t.has_personal_integration_data, FALSE))"
+        else "NOT (t.workspace_id = ANY(%(keep)s::uuid[]))"
     )
     return await _ids(
         conn,
@@ -234,3 +235,63 @@ async def select_held_member_uploads(
             },
         )
         return [(r["upload_id"], str(r["object_key"] or "").strip().lstrip("/")) for r in await cur.fetchall()]
+
+
+async def select_workspace_computers(
+    conn: Any, workspace_ids: Sequence[str]
+) -> dict[str, tuple[str | None, str | None]]:
+    """``{workspace_id: (computer_id, computer kind)}``, both ``None`` for a workspace on no computer."""
+    if not workspace_ids:
+        return {}
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT w.workspace_id::text AS id, w.computer_id::text AS computer_id, c.kind
+              FROM workspaces w
+              LEFT JOIN computers c ON c.computer_id = w.computer_id
+             WHERE w.workspace_id = ANY(%(ids)s::uuid[])
+            """,
+            {"ids": list(workspace_ids)},
+        )
+        return {r["id"]: (r["computer_id"], r["kind"]) for r in await cur.fetchall()}
+
+
+async def computer_holds_workspaces(
+    conn: Any, computer_id: str, workspace_ids: Sequence[str]
+) -> bool:
+    """Whether any of ``workspace_ids`` is still live on the computer."""
+    if not workspace_ids:
+        return False
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM workspaces
+                 WHERE computer_id = %(computer_id)s::uuid
+                   AND status <> 'deleted'
+                   AND workspace_id = ANY(%(ids)s::uuid[])
+            ) AS held
+            """,
+            {"computer_id": computer_id, "ids": list(workspace_ids)},
+        )
+        row = await cur.fetchone()
+    return bool(row and row["held"])
+
+
+async def clear_primary_computer(conn: Any, computer_id: str, user_id: str) -> None:
+    """Drop the primary mark of a removed member's computer, so its owner's remove may take it."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE computers SET is_primary = FALSE "
+            "WHERE computer_id = %s::uuid AND user_id = %s AND status <> 'deleted'",
+            (computer_id, user_id),
+        )
+
+
+async def delete_store_prefixes(conn: Any, prefixes: Sequence[str]) -> int:
+    """Delete the ``store`` rows under the frozen prefixes; answers the rows deleted."""
+    if not prefixes:
+        return 0
+    async with conn.cursor() as cur:
+        await cur.execute("DELETE FROM store WHERE prefix = ANY(%s::text[])", (list(prefixes),))
+        return max(0, int(cur.rowcount or 0))

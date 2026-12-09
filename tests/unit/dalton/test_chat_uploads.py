@@ -5806,8 +5806,10 @@ async def test_delete_pending_not_swept_by_time_and_shared_writer_deletes_with_c
     with patch.object(db_chat_uploads, "get_db_connection", _fake_db_conn):
         await _REAL_CLAIM_CLEANUP_BATCH(limit=10, now=datetime.now(timezone.utc))
 
-    assert len(captured_sql) == 1
-    sql_text = captured_sql[0]
+    # One snapshot, the colleague-thread hold read (member-removal §11.3), then the claim.
+    assert len(captured_sql) == 3
+    assert "REPEATABLE READ" in captured_sql[0]
+    sql_text = captured_sql[-1]
     assert "explicit_delete_pending" not in sql_text
     assert "u.state IN ('aborted', 'failed')" in sql_text
     assert "w.status = 'deleted'" in sql_text

@@ -292,9 +292,10 @@ async def test_content_plan_and_reference_check(test_db_uri: str, dalton_schema)
         assert plan.keep_workspace_ids == [ws_pub]
         assert sorted(plan.delete_workspace_ids) == sorted([ws_own, home])
         assert sorted(plan.delete_thread_ids) == sorted(
-            [t_own, t_pub_pi, t_in_coll, t_sh_member, t_sh_holder, t_sh_null]
+            [t_own, t_in_coll, t_sh_member, t_sh_holder, t_sh_null]
         )
-        for kept in (t_pub, t_coll_in_own, t_sh_shared, t_sh_coll):
+        # The kept workspace stays whole, its personal-integration thread too.
+        for kept in (t_pub, t_pub_pi, t_coll_in_own, t_sh_shared, t_sh_coll):
             assert kept not in plan.delete_thread_ids
         assert plan.computer_ids == [comp]
         assert sorted(plan.store_prefixes) == sorted(

@@ -1,25 +1,27 @@
-"""30-day expired member purge service (Lane 245 Step 2d).
+"""30-day expired member purge service (Lane 245 Step 2d, content steps from Step 4b-1).
 
 Claims expired ``trash_30d`` rows (``phase='trashed' AND purge_after <= clock_timestamp()``)
 with full generational lease takeover (``attempt_gen + 1``) and advances them through
-the fixed three-step purge state machine per ``docs/dalton/design/member-removal.md`` §6.2:
+the fixed purge state machine of ``docs/dalton/design/member-removal.md`` §6.2 and §11.3:
 
-1. ``purge_prepare`` — verifies ``coverage_unbound`` and ``runtime_stopped`` (completing
-   either if still ``FALSE`` while remaining in ``purge_prepare``) and advances to
-   ``purge_db``.
-2. ``purge_db`` — inside one PostgreSQL transaction serialized on
+1. ``purge_prepare`` — finishes ``runtime_stopped`` and ``coverage_unbound`` if either is
+   still ``FALSE`` (staying in ``purge_prepare``), then freezes the content plan
+   (``member_content_purge.compute_content_plan``) into ``summary_json.content_plan``
+   in the transaction that advances to ``purge_sandboxes``. Every later step works
+   from that plan only, so a retried step redoes the same lists.
+2. ``purge_sandboxes`` — tombstones the plan's workspaces and removes its computers left
+   empty; per-computer results go to ``summary_json.sandbox_results``.
+3. ``purge_checkpoints`` — deletes the plan's threads with their checkpoints, then the
+   frozen ``store`` prefixes in the transaction that advances to ``purge_db``.
+4. ``purge_db`` — inside one PostgreSQL transaction serialized on
    ``account_advisory_lock_key(target_uid)``, deletes strictly personal credentials,
-   local auth sessions/credentials/roles, integrations, secrets, OAuth tokens, MCP
-   personal grants & PATs, personal channel identities & bindings (never touching
-   delivery / inbound-event / automation-run ledgers), and personal settings;
-   anonymizes the ``users`` row in place into an unloginable placeholder (preserving
-   all conversations, files, workspaces, checkpoints, ``store``, computers, and blobs);
-   and atomically advances the ledger row to ``purge_auth``.
-3. ``purge_auth`` — under ``dalton_supabase_sync:<uid>``, calls ``delete_supabase_user``
+   sessions, integrations, secrets, personal channel identities and settings (never
+   delivery / inbound-event / automation-run ledgers), anonymizes the ``users`` row in
+   place, and atomically advances to ``purge_storage``.
+5. ``purge_storage`` — passes straight on to ``purge_auth`` until Step 4b-2 fills it in.
+6. ``purge_auth`` — under ``dalton_supabase_sync:<uid>``, calls ``delete_supabase_user``
    in ``supabase`` mode (200/204/404 succeed; skipped in ``local`` mode) and atomically
-   transitions to ``phase='purged', step='done', supabase_synced=TRUE``. Auth gates
-   continue rejecting ``phase='purged'`` by UUID indefinitely while allowing a new UUID
-   with the same email to join the roster.
+   transitions to ``phase='purged', step='done', supabase_synced=TRUE``.
 
 Every step verifies ``(removal_id, attempt_gen, phase='purging', step)`` and an
 unexpired lease; any step failure records exponential retry backoff and resumes from
@@ -40,8 +42,11 @@ from src.dalton.auth.supabase_admin import (
     delete_supabase_user,
     is_supabase_admin_mode,
 )
+from src.dalton.database import coverage_units as coverage_units_db
+from src.dalton.database import member_content_sql as content_sql
 from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database import member_removals as member_removals_db
+from src.dalton.services import member_content_purge as content_purge
 from src.dalton.services.member_removal_state import (
     invalidate_member_removal_cache,
     publish_member_removal_changed,
@@ -49,6 +54,7 @@ from src.dalton.services.member_removal_state import (
 from src.dalton.services.member_runtime_stop import (
     _STOP_ATTEMPTS,
     _STOP_RETRY_S,
+    stop_removed_member_work,
 )
 from src.server.database.pool import get_db_connection
 
@@ -165,6 +171,51 @@ async def claim_next_member_purge(
 # ---------------------------------------------------------------------------
 
 
+async def _advance_or_raise(
+    row: Mapping[str, Any],
+    *,
+    next_step: str,
+    lease_seconds: int,
+    conn: Any = None,
+    **fields: Any,
+) -> dict[str, Any]:
+    updated = await purge_sql.advance_member_purge_step(
+        removal_id=str(row["removal_id"]),
+        expected_attempt_gen=int(row["attempt_gen"]),
+        expected_step=str(row["step"]),
+        next_step=next_step,
+        lease_seconds=lease_seconds,
+        conn=conn,
+        **fields,
+    )
+    if updated is None:
+        # Raised inside a transaction, it rolls back what the step wrote there.
+        raise PurgeLeaseLostError(
+            f"fenced out advancing {row['step']} -> {next_step} removal_id={row['removal_id']}"
+        )
+    return updated
+
+
+async def _fence_in_tx_or_raise(row: Mapping[str, Any], conn: Any) -> None:
+    """First statement of a content write's transaction: still ours, or roll back."""
+    if not await purge_sql.lock_live_member_purge(
+        conn,
+        removal_id=str(row["removal_id"]),
+        expected_attempt_gen=int(row["attempt_gen"]),
+        expected_step=str(row["step"]),
+    ):
+        raise PurgeLeaseLostError(
+            f"claim taken over before a {row['step']} write removal_id={row['removal_id']}"
+        )
+
+
+def _frozen_plan(row: Mapping[str, Any]) -> content_purge.ContentPlan:
+    plan = (row.get("summary_json") or {}).get("content_plan")
+    if not isinstance(plan, Mapping):
+        raise RuntimeError(f"no frozen content plan on removal_id={row['removal_id']}")
+    return content_purge.ContentPlan.from_dict(plan)
+
+
 async def _step_purge_prepare(
     row: dict[str, Any],
     *,
@@ -173,26 +224,105 @@ async def _step_purge_prepare(
     stop_retry_s: float,
 ) -> dict[str, Any]:
     current = dict(row)
-    removal_id = str(current["removal_id"])
+    target_uid = str(current["target_user_id"])
 
-    # Identity-only purge: coverage units, runtime work and all content are left as they are.
-    # 1c. Advance directly to purge_db (all content stays in place).
-    updated = await purge_sql.advance_member_purge_step(
-        removal_id=removal_id,
-        expected_attempt_gen=int(current["attempt_gen"]),
-        expected_step="purge_prepare",
-        next_step="purge_db",
+    # 1a. The worker's runtime stop, for a row that entered purging before it finished.
+    if not bool(current.get("runtime_stopped")):
+        await _renew_purge_lease_or_raise(current, lease_seconds=lease_seconds)
+        report = await stop_removed_member_work(
+            target_uid,
+            still_active=lambda: _check_purge_lease_live(current, lease_seconds=lease_seconds),
+            stop_attempts=stop_attempts,
+            stop_retry_s=stop_retry_s,
+        )
+        if report.aborted:
+            raise PurgeLeaseLostError(
+                f"runtime stop aborted because lease/state changed for removal_id={current['removal_id']}"
+            )
+        if not report.settled:
+            raise RuntimeError(report.pending_summary())
+        current = await _advance_or_raise(
+            current, next_step="purge_prepare", runtime_stopped=True, lease_seconds=lease_seconds
+        )
+
+    # 1b. The worker's coverage unbind, in its own transaction with the fenced commit.
+    if not bool(current.get("coverage_unbound")):
+        async with get_db_connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '5s'")
+                await coverage_units_db.unbind_member_coverage_units_for_removal(
+                    target_user_id=target_uid,
+                    actor_user_id=str(current["actor_user_id"]),
+                    conn=conn,
+                )
+                current = await _advance_or_raise(
+                    current,
+                    next_step="purge_prepare",
+                    coverage_unbound=True,
+                    lease_seconds=lease_seconds,
+                    conn=conn,
+                )
+
+    # 1c. Freeze the content plan once, in the transaction that advances.
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            patch = None
+            if "content_plan" not in (current.get("summary_json") or {}):
+                plan = await content_purge.compute_content_plan(conn, target_uid)
+                patch = {"content_plan": plan.to_dict()}
+            return await _advance_or_raise(
+                current,
+                next_step="purge_sandboxes",
+                summary_patch=patch,
+                lease_seconds=lease_seconds,
+                conn=conn,
+            )
+
+
+async def _step_purge_sandboxes(
+    row: dict[str, Any],
+    *,
+    lease_seconds: int,
+) -> dict[str, Any]:
+    results = await content_purge.purge_sandboxes(
+        _frozen_plan(row),
+        renew=lambda: _renew_purge_lease_or_raise(row, lease_seconds=lease_seconds),
+        fence=lambda conn: _fence_in_tx_or_raise(row, conn),
+    )
+    return await _advance_or_raise(
+        row,
+        next_step="purge_checkpoints",
+        summary_patch={"sandbox_results": results},
         lease_seconds=lease_seconds,
     )
-    if updated is None:
-        raise PurgeLeaseLostError(
-            f"fenced out advancing purge_prepare -> purge_db removal_id={removal_id}"
-        )
-    return updated
+
+
+async def _step_purge_checkpoints(
+    row: dict[str, Any],
+    *,
+    lease_seconds: int,
+) -> dict[str, Any]:
+    plan = _frozen_plan(row)
+    threads = await content_purge.delete_plan_threads(
+        plan,
+        renew=lambda: _renew_purge_lease_or_raise(row, lease_seconds=lease_seconds),
+    )
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            store_rows = await content_sql.delete_store_prefixes(conn, plan.store_prefixes)
+            return await _advance_or_raise(
+                row,
+                next_step="purge_db",
+                summary_patch={
+                    "purge_checkpoints_stats": {"threads": threads, "store_rows": store_rows}
+                },
+                lease_seconds=lease_seconds,
+                conn=conn,
+            )
 
 
 # ---------------------------------------------------------------------------
-# Step 2: purge_db
+# Step 4: purge_db
 # ---------------------------------------------------------------------------
 
 
@@ -219,7 +349,7 @@ async def _step_purge_db(
                 removal_id=removal_id,
                 expected_attempt_gen=int(row["attempt_gen"]),
                 expected_step="purge_db",
-                next_step="purge_auth",
+                next_step="purge_storage",
                 summary_patch={"purge_db_stats": db_stats},
                 lease_seconds=lease_seconds,
                 conn=conn,
@@ -227,13 +357,22 @@ async def _step_purge_db(
             if updated is None:
                 # Raising inside conn.transaction() rolls back all DB deletes & anonymization.
                 raise PurgeLeaseLostError(
-                    f"fenced out advancing purge_db -> purge_auth removal_id={removal_id}"
+                    f"fenced out advancing purge_db -> purge_storage removal_id={removal_id}"
                 )
             return updated
 
 
+async def _step_purge_storage(
+    row: dict[str, Any],
+    *,
+    lease_seconds: int,
+) -> dict[str, Any]:
+    # Step 4b-2 deletes the unreferenced objects here; until then it passes on.
+    return await _advance_or_raise(row, next_step="purge_auth", lease_seconds=lease_seconds)
+
+
 # ---------------------------------------------------------------------------
-# Step 3: purge_auth
+# Step 6: purge_auth
 # ---------------------------------------------------------------------------
 
 
@@ -304,7 +443,7 @@ async def _step_purge_auth(
 
 
 # ---------------------------------------------------------------------------
-# Three-step runner
+# Runner
 # ---------------------------------------------------------------------------
 
 
@@ -316,7 +455,7 @@ async def run_member_purge_row(
     stop_retry_s: float = _STOP_RETRY_S,
     stop_event: asyncio.Event | None = None,
 ) -> PurgeOutcome:
-    """Drive an already-claimed ``phase='purging'`` ``trash_30d`` row through the 3 fixed steps."""
+    """Drive an already-claimed ``phase='purging'`` ``trash_30d`` row through the fixed steps."""
     current = dict(row)
     removal_id = str(current["removal_id"])
     target_uid = str(current["target_user_id"])
@@ -351,6 +490,21 @@ async def run_member_purge_row(
                     lease_seconds=lease_seconds,
                     stop_attempts=stop_attempts,
                     stop_retry_s=stop_retry_s,
+                )
+            elif step == "purge_sandboxes":
+                current = await _step_purge_sandboxes(
+                    current,
+                    lease_seconds=lease_seconds,
+                )
+            elif step == "purge_checkpoints":
+                current = await _step_purge_checkpoints(
+                    current,
+                    lease_seconds=lease_seconds,
+                )
+            elif step == "purge_storage":
+                current = await _step_purge_storage(
+                    current,
+                    lease_seconds=lease_seconds,
                 )
             elif step == "purge_db":
                 current = await _step_purge_db(
