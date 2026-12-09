@@ -567,3 +567,64 @@ async def test_recover_oversized_35kb_legacy_single_card_splits_sends_and_finali
     for card_item in submit_calls[0]["cards"]:
         assert feishu_card_serialized_utf8_bytes(card_item) <= FEISHU_CARD_MAX_BYTES
         assert len(card_item["body"]["elements"]) <= FEISHU_CARD_MAX_ELEMENTS
+
+
+def _resent_rows(markdown: str) -> list[dict[str, Any]]:
+    """A chat card push that already resent this run's report, and was sent."""
+    target = "feishu:chat:oc_example_digest_group"
+    return [
+        {
+            "delivery_id": "d1",
+            "execution_id": "push-1",
+            "automation_id": "auto",
+            "user_id": _USER,
+            "channel": "feishu",
+            "target": target,
+            "status": "sent",
+            "error_code": None,
+            "attempt_count": 1,
+            "payload_json": {
+                "source": "card_push",
+                "content_kind": "cards",
+                "content_sha256": "0" * 64,
+                "cards": [_card(markdown)],
+                "expected_item_count": 1,
+                "target_snapshot": [target],
+                "origin_automation_id": "auto",
+                "origin_report_run_id": _RUN_ID,
+            },
+        }
+    ]
+
+
+async def test_report_resent_from_chat_confirms_and_finalizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.database.automation_reports import _resent_in_chat_result
+
+    markdown = _markdown()
+    record = _stored(markdown)
+    world = _install(monkeypatch)
+    world.steps.extend(
+        [
+            {"ok": False, "code": "output_missing"},
+            {"ok": True, "code": "saved"},
+            record,
+            _finalized(record),
+        ]
+    )
+    submitted = _resent_in_chat_result(
+        _resent_rows(markdown), report_run_id=_RUN_ID, profile=_PROFILE
+    )
+    status = _resent_in_chat_result(
+        _resent_rows(markdown), report_run_id=_RUN_ID, profile=_PROFILE, action="status"
+    )
+    status["found"] = True
+    status.pop("created")
+    world.reports.extend([_status(found=False), json.dumps(submitted), json.dumps(status)])
+    _raw, payload = await _run("submit", markdown)
+    assert submitted["content_sha256"] == _digest(markdown)
+    assert payload["stage"] == "done"
+    assert payload["code"] != "report_unconfirmed"
+    assert payload["report_delivery_confirmed"] is True
+    assert ("http", "finalize") in world.trace
