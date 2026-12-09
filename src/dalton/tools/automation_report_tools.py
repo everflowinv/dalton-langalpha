@@ -22,7 +22,6 @@ from src.dalton.database.automation_reports import (
     report_card_sender,
     submit_automation_report,
 )
-from src.dalton.notify.card_validate import format_validation_errors_summary
 from src.dalton.notify.dispatch import dispatch_automation_report
 
 logger = logging.getLogger(__name__)
@@ -268,6 +267,15 @@ def _refuse(action: str, code: str, error: str) -> str:
     )
 
 
+def _card_errors_summary(errors: Sequence[Any]) -> str:
+    """One line per card error (its ``message``), then how to resubmit."""
+    if not errors:
+        return ""
+    lines = [err.message for err in errors]
+    lines.append("改好后用同一个 report_run_id 再提交。")
+    return "\n".join(lines)
+
+
 def _card_invalid(
     *,
     report_run_id: str,
@@ -281,7 +289,7 @@ def _card_invalid(
             "code": "card_invalid",
             "delivery_confirmed": False,
             "report_run_id": report_run_id,
-            "error": format_validation_errors_summary(errors),
+            "error": _card_errors_summary(errors),
             "errors": [err.to_dict() for err in errors],
         },
         ensure_ascii=False,

@@ -1393,13 +1393,13 @@ def _target_allowed(target: str, *, outcome: str) -> bool:
     if any(ch.isspace() for ch in target):
         return False
     if outcome == "cards":
-        # Saved card targets are canonical and name a channel that registers a
-        # card sender. Whether that channel is on is checked when sending.
+        # Saved card targets are canonical and use the report card sender.
+        # Whether that channel is on is checked when sending.
         parsed = parse_channel_target(target)
         return (
             parsed is not None
             and parsed.canonical == target
-            and card_sender_for(parsed, enabled_only=False) is not None
+            and _report_card_sender_for(parsed) is not None
         )
     if outcome in ("text", "failure_text"):
         return bool(
@@ -1524,13 +1524,19 @@ def _outcome_targets(profile: Mapping[str, Any], content_kind: str) -> list[str]
 def report_card_sender() -> ChannelCardSender | None:
     """The card sender whose format ``automation_report`` cards use.
 
-    Report cards have one format, so this is the first card sender in the
-    capability table (one channel registers one today). Preparing and comparing
-    cards does not depend on the channel switch; sending does. When a second
-    card channel registers a sender, pick it by target instead.
+    Always the first sender registered in the capability table, so profile
+    checks, card preparation and delivery items agree on one format. It does
+    not depend on the channel switch; sending does. When a second card channel
+    needs report cards, pick the sender by target instead.
     """
     senders = card_senders(enabled_only=False)
     return senders[0] if senders else None
+
+
+def _report_card_sender_for(target: Any) -> ChannelCardSender | None:
+    """``target``'s card sender when it is the report card sender, else ``None``."""
+    sender = card_sender_for(target, enabled_only=False)
+    return sender if sender is not None and sender is report_card_sender() else None
 
 
 def _validate_card(card: Mapping[str, Any], sender: ChannelCardSender) -> str | None:
@@ -2229,7 +2235,7 @@ def native_items_from_report_payload(
         if not isinstance(cards, list) or not cards or expected != len(cards):
             return None, "payload_invalid"
         # The channel switch is enforced at delivery, not here.
-        sender = card_sender_for(target, enabled_only=False) if target else None
+        sender = _report_card_sender_for(target) if target else None
         if sender is None:
             return None, "invalid_target"
         items: list[dict[str, Any]] = []

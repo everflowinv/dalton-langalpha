@@ -237,3 +237,72 @@ def test_core_files_do_not_import_a_channel_by_name() -> None:
         text = (_REPO / rel).read_text(encoding="utf-8")
         assert "channels.feishu" not in text, rel
     assert "feishu" not in (_REPO / core_files[0]).read_text(encoding="utf-8").lower()
+
+
+def _with_fake_second_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    specs = dict(CAPABILITY_SPECS)
+    specs[CapabilityId.CHANNEL_DISCORD] = dataclasses.replace(
+        specs[CapabilityId.CHANNEL_DISCORD], card_sender=f"{__name__}:FAKE_SENDER"
+    )
+    monkeypatch.setattr(card_sender_mod, "CAPABILITY_SPECS", MappingProxyType(specs))
+
+
+def test_second_sender_leaves_report_cards_on_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    _with_fake_second_sender(monkeypatch)
+    assert card_senders() == [FEISHU_SENDER, FAKE_SENDER]
+    assert reports.report_card_sender() is FEISHU_SENDER
+
+    cards, _count, bytes_sha, content_sha = _PARITY_CASES["legacy_fields"]
+    prepared, err = reports.prepare_automation_report_content(
+        profile="general-card-report",
+        cards=FEISHU_SENDER.prepare_cards(cards).cards,
+        failure_text=None,
+    )
+    assert err is None and prepared is not None
+    stored = json.dumps(prepared["cards"], ensure_ascii=False, separators=(",", ":")).encode()
+    assert hashlib.sha256(stored).hexdigest() == bytes_sha
+    assert prepared["content_sha256"] == content_sha
+
+    payload = {
+        "source": "automation_report",
+        "content_kind": "cards",
+        "content_sha256": "abc123",
+        "expected_item_count": 1,
+        "cards": [_MD_CARD],
+    }
+    items, item_err = reports.native_items_from_report_payload(
+        payload, target="feishu:chat:oc_abc123"
+    )
+    assert item_err is None and items is not None and items[0]["kind"] == "feishu_card"
+
+    # The other channel has a card sender, but report cards are not in its format.
+    assert reports._target_allowed("feishu:chat:oc_abc123", outcome="cards") is True
+    assert reports._target_allowed("discord:channel:123456", outcome="cards") is False
+    assert reports.native_items_from_report_payload(
+        payload, target="discord:channel:123456"
+    ) == (None, "invalid_target")
+    parsed, profile_err = reports.parse_report_profile(
+        {
+            "report_profile": {
+                "profile": "general-card-report",
+                "report_targets": ["discord:channel:123456"],
+            }
+        }
+    )
+    assert parsed is None and profile_err == "profile_invalid"
+
+
+def test_card_invalid_output_matches_pre_change_bytes() -> None:
+    from src.dalton.tools import automation_report_tools as report_tools
+
+    bad = [
+        {"schema": "1.0", "body": {"elements": []}},
+        {"schema": "2.0", "body": {"elements": [{"tag": "nope"}]}},
+    ]
+    errors = FEISHU_SENDER.prepare_cards(bad).errors
+    assert len(errors) == 3
+    out = report_tools._card_invalid(report_run_id="r-1", errors=errors)
+    # Computed with the earlier summary helper from the Feishu validation module.
+    assert hashlib.sha256(out.encode()).hexdigest() == (
+        "b4e31ae46211d9ddd7c2da16c478c48ed5434a95606367b07b6c9e813d05b9cc"
+    )
