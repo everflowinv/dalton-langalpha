@@ -4381,3 +4381,142 @@ async def test_lost_initial_import_keeps_the_committed_update(
 
 
 
+
+
+def _models_doc_with_anchored_fields() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "current": "v2",
+        "versions": [
+            {
+                "id": "v1",
+                "path": "model/ABC-model-v01.xlsx",
+                "created_at": "2026-10-18T12:00:00Z",
+                "reason": "Initial model",
+                "key_outputs": [{"name": "EPS", "cell": "Model!F42", "value": 5.1, "unit": "per_share", "period": "FY2027"}],
+            },
+            {
+                "id": "v2",
+                "path": "model/ABC-model-v02.xlsx",
+                "created_at": "2026-10-30T12:00:00Z",
+                "reason": "3Q26 update",
+                "actuals_through": {"period": "3Q26", "period_end": "2026-09-30", "source": "3Q26 10-Q"},
+                "key_outputs": [
+                    {"name": "EPS", "cell": "Model!F42", "value": 5.3, "unit": "per_share", "period": "FY2027", "kind": "output", "basis": "GAAP"},
+                    {"name": "Equity value", "cell": "DCF!G16", "value": 120, "unit": "USD_bn", "period": "FY2027", "kind": "output", "shared_id": "equity_value"},
+                    {"name": "Unit growth", "cell": "Model!F12", "value": 9.0, "unit": "pct", "period": "FY2027", "kind": "driver"},
+                ],
+                "shared_inputs": [
+                    {
+                        "name": "Investee equity value",
+                        "cell": "Inputs!C8",
+                        "ref": {
+                            "workspace_id": "6f1c2a4e-8b3d-4c5a-9e7f-0a1b2c3d4e5f",
+                            "doc_key": "models",
+                            "version_no": 7,
+                            "entry_id": "equity_value",
+                            "relation": "derived_from",
+                        },
+                        "owner_label": "XYZ v03",
+                        "owner_value": 180,
+                        "unit": "USD_bn",
+                        "period": "FY2027",
+                        "own_value": 3.6,
+                        "adopted": True,
+                        "note": "2% stake x equity value",
+                    }
+                ],
+                "prior_forecast_check": {
+                    "period": "3Q26",
+                    "prior_version": "v1",
+                    "items": [
+                        {"name": "Unit growth", "forecast": 8.0, "consensus": 6.0, "actual": 9.5, "unit": "pct", "closer": "house"}
+                    ],
+                },
+            },
+        ],
+    }
+
+
+def test_models_anchored_coverage_fields_validate_and_old_records_still_pass() -> None:
+    from src.dalton.knowledge.validate import validate_update
+
+    doc = _models_doc_with_anchored_fields()
+    res = validate_update("models", None, doc)
+    assert res.ok is True, res.errors
+
+    old = {"schema_version": 1, "current": "v1", "versions": [doc["versions"][0]]}
+    res_old = validate_update("models", None, old)
+    assert res_old.ok is True, res_old.errors
+
+    # Freshness uses P2's field name and shape; there is no separate updated-at field.
+    props = json.loads(
+        (Path(__file__).resolve().parents[3] / "src/dalton/knowledge/schemas/models.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )["properties"]["versions"]["items"]["properties"]
+    assert set(props["actuals_through"]["properties"]) == {"period", "period_end", "source"}
+    assert "actuals_updated_at" not in props
+
+    for path, bad in (
+        (("key_outputs", 2, "kind"), "assumption"),
+        (("key_outputs", 1, "shared_id"), "Equity-Value"),
+        (("prior_forecast_check", "items", 0, "closer"), "analyst"),
+    ):
+        broken = copy.deepcopy(doc)
+        node: Any = broken["versions"][1]
+        for seg in path[:-1]:
+            node = node[seg]
+        node[path[-1]] = bad
+        assert validate_update("models", None, broken).ok is False, path
+
+
+def test_agenda_origin_accepts_model() -> None:
+    from src.dalton.knowledge.validate import validate_update
+
+    agenda = _sample_agenda_with_validations()
+    agenda["open_questions"] = [
+        {
+            "id": "Q-001",
+            "question": "【模型】共用假设待复核：XYZ 股权总价值已更新到 v04",
+            "why": "拥有方模型改版",
+            "value": "medium",
+            "urgency": "this_week",
+            "origin": "model",
+            "owner": "analyst",
+            "status": "open",
+            "attempts": [],
+            "created_at": "2026-10-30T12:00:00Z",
+        }
+    ]
+    res = validate_update("agenda", None, agenda)
+    assert res.ok is True, res.errors
+
+
+def test_agenda_origin_rejects_unknown_value() -> None:
+    from src.dalton.knowledge.validate import validate_update
+
+    agenda = _sample_agenda_with_validations()
+    agenda["open_questions"] = [
+        {
+            "id": "Q-001",
+            "question": "q",
+            "why": "w",
+            "value": "medium",
+            "urgency": "this_week",
+            "origin": "spreadsheet",
+            "owner": "analyst",
+            "status": "open",
+            "attempts": [],
+            "created_at": "2026-10-30T12:00:00Z",
+        }
+    ]
+    assert validate_update("agenda", None, agenda).ok is False
+
+
+def test_models_shared_input_without_ref_is_rejected() -> None:
+    from src.dalton.knowledge.validate import validate_update
+
+    doc = _models_doc_with_anchored_fields()
+    del doc["versions"][1]["shared_inputs"][0]["ref"]
+    assert validate_update("models", None, doc).ok is False
