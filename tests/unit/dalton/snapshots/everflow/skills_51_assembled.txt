@@ -12732,6 +12732,38 @@ Dalton 的个股研究按深度分为三个阶段，但**不设固定流程关�
 - **缺上年同期与分母异常**：缺少上年同期数据时直接写"同比不可得"并移出图表，不估算基期补格子；分母为零或为负时不报百分比变化，直接写绝对变动额或状态变化（如"由亏转盈"）。
 - **单位一致性**：同一张表内金额单位统一（美股大盘股通常统一为 `USD Millions` 或 `USD Billions`，每股指标为 `USD / share`，股数为 `Millions` 或 `Billions`）；跨表对数时注意 SBC、D&A 往往只在现金流量表完整披露，分部收入从附注提取时须核对是否含分部间抵销（Intersegment Eliminations）。
 
+---
+
+## 9. 本方数字与来源标注
+
+报告、卡片和数据包里写盈利预测、估值等数字时，统一按本节标注来源。
+
+- **读数入口**：本方数字统一取自工作区模型登记 `data/models.json` 当前版本的关键输出（`key_outputs`）。脚本只读文件，无论有没有模型都正常返回，按输出的中文提示句（`hints`）继续写报告：
+  - 运行命令：`python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir .`。常用参数：`--latest-disclosed <期间>`（如 `3Q26`）写明最新已披露季度（判断模型是否落后以此为准）；`--consensus data/consensus/<文件名>_items.json` 限定只采用由这份一致预期比对文件生成的差异报告；`--md` 输出可直接贴进数据包的几行文字。
+  - 返回字段：有没有模型（`has_model`）、当前版本与登记日期、实际值已到的期间（`actuals_through`）、是否落后于最新已披露季度（`lagging`：`true` / `false` / `unknown`）、本方关键数字（`house`）与关键驱动（`drivers`）、与一致预期的差异（`vs_consensus`，原样带出 `model_consensus.py diff` 为当前模型文件生成的差异报告，含阈值结论、逐项来源与已登记理由；需要对照一致预期而此项为 `unknown` 时，按 `.agents/skills/dalton-model/references/sanity-check.md` §2 先运行 `model_consensus.py diff`）、模型待办（`todos`）和中文提示句（`hints`）。
+  - 补充取数：需要关键输出以外的数字时，打开模型取单元格，并在文末引用里写明单元格。
+- **四种来源的写法**（数字为占位）：
+
+| 来源 | 报告里的写法 |
+|---|---|
+| 本方模型 | 「本方模型 v02（实际值到 3Q26，11-05 登记）：FY2027 EPS（每股收益）X 美元」 |
+| 一致预期 | 「一致预期（<来源>，12-08 读取）：FY2027 EPS Y 美元，较 7 日前 +0.18%，7 日内 3 家下调」 |
+| 一致预期倒推 | 「按一致预期倒推：FY2027 隐含总费用 Z 亿美元」 |
+| 本轮估算 | 「本轮估算（尚未写进模型）：……」 |
+
+- **有模型**：本方模型与一致预期并列写；差异超过 `.agents/skills/dalton-model/references/sanity-check.md` §3 阈值的写一句理由，模型对照表已登记理由时直接引用同一句。
+- **模型落后**：照常引用，标注里带上实际值期间和登记日期，例如「本方模型 v02（实际值到 2Q26，3Q26 实际值待更新，11-05 登记）」。
+- **没有模型**：写一行「本方模型：尚未建立，本节数字来自一致预期」，其余照常产出。
+- 模型文件名和单元格坐标写在文末引用；正文写版本号和日期。
+
+### 9.1 判断与模型关键驱动挂钩
+
+1. 每条投资论点支柱或核心分歧，写明它对应模型里的哪个关键驱动，以及本方取值、市场隐含取值（一致预期或一致预期倒推）、该驱动每变动一个单位对下一财年 EPS 的影响。
+2. 改倾向或置信度时，先回答：这次变化改了哪个驱动的取值？
+   - 改了：按 `.agents/skills/dalton-model/SKILL.md` 修改模型的驱动假设格，报告写「驱动 A 由 a1 调到 a2，FY2027 EPS 由 x1 到 x2」；时间不够时在议程留一条以「【模型】」开头的模型待办，报告中按「本轮估算（尚未写进模型）」标注变动后的影响。
+   - 没改：写一句原因，例如「新信息影响的是兑现概率，驱动取值维持」。
+3. 置信度的依据写成：本方驱动取值与市场隐含取值相差多少，证据把这个差距验证到了哪一步。
+
 --- FILE: dalton-conventions/references/nonlinear.md ---
 # 非线性检查（Nonlinear Check）
 
@@ -23095,6 +23127,12 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 登记前可运行 `python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py status --workspace-dir . --ticker <TICKER> --model <最终模型路径>` 读取 `actuals_through`（含 `period` 与 `period_end`）；若返回非空，补充 `"source": "autofill"`（最终候选实际合入了预填写入时）或 `"source": "manual"`（手工填数时）写入版本记录的 `actuals_through` 字段；**若 `status` 报错、无输出或 `actuals_through` 为空，直接省略 `actuals_through` 字段，照常调用 `knowledge_update(doc="models")` 并交付**。
    - 先调用 `knowledge_read(doc="models")` 取 `latest_version_no` 作为 `base_version`（尚无记录时传 `null`），再调用 `knowledge_update(doc="models", ...)` 登记本次最终模型路径、`id`（如 `v03`）、`created_at`、`reason`、`recalculated`、`actuals_through`（可选，取自上一步 `status`）与关键输出单元格 `key_outputs`，并将 `current` 指向新版本。
    - `knowledge_update(doc="models", base_version=..., ops=[...])` 的常规追加形状：`[{"op": "append", "path": "/versions", "value": {"id": "v03", "path": "model/PDD-model-v03.xlsx", "created_at": "...", "reason": "...", "recalculated": true, "actuals_through": {"period": "FY2026Q3", "period_end": "2026-09-30", "source": "autofill"}}}, {"op": "set", "path": "/current", "value": "v03"}]`；首次建档时用 `base_version=null` 与 `op="create"` 写入 `{"schema_version": 1, "versions": [...], "current": "v01"}`（完整语法见 `.agents/skills/dalton-knowledge/SKILL.md`）。
+   - **关键输出 `key_outputs` 推荐登记内容**（其他技能通过 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir .` 读取这些条目作为本方数字；按公司实际取舍）：
+     - 结果类（`"kind": "output"`，可省略）：本财年、下一财年、下一季度的收入、经营利润（或经营利润率）、稀释 EPS，各在 `basis` 写明口径（GAAP〔美国公认会计准则〕 / Non-GAAP〔非公认会计准则〕）；目标价或每股价值。
+     - 驱动类（`"kind": "driver"`）：对下一财年 EPS 影响最大的 3–5 个驱动假设（如云收入增速、资本开支、经营利润率），与 `drivers.json` 中带 `sensitivity.model_ref` 的驱动对应。
+     - 跨公司共用项：结果类或驱动类中会被其他公司模型引用的条目，额外加 `shared_id` 字段（1–64 位小写字母、数字或下划线，如 `cloud_capex_fy2027`）。
+     - 每条必填 `name` 与 `cell`（如 `Model!F40`），并写 `period`（如 `FY2027`、`4Q26`）、`value` 和 `unit`。`unit` 从以下取值中选一个：金额 `USD`、`USD_mn`、`USD_bn`、`HKD`、`HKD_mn`、`HKD_bn`、`CNY`、`CNY_mn`、`CNY_bn`、`CNY_100mn`，每股数 `per_share`，比率 `pct`、`bp`，倍数 `x`，数量 `count`、`count_mn`，其他 `other`；数值暂缺时省略 `value`。
+     - 结果类示例：`{"name": "Diluted EPS", "cell": "Model!F40", "value": 7.1, "unit": "per_share", "period": "FY2027", "kind": "output", "basis": "Non-GAAP"}`；驱动类示例：`{"name": "资本开支", "cell": "Model!F25", "value": 75.0, "unit": "USD_bn", "period": "FY2027", "kind": "driver", "shared_id": "cloud_capex_fy2027"}`。
 2. **完成契约核对（汇报完成前必做）**：
    - **工作流已完成路径（含 `resume` 续跑完成）**：调用 `dalton_check_done(workflow="company-model", run_id=<已完成运行的 run_id>, params={"ticker": "<TICKER>", "workspace_dir": ".", "as_of": "<YYYY-MM-DD>", "model_path": "<如有起点模型则传入>"})`。
    - **已终止工作流的手动续做路径**：在上述 `params` 中补充 `"manual": true`，同时保留 `run_id=<本线程已终止运行的 run_id>`。
@@ -23572,6 +23610,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
     - 业绩会刚上调或下调指引，一致预期仍在滞后更新中；
     - 高频跟踪数据已反映最新经营变化，一致预期仍停留在旧口径或调整前的预期；
   - 暂时无法完全验证 → 写明最可能的分歧来源，以及哪个假设变化多少能够解释该差距。
+- 「差异说明」列登记的理由由 `model_consensus.py diff` 写进 `consensus-diff.json`；其他技能通过 `model_status.py` 读到同一句理由，日常报告直接引用。
 
 
 ===== SKILL: dalton-onboarding =====
