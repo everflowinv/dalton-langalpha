@@ -138,12 +138,6 @@ async def pg_b3_env(
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "true")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", _TEST_ENCRYPTION_KEY)
-    for var in (
-        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
-        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
-        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
-    ):
-        monkeypatch.delenv(var, raising=False)
 
     local_pool = AsyncConnectionPool(
         conninfo=test_db_uri,

@@ -69,10 +69,6 @@ internal_llm:
   allowed_models: []
 
 channels:
-  interactive_actions_enabled: true
-  interrupt_ledger_enabled: true
-  bt2_link_recovery_enabled: true
-  context_menu_enabled: true
   quota_fallback_enabled: false
 
 workspace_files:

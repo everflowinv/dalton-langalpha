@@ -67,6 +67,7 @@ import {
   resolveHtmlWidgetDeepLinkId,
 } from "./chart-snapshots.js";
 import { isStaleGatewayEpochError } from "./gateway-lease.js";
+import { resolveNativeCommandBrandName } from "./native-commands/config.js";
 
 type WeixinAttachmentAbortReason = "shutdown" | "superseded";
 
@@ -1798,8 +1799,6 @@ export class ChannelGatewayOrchestrator {
         return notLinkedBindHelp(this.webBaseUrl, "discord");
       case "external_member_group_forbidden":
         return "外部成员请通过机器人私聊使用此功能。";
-      case "context_menu_disabled":
-        return "当前未启用右键研判功能，请直接向机器人发送消息或前往网页端使用。";
       case "draft_expired":
         return "研判窗口已过期（超过 15 分钟），请重新右键原消息发起研判。";
       case "draft_already_consumed":
@@ -1849,7 +1848,7 @@ export class ChannelGatewayOrchestrator {
       }
       const modal = buildDiscordContextMenuModalPayload({
         draftNonce: prep.draft_nonce,
-        brandName: (prep.brand_name ?? "").trim() || "Everflow",
+        brandName: (prep.brand_name ?? "").trim() || resolveNativeCommandBrandName(),
         allowPublicThread: Boolean(prep.allow_public_thread),
       });
       await event.responder.respondModal(modal);

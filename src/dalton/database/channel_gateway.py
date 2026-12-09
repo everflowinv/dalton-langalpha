@@ -19982,17 +19982,10 @@ async def prepare_discord_context_menu_draft(
     conn: Any = None,
 ) -> dict[str, Any]:
     """Register a 15-minute single-use Modal draft token for Discord message context menu."""
-    from src.dalton.settings import get_brand_name, is_channel_context_menu_enabled
+    from src.dalton.settings import get_brand_name
 
     require_channel_platform_capability("discord")
     brand_name = get_brand_name()
-    if not is_channel_context_menu_enabled():
-        return {
-            "ok": False,
-            "allowed": False,
-            "deny_reason": "context_menu_disabled",
-            "brand_name": brand_name,
-        }
 
     cleaned_puid = str(clicker_platform_user_id or "").strip()
     cleaned_chat_type = str(source_chat_type or "").strip().lower()
@@ -20184,17 +20177,10 @@ async def consume_discord_context_menu_draft(
     -> ``6 identities FOR SHARE / session_generations FOR UPDATE`` -> ``7a inbound_events``
     -> ``context_menu_drafts FOR UPDATE``.
     """
-    from src.dalton.settings import get_brand_name, is_channel_context_menu_enabled
+    from src.dalton.settings import get_brand_name
 
     require_channel_platform_capability("discord")
     brand_name = get_brand_name()
-    if not is_channel_context_menu_enabled():
-        return {
-            "ok": False,
-            "allowed": False,
-            "deny_reason": "context_menu_disabled",
-            "brand_name": brand_name,
-        }
 
     cleaned_nonce = str(draft_nonce or "").strip()
     cleaned_puid = str(clicker_platform_user_id or "").strip()
@@ -20272,16 +20258,6 @@ async def consume_discord_context_menu_draft(
                             "SELECT pg_advisory_xact_lock(hashtext(%s))",
                             (f"dalton_inbound:discord:{inbound_message_id}",),
                         )
-                        if not is_channel_context_menu_enabled():
-                            raise _ContextMenuConsumeAborted(
-                                {
-                                    "ok": False,
-                                    "allowed": False,
-                                    "deny_reason": "context_menu_disabled",
-                                    "brand_name": brand_name,
-                                }
-                            )
-
                         # Level 2: group advisory lock when targeting public thread
                         if cleaned_mode == "public_thread" and preview_dest_addr:
                             await _acquire_group_chat_lock(

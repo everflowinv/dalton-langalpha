@@ -534,7 +534,7 @@ export async function syncDiscordNativeCommands(
         },
       });
 
-    const brandName = (options.brandName ?? resolveNativeCommandBrandName()).trim() || "Everflow";
+    const brandName = (options.brandName ?? "").trim() || resolveNativeCommandBrandName();
     const revokeContextMenu = options.revokeContextMenu === true;
     const managedSpecs = buildDiscordManagedCommands(brandName);
     const managedByKey = new Map<string, DiscordManagedCommandDefinition>(

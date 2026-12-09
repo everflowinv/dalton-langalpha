@@ -9,6 +9,7 @@
  */
 
 import { truncateUtf16Safe } from "../shared/text.js";
+import { resolveNativeCommandBrandName } from "./config.js";
 import {
   type DiscordRegistrationScope,
   type NativeCommandDefinition,
@@ -52,7 +53,7 @@ export interface DiscordManagedCommandDefinition {
 }
 
 export function buildDiscordContextMenuCommandName(brandName: string): string {
-  const cleaned = brandName.trim() || "Everflow";
+  const cleaned = brandName.trim() || resolveNativeCommandBrandName();
   const raw = `转入 ${cleaned} 研判`;
   return truncateUtf16Safe(raw, DISCORD_CONTEXT_MENU_NAME_MAX_UTF16).trim();
 }
@@ -75,7 +76,7 @@ export function buildDiscordManagedCommands(
       options: cmd.options,
     }));
   const contextMenuName = buildDiscordContextMenuCommandName(
-    brandName ?? "Everflow",
+    brandName ?? resolveNativeCommandBrandName(),
   );
   return [
     ...slashCommands,
