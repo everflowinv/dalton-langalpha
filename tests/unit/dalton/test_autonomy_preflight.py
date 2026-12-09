@@ -18,7 +18,6 @@ import pytest
 
 from src.dalton.autonomy.backoff import (
     clear_probe_backoff,
-    compute_failure_backoff_seconds,
     is_in_backoff,
     next_backoff_minutes,
     record_probe_backoff,
@@ -46,7 +45,6 @@ from src.dalton.autonomy.probes.earnings import probe_earnings
 from src.dalton.autonomy.probes.sec import probe_sec, resolve_company_cik
 from src.dalton.autonomy.schedule import (
     build_company_watch_specs,
-    build_earnings_window_specs,
     schedule_dalton_automation_helper,
     validate_automation_name,
 )
@@ -95,10 +93,6 @@ def test_backoff_is_purely_time_based():
     assert next_backoff_minutes(4) == 120
     assert next_backoff_minutes(99) == 120
 
-    assert compute_failure_backoff_seconds(1) == 3600
-    assert compute_failure_backoff_seconds(2) == 7200
-    assert compute_failure_backoff_seconds(99) == 604800
-
     now = datetime(2026, 10, 18, 12, 0, tzinfo=timezone.utc)
     state: dict = {}
     state = record_probe_backoff(state, "sec", "HTTP 503", now=now)
@@ -145,19 +139,6 @@ async def test_automation_naming_templates_and_schedule_helper(monkeypatch):
     assert watch_specs[0]["timezone"] == "America/New_York"
     assert watch_specs[1]["cron_expression"] == "0 11 * * 6"
     assert watch_specs[1]["timezone"] == "Asia/Shanghai"
-
-    earn_specs = build_earnings_window_specs(
-        ticker="META",
-        workspace_id="ws-meta",
-        period="2026Q3",
-        report_at="2026-10-29T20:00:00",  # A8: naive ISO string gets timezone attached
-    )
-    assert [s["name"] for s in earn_specs] == [
-        "dalton-meta-earn-2026q3-tm3",
-        "dalton-meta-earn-2026q3-t0",
-        "dalton-meta-earn-2026q3-tp1",
-    ]
-    assert earn_specs[0]["next_run_at"].tzinfo == ZoneInfo("Asia/Shanghai")
 
     # Test idempotent schedule_dalton_automation_helper (G4.5, A8) with create_autospec (L33)
     from contextlib import asynccontextmanager
@@ -1546,19 +1527,7 @@ async def test_p0i_i5_autonomy_low_risk_fixes(
     assert sec_state.get("sec_probe_degraded") is True
     assert any("marking sec_probe_degraded=True" in r.message for r in caplog.records)
 
-    # 6. schedule.py uses trading days & fixed hours (08:00 / 20:00), and make_price_triggers.py uses cooldown_seconds=86400
-    wed_specs = build_earnings_window_specs(
-        ticker="META",
-        workspace_id="ws-meta",
-        period="FY26Q3",
-        report_at="2026-10-28T16:05:00-04:00",  # Wednesday
-        timezone_name="America/New_York",
-    )
-    # 3 trading days before Wednesday Oct 28 -> Friday Oct 23 at 08:00 ET
-    assert wed_specs[0]["next_run_at"].isoformat() == "2026-10-23T08:00:00-04:00"
-    # 1 trading day after Wednesday Oct 28 -> Thursday Oct 29 at 20:00 ET
-    assert wed_specs[2]["next_run_at"].isoformat() == "2026-10-29T20:00:00-04:00"
-
+    # 6. make_price_triggers.py uses cooldown_seconds=86400
     script_path = (
         Path(__file__).resolve().parents[3]
         / "plugins/dalton/skills/dalton-stock-move/scripts/make_price_triggers.py"

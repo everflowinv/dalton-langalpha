@@ -24,7 +24,6 @@ from src.dalton.autonomy.classification import (
     RESEARCH_TRACKING_KINDS,
     SCOPE_TRIM_WHITESPACE,
     build_research_tracking_sql_predicate,
-    build_scope_case_sql,
     classify_automation_scope,
     needs_workspace_tracking_lookup,
     normalize_dalton_kind,
@@ -1562,12 +1561,6 @@ def test_scope_normalization_whitespace_case_and_sql_contract() -> None:
             )
             == exp_scope
         ), row
-
-    case_sql = build_scope_case_sql("a")
-    assert "BTRIM(COALESCE(a.name, ''), E'" in case_sql
-    assert "\\u3000" in case_sql
-    assert "\\u00a0" in case_sql
-    assert "jsonb_typeof(a.metadata->'dalton_kind') = 'string'" in case_sql
 
 
 @pytest.mark.asyncio

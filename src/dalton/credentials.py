@@ -8,7 +8,7 @@ and ``dalton_user_roles`` from PostgreSQL:
   logs a warning and returns LKG. On cold-start DB failure with no LKG, raises HTTP 503
   for credential-dependent requests, while status-only profile reads (``/users/me``)
   use non-throwing :func:`try_resolve_credential_holder_id`.
-- Administrator write guards (``resolve_credential_write_holder``, ``is_catalog_admin(_async)``,
+- Administrator write guards (``resolve_credential_write_holder``, ``is_catalog_admin_async``,
   ``is_credential_admin``) always query live PostgreSQL fail-closed (HTTP 503 on DB failure).
 """
 
@@ -441,7 +441,7 @@ def require_credential_holder(user_id: str) -> None:
         )
 
 
-def is_catalog_admin(user_id: str | None) -> bool:
+async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bool:
     """Unified 3-auth-mode catalog admin predicate (§3.1 #1).
 
     - ``local`` & ``supabase`` auth modes: live PG check on ``dalton_user_roles.tier == 'admin'``
@@ -449,20 +449,6 @@ def is_catalog_admin(user_id: str | None) -> bool:
     - ``oss`` loopback trial mode: authenticated non-empty user that is not
       ``COMPANY_SYSTEM_USER_ID`` is the local owner and treated as ``admin``.
     """
-    from src.dalton.company_identity import is_company_system_user
-    from src.dalton.settings import get_dalton_auth_mode
-
-    uid = str(user_id or "").strip()
-    if not uid or is_company_system_user(uid):
-        return False
-    mode = get_dalton_auth_mode()
-    if mode in ("local", "supabase") or is_dalton_auth_enabled():
-        return _fetch_local_is_admin_sync(uid)
-    return mode == "oss"
-
-
-async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bool:
-    """Async counterpart of :func:`is_catalog_admin` (live DB check, fail-closed 503 on DB error)."""
     from src.dalton.company_identity import is_company_system_user
     from src.dalton.settings import get_dalton_auth_mode
 
@@ -486,15 +472,6 @@ async def is_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> bo
                 status_code=503, detail=TEAM_CREDENTIAL_DB_UNAVAILABLE_DETAIL
             ) from exc
     return mode == "oss"
-
-
-def require_catalog_admin(user_id: str | None) -> None:
-    """Raise HTTP 403 when ``user_id`` is not authorized to administer the team model catalog."""
-    if not is_catalog_admin(user_id):
-        raise HTTPException(
-            status_code=403,
-            detail=TEAM_CATALOG_ADMIN_FORBIDDEN_DETAIL,
-        )
 
 
 async def require_catalog_admin_async(user_id: str | None, *, conn: Any = None) -> None:

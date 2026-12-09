@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from unittest.mock import create_autospec
 
 import pytest
 
@@ -18,8 +17,6 @@ from src.dalton.autonomy.tracking import (
     LABEL_INCOMPLETE_ZH,
     disable_tracking,
     enable_tracking,
-    resync_delta_schedule,
-    set_tier_and_resync,
 )
 from tests.unit.dalton.test_tracking import _install_fake_automation_store
 
@@ -211,7 +208,7 @@ async def test_blank_marker_still_reenables_the_delta(
 
 
 @pytest.mark.asyncio
-async def test_unmarked_enable_and_resync_keep_the_ordinary_schedule(
+async def test_unmarked_enable_keeps_the_ordinary_schedule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ctx = _install_fake_automation_store(
@@ -227,109 +224,6 @@ async def test_unmarked_enable_and_resync_keep_the_ordinary_schedule(
     assert store["dalton-nvda-delta"]["status"] == "active"
     assert store["dalton-nvda-delta"]["cron_expression"] == "0 11 * * 6"
     assert "replaced_by_tracker" not in store["dalton-nvda-delta"]["metadata"]
-    resynced = await resync_delta_schedule(USER, TICKER, tier="core")
-    assert resynced["updated"] is True
-    assert "reason" not in resynced
-    assert resynced["new_cron_expression"] == "0 11 * * 2-6"
-    assert _by_name(ctx["store"])["dalton-nvda-delta"]["cron_expression"] == "0 11 * * 2-6"
-
-
-@pytest.mark.asyncio
-async def test_resync_skips_a_marked_delta_and_updates_only_unmarked_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ctx = _install_fake_automation_store(
-        monkeypatch,
-        workspace_id=WORKSPACE,
-        user_id=USER,
-        ticker=TICKER,
-    )
-    await enable_tracking(USER, WORKSPACE)
-    store = ctx["store"]
-    delta = _by_name(store)["dalton-nvda-delta"]
-    delta["metadata"]["replaced_by_tracker"] = TRACKER_ID
-    frozen_cron = delta["cron_expression"]
-    updates_before = ctx["mock_update"].await_count
-    skipped = await resync_delta_schedule(USER, TICKER, tier="core")
-    assert skipped == {
-        "ok": True,
-        "updated": False,
-        "reason": "replaced_by_tracker",
-        "user_id": USER,
-        "ticker": TICKER,
-        "tier": "core",
-        "name": "dalton-nvda-delta",
-    }
-    assert delta["cron_expression"] == frozen_cron
-    assert delta["metadata"]["replaced_by_tracker"] == TRACKER_ID
-    assert ctx["mock_update"].await_count == updates_before
-
-    extra = _row(
-        "dalton-nvda-delta",
-        status="paused",
-        marker=TRACKER_ID,
-        cron="15 3 * * 1",
-        automation_id="auto-marked-copy",
-    )
-    delta["metadata"].pop("replaced_by_tracker")
-    store.append(extra)
-    mixed = await resync_delta_schedule(USER, TICKER, tier="core")
-    assert mixed["updated"] is True
-    assert mixed.get("reason") != "replaced_by_tracker"
-    assert delta["cron_expression"] == "0 11 * * 2-6"
-    assert extra["cron_expression"] == "15 3 * * 1"
-    assert extra["status"] == "paused"
-    assert extra["metadata"]["replaced_by_tracker"] == TRACKER_ID
-
-
-@pytest.mark.asyncio
-async def test_set_tier_resync_skips_a_marked_delta(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = _install_fake_automation_store(
-        monkeypatch,
-        workspace_id=WORKSPACE,
-        user_id=USER,
-        ticker=TICKER,
-    )
-    await enable_tracking(USER, WORKSPACE)
-    delta = _by_name(ctx["store"])["dalton-nvda-delta"]
-    delta["metadata"]["replaced_by_tracker"] = TRACKER_ID
-    frozen = deepcopy(delta)
-    updates_before = ctx["mock_update"].await_count
-
-    res_direct = await resync_delta_schedule(USER, TICKER, tier="core")
-    assert res_direct == {
-        "ok": True,
-        "updated": False,
-        "reason": "replaced_by_tracker",
-        "user_id": USER,
-        "ticker": TICKER,
-        "tier": "core",
-        "name": "dalton-nvda-delta",
-    }
-    assert delta["status"] == frozen["status"]
-    assert delta["cron_expression"] == frozen["cron_expression"]
-    assert delta["metadata"] == frozen["metadata"]
-    assert ctx["mock_update"].await_count == updates_before
-
-    # Item 5: set_tier_and_resync delegates to WatchlistMutationService
-    from src.dalton.watchlist import service as wl_service_mod
-
-    async def _fake_exec(self: Any, user_id: str, **kwargs: Any) -> dict[str, Any]:
-        _ = self
-        assert user_id == USER
-        assert kwargs["action"] == "set_tier"
-        assert list(kwargs["tickers"]) == [TICKER]
-        return {"ok": True, "updated_tickers": [TICKER], "tier": kwargs["tier"]}
-
-    monkeypatch.setattr(
-        wl_service_mod.WatchlistMutationService,
-        "execute_mutation",
-        create_autospec(wl_service_mod.WatchlistMutationService.execute_mutation, side_effect=_fake_exec),
-    )
-    result = await set_tier_and_resync(USER, [TICKER], "core")
-    assert result["ok"] is True
-    assert result["updated_tickers"] == [TICKER]
-    assert result["tier"] == "core"
 
 
 @pytest.mark.asyncio
