@@ -264,6 +264,7 @@
     "resetColumns": "Reset",
     "addAction": "Add Ticker",
     "toggleChat": "Toggle assistant panel",
+    "moreActions": "More actions",
     "chatDrawerTitle": "Assistant",
     "chatPlaceholder": "Ask about your watchlist metrics, rankings, or tier changes…",
     "loading": "Loading watchlist…",

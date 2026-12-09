@@ -2,7 +2,8 @@ import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Plus, Layers, Search, MessageSquare, AlertTriangle, RefreshCw, Sliders, Download } from 'lucide-react';
+import { Plus, Layers, Search, MessageSquare, AlertTriangle, RefreshCw, Sliders, Download, MoreHorizontal } from 'lucide-react';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import type { ComposerScope } from '@/components/ui/chat-input.types';
 import type { Workspace } from '@/types/api';
@@ -58,6 +59,19 @@ import { WatchlistColumnPicker } from './WatchlistColumnPicker';
 import { WatchlistViewPresetsMenu } from './WatchlistViewPresetsMenu';
 import { WatchlistAddModal } from './WatchlistAddModal';
 import { WatchlistFullTable, type WatchlistSortField } from './WatchlistFullTable';
+
+// Chat and More sit side by side on phones: each touch box reaches half the
+// gap (gap-2) past its button, so the two boxes meet without overlapping.
+const MOBILE_ADJACENT_TAP_TARGET = { '--tap-target-w': 'calc(100% + 0.5rem)' } as React.CSSProperties;
+
+// Presets and Columns open their own popover from inside More; working in that
+// inner popover keeps More open. Clicks anywhere else still close it.
+function keepMoreMenuOpenForNestedPopover(event: Event): void {
+  const target = event.target;
+  if (target instanceof Element && target.closest('[data-radix-popper-content-wrapper], [data-slot="popover"]')) {
+    event.preventDefault();
+  }
+}
 
 const STORAGE_COLS_KEY = 'dalton:watchlist:visibleColumns:v2';
 const LEGACY_STORAGE_COLS_KEY = 'dalton:watchlist:visibleColumns:v1';
@@ -884,6 +898,94 @@ export function WatchlistWorkspace({
     [t],
   );
 
+  // Phones keep search, add, and chat in the toolbar; these open from the More menu there.
+  const secondaryActions = (
+    <>
+      <button
+        type="button"
+        aria-pressed={groupedByTier}
+        onClick={() => setGroupedByTier((v) => !v)}
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border"
+        style={{
+          backgroundColor: groupedByTier ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
+          borderColor: 'var(--color-border-muted)',
+          color: 'var(--color-text-secondary)',
+        }}
+      >
+        <Layers className="h-3.5 w-3.5" />
+        <span>{t('marketView:watchlist.groupByTier')}</span>
+      </button>
+
+      {holdingSymbols.size > 0 && (
+        <button
+          type="button"
+          aria-pressed={holdingsOnly}
+          onClick={() => setHoldingsOnly((v) => !v)}
+          className="px-2.5 py-1.5 rounded-md text-xs font-medium border"
+          style={{
+            backgroundColor: holdingsOnly ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
+            borderColor: 'var(--color-border-muted)',
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          {t('marketView:watchlist.holdingsOnly')}
+        </button>
+      )}
+
+      <WatchlistViewPresetsMenu
+        views={savedViews}
+        activeViewId={activeViewId}
+        busy={presetBusy}
+        onSelectView={handleSelectViewPreset}
+        onCreateView={handleCreateViewPreset}
+        onUpdateActiveView={handleUpdateActiveViewPreset}
+        onDeleteView={handleDeleteViewPreset}
+      />
+
+      <WatchlistColumnPicker
+        visibleColumns={visibleColumns}
+        onChange={handleColumnsChange}
+        customColumns={customColumns}
+        onDeleteCustomColumn={handleDeleteCustomColumn}
+      />
+
+      <button
+        type="button"
+        data-testid="watchlist-export-csv-btn"
+        disabled={exportingCsv || filteredCompanies.length === 0}
+        onClick={() => void handleExportCsv()}
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border hover:bg-(--color-bg-hover) disabled:opacity-50"
+        style={{
+          backgroundColor: 'var(--color-bg-card)',
+          borderColor: 'var(--color-border-muted)',
+          color: 'var(--color-text-secondary)',
+        }}
+      >
+        <Download className="h-3.5 w-3.5" />
+        <span>
+          {exportingCsv
+            ? t('marketView:watchlist.export.exporting')
+            : t('marketView:watchlist.export.button')}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="watchlist-tier-policies-link"
+        onClick={() => navigate('/settings?tab=coverage#dalton-tier-policies')}
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border hover:bg-(--color-bg-hover)"
+        style={{
+          backgroundColor: 'var(--color-bg-card)',
+          borderColor: 'var(--color-border-muted)',
+          color: 'var(--color-text-secondary)',
+        }}
+      >
+        <Sliders className="h-3.5 w-3.5" />
+        <span>{t('marketView:watchlist.tierPoliciesAction')}</span>
+      </button>
+    </>
+  );
+
   return (
     <div className="market-content-wrapper" data-testid="watchlist-workspace">
       <div className="market-left-panel flex flex-col min-w-0 flex-1" style={{ backgroundColor: 'var(--color-bg-card)' }}>
@@ -924,8 +1026,8 @@ export function WatchlistWorkspace({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+          <div className={isMobile ? 'flex w-full items-center gap-2' : 'flex flex-wrap items-center gap-2'}>
+            <div className={isMobile ? 'relative min-w-0 flex-1' : 'relative'}>
               <Search
                 className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
                 style={{ color: 'var(--color-text-tertiary)' }}
@@ -935,7 +1037,7 @@ export function WatchlistWorkspace({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t('marketView:watchlist.searchPlaceholder')}
-                className="pl-8 pr-2.5 py-1 text-xs placeholder:text-xs rounded-md border w-40 sm:w-48 focus:outline-none"
+                className={`pl-8 pr-2.5 py-1 text-xs placeholder:text-xs rounded-md border focus:outline-none ${isMobile ? 'w-full' : 'w-40 sm:w-48'}`}
                 style={{
                   backgroundColor: 'var(--color-bg-input)',
                   borderColor: 'var(--color-border-muted)',
@@ -944,93 +1046,12 @@ export function WatchlistWorkspace({
               />
             </div>
 
-            <button
-              type="button"
-              aria-pressed={groupedByTier}
-              onClick={() => setGroupedByTier((v) => !v)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border"
-              style={{
-                backgroundColor: groupedByTier ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-secondary)',
-              }}
-            >
-              <Layers className="h-3.5 w-3.5" />
-              <span>{t('marketView:watchlist.groupByTier')}</span>
-            </button>
-
-            {holdingSymbols.size > 0 && (
-              <button
-                type="button"
-                aria-pressed={holdingsOnly}
-                onClick={() => setHoldingsOnly((v) => !v)}
-                className="px-2.5 py-1.5 rounded-md text-xs font-medium border"
-                style={{
-                  backgroundColor: holdingsOnly ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
-                  borderColor: 'var(--color-border-muted)',
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                {t('marketView:watchlist.holdingsOnly')}
-              </button>
-            )}
-
-            <WatchlistViewPresetsMenu
-              views={savedViews}
-              activeViewId={activeViewId}
-              busy={presetBusy}
-              onSelectView={handleSelectViewPreset}
-              onCreateView={handleCreateViewPreset}
-              onUpdateActiveView={handleUpdateActiveViewPreset}
-              onDeleteView={handleDeleteViewPreset}
-            />
-
-            <WatchlistColumnPicker
-              visibleColumns={visibleColumns}
-              onChange={handleColumnsChange}
-              customColumns={customColumns}
-              onDeleteCustomColumn={handleDeleteCustomColumn}
-            />
-
-            <button
-              type="button"
-              data-testid="watchlist-export-csv-btn"
-              disabled={exportingCsv || filteredCompanies.length === 0}
-              onClick={() => void handleExportCsv()}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border hover:bg-(--color-bg-hover) disabled:opacity-50"
-              style={{
-                backgroundColor: 'var(--color-bg-card)',
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-secondary)',
-              }}
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>
-                {exportingCsv
-                  ? t('marketView:watchlist.export.exporting')
-                  : t('marketView:watchlist.export.button')}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="watchlist-tier-policies-link"
-              onClick={() => navigate('/settings?tab=coverage#dalton-tier-policies')}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border hover:bg-(--color-bg-hover)"
-              style={{
-                backgroundColor: 'var(--color-bg-card)',
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-secondary)',
-              }}
-            >
-              <Sliders className="h-3.5 w-3.5" />
-              <span>{t('marketView:watchlist.tierPoliciesAction')}</span>
-            </button>
+            {!isMobile && secondaryActions}
 
             <button
               type="button"
               onClick={() => setAddModalOpen(true)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs font-medium"
+              className={`${isMobile ? 'tap-target shrink-0 ' : ''}inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs font-medium`}
               style={{
                 backgroundColor: 'var(--color-btn-primary-bg)',
                 color: 'var(--color-btn-primary-text)',
@@ -1045,15 +1066,52 @@ export function WatchlistWorkspace({
               aria-pressed={chatOpen}
               onClick={() => setChatOpen((v) => !v)}
               aria-label={t('marketView:watchlist.toggleChat')}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border"
+              className={`${isMobile ? 'tap-target ' : ''}inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border`}
               style={{
                 backgroundColor: chatOpen ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
                 borderColor: 'var(--color-border-muted)',
                 color: 'var(--color-text-secondary)',
+                ...(isMobile ? MOBILE_ADJACENT_TAP_TARGET : null),
               }}
             >
               <MessageSquare className="h-3.5 w-3.5" />
             </button>
+
+            {isMobile && (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="watchlist-more-button"
+                    aria-label={t('marketView:watchlist.moreActions')}
+                    className="tap-target inline-flex items-center px-2.5 py-1.5 rounded-md text-xs font-medium border"
+                    style={{
+                      backgroundColor: 'var(--color-bg-card)',
+                      borderColor: 'var(--color-border-muted)',
+                      color: 'var(--color-text-secondary)',
+                      ...MOBILE_ADJACENT_TAP_TARGET,
+                    }}
+                  >
+                    <MoreHorizontal className="h-3.5 w-3.5" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  sideOffset={6}
+                  collisionPadding={8}
+                  aria-label={t('marketView:watchlist.moreActions')}
+                  data-testid="watchlist-more-menu"
+                  onInteractOutside={keepMoreMenuOpenForNestedPopover}
+                  className="w-56 max-w-[calc(100vw-16px)] rounded-lg p-2 shadow-lg flex flex-col items-stretch gap-1.5"
+                  style={{
+                    backgroundColor: 'var(--color-bg-elevated)',
+                    borderColor: 'var(--color-border-muted)',
+                  }}
+                >
+                  {secondaryActions}
+                </PopoverContent>
+              </Popover>
+            )}
           </div>
         </div>
 

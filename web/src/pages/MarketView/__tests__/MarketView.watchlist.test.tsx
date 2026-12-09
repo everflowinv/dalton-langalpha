@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type React from 'react';
@@ -159,6 +160,7 @@ const mocks = vi.hoisted(() => ({
   }) => React.ReactNode) | null,
   activeWorkspaceObj: { workspace_id: 'home-ws', name: 'Home', is_home: true, is_shared: false } as Record<string, unknown>,
   isColleague: false,
+  isMobile: false,
   previewMutateMock: vi.fn(),
   mutateWatchlistMock: vi.fn(),
   customColumnsList: [] as WatchlistCustomColumn[],
@@ -189,8 +191,8 @@ vi.mock('@/config/brand', () => ({
 }));
 
 vi.mock('@/hooks/useIsMobile', () => ({
-  useIsMobile: () => false,
-  getIsMobileSnapshot: () => false,
+  useIsMobile: () => mocks.isMobile,
+  getIsMobileSnapshot: () => mocks.isMobile,
 }));
 
 vi.mock('@/components/ui/use-toast', () => ({
@@ -443,6 +445,7 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     mocks.capturedChatProps = [];
     mocks.chatPanelExtra = null;
     mocks.isColleague = false;
+    mocks.isMobile = false;
     mocks.activeWorkspaceObj = { workspace_id: 'home-ws', name: 'Home', is_home: true, is_shared: false };
     mocks.metricsOverride = null;
     mocks.liveQuotes = {};
@@ -1857,6 +1860,107 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     expect(toggleBtn).not.toBeNull();
     fireEvent.click(toggleBtn!);
     expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it('on phones keeps search, add, chat, and More in the toolbar and moves the other controls into More', async () => {
+    mocks.isMobile = true;
+    renderAt(['/market']);
+    const workspace = await screen.findByTestId('watchlist-workspace');
+
+    expect(within(workspace).getByRole('searchbox')).toBeTruthy();
+    expect(within(workspace).getByRole('button', { name: /添加关注|Add Ticker/i })).toBeTruthy();
+    expect(within(workspace).getByRole('button', { name: /切换右侧对话助手|Toggle assistant panel/i })).toBeTruthy();
+    const moreBtn = within(workspace).getByTestId('watchlist-more-button');
+    expect(screen.queryByTestId('watchlist-export-csv-btn')).toBeNull();
+    expect(screen.queryByTestId('watchlist-tier-policies-link')).toBeNull();
+    expect(screen.queryByTestId('watchlist-presets-button')).toBeNull();
+    expect(screen.queryByRole('button', { name: /按档分组|Group by tier/i })).toBeNull();
+
+    fireEvent.click(moreBtn);
+    const menu = await screen.findByTestId('watchlist-more-menu');
+    expect(within(menu).getByRole('button', { name: /按档分组|Group by tier/i })).toBeTruthy();
+    expect(within(menu).getByTestId('watchlist-presets-button')).toBeTruthy();
+    expect(within(menu).getByRole('button', { name: /列配置|Columns/i })).toBeTruthy();
+    expect(within(menu).getByTestId('watchlist-export-csv-btn')).toBeTruthy();
+
+    const groupBtn = within(menu).getByRole('button', { name: /按档分组|Group by tier/i });
+    fireEvent.click(groupBtn);
+    expect(groupBtn.getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(within(menu).getByTestId('watchlist-tier-policies-link'));
+    await waitFor(() => {
+      expect(screen.getByTestId('loc-display').textContent).toBe('/settings?tab=coverage#dalton-tier-policies');
+    });
+  });
+
+  it('on phones keeps More open while working in the nested Presets and Columns popovers', async () => {
+    mocks.isMobile = true;
+    const newView: WatchlistViewPreset = {
+      view_id: 'view-new',
+      name: 'Phone view',
+      is_default: false,
+      columns: ['tier', 'price'],
+      view_state: { tier_filter: 'all', sort_field: null, sort_dir: 'desc' },
+    };
+    mocks.savedViewsList = [{ ...newView, view_id: 'view-a', name: 'Saved A' }];
+    mocks.createWatchlistViewMock.mockResolvedValue({ ok: true, view: newView });
+    const user = userEvent.setup();
+    renderAt(['/market']);
+    await screen.findByTestId('watchlist-workspace');
+
+    await user.click(screen.getByTestId('watchlist-more-button'));
+    const menu = await screen.findByTestId('watchlist-more-menu');
+
+    // Presets: type a name and save; More stays open
+    await user.click(within(menu).getByTestId('watchlist-presets-button'));
+    const nameInput = await screen.findByTestId('watchlist-preset-name-input');
+    await user.type(nameInput, 'Phone view');
+    expect((nameInput as HTMLInputElement).value).toBe('Phone view');
+    await user.click(screen.getByTestId('watchlist-preset-save-btn'));
+    await waitFor(() => {
+      expect(mocks.createWatchlistViewMock).toHaveBeenCalledWith(expect.objectContaining({ name: 'Phone view' }));
+    });
+    expect(screen.getByTestId('watchlist-more-menu')).toBeTruthy();
+
+    // Picking a preset closes Presets, keeps More, and returns focus to the Presets button
+    await user.click(screen.getByTestId('watchlist-preset-item-view-a'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('watchlist-preset-name-input')).toBeNull();
+    });
+    expect(screen.getByTestId('watchlist-more-menu')).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByTestId('watchlist-presets-button'));
+
+    // Columns: check two columns in a row; both popovers stay open
+    await user.click(within(screen.getByTestId('watchlist-more-menu')).getByRole('button', { name: /列配置|Columns/i }));
+    const columnsPanel = await screen.findByRole('dialog', { name: /显示列|Visible columns/i });
+    const unchecked = within(columnsPanel)
+      .getAllByRole('checkbox')
+      .filter((box) => !(box as HTMLInputElement).checked);
+    expect(unchecked.length).toBeGreaterThanOrEqual(2);
+    await user.click(unchecked[0]);
+    await user.click(unchecked[1]);
+    expect((unchecked[0] as HTMLInputElement).checked).toBe(true);
+    expect((unchecked[1] as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole('dialog', { name: /显示列|Visible columns/i })).toBeTruthy();
+    expect(screen.getByTestId('watchlist-more-menu')).toBeTruthy();
+
+    // Clicks on the page outside close the popovers, More included
+    await user.click(screen.getByTestId('loc-display'));
+    await user.click(screen.getByTestId('loc-display'));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /显示列|Visible columns/i })).toBeNull();
+      expect(screen.queryByTestId('watchlist-more-menu')).toBeNull();
+    });
+  });
+
+  it('on desktop shows every toolbar control inline with no More button', async () => {
+    renderAt(['/market']);
+    const workspace = await screen.findByTestId('watchlist-workspace');
+    expect(within(workspace).queryByTestId('watchlist-more-button')).toBeNull();
+    expect(within(workspace).getByTestId('watchlist-export-csv-btn')).toBeTruthy();
+    expect(within(workspace).getByTestId('watchlist-tier-policies-link')).toBeTruthy();
+    expect(within(workspace).getByTestId('watchlist-presets-button')).toBeTruthy();
+    expect(within(workspace).getByRole('button', { name: /按档分组|Group by tier/i })).toBeTruthy();
   });
 
   it('keeps ws and returnTo in tab URLs and restores each tab workspace and return path when switching tabs', async () => {

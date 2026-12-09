@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Bookmark, Check, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -26,6 +26,20 @@ export function WatchlistViewPresetsMenu({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [draftName, setDraftName] = useState('');
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const pickedViewRef = useRef(false);
+
+  // Inside the phone More menu, picking a preset hands focus back to this
+  // button so the next key press starts from here.
+  const handleCloseAutoFocus = (event: Event) => {
+    const picked = pickedViewRef.current;
+    pickedViewRef.current = false;
+    const trigger = triggerRef.current;
+    if (picked && trigger?.closest('[data-slot="popover"]')) {
+      event.preventDefault();
+      trigger.focus();
+    }
+  };
 
   const activeView = views.find((v) => v.view_id === activeViewId) ?? null;
 
@@ -43,6 +57,7 @@ export function WatchlistViewPresetsMenu({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
+          ref={triggerRef}
           type="button"
           data-testid="watchlist-presets-button"
           aria-label={t('marketView:watchlist.presets.button')}
@@ -63,6 +78,7 @@ export function WatchlistViewPresetsMenu({
       <PopoverContent
         align="end"
         sideOffset={6}
+        onCloseAutoFocus={handleCloseAutoFocus}
         collisionPadding={8}
         aria-label={t('marketView:watchlist.presets.title')}
         className="w-64 max-w-[calc(100vw-16px)] rounded-lg p-2.5 shadow-lg space-y-2"
@@ -109,6 +125,7 @@ export function WatchlistViewPresetsMenu({
                       type="button"
                       data-testid={`watchlist-preset-item-${view.view_id}`}
                       onClick={() => {
+                        pickedViewRef.current = true;
                         onSelectView(view);
                         setOpen(false);
                       }}
