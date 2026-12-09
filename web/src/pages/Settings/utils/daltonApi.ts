@@ -661,6 +661,72 @@ export async function sendDaltonNotifyTest(target: string): Promise<DaltonNotify
   return data;
 }
 
+export type DaltonMandateField =
+  | 'long_hurdle_annual'
+  | 'short_hurdle_annual'
+  | 'min_total_return'
+  | 'max_adverse_move_act_now'
+  | 'max_entry_distance'
+  | 'call_hurdle_annual'
+  | 'anchor_stale_days'
+  | 'anchor_stale_move';
+
+export type DaltonMandateValues = Record<DaltonMandateField, number>;
+export type DaltonMandateOverrides = Partial<Record<DaltonMandateField, number>>;
+
+/** Odds hurdles: yaml defaults, the team set and, for an external member, their own set. */
+export interface DaltonMandateResponse {
+  revision: number;
+  defaults: DaltonMandateValues;
+  overrides: DaltonMandateOverrides;
+  effective: DaltonMandateValues;
+  updated_at: string | null;
+  encryption_configured: boolean;
+  viewer_user_id: string;
+  viewer_tier: 'admin' | 'internal' | 'external' | 'company' | 'unknown';
+  own: {
+    overrides: DaltonMandateOverrides;
+    effective: DaltonMandateValues;
+    updated_at: string | null;
+  } | null;
+}
+
+/** The full set to save; a field left out (or `null`) falls back (yaml default / team value). */
+export type DaltonMandateUpdatePayload = { expected_revision: number } & Partial<
+  Record<DaltonMandateField, number | null>
+>;
+
+export interface DaltonMandateUpdateResponse {
+  revision: number;
+  changed: boolean;
+  overrides: DaltonMandateOverrides;
+}
+
+export async function fetchDaltonMandate(): Promise<DaltonMandateResponse> {
+  const { data } = await api.get<DaltonMandateResponse>('/api/v1/dalton/mandate');
+  return data;
+}
+
+/** Admin-only save of the team set. */
+export async function updateDaltonTeamMandate(
+  payload: DaltonMandateUpdatePayload,
+): Promise<DaltonMandateUpdateResponse> {
+  const { data } = await api.put<DaltonMandateUpdateResponse>('/api/v1/dalton/mandate', payload);
+  return data;
+}
+
+/** Save an external member's own set (the member, or an admin for them). */
+export async function updateDaltonMemberMandate(
+  memberId: string,
+  payload: DaltonMandateUpdatePayload,
+): Promise<DaltonMandateUpdateResponse> {
+  const { data } = await api.put<DaltonMandateUpdateResponse>(
+    `/api/v1/dalton/mandate/users/${encodeURIComponent(memberId)}`,
+    payload,
+  );
+  return data;
+}
+
 export type DaltonOpsNotifyTargetPlatform = 'feishu' | 'discord' | 'weixin';
 export type DaltonOpsNotifyTargetKind = 'group' | 'dm';
 

@@ -1118,6 +1118,36 @@
     },
     "tierPoliciesLabel": "Tier monitoring policies",
     "tierPoliciesDesc": "Configure which background tasks (Intraday Watch, Thesis Delta, Price Move Alert, Earnings Calendar, Earnings Brief) and schedules run for Core, Watch, and Radar tiers.",
+    "mandateLabel": "Odds hurdles",
+    "mandateDesc": "The numbers used to judge whether a thesis offers enough odds. Admins set the team values; an external member can set their own, used only for theses in their own workspaces.",
+    "mandate": {
+      "loading": "Loading odds hurdles…",
+      "loadFailed": "Could not load odds hurdles. Refresh to try again.",
+      "scopeTeam": "Team values: used for theses in internal members' and company workspaces. Saving updates only the values you changed.",
+      "scopeReadOnly": "Team values, set by an admin.",
+      "scopeOwn": "My own values: used only for theses in my workspaces. Saving updates only the values you changed; to go back to the team values, choose Follow team values again.",
+      "scopeOwnFollowing": "Following the team values. Change any value and save to keep your own set.",
+      "snapshotNote": "Saved theses keep the hurdles they were saved with; new values apply the next time a thesis is updated.",
+      "invalid": "Enter valid numbers: percentages between 0 and 100, days as a whole number from 1 to 365.",
+      "save": "Save",
+      "followTeam": "Follow team values again",
+      "saved": "Saved.",
+      "conflict": "Someone just changed the hurdles. Refresh, then edit again.",
+      "forbidden": "You can't change these values.",
+      "saveFailed": "Save failed. Try again later.",
+      "refresh": "Refresh",
+      "days": "days",
+      "fields": {
+        "long_hurdle_annual": "Long: required annual return",
+        "short_hurdle_annual": "Short: required annual decline",
+        "min_total_return": "Short horizon: minimum total return",
+        "max_adverse_move_act_now": "Act now: maximum adverse move",
+        "max_entry_distance": "Wait for price: maximum entry distance",
+        "call_hurdle_annual": "Call option: required annual return",
+        "anchor_stale_days": "Anchor price stale after (days)",
+        "anchor_stale_move": "Anchor price stale after a move of"
+      }
+    },
     "tierPolicies": {
       "tiers": {
         "core": "Core",
