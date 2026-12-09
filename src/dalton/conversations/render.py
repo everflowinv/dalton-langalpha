@@ -1371,7 +1371,9 @@ async def _resolve_workspace_backend(
     except ValueError:
         from harness.config import ConfigContext, load_from_files
         from scripts.dalton import bridge_subprocess_env
+        from src.dalton.llm.complete import ensure_agent_runtime
 
+        ensure_agent_runtime()
         pre_load_env = dict(os.environ)
         try:
             agent_config = await load_from_files(context=ConfigContext.SDK)
