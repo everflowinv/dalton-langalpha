@@ -551,6 +551,18 @@ class LocalBudgetPort:
         except Exception as exc:
             logger.warning("[DaltonBudget] release failed for run_ref=%s: %s", run_ref, exc)
 
+    async def account_refusal(self, user_id: str) -> Optional[BaseException]:
+        """Dalton has no account suspension: an account always may work.
+
+        The upstream gate asks this at every model boundary (sync17); without it
+        each boundary logged a caught AttributeError."""
+        return None
+
+    def tool_credits(self, usage: dict[str, int]) -> float:
+        """Tool usage is not charged against the Dalton budget (unchanged from
+        before sync17); the budget counts model spend only."""
+        return 0.0
+
     async def capability(self) -> Optional[dict]:
         settings = get_dalton_settings().budget
         return {

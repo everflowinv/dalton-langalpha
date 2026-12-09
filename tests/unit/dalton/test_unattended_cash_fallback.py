@@ -146,6 +146,10 @@ async def test_cash_fallback_triggers_when_all_subscriptions_unavailable(
     get_dalton_config.cache_clear()
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     granted_verdict = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=2
     )
@@ -235,6 +239,10 @@ async def test_cash_fallback_refuses_when_over_daily_cap(
     get_dalton_config.cache_clear()
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     denied = LeaseVerdict(
         granted=False,
         ceiling_credits=0.0,
@@ -322,6 +330,10 @@ async def test_cash_fallback_skips_before_acquire_when_no_cash_model_available(
 
     port = create_autospec(LocalBudgetPort, instance=True)
 
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
+
     admission = await reserve_unattended_cash_fallback(
         subject_id="user-1",
         user_id="user-1",
@@ -347,6 +359,10 @@ async def test_channel_chat_never_triggers_cash_fallback(
     get_dalton_config.cache_clear()
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     cooled = SubscriptionAvailability(
         available=False,
         kind="quota_cooldown",
@@ -395,6 +411,8 @@ async def test_channel_chat_never_triggers_cash_fallback(
 async def test_credit_gate_middleware_raises_credit_stop_error_for_unattended_fallback():
     """Mid-run renewal denial on is_unattended_fallback raises CreditStopError instead of interrupt()."""
     port = create_autospec(LocalBudgetPort, instance=True)
+    port.account_refusal.return_value = None
+    port.tool_credits.return_value = 0.0
     lease = CreditLease(
         recorded_as="user-1",
         sender="user-1",
@@ -471,6 +489,10 @@ async def test_subagent_cash_fallback_aligned_reasons_and_cap_enforcement(
     )
 
     port_ok = create_autospec(LocalBudgetPort, instance=True)
+
+    port_ok.account_refusal.return_value = None
+
+    port_ok.tool_credits.return_value = 0.0
     port_ok.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=2
     )
@@ -503,6 +525,8 @@ async def test_subagent_cash_fallback_aligned_reasons_and_cap_enforcement(
 
     # Denied cap -> does not switch
     port_denied = create_autospec(LocalBudgetPort, instance=True)
+    port_denied.account_refusal.return_value = None
+    port_denied.tool_credits.return_value = 0.0
     port_denied.acquire.return_value = LeaseVerdict(
         granted=False,
         quota={"type": "dalton_daily_budget", "message": "无人值守现金保底每日上限已用完"},
@@ -567,6 +591,8 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
     get_dalton_config.cache_clear()
     port_unused = create_autospec(LocalBudgetPort, instance=True)
+    port_unused.account_refusal.return_value = None
+    port_unused.tool_credits.return_value = 0.0
     with patch(
         "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
         new=AsyncMock(return_value=None),
@@ -603,6 +629,8 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
     get_dalton_config.cache_clear()
     port_zero_cap = create_autospec(LocalBudgetPort, instance=True)
+    port_zero_cap.account_refusal.return_value = None
+    port_zero_cap.tool_credits.return_value = 0.0
     port_zero_cap.acquire.return_value = LeaseVerdict(
         granted=False,
         quota={
@@ -659,6 +687,8 @@ async def test_subagent_cash_fallback_releases_on_model_resolution_failure_or_re
         RuntimeError("provider build boom"),
     ):
         port = create_autospec(LocalBudgetPort, instance=True)
+        port.account_refusal.return_value = None
+        port.tool_credits.return_value = 0.0
         port.acquire.return_value = LeaseVerdict(
             granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=7
         )
@@ -726,6 +756,8 @@ async def test_subagent_cash_fallback_releases_on_model_resolution_failure_or_re
 
     # Also verify CreditGateMiddleware raises CreditStopError (not interrupt) when DB denial carries is_unattended_fallback=True
     port_m = create_autospec(LocalBudgetPort, instance=True)
+    port_m.account_refusal.return_value = None
+    port_m.tool_credits.return_value = 0.0
     lease_m = CreditLease(
         recorded_as="user-1",
         sender="user-1",
@@ -811,6 +843,8 @@ async def test_runtime_cash_fallback_binds_lease_with_budget_gate_off_and_tracks
         ],
     }
     mock_port = create_autospec(LocalBudgetPort, instance=True)
+    mock_port.account_refusal.return_value = None
+    mock_port.tool_credits.return_value = 0.0
     mock_port.acquire.return_value = LeaseVerdict(
         granted=False,
         ceiling_credits=0.10 * USD_TO_CREDITS_RATE,
@@ -1065,6 +1099,8 @@ async def test_execution_summary_first_line_includes_model_and_charge_usd(
         ]
     )
     live_port = create_autospec(LocalBudgetPort, instance=True)
+    live_port.account_refusal.return_value = None
+    live_port.tool_credits.return_value = 0.0
     live_lease = CreditLease(
         recorded_as="user-1",
         sender="user-1",
@@ -1269,6 +1305,8 @@ async def test_defer_cash_reservation_skips_pre_start_acquire(
         llm_client=SimpleNamespace(metadata={"manifest_model": "gpt-6-luna"}),
     )
     port_deferred = create_autospec(LocalBudgetPort, instance=True)
+    port_deferred.account_refusal.return_value = None
+    port_deferred.tool_credits.return_value = 0.0
     with (
         patch(
             "src.server.services.llm.user_models.get_model_preference",
@@ -1674,6 +1712,8 @@ async def test_subagent_cash_fallback_checks_same_payer_before_reserving(
 
     # 1) OAuth parent turn, is_byok=False, only deployment API key -> MUST NOT call port.acquire
     port_no_byok = create_autospec(LocalBudgetPort, instance=True)
+    port_no_byok.account_refusal.return_value = None
+    port_no_byok.tool_credits.return_value = 0.0
     tm_gate_oauth_no_byok = create_autospec(TaskModelGate, instance=True)
     tm_gate_oauth_no_byok._config = SimpleNamespace(credential_source=CredentialSource.OAUTH)
     tm_gate_oauth_no_byok._is_byok = False
@@ -1702,6 +1742,8 @@ async def test_subagent_cash_fallback_checks_same_payer_before_reserving(
 
     # 2) OAuth parent turn, is_byok=True, NO user BYOK key, only deployment API key -> MUST NOT call port.acquire
     port_deploy_only = create_autospec(LocalBudgetPort, instance=True)
+    port_deploy_only.account_refusal.return_value = None
+    port_deploy_only.tool_credits.return_value = 0.0
     tm_gate_oauth_byok = create_autospec(TaskModelGate, instance=True)
     tm_gate_oauth_byok._config = SimpleNamespace(credential_source=CredentialSource.OAUTH)
     tm_gate_oauth_byok._is_byok = True
@@ -1748,6 +1790,8 @@ async def test_subagent_cash_fallback_checks_same_payer_before_reserving(
         model=None,
     )
     port_with_byok = create_autospec(LocalBudgetPort, instance=True)
+    port_with_byok.account_refusal.return_value = None
+    port_with_byok.tool_credits.return_value = 0.0
     port_with_byok.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -1795,6 +1839,8 @@ async def test_subagent_cash_fallback_checks_same_payer_before_reserving(
 
     # 4) Platform parent turn with deployment API key -> allowed to reserve and resolve!
     port_platform = create_autospec(LocalBudgetPort, instance=True)
+    port_platform.account_refusal.return_value = None
+    port_platform.tool_credits.return_value = 0.0
     port_platform.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -1946,6 +1992,10 @@ async def test_configured_cash_fallback_models_take_precedence_exclusively(
     )
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     port.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -1975,6 +2025,8 @@ async def test_configured_cash_fallback_models_take_precedence_exclusively(
 
         # 2) If configured list has no available model, do NOT fall back to gpt-6-luna from fallback_models/catalog
         port_empty = create_autospec(LocalBudgetPort, instance=True)
+        port_empty.account_refusal.return_value = None
+        port_empty.tool_credits.return_value = 0.0
 
         async def _only_gpt_cred(
             _uid,
@@ -2131,6 +2183,10 @@ async def test_cash_selection_skips_disabled_provider_missing_credentials_and_co
         return model_name in ("m-disabled", "m-cooled", "m-ok")
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     port.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -2216,6 +2272,10 @@ async def test_all_cash_candidates_unavailable_returns_no_cash_model_available_w
 
     port = create_autospec(LocalBudgetPort, instance=True)
 
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
+
     async def _cred_skip_nocred(
         _uid,
         model_name,
@@ -2290,6 +2350,8 @@ async def test_subagent_reuses_parent_turn_selected_cash_model(
         model=None,
     )
     port_parent = create_autospec(LocalBudgetPort, instance=True)
+    port_parent.account_refusal.return_value = None
+    port_parent.tool_credits.return_value = 0.0
     port_parent.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=2
     )
@@ -2362,6 +2424,8 @@ async def test_subagent_reuses_parent_turn_selected_cash_model(
         model=None,
     )
     port_sub = create_autospec(LocalBudgetPort, instance=True)
+    port_sub.account_refusal.return_value = None
+    port_sub.tool_credits.return_value = 0.0
     port_sub.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -2455,6 +2519,10 @@ async def test_disabled_provider_env_and_parent_provider_skipped_in_candidate_lo
     )
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     port.acquire.return_value = LeaseVerdict(
         granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
     )
@@ -3000,6 +3068,10 @@ async def test_finalization_pops_credit_gate_from_executor_metadata():
     from src.server.services.runs import finalization
 
     port = create_autospec(LocalBudgetPort, instance=True)
+
+    port.account_refusal.return_value = None
+
+    port.tool_credits.return_value = 0.0
     lease = CreditLease(
         recorded_as="user-1",
         sender="user-1",
@@ -3071,6 +3143,10 @@ async def test_provider_disabled_check_unexpected_error_skips_candidate(
         assert _is_provider_disabled("z-ai", model_config=mc) is False
 
         port = create_autospec(LocalBudgetPort, instance=True)
+
+        port.account_refusal.return_value = None
+
+        port.tool_credits.return_value = 0.0
         port.acquire.return_value = LeaseVerdict(
             granted=True, ceiling_credits=1000.0, ttl_seconds=300.0, generation=1
         )
