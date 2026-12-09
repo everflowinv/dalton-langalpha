@@ -12,6 +12,8 @@ import { AnimatePresence, motion } from '@/lib/framer';
 import { TWEEN } from '@/lib/motion';
 import { TickerLabel } from '@/components/TickerLogo';
 import { ContextMenuGroup, ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useSheetSwipeHold } from '@/lib/dalton/sheetSwipeHold';
 import { useToast } from '@/components/ui/use-toast';
 import { apiErrorDetailMessage, apiErrorStatus } from '@/api/errors';
 import { isDaltonBuild } from '@/config/brand';
@@ -485,6 +487,7 @@ export function useQuickAddToCoverage(coverage: UseCoverageWatchlistDataResult) 
   const { toast } = useToast();
   const [pendingTierChange, setPendingTierChange] = useState<PendingTierChange | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const swipeHold = useSheetSwipeHold(submitting);
   const [modalError, setModalError] = useState<string | null>(null);
 
   const existingByTicker = useMemo(() => {
@@ -702,26 +705,21 @@ export function useQuickAddToCoverage(coverage: UseCoverageWatchlistDataResult) 
   );
 
   const confirmModal = pendingTierChange ? (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t('dashboard:widgets.portfolioWatchlist.confirmTierChangeTitle')}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'var(--color-bg-overlay)' }}
-      onClick={() => !submitting && setPendingTierChange(null)}
-    >
-      <div
-        className="w-full max-w-sm rounded-xl border p-4 shadow-xl space-y-3"
+    <Dialog open onOpenChange={(next) => !next && !submitting && setPendingTierChange(null)}>
+      <DialogContent
+        {...swipeHold}
+        className="sm:max-w-sm gap-3"
         style={{
           backgroundColor: 'var(--color-bg-card)',
           borderColor: 'var(--color-border-muted)',
         }}
-        onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-sm font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-          {pendingTierChange.preview.card_title ||
-            t('dashboard:widgets.portfolioWatchlist.confirmTierChangeTitle')}
-        </h3>
+        <DialogHeader className="text-left">
+          <DialogTitle className="text-sm" style={{ color: 'var(--color-text-primary)' }}>
+            {pendingTierChange.preview.card_title ||
+              t('dashboard:widgets.portfolioWatchlist.confirmTierChangeTitle')}
+          </DialogTitle>
+        </DialogHeader>
         {pendingTierChange.preview.card_description && (
           <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
             {pendingTierChange.preview.card_description}
@@ -766,8 +764,8 @@ export function useQuickAddToCoverage(coverage: UseCoverageWatchlistDataResult) 
             {t('dashboard:widgets.common.done')}
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   ) : null;
 
   return { renderMenuItems, confirmModal };
