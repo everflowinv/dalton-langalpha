@@ -3585,7 +3585,11 @@ async def test_verify_projection_reports_drift_read_only(
 
 
 async def _run_reconcile_with_pending_latest(
-    monkeypatch: pytest.MonkeyPatch, *, flag_on: bool, baseline_written: bool = True
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    flag_on: bool,
+    baseline_written: bool = True,
+    file_hurdles: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """真实 detect_direct_edits：v1 已落盘、v2（files_written_at=None）待落盘，
     文件镜像仍等于 v1。返回对账结果；store 供断言。"""
@@ -3603,7 +3607,13 @@ async def _run_reconcile_with_pending_latest(
     )
 
     v1_doc = _thesis_doc([_pillar()], [])
-    v1_text, v1_sha = canonical_json(v1_doc)
+    file_doc = copy.deepcopy(v1_doc)
+    if file_hurdles is not None:
+        # v1 (an earlier direct edit) took the team value in effect; the file kept its older snapshot.
+        v1_doc["underwriting"] = {"hurdles": {"long_hurdle_annual": 0.3}}
+        file_doc["underwriting"] = {"hurdles": file_hurdles}
+    _, v1_sha = canonical_json(v1_doc)
+    v1_text, _ = canonical_json(file_doc)
     v2_doc = _thesis_doc([_pillar(claim="待落盘的新支柱")], [])
     _, v2_sha = canonical_json(v2_doc)
 
@@ -3744,6 +3754,22 @@ async def test_reconcile_skips_direct_edit_while_latest_pending(
     thesis_rows = result["_store"]["thesis"]
     assert len(thesis_rows) == 2
     assert thesis_rows[-1]["version_no"] == 2
+    assert thesis_rows[-1]["content"]["pillars"][0]["claim"] == "待落盘的新支柱"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_pending_skips_when_file_differs_only_in_hurdles_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The written baseline carries a newer hurdles snapshot than the file (the team value changed
+    before an earlier direct edit): the file still counts as the baseline, so the pending v2 is not
+    overwritten by a stale-file "edit"."""
+    result = await _run_reconcile_with_pending_latest(
+        monkeypatch, flag_on=True, file_hurdles={"long_hurdle_annual": 0.15}
+    )
+    assert result["recorded_versions"] == []
+    thesis_rows = result["_store"]["thesis"]
+    assert len(thesis_rows) == 2
     assert thesis_rows[-1]["content"]["pillars"][0]["claim"] == "待落盘的新支柱"
 
 

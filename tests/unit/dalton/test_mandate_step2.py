@@ -210,7 +210,7 @@ async def test_admin_set_writes_team_after_card_with_before_after(
     assert cards[0]["type"] == tool_mod.MANDATE_ACTION_TYPE
     assert cards[0]["args"]["范围"] == "团队一套"
     assert cards[0]["args"]["多头年化要求回报"] == (
-        "15% → 18%；将固定为明确设置，之后不再跟随默认值"
+        "15% → 18%；将固定为单独设置，之后不再跟随默认值"
     )
     assert json.loads(store.rows[mod.UNDERWRITING_MANDATE_SETTING_KEY]) == {
         "long_hurdle_annual": 0.18
@@ -384,7 +384,7 @@ async def test_card_states_pinning_and_releasing_when_value_unchanged(
 
     await _call(_EXTERNAL, action="set", values={"long_hurdle_annual": 0.18})
     assert cards[-1]["args"]["多头年化要求回报"] == (
-        "18%（数值不变）；将固定为明确设置，之后不再跟随团队值"
+        "18%（数值不变）；将固定为单独设置，之后不再跟随团队值"
     )
     assert json.loads(store.rows[own_key]) == {"long_hurdle_annual": 0.18}
     pin_token = cards[-1]["confirm_token"]

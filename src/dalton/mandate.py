@@ -14,9 +14,9 @@ Internal-member and company workspaces always use the team value. Writes reuse
 not a valid object) is simply overwritten or cleared by the next write.
 
 ``underwriting.hurdles`` is server-owned (``knowledge.ops.apply_hurdles_snapshot``):
-only a thesis with no valid version yet snapshots these effective values; an
-existing thesis keeps its saved snapshot for good, keys it lacks filled from
-``dalton.yaml``. Changing the team value therefore affects new theses only.
+every new thesis version snapshots these effective values, while versions
+already saved keep the snapshot they were saved with. Changing the team value
+therefore applies to each thesis at its next update.
 An unreadable saved row or an unknown workspace-owner tier raises
 :class:`MandateReadError` rather than falling back to defaults.
 """
