@@ -1,18 +1,16 @@
 import {
   getDaltonPublicConfig,
   getRuntimeBrandName,
+  resolveDaltonProfile,
   subscribePublicConfig,
 } from './publicConfig';
 
 export type BrandMarkKind = 'langalpha' | 'everflow';
 export type DaltonProfile = 'core' | 'everflow';
 
+// DALTON-HOOK(standalone-core): the deployment form is resolved in one place (`resolveDaltonProfile`)
 export function getDaltonProfile(): DaltonProfile {
-  const runtime = getDaltonPublicConfig().profile;
-  if (runtime) return runtime;
-  return (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'core'
-    ? 'core'
-    : 'everflow';
+  return resolveDaltonProfile();
 }
 
 export function getIsCoreProfileBuild(): boolean {

@@ -43,6 +43,20 @@ export function getDaltonPublicConfig(): Readonly<DaltonPublicConfig> {
   return config;
 }
 
+/**
+ * The one place the deployment form is resolved: a server-reported value
+ * (e.g. `/api/v1/models` `dalton_profile`) first, then public-config, then
+ * build-time `VITE_DALTON_PROFILE` (`'everflow'` unless it says `'core'`).
+ */
+export function resolveDaltonProfile(runtimeProfile?: string | null): PublicProfile {
+  const runtime = runtimeProfile?.trim().toLowerCase();
+  if (runtime === 'core' || runtime === 'everflow') return runtime;
+  if (config.profile) return config.profile;
+  return (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'core'
+    ? 'core'
+    : 'everflow';
+}
+
 export function getPublicConfigLoadStatus(): PublicConfigLoadStatus {
   return loadStatus;
 }

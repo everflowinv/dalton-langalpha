@@ -13,6 +13,7 @@ import type { OnboardingModels, OnboardingProgress, OnboardingProgressPatch, Onb
 // DALTON-HOOK(dalton-setup): Dalton builds never require the Claude Code model step and only advance from /setup/model on curated-candidate subscriptions
 // DALTON-HOOK(team-model-catalog): keep Everflow empty-curated check pure (no daltonSetup/api/client import) so node-env tests can load setupSteps and gate
 import { isDaltonBuild } from '@/config/brand';
+import { resolveDaltonProfile } from '@/config/publicConfig'; // DALTON-HOOK(standalone-core)
 
 /** Providers whose OAuth subscription can supply at least one model in `DALTON_SETUP_CANDIDATES`. */
 export const DALTON_CURATED_PROVIDERS: ReadonlySet<string> = new Set([
@@ -37,14 +38,8 @@ export function isDaltonEverflowCuratedEmpty(
   daltonSetupCandidates?: readonly string[] | null,
 ): boolean {
   if (!isDaltonBuild) return false;
-  const runtime = daltonProfile?.trim().toLowerCase();
-  const isCore =
-    runtime === 'core'
-      ? true
-      : runtime === 'everflow'
-        ? false
-        : (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'core';
-  if (isCore) return false;
+  // DALTON-HOOK(standalone-core): the deployment form comes from the one resolver
+  if (resolveDaltonProfile(daltonProfile) === 'core') return false;
   return Array.isArray(daltonSetupCandidates) && daltonSetupCandidates.length === 0;
 }
 
