@@ -6634,8 +6634,8 @@ GCAL_CATALOG_ENTRY: dict[str, Any] = {
     "tool": "research",
     "category": "research",
     "kind": "bridge_calendar",
-    "name": "Richard earnings calendar",
-    "description": "列、新建、删除与自检 Richard 财报日期事件。日历 ID 由服务端/宿主机配置。删除前必须取回事件并核对 tracker 标记。",
+    "name": "Earnings tracking calendar",
+    "description": "列、新建、删除与自检财报跟踪日历事件。日历 ID 由服务端/宿主机配置。删除前必须取回事件并核对 tracker 标记。",
     "operations": ["list_events", "insert_event", "delete_event", "health_check"],
     "rules": [
         "不并入 all。",

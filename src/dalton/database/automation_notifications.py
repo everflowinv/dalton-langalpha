@@ -30,7 +30,7 @@ from src.dalton.notify.dispatch import (
     dalton_kind_for_stored_category,
     evaluate_user_notify_eligibility,
 )
-from src.dalton.settings import get_eve_tracking_chat_id
+from src.dalton.settings import get_tracking_card_chat_id
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
@@ -643,15 +643,16 @@ async def decide_automation_notification_plan(
         )
 
     if parsed["platform"] == "feishu" and parsed["target_kind"] == "group":
-        if get_eve_tracking_chat_id() and parsed["recipient_id"] == get_eve_tracking_chat_id():
+        tracking_chat_id = get_tracking_card_chat_id()
+        if tracking_chat_id and parsed["recipient_id"] == tracking_chat_id:
             logger.info(
-                "[DALTON_NOTIFY] Skipping Eve tracking chat delivery_id=%s code=eve_tracking_mirror_pending",
+                "[DALTON_NOTIFY] Skipping tracking card chat delivery_id=%s code=eve_tracking_mirror_pending",
                 delivery_id,
             )
             return _deny(
                 "skipped",
                 "eve_tracking_mirror_pending",
-                "Eve tracking mirror is not sent until its contract lives in this repository.",
+                "Tracking card mirror delivery is skipped until its contract lives in this repository.",
                 requested_target=target,
             )
 

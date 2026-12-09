@@ -510,7 +510,7 @@
 | `SUPABASE_SECRET_KEY` | `src/dalton/settings.py` | Supabase 服务端管理私钥（创建受邀账号等使用） | `src/dalton/settings.py`, `src/dalton/invites.py` | 每次调用管理接口时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_MARKET_DIGEST_OWNER_ID` | `src/dalton/settings.py` | 内部每日市场晨报任务归属用户 ID | `src/dalton/settings.py` | 任务执行时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_AI_FINANCE_OWNER_USER_ID` | `src/dalton/settings.py` | 内部 AI 金融专题跟踪任务归属用户 ID | `src/dalton/settings.py` | 任务执行时读取 | 重建 `backend` 容器 | 否 |
-| `DALTON_EVE_TRACKING_CHAT_ID` | `src/dalton/settings.py` | 内部运营追踪卡片默认投递飞书群 ID | `src/dalton/settings.py` | 任务投递时读取 | 重建 `backend` 容器 | 否 |
+| `DALTON_TRACKING_CARD_CHAT_ID` | `src/dalton/settings.py` | 追踪卡片默认投递飞书群 ID（填写裸 `oc_...` 或 `feishu:chat:<id>`；同时兼容旧名 `DALTON_EVE_TRACKING_CHAT_ID`） | `src/dalton/settings.py` | 任务投递时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_XAI_OAUTH_CLIENT_ID` | `src/dalton/llm/providers/xai_grok/oauth.py` | 内部原生订阅模型 xAI OAuth 客户端 ID | `src/dalton/llm/providers/xai_grok/oauth.py` | 发起内部订阅授权时 | 重建 `backend` 容器 | 否 |
 | `DALTON_CODEX_CLIENT_VERSION` | `src/dalton/settings.py` | 内部 Codex 订阅通道协议客户端版本号 | `src/dalton/settings.py` | 构造请求头时读取 | 重建 `backend` 容器 | 否 |
 | `DALTON_XAI_GROK_CLIENT_VERSION` | `src/dalton/settings.py` | 内部 Grok 订阅通道协议客户端版本号 | `src/dalton/settings.py` | 构造请求头时读取 | 重建 `backend` 容器 | 否 |
@@ -631,10 +631,11 @@
 2. **沙箱、MCP 与宿主机桥接内部子进程传递字段**：`LANGALPHA_HELPER_DIR`（sync16 上游 #915：桌面应用浏览器宿主传给命令的共享目录，Dalton 不发桌面应用）、`PTC_WORKSPACE_CONFIG`、`PTC_ALLOWED_SERVERS`、`LANGALPHA_WORKSPACE_CONFIG`、`LANGALPHA_ALLOWED_SERVERS`、`PTC_CONFIG_FILE`、`LANGALPHA_CONFIG_FILE`（sync17 上游把 `PTC_CONFIG_FILE` 改名为它，旧名设置时后端拒绝启动）、`MCP_SUPERVISOR`、`MCP_SUPERVISOR_ROOT`、`MCP_SUPERVISOR_IDLE_S`、`MCP_TRACE_FILE`、`GINLIX_TOKEN_FILE`、`FUSE_LIBRARY_NAME`、`FUSE_LIBRARY_PATH`、`MFUSEPY_CHECK_OVERRIDES`、`AGENT_BROWSER_USER_AGENT`、`AGENT_BROWSER_JSON`、`AGENT_BROWSER_PROXY_BYPASS`、`CHARTKIT_RENDER_DIR`、`LANGALPHA_LOCAL_COMPUTER`、`LANGALPHA_OWNER_SECRET`、`LANGALPHA_DESKTOP_APP`、`LANGALPHA_RELOAD`、`LANGALPHA_STDIO_OWN_PYTHON`、`LANGALPHA_DATA_HOSTED_ACCESS`、`GOOGLE_GENAI_HTTP_CLIENT`、`DALTON_BACKUP_PG_DSN`（宿主机向 `compose-backup` 容器内部交接专用 DSN 覆写）；以及宿主机 `researchdata_bridge` 与定时数据脚本在拉起子任务时内部注入的路径/上下文变量（`DALTON_RUN_ID`、`DALTON_RUN_DIR`、`DALTON_OUTBOX_FILE`、`DALTON_SECRETS_DIR`、`DALTON_OCW_*`、`DALTON_RESEARCH_*`、`DALTON_WIKI_*`、`DALTON_MARKET_DIGEST_*`、桥接脚本内兼容别名 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`）。
 3. **沙箱镜像配方构建常量与本机多工作树调试路径**：`Dockerfile.sandbox` 内部构建版本锁（`NODE_VERSION`、`PLAYWRIGHT_VERSION`、`AGENT_BROWSER_VERSION`、`AGENT_BROWSER_SHA256_*`、`SANDBOX_CPUS`）及本机并行调试 `.env` 路径钩子（`DALTON_DOTENV_PATH`、`DALTON_REPO_ENV_FILE`）。
 4. **测试与 CI（持续集成）专用超时及故障注入钩子**：`PYTEST_CURRENT_TEST`、`CODE_RUN_SLOT_TTL`、`CODE_RUN_QUEUE_TIMEOUT`、`BURST_COUNTER_TTL`、`WSFILES_TEST_PAUSE_*`、`DALTON_ASR_FAKE_*`、`DALTON_BRIDGE_TEST_*`、`FAKE_LLM_*`、`E2E_*`、`PERF_*`、`KTP_*`——仅在 `pytest` 或 Playwright 测试夹具中注入。
-5. **改名前的旧配置名（只读兼容）**：`EGRESS_RELAY_BASE_URL`（现名 `SERVER_SANDBOX_URL`，见 §1 表）。后端启动时把旧名的值当作新名使用并记录弃用警告，新旧两名同时设置且值不同时拒绝启动；`scripts/standalone/init.sh` 先尝试改名迁移，迁移跳过而旧名仍有值时，不写入新名的默认值。
-6. **第三方模型 SDK 默认回退键**：`ZAI_API_BASE`（`src/llms/vendor/langchain_zai/chat_models.py:185`，智谱适配层 SDK 字段缺省回退键，运行期基础地址由模型目录显式传入）。
-7. **上游 sync17（#934）新增产品链接与首页路径构建期变量（Dalton 构建不读取或由自有逻辑接管）**：`VITE_DOCS_URL`、`VITE_DOWNLOAD_URL`（`web/src/config/supportLinks.ts`，`isDaltonBuild` 下固定走自托管 `/help` 且无桌面下载页）、`VITE_OPENING`（`web/src/lib/appRoutes.ts`，多 pack 产品首页路由覆写，Dalton 保持默认路由）。
-8. **补充休市表路径覆写**：`DALTON_MONITOR_HOLIDAYS_PATH`（`src/dalton/market_calendar.py`，默认读仓库内 `scripts/dalton/monitor_feeds/market_holidays.json`，生产与核心安装都不设，供本机调试指向别的表）。
+5. **改名前的旧配置名（启动期严格冲突校验）**：`EGRESS_RELAY_BASE_URL`（现名 `SERVER_SANDBOX_URL`，见 §1 表）。后端启动时把旧名的值当作新名使用并记录弃用警告，新旧两名同时设置且值不同时拒绝启动；`scripts/standalone/init.sh` 先尝试改名迁移，迁移跳过而旧名仍有值时，不写入新名的默认值。
+6. **改名前的旧配置名（运行期软回退）**：`DALTON_EVE_TRACKING_CHAT_ID`（现名 `DALTON_TRACKING_CARD_CHAT_ID`，见 §1.4 C2 表）。新名未设置时后端回退读取旧名并记录一次弃用提示，两者同时设置时以新名为准并正常启动。
+7. **第三方模型 SDK 默认回退键**：`ZAI_API_BASE`（`src/llms/vendor/langchain_zai/chat_models.py:185`，智谱适配层 SDK 字段缺省回退键，运行期基础地址由模型目录显式传入）。
+8. **上游 sync17（#934）新增产品链接与首页路径构建期变量（Dalton 构建不读取或由自有逻辑接管）**：`VITE_DOCS_URL`、`VITE_DOWNLOAD_URL`（`web/src/config/supportLinks.ts`，`isDaltonBuild` 下固定走自托管 `/help` 且无桌面下载页）、`VITE_OPENING`（`web/src/lib/appRoutes.ts`，多 pack 产品首页路由覆写，Dalton 保持默认路由）。
+9. **补充休市表路径覆写**：`DALTON_MONITOR_HOLIDAYS_PATH`（`src/dalton/market_calendar.py`，默认读仓库内 `scripts/dalton/monitor_feeds/market_holidays.json`，生产与核心安装都不设，供本机调试指向别的表）。
 
 ---
 

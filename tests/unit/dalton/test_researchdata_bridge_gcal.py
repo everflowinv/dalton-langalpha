@@ -135,6 +135,9 @@ def _tracker_event(*, description: str, event_id: str = "evt-tracked-1") -> dict
 def test_gcal_stays_out_of_shared_research_guides() -> None:
     assert "gcal" not in rb.RESEARCH_EVIDENCE_AND_ROUTE_GUIDE
     assert "gcal" not in rb.INTERNAL_LIBRARY_ROUTES
+    assert "Richard" not in rb.GCAL_CATALOG_ENTRY["name"]
+    assert "Richard" not in rb.GCAL_CATALOG_ENTRY["description"]
+    assert "财报跟踪日历事件" in rb.GCAL_CATALOG_ENTRY["description"]
 
 
 def test_health_probe_is_a_short_list_events_call() -> None:

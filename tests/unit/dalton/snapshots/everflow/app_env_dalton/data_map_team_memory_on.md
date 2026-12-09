@@ -28,7 +28,7 @@
 - `last30days`[community/跨平台社区情绪|未体检]:跨平台与StockTwits/Polymarket情绪。(query+days≤30)
 - `x-timeline`[community/X固定账号时间线|未体检]:固定账号建不漏底表；跨账号观点与媒体补充用x_search。(tweets/tweet/thread/search,count≤100;与x_search按原帖URL去重)
 - `tmeet`[research/腾讯会议录制纪要|未体检]:检索并读取腾讯会议录制的会议纪要与逐字稿，用于周度内部会议复盘。(operation=auth_status|record_search|record_content)
-- `gcal`[research/Richard 财报日历|未体检]:只读写 Richard 财报跟踪日历上的 tracker 事件，支持 health_check 自检。日历 ID 来自服务端或宿主机配置。(不并入 all;日历 ID 不由调用方传入;删除前核对 tracker 标记;自检使用只读 health_check)
+- `gcal`[research/财报跟踪日历|未体检]:只读写财报跟踪日历上的 tracker 事件，支持 health_check 自检。日历 ID 来自服务端或宿主机配置。(不并入 all;日历 ID 不由调用方传入;删除前核对 tracker 标记;自检使用只读 health_check)
 
 ### 3. 明确没有的数据（切勿以为查过）
 - 期货与大宗商品实时(非延迟)行情:yfinance期货延迟约15分钟，注明延迟。

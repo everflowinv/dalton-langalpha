@@ -1167,6 +1167,8 @@ def log_dalton_startup_warnings() -> None:
             "DALTON WARNING: DALTON_DISCORD_BRIDGE_MCP_URL is deprecated and ignored; "
             "use DALTON_DISCORD_HISTORY_MCP_URL instead."
         )
+    if os.getenv("DALTON_EVE_TRACKING_CHAT_ID", "").strip():
+        _warn_legacy_tracking_chat_id_once()
 
 
 XAI_OAUTH_CLIENT_ID: str = os.getenv("DALTON_XAI_OAUTH_CLIENT_ID", "")
@@ -2383,17 +2385,48 @@ def notify_via_gateway_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def get_eve_tracking_chat_id() -> str:
-    """Return ``DALTON_EVE_TRACKING_CHAT_ID`` (a Feishu ``oc_`` chat id).
+_LEGACY_TRACKING_CHAT_ID_WARNED: bool = False
 
-    Empty means completion plans do not intercept any chat. A value may be the
-    bare chat id or ``feishu:chat:<id>``; the returned string is the bare id.
-    The id is never hardcoded.
+
+def _warn_legacy_tracking_chat_id_once() -> None:
+    """Emit a single deprecation warning when ``DALTON_EVE_TRACKING_CHAT_ID`` is set."""
+    global _LEGACY_TRACKING_CHAT_ID_WARNED
+    if _LEGACY_TRACKING_CHAT_ID_WARNED:
+        return
+    _LEGACY_TRACKING_CHAT_ID_WARNED = True
+    logger.warning(
+        "DALTON WARNING: DALTON_EVE_TRACKING_CHAT_ID is deprecated; "
+        "use DALTON_TRACKING_CARD_CHAT_ID instead."
+    )
+
+
+def _normalize_feishu_chat_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.lower().startswith("feishu:chat:"):
+        cleaned = cleaned.split(":", 2)[-1].strip()
+    return cleaned
+
+
+def get_tracking_card_chat_id() -> str:
+    """Return the tracking card Feishu ``oc_`` chat id.
+
+    Reads ``DALTON_TRACKING_CARD_CHAT_ID`` first and falls back to the
+    deprecated ``DALTON_EVE_TRACKING_CHAT_ID`` when the new name is unset.
+    Setting the legacy name logs a deprecation warning once without blocking
+    startup. Empty means completion plans do not intercept any chat. A value
+    may be the bare chat id or ``feishu:chat:<id>``; the returned string is
+    the bare id. The id is never hardcoded.
     """
-    raw = os.getenv("DALTON_EVE_TRACKING_CHAT_ID", "").strip()
-    if raw.lower().startswith("feishu:chat:"):
-        raw = raw.split(":", 2)[-1].strip()
-    return raw
+    primary = os.getenv("DALTON_TRACKING_CARD_CHAT_ID", "").strip()
+    legacy = os.getenv("DALTON_EVE_TRACKING_CHAT_ID", "").strip()
+    if legacy:
+        _warn_legacy_tracking_chat_id_once()
+    return _normalize_feishu_chat_id(primary or legacy)
+
+
+def get_eve_tracking_chat_id() -> str:
+    """Backward-compatible alias for :func:`get_tracking_card_chat_id`."""
+    return get_tracking_card_chat_id()
 
 
 def get_feishu_doc_grant_chat_id() -> str:
