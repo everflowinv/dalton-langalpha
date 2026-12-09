@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 from uuid import uuid4
@@ -17,21 +18,36 @@ from src.dalton.services import report_delivery as rd_svc
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import card_push_tools as tool_mod
 from src.server.database import user as user_db
+from src.server.dependencies.principal import Principal
+from src.server.handlers.checkpoint_handler import settle_resume_request
+from src.server.models.chat import ChatRequest, HITLDecision, HITLResponse
+from src.tools.secretary import _commands as commands_mod
 from src.tools.secretary._commands import hitl_confirm as real_hitl_confirm
 from src.tools.secretary._commands import puts_card
 from tests.unit.dalton.test_card_push_service import (
+    _BINDINGS,
     _GROUP,
     _SENDER_UID,
     _card,
     _patch_world,
 )
 from tests.unit.dalton.test_core_capabilities_gate import _clean_cap_env
+from tests.unit.server.test_cos_confirm_authenticity import (
+    INTERRUPT_ID,
+    OWNER_ID,
+    THREAD_ID,
+    _make_raw_request,
+    _set_auth_mode,
+    _setup_checkpointer,
+)
 
 _ROLES = ("analyst", "chief_of_staff")
 _THREAD = str(uuid4())
 _CALL = "call_push_1"
 _REAL_REFUSAL = outbound_gate.outbound_refusal
 _REAL_LIST_DM = rd_svc.list_caller_dm_identities
+_REAL_LIST_GROUPS = rd_svc.list_authorized_group_bindings
+_REAL_INTERRUPT = commands_mod.interrupt
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +132,25 @@ async def test_targets_lists_own_dm_and_open_groups(monkeypatch: pytest.MonkeyPa
             return_value=[{"platform": "feishu", "target": "feishu:user:ou_example_self"}],
         ),
     )
+    other_group = "feishu:chat:oc_example_other_group"
+    monkeypatch.setattr(
+        rd_svc,
+        "list_authorized_group_bindings",
+        create_autospec(
+            _REAL_LIST_GROUPS,
+            return_value=[
+                *_BINDINGS,
+                {**_BINDINGS[0], "target": other_group, "chat_name": "Other Group"},
+            ],
+        ),
+    )
+    statuses = create_autospec(
+        FEISHU_SENDER.group_membership_statuses,
+        return_value={_GROUP: (True, "member", None), other_group: (False, "not_group_member", "no")},
+    )
+    monkeypatch.setattr(FEISHU_SENDER, "group_membership_statuses", statuses)
     raw = await _tool().coroutine(action="targets", config=_config(), tool_call_id=_CALL)
+    assert {t.canonical for t in statuses.call_args.args[1]} == {_GROUP, other_group}
     assert json.loads(raw)["targets"] == [
         {"target": "feishu:user:ou_example_self", "label": "本人私信", "kind": "dm"},
         {"target": _GROUP, "label": "Push Group", "kind": "group"},
@@ -203,6 +237,65 @@ async def test_token_mismatch_is_scope_changed(monkeypatch: pytest.MonkeyPatch) 
     assert result["code"] == "scope_changed"
     world.save.assert_not_called()
     world.dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_web_approval_passes_the_resume_check_and_sends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real resume check leaves the initiator's web approval as it is, so the push goes out."""
+    world = _World(monkeypatch)
+    monkeypatch.setattr(tool_mod, "hitl_confirm", real_hitl_confirm)
+    asked: list[dict[str, Any]] = []
+    answer: dict[str, Any] = {"decisions": [{"type": "reject"}]}
+
+    def _interrupt(value: dict[str, Any]) -> dict[str, Any]:
+        asked.append(value["action_requests"][0])
+        return answer
+
+    monkeypatch.setattr(commands_mod, "interrupt", create_autospec(_REAL_INTERRUPT, side_effect=_interrupt))
+    assert (await _push())["code"] == "cancelled"
+    request = asked[0]
+
+    _set_auth_mode(monkeypatch, "supabase")
+    intr = SimpleNamespace(id=INTERRUPT_ID, value={"action_requests": [request]})
+    _setup_checkpointer(
+        monkeypatch,
+        SimpleNamespace(
+            config={"configurable": {"checkpoint_id": "cp-newest"}},
+            checkpoint={"channel_values": {}},
+            pending_writes=[("task-1", "__interrupt__", [intr])],
+        ),
+    )
+    body = ChatRequest(
+        messages=[],
+        hitl_response={
+            INTERRUPT_ID: HITLResponse(
+                decisions=[HITLDecision(type="approve", confirm_token=request["confirm_token"])]
+            )
+        },
+    )
+    settled = await settle_resume_request(
+        THREAD_ID,
+        body,
+        principal=Principal(user_id=OWNER_ID, auth="session"),  # type: ignore[arg-type]
+        raw_request=_make_raw_request(),
+        thread_meta={"user_id": OWNER_ID, "workspace_owner_id": OWNER_ID},
+    )
+    answer = settled.hitl_response[INTERRUPT_ID].model_dump()
+    assert not answer.get("scope_changed")
+
+    result = await _push()
+    assert result["delivery_confirmed"] is True
+    world.save.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_resume_marked_scope_changed_is_reported_as_such(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _World(monkeypatch)
+    monkeypatch.setattr(tool_mod, "hitl_confirm", real_hitl_confirm)
+    rewritten = HITLResponse(decisions=[HITLDecision(type="approve")], scope_changed=True).model_dump()
+    monkeypatch.setattr(commands_mod, "interrupt", create_autospec(_REAL_INTERRUPT, return_value=rewritten))
+    assert (await _push())["code"] == "scope_changed"
+    world.save.assert_not_called()
 
 
 # --- ③ automation runs ------------------------------------------------------------

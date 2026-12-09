@@ -331,7 +331,7 @@ async def save_card_push(
                 )
                 await cur.execute(
                     """
-                    SELECT delivery_id::text AS delivery_id, payload_json
+                    SELECT delivery_id::text AS delivery_id, user_id, target, payload_json
                     FROM dalton_notify_deliveries
                     WHERE lower(execution_id) = lower(%s)
                     FOR UPDATE
@@ -350,6 +350,14 @@ async def save_card_push(
                         return _error(
                             "content_conflict",
                             "This push id is already saved with a different body.",
+                            push_id=pid,
+                        )
+                    if {str(r.get("user_id") or "") for r in existing} != {sender_uid} or {
+                        str(r.get("target") or "") for r in existing
+                    } != set(checked_targets):
+                        return _error(
+                            "scope_changed",
+                            "This push id is already saved for another sender or other targets.",
                             push_id=pid,
                         )
                 else:

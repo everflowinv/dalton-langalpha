@@ -632,6 +632,9 @@ async def _verify_web_confirm_resume(
         if action_req.get("type") == "dalton_mandate_set":
             # DALTON-HOOK(mandate-cos): session & initiator checked above; the tool re-checks confirm_token
             continue
+        if action_req.get("type") == "dalton_card_push":
+            # DALTON-HOOK(card-push): session & initiator checked above; the tool re-checks confirm_token
+            continue
         if action_req.get("type") == "dalton_report_delivery_set":
             # DALTON-HOOK(report-delivery): delegate AD5 session & confirm_token verification to src.dalton
             from src.dalton.services.report_delivery import (

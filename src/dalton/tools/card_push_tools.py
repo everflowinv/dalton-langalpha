@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.channels.card_sender import card_sender_for, card_senders
 from src.dalton.channels.outbound_gate import outbound_refusal
 from src.dalton.confirm_tokens import extract_decision_confirm_token
@@ -32,7 +33,7 @@ from src.dalton.services.card_push import (
     load_card_push_rows,
     save_card_push,
 )
-from src.dalton.tools.report_delivery_tools import _is_unattended_automation_turn
+from src.dalton.turn_origin import is_unattended_automation_turn
 from src.server.database.user import get_user
 from src.tools.secretary._commands import InjectedToolCallId, hitl_confirm
 
@@ -108,9 +109,22 @@ async def _list_targets(user_id: str) -> list[dict[str, str]]:
         if card_sender_for(item["target"]) is not None
     ]
     for sender in card_senders():
+        groups = await sender.list_group_targets()
+        identity = await sender.member_identity(user_id) if groups else ""
+        if not identity:
+            continue
+        parsed = {o.target: parse_channel_target(o.target) for o in groups}
+        statuses = await sender.group_membership_statuses(
+            identity,
+            [t for t in parsed.values() if t is not None],
+            concurrency=report_delivery._GROUP_CHECK_CONCURRENCY,
+            total_timeout_s=report_delivery._GROUP_CHECK_TOTAL_TIMEOUT_S,
+        )
         options.extend(
             {"target": o.target, "label": o.label, "kind": o.kind}
-            for o in await sender.list_group_targets()
+            for o in groups
+            if parsed[o.target] is not None
+            and statuses.get(parsed[o.target].canonical, (False,))[0]
         )
     return options
 
@@ -136,7 +150,7 @@ def create_card_push_tools() -> list[BaseTool]:
         Server-started automation runs use `automation_report` instead.
 
         Args:
-            action: "targets" lists where cards can go; "push" sends.
+            action: "targets" lists where the user can send cards; "push" sends.
             targets: Targets from "targets". When resuming, defaults to the task's report targets.
             cards: Channel-native cards (the same format `automation_report` takes).
             resume_automation_id: To finish an interrupted automation run: its task id, with that run's report_run_id.
@@ -150,7 +164,7 @@ def create_card_push_tools() -> list[BaseTool]:
         user_id = str(cfg.get("user_id") or "").strip()
         thread_id = str(cfg.get("thread_id") or "").strip()
         workspace_id = str(cfg.get("workspace_id") or "").strip() or None
-        if _is_unattended_automation_turn(config):
+        if is_unattended_automation_turn(config):
             return _refuse(
                 "use_automation_report",
                 "This is an automation run; submit cards with automation_report.",
@@ -212,10 +226,14 @@ def create_card_push_tools() -> list[BaseTool]:
                 "confirm_token": token,
             },
         )
-        if not approved:
+        if not approved and not response.get("scope_changed"):
             return _refuse("cancelled", "The user cancelled; nothing was saved or sent.")
         returned = extract_decision_confirm_token(response)
-        if returned is None or not hmac.compare_digest(returned.encode("utf-8"), token.encode("utf-8")):
+        if (
+            response.get("scope_changed")
+            or returned is None
+            or not hmac.compare_digest(returned.encode("utf-8"), token.encode("utf-8"))
+        ):
             return _refuse(
                 "scope_changed",
                 "Targets or cards changed before the confirmation; nothing was sent. Start again.",
