@@ -96,6 +96,7 @@ from src.dalton.services.user_integrations_oauth import (
     PersonalIntegrationError,
     confirm_pending_integration,
     handle_oauth_callback,
+    is_calendar_write_authorized,
     is_tracker_calendar_owner,
     is_tracker_calendar_write_authorized,
     sanitize_return_to,
@@ -320,6 +321,7 @@ class AuthorizeIntegrationRequest(BaseModel):
     allow_create_draft: bool = False
     allow_send_mail: bool = False
     allow_tracker_calendar_write: bool = False
+    allow_calendar_write: bool = False
     return_to: str | None = None
 
 
@@ -372,6 +374,7 @@ def _serialize_connection(row: IntegrationRow) -> dict[str, Any]:
         "last_error_code": row.last_error_code,
         "client_rotated": client_rotated,
         "has_tracker_write_scope": is_tracker_calendar_write_authorized(row),
+        "has_calendar_write_scope": is_calendar_write_authorized(row),
         "preferences": dict(row.preferences or {}),
         "updated_at": _iso(row.updated_at),
     }
@@ -549,6 +552,7 @@ async def authorize_personal_integration_endpoint(
         allow_create_draft=req.allow_create_draft,
         allow_send_mail=req.allow_send_mail,
         allow_tracker_calendar_write=req.allow_tracker_calendar_write,
+        allow_calendar_write=req.allow_calendar_write,
         return_to=req.return_to,
         revoker=get_router_remote_revoker() if norm_provider == "google" else None,
     )

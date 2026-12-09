@@ -334,6 +334,8 @@ async def sync_google_sibling_rows_tx(
                         sib_prefs["tracker_calendar_write_authorized"] = False
                 else:
                     sib_prefs["tracker_calendar_write_authorized"] = False
+                if not has_cal_write:
+                    sib_prefs["calendar_write_authorized"] = False
 
             spec = get_connector_spec("google", sib.service)
             sib_missing = (

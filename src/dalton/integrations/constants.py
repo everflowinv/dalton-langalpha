@@ -123,6 +123,12 @@ FEISHU_CALENDAR_SCOPES: tuple[str, ...] = (
     "calendar:calendar:readonly",
     "calendar:calendar.event:read",
 )
+# Personal calendar write scopes, requested only when the member explicitly allows writes.
+FEISHU_CALENDAR_WRITE_SCOPES: tuple[str, ...] = (
+    "calendar:calendar.event:create",
+    "calendar:calendar.event:update",
+    "calendar:calendar.event:delete",
+)
 
 # Broader scopes that satisfy a narrower read-only requirement (so existing write-granted
 # connections continue working seamlessly under Batch 1 read-only calendar).
@@ -336,6 +342,7 @@ def build_feishu_integration_events_url() -> str:
 __all__ = [
     "DEFAULT_INTEGRATIONS_RETURN_TO",
     "FEISHU_CALENDAR_SCOPES",
+    "FEISHU_CALENDAR_WRITE_SCOPES",
     "FEISHU_CONFIRMED_REVOKED_CODES",
     "FEISHU_INTEGRATION_EVENTS_PATH",
     "FEISHU_MAIL_READONLY_SCOPES",

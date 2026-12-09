@@ -63,6 +63,7 @@ from src.dalton.integrations.lock_guard import (
 from src.dalton.integrations.constants import (
     DEFAULT_INTEGRATIONS_RETURN_TO,
     FEISHU_CALENDAR_SCOPES,
+    FEISHU_CALENDAR_WRITE_SCOPES,
     FEISHU_MAIL_READONLY_SCOPES,
     FEISHU_MAIL_SEND_SCOPE,
     GOOGLE_CALENDAR_MIN_SCOPES,
@@ -79,6 +80,7 @@ from src.dalton.integrations.constants import (
     is_feishu_mail_write_scope,
     is_google_calendar_write_scope,
     is_google_mail_write_scope,
+    parse_oauth_scope_tokens,
     scope_satisfied,
 )
 from src.dalton.integrations.oauth_clients import (
@@ -762,6 +764,49 @@ def is_tracker_calendar_write_authorized(
     return has_google_calendar_event_write_scope(scopes)
 
 
+def _has_calendar_write_scope(provider: str, scopes: str | Collection[str] | None) -> bool:
+    if provider == "google":
+        return has_google_calendar_event_write_scope(scopes)
+    if provider == "feishu":
+        granted = set(parse_oauth_scope_tokens(scopes))
+        return all(s in granted for s in FEISHU_CALENDAR_WRITE_SCOPES)
+    return False
+
+
+def _is_calendar_write_scope(provider: str, scope: str) -> bool:
+    if provider == "google":
+        return is_google_calendar_write_scope(scope)
+    return scope in FEISHU_CALENDAR_WRITE_SCOPES
+
+
+def is_calendar_write_authorized(
+    conn_row: Any | None,
+    *,
+    granted_scopes: str | Collection[str] | None = None,
+) -> bool:
+    """Return True iff a personal calendar connection may create / update / delete events.
+
+    Requires the explicit authorization bit ``preferences["calendar_write_authorized"]``
+    (set only when this member asked for write access) plus an actual write scope.
+    Historical write scopes carried back by Google ``include_granted_scopes`` never
+    satisfy this check on their own.
+    """
+    if conn_row is None:
+        return False
+    if str(getattr(conn_row, "service", "") or "").strip().lower() != "calendar":
+        return False
+    provider = str(getattr(conn_row, "provider", "") or "").strip().lower()
+    prefs = getattr(conn_row, "preferences", None)
+    if not isinstance(prefs, Mapping) or prefs.get("calendar_write_authorized") is not True:
+        return False
+    scopes = (
+        granted_scopes
+        if granted_scopes is not None
+        else getattr(conn_row, "granted_scopes", None)
+    )
+    return _has_calendar_write_scope(provider, scopes)
+
+
 def _converge_preferences_for_scopes(
     provider: str,
     service: str,
@@ -784,6 +829,15 @@ def _converge_preferences_for_scopes(
     if provider == "google" and service == "calendar":
         has_write = has_google_calendar_event_write_scope(granted_set)
         owner_eligible = is_tracker_calendar_owner(user_id) if user_id is not None else False
+        if explicit_write_requested is not None or requested_scopes is not None:
+            requested_any_write = (
+                bool(explicit_write_requested)
+                if explicit_write_requested is not None
+                else has_google_calendar_event_write_scope(req_set)
+            )
+            prefs["calendar_write_authorized"] = bool(requested_any_write and has_write)
+        elif not has_write:
+            prefs["calendar_write_authorized"] = False
         if explicit_write_requested is not None:
             requested_write = bool(explicit_write_requested)
             if requested_write and owner_eligible and has_write:
@@ -808,6 +862,15 @@ def _converge_preferences_for_scopes(
                     prefs["tracker_calendar_write_authorized"] = False
             else:
                 prefs["tracker_calendar_write_authorized"] = False
+    elif provider == "feishu" and service == "calendar":
+        has_write = _has_calendar_write_scope("feishu", granted_set)
+        if requested_scopes is not None:
+            requested_write = any(s in req_set for s in FEISHU_CALENDAR_WRITE_SCOPES)
+            prefs["calendar_write_authorized"] = bool(requested_write and has_write)
+            if requested_write and not has_write:
+                partial_grant = True
+        elif not has_write:
+            prefs["calendar_write_authorized"] = False
     elif provider == "google" and service == "mail":
         has_draft_scope = any(s in granted_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
         requested_draft = any(s in req_set for s in GOOGLE_GMAIL_DRAFT_SCOPES)
@@ -992,6 +1055,7 @@ async def start_oauth_authorization(
     allow_create_draft: bool = False,
     allow_send_mail: bool = False,
     allow_tracker_calendar_write: bool = False,
+    allow_calendar_write: bool = False,
     return_to: str | None = None,
     revoker: RemoteRevoker | None = None,
 ) -> StartAuthorizationResult:
@@ -1009,6 +1073,12 @@ async def start_oauth_authorization(
             f"Unsupported integration: {norm_provider}/{norm_service}",
             code="unsupported_integration",
             status_code=404,
+        )
+    if allow_calendar_write and norm_service != "calendar":
+        raise PersonalIntegrationError(
+            "日程写入权限仅适用于日历连接。",
+            code="invalid_scope_request",
+            status_code=400,
         )
     if allow_tracker_calendar_write:
         if norm_provider != "google" or norm_service != "calendar":
@@ -1069,7 +1139,7 @@ async def start_oauth_authorization(
         target_scopes: list[str] = list(GOOGLE_IDENTITY_SCOPES)
         if norm_service == "calendar":
             target_scopes.extend(GOOGLE_CALENDAR_MIN_SCOPES)
-            if allow_tracker_calendar_write:
+            if allow_tracker_calendar_write or allow_calendar_write:
                 target_scopes.append(GOOGLE_SCOPE_CALENDAR_EVENTS)
         else:
             target_scopes.extend(GOOGLE_GMAIL_MIN_SCOPES)
@@ -1086,9 +1156,14 @@ async def start_oauth_authorization(
         if not switch_account and same_client_active:
             merged_scopes: set[str] = set(target_scopes)
             stripped_calendar_write = False
+            calendar_cap_on = has_capability(CapabilityId.GOOGLE_CALENDAR)
             for row in same_client_active:
+                # Write scopes stay only on a calendar connection the member explicitly
+                # authorized for writes while the calendar capability is on; historical
+                # write scopes are dropped.
+                keep_calendar_write = calendar_cap_on and is_calendar_write_authorized(row)
                 for scope in _parse_scopes(row.granted_scopes):
-                    if is_google_calendar_write_scope(scope):
+                    if is_google_calendar_write_scope(scope) and not keep_calendar_write:
                         stripped_calendar_write = True
                         continue
                     merged_scopes.add(scope)
@@ -1132,6 +1207,15 @@ async def start_oauth_authorization(
     else:
         if norm_service == "calendar":
             feishu_scopes = list(FEISHU_CALENDAR_SCOPES)
+            if (
+                allow_calendar_write
+                or (
+                    not switch_account
+                    and has_capability(CapabilityId.FEISHU_CALENDAR)
+                    and is_calendar_write_authorized(target_existing)
+                )
+            ):
+                feishu_scopes.extend(FEISHU_CALENDAR_WRITE_SCOPES)
         else:
             # Batch 2 Step 1 strictly requests §3.3 read-only Feishu mail scopes only.
             feishu_scopes = list(FEISHU_MAIL_READONLY_SCOPES)
@@ -2498,6 +2582,29 @@ async def handle_oauth_callback(
             and expected_old_sub is not None
             and expected_old_sub != provider_account_id
         )
+        if (
+            is_account_switch
+            and state_row.service == "calendar"
+            and state_row.intent != OAuthIntent.SWITCH_ACCOUNT.value
+            and (existing is None or is_calendar_write_authorized(existing))
+        ):
+            # Write scopes in this request may have been kept from the previous account's
+            # authorization; the new account starts read-only until it asks for writes itself.
+            requested_list = [
+                s for s in requested_list if not _is_calendar_write_scope(norm_provider, s)
+            ]
+            if explicit_tracker_write_requested is not None:
+                explicit_tracker_write_requested = False
+            # Keep the first pass's partial-grant result so the member still sees it.
+            service_prefs, _ = _converge_preferences_for_scopes(
+                norm_provider,
+                state_row.service,
+                granted_list,
+                {},
+                requested_scopes=requested_list,
+                user_id=state_row.user_id,
+                explicit_write_requested=explicit_tracker_write_requested,
+            )
 
         if is_account_switch:
             if not token_resp.refresh_token:
@@ -4556,6 +4663,7 @@ __all__ = [
     "confirm_pending_integration",
     "ensure_fresh_access_token",
     "handle_oauth_callback",
+    "is_calendar_write_authorized",
     "is_tracker_calendar_owner",
     "is_tracker_calendar_write_authorized",
     "sanitize_return_to",

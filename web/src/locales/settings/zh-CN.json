@@ -1097,6 +1097,13 @@
     "notifyTargetsDesc": "控制全部自动任务推送总开关，并勾选接收推送的已绑定账号。",
     "personalIntegrationsLabel": "个人日历与邮箱连接",
     "personalIntegrationsDesc": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查询日程、查看空闲时段，并在确认后创建、修改或删除日程。",
+    "personalCalendarWrite": {
+      "readOnly": "只读",
+      "writable": "可写",
+      "grantButton": "允许新建 / 修改 / 删除日程",
+      "readOnlyHint": "当前为只读连接。点击「允许新建 / 修改 / 删除日程」完成授权后，就能在私密对话中经你确认后管理日程。",
+      "writableHint": "已允许在私密对话中经你确认后新建、修改或删除日程；断开连接即可同时撤销该权限。"
+    },
     "channelBindingsLabel": "飞书与 Discord 账号绑定",
     "channelBindingsDesc": "绑定你自己的飞书或 Discord 账号。在这里生成一次性绑定码，再私聊发送 /bind 命令给 Dalton 机器人（请勿发到群聊）。",
     "channelBindingsLabelFeishu": "飞书账号绑定",

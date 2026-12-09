@@ -41,6 +41,7 @@ export interface PersonalIntegrationConnection {
   last_error_code: string | null;
   client_rotated: boolean;
   has_tracker_write_scope?: boolean;
+  has_calendar_write_scope?: boolean;
   preferences: {
     primary_calendar_id?: string | null;
     tracker_calendar_id?: string | null;
@@ -85,6 +86,7 @@ export interface AuthorizePersonalIntegrationRequest {
   allow_create_draft?: boolean;
   allow_send_mail?: boolean;
   allow_tracker_calendar_write?: boolean;
+  allow_calendar_write?: boolean;
   return_to?: string;
 }
 
