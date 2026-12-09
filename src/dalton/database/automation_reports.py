@@ -1128,6 +1128,14 @@ async def submit_automation_report(
                         lock=True,
                     )
                     upgrade_delete_ids: list[str] = []
+                    if not existing:
+                        resent = await _load_resent_card_push_rows(
+                            cur,
+                            automation_id=str(row["automation_id"]),
+                            report_run_id=cleaned_run,
+                        )
+                        if resent:
+                            return _resent_in_chat_result(resent, report_run_id=cleaned_run)
                     if existing:
                         if _same_saved_body(
                             existing,
@@ -2037,6 +2045,65 @@ async def _load_report_rows(
     if not isinstance(fetched, list):
         return []
     return [dict(row) for row in fetched if isinstance(row, Mapping)]
+
+
+async def _load_resent_card_push_rows(
+    cur: Any,
+    *,
+    automation_id: str,
+    report_run_id: str,
+) -> list[dict[str, Any]]:
+    """Rows of a card push that already resent this report run from a chat."""
+    await cur.execute(
+        """
+        SELECT delivery_id::text AS delivery_id,
+               execution_id,
+               automation_id,
+               user_id,
+               channel,
+               target,
+               status,
+               error_code,
+               attempt_count,
+               payload_json
+        FROM dalton_notify_deliveries
+        WHERE COALESCE(payload_json->>'source', '') = 'card_push'
+          AND lower(COALESCE(payload_json->>'origin_automation_id', '')) = lower(%s)
+          AND COALESCE(payload_json->>'origin_report_run_id', '') = %s
+        ORDER BY target ASC, delivery_id ASC
+        """,
+        (automation_id, report_run_id),
+    )
+    fetched = await cur.fetchall()
+    if not isinstance(fetched, list):
+        return []
+    return [dict(r) for r in fetched if isinstance(r, Mapping)]
+
+
+def _resent_in_chat_result(
+    rows: Sequence[Mapping[str, Any]], *, report_run_id: str
+) -> dict[str, Any]:
+    """The run's report was already resent from a chat: report that push, send nothing.
+
+    No ``execution_id`` is returned, so the caller does not dispatch; the
+    original execution's delivery state is left as it is.
+    """
+    view = report_status_view(rows)
+    return {
+        "ok": True,
+        "action": "submit",
+        "quiet": False,
+        "code": "resent_in_chat",
+        "report_run_id": report_run_id,
+        "push_id": str(rows[0].get("execution_id") or "") if rows else "",
+        "content_kind": view.get("content_kind", ""),
+        "content_sha256": view.get("content_sha256", ""),
+        "delivery_confirmed": bool(view.get("delivery_confirmed")),
+        "status": view.get("status"),
+        "targets": view.get("targets", []),
+        "results": view.get("results", []),
+        "created": False,
+    }
 
 
 async def _execution_has_other_report(

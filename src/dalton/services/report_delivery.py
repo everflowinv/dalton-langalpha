@@ -2423,6 +2423,7 @@ async def check_target_for_sender(
     *,
     context: TargetCheckContext | None = None,
     via_rest: bool = False,
+    require_group_membership: bool = False,
     conn: Any = None,
     get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
 ) -> CheckedTarget:
@@ -2431,8 +2432,9 @@ async def check_target_for_sender(
     A DM must be bound to the actor (an admin may also use the owner's). A group
     must be open for reports, the owner needs write access to its bound
     workspace, and a non-admin must pass the channel sender's
-    ``check_group_sender``; a channel without a sender is admin-only. Raises
-    ``ReportDeliveryError`` with the refusal code.
+    ``check_group_sender``; a channel without a sender is admin-only.
+    ``require_group_membership=True`` applies the membership check to admins
+    too (card pushes). Raises ``ReportDeliveryError`` with the refusal code.
     """
     owner_id = owner or actor
     ctx = context or await load_target_check_context(actor, owner_id, get_tier_fn=get_tier_fn)
@@ -2488,7 +2490,7 @@ async def check_target_for_sender(
     parsed = parse_channel_target(canonical)
     # Checking a saved target does not depend on the channel switch.
     sender = card_sender_for(parsed, enabled_only=False) if parsed else None
-    if caller_tier != "admin":
+    if caller_tier != "admin" or require_group_membership:
         if sender is None:
             raise ReportDeliveryError(
                 "该渠道类型的群/频道暂无法核对成员资格，目前仅允许管理员设置。",

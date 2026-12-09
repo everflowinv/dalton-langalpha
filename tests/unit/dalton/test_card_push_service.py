@@ -14,7 +14,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from src.dalton.channels import outbound_gate
-from src.dalton.channels.card_sender import PreparedCards, card_sender_for
+from src.dalton.channels.card_sender import (
+    GroupSenderDenial,
+    PreparedCards,
+    card_sender_for,
+)
 from src.dalton.channels.feishu import SENDER as FEISHU_SENDER
 from src.dalton.database import automation_reports as reports
 from src.dalton.database import data_task_notifications as dtn
@@ -50,7 +54,8 @@ def _patch_world(
     bindings: list[dict[str, Any]] | None = None,
     sender: Any = FEISHU_SENDER,
     refusal: tuple[str, str] | None = None,
-) -> None:
+    member: bool = True,
+) -> Any:
     monkeypatch.setattr(
         rd_svc,
         "get_user_tier",
@@ -79,6 +84,19 @@ def _patch_world(
         "outbound_refusal",
         create_autospec(outbound_gate.outbound_refusal, return_value=refusal),
     )
+    monkeypatch.setattr(
+        FEISHU_SENDER,
+        "member_identity",
+        create_autospec(FEISHU_SENDER.member_identity, return_value="ou_example_sender"),
+    )
+    group_check = create_autospec(
+        FEISHU_SENDER.check_group_sender,
+        return_value=None
+        if member
+        else GroupSenderDenial(code="not_group_member", message="not in the group"),
+    )
+    monkeypatch.setattr(FEISHU_SENDER, "check_group_sender", group_check)
+    return group_check
 
 
 class _Cursor:
@@ -221,6 +239,31 @@ async def test_admin_cannot_push_to_someone_elses_dm(monkeypatch: pytest.MonkeyP
     assert result["code"] == "dm_not_bound"
 
 
+@pytest.mark.parametrize("tier", ["admin", "internal"])
+@pytest.mark.asyncio
+async def test_save_requires_group_membership_for_every_sender(
+    monkeypatch: pytest.MonkeyPatch, tier: str
+) -> None:
+    group_check = _patch_world(monkeypatch, tier=tier, member=False)
+    result = await card_push.save_card_push(
+        push_id=str(uuid4()),
+        sender_user_id=_SENDER_UID,
+        thread_id=str(uuid4()),
+        targets=[_GROUP],
+        cards=[_card()],
+    )
+    assert result["code"] == "not_group_member"
+    group_check.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_report_target_check_keeps_the_admin_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    group_check = _patch_world(monkeypatch, tier="admin", member=False)
+    checked = await rd_svc.check_target_for_sender(_SENDER_UID, _GROUP)
+    assert checked.kind == "group"
+    group_check.assert_not_called()
+
+
 # --- gateway-time re-check -------------------------------------------------
 
 
@@ -257,6 +300,7 @@ async def test_authorize_builds_a_report_shaped_plan(monkeypatch: pytest.MonkeyP
     [
         ({"tier": "external"}, "forbidden"),
         ({"bindings": []}, "unauthorized_group"),
+        ({"member": False}, "not_group_member"),
         ({"sender": None}, "capability_disabled"),
         (
             {"refusal": ("personal_integration_private_only", "private")},

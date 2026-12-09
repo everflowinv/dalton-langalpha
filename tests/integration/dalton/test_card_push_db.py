@@ -15,6 +15,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from src.dalton import access_tiers
+from src.dalton.channels.feishu import SENDER as FEISHU_SENDER
 from src.dalton.database import data_task_notifications as dtn
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.notify.channel_transport import post_data_task_gateway_notify
@@ -38,10 +39,21 @@ world = _reports_db.world
 
 @pytest.fixture(autouse=True)
 def _admin_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sender is an admin and a member of the seeded groups (no channel API call)."""
     monkeypatch.setattr(
         report_delivery_svc,
         "get_user_tier",
         create_autospec(access_tiers.get_user_tier, return_value="admin"),
+    )
+    monkeypatch.setattr(
+        FEISHU_SENDER,
+        "member_identity",
+        create_autospec(FEISHU_SENDER.member_identity, return_value="ou_example_sender"),
+    )
+    monkeypatch.setattr(
+        FEISHU_SENDER,
+        "check_group_sender",
+        create_autospec(FEISHU_SENDER.check_group_sender, return_value=None),
     )
 
 
@@ -135,6 +147,41 @@ async def test_resume_without_a_saved_report_records_the_origin(world: World) ->
     assert all(r["automation_id"] == world.automation_id for r in rows)
     assert rows[0]["payload_json"]["origin_automation_id"] == world.automation_id
     assert rows[0]["payload_json"]["origin_report_run_id"] == "lost-run"
+
+
+@pytest.mark.asyncio
+async def test_original_run_does_not_resend_a_report_already_pushed_from_chat(
+    world: World,
+) -> None:
+    push_id = card_push.card_push_id(
+        automation_id=world.automation_id, report_run_id="digest-2026-11-10"
+    )
+    world.execution_ids.append(push_id)
+    pushed = await _save(
+        world,
+        push_id,
+        origin_automation_id=world.automation_id,
+        origin_report_run_id="digest-2026-11-10",
+    )
+    assert pushed["ok"] is True and pushed["created"] is True
+
+    resumed_run = await _submit(world)
+    assert resumed_run["ok"] is True
+    assert resumed_run["code"] == "resent_in_chat"
+    assert resumed_run["push_id"] == push_id
+    assert resumed_run["created"] is False
+    assert not resumed_run.get("execution_id")
+    async with world.pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT count(*) AS n FROM dalton_notify_deliveries
+                WHERE automation_id = %s
+                  AND COALESCE(payload_json->>'source', '') = 'automation_report'
+                """,
+                (world.automation_id,),
+            )
+            assert (await cur.fetchone())["n"] == 0
 
 
 def _push_gateway(world: World, calls: list[str]):

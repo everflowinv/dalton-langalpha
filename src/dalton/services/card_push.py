@@ -132,7 +132,8 @@ async def save_card_push(
 
     The sender must be an internal member or an admin; each target must pass
     ``check_target_for_sender`` with the sender as owner (a group open for
-    reports, or the sender's own DM). The same ``push_id`` with the same body
+    reports that the sender is a member of, admins included, or the sender's
+    own DM). The same ``push_id`` with the same body
     returns the saved status; a different body returns ``content_conflict``.
     When resuming (``origin_*`` given) and the original run already saved its
     report under that ``report_run_id``, nothing is written and that batch's
@@ -208,7 +209,7 @@ async def save_card_push(
         ctx = await report_delivery.load_target_check_context(sender_uid, caller_tier=tier)
         for raw in raw_targets:
             checked = await report_delivery.check_target_for_sender(
-                sender_uid, raw, context=ctx, conn=conn
+                sender_uid, raw, context=ctx, require_group_membership=True, conn=conn
             )
             if checked.canonical not in checked_targets:
                 checked_targets.append(checked.canonical)
@@ -391,7 +392,9 @@ async def authorize_card_push_target(
     if sender is None:
         return _deny("capability_disabled", "This channel no longer takes cards.")
     try:
-        await report_delivery.check_target_for_sender(sender_uid, cleaned_target, conn=conn)
+        await report_delivery.check_target_for_sender(
+            sender_uid, cleaned_target, require_group_membership=True, conn=conn
+        )
     except report_delivery.ReportDeliveryError as exc:
         return _deny(exc.code, exc.message)
     thread_id = str(payload.get("thread_id") or "").strip() or None
