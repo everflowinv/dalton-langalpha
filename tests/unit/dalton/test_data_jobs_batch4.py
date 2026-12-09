@@ -276,12 +276,8 @@ def test_batch4_manifest_matches_openclaw_schedule() -> None:
     assert by_code["T38"].command.startswith("sh -lc ")
 
 
-def test_plan_uses_the_same_delivery_specs_as_the_preview() -> None:
+def test_main_routes_watchlist_tasks_to_the_previews() -> None:
     mod = _overlay()
-    source = inspect.getsource(mod.Runner.plan)
-    assert "e_watch_daily_delivery_spec" in source
-    assert "pt_watchlist_delivery_spec" in source
-    assert "china_2c_delivery_spec" in source
     main_source = inspect.getsource(mod.main)
     assert "run_dalton_e_watch_daily_preview" in main_source
     assert "run_dalton_pt_watchlist_preview" in main_source

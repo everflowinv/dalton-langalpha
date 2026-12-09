@@ -300,8 +300,6 @@ def test_cron_command_tasks_fail_fast_on_missing_targets(
         mod._build_simple_commands("softbank-nav-monitor")
     with pytest.raises(ValueError, match="DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID"):
         mod._build_simple_commands("tsmc-adr-premium")
-    with pytest.raises(ValueError, match="DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID"):
-        mod._build_simple_commands("us-etf-monthly-flows")
     with pytest.raises(ValueError, match="DALTON_DATA_TASK_DISCORD_DM_TARGET"):
         mod.e_watch_daily_delivery_spec({"messages": ["hi"], "report_file": "temp/r.txt"})
     with pytest.raises(ValueError, match="DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"):
@@ -340,11 +338,9 @@ def test_etf_and_pt_keys_unified_between_entry_and_script(tmp_path: Path) -> Non
                 f"mc = load('mc', {str(DATA_ASSETS_SCRIPTS_DIR / 'megacap_relative_signal_monitor.py')!r})\n"
                 f"ew = load('ew', {str(DATA_ASSETS_SCRIPTS_DIR / 'e_watch_monitor.py')!r})\n"
                 "pt_spec = cron.pt_watchlist_delivery_spec({'feishu_target': pt.resolve_feishu_target(), 'main_message': 'ok'})\n"
-                "etf_cmd = cron._build_simple_commands('us-etf-monthly-flows')[0]\n"
                 "print(json.dumps({\n"
                 "  'cron_tracking': cron._require_tracking(),\n"
                 "  'etf_default': etf.DEFAULT_EVE_TRACKING_CHAT_ID,\n"
-                "  'etf_cmd_to': etf_cmd[-1],\n"
                 "  'cron_asia': cron._require_asia(),\n"
                 "  'pt_target': pt.resolve_feishu_target(),\n"
                 "  'pt_spec_target': pt_spec[0]['target'],\n"
@@ -365,7 +361,6 @@ def test_etf_and_pt_keys_unified_between_entry_and_script(tmp_path: Path) -> Non
     assert resolved == {
         "cron_tracking": "oc_unified_tracking_test",
         "etf_default": "oc_unified_tracking_test",
-        "etf_cmd_to": "oc_unified_tracking_test",
         "cron_asia": "chat:oc_unified_asia_test",
         "pt_target": "chat:oc_unified_asia_test",
         "pt_spec_target": "chat:oc_unified_asia_test",

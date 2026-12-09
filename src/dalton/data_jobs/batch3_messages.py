@@ -19,7 +19,12 @@ from datetime import date, datetime, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from src.dalton.data_jobs.notification_payloads import DataTaskNotificationPrepError
+from src.dalton.data_jobs.notification_payloads import (
+    DataTaskNotificationPrepError,
+    is_feishu_card_within_envelope,
+    markdown_to_card_chunks,
+    markdown_to_card_elements,
+)
 from src.dalton.data_jobs.task_config import (
     get_everflow_data_task_default,
     parse_data_tasks_env_file,
@@ -174,45 +179,6 @@ def _md_us_day(value: Any) -> str:
     else:
         day = datetime.fromisoformat(str(value)[:10]).date()
     return f"{day.month}/{day.day}"
-
-
-# Runtime loads from the workspace data copy first; the repo data_assets copy
-# is only a fallback when the workspace copy is absent (e.g. backend process calls).
-_DATA_COPY_CARD_SCRIPT = Path("scripts") / "feishu_send_card.py"
-_REPO_ASSET_FEISHU_SEND_CARD = (
-    Path(__file__).resolve().parents[3]
-    / "scripts"
-    / "dalton"
-    / "data_assets"
-    / "scripts"
-    / "feishu_send_card.py"
-)
-
-
-def _load_markdown_to_card_elements(workspace: Path):
-    """Load ``markdown_to_card_elements`` from the data copy, then the repo data asset.
-
-    ``workspace`` is the data-copy root this module already uses: the container data
-    root inside a task, or ``backend_data_root`` when the backend process calls in.
-    The repo data asset is the fallback a backend process can read.
-    """
-    data_copy = Path(workspace) / _DATA_COPY_CARD_SCRIPT
-    asset = _REPO_ASSET_FEISHU_SEND_CARD
-    if data_copy.is_file():
-        script = data_copy
-    elif asset.is_file():
-        script = asset
-    else:
-        raise DataTaskNotificationPrepError(
-            "飞书卡片脚本不存在："
-            f"数据副本 {data_copy} 与仓库资源 {asset} 都没有 feishu_send_card.py"
-        )
-    spec = importlib.util.spec_from_file_location("dalton_overlay_feishu_send_card", script)
-    if spec is None or spec.loader is None:
-        raise DataTaskNotificationPrepError(f"飞书卡片脚本无法加载：{script}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.markdown_to_card_elements
 
 
 def _workspace_root(workspace: Path) -> Path:
@@ -560,8 +526,7 @@ def _adjust_semi_rescue(
     title = f"{cfg['title']}{slot_cn}｜{verdict['emoji']} {verdict['text']}"
     subtitle = _semi_rescue_subtitle(cfg, snap, layout)
     markdown = card_md_path.read_text(encoding="utf-8")
-    to_card = _load_markdown_to_card_elements(workspace)
-    card = to_card(
+    card = markdown_to_card_elements(
         markdown,
         title,
         subtitle,
@@ -569,11 +534,6 @@ def _adjust_semi_rescue(
         tag="半导体",
         tag_color="indigo",
     )
-    from src.dalton.data_jobs.notification_payloads import (
-        is_feishu_card_within_envelope,
-        markdown_to_card_chunks,
-    )
-
     cards = (
         [card]
         if is_feishu_card_within_envelope(card)

@@ -22,7 +22,7 @@
 | `DALTON_DATA_TASK_BBG_CSV_REMOTE` | `DALTON_BBG_CSV_REMOTE` | Windows 端 BBG 导出 CSV 的远端路径，供 `bbg_remote_refresh.sh` 拉取 |
 | `DALTON_DATA_TASK_BBG_XLSX_REMOTE` | `DALTON_BBG_XLSX_REMOTE` | Windows 端 BBG 工作簿的远端路径，供 `bbg_remote_refresh.sh` 拉取 |
 | `DALTON_DATA_TASK_BBG_REFRESH_CMD` | `DALTON_BBG_REFRESH_CMD` | Windows 端触发 BBG 刷新的命令（非 `--pull-only` 必填），供 `bbg_remote_refresh.sh` 远端执行 |
-| `DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID` | `DALTON_FEISHU_TRACKING_CHAT_ID` | 飞书 Tracking 群 `chat_id`（`us-etf-monthly-flows`、`weekly-token-usage`、`hk-momentum-weekly` 统一读取） |
+| `DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID` | `DALTON_FEISHU_TRACKING_CHAT_ID` | 飞书 Tracking 群 `chat_id`（`us-etf-monthly-flows`、`weekly-token-usage` 统一读取） |
 | `DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID` | `DALTON_FEISHU_SEMI_CHAT_ID` | 飞书 Semi 群 `chat_id`（`softbank-nav-monitor`、`tsmc-adr-premium` 使用） |
 | `DALTON_DATA_TASK_FEISHU_ASIA_TARGET` | `DALTON_FEISHU_ASIA_TARGET` | 飞书 Market Alert 投递目标（`chat:<chat_id>`，`pt-watchlist-asia/us`、`china-2c-hk/us` 统一读取） |
 | `DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET` | `DALTON_MEGACAP_FEISHU_TARGET` | 六大科技股相对信号（`megacap_relative_signal_monitor.py`）飞书接收群 `chat_id` |
@@ -41,7 +41,6 @@
 | `DALTON_DATA_TASK_WORKSPACE` | `DALTON_WORKSPACE`, `OPENCLAW_WORKSPACE`, `WORKDIR` | 运行时数据任务工作区路径（未设置时以当前运行目录 `$PWD` 为准） |
 | `DALTON_DATA_TASKS_CONFIG` | — | 显式覆盖配置文件路径（默认 `<runtime_workspace>/config/data_tasks.env`） |
 | `DALTON_DATA_TASK_LEGACY_WORKSPACE_PREFIX` | — | 飞书卡片旧绝对图片路径前缀改写（`feishu_send_card.py` 使用，未设置时不改写） |
-| `DALTON_DATA_TASK_OPENCLAW_BACKUP_DIR` | `DALTON_OPENCLAW_BACKUP_DIR` | `openclaw-config-backup` 失败诊断时检查的备份目录 |
 | `DALTON_DATA_TASK_OPENCLAW_CONFIG` | `DALTON_OPENCLAW_CONFIG` | OpenClaw 配置文件路径（`etf_monthly_flows_tracker.py` 默认 `~/.openclaw/openclaw.json`） |
 | `DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR` | — | China 2C 股票池 JSON 目录（`china_2c_monitor.py` 默认 `<runtime_workspace>/state`） |
 

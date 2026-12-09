@@ -978,15 +978,12 @@ async def test_t26_rejects_missing_empty_directory_outside_and_symlink_charts_wi
     _assert_no_bootstrap_or_openclaw(tmp_path, ws)
 
 
-def test_t26_atomic_write_cleanup_on_error_and_live_send_guards(
+def test_t26_atomic_write_cleanup_on_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mod = _load_overlay_module()
-    fake_bin, _, openclaw_marker = _install_trap_openclaw(tmp_path)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
-
-    # 1. Atomic write cleans up temporary file when os.replace raises OSError.
+    # Atomic write cleans up temporary file when os.replace raises OSError.
     target_json = tmp_path / "atomic_dir" / "last-run.json"
     monkeypatch.setattr(
         mod.os,
@@ -997,25 +994,6 @@ def test_t26_atomic_write_cleanup_on_error_and_live_send_guards(
         mod._atomic_write_json(target_json, {"ok": True})
     assert not target_json.exists()
     _assert_no_temp_files(tmp_path)
-
-    # 2. Dalton mode blocks send() unconditionally even when DALTON_NOTIFY_DRY_RUN=0.
-    for dry_val in ("1", "0"):
-        monkeypatch.setenv("DALTON_NO_DIRECT_SEND", "1")
-        monkeypatch.setenv("DALTON_NOTIFY_DRY_RUN", dry_val)
-        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-        with pytest.raises(RuntimeError, match="Dalton 模式禁止调用 openclaw"):
-            mod.send({"channel": "discord", "target": EXPECTED_DISCORD_TARGET, "text": "hello"})
-        assert not openclaw_marker.exists()
-
-    # 3. Non-Dalton mode also refuses live sends when running under pytest (PYTEST_CURRENT_TEST set).
-    for var in mod.DALTON_RUNNER_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("DALTON_NO_DIRECT_SEND", "0")
-    assert mod.is_dalton_mode() is False
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/unit/dalton/test_t26_task_preview.py::guard")
-    with pytest.raises(RuntimeError, match="测试环境禁止调用 openclaw"):
-        mod.send({"channel": "discord", "target": EXPECTED_DISCORD_TARGET, "text": "hello"})
-    assert not openclaw_marker.exists()
 
 
 @pytest.mark.asyncio

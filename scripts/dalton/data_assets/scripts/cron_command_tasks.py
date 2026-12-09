@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic adapters for cron command tasks without LLM or shell interpolation.
 
-In Dalton runner mode (DALTON_NO_DIRECT_SEND=1 or Dalton runner environment variables),
-OpenClaw CLI delivery is disabled unconditionally. For us-topbottom-dm-v23 (OC-1 T26),
-Dalton mode invokes us_bottom_monitor_cli.py and us_top_monitor_cli.py directly via
+Every task stages its output for Dalton to deliver; nothing here sends a message.
+For us-topbottom-dm-v23 (OC-1 T26), Dalton mode invokes us_bottom_monitor_cli.py and us_top_monitor_cli.py directly via
 DALTON_PYTHON_BIN (falling back to sys.executable) without run.sh venv/pip bootstrap,
 retains per-run chart copies under .dalton-runs/<run_id>/attachments/, updates last-run.json
 without touching legacy pending/inflight/receipts files, and writes a preview payload to
@@ -15,7 +14,6 @@ DALTON_OUTBOX_FILE in tmpfs.
 - DALTON_DATA_TASK_FEISHU_ASIA_TARGET       飞书 Market Alert 目标（兼容 DALTON_FEISHU_ASIA_TARGET，如 chat:oc_...）
 - DALTON_DATA_TASK_DISCORD_DM_TARGET        Discord 个人私聊目标（如 user:<id>）
 - DALTON_DATA_TASK_DISCORD_DEV_CHANNEL      Discord Dev 频道目标（如 channel:<id>）
-- DALTON_DATA_TASK_OPENCLAW_BACKUP_DIR      OpenClaw 备份校验目录（可选，兼容 DALTON_OPENCLAW_BACKUP_DIR）
 """
 from __future__ import annotations
 
@@ -33,7 +31,7 @@ import sys
 import tempfile
 from typing import Any
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
@@ -120,19 +118,9 @@ def _require_dev() -> str:
     return _require_config('DALTON_DATA_TASK_DISCORD_DEV_CHANNEL', DEV)
 
 
-SIMPLE = {
-    'memory-merge-daily': [['bash', 'scripts/merge_daily_memory.sh', str(p / 'memory')]
-                           for p in (WS, WS.parent / 'workspace-marco')],
-    'weekly-cleanup': [['bash', 'scripts/cleanup_workspace.sh']],
-    'openclaw-config-backup': [['bash', 'scripts/openclaw_config_backup.sh'],
-                               ['bash', 'scripts/openclaw_config_backup.sh', '--verify']],
-    'daily-ops-audit': [['bash', 'scripts/daily_ops_audit.sh']],
-    'softbank-nav-monitor': [['python3', 'scripts/softbank_nav_monitor.py', '--feishu', SEMI]],
-    'tsmc-adr-premium': [['python3', 'scripts/tsmc_adr_premium.py', '--feishu', SEMI]],
-    'skhy-premium-weekdays': [['python3', 'scripts/skhy_premium_monitor.py']],
-    'weekly-token-usage': [['python3', 'scripts/token_weekly_usage_tracker.py', '--send', '--to', TRACKING]],
-    'us-etf-monthly-flows': [['python3', 'scripts/etf_monthly_flows_tracker.py', '--send', '--to', TRACKING]],
-}
+# Tasks whose scripts stage their own Feishu card (feishu_send_card.py under
+# DALTON_NO_DIRECT_SEND=1); this module only runs them.
+SIMPLE = ('softbank-nav-monitor', 'tsmc-adr-premium')
 
 
 def _build_simple_commands(name: str) -> list[list[str]]:
@@ -140,25 +128,12 @@ def _build_simple_commands(name: str) -> list[list[str]]:
         return [['python3', 'scripts/softbank_nav_monitor.py', '--feishu', _require_semi()]]
     if name == 'tsmc-adr-premium':
         return [['python3', 'scripts/tsmc_adr_premium.py', '--feishu', _require_semi()]]
-    if name == 'weekly-token-usage':
-        return [['python3', 'scripts/token_weekly_usage_tracker.py', '--send', '--to', _require_tracking()]]
-    if name == 'us-etf-monthly-flows':
-        return [['python3', 'scripts/etf_monthly_flows_tracker.py', '--send', '--to', _require_tracking()]]
-    return SIMPLE[name]
+    raise KeyError(name)
 SPECIAL = ['ai-chain-daily', 'e-watch-daily', 'pt-watchlist-asia', 'pt-watchlist-us',
            'china-2c-hk-monitor', 'china-2c-us-monitor', 'us-topbottom-dm-v23',
-           'vol-surface-daily-snapshot', 'hk-momentum-weekly']
+           'vol-surface-daily-snapshot', 'us-etf-monthly-flows']
 TASKS = sorted([*SIMPLE, *SPECIAL])
 
-DALTON_WRAPPER_ENV_VARS = (
-    'DALTON_OUTBOX_FILE',
-    'DALTON_RUN_ID',
-    'DALTON_RUN_DIR',
-    'DALTON_JOB_KEY',
-    'DALTON_NOTIFY_DRY_RUN',
-    'DALTON_PYTHON_BIN',
-)
-DALTON_RUNNER_ENV_VARS = ('DALTON_NO_DIRECT_SEND', *DALTON_WRAPPER_ENV_VARS)
 US_TOPBOTTOM_TASK = 'us-topbottom-dm-v23'
 US_TOPBOTTOM_COLLECTORS: tuple[tuple[str, str], ...] = (
     ('us-bottom-monitor', 'skills/us-bottom-monitor/scripts/us_bottom_monitor_cli.py'),
@@ -173,13 +148,6 @@ E_WATCH_REPORT_SUFFIXES = ALLOWED_CHART_SUFFIXES | {'.txt'}
 DEFAULT_CONTAINER_PYTHON_BIN = '/app/.venv/bin/python'
 DEFAULT_TMPFS_OUTBOX_DIR = Path('/run/dalton-outbox')
 DEFAULT_CONTAINER_SECRETS_DIR = Path('/run/dalton-secrets')
-
-
-def is_dalton_mode() -> bool:
-    """Return True when running under the Dalton data-task wrapper or DALTON_NO_DIRECT_SEND."""
-    if os.environ.get('DALTON_NO_DIRECT_SEND', '').strip().lower() in ('1', 'true', 'yes'):
-        return True
-    return any(bool(os.environ.get(name, '').strip()) for name in DALTON_WRAPPER_ENV_VARS)
 
 
 def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -230,30 +198,6 @@ def json_result(text, context='采集输出'):
     raise ValueError(f'{context}没有返回完整 JSON')
 
 
-class DeliveryUncertain(RuntimeError):
-    """A send may have happened; do not retry without reconciliation."""
-
-
-def message_receipt(raw, channel):
-    """Allow CLI progress after a proven receipt, never an incomplete JSON object."""
-    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', raw)
-    try:
-        return json_result(text, '发送回执')
-    except ValueError:
-        candidates = []
-        for match in re.finditer(r'(?m)^\s*\{', text):
-            try:
-                value, _ = json.JSONDecoder().raw_decode(text[match.start():].lstrip())
-            except ValueError:
-                continue
-            if (isinstance(value, dict) and value.get('action') == 'send'
-                    and value.get('channel') == channel and value.get('messageId')):
-                candidates.append(value)
-        if len(candidates) == 1:
-            return candidates[0]
-        raise ValueError('发送回执缺失、截断或存在多个结果')
-
-
 def write_json(path, value):
     _atomic_write_json(Path(path), value)
 
@@ -266,80 +210,6 @@ def message(channel, target, text='', media=None):
             raise ValueError(f'附件不存在或不在 workspace：{p}')
         item['media'] = str(p)
     return item
-
-
-SEND_TIMEOUT_SECONDS = {'e-watch-daily': 300}
-
-
-def proven_text_delivery(payload, item):
-    """Treat a single-part direct text send with a unique platform message ID as delivered."""
-    if item.get('media') or payload.get('channel') != item['channel']:
-        return False
-    error = payload.get('error') or {}
-    msg = error.get('message', '') if isinstance(error, dict) else str(error)
-    inner = payload.get('payload') or {}
-    receipt = (inner.get('result') or {}).get('receipt') or {}
-    ids = receipt.get('platformMessageIds') or []
-    parts = receipt.get('parts') or []
-    return bool('claim was lost' in msg and inner.get('via') == 'direct'
-                and len(ids) == 1 and len(parts) == 1 and parts[0].get('kind') == 'text'
-                and ids[0] == payload.get('messageId') == receipt.get('primaryPlatformMessageId')
-                and receipt.get('sentAt'))
-
-
-def send(item, receipt_dir=None, timeout=120):
-    if is_dalton_mode():
-        raise RuntimeError('Dalton 模式禁止调用 openclaw 发送消息')
-    if os.environ.get('PYTEST_CURRENT_TEST'):
-        raise RuntimeError('测试环境禁止调用 openclaw 真实发送消息')
-    argv = ['openclaw', 'message', 'send', '--channel', item['channel'],
-            '--target', item['target'], '--json']
-    if item['text']:
-        argv += ['--message', item['text']]
-    if item.get('media'):
-        argv += ['--media', item['media']]
-    directory = receipt_dir or WS / 'state/cron-command/delivery-receipts'
-    directory.mkdir(parents=True, exist_ok=True)
-    stem = directory / (datetime.now().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex)
-
-    def preserve(stdout, stderr, code):
-        paths = {}
-        for suffix, value in (('stdout', stdout), ('stderr', stderr)):
-            path = stem.with_suffix('.' + suffix)
-            path.write_bytes(value if isinstance(value, bytes) else (value or '').encode())
-            path.chmod(0o600)
-            paths[suffix] = str(path)
-        write_json(stem.with_suffix('.json'), {'returncode': code, **paths})
-
-    try:
-        result = subprocess.run(argv, cwd=WS, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        preserve(exc.stdout, exc.stderr, 'timeout')
-        raise DeliveryUncertain(f'发送超时，是否送达待核对；回执 {stem}') from exc
-    preserve(result.stdout, result.stderr, result.returncode)
-    try:
-        payload = message_receipt(result.stdout, item['channel'])
-    except ValueError as exc:
-        raise DeliveryUncertain(f'发送回执不完整，是否送达待核对；原始输出 {stem}') from exc
-    if payload.get('sentBeforeError') or payload.get('deliveryStatus') in ('partial', 'partial_failed', 'unknown'):
-        if proven_text_delivery(payload, item):
-            return payload
-        raise DeliveryUncertain(f'消息可能已部分送达，核对后再续发；回执 {stem}')
-    if result.returncode:
-        raise RuntimeError('消息发送失败：' + (result.stderr or result.stdout)[-1800:])
-
-    def failed(obj):
-        if isinstance(obj, dict):
-            if obj.get('ok') is False or obj.get('success') is False or obj.get('status') in ('error', 'failed'):
-                return True
-            if isinstance(obj.get('code'), int) and obj['code'] != 0:
-                return True
-            return any(failed(v) for v in obj.values())
-        return isinstance(obj, list) and any(failed(v) for v in obj)
-
-    if failed(payload):
-        raise RuntimeError('消息服务返回失败：' + json.dumps(payload, ensure_ascii=False)[-1800:])
-    return payload
 
 
 def _resolve_dalton_workspace() -> tuple[Path, Path]:
@@ -1212,7 +1082,7 @@ def run_dalton_us_topbottom_preview() -> int:
 
 
 def _items_from_spec(spec):
-    """Turn a delivery spec into ``message()`` items. ``plan()`` and tests share this."""
+    """Turn a delivery spec into ``message()`` items."""
     items = []
     for entry in spec:
         text = entry.get('text')
@@ -1554,132 +1424,17 @@ class Runner:
         return value
 
     def plan(self):
-        name = self.name
-        items, text, error, after = [], 'NO_REPLY', '', None
-        if name in SIMPLE:
-            outputs = [self.run(c) for c in _build_simple_commands(name)]
-            raw = '\n'.join(outputs)
-            if name == 'memory-merge-daily':
-                for output in outputs:
-                    if json_result(output).get('status') not in ('ok', 'skip'):
-                        raise RuntimeError(output)
-            elif name == 'weekly-cleanup':
-                counts = re.findall(r'(?:cleaned|removed):\s*(\d+)', raw)
-                text = 'NO_REPLY' if counts and all(int(n) == 0 for n in counts) else raw
-            elif name == 'openclaw-config-backup':
-                if 'VERIFY_OK' not in outputs[-1] or re.search(r'\b(?:FAIL|WARN)\b', raw):
-                    self.state['commands'] = {}
-                    self.save()
-                    raise RuntimeError(raw)
-            elif name == 'daily-ops-audit' and raw.strip():
-                text = '运维巡检已完成自动修复：\n' + raw
-            elif name == 'skhy-premium-weekdays':
-                text = outputs[0]
-            elif name in ('weekly-token-usage', 'us-etf-monthly-flows'):
-                if '发送成功' not in raw:
-                    raise RuntimeError('脚本未确认卡片发送成功：' + raw[-1800:])
-                text = '已生成报告并推送至 Eve tracking 群。'
-        elif name.startswith('pt-watchlist-'):
-            obj = self.obj(['python3', 'scripts/pt_watchlist_monitor.py'])
-            items = _items_from_spec(pt_watchlist_delivery_spec(obj))
-        elif name.startswith('china-2c-'):
-            market = 'hk' if '-hk-' in name else 'us'
-            raw = self.run(['python3', 'scripts/china_2c_monitor.py', '--market', market], accepted=(0, 1))
-            items = _items_from_spec(china_2c_delivery_spec(raw))
-        elif name == 'e-watch-daily':
-            obj = self.obj(['python3', 'scripts/e_watch_monitor.py'])
-            items = _items_from_spec(e_watch_daily_delivery_spec(obj))
-        elif name == 'ai-chain-daily':
-            self.run(['bash', 'skills/ai-chain/run.sh', '--json', 'daily-run'])
-            path = WS / 'skills/ai-chain/state/daily_push.json'
-            obj = json.loads(path.read_text())
-            spec = ai_chain_delivery_spec(obj)
-            dev = _require_dev() if spec else ''
-            items = [
-                message('discord', dev, entry['text'], entry['media']) if entry.get('media')
-                else message('discord', dev, entry['text'])
-                for entry in spec
-            ]
-            if items:
-                after = {'path': str(path), 'value': {**obj, 'sent': True}}
-        elif name == 'hk-momentum-weekly':
-            obj = self.obj(['python3', 'scripts/hk_momentum_index/render_chart.py'])
-            asof = datetime.fromisoformat(obj['asof']).date()
-            today = datetime.now(ZoneInfo('Asia/Hong_Kong')).date()
-            if (today - asof).days > 7 or asof > today:
-                raise ValueError('港股动量数据日期异常：' + obj['asof'])
-            items = [message('feishu', _require_tracking(), media=WS / 'temp/hk_momentum_1y.png')]
-        elif name == 'us-topbottom-dm-v23':
-            v_dm = _require_v_dm()
-            results, errors = [], []
-            for skill in ('us-bottom-monitor', 'us-top-monitor'):
-                try:
-                    obj = self.obj(['bash', f'skills/{skill}/run.sh', '--json', 'run'])
-                    results.append(message('discord', v_dm, obj['feishu_message'], obj['chart']))
-                except (RuntimeError, ValueError) as exc:
-                    errors.append(f'{skill}：{exc}')
-            if errors:
-                error = '\n'.join(errors)
-                if results:
-                    results[-1]['text'] += '\n⚠️ 另一份未取得：' + error
-                else:
-                    results = [message('discord', v_dm, '顶部和底部监控均失败：\n' + error)]
-            items = results
-        elif name == 'vol-surface-daily-snapshot':
-            results, gaps = [], []
-            try:
-                obj = json_result(self.run(['bash', 'skills/hedging-analysis/run.sh', 'timemachine', '--json', 'snapshot', '--tickers', '^SPX,QQQ'], accepted=(0, 1)))
-                for row in obj['results']:
-                    if not row.get('ok'):
-                        gaps.append(format_vol_surface_gap(row))
-                        continue
-                    results.append(format_vol_surface_row(row))
-            except (RuntimeError, ValueError) as exc:
-                gaps.append(str(exc))
-            try:
-                obj = self.obj(['bash', 'skills/hedging-analysis/run.sh', 'timemachine', '--json', 'backfill-vix'])
-                results.append('VIX 历史库已更新，数据截止 ' + str(obj['regime_range'][-1]))
-            except (RuntimeError, ValueError) as exc:
-                gaps.append(str(exc))
-            error = '\n'.join(gaps)
-            text = format_vol_surface_text(results, error)
-        return {'items': items, 'text': text, 'error': error, 'after': after}
+        for argv in _build_simple_commands(self.name):
+            self.run(argv)
+        return {'text': 'NO_REPLY'}
 
     def execute(self):
         if 'plan' not in self.state:
             self.state['plan'] = self.plan()
-            for index, item in enumerate(self.state['plan']['items']):
-                if item.get('media'):
-                    source = Path(item['media'])
-                    copy = self.directory / 'attachments' / f'{index}{source.suffix}'
-                    copy.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, copy)
-                    item['media'] = str(copy)
             self.save()
-        plan = self.state['plan']
-        if self.state.get('inflight') is not None:
-            raise DeliveryUncertain('上次发送结果未知，禁止自动重发；先核对 pending.json 的 inflight 与 receipts')
-        for index in range(self.state['next'], len(plan['items'])):
-            self.state['inflight'] = index
-            self.save()
-            try:
-                extra = {'timeout': SEND_TIMEOUT_SECONDS[self.name]} if self.name in SEND_TIMEOUT_SECONDS else {}
-                receipt = send(plan['items'][index], receipt_dir=self.directory / 'receipts', **extra)
-            except DeliveryUncertain:
-                raise
-            except RuntimeError:
-                self.state.pop('inflight', None)
-                self.save()
-                raise
-            self.state.setdefault('receipts', {})[str(index)] = receipt
-            self.state['next'] = index + 1
-            self.state.pop('inflight', None)
-            self.save()
-        if plan['after']:
-            write_json(Path(plan['after']['path']), plan['after']['value'])
-        print(plan['text'], end='' if plan['text'].endswith('\n') else '\n')
+        print(self.state['plan']['text'])
         self.path.replace(self.directory / 'last-run.json')
-        return 1 if plan['error'] else 0
+        return 0
 
 
 def main():
@@ -1692,23 +1447,23 @@ def main():
         return 0
     if not args.task:
         parser.error('task is required')
-    if is_dalton_mode() and args.task == US_TOPBOTTOM_TASK:
+    if args.task == US_TOPBOTTOM_TASK:
         try:
             return run_dalton_us_topbottom_preview()
         except Exception as exc:
             print(f'{args.task} 执行失败：{exc}', file=sys.stderr)
             return 1
-    if is_dalton_mode() and args.task == AI_CHAIN_TASK:
+    if args.task == AI_CHAIN_TASK:
         return run_dalton_ai_chain_preview()
-    if is_dalton_mode() and args.task == ETF_TASK:
+    if args.task == ETF_TASK:
         return run_dalton_etf_preview()
-    if is_dalton_mode() and args.task == VOL_SURFACE_TASK:
+    if args.task == VOL_SURFACE_TASK:
         return run_dalton_vol_surface_preview()
-    if is_dalton_mode() and args.task == E_WATCH_DAILY_TASK:
+    if args.task == E_WATCH_DAILY_TASK:
         return run_dalton_e_watch_daily_preview()
-    if is_dalton_mode() and args.task in PT_WATCHLIST_TASKS:
+    if args.task in PT_WATCHLIST_TASKS:
         return run_dalton_pt_watchlist_preview(args.task)
-    if is_dalton_mode() and args.task in CHINA_2C_TASKS:
+    if args.task in CHINA_2C_TASKS:
         return run_dalton_china_2c_preview(args.task)
     runner = Runner(args.task)
     runner.directory.mkdir(parents=True, exist_ok=True)
@@ -1722,27 +1477,7 @@ def main():
             runner = Runner(args.task)
             return runner.execute()
         except Exception as exc:
-            error = f'{args.task} 执行失败：{exc}'
-            if args.task == 'openclaw-config-backup':
-                backup_dir = _get_config_value('DALTON_DATA_TASK_OPENCLAW_BACKUP_DIR', 'DALTON_OPENCLAW_BACKUP_DIR')
-                if backup_dir:
-                    dest = Path(backup_dir).expanduser()
-                    yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y%m%d')
-                    exists = (dest / f'openclaw-config-{yesterday}.tar.gz.enc').exists()
-                    error += '\n昨日备份文件：' + ('存在，尚未验证可还原' if exists else '未找到')
-            print(error)
-            if 'plan' not in runner.state:
-                route_map = {
-                    'e-watch-daily': ('discord', V_DM or _get_config_value('DALTON_DATA_TASK_DISCORD_DM_TARGET')),
-                    'ai-chain-daily': ('discord', DEV or _get_config_value('DALTON_DATA_TASK_DISCORD_DEV_CHANNEL')),
-                    'hk-momentum-weekly': ('feishu', TRACKING or _get_config_value('DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID', 'DALTON_FEISHU_TRACKING_CHAT_ID')),
-                }
-                route = route_map.get(args.task)
-                if route and route[1] and not is_dalton_mode() and not os.environ.get('PYTEST_CURRENT_TEST'):
-                    try:
-                        send(message(*route, error))
-                    except Exception as send_error:
-                        print('失败通知也未发出：' + str(send_error))
+            print(f'{args.task} 执行失败：{exc}')
             return 1
 
 

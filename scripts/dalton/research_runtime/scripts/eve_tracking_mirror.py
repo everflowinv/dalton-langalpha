@@ -18,10 +18,13 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_CODE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -265,6 +268,173 @@ def _stage_image(path):
     return staged
 
 
+# ─── OpenClaw 命令行发送（旧研究桥专用）─────────────────────────────────
+# cron_command_tasks.send() 原样搬来：数据任务那份已删，旧研究桥 POST /notify 发飞书成功后
+# 仍靠它把卡片镜像到 Discord。随 12-19 删旧桥一起删除。
+
+DALTON_WRAPPER_ENV_VARS = (
+    'DALTON_OUTBOX_FILE',
+    'DALTON_RUN_ID',
+    'DALTON_RUN_DIR',
+    'DALTON_JOB_KEY',
+    'DALTON_NOTIFY_DRY_RUN',
+    'DALTON_PYTHON_BIN',
+)
+
+
+def is_dalton_mode() -> bool:
+    """Return True when running under the Dalton data-task wrapper or DALTON_NO_DIRECT_SEND."""
+    if os.environ.get('DALTON_NO_DIRECT_SEND', '').strip().lower() in ('1', 'true', 'yes'):
+        return True
+    return any(bool(os.environ.get(name, '').strip()) for name in DALTON_WRAPPER_ENV_VARS)
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Atomically write bytes via a same-directory unique temp file with fsync and cleanup."""
+    if target_path.is_symlink() or (target_path.exists() and target_path.is_dir()):
+        raise ValueError(f'目标写入路径非法：{target_path}')
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f'.tmp.{target_path.name}.',
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    fd_open = True
+    try:
+        fh = os.fdopen(fd, 'wb')
+        fd_open = False
+        with fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(target_path: Path, value: Any) -> None:
+    payload_bytes = (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    _atomic_write_bytes(target_path, payload_bytes, mode=0o600)
+
+
+def json_result(text, context='采集输出'):
+    """Accept a pretty-printed object or final JSON object after progress lines."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'(?m)^\s*\{', text):
+        try:
+            value, end = decoder.raw_decode(text[match.start():].lstrip())
+            if isinstance(value, dict) and not text[match.start():].lstrip()[end:].strip():
+                return value
+        except ValueError:
+            pass
+    raise ValueError(f'{context}没有返回完整 JSON')
+
+
+class DeliveryUncertain(RuntimeError):
+    """A send may have happened; do not retry without reconciliation."""
+
+
+def message_receipt(raw, channel):
+    """Allow CLI progress after a proven receipt, never an incomplete JSON object."""
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', raw)
+    try:
+        return json_result(text, '发送回执')
+    except ValueError:
+        candidates = []
+        for match in re.finditer(r'(?m)^\s*\{', text):
+            try:
+                value, _ = json.JSONDecoder().raw_decode(text[match.start():].lstrip())
+            except ValueError:
+                continue
+            if (isinstance(value, dict) and value.get('action') == 'send'
+                    and value.get('channel') == channel and value.get('messageId')):
+                candidates.append(value)
+        if len(candidates) == 1:
+            return candidates[0]
+        raise ValueError('发送回执缺失、截断或存在多个结果')
+
+
+def write_json(path, value):
+    _atomic_write_json(Path(path), value)
+
+def proven_text_delivery(payload, item):
+    """Treat a single-part direct text send with a unique platform message ID as delivered."""
+    if item.get('media') or payload.get('channel') != item['channel']:
+        return False
+    error = payload.get('error') or {}
+    msg = error.get('message', '') if isinstance(error, dict) else str(error)
+    inner = payload.get('payload') or {}
+    receipt = (inner.get('result') or {}).get('receipt') or {}
+    ids = receipt.get('platformMessageIds') or []
+    parts = receipt.get('parts') or []
+    return bool('claim was lost' in msg and inner.get('via') == 'direct'
+                and len(ids) == 1 and len(parts) == 1 and parts[0].get('kind') == 'text'
+                and ids[0] == payload.get('messageId') == receipt.get('primaryPlatformMessageId')
+                and receipt.get('sentAt'))
+
+
+def _openclaw_send(item, receipt_dir=None, timeout=120):
+    if is_dalton_mode():
+        raise RuntimeError('Dalton 模式禁止调用 openclaw 发送消息')
+    if os.environ.get('PYTEST_CURRENT_TEST'):
+        raise RuntimeError('测试环境禁止调用 openclaw 真实发送消息')
+    argv = ['openclaw', 'message', 'send', '--channel', item['channel'],
+            '--target', item['target'], '--json']
+    if item['text']:
+        argv += ['--message', item['text']]
+    if item.get('media'):
+        argv += ['--media', item['media']]
+    directory = receipt_dir or WS / 'state/cron-command/delivery-receipts'
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = directory / (datetime.now().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex)
+
+    def preserve(stdout, stderr, code):
+        paths = {}
+        for suffix, value in (('stdout', stdout), ('stderr', stderr)):
+            path = stem.with_suffix('.' + suffix)
+            path.write_bytes(value if isinstance(value, bytes) else (value or '').encode())
+            path.chmod(0o600)
+            paths[suffix] = str(path)
+        write_json(stem.with_suffix('.json'), {'returncode': code, **paths})
+
+    try:
+        result = subprocess.run(argv, cwd=WS, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        preserve(exc.stdout, exc.stderr, 'timeout')
+        raise DeliveryUncertain(f'发送超时，是否送达待核对；回执 {stem}') from exc
+    preserve(result.stdout, result.stderr, result.returncode)
+    try:
+        payload = message_receipt(result.stdout, item['channel'])
+    except ValueError as exc:
+        raise DeliveryUncertain(f'发送回执不完整，是否送达待核对；原始输出 {stem}') from exc
+    if payload.get('sentBeforeError') or payload.get('deliveryStatus') in ('partial', 'partial_failed', 'unknown'):
+        if proven_text_delivery(payload, item):
+            return payload
+        raise DeliveryUncertain(f'消息可能已部分送达，核对后再续发；回执 {stem}')
+    if result.returncode:
+        raise RuntimeError('消息发送失败：' + (result.stderr or result.stdout)[-1800:])
+
+    def failed(obj):
+        if isinstance(obj, dict):
+            if obj.get('ok') is False or obj.get('success') is False or obj.get('status') in ('error', 'failed'):
+                return True
+            if isinstance(obj.get('code'), int) and obj['code'] != 0:
+                return True
+            return any(failed(v) for v in obj.values())
+        return isinstance(obj, list) and any(failed(v) for v in obj)
+
+    if failed(payload):
+        raise RuntimeError('消息服务返回失败：' + json.dumps(payload, ensure_ascii=False)[-1800:])
+    return payload
+
+
 def _import_cron_command_tasks():
     try:
         import cron_command_tasks as cct
@@ -299,10 +469,10 @@ def mirror_card(card, label='', config=None, sender=None):
     run_dir = STATE / 'receipts' / (datetime.now().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:6])
     entry.update(messages_total=len(messages), media_total=len(media), sent=[])
     try:
-        cct = _import_cron_command_tasks()  # 复用 cron 那套 openclaw message send 回执校验
+        cct = _import_cron_command_tasks()  # 复用 message() 的附件校验
         if DATA_ROOT.is_dir():
             cct.WS = DATA_ROOT
-        send = sender or cct.send
+        send = sender or _openclaw_send
         for target in config.get('targets') or []:
             items = [cct.message(target['channel'], target['target'], m) for m in messages]
             items += [cct.message(target['channel'], target['target'], '', str(p)) for p in media]
