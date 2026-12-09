@@ -233,7 +233,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
             CapabilityId.GOOGLE_CALENDAR,
             CapabilityId.FEISHU_CALENDAR,
         ),
-        description="个人日历读写（Google 日历与飞书日历，按已启用能力门控）",
+        description="个人日历：查看 Google 日历与飞书日历；Google 日历可在本人确认后新建、修改或删除日程（按已启用能力门控）",
         setting_gate="dalton_enabled",
     ),
     DaltonToolRegistration(

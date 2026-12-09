@@ -816,9 +816,12 @@ def _converge_preferences_for_scopes(
     requested_scopes: Collection[str] | None = None,
     user_id: str | None = None,
     explicit_write_requested: bool | None = None,
+    tracker_write_requested: bool | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Converge optional capability preferences to match actually granted scopes (§3.3, §4.2(1)).
 
+    ``tracker_write_requested`` decides the earnings tracker write bit on its own when
+    given, so a re-authorization that only carries personal write along leaves it as is.
     Returns ``(updated_preferences, partial_grant_flag)``.
     """
     prefs = dict(base_preferences or {})
@@ -840,7 +843,12 @@ def _converge_preferences_for_scopes(
             prefs["calendar_write_authorized"] = False
         if explicit_write_requested is not None:
             requested_write = bool(explicit_write_requested)
-            if requested_write and owner_eligible and has_write:
+            tracker_requested = (
+                requested_write
+                if tracker_write_requested is None
+                else bool(tracker_write_requested)
+            )
+            if tracker_requested and owner_eligible and has_write:
                 prefs["tracker_calendar_write_authorized"] = True
             else:
                 prefs["tracker_calendar_write_authorized"] = False
@@ -1139,7 +1147,16 @@ async def start_oauth_authorization(
         target_scopes: list[str] = list(GOOGLE_IDENTITY_SCOPES)
         if norm_service == "calendar":
             target_scopes.extend(GOOGLE_CALENDAR_MIN_SCOPES)
-            if allow_tracker_calendar_write or allow_calendar_write:
+            keep_existing_write = (
+                not switch_account
+                and target_existing is not None
+                and has_capability(CapabilityId.GOOGLE_CALENDAR)
+                and (target_existing.preferences or {}).get("calendar_write_authorized")
+                is True
+            )
+            # Re-authorizing a writable connection (needs_reauth, rotated client) keeps
+            # write; the callback still drops it if the member picks another account.
+            if allow_tracker_calendar_write or allow_calendar_write or keep_existing_write:
                 target_scopes.append(GOOGLE_SCOPE_CALENDAR_EVENTS)
         else:
             target_scopes.extend(GOOGLE_GMAIL_MIN_SCOPES)
@@ -1207,14 +1224,9 @@ async def start_oauth_authorization(
     else:
         if norm_service == "calendar":
             feishu_scopes = list(FEISHU_CALENDAR_SCOPES)
-            if (
-                allow_calendar_write
-                or (
-                    not switch_account
-                    and has_capability(CapabilityId.FEISHU_CALENDAR)
-                    and is_calendar_write_authorized(target_existing)
-                )
-            ):
+            # Feishu calendar stays read-only for now: a re-authorization never carries
+            # write scopes along; only an explicit request adds them.
+            if allow_calendar_write:
                 feishu_scopes.extend(FEISHU_CALENDAR_WRITE_SCOPES)
         else:
             # Batch 2 Step 1 strictly requests §3.3 read-only Feishu mail scopes only.
@@ -1280,6 +1292,10 @@ async def start_oauth_authorization(
         expires_at=expires_at,
         browser_binding_hash=browser_binding_hash,
         expected_provider_account_id=expected_sub,
+        calendar_write_requested=bool(
+            norm_service == "calendar"
+            and (allow_calendar_write or allow_tracker_calendar_write)
+        ),
     )
 
     return StartAuthorizationResult(
@@ -2548,6 +2564,17 @@ async def handle_oauth_callback(
             if norm_provider == "google" and state_row.service == "calendar"
             else None
         )
+        existing = await db.get_connection(
+            state_row.user_id, norm_provider, state_row.service
+        )
+        # Without an explicit tick this time, write scopes in the request only carry the
+        # personal write along; the earnings tracker write bit stays what it was.
+        tracker_write_requested: bool | None = None
+        if explicit_tracker_write_requested and not state_row.calendar_write_requested:
+            tracker_write_requested = bool(
+                existing is not None
+                and (existing.preferences or {}).get("tracker_calendar_write_authorized") is True
+            )
         service_prefs, partial_grant = _converge_preferences_for_scopes(
             norm_provider,
             state_row.service,
@@ -2556,12 +2583,9 @@ async def handle_oauth_callback(
             requested_scopes=requested_list,
             user_id=state_row.user_id,
             explicit_write_requested=explicit_tracker_write_requested,
+            tracker_write_requested=tracker_write_requested,
         )
         granted_scopes_str = _format_scopes(granted_list)
-
-        existing = await db.get_connection(
-            state_row.user_id, norm_provider, state_row.service
-        )
         # Prefer Step 1's snapshotted baseline epoch when available so a concurrent disconnect
         # that deleted the row during exchange_code is NEVER mistaken for a fresh first connect.
         if state_row.baseline_existed is not None:
@@ -2585,16 +2609,17 @@ async def handle_oauth_callback(
         if (
             is_account_switch
             and state_row.service == "calendar"
-            and state_row.intent != OAuthIntent.SWITCH_ACCOUNT.value
-            and (existing is None or is_calendar_write_authorized(existing))
+            and not state_row.calendar_write_requested
         ):
-            # Write scopes in this request may have been kept from the previous account's
-            # authorization; the new account starts read-only until it asks for writes itself.
+            # Write scopes in this request were kept from the previous account's
+            # authorization (the member did not tick calendar write this time, as recorded on
+            # the OAuth state); the new account starts read-only until it asks for writes itself.
             requested_list = [
                 s for s in requested_list if not _is_calendar_write_scope(norm_provider, s)
             ]
             if explicit_tracker_write_requested is not None:
                 explicit_tracker_write_requested = False
+            tracker_write_requested = None
             # Keep the first pass's partial-grant result so the member still sees it.
             service_prefs, _ = _converge_preferences_for_scopes(
                 norm_provider,
@@ -2701,6 +2726,8 @@ async def handle_oauth_callback(
                 staged_confirm_prefs["_tracker_write_requested"] = bool(
                     explicit_tracker_write_requested
                 )
+            if tracker_write_requested is not None:
+                staged_confirm_prefs["_tracker_only_requested"] = tracker_write_requested
             try:
                 await _stage_pending_confirmation(
                     confirmation_hash=confirm_hash,
@@ -3105,6 +3132,7 @@ async def confirm_pending_integration(
             clean_prefs,
             user_id=user_id,
             explicit_write_requested=bool(explicit_req),
+            tracker_write_requested=raw_staged_prefs.get("_tracker_only_requested"),
         )
     eff_revoker = (
         revoker

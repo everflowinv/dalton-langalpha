@@ -519,7 +519,7 @@ async def test_private_surface_rejects_feishu_group_and_discord_channel_even_whe
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
+@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_dalton_calendar_write_real_langgraph_suspend_resume_consumes_original_approval_and_checks_version(
     monkeypatch: pytest.MonkeyPatch,
@@ -706,11 +706,21 @@ async def test_dalton_calendar_write_real_langgraph_suspend_resume_consumes_orig
     assert ver_payload["error"] == "event_version_changed"
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
 @pytest.mark.asyncio
 async def test_dalton_calendar_google_write_multi_round_elicitation_real_langgraph_resume_preserves_request_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Step 2 opens Google writes; this connection is authorized for writes.
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(db_mod.get_connection, return_value=_sample_conn(provider="google")),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     tid = str(uuid4())
     rid = str(uuid4())
     store = _InMemoryApprovalStore()
@@ -1094,7 +1104,7 @@ def test_personal_thread_excluded_from_computer_transcript_mount_and_redacted_in
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
+@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_calendar_write_payload_parity_single_time_update_description_and_feishu_attendees_rejection(
     monkeypatch: pytest.MonkeyPatch,

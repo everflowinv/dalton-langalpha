@@ -271,6 +271,7 @@ def normalize_google_event(raw: Mapping[str, Any], *, calendar_id: str) -> dict[
             elif isinstance(att, str) and att.strip():
                 attendees.append({"email": att.strip()})
 
+    organizer_raw = raw.get("organizer")
     ext_props = raw.get("extendedProperties")
     ext_dict = dict(ext_props) if isinstance(ext_props, Mapping) else None
     idem_key = str(raw.get("idempotency_key") or "").strip() or None
@@ -292,9 +293,25 @@ def normalize_google_event(raw: Mapping[str, Any], *, calendar_id: str) -> dict[
         "status": str(raw.get("status") or "confirmed"),
         "updated": raw.get("updated") or raw.get("etag"),
         "attendees": attendees,
+        # The MCP output documents an object; a bare email string is accepted too.
+        "organizer": (
+            {
+                "email": str(organizer_raw.get("email") or "").strip(),
+                "self": bool(organizer_raw.get("self")),
+            }
+            if isinstance(organizer_raw, Mapping)
+            else {"email": organizer_raw.strip(), "self": False}
+            if isinstance(organizer_raw, str) and organizer_raw.strip()
+            else None
+        ),
         "reminders": raw.get("reminders") or raw.get("overrideReminders"),
         "html_link": raw.get("htmlLink"),
     }
+    recurrence = raw.get("recurrence")
+    if isinstance(recurrence, list) and recurrence:
+        normalized["recurrence"] = [str(r) for r in recurrence]
+    if raw.get("recurringEventId"):
+        normalized["recurring_event_id"] = str(raw.get("recurringEventId"))
     if ext_dict is not None:
         normalized["extendedProperties"] = ext_dict
     if idem_key:
@@ -567,9 +584,13 @@ def build_google_event_write_args(
     reminders: Sequence[Mapping[str, Any]] | None = None,
     use_default_reminders: bool | None = None,
     event_id: str | None = None,
-    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """Build official Google Calendar MCP ``create_event`` / ``update_event`` arguments (§3.1(3), §5.1)."""
+    """Build official Google Calendar MCP ``create_event`` / ``update_event`` arguments (§3.1(3), §5.1).
+
+    ``attendees`` is the create-only full list, sent as Attendee objects; an update
+    sends ``addedAttendees`` / ``removedAttendeeEmails`` instead (built by the caller).
+    The MCP schema has no private extended properties, so no idempotency key is sent.
+    """
     args: dict[str, Any] = {"calendarId": calendar_id}
     if event_id is not None:
         args["eventId"] = event_id
@@ -596,8 +617,9 @@ def build_google_event_write_args(
             args["timeZone"] = tz_name or "UTC"
             args["allDay"] = False
     if attendees is not None:
-        cleaned = [str(e).strip() for e in attendees if str(e).strip()]
-        args["attendees"] = cleaned
+        args["attendees"] = [
+            {"email": str(e).strip()} for e in attendees if str(e).strip()
+        ]
     if reminders is not None:
         formatted_reminders: list[dict[str, Any]] = []
         for r in reminders:
@@ -612,10 +634,6 @@ def build_google_event_write_args(
         args["useDefaultReminders"] = False
     elif use_default_reminders is not None:
         args["useDefaultReminders"] = bool(use_default_reminders)
-    if idempotency_key and str(idempotency_key).strip():
-        args["extendedProperties"] = {
-            "private": {"dalton_idempotency_key": str(idempotency_key).strip()}
-        }
     return args
 
 

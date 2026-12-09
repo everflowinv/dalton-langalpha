@@ -918,6 +918,7 @@ async def test_tracker_owner_same_account_historical_calendar_write_and_explicit
         expires_at=now + timedelta(minutes=5),
         created_at=now,
         code_verifier="verifier-first-write",
+        calendar_write_requested=True,
     )
     oauth_svc._claim_google_oauth_state_coordinated.return_value = (write_state, False, False)  # type: ignore[attr-defined]
     integrations_db.get_connection.return_value = None  # type: ignore[attr-defined]

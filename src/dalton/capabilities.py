@@ -117,8 +117,8 @@ class CapabilityId(StrEnum):
     PROBLEM_REPORTS = "problem_reports"  # 内部运行问题工单上报工具（report_issue）
     NATIVE_OAUTH_SYNC = "native_oauth_sync"  # 私有订阅 OAuth 模型目录与同步面板
     COLLEAGUE_SHARING = "colleague_sharing"  # 同事工作区共享与智能体跨区访问
-    GOOGLE_CALENDAR = "google_calendar"  # 个人 Google 日历 OAuth 连接与对话工具
-    FEISHU_CALENDAR = "feishu_calendar"  # 个人飞书日历 OAuth 连接与对话工具
+    GOOGLE_CALENDAR = "google_calendar"  # 个人 Google 日历 OAuth 连接与对话工具（查看日程，确认后新建、修改、删除）
+    FEISHU_CALENDAR = "feishu_calendar"  # 个人飞书日历 OAuth 连接与对话工具（查看日程）
     FEISHU_MAIL = "feishu_mail"  # 个人飞书邮箱 OAuth 连接与对话工具
     GOOGLE_GMAIL = "google_gmail"  # 个人 Gmail OAuth 连接与对话工具
     UPSTREAM_RESEARCH_SKILLS = "upstream_research_skills"  # 上游 langalpha-research 技能包与上游 onboarding（Core 默认开，Everflow 默认关）
@@ -297,14 +297,14 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
     CapabilitySpec(
         id=CapabilityId.GOOGLE_CALENDAR,
-        description="个人 Google 日历连接与日程读写",
+        description="个人 Google 日历连接：查看日程，经本人确认后新建、修改或删除日程",
         depends_on=(),
         everflow_default=True,
         core_default=False,
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_CALENDAR,
-        description="个人飞书日历连接与日程读写",
+        description="个人飞书日历连接：在私密对话中查看日程",
         depends_on=(),
         everflow_default=True,
         core_default=False,

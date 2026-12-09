@@ -724,7 +724,7 @@
       "idSavedPlaceholder": "已设置，输入新值可覆盖",
       "readonlyConfiguredPlaceholder": "已配置（只读）",
       "readonlyUnsetPlaceholder": "未设置（只读）",
-      "connectorSwitchDescGoogleCalendar": "开启后，成员可在「设置 → 外部集成」连接个人 Google 日历，在对话中查询日程与空闲时间。",
+      "connectorSwitchDescGoogleCalendar": "开启后，成员可在「设置 → 外部集成」连接个人 Google 日历，在私密对话中查看日程，并在本人确认后新建、修改或删除日程。",
       "connectorSwitchDescGoogleGmail": "开启后，成员可在「设置 → 外部集成」连接个人 Gmail，在对话中检索邮件与起草草稿。",
       "connectorSwitchDescFeishuCalendar": "开启后，成员可在「设置 → 外部集成」连接个人飞书日历，在对话中查询日程与空闲时间。",
       "connectorSwitchDescFeishuMail": "开启后，成员可在「设置 → 外部集成」连接个人飞书邮箱，在对话中检索与处理邮件。",
@@ -1096,7 +1096,7 @@
     "notifyTargetsLabel": "消息推送与接收账号",
     "notifyTargetsDesc": "控制全部自动任务推送总开关，并勾选接收推送的已绑定账号。",
     "personalIntegrationsLabel": "个人日历与邮箱连接",
-    "personalIntegrationsDesc": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查询日程、查看空闲时段，并在确认后创建、修改或删除日程。",
+    "personalIntegrationsDesc": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程；Google 日历还可在你确认后新建、修改或删除日程。",
     "personalCalendarWrite": {
       "readOnly": "只读",
       "writable": "可写",
