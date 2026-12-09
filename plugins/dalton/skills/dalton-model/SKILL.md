@@ -101,6 +101,18 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - 若 `workflow.enabled` 开启但工具列表暂未出现 `RunWorkflow`，先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 后重试。
 - 用户反馈冻结窗格或分节标题行底色问题时，可运行 `python3 .agents/skills/dalton-model/scripts/model_style.py fix-view <当前模型路径> --out <下一版本路径>` 生成下一版本。
 
+### 定点修改（只改驱动假设格）
+
+已有登记模型、本轮新信息只改变几个驱动假设（模型里手填、其余行由公式算出的假设格，如增速、利润率）时，其他技能在本次运行里直接按下面顺序基于起点模型生成新版本（区别于上文第 4 步检查回路中的原地修复）。填新季度实际值、滚动加季度和新建模型按上文「二、标准执行流程（`company-model` 工作流）」执行。`<起点模型>` 是 `data/models.json` 当前版本的文件，`<R>` 是 `research/<YYYY-MM-DD>-fix-<TICKER>/`（与当天 `company-model` 的研究目录分开），`<脚本目录>` 是 `.agents/skills/dalton-model/scripts`。
+
+1. 运行 `python3 <脚本目录>/model_edit.py next-path --workspace-dir . --ticker <TICKER> --baseline <起点模型>` 取得 `<新版本路径>`；运行 `python3 <脚本目录>/model_fingerprint.py <起点模型> --ticker <TICKER> --out <R>/model_dump/<TICKER>-fingerprint.json` 提取基线指纹。
+2. 编辑计划 `<R>/model_dump/fix_plan.json` 的 `cell_edits`（单元格修改列表）只写驱动假设格（`{"sheet": ..., "cell": ..., "value": ...}`），并填写 `changelog_entry`（变更记录条目）。运行 `python3 <脚本目录>/model_edit.py apply --baseline <起点模型> --ticker <TICKER> --plan <R>/model_dump/fix_plan.json --out <新版本路径> --workspace-dir . --fingerprint <R>/model_dump/<TICKER>-fingerprint.json --coord-map-out <R>/model_dump/coord_map.json --mode update`。
+3. `python3 <脚本目录>/model_consensus.py diff --model <新版本路径> --ticker <TICKER> --research-dir <R> --consensus <最近的 consensus_items.json>` 刷新与一致预期的差异表。
+4. `python3 <脚本目录>/model_check.py check --workspace . --ticker <TICKER> --research-dir <R> --candidate <新版本路径> --baseline <起点模型> --fingerprint <R>/model_dump/<TICKER>-fingerprint.json --coord-map <R>/model_dump/coord_map.json --workflow company-model --mode update --fix-round 0 --manual` 检查一遍；检查发现的未解决问题写进新版本登记的 `reason`（变更原因）。
+5. 两项结果都可用时才登记：第 2 步 `apply` 返回的 `recalc_status`（复算状态）为 `success`，第 4 步 `final_status`（最终检查状态）不是 `failed_unusable`（不可用）；任一项不满足就按下文写模型待办。第 3 步差异表的 `empty_reason`（为空原因）为 `not_run`（例如缺一致预期比对文件）时照常登记，报告里注明「本轮缺少可比数据」。登记沿用「三、收尾登记、完成核对与回复格式」第 1 条的 `knowledge_read` / `knowledge_update(doc="models")` 写法，但跳过其中运行 `model_actuals_autofill.py status` 的一步：`path` 写工作区相对路径（`model/<TICKER>-model-vNN.xlsx`，由 `<新版本路径>` 去掉工作区目录前缀得到），`actuals_through` 照抄上一版（上一版没有这个字段时省略），`key_outputs` 更新改动的驱动和受影响的结果。
+
+报告里写一句：「本轮更新模型 v02 → v03：驱动 A 由 a1 到 a2；FY2027 EPS 由 x1 到 x2；与一致预期差异由 d1 到 d2，理由……」。任何一步没做成时，报告沿用原版本的数字，并在议程写一条模型待办（`open_questions`，问题以「【模型】」开头，写明要改的驱动、依据和期间；`knowledge_update` 必须带 `reason`，议程写法见 `.agents/skills/dalton-agenda/SKILL.md`）。
+
 ## 三、收尾登记、完成核对与回复格式
 
 1. **知识层模型登记**：

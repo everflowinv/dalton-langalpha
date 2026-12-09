@@ -169,7 +169,15 @@ async def test_dalton_model_stays_enabled_when_dependents_are_enabled(tmp_path: 
     dependents = {name for name, skill in builtin_skills().items() if layer in skill.requires}
     assert expected_dependents <= dependents
     assert layer not in resolve_disabled_skills({layer})
-    assert resolve_disabled_skills({layer, *dependents}) == frozenset({layer, *dependents})
+    # A dependent stays while a skill requiring it stays (dalton-bullbear-tracker is required
+    # by several scheduled skills), so disabling every skill that leads to the layer drops it.
+    leads_to_layer = set(dependents)
+    while extra := {
+        name for name, skill in builtin_skills().items()
+        if name not in leads_to_layer and leads_to_layer & set(skill.requires)
+    }:
+        leads_to_layer |= extra
+    assert resolve_disabled_skills({layer, *leads_to_layer}) == frozenset({layer, *leads_to_layer})
 
     for name in (layer, *expected_dependents):
         skill_dir = tmp_path / name

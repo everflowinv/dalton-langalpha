@@ -237,7 +237,8 @@
       "in_sandbox": true,
       "requires": [
         "dalton-thesis-delta",
-        "dalton-conventions"
+        "dalton-conventions",
+        "dalton-model"
       ]
     },
     "dalton-call": {

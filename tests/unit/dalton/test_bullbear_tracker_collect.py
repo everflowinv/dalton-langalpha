@@ -134,6 +134,10 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# Workspaces built by `_workspace` register no model, so every packet carries this status.
+_NO_MODEL_STATUS = collect_mod.house_model_status(Path("/nonexistent-workspace-for-tests"))
+
+
 def _expected_origin_packet_with_ae_fresh(expected_json: str) -> str:
     """原 origin/dalton/main 基准未带 AE 首页 params.fresh=True 与配置项 search_in；补入后应逐字节一致。"""
     obj = json.loads(expected_json)
@@ -159,6 +163,13 @@ def _expected_origin_packet_with_ae_fresh(expected_json: str) -> str:
         if isinstance(req, dict):
             req.pop("route", None)
             req.pop("operation", None)
+    # Coverage step 2: the packet carries the house model status right after the consensus back-out.
+    with_house: dict[str, Any] = {}
+    for key, value in obj.items():
+        with_house[key] = value
+        if key == "implied_model":
+            with_house["house_model"] = _NO_MODEL_STATUS
+    obj = with_house
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -182,7 +193,10 @@ def _expected_origin_md_for_split_connectors(expected_md: str) -> str:
                         req.pop("operation", None)
                 line = f"{prefix}{json.dumps(parsed, ensure_ascii=False)}`\n"
         out_lines.append(line)
-    return "".join(out_lines)
+    # Coverage step 2: the back-out section names its source; a house model section follows it.
+    text = "".join(out_lines).replace("\n## 隐含费用\n", "\n## 隐含费用（一致预期倒推）\n", 1)
+    house = "## 本方模型\n" + _NO_MODEL_STATUS["md"]
+    return text.replace("\n## 内部库\n", f"\n{house}\n## 内部库\n", 1)
 
 
 def _ae_state(until: str, marker: str) -> dict[str, Any]:
