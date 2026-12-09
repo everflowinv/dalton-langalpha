@@ -542,7 +542,7 @@ async def astream_agent_workflow(
                 # shared turn's member context reads the rest.
                 own_profile = await identity.own_profile()
                 user_profile = identity.stated(own_profile)
-                # DALTON-HOOK(i18n): a user with no saved users.locale gets the Dalton default (zh-CN), matching the web UI
+                # DALTON-HOOK(i18n): apply profile-aware default for unset users.locale (everflow -> zh-CN, core -> leave unset)
                 from src.dalton.user_locale import with_default_locale
 
                 user_profile = with_default_locale(user_profile)
