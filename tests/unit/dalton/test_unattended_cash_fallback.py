@@ -568,7 +568,7 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     get_dalton_config.cache_clear()
     port_unused = create_autospec(LocalBudgetPort, instance=True)
     with patch(
-        "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+        "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
         new=AsyncMock(return_value=None),
     ):
         refused_tm, refused_err = await resolve_subagent_quota_fallback(
@@ -612,7 +612,7 @@ async def test_switch_off_human_and_task_subagent_parity_with_main(
     )
     with (
         patch(
-            "harness.agent.middleware.model_resilience.check_oauth_quota_cooldown",
+            "src.dalton.llm.model_resilience_dalton.check_oauth_quota_cooldown",
             new=AsyncMock(return_value=None),
         ),
         patch(

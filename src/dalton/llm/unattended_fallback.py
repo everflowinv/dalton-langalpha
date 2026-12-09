@@ -386,7 +386,7 @@ def build_quota_cooldown_key(
         return None
     from src.dalton.credentials import credential_user_id
     from src.dalton.llm.antigravity_series import quota_cooldown_target
-    from harness.agent.middleware.model_resilience import _QUOTA_EXHAUSTED_REDIS_PREFIX
+    from src.dalton.llm.model_resilience_dalton import _QUOTA_EXHAUSTED_REDIS_PREFIX
 
     if str(user_id) == "platform":
         cred_user = "platform"
@@ -545,7 +545,7 @@ async def inspect_subscription_availability(
     cooldown_key: str | None = None
     if client is not None:
         try:
-            from harness.agent.middleware.model_resilience import quota_redis_key
+            from src.dalton.llm.model_resilience_dalton import quota_redis_key
 
             cooldown_key = quota_redis_key(mk, client, user_id=user_id)
         except Exception:
@@ -837,7 +837,7 @@ def is_quota_or_auth_switch_trigger(exc: BaseException | None) -> bool:
         return False
 
     from src.dalton.llm.oauth_refresh import get_transient_oauth_refresh_error
-    from harness.agent.middleware.model_resilience import _RemoteQuotaExhaustedError
+    from src.dalton.llm.model_resilience_dalton import _RemoteQuotaExhaustedError
     from src.server.services.oauth_health import OAuthReauthRequired, OAuthRefreshUnavailable
     from src.server.services.oauth_protocol import OAuthPlanNoApiAccess
 
@@ -1676,7 +1676,7 @@ class ChannelTurnQuotaFallbackController:
 
         if primary_client is not None and primary_name:
             try:
-                from harness.agent.middleware.model_resilience import quota_redis_key
+                from src.dalton.llm.model_resilience_dalton import quota_redis_key
 
                 ckey = quota_redis_key(primary_name, primary_client, user_id=self.user_id)
                 if ckey and ckey not in self.failed_cooldown_keys:

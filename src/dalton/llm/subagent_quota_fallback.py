@@ -374,7 +374,7 @@ async def resolve_subscription_pool_fallback(
     and ``acquire_fallback_candidate_live``). Every candidate MUST belong to the resolved
     ``$0`` subscription pool and pass the same admission gate (paid models are never chosen).
     """
-    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from src.dalton.llm.model_resilience_dalton import check_oauth_quota_cooldown
     from src.dalton.llm.unattended_fallback import (
         acquire_fallback_candidate_live,
         inspect_subscription_availability,
@@ -727,7 +727,7 @@ async def resolve_subagent_quota_fallback(
     Returns ``(fallback_task_model, "")`` on success, or ``(None, error_message)``
     when the cooldown is not eligible for fallback or no usable fallback is available.
     """
-    from harness.agent.middleware.model_resilience import check_oauth_quota_cooldown
+    from src.dalton.llm.model_resilience_dalton import check_oauth_quota_cooldown
 
     unattended_cash_active = _is_unattended_cash_active(unattended_turn)
     if not is_quota_fallback_eligible(
