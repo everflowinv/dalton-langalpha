@@ -882,11 +882,37 @@ def prepare_automation_report_content(
             "expected_item_count": 1,
         }, None
     assert card_list is not None
+    stored, card_err = prepare_card_batch(card_list, report_card_sender())
+    if card_err or stored is None:
+        return None, card_err or "invalid_card"
+    digest = automation_report_content_sha256(
+        profile=profile,
+        content_kind="cards",
+        cards=stored,
+        failure_text=None,
+    )
+    return {
+        "content_kind": "cards",
+        "cards": stored,
+        "failure_text": None,
+        "content_sha256": digest,
+        "expected_item_count": len(stored),
+    }, None
+
+
+def prepare_card_batch(
+    card_list: Sequence[Any],
+    sender: ChannelCardSender | None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Check one card batch against ``sender`` and the batch limits; split oversized cards.
+
+    Returns ``(stored_cards, None)`` or ``(None, code)``. Shared by saved
+    reports and card pushes so both store the same bytes.
+    """
     if len(card_list) == 1 and isinstance(card_list[0], list):
         card_list = card_list[0]
     if not card_list or len(card_list) > MAX_CARDS:
         return None, "invalid_card"
-    sender = report_card_sender()
     if sender is None:
         return None, "invalid_card"
     stored: list[dict[str, Any]] = []
@@ -917,19 +943,7 @@ def prepare_automation_report_content(
         return None, "invalid_card"
     if len(encoded) > MAX_CARD_JSON_BYTES:
         return None, "content_too_large"
-    digest = automation_report_content_sha256(
-        profile=profile,
-        content_kind="cards",
-        cards=stored,
-        failure_text=None,
-    )
-    return {
-        "content_kind": "cards",
-        "cards": stored,
-        "failure_text": None,
-        "content_sha256": digest,
-        "expected_item_count": len(stored),
-    }, None
+    return stored, None
 
 
 def aggregate_report_delivery(

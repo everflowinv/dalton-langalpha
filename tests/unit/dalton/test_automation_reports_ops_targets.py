@@ -256,12 +256,16 @@ class _InMemoryReportOpsDB:
                             and r["target"] == tgt
                         ]
                         return
+                    sources = (
+                        ("card_push",)
+                        if "'card_push'" in s
+                        else ("automation_report", "automation_report_failure_alert")
+                    )
                     rows = [
                         copy.deepcopy(r)
                         for r in sorted(db.deliveries, key=lambda x: (x["target"], x["delivery_id"]))
                         if r["execution_id"].lower() == eid
-                        and r["payload_json"].get("source")
-                        in ("automation_report", "automation_report_failure_alert")
+                        and r["payload_json"].get("source") in sources
                     ]
                     return
 
