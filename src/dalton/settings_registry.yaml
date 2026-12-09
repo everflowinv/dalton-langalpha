@@ -1606,7 +1606,7 @@ settings:
       - call_hurdle_annual
       - anchor_stale_days
       - anchor_stale_move
-    note: 管理员改团队一套，外部成员改自己的一套（管理员也可代改）；研究总监经确认卡修改；已保存的版本保留保存时的门槛，论点下次更新时用当前生效的门槛
+    note: 管理员改团队一套，外部成员改自己的一套（管理员也可代改）；研究总监经确认卡修改；已保存的论点版本保留保存时的门槛快照；论点下次更新时改用当前生效的门槛
 
   - key: deployment_settings.DALTON_OPS_NOTIFY_TARGETS
     stored_in: deployment_settings（name = 'DALTON_OPS_NOTIFY_TARGETS'，pgcrypto 加密，复用 dalton_deployment_settings_audit 审计）

@@ -45,7 +45,7 @@
 
 ## Gate 5：赔率裁决达标且下行受控（Breakeven Verdict & High Conviction Paths）
 - **通过标准（直接取 `knowledge_update(doc="thesis", dry_run=True)` 返回的赔率计算摘要，严禁心算）**：
-  - **判定看哪一行**：做多一律看摘要里「做多高确信推荐」那一行（所需胜率、达标终值、价格区间下端是否无需 bull 即达标、全部权重组合是否都过）；摘要没有这一行，说明它的门槛与看多门槛相同，看「盈亏平衡所需概率」里的看多结果。做空看看空结果。本门禁的每一条通过与不通过都按这一行判断，`conviction` 填 `high` 或 `medium` 都一样；
+  - **判定看哪一行**：做多一律看摘要里「做多高确信推荐」那一行（所需胜率、达标终值、价格区间下端是否无需 bull 即达标、全部权重组合是否都过）；摘要没有这一行时，说明做多高确信推荐门槛与看多门槛相同，看「盈亏平衡所需概率」里的看多结果。做空看「盈亏平衡所需概率」里的看空结果。本门禁的每一条判断都以这一行为准，无论 `conviction`（确信度）填 `high` 还是 `medium`；
   - 按上面那一行，所主张方向两行测试权重的胜率裁决都**显著高于门槛**（`thesis.underwriting.breakeven_verdict` 中每条 `verdict` 填 **`"clearly_above"`**）；
   - 不利方向价带端点相对基准股价的亏损幅度不超过摘要里的立即行动不利波动上限（`max_adverse_move_act_now`；多头看 `bear` 价带下沿，空头看 `bull` 价带上沿且须同时具备逼空压力情景 `underwriting.stress` 与已知借券成本 `underwriting.borrow_cost_annual`）；
   - 若给出 `conviction = "high"`（高确信），还必须满足以下两条路径之一（且估值倍数变动占目标回报比例 > 50% 时重估机制必须已在现金流中兑现，即 `underwriting.rerating_observed=true` 并附 `rerating_sources`）：

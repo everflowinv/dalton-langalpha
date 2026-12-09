@@ -105,12 +105,12 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
         config: RunnableConfig = None,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> Command:
-        """查看或修改赔率门槛（判断论点赔率够不够时用的几条数字）。
+        """查看或修改赔率门槛（判断论点赔率是否达标的一组参数）。
 
-        - `get`：查看当前生效的门槛（按当前工作区的属主取值：内部成员与公司工作区用团队一套，外部成员的工作区用他自己的一套，没设过的项沿用团队值），并返回默认值、团队一套和（外部成员）自己的一套。
+        - `get`：查看当前生效的门槛（按当前工作区的属主取值：内部成员与公司工作区用团队一套，外部成员的工作区用其自己的一套，未设项沿用团队值），并返回默认值、团队一套及外部成员自己的一套（仅外部成员返回）。
         - `set`：只改 `values` 里给出的项，某项传 `null` 表示该项恢复默认（外部成员恢复为沿用团队值）。
         - `reset`：整套恢复默认（外部成员恢复为整套沿用团队值）。
-        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的版本保留保存时的门槛；论点下次更新时用当前生效的门槛。
+        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的论点版本保留保存时的门槛快照；论点下次更新时改用当前生效的门槛。
 
         Args:
             action: `"get"`、`"set"` 或 `"reset"`。
@@ -204,7 +204,7 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                     else f"{_fmt(k, after_eff[k])}（数值不变）"
                 )
                 if pinned:
-                    text += f"；将固定为明确设置，之后不再跟随{fallback_label}"
+                    text += f"；将固定为单独设置，之后不再跟随{fallback_label}"
                 elif released:
                     text += "；将恢复沿用团队值" if tier == "external" else "；将恢复使用默认值"
                 card_args[MANDATE_FIELD_LABELS[k]] = text
