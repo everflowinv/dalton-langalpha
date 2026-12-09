@@ -715,19 +715,10 @@ async def _read_workspace_computer_snapshot(
 
 
 def _conn_supports_sql_locks(conn: Any) -> bool:
-    """Return True when *conn* is a psycopg AsyncConnection (real or cursor-configured autospec)."""
-    from unittest.mock import NonCallableMock
-
+    """Return True when *conn* is a psycopg AsyncConnection."""
     from psycopg import AsyncConnection
 
-    if conn is None or not isinstance(conn, AsyncConnection):
-        return False
-    cursor_attr = getattr(conn, "cursor", None)
-    if not callable(cursor_attr):
-        return False
-    if isinstance(conn, NonCallableMock):
-        return getattr(cursor_attr, "side_effect", None) is not None
-    return True
+    return isinstance(conn, AsyncConnection)
 
 
 def _make_schedule_refusal(

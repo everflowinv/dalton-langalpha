@@ -2404,7 +2404,7 @@ async def test_r3_1_patch_concurrencies_only_update_explicit_fields_inside_lock(
         "members": set(),
     }
 
-    async def _tier(uid: str | None) -> str:
+    async def _tier(uid: str | None, *, conn: Any = None) -> str:
         return "internal"
 
     monkeypatch.setattr(
@@ -3063,7 +3063,7 @@ async def test_r3_7_first_public_publish_rechecks_admin_inside_commit_lock(
     monkeypatch.setenv("DALTON_ARTIFACT_PUBLISHING_ENABLED", "1")
     tier_state = {"adm-1": "admin"}
 
-    async def _tier(uid: str | None) -> str:
+    async def _tier(uid: str | None, *, conn: Any = None) -> str:
         return tier_state.get(str(uid or ""), "external")
 
     monkeypatch.setattr(
@@ -3248,7 +3248,7 @@ async def test_r4_1a_concurrent_owner_downgrade_to_own_blocks_pending_admin_titl
     }
     tiers = {"int-owner": "internal", "adm-b": "admin"}
 
-    async def _tier(uid: str | None) -> str:
+    async def _tier(uid: str | None, *, conn: Any = None) -> str:
         return tiers.get(str(uid or ""), "external")
 
     monkeypatch.setattr(
@@ -3446,7 +3446,7 @@ async def test_r4_1b_concurrent_owner_downgrade_to_own_blocks_pending_admin_dele
     }
     tiers = {"int-owner": "internal", "adm-b": "admin"}
 
-    async def _tier(uid: str | None) -> str:
+    async def _tier(uid: str | None, *, conn: Any = None) -> str:
         return tiers.get(str(uid or ""), "external")
 
     monkeypatch.setattr(

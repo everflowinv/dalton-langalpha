@@ -11,7 +11,6 @@ so the three surfaces cannot drift on who sees what.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import inspect
 import logging
 from datetime import datetime
 from typing import Any
@@ -156,10 +155,7 @@ async def _load_colleague_workspace_state(
     try:
         from src.dalton.sharing import list_team_workspaces
 
-        team_kw: dict[str, Any] = {}
-        if conn is not None and "conn" in inspect.signature(list_team_workspaces).parameters:
-            team_kw["conn"] = conn
-        for member in await list_team_workspaces(user_id, **team_kw):
+        for member in await list_team_workspaces(user_id, conn=conn):
             member_uid = str(member.get("user_id") or "").strip()
             member_name = member.get("display_name") or member.get("name")
             member_email = member.get("email")

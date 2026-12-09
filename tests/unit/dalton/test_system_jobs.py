@@ -208,6 +208,12 @@ def _wire_store(monkeypatch: pytest.MonkeyPatch, store: _InMemoryAutomationsStor
         "get_db_connection",
         create_autospec(schedule_mod.get_db_connection, side_effect=_fake_get_db_conn),
     )
+    # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
+    monkeypatch.setattr(
+        schedule_mod,
+        "_conn_supports_sql_locks",
+        create_autospec(schedule_mod._conn_supports_sql_locks, return_value=False),
+    )
     monkeypatch.setattr(
         auto_db,
         "lock_user_automations",

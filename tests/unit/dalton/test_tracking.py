@@ -62,6 +62,12 @@ def _install_fake_automation_store(
     store: list[dict[str, Any]] = list(initial_rows or [])
     seq = {"val": len(store) + 1}
     lock_conn = _make_tx_lock_conn()
+    # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
+    monkeypatch.setattr(
+        schedule_mod,
+        "_conn_supports_sql_locks",
+        create_autospec(schedule_mod._conn_supports_sql_locks, return_value=False),
+    )
     observed_conns: dict[str, list[Any]] = {
         "lock": [],
         "list_all": [],

@@ -543,6 +543,12 @@ async def test_dalton_schedule_automation_tool_saves_clears_lists_and_docs(monke
     assert "reasoning_effort" in (sched.description or "")
 
     lock_conn = create_autospec(AsyncConnection, instance=True)
+    # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
+    monkeypatch.setattr(
+        schedule_mod,
+        "_conn_supports_sql_locks",
+        create_autospec(schedule_mod._conn_supports_sql_locks, return_value=False),
+    )
 
     @asynccontextmanager
     async def _tx(*_a: Any, **_kw: Any):
@@ -926,6 +932,12 @@ async def test_dalton_schedule_automation_revalidates_effort_in_locked_row_recon
     sched = tools["dalton_schedule_automation"]
 
     lock_conn = create_autospec(AsyncConnection, instance=True)
+    # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
+    monkeypatch.setattr(
+        schedule_mod,
+        "_conn_supports_sql_locks",
+        create_autospec(schedule_mod._conn_supports_sql_locks, return_value=False),
+    )
 
     @asynccontextmanager
     async def _tx(*_a: Any, **_kw: Any):

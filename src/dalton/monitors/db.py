@@ -872,17 +872,10 @@ def _signature_accepts_conn(fn: Any) -> bool:
     )
 
 
-def _accepts_conn_kwarg(fn: Any) -> bool:
-    side_effect = getattr(fn, "side_effect", None)
-    if callable(side_effect):
-        return _signature_accepts_conn(side_effect)
-    return _signature_accepts_conn(fn)
-
-
 async def _call_with_optional_conn(
     fn: Callable[..., Awaitable[Any]], arg: str, *, conn: Any
 ) -> Any:
-    if conn is not None and _accepts_conn_kwarg(fn):
+    if conn is not None and _signature_accepts_conn(fn):
         return await fn(arg, conn=conn)
     return await fn(arg)
 
