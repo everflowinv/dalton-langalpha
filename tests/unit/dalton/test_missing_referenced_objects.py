@@ -10,7 +10,7 @@ Covers:
      ``local_backup_set.emit_missing_referenced_alert``) each report ONCE with total count
      and first 10 keys.
 2. Exceeding threshold (default 50, configurable via ``DALTON_BACKUP_MAX_MISSING_REFS``) -> fails.
-3. Missing referenced object on main bucket (``dalton-main`` or ``role='main'``) -> always fails.
+3. Missing referenced object on the main bucket (``role='main'``) -> always fails.
 4. Restore verification (``backup_lib.verify_restored_references``, ``backup_lib verify-restored-refs``,
    and ``storage_refs.reconcile_inventory_against_manifest``):
    - Known missing objects registered in manifest are reported and NOT treated as restore failures.
@@ -544,7 +544,6 @@ def test_missing_referenced_exceeds_threshold_fails_and_env_override(
     [
         ("dalton-main", ("main",), "main"),
         ("dalton-storage", ("main",), "main"),
-        ("dalton-main", ("asr",), "asr"),
     ],
 )
 def test_missing_referenced_on_main_bucket_always_fails(
@@ -554,7 +553,7 @@ def test_missing_referenced_on_main_bucket_always_fails(
     roles: tuple[str, ...],
     bucket_role: str,
 ) -> None:
-    """Even 1 missing referenced object on dalton-main or role='main' MUST fail backup."""
+    """Even 1 missing referenced object on the role='main' bucket MUST fail backup."""
     blob_data = b"workspace-blob-bytes"
     inventory = storage_refs.SnapshotRefInventory(
         references=[

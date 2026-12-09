@@ -4,7 +4,7 @@ Shared by ``scripts/dalton/configure_minio.sh`` (Everflow & Standalone) and
 ``scripts/standalone/minio_init.py`` (Standalone Core Batch 3).
 
 Roles:
-- ``main`` (e.g. ``dalton-main`` / ``dalton-storage``):
+- ``main``:
   - Versioning: ``Status=Enabled`` (once enabled, S3/MinIO versioning can only
     be suspended, never fully turned off).
   - Lifecycle rules (scoped by ``<STORAGE_KEY_PREFIX>``):

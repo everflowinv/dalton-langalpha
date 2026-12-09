@@ -25,6 +25,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from psycopg.rows import dict_row
 
+from src.dalton.storage_key_prefixes import ALL_STORAGE_KEY_ROOTS
 from src.server.contracts.turn_kinds import NOTIFICATION_QUERY_TYPES
 from src.server.services.history.replay.lines import Line
 
@@ -80,21 +81,7 @@ _IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {"png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "avif"}
 )
 
-_STORAGE_SENSITIVE_SEGMENTS: tuple[str, ...] = (
-    "response-images",
-    "attachments",
-    "widgets",
-    "chat-uploads",
-    "private-media",
-    "blobs",
-    "uploads",
-    "provenance",
-    "memo",
-    "user-skills",
-    "org-library",
-    "channel-snapshots",
-    "transcriptions",
-)
+_STORAGE_SENSITIVE_SEGMENTS: tuple[str, ...] = ALL_STORAGE_KEY_ROOTS
 
 _API_PROTECTED_PREFIXES: tuple[str, ...] = (
     "/api/v1/threads/",
@@ -157,7 +144,7 @@ _API_REL_URL_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:"
     r"/api/v1/(?:threads|public/shared|workspaces|wsfiles|artifacts|dalton/monitors/(?:g|public)|share-links|pairings|attachments|dalton/chat-uploads)[^\s<>\"'`)\]}（）「」『』【】，《》。；：！？]*"
     r"|__wsref__/[^\s<>\"'`)\]}（）「」『』【】，《》。；：！？]*"
-    r"|/?(?:private-media|response-images|attachments|widgets|chat-uploads|blobs|uploads|provenance|memo|user-skills|org-library|channel-snapshots|transcriptions)/[^\s<>\"'`)\]}（）「」『』【】，《》。；：！？]*"
+    r"|/?(?:" + "|".join(map(re.escape, _STORAGE_SENSITIVE_SEGMENTS)) + r")/[^\s<>\"'`)\]}（）「」『』【】，《》。；：！？]*"
     r")",
     re.IGNORECASE,
 )
