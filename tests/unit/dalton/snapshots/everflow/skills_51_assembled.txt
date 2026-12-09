@@ -21699,6 +21699,7 @@ Three things per sector: the metrics a pillar can actually rest on, the warning 
 ## 4. `thesis` 第 2 版完整写入样例（含 `market_view`、`house_view`、`underwriting`）
 
 - `underwriting.stress`（压力情景）与 `borrow_cost_annual`（年化借券成本）：当 `house_view.actionability` 为 `"act_now"` 时必填 `underwriting.stress`（含 `calc`、`condition`、`needs_financing`；空头用于刻画逼空压力情景，多头用于刻画极端压力情景）；当 `house_view.stance` 为 `"short"` 时还须填写非空的 `borrow_cost_annual`（未知时 `actionability` 只能设为 `"wait_evidence"` 或 `"pass"`），多头 `borrow_cost_annual` 填 `null`。
+- `underwriting.hurdles`（门槛快照）由系统按团队设置填写，写入时不用填。
 
 ```json
 {
@@ -21840,14 +21841,6 @@ Three things per sector: the metrics a pillar can actually rest on, the warning 
         "debate_ids": ["D1"]
       }
     ],
-    "hurdles": {
-      "long_hurdle_annual": 0.15,
-      "short_hurdle_annual": 0.15,
-      "min_total_return": 0.08,
-      "max_adverse_move_act_now": 0.25,
-      "max_bear_loss_act_now": 0.25,
-      "horizon_months": 12
-    },
     "borrow_cost_annual": null,
     "dividend_yield": 0.003,
     "rerating_observed": false,

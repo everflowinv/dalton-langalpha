@@ -208,6 +208,10 @@
         "min_total_return": {"type": "number"},
         "max_adverse_move_act_now": {"type": "number"},
         "max_bear_loss_act_now": {"type": "number"},
+        "max_entry_distance": {"type": "number"},
+        "call_hurdle_annual": {"type": "number"},
+        "anchor_stale_days": {"type": "integer", "minimum": 1},
+        "anchor_stale_move": {"type": "number"},
         "horizon_months": {"type": "integer", "minimum": 1, "maximum": 60}
       }
     },

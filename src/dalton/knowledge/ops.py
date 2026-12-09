@@ -342,9 +342,48 @@ def _resolve_schema_version(
     return 1
 
 
+def apply_hurdles_snapshot(
+    doc: dict[str, Any],
+    old_doc: dict[str, Any] | None,
+    mandate: Any = None,
+) -> None:
+    """Set the server-owned `underwriting.hurdles` snapshot (§12.9); submitted hurdles never count.
+
+    A new thesis (``old_doc is None``) snapshots ``mandate`` (the workspace's
+    effective hurdles; ``dalton.yaml`` when absent). An existing thesis keeps its
+    saved snapshot, and keys it lacks (or a missing snapshot) are filled from
+    ``dalton.yaml`` rather than the current team value, so an ordinary edit never
+    changes the hurdles a thesis was judged by.
+    """
+    uw = doc.get("underwriting")
+    if not isinstance(uw, dict):
+        return
+    from src.dalton.settings import get_dalton_mandate_settings
+
+    hv = doc.get("house_view")
+    try:
+        hm = int(hv.get("horizon_months") or 12) if isinstance(hv, dict) else 12
+    except (TypeError, ValueError):
+        hm = 12  # schema validation reports the bad horizon; the snapshot uses the default
+    if old_doc is None:
+        snap = (mandate or get_dalton_mandate_settings()).snapshot_hurdles(horizon_months=hm)
+    else:
+        snap = get_dalton_mandate_settings().snapshot_hurdles(horizon_months=hm)
+        old_uw = old_doc.get("underwriting") if isinstance(old_doc, dict) else None
+        old_h = old_uw.get("hurdles") if isinstance(old_uw, dict) else None
+        if isinstance(old_h, dict):
+            if old_h.get("max_adverse_move_act_now") is None and old_h.get("max_bear_loss_act_now") is not None:
+                snap["max_adverse_move_act_now"] = abs(float(old_h["max_bear_loss_act_now"]))
+            for k, v in old_h.items():
+                if v is not None and k in snap and k != "horizon_months":
+                    snap[k] = v
+    uw["hurdles"] = snap
+
+
 def _maintain_underwriting_defaults(
     doc: dict[str, Any],
     old_doc: dict[str, Any] | None = None,
+    mandate: Any = None,
 ) -> None:
     """Maintain `scenario_version`, `hurdles` snapshot (§12.9), and `needs_financing` coercion on `underwriting`."""
     uw = doc.get("underwriting")
@@ -375,20 +414,7 @@ def _maintain_underwriting_defaults(
     elif uw.get("scenario_version") is None:
         uw["scenario_version"] = 1
 
-    from src.dalton.settings import get_dalton_mandate_settings
-
-    mandate_snap = get_dalton_mandate_settings().snapshot_hurdles(horizon_months=hm)
-    existing_hurdles = uw.get("hurdles")
-    if not isinstance(existing_hurdles, dict):
-        uw["hurdles"] = dict(mandate_snap)
-    else:
-        merged_hurdles = dict(mandate_snap)
-        for k, v in existing_hurdles.items():
-            if v is not None and k != "max_entry_distance":
-                merged_hurdles[k] = v
-        if hm_changed and existing_hurdles.get("horizon_months") == old_hm:
-            merged_hurdles["horizon_months"] = hm
-        uw["hurdles"] = merged_hurdles
+    apply_hurdles_snapshot(doc, old_doc, mandate)
 
     stress = uw.get("stress")
     if isinstance(stress, dict) and "needs_financing" in stress:
@@ -410,6 +436,7 @@ def _ensure_nested_ids_and_defaults(
     now: datetime | None = None,
     old_doc: dict[str, Any] | None = None,
     evidence_ids: list[str] | None = None,
+    mandate: Any = None,
 ) -> None:
     """Assign missing IDs and server timestamps across the document."""
     now_dt = now or datetime.now(timezone.utc)
@@ -454,7 +481,7 @@ def _ensure_nested_ids_and_defaults(
                 mv["updated_at"] = now_str
             if "as_of" in mv:
                 mv["as_of"] = _clamp_iso_as_of(mv.get("as_of"), now_dt, now_str)
-        _maintain_underwriting_defaults(doc, old_doc)
+        _maintain_underwriting_defaults(doc, old_doc, mandate)
         pillars = doc.get("pillars")
         if isinstance(pillars, list):
             for idx, pillar in enumerate(pillars):
@@ -1127,8 +1154,12 @@ def apply_ops(
     now: datetime | None = None,
     evidence_ids: list[str] | None = None,
     verdict_id: str | None = None,
+    mandate: Any = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Apply a sequence of ID-addressed operations to ``base_doc`` and return ``(new_doc, summaries)``."""
+    """Apply a sequence of ID-addressed operations to ``base_doc`` and return ``(new_doc, summaries)``.
+
+    ``mandate`` (thesis only) is the effective mandate snapshotted into ``underwriting.hurdles``.
+    """
     if not ops:
         raise OpError("empty_ops", "/", "ops list cannot be empty")
 
@@ -1143,7 +1174,7 @@ def apply_ops(
                 raise OpError("invalid_value", "/", "create value must be an object")
             doc = copy.deepcopy(val)
             _ensure_nested_ids_and_defaults(
-                doc_key, doc, now=now, old_doc=None, evidence_ids=evidence_ids
+                doc_key, doc, now=now, old_doc=None, evidence_ids=evidence_ids, mandate=mandate
             )
             summaries.insert(0, f"create {doc_key}")
             return doc, summaries
@@ -1388,6 +1419,7 @@ def apply_ops(
         now=now,
         old_doc=old_snapshot,
         evidence_ids=evidence_ids,
+        mandate=mandate,
     )
     return doc, summaries
 

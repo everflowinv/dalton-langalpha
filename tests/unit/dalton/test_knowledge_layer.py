@@ -33,6 +33,9 @@ from src.dalton.knowledge.validate import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("yaml_mandate_without_db")
+
+
 def _sample_thesis_doc() -> dict[str, Any]:
     now = "2026-10-18T12:00:00Z"
     hv = {

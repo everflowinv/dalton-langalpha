@@ -48,6 +48,8 @@ _REAL_KV: dict[str, Any] = {
 }
 from src.dalton.database import cross_unit_requests as _cur_real  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("yaml_mandate_without_db")
+
 _REAL_CUR: dict[str, Any] = {
     "insert_request": _cur_real.insert_request,
     "list_requests": _cur_real.list_requests,

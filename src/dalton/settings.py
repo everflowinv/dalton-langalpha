@@ -92,27 +92,46 @@ class DaltonKnowledgeConfig(BaseModel):
     max_doc_bytes: int = Field(default=1_048_576, gt=0)
 
 
-class DaltonMandateSettings(BaseModel):
-    """Underwriting mandate hurdle and staleness parameters (§5, §12.1, §12.8, §12.9)."""
+@lru_cache(maxsize=1)
+def _yaml_mandate_defaults() -> dict[str, Any]:
+    """The ``mandate:`` section of ``dalton.yaml``: the single default table for odds hurdles."""
+    raw = yaml.safe_load(DALTON_YAML_PATH.read_text(encoding="utf-8")) or {}
+    section = raw.get("mandate") if isinstance(raw, dict) else None
+    return dict(section) if isinstance(section, dict) else {}
 
-    long_hurdle_annual: float = Field(default=0.15, ge=0.0)
-    short_hurdle_annual: float = Field(default=0.20, ge=0.0)
-    min_total_return: float = Field(default=0.10, ge=0.0)
-    max_adverse_move_act_now: float = Field(default=0.25, ge=0.0)
-    max_entry_distance: float = Field(default=0.25, ge=0.0)
-    call_hurdle_annual: float = Field(default=0.15, ge=0.0)
-    anchor_stale_days: int = Field(default=14, ge=1)
-    anchor_stale_move: float = Field(default=0.15, ge=0.0)
+
+class DaltonMandateSettings(BaseModel):
+    """Underwriting mandate hurdle and staleness parameters (§5, §12.1, §12.8, §12.9).
+
+    Defaults live only in ``dalton.yaml`` (``mandate:``); keys missing from the
+    input are filled from there. Team / external-member overrides are layered on
+    top by :func:`src.dalton.mandate.get_effective_mandate`.
+    """
+
+    # Rates and distances are fractions (0-1, i.e. up to 100%); at the schema's
+    # longest horizon (60 months) (1 + 1)^5 stays finite.
+    long_hurdle_annual: float = Field(ge=0.0, le=1.0)
+    short_hurdle_annual: float = Field(ge=0.0, le=1.0)
+    min_total_return: float = Field(ge=0.0, le=1.0)
+    max_adverse_move_act_now: float = Field(ge=0.0, le=1.0)
+    max_entry_distance: float = Field(ge=0.0, le=1.0)
+    call_hurdle_annual: float = Field(ge=0.0, le=1.0)
+    anchor_stale_days: int = Field(ge=1, le=365)
+    anchor_stale_move: float = Field(ge=0.0, le=1.0)
 
     @model_validator(mode="before")
     @classmethod
-    def _coerce_legacy_bear_loss(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "max_adverse_move_act_now" not in data:
+    def _coerce_legacy_and_fill_defaults(cls, data: Any) -> Any:
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return data
+        if "max_adverse_move_act_now" not in data:
             legacy = data.get("max_bear_loss_act_now")
             if legacy is not None:
                 data = dict(data)
                 data["max_adverse_move_act_now"] = abs(float(legacy))
-        return data
+        return {**_yaml_mandate_defaults(), **data}
 
     @property
     def max_bear_loss_act_now(self) -> float:
@@ -121,13 +140,9 @@ class DaltonMandateSettings(BaseModel):
 
     def snapshot_hurdles(self, horizon_months: int = 12) -> dict[str, float | int]:
         """Return the hurdle snapshot stored on `underwriting.hurdles` at write time (§12.9)."""
-        return {
-            "long_hurdle_annual": self.long_hurdle_annual,
-            "short_hurdle_annual": self.short_hurdle_annual,
-            "min_total_return": self.min_total_return,
-            "max_adverse_move_act_now": self.max_adverse_move_act_now,
-            "horizon_months": int(horizon_months),
-        }
+        snap: dict[str, float | int] = dict(self.model_dump())
+        snap["horizon_months"] = int(horizon_months)
+        return snap
 
 
 class DaltonPublishConfig(BaseModel):

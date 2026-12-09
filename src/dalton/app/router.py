@@ -4349,6 +4349,86 @@ def _ops_notify_error_response(exc: Exception) -> JSONResponse | None:
     return None
 
 
+class UnderwritingMandateUpdateRequest(BaseModel):
+    """Payload for ``PUT /api/v1/dalton/mandate``: the full team set; ``null`` means the ``dalton.yaml`` default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = None
+    long_hurdle_annual: float | None = Field(default=None, ge=0, le=1)
+    short_hurdle_annual: float | None = Field(default=None, ge=0, le=1)
+    min_total_return: float | None = Field(default=None, ge=0, le=1)
+    max_adverse_move_act_now: float | None = Field(default=None, ge=0, le=1)
+    max_entry_distance: float | None = Field(default=None, ge=0, le=1)
+    call_hurdle_annual: float | None = Field(default=None, ge=0, le=1)
+    anchor_stale_days: int | None = Field(default=None, ge=1, le=365)
+    anchor_stale_move: float | None = Field(default=None, ge=0, le=1)
+
+
+@router.get("/mandate")
+@handle_api_exceptions("get underwriting mandate", logger)
+async def get_underwriting_mandate_endpoint(user_id: AdminSessionUserId) -> JSONResponse:
+    """Team odds hurdles: ``dalton.yaml`` defaults, saved team overrides, and the effective values."""
+    _require_dalton_enabled()
+    from src.config.encryption import encryption_configured
+    from src.dalton.mandate import (
+        UNDERWRITING_MANDATE_SETTING_KEY,
+        mandate_with_overrides,
+        read_mandate_overrides,
+    )
+    from src.dalton.settings import get_dalton_mandate_settings
+
+    snapshot = await read_mandate_overrides(UNDERWRITING_MANDATE_SETTING_KEY)
+    effective = mandate_with_overrides(snapshot.overrides)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": snapshot.revision,
+            "defaults": get_dalton_mandate_settings().model_dump(),
+            "overrides": snapshot.overrides,
+            "effective": effective.model_dump(),
+            "updated_at": snapshot.updated_at.isoformat() if snapshot.updated_at else None,
+            "encryption_configured": encryption_configured(),
+        },
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
+
+
+@router.put("/mandate")
+@handle_api_exceptions("update underwriting mandate", logger)
+async def put_underwriting_mandate_endpoint(
+    request: Request,
+    body: UnderwritingMandateUpdateRequest,
+    user_id: AdminSessionUserId,
+) -> JSONResponse:
+    """Replace the team odds hurdles (versioned and audited); saved theses keep their snapshot."""
+    _require_dalton_enabled()
+    from src.dalton.auth.sessions import extract_client_ip
+    from src.dalton.mandate import write_team_mandate
+
+    try:
+        result = await write_team_mandate(
+            body.model_dump(exclude={"expected_revision"}),
+            expected_revision=body.expected_revision,
+            actor_user_id=user_id,
+            client_ip=extract_client_ip(request),
+        )
+    except Exception as exc:
+        err_resp = _ops_notify_error_response(exc)
+        if err_resp is not None:
+            return err_resp
+        raise
+    return JSONResponse(
+        status_code=200,
+        content={
+            "revision": result.revision,
+            "changed": result.changed,
+            "overrides": result.overrides,
+        },
+        headers=_OPS_NOTIFY_NO_STORE_HEADERS,
+    )
+
+
 @router.get(
     "/ops-notify-targets",
     dependencies=[Depends(require_capability_dep(CapabilityId.CHANNEL_GATEWAY))],

@@ -444,3 +444,18 @@ def wire_db_roster_doubles(
 
     at_mod.reset_access_tier_caches_for_test()
     cred_mod.reset_credential_caches_for_test()
+
+
+@pytest.fixture
+def yaml_mandate_without_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thesis saves read the team odds hurdles from the database; use the dalton.yaml values instead."""
+    from src.dalton import mandate as mandate_mod
+    from src.dalton.settings import get_dalton_mandate_settings
+
+    monkeypatch.setattr(
+        mandate_mod,
+        "get_effective_mandate",
+        create_autospec(
+            mandate_mod.get_effective_mandate, return_value=get_dalton_mandate_settings()
+        ),
+    )
