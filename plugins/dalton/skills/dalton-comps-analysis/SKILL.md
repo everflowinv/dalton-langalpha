@@ -1,6 +1,8 @@
 ---
 name: dalton-comps-analysis
 description: "可比公司估值分析：筛选可比组、对齐经营指标与估值倍数、统计分布并推导隐含估值区间。需要横向对比同业估值或做可比表时使用。"
+command: dalton-comps-analysis
+depends_on_skills: [dalton-conventions]
 ---
 
 # Comparable Company Analysis

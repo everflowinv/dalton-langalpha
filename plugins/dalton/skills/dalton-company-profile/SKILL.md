@@ -1,6 +1,9 @@
 ---
 name: dalton-company-profile
 description: "制作一页公司概览 pptx（业务、财务、股价图与关键事实四象限）或紧凑简介段，只做事实基线不给观点；需九节文字基本面速览用 dalton-company-background。"
+command: dalton-company-profile
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [company-profile]
 ---
 
 # Company Profile

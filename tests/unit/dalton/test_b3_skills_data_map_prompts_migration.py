@@ -487,6 +487,98 @@ class TestSkillCapabilityInterceptionAndPrune:
         assert (ws_base / "dalton-conventions").is_symlink()
         assert (ws_base / "my-custom-skill" / "SKILL.md").is_file()
 
+    def test_release_trimmed_skills_are_disabled_managed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The Core package's trimmed-skill list joins the disabled managed names."""
+        import importlib.util
+
+        repo_root = dalton_reg_mod.DALTON_SKILLS_DIR.parents[2]
+
+        spec = importlib.util.spec_from_file_location(
+            "_release_exclusions_under_test",
+            repo_root / "scripts" / "standalone" / "release_exclusions.py",
+        )
+        assert spec is not None and spec.loader is not None
+        exclusions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exclusions)
+        assert dalton_reg_mod.RELEASE_TRIMMED_FILE == repo_root / exclusions.TRIMMED_SKILLS_FILE
+        assert "dalton-richard-earnings" in exclusions.trimmed_skill_names()
+
+        _clean_env(monkeypatch, app_env="core")
+        monkeypatch.setattr(
+            dalton_reg_mod, "_RELEASE_TRIMMED_SKILLS", frozenset({"dalton-richard-earnings"})
+        )
+        assert "dalton-richard-earnings" in dalton_reg_mod.disabled_dalton_skills()
+
+    def test_workspace_link_drops_and_never_relinks_release_trimmed_skills(
+        self,
+        tmp_path: Any,
+    ) -> None:
+        """A trimmed skill restored into the workspace is dropped and a leftover
+        in the shared tier is not linked back; a plugin-delivered platform skill
+        the shared tier has not received yet keeps its copy."""
+        import json as _json
+        import os as _os
+        import subprocess as _subprocess
+        import sys as _sys
+
+        from harness.core.sandbox import skill_sync as skill_sync_mod
+
+        user_base = tmp_path / ".agents" / "skills"
+        ws_base = tmp_path / "ws-a" / ".agents" / "skills"
+        for name in ("dalton-conventions", "dalton-richard-earnings"):
+            (user_base / name).mkdir(parents=True)
+            (user_base / name / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+        for name in ("dalton-richard-earnings", "x-api", "my-custom-skill"):
+            (ws_base / name).mkdir(parents=True)
+            (ws_base / name / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+        lock_payload = {
+            "version": 1,
+            "skills": {
+                "dalton-richard-earnings": {"owner": "platform", "sourceType": "platform"},
+                "x-api": {"owner": "platform", "sourceType": "platform"},
+                "my-custom-skill": {"owner": "user", "sourceType": "agent"},
+            },
+        }
+        (ws_base / "skills-lock.json").write_text(_json.dumps(lock_payload), encoding="utf-8")
+
+        args_payload = {
+            "lockVersion": 1,
+            "managedSourceType": "langalpha-user",
+            "orphanTtl": 3600,
+            "internal": str(tmp_path / "_internal"),
+            "mode": "link",
+            "base": str(ws_base),
+            "userBase": str(user_base),
+            "targetPrefix": "../../../.agents/skills",
+            "disabled": [],
+            "disabledManaged": ["dalton-richard-earnings"],
+            "own": [],
+        }
+        rendered_script = skill_sync_mod._SCRIPT.replace(
+            "__ARGS_ENV__", repr(skill_sync_mod._ARGS_ENV)
+        ).replace("__ARGS_FILE_ENV__", repr(skill_sync_mod._ARGS_FILE_ENV))
+        proc = _subprocess.run(
+            [_sys.executable, "-I", "-c", rendered_script],
+            env={**_os.environ, skill_sync_mod._ARGS_ENV: _json.dumps(args_payload)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"skill_sync failed: {proc.stderr}\n{proc.stdout}"
+        out = _json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["status"] == "ok"
+        assert out["unpinned"] == ["dalton-richard-earnings"]
+        assert "dalton-richard-earnings" not in out["linked"]
+        assert not _os.path.lexists(ws_base / "dalton-richard-earnings")
+        assert (ws_base / "dalton-conventions").is_symlink()
+        assert (ws_base / "x-api" / "SKILL.md").is_file()
+        assert not (ws_base / "x-api").is_symlink()
+        assert (ws_base / "my-custom-skill" / "SKILL.md").is_file()
+
     def test_tmeet_weekly_minutes_requires_both_fund_automations_and_feishu_docs(
         self,
         monkeypatch: pytest.MonkeyPatch,

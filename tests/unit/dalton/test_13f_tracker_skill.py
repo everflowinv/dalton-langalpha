@@ -161,7 +161,7 @@ def test_registry_frontmatter_and_skill_refs() -> None:
     assert skill_md.startswith("---\n")
     end_idx = skill_md.find("\n---\n", 4)
     meta = yaml.safe_load(skill_md[4:end_idx])
-    assert set(meta) == {"name", "description"}
+    assert set(meta) - {"depends_on_skills", "requires_capabilities"} == {"name", "description"}
     assert meta["name"] == SKILL_NAME
     desc = meta["description"].strip()
     assert 0 < len(desc) <= 120

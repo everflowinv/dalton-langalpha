@@ -1,6 +1,8 @@
 ---
 name: dalton-model
 description: "建立或维护公司财务模型（Excel）：在用户模型上滚动更新或按基金标准格式新建，并对照一致预期（consensus）。用户要求建模型、更新模型、加季度、改预测、核对模型、对比一致预期时使用。"
+command: dalton-model
+depends_on_skills: [dalton-conventions]
 ---
 
 # 公司财务建模（`dalton-model`）

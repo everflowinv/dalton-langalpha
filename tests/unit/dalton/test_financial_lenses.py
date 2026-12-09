@@ -83,8 +83,8 @@ class TestSkillAndAgentConventions:
         skill_path = DALTON_PLUGIN_DIR / "skills" / skill_name / "SKILL.md"
         assert skill_path.is_file(), f"Missing skill file: {skill_path}"
         meta, body_lines = _parse_frontmatter_and_body(skill_path)
-        assert set(meta.keys()) == {"name", "description"}, (
-            f"{skill_name} frontmatter must ONLY contain 'name' and 'description', got {set(meta.keys())}"
+        assert set(meta.keys()) - {"command", "depends_on_skills", "supersedes_upstream"} == {"name", "description"}, (
+            f"{skill_name} frontmatter must contain only 'name', 'description' and registry declarations, got {set(meta.keys())}"
         )
         assert meta["name"] == skill_name
         assert isinstance(meta["description"], str) and len(meta["description"].strip()) >= 20

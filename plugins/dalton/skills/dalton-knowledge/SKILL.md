@@ -1,6 +1,7 @@
 ---
 name: dalton-knowledge
 description: "维护覆盖公司或行业工作区的结构化知识层（公司/行业画像、核心论点、多空焦点、经营驱动、经验教训、研究议程、模型登记与判断日志）并保持读写一致。需要查阅既有认知或通过受控工具更新知识文档时使用；按需读写，轻量快速。"
+depends_on_skills: [dalton-conventions, dalton-idea-generation]
 ---
 
 # Dalton 知识层维护（Knowledge Layer）

@@ -11,7 +11,9 @@ a Core release.
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
+import sys
 
 # Everflow-only and release-tooling paths (relative to the release root) that are
 # removed from the export and must be absent from every Core release.
@@ -110,5 +112,27 @@ BINARY_SUFFIXES: frozenset[str] = frozenset(
 )
 
 
+# Built-in skills live here; the deny paths under it are skills the Core package
+# trims. Their names go to `TRIMMED_SKILLS_FILE` in the package, which the skill
+# registry reads (`RELEASE_TRIMMED_FILE` in
+# src/harness/agent/middleware/skills/dalton_registry.py).
+SKILLS_DIR = "plugins/dalton/skills/"
+TRIMMED_SKILLS_FILE = SKILLS_DIR + ".release_trimmed"
+
+
+def trimmed_skill_names() -> tuple[str, ...]:
+    """Names of the built-in skills ``RELEASE_DENY_PATHS`` removes."""
+    return tuple(p[len(SKILLS_DIR):] for p in RELEASE_DENY_PATHS if p.startswith(SKILLS_DIR))
+
+
+def write_trimmed_skills(export_root: str) -> None:
+    target = Path(export_root) / TRIMMED_SKILLS_FILE
+    if target.parent.is_dir():
+        target.write_text("".join(name + "\n" for name in trimmed_skill_names()), encoding="utf-8")
+
+
 if __name__ == "__main__":
-    print("\n".join(RELEASE_DENY_PATHS))
+    if len(sys.argv) == 3 and sys.argv[1] == "--write-trimmed-skills":
+        write_trimmed_skills(sys.argv[2])
+    else:
+        print("\n".join(RELEASE_DENY_PATHS))

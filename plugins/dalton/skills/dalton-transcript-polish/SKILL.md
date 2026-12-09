@@ -1,6 +1,10 @@
 ---
 name: dalton-transcript-polish
 description: "录音转写、逐字稿纪要整理与入库：主代理调用 Seed-ASR 转写音频，按句对句原则保真整理纪要、核对数字量级与专名，交付工作区（或按要求写飞书）并由 ingest_research 分流入库。"
+command: transcribe
+depends_on_skills: [dalton-conventions]
+requires_capabilities: [transcription]
+visible_with_capabilities: [transcription]
 ---
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.

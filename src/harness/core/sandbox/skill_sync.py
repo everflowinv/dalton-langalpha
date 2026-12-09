@@ -736,7 +736,7 @@ def run_link():
         p = os.path.join(BASE, name)
         if os.path.isdir(p) and not os.path.islink(p):
             owned.add(name)
-    want = served - owned - own - disabled
+    want = served - owned - own - disabled - disabled_managed  # DALTON-HOOK(standalone-core)
     linked, relinked, pruned, blocked = [], [], [], []
     for name in sorted(want):
         link = os.path.join(BASE, name)

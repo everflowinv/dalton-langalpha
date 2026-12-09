@@ -1,0 +1,7 @@
+# Skill fields this deployment changes for its own profile, read by
+# src/harness/agent/middleware/skills/dalton_registry.py.
+profile: everflow
+skills:
+  dalton-transcript-polish:
+    requires_capabilities: [researchdata_bridge]
+    visible_with_env: DALTON_TRANSCRIPTION_ENABLED
