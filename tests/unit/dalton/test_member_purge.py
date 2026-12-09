@@ -555,6 +555,12 @@ def _reset_caches() -> Any:
     invites_mod.reset_team_members_cache_for_test()
 
 
+@pytest.fixture
+def purge_unpaused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lift the Step 4b0 pause so claim-driven cases keep holding once 4b lifts it."""
+    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
+
+
 def _wire_db(monkeypatch: pytest.MonkeyPatch, db: FakePurgeDB) -> None:
     fake_get_conn = db.make_get_db_connection()
     monkeypatch.setattr(purge_sql, "get_db_connection", fake_get_conn)
@@ -570,6 +576,7 @@ def _wire_db(monkeypatch: pytest.MonkeyPatch, db: FakePurgeDB) -> None:
 @pytest.mark.asyncio
 async def test_boundary_mutual_exclusion_between_restore_and_expiry_claim(
     monkeypatch: pytest.MonkeyPatch,
+    purge_unpaused: None,
 ) -> None:
     db = FakePurgeDB()
     _wire_db(monkeypatch, db)
@@ -626,6 +633,7 @@ async def test_boundary_mutual_exclusion_between_restore_and_expiry_claim(
 @pytest.mark.asyncio
 async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     monkeypatch: pytest.MonkeyPatch,
+    purge_unpaused: None,
 ) -> None:
     db = FakePurgeDB()
     _wire_db(monkeypatch, db)
@@ -874,6 +882,7 @@ async def test_purged_old_uuid_rejected_by_auth_gate_while_new_uuid_same_email_a
 @pytest.mark.asyncio
 async def test_supabase_503_retries_and_converges_and_local_mode_skips_delete(
     monkeypatch: pytest.MonkeyPatch,
+    purge_unpaused: None,
 ) -> None:
     db = FakePurgeDB()
     _wire_db(monkeypatch, db)
@@ -962,6 +971,7 @@ async def test_supabase_503_retries_and_converges_and_local_mode_skips_delete(
 @pytest.mark.asyncio
 async def test_fenced_rollback_on_purge_db_preserves_state_when_lease_lost(
     monkeypatch: pytest.MonkeyPatch,
+    purge_unpaused: None,
 ) -> None:
     db = FakePurgeDB()
     _wire_db(monkeypatch, db)
@@ -991,6 +1001,7 @@ async def test_fenced_rollback_on_purge_db_preserves_state_when_lease_lost(
 @pytest.mark.asyncio
 async def test_worker_poll_claims_and_runs_expired_trash_row(
     monkeypatch: pytest.MonkeyPatch,
+    purge_unpaused: None,
 ) -> None:
     """MemberRemovalWorker delegates expired trash_30d rows to claim_next_member_purge + run_member_purge_row."""
     db = FakePurgeDB()
@@ -1027,3 +1038,43 @@ async def test_worker_poll_claims_and_runs_expired_trash_row(
     assert db.removals[row["removal_id"]]["phase"] == "purged"
     assert db.removals[row["removal_id"]]["step"] == "done"
     assert db.users[TARGET_ID]["auth_provider"] == "purged"
+
+
+# ---------------------------------------------------------------------------
+# Step 4b0: expired purge paused as a whole
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_paused_purge_leaves_expired_trashed_and_purging_rows_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert purge_mod._PURGE_PAUSED_UNTIL_CONTENT_DELETION is True
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+    expired = db.add_removal(
+        target_user_id=TARGET_ID,
+        purge_after=db.now - timedelta(seconds=10),
+    )
+    purging = db.add_removal(
+        target_user_id="44444444-dddd-4444-8444-444444444444",
+        email_snapshot="purging@example.com",
+        phase="purging",
+        step="purge_db",
+        purge_after=db.now - timedelta(days=1),
+    )
+    before = copy.deepcopy(db.removals)
+    monkeypatch.setattr(
+        member_removals_db,
+        "claim_next_member_removal",
+        create_autospec(member_removals_db.claim_next_member_removal, return_value=None),
+    )
+
+    assert await claim_next_member_purge(worker_id="w-paused") is None
+    worker = worker_mod.MemberRemovalWorker(worker_id="w-paused-worker")
+    assert await worker.process_one() is None
+
+    assert db.removals == before
+    assert db.removals[expired["removal_id"]]["phase"] == "trashed"
+    assert db.removals[purging["removal_id"]]["step"] == "purge_db"

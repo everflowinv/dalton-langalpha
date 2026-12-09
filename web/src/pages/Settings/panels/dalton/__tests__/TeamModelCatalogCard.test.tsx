@@ -59,13 +59,6 @@ const h = vi.hoisted(() => ({
       payload: TeamCatalogProviderVariantUpsertPayload,
     ) => Promise<TeamCatalogMutationResult>
   >(),
-  updateTeamCatalogCuratedSetup: vi.fn<
-    (payload: {
-      curated_setup: string[] | null;
-      expected_revision?: number;
-      comment?: string | null;
-    }) => Promise<TeamCatalogMutationResult>
-  >(),
   fetchTeamCatalogRevisions: vi.fn<
     (limit?: number, offset?: number) => Promise<TeamCatalogRevisionsResponse>
   >(),
@@ -131,7 +124,6 @@ vi.mock('@/pages/Settings/utils/daltonApi', async (importOriginal) => {
     restoreTeamCatalogModelDefault: h.restoreTeamCatalogModelDefault,
     createTeamCatalogProviderVariant: h.createTeamCatalogProviderVariant,
     updateTeamCatalogProviderVariant: h.updateTeamCatalogProviderVariant,
-    updateTeamCatalogCuratedSetup: h.updateTeamCatalogCuratedSetup,
     fetchTeamCatalogRevisions: h.fetchTeamCatalogRevisions,
     fetchTeamCatalogRevisionDetail: h.fetchTeamCatalogRevisionDetail,
     rollbackTeamCatalog: h.rollbackTeamCatalog,

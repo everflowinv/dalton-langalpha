@@ -108,13 +108,12 @@ async def test_legacy_entries_converge_to_watchlist_mutation_service(
     assert r_tier.json()["job_id"] == "job-tier"
 
     # 2. Direct Python legacy functions
-    await tracking_mod.set_tier_and_resync("u-legacy", ["NVDA"], tier="watch")
     await cov_svc.remove_user_coverage_tickers("u-legacy", ["NVDA"])
     await cov_svc.add_coverage_group("u-legacy", label="AI", criteria={"tickers": ["NVDA"]}, default_tier="radar")
     await cov_svc.remove_coverage_group("u-legacy", "grp-1")
 
     actions_called = [c["action"] for c in calls]
-    assert actions_called == ["add", "remove", "set_tier", "set_tier", "remove", "add_group", "remove_group"]
+    assert actions_called == ["add", "remove", "set_tier", "remove", "add_group", "remove_group"]
 
 
 # ---------------------------------------------------------------------------

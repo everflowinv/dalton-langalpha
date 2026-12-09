@@ -20,6 +20,7 @@ import src.tools.web.providers._shared as shared_mod
 import src.tools.web.providers.firecrawl as fc_mod
 import src.utils.cache.redis_cache as redis_cache_mod
 from src.dalton.settings import get_dalton_config
+from src.dalton.web import firecrawl_dalton as fcd_mod
 from src.tools.web.breaker import CircuitState
 from src.tools.web.providers.inhouse import InhouseFetchAdapter
 from src.tools.web.router import FetchRouter
@@ -51,12 +52,12 @@ def _clean_firecrawl_env_and_state(monkeypatch: pytest.MonkeyPatch):
         "FIRECRAWL_API_KEY_4",
     ):
         monkeypatch.delenv(name, raising=False)
-    fc_mod._INMEM_COOLDOWNS.clear()
-    fc_mod._INMEM_CRAWL_KEYS.clear()
+    fcd_mod._INMEM_COOLDOWNS.clear()
+    fcd_mod._INMEM_CRAWL_KEYS.clear()
     get_dalton_config.cache_clear()
     yield
-    fc_mod._INMEM_COOLDOWNS.clear()
-    fc_mod._INMEM_CRAWL_KEYS.clear()
+    fcd_mod._INMEM_COOLDOWNS.clear()
+    fcd_mod._INMEM_CRAWL_KEYS.clear()
     get_dalton_config.cache_clear()
 
 
@@ -194,11 +195,11 @@ class TestKeyLoading:
         # Gap at _3 -> _4 must NOT be loaded
         monkeypatch.setenv("FIRECRAWL_API_KEY_4", SECRET_KEY_3)
 
-        assert fc_mod.load_firecrawl_api_keys() == [SECRET_KEY_1, SECRET_KEY_2]
+        assert fcd_mod.load_firecrawl_api_keys() == [SECRET_KEY_1, SECRET_KEY_2]
 
     def test_empty_first_key_stops_immediately(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        assert fc_mod.load_firecrawl_api_keys() == []
+        assert fcd_mod.load_firecrawl_api_keys() == []
 
 
 @pytest.mark.asyncio
@@ -221,7 +222,7 @@ class TestExceptionSanitization:
         assert api_exc.value.__context__ is None
         assert api_exc.value.request.headers.get("authorization") in (None, "[REDACTED]")
 
-        fc_mod._INMEM_COOLDOWNS.clear()
+        fcd_mod._INMEM_COOLDOWNS.clear()
         with pytest.raises(WebToolError) as crawl_exc:
             await fc_mod.FirecrawlCrawlAdapter().start_crawl(
                 CrawlRequest(url="https://site.example", limit=5), {}
@@ -469,7 +470,7 @@ class TestMultiKeyFailoverAndCooldown:
             assert r.results[0].error.native_kind == "insufficient_credits_for_request"
 
         assert seen_keys == [SECRET_KEY_1] * 6
-        assert fc_mod._INMEM_COOLDOWNS == {}
+        assert fcd_mod._INMEM_COOLDOWNS == {}
         assert store == {}
         assert not fc_entry.breaker.is_open()
         assert "firecrawl" not in router._budget_errors
@@ -506,7 +507,7 @@ class TestMultiKeyFailoverAndCooldown:
     async def test_missing_resets_at_uses_default_24h_cooldown_constant(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert fc_mod._DEFAULT_COOLDOWN_SECONDS == 24 * 60 * 60
+        assert fcd_mod._DEFAULT_COOLDOWN_SECONDS == 24 * 60 * 60
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
         cache, store = _make_fake_redis_cache()
@@ -526,26 +527,26 @@ class TestMultiKeyFailoverAndCooldown:
         after = time.time()
 
         assert resp.results[0].ok
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        redis_key = f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        redis_key = f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
         assert redis_key in store
         payload, ttl = store[redis_key]
-        assert ttl is not None and fc_mod._DEFAULT_COOLDOWN_SECONDS - 5 <= ttl <= fc_mod._DEFAULT_COOLDOWN_SECONDS + 1
-        assert before + fc_mod._DEFAULT_COOLDOWN_SECONDS - 1 <= payload["cooldown_until"] <= after + fc_mod._DEFAULT_COOLDOWN_SECONDS + 1
+        assert ttl is not None and fcd_mod._DEFAULT_COOLDOWN_SECONDS - 5 <= ttl <= fcd_mod._DEFAULT_COOLDOWN_SECONDS + 1
+        assert before + fcd_mod._DEFAULT_COOLDOWN_SECONDS - 1 <= payload["cooldown_until"] <= after + fcd_mod._DEFAULT_COOLDOWN_SECONDS + 1
         assert SECRET_KEY_1 not in redis_key
         assert SECRET_KEY_1 not in str(payload)
 
     async def test_expired_resets_at_uses_short_cooldown_instead_of_24h(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS == 5 * 60
+        assert fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS == 5 * 60
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         expired_iso = (
             datetime.fromtimestamp(now - 600, tz=timezone.utc)
             .isoformat()
@@ -556,7 +557,7 @@ class TestMultiKeyFailoverAndCooldown:
         def handler(request: httpx.Request) -> httpx.Response:
             k = _bearer_key(request)
             seen_keys.append(k)
-            if k == SECRET_KEY_1 and now < 1_800_000_000.0 + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS:
+            if k == SECRET_KEY_1 and now < 1_800_000_000.0 + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS:
                 return httpx.Response(402, json=_402_payload(expired_iso))
             return httpx.Response(
                 200,
@@ -568,17 +569,17 @@ class TestMultiKeyFailoverAndCooldown:
 
         # t=0: Key 1 returns 402 with expired resets_at -> short 5m cooldown -> Key 2 succeeds
         await adapter.fetch(FetchRequest(urls=["https://site.example/1"]), {})
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        payload, ttl = store[f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"]
-        assert ttl == fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS
-        assert payload["cooldown_until"] == now + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        payload, ttl = store[f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"]
+        assert ttl == fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS
+        assert payload["cooldown_until"] == now + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS
 
         # t=4m: still in short cooldown -> uses Key 2
         now = 1_800_000_000.0 + 240.0
         await adapter.fetch(FetchRequest(urls=["https://site.example/2"]), {})
 
         # t=5m+1s: short cooldown expired -> returns to Key 1 (well before 24h!)
-        now = 1_800_000_000.0 + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS + 1.0
+        now = 1_800_000_000.0 + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS + 1.0
         await adapter.fetch(FetchRequest(urls=["https://site.example/3"]), {})
 
         assert seen_keys == [SECRET_KEY_1, SECRET_KEY_2, SECRET_KEY_2, SECRET_KEY_1]
@@ -637,7 +638,7 @@ class TestMultiKeyFailoverAndCooldown:
             assert err.provider_fault is False
 
         assert seen_keys == [SECRET_KEY_1] * 6
-        assert fc_mod._INMEM_COOLDOWNS == {}
+        assert fcd_mod._INMEM_COOLDOWNS == {}
         assert store == {}
         assert not fc_entry.breaker.is_open()
         assert "firecrawl" not in router._budget_errors
@@ -645,13 +646,13 @@ class TestMultiKeyFailoverAndCooldown:
     async def test_multi_key_missing_balance_exhaustion_402_cools_1h_and_fails_over(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert fc_mod._MISSING_BALANCE_COOLDOWN_SECONDS == 60 * 60
+        assert fcd_mod._MISSING_BALANCE_COOLDOWN_SECONDS == 60 * 60
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         seen_keys: List[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -680,10 +681,10 @@ class TestMultiKeyFailoverAndCooldown:
         )
         assert resp.results[0].ok
         assert seen_keys == [SECRET_KEY_1, SECRET_KEY_2]
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        payload, ttl = store[f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"]
-        assert ttl == fc_mod._MISSING_BALANCE_COOLDOWN_SECONDS
-        assert payload["cooldown_until"] == now + fc_mod._MISSING_BALANCE_COOLDOWN_SECONDS
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        payload, ttl = store[f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"]
+        assert ttl == fcd_mod._MISSING_BALANCE_COOLDOWN_SECONDS
+        assert payload["cooldown_until"] == now + fcd_mod._MISSING_BALANCE_COOLDOWN_SECONDS
 
     async def test_primary_key_recovers_mid_request_retries_once_and_succeeds(
         self, monkeypatch: pytest.MonkeyPatch
@@ -695,14 +696,14 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         k1_resets_at = (
             datetime.fromtimestamp(now + 10, tz=timezone.utc)
             .isoformat()
             .replace("+00:00", "Z")
         )
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        await fc_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
 
         seen_keys: List[str] = []
 
@@ -713,7 +714,7 @@ class TestMultiKeyFailoverAndCooldown:
             if k == SECRET_KEY_2:
                 # Primary key expires while Key 2 request is in flight.
                 now = 1_800_000_015.0
-                store.pop(f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
+                store.pop(f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
                 return httpx.Response(402, json=_402_payload())
             return httpx.Response(
                 200,
@@ -743,14 +744,14 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         k1_resets_at = (
             datetime.fromtimestamp(now + 10, tz=timezone.utc)
             .isoformat()
             .replace("+00:00", "Z")
         )
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        await fc_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
 
         seen_keys: List[str] = []
 
@@ -760,7 +761,7 @@ class TestMultiKeyFailoverAndCooldown:
             seen_keys.append(k)
             if k == SECRET_KEY_2:
                 now = 1_800_000_015.0
-                store.pop(f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
+                store.pop(f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
             return httpx.Response(402, json=_402_payload())
 
         _install_mock_transport(monkeypatch, handler)
@@ -782,9 +783,9 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
-        expired_iso = fc_mod._format_utc_iso(now - 600)
-        expected_5m_iso = fc_mod._format_utc_iso(now + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
+        expired_iso = fcd_mod._format_utc_iso(now - 600)
+        expected_5m_iso = fcd_mod._format_utc_iso(now + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS)
 
         def handler_expired(request: httpx.Request) -> httpx.Response:
             k = _bearer_key(request)
@@ -825,10 +826,10 @@ class TestMultiKeyFailoverAndCooldown:
             assert "下个计费周期" not in resp.results[0].error.message
 
         # Also verify missing resets_at on all keys shows actual 1h/24h cooldown_until, never placeholder
-        fc_mod._INMEM_COOLDOWNS.clear()
+        fcd_mod._INMEM_COOLDOWNS.clear()
         cache, _ = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
-        expected_1h_iso = fc_mod._format_utc_iso(now + fc_mod._MISSING_BALANCE_COOLDOWN_SECONDS)
+        expected_1h_iso = fcd_mod._format_utc_iso(now + fcd_mod._MISSING_BALANCE_COOLDOWN_SECONDS)
 
         def handler_missing_resets(request: httpx.Request) -> httpx.Response:
             k = _bearer_key(request)
@@ -858,7 +859,7 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         resets_at = (
             datetime.fromtimestamp(now + 7200, tz=timezone.utc)
             .isoformat()
@@ -926,8 +927,8 @@ class TestMultiKeyFailoverAndCooldown:
 
             # Advance time past resets_at and expire Redis key: router clears budget error and uses Key 1
             now = now + 7201.0
-            fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-            store.pop(f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
+            fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+            store.pop(f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
             key1_exhausted["on"] = False
 
             r3 = await router.fetch(FetchRequest(urls=["https://site.example/3"]))
@@ -950,7 +951,7 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         early_reset = (
             datetime.fromtimestamp(now + 86400, tz=timezone.utc)
             .isoformat()
@@ -1011,7 +1012,7 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
         seen_keys: List[str] = []
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
 
         def handler(request: httpx.Request) -> httpx.Response:
             k = _bearer_key(request)
@@ -1089,8 +1090,8 @@ class TestMultiKeyFailoverAndCooldown:
         # Write to Redis succeeds
         r1 = await adapter.fetch(FetchRequest(urls=["https://site.example/1"]), {})
         assert r1.results[0].ok
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        assert f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}" in store
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        assert f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}" in store
 
         # Subsequent Redis reads fail -> local copy must keep Key 1 skipped
         cache.get_strict.side_effect = RuntimeError("redis read down")
@@ -1104,7 +1105,7 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
 
         cache, store = _make_fake_redis_cache(fail_reads=True, fail_writes=True)
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
@@ -1155,15 +1156,15 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        k1_resets_at = fc_mod._format_utc_iso(now + 10)
-        await fc_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        k1_resets_at = fcd_mod._format_utc_iso(now + 10)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=k1_resets_at, remaining=0)
 
         # Keep Key 1 cooled during loop 1 and loop 2, then expire it right at the
         # final get_firecrawl_pool_cooldown_state check.
-        fp1_redis_key = f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
-        orig_pool_state = fc_mod.get_firecrawl_pool_cooldown_state
+        fp1_redis_key = f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
+        orig_pool_state = fcd_mod.get_firecrawl_pool_cooldown_state
 
         async def _expire_on_final_check(*args: Any, **kwargs: Any) -> Any:
             nonlocal now
@@ -1171,7 +1172,7 @@ class TestMultiKeyFailoverAndCooldown:
             store.pop(fp1_redis_key, None)
             return await orig_pool_state(*args, **kwargs)
 
-        monkeypatch.setattr(fc_mod, "get_firecrawl_pool_cooldown_state", _expire_on_final_check)
+        monkeypatch.setattr(fcd_mod, "get_firecrawl_pool_cooldown_state", _expire_on_final_check)
         seen_keys: List[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -1198,14 +1199,14 @@ class TestMultiKeyFailoverAndCooldown:
         assert seen_keys == [SECRET_KEY_2, SECRET_KEY_1]
 
         # Bounded to at most one retry even with 3 keys when two keys recover at the end
-        fc_mod._INMEM_COOLDOWNS.clear()
+        fcd_mod._INMEM_COOLDOWNS.clear()
         store.clear()
         monkeypatch.setenv("FIRECRAWL_API_KEY_3", SECRET_KEY_3)
         now = 1_800_000_000.0
-        fp3 = fc_mod._key_fingerprint(SECRET_KEY_3)
-        fp3_redis_key = f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp3}"
-        await fc_mod._mark_key_cooldown(fp1, resets_at=fc_mod._format_utc_iso(now + 10), remaining=0)
-        await fc_mod._mark_key_cooldown(fp3, resets_at=fc_mod._format_utc_iso(now + 10), remaining=0)
+        fp3 = fcd_mod._key_fingerprint(SECRET_KEY_3)
+        fp3_redis_key = f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp3}"
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=fcd_mod._format_utc_iso(now + 10), remaining=0)
+        await fcd_mod._mark_key_cooldown(fp3, resets_at=fcd_mod._format_utc_iso(now + 10), remaining=0)
 
         async def _both_expire_on_final_check(*args: Any, **kwargs: Any) -> Any:
             nonlocal now
@@ -1215,7 +1216,7 @@ class TestMultiKeyFailoverAndCooldown:
             return await orig_pool_state(*args, **kwargs)
 
         monkeypatch.setattr(
-            fc_mod, "get_firecrawl_pool_cooldown_state", _both_expire_on_final_check
+            fcd_mod, "get_firecrawl_pool_cooldown_state", _both_expire_on_final_check
         )
         seen_keys.clear()
 
@@ -1241,14 +1242,14 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        fp2 = fc_mod._key_fingerprint(SECRET_KEY_2)
-        fp1_redis_key = f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
-        await fc_mod._mark_key_cooldown(fp1, resets_at=fc_mod._format_utc_iso(now + 10), remaining=0)
-        await fc_mod._mark_key_cooldown(fp2, resets_at=fc_mod._format_utc_iso(now + 3600), remaining=0)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        fp2 = fcd_mod._key_fingerprint(SECRET_KEY_2)
+        fp1_redis_key = f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=fcd_mod._format_utc_iso(now + 10), remaining=0)
+        await fcd_mod._mark_key_cooldown(fp2, resets_at=fcd_mod._format_utc_iso(now + 3600), remaining=0)
 
-        orig_pool_state = fc_mod.get_firecrawl_pool_cooldown_state
+        orig_pool_state = fcd_mod.get_firecrawl_pool_cooldown_state
 
         async def _expire_k1_on_final_check(*args: Any, **kwargs: Any) -> Any:
             nonlocal now
@@ -1257,7 +1258,7 @@ class TestMultiKeyFailoverAndCooldown:
             return await orig_pool_state(*args, **kwargs)
 
         monkeypatch.setattr(
-            fc_mod, "get_firecrawl_pool_cooldown_state", _expire_k1_on_final_check
+            fcd_mod, "get_firecrawl_pool_cooldown_state", _expire_k1_on_final_check
         )
         seen_keys: List[str] = []
 
@@ -1280,15 +1281,15 @@ class TestMultiKeyFailoverAndCooldown:
 
         # If that single retry also returns 402 (with expired resets_at -> 5m cooldown),
         # the returned BUDGET_EXCEEDED error reports the 5m cooldown_until, NOT +24h.
-        fc_mod._INMEM_COOLDOWNS.clear()
+        fcd_mod._INMEM_COOLDOWNS.clear()
         store.clear()
         now = 1_800_000_000.0
-        await fc_mod._mark_key_cooldown(fp1, resets_at=fc_mod._format_utc_iso(now + 10), remaining=0)
-        await fc_mod._mark_key_cooldown(fp2, resets_at=fc_mod._format_utc_iso(now + 3600), remaining=0)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=fcd_mod._format_utc_iso(now + 10), remaining=0)
+        await fcd_mod._mark_key_cooldown(fp2, resets_at=fcd_mod._format_utc_iso(now + 3600), remaining=0)
         seen_keys.clear()
-        expired_iso = fc_mod._format_utc_iso(1_800_000_015.0 - 600)
-        expected_5m_iso = fc_mod._format_utc_iso(1_800_000_015.0 + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS)
-        wrong_24h_iso = fc_mod._format_utc_iso(1_800_000_015.0 + fc_mod._DEFAULT_COOLDOWN_SECONDS)
+        expired_iso = fcd_mod._format_utc_iso(1_800_000_015.0 - 600)
+        expected_5m_iso = fcd_mod._format_utc_iso(1_800_000_015.0 + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS)
+        wrong_24h_iso = fcd_mod._format_utc_iso(1_800_000_015.0 + fcd_mod._DEFAULT_COOLDOWN_SECONDS)
 
         def handler_402(request: httpx.Request) -> httpx.Response:
             seen_keys.append(_bearer_key(request))
@@ -1312,39 +1313,39 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        redis_key = f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        redis_key = f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"
         far_until = now + 5 * 86400
-        far_iso = fc_mod._format_utc_iso(far_until)
+        far_iso = fcd_mod._format_utc_iso(far_until)
 
         # Worker A records explicit 5-day cooldown
-        await fc_mod._mark_key_cooldown(fp1, resets_at=far_iso, remaining=0)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=far_iso, remaining=0)
         assert store[redis_key][0]["cooldown_until"] == far_until
 
         # Worker B (empty local memory) hits a 402 without resets_at (1h fallback):
         # Redis must keep the later 5-day deadline, and Worker B learns it locally too.
-        fc_mod._INMEM_COOLDOWNS.clear()
-        recorded = await fc_mod._mark_key_cooldown(fp1, resets_at=None, remaining=None)
+        fcd_mod._INMEM_COOLDOWNS.clear()
+        recorded = await fcd_mod._mark_key_cooldown(fp1, resets_at=None, remaining=None)
         assert store[redis_key][0]["cooldown_until"] == far_until
         assert store[redis_key][1] == 5 * 86400
         assert recorded["cooldown_until"] == far_until
-        assert fc_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
+        assert fcd_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
 
         # Local memory also refuses to regress to a shorter cooldown
-        expired_iso = fc_mod._format_utc_iso(now - 60)
-        recorded2 = await fc_mod._mark_key_cooldown(fp1, resets_at=expired_iso, remaining=0)
+        expired_iso = fcd_mod._format_utc_iso(now - 60)
+        recorded2 = await fcd_mod._mark_key_cooldown(fp1, resets_at=expired_iso, remaining=0)
         assert recorded2["cooldown_until"] == far_until
-        assert fc_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
+        assert fcd_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
 
         # Extending from a shorter cooldown (1h) to a longer one (5d) updates both Redis & local
-        fc_mod._INMEM_COOLDOWNS.clear()
+        fcd_mod._INMEM_COOLDOWNS.clear()
         store.clear()
-        await fc_mod._mark_key_cooldown(fp1, resets_at=None, remaining=None)
-        assert store[redis_key][0]["cooldown_until"] == now + fc_mod._MISSING_BALANCE_COOLDOWN_SECONDS
-        await fc_mod._mark_key_cooldown(fp1, resets_at=far_iso, remaining=0)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=None, remaining=None)
+        assert store[redis_key][0]["cooldown_until"] == now + fcd_mod._MISSING_BALANCE_COOLDOWN_SECONDS
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=far_iso, remaining=0)
         assert store[redis_key][0]["cooldown_until"] == far_until
-        assert fc_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
+        assert fcd_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == far_until
 
     async def test_redis_read_caches_cooldown_locally_for_subsequent_read_failure(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1355,18 +1356,18 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        store[f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}"] = (
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        store[f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}"] = (
             {
                 "fingerprint": fp1,
                 "cooldown_until": now + 3600,
-                "resets_at": fc_mod._format_utc_iso(now + 3600),
+                "resets_at": fcd_mod._format_utc_iso(now + 3600),
                 "reason": "insufficient_credits",
             },
             3600,
         )
-        assert fp1 not in fc_mod._INMEM_COOLDOWNS
+        assert fp1 not in fcd_mod._INMEM_COOLDOWNS
 
         seen_keys: List[str] = []
 
@@ -1383,7 +1384,7 @@ class TestMultiKeyFailoverAndCooldown:
         # First read hits Redis and caches cooldown in local _INMEM_COOLDOWNS
         r1 = await adapter.fetch(FetchRequest(urls=["https://site.example/1"]), {})
         assert r1.results[0].ok
-        assert fc_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == now + 3600
+        assert fcd_mod._INMEM_COOLDOWNS[fp1]["cooldown_until"] == now + 3600
 
         # Subsequent Redis read fails -> worker still remembers Key 1 cooldown locally
         cache.get_strict.side_effect = RuntimeError("redis read down")
@@ -1401,7 +1402,7 @@ class TestMultiKeyFailoverAndCooldown:
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
         now = 1_800_000_000.0
-        monkeypatch.setattr(fc_mod.time, "time", lambda: now)
+        monkeypatch.setattr(fcd_mod.time, "time", lambda: now)
         monkeypatch.setattr(breaker_mod.time, "time", lambda: now)
 
         async def _inhouse_timeout(
@@ -1429,11 +1430,11 @@ class TestMultiKeyFailoverAndCooldown:
 
         # Put both keys into a 5m cooldown (> 60s breaker recovery_timeout) and trip the
         # breaker into OPEN (simulating >=5 concurrent requests before cooldown settled).
-        expired_iso = fc_mod._format_utc_iso(now - 60)
-        fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-        fp2 = fc_mod._key_fingerprint(SECRET_KEY_2)
-        await fc_mod._mark_key_cooldown(fp1, resets_at=expired_iso, remaining=0)
-        await fc_mod._mark_key_cooldown(fp2, resets_at=expired_iso, remaining=0)
+        expired_iso = fcd_mod._format_utc_iso(now - 60)
+        fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+        fp2 = fcd_mod._key_fingerprint(SECRET_KEY_2)
+        await fcd_mod._mark_key_cooldown(fp1, resets_at=expired_iso, remaining=0)
+        await fcd_mod._mark_key_cooldown(fp2, resets_at=expired_iso, remaining=0)
         for _ in range(fc_entry.breaker.failure_threshold):
             await fc_entry.breaker.record_failure(reason="402 exhausted")
         assert fc_entry.breaker.state is CircuitState.OPEN
@@ -1448,8 +1449,8 @@ class TestMultiKeyFailoverAndCooldown:
 
         # Advance past 5m cooldown (> 60s breaker recovery_timeout): check_state() moves
         # breaker OPEN -> HALF_OPEN before the cooldown check clears _budget_errors.
-        now = now + fc_mod._EXPIRED_RESET_COOLDOWN_SECONDS + 5.0
-        store.pop(f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
+        now = now + fcd_mod._EXPIRED_RESET_COOLDOWN_SECONDS + 5.0
+        store.pop(f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
 
         mode = {"status": 502}
 
@@ -1529,18 +1530,18 @@ class TestCrawlKeyPinning:
         with caplog.at_level(logging.DEBUG, logger="src.tools.web.providers.firecrawl"):
             job = await adapter.start_crawl(CrawlRequest(url="https://site.example", limit=5), {})
             assert job == CrawlJob(id="crawl-job-2", provider="firecrawl")
-            if fc_mod._BACKGROUND_TASKS:
-                await asyncio.gather(*list(fc_mod._BACKGROUND_TASKS))
+            if fcd_mod._BACKGROUND_TASKS:
+                await asyncio.gather(*list(fcd_mod._BACKGROUND_TASKS))
 
             # Even if Key 1 recovers AND Key 2 enters cooldown, status & cancel MUST stick to Key 2!
-            fp1 = fc_mod._key_fingerprint(SECRET_KEY_1)
-            fp2 = fc_mod._key_fingerprint(SECRET_KEY_2)
-            store.pop(f"{fc_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
-            fc_mod._INMEM_COOLDOWNS.pop(fp1, None)
-            await fc_mod._mark_key_cooldown(fp2)
+            fp1 = fcd_mod._key_fingerprint(SECRET_KEY_1)
+            fp2 = fcd_mod._key_fingerprint(SECRET_KEY_2)
+            store.pop(f"{fcd_mod._COOLDOWN_REDIS_PREFIX}{fp1}", None)
+            fcd_mod._INMEM_COOLDOWNS.pop(fp1, None)
+            await fcd_mod._mark_key_cooldown(fp2)
 
             # Simulate a fresh adapter instance / different worker reading from Redis
-            fc_mod._INMEM_CRAWL_KEYS.clear()
+            fcd_mod._INMEM_CRAWL_KEYS.clear()
             fresh_adapter = fc_mod.FirecrawlCrawlAdapter()
             status = await fresh_adapter.crawl_status(job.id)
             assert status.state is CrawlState.COMPLETED
@@ -1592,13 +1593,13 @@ class TestCrawlKeyPinning:
             timeout=1.0,
         )
         assert job == CrawlJob(id="crawl-fast-1", provider="firecrawl")
-        assert fc_mod._INMEM_CRAWL_KEYS["crawl-fast-1"] == fc_mod._key_fingerprint(SECRET_KEY_1)
+        assert fcd_mod._INMEM_CRAWL_KEYS["crawl-fast-1"] == fcd_mod._key_fingerprint(SECRET_KEY_1)
 
         with caplog.at_level(logging.WARNING, logger="src.tools.web.providers.firecrawl"):
             await redis_started.wait()
             allow_redis_fail.set()
-            if fc_mod._BACKGROUND_TASKS:
-                await asyncio.gather(*list(fc_mod._BACKGROUND_TASKS))
+            if fcd_mod._BACKGROUND_TASKS:
+                await asyncio.gather(*list(fcd_mod._BACKGROUND_TASKS))
 
         assert any("Redis write failed for Firecrawl crawl key map" in r.getMessage() for r in caplog.records)
         _assert_no_raw_keys_in_logs(caplog, [SECRET_KEY_1, SECRET_KEY_2])
@@ -1613,8 +1614,8 @@ class TestCrawlKeyPinning:
 
         # Simulate lost mapping (Redis has no entry and in-memory LRU was evicted),
         # and also put Key 2 in cooldown to prove fallback still polls the originating key.
-        fp2 = fc_mod._key_fingerprint(SECRET_KEY_2)
-        await fc_mod._mark_key_cooldown(fp2)
+        fp2 = fcd_mod._key_fingerprint(SECRET_KEY_2)
+        await fcd_mod._mark_key_cooldown(fp2)
 
         calls: List[tuple[str, str]] = []
 
@@ -1656,15 +1657,15 @@ class TestCrawlKeyPinning:
         _install_mock_transport(monkeypatch, handler)
         adapter = fc_mod.FirecrawlCrawlAdapter()
         status = await adapter.crawl_status("lost-job-2")
-        if fc_mod._BACKGROUND_TASKS:
-            await asyncio.gather(*list(fc_mod._BACKGROUND_TASKS))
+        if fcd_mod._BACKGROUND_TASKS:
+            await asyncio.gather(*list(fcd_mod._BACKGROUND_TASKS))
 
         assert status.state is CrawlState.RUNNING
         assert len(status.pages) == 2
         # Page 1 tried Key 1 (404) -> Key 2 (200) and re-pinned Key 2; pagination went straight to Key 2.
         assert [k for k, _ in calls] == [SECRET_KEY_1, SECRET_KEY_2, SECRET_KEY_2]
-        assert fc_mod._INMEM_CRAWL_KEYS["lost-job-2"] == fp2
-        assert store[f"{fc_mod._CRAWL_KEY_REDIS_PREFIX}lost-job-2"][0] == {"fingerprint": fp2}
+        assert fcd_mod._INMEM_CRAWL_KEYS["lost-job-2"] == fp2
+        assert store[f"{fcd_mod._CRAWL_KEY_REDIS_PREFIX}lost-job-2"][0] == {"fingerprint": fp2}
 
         # Next status poll uses the restored mapping directly without hitting Key 1
         calls.clear()
@@ -1695,12 +1696,12 @@ class TestCrawlKeyPinning:
         _install_mock_transport(monkeypatch, handler)
         adapter = fc_mod.FirecrawlCrawlAdapter()
         status = await adapter.crawl_status("revoked-primary-job")
-        if fc_mod._BACKGROUND_TASKS:
-            await asyncio.gather(*list(fc_mod._BACKGROUND_TASKS))
+        if fcd_mod._BACKGROUND_TASKS:
+            await asyncio.gather(*list(fcd_mod._BACKGROUND_TASKS))
 
         assert status.state is CrawlState.COMPLETED
         assert calls == [SECRET_KEY_1, SECRET_KEY_2]
-        assert fc_mod._INMEM_CRAWL_KEYS["revoked-primary-job"] == fc_mod._key_fingerprint(SECRET_KEY_2)
+        assert fcd_mod._INMEM_CRAWL_KEYS["revoked-primary-job"] == fcd_mod._key_fingerprint(SECRET_KEY_2)
 
     async def test_cancel_crawl_without_mapping_tries_keys_in_order(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1720,12 +1721,12 @@ class TestCrawlKeyPinning:
 
         _install_mock_transport(monkeypatch, handler)
         await fc_mod.FirecrawlCrawlAdapter().cancel_crawl("unmapped-job-9")
-        if fc_mod._BACKGROUND_TASKS:
-            await asyncio.gather(*list(fc_mod._BACKGROUND_TASKS))
-        fp2 = fc_mod._key_fingerprint(SECRET_KEY_2)
+        if fcd_mod._BACKGROUND_TASKS:
+            await asyncio.gather(*list(fcd_mod._BACKGROUND_TASKS))
+        fp2 = fcd_mod._key_fingerprint(SECRET_KEY_2)
         assert seen_keys == [SECRET_KEY_1, SECRET_KEY_2]
-        assert fc_mod._INMEM_CRAWL_KEYS["unmapped-job-9"] == fp2
-        assert store[f"{fc_mod._CRAWL_KEY_REDIS_PREFIX}unmapped-job-9"][0] == {"fingerprint": fp2}
+        assert fcd_mod._INMEM_CRAWL_KEYS["unmapped-job-9"] == fp2
+        assert store[f"{fcd_mod._CRAWL_KEY_REDIS_PREFIX}unmapped-job-9"][0] == {"fingerprint": fp2}
 
 
 @pytest.mark.asyncio
@@ -1789,7 +1790,7 @@ class TestSingleKeyPreservesOriginalBehavior:
             CrawlRequest(url="https://site.example", limit=5), {}
         )
         assert job == CrawlJob(id="single-crawl-1", provider="firecrawl")
-        assert fc_mod._INMEM_CRAWL_KEYS == {}
+        assert fcd_mod._INMEM_CRAWL_KEYS == {}
         assert store == {}
         seen_calls = 0
 
@@ -1804,7 +1805,7 @@ class TestSingleKeyPreservesOriginalBehavior:
 
         assert seen_calls == 5
         assert store == {}
-        assert fc_mod._INMEM_COOLDOWNS == {}
+        assert fcd_mod._INMEM_COOLDOWNS == {}
         assert fc_entry.breaker.is_open()
 
         # Breaker open skips Firecrawl with 402 notice
@@ -1876,4 +1877,4 @@ class TestSingleKeyPreservesOriginalBehavior:
         assert fc_entry.breaker.is_open()
         assert "firecrawl" in router._budget_errors
         assert store == {}
-        assert fc_mod._INMEM_COOLDOWNS == {}
+        assert fcd_mod._INMEM_COOLDOWNS == {}

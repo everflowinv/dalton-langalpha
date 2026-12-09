@@ -135,11 +135,6 @@ def _can_reach_coverage_db(conn: Any = None) -> bool:
     )
 
 
-def invalidate_user_aliases_cache(user_id: str | None = None) -> None:
-    """No-op hook retained for callers after coverage roster mutations."""
-    _ = user_id
-
-
 def _run_coro_sync(coro: Any) -> Any:
     """Run an async coroutine from a synchronous caller, handling active event loops safely."""
     try:
@@ -588,7 +583,6 @@ async def sync_lead_analyst_personal_coverage(
             return None
         raise
 
-    invalidate_user_aliases_cache(lead_uid)
     return result
 
 
@@ -691,8 +685,6 @@ async def clear_unit_from_personal_coverage(
             return None
         raise
 
-    if result is not None:
-        invalidate_user_aliases_cache(lead_uid)
     return result
 
 
@@ -861,74 +853,6 @@ async def get_user_tier(
     return tier if tier in VALID_TIERS else None
 
 
-def _extract_aliases_from_rows(
-    rows: Sequence[Mapping[str, Any]],
-    base_aliases: Mapping[str, tuple[str, ...]] | None = None,
-) -> dict[str, tuple[str, ...]]:
-    merged: dict[str, list[str]] = {
-        k: list(v) for k, v in (base_aliases or {}).items()
-    }
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        ticker = str(row.get("ticker") or "").strip().upper()
-        if not ticker:
-            continue
-        bucket = merged.setdefault(ticker, [])
-        comp_name = str(row.get("name") or "").strip()
-        if comp_name and comp_name.upper() != ticker and comp_name not in bucket:
-            bucket.append(comp_name)
-        aliases_obj = row.get("aliases")
-        if isinstance(aliases_obj, Mapping):
-            for s_name in aliases_obj.get("search_names") or []:
-                s_clean = str(s_name or "").strip()
-                if s_clean and s_clean.upper() != ticker and s_clean not in bucket:
-                    bucket.append(s_clean)
-            for key in ("adr", "earnings_tracker"):
-                alt = str(aliases_obj.get(key) or "").strip()
-                if alt and alt.upper() != ticker and alt not in bucket:
-                    bucket.append(alt)
-    return {k: tuple(v) for k, v in merged.items() if v}
-
-
-async def get_user_aliases(
-    user_id: str | None = None,
-    *,
-    conn: Any = None,
-    include_supplemental: bool = True,
-) -> dict[str, tuple[str, ...]]:
-    """Return ticker -> alias tuple mapping for `user_id`.
-
-    When `user_id` is None/empty (e.g. caller has no owner context), returns the
-    union of all users' coverage aliases merged with `SUPPLEMENTAL_TICKER_ALIASES`.
-    """
-    base: dict[str, tuple[str, ...]] = {}
-    if include_supplemental:
-        try:
-            from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
-
-            base = dict(SUPPLEMENTAL_TICKER_ALIASES)
-        except Exception:
-            base = {}
-
-    if not _can_reach_coverage_db(conn):
-        return base
-
-    uid = str(user_id or "").strip()
-    try:
-        if uid:
-            rows = await coverage_db.list_coverage_rows(uid, conn=conn)
-        else:
-            rows = await coverage_db.list_all_coverage_rows(conn=conn)
-    except Exception as exc:
-        if _is_pool_not_open_error(exc):
-            return base
-        logger.warning("[DALTON_COVERAGE] get_user_aliases failed for user=%r: %s", uid or "*", exc)
-        return base
-
-    return _extract_aliases_from_rows(rows, base_aliases=base)
-
-
 def get_user_coverage_sync(user_id: str | None) -> dict[str, Any]:
     """Synchronous wrapper around `get_user_coverage`."""
     if not str(user_id or "").strip() or not _can_reach_coverage_db():
@@ -951,38 +875,6 @@ def get_user_tier_sync(user_id: str | None, ticker: str) -> str | None:
         if not _is_pool_not_open_error(exc):
             logger.warning("[DALTON_COVERAGE] get_user_tier_sync failed: %s", exc)
         return None
-
-
-def get_user_aliases_sync(
-    user_id: str | None = None,
-    *,
-    include_supplemental: bool = True,
-) -> dict[str, tuple[str, ...]]:
-    """Synchronous wrapper around `get_user_aliases`."""
-    if not _can_reach_coverage_db():
-        if include_supplemental:
-            try:
-                from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
-
-                return dict(SUPPLEMENTAL_TICKER_ALIASES)
-            except Exception:
-                return {}
-        return {}
-    try:
-        return _run_coro_sync(
-            get_user_aliases(user_id, include_supplemental=include_supplemental)
-        )
-    except Exception as exc:
-        if not _is_pool_not_open_error(exc):
-            logger.warning("[DALTON_COVERAGE] get_user_aliases_sync failed: %s", exc)
-        if include_supplemental:
-            try:
-                from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
-
-                return dict(SUPPLEMENTAL_TICKER_ALIASES)
-            except Exception:
-                return {}
-        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -2073,7 +1965,6 @@ async def add_user_coverage_tickers(
             async with db_conn.transaction():
                 _prev_count, upserted = await _locked_read_and_upsert(db_conn)
 
-    invalidate_user_aliases_cache(uid)
     automation_res: dict[str, Any] = {}
     if ensure_automation and len(upserted) > 0:
         automation_res = await ensure_user_earnings_calendar_automation(uid)
@@ -2147,7 +2038,6 @@ async def set_user_coverage_tier(
         return {"ok": True, "updated": [], "updated_tickers": [], "not_found": [], "tier": norm_tier, "home_synced": False}
 
     updated_rows = await coverage_db.update_coverage_tier(uid, cleaned, norm_tier)
-    invalidate_user_aliases_cache(uid)
     updated_tickers = [str(r["ticker"]) for r in updated_rows]
     missing_tickers = [t for t in cleaned if t not in set(updated_tickers)]
     if updated_rows:
@@ -3082,7 +2972,6 @@ async def seed_user_coverage_from_yaml(
             async with db_conn.transaction():
                 _prev_count, upserted = await _seed_in_tx(db_conn)
 
-    invalidate_user_aliases_cache(uid)
     automation_res: dict[str, Any] = {}
     if len(upserted) > 0:
         automation_res = await ensure_user_earnings_calendar_automation(uid)

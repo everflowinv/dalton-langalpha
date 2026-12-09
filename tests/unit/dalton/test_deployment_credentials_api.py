@@ -42,7 +42,6 @@ from src.dalton.integrations.constants import (
     build_feishu_integration_events_url,
     build_integration_redirect_uri,
 )
-from src.server.services import vault_invalidation
 from src.server.services.setup_settings import apply as setup_apply
 from src.server.services.setup_settings import environment as setup_env
 from src.server.services.setup_settings import follow as setup_follow
@@ -562,10 +561,10 @@ class TestReadWriteValidationAndConflicts:
             b1_names = {s.name for s in dc_catalog.BATCH1_FIELD_SPECS}
             assert len([f for f in data0["fields"] if f["name"] in b1_names]) == 10
             # Everflow:
-            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 17 B3
+            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 16 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
-            # + 1 transcription cap = 75
-            assert len(data0["fields"]) == 75
+            # + 1 transcription cap = 74
+            assert len(data0["fields"]) == 74
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -1378,54 +1377,6 @@ class TestRedirectUriRedactionAndVaultHooks:
         assert shorter_secret not in redacted_overlap
         assert "extended-0012" not in redacted_overlap
 
-    @pytest.mark.asyncio
-    async def test_vault_invalidation_hook_refreshes_on_feishu_keys_and_ignores_errors(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        monkeypatch.setattr(
-            vault_invalidation,
-            "_invalidate_mcp",
-            create_autospec(vault_invalidation._invalidate_mcp, return_value=None),
-        )
-        monkeypatch.setattr(
-            vault_invalidation,
-            "_push_secrets",
-            create_autospec(vault_invalidation._push_secrets, return_value=None),
-        )
-        orig_refresh = setup_apply.refresh
-        orig_publish = setup_follow.publish_changed
-        refresh_mock = create_autospec(orig_refresh, return_value={})
-        publish_mock = create_autospec(orig_publish, return_value=None)
-        monkeypatch.setattr(setup_apply, "refresh", refresh_mock)
-        monkeypatch.setattr(setup_follow, "publish_changed", publish_mock)
-
-        # Unrelated secret does not trigger setup_settings refresh
-        await vault_invalidation.after_secret_change("u1", "SOME_OTHER_SECRET")
-        refresh_mock.assert_not_awaited()
-        publish_mock.assert_not_awaited()
-
-        # Dedicated Feishu secret triggers refresh + publish_changed
-        await vault_invalidation.after_secret_change("u1", "DALTON_FEISHU_APP_SECRET")
-        refresh_mock.assert_awaited_once()
-        publish_mock.assert_awaited_once()
-
-        # Batch mutation triggers refresh + publish_changed; errors are logged without failing caller
-        refresh_fail = create_autospec(
-            orig_refresh,
-            side_effect=RuntimeError(f"refresh failed near {FAKE_FEISHU_SECRET}"),
-        )
-        publish_mock2 = create_autospec(orig_publish, return_value=None)
-        monkeypatch.setattr(setup_apply, "refresh", refresh_fail)
-        monkeypatch.setattr(setup_follow, "publish_changed", publish_mock2)
-        with caplog.at_level(logging.DEBUG):
-            await vault_invalidation.after_secrets_changed(
-                "u1", ["OTHER", "DALTON_FEISHU_APP_ID"]
-            )
-        refresh_fail.assert_awaited_once()
-        publish_mock2.assert_awaited_once()
-        _assert_no_secrets_leaked(caplog.text)
-        assert dc_hooks.on_vault_secrets_changed is not None
-
 
 class TestDeploymentCredentialProbes:
     """Real-endpoint probe contract tests for Google OAuth and Feishu App (§3.2, §5)."""
@@ -2076,7 +2027,7 @@ class TestBatch2DeploymentCredentials:
         assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
         assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
         assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
-        assert len(ef_names) == 75
+        assert len(ef_names) == 74
 
     def test_batch2_local_validators_and_apns_pem_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4268,7 +4219,7 @@ class TestBatch3Step3aDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # Core profile hides all 17 Batch 3 fields in Core profile
+        # Core profile hides all 16 Batch 3 fields in Core profile
         monkeypatch.setenv("DALTON_PROFILE", "core")
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
@@ -4276,7 +4227,7 @@ class TestBatch3Step3aDeploymentCredentials:
         for spec in dc_catalog.BATCH3_FIELD_SPECS:
             assert spec.name not in core_names
 
-        # Everflow profile exposes all 17 Batch 3 fields
+        # Everflow profile exposes all 16 Batch 3 fields
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200

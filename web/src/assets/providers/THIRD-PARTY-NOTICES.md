@@ -8,7 +8,8 @@ name the provider a model runs on.
 Every SVG here except `groq.svg` is the drawing from
 [lobehub/lobe-icons](https://github.com/lobehub/lobe-icons), published as
 `@lobehub/icons-static-svg` (1.95.1; `qwen.svg`, `kimi.svg`, `xai.svg` and `meta.svg` from 1.97.0; `antigravity.svg`, the colour drawing, from 1.107.0),
-with its sizing attributes and title removed.
+with its sizing attributes and title removed. In `antigravity.svg` the blurred colour
+fields are replaced by two plain gradients over the same outline, so it stays sharp at 12 px.
 
 ```
 MIT License

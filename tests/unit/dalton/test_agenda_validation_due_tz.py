@@ -225,40 +225,6 @@ def test_director_count_uses_the_shared_due_rule() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_workspace_market_timezone_sources_in_board_order() -> None:
-    """共享解析的来源顺序与看板一致：company.ticker（+exchange 定交易所）→
-    thesis.ticker → 工作区名。工作区名"腾讯"直接推断会当美股（美东）。"""
-    from src.dalton.autonomy.due import workspace_market_timezone
-
-    HK = ZoneInfo("Asia/Hong_Kong")
-
-    # company 文档优先：工作区名是中文公司名也能定位港股
-    ticker, tz = workspace_market_timezone(
-        {"ticker": "0700.HK", "exchange": "HKEX"}, {}, "腾讯"
-    )
-    assert ticker == "0700.HK"
-    assert tz is HK
-
-    # exchange 缺失时按 ticker 后缀推断
-    ticker_suffix, tz_suffix = workspace_market_timezone({"ticker": "0700.HK"}, {}, "腾讯")
-    assert ticker_suffix == "0700.HK"
-    assert tz_suffix is HK
-
-    # 没有 company 文档看 thesis，再没有才用工作区名（"腾讯"推断不出后缀 → 美东）
-    ticker_thesis, tz_thesis = workspace_market_timezone({}, {"ticker": "600519.SS"}, "腾讯")
-    assert ticker_thesis == "600519.SS"
-    assert tz_thesis is SHANGHAI
-    ticker_ws, tz_ws = workspace_market_timezone({}, {}, "GOOGL")
-    assert ticker_ws == "GOOGL"
-    assert tz_ws is ET
-
-    # 美股 exchange（NASDAQ/NYSE/OTHER）落回按 ticker 后缀推断
-    _, tz_nasdaq = workspace_market_timezone({"ticker": "BABA", "exchange": "NASDAQ"}, {}, "阿里")
-    assert tz_nasdaq is ET
-    _, tz_hkex = workspace_market_timezone({"ticker": "9988.HK", "exchange": "HKEX"}, {}, "阿里")
-    assert tz_hkex is HK
-
-
 class _CursorProto:
     async def __aenter__(self) -> Any: ...  # noqa: E704
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any: ...  # noqa: E704
@@ -386,7 +352,7 @@ async def test_director_and_board_agree_on_a_cn_named_hk_workspace(
     共享解析（company.ticker+exchange 优先），对同一条验证项按香港时区给出
     相同的到期判断——旧逻辑拿工作区名推断会当美股，比看板晚约 12 小时。"""
     from src.dalton.autonomy import board as board_mod
-    from src.dalton.autonomy.due import workspace_market_timezone
+    from src.dalton.autonomy.due import ticker_market_timezone
 
     HK = ZoneInfo("Asia/Hong_Kong")
     company_content = {"ticker": "0700.HK", "exchange": "HKEX"}
@@ -456,7 +422,7 @@ async def test_director_and_board_agree_on_a_cn_named_hk_workspace(
         [agenda_content],
         now_dt=now_hk_before,
         now_date=now_hk_before.date(),
-        doc_markets=[workspace_market_timezone(company_content, {}, "腾讯")],
+        doc_markets=[("0700.HK", ticker_market_timezone("0700.HK", company_content))],
     )
     assert counts_before["due_validations"] == 0
 
@@ -471,7 +437,7 @@ async def test_director_and_board_agree_on_a_cn_named_hk_workspace(
         [agenda_content],
         now_dt=now_hk_due,
         now_date=now_hk_due.date(),
-        doc_markets=[workspace_market_timezone(company_content, {}, "腾讯")],
+        doc_markets=[("0700.HK", ticker_market_timezone("0700.HK", company_content))],
     )
     assert counts_due["due_validations"] == 1
 

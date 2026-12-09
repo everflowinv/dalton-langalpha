@@ -326,7 +326,8 @@ def locked_env_key_for_group(
     if group_name == "firecrawl_keys":
         matched_slots: list[tuple[int, str]] = []
         for k, v in env_map.items():
-            slot = parse_firecrawl_slot(k)
+            # Same name matching as is_firecrawl_pool_key: names are compared stripped.
+            slot = parse_firecrawl_slot(k.strip()) if isinstance(k, str) else None
             if slot is not None and isinstance(v, str) and v.strip():
                 matched_slots.append((slot, k))
         if not matched_slots:

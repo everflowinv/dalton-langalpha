@@ -9,8 +9,8 @@ import yaml
 
 from src.dalton.deployment_credentials import catalog as dc_catalog
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
+from src.dalton.web import firecrawl_dalton as fc_mod
 from src.server.services.setup_settings import environment as setup_env
-from src.tools.web.providers import firecrawl as fc_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

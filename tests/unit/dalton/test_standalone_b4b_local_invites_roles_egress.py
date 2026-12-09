@@ -434,21 +434,6 @@ async def test_item4_admin_callers_follow_access_tiers_in_local_mode(monkeypatch
     assert health["is_pm"] is True
     assert "pm_user_ids_source" not in health
 
-    # channel_vault_credentials.load_dedicated_feishu_vault_credentials
-    from src.dalton.services import channel_vault_credentials
-
-    seen_vault_uids: list[str] = []
-
-    async def _fake_secrets(uid: str, names=None):
-        seen_vault_uids.append(uid)
-        return {k: f"val-{k}" for k in (names or ())}
-
-    creds = await channel_vault_credentials.load_dedicated_feishu_vault_credentials(
-        get_secrets_fn=_fake_secrets,
-    )
-    assert isinstance(creds, dict) and creds
-    assert seen_vault_uids == ["local-admin"]
-
 
 # ---------------------------------------------------------------------------
 # 4. Core multi-user model URL egress restriction

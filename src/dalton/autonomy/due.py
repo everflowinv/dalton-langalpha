@@ -55,24 +55,6 @@ def ticker_market_timezone(ticker: str, company_content: Any = None) -> ZoneInfo
     return market_timezone(ticker)
 
 
-def workspace_market_timezone(
-    company_content: Any,
-    thesis_content: Any,
-    ws_name: str,
-) -> tuple[str, ZoneInfo]:
-    """工作区 → (标的, 交易所时区)，历史共享解析：company 文档的 ticker（有
-    exchange 字段时用它定交易所）→ 论点文档的 ticker → 工作区名。工作区名常是
-    中文公司名（如"腾讯"），拿它推断会把港股 / A 股当美股（美东），比正确答案
-    晚约 12 小时。身份与 ticker 的现行单一来源是 `coverage.identity`
-    （round 2 起看板与总监探针改走那边），此函数保留给旧调用与其测试。"""
-    company = company_content if isinstance(company_content, dict) else {}
-    thesis = thesis_content if isinstance(thesis_content, dict) else {}
-    ticker = str(
-        company.get("ticker") or thesis.get("ticker") or ws_name or ""
-    ).strip().upper()
-    return ticker, ticker_market_timezone(ticker, company)
-
-
 def parse_due_moment(
     val: Any,
     default_tz: ZoneInfo,

@@ -712,23 +712,6 @@ def checkpoint_value_has_image_capture_ui(
     return False
 
 
-def decode_and_check_checkpoint_widget_ref(
-    blob_type: str | None,
-    blob: bytes | bytearray | memoryview | None,
-    *,
-    serde: Any | None = None,
-) -> bool:
-    """Deserialize one candidate ``checkpoint_blobs`` / ``checkpoint_writes`` row and verify widget ``data_ref``."""
-    if not blob_type or blob_type == "empty" or blob is None:
-        return False
-    raw = bytes(blob)
-    if b"data_ref" not in raw:
-        return False
-    ser = serde if serde is not None else _get_checkpoint_serde()
-    value = ser.loads_typed((blob_type, raw))
-    return checkpoint_value_has_widget_data_ref(value)
-
-
 def decode_and_check_checkpoint_ref(
     blob_type: str | None,
     blob: bytes | bytearray | memoryview | None,
@@ -2609,6 +2592,258 @@ def extract_attachment_object_key(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Per-source extraction shared by the snapshot audit and member content purge
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AttachmentRef:
+    """One attachment named in a thread's history: its main-bucket key, its large-upload id, or both."""
+
+    object_key: str | None
+    upload_id: str | None
+
+
+def _json_list(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            return []
+    return value if isinstance(value, list) else []
+
+
+def attachment_refs(items: Any, *, env: Mapping[str, str] | None = None) -> list[AttachmentRef]:
+    """The attachments one history attachment list names (``metadata->'attachments'`` or a steered message's)."""
+    out: list[AttachmentRef] = []
+    for item in _json_list(items):
+        if not isinstance(item, dict):
+            continue
+        key = extract_attachment_object_key(item.get("object_key") or item.get("url"), env=env)
+        raw_uid = item.get("upload_id")
+        upload_id = raw_uid.strip() if isinstance(raw_uid, str) and raw_uid.strip() else None
+        if key or upload_id:
+            out.append(AttachmentRef(key, upload_id))
+    return out
+
+
+def steering_attachment_lists(items: Any) -> list[Any]:
+    """Attachment lists carried by ``steering_delivered`` replay items, read as ``share_media`` reads them."""
+    out: list[Any] = []
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, Mapping) or item.get("event") != "steering_delivered":
+            continue
+        data = item.get("data")
+        messages = data.get("messages") if isinstance(data, Mapping) else None
+        for msg in messages if isinstance(messages, list) else ():
+            if not isinstance(msg, Mapping):
+                continue
+            out.append(msg.get("attachments"))
+            meta = msg.get("metadata")
+            if isinstance(meta, Mapping):
+                out.append(meta.get("attachments"))
+    return out
+
+
+def _steering_items_from_lines(lines_text: Any) -> list[dict[str, Any]]:
+    from src.server.services.history.replay import lines as replay_lines
+
+    if not isinstance(lines_text, str) or "steering_delivered" not in lines_text:
+        return []
+    return [ln.item() for ln in replay_lines.decode(lines_text) if ln.event == "steering_delivered"]
+
+
+def _steering_items_from_replay_facts(facts: Any) -> list[Any]:
+    if isinstance(facts, str):
+        try:
+            facts = json.loads(facts)
+        except (ValueError, TypeError):
+            return []
+    archive = facts.get("archive") if isinstance(facts, Mapping) else None
+    return archive if isinstance(archive, list) else []
+
+
+def ready_chart_snapshot_keys(snaps: Any) -> tuple[list[tuple[Any, str]], int]:
+    """``([(layer_id, snapshot_key)], pending_count)`` for one ``chart_snapshots`` list."""
+    ready: list[tuple[Any, str]] = []
+    pending = 0
+    for item in _json_list(snaps):
+        if not isinstance(item, dict):
+            continue
+        st_s = str(item.get("status") or "").strip().lower()
+        if st_s == "pending":
+            pending += 1
+            continue
+        if st_s != "ready":
+            continue
+        skey = str(item.get("snapshot_key") or "").strip().lstrip("/")
+        if skey:
+            ready.append((item.get("layer_id", ""), skey))
+    return ready, pending
+
+
+def _thread_filter(column: str, thread_ids: Sequence[str], exclude: bool) -> str:
+    match = f"{column} = ANY(%(thread_ids)s::uuid[])"
+    return f"NOT ({match})" if exclude else match
+
+
+async def thread_attachment_refs(
+    conn: Any,
+    thread_ids: Sequence[str],
+    *,
+    exclude: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> set[AttachmentRef]:
+    """Attachments the replay of ``thread_ids`` reads (or of every other thread, with ``exclude``).
+
+    The one lookup both the member content purge's reference check and the
+    chat-upload sweep's tombstone hold use: query attachments, and attachments
+    of messages steered into a running turn, which may live only in
+    ``turn_slices`` or in a replay archive (``share_media`` reads the same).
+    """
+    from psycopg.rows import dict_row
+
+    ids = [str(t) for t in thread_ids]
+    if not ids and not exclude:
+        return set()
+    params = {"thread_ids": ids}
+    lists: list[Any] = []
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT metadata -> 'attachments' AS atts FROM conversation_queries "
+            f"WHERE {_thread_filter('conversation_thread_id', ids, exclude)} "
+            "AND metadata ? 'attachments' AND jsonb_typeof(metadata -> 'attachments') = 'array'",
+            params,
+        )
+        lists.extend(r["atts"] for r in await cur.fetchall())
+        await cur.execute(
+            "SELECT lines FROM turn_slices "
+            f"WHERE {_thread_filter('conversation_thread_id', ids, exclude)} "
+            "AND lines IS NOT NULL AND position('steering_delivered' in lines) > 0",
+            params,
+        )
+        for r in await cur.fetchall():
+            lists.extend(steering_attachment_lists(_steering_items_from_lines(r["lines"])))
+        for table, column in (
+            ("conversation_responses", "conversation_thread_id"),
+            ("subagent_runs", "thread_id"),
+        ):
+            await cur.execute(
+                f"SELECT replay_facts FROM {table} "
+                f"WHERE {_thread_filter(column, ids, exclude)} "
+                "AND replay_facts ? 'archive' "
+                "AND position('steering_delivered' in (replay_facts -> 'archive')::text) > 0",
+                params,
+            )
+            for r in await cur.fetchall():
+                lists.extend(
+                    steering_attachment_lists(_steering_items_from_replay_facts(r["replay_facts"]))
+                )
+    refs: set[AttachmentRef] = set()
+    for atts in lists:
+        refs.update(attachment_refs(atts, env=env))
+    return refs
+
+
+async def thread_chart_snapshot_keys(
+    conn: Any, thread_ids: Sequence[str], *, exclude: bool = False
+) -> list[tuple[str, str]]:
+    """``[(row_id, snapshot_key)]`` for ready channel snapshots in ``thread_ids`` (or every other thread)."""
+    from psycopg.rows import dict_row
+
+    ids = [str(t) for t in thread_ids]
+    if not ids and not exclude:
+        return []
+    out: list[tuple[str, str]] = []
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT conversation_response_id AS rid, metadata -> 'chart_snapshots' AS snaps "
+            "FROM conversation_responses "
+            f"WHERE {_thread_filter('conversation_thread_id', ids, exclude)} "
+            "AND metadata ? 'chart_snapshots' "
+            "AND jsonb_typeof(metadata -> 'chart_snapshots') = 'array'",
+            {"thread_ids": ids},
+        )
+        for r in await cur.fetchall():
+            ready, _pending = ready_chart_snapshot_keys(r["snaps"])
+            out.extend((f"{r['rid']}:{layer_id}", key) for layer_id, key in ready)
+    return out
+
+
+async def _user_rows(conn: Any, sql: str, user_id: str, exclude: bool) -> list[dict[str, Any]]:
+    from psycopg.rows import dict_row
+
+    op = "<>" if exclude else "="
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(sql.format(op=op), {"user_id": user_id})
+        return list(await cur.fetchall())
+
+
+async def user_chat_attachment_keys(
+    conn: Any, user_id: str, *, exclude: bool = False
+) -> list[tuple[str, str]]:
+    """``[(attachment_id, object_key)]`` of ``user_id``'s ``chat_attachments`` rows (everyone else's, with ``exclude``)."""
+    rows = await _user_rows(
+        conn,
+        "SELECT attachment_id::text AS rid, object_key FROM chat_attachments "
+        "WHERE user_id {op} %(user_id)s AND COALESCE(object_key, '') <> ''",
+        user_id,
+        exclude,
+    )
+    return [(r["rid"], r["object_key"].strip().lstrip("/")) for r in rows]
+
+
+async def user_chat_upload_keys(
+    conn: Any, user_id: str, *, exclude: bool = False
+) -> list[tuple[str, str]]:
+    """``[(upload_id, object_key)]`` of ``user_id``'s ``dalton_chat_file_uploads`` rows (everyone else's, with ``exclude``)."""
+    rows = await _user_rows(
+        conn,
+        "SELECT upload_id AS rid, object_key FROM dalton_chat_file_uploads "
+        "WHERE user_id {op} %(user_id)s",
+        user_id,
+        exclude,
+    )
+    return [(r["rid"], str(r["object_key"] or "").strip().lstrip("/")) for r in rows]
+
+
+async def user_transcription_keys(
+    conn: Any, user_id: str, *, exclude: bool = False
+) -> list[tuple[str, str]]:
+    """``[(job_id, key)]`` for both the source audio and the result of ``user_id``'s transcription jobs."""
+    rows = await _user_rows(
+        conn,
+        "SELECT job_id AS rid, source_object_key AS src, result_object_key AS res "
+        "FROM dalton_transcription_jobs WHERE created_by_user_id {op} %(user_id)s",
+        user_id,
+        exclude,
+    )
+    out: list[tuple[str, str]] = []
+    for r in rows:
+        for key in (r["src"], r["res"]):
+            clean = str(key or "").strip().lstrip("/")
+            if clean:
+                out.append((r["rid"], clean))
+    return out
+
+
+async def memo_binary_keys(
+    conn: Any, label: str, *, exclude: bool = False
+) -> list[tuple[str, str]]:
+    """``[(row_id, binary_ref.key)]`` of the former memos under store label ``label`` (every other label's, with ``exclude``)."""
+    rows = await _user_rows(
+        conn,
+        "SELECT prefix, key, value -> 'binary_ref' ->> 'key' AS bkey FROM store "
+        "WHERE prefix LIKE '%%.memos' AND split_part(prefix, '.', 1) {op} %(user_id)s "
+        "AND jsonb_typeof(value -> 'binary_ref') = 'object' "
+        "AND COALESCE(value -> 'binary_ref' ->> 'key', '') <> ''",
+        label,
+        exclude,
+    )
+    return [(f"{r['prefix']}:{r['key']}", r["bkey"].strip().lstrip("/")) for r in rows]
+
+
 @dataclass(frozen=True)
 class ExpiredByRuleObject:
     """One referenced object exempted because it exceeded a managed bucket lifecycle rule."""
@@ -3536,25 +3771,13 @@ async def enumerate_snapshot_refs(
                 )
                 for row in await cur.fetchall():
                     qid, atts = _extract_tuple(row, 2)
-                    if isinstance(atts, str):
-                        try:
-                            atts = json.loads(atts)
-                        except (ValueError, TypeError):
-                            atts = []
-                    if not isinstance(atts, list):
-                        continue
-                    for item in atts:
-                        if not isinstance(item, dict):
-                            continue
-                        obj_key = extract_attachment_object_key(
-                            item.get("object_key") or item.get("url"), env=env
-                        )
-                        if obj_key:
+                    for ref in attachment_refs(atts, env=env):
+                        if ref.object_key:
                             inv.references.append(
                                 ObjectReference(
                                     consumer="chat_attachment_history",
                                     bucket_role="main",
-                                    object_key=obj_key,
+                                    object_key=ref.object_key,
                                     row_id=str(qid),
                                     check_mode="exists_only",
                                 )
@@ -3729,33 +3952,18 @@ async def enumerate_snapshot_refs(
                 pending_snaps = 0
                 for row in await cur.fetchall():
                     rid, snaps = _extract_tuple(row, 2)
-                    if isinstance(snaps, str):
-                        try:
-                            snaps = json.loads(snaps)
-                        except (ValueError, TypeError):
-                            snaps = []
-                    if not isinstance(snaps, list):
-                        continue
-                    for item in snaps:
-                        if not isinstance(item, dict):
-                            continue
-                        st_s = str(item.get("status") or "").strip().lower()
-                        if st_s == "pending":
-                            pending_snaps += 1
-                            continue
-                        if st_s != "ready":
-                            continue
-                        skey = str(item.get("snapshot_key") or "").strip().lstrip("/")
-                        if skey:
-                            inv.references.append(
-                                ObjectReference(
-                                    consumer="channel_snapshots",
-                                    bucket_role="chat_upload",
-                                    object_key=skey,
-                                    row_id=f"{rid}:{item.get('layer_id', '')}",
-                                    check_mode="exists_only",
-                                )
+                    ready, pending = ready_chart_snapshot_keys(snaps)
+                    pending_snaps += pending
+                    for layer_id, skey in ready:
+                        inv.references.append(
+                            ObjectReference(
+                                consumer="channel_snapshots",
+                                bucket_role="chat_upload",
+                                object_key=skey,
+                                row_id=f"{rid}:{layer_id}",
+                                check_mode="exists_only",
                             )
+                        )
                 if pending_snaps:
                     inv.skipped_pending["channel_snapshots"] = pending_snaps
 

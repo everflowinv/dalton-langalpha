@@ -1561,18 +1561,6 @@ export async function updateTeamCatalogProviderVariant(
   return data;
 }
 
-export async function updateTeamCatalogCuratedSetup(payload: {
-  curated_setup: string[] | null;
-  expected_revision?: number;
-  comment?: string | null;
-}): Promise<TeamCatalogMutationResult> {
-  const { data } = await api.put<TeamCatalogMutationResult>(
-    '/api/v1/dalton/team-models/curated',
-    payload,
-  );
-  return data;
-}
-
 export async function fetchTeamCatalogRevisions(
   limit = 50,
   offset = 0,

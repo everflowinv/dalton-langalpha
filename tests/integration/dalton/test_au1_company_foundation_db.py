@@ -31,7 +31,6 @@ from sqlalchemy import create_engine, pool
 from src.dalton import access_tiers, auth as dalton_auth, sharing as dalton_sharing
 from src.dalton.app import channels_router as ch_router_mod
 from src.dalton.autonomy.classification import (
-    build_scope_case_sql,
     classify_automation_scope,
     needs_workspace_tracking_lookup,
 )
@@ -2137,7 +2136,7 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
 
     # Same shared input matrix tested across:
     # (1) Python classify_automation_scope, (2) SQL d035 migration backfill,
-    # (3) SQL build_scope_case_sql, (4) lifecycle.create_automation, and (5) lifecycle.update_automation!
+    # (3) lifecycle.create_automation, and (4) lifecycle.update_automation!
     shared_matrix: list[tuple[str, str, str | None, dict[str, Any], str]] = [
         ("cal-spaces", "  dalton-earnings-calendar  ", ws_plain, {}, "research_tracking"),
         ("cal-tab-nl", "\tdalton-earnings-calendar\n", None, {}, "research_tracking"),
@@ -2270,7 +2269,7 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
             assert classify_automation_scope(row_probe) == exp_scope, label
 
     # 2. Downgrade to d031, seed the exact matrix (with padded/mixed-case tickers), upgrade to d035,
-    #    and verify migration backfill + live build_scope_case_sql + preserved name/metadata/updated_at!
+    #    and verify migration backfill + preserved name/metadata/updated_at!
     await asyncio.to_thread(command.downgrade, dalton_cfg, "d031")
 
     backfill_ids: dict[str, str] = {}
@@ -2364,15 +2363,13 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
         "null-ws-no-kind": "personal",
     }
     assert set(expected_d035_backfill_scope) == {label for label, *_ in shared_matrix}
-    case_sql = build_scope_case_sql("a")
     async with au1_live_pool.connection() as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
-            for label, orig_name, _ws_id, orig_meta, exp_scope in shared_matrix:
+            for label, orig_name, _ws_id, orig_meta, _exp_scope in shared_matrix:
                 await cur.execute(
-                    f"""
+                    """
                     SELECT a.name, a.metadata, a.scope, a.notify_storage_mode,
-                           a.audit_history, a.updated_at,
-                           ({case_sql}) AS computed_sql_scope
+                           a.audit_history, a.updated_at
                     FROM automations a
                     WHERE a.automation_id = %s::uuid
                     """,
@@ -2384,7 +2381,6 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
                 assert r["scope"] == exp_backfill_scope, (
                     f"Backfill mismatch {label}: {r['scope']} != {exp_backfill_scope}"
                 )
-                assert r["computed_sql_scope"] == exp_scope, f"Case SQL mismatch {label}"
                 # Stored name, metadata, legacy notify mode, empty history, and updated_at preserved!
                 assert r["name"] == orig_name, label
                 assert r["metadata"] == orig_meta, label
@@ -2461,17 +2457,7 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
     expected_rt -= 1
     expected_pers += 1
 
-    # Confirm every stored row's scope equals live SQL CASE expression on PostgreSQL!
-    async with au1_live_pool.connection() as db_conn:
-        async with db_conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                f"SELECT a.automation_id, a.scope, ({case_sql}) AS sql_scope FROM automations a WHERE a.user_id = %s",
-                (uid,),
-            )
-            for row_chk in await cur.fetchall():
-                assert row_chk["scope"] == row_chk["sql_scope"], row_chk
-
-    # Verify HTTP scoped listing & totals match Python and SQL counts!
+    # Verify HTTP scoped listing & totals match Python counts!
     app = FastAPI()
     app.include_router(automations_app.router)
     app.dependency_overrides[principal_mod.get_principal] = lambda: principal_mod.Principal(
@@ -2567,8 +2553,8 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
     async with au1_live_pool.connection() as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                f"""
-                SELECT a.*, ({case_sql}) AS sql_scope
+                """
+                SELECT a.*
                 FROM automations a
                 WHERE a.automation_id = %s::uuid
                 """,
@@ -2579,7 +2565,6 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
             assert saved_null_row["workspace_id"] is None
             assert saved_null_row["instruction"] == "PM updated legacy"
             assert saved_null_row["scope"] == "personal"
-            assert saved_null_row["sql_scope"] == "personal"
             assert (
                 classify_automation_scope(
                     saved_null_row,
@@ -2615,22 +2600,20 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
     async with au1_live_pool.connection() as db_conn:
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                f"SELECT a.workspace_id, a.scope, ({case_sql}) AS sql_scope FROM automations a WHERE a.automation_id = %s::uuid",
+                "SELECT a.workspace_id, a.scope FROM automations a WHERE a.automation_id = %s::uuid",
                 (bound_cov_id,),
             )
             r_bound = await cur.fetchone()
             assert str(r_bound["workspace_id"]) == ws_active
             assert r_bound["scope"] == "research_tracking"
-            assert r_bound["sql_scope"] == "research_tracking"
 
             await cur.execute(
-                f"SELECT a.workspace_id, a.scope, ({case_sql}) AS sql_scope FROM automations a WHERE a.automation_id = %s::uuid",
+                "SELECT a.workspace_id, a.scope FROM automations a WHERE a.automation_id = %s::uuid",
                 (legacy_null_id,),
             )
             r_null_rt = await cur.fetchone()
             assert r_null_rt["workspace_id"] is None
             assert r_null_rt["scope"] == "research_tracking"
-            assert r_null_rt["sql_scope"] == "research_tracking"
 
 
 async def _coro(val: Any) -> Any:
@@ -3756,7 +3739,7 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
                 uid,
             ]
 
-    # 3. enable_tracking / disable_tracking / resync_delta_schedule / _pause_stale_sector_rows
+    # 3. enable_tracking / disable_tracking / _pause_stale_sector_rows
     monkeypatch.setattr(
         tracking_mod,
         "_resolve_workspace_ticker",
@@ -3772,9 +3755,6 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
     re_enable_res = await tracking_mod.enable_tracking(uid, ws_nvda, tier="core", force=True)
     assert re_enable_res.get("skipped") is True
     assert re_enable_res.get("skip_reason") == "paused_by_user"
-    # Resync delta schedule to watch -> bumps delta task to v3; repeat with watch -> stays v3!
-    await tracking_mod.resync_delta_schedule(uid, "NVDA", tier="watch")
-    await tracking_mod.resync_delta_schedule(uid, "NVDA", tier="watch")
 
     async with au1_live_pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
@@ -3784,11 +3764,10 @@ async def test_au1_batch_a_dalton_schedule_system_jobs_tracking_and_runtime_isol
             )
             delta_row = await cur.fetchone()
             assert delta_row is not None
-            assert delta_row["config_version"] == 3
+            assert delta_row["config_version"] == 2
             assert [e["action"] for e in delta_row["audit_history"]] == [
                 "create",
                 "pause",
-                "update",
             ]
 
     # Test _pause_stale_sector_rows: records action="maintenance_pause_stale_binding" and actor_user_id=None

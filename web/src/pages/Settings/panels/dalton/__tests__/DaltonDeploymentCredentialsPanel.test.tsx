@@ -2550,23 +2550,6 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         effective_value: false,
       },
       {
-        name: 'DALTON_NOTIFY_VIA_GATEWAY',
-        section: 'channels',
-        label_zh: '通知统一经由渠道网关投递',
-        label_en: 'Deliver Notifications via Channel Gateway',
-        secret: false,
-        credential_group: null,
-        pair_with: null,
-        input_kind: 'boolean',
-        requires_restart: 'none',
-        test_kind: null,
-        configured: false,
-        source: 'unset',
-        readonly: false,
-        updated_at: null,
-        effective_value: true,
-      },
-      {
         name: 'FEISHU_SEND_CARD_TIMEOUT_S',
         section: 'channels',
         label_zh: '飞书消息卡片发送超时（秒）',
@@ -2776,7 +2759,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     ];
   }
 
-  it('Batch 3 Card F renders all 17 channel fields on Everflow, supports discord_bot probe/save, confirms Feishu App ID change, and displays gateway restart banner', async () => {
+  it('Batch 3 Card F renders all 16 channel fields on Everflow, supports discord_bot probe/save, confirms Feishu App ID change, and displays gateway restart banner', async () => {
     await i18n.changeLanguage('zh-CN');
     mocks.profile = 'everflow';
     mocks.brandName = 'Everflow';

@@ -134,8 +134,6 @@ class CapabilitySpec:
     depends_on: tuple[CapabilityId, ...] = ()
     everflow_default: bool = True
     core_default: bool = False
-    legacy_env_vars: tuple[str, ...] = ()
-    yaml_keys: tuple[str, ...] = ()
 
     @property
     def env_var(self) -> str:
@@ -149,8 +147,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         description="宿主机研究桥接总开关",
         everflow_default=True,
         core_default=False,
-        legacy_env_vars=("DALTON_RESEARCHDATA_URL", "DALTON_BRIDGE_URL"),
-        yaml_keys=("capabilities.researchdata_bridge",),
     ),
     CapabilitySpec(
         id=CapabilityId.ALPHAENGINE,
@@ -158,7 +154,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.alphaengine",),
     ),
     CapabilitySpec(
         id=CapabilityId.GUIDEPOINT,
@@ -166,7 +161,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.guidepoint",),
     ),
     CapabilitySpec(
         id=CapabilityId.COMPANY_WIKI,
@@ -174,7 +168,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=True,
-        yaml_keys=("capabilities.company_wiki",),
     ),
     CapabilitySpec(
         id=CapabilityId.SALES_NOTES,
@@ -182,7 +175,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.sales_notes",),
     ),
     CapabilitySpec(
         id=CapabilityId.TMTB,
@@ -190,7 +182,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.tmtb",),
     ),
     CapabilitySpec(
         id=CapabilityId.FUNDA_AI,
@@ -198,7 +189,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.funda_ai",),
     ),
     CapabilitySpec(
         id=CapabilityId.BBG,
@@ -206,7 +196,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.bbg",),
     ),
     CapabilitySpec(
         id=CapabilityId.ESTIMATES,
@@ -214,7 +203,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.estimates",),
     ),
     CapabilitySpec(
         id=CapabilityId.CN_HK,
@@ -222,7 +210,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.cn_hk",),
     ),
     CapabilitySpec(
         id=CapabilityId.COMMUNITY_SOURCES,
@@ -230,7 +217,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.community_sources",),
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_DOCS,
@@ -238,7 +224,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.feishu_docs",),
     ),
     CapabilitySpec(
         id=CapabilityId.TRANSCRIPTION,
@@ -246,16 +231,12 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=False,
         core_default=False,
-        legacy_env_vars=("DALTON_TRANSCRIPTION_ENABLED",),
-        yaml_keys=("capabilities.transcription",),
     ),
     CapabilitySpec(
         id=CapabilityId.CHANNEL_GATEWAY,
         description="多渠道网关总开关",
         everflow_default=True,
         core_default=False,
-        legacy_env_vars=("CHANNEL_GATEWAY_URL",),
-        yaml_keys=("capabilities.channel_gateway",),
     ),
     CapabilitySpec(
         id=CapabilityId.CHANNEL_FEISHU,
@@ -263,7 +244,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.channel_feishu",),
     ),
     CapabilitySpec(
         id=CapabilityId.CHANNEL_DISCORD,
@@ -271,7 +251,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.channel_discord",),
     ),
     CapabilitySpec(
         id=CapabilityId.CHANNEL_WEIXIN,
@@ -279,49 +258,42 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.channel_weixin",),
     ),
     CapabilitySpec(
         id=CapabilityId.CONVERSATION_ARCHIVE,
         description="历史团队对话归档检索",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.conversation_archive", "conversations.enabled"),
     ),
     CapabilitySpec(
         id=CapabilityId.DATA_JOBS,
         description="确定性定时数据采集任务与看板源",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.data_jobs", "data_jobs.enabled"),
     ),
     CapabilitySpec(
         id=CapabilityId.FUND_AUTOMATIONS,
         description="内部定时简报模板、市场摘要与播客周报工具",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.fund_automations",),
     ),
     CapabilitySpec(
         id=CapabilityId.PROBLEM_REPORTS,
         description="内部运行问题工单上报工具（report_issue）",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.problem_reports",),
     ),
     CapabilitySpec(
         id=CapabilityId.NATIVE_OAUTH_SYNC,
         description="私有订阅 OAuth 模型目录与同步面板",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.native_oauth_sync",),
     ),
     CapabilitySpec(
         id=CapabilityId.COLLEAGUE_SHARING,
         description="同事工作区共享与智能体跨区访问",
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.colleague_sharing",),
     ),
     CapabilitySpec(
         id=CapabilityId.GOOGLE_CALENDAR,
@@ -329,7 +301,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.google_calendar",),
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_CALENDAR,
@@ -337,7 +308,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.feishu_calendar",),
     ),
     CapabilitySpec(
         id=CapabilityId.FEISHU_MAIL,
@@ -345,7 +315,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.feishu_mail",),
     ),
     CapabilitySpec(
         id=CapabilityId.GOOGLE_GMAIL,
@@ -353,7 +322,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=True,
         core_default=False,
-        yaml_keys=("capabilities.google_gmail",),
     ),
     CapabilitySpec(
         id=CapabilityId.UPSTREAM_RESEARCH_SKILLS,
@@ -361,7 +329,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=False,
         core_default=True,
-        yaml_keys=("capabilities.upstream_research_skills",),
     ),
     CapabilitySpec(
         id=CapabilityId.MCP_GATEWAY,
@@ -369,7 +336,6 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(),
         everflow_default=False,
         core_default=False,
-        yaml_keys=("capabilities.mcp_gateway",),
     ),
 )
 

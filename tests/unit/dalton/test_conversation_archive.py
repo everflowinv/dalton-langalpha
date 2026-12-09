@@ -560,13 +560,6 @@ def test_render_shows_verification_flag_not_as_key_figure() -> None:
 
 
 
-def test_round7_item12_remove_unrequested_ddog_alias() -> None:
-    """Round 7 Item 12: `DDOG` / `Datadog` removed from `SUPPLEMENTAL_TICKER_ALIASES`."""
-    from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
-
-    assert "DDOG" not in SUPPLEMENTAL_TICKER_ALIASES
-
-
 @pytest.mark.asyncio
 async def test_render_resolve_workspace_map_identifies_renamed_home_workspace(
     monkeypatch: pytest.MonkeyPatch,

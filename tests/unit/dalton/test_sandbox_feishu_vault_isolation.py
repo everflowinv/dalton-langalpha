@@ -37,7 +37,6 @@ from src.dalton.app.router import router as dalton_router
 from src.dalton.deployment_credentials import sandbox_scrub as scrub_mod
 from src.dalton.deployment_credentials import sandbox_scrub_store as scrub_store
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
-from src.dalton.services import channel_vault_credentials as cvc_mod
 from src.dalton.services import report_delivery as rd_svc
 from src.server.database import user_vault_secrets as vault_db
 from src.server.models.computer import ComputerStatus
@@ -1295,7 +1294,7 @@ async def test_ready_hook_cleans_stopped_sandbox_caches_on_session_and_survives_
 async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_intact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """get_user_secrets_decrypted, load_dedicated_feishu_vault_credentials, /feishu-credentials,
+    """get_user_secrets_decrypted, /feishu-credentials,
     report_delivery, and SecretRedactor all retain full Feishu credentials."""
     full_vault = {
         "USER_TOKEN": _FAKE_NORMAL_SECRET,
@@ -1343,29 +1342,6 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
     assert decrypted["DALTON_FEISHU_APP_SECRET"] == _FAKE_FEISHU_SECRET
     assert decrypted["DALTON_FEISHU_ENCRYPT_KEY"] == _FAKE_ENCRYPT_KEY
     assert decrypted["DALTON_FEISHU_VERIFICATION_TOKEN"] == _FAKE_VERIFY_TOKEN
-
-    # 2. load_dedicated_feishu_vault_credentials returns both dedicated Feishu keys.
-    import src.dalton.access_tiers as access_tiers_mod
-
-    monkeypatch.setattr(
-        access_tiers_mod,
-        "get_primary_admin_user_id",
-        create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value="admin-1"),
-    )
-    monkeypatch.setattr(
-        access_tiers_mod,
-        "get_primary_admin_user_id_strict",
-        create_autospec(access_tiers_mod.get_primary_admin_user_id_strict, return_value="admin-1"),
-    )
-    loaded = await cvc_mod.load_dedicated_feishu_vault_credentials(
-        get_secrets_fn=create_autospec(
-            vault_db.get_user_secrets_decrypted, return_value=full_vault
-        )
-    )
-    assert loaded == {
-        "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
-        "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,
-    }
 
     # 3. Internal gateway compatibility endpoint POST .../feishu-credentials serves saved deployment credentials.
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-svc-token-not-real-0001")
@@ -1418,7 +1394,10 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
         "ou_member_1",
         get_credentials_fn=create_autospec(
             rd_svc._resolve_feishu_app_credentials_dict,
-            return_value=loaded,
+            return_value={
+                "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
+                "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,
+            },
         ),
         http_client_factory=lambda **_kw: client_mock,
     )

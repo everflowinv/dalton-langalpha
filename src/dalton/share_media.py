@@ -325,19 +325,6 @@ def probe_bucket_object_acl_mode(
         return "unknown"
 
 
-def bucket_supports_object_acl(
-    client: Any,
-    bucket_name: str,
-    *,
-    endpoint_url: str | None = None,
-) -> bool:
-    """Return True iff ``bucket_name`` is confirmed (or explicitly configured) to support object ACLs."""
-    return (
-        probe_bucket_object_acl_mode(client, bucket_name, endpoint_url=endpoint_url)
-        == "supported"
-    )
-
-
 def s3_put_object_with_private_acl(
     client: Any,
     *,
@@ -540,17 +527,6 @@ def read_controlled_object_bytes(key: str, *, reader: Any = None) -> bytes | Non
         if data is not None:
             return data
     return None
-
-
-def delete_controlled_object(key: str) -> bool:
-    """Idempotently delete both ``private-media/{key}`` and legacy key from upstream store."""
-    from src.utils.storage import delete_object
-
-    deleted_any = False
-    for candidate in candidate_upstream_keys(key):
-        if delete_object(candidate):
-            deleted_any = True
-    return deleted_any
 
 
 # =============================================================================

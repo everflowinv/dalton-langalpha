@@ -37,8 +37,7 @@ Three-layer sandbox isolation architecture:
 Why controlled backend and gateway reads remain unfiltered:
 Filtering applies strictly on sandbox-bound paths so workspace sandboxes stay
 isolated from server-only credentials. Database reads via
-``get_user_secrets_decrypted()``, primary-admin reads via
-``load_dedicated_feishu_vault_credentials()``, the internal gateway endpoint
+``get_user_secrets_decrypted()``, the internal gateway endpoint
 ``POST /api/v1/dalton/channels/internal/data-task-notifications/feishu-credentials``,
 report delivery membership verification (``report_delivery.py``), and output
 redaction (``secret_redactor.py`` / ``LeakDetectionMiddleware``) continue

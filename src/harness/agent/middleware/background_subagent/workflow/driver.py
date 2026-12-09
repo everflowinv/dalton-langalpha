@@ -1185,6 +1185,7 @@ class WorkflowDriver:
                         ),
                         model_reviewer_meta=reviewer_meta,
                         modeling_enabled_stages=modeling_enabled_stages,
+                        run_deadline_at=self.spec.run_task.stop_at,
                     )
                     script_task = asyncio.create_task(
                         run_workflow_script(
