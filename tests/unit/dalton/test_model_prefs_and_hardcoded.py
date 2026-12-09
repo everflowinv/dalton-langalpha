@@ -29,6 +29,7 @@ _MODEL_LITERAL_RE = re.compile(
 # Every entry here is a provider ID, a family/broker prefix pattern (ending with '-' or '-oauth'),
 # an OAuth CLI User-Agent, a nominal price fallback, or a persisted embedding format identifier.
 HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("llm/model_resilience_dalton.py", "muse-api-key"): "account-id prefix for pooled Muse API keys, not a model name (moved from the upstream resilience middleware)",
     ("embeddings/config.py", "gemini-embedding-2-preview"): "Persisted embedding format identifier: label stored with existing archive vectors",
     ("embeddings/config.py", "gemini-embedding-2"): "Embedding API model the stored preview label maps to (same vector space)",
     ("embeddings/config.py", "gemini-"): "Embedding provider inference prefix, not a chat model name",
