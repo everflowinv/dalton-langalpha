@@ -57,7 +57,6 @@ WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] 
 )
 _BINARY_SUFFIXES: frozenset[str] = _RELEASE_EXCLUSIONS.BINARY_SUFFIXES
 CORE_SOURCE_SCAN_DIRS: tuple[str, ...] = _RELEASE_EXCLUSIONS.CORE_SOURCE_SCAN_DIRS
-CORE_SOURCE_SKILL_NAME_PATTERN: re.Pattern[str] = _RELEASE_EXCLUSIONS.CORE_SOURCE_SKILL_NAME_PATTERN
 CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS: tuple[str, ...] = (
     _RELEASE_EXCLUSIONS.CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS
 )
@@ -351,8 +350,16 @@ def _scan_export_for_forbidden_regex(
     return hits
 
 
-def _scan_core_source_for_skill_names(base_root: Path) -> list[dict[str, object]]:
-    """Everflow-only skill or report-profile names in Core source trees (tests and known exceptions skipped)."""
+def _scan_core_source_for_skill_names(
+    base_root: Path, skill_names: tuple[str, ...], declarations_root: Path | None = None
+) -> list[dict[str, object]]:
+    """Everflow-only skill or report-profile names in Core source trees (tests and known exceptions skipped).
+
+    Report profiles are read from the skills under *declarations_root* (default: this checkout)."""
+    terms = tuple(
+        t.casefold()
+        for t in _RELEASE_EXCLUSIONS.core_source_skill_name_terms(skill_names, declarations_root)
+    )
     hits: list[dict[str, object]] = []
     for path in _iter_text_files(base_root, CORE_SOURCE_SCAN_DIRS):
         rel = path.relative_to(base_root).as_posix()
@@ -365,7 +372,7 @@ def _scan_core_source_for_skill_names(base_root: Path) -> list[dict[str, object]
         except OSError:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
-            if CORE_SOURCE_SKILL_NAME_PATTERN.search(line):
+            if any(term in line.casefold() for term in terms):
                 hits.append({"path": rel, "line": lineno, "snippet": line.strip()[:160]})
     return hits
 
@@ -399,11 +406,24 @@ def check_core_release_package(
             _iter_text_files(resolved_repo, PUBLIC_MIGRATED_SOURCE_DIRS),
             PROPRIETARY_SCAN_TERMS,
         )
-        report.core_source_skill_name_hits = _scan_core_source_for_skill_names(resolved_repo)
+        report.core_source_skill_name_hits = _scan_core_source_for_skill_names(
+            resolved_repo, _RELEASE_EXCLUSIONS.trimmed_skill_names(resolved_repo), resolved_repo
+        )
 
     if export_dir is not None:
         resolved_export = Path(export_dir).expanduser().resolve()
-        for rel in EXPORT_FORBIDDEN_PATHS:
+        # The package's own trimmed list, plus any skill still in it that declares itself trimmed.
+        export_skills = tuple(
+            sorted(
+                set(_RELEASE_EXCLUSIONS.packaged_trimmed_skill_names(resolved_export))
+                | set(_RELEASE_EXCLUSIONS.trimmed_skill_names(resolved_export))
+            )
+        )
+        export_forbidden = dict.fromkeys(
+            EXPORT_FORBIDDEN_PATHS
+            + tuple(_RELEASE_EXCLUSIONS.SKILLS_DIR + name for name in export_skills)
+        )
+        for rel in export_forbidden:
             target = resolved_export / rel
             if os.path.lexists(str(target)):
                 report.forbidden_paths_present.append(rel)
@@ -431,7 +451,9 @@ def check_core_release_package(
             WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS,
             exempt_ci_test_paths=include_ci,
         )
-        report.core_source_skill_name_hits += _scan_core_source_for_skill_names(resolved_export)
+        report.core_source_skill_name_hits += _scan_core_source_for_skill_names(
+            resolved_export, export_skills
+        )
 
     return report
 

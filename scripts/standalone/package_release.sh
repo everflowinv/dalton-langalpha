@@ -297,22 +297,24 @@ git archive --format=tar "$COMMIT_SHA" -- "${ARCHIVE_PATHS[@]}" | tar ${TAR_EXTR
 
 # Defense-in-depth post-extract denylist inside allowlisted parent directories
 # (e.g. `web/`, `src/`, `docs-site/`). Never touches the working tree. The list
-# lives in release_exclusions.py (shared with the tarball and export gates).
-DENY_LIST="$(python3 "${SCRIPT_DIR}/release_exclusions.py")"
+# lives in release_exclusions.py (shared with the tarball and export gates); the
+# trimmed skills are the ones the exported tree's own SKILL.md files declare.
+DENY_LIST="$(python3 "${SCRIPT_DIR}/release_exclusions.py" "$EXPORT_ROOT")"
 DENY_PATHS=()
 while IFS= read -r deny; do
   [[ -n "$deny" ]] && DENY_PATHS+=("$deny")
 done <<< "$DENY_LIST"
+
+# Name the built-in skills the deny list trims (read before they are removed), so
+# the skill registry keeps them out of a sandbox that a restored backup still
+# carries them in. The release gates read this list too.
+python3 "${SCRIPT_DIR}/release_exclusions.py" --write-trimmed-skills "$EXPORT_ROOT"
 
 for deny in "${DENY_PATHS[@]}"; do
   if [[ -e "${EXPORT_ROOT}/${deny}" ]]; then
     rm -rf "${EXPORT_ROOT:?}/${deny}"
   fi
 done
-
-# Name the built-in skills the deny list trims, so the skill registry keeps
-# them out of a sandbox that a restored backup still carries them in.
-python3 "${SCRIPT_DIR}/release_exclusions.py" --write-trimmed-skills "$EXPORT_ROOT"
 
 # Customer release artifacts exclude frontend test fixtures unless --include-ci is set.
 if [[ "$INCLUDE_CI" -eq 0 ]]; then
