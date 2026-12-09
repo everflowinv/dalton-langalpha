@@ -28,6 +28,7 @@ from src.dalton.database import data_task_notifications as dtn_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.dalton.notify import dispatch as dispatch_mod
 from src.dalton.services import report_delivery as rd_svc
+from src.dalton.channels.feishu import membership as feishu_membership
 
 _OPS_FEISHU_GROUP = "feishu:chat:oc_example_ops_group"
 _OPS_DISCORD_CHAN = "discord:channel:123456789012345678"
@@ -1101,7 +1102,9 @@ async def test_per_task_failure_targets_override_retains_owner_authorization(
 
 
 @pytest.mark.asyncio
-async def test_precheck_report_profile_change_optional_vs_override_authorization() -> None:
+async def test_precheck_report_profile_change_optional_vs_override_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Omitting failure_targets omits the key from stored_profile; explicit group override requires HITL & auth."""
     actor = "user-internal-1"
     auto = {
@@ -1138,10 +1141,12 @@ async def test_precheck_report_profile_change_optional_vs_override_authorization
             }
         ],
     )
-    verify_member_fn = create_autospec(rd_svc.verify_feishu_chat_member, return_value=(True, None))
+    verify_member_fn = create_autospec(feishu_membership.verify_feishu_chat_member, return_value=(True, None))
     get_open_id_fn = create_autospec(
-        rd_svc.get_feishu_open_id_for_user, return_value="ou_example_ops_user"
+        feishu_membership.get_feishu_open_id_for_user, return_value="ou_example_ops_user"
     )
+    monkeypatch.setattr(feishu_membership, "verify_feishu_chat_member", verify_member_fn)
+    monkeypatch.setattr(feishu_membership, "get_feishu_open_id_for_user", get_open_id_fn)
 
     res_omitted = await rd_svc.precheck_report_profile_change(
         actor,
@@ -1150,8 +1155,6 @@ async def test_precheck_report_profile_change_optional_vs_override_authorization
         get_tier_fn=get_tier_fn,
         list_dm_identities_fn=list_dm_fn,
         list_group_bindings_fn=list_groups_fn,
-        verify_member_fn=verify_member_fn,
-        get_feishu_open_id_fn=get_open_id_fn,
     )
     assert res_omitted.failure_targets is None
     assert res_omitted.stored_profile == {
@@ -1171,8 +1174,6 @@ async def test_precheck_report_profile_change_optional_vs_override_authorization
         get_tier_fn=get_tier_fn,
         list_dm_identities_fn=list_dm_fn,
         list_group_bindings_fn=list_groups_fn,
-        verify_member_fn=verify_member_fn,
-        get_feishu_open_id_fn=get_open_id_fn,
     )
     assert res_group.failure_targets == [_OPS_FEISHU_GROUP]
     assert res_group.stored_profile is not None

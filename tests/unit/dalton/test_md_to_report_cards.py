@@ -32,6 +32,7 @@ from src.dalton.database.automation_reports import (
     prepare_automation_report_content,
 )
 from src.dalton.services import report_delivery as rd_svc
+from src.dalton.channels.feishu import membership as feishu_membership
 from src.dalton.settings import get_dalton_config
 from src.dalton.tools.report_delivery_tools import create_report_delivery_tools
 
@@ -231,14 +232,14 @@ async def test_market_alert_ta_screen_profile_passes_report_validation_and_deliv
         ),
     )
     monkeypatch.setattr(
-        rd_svc,
+        feishu_membership,
         "get_feishu_open_id_for_user",
-        create_autospec(rd_svc.get_feishu_open_id_for_user, return_value="ou_ta_owner"),
+        create_autospec(feishu_membership.get_feishu_open_id_for_user, return_value="ou_ta_owner"),
     )
     monkeypatch.setattr(
-        rd_svc,
+        feishu_membership,
         "verify_feishu_chat_member",
-        create_autospec(rd_svc.verify_feishu_chat_member, return_value=(True, None)),
+        create_autospec(feishu_membership.verify_feishu_chat_member, return_value=(True, None)),
     )
     monkeypatch.setattr(
         rd_svc,

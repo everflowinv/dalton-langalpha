@@ -1,0 +1,101 @@
+"""Feishu card sender, registered on ``CHANNEL_FEISHU`` in the capability table.
+
+For now it wraps the existing card modules in ``src/dalton/notify/``; they
+move here in a later step. The group membership check is in ``membership``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from src.dalton.capabilities import CapabilityId
+from src.dalton.channel_targets import ChannelTarget
+from src.dalton.channels.card_sender import (
+    GroupSenderDenial,
+    PreparedCards,
+    TargetOption,
+)
+from src.dalton.channels.feishu import membership
+from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.notify.card_validate import validate_feishu_cards
+
+
+class FeishuCardSender:
+    platform = "feishu"
+    capability = CapabilityId.CHANNEL_FEISHU
+    card_item_kind = "feishu_card"
+    group_label = "群"
+    unbound_status = "missing_bound_feishu_open_id"
+
+    def supports_cards(self, target: ChannelTarget) -> bool:
+        """Cards go to a Feishu group or a person (not the ``@me`` shorthand)."""
+        return target.platform == self.platform and not target.is_self
+
+    def prepare_cards(self, cards: Sequence[Any]) -> PreparedCards:
+        """Normalize Schema 2.0 cards, then validate the normalized result."""
+        normalized, warnings = normalize_feishu_cards(cards)
+        errors = validate_feishu_cards(normalized, normalize=False)
+        return PreparedCards(cards=normalized, warnings=warnings, errors=errors)
+
+    def is_card(self, card: Mapping[str, Any]) -> bool:
+        """Schema 2.0 with a non-empty ``body.elements`` list."""
+        if card.get("schema") != "2.0":
+            return False
+        body = card.get("body")
+        if not isinstance(body, Mapping):
+            return False
+        elements = body.get("elements")
+        return isinstance(elements, list) and bool(elements)
+
+    async def list_group_targets(self) -> list[TargetOption]:
+        """Feishu groups bound for reports, labelled with the group name."""
+        from src.dalton.services import report_delivery
+
+        bindings = await report_delivery.list_authorized_group_bindings(platform=self.platform)
+        return [
+            TargetOption(target=b["target"], label=b["chat_name"], kind="group")
+            for b in bindings
+        ]
+
+    async def member_identity(self, user_id: str) -> str:
+        """The member's bound Feishu ``open_id``, or ``""``."""
+        return await membership.get_feishu_open_id_for_user(user_id)
+
+    async def check_group_sender(
+        self, identity: str, target: ChannelTarget
+    ) -> GroupSenderDenial | None:
+        """The member needs a bound Feishu account and must be in the group."""
+        if not identity:
+            return GroupSenderDenial(
+                code="feishu_not_bound",
+                message="你尚未绑定飞书账号（open_id），无法核对飞书群成员资格。",
+            )
+        is_member, member_err = await membership.verify_feishu_chat_member(target.ident, identity)
+        if not is_member:
+            return GroupSenderDenial(
+                code="not_group_member",
+                message=member_err or "你不是该飞书群成员，不能设置发送到此群。",
+            )
+        return None
+
+    async def group_membership_statuses(
+        self,
+        identity: str,
+        targets: Sequence[ChannelTarget],
+        *,
+        concurrency: int,
+        total_timeout_s: float,
+    ) -> dict[str, tuple[bool, str, str | None]]:
+        """``{canonical: (is_member, status_code, message)}`` for many groups at once."""
+        return await membership.check_feishu_groups_bounded(
+            [(t.canonical, t.ident) for t in targets],
+            identity,
+            concurrency=concurrency,
+            total_timeout_s=total_timeout_s,
+        )
+
+
+SENDER = FeishuCardSender()
+
+__all__ = ["SENDER", "FeishuCardSender"]
