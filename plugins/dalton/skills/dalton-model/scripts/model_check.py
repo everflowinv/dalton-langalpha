@@ -1328,6 +1328,22 @@ def _is_same_row_continuation_formula(
     return True
 
 
+_UNRESOLVED_REF_FUNC_RE = re.compile(r"\b(?:INDEX|INDIRECT|OFFSET|CHOOSE|ADDRESS|EVALUATE|VLOOKUP|HLOOKUP|XLOOKUP|LOOKUP|MATCH|XMATCH)\s*\(", re.IGNORECASE)
+_SHEET_PREFIX_RE = re.compile(r"(?:'(?:[^']|'')+'|[A-Za-z0-9_.]+)!")
+
+
+def _has_unresolved_refs(formula: str, sh_name: str) -> bool:
+    """True when ``formula`` reads something ``extract_formula_refs`` cannot turn into cells: a defined
+    name, a table or external ref, a whole column/row, or a function that picks its reference at run time."""
+    cleaned = model_fingerprint._EXCEL_STR_RE.sub('""', formula)
+    if "[" in cleaned or _UNRESOLVED_REF_FUNC_RE.search(cleaned):
+        return True
+    if model_fingerprint._extract_name_tokens(_SHEET_PREFIX_RE.sub("", cleaned).replace("$", "")):
+        return True
+    _, rects = model_fingerprint.extract_formula_targets(formula, sh_name)
+    return any((r2 - r1 + 1) * (c2 - c1 + 1) > 256 for _, r1, c1, r2, c2 in rects)
+
+
 def _is_positive_amount_formula_user(
     res_coord: str,
     res_row: int,
@@ -1404,23 +1420,51 @@ def _check_forecast_driver_input_transition(
         ]
         q_pos = {c: idx for idx, c in enumerate(q_cols_sorted)}
         for res_coord, res_row, res_formula in same_col_users:
+            # The real base may hide behind a name, a whole column or INDEX/OFFSET; don't guess.
+            if _has_unresolved_refs(res_formula, sh_name):
+                continue
             res_refs = model_fingerprint.extract_formula_refs(res_formula, sh_name)
             deltas: set[int] = set()
+            empty_t4 = False
+            other_ref = False
             for rsh, rcoord in res_refs:
                 if rsh != sh_name:
+                    other_ref = True
                     continue
                 rc_col, rc_row = coordinate_from_string(rcoord.upper())
                 rc_u = rc_col.upper()
-                if rc_row != res_row or rc_u == cand_col_u:
+                if rc_u == cand_col_u and rc_row in (res_row, cand_row_i):
+                    continue
+                if rc_row != res_row:
+                    other_ref = True
                     continue
                 ref_meta = c_cols.get(rc_u)
                 if not ref_meta or ref_meta.get("kind") != "quarter":
+                    other_ref = True
                     continue
                 ref_yr, ref_q = ref_meta.get("year"), ref_meta.get("quarter")
                 if cur_ord is not None and ref_yr and ref_q:
-                    deltas.add(cur_ord - (int(ref_yr) * 4 + int(ref_q)))
+                    delta = cur_ord - (int(ref_yr) * 4 + int(ref_q))
                 elif cand_col_u in q_pos and rc_u in q_pos:
-                    deltas.add(q_pos[cand_col_u] - q_pos[rc_u])
+                    delta = q_pos[cand_col_u] - q_pos[rc_u]
+                else:
+                    other_ref = True
+                    continue
+                if delta == 4:
+                    ref_cell = c_cells.get(f"{rc_u}{rc_row}") or {}
+                    ref_cat = ref_cell.get("category")
+                    if ref_cat not in ("formula", "input") or (
+                        ref_cat == "formula" and isinstance(ref_cell.get("cached_value"), str)
+                    ):
+                        empty_t4 = True
+                        continue
+                elif delta != 1:
+                    other_ref = True
+                deltas.add(delta)
+            # IF(ISNUMBER(t-4),t-4,t-1) with an empty t-4 base can only grow off t-1; any other base
+            # the formula could fall back to (another sheet, another row or column) keeps it unreported.
+            if empty_t4 and (deltas != {1} or other_ref):
+                continue
             if 1 in deltas and 4 not in deltas:
                 return (
                     False,
