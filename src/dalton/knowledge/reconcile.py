@@ -82,6 +82,16 @@ def same_content(a: Any, b: Any) -> bool:
     return canonical_json(a)[0] == canonical_json(b)[0]
 
 
+def _same_file_content(file_doc: Any, content: Any) -> bool:
+    """Whether a workspace file holds ``content``, ignoring the server-owned hurdles snapshot.
+
+    A file left with an older snapshot (the team value changed since) is not an edit.
+    """
+    if isinstance(file_doc, dict):
+        file_doc = _with_hurdles_of(file_doc, content)
+    return same_content(file_doc, content)
+
+
 async def _insert_reconcile_version(
     *,
     user_id: str,
@@ -270,7 +280,7 @@ async def detect_direct_edits(
                 )
                 if raw_text is not None:
                     try:
-                        file_matches_baseline = same_content(
+                        file_matches_baseline = _same_file_content(
                             json.loads(raw_text), baseline_row.get("content")
                         )
                     except Exception:
@@ -329,11 +339,8 @@ async def detect_direct_edits(
                         # snapshot is not an edit), and a real edit snapshots
                         # the hurdles in effect now, as knowledge_update does.
                         # A mandate read failure propagates (retried next pass).
-                        unchanged = latest is not None and same_content(
-                            _with_hurdles_of(parsed, latest_content)
-                            if doc_key == "thesis"
-                            else parsed,
-                            latest_content,
+                        unchanged = latest is not None and _same_file_content(
+                            parsed, latest_content
                         )
                         if doc_key == "thesis" and not unchanged:
                             await _apply_thesis_hurdles(parsed, workspace_id)
@@ -545,7 +552,7 @@ async def detect_direct_edits(
                 # Content comparison is canonical (not the file's bytes), so a
                 # recorded row never re-fires per turn — but ONLY when that row
                 # is itself the violation record.
-                if latest_is_violation and same_content(parsed, latest.get("content")):
+                if latest_is_violation and _same_file_content(parsed, latest.get("content")):
                     continue
                 content_to_store = parsed
                 _, store_sha = canonical_json(parsed)
