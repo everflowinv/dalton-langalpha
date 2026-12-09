@@ -25,6 +25,7 @@ from psycopg.rows import dict_row
 
 from src.dalton.capabilities import require_channel_platform_capability
 from src.dalton.channel_targets import parse_channel_target
+from src.dalton.data_jobs.manifest import final_failure_alert_enabled
 from src.dalton.notify.failure_receipts import (
     FAILURE_NOTICE_SUBJECT_KINDS,
     failure_notice_delivery_key,
@@ -241,10 +242,12 @@ async def _verify_data_task_push_permission_in_tx(
         return (False, "unknown_task", "Data-task definition was not found.", False)
     if not bool(def_row.get("enabled")):
         return (False, "task_disabled", "Data task is currently disabled.", False)
-    if not bool(def_row.get("notify_enabled")):
-        return (False, "task_notify_disabled", "Notifications are disabled for this data task.", False)
-
     using_ops_targets = target_kind == "group" or targets_source == "ops_settings"
+
+    if not bool(def_row.get("notify_enabled")) and not (
+        targets_source == "ops_settings" and final_failure_alert_enabled(job_key)
+    ):
+        return (False, "task_notify_disabled", "Notifications are disabled for this data task.", False)
 
     if not using_ops_targets:
         if not recipient_user_id:

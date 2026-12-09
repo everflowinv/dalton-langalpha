@@ -2289,6 +2289,78 @@ def resolve_notify_status(
     return "pending_dispatch" if notify_enabled else "preview_only"
 
 
+async def _enqueue_data_task_failure_notice_in_tx(
+    conn: Any,
+    *,
+    job_key: str,
+    run_id: str,
+    terminal_status: str,
+    failure_reason: str | None,
+    failure_code: str | None,
+    details: Mapping[str, Any] | None,
+    scheduled_slot_utc: datetime | None,
+    timezone_name: str | None,
+    notify_enabled: bool,
+    notify_status: str | None,
+) -> None:
+    """Queue the failure notice for a data-task run that ended in failure, inside the caller's tx.
+
+    Shared by ``finalize_task_run`` and the takeover abort whose rerun is used up. Tasks whose
+    manifest ``final_failure_alert`` is on alert the ops targets only, once per task per day.
+    """
+    from src.dalton.notify.failure_receipts import (
+        enqueue_failure_notice_in_tx,
+        normalize_data_task_failure_code,
+    )
+
+    detail_map = details if isinstance(details, Mapping) else {}
+    stable_failure_code = normalize_data_task_failure_code(
+        failure_reason,
+        terminal_status=terminal_status,
+        explicit_code=failure_code,
+        details=detail_map,
+    )
+    manifest_entry = load_data_task_manifest().by_job_key().get(job_key)
+    final_failure_alert = bool(manifest_entry is not None and manifest_entry.final_failure_alert)
+    now_utc = datetime.now(timezone.utc)
+    # A same-day source-lag retry is still ahead: the last retry reports the failure.
+    if (
+        manifest_entry is not None
+        and detail_map.get("source_lag_only") is True
+        and compute_remaining_source_lag_retry_slots_utc(
+            manifest_entry,
+            run_slot_utc=scheduled_slot_utc,
+            now_utc=now_utc,
+        )
+    ):
+        return
+    tz_name = timezone_name or (manifest_entry.timezone if manifest_entry is not None else "UTC")
+    run_day = (scheduled_slot_utc or now_utc).astimezone(ZoneInfo(tz_name)).date().isoformat()
+    notice_meta: dict[str, Any] = {
+        "job_key": job_key,
+        "run_date": run_day,
+        "view_hint": f"自动化页面里该数据任务的运行记录（运行 {run_id[:8]}）",
+    }
+    if detail_map.get("index_dates"):
+        notice_meta["index_dates"] = detail_map["index_dates"]
+    await enqueue_failure_notice_in_tx(
+        conn,
+        subject_kind="data_task",
+        subject_id=run_id,
+        source_key=job_key,
+        failure_reason=stable_failure_code,
+        title=f"数据任务失败：{job_key}",
+        detail=failure_reason,
+        # final_failure_alert: ops targets only, at most once per task per day.
+        dedup_window_key=f"final_failure_day:{run_day}" if final_failure_alert else None,
+        metadata=notice_meta,
+        data_task_notify_enabled=notify_enabled,
+        data_task_notify_status=notify_status,
+        data_task_failure_code=stable_failure_code,
+        data_task_ops_only=final_failure_alert,
+    )
+
+
 async def finalize_task_run(
     conn: Any,
     *,
@@ -2578,8 +2650,6 @@ async def finalize_task_run(
                     # Durable failure-notice receipt / recovery-epoch update in the same terminal tx
                     from src.dalton.notify.failure_receipts import (
                         bump_failure_notice_recovery_epoch_in_tx,
-                        enqueue_failure_notice_in_tx,
-                        normalize_data_task_failure_code,
                     )
 
                     if terminal_status == "succeeded":
@@ -2589,27 +2659,18 @@ async def finalize_task_run(
                             source_key=claimed.job_key,
                         )
                     else:
-                        stable_failure_code = normalize_data_task_failure_code(
-                            evaluation.failure_reason,
-                            terminal_status=terminal_status,
-                            explicit_code=evaluation.failure_code,
-                            details=evaluation.details,
-                        )
-                        notice_meta: dict[str, Any] = {"job_key": claimed.job_key}
-                        if isinstance(evaluation.details, Mapping) and evaluation.details.get("index_dates"):
-                            notice_meta["index_dates"] = evaluation.details["index_dates"]
-                        await enqueue_failure_notice_in_tx(
+                        await _enqueue_data_task_failure_notice_in_tx(
                             conn,
-                            subject_kind="data_task",
-                            subject_id=str(claimed.run_id),
-                            source_key=claimed.job_key,
-                            failure_reason=stable_failure_code,
-                            title=f"数据任务失败：{claimed.job_key}",
-                            detail=evaluation.failure_reason,
-                            metadata=notice_meta,
-                            data_task_notify_enabled=claimed.notify_enabled,
-                            data_task_notify_status=notify_status,
-                            data_task_failure_code=stable_failure_code,
+                            job_key=claimed.job_key,
+                            run_id=str(claimed.run_id),
+                            terminal_status=terminal_status,
+                            failure_reason=evaluation.failure_reason,
+                            failure_code=evaluation.failure_code,
+                            details=evaluation.details,
+                            scheduled_slot_utc=claimed.scheduled_slot_utc,
+                            timezone_name=claimed.timezone,
+                            notify_enabled=claimed.notify_enabled,
+                            notify_status=notify_status,
                         )
     except _TerminalRollback:
         return False, None
@@ -4020,6 +4081,21 @@ def _format_takeover_abort_detail(
     return "scheduler_takeover_aborted"
 
 
+def _takeover_abort_is_final(
+    rerun_pending: Sequence[bool],
+    *,
+    run_trigger_raw: Any,
+    triggered_by_user_id: Any,
+) -> bool:
+    """A takeover abort ends the slot when no rerun follows it: a scheduled run, or the
+    takeover rerun itself (other manual runs say nothing about the task's health)."""
+    if any(rerun_pending):
+        return False
+    return str(run_trigger_raw or "cron") == "cron" or (
+        str(triggered_by_user_id or "") == TAKEOVER_RETRY_TRIGGERED_BY
+    )
+
+
 async def _enqueue_takeover_retry_in_tx(
     cur: Any,
     *,
@@ -4035,6 +4111,7 @@ async def _enqueue_takeover_retry_in_tx(
     use_db_clock: bool = False,
     source_run_id: str | None = None,
     deferred_retries_out: list[dict[str, Any]] | None = None,
+    rerun_pending_out: list[bool] | None = None,
 ) -> str:
     """Inside the abort transaction, atomically check the slot deadline (using DB ``NOW()``
     in production) and enqueue at most one same-slot takeover rerun, distinguishing
@@ -4166,6 +4243,8 @@ async def _enqueue_takeover_retry_in_tx(
                 else:
                     retry_exhausted = True
 
+    if rerun_pending_out is not None:
+        rerun_pending_out.append(bool(scheduled_rerun_id or blocked_by_queued_run_id))
     return _format_takeover_abort_detail(
         scheduled_slot_utc=scheduled_slot_utc,
         deadline_utc=deadline_utc,
@@ -4415,6 +4494,7 @@ async def recover_on_takeover(
             # re-deriving it from the current `enabled` flag would be wrong after a toggle.
             skip_failure_count = str(run_trigger_raw or "cron") == "manual"
             abort_failure_detail: str | None = None
+            takeover_notice_queued = False
 
             # Even if leftover container cleanup failed, a non-terminal host task on the slot
             # must still undergo generation+1 and host-kill before deciding slot state.
@@ -4444,6 +4524,7 @@ async def recover_on_takeover(
                 await check_scheduler_lock(lock_conn)
                 post_kill_now = _decision_now()
                 deferred_retries: list[dict[str, Any]] = []
+                rerun_pending: list[bool] = []
                 async with conn.transaction():
                     async with conn.cursor(row_factory=dict_row) as cur:
                         await cur.execute(
@@ -4484,7 +4565,27 @@ async def recover_on_takeover(
                                 use_db_clock=(now_utc is None),
                                 source_run_id=active_run_id,
                                 deferred_retries_out=deferred_retries,
+                                rerun_pending_out=rerun_pending,
                             )
+                            if _takeover_abort_is_final(
+                                rerun_pending,
+                                run_trigger_raw=run_trigger_raw,
+                                triggered_by_user_id=run_triggered_by_raw,
+                            ):
+                                await _enqueue_data_task_failure_notice_in_tx(
+                                    conn,
+                                    job_key=job_key,
+                                    run_id=str(active_run_id),
+                                    terminal_status="aborted",
+                                    failure_reason=abort_failure_detail,
+                                    failure_code=None,
+                                    details=None,
+                                    scheduled_slot_utc=scheduled_slot_utc,
+                                    timezone_name=None,
+                                    notify_enabled=False,
+                                    notify_status="skipped",
+                                )
+                                takeover_notice_queued = True
                             recovery_outcome = "aborted"
                         else:
                             recovery_outcome = "cleaned_terminal"
@@ -4498,6 +4599,11 @@ async def recover_on_takeover(
                         source_run_id=item["source_run_id"],
                         blocked_by_run_id=item.get("blocked_by_run_id"),
                     )
+
+                if takeover_notice_queued:
+                    from src.dalton.notify.failure_receipts import wake_failure_notice_dispatcher
+
+                    wake_failure_notice_dispatcher()
 
                 if recovery_outcome == "aborted" and abort_failure_detail is not None:
                     await _publish_takeover_abort_monitor(
@@ -4539,6 +4645,7 @@ async def recover_on_takeover(
                     await check_scheduler_lock(lock_conn)
                     post_stop_now = _decision_now()
                     deferred_retries = []
+                    rerun_pending = []
                     async with conn.transaction():
                         async with conn.cursor(row_factory=dict_row) as cur:
                             await cur.execute(
@@ -4579,7 +4686,27 @@ async def recover_on_takeover(
                                     use_db_clock=(now_utc is None),
                                     source_run_id=active_run_id,
                                     deferred_retries_out=deferred_retries,
+                                    rerun_pending_out=rerun_pending,
                                 )
+                                if _takeover_abort_is_final(
+                                    rerun_pending,
+                                    run_trigger_raw=run_trigger_raw,
+                                    triggered_by_user_id=run_triggered_by_raw,
+                                ):
+                                    await _enqueue_data_task_failure_notice_in_tx(
+                                        conn,
+                                        job_key=job_key,
+                                        run_id=str(active_run_id),
+                                        terminal_status="aborted",
+                                        failure_reason=abort_failure_detail,
+                                        failure_code=None,
+                                        details=None,
+                                        scheduled_slot_utc=scheduled_slot_utc,
+                                        timezone_name=None,
+                                        notify_enabled=False,
+                                        notify_status="skipped",
+                                    )
+                                    takeover_notice_queued = True
                                 recovery_outcome = "aborted"
                             else:
                                 recovery_outcome = "cleaned_terminal"
@@ -4593,6 +4720,11 @@ async def recover_on_takeover(
                             source_run_id=item["source_run_id"],
                             blocked_by_run_id=item.get("blocked_by_run_id"),
                         )
+
+                    if takeover_notice_queued:
+                        from src.dalton.notify.failure_receipts import wake_failure_notice_dispatcher
+
+                        wake_failure_notice_dispatcher()
 
                     if recovery_outcome == "aborted" and abort_failure_detail is not None:
                         await _publish_takeover_abort_monitor(

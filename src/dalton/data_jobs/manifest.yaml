@@ -250,6 +250,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
   - task_code: "T26"
@@ -852,6 +853,7 @@ tasks:
     freeze_paths:
       - "research-outputs/kweb-dashboard/index.html"
     notify_enabled: false
+    final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
   - task_code: "T60"
@@ -945,6 +947,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
   - task_code: "T85"
@@ -970,6 +973,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
   - task_code: "T86"
@@ -995,6 +999,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    final_failure_alert: false  # board publish alert (monitor_publish_failed) already reports run failures
     enabled: false
 
   - task_code: "T87"

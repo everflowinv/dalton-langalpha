@@ -63,6 +63,9 @@ class DataTaskManifestEntry(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)  # DALTON-HOOK(host-job-secrets): plain task env (e.g. URLs)
     freeze_paths: list[str] = Field(default_factory=list)
     notify_enabled: bool = False
+    # One ops-notify alert per task per day when a run ends in failure (after any same-day
+    # retries). Set ``false`` for a task that already raises its own failure alert.
+    final_failure_alert: bool = True
     enabled: bool = False
 
     @model_validator(mode="before")
@@ -123,6 +126,12 @@ class DataTaskManifest(BaseModel):
 
     def by_task_code(self) -> dict[str, DataTaskManifestEntry]:
         return {t.task_code: t for t in self.tasks}
+
+
+def final_failure_alert_enabled(job_key: str) -> bool:
+    """Return True when ``job_key`` is a manifest task whose ``final_failure_alert`` is on."""
+    entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
+    return bool(entry is not None and entry.final_failure_alert)
 
 
 @lru_cache(maxsize=4)
