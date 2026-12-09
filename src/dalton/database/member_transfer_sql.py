@@ -295,6 +295,31 @@ class RecipientNotActiveAdminError(RuntimeError):
     """Under its role row lock, the recipient is no longer an active admin."""
 
 
+async def _lock_active_recipient(cur: Any, actor: str) -> None:
+    """Lock the recipient's role row (level 0a, which their own removal locks first)
+    for the caller's transaction and confirm they are still an active admin."""
+    await cur.execute(
+        "SELECT tier FROM dalton_user_roles WHERE user_id = %(actor)s FOR UPDATE",
+        {"actor": actor},
+    )
+    role = await cur.fetchone()
+    await cur.execute(
+        f"""
+        SELECT EXISTS (
+            SELECT 1 FROM dalton_member_removals
+            WHERE target_user_id = %(actor)s AND phase IN {_REMOVED_PHASES_SQL}
+        ) AS removed
+        """,
+        {"actor": actor},
+    )
+    removed = (await cur.fetchone())["removed"]
+    if not role or role.get("tier") != "admin" or removed:
+        raise RecipientNotActiveAdminError(
+            f"recipient {actor} is no longer an active admin; "
+            "transfer halted, source assets kept"
+        )
+
+
 class _FencedOut(Exception):
     """The row moved on, or its lease lapsed, before ``transfer_db`` committed."""
 
@@ -464,27 +489,7 @@ async def transfer_member_data(
         async with get_db_connection(conn) as c, c.transaction():
             async with c.cursor(row_factory=dict_row) as cur:
                 await cur.execute("SET LOCAL lock_timeout = '5s'")
-                # Level 0a: the recipient's role row, which their own removal locks first.
-                await cur.execute(
-                    "SELECT tier FROM dalton_user_roles WHERE user_id = %(actor)s FOR UPDATE",
-                    ids,
-                )
-                role = await cur.fetchone()
-                await cur.execute(
-                    f"""
-                    SELECT EXISTS (
-                        SELECT 1 FROM dalton_member_removals
-                        WHERE target_user_id = %(actor)s AND phase IN {_REMOVED_PHASES_SQL}
-                    ) AS removed
-                    """,
-                    ids,
-                )
-                removed = (await cur.fetchone())["removed"]
-                if not role or role.get("tier") != "admin" or removed:
-                    raise RecipientNotActiveAdminError(
-                        f"recipient {actor} is no longer an active admin; "
-                        "transfer halted, source assets kept"
-                    )
+                await _lock_active_recipient(cur, actor)
                 await cur.execute(
                     """
                     SELECT 1 FROM dalton_member_removals
@@ -729,9 +734,12 @@ MEMO_CATALOG_KEY: str = "memo.md"
 MEMO_MOVED_KEY: str = "moved_to"
 
 
-def _key_tag(user_id: str) -> str:
-    """A short tag of the member's id that a store key may carry (``validate_store_key``)."""
-    return re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))[:8] or "member"
+def _key_tag(user_id: str, size: int | None = 8) -> str:
+    """The member's id as a store key may carry it (``validate_store_key``): its first
+    ``size`` letters and digits, or the whole id with ``size=None``."""
+    if size is None:
+        return re.sub(r"[^A-Za-z0-9_.@+~-]", "", str(user_id)).strip(".") or "member"
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))[:size] or "member"
 
 
 async def _move_store_rows(
@@ -739,15 +747,16 @@ async def _move_store_rows(
     *,
     match: str,
     new_prefix: str,
-    renamed_key: str,
+    renamed_keys: tuple[str, str],
     value: str,
     params: Mapping[str, Any],
-) -> tuple[int, int, int]:
-    """Move the ``store`` rows ``match`` picks (alias ``s``) to ``new_prefix``: under
-    their own key where the recipient has none, else under ``renamed_key``. Answers
-    (moved, renamed, left); a row left has both keys taken and stays the member's."""
+) -> tuple[int, int]:
+    """Move every ``store`` row ``match`` picks (alias ``s``) to ``new_prefix``: under
+    its own key where the recipient has none, else under the first of
+    ``renamed_keys`` that is free, else under the last (the member's whole id),
+    so no row stays behind for Step 4f to delete. Answers (moved, renamed)."""
     counts: list[int] = []
-    for key in ("s.key", renamed_key):
+    for key in ("s.key", renamed_keys[0]):
         await cur.execute(
             f"""
             UPDATE store s
@@ -760,9 +769,12 @@ async def _move_store_rows(
             params,
         )
         counts.append(cur.rowcount)
-    await cur.execute(f"SELECT count(*) AS n FROM store s WHERE {match}", params)
-    left = int((await cur.fetchone())["n"])
-    return counts[0], counts[1], left
+    await cur.execute(
+        f"UPDATE store s SET prefix = {new_prefix}, key = {renamed_keys[1]}, value = {value}"
+        f" WHERE {match}",
+        params,
+    )
+    return counts[0], counts[1] + cur.rowcount
 
 
 async def transfer_member_store(
@@ -792,13 +804,16 @@ async def transfer_member_store(
       member's space. That waits until Drive is turned on.
 
     A key the recipient already holds is moved as ``from-<member>/<key>`` (memory)
-    or ``<key>-from-<member>`` (memos). A rerun finds nothing left to move.
+    or ``<key>-from-<member>`` (memos), ``<member>`` the first 8 characters of the
+    member's id, or the whole id when that is taken too; every row moves. A rerun
+    finds nothing left to move. The recipient's role row is locked and checked in
+    the same transaction, as ``transfer_db`` does.
     """
     from src.server.services.drive import former_memos
 
     target = str(target_user_id)
     actor = str(actor_user_id)
-    tag = _key_tag(target)
+    tag, full = _key_tag(target), _key_tag(target, size=None)
     params = {
         "target_label": store_label(target),
         "actor_label": store_label(actor),
@@ -809,6 +824,8 @@ async def transfer_member_store(
         "catalog": MEMO_CATALOG_KEY,
         "memory_key": f"from-{tag}/",
         "memo_suffix": f"-from-{tag}",
+        "memory_key_full": f"from-{full}/",
+        "memo_suffix_full": f"-from-{full}",
         "moved_mark": MEMO_MOVED_KEY,
     }
     memory_match = (
@@ -822,6 +839,7 @@ async def transfer_member_store(
         async with get_db_connection(conn) as c, c.transaction():
             async with c.cursor(row_factory=dict_row) as cur:
                 await cur.execute("SET LOCAL lock_timeout = '5s'")
+                await _lock_active_recipient(cur, actor)
                 await cur.execute(
                     """
                     SELECT 1 FROM dalton_member_removals
@@ -841,7 +859,7 @@ async def transfer_member_store(
                     cur,
                     match=memory_match,
                     new_prefix="%(actor_label)s || substr(s.prefix, length(%(target_label)s) + 1)",
-                    renamed_key="%(memory_key)s || s.key",
+                    renamed_keys=("%(memory_key)s || s.key", "%(memory_key_full)s || s.key"),
                     value="s.value",
                     params=params,
                 )
@@ -849,7 +867,7 @@ async def transfer_member_store(
                     cur,
                     match=memo_match,
                     new_prefix="%(memos_to)s",
-                    renamed_key="s.key || %(memo_suffix)s",
+                    renamed_keys=("s.key || %(memo_suffix)s", "s.key || %(memo_suffix_full)s"),
                     value="s.value - %(moved_mark)s",
                     params=params,
                 )
@@ -863,10 +881,8 @@ async def transfer_member_store(
                     "transfer_store": {
                         "workspace_memory": memory[0] + memory[1],
                         "workspace_memory_renamed": memory[1],
-                        "workspace_memory_left": memory[2],
                         "memos": memos[0] + memos[1],
                         "memos_renamed": memos[1],
-                        "memos_left": memos[2],
                         "drive_spaces": "skipped_until_drive_on",
                     }
                 },

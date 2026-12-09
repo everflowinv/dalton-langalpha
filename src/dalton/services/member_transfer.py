@@ -493,13 +493,16 @@ async def _step_transfer_store(row: dict[str, Any], *, lease_seconds: int) -> di
     """Memos and workspace memory go to the recipient's store label; the member's
     Drive space is not handed over until Drive is turned on (see
     ``transfer_sql.transfer_member_store``)."""
-    updated = await transfer_sql.transfer_member_store(
-        removal_id=str(row["removal_id"]),
-        expected_attempt_gen=int(row["attempt_gen"]),
-        target_user_id=str(row["target_user_id"]),
-        actor_user_id=str(row["actor_user_id"]),
-        lease_seconds=lease_seconds,
-    )
+    try:
+        updated = await transfer_sql.transfer_member_store(
+            removal_id=str(row["removal_id"]),
+            expected_attempt_gen=int(row["attempt_gen"]),
+            target_user_id=str(row["target_user_id"]),
+            actor_user_id=str(row["actor_user_id"]),
+            lease_seconds=lease_seconds,
+        )
+    except transfer_sql.RecipientNotActiveAdminError as exc:
+        raise RecipientInvalidError(str(exc)) from exc
     if updated is None:
         raise TransferLeaseLostError(
             f"fenced out in transfer_store removal_id={row['removal_id']}; nothing written"

@@ -82,6 +82,8 @@ class World:
         self.transfer_db_fenced = False
         self.transfer_store_calls: list[dict[str, Any]] = []
         self.transfer_store_fenced = False
+        # Demoted after the pre-step check, as the store transaction's own lock sees it.
+        self.demoted_in_store = False
         # States whose first write raises once (a write that fails after the stop).
         self.raise_once_on: set[str] = set()
         self.stopped: set[str] = set()
@@ -187,6 +189,8 @@ class World:
 
         async def _transfer_store(**kw: Any) -> dict[str, Any] | None:
             world.transfer_store_calls.append(kw)
+            if world.demoted_in_store:
+                raise transfer_sql.RecipientNotActiveAdminError("recipient is no longer an active admin")
             if world.transfer_store_fenced or kw["expected_attempt_gen"] != world.row["attempt_gen"]:
                 return None
             world.row["step"] = "retire_source_user"
@@ -709,6 +713,17 @@ async def test_transfer_store_recipient_no_longer_admin_fails_before_moving(
     assert "no longer an active admin" in world.failures[-1]["error_message"]
 
 
+async def test_transfer_store_recipient_demoted_inside_its_transaction_fails(
+    world: World,
+) -> None:
+    world.row["step"] = "transfer_store"
+    world.demoted_in_store = True
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "transfer_store"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+    assert world.failures[-1]["increment_attempt"] is True
+
+
 async def test_memo_keys_match_former_memos() -> None:
     """The listing row left behind and the mark stripped are ``former_memos``' own."""
     from src.server.services.drive import former_memos
@@ -717,6 +732,8 @@ async def test_memo_keys_match_former_memos() -> None:
     assert transfer_sql.MEMO_MOVED_KEY == former_memos._MOVED
     assert transfer_sql._key_tag("a.b%c-d_e12345") == "abc-d_e1"
     assert transfer_sql._key_tag("...") == "member"
+    assert transfer_sql._key_tag("dana.lee@x.com", size=None) == "dana.lee@x.com"
+    assert transfer_sql._key_tag("a%2Eb/c", size=None) == "a2Ebc"
 
 
 # ---------------------------------------------------------------------------
