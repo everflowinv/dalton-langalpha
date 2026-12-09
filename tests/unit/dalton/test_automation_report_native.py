@@ -35,6 +35,9 @@ def _card(content: str) -> dict[str, Any]:
     }
 
 
+_CARD_TARGET = "feishu:chat:oc_report123"
+
+
 def _report_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "source": "automation_report",
@@ -63,7 +66,7 @@ def _automation(report_targets: list[str]) -> dict[str, Any]:
 
 def test_native_items_keep_card_order_and_carry_no_images() -> None:
     original = _report_payload()
-    items, err = reports.native_items_from_report_payload(original)
+    items, err = reports.native_items_from_report_payload(original, target=_CARD_TARGET)
     assert err is None
     assert items is not None
     assert [item["item_index"] for item in items] == [0, 1]
@@ -126,7 +129,9 @@ def test_saved_target_removal_does_not_rewrite_the_snapshot() -> None:
 
 
 def test_report_items_become_an_in_memory_plan_without_artifacts() -> None:
-    items, err = reports.native_items_from_report_payload(_report_payload())
+    items, err = reports.native_items_from_report_payload(
+        _report_payload(), target=_CARD_TARGET
+    )
     assert err is None
     run_id = str(uuid4())
     job_key = str(uuid4())

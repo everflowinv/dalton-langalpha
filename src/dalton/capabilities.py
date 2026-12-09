@@ -134,6 +134,8 @@ class CapabilitySpec:
     depends_on: tuple[CapabilityId, ...] = ()
     everflow_default: bool = True
     core_default: bool = False
+    # "<module>:<attribute>" of the channel's card sender (src/dalton/channels/card_sender.py).
+    card_sender: str | None = None
 
     @property
     def env_var(self) -> str:
@@ -244,6 +246,7 @@ _RAW_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
         depends_on=(CapabilityId.CHANNEL_GATEWAY,),
         everflow_default=True,
         core_default=False,
+        card_sender="src.dalton.channels.feishu:SENDER",
     ),
     CapabilitySpec(
         id=CapabilityId.CHANNEL_DISCORD,

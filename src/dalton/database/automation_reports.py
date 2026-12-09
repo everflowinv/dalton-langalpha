@@ -52,7 +52,12 @@ from src.dalton.data_jobs.notification_payloads import (
     is_feishu_card_within_envelope,
     split_feishu_card_to_chunks,
 )
-from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.channel_targets import parse_channel_target
+from src.dalton.channels.card_sender import (
+    ChannelCardSender,
+    card_sender_for,
+    card_senders,
+)
 from src.dalton.notify.card_validate import (
     format_feishu_rejection_reason,
     parse_feishu_rejection_error,
@@ -881,12 +886,15 @@ def prepare_automation_report_content(
         card_list = card_list[0]
     if not card_list or len(card_list) > MAX_CARDS:
         return None, "invalid_card"
+    sender = report_card_sender()
+    if sender is None:
+        return None, "invalid_card"
     stored: list[dict[str, Any]] = []
     for item in card_list:
         if not isinstance(item, Mapping):
             return None, "invalid_card"
         copied = deepcopy(dict(item))
-        if _validate_card(copied):
+        if _validate_card(copied, sender):
             return None, "invalid_card"
         if is_feishu_card_within_envelope(copied):
             stored.append(copied)
@@ -896,7 +904,7 @@ def prepare_automation_report_content(
             except DataTaskNotificationError as exc:
                 return None, exc.code or "card_limit_exceeded"
             for chunk in chunks:
-                if _validate_card(chunk):
+                if _validate_card(chunk, sender):
                     return None, "invalid_card"
                 stored.append(chunk)
     if not stored or len(stored) > MAX_CARDS:
@@ -1385,9 +1393,13 @@ def _target_allowed(target: str, *, outcome: str) -> bool:
     if any(ch.isspace() for ch in target):
         return False
     if outcome == "cards":
-        return bool(
-            _FEISHU_CHAT_TARGET_RE.fullmatch(target)
-            or _FEISHU_USER_TARGET_RE.fullmatch(target)
+        # Saved card targets are canonical and use the report card sender.
+        # Whether that channel is on is checked when sending.
+        parsed = parse_channel_target(target)
+        return (
+            parsed is not None
+            and parsed.canonical == target
+            and _report_card_sender_for(parsed) is not None
         )
     if outcome in ("text", "failure_text"):
         return bool(
@@ -1509,14 +1521,26 @@ def _outcome_targets(profile: Mapping[str, Any], content_kind: str) -> list[str]
     return list(raw)
 
 
-def _validate_card(card: Mapping[str, Any]) -> str | None:
-    if card.get("schema") != "2.0":
-        return "invalid_card"
-    body = card.get("body")
-    if not isinstance(body, Mapping):
-        return "invalid_card"
-    elements = body.get("elements")
-    if not isinstance(elements, list) or not elements:
+def report_card_sender() -> ChannelCardSender | None:
+    """The card sender whose format ``automation_report`` cards use.
+
+    Always the first sender registered in the capability table, so profile
+    checks, card preparation and delivery items agree on one format. It does
+    not depend on the channel switch; sending does. When a second card channel
+    needs report cards, pick the sender by target instead.
+    """
+    senders = card_senders(enabled_only=False)
+    return senders[0] if senders else None
+
+
+def _report_card_sender_for(target: Any) -> ChannelCardSender | None:
+    """``target``'s card sender when it is the report card sender, else ``None``."""
+    sender = card_sender_for(target, enabled_only=False)
+    return sender if sender is not None and sender is report_card_sender() else None
+
+
+def _validate_card(card: Mapping[str, Any], sender: ChannelCardSender) -> str | None:
+    if not sender.is_card(card):
         return "invalid_card"
     return _scan_value(card)
 
@@ -1663,7 +1687,10 @@ def _normalized_cards_digest(
 ) -> str | None:
     if not profile or not cards:
         return None
-    normalized_cards, _ = normalize_feishu_cards(cards)
+    sender = report_card_sender()
+    if sender is None:
+        return None
+    normalized_cards = sender.prepare_cards(cards).cards
     if len(normalized_cards) == 1 and isinstance(normalized_cards[0], list):
         normalized_cards = normalized_cards[0]
     if not normalized_cards or not all(isinstance(card, Mapping) for card in normalized_cards):
@@ -2185,12 +2212,16 @@ async def _authorize_all_targets(
 
 def native_items_from_report_payload(
     payload: Mapping[str, Any],
+    *,
+    target: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Return ordered native items copied from a saved report payload.
 
-    Cards stay in stored order and carry no images and no artifact. A text
-    report and a failure text are each one text item. The digest is not
-    rebuilt from jsonb.
+    Cards stay in stored order and carry no images and no artifact; their item
+    kind comes from ``target``'s registered card sender (``invalid_target``
+    when no channel registers one, or when it is not the report card sender).
+    A text report and a failure text are each one text item. The digest is
+    not rebuilt from jsonb.
     """
     if not is_automation_report_payload(payload):
         return None, "payload_invalid"
@@ -2204,6 +2235,10 @@ def native_items_from_report_payload(
         cards = payload.get("cards")
         if not isinstance(cards, list) or not cards or expected != len(cards):
             return None, "payload_invalid"
+        # The channel switch is enforced at delivery, not here.
+        sender = _report_card_sender_for(target) if target else None
+        if sender is None:
+            return None, "invalid_target"
         items: list[dict[str, Any]] = []
         for index, card in enumerate(cards):
             if not isinstance(card, Mapping):
@@ -2211,7 +2246,7 @@ def native_items_from_report_payload(
             items.append(
                 {
                     "item_index": index,
-                    "kind": "feishu_card",
+                    "kind": sender.card_item_kind,
                     "card": deepcopy(dict(card)),
                     "images": [],
                 }
@@ -3754,7 +3789,7 @@ async def authorize_saved_report_target(
             code="owner_mismatch",
             message="Saved report owner does not match the delivery row.",
         )
-    items, item_err = native_items_from_report_payload(payload)
+    items, item_err = native_items_from_report_payload(payload, target=cleaned_target)
     if item_err or items is None:
         return _deny_report(
             status="failed",
