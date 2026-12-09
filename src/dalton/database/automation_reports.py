@@ -1135,7 +1135,11 @@ async def submit_automation_report(
                             report_run_id=cleaned_run,
                         )
                         if resent:
-                            return _resent_in_chat_result(resent, report_run_id=cleaned_run)
+                            return _resent_in_chat_result(
+                                resent,
+                                report_run_id=cleaned_run,
+                                profile=str(parsed["profile"]),
+                            )
                     if existing:
                         if _same_saved_body(
                             existing,
@@ -1380,6 +1384,22 @@ async def read_automation_report_status(
                     lock=False,
                 )
                 if not existing:
+                    resent = await _load_resent_card_push_rows(
+                        cur,
+                        automation_id=str(row["automation_id"]),
+                        report_run_id=cleaned_run,
+                    )
+                    if resent:
+                        parsed, _ = parse_report_profile(row.get("metadata"))
+                        result = _resent_in_chat_result(
+                            resent,
+                            report_run_id=cleaned_run,
+                            profile=str((parsed or {}).get("profile") or ""),
+                            action=action,
+                        )
+                        result["found"] = True
+                        result.pop("created", None)
+                        return result
                     return {
                         "ok": True,
                         "action": action,
@@ -2081,27 +2101,47 @@ async def _load_resent_card_push_rows(
 
 
 def _resent_in_chat_result(
-    rows: Sequence[Mapping[str, Any]], *, report_run_id: str
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    report_run_id: str,
+    profile: str,
+    action: str = "submit",
 ) -> dict[str, Any]:
     """The run's report was already resent from a chat: report that push, send nothing.
 
+    ``content_sha256`` is the push's cards hashed under this report's
+    ``profile``, so callers can compare it with the body they meant to send.
     No ``execution_id`` is returned, so the caller does not dispatch; the
     original execution's delivery state is left as it is.
     """
     view = report_status_view(rows)
+    payload = view.get("payload") if isinstance(view.get("payload"), Mapping) else {}
+    cards = payload.get("cards")
+    digest = (
+        automation_report_content_sha256(
+            profile=profile,
+            content_kind="cards",
+            cards=cards,
+            failure_text=None,
+        )
+        if isinstance(cards, list) and cards
+        else ""
+    )
     return {
         "ok": True,
-        "action": "submit",
+        "action": action,
         "quiet": False,
         "code": "resent_in_chat",
         "report_run_id": report_run_id,
+        "profile": profile,
         "push_id": str(rows[0].get("execution_id") or "") if rows else "",
         "content_kind": view.get("content_kind", ""),
-        "content_sha256": view.get("content_sha256", ""),
+        "content_sha256": digest,
         "delivery_confirmed": bool(view.get("delivery_confirmed")),
         "status": view.get("status"),
         "targets": view.get("targets", []),
         "results": view.get("results", []),
+        "payload": payload,
         "created": False,
     }
 

@@ -16,6 +16,7 @@ from psycopg.rows import dict_row
 
 from src.dalton import access_tiers
 from src.dalton.channels.feishu import SENDER as FEISHU_SENDER
+from src.dalton.database import automation_reports as reports
 from src.dalton.database import data_task_notifications as dtn
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.notify.channel_transport import post_data_task_gateway_notify
@@ -27,6 +28,7 @@ from tests.integration.dalton.test_automation_reports_db import (
     _card,
     _patch_native_db,
     _plan_kwargs,
+    _status,
     _submit,
 )
 
@@ -171,6 +173,22 @@ async def test_original_run_does_not_resend_a_report_already_pushed_from_chat(
     assert resumed_run["push_id"] == push_id
     assert resumed_run["created"] is False
     assert not resumed_run.get("execution_id")
+    pushed_cards = (await _push_rows(world, push_id))[0]["payload_json"]["cards"]
+    expected_digest = reports.automation_report_content_sha256(
+        profile="market-digest-am", content_kind="cards", cards=pushed_cards, failure_text=None
+    )
+    assert resumed_run["content_sha256"] == expected_digest
+
+    status = await _status(world)
+    assert status["ok"] is True
+    assert status["found"] is True
+    assert status["code"] == "resent_in_chat"
+    assert status["push_id"] == push_id
+    assert status["content_kind"] == "cards"
+    assert status["content_sha256"] == expected_digest
+    assert status["report_run_id"] == "digest-2026-11-10"
+    assert status["status"] == "pending"
+    assert status["delivery_confirmed"] is False
     async with world.pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
