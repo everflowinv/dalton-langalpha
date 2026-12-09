@@ -1,8 +1,8 @@
 """Round 5 unit tests for Personal Calendar Batch 1 Step 3 (read-only narrowing & review fixes).
 
 Covers all 6 mandatory items:
-1. Read-only narrowing: tool description & JSON schema omit write actions/params;
-   calling create/update/delete returns readable refusal without touching DB/tokens/upstream.
+1. Tool description & JSON schema offer reads and confirmed writes; Feishu writes are
+   refused before any token or upstream call (they open in a later step).
 2. LangSmith first-touch buffering: calendar-eligible interactive turns defer export from
    turn start, discard everything when personal calendar is touched, and export after root
    completion when untouched (tested with full start -> end callback lifecycle).
@@ -34,6 +34,7 @@ from langsmith import Client as LangSmithClient
 import pytest
 
 from src.dalton.app import integrations_router as integ_router_mod
+from src.dalton.capabilities import CapabilityId
 from src.dalton.database import automation_notifications as auto_notify_db
 from src.dalton.database import user_integrations as db_mod
 from src.dalton.database.user_integrations import (
@@ -53,7 +54,7 @@ from src.dalton.services.personal_integration_guard import (
 from src.dalton.services.user_integrations_oauth import FreshAccessToken
 from src.dalton.tools import calendar_tools as cal_tools_mod
 from src.dalton.tools.calendar_tools import (
-    CALENDAR_WRITE_DISABLED_MESSAGE,
+    FEISHU_CALENDAR_WRITE_PENDING_MESSAGE,
     UNATTENDED_CALENDAR_REFUSAL_MESSAGE,
     create_calendar_tools,
 )
@@ -121,28 +122,25 @@ def _sample_token(provider: str = "google") -> FreshAccessToken:
 
 
 # ===========================================================================
-# 1. Read-only narrowing: description, schema, and entry refusal
+# 1. Description, schema, and Feishu write refusal
 # ===========================================================================
 
 
-def test_r5_calendar_tool_description_and_schema_are_read_only() -> None:
+def test_r5_calendar_tool_description_and_schema_offer_reads_and_confirmed_writes() -> None:
     tool_obj = create_calendar_tools()[0]
     desc = tool_obj.description or ""
-    assert "list_calendars" in desc
-    assert "list_events" in desc
-    assert "get_event" in desc
-    assert "check_availability" in desc
-    for forbidden_word in (
+    for word in (
+        "list_calendars",
+        "list_events",
+        "get_event",
+        "check_availability",
         "create_event",
         "update_event",
         "delete_event",
-        "新建日程",
-        "修改已有日程",
-        "删除已有日程",
-        "人工确认",
-        "确认卡片",
+        "确认卡",
+        "calendar_write_scope_missing",
     ):
-        assert forbidden_word not in desc
+        assert word in desc
 
     schema = tool_obj.args_schema.model_json_schema()
     props = schema["properties"]
@@ -151,6 +149,9 @@ def test_r5_calendar_tool_description_and_schema_are_read_only() -> None:
         "list_events",
         "get_event",
         "check_availability",
+        "create_event",
+        "update_event",
+        "delete_event",
     ]
     for write_param in (
         "summary",
@@ -163,40 +164,32 @@ def test_r5_calendar_tool_description_and_schema_are_read_only() -> None:
         "reminders",
         "use_default_reminders",
     ):
-        assert write_param not in props
+        assert write_param in props
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write_action", ["create_event", "update_event", "delete_event"])
-async def test_r5_calendar_write_actions_rejected_at_entry_without_external_calls(
+async def test_r5_feishu_write_actions_refused_without_tokens_or_upstream_calls(
     monkeypatch: pytest.MonkeyPatch,
     write_action: str,
 ) -> None:
     g_cli = create_autospec(GoogleCalendarClientProtocol, instance=True)
     f_cli = create_autospec(FeishuCalendarClientProtocol, instance=True)
-    list_conns = create_autospec(db_mod.list_user_connections, return_value=[_sample_conn()])
+    list_conns = create_autospec(
+        db_mod.list_user_connections, return_value=[_sample_conn("feishu")]
+    )
     token_fn = create_autospec(cal_tools_mod.ensure_fresh_access_token, return_value=_sample_token())
     monkeypatch.setattr(cal_tools_mod.db, "list_user_connections", list_conns)
     monkeypatch.setattr(cal_tools_mod, "ensure_fresh_access_token", token_fn)
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "effective_capabilities",
+        lambda: frozenset({CapabilityId.GOOGLE_CALENDAR, CapabilityId.FEISHU_CALENDAR}),
+    )
 
     tool_obj = create_calendar_tools(google_client=g_cli, feishu_client=f_cli)[0]
     cfg = {"configurable": {"user_id": "user-1", "thread_id": str(uuid4()), "run_id": str(uuid4())}}
 
-    # Verify direct coroutine invocation
-    cmd = await tool_obj.coroutine(
-        action=write_action,
-        provider="google",
-        event_id="ev-1",
-        config=cfg,
-        tool_call_id=f"tc-{write_action}",
-    )
-    payload = _tool_payload(cmd)
-    assert payload["ok"] is False
-    assert payload["error"] == "write_actions_disabled"
-    assert payload["message"] == CALENDAR_WRITE_DISABLED_MESSAGE
-    assert payload["message"] == "当前版本只支持查看日程和空闲时间"
-
-    # Verify LangChain ToolCall invocation (goes through args_schema parsing too)
     invoked = await tool_obj.ainvoke(
         {
             "name": "dalton_calendar",
@@ -206,16 +199,13 @@ async def test_r5_calendar_write_actions_rejected_at_entry_without_external_call
         },
         config=cfg,
     )
-    invoked_payload = _tool_payload(invoked)
-    assert invoked_payload["ok"] is False
-    assert invoked_payload["error"] == "write_actions_disabled"
-    assert invoked_payload["message"] == "当前版本只支持查看日程和空闲时间"
+    payload = _tool_payload(invoked)
+    assert payload["ok"] is False
+    assert payload["error"] == "feishu_write_coming_soon"
+    assert payload["message"] == FEISHU_CALENDAR_WRITE_PENDING_MESSAGE
 
-    # Zero DB lookups, zero token refreshes, zero upstream calendar API calls
-    assert list_conns.call_count == 0
     assert token_fn.call_count == 0
     assert g_cli.call_mcp_tool.call_count == 0
-    assert g_cli.list_calendars.call_count == 0
     assert f_cli.create_event.call_count == 0
     assert f_cli.update_event.call_count == 0
     assert f_cli.delete_event.call_count == 0

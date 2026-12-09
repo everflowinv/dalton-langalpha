@@ -11,6 +11,9 @@ Security invariants:
   ``(auth_epoch, provider_account_id)`` verified under ``FOR UPDATE``.
 - First-touch privacy notice is persisted and deduplicated per thread, claimed only when
   a call succeeds so failures/interrupts never lose the notice.
+- Writes are open for Google only (Feishu writes come in a later step); they need the
+  explicit write authorization bit plus ``calendar.events``, and delete is limited to
+  events the member organizes.
 - Write operations (create/update/delete) require L1 or L2 (external attendees) HITL
   confirmation via ``hitl_confirm(action_type, payload)``. On LangGraph resume, the tool
   restores and consumes ONLY the original approval row, executes the frozen normalized
@@ -96,18 +99,13 @@ from src.dalton.services.user_integrations_oauth import (
     MissingRequiredScopesError,
     PersonalIntegrationError,
     ensure_fresh_access_token,
+    is_calendar_write_authorized,
 )
 from src.tools.secretary._commands import InjectedToolCallId, hitl_confirm
 
 logger = logging.getLogger(__name__)
 
-CalendarReadActionLiteral = Literal[
-    "list_calendars",
-    "list_events",
-    "get_event",
-    "check_availability",
-]
-CalendarReadActionArg = Annotated[
+CalendarActionArg = Annotated[
     str,
     WithJsonSchema(
         {
@@ -117,6 +115,9 @@ CalendarReadActionArg = Annotated[
                 "list_events",
                 "get_event",
                 "check_availability",
+                "create_event",
+                "update_event",
+                "delete_event",
             ],
         }
     ),
@@ -138,7 +139,10 @@ _READ_ACTIONS: frozenset[str] = frozenset(
 _WRITE_ACTIONS: frozenset[str] = frozenset(
     {"create_event", "update_event", "delete_event"}
 )
-CALENDAR_WRITE_DISABLED_MESSAGE = "当前版本只支持查看日程和空闲时间"
+FEISHU_CALENDAR_WRITE_PENDING_MESSAGE = (
+    "飞书日历的新建、修改和删除即将开放。现在可以在对话中查看飞书日程；"
+    "需要改动日程时，请先在飞书客户端操作。"
+)
 _SETTINGS_INTEGRATIONS_PATH = "/settings?tab=integrations#dalton-personal-integrations"
 _MAX_ELICITATION_ROUNDS = 4
 _MAX_AVAILABILITY_PAGES = 20
@@ -517,11 +521,26 @@ def _normalize_calendar_write_request(
                 tz_name=tz_name,
                 all_day=eff_all_day,
                 location=location,
-                attendees=cleaned_attendees,
+                attendees=cleaned_attendees if action == "create_event" else None,
                 reminders=reminders,
                 use_default_reminders=use_default_reminders,
-                idempotency_key=idempotency_key if action == "create_event" else None,
             )
+            if action == "update_event" and cleaned_attendees is not None:
+                # Google MCP updates attendees by difference, not by a full list.
+                before_ext = _extract_external_attendees(
+                    (existing_event or {}).get("attendees"), owner_email=owner_email
+                )
+                before_low = {e.lower() for e in before_ext}
+                target_ext = _extract_external_attendees(
+                    cleaned_attendees, owner_email=owner_email
+                )
+                target_low = {e.lower() for e in target_ext}
+                added = [e for e in target_ext if e.lower() not in before_low]
+                removed = [e for e in before_ext if e.lower() not in target_low]
+                if added:
+                    write_payload["addedAttendees"] = [{"email": e} for e in added]
+                if removed:
+                    write_payload["removedAttendeeEmails"] = removed
             if action == "update_event":
                 mutable_keys = set(write_payload.keys()) - {"calendarId", "eventId"}
                 if not mutable_keys:
@@ -566,8 +585,8 @@ def _normalize_calendar_write_request(
         card_end = write_payload.get("endTime")
         card_reminders = write_payload.get("overrideReminders")
         card_use_default_rem = write_payload.get("useDefaultReminders")
-        card_attendees = write_payload.get("attendees")
-        attendees_set = "attendees" in write_payload
+        card_attendees = cleaned_attendees
+        attendees_set = cleaned_attendees is not None
         description_set = "description" in write_payload
         location_set = "location" in write_payload
         reminders_set = (
@@ -617,6 +636,21 @@ def _normalize_calendar_write_request(
         attendees_added = []
         attendees_removed = []
         attendees_cleared = False
+    if provider == "google" and action == "update_event" and attendees_set:
+        # Show exactly the difference that will be sent to Google.
+        attendees_added = [
+            str(a.get("email") or "")
+            for a in write_payload.get("addedAttendees") or []
+            if isinstance(a, Mapping)
+        ]
+        attendees_removed = list(write_payload.get("removedAttendeeEmails") or [])
+        # "Clear all" only when the request really removes everyone and adds no one.
+        removed_low = {e.lower() for e in attendees_removed}
+        attendees_cleared = bool(
+            attendees_removed
+            and not attendees_added
+            and all(e.lower() in removed_low for e in before_attendees)
+        )
 
     if action == "delete_event" and existing_event is not None:
         card_summary = existing_event.get("summary") or ""
@@ -626,10 +660,9 @@ def _normalize_calendar_write_request(
         card_end = ex_end
         if ex_start_all_day and ex_end_all_day:
             eff_all_day = True
-        if existing_event.get("location") is not None:
-            card_location = str(existing_event.get("location") or "")
-        if existing_event.get("description") is not None:
-            card_description = str(existing_event.get("description") or "")
+        # Show what the event has; an empty location / description is simply absent.
+        card_location = str(existing_event.get("location") or "") or None
+        card_description = str(existing_event.get("description") or "") or None
 
     card_args: dict[str, Any] = {
         "provider": provider,
@@ -661,6 +694,16 @@ def _normalize_calendar_write_request(
         "external_attendees": ext_attendees,
         "before": dict(existing_event) if isinstance(existing_event, Mapping) else None,
         "normalized_payload": dict(write_payload),
+        "recurrence": list(existing_event.get("recurrence") or [])
+        if isinstance(existing_event, Mapping)
+        else [],
+        "recurrence_scope": (
+            "series"
+            if isinstance(existing_event, Mapping) and existing_event.get("recurrence")
+            else "instance"
+            if isinstance(existing_event, Mapping) and existing_event.get("recurring_event_id")
+            else None
+        ),
     }
 
     return (
@@ -865,7 +908,9 @@ async def _call_google_mcp_with_elicitation(
 
         # No persisted stage row for this round -> call Google MCP
         if before_dispatch is not None:
-            await before_dispatch()
+            abort_cmd = await before_dispatch()
+            if abort_cmd is not None:
+                return None, abort_cmd
         try:
             result = await google_client.call_mcp_tool(
                 access_token=active_token.access_token,
@@ -1021,11 +1066,9 @@ async def _settle_elicitation_resume(
         await db.mark_action_approval_status(
             approval_id, "rejected", caller_user_id=caller_user_id
         )
-        cancel_responses = (
-            dict(provided_elic)
-            if isinstance(provided_elic, Mapping) and provided_elic
-            else {k: {"action": "decline"} for k in input_requests}
-        )
+        # Only a server-built decline goes back to Google; any answer content the
+        # client attached to a rejection is ignored.
+        cancel_responses = {k: {"action": "decline"} for k in input_requests}
         try:
             refreshed = await ensure_fresh_access_token(
                 caller_user_id,
@@ -1104,7 +1147,7 @@ async def _settle_elicitation_resume(
                 tool_name=mcp_tool_name,
                 arguments=mcp_arguments,
                 request_state=saved_request_state,
-                input_responses=dict(provided_elic),
+                input_responses={k: {"action": "decline"} for k in input_requests},
             )
         except Exception:
             logger.debug(
@@ -1197,6 +1240,29 @@ async def _settle_elicitation_resume(
     return None, next_request_state, next_responses, active_token
 
 
+def _write_scope_missing_command(provider: str, tool_call_id: str) -> Command:
+    pname = _provider_display_name(provider)
+    return _error_command(
+        "calendar_write_scope_missing",
+        f"你的{pname}目前是只读连接。请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）"
+        f"点击「允许新建 / 修改 / 删除日程」，完成授权后再说一次即可。",
+        tool_call_id,
+        provider=provider,
+        settings_path=_SETTINGS_INTEGRATIONS_PATH,
+    )
+
+
+def _is_self_organized(event: Mapping[str, Any], owner_email: str | None) -> bool:
+    # ``organizer.self`` only says the organizer is the calendar this copy sits in (a
+    # shared calendar counts too), so only the connected account's email decides.
+    organizer = event.get("organizer")
+    if not isinstance(organizer, Mapping):
+        return False
+    email = str(organizer.get("email") or "").strip().lower()
+    owner = str(owner_email or "").strip().lower()
+    return bool(email and owner and email == owner)
+
+
 def create_calendar_tools(
     *,
     google_client: GoogleCalendarClientProtocol | None = None,
@@ -1218,7 +1284,7 @@ def create_calendar_tools(
 
     @tool("dalton_calendar")
     async def dalton_calendar(
-        action: CalendarReadActionArg,
+        action: CalendarActionArg,
         provider: CalendarProviderLiteral = "auto",
         calendar_id: str | None = None,
         event_id: str | None = None,
@@ -1228,19 +1294,34 @@ def create_calendar_tools(
         query: str | None = None,
         limit: int = 50,
         duration_minutes: int = 30,
+        summary: str | None = None,
+        description: str | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        all_day: bool = False,
+        location: str | None = None,
+        attendees: list[str] | None = None,
+        reminders: list[dict[str, Any]] | None = None,
+        use_default_reminders: bool | None = None,
         config: RunnableConfig = None,  # type: ignore[assignment]
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> Command:
-        """查看当前用户本人已连接的个人日历（支持 Google 日历与飞书日历，当前版本为只读查询）。
+        """查看当前用户本人的个人日历（Google 日历与飞书日历），并在用户确认后新建、修改或删除 Google 日历中的日程。
 
         使用说明：
         - 适用场景：仅在当前用户本人的私人 Home 会话、一对一私聊，或仅本人可见的私密工作区中使用。首次在某个对话里访问个人日历时，系统会将私密提示保存为本轮会话事件并在界面展示与回放。
-        - 平台选择（`provider`）：默认 `"auto"`。仅连接一个日历平台时自动选用；同时连接 Google 日历与飞书日历时，列出日历、列出日程和查询空闲会自动合并两边结果并标注来源；按事件编号查询单个日程时，先向用户确认目标平台再指定 `"google"` 或 `"feishu"`。
-        - 支持的只读动作（`action`）：
+        - 平台选择（`provider`）：默认 `"auto"`。仅连接一个日历平台时自动选用；同时连接 Google 日历与飞书日历时，列出日历、列出日程和查询空闲会自动合并两边结果并标注来源；按事件编号查询单个日程时，先向用户确认目标平台再指定 `"google"` 或 `"feishu"`。用户要新建、修改或删除日程且已说明是 Google 日历时，直接传 `"google"` 调用。
+        - 查看动作（`action`）：
           - `"list_calendars"`：列出当前用户有权限查看的日历列表。
           - `"list_events"`：查询指定时间范围（`time_min` 至 `time_max`，ISO 8601 国际标准时间格式，如 `2026-12-01T00:00:00+08:00`）内的日程，可附带 `query` 关键词筛选和 `timezone`（IANA 互联网号码分配局时区名，如 `Asia/Shanghai`、`America/New_York`）。若返回 `truncated=true`，说明时间窗内日程超出翻页上限未列全，需明确告知用户并建议缩小时间范围或加上关键词。
           - `"get_event"`：按 `event_id` 读取单个日程详情。
           - `"check_availability"`：查询 `time_min` 至 `time_max` 之间的忙碌时段与长度不少于 `duration_minutes` 分钟的空闲时段。当返回的 `availability.status` 为 `"unknown"` 时，需明确告知用户当前无法确认空闲（存在需重新授权、读取失败或分页截断的日历），并将空的 `free` 数组说明为状态未知而非没有空档。
+        - 写入动作只用于 Google 日历；飞书日历目前只能查看，用户要新建、修改或删除飞书日程时直接说明这一点，不必调用。写入只在用户本人发起的对话中进行，自动任务一律拒绝。调用后界面会弹出确认卡，用户点击确认才会写入，点击取消则不做任何改动；确认后 Google 可能再弹一次安全确认表单，请用户按表单完成。
+          - `"create_event"`：新建日程，必填 `summary`（标题）、`start_time`、`end_time`（ISO 8601 格式；全天日程设 `all_day=true` 并只写日期），可选 `description`（描述）、`location`（地点）、`attendees`（参会人邮箱列表）、`reminders`（自定义提醒，如 `[{"method": "popup", "minutes": 10}]`，`popup` 为弹窗提醒、`email` 为邮件提醒）、`use_default_reminders`（是否使用日历默认提醒）。有其他参会人时，确认后会向对方发送日程邀请。
+          - `"update_event"`：按 `event_id` 修改日程，只传需要改的字段；只改开始或结束时间时，另一端沿用原日程。
+          - `"delete_event"`：按 `event_id` 删除日程，只能删除用户本人是组织者的日程。
+          - 返回 `error="write_result_unconfirmed"` 时，写入请求已发出但结果不明：转告用户先去日历核对是否已生效，不要自动重试或重复提交。
+          - 返回 `error="calendar_write_scope_missing"` 时，说明这个连接目前是只读连接：把返回的 `message` 和设置页链接直接转告用户，用户在设置页点击「允许新建 / 修改 / 删除日程」完成授权后再说一次即可。
         """
         act = str(action or "").strip().lower()
         if act not in _READ_ACTIONS and act not in _WRITE_ACTIONS:
@@ -1263,15 +1344,6 @@ def create_calendar_tools(
             return _error_command(
                 "unattended_turn_unsupported",
                 UNATTENDED_CALENDAR_REFUSAL_MESSAGE,
-                tool_call_id,
-            )
-
-        # Batch 1 scope: read-only personal calendar; reject all write actions at entry
-        # before querying connections, refreshing tokens, or touching external APIs.
-        if act in _WRITE_ACTIONS:
-            return _error_command(
-                "write_actions_disabled",
-                CALENDAR_WRITE_DISABLED_MESSAGE,
                 tool_call_id,
             )
 
@@ -1400,19 +1472,35 @@ def create_calendar_tools(
                 )
             target_providers = [req_provider]
 
+        if act in _WRITE_ACTIONS and target_providers[0] == "feishu":
+            return _error_command(
+                "feishu_write_coming_soon",
+                FEISHU_CALENDAR_WRITE_PENDING_MESSAGE,
+                tool_call_id,
+                provider="feishu",
+            )
+
         # Validate action-specific arguments before touching DB/upstream
         if act in ("list_events", "check_availability"):
             if not time_min or not time_max:
                 now_utc = datetime.now(UTC)
                 time_min = time_min or now_utc.isoformat()
                 time_max = time_max or (now_utc + timedelta(days=7)).isoformat()
-        elif act == "get_event":
+        elif act in ("get_event", "update_event", "delete_event"):
             if not event_id or not event_id.strip():
                 return _error_command(
                     "missing_event_id",
                     f"执行 {act} 需要提供 event_id。",
                     tool_call_id,
                 )
+        elif act == "create_event" and (
+            not (summary or "").strip() or not start_time or not end_time
+        ):
+            return _error_command(
+                "missing_event_fields",
+                "新建日程需要提供 summary（标题）、start_time 和 end_time。",
+                tool_call_id,
+            )
 
         # STEP 1: Pre-check private surface WITHOUT recording touch yet (§4.4, Row 9)
         pre_surfaces: dict[str, PersonalSurfaceVerificationResult] = {}
@@ -1431,6 +1519,30 @@ def create_calendar_tools(
                     tool_call_id,
                     retry_later=exc.is_purge_wait,
                 )
+
+        if act in _WRITE_ACTIONS:
+            return await _calendar_write(
+                act=act,
+                target_providers=target_providers,
+                connected_rows=connected_rows,
+                pre_surfaces=pre_surfaces,
+                caller_user_id=caller_user_id,
+                thread_id=thread_id,
+                tz_name=tz_name,
+                calendar_id=calendar_id,
+                event_id=event_id,
+                summary=summary,
+                description=description,
+                start_time=start_time,
+                end_time=end_time,
+                all_day=all_day,
+                location=location,
+                attendees=attendees,
+                reminders=reminders,
+                use_default_reminders=use_default_reminders,
+                config=config,
+                tool_call_id=tool_call_id,
+            )
 
         # ------------------------------------------------------------------
         # READ ACTIONS
@@ -1851,13 +1963,12 @@ def create_calendar_tools(
                 )
 
         return _error_command(
-            "write_actions_disabled",
-            CALENDAR_WRITE_DISABLED_MESSAGE,
+            "invalid_action",
+            f"不支持的日历动作 '{action}'。",
             tool_call_id,
         )
 
-    # Retained unreachable write-path scaffold for the next batch (closed in Batch 1 read-only).
-    async def _retained_unreachable_calendar_write(  # pragma: no cover
+    async def _calendar_write(
         *,
         act: str,
         target_providers: list[str],
@@ -1913,6 +2024,9 @@ def create_calendar_tools(
         cal_id = _default_calendar_id(conn_row, calendar_id)
         req_scopes = _required_scopes_for(p, act)
 
+        if not is_calendar_write_authorized(conn_row):
+            return _write_scope_missing_command(p, tool_call_id)
+
         # Early reject unsupported provider fields BEFORE acquiring tokens or pre-reading
         if p == "feishu" and act == "update_event" and attendees is not None:
             return _error_command(
@@ -1947,6 +2061,29 @@ def create_calendar_tools(
             PersonalIntegrationError,
         ) as exc:
             return _auth_error_command(exc, provider=p, tool_call_id=tool_call_id)
+
+        if act == "create_event":
+            # The card carries personal calendar content: re-verify the private surface
+            # and mark the thread as holding personal data before it is published, as the
+            # read path does (update/delete do this in the pre-read below).
+            try:
+                surf = await verify_personal_integration_surface(
+                    config,
+                    provider=p,
+                    service="calendar",
+                    auth_epoch=tok.auth_epoch,
+                    provider_account_id=tok.provider_account_id,
+                    expected_auth_epoch=tok.auth_epoch,
+                    expected_provider_account_id=tok.provider_account_id,
+                    record_touch_now=True,
+                )
+            except PersonalSurfaceDeniedError as exc:
+                return _error_command(
+                    exc.code,
+                    exc.message,
+                    tool_call_id,
+                    retry_later=exc.is_purge_wait,
+                )
 
         # Pre-read existing event on update/delete for diff, version marker & attendee detection (§5.2)
         existing_event: dict[str, Any] | None = None
@@ -1990,6 +2127,15 @@ def create_calendar_tools(
                         tz_name=tz_name,
                     )
                 pre_read_marker = str(existing_event.get("updated") or "")
+                if act == "delete_event" and not _is_self_organized(
+                    existing_event, conn_row.provider_email
+                ):
+                    return _error_command(
+                        "not_event_organizer",
+                        "这个日程由其他人组织，只能删除你本人组织的日程。"
+                        "如果不想参加，可以在日历里拒绝邀请或把它从你的日历中移除。",
+                        tool_call_id,
+                    )
             except GraphInterrupt:
                 raise
             except PersonalSurfaceDeniedError as exc:
@@ -2311,31 +2457,26 @@ def _remote_event_matches_approved_update(
                 all_day=is_all_day,
             ):
                 return False
-        if "attendees" in write_payload:
+        if "addedAttendees" in write_payload or "removedAttendeeEmails" in write_payload:
             checked += 1
-            exp_emails = {
-                str(e).strip().lower()
-                for e in (write_payload.get("attendees") or [])
-                if str(e).strip()
-            }
             rem_raw = remote_ev.get("attendees")
             if not isinstance(rem_raw, Sequence) or isinstance(rem_raw, (str, bytes)):
                 return False
-            all_rem: set[str] = set()
-            non_self_rem: set[str] = set()
-            for item in rem_raw:
-                if isinstance(item, Mapping):
-                    email = str(item.get("email") or "").strip().lower()
-                    if not email:
-                        continue
-                    all_rem.add(email)
-                    if not item.get("self"):
-                        non_self_rem.add(email)
-                elif isinstance(item, str) and item.strip():
-                    email = item.strip().lower()
-                    all_rem.add(email)
-                    non_self_rem.add(email)
-            if all_rem != exp_emails and non_self_rem != exp_emails:
+            all_rem = {
+                str(item.get("email") if isinstance(item, Mapping) else item or "")
+                .strip()
+                .lower()
+                for item in rem_raw
+            }
+            added = {
+                str(a.get("email") or "").strip().lower()
+                for a in (write_payload.get("addedAttendees") or [])
+                if isinstance(a, Mapping)
+            }
+            removed = {
+                str(e).strip().lower() for e in (write_payload.get("removedAttendeeEmails") or [])
+            }
+            if not added <= all_rem or removed & all_rem:
                 return False
         if "overrideReminders" in write_payload:
             checked += 1
@@ -2989,14 +3130,41 @@ async def _execute_confirmed_calendar_write(
             elicitation_state=mutable_frozen,
         )
 
-    async def _mark_write_dispatched_unconfirmed() -> None:
+    async def _mark_write_dispatched_unconfirmed() -> Command | None:
+        # Re-check the connection right at the dispatch boundary (also on the resumed
+        # Google form path) so a disconnect or revoke during confirmation sends nothing.
+        current = await db.get_connection(caller_user_id, p, "calendar")
+        if current is None or current.status != IntegrationStatus.CONNECTED:
+            return _error_command(
+                "not_connected",
+                f"你的{_provider_display_name(p)}连接已断开或正在重新授权，本次未写入。"
+                f"请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）重新连接后再说一次。",
+                tool_call_id,
+                provider=p,
+                settings_path=_SETTINGS_INTEGRATIONS_PATH,
+            )
+        if not is_calendar_write_authorized(current):
+            return _write_scope_missing_command(p, tool_call_id)
+        prior_phase = mutable_frozen.get("write_phase")
         mutable_frozen["write_phase"] = "write_dispatched_unconfirmed"
-        await db.update_action_approval_state(
+        recorded = await db.update_action_approval_state(
             approval_id,
             caller_user_id=caller_user_id,
             status="send_ambiguous",
             elicitation_state=mutable_frozen,
         )
+        if not recorded:
+            # The approval row is gone or changed (e.g. a disconnect cleared it): send nothing.
+            mutable_frozen["write_phase"] = prior_phase
+            return _error_command(
+                "not_connected",
+                f"你的{_provider_display_name(p)}连接或本次确认已失效，本次未写入。"
+                f"请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）检查连接状态后再说一次。",
+                tool_call_id,
+                provider=p,
+                settings_path=_SETTINGS_INTEGRATIONS_PATH,
+            )
+        return None
 
     async def _verify_event_version(
         vercheck_prefix: str,
@@ -3182,7 +3350,12 @@ async def _execute_confirmed_calendar_write(
                 tool_call_id,
             )
         else:
-            await _mark_write_dispatched_unconfirmed()
+            abort_cmd = await _mark_write_dispatched_unconfirmed()
+            if abort_cmd is not None:
+                await db.mark_action_approval_status(
+                    approval_id, "failed", caller_user_id=caller_user_id
+                )
+                return abort_cmd
             if act == "create_event":
                 ev = await feishu_cli.create_event(
                     access_token=fresh_tok.access_token,
@@ -3242,6 +3415,22 @@ async def _execute_confirmed_calendar_write(
         if isinstance(status_code, int) and 400 <= status_code < 500:
             await db.mark_action_approval_status(
                 approval_id, "failed", caller_user_id=caller_user_id
+            )
+        elif mutable_frozen.get("write_phase") == "write_dispatched_unconfirmed" and (
+            getattr(exc, "error_code", None) == "network_error"
+            or (isinstance(status_code, int) and status_code >= 500)
+        ):
+            # The request left; whether it applied is unknown. Say so now instead of
+            # inviting a retry that could create the event twice.
+            return _error_command(
+                "write_result_unconfirmed",
+                f"{desc_action}请求已发出，但没有收到明确结果。请先到你的日历里核对是否已生效，"
+                "确认没有生效再让我重试，避免重复写入。",
+                tool_call_id,
+                status="unconfirmed",
+                check_calendar=True,
+                approval_id=approval_id,
+                idempotency_key=idempotency_key,
             )
         return _error_command(
             "calendar_write_failed",

@@ -268,6 +268,7 @@ class OAuthStateRow:
     baseline_provider_account_id: str | None = None
     baseline_auth_epoch: int | None = None
     voided_at: datetime | None = None
+    calendar_write_requested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1525,6 +1526,7 @@ async def insert_oauth_state(
     expires_at: datetime,
     browser_binding_hash: str | None = None,
     expected_provider_account_id: str | None = None,
+    calendar_write_requested: bool = False,
     conn: Any = None,
 ) -> None:
     """Persist a 10-minute one-time OAuth state with encrypted PKCE ``code_verifier``."""
@@ -1537,13 +1539,13 @@ async def insert_oauth_state(
                     state_hash, user_id, auth_mode, session_id, user_email,
                     provider, service, oauth_client_id, expected_provider_account_id, intent,
                     code_verifier, requested_scopes, redirect_uri, return_to,
-                    browser_binding_hash, expires_at, created_at
+                    browser_binding_hash, expires_at, calendar_write_requested, created_at
                 )
                 VALUES (
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s,
                     pgp_sym_encrypt(%s, %s), %s, %s, %s,
-                    %s, %s, NOW()
+                    %s, %s, %s, NOW()
                 )
                 """,
                 (
@@ -1564,6 +1566,7 @@ async def insert_oauth_state(
                     return_to,
                     browser_binding_hash,
                     expires_at,
+                    bool(calendar_write_requested),
                 ),
             )
 
@@ -1872,7 +1875,7 @@ async def consume_oauth_state(
                     s.browser_binding_hash, s.expires_at, s.created_at,
                     s.exchange_expires_at, s.baseline_existed,
                     s.baseline_oauth_client_id, s.baseline_provider_account_id,
-                    s.baseline_auth_epoch, s.voided_at
+                    s.baseline_auth_epoch, s.voided_at, s.calendar_write_requested
                 """,
                 {
                     "state_hash": state_hash,
@@ -1915,6 +1918,7 @@ async def consume_oauth_state(
             else None
         ),
         voided_at=r.get("voided_at"),
+        calendar_write_requested=bool(r.get("calendar_write_requested")),
     )
 
 
@@ -1944,7 +1948,7 @@ async def consume_active_oauth_intent_tx(
                 browser_binding_hash, expires_at, created_at,
                 exchange_expires_at, baseline_existed,
                 baseline_oauth_client_id, baseline_provider_account_id,
-                baseline_auth_epoch, voided_at,
+                baseline_auth_epoch, voided_at, calendar_write_requested,
                 (exchange_expires_at IS NOT NULL AND exchange_expires_at > clock_timestamp()) AS lease_valid
             FROM dalton_user_integration_oauth_states
             WHERE state_hash = %s
@@ -2004,6 +2008,7 @@ async def consume_active_oauth_intent_tx(
                 else None
             ),
             voided_at=r.get("voided_at"),
+            calendar_write_requested=bool(r.get("calendar_write_requested")),
         ),
     )
 

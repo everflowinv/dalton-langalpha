@@ -931,7 +931,7 @@ class _MiniState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
+@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_p1_write_state_split_dispatched_unconfirmed_reconciles_without_duplicate_write(
     monkeypatch: pytest.MonkeyPatch,
@@ -1122,11 +1122,21 @@ async def test_p1_write_state_split_dispatched_unconfirmed_reconciles_without_du
     assert len(created_calls) == 1  # CRITICAL: never duplicated!
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
 @pytest.mark.asyncio
 async def test_p1_write_state_split_awaiting_google_form_rechecks_version_including_form_on_get_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Step 2 opens Google writes; this connection is authorized for writes.
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(db_mod.get_connection, return_value=_sample_conn(provider="google")),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     tid = str(uuid4())
     rid = str(uuid4())
     g_cli = create_autospec(GoogleCalendarClientProtocol, instance=True)
@@ -1354,7 +1364,7 @@ async def test_p1_write_state_split_awaiting_google_form_rechecks_version_includ
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
+@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_p1_approval_resume_rechecks_saved_provider_capability(
     monkeypatch: pytest.MonkeyPatch,

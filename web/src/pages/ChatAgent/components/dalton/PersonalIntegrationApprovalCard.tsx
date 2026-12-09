@@ -286,12 +286,30 @@ export function PersonalIntegrationApprovalCard({
     const targetLow = new Set(targetAttendees.map((e) => e.toLowerCase()));
     return beforeAttendees.filter((e) => !targetLow.has(e.toLowerCase()));
   }, [args.attendees_removed, hasAttendeesChange, actionType, targetAttendees, beforeAttendees]);
+  // Only when the request actually removes attendees and leaves none.
   const attendeesCleared =
     hasAttendeesChange &&
     actionType === 'dalton_calendar_update_event' &&
-    (args.attendees_cleared === true || targetAttendees.length === 0);
+    removedAttendees.length > 0 &&
+    (typeof args.attendees_cleared === 'boolean'
+      ? args.attendees_cleared
+      : targetAttendees.length === 0);
 
   const title = ACTION_TITLES[actionType] || '确认个人日历操作';
+  const recurrenceRules = Array.isArray(args.recurrence)
+    ? args.recurrence.filter((r): r is string => typeof r === 'string' && r.length > 0)
+    : [];
+  const isDelete = actionType === 'dalton_calendar_delete_event';
+  const recurrenceScopeLabel =
+    args.recurrence_scope === 'series'
+      ? isDelete
+        ? '这是重复日程：将删除整个系列'
+        : '这是重复日程：将修改整个系列'
+      : args.recurrence_scope === 'instance'
+        ? isDelete
+          ? '这是重复日程中的一次：仅删除这一次'
+          : '这是重复日程中的一次：仅修改这一次'
+        : null;
 
   const handleApproveStandard = () => {
     if (!onApprove) return;
@@ -429,7 +447,9 @@ export function PersonalIntegrationApprovalCard({
     >
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-(--color-text-secondary)">
         <span>平台：{providerLabel}</span>
-        {typeof args.calendar_id === 'string' && <span>日历：{args.calendar_id}</span>}
+        {typeof args.calendar_id === 'string' && (
+          <span>日历：{args.calendar_id === 'primary' ? '主日历' : args.calendar_id}</span>
+        )}
         {typeof args.account_email === 'string' && args.account_email && (
           <span>账号：{args.account_email}</span>
         )}
@@ -447,7 +467,16 @@ export function PersonalIntegrationApprovalCard({
           {typeof args.timezone === 'string' ? ` (${args.timezone})` : ''}
         </div>
       )}
-      {hasLocationChange && (
+      {recurrenceScopeLabel && (
+        <div
+          data-testid="calendar-approval-recurrence"
+          className="rounded-md p-2 bg-amber-500/10 text-(--color-text-primary) space-y-0.5"
+        >
+          <div className="font-medium">{recurrenceScopeLabel}</div>
+          {recurrenceRules.length > 0 && <div>重复规则：{recurrenceRules.join('；')}</div>}
+        </div>
+      )}
+      {hasLocationChange && !(isDelete && !locationValue) && (
         <div
           data-testid="calendar-approval-location"
           className="text-(--color-text-secondary)"
@@ -455,7 +484,7 @@ export function PersonalIntegrationApprovalCard({
           地点：{locationValue.length > 0 ? locationValue : '（清空地点）'}
         </div>
       )}
-      {hasDescriptionChange && (
+      {hasDescriptionChange && !(isDelete && !descriptionValue) && (
         <div
           data-testid="calendar-approval-description"
           className="text-(--color-text-secondary) whitespace-pre-wrap"
@@ -507,8 +536,18 @@ export function PersonalIntegrationApprovalCard({
               原日程时间：{String(beforeStart || '')} → {String(beforeEnd || '')}
             </div>
           )}
+          {typeof beforeEvent.location === 'string' &&
+            beforeEvent.location &&
+            actionType !== 'dalton_calendar_delete_event' && (
+              <div>原日程地点：{beforeEvent.location}</div>
+            )}
           {typeof beforeEvent.description === 'string' && beforeEvent.description && (
             <div className="whitespace-pre-wrap">原日程描述：{beforeEvent.description}</div>
+          )}
+          {actionType === 'dalton_calendar_delete_event' && beforeAttendees.length > 0 && (
+            <div data-testid="calendar-approval-delete-attendees">
+              参会人：{beforeAttendees.join('、')}
+            </div>
           )}
         </div>
       )}
@@ -519,7 +558,7 @@ export function PersonalIntegrationApprovalCard({
         >
           <div className="flex items-center gap-1.5 font-medium">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-            将向以下参会人发送日程通知（二次确认）
+            确认后会向以下参会人发送日程通知
           </div>
           <div className="text-(--color-text-secondary)">{externalAttendees.join('、')}</div>
         </div>
