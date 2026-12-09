@@ -223,6 +223,17 @@ class _InMemoryReportOpsDB:
                             break
                     return
 
+                if "FROM dalton_notify_deliveries" in s and "'origin_report_run_id'" in s:
+                    aid, rrid = str(p[0]).lower(), str(p[1])
+                    rows = [
+                        copy.deepcopy(r)
+                        for r in db.deliveries
+                        if r["payload_json"].get("source") == "card_push"
+                        and str(r["payload_json"].get("origin_automation_id") or "").lower() == aid
+                        and r["payload_json"].get("origin_report_run_id") == rrid
+                    ]
+                    return
+
                 if "FROM dalton_notify_deliveries" in s and "WHERE automation_id = %s" in s:
                     aid, uid, run_id = str(p[0]), str(p[1]), str(p[2])
                     rows = [
@@ -256,12 +267,16 @@ class _InMemoryReportOpsDB:
                             and r["target"] == tgt
                         ]
                         return
+                    sources = (
+                        ("card_push",)
+                        if "'card_push'" in s
+                        else ("automation_report", "automation_report_failure_alert")
+                    )
                     rows = [
                         copy.deepcopy(r)
                         for r in sorted(db.deliveries, key=lambda x: (x["target"], x["delivery_id"]))
                         if r["execution_id"].lower() == eid
-                        and r["payload_json"].get("source")
-                        in ("automation_report", "automation_report_failure_alert")
+                        and r["payload_json"].get("source") in sources
                     ]
                     return
 
