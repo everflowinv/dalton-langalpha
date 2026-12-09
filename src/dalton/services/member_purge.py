@@ -347,6 +347,7 @@ async def _step_purge_db(
                 (account_advisory_lock_key(target_uid),),
             )
             plan = _frozen_plan(row)
+            skill_archives = await purge_sql.select_skill_archive_keys(conn, target_uid)
             db_stats = await purge_sql.execute_purge_content_in_tx(
                 conn,
                 target_user_id=target_uid,
@@ -361,6 +362,7 @@ async def _step_purge_db(
                     target_user_id=target_uid,
                 )
             )
+            db_stats["skill_archives"] = len(skill_archives)
             updated = await purge_sql.advance_member_purge_step(
                 removal_id=removal_id,
                 expected_attempt_gen=int(row["attempt_gen"]),
@@ -375,7 +377,8 @@ async def _step_purge_db(
                 raise PurgeLeaseLostError(
                     f"fenced out advancing purge_db -> purge_storage removal_id={removal_id}"
                 )
-            return updated
+    await content_purge.drop_skill_archives(target_uid, skill_archives)
+    return updated
 
 
 async def _step_purge_storage(

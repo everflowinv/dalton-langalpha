@@ -347,6 +347,8 @@ async def test_content_plan_and_reference_check(test_db_uri: str, dalton_schema)
         async with conn.transaction():
             transfer_plan = await compute_content_plan(conn, uid, transfer=True)
         assert transfer_plan.delete_thread_ids == [t_pub_pi]
+        # The personal Drive space waits for the Drive handover.
+        assert transfer_plan.drive_space_ids == []
     finally:
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute("DELETE FROM store WHERE prefix = %s OR prefix LIKE %s", (label, f"{label}.%"))
