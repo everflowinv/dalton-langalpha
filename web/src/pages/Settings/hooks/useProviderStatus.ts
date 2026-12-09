@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
 import {
-  fetchDaltonAvailableModels,
   fetchDaltonProvidersStatus,
   probeDaltonProvider,
 } from '../utils/daltonApi';
@@ -26,15 +25,5 @@ export function useProviderProbe() {
         queryKey: queryKeys.dalton.providersStatus(),
       });
     },
-  });
-}
-
-export function useAvailableModels(enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.dalton.modelsAvailable(),
-    queryFn: fetchDaltonAvailableModels,
-    enabled,
-    staleTime: 30_000,
-    retry: false,
   });
 }

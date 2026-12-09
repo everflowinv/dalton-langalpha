@@ -157,8 +157,9 @@ export function observeCatalogRevisionHeader(
     if (!isModelsListEndpoint(options?.url)) {
       invalidateCatalogQueries();
     } else {
-      // Models list itself is updating; still refresh dependent team-models availability caches.
+      // Models list itself is updating; still refresh dependent provider-models and team-models availability caches.
       for (const qc of attachedClients.keys()) {
+        void qc.invalidateQueries({ queryKey: queryKeys.providerModels.all });
         void qc.invalidateQueries({ queryKey: [...queryKeys.dalton.all, 'team-models-available'] });
       }
     }

@@ -454,13 +454,18 @@ async def run_model_availability_check(
             for item in (result.get("others") or [])
             if isinstance(item, dict) and str(item.get("id") or "").strip()
         }
-        # Hidden awaiting-release models are not "served", so the upstream lists them
-        # under `others` with the exact model_id we configured.
+        # Hidden awaiting-release models are excluded from `others` in picker results;
+        # read raw `_listed_ids` when supplied alongside `others` and `ready`.
         llm_cfg = getattr(mc, "llm_config", None) or {}
         ready_ids = {
             str((llm_cfg.get(k) or {}).get("model_id") or k) for k in ready
         }
-        upstream_ids = raw_other_ids | ready_ids
+        listed_ids = {
+            str(mid).strip()
+            for mid in (result.get("_listed_ids") or [])
+            if str(mid).strip()
+        }
+        upstream_ids = raw_other_ids | ready_ids | listed_ids
         hidden_missing: set[str] = set()
         for key, entry in llm_cfg.items():
             if (
