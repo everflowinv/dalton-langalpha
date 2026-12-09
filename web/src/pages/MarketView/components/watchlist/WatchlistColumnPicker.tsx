@@ -92,13 +92,13 @@ export function WatchlistColumnPicker({
         sideOffset={6}
         collisionPadding={8}
         aria-label={t('marketView:watchlist.columnPickerTitle')}
-        className="w-60 max-w-[calc(100vw-16px)] rounded-lg p-2.5 shadow-lg"
+        className="w-60 max-w-[calc(100vw-16px)] max-h-(--radix-popover-content-available-height) flex flex-col rounded-lg p-2.5 shadow-lg"
         style={{
           backgroundColor: 'var(--color-bg-elevated)',
           borderColor: 'var(--color-border-muted)',
         }}
       >
-          <div className="flex items-center justify-between pb-2 mb-2 border-b" style={{ borderColor: 'var(--color-border-muted)' }}>
+          <div className="shrink-0 flex items-center justify-between pb-2 mb-2 border-b" style={{ borderColor: 'var(--color-border-muted)' }}>
             <span className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
               {t('marketView:watchlist.columnPickerTitle')}
             </span>
@@ -113,7 +113,7 @@ export function WatchlistColumnPicker({
             </button>
           </div>
 
-          <div className="flex flex-col gap-1 max-h-72 overflow-y-auto">
+          <div className="flex flex-col gap-1 min-h-0 max-h-72 overflow-y-auto">
             {BATCH1_WATCHLIST_COLUMNS.map((col) => {
               const checked = visibleSet.has(col);
               return (

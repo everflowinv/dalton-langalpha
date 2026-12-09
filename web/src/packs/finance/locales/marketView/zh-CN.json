@@ -263,6 +263,7 @@
     "resetColumns": "恢复默认",
     "addAction": "添加关注",
     "toggleChat": "切换右侧对话助手",
+    "moreActions": "更多操作",
     "chatDrawerTitle": "对话助手",
     "chatPlaceholder": "询问当前关注列表统计、排序或调整分档…",
     "loading": "正在加载关注列表…",
