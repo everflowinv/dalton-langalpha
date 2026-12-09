@@ -343,7 +343,7 @@ async def test_dalton_model_pref_precedence_user_then_holder_then_config(
 async def test_assist_and_reviewer_use_dalton_model_pref_and_fail_cleanly_when_unconfigured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify resolve_assist_model, resolve_assist_fallback_models, assist_json, and select_independent_reviewer use dalton_model_pref."""
+    """Verify resolve_assist_model, resolve_assist_fallback_models, and assist_json use dalton_model_pref."""
     prefs_by_user: dict[str, dict[str, Any]] = {
         "user-custom": {
             "model_preference": {
@@ -382,11 +382,6 @@ async def test_assist_and_reviewer_use_dalton_model_pref_and_fail_cleanly_when_u
         "gpt-6.2-sol-oauth",
     ]
 
-    # select_independent_reviewer reads user-custom's dalton_reviewer_models (picks grok-4.7-oauth for claude author)
-    chosen_rev = await rp_mod.select_independent_reviewer(
-        "claude-opus-5-5-oauth", user_id="user-custom"
-    )
-    assert chosen_rev == "grok-4.7-oauth"
     assert not hasattr(mp_mod, "dalton_model_pref_sync")
 
     # When dalton.yaml is empty/missing and user has no preferences, resolve_assist_model returns ""

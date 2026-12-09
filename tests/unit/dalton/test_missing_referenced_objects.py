@@ -12,7 +12,7 @@ Covers:
 2. Exceeding threshold (default 50, configurable via ``DALTON_BACKUP_MAX_MISSING_REFS``) -> fails.
 3. Missing referenced object on main bucket (``dalton-main`` or ``role='main'``) -> always fails.
 4. Restore verification (``backup_lib.verify_restored_references``, ``backup_lib verify-restored-refs``,
-   ``storage_refs.reconcile_inventory_against_manifest``, and ``consistent_backup.restore_objects_from_manifest``):
+   and ``storage_refs.reconcile_inventory_against_manifest``):
    - Known missing objects registered in manifest are reported and NOT treated as restore failures.
    - Unregistered missing objects still fail verification.
 """
@@ -798,27 +798,6 @@ def test_restore_verification_accepts_known_missing_and_rejects_unregistered_mis
     assert cli_out_fail["ok"] is False
     assert cli_out_fail["known_missing_count"] == 1
     assert cli_out_fail["error_count"] == 1
-
-    # 3. consistent_backup.restore_objects_from_manifest with known_missing_objects
-    target_s3 = _make_autospec_s3_client(versioning_by_bucket={"dalton-asr": False})
-    sha_index = consistent_backup.build_archived_sha256_index(mirror_objects_dir=pool_dir)
-    restore_logger_spy = create_autospec(logging.Logger, instance=True)
-    restored = consistent_backup.restore_objects_from_manifest(
-        [r.to_dict() for r in manifest_records],
-        sha_index=sha_index,
-        s3_clients_by_bucket={"dalton-asr": target_s3},
-        known_missing_objects=json.loads(published.set_path.read_text(encoding="utf-8"))[
-            "missing_referenced_objects"
-        ],
-        target_logger=restore_logger_spy,
-    )
-    assert restored == {
-        "dalton-asr": {
-            "chat-uploads/ws-ok/up-ok/present.xlsx",
-            "transcriptions/ws-ok/job-ok/source/present.mp3",
-        }
-    }
-    assert restore_logger_spy.warning.call_count == 1
 
 
 def test_standalone_missing_referenced_backup_manifest_and_alert(

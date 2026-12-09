@@ -964,20 +964,6 @@ async def explain_model_availability(
     return report
 
 
-async def available_model_keys(
-    *,
-    user_id: str,
-    require_tool_calling: bool = False,
-) -> set[str]:
-    """Return the set of model keys currently available for `user_id` (P0N.5 #4)."""
-    if not user_id or not str(user_id).strip():
-        raise ValueError("user_id is required")
-    report = await explain_model_availability(
-        user_id=user_id, require_tool_calling=require_tool_calling
-    )
-    return {k for k, v in report.items() if v.get("available")}
-
-
 def _select_independent_reviewer_from_candidates(
     lead_model: str,
     candidates: list[str],
@@ -1011,29 +997,6 @@ def _select_independent_reviewer_from_candidates(
             continue
         return cand
     return None
-
-
-async def select_independent_reviewer(
-    lead_model: str,
-    candidates: list[str] | None = None,
-    *,
-    require_tool_calling: bool = False,
-    available_models: set[str] | None = None,
-    user_id: str | None = None,
-) -> str | None:
-    """Pick the first candidate whose `family_of()` differs from `lead_model` and is available."""
-    if candidates is None:
-        from src.dalton.llm.model_prefs import dalton_model_pref
-
-        resolved_cands = await dalton_model_pref(user_id, "dalton_reviewer_models")
-        candidates = list(resolved_cands) if isinstance(resolved_cands, list) else []
-
-    return _select_independent_reviewer_from_candidates(
-        lead_model,
-        candidates,
-        require_tool_calling=require_tool_calling,
-        available_models=available_models,
-    )
 
 
 class RolePolicyError(DaltonStartupConfigError):

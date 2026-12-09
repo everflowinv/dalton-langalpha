@@ -1187,10 +1187,7 @@ class TestNoOwnerFallbackWhenUserMissing:
         from src.dalton.budget.service import get_budget_today
         from src.dalton.llm.assist import assist_json
         from src.dalton.llm.complete import dalton_complete
-        from src.dalton.llm.role_policy import (
-            available_model_keys,
-            explain_model_availability,
-        )
+        from src.dalton.llm.role_policy import explain_model_availability
         from src.dalton.publish.audit import aaudit_draft, judge_figures_batch_with_llm
         from src.dalton.publish.review import ReviewBundle, run_review
         from src.dalton.publish.service import run_check_draft
@@ -1210,9 +1207,6 @@ class TestNoOwnerFallbackWhenUserMissing:
 
         with pytest.raises(ValueError, match="user_id is required"):
             await explain_model_availability(user_id="")
-
-        with pytest.raises(ValueError, match="user_id is required"):
-            await available_model_keys(user_id="")
 
         with pytest.raises(ValueError, match="user_id is required"):
             await run_check_draft(

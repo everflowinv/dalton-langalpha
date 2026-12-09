@@ -3,8 +3,8 @@
 Covers:
 1. Independent switch ``DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED`` (Everflow default ON,
    Core default OFF, gated by ``CapabilityId.CHANNEL_GATEWAY`` and per-channel caps).
-2. Trusted server-side channel human chat turn classification (``is_channel_chat_turn``,
-   ``resolve_quota_fallback_scope``) and anti-spoofing via ``from_service`` / ``X-Service-Token``.
+2. Trusted server-side channel human chat turn classification (``is_channel_chat_turn``)
+   and anti-spoofing via ``from_service`` / ``X-Service-Token``.
 3. Plain-text Chinese first-line notice formatting (no Markdown, omits recovery time when
    unavailable, idempotent prepending on line 1).
 4. Pre-dispatch switching across Feishu / WeChat / Discord, negative cases (web turn,
@@ -259,10 +259,6 @@ def test_trusted_channel_chat_turn_requires_service_token_verified_and_rejects_c
     # Verified service-token gateway call -> admitted as channel_chat
     assert uf.is_channel_chat_turn(req, service_token_verified=True) is True
     assert (
-        uf.resolve_quota_fallback_scope(req, from_service=True, service_token_verified=True)
-        == "channel_chat"
-    )
-    assert (
         uf.resolve_eligible_channel_quota_fallback_platform(
             req, service_token_verified=True
         )
@@ -272,10 +268,6 @@ def test_trusted_channel_chat_turn_requires_service_token_verified_and_rejects_c
     # from_service=True WITHOUT verified service token (e.g. unkeyed OSS background dispatch) -> rejected
     assert uf.is_channel_chat_turn(req, service_token_verified=False) is False
     assert (
-        uf.resolve_quota_fallback_scope(req, from_service=True, service_token_verified=False)
-        is None
-    )
-    assert (
         uf.resolve_eligible_channel_quota_fallback_platform(
             req, service_token_verified=False
         )
@@ -284,7 +276,6 @@ def test_trusted_channel_chat_turn_requires_service_token_verified_and_rejects_c
 
     # Omitted service_token_verified (None) fails closed -> rejected
     assert uf.is_channel_chat_turn(req, service_token_verified=None) is False
-    assert uf.resolve_quota_fallback_scope(req, from_service=True, service_token_verified=None) is None
 
 
 def test_web_and_unattended_turns_not_classified_as_channel_chat(

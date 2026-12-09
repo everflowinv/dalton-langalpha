@@ -520,7 +520,7 @@ def test_storage_refs_enumerates_pack_bounds_inline_attachments_and_bad_skill_pr
 
 
 # ---------------------------------------------------------------------------
-# 2. Consistent snapshot backup: two-rule version selection, locks, sinks, restore
+# 2. Consistent snapshot backup: two-rule version selection, locks, sinks
 # ---------------------------------------------------------------------------
 
 
@@ -607,7 +607,7 @@ def test_version_selection_pre_and_post_snapshot_deletes_null_version_and_unvers
         )
 
 
-def test_consistent_backup_e2e_lock_order_mirror_and_targz_and_restore(tmp_path: Path) -> None:
+def test_consistent_backup_e2e_lock_order_mirror_and_targz(tmp_path: Path) -> None:
     skill_bytes = b"PK\x03\x04skill-archive-bytes"
     skill_sha = _sha(skill_bytes)
     avatar_old = b"PNG-OLD"
@@ -713,25 +713,22 @@ def test_consistent_backup_e2e_lock_order_mirror_and_targz_and_restore(tmp_path:
     assert not any(n.endswith(".lock") for n in names)
     assert not any("segments/" in n for n in names)
 
-    # Authoritative manifest restore into fresh S3 buckets
-    target_s3 = _FakeS3Client(versioning_by_bucket={"dalton-main": True, "dalton-asr": True})
-    sha_idx = consistent_backup.build_archived_sha256_index(
-        mirror_objects_dir=tmp_path / "minio-mirror" / "objects"
-    )
-    restored_keys = consistent_backup.restore_objects_from_manifest(
-        [r.to_dict() for r in res.manifest_objects],
-        sha_index=sha_idx,
-        s3_clients_by_bucket={"dalton-main": target_s3, "dalton-asr": target_s3},
-    )
-    assert "blobs/u1/pre_deleted" not in restored_keys["dalton-main"]
-    assert f"user-skills/u1/{skill_sha}.zip" in restored_keys["dalton-main"]
-    # Post-snapshot deleted skill archive restored with exact old bytes!
-    assert (
-        target_s3.get_object(Bucket="dalton-main", Key=f"user-skills/u1/{skill_sha}.zip")["Body"].read()
-        == skill_bytes
-    )
-    # Overwritten avatar restored with readable image bytes!
-    assert target_s3.get_object(Bucket="dalton-main", Key="avatars/u1.png")["Body"].read() == avatar_new
+    # Mirror pool holds the bytes recorded in the manifest (read by archived_sha256)
+    mirror_objects = tmp_path / "minio-mirror" / "objects"
+    mirrored = {}
+    for rec in res.manifest_objects:
+        data = (mirror_objects / rec.archived_sha256[:2] / rec.archived_sha256).read_bytes()
+        assert _sha(data) == rec.archived_sha256
+        assert len(data) == rec.size
+        mirrored[(rec.bucket, rec.key)] = data
+
+    assert ("dalton-main", "blobs/u1/pre_deleted") not in mirrored
+    # Post-snapshot deleted skill archive keeps its old bytes
+    assert mirrored[("dalton-main", f"user-skills/u1/{skill_sha}.zip")] == skill_bytes
+    # Post-snapshot overwritten avatar archives the new bytes
+    assert mirrored[("dalton-main", "avatars/u1.png")] == avatar_new
+    # ASR audio in the aux bucket is archived byte-for-byte
+    assert mirrored[("dalton-asr", "transcriptions/ws1/job-done/source/a.mp3")] == asr_audio
 
     # Also test Standalone Core TarGzObjectSink
     conn2 = _FakeAsyncConn(_db_handler)
@@ -1293,13 +1290,17 @@ def test_offsite_sync_weekly_baseline_daily_delta_and_baseline_prune_exemption(t
     assert size > 0
     assert cnt == 1
 
-    # Restore using weekly baseline tar + daily delta tar indexed by archived_sha256
-    idx = consistent_backup.build_archived_sha256_index(tar_archives=[baseline_tar, delta_tar])
-    dst_s3 = _FakeS3Client(versioning_by_bucket={"dalton-main": True})
-    restored = consistent_backup.restore_objects_from_manifest(
-        daily_objs, sha_index=idx, s3_clients_by_bucket={"dalton-main": dst_s3}
-    )
-    assert restored["dalton-main"] == {f"blobs/u1/{base_sha}", f"blobs/u1/{new_sha}"}
+    # Each daily-manifest object sits in the expected tar member with matching digest
+    expected_members = {
+        base_sha: (baseline_tar, f"objects/dalton-main/blobs/u1/{base_sha}"),
+        new_sha: (delta_tar, f"objects/{new_sha[:2]}/{new_sha}"),
+    }
+    for obj in daily_objs:
+        tar_file, member = expected_members[obj["archived_sha256"]]
+        with tarfile.open(tar_file, "r:gz") as tf:
+            fh = tf.extractfile(member)
+            assert fh is not None
+            assert _sha(fh.read()) == obj["archived_sha256"]
 
     # Weekly pruning MUST exempt baseline_id still referenced by a retained daily LATEST.json!
     to_prune = offsite_sync.select_weekly_baselines_to_prune(
