@@ -102,7 +102,8 @@ def _read_json(path: Path) -> tuple[Any, str | None]:
     try:
         return json.loads(path.read_text(encoding="utf-8")), None
     except (OSError, ValueError) as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        # Type only: the message can carry absolute paths, and hints are copied into reports.
+        return None, type(exc).__name__
 
 
 def _file_sha256(path: Path) -> str:

@@ -30,6 +30,7 @@ ET = ZoneInfo("America/New_York")
 UTC = ZoneInfo("UTC")
 SKILL_DIR = Path(__file__).resolve().parent.parent
 GENERIC_COLLECT_PATH = SKILL_DIR.parent / "dalton-thesis-delta" / "scripts" / "collect.py"
+MODEL_STATUS_PATH = SKILL_DIR.parent / "dalton-model" / "scripts" / "model_status.py"
 
 # 直接调用采集函数时默认 MSFT，线上状态键和锁名由此推出。
 TICKER = "MSFT"
@@ -99,6 +100,131 @@ def _load_generic():
 
 
 _g = _load_generic()
+
+
+_NO_HOUSE_MODEL_LINE = "本方模型：尚未建立，本节数字来自一致预期"
+# 数据包只带这些字段（model_status.py 的输出另含工作区绝对路径等）。
+_HOUSE_MODEL_FIELDS = (
+    "has_model",
+    "version",
+    "path",
+    "created_at",
+    "age_days",
+    "actuals_through",
+    "latest_disclosed",
+    "lagging",
+    "house",
+    "drivers",
+    "vs_consensus",
+    "shared_inputs",
+    "todos",
+    "hints",
+)
+# 绝对路径：前一个字符不是 ASCII 路径字符（中文紧挨着也算开头）；路径里可以有空格，
+# 遇到中文、引号、括号、中文标点或换行为止，末尾空格不算。
+_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-~/])/[^/\s\"'`()（）<>，。；：、\u3000-\u303f\u4e00-\u9fff]"
+    r"[^\n\"'`()（）<>，。；：、\u3000-\u303f\u4e00-\u9fff]*"
+    r"(?<!\s)"
+)
+_PATH_OMITTED = "（路径已省略）"
+
+
+def _workspace_roots(workspace: Path) -> list[str]:
+    roots = {str(workspace)}
+    try:
+        roots.add(str(workspace.resolve()))
+    except OSError:
+        pass
+    return sorted(roots, key=len, reverse=True)
+
+
+def _relative_text(text: str, roots: list[str]) -> str:
+    """工作区内的绝对路径改成相对路径，其余绝对路径省略。"""
+    for root in roots:
+        text = text.replace(root.rstrip("/") + "/", "")
+    return _ABS_PATH_RE.sub(_PATH_OMITTED, text)
+
+
+def _relative_tree(value: Any, roots: list[str]) -> Any:
+    if isinstance(value, str):
+        return _relative_text(value, roots)
+    if isinstance(value, list):
+        return [_relative_tree(v, roots) for v in value]
+    if isinstance(value, dict):
+        return {k: _relative_tree(v, roots) for k, v in value.items()}
+    return value
+
+
+def _report_path_fields(report: dict[str, Any], model_rel: str, roots: list[str]) -> dict[str, Any]:
+    """差异报告里的 model_path、consensus_source 转成工作区相对路径，转不了就去掉。
+
+    报告记下的是生成时所在工作区的绝对路径；它的 model_path 去掉登记的模型路径就是那时的根目录。
+    """
+    out = dict(report)
+    report_roots = list(roots)
+    model_path = str(report.get("model_path") or "")
+    rel_parts = Path(model_rel).parts if model_rel else ()
+    if rel_parts and Path(model_path).parts[-len(rel_parts):] == rel_parts:
+        other_root = str(Path(*Path(model_path).parts[: -len(rel_parts)]))
+        report_roots.append(other_root)
+    for key in ("model_path", "consensus_source"):
+        raw = out.get(key)
+        if not isinstance(raw, str) or not raw.startswith("/"):
+            continue
+        for root in report_roots:
+            prefix = root.rstrip("/") + "/"
+            if raw.startswith(prefix):
+                out[key] = raw[len(prefix):]
+                break
+        else:
+            out.pop(key)
+    return out
+
+
+def house_model_status(workspace: Path) -> dict[str, Any]:
+    """本方模型状态：同级 dalton-model 技能的 model_status.py 的输出（只读，按字段挑选）。
+
+    读取失败时按没有模型处理，数据包照常写出。数据包里只出现工作区内的相对路径。
+    """
+    roots = _workspace_roots(workspace)
+    module: Any = None
+    try:
+        name = "dalton_model_status_for_bullbear_tracker"
+        module = sys.modules.get(name)
+        if module is None:
+            spec = importlib.util.spec_from_file_location(name, MODEL_STATUS_PATH)
+            if spec is None or spec.loader is None:
+                raise ImportError("model_status.py")
+            module = importlib.util.module_from_spec(spec)
+            prev = sys.dont_write_bytecode
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                sys.dont_write_bytecode = prev  # model_status.py sets it for its own CLI process
+            sys.modules[name] = module
+        raw = module.build_status(workspace)
+        status = {key: raw.get(key) for key in _HOUSE_MODEL_FIELDS}
+        report = status.get("vs_consensus")
+        if isinstance(report, dict):
+            status["vs_consensus"] = _report_path_fields(report, str(status.get("path") or ""), roots)
+        status = _relative_tree(status, roots)
+        status["md"] = module.render_md(status)
+    except Exception as exc:  # noqa: BLE001 - 读模型状态失败不影响采集
+        hint = f"读取模型状态时出错（{type(exc).__name__}）：本次按没有模型处理，数字来源写一致预期。"
+        status = {key: None for key in _HOUSE_MODEL_FIELDS}
+        status.update(
+            has_model=False,
+            lagging="unknown",
+            vs_consensus="unknown",
+            house=[],
+            drivers=[],
+            shared_inputs=[],
+            todos=[],
+            hints=[hint],
+            md=f"{_NO_HOUSE_MODEL_LINE}\n> {hint}\n",
+        )
+    return status
 
 
 def _load_tracker_config() -> Any:
@@ -3656,7 +3782,7 @@ def render_packet_md(pk: dict[str, Any]) -> str:
             )
     lines.append(f"- 修正差值：`{json.dumps(pk.get('deltas') or {}, ensure_ascii=False)}`")
     model = pk.get("implied_model") or {}
-    lines.extend(["", "## 隐含费用"])
+    lines.extend(["", "## 隐含费用（一致预期倒推）"])
     if model.get("status") == "empty" and not (model.get("periods") or {}) and (has_data_status or model.get("summary") == "暂无"):
         lines.append("- 隐含费用：暂无")
     else:
@@ -3688,6 +3814,11 @@ def render_packet_md(pk: dict[str, Any]) -> str:
                 lines.append(f"- {key}：{row.get('reason') or row.get('status') or ('暂无' if has_data_status else '未计算')}")
         if model.get("error"):
             lines.append(f"- 模型状态：{model['error']}")
+
+    house = pk.get("house_model")
+    if isinstance(house, dict):
+        lines.extend(["", "## 本方模型"])
+        lines.extend(str(house.get("md") or _NO_HOUSE_MODEL_LINE).rstrip("\n").splitlines())
 
     internal = pk.get("internal") or {}
     lines.extend(["", "## 内部库"])
@@ -3991,6 +4122,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             cfg.get("model") or {},
             require_valid_periods=not legacy_verbatim,
         )
+        house_model = house_model_status(workspace)
         failures = failed_sources(internal, ae, sec, xdata, consensus, legacy_verbatim=legacy_verbatim)
         opt_warnings = optional_source_warnings(internal)
         news_enabled = _source_enabled(cfg, "news")
@@ -4015,6 +4147,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "snapshot_file": snap_rel.as_posix(),
             "consensus": consensus,
             "implied_model": model,
+            "house_model": house_model,
             "deltas": deltas,
             "auto_flags": flags,
             "thresholds": thr,

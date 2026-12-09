@@ -147,7 +147,7 @@ _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
     ("dalton-earnings-deep", "dalton-earnings-deep", ("dalton-conventions", "dalton-model", _RW)),
     ("dalton-stock-move", "dalton-stock-move", ("dalton-conventions",)),
     ("dalton-thesis-delta", "dalton-thesis-delta", ("dalton-conventions",)),
-    ("dalton-bullbear-tracker", None, ("dalton-thesis-delta", "dalton-conventions")),
+    ("dalton-bullbear-tracker", None, ("dalton-thesis-delta", "dalton-conventions", "dalton-model")),
     ("dalton-sector-delta", None, ("dalton-conventions", "dalton-knowledge", "dalton-agenda")),
     ("dalton-filing-review", "dalton-filing-review", ("dalton-conventions",)),
     ("dalton-weekly-review", "weekly-review", ("dalton-conventions", _RW)),
