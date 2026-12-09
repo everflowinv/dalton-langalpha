@@ -1,0 +1,198 @@
+"""A removed member's private content: the frozen delete plan and the reference check (member-removal design §11).
+
+Step 4a is read-only. :func:`compute_content_plan` lists what the purge will
+delete, to be frozen into ``summary_json.content_plan`` so every later step
+works from the same lists however often it is retried. :func:`find_live_references`
+scans everything that survives the plan for object keys and ``upload_id``\\ s
+still in use, and :func:`unreferenced_candidates` keeps only the candidates
+nothing else holds. Both shapes (Everflow and the core install) run it alike.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from harness.agent.wire import store_label
+from src.dalton.database import member_content_sql as sql
+from src.dalton.storage_refs import (
+    memo_binary_keys,
+    thread_attachment_refs,
+    thread_chart_snapshot_keys,
+    user_chat_attachment_keys,
+    user_chat_upload_keys,
+    user_transcription_keys,
+)
+
+BUCKET_MAIN = "main"
+BUCKET_CHAT_UPLOAD = "chat_upload"
+BUCKET_ASR = "asr"
+
+_PRIVATE_MEDIA = "private-media/"
+
+
+def _ref_key(key: str) -> str:
+    """Compare keys without the ``private-media/`` prefix history URLs may or may not carry."""
+    return key.removeprefix(_PRIVATE_MEDIA)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One object the purge may delete; ``row`` is the plan record holding it, or ``None`` for history alone."""
+
+    role: str  # attachment | chat_upload | transcription | chart_snapshot | memo
+    bucket: str  # main | chat_upload | asr
+    key: str
+    row: str | None = None
+    upload_id: str | None = None
+
+
+@dataclass
+class ContentPlan:
+    user_id: str
+    transfer: bool = False
+    keep_workspace_ids: list[str] = field(default_factory=list)
+    delete_workspace_ids: list[str] = field(default_factory=list)
+    delete_thread_ids: list[str] = field(default_factory=list)
+    computer_ids: list[str] = field(default_factory=list)
+    store_prefixes: list[str] = field(default_factory=list)
+    drive_space_ids: list[str] = field(default_factory=list)
+    automation_ids: list[str] = field(default_factory=list)
+    candidates: list[Candidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ContentPlan:
+        fields = dict(data)
+        fields["candidates"] = [Candidate(**c) for c in data.get("candidates") or ()]
+        return cls(**fields)
+
+
+@dataclass
+class LiveReferences:
+    """Keys per bucket and large-upload ids that surviving data still names."""
+
+    keys: dict[str, set[str]] = field(
+        default_factory=lambda: {BUCKET_MAIN: set(), BUCKET_CHAT_UPLOAD: set(), BUCKET_ASR: set()}
+    )
+    upload_ids: set[str] = field(default_factory=set)
+
+    def add(self, bucket: str, key: str | None) -> None:
+        if key:
+            self.keys.setdefault(bucket, set()).add(_ref_key(key))
+
+    def holds(self, c: Candidate) -> bool:
+        if c.upload_id and c.upload_id in self.upload_ids:
+            return True
+        return _ref_key(c.key) in self.keys.get(c.bucket, set())
+
+
+def _keep_prefix(prefix: str, label: str, keep_workspace_ids: list[str]) -> bool:
+    for ws in keep_workspace_ids:
+        ns = f"{label}.workspaces.{store_label(ws)}"
+        if prefix == ns or prefix.startswith(ns + "."):
+            return True
+    return False
+
+
+async def compute_content_plan(conn: Any, user_id: str, *, transfer: bool = False) -> ContentPlan:
+    """The member's private content as of now, read on ``conn`` in the caller's transaction.
+
+    ``transfer`` is the plan the transfer's last step takes (§11.3): its
+    threads have moved to the admin, so only those with personal integration
+    data, which do not move, are deleted.
+    """
+    label = store_label(user_id)
+    keep, delete_ws = await sql.select_member_workspaces(conn, user_id)
+    threads = await sql.select_member_threads(
+        conn, user_id, keep, personal_integration_only=transfer
+    )
+    prefixes = [
+        p for p in await sql.select_store_prefixes(conn, label) if not _keep_prefix(p, label, keep)
+    ]
+    plan = ContentPlan(
+        user_id=user_id,
+        transfer=transfer,
+        keep_workspace_ids=keep,
+        delete_workspace_ids=delete_ws,
+        delete_thread_ids=threads,
+        computer_ids=await sql.select_member_computers(conn, user_id),
+        store_prefixes=prefixes,
+        drive_space_ids=await sql.select_personal_drive_spaces(conn, user_id),
+        automation_ids=await sql.select_personal_automations(conn, user_id, keep),
+    )
+
+    found: dict[tuple[str, str], Candidate] = {}
+
+    def add(c: Candidate) -> None:
+        if not c.key:
+            return
+        held = found.get((c.bucket, _ref_key(c.key)))
+        if held is None or (held.row is None and c.row is not None):
+            found[(c.bucket, _ref_key(c.key))] = c
+
+    for rid, key in await user_chat_attachment_keys(conn, user_id):
+        add(Candidate("attachment", BUCKET_MAIN, key, rid))
+    for rid, key in await user_chat_upload_keys(conn, user_id):
+        add(Candidate("chat_upload", BUCKET_CHAT_UPLOAD, key, rid, upload_id=rid))
+    for rid, key in await user_transcription_keys(conn, user_id):
+        add(Candidate("transcription", BUCKET_ASR, key, rid))
+    history = await thread_attachment_refs(conn, threads)
+    for ref in history:
+        if ref.object_key:
+            add(Candidate("attachment", BUCKET_MAIN, ref.object_key))
+    history_uploads = sorted({r.upload_id for r in history if r.upload_id})
+    for rid, key in await sql.select_upload_keys_by_id(conn, history_uploads):
+        add(Candidate("chat_upload", BUCKET_CHAT_UPLOAD, key, rid, upload_id=rid))
+    for rid, key in await thread_chart_snapshot_keys(conn, threads):
+        add(Candidate("chart_snapshot", BUCKET_CHAT_UPLOAD, key, rid))
+    if f"{label}.memos" in prefixes:
+        for rid, key in await memo_binary_keys(conn, label):
+            add(Candidate("memo", BUCKET_MAIN, key, rid))
+
+    plan.candidates = sorted(found.values(), key=lambda c: (c.role, c.key))
+    return plan
+
+
+async def find_live_references(conn: Any, plan: ContentPlan) -> LiveReferences:
+    """Everything outside ``plan`` that still names an object: other threads, other people's rows and memos,
+    and the member's uploads and transcriptions a surviving workspace holds.
+
+    Correct both before and after the plan's rows are deleted, since the
+    plan's threads are excluded by id. Run it in one read-only transaction.
+    """
+    uid = plan.user_id
+    refs = LiveReferences()
+    for ref in await thread_attachment_refs(conn, plan.delete_thread_ids, exclude=True):
+        refs.add(BUCKET_MAIN, ref.object_key)
+        if ref.upload_id:
+            refs.upload_ids.add(ref.upload_id)
+    for _rid, key in await thread_chart_snapshot_keys(conn, plan.delete_thread_ids, exclude=True):
+        refs.add(BUCKET_CHAT_UPLOAD, key)
+    for _rid, key in await user_chat_attachment_keys(conn, uid, exclude=True):
+        refs.add(BUCKET_MAIN, key)
+    for rid, key in await user_chat_upload_keys(conn, uid, exclude=True):
+        refs.add(BUCKET_CHAT_UPLOAD, key)
+        refs.upload_ids.add(rid)
+    for rid, key in await sql.select_held_member_uploads(
+        conn, uid, plan.delete_thread_ids, plan.delete_workspace_ids
+    ):
+        refs.add(BUCKET_CHAT_UPLOAD, key)
+        refs.upload_ids.add(rid)
+    for _rid, key in await user_transcription_keys(conn, uid, exclude=True):
+        refs.add(BUCKET_ASR, key)
+    for key in await sql.select_bound_transcription_keys(
+        conn, uid, plan.delete_thread_ids, plan.delete_workspace_ids
+    ):
+        refs.add(BUCKET_ASR, key)
+    for _rid, key in await memo_binary_keys(conn, store_label(uid), exclude=True):
+        refs.add(BUCKET_MAIN, key)
+    return refs
+
+
+def unreferenced_candidates(plan: ContentPlan, refs: LiveReferences) -> list[Candidate]:
+    """The plan's candidates nothing outside it still holds: the ones the purge may delete."""
+    return [c for c in plan.candidates if not refs.holds(c)]
