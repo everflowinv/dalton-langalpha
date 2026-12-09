@@ -610,6 +610,20 @@ def test_admin_endpoints_get_put_conflict_409_and_test_send(
     call_args = mock_client.post.await_args
     assert call_args.args[0] == "http://127.0.0.1:8962/internal/ops-alerts/test"
     assert call_args.kwargs["headers"]["X-Service-Token"] == _SVC_TOKEN
+    # The gateway owns the test body; the backend sends only the target.
+    assert call_args.kwargs["json"] == {"target": "feishu:chat:oc_example_ops_group"}
+
+    # A target that is not saved is refused before the gateway is called.
+    unsaved_resp = client.post(
+        "/api/v1/dalton/ops-notify-targets/test",
+        headers=headers,
+        json={"target": "feishu:chat:oc_example_unsaved_group"},
+    )
+    assert unsaved_resp.status_code == 422
+    assert unsaved_resp.json()["errors"] == [
+        {"setting_name": "target", "reason": "target_not_saved"}
+    ]
+    mock_client.post.assert_awaited_once()
 
 
 def test_internal_ops_alert_targets_requires_service_token_and_returns_snapshot(

@@ -1141,7 +1141,6 @@ describe("ops-alerts default messages, target resolver fallback, and 5-prefix di
       const testRes = await handleOpsAlertTest({
         body: {
           target: "discord:channel:123456789012345678",
-          text: "单目标测试消息",
         },
         sendPlainText,
       });
@@ -1150,8 +1149,19 @@ describe("ops-alerts default messages, target resolver fallback, and 5-prefix di
       expect(testRes.data.target).toBe("discord:channel:123456789012345678");
       expect(discord.sentTexts[2]).toMatchObject({
         targetAddress: "discord:123456789012345678",
-        text: "单目标测试消息",
+        text: "Dalton 运维通知测试：该接收位置可正常接收系统与任务异常告警。",
       });
+
+      // A caller-supplied body is refused; the test text is fixed.
+      const customText = await handleOpsAlertTest({
+        body: {
+          target: "discord:channel:123456789012345678",
+          text: "自定义正文",
+        },
+        sendPlainText,
+      });
+      expect(customText.status).toBe(400);
+      expect(discord.sentTexts).toHaveLength(3);
 
       // Invalid target rejected with 400
       const badTest = await handleOpsAlertTest({

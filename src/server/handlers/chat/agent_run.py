@@ -739,6 +739,17 @@ async def astream_agent_workflow(
                             firing["automation_id"]
                         )
                     extra_configurable = updated_configurable
+                # DALTON-HOOK(report-continuation): a retry or approval resume of an automation turn reports for that turn's execution
+                from src.dalton.automations import report_continuation as _report_cont
+
+                report_continuation = (
+                    None if firing else _report_cont.carried_report_continuation(request, prior)
+                )
+                if report_continuation:
+                    extra_configurable = {
+                        **(extra_configurable or {}),
+                        _report_cont.REPORT_CONTINUATION_KEY: report_continuation,
+                    }
 
                 # DALTON-HOOK(automation-subscription-fallback): mark execution row on START when a turn fell back
                 _fb_exec_id = None
@@ -899,6 +910,12 @@ async def astream_agent_workflow(
                             else {}
                         ),
                         **firing,
+                        # DALTON-HOOK(report-continuation): a later retry of this turn finds the execution here
+                        **(
+                            {_report_cont.REPORT_CONTINUATION_KEY: report_continuation}
+                            if report_continuation
+                            else {}
+                        ),
                         **home.run_metadata(),
                         **identity.stamp(run_metadata),
                         # DALTON-HOOK(agent-switch-model): persist retried_origin on retry run row so retry-of-retry preserves it

@@ -1091,6 +1091,7 @@
       "discardButton": "Discard",
       "testButton": "Send test",
       "testingButton": "Sending…",
+      "testSaveFirst": "Save this destination first, then send a test message.",
       "removeButton": "Remove",
       "refreshLatestButton": "Refresh latest",
       "refreshDiscardsDraftHint": "Refreshing discards your unsaved edits",
