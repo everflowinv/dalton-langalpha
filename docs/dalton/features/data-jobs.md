@@ -32,8 +32,11 @@
 | `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主机桥接；`"bridge"` 让桥接跑它内置的命令 |
 | `monitor_panels` | 面板列表（默认空），每项含 `slug`、`title`、`category`、`rel_dir` 等 | 任务跑完后发布哪些看板面板，字段见 [monitors.md](./monitors.md) §3 |
 | `monitor_failure_state_dir` | 数据目录下的相对路径 \| `null`（默认） | 面板发布失败时，从这个目录的 `index_meta.json`、`status.json` 读出数据日期与失败原因，补进失败提示 |
-| `message_builder` | `"plain_text"` \| `"announce_stdout"` \| `"fde_weekly"` \| `"semi_rescue"` \| `null`（默认） | 把运行输出拼成要发的消息，实现登记在 `src/dalton/data_jobs/batch3_messages.py:MESSAGE_BUILDERS`；留空时按 `payload_source` 取到的内容原样发送 |
+| `message_builder` | 拼装器名 \| `null`（默认） | 把运行输出拼成要发的消息。核心提供 `"plain_text"`、`"announce_stdout"`（`src/dalton/data_jobs/batch3_messages.py:MESSAGE_BUILDERS`）；部署在清单旁的 `builders.py` 里登记自己的拼装器和发送后写回（`MESSAGE_BUILDERS`、`DELIVERY_WRITEBACKS`），核心按文件路径加载并合并。留空时按 `payload_source` 取到的内容原样发送 |
 | `message_target` | `{channel: "discord" \| "feishu", env: <设置名>}` \| `null` | 拼好的消息发到哪：`env` 写保存目标编号的设置名，取值依次读环境变量、工作区 `config/data_tasks.env`、部署默认值 `everflow_defaults.yaml` |
+| `discord_mirror` | 布尔（默认 `false`） | 主消息发出后，再把本次运行快照里的 Discord 副本（`writeback/etf_mirror.json`）发到快照记录的目标 |
+
+清单顶层的 `forwarded_env`（设置名列表）与各任务 `message_target.env` 一起，转发进临时任务容器；核心自己转发的设置名见 `task_config.CORE_DATA_TASK_KEY_SPECS`。
 
 ## 3. 容器执行器与宿主机执行器
 

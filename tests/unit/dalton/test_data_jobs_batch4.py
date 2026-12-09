@@ -19,12 +19,12 @@ import psycopg
 import pytest
 
 from src.dalton.data_jobs.batch3_messages import (
+    DEPLOYMENT_BUILDERS,
     SUPPRESS_OUTBOX,
     adjust_batch3_payload,
     apply_confirmed_delivery_writeback,
     canonical_route_target,
     capture_delivery_writeback_snapshot,
-    fde_weekly_failure_text,
 )
 from src.dalton.data_jobs.manifest import load_data_task_manifest
 from src.dalton.data_jobs.notification_payloads import (
@@ -559,7 +559,7 @@ def test_batch3_announce_rules_stay_unchanged(monkeypatch: pytest.MonkeyPatch) -
     assert "notify_on_failure" not in kept
     assert "route_target" not in kept
 
-    failure = fde_weekly_failure_text("2026-11-10", "boom\n")
+    failure = DEPLOYMENT_BUILDERS.fde_weekly_failure_text("2026-11-10", "boom\n")
     failed = adjust_batch3_payload(
         job_key="fde-hiring-weekly-report",
         payload=None,
