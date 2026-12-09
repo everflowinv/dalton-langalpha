@@ -712,23 +712,6 @@ def checkpoint_value_has_image_capture_ui(
     return False
 
 
-def decode_and_check_checkpoint_widget_ref(
-    blob_type: str | None,
-    blob: bytes | bytearray | memoryview | None,
-    *,
-    serde: Any | None = None,
-) -> bool:
-    """Deserialize one candidate ``checkpoint_blobs`` / ``checkpoint_writes`` row and verify widget ``data_ref``."""
-    if not blob_type or blob_type == "empty" or blob is None:
-        return False
-    raw = bytes(blob)
-    if b"data_ref" not in raw:
-        return False
-    ser = serde if serde is not None else _get_checkpoint_serde()
-    value = ser.loads_typed((blob_type, raw))
-    return checkpoint_value_has_widget_data_ref(value)
-
-
 def decode_and_check_checkpoint_ref(
     blob_type: str | None,
     blob: bytes | bytearray | memoryview | None,

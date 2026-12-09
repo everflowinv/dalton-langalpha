@@ -128,16 +128,6 @@ async def resolve_assist_fallback_models(
     ]
 
 
-async def resolve_assist_fallback_model(
-    role: str = "assist_fallback",
-    *,
-    user_id: str | None = None,
-) -> str | None:
-    """Return the first configured assist fallback model, if any."""
-    models = await resolve_assist_fallback_models(role=role, user_id=user_id)
-    return models[0] if models else None
-
-
 def _sum_usage(left: Any, right: Any) -> dict[str, Any]:
     """Add numeric usage counters from two calls. Booleans stay with the later call."""
     first = dict(left or {}) if isinstance(left, dict) else {}

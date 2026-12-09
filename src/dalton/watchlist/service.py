@@ -24,7 +24,6 @@ from src.dalton.coverage.service import (
     _build_upsert_rows_from_existing,
     _user_workspace_tickers,
     ensure_user_earnings_calendar_automation,
-    invalidate_user_aliases_cache,
     preview_coverage_group,
     validate_and_enrich_tickers,
 )
@@ -1144,7 +1143,6 @@ class WatchlistMutationService:
                     if units_unavailable:
                         resolve_stage1["units_unavailable"] = True
 
-            invalidate_user_aliases_cache(uid)
             if has_any_rows:
                 try:
                     await ensure_user_earnings_calendar_automation(uid)
@@ -1751,8 +1749,6 @@ class WatchlistMutationService:
         async with coverage_db.get_db_connection() as db_conn:
             async with db_conn.transaction():
                 stage1_result, outbox_job = await _stage1_tx(db_conn)
-
-        invalidate_user_aliases_cache(uid)
 
         # Ensure personal earnings calendar automation exists whenever roster is non-empty
         automation_res: dict[str, Any] = {}
