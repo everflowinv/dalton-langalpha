@@ -2,7 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'reac
 import { Link, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ArrowLeft, Check, ChevronDown, Code, Copy, Download, ExternalLink, Eye, FileCode2, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, Clock, Code, Copy, Download, ExternalLink, Eye, FileCode2, Trash2 } from 'lucide-react';
 import { withCopy } from '@/i18n';
 import { isMarkdownFile } from '@/lib/dalton/sharedMarkdown';
 import { downloadServedFile } from '@/pages/SharedChat/api';
@@ -516,7 +516,27 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
         </div>
       </header>
 
-      {monitor.last_publish_error && monitor.last_publish_failed_at ? (
+      {monitor.source_lag_waiting ? (
+        <div
+          data-testid="monitor-waiting-source"
+          role="status"
+          className="flex items-start gap-2 border-b px-4 py-1.5 text-xs whitespace-normal break-words"
+          style={{
+            borderColor: 'var(--color-border-muted)',
+            backgroundColor: 'var(--color-bg-subtle, transparent)',
+            color: 'var(--color-warning)',
+          }}
+        >
+          <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 whitespace-normal break-words leading-relaxed">
+            {monitor.source_lag_next_retry_time
+              ? t('monitors:waitingForSourceWithRetry', {
+                  time: monitor.source_lag_next_retry_time,
+                })
+              : t('monitors:waitingForSource')}
+          </span>
+        </div>
+      ) : monitor.last_publish_error && monitor.last_publish_failed_at ? (
         <div
           data-testid="monitor-publish-error"
           role="status"

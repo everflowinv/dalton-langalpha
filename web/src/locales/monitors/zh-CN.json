@@ -16,6 +16,8 @@
   "ownerLabel": "发布人：{{owner}}",
   "lastPublishFailed": "最近一次更新未生效：{{time}}",
   "recentPublishIssue": "最近一次更新未生效，当前展示上一可用版本",
+  "waitingForSource": "等待数据源",
+  "waitingForSourceWithRetry": "等待数据源，将于 {{time}} 自动补跑",
   "forbiddenTitle": "无权查看此监控面板",
   "forbiddenDesc": "请联系面板所有者或管理员开通访问权限。",
   "notFoundTitle": "监控面板不存在",

@@ -53,6 +53,7 @@ from src.dalton.data_jobs.host_runner import (
 )
 from src.dalton.data_jobs.manifest import (
     DEFAULT_TIMEOUT_SECONDS,
+    DataTaskManifestEntry,
     load_data_task_manifest,
     sync_manifest_to_db,
 )
@@ -184,6 +185,7 @@ class ClaimedTaskRun:
     trigger_source: str = "cron"
     is_trial: bool = False
     resolved_secrets: dict[str, str] | None = None
+    extra_env: dict[str, str] | None = None
 
 
 def is_data_jobs_scheduler_enabled() -> bool:
@@ -306,12 +308,8 @@ def _extract_field(row: Any, key: str, index: int = 0) -> Any:
     return row[index]
 
 
-def _locked_def_matches_slot(locked: Any, slot_utc: datetime) -> bool:
-    """True when the locked definition is still due for this cron slot.
-
-    The candidate scan does not lock the row. The enqueue transaction locks it
-    and skips the insert when a pause or schedule change committed after the scan.
-    """
+def _locked_def_is_active(locked: Any) -> bool:
+    """True when the locked definition row is enabled, unpaused, not deleted, and uses a supported runner."""
     if locked is None:
         return False
     if not bool(_extract_field(locked, "enabled", 0)):
@@ -322,6 +320,17 @@ def _locked_def_matches_slot(locked: Any, slot_utc: datetime) -> bool:
     if runner not in ("container", "host"):
         return False
     if _extract_field(locked, "deleted_at", 6) is not None:
+        return False
+    return True
+
+
+def _locked_def_matches_slot(locked: Any, slot_utc: datetime) -> bool:
+    """True when the locked definition is still due for this cron slot.
+
+    The candidate scan does not lock the row. The enqueue transaction locks it
+    and skips the insert when a pause or schedule change committed after the scan.
+    """
+    if not _locked_def_is_active(locked):
         return False
     cron_expr = str(_extract_field(locked, "cron_expr", 2) or "")
     tz_name = str(_extract_field(locked, "timezone", 3) or "")
@@ -337,12 +346,626 @@ def _locked_def_matches_slot(locked: Any, slot_utc: datetime) -> bool:
         return False
 
 
+SOURCE_LAG_RETRY_TRIGGERED_BY = "system:source_lag_retry"
+SOURCE_LAG_TARGET_DATE_ENV = "DALTON_SOURCE_LAG_TARGET_DATE"
+SOURCE_LAG_ALERT_LEASE_SECONDS = 120
+
+
+def _extract_source_lag_panel_slugs(detail: Mapping[str, Any] | None) -> list[str]:
+    """Return sorted panel slugs that failed due to pure source lag in ``detail``."""
+    if not isinstance(detail, Mapping):
+        return []
+    raw_explicit = detail.get("source_lag_panels")
+    if isinstance(raw_explicit, (list, tuple)):
+        explicit = sorted({str(s).strip() for s in raw_explicit if str(s).strip()})
+        if explicit:
+            return explicit
+    panels = detail.get("panels")
+    if isinstance(panels, Mapping):
+        slugs = sorted(
+            {
+                str(slug).strip()
+                for slug, pinfo in panels.items()
+                if isinstance(pinfo, Mapping)
+                and str(pinfo.get("status") or "") == "failed"
+                and pinfo.get("source_lag_only") is True
+                and str(slug).strip()
+            }
+        )
+        if slugs:
+            return slugs
+    return []
+
+
+def _normalize_iso_trade_date(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if len(text) != 10:
+        return None
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+        return text
+    except ValueError:
+        return None
+
+
+def is_source_lag_monitor_publish_failure(
+    detail: Mapping[str, Any] | None,
+) -> bool:
+    """True strictly when every failed panel in ``detail`` carries structured ``source_lag_only=True``
+    (computed from the full un-truncated collector error set, Shenwan daily/valuation only,
+    excluding lease-timeout exhaustion)."""
+    if not isinstance(detail, Mapping):
+        return False
+    if detail.get("exhausted_after_lease_timeout"):
+        return False
+    panels = detail.get("panels")
+    if isinstance(panels, Mapping) and panels:
+        failed_panels = [
+            p
+            for p in panels.values()
+            if isinstance(p, Mapping) and str(p.get("status") or "") == "failed"
+        ]
+        if failed_panels:
+            return all(p.get("source_lag_only") is True for p in failed_panels)
+    return detail.get("source_lag_only") is True
+
+
+def extract_source_lag_target_trade_date(
+    detail: Mapping[str, Any] | None,
+) -> str | None:
+    """Return the pinned ``YYYY-MM-DD`` target trade date recorded on a source-lag failure."""
+    if not isinstance(detail, Mapping):
+        return None
+    direct = _normalize_iso_trade_date(detail.get("source_lag_target_trade_date"))
+    if direct:
+        return direct
+    panels = detail.get("panels")
+    if isinstance(panels, Mapping):
+        for p in panels.values():
+            if isinstance(p, Mapping) and str(p.get("status") or "") == "failed":
+                td = _normalize_iso_trade_date(p.get("target_trade_date"))
+                if td:
+                    return td
+    return None
+
+
+def source_lag_retry_day_bounds_utc(
+    ref_utc: datetime,
+    tz_name: str,
+) -> tuple[datetime, datetime]:
+    """Return ``[local 00:00, next local 00:00)`` converted to UTC for ``ref_utc`` in ``tz_name``."""
+    tz = ZoneInfo(tz_name)
+    local_date = ref_utc.astimezone(tz).date()
+    next_date = local_date + timedelta(days=1)
+    day_start = datetime(local_date.year, local_date.month, local_date.day, 0, 0, 0, tzinfo=tz)
+    day_end = datetime(next_date.year, next_date.month, next_date.day, 0, 0, 0, tzinfo=tz)
+    return day_start.astimezone(timezone.utc), day_end.astimezone(timezone.utc)
+
+
+def compute_source_lag_retry_slots_for_day_utc(
+    retry_crons: Sequence[str],
+    tz_name: str,
+    ref_utc: datetime,
+) -> list[datetime]:
+    """Enumerate sorted unique UTC retry slots on the local calendar date of ``ref_utc`` in ``tz_name``."""
+    if not retry_crons:
+        return []
+    tz = ZoneInfo(tz_name)
+    local_date = ref_utc.astimezone(tz).date()
+    next_date = local_date + timedelta(days=1)
+    day_start_local = datetime(local_date.year, local_date.month, local_date.day, 0, 0, 0, tzinfo=tz)
+    day_end_local = datetime(next_date.year, next_date.month, next_date.day, 0, 0, 0, tzinfo=tz)
+    slots: set[datetime] = set()
+    cursor_base = day_start_local - timedelta(seconds=1)
+    for raw_expr in retry_crons:
+        expr = str(raw_expr or "").strip()
+        if not expr:
+            continue
+        try:
+            it = croniter(expr, cursor_base)
+            for _ in range(48):
+                nxt = it.get_next(datetime)
+                if nxt.tzinfo is None:
+                    nxt = nxt.replace(tzinfo=tz)
+                if nxt >= day_end_local:
+                    break
+                if nxt >= day_start_local:
+                    slots.add(nxt.astimezone(timezone.utc))
+        except Exception:
+            logger.error(
+                "Invalid source_lag_retry_cron %r (tz=%r); ignoring",
+                expr,
+                tz_name,
+            )
+    return sorted(slots)
+
+
+def compute_remaining_source_lag_retry_slots_utc(
+    entry: DataTaskManifestEntry,
+    *,
+    run_slot_utc: datetime | None,
+    now_utc: datetime,
+) -> list[datetime]:
+    """Return same-day source-lag retry slots strictly after ``max(now_utc, run_slot_utc)``."""
+    if not entry.source_lag_retry_crons:
+        return []
+    tz_name = entry.effective_source_lag_retry_timezone
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        logger.error(
+            "Invalid source_lag_retry_timezone %r on data task %s",
+            tz_name,
+            entry.job_key,
+        )
+        return []
+    ref_now = now_utc.astimezone(timezone.utc)
+    anchor_day_utc = (
+        run_slot_utc.astimezone(timezone.utc) if run_slot_utc is not None else ref_now
+    )
+    day_slots = compute_source_lag_retry_slots_for_day_utc(
+        entry.source_lag_retry_crons,
+        tz_name,
+        anchor_day_utc,
+    )
+    cutoff = max(ref_now, anchor_day_utc)
+    return [s for s in day_slots if s > cutoff]
+
+
+def _matches_source_lag_retry_slot(
+    entry: DataTaskManifestEntry | None,
+    slot_utc: datetime,
+) -> bool:
+    if entry is None or not entry.source_lag_retry_crons:
+        return False
+    tz_name = entry.effective_source_lag_retry_timezone
+    try:
+        local_slot = slot_utc.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        logger.error(
+            "Invalid source_lag_retry_timezone %r on data task %s",
+            tz_name,
+            entry.job_key,
+        )
+        return False
+    for raw_expr in entry.source_lag_retry_crons:
+        expr = str(raw_expr or "").strip()
+        if not expr:
+            continue
+        try:
+            if croniter.match(expr, local_slot):
+                return True
+        except Exception:
+            logger.error(
+                "Invalid source_lag_retry_cron %r on data task %s",
+                expr,
+                entry.job_key,
+            )
+    return False
+
+
+def _is_latest_run_eligible_for_source_lag_retry(latest_row: Any) -> bool:
+    """True only when today's latest run ended with a pure source-lag monitor publish failure."""
+    if latest_row is None:
+        return False
+    # Same eligibility as the alert deferral: any source-lag publish failure,
+    # whatever the run's own status.
+    mp_status = str(_extract_field(latest_row, "monitor_publish_status", 2) or "")
+    if mp_status not in ("partial_failed", "failed"):
+        return False
+    detail = _parse_jsonb_dict(_extract_field(latest_row, "monitor_publish_detail", 3))
+    return is_source_lag_monitor_publish_failure(detail)
+
+
+async def count_same_day_source_lag_retries(
+    conn: Any,
+    *,
+    job_key: str,
+    day_start_utc: datetime,
+    day_end_utc: datetime,
+) -> int | None:
+    """Count same-day source-lag retry runs attempted for ``job_key``.
+
+    Returns ``None`` on DB query failure so callers never fabricate ``0 次``.
+    """
+    try:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                  FROM dalton_data_task_runs
+                 WHERE job_key = %(job_key)s
+                   AND triggered_by_user_id = %(retry_user)s
+                   AND status NOT IN ('skipped_superseded', 'cancelled', 'skipped_low_memory')
+                   AND COALESCE(scheduled_slot_utc, created_at) >= %(day_start_utc)s
+                   AND COALESCE(scheduled_slot_utc, created_at) < %(day_end_utc)s
+                """,
+                {
+                    "job_key": job_key,
+                    "retry_user": SOURCE_LAG_RETRY_TRIGGERED_BY,
+                    "day_start_utc": day_start_utc,
+                    "day_end_utc": day_end_utc,
+                },
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return 0
+            return int(_extract_field(row, "cnt", 0) or 0)
+    except Exception as exc:
+        logger.warning(
+            "Failed counting same-day source-lag retries for %s: %s",
+            job_key,
+            exc,
+        )
+        return None
+
+
+def _format_exhausted_source_lag_alert_detail(
+    base_detail: str,
+    retry_count: int | None,
+) -> str:
+    clean = str(base_detail or "").strip() or "看板发布核验耗尽重试次数"
+    if retry_count is None:
+        return f"补跑后仍未发布；{clean}"
+    if retry_count > 0:
+        return f"已当天补跑 {retry_count} 次仍未发布；{clean}"
+    return f"当天补跑未能执行，仍未发布；{clean}"
+
+
+async def _cancel_expired_source_lag_retry(
+    conn: Any,
+    *,
+    run_id: str,
+    job_key: str,
+    now_utc: datetime,
+) -> None:
+    """Cancel an expired queued source-lag retry so it never starts across days, then flush any due alert."""
+    async with conn.transaction():
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE dalton_data_task_runs
+                SET status = 'cancelled',
+                    failure_reason = 'source_lag_retry_expired',
+                    notify_status = 'skipped',
+                    completed_at = NOW(),
+                    updated_at = NOW()
+                WHERE run_id = %(run_id)s::uuid
+                  AND status = 'queued'
+                """,
+                {"run_id": run_id},
+            )
+    await flush_expired_source_lag_alerts(conn, now_utc=now_utc, job_key=job_key)
+
+
+async def flush_expired_source_lag_alerts(
+    conn: Any,
+    *,
+    now_utc: datetime | None = None,
+    job_key: str | None = None,
+) -> list[str]:
+    """Ensure every deferred same-day source-lag alert fires once the last retry window has elapsed
+    without a successful publish (covers missed windows, low-memory skips, expired claims, and crashes)."""
+    from src.dalton.monitors import service as monitor_service
+
+    ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    job_filter_sql = "AND job_key = %(job_key)s" if job_key is not None else ""
+    params: dict[str, Any] = {}
+    if job_key is not None:
+        params["job_key"] = str(job_key)
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""
+            SELECT run_id::text AS run_id,
+                   job_key,
+                   scheduled_slot_utc,
+                   completed_at,
+                   monitor_publish_detail,
+                   monitor_publish_status
+              FROM dalton_data_task_runs
+             WHERE monitor_publish_status IN ('partial_failed', 'failed')
+               AND (monitor_publish_detail->>'source_lag_alert_deferred') = 'true'
+               AND COALESCE(monitor_publish_detail->>'source_lag_alert_sent', 'false') <> 'true'
+               AND COALESCE(monitor_publish_detail->>'source_lag_resolved', 'false') <> 'true'
+               {job_filter_sql}
+             ORDER BY scheduled_slot_utc ASC, created_at ASC
+             LIMIT 20
+            """,
+            params,
+        )
+        candidates = list(await cur.fetchall() or [])
+
+    if not candidates:
+        return []
+
+    manifest_by_key = load_data_task_manifest().by_job_key()
+    emitted_run_ids: list[str] = []
+
+    for row in candidates:
+        rid = str(_extract_field(row, "run_id", 0))
+        jk = str(_extract_field(row, "job_key", 1))
+        slot_dt = _coerce_utc_datetime(_extract_field(row, "scheduled_slot_utc", 2))
+        comp_dt = _coerce_utc_datetime(_extract_field(row, "completed_at", 3))
+        detail = _parse_jsonb_dict(_extract_field(row, "monitor_publish_detail", 4))
+        row_mp_status = str(
+            row.get("monitor_publish_status")
+            if isinstance(row, Mapping)
+            else (row[5] if len(row) > 5 else "partial_failed")
+        ) or "partial_failed"
+
+        entry = manifest_by_key.get(jk)
+        if entry is None or not entry.source_lag_retry_crons:
+            continue
+
+        retry_tz_name = entry.effective_source_lag_retry_timezone
+        day_anchor = slot_dt or comp_dt or ref_utc
+        try:
+            day_start_utc, day_end_utc = source_lag_retry_day_bounds_utc(day_anchor, retry_tz_name)
+            day_slots = compute_source_lag_retry_slots_for_day_utc(
+                entry.source_lag_retry_crons,
+                retry_tz_name,
+                day_anchor,
+            )
+        except Exception:
+            continue
+
+        recorded_last = _coerce_utc_datetime(detail.get("source_lag_last_retry_utc"))
+        last_retry_slot = recorded_last or (day_slots[-1] if day_slots else None)
+        if last_retry_slot is not None and ref_utc < last_retry_slot + timedelta(minutes=1):
+            continue
+
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT run_id::text AS run_id,
+                       status,
+                       triggered_by_user_id,
+                       monitor_publish_status,
+                       monitor_publish_detail,
+                       scheduled_slot_utc
+                  FROM dalton_data_task_runs
+                 WHERE job_key = %(job_key)s
+                   AND COALESCE(scheduled_slot_utc, created_at) >= %(day_start_utc)s
+                   AND COALESCE(scheduled_slot_utc, created_at) < %(day_end_utc)s
+                 ORDER BY scheduled_slot_utc ASC, created_at ASC
+                """,
+                {
+                    "job_key": jk,
+                    "day_start_utc": day_start_utc,
+                    "day_end_utc": day_end_utc,
+                },
+            )
+            same_day_runs = list(await cur.fetchall() or [])
+
+        deferred_lag_panels = _extract_source_lag_panel_slugs(detail)
+        published_panels: set[str] = set()
+        alerted_panels: set[str] = set()
+        has_in_flight = False
+        has_whole_run_succeeded_publish = False
+        has_source_lag_alert_sent = False
+        has_later_deferred = False
+        executed_retries = 0
+
+        for srow in same_day_runs:
+            s_rid = str(_extract_field(srow, "run_id", 0) or "")
+            s_status = str(_extract_field(srow, "status", 1) or "")
+            s_trig = str(_extract_field(srow, "triggered_by_user_id", 2) or "")
+            s_mp = str(_extract_field(srow, "monitor_publish_status", 3) or "")
+            s_detail = _parse_jsonb_dict(_extract_field(srow, "monitor_publish_detail", 4))
+            s_slot = _coerce_utc_datetime(_extract_field(srow, "scheduled_slot_utc", 5))
+            s_panels = s_detail.get("panels") if isinstance(s_detail.get("panels"), Mapping) else {}
+
+            if s_status in ("queued", "starting", "running") or (
+                s_status in ("succeeded", "failed", "timed_out", "aborted")
+                and s_mp in ("pending", "publishing", "retrying")
+            ):
+                has_in_flight = True
+                break
+            if s_status == "succeeded" and s_mp in ("published", "unchanged"):
+                has_whole_run_succeeded_publish = True
+            if s_status == "succeeded":
+                for p_slug, p_info in s_panels.items():
+                    if isinstance(p_info, Mapping) and str(p_info.get("status") or "") in (
+                        "published",
+                        "unchanged",
+                    ):
+                        published_panels.add(str(p_slug))
+            if s_detail.get("source_lag_alert_sent") is True:
+                has_source_lag_alert_sent = True
+            if s_detail.get("ops_alert_sent") is True:
+                raw_alerted = s_detail.get("ops_alert_sent_panels")
+                if isinstance(raw_alerted, (list, tuple)) and raw_alerted:
+                    for p_slug in raw_alerted:
+                        if str(p_slug).strip():
+                            alerted_panels.add(str(p_slug).strip())
+                else:
+                    for p_slug, p_info in s_panels.items():
+                        if isinstance(p_info, Mapping) and str(p_info.get("status") or "") == "failed":
+                            alerted_panels.add(str(p_slug))
+            if (
+                s_rid != rid
+                and s_mp in ("partial_failed", "failed")
+                and s_detail.get("source_lag_alert_deferred") is True
+                and slot_dt is not None
+                and s_slot is not None
+                and s_slot > slot_dt
+            ):
+                has_later_deferred = True
+            if s_trig == SOURCE_LAG_RETRY_TRIGGERED_BY and s_status in (
+                "succeeded",
+                "failed",
+                "timed_out",
+                "aborted",
+            ):
+                executed_retries += 1
+
+        if has_in_flight:
+            continue
+
+        if deferred_lag_panels:
+            all_lag_panels_published = has_whole_run_succeeded_publish or all(
+                slug in published_panels for slug in deferred_lag_panels
+            )
+            all_lag_panels_already_alerted = has_source_lag_alert_sent or all(
+                slug in alerted_panels for slug in deferred_lag_panels
+            )
+        else:
+            all_lag_panels_published = has_whole_run_succeeded_publish
+            all_lag_panels_already_alerted = has_source_lag_alert_sent
+
+        if all_lag_panels_published or all_lag_panels_already_alerted or has_later_deferred:
+            updated_detail = dict(detail)
+            updated_detail["source_lag_resolved"] = True
+            updated_detail["source_lag_waiting"] = False
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_runs
+                           SET monitor_publish_detail = %(detail)s::jsonb,
+                               updated_at = NOW()
+                         WHERE run_id = %(run_id)s::uuid
+                        """,
+                        {
+                            "run_id": rid,
+                            "detail": json.dumps(updated_detail, ensure_ascii=False),
+                        },
+                    )
+            continue
+
+        base_err = str(detail.get("last_error") or "看板发布核验耗尽重试次数").strip()
+        alert_detail = _format_exhausted_source_lag_alert_detail(base_err, executed_retries)
+        lease_token = str(uuid4())
+        lease_expires_utc = ref_utc + timedelta(seconds=SOURCE_LAG_ALERT_LEASE_SECONDS)
+        claiming_detail = dict(detail)
+        claiming_detail["source_lag_alert_claiming_token"] = lease_token
+        claiming_detail["source_lag_alert_lease_expires_utc"] = lease_expires_utc.isoformat()
+
+        claimed_for_alert = False
+        async with conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE dalton_data_task_runs
+                       SET monitor_publish_detail = %(detail)s::jsonb,
+                           updated_at = NOW()
+                     WHERE run_id = %(run_id)s::uuid
+                       AND COALESCE(monitor_publish_detail->>'source_lag_alert_sent', 'false') <> 'true'
+                       AND COALESCE(monitor_publish_detail->>'source_lag_resolved', 'false') <> 'true'
+                       AND (
+                           NULLIF(monitor_publish_detail->>'source_lag_alert_lease_expires_utc', '') IS NULL
+                           OR (monitor_publish_detail->>'source_lag_alert_lease_expires_utc')::timestamptz <= %(ref_utc)s
+                       )
+                    """,
+                    {
+                        "run_id": rid,
+                        "detail": json.dumps(claiming_detail, ensure_ascii=False),
+                        "ref_utc": ref_utc,
+                    },
+                )
+                claimed_for_alert = cur.rowcount == 1
+
+        if not claimed_for_alert:
+            continue
+
+        sent_ok = False
+        try:
+            sent_ok = bool(
+                await _emit_monitor_publish_ops_alert(
+                    job_key=jk,
+                    run_id=rid,
+                    status=row_mp_status,
+                    detail_text=alert_detail,
+                )
+            )
+        except Exception as emit_exc:
+            logger.warning(
+                "Deferred source-lag ops alert emit raised for %s (%s): %s",
+                jk,
+                rid,
+                emit_exc,
+            )
+            sent_ok = False
+
+        if sent_ok:
+            final_detail = dict(detail)
+            final_detail.pop("source_lag_alert_claiming_token", None)
+            final_detail.pop("source_lag_alert_lease_expires_utc", None)
+            final_detail["source_lag_alert_sent"] = True
+            final_detail["ops_alert_sent"] = True
+            if deferred_lag_panels:
+                final_detail["ops_alert_sent_panels"] = list(deferred_lag_panels)
+            final_detail["source_lag_waiting"] = False
+            final_detail["source_lag_retries_attempted"] = executed_retries
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_runs
+                           SET monitor_publish_detail = %(detail)s::jsonb,
+                               updated_at = NOW()
+                         WHERE run_id = %(run_id)s::uuid
+                           AND monitor_publish_detail->>'source_lag_alert_claiming_token' = %(lease_token)s
+                        """,
+                        {
+                            "run_id": rid,
+                            "detail": json.dumps(final_detail, ensure_ascii=False),
+                            "lease_token": lease_token,
+                        },
+                    )
+            try:
+                await monitor_service.clear_data_job_monitors_waiting_for_source(
+                    job_key=jk,
+                    fallback_error=base_err,
+                )
+            except Exception as clear_exc:
+                logger.debug(
+                    "Clearing waiting-for-source monitor status for %s failed: %s",
+                    jk,
+                    clear_exc,
+                )
+            emitted_run_ids.append(rid)
+        else:
+            released_detail = dict(detail)
+            released_detail.pop("source_lag_alert_claiming_token", None)
+            released_detail.pop("source_lag_alert_lease_expires_utc", None)
+            released_detail["source_lag_alert_sent"] = False
+            try:
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            UPDATE dalton_data_task_runs
+                               SET monitor_publish_detail = %(detail)s::jsonb,
+                                   updated_at = NOW()
+                             WHERE run_id = %(run_id)s::uuid
+                               AND monitor_publish_detail->>'source_lag_alert_claiming_token' = %(lease_token)s
+                            """,
+                            {
+                                "run_id": rid,
+                                "detail": json.dumps(released_detail, ensure_ascii=False),
+                                "lease_token": lease_token,
+                            },
+                        )
+            except Exception as rel_exc:
+                logger.debug(
+                    "Releasing source-lag alert claim lease for %s (%s) failed (will expire automatically): %s",
+                    jk,
+                    rid,
+                    rel_exc,
+                )
+
+    return emitted_run_ids
+
+
 async def enqueue_due_cron_tasks(
     conn: Any,
     *,
     now_utc: datetime | None = None,
 ) -> list[str]:
-    """Scan enabled container and host task defs and enqueue due cron runs, superseding stale queued rows (§2.2.3.A, §3.2.2)."""
+    """Scan enabled container and host task defs and enqueue due cron runs (and conditional
+    same-day source-lag retries), superseding stale queued rows (§2.2.3.A, §3.2.2)."""
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     slot_utc = ref_utc.replace(second=0, microsecond=0)
 
@@ -360,6 +983,7 @@ async def enqueue_due_cron_tasks(
         )
         defs = list(await cur.fetchall() or [])
 
+    manifest_by_key = load_data_task_manifest().by_job_key()
     enqueued_run_ids: list[str] = []
     for task_def in defs:
         runner = str(task_def.get("runner") or "container")
@@ -369,15 +993,21 @@ async def enqueue_due_cron_tasks(
         cron_expr = str(task_def["cron_expr"])
         tz_name = str(task_def["timezone"])
 
+        primary_due = False
         try:
             tz = ZoneInfo(tz_name)
+            local_slot = slot_utc.astimezone(tz)
+            primary_due = bool(croniter.match(cron_expr, local_slot))
         except Exception:
             logger.error("Invalid timezone %r on data task %s", tz_name, job_key)
             continue
 
-        local_slot = slot_utc.astimezone(tz)
-        if not croniter.match(cron_expr, local_slot):
-            continue
+        manifest_entry = manifest_by_key.get(job_key)
+        is_source_lag_retry = False
+        if not primary_due:
+            if not _matches_source_lag_retry_slot(manifest_entry, slot_utc):
+                continue
+            is_source_lag_retry = True
 
         new_run_id = str(uuid4())
 
@@ -396,8 +1026,49 @@ async def enqueue_due_cron_tasks(
                     {"job_key": job_key},
                 )
                 locked = await cur.fetchone()
-                if not _locked_def_matches_slot(locked, slot_utc):
-                    continue
+                pinned_target_date: str | None = None
+                retry_day_end_utc: datetime | None = None
+                if is_source_lag_retry:
+                    if not _locked_def_is_active(locked) or manifest_entry is None:
+                        continue
+                    day_start_utc, day_end_utc = source_lag_retry_day_bounds_utc(
+                        slot_utc,
+                        manifest_entry.effective_source_lag_retry_timezone,
+                    )
+                    retry_day_end_utc = day_end_utc
+                    await cur.execute(
+                        """
+                        SELECT run_id::text AS run_id,
+                               status,
+                               monitor_publish_status,
+                               monitor_publish_detail
+                          FROM dalton_data_task_runs
+                         WHERE job_key = %(job_key)s
+                           AND status NOT IN ('skipped_superseded', 'cancelled')
+                           AND COALESCE(scheduled_slot_utc, created_at) >= %(day_start_utc)s
+                           AND COALESCE(scheduled_slot_utc, created_at) < %(day_end_utc)s
+                         ORDER BY CASE WHEN status IN ('queued', 'starting', 'running') THEN 0 ELSE 1 END ASC,
+                                  COALESCE(completed_at, scheduled_slot_utc, created_at) DESC,
+                                  created_at DESC
+                         LIMIT 1
+                        """,
+                        {
+                            "job_key": job_key,
+                            "day_start_utc": day_start_utc,
+                            "day_end_utc": day_end_utc,
+                        },
+                    )
+                    latest_today = await cur.fetchone()
+                    if not _is_latest_run_eligible_for_source_lag_retry(latest_today):
+                        continue
+                    latest_detail = _parse_jsonb_dict(
+                        _extract_field(latest_today, "monitor_publish_detail", 3)
+                    )
+                    pinned_target_date = extract_source_lag_target_trade_date(latest_detail)
+                else:
+                    if not _locked_def_matches_slot(locked, slot_utc):
+                        continue
+
                 locked_timeout = _extract_field(locked, "timeout_seconds", 4)
                 effective_timeout = (
                     int(locked_timeout)
@@ -405,55 +1076,101 @@ async def enqueue_due_cron_tasks(
                     else DEFAULT_TIMEOUT_SECONDS
                 )
                 deadline_utc = slot_utc + timedelta(seconds=effective_timeout)
-                # §2.2.3.A & §3.2.2: if a prior period's queued cron row has not started yet,
-                # mark it skipped_superseded (does NOT increment consecutive_failures)
-                # before inserting the new cycle's queued row.
-                await cur.execute(
-                    """
-                    UPDATE dalton_data_task_runs
-                    SET status = 'skipped_superseded',
-                        failure_reason = 'superseded_by_newer_cron_slot',
-                        notify_status = 'skipped',
-                        completed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE job_key = %(job_key)s
-                      AND trigger_source = 'cron'
-                      AND status = 'queued'
-                      AND scheduled_slot_utc < %(slot_utc)s
-                    """,
-                    {"job_key": job_key, "slot_utc": slot_utc},
-                )
-                await cur.execute(
-                    """
-                    INSERT INTO dalton_data_task_runs (
-                        run_id,
-                        job_key,
-                        trigger_source,
-                        scheduled_slot_utc,
-                        deadline_utc,
-                        status,
-                        created_at,
-                        updated_at
-                    ) VALUES (
-                        %(run_id)s::uuid,
-                        %(job_key)s,
-                        'cron',
-                        %(slot_utc)s,
-                        %(deadline_utc)s,
-                        'queued',
-                        NOW(),
-                        NOW()
+                if is_source_lag_retry and retry_day_end_utc is not None:
+                    deadline_utc = min(deadline_utc, retry_day_end_utc)
+                if not is_source_lag_retry:
+                    # §2.2.3.A & §3.2.2: if a prior period's queued cron row has not started yet,
+                    # mark it skipped_superseded (does NOT increment consecutive_failures)
+                    # before inserting the new cycle's queued row.
+                    await cur.execute(
+                        """
+                        UPDATE dalton_data_task_runs
+                        SET status = 'skipped_superseded',
+                            failure_reason = 'superseded_by_newer_cron_slot',
+                            notify_status = 'skipped',
+                            completed_at = NOW(),
+                            updated_at = NOW()
+                        WHERE job_key = %(job_key)s
+                          AND trigger_source = 'cron'
+                          AND status = 'queued'
+                          AND scheduled_slot_utc < %(slot_utc)s
+                        """,
+                        {"job_key": job_key, "slot_utc": slot_utc},
                     )
-                    ON CONFLICT DO NOTHING
-                    RETURNING run_id
-                    """,
-                    {
-                        "run_id": new_run_id,
-                        "job_key": job_key,
-                        "slot_utc": slot_utc,
-                        "deadline_utc": deadline_utc,
-                    },
-                )
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_data_task_runs (
+                            run_id,
+                            job_key,
+                            trigger_source,
+                            scheduled_slot_utc,
+                            deadline_utc,
+                            status,
+                            created_at,
+                            updated_at
+                        ) VALUES (
+                            %(run_id)s::uuid,
+                            %(job_key)s,
+                            'cron',
+                            %(slot_utc)s,
+                            %(deadline_utc)s,
+                            'queued',
+                            NOW(),
+                            NOW()
+                        )
+                        ON CONFLICT DO NOTHING
+                        RETURNING run_id
+                        """,
+                        {
+                            "run_id": new_run_id,
+                            "job_key": job_key,
+                            "slot_utc": slot_utc,
+                            "deadline_utc": deadline_utc,
+                        },
+                    )
+                else:
+                    retry_seed_detail: dict[str, Any] = {}
+                    if pinned_target_date:
+                        retry_seed_detail["source_lag_target_trade_date"] = pinned_target_date
+                    await cur.execute(
+                        """
+                        INSERT INTO dalton_data_task_runs (
+                            run_id,
+                            job_key,
+                            trigger_source,
+                            triggered_by_user_id,
+                            scheduled_slot_utc,
+                            deadline_utc,
+                            monitor_publish_detail,
+                            status,
+                            created_at,
+                            updated_at
+                        ) VALUES (
+                            %(run_id)s::uuid,
+                            %(job_key)s,
+                            'cron',
+                            %(triggered_by_user_id)s,
+                            %(slot_utc)s,
+                            %(deadline_utc)s,
+                            %(monitor_publish_detail)s::jsonb,
+                            'queued',
+                            NOW(),
+                            NOW()
+                        )
+                        ON CONFLICT DO NOTHING
+                        RETURNING run_id
+                        """,
+                        {
+                            "run_id": new_run_id,
+                            "job_key": job_key,
+                            "triggered_by_user_id": SOURCE_LAG_RETRY_TRIGGERED_BY,
+                            "slot_utc": slot_utc,
+                            "deadline_utc": deadline_utc,
+                            "monitor_publish_detail": json.dumps(
+                                retry_seed_detail, ensure_ascii=False
+                            ),
+                        },
+                    )
                 inserted = await cur.fetchone()
                 if inserted is not None:
                     enqueued_run_ids.append(str(_extract_field(inserted, "run_id", 0)))
@@ -784,6 +1501,7 @@ async def claim_next_queued_run(
                 r.scheduled_slot_utc,
                 r.deadline_utc,
                 r.low_mem_since_utc,
+                r.monitor_publish_detail,
                 d.enabled,
                 d.paused_by_user,
                 d.runner,
@@ -840,10 +1558,11 @@ async def claim_next_queued_run(
         deadline_utc = cand["deadline_utc"]
         triggered_by_user_id = str(cand.get("triggered_by_user_id") or "")
         is_takeover_retry = triggered_by_user_id == TAKEOVER_RETRY_TRIGGERED_BY
+        is_source_lag_retry = triggered_by_user_id == SOURCE_LAG_RETRY_TRIGGERED_BY
 
-        # Claim-time deadline enforcement for takeover retries: never start a same-slot
-        # rerun once its slot deadline has passed (even if it was queued before expiry).
-        if is_takeover_retry:
+        # Claim-time deadline enforcement for takeover and source-lag retries: never start
+        # a rerun once its deadline has passed (prevents cross-day start on delayed claims).
+        if is_takeover_retry or is_source_lag_retry:
             cand_deadline_utc = _coerce_utc_datetime(deadline_utc)
             claim_check_now = (
                 now_utc.astimezone(timezone.utc)
@@ -851,13 +1570,21 @@ async def claim_next_queued_run(
                 else datetime.now(timezone.utc)
             )
             if cand_deadline_utc is not None and claim_check_now >= cand_deadline_utc:
-                await _cancel_and_publish_expired_takeover_retry(
-                    conn,
-                    run_id=run_id,
-                    job_key=job_key,
-                    scheduled_slot_utc=_coerce_utc_datetime(cand.get("scheduled_slot_utc")),
-                    deadline_utc=cand_deadline_utc,
-                )
+                if is_takeover_retry:
+                    await _cancel_and_publish_expired_takeover_retry(
+                        conn,
+                        run_id=run_id,
+                        job_key=job_key,
+                        scheduled_slot_utc=_coerce_utc_datetime(cand.get("scheduled_slot_utc")),
+                        deadline_utc=cand_deadline_utc,
+                    )
+                else:
+                    await _cancel_expired_source_lag_retry(
+                        conn,
+                        run_id=run_id,
+                        job_key=job_key,
+                        now_utc=claim_check_now,
+                    )
                 continue
 
         # Unclaimable head row (disabled/paused for non-trial runs, missing def, or unsupported runner):
@@ -1038,7 +1765,7 @@ async def claim_next_queued_run(
                     deadline_guard_sql = (
                         "%(claim_now_utc)s < r.deadline_utc"
                         if now_utc is not None
-                        else "NOW() < r.deadline_utc"
+                        else "clock_timestamp() < r.deadline_utc"
                     )
                     await cur.execute(
                         f"""
@@ -1058,7 +1785,10 @@ async def claim_next_queued_run(
                               OR (%(expected_enabled)s = TRUE AND %(expected_paused)s = FALSE)
                           )
                           AND (
-                              COALESCE(r.triggered_by_user_id, '') <> %(takeover_retry_user)s
+                              COALESCE(r.triggered_by_user_id, '') NOT IN (
+                                  %(takeover_retry_user)s,
+                                  %(source_lag_retry_user)s
+                              )
                               OR r.deadline_utc IS NULL
                               OR {deadline_guard_sql}
                           )
@@ -1070,17 +1800,24 @@ async def claim_next_queued_run(
                             "expected_enabled": locked_enabled,
                             "expected_paused": locked_paused,
                             "takeover_retry_user": TAKEOVER_RETRY_TRIGGERED_BY,
+                            "source_lag_retry_user": SOURCE_LAG_RETRY_TRIGGERED_BY,
                             "claim_now_utc": claim_now_utc,
                         },
                     )
                     if cur.rowcount != 1:
                         cand_dl = _coerce_utc_datetime(deadline_utc)
-                        expired_at_claim = is_takeover_retry and cand_dl is not None and (
+                        expired_now = cand_dl is not None and (
                             (now_utc is not None and claim_now_utc >= cand_dl)
                             or (now_utc is None and datetime.now(timezone.utc) >= cand_dl)
                         )
+                        if is_takeover_retry and expired_now:
+                            rb_reason = "takeover_retry_expired"
+                        elif is_source_lag_retry and expired_now:
+                            rb_reason = "source_lag_retry_expired"
+                        else:
+                            rb_reason = "run_not_claimable"
                         raise _ClaimRollback(
-                            "takeover_retry_expired" if expired_at_claim else "run_not_claimable",
+                            rb_reason,
                             unclaimable_run_id=run_id,
                         )
         except _ClaimRollback as rb:
@@ -1094,6 +1831,13 @@ async def claim_next_queued_run(
                         job_key=job_key,
                         scheduled_slot_utc=_coerce_utc_datetime(cand.get("scheduled_slot_utc")),
                         deadline_utc=_coerce_utc_datetime(deadline_utc),
+                    )
+                elif rb.reason == "source_lag_retry_expired":
+                    await _cancel_expired_source_lag_retry(
+                        conn,
+                        run_id=rb.unclaimable_run_id,
+                        job_key=job_key,
+                        now_utc=ref_utc,
                     )
                 else:
                     async with conn.transaction():
@@ -1138,6 +1882,13 @@ async def claim_next_queued_run(
         else:
             host_mode = None
 
+        extra_env: dict[str, str] | None = None
+        if is_source_lag_retry:
+            cand_detail = _parse_jsonb_dict(cand.get("monitor_publish_detail"))
+            pinned_target_date = extract_source_lag_target_trade_date(cand_detail)
+            if pinned_target_date:
+                extra_env = {SOURCE_LAG_TARGET_DATE_ENV: pinned_target_date}
+
         return ClaimedTaskRun(
             run_id=run_id,
             job_key=job_key,
@@ -1156,6 +1907,7 @@ async def claim_next_queued_run(
             trigger_source=trigger_source,
             is_trial=is_trial,
             resolved_secrets=prefetched_secrets,
+            extra_env=extra_env,
         )
 
     return None
@@ -1192,17 +1944,20 @@ async def start_claimed_container_run(
     write_run_secrets_dir(claimed.run_id, effective_secrets, path_map=paths)
     container_name = format_container_name(claimed.job_key, claimed.run_id)
     effective_notify_enabled = False if claimed.is_trial else claimed.notify_enabled
-    create_cfg = build_container_create_config(
-        job_key=claimed.job_key,
-        run_id=claimed.run_id,
-        generation=claimed.generation,
-        command_argv=claimed.command_argv,
-        workdir=claimed.workdir,
-        timeout_seconds=claimed.timeout_seconds,
-        no_output_timeout_seconds=claimed.no_output_timeout_seconds,
-        notify_enabled=effective_notify_enabled,
-        path_map=paths,
-    )
+    container_kwargs: dict[str, Any] = {
+        "job_key": claimed.job_key,
+        "run_id": claimed.run_id,
+        "generation": claimed.generation,
+        "command_argv": claimed.command_argv,
+        "workdir": claimed.workdir,
+        "timeout_seconds": claimed.timeout_seconds,
+        "no_output_timeout_seconds": claimed.no_output_timeout_seconds,
+        "notify_enabled": effective_notify_enabled,
+        "path_map": paths,
+    }
+    if claimed.extra_env:
+        container_kwargs["extra_env"] = claimed.extra_env
+    create_cfg = build_container_create_config(**container_kwargs)
 
     try:
         await check_scheduler_lock(lock_conn)
@@ -1729,11 +2484,25 @@ async def finalize_task_run(
         else:
             mp_status = "pending"
             mp_schedule_now = True
+            eval_details = evaluation.details if isinstance(evaluation.details, Mapping) else {}
             mp_detail = {
                 "terminal_status": terminal_status,
                 "failure_reason": evaluation.failure_reason,
                 "panels": {b.slug: {"status": "pending"} for b in monitor_bindings},
             }
+            if eval_details.get("source_lag_only") is True:
+                mp_detail["source_lag_only"] = True
+                if eval_details.get("source_lag_target_trade_date"):
+                    mp_detail["source_lag_target_trade_date"] = str(
+                        eval_details["source_lag_target_trade_date"]
+                    )
+                if (
+                    isinstance(eval_details.get("source_lag_panels"), list)
+                    and eval_details["source_lag_panels"]
+                ):
+                    mp_detail["source_lag_panels"] = [
+                        str(s) for s in eval_details["source_lag_panels"] if str(s).strip()
+                    ]
     serialized_mp_detail = json.dumps(mp_detail, ensure_ascii=False)
 
     consecutive_failures: int | None = None
@@ -2396,6 +3165,7 @@ async def execute_claimed_monitor_publish(
     claimed_pub: ClaimedMonitorPublishRun,
     *,
     path_map: DataTaskPathMap | None = None,
+    now_utc: datetime | None = None,
 ) -> str:
     """Execute one claimed monitor publish run strictly from its immutable ``frozen_dir`` and settle under fence."""
     from src.dalton.monitors import service as monitor_service
@@ -2568,7 +3338,34 @@ async def execute_claimed_monitor_publish(
                 data_root=paths.backend_data_root,
                 claim_epoch=claimed_pub.claim_epoch,
             )
-            next_status = "unchanged"
+            if claimed_pub.status in ("failed", "timed_out", "aborted"):
+                raw_fail_reason = claimed_pub.failure_reason or str(
+                    detail.get("failure_reason") or ""
+                ).strip()
+                error_summary = monitor_service._enrich_monitor_publish_failure_message(
+                    job_key=claimed_pub.job_key,
+                    terminal_status=claimed_pub.status,
+                    failure_reason=raw_fail_reason,
+                    data_root=paths.backend_data_root,
+                )
+                is_whole_run_lag = detail.get("source_lag_only") is True
+                explicit_lag_panels = set(_extract_source_lag_panel_slugs(detail))
+                for slug, pinfo in list(panels.items()):
+                    if isinstance(pinfo, dict) and pinfo.get("status") not in (
+                        "published",
+                        "unchanged",
+                    ):
+                        updated_p = dict(pinfo)
+                        if is_whole_run_lag and explicit_lag_panels and str(slug) not in explicit_lag_panels:
+                            updated_p["status"] = "skipped"
+                        else:
+                            updated_p["status"] = "failed"
+                            updated_p["error"] = error_summary
+                            updated_p["source_lag_only"] = bool(is_whole_run_lag)
+                        panels[slug] = updated_p
+                next_status = "failed"
+            else:
+                next_status = "unchanged"
     except Exception as exc:
         error_summary = str(exc)
         detail["last_error"] = error_summary[:1000]
@@ -2585,6 +3382,103 @@ async def execute_claimed_monitor_publish(
     if error_summary:
         detail["last_error"] = error_summary[:1000]
 
+    defer_source_lag_alert = False
+    is_source_lag_terminal_alert = False
+    alert_detail = error_summary or "看板发布核验耗尽重试次数"
+    manifest_entry = load_data_task_manifest().by_job_key().get(claimed_pub.job_key)
+    has_source_lag_retry_cfg = bool(
+        manifest_entry is not None and manifest_entry.source_lag_retry_crons
+    )
+    if next_status in ("partial_failed", "failed") and is_source_lag_monitor_publish_failure(detail):
+        if manifest_entry is not None and manifest_entry.source_lag_retry_crons:
+            ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            retry_tz_name = manifest_entry.effective_source_lag_retry_timezone
+            day_anchor = (
+                claimed_pub.scheduled_slot_utc.astimezone(timezone.utc)
+                if claimed_pub.scheduled_slot_utc is not None
+                else ref_utc
+            )
+            day_slots = compute_source_lag_retry_slots_for_day_utc(
+                manifest_entry.source_lag_retry_crons,
+                retry_tz_name,
+                day_anchor,
+            )
+            remaining_slots = compute_remaining_source_lag_retry_slots_utc(
+                manifest_entry,
+                run_slot_utc=claimed_pub.scheduled_slot_utc,
+                now_utc=ref_utc,
+            )
+            pinned_target_date = extract_source_lag_target_trade_date(detail)
+            lag_panel_slugs = _extract_source_lag_panel_slugs(detail)
+            detail["source_lag"] = True
+            detail["source_lag_only"] = True
+            if lag_panel_slugs:
+                detail["source_lag_panels"] = lag_panel_slugs
+            if pinned_target_date:
+                detail["source_lag_target_trade_date"] = pinned_target_date
+            if day_slots:
+                detail["source_lag_last_retry_utc"] = day_slots[-1].isoformat()
+            if remaining_slots:
+                defer_source_lag_alert = True
+                next_retry_utc = remaining_slots[0]
+                detail["source_lag_waiting"] = True
+                detail["source_lag_status"] = "等待数据源"
+                detail["source_lag_next_retry_utc"] = next_retry_utc.isoformat()
+                detail["source_lag_alert_deferred"] = True
+                detail["source_lag_alert_sent"] = False
+                try:
+                    next_retry_label = next_retry_utc.astimezone(
+                        ZoneInfo(retry_tz_name)
+                    ).strftime("%H:%M")
+                except Exception:
+                    next_retry_label = next_retry_utc.strftime("%H:%M UTC")
+                failed_panel_errors = {
+                    str(slug): str(pinfo.get("error") or error_summary).strip()
+                    for slug, pinfo in panels.items()
+                    if isinstance(pinfo, Mapping)
+                    and str(pinfo.get("status") or "") == "failed"
+                    and str(pinfo.get("error") or error_summary).strip()
+                }
+                if failed_panel_errors:
+                    try:
+                        await monitor_service.mark_data_job_monitors_waiting_for_source(
+                            job_key=claimed_pub.job_key,
+                            run_id=claimed_pub.run_id,
+                            failed_panel_errors=failed_panel_errors,
+                            next_retry_label=next_retry_label,
+                            claim_epoch=claimed_pub.claim_epoch,
+                        )
+                    except Exception as wait_exc:
+                        logger.debug(
+                            "Updating waiting-for-source monitor status for %s failed: %s",
+                            claimed_pub.job_key,
+                            wait_exc,
+                        )
+            else:
+                is_source_lag_terminal_alert = True
+                detail["source_lag_waiting"] = False
+                # Keep alert deferred/unsent until gateway actually confirms delivery;
+                # if emit fails, flush_expired_source_lag_alerts will retry on next tick.
+                detail["source_lag_alert_deferred"] = True
+                detail["source_lag_alert_sent"] = False
+                try:
+                    day_start_utc, day_end_utc = source_lag_retry_day_bounds_utc(
+                        day_anchor, retry_tz_name
+                    )
+                    retry_count = await count_same_day_source_lag_retries(
+                        conn,
+                        job_key=claimed_pub.job_key,
+                        day_start_utc=day_start_utc,
+                        day_end_utc=day_end_utc,
+                    )
+                except Exception:
+                    retry_count = None
+                if retry_count is not None:
+                    detail["source_lag_retries_attempted"] = retry_count
+                alert_detail = _format_exhausted_source_lag_alert_detail(
+                    alert_detail, retry_count
+                )
+
     settled = await settle_monitor_publish_run_tx(
         conn,
         run_id=claimed_pub.run_id,
@@ -2594,13 +3488,66 @@ async def execute_claimed_monitor_publish(
         next_retry_delay_s=retry_delay_s,
         refund_attempt=refund_attempt,
     )
-    if settled and next_status in ("failed", "partial_failed", "disabled"):
-        await _emit_monitor_publish_ops_alert(
-            job_key=claimed_pub.job_key,
-            run_id=claimed_pub.run_id,
-            status=next_status,
-            detail_text=error_summary or "看板发布核验耗尽重试次数",
-        )
+    if (
+        settled
+        and next_status in ("failed", "partial_failed", "disabled")
+        and not defer_source_lag_alert
+    ):
+        sent_ok = False
+        try:
+            sent_ok = bool(
+                await _emit_monitor_publish_ops_alert(
+                    job_key=claimed_pub.job_key,
+                    run_id=claimed_pub.run_id,
+                    status=next_status,
+                    detail_text=alert_detail,
+                )
+            )
+        except Exception as emit_exc:
+            logger.warning(
+                "Monitor publish ops alert emit raised for %s (%s): %s",
+                claimed_pub.job_key,
+                claimed_pub.run_id,
+                emit_exc,
+            )
+            sent_ok = False
+        if sent_ok and has_source_lag_retry_cfg:
+            sent_detail = dict(detail)
+            sent_detail["ops_alert_sent"] = True
+            failed_panel_slugs = sorted(
+                {
+                    str(slug).strip()
+                    for slug, pinfo in panels.items()
+                    if isinstance(pinfo, Mapping)
+                    and str(pinfo.get("status") or "") == "failed"
+                    and str(slug).strip()
+                }
+            )
+            if failed_panel_slugs:
+                sent_detail["ops_alert_sent_panels"] = failed_panel_slugs
+            if is_source_lag_terminal_alert:
+                sent_detail["source_lag_alert_sent"] = True
+            try:
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            UPDATE dalton_data_task_runs
+                               SET monitor_publish_detail = %(detail)s::jsonb,
+                                   updated_at = NOW()
+                             WHERE run_id = %(run_id)s::uuid
+                            """,
+                            {
+                                "run_id": claimed_pub.run_id,
+                                "detail": json.dumps(sent_detail, ensure_ascii=False),
+                            },
+                        )
+            except Exception as mark_exc:
+                logger.debug(
+                    "Recording ops_alert_sent in monitor_publish_detail for %s failed: %s",
+                    claimed_pub.run_id,
+                    mark_exc,
+                )
     if is_deferred:
         return "deferred" if settled else "fenced_out"
     return next_status if settled else "fenced_out"
@@ -5737,6 +6684,7 @@ async def run_data_task_scheduler_loop(
                 await flush_pending_takeover_retries(work_conn)
                 await replay_pending_monitor_publishes(work_conn)
                 await expire_low_memory_runs(work_conn)
+                await flush_expired_source_lag_alerts(work_conn)
 
                 if active_exec_task is None and not stop.is_set():
                     await check_scheduler_lock(lock_conn)

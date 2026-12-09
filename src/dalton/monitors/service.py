@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import posixpath
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,9 @@ from src.dalton.monitors.data_job_registry import (
     HostDirFileSource,
     MonitorDataJobBinding,
     ScopedMountFileSource,
-    check_binding_source_health,
     get_registered_monitor_binding_by_slug,
     get_registered_monitor_bindings,
+    inspect_binding_source_health,
 )
 from src.dalton.monitors.grants import (
     MonitorGrantError,
@@ -417,6 +418,8 @@ async def get_public_monitor_detail(
                 "source_kind": "workspace",
                 "acl_revision": 0,
                 "has_recent_publish_issue": False,
+                "source_lag_waiting": False,
+                "source_lag_next_retry_time": None,
                 "data_as_of": None,
                 "can_manage": False,
             }
@@ -475,7 +478,39 @@ async def get_public_monitor_detail(
     }
 
 
+_WAITING_FOR_SOURCE_RE = re.compile(r"^等待数据源（将于\s*([0-2]\d:[0-5]\d)\s*自动补跑）：")
+
+
+def parse_waiting_for_source_error(error_text: str | None) -> tuple[bool, str | None]:
+    """Return ``(is_waiting, next_retry_hhmm)`` parsed from a waiting-for-source ``last_publish_error``."""
+    raw = str(error_text or "").strip()
+    if not raw:
+        return False, None
+    m = _WAITING_FOR_SOURCE_RE.match(raw)
+    if m:
+        return True, m.group(1)
+    return False, None
+
+
+class BindingSourceHealthError(RuntimeError):
+    """Raised when ``inspect_binding_source_health`` blocks publishing a data-job monitor panel."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        source_lag_only: bool = False,
+        failure_categories: list[str] | None = None,
+        target_trade_date: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.source_lag_only = bool(source_lag_only)
+        self.failure_categories = list(failure_categories or [])
+        self.target_trade_date = target_trade_date
+
+
 def serialize_monitor(monitor: MonitorRecord, *, can_manage: bool = False) -> dict[str, Any]:
+    waiting_for_source, next_retry_hhmm = parse_waiting_for_source_error(monitor.last_publish_error)
     return {
         "monitor_id": monitor.monitor_id,
         "slug": monitor.slug,
@@ -508,7 +543,9 @@ def serialize_monitor(monitor: MonitorRecord, *, can_manage: bool = False) -> di
             if monitor.last_publish_failed_at
             else None
         ),
-        "has_recent_publish_issue": bool(monitor.last_publish_error),
+        "has_recent_publish_issue": bool(monitor.last_publish_error) and not waiting_for_source,
+        "source_lag_waiting": waiting_for_source,
+        "source_lag_next_retry_time": next_retry_hhmm,
         "data_as_of": monitor.data_as_of.isoformat() if monitor.data_as_of else None,
         "created_at": monitor.created_at.isoformat(),
         "updated_at": monitor.updated_at.isoformat(),
@@ -1451,9 +1488,13 @@ async def _prepare_and_verify_single_binding(
             },
         }
 
-    health_ok, health_err = check_binding_source_health(data_root, binding)
-    if not health_ok:
-        err_msg = health_err or f"面板 {binding.slug} 必需数据源校验失败"
+    health = inspect_binding_source_health(data_root, binding)
+    if not health["ok"]:
+        err_msg = (
+            str(health["error"])
+            if health.get("error")
+            else f"面板 {binding.slug} 必需数据源校验失败"
+        )
         if existing is not None:
             await _record_data_job_publish_failure(
                 existing.monitor_id,
@@ -1461,7 +1502,18 @@ async def _prepare_and_verify_single_binding(
                 run_id=clean_run_id,
                 claim_epoch=claim_epoch,
             )
-        raise RuntimeError(err_msg)
+        raise BindingSourceHealthError(
+            err_msg,
+            source_lag_only=bool(health.get("source_lag_only")),
+            failure_categories=[
+                str(c) for c in (health.get("failure_categories") or []) if str(c).strip()
+            ],
+            target_trade_date=(
+                str(health["target_trade_date"])
+                if health.get("target_trade_date")
+                else None
+            ),
+        )
 
     if binding.visibility == "public" and not (binding.approved_by_admin_user_id or "").strip():
         if existing is not None:
@@ -2073,11 +2125,17 @@ async def republish_data_job_monitor(
             except Exception as exc:
                 if first_exc is None:
                     first_exc = exc
-                panel_results[binding.slug] = {
+                panel_err_info: dict[str, Any] = {
                     "slug": binding.slug,
                     "status": "failed",
                     "error": _extract_publish_failure_message(exc),
+                    "source_lag_only": bool(getattr(exc, "source_lag_only", False)),
                 }
+                if getattr(exc, "failure_categories", None):
+                    panel_err_info["failure_categories"] = list(exc.failure_categories)
+                if getattr(exc, "target_trade_date", None):
+                    panel_err_info["target_trade_date"] = str(exc.target_trade_date)
+                panel_results[binding.slug] = panel_err_info
                 logger.warning(
                     "Preparing data-job monitor %s (%s) failed (all_or_nothing): %s",
                     binding.slug,
@@ -2339,11 +2397,17 @@ async def republish_data_job_monitor(
             except Exception as exc:
                 if first_exc is None:
                     first_exc = exc
-                panel_results[binding.slug] = {
+                panel_err_info = {
                     "slug": binding.slug,
                     "status": "failed",
                     "error": _extract_publish_failure_message(exc),
+                    "source_lag_only": bool(getattr(exc, "source_lag_only", False)),
                 }
+                if getattr(exc, "failure_categories", None):
+                    panel_err_info["failure_categories"] = list(exc.failure_categories)
+                if getattr(exc, "target_trade_date", None):
+                    panel_err_info["target_trade_date"] = str(exc.target_trade_date)
+                panel_results[binding.slug] = panel_err_info
                 logger.warning(
                     "Republishing data-job monitor %s (%s) failed: %s",
                     binding.slug,
@@ -2500,6 +2564,86 @@ async def maybe_publish_data_job_monitor(
             error_message=enriched_error,
             run_id=run_id,
             claim_epoch=claim_epoch,
+        )
+
+
+async def mark_data_job_monitors_waiting_for_source(
+    *,
+    job_key: str,
+    run_id: str,
+    failed_panel_errors: dict[str, str],
+    next_retry_label: str,
+    claim_epoch: int | None = None,
+) -> None:
+    """Annotate lagging data-job monitors with a waiting-for-source status on ``last_publish_error``
+    while preserving ``published_seq`` (last successful version), fenced by ``claim_epoch``."""
+    if not failed_panel_errors or not has_capability(CapabilityId.DATA_JOBS):
+        return
+    if not is_artifact_publishing_enabled():
+        return
+    bindings = get_registered_monitor_bindings(job_key)
+    if not bindings:
+        return
+    if len(bindings) == 1:
+        existing = await monitor_db.get_monitor_by_data_job(bindings[0].job_key)
+        existing_rows = (
+            [existing]
+            if existing is not None and existing.slug == bindings[0].slug
+            else []
+        )
+    else:
+        existing_rows = [
+            row
+            for row in await monitor_db.list_monitors_by_data_job(job_key)
+            if any(row.slug == b.slug for b in bindings)
+        ]
+    for existing in existing_rows:
+        panel_err = str(failed_panel_errors.get(existing.slug) or "").strip()
+        if not panel_err:
+            continue
+        waiting_msg = f"等待数据源（将于 {next_retry_label} 自动补跑）：{panel_err}"
+        await _record_data_job_publish_failure(
+            existing.monitor_id,
+            error_message=waiting_msg,
+            run_id=run_id,
+            claim_epoch=claim_epoch,
+        )
+
+
+async def clear_data_job_monitors_waiting_for_source(
+    *,
+    job_key: str,
+    fallback_error: str,
+) -> None:
+    """Replace any waiting-for-source ``last_publish_error`` with the plain failure message
+    once the last retry window has elapsed without a successful publish."""
+    if not has_capability(CapabilityId.DATA_JOBS) or not is_artifact_publishing_enabled():
+        return
+    bindings = get_registered_monitor_bindings(job_key)
+    if not bindings:
+        return
+    if len(bindings) == 1:
+        existing = await monitor_db.get_monitor_by_data_job(bindings[0].job_key)
+        existing_rows = (
+            [existing]
+            if existing is not None and existing.slug == bindings[0].slug
+            else []
+        )
+    else:
+        existing_rows = [
+            row
+            for row in await monitor_db.list_monitors_by_data_job(job_key)
+            if any(row.slug == b.slug for b in bindings)
+        ]
+    for existing in existing_rows:
+        is_waiting, _ = parse_waiting_for_source_error(existing.last_publish_error)
+        if not is_waiting:
+            continue
+        raw = str(existing.last_publish_error or "")
+        plain = _WAITING_FOR_SOURCE_RE.sub("", raw, count=1).strip() or fallback_error
+        await _record_data_job_publish_failure(
+            existing.monitor_id,
+            error_message=plain,
         )
 
 

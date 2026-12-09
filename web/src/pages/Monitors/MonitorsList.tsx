@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ChevronDown, ExternalLink, FileText, Link2Off, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Clock, ExternalLink, FileText, Link2Off, RefreshCw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { toast } from '@/components/ui/use-toast';
@@ -350,16 +350,32 @@ export function MonitorsList(): React.ReactElement {
                             {item.source_kind === 'data_job' && (
                               <MetaText>{t('monitors:visibilityManagedByDataJob')}</MetaText>
                             )}
-                            {item.last_publish_error && item.last_publish_failed_at && (
+                            {item.source_lag_waiting ? (
                               <span
+                                data-testid={`monitor-card-waiting-source-${item.slug}`}
                                 className="inline-flex items-center gap-1 text-[0.6875rem]"
                                 style={{ color: 'var(--color-warning)' }}
                               >
-                                <AlertTriangle className="h-3 w-3 shrink-0" />
-                                {t('monitors:lastPublishFailed', {
-                                  time: formatTimestamp(item.last_publish_failed_at, locale),
-                                })}
+                                <Clock className="h-3 w-3 shrink-0" />
+                                {item.source_lag_next_retry_time
+                                  ? t('monitors:waitingForSourceWithRetry', {
+                                      time: item.source_lag_next_retry_time,
+                                    })
+                                  : t('monitors:waitingForSource')}
                               </span>
+                            ) : (
+                              item.last_publish_error &&
+                              item.last_publish_failed_at && (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[0.6875rem]"
+                                  style={{ color: 'var(--color-warning)' }}
+                                >
+                                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                                  {t('monitors:lastPublishFailed', {
+                                    time: formatTimestamp(item.last_publish_failed_at, locale),
+                                  })}
+                                </span>
+                              )
                             )}
                           </div>
                           {canDelete && (

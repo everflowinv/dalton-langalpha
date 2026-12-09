@@ -1057,4 +1057,52 @@ describe('Monitors page (Checklist 8)', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('shows waiting-for-source status instead of failure notice on list and detail views', async () => {
+    const waitingMonitor = makeSummary({
+      slug: 'cn-sector-rotation',
+      title: 'CN Sector Rotation',
+      category: 'cn',
+      source_kind: 'data_job',
+      last_publish_error: '等待数据源（将于 12:30 自动补跑）：申万行业日线滞后',
+      last_publish_failed_at: '2026-12-09T06:21:00+08:00',
+      has_recent_publish_issue: false,
+      source_lag_waiting: true,
+      source_lag_next_retry_time: '12:30',
+    });
+
+    mockListMonitors.mockResolvedValue([waitingMonitor]);
+    const { unmount } = renderWithProviders(
+      <Routes>
+        <Route path="/monitors" element={<Monitors />} />
+      </Routes>,
+      { route: '/monitors' },
+    );
+
+    const cardNotice = await screen.findByTestId('monitor-card-waiting-source-cn-sector-rotation');
+    expect(cardNotice).toHaveTextContent(/Waiting for data source, auto-retry at 12:30/i);
+    expect(screen.queryByText(/Last update failed/i)).toBeNull();
+    unmount();
+
+    mockGetMonitorDetail.mockResolvedValue(
+      makeDetail({
+        monitor: waitingMonitor,
+      }),
+    );
+    renderWithProviders(
+      <Routes>
+        <Route path="/monitors/:slug" element={<Monitors />} />
+      </Routes>,
+      { route: '/monitors/cn-sector-rotation' },
+    );
+
+    await screen.findByTestId('bridged-frame');
+    const detailBanner = screen.getByTestId('monitor-waiting-source');
+    expect(detailBanner).toHaveTextContent(/Waiting for data source, auto-retry at 12:30/i);
+    expect(screen.queryByTestId('monitor-publish-error')).toBeNull();
+    expect(screen.queryByTestId('monitor-publish-issue')).toBeNull();
+
+    expect(monitorsZh.waitingForSourceWithRetry).toBe('等待数据源，将于 {{time}} 自动补跑');
+    expect(monitorsEn.waitingForSourceWithRetry).toBe('Waiting for data source, auto-retry at {{time}}');
+  });
 });

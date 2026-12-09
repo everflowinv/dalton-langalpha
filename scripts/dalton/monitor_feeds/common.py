@@ -128,6 +128,9 @@ class SourceStatus:
     note: str | None = None
     counts: dict[str, int] | None = None
     removed_codes: tuple[str, ...] | None = None
+    source_lag_only: bool | None = None
+    failure_categories: tuple[str, ...] | None = None
+    target_trade_date: str | None = None
 
     @property
     def is_clean(self) -> bool:
@@ -149,6 +152,12 @@ class SourceStatus:
             out["counts"] = dict(self.counts)
         if self.removed_codes is not None:
             out["removed_codes"] = list(self.removed_codes)
+        if self.source_lag_only is not None:
+            out["source_lag_only"] = bool(self.source_lag_only)
+        if self.failure_categories is not None:
+            out["failure_categories"] = list(self.failure_categories)
+        if self.target_trade_date is not None:
+            out["target_trade_date"] = self.target_trade_date
         return out
 
     @classmethod
@@ -165,6 +174,18 @@ class SourceStatus:
             if isinstance(raw_removed, (list, tuple))
             else None
         )
+        raw_cats = data.get("failure_categories")
+        failure_categories = (
+            tuple(str(c) for c in raw_cats if str(c).strip())
+            if isinstance(raw_cats, (list, tuple))
+            else None
+        )
+        raw_lag = data.get("source_lag_only")
+        source_lag_only = bool(raw_lag) if raw_lag is not None else None
+        raw_target_dt = data.get("target_trade_date")
+        target_trade_date = (
+            str(raw_target_dt).strip() if raw_target_dt is not None and str(raw_target_dt).strip() else None
+        )
         return cls(
             name=str(data.get("name") or ""),
             ok=bool(data.get("ok")),
@@ -176,6 +197,9 @@ class SourceStatus:
             note=data.get("note"),
             counts=counts,
             removed_codes=removed_codes,
+            source_lag_only=source_lag_only,
+            failure_categories=failure_categories,
+            target_trade_date=target_trade_date,
         )
 
 
@@ -190,6 +214,9 @@ def make_source_result(
     note: str | None = None,
     counts: dict[str, int] | None = None,
     removed_codes: Iterable[str] | None = None,
+    source_lag_only: bool | None = None,
+    failure_categories: Iterable[str] | None = None,
+    target_trade_date: str | None = None,
 ) -> SourceStatus:
     """Create a collector status result; callers never advance ``last_success_at`` here."""
     eff_stale = (not ok) if stale is None else bool(stale)
@@ -198,9 +225,15 @@ def make_source_result(
         if removed_codes is not None
         else None
     )
+    cats_tuple = (
+        tuple(str(c) for c in failure_categories if str(c).strip())
+        if failure_categories is not None
+        else None
+    )
+    clean_ok = bool(ok) and not eff_stale
     return SourceStatus(
         name=name,
-        ok=bool(ok) and not eff_stale,
+        ok=clean_ok,
         stale=eff_stale,
         reason=reason if eff_stale or not ok else None,
         last_success_at=None,
@@ -209,6 +242,9 @@ def make_source_result(
         note=note,
         counts=dict(counts) if counts is not None else None,
         removed_codes=rem_tuple,
+        source_lag_only=(False if clean_ok else bool(source_lag_only)) if source_lag_only is not None else None,
+        failure_categories=(() if clean_ok else cats_tuple) if cats_tuple is not None else None,
+        target_trade_date=str(target_trade_date).strip() if target_trade_date else None,
     )
 
 
@@ -305,6 +341,12 @@ class SourceStatusStore:
                 ent["counts"] = dict(res.counts)
             if res.removed_codes is not None:
                 ent["removed_codes"] = list(res.removed_codes)
+            if res.source_lag_only is not None:
+                ent["source_lag_only"] = False if clean else bool(res.source_lag_only)
+            if res.failure_categories is not None:
+                ent["failure_categories"] = [] if clean else list(res.failure_categories)
+            if res.target_trade_date is not None:
+                ent["target_trade_date"] = res.target_trade_date
             sources[res.name] = ent
 
         req_keys = list(required) if required is not None else list(sources.keys())

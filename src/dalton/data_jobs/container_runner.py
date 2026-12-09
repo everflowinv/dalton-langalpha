@@ -152,6 +152,7 @@ def build_container_create_config(
     path_map: DataTaskPathMap | None = None,
     image: str = DEFAULT_TASK_CONTAINER_IMAGE,
     env_source: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the Docker Engine ``containers.create`` payload per §2.1–§2.3."""
     paths = path_map or build_path_map()
@@ -213,6 +214,11 @@ def build_container_create_config(
             container_workspace_dir=paths.container_workspace_dir,
         )
     )
+    if extra_env:
+        for k, v in extra_env.items():
+            key = str(k or "").strip()
+            if key and v is not None:
+                env_map[key] = str(v)
 
     labels = {
         "dalton.data_task": "1",

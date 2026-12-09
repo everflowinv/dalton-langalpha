@@ -51,6 +51,8 @@ class DataTaskManifestEntry(BaseModel):
     timezone: str
     cutover_cron: str | None = None
     cutover_timezone: str | None = None
+    source_lag_retry_crons: list[str] = Field(default_factory=list)
+    source_lag_retry_timezone: str | None = None
     timeout_seconds: int | None = None
     no_output_timeout_seconds: int | None = None
     output_max_bytes: int | None = None
@@ -100,6 +102,11 @@ class DataTaskManifestEntry(BaseModel):
     @property
     def effective_timeout_seconds(self) -> int:
         return self.timeout_seconds if self.timeout_seconds is not None else DEFAULT_TIMEOUT_SECONDS
+
+    @property
+    def effective_source_lag_retry_timezone(self) -> str:
+        raw = (self.source_lag_retry_timezone or "").strip()
+        return raw or self.timezone
 
     def resolved_command_argv(self) -> list[str]:
         """Return ``command_argv`` with any ``[REDACTED]`` placeholder restored to ``/app/.venv/bin/python`` (§2.3.1)."""
