@@ -1220,6 +1220,8 @@ async def test_report_submit_uses_locked_execution_record_on_mid_run_switch_and_
                 )
             elif "FROM dalton_notify_deliveries" in norm and "<> %s" in norm:
                 self._one = None
+            elif "FROM dalton_notify_deliveries" in norm and "'card_push'" in norm:
+                self._rows = []  # no card push has resent this run
             elif "FROM dalton_notify_deliveries" in norm:
                 run_token = str(params[2])
                 self._rows = [
