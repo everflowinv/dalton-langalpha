@@ -364,11 +364,11 @@ def test_reconcile_comparison_ignores_the_snapshot() -> None:
     saved = _thesis_with_old_snapshot({"long_hurdle_annual": 0.12, "horizon_months": 12})
     file_doc = json.loads(json.dumps(saved))
     file_doc["underwriting"]["hurdles"] = {"long_hurdle_annual": 0.3}
-    assert reconcile.same_content(reconcile._with_hurdles_of(file_doc, saved), saved)
+    assert reconcile._same_file_content(file_doc, saved)
     assert file_doc["underwriting"]["hurdles"] == {"long_hurdle_annual": 0.3}  # input not mutated
 
     file_doc["one_liner"] = "Edited."
-    assert not reconcile.same_content(reconcile._with_hurdles_of(file_doc, saved), saved)
+    assert not reconcile._same_file_content(file_doc, saved)
 
 
 @pytest.mark.asyncio

@@ -1481,6 +1481,33 @@ async def test_violation_recorded_over_stale_valid_company_doc(
 
 
 @pytest.mark.asyncio
+async def test_violation_with_null_hurdles_is_not_rerecorded(
+    reconcile_env: _MirrorFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sector file carrying `underwriting: {hurdles: null}` is recorded once; the second pass
+    over the same file records nothing (the hurdles snapshot never counts in the comparison)."""
+    from src.dalton.knowledge import reconcile
+
+    monkeypatch.setattr(
+        reconcile,
+        "resolve_workspace_profile",
+        create_autospec(reconcile.resolve_workspace_profile, return_value=PROFILE_SECTOR),
+    )
+    _mirror_file(
+        reconcile_env,
+        "data/management.json",
+        json.dumps({"schema_version": 1, "ticker": "EXAMPLE", "underwriting": {"hurdles": None}}),
+    )
+    first = await reconcile.detect_direct_edits(WS, USER, skip_access_check=True)
+    assert len([v for v in first["recorded_versions"] if v["doc_key"] == "management"]) == 1
+
+    second = await reconcile.detect_direct_edits(WS, USER, skip_access_check=True)
+    assert [v for v in second["recorded_versions"] if v["doc_key"] == "management"] == []
+    assert len(reconcile_env.store["management"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_violation_alert_clears_when_file_deleted(
     reconcile_env: _MirrorFixture,
     monkeypatch: pytest.MonkeyPatch,

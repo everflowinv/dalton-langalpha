@@ -52,17 +52,16 @@ from src.server.services.persistence.resolve import resolve_file_text_or_none
 logger = logging.getLogger(__name__)
 
 
-def _with_hurdles_of(doc: dict[str, Any], other: Any) -> dict[str, Any]:
-    """``doc`` carrying ``other``'s hurdles snapshot, so a comparison ignores the server-owned snapshot."""
-    uw = doc.get("underwriting")
-    if not isinstance(uw, dict):
+def _without_hurdles(doc: Any) -> Any:
+    """A copy of ``doc`` without the server-owned ``underwriting.hurdles`` (an ``underwriting``
+    left empty is dropped too), so ``{hurdles: null}``, ``{}`` and no key compare equal."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("underwriting"), dict):
         return doc
-    other_uw = other.get("underwriting") if isinstance(other, dict) else None
-    other_h = other_uw.get("hurdles") if isinstance(other_uw, dict) else None
-    uw = {k: v for k, v in uw.items() if k != "hurdles"}
-    if other_h is not None:
-        uw["hurdles"] = other_h
-    return {**doc, "underwriting": uw}
+    uw = {k: v for k, v in doc["underwriting"].items() if k != "hurdles"}
+    out = {k: v for k, v in doc.items() if k != "underwriting"}
+    if uw:
+        out["underwriting"] = uw
+    return out
 
 
 async def _apply_thesis_hurdles(doc: dict[str, Any], workspace_id: str) -> None:
@@ -87,9 +86,7 @@ def _same_file_content(file_doc: Any, content: Any) -> bool:
 
     A file left with an older snapshot (the team value changed since) is not an edit.
     """
-    if isinstance(file_doc, dict):
-        file_doc = _with_hurdles_of(file_doc, content)
-    return same_content(file_doc, content)
+    return same_content(_without_hurdles(file_doc), _without_hurdles(content))
 
 
 async def _insert_reconcile_version(
