@@ -103,8 +103,7 @@ def _note_recovery(label: str, event_id: int, attempt: int, how: str) -> None:
     _recovered_writes += 1
     # DALTON-HOOK(redis-write-diag): record recovered stream write in worker window
     from src.dalton.observability.redis_diagnostics import record_stream_recovery
-
-    record_stream_recovery(label, event_id=event_id, attempt=attempt, how=how)
+    record_stream_recovery()
     try:
         # Lazy: ``src.observability.metrics`` reaches back into this package
         # through its Redis-pool callbacks, so importing it at module level

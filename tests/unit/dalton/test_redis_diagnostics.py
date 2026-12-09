@@ -6,7 +6,6 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
-import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, create_autospec
@@ -142,7 +141,7 @@ async def test_reused_connection_idle_ping_delay_attributes_to_health_check_not_
     )
     conn.next_health_check = 0.0
 
-    with rd.redis_op_span("xadd", "workflow:stream:t1:r1", payload_bytes=64, recorder=recorder) as timing:
+    with rd.redis_op_span(payload_bytes=64, recorder=recorder) as timing:
         assert timing is not None
         await conn.send_command("XADD", "workflow:stream:t1:r1", "1-0", "event", "hi")
         reply = await conn.read_response()
@@ -176,15 +175,7 @@ async def test_transaction_pipeline_socket_delay_attributes_to_wire_not_pool_que
     client = redis_async.Redis(connection_pool=pool)
 
     raw_key = "workflow:stream:550e8400-e29b-41d4-a716-446655440000:run1"
-    with rd.redis_op_span(
-        "pipeline_xadd",
-        raw_key,
-        payload_bytes=128,
-        is_pipeline=True,
-        command_count=3,
-        pool=pool,
-        recorder=recorder,
-    ) as timing:
+    with rd.redis_op_span(payload_bytes=128, recorder=recorder) as timing:
         assert timing is not None
         async with client.pipeline(transaction=True) as pipe:
             pipe.delete(raw_key)
@@ -197,9 +188,6 @@ async def test_transaction_pipeline_socket_delay_attributes_to_wire_not_pool_que
     assert timing.pool_queue_ms < 20.0
     assert timing.health_check_ms < 20.0
     assert timing.acquire_ms < 20.0
-    assert timing.key_prefix.startswith("workflow:stream#")
-    assert "550e8400" not in timing.key_prefix
-    assert "run1" not in timing.key_prefix
 
 
 @pytest.mark.asyncio
@@ -214,7 +202,7 @@ async def test_read_response_excludes_disconnect_cleanup_from_wire_ms() -> None:
         responses=[(0.0, OSError("connection reset by peer"))],
     )
     with pytest.raises(redis_exceptions.ConnectionError):
-        with rd.redis_op_span("xadd", "workflow:stream:t1:r1", payload_bytes=32, recorder=recorder) as timing:
+        with rd.redis_op_span(payload_bytes=32, recorder=recorder) as timing:
             assert timing is not None
             await conn.read_response()
 
@@ -237,7 +225,7 @@ async def test_pool_queue_wait_attributes_to_pool_queue_ms() -> None:
 
     releaser = asyncio.create_task(_release_later())
     try:
-        with rd.redis_op_span("set", "cache:item:123", payload_bytes=32, pool=pool) as timing:
+        with rd.redis_op_span(payload_bytes=32) as timing:
             assert timing is not None
             got = await pool.get_connection()
             await pool.release(got)
@@ -432,27 +420,13 @@ async def test_leader_sampler_verifies_select_1_before_writing_timeout_and_skips
     assert server_file.read_text(encoding="utf-8") == original_content
 
 
-def test_key_and_reason_redaction_never_leaks_raw_keys_or_tickers() -> None:
-    """Logs and diagnostic snapshots must record only prefix category + hash, never raw keys/tickers/IDs."""
-    overview = rd.sanitize_key_prefix("overview:BRK-B")
-    assert overview.startswith("overview#")
-    assert len(overview.split("#")[1]) == 8
-    assert "BRK-B" not in overview
-
-    wf = rd.sanitize_key_prefix("workflow:stream:550e8400-e29b-41d4-a716-446655440000:run-secret")
-    assert wf.startswith("workflow:stream#")
-    assert "550e8400" not in wf
-    assert "run-secret" not in wf
-
-    single = rd.sanitize_key_prefix("BRK-B")
-    assert single.startswith("key#")
-    assert "BRK-B" not in single
-
-    ctx = rd.sanitize_key_prefix("Cache set error for overview:BRK-B")
-    assert ctx.startswith("cache_set#")
-    assert "BRK-B" not in ctx
-
-    # Verify _open_spill_circuit + record_transport_lost never write raw v2_key / thread_id / task_run_id into snapshot.
+@pytest.mark.asyncio
+async def test_slim_worker_and_server_snapshots_expose_only_ops_status_fields(
+    tmp_path: Path,
+) -> None:
+    """Worker and server JSON snapshots contain every field read by ``export_ops_status.py``
+    and omit deleted diagnostic bloat (``recent_events``, ``persistence``, ``memory``, ``clients``,
+    ``latency_latest``, raw Redis keys)."""
     rec = rd.reset_worker_diagnostics_recorder_for_tests()
     task = BackgroundTask(
         task_id="task-xyz-99",
@@ -462,23 +436,59 @@ def test_key_and_reason_redaction_never_leaks_raw_keys_or_tickers() -> None:
         prompt="test prompt",
         task_run_id="run-secret-42",
     )
-    raw_v2_key = "subagent:stream:550e8400-e29b-41d4-a716-446655440000:run-secret-42"
     _open_spill_circuit(
         task,
         phase="v2_pipeline",
-        reason=f"asyncio.TimeoutError: v2 xadd to {raw_v2_key} did not answer in 5.0s",
+        reason="asyncio.TimeoutError: v2 xadd to subagent:stream:secret did not answer",
         task_run_id="run-secret-42",
         seq=12,
     )
-    rec.record_transport_lost(
-        "overview:BRK-B",
-        reason=f"Timeout writing {raw_v2_key} for overview:BRK-B",
+    rec.record_recovery(payload_bytes=600_000)
+
+    worker_path = await rec.flush_to_file_async(tmp_path)
+    worker_snap = json.loads(worker_path.read_text(encoding="utf-8"))
+    assert "recent_events" not in worker_snap
+    assert "task-xyz-99" not in json.dumps(worker_snap)
+    assert "run-secret-42" not in json.dumps(worker_snap)
+    assert worker_snap["counts"]["transport_lost_5m"] == 1
+    assert worker_snap["counts"]["transport_lost_total"] == 1
+    assert worker_snap["counts"]["recovered_writes_5m"] == 1
+    assert worker_snap["counts"]["large_payloads_5m"] == 1
+    assert worker_snap["latency_5m"]["max_payload_bytes"] == 600_000
+    assert worker_snap["last_transport_lost_at"] is not None
+
+    mock_conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    mock_conn.closed = False
+    mock_cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    mock_cur.__aenter__.return_value = mock_cur
+    mock_cur.__aexit__.return_value = False
+    mock_conn.cursor.return_value = mock_cur
+    mock_cur.fetchone = AsyncMock(side_effect=[(True,), (True,)])
+
+    mock_redis = create_autospec(redis_async.Redis, instance=True)
+    mock_redis.info = AsyncMock(return_value={"latest_fork_usec": 250_000})
+    mock_redis.execute_command = AsyncMock(
+        return_value=[[42, 1700000123, 150_000, [b"XADD", b"workflow:stream:secret"]]]
     )
-    snap_json = json.dumps(rec.build_snapshot())
-    assert "BRK-B" not in snap_json
-    assert "550e8400-e29b-41d4-a716-446655440000" not in snap_json
-    assert "run-secret-42" not in snap_json
-    assert "task-xyz-99" not in snap_json
+    sampler = rd.RedisDiagnosticsLeaderSampler(
+        worker_id="host-slim:1001",
+        ops_dir=tmp_path,
+        pg_connect_fn=AsyncMock(return_value=mock_conn),
+        redis_client_getter=lambda: mock_redis,
+    )
+    server_snap = await sampler.sample_once(trigger="periodic")
+    assert server_snap is not None
+    assert server_snap["stats"] == {"latest_fork_usec": 250_000}
+    assert server_snap["slowlog"] == [{"id": 42, "start_time": 1700000123, "duration_us": 150_000}]
+    for dropped in ("persistence", "memory", "clients", "latency_latest"):
+        assert dropped not in server_snap
+    assert "secret" not in json.dumps(server_snap)
+    await sampler.close()
+
+    exporter = _load_ops_exporter()
+    summary = exporter.aggregate_redis_diagnostics(tmp_path, prune_stale=False)
+    alerts, _ = exporter.evaluate_redis_diag_alerts(summary, state={})
+    assert [a["code"] for a in alerts] == ["redis_diag_p1", "redis_diag_p2", "redis_diag_p3"]
 
 
 @pytest.mark.asyncio
@@ -512,7 +522,7 @@ async def test_outer_diag_timeout_records_timeout_even_when_retry_recovers(
         nonlocal attempts
         attempts += 1
         payload = stream_event.encode("utf-8") if isinstance(stream_event, str) else stream_event
-        with rd.redis_event_buffer_span(stream_key, payload, None, False, False, ttl, None):
+        with rd.redis_event_buffer_span(payload, None):
             if attempts == 1:
                 await asyncio.sleep(0.5)
 
@@ -531,7 +541,6 @@ async def test_outer_diag_timeout_records_timeout_even_when_retry_recovers(
     snap = rec.build_snapshot()
     assert snap["counts"]["timeout_errors_5m"] == 1
     assert snap["counts"]["recovered_writes_5m"] == 1
-    assert any(ev["outcome"] == "timeout" and ev["error_type"] == "TimeoutError" for ev in snap["recent_events"])
 
 
 @pytest.mark.asyncio
@@ -630,26 +639,6 @@ async def test_subagent_v2_recovery_branches_count_toward_recovered_writes() -> 
 
     snap = rec.build_snapshot()
     assert snap["counts"]["recovered_writes_5m"] == 3
-    vias = [ev.get("via") for ev in snap["recent_events"] if ev.get("outcome") == "recovered"]
-    assert vias == ["v2_timeout_landed", "v2_error_landed", "v2_retry"]
-
-
-def test_transport_lost_log_rate_limiter_caps_burst(caplog: pytest.LogCaptureFixture) -> None:
-    """Burst of ``transport_lost`` events must be rate-limited instead of flooding sync logs."""
-    rec = rd.WorkerDiagnosticsRecorder(
-        worker_id="host-rl:4001",
-        pid=4001,
-        transport_lost_log_max_per_second=2,
-    )
-    with caplog.at_level(logging.WARNING, logger="src.dalton.observability.redis_diagnostics"):
-        for idx in range(10):
-            rec.record_transport_lost("workflow:stream:t1:r1", event_id=idx, now_monotonic=500.1)
-
-    warn_lines = [r for r in caplog.records if "outcome=transport_lost" in r.getMessage()]
-    assert len(warn_lines) == 2
-    snap = rec.build_snapshot(now_monotonic=500.2)
-    assert snap["counts"]["transport_lost_total"] == 10
-    assert snap["counts"]["transport_lost_logs_suppressed_total"] == 8
 
 
 def test_multi_pid_aggregation_stale_cleanup_and_exporter_dedup(tmp_path: Path) -> None:
@@ -993,7 +982,7 @@ async def test_admin_redis_diagnostics_endpoint_requires_admin_and_reads_consist
     )
     # Mutate process-local recorder — endpoint must still return exact disk count (active=1, slow=4).
     local_rec = rd.reset_worker_diagnostics_recorder_for_tests()
-    local_rec.record_recovery("workflow:stream:local:r1")
+    local_rec.record_recovery()
 
     async def _fake_tier_member(user_id: str | None) -> str:
         return "internal"
@@ -1019,25 +1008,13 @@ async def test_diagnostics_kill_switch_disables_pool_hot_path_and_running_servic
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """``DALTON_REDIS_DIAG_ENABLED=0`` must disable pool instrumentation, skip pre-serialize
-    traversal & heavy_task tagging, and cause a running service loop to release leadership & pause."""
+    """``DALTON_REDIS_DIAG_ENABLED=0`` must disable pool instrumentation and cause a running
+    service loop to release leadership & pause."""
     from redis.asyncio.connection import BlockingConnectionPool
 
     monkeypatch.setenv("DALTON_REDIS_DIAG_ENABLED", "0")
     pool = rd.create_cache_connection_pool("redis://127.0.0.1:6379/0", max_connections=4)
     assert type(pool) is BlockingConnectionPool
-
-    # When disabled, dumps_with_heavy_task must NOT call is_large_serialize_value.
-    called_probe = False
-
-    def _fail_probe(*_args: Any, **_kwargs: Any) -> bool:
-        nonlocal called_probe
-        called_probe = True
-        return True
-
-    monkeypatch.setattr(rd, "is_large_serialize_value", _fail_probe)
-    assert rd.dumps_with_heavy_task({"a": "x" * 300_000}) is not None
-    assert called_probe is False
 
     # Running service re-checks kill switch dynamically and releases lock when flipped off.
     sampler = create_autospec(rd.RedisDiagnosticsLeaderSampler, instance=True)
@@ -1424,18 +1401,15 @@ async def test_cache_set_timeout_counted_once_in_timeout_errors_5m() -> None:
     assert ok1 is False
     snap1 = rec.build_snapshot()
     assert snap1["counts"]["timeout_errors_5m"] == 1
-    assert [ev["op"] for ev in snap1["recent_events"]] == ["set"]
 
     # Second SET timeout (even reusing the same exception object from AsyncMock) -> count = 2.
     ok2 = await cache.set("overview:MSFT", {"price": 400}, ttl=60)
     assert ok2 is False
     snap2 = rec.build_snapshot()
     assert snap2["counts"]["timeout_errors_5m"] == 2
-    assert [ev["op"] for ev in snap2["recent_events"]] == ["set", "set"]
 
     # Non-span GET timeout goes through _log_error only -> count = 3.
     val = await cache.get("overview:AAPL")
     assert val is None
     snap3 = rec.build_snapshot()
     assert snap3["counts"]["timeout_errors_5m"] == 3
-    assert [ev["op"] for ev in snap3["recent_events"]] == ["set", "set", "cache_error"]

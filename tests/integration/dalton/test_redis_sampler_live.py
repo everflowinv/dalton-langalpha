@@ -68,7 +68,7 @@ async def test_live_pool_saturation_attributes_to_pool_queue_ms() -> None:
 
         releaser = asyncio.create_task(_release_one())
         try:
-            with rd.redis_op_span("set", key, payload_bytes=16, pool=pool) as timing:
+            with rd.redis_op_span(payload_bytes=16) as timing:
                 assert timing is not None
                 await client.set(key, b"ok", ex=30)
         finally:
@@ -114,7 +114,7 @@ async def test_live_reused_connection_idle_ping_attributes_to_health_check_ms() 
         for conn in list(pool._available_connections):
             conn.next_health_check = 0.0
 
-        with rd.redis_op_span("set", key, payload_bytes=16, pool=pool) as timing:
+        with rd.redis_op_span(payload_bytes=16) as timing:
             assert timing is not None
             await client.set(key, b"after_ping", ex=30)
 
@@ -154,14 +154,7 @@ async def test_live_client_pause_transaction_pipeline_attributes_to_wire_ms() ->
         # Pause write commands on Redis server for 200ms from a separate client.
         await admin_client.execute_command("CLIENT", "PAUSE", 200, "WRITE")
 
-        with rd.redis_op_span(
-            "pipeline_xadd",
-            key,
-            payload_bytes=64,
-            is_pipeline=True,
-            command_count=3,
-            pool=pool,
-        ) as timing:
+        with rd.redis_op_span(payload_bytes=64) as timing:
             assert timing is not None
             async with client.pipeline(transaction=True) as pipe:
                 pipe.delete(key)
@@ -257,10 +250,8 @@ async def test_live_two_worker_pg_single_advisory_lock_no_split_brain_and_failov
         assert r2_takeover is not None
         assert r2_takeover["leader_worker_id"] == "worker-2:1002"
         assert r2_takeover["status"] == "ok"
-        assert "persistence" in r2_takeover
-        assert "memory" in r2_takeover
         assert "stats" in r2_takeover
-        assert "clients" in r2_takeover
+        assert "slowlog" in r2_takeover
 
         snap_after = json.loads(server_path.read_text(encoding="utf-8"))
         assert snap_after["leader_worker_id"] == "worker-2:1002"
@@ -311,7 +302,7 @@ async def test_live_default_pg_connection_path_and_standalone_diag_redis(
         assert sampler.is_leader is True
         assert res is not None
         assert res["status"] == "ok"
-        assert "persistence" in res and "memory" in res and "stats" in res
+        assert "stats" in res and "slowlog" in res
         server_path = tmp_path / "redis_diag_server.json"
         assert server_path.is_file()
         disk = json.loads(server_path.read_text(encoding="utf-8"))
