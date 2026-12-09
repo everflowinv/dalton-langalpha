@@ -3,6 +3,7 @@ name: dalton-mark-weekly-newenergy
 description: "无人值守的新能源与中概股周报：按35家公司取数、校验并发布飞书文档，改写模式再提交纯文本摘要。"
 report_profiles: [mark-weekly-newenergy]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 新能源与中概股周度动态

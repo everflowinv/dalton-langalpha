@@ -4,7 +4,7 @@
 Lives under `scripts/dalton/ops/`; the deny list and scan rules it enforces come from
 `scripts/standalone/release_exclusions.py`, which is itself excluded from Core releases.
 
-Enforces three gates:
+Enforces four gates:
   1. Zero case-insensitive proprietary-term hits across migrated public source directories
      (`src/dalton/research_host/` and the four public connector plugins).
   2. Exported Core release directory physically lacks all private & internal packaging paths
@@ -13,6 +13,8 @@ Enforces three gates:
      (public host, 4 public plugins, `scripts/standalone/`, `deploy/standalone/`,
      `docker-compose.core.yml`, `.env.core.example`, `config.core.yaml`, `agent_config.core.yaml`),
      PLUS whole-export zero hits for newly migrated commercial host classes/domains.
+  4. Zero Everflow-only skill or report-profile names in Core source trees (`src/harness`,
+     `web/src`; test files and listed known exceptions skipped), in the repo and the export.
 """
 
 from __future__ import annotations
@@ -54,6 +56,11 @@ WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] 
     _RELEASE_EXCLUSIONS.LEAK_REGEX_PATTERNS
 )
 _BINARY_SUFFIXES: frozenset[str] = _RELEASE_EXCLUSIONS.BINARY_SUFFIXES
+CORE_SOURCE_SCAN_DIRS: tuple[str, ...] = _RELEASE_EXCLUSIONS.CORE_SOURCE_SCAN_DIRS
+CORE_SOURCE_SKILL_NAME_PATTERN: re.Pattern[str] = _RELEASE_EXCLUSIONS.CORE_SOURCE_SKILL_NAME_PATTERN
+CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS: tuple[str, ...] = (
+    _RELEASE_EXCLUSIONS.CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS
+)
 
 PUBLIC_MIGRATED_SOURCE_DIRS: tuple[str, ...] = (
     "src/dalton/research_host",
@@ -171,6 +178,7 @@ class CheckReport:
     export_migrated_hits: list[dict[str, object]] = field(default_factory=list)
     whole_export_commercial_hits: list[dict[str, object]] = field(default_factory=list)
     whole_export_forbidden_regex_hits: list[dict[str, object]] = field(default_factory=list)
+    core_source_skill_name_hits: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -180,6 +188,7 @@ class CheckReport:
             or self.export_migrated_hits
             or self.whole_export_commercial_hits
             or self.whole_export_forbidden_regex_hits
+            or self.core_source_skill_name_hits
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -190,6 +199,7 @@ class CheckReport:
             "export_migrated_hits": self.export_migrated_hits,
             "whole_export_commercial_hits": self.whole_export_commercial_hits,
             "whole_export_forbidden_regex_hits": self.whole_export_forbidden_regex_hits,
+            "core_source_skill_name_hits": self.core_source_skill_name_hits,
         }
 
 
@@ -341,6 +351,25 @@ def _scan_export_for_forbidden_regex(
     return hits
 
 
+def _scan_core_source_for_skill_names(base_root: Path) -> list[dict[str, object]]:
+    """Everflow-only skill or report-profile names in Core source trees (tests and known exceptions skipped)."""
+    hits: list[dict[str, object]] = []
+    for path in _iter_text_files(base_root, CORE_SOURCE_SCAN_DIRS):
+        rel = path.relative_to(base_root).as_posix()
+        if rel in CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS or _is_ci_test_exempt_path(rel):
+            continue
+        if path.suffix.lower() in _BINARY_SUFFIXES:
+            continue
+        try:
+            text = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if CORE_SOURCE_SKILL_NAME_PATTERN.search(line):
+                hits.append({"path": rel, "line": lineno, "snippet": line.strip()[:160]})
+    return hits
+
+
 def _load_everflow_only_data_asset_entries(repo_root: Path) -> list[str]:
     list_file = repo_root / "scripts" / "dalton" / "data_assets" / "everflow_only.txt"
     if not list_file.is_file():
@@ -370,6 +399,7 @@ def check_core_release_package(
             _iter_text_files(resolved_repo, PUBLIC_MIGRATED_SOURCE_DIRS),
             PROPRIETARY_SCAN_TERMS,
         )
+        report.core_source_skill_name_hits = _scan_core_source_for_skill_names(resolved_repo)
 
     if export_dir is not None:
         resolved_export = Path(export_dir).expanduser().resolve()
@@ -401,6 +431,7 @@ def check_core_release_package(
             WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS,
             exempt_ci_test_paths=include_ci,
         )
+        report.core_source_skill_name_hits += _scan_core_source_for_skill_names(resolved_export)
 
     return report
 
@@ -443,6 +474,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"public_source_hits: {len(report.public_source_hits)}")
         for h in report.public_source_hits[:20]:
             print(f"  [public] {h['path']}:{h['line']} ({h['term']}): {h['snippet']}")
+        print(f"core_source_skill_name_hits: {len(report.core_source_skill_name_hits)}")
+        for h in report.core_source_skill_name_hits[:20]:
+            print(f"  [core_source] {h['path']}:{h['line']}: {h['snippet']}")
         print(f"forbidden_paths_present: {len(report.forbidden_paths_present)}")
         for p in report.forbidden_paths_present[:20]:
             print(f"  [forbidden_path] {p}")

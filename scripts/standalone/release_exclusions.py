@@ -15,14 +15,35 @@ from pathlib import Path
 import re
 import sys
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Built-in skills live here. A skill whose SKILL.md frontmatter declares
+# `release: everflow_only` ships only with Everflow: the Core package trims it,
+# and its name goes to `TRIMMED_SKILLS_FILE` in the package, which the skill
+# registry reads (`RELEASE_TRIMMED_FILE` in
+# src/harness/agent/middleware/skills/dalton_registry.py).
+SKILLS_DIR = "plugins/dalton/skills/"
+TRIMMED_SKILLS_FILE = SKILLS_DIR + ".release_trimmed"
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+# Read without PyYAML: package_release.sh runs this file with a bare `python3`.
+_EVERFLOW_ONLY_RE = re.compile(r"""^release:\s*["']?everflow_only["']?\s*(?:#.*)?$""", re.MULTILINE)
+
+
+def trimmed_skill_names() -> tuple[str, ...]:
+    """Names of the built-in skills whose SKILL.md declares ``release: everflow_only``."""
+    names = []
+    for skill_md in sorted((_REPO_ROOT / SKILLS_DIR).glob("*/SKILL.md")):
+        match = _FRONTMATTER_RE.match(skill_md.read_text(encoding="utf-8"))
+        if match and _EVERFLOW_ONLY_RE.search(match.group(1)):
+            names.append(skill_md.parent.name)
+    return tuple(names)
+
+
 # Everflow-only and release-tooling paths (relative to the release root) that are
 # removed from the export and must be absent from every Core release.
 RELEASE_DENY_PATHS: tuple[str, ...] = (
     "plugins/dalton_data",
-    "plugins/dalton/skills/dalton-richard-coverage-weekly",
-    "plugins/dalton/skills/dalton-richard-earnings",
-    "plugins/dalton/skills/dalton-ai-app-weekly-monitor",
-    "plugins/dalton/skills/dalton-mark-weekly-newenergy",
+    *(SKILLS_DIR + name for name in trimmed_skill_names()),
     "scripts/dalton/researchdata_bridge.py",
     "scripts/dalton/research_runtime",
     "scripts/dalton/ops",
@@ -82,6 +103,20 @@ LEAK_REGEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("discord_target_id", re.compile(r"(?:user|channel):[0-9]{15,}", re.IGNORECASE)),
 )
 
+# Core source trees (in the repo and in the export) that must not name Everflow-only
+# skills or their report profiles. Test files are skipped (CI test-path rules in
+# check_core_release_package.py). Written with `[-]` so this list does not match itself.
+CORE_SOURCE_SCAN_DIRS: tuple[str, ...] = ("src/harness", "web/src")
+CORE_SOURCE_SKILL_NAME_PATTERN: re.Pattern[str] = re.compile(r"richard[-]|mark[-]weekly", re.IGNORECASE)
+# Known exceptions until the frontend reads report profiles and their display names
+# from the backend instead of its own tables (planned next step).
+CORE_SOURCE_SCAN_KNOWN_EXCEPTIONS: tuple[str, ...] = (
+    "web/src/lib/dalton/industryReportRadar.ts",
+    "web/src/lib/dalton/reportProfileUtils.ts",
+    "web/src/locales/automation/en-US.json",
+    "web/src/locales/automation/zh-CN.json",
+)
+
 # File suffixes skipped by content scans.
 BINARY_SUFFIXES: frozenset[str] = frozenset(
     {
@@ -110,19 +145,6 @@ BINARY_SUFFIXES: frozenset[str] = frozenset(
         ".wasm",
     }
 )
-
-
-# Built-in skills live here; the deny paths under it are skills the Core package
-# trims. Their names go to `TRIMMED_SKILLS_FILE` in the package, which the skill
-# registry reads (`RELEASE_TRIMMED_FILE` in
-# src/harness/agent/middleware/skills/dalton_registry.py).
-SKILLS_DIR = "plugins/dalton/skills/"
-TRIMMED_SKILLS_FILE = SKILLS_DIR + ".release_trimmed"
-
-
-def trimmed_skill_names() -> tuple[str, ...]:
-    """Names of the built-in skills ``RELEASE_DENY_PATHS`` removes."""
-    return tuple(p[len(SKILLS_DIR):] for p in RELEASE_DENY_PATHS if p.startswith(SKILLS_DIR))
 
 
 def write_trimmed_skills(export_root: str) -> None:

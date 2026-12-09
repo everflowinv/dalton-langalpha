@@ -112,3 +112,40 @@ def test_release_gates_share_one_exclusion_list() -> None:
     assert checker.EXPORT_FORBIDDEN_PATHS[: len(deny)] == deny
     assert checker.WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS is exclusions.LEAK_REGEX_PATTERNS
     assert checker.PROPRIETARY_SCAN_TERMS is exclusions.PROPRIETARY_SCAN_TERMS
+
+
+def test_trimmed_skills_come_from_skill_declarations(tmp_path: Path) -> None:
+    """Skills declaring `release: everflow_only` are the ones the Core package trims,
+    the same four the deny list named before the declaration existed."""
+    exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
+    expected = (
+        "dalton-ai-app-weekly-monitor",
+        "dalton-mark-weekly-newenergy",
+        "dalton-richard-coverage-weekly",
+        "dalton-richard-earnings",
+    )
+    assert exclusions.trimmed_skill_names() == expected
+    deny_skills = tuple(
+        p[len(exclusions.SKILLS_DIR):] for p in exclusions.RELEASE_DENY_PATHS
+        if p.startswith(exclusions.SKILLS_DIR)
+    )
+    assert deny_skills == expected
+
+    (tmp_path / exclusions.SKILLS_DIR).mkdir(parents=True)
+    subprocess.run(
+        [sys.executable, str(EXCLUSIONS), "--write-trimmed-skills", str(tmp_path)], check=True
+    )
+    written = (tmp_path / exclusions.TRIMMED_SKILLS_FILE).read_text(encoding="utf-8").split()
+    assert tuple(written) == expected
+
+
+def test_core_source_scan_finds_everflow_skill_names(tmp_path: Path) -> None:
+    checker = _load("check_core_release_package_under_test", CHECKER)
+    assert checker.check_core_release_package(repo_root=REPO_ROOT).core_source_skill_name_hits == []
+
+    (tmp_path / "src/harness").mkdir(parents=True)
+    (tmp_path / "src/harness/x.py").write_text('NAME = "dalton-richard-earnings"\n', encoding="utf-8")
+    (tmp_path / "web/src/__tests__").mkdir(parents=True)
+    (tmp_path / "web/src/__tests__/a.test.ts").write_text("'mark-weekly-newenergy'\n", encoding="utf-8")
+    hits = checker.check_core_release_package(repo_root=tmp_path).core_source_skill_name_hits
+    assert [(h["path"], h["line"]) for h in hits] == [("src/harness/x.py", 1)]
