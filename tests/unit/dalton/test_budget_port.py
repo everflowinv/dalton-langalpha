@@ -1551,3 +1551,12 @@ def test_provider_breakdown_uses_stamped_identity_and_cash_vs_nominal_classifica
         "openai": {"cash_usd": 0.012, "notional_usd": 0.0, "calls": 1},
         "z-ai-cn-coding": {"cash_usd": 0.0, "notional_usd": 0.00314, "calls": 1},
     }
+
+
+@pytest.mark.asyncio
+async def test_local_budget_port_answers_the_upstream_gate_methods() -> None:
+    """The upstream credit gate asks every port for these (sync17); Dalton has no
+    account suspension and does not charge tool usage to the budget."""
+    port = LocalBudgetPort()
+    assert await port.account_refusal("user-1") is None
+    assert port.tool_credits({"web_search": 3}) == 0.0
