@@ -26,6 +26,7 @@ import iconVllm from '@/assets/providers/vllm.svg';
 import iconXai from '@/assets/providers/xai.svg';
 import iconOpencode from '@/assets/providers/opencode.svg';
 import iconMeta from '@/assets/providers/meta.svg'; // DALTON-HOOK(native-oauth-ui)
+import iconAntigravity from '@/assets/providers/antigravity.svg'; // DALTON-HOOK(native-oauth-ui)
 
 /*
  * Each mark is the vendor's glyph without the app-icon tile it often sits on,
@@ -52,10 +53,14 @@ const LLM_PROVIDER_ART: Record<string, BrandArt> = {
   'codex-oauth': OPENAI,
   anthropic: ANTHROPIC,
   'claude-oauth': ANTHROPIC,
-  // DALTON-HOOK(native-oauth-ui): P0N.3 Dalton provider brand icons. Muse wears
-  // Meta's mark; xai-oauth wears xAI's mark.
-  'antigravity-oauth': mark(iconGemini, false, 'Gemini'),
+  // DALTON-HOOK(native-oauth-ui): P0N.3 Dalton provider brand icons. Antigravity
+  // wears its own mark (it carries Gemini and Claude models), Muse wears Meta's,
+  // xai-oauth xAI's. The picker rail keys a tab by the provider's group
+  // (`antigravity`, `meta`), so the groups wear the same marks.
+  'antigravity-oauth': mark(iconAntigravity),
+  antigravity: mark(iconAntigravity),
   'muse-oauth': mark(iconMeta, true, 'Muse'),
+  meta: mark(iconMeta, true, 'Muse'),
   'xai-oauth': XAI,
   'claude-code': mark(iconClaude, false, 'Claude'),
   gemini: mark(iconGemini, false, 'Gemini'),
