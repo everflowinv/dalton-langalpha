@@ -244,10 +244,9 @@ class RedisCacheClient:
 
     def _log_error(self, context: str, err: Exception) -> None:
         """Log a Redis error, with pool stats if the error is pool exhaustion."""
-        # DALTON-HOOK(redis-write-diag): record cache error/timeout into worker diagnostics
+        # DALTON-HOOK(redis-write-diag): record cache timeout into worker diagnostics
         from src.dalton.observability.redis_diagnostics import record_redis_error
-
-        record_redis_error(context, err, pool=getattr(self, "pool", None))
+        record_redis_error(err)
         if is_pool_exhaustion(err):
             logger.error(
                 f"{context} — {type(err).__name__}: {err} "
@@ -346,11 +345,11 @@ class RedisCacheClient:
             return False
 
         try:
-            # DALTON-HOOK(redis-write-diag): tag >=256 KiB JSON serialization and time set wire I/O
-            from src.dalton.observability.redis_diagnostics import dumps_with_heavy_task, estimate_serialized_bytes, redis_op_span
-
-            serialized = dumps_with_heavy_task(value, ensure_ascii=False, cls=DateTimeEncoder)
-            with redis_op_span("set", key, payload_bytes=estimate_serialized_bytes(serialized), pool=getattr(self, "pool", None)):
+            # Serialize to JSON with datetime support
+            serialized = json.dumps(value, ensure_ascii=False, cls=DateTimeEncoder)
+            # DALTON-HOOK(redis-write-diag): measure cache set latency & payload size
+            from src.dalton.observability.redis_diagnostics import redis_op_span
+            with redis_op_span(payload=serialized):
                 if ttl == PERSIST:
                     await self.client.set(key, serialized)
                 else:
@@ -757,10 +756,10 @@ class RedisCacheClient:
         reset_epoch = not bare and event_id == 1
         heal_retention = not bare and event_id % _HEAL_INTERVAL == 0
 
-        # DALTON-HOOK(redis-write-diag): split acquire_ms vs pure wire_ms for xadd and tx pipeline
+        # DALTON-HOOK(redis-write-diag): measure event-buffer write latency & payload size
         from src.dalton.observability.redis_diagnostics import redis_event_buffer_span
         try:
-            with redis_event_buffer_span(stream_key, payload, fields.get(b"record"), reset_epoch, heal_retention, ttl, getattr(self, "pool", None)):
+            with redis_event_buffer_span(payload, fields.get(b"record")):
                 if not (reset_epoch or heal_retention or ttl is not None):
                     await self.client.xadd(stream_key, fields, **append)
                 else:

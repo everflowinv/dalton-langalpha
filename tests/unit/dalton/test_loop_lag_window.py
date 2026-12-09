@@ -1,4 +1,4 @@
-"""Unit tests for EventLoopLagMonitor 1.5s stall stack capture, sliding window, and heavy_task tags."""
+"""Unit tests for EventLoopLagMonitor 1.5s stall stack capture and sliding window."""
 
 from __future__ import annotations
 
@@ -13,12 +13,7 @@ from src.dalton.observability.loop_lag_window import (
     LoopLagRingWindow,
     resolve_stall_threshold_s,
 )
-from src.dalton.observability.redis_diagnostics import (
-    HEAVY_SERIALIZE_THRESHOLD_BYTES,
-    dumps_with_heavy_task,
-    encode_stream_frame_with_heavy_task,
-)
-from src.observability.heavy_tasks import heavy_task, running_tasks
+from src.observability.heavy_tasks import heavy_task
 from src.observability.loop_lag import (
     _STALL_THRESHOLD_S,
     _WARN_THRESHOLD_MS,
@@ -117,61 +112,3 @@ async def test_default_1_5s_stall_captures_stack_and_main_process_heavy_task(
     assert snap["max_5s_ms"] >= 1500.0
     assert snap["over_300ms_count_60s"] >= 1
 
-
-def test_heavy_task_tags_for_large_cache_serialize_and_stream_encode() -> None:
-    seen_tags: list[str] = []
-
-    class _CapturingEncoder:
-        """Minimal JSONEncoder-compatible hook to verify heavy_task is active during dumps."""
-
-        def __new__(cls, *args, **kwargs):
-            import json
-
-            class _Enc(json.JSONEncoder):
-                def default(self, obj):
-                    seen_tags.extend(t.name for t in running_tasks())
-                    return str(obj)
-
-            return _Enc(*args, **kwargs)
-
-    small_payload = {"k": "a" * 100, "marker": object()}
-    dumps_with_heavy_task(small_payload, cls=_CapturingEncoder)
-    assert "redis.cache.serialize" not in seen_tags
-
-    large_payload = {"blob": "x" * (HEAVY_SERIALIZE_THRESHOLD_BYTES + 1024), "marker": object()}
-    dumps_with_heavy_task(large_payload, cls=_CapturingEncoder)
-    assert "redis.cache.serialize" in seen_tags
-
-    large_frame = "id: 1\ndata: " + ("y" * HEAVY_SERIALIZE_THRESHOLD_BYTES) + "\n\n"
-    encoded = encode_stream_frame_with_heavy_task(large_frame)
-    assert encoded == large_frame.encode("utf-8")
-
-
-def test_cjk_100k_chars_over_256kib_triggers_heavy_task() -> None:
-    """~100,000 Chinese chars (~300 KiB UTF-8 > 256 KiB) must trigger heavy_task in both
-    cache serialization and SSE frame encoding without pre-encoding."""
-    from src.dalton.observability.redis_diagnostics import is_large_serialize_value
-
-    cjk_text = "财" * 100_000  # 300,000 UTF-8 bytes > 262,144 (256 KiB)
-    assert len(cjk_text.encode("utf-8")) > HEAVY_SERIALIZE_THRESHOLD_BYTES
-    assert is_large_serialize_value(cjk_text) is True
-    assert is_large_serialize_value({"summary": cjk_text}) is True
-
-    seen_tags: list[str] = []
-
-    class _CapturingEncoder:
-        def __new__(cls, *args, **kwargs):
-            import json
-
-            class _Enc(json.JSONEncoder):
-                def default(self, obj):
-                    seen_tags.extend(t.name for t in running_tasks())
-                    return str(obj)
-
-            return _Enc(*args, **kwargs)
-
-    dumps_with_heavy_task({"summary": cjk_text, "marker": object()}, cls=_CapturingEncoder)
-    assert "redis.cache.serialize" in seen_tags
-
-    encoded = encode_stream_frame_with_heavy_task(cjk_text)
-    assert len(encoded) == 300_000

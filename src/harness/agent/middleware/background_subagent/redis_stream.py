@@ -81,9 +81,9 @@ def _open_spill_circuit(
     )
 
 
-    # DALTON-HOOK(redis-write-diag): record v2/timeout spill circuit openings without leaking raw keys
+    # DALTON-HOOK(redis-write-diag): record v2/timeout spill circuit openings
     from src.dalton.observability.redis_diagnostics import record_subagent_spill_lost
-    record_subagent_spill_lost(task.task_id, phase=phase, exc=exc, seq=fields.get("seq"))
+    record_subagent_spill_lost(phase=phase, exc=exc)
 
 
 def legacy_task_events_key(thread_id: str, task_id: str) -> str:
@@ -474,9 +474,9 @@ async def _spill_one_locked(
             }
             for attempt in (1, 2):
                 try:
-                    # DALTON-HOOK(redis-write-diag): split v2 xadd wire latency & count retry recovery
+                    # DALTON-HOOK(redis-write-diag): measure v2 xadd latency & count retry recovery
                     from src.dalton.observability.redis_diagnostics import record_stream_recovery, redis_v2_xadd_span
-                    with redis_v2_xadd_span(cache, v2_key, record_bytes, attempt=attempt, seq=seq):
+                    with redis_v2_xadd_span(record_bytes, attempt=attempt):
                         await asyncio.wait_for(
                             # Same 2x MAXLEN backstop as the v1 leg: the quota
                             # circuit above tears the run before FIFO trim
@@ -496,7 +496,7 @@ async def _spill_one_locked(
                         == seq
                     ):
                         # DALTON-HOOK(redis-write-diag): count v2 timeout tail-probe recovery
-                        record_stream_recovery(v2_key, event_id=seq, attempt=attempt, how="v2_timeout_landed", payload_bytes=record_bytes)
+                        record_stream_recovery(payload_bytes=record_bytes)
                         logger.info(
                             "subagent_event_spill_recovered",
                             phase="v2_timeout_landed",
@@ -543,7 +543,7 @@ async def _spill_one_locked(
                             == seq
                         ):
                             # DALTON-HOOK(redis-write-diag): count v2 error tail-probe recovery
-                            record_stream_recovery(v2_key, event_id=seq, attempt=attempt, how="v2_error_landed", payload_bytes=record_bytes)
+                            record_stream_recovery(payload_bytes=record_bytes)
                             logger.info(
                                 "subagent_event_spill_recovered",
                                 phase="v2_error_landed",
