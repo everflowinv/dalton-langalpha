@@ -7,7 +7,8 @@ scans everything that survives the plan for object keys and ``upload_id``\\ s
 still in use, and :func:`unreferenced_candidates` keeps only the candidates
 nothing else holds. :func:`purge_sandboxes` and :func:`delete_plan_threads`
 carry out the plan's workspaces, computers and threads (4b-1);
-:func:`delete_unreferenced_objects` its objects (4b-2). Both shapes
+:func:`delete_unreferenced_objects` its objects (4b-2). The expired purge and
+the transfer's ``retire_source_user`` (4f) both run them. Both shapes
 (Everflow and the core install) run it alike.
 """
 
@@ -108,7 +109,7 @@ async def compute_content_plan(conn: Any, user_id: str, *, transfer: bool = Fals
 
     ``transfer`` is the plan the transfer's last step takes (§11.3): its
     threads have moved to the admin, so only those with personal integration
-    data, which do not move, are deleted.
+    data, which do not move, are deleted; and it lists no Drive space.
     """
     label = store_label(user_id)
     keep, delete_ws = await sql.select_member_workspaces(conn, user_id)
@@ -126,7 +127,12 @@ async def compute_content_plan(conn: Any, user_id: str, *, transfer: bool = Fals
         delete_thread_ids=threads,
         computer_ids=await sql.select_member_computers(conn, user_id),
         store_prefixes=prefixes,
-        drive_space_ids=await sql.select_personal_drive_spaces(conn, user_id),
+        # The transfer plan leaves the member's personal Drive space alone (neither
+        # deleted nor handed over): Drive is off, and what becomes of it is decided
+        # with the Drive handover once Drive is turned on.
+        drive_space_ids=(
+            [] if transfer else await sql.select_personal_drive_spaces(conn, user_id)
+        ),
         automation_ids=await sql.select_personal_automations(conn, user_id, keep),
     )
 
