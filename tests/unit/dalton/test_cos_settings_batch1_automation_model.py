@@ -2826,8 +2826,10 @@ async def test_same_name_system_to_custom_switch_triggers_handoff_and_post_hando
                 return True
             return False
 
+        from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
         monkeypatch.setattr(
-            thread_model_mod,
+            thread_model_dalton_mod,
             "require_selectable_model",
             create_autospec(orig_req_sel, return_value=None),
         )
@@ -4987,10 +4989,12 @@ async def test_r6_handoff_uses_same_run_snapshot_across_concurrent_new_run_for_w
     latest_box["row"] = run1_sys
     thread_state["metadata"] = {}
     thread_state["llm_model"] = "gpt-5.4"
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
     monkeypatch.setattr(
         threads_read,
@@ -5281,21 +5285,23 @@ async def test_r7_deferred_handoff_earlier_candidate_uses_its_own_run_snapshot_a
         "get_model_preference",
         create_autospec(thread_model_mod.user_models.get_model_preference, return_value={}),
     )
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "model_resolves",
-        create_autospec(thread_model_mod.model_resolves, return_value=True),
+        create_autospec(thread_model_dalton_mod.model_resolves, return_value=True),
     )
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "effective_default_model",
-        create_autospec(thread_model_mod.effective_default_model, return_value="claude-sonnet-4-6"),
+        create_autospec(thread_model_dalton_mod.effective_default_model, return_value="claude-sonnet-4-6"),
     )
 
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
 
     plan = await thread_model_mod.prepare_thread_model_switch(
@@ -6340,10 +6346,12 @@ async def test_r9_handoff_candidates_dedup_by_model_and_system_only_preserving_l
             },
         ),
     )
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
 
     plan = await thread_model_mod.prepare_thread_model_switch(
@@ -6471,10 +6479,12 @@ async def test_r9_running_model_reads_flag_by_running_run_id_not_previous_automa
             },
         ),
     )
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
 
     # (a) With running_run_id belonging to owner run -> running_model gets False (NOT auto_run's True)
@@ -6886,10 +6896,12 @@ async def test_r10_deferred_handoff_rereads_exact_candidate_run_id_never_borrowi
             return_value=("claude-sonnet-4-6", None),
         ),
     )
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
+
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
     monkeypatch.setattr(
         thread_model_mod.threads_read,
@@ -7132,13 +7144,14 @@ async def test_r10_default_short_circuit_does_not_skip_when_prev_system_only_is_
     When thread llm_model is None, target equals effective_default_model, and reading the
     previous run's execution flag fails (None), prepare_thread_model_switch with
     short_circuit_default=True MUST return changed=True and record (model, None) + run_id."""
+    from src.dalton.llm import thread_model_dalton as thread_model_dalton_mod
     from src.server.services.llm import thread_model as thread_model_mod
 
     run_id = "33333333-3333-4333-8333-3333333333b1"
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "require_selectable_model",
-        create_autospec(thread_model_mod.require_selectable_model, return_value=None),
+        create_autospec(thread_model_dalton_mod.require_selectable_model, return_value=None),
     )
     monkeypatch.setattr(
         thread_model_mod.threads_read,
@@ -7173,10 +7186,10 @@ async def test_r10_default_short_circuit_does_not_skip_when_prev_system_only_is_
         ),
     )
     monkeypatch.setattr(
-        thread_model_mod,
+        thread_model_dalton_mod,
         "effective_default_model",
         create_autospec(
-            thread_model_mod.effective_default_model,
+            thread_model_dalton_mod.effective_default_model,
             return_value="claude-sonnet-4-6",
         ),
     )

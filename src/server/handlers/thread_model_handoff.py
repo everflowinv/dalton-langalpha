@@ -11,14 +11,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from src.server.services.llm import thread_model as thread_model_svc
-from src.server.services.llm.thread_model import (
+from src.dalton.llm.thread_model_dalton import (
     HandoffOutcome,
     ThreadModelSwitchPlan,
     clear_pending_model_handoff,
     read_pending_model_handoff_context,
     register_handoff_runners,
 )
+from src.server.services.llm import thread_model as thread_model_svc
 
 logger = logging.getLogger(__name__)
 
