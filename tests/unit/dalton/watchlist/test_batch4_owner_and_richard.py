@@ -1169,10 +1169,8 @@ async def test_seed_script_apply_aligns_sheet_section_and_earnings_group_but_pre
 
 
 def test_standalone_release_excludes_dalton_richard_earnings() -> None:
-    pkg_sh = (REPO_ROOT / "scripts" / "standalone" / "package_release.sh").read_text(encoding="utf-8")
-    assert '"plugins/dalton/skills/dalton-richard-earnings"' in pkg_sh
-    verify_py = (REPO_ROOT / "scripts" / "standalone" / "verify_release_tarball.py").read_text(encoding="utf-8")
-    assert '("plugins", "dalton", "skills", "dalton-richard-earnings")' in verify_py
+    exclusions = (REPO_ROOT / "scripts" / "standalone" / "release_exclusions.py").read_text(encoding="utf-8")
+    assert '"plugins/dalton/skills/dalton-richard-earnings"' in exclusions
 
 
 def test_cos_tool_and_prompt_gate_industry_weekly_radar_on_everflow_profile(

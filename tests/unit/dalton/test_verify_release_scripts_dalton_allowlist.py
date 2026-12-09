@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VERIFIER = REPO_ROOT / "scripts/standalone/verify_release_tarball.py"
 PACKAGER = REPO_ROOT / "scripts/standalone/package_release.sh"
+EXCLUSIONS = REPO_ROOT / "scripts/standalone/release_exclusions.py"
+CHECKER = REPO_ROOT / "scripts/dalton/ops/check_core_release_package.py"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_verifier():
-    spec = importlib.util.spec_from_file_location("verify_release_tarball_under_test", VERIFIER)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load("verify_release_tarball_under_test", VERIFIER)
 
 
 def _packager_allowlist_scripts_dalton() -> set[str]:
@@ -66,7 +75,7 @@ def test_scripts_dalton_default_deny() -> None:
 
 
 def test_package_release_keeps_forbidden_scan_lists_out_of_package() -> None:
-    """Decision #1: proprietary scan terms and regex rules stay in check_core_release_package.py, not package_release.sh."""
+    """Decision #1: proprietary scan terms and regex rules stay out of package_release.sh and the package."""
     pkg_text = PACKAGER.read_text(encoding="utf-8")
     for literal in (
         "FORBIDDEN_REGEX_PATTERNS",
@@ -78,3 +87,28 @@ def test_package_release_keeps_forbidden_scan_lists_out_of_package() -> None:
         assert literal not in pkg_text
     assert "check_core_release_package.py" in pkg_text
     assert "--strict-scan" in pkg_text
+
+
+def test_release_gates_share_one_exclusion_list() -> None:
+    """package_release.sh, verify_release_tarball.py and check_core_release_package.py read one list."""
+    exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
+    deny = exclusions.RELEASE_DENY_PATHS
+    assert "plugins/dalton/skills/dalton-mark-weekly-newenergy" in deny
+    assert "scripts/standalone/release_exclusions.py" in deny
+
+    printed = subprocess.run(
+        [sys.executable, str(EXCLUSIONS)], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert tuple(printed) == deny
+    pkg_text = PACKAGER.read_text(encoding="utf-8")
+    assert '"${SCRIPT_DIR}/release_exclusions.py"' in pkg_text
+    assert "plugins/dalton/skills/" not in pkg_text
+
+    verifier = _load_verifier()
+    assert verifier.FORBIDDEN_RELEASE_SUBPATHS == tuple(tuple(p.split("/")) for p in deny)
+    assert verifier.FORBIDDEN_CONTENT_PATTERNS is exclusions.LEAK_REGEX_PATTERNS
+
+    checker = _load("check_core_release_package_under_test", CHECKER)
+    assert checker.EXPORT_FORBIDDEN_PATHS[: len(deny)] == deny
+    assert checker.WHOLE_PACKAGE_FORBIDDEN_REGEX_PATTERNS is exclusions.LEAK_REGEX_PATTERNS
+    assert checker.PROPRIETARY_SCAN_TERMS is exclusions.PROPRIETARY_SCAN_TERMS
