@@ -69,6 +69,7 @@ from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import user_integrations as user_integrations_db
 from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
 from src.dalton.database.user_integrations import RemoteRevokeStatus
+from src.dalton.services import member_transfer
 from src.dalton.services.member_purge import (
     claim_next_member_purge,
     run_member_purge_row,
@@ -335,6 +336,11 @@ class MemberRemovalWorker:
             and "purging" in self.supported_phases
         ):
             row = await claim_next_member_purge(
+                worker_id=self.worker_id,
+                lease_seconds=self.lease_seconds,
+            )
+        if row is None:
+            row = await member_transfer.claim_next_member_transfer(
                 worker_id=self.worker_id,
                 lease_seconds=self.lease_seconds,
             )
@@ -731,6 +737,14 @@ class MemberRemovalWorker:
         try:
             phase = str(current.get("phase") or "").strip().lower()
             mode = str(current.get("mode") or "").strip().lower()
+            if phase == "transferring" and mode == "transfer_to_admin":
+                return await member_transfer.run_member_transfer_row(
+                    current,
+                    lease_seconds=self.lease_seconds,
+                    stop_attempts=self._stop_attempts,
+                    stop_retry_s=self._stop_retry_s,
+                    stop_event=self._stop_event,
+                )
             if mode not in self.supported_modes or phase not in self.supported_phases:
                 raise LeaseLostError(
                     f"claimed unsupported mode/phase ({mode!r}/{phase!r}) on removal_id={removal_id}"

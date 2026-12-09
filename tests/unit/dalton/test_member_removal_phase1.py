@@ -1562,9 +1562,18 @@ async def test_phase1_modes_cleanup_and_lock_order(
     assert by_sub["sub-pending"]["encrypted_revoke_token"] == b"enc-pending-ref"
     assert by_sub["sub-pending"]["auth_epoch_upto"] == 0
 
-    # All 9 personal secret tables cleared for target only
+    # All 9 personal secret tables cleared for target only; a transfer keeps the target's
+    # SSH client key and tunnels so its stop_and_backup step can still reach their machines.
     for secret_table in phase1_mod._PERSONAL_SECRET_TABLES:
-        assert [r["user_id"] for r in db.personal_secrets[secret_table]] == [ADMIN_A]
+        kept = (
+            [target_uid]
+            if exp_mode == "transfer_to_admin"
+            and secret_table in phase1_mod._MACHINE_ACCESS_TABLES
+            else []
+        )
+        assert sorted(r["user_id"] for r in db.personal_secrets[secret_table]) == sorted(
+            [ADMIN_A, *kept]
+        )
 
     # CoS sharing disabled & role audit written
     assert db.user_sharing[target_uid] is False

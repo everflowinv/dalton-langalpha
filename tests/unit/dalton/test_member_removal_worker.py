@@ -49,6 +49,7 @@ import src.dalton.database.user_integrations as user_integrations_db
 import src.dalton.services.integration_revoke as integration_revoke_mod
 import src.dalton.services.member_removal_worker as worker_mod
 import src.dalton.services.member_runtime_stop as runtime_stop_mod
+import src.dalton.services.member_transfer as member_transfer
 import src.server.database.automation_executions as exec_db
 import src.server.database.computer as computer_db
 import src.server.database.runs.command_runs as command_runs_db
@@ -1291,12 +1292,22 @@ async def test_unbind_member_coverage_units_independent_tx_and_not_null(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.real_member_transfer
 async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fix 6: Empty ledger idles; unsupported modes/phases and all-True ``step='pending_ops'`` rows are ignored."""
+    """Fix 6: Empty ledger idles; the normal claim ignores unsupported modes/phases and all-True
+    ``step='pending_ops'`` rows.
+
+    Covers the normal claim path only: the ``transferring`` row belongs to the transfer claim
+    (``test_member_transfer.py``), which is stubbed to "none" here so the row stays untouched.
+    """
     fake_db = WorkerFakeDB()
     fake_db.patch_pools(monkeypatch)
+    transfer_claim = create_autospec(
+        member_transfer.claim_next_member_transfer, return_value=None
+    )
+    monkeypatch.setattr(member_transfer, "claim_next_member_transfer", transfer_claim)
     worker = MemberRemovalWorker(worker_id="w-1", stop_retry_s=0.0)
 
     assert await worker.process_one() is None
@@ -1339,6 +1350,8 @@ async def test_worker_empty_ledger_supported_modes_and_no_pending_ops_fallback(
     assert await worker.process_one() is None
     for r in (r_transfer, r_purged, r_restored_done, r_all_true):
         assert fake_db.removals[r["removal_id"]]["attempt_gen"] == 0
+    # The worker fell through to the transfer claim after the normal claim came up empty.
+    assert transfer_claim.await_count == 2
 
 
 async def test_worker_full_trash_30d_flow_delegates_google_revoke_and_settles_data_tokens(

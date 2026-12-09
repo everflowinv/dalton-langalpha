@@ -110,6 +110,11 @@ _PERSONAL_SECRET_TABLES: tuple[str, ...] = (
     "user_ssh_keys",
     "ssh_tunnels",
 )
+# What the server logs in to the member's own machines with (its SSH client key) and
+# what those machines dial in on (their tunnels). A transfer keeps them so the
+# ``stop_and_backup`` step can still reach and back up a machine that comes back
+# online; the transfer's last step (``retire_source_user``, Step 4f) deletes them.
+_MACHINE_ACCESS_TABLES: frozenset[str] = frozenset({"user_ssh_keys", "ssh_tunnels"})
 
 _INTEGRATION_PROVIDERS: tuple[str, ...] = ("feishu", "google")
 
@@ -533,6 +538,7 @@ async def _clear_personal_integrations_and_secrets_in_tx(
     cur: Any,
     *,
     target_uid: str,
+    keep_machine_access: bool = False,
 ) -> None:
     """Clear personal OAuth integrations (serialized with ``_finalize_connection``) and personal secret tables."""
     # Acquire per-(user, provider) lifecycle advisory locks in deterministic ascending key order
@@ -667,6 +673,8 @@ async def _clear_personal_integrations_and_secrets_in_tx(
     )
 
     for table in _PERSONAL_SECRET_TABLES:
+        if keep_machine_access and table in _MACHINE_ACCESS_TABLES:
+            continue
         await cur.execute(f"DELETE FROM {table} WHERE user_id = %s", (target_uid,))
 
 
@@ -1036,6 +1044,7 @@ async def execute_member_removal_phase1(
                     conn,
                     cur,
                     target_uid=target_uid,
+                    keep_machine_access=mode == "transfer_to_admin",
                 )
 
                 # 6c. Disable Chief of Staff read/write sharing toggle.

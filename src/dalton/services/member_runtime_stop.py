@@ -55,6 +55,29 @@ _TRANSIENT_COMPUTER_STATUSES: frozenset[str] = frozenset(
 )
 
 
+BackupResult = str  # "complete" | "missing" | "unknown"
+
+
+def stop_backup_result(result: Any) -> BackupResult:
+    """What a stop said of its file backup: ``unknown`` unless it reported a skipped count."""
+    if isinstance(result, dict) and result.get("backup_skipped_workspaces") is not None:
+        return "missing" if int(result["backup_skipped_workspaces"]) > 0 else "complete"
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class ComputerStopWatch:
+    """Called around each computer's stop, for a caller that must keep what each one did.
+
+    ``before(computer_id)`` runs before every stop attempt and ``after(computer_id,
+    backup_result)`` once the computer is stopped (``unknown`` for one a reconcile settled
+    without a stop of ours). Either returning False aborts the pass.
+    """
+
+    before: Callable[[str], Awaitable[bool]]
+    after: Callable[[str, BackupResult], Awaitable[bool]]
+
+
 @dataclass
 class RuntimeStopReport:
     """Summary of one ``stop_removed_member_work`` pass."""
@@ -253,6 +276,7 @@ async def _stop_one_computer(
     *,
     stop_attempts: int,
     stop_retry_s: float,
+    watch: ComputerStopWatch | None = None,
 ) -> tuple[str, bool, str | None]:
     """Stop one computer with bounded retries; returns ``(computer_id, settled_stopped, error_or_None)``.
 
@@ -262,13 +286,14 @@ async def _stop_one_computer(
     for attempt in range(attempts):
         if attempt > 0 and not await check_active():
             return (computer_id, False, "aborted")
+        if watch is not None and not await watch.before(computer_id):
+            return (computer_id, False, "aborted")
         try:
             result = await manager.stop_computer(computer_id)
             if isinstance(result, dict):
                 st = str(result.get("status") or "").strip().lower()
                 if st in _TRANSIENT_COMPUTER_STATUSES:
                     raise RuntimeError(f"computer still {st} after stop_computer")
-            return (computer_id, True, None)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -283,6 +308,12 @@ async def _stop_one_computer(
                 return (computer_id, False, f"{type(exc).__name__}: {exc}")
             if stop_retry_s > 0:
                 await asyncio.sleep(stop_retry_s)
+            continue
+        if watch is not None and not await watch.after(
+            computer_id, stop_backup_result(result)
+        ):
+            return (computer_id, False, "aborted")
+        return (computer_id, True, None)
     return (computer_id, False, "exhausted stop attempts")
 
 
@@ -293,11 +324,14 @@ async def _reconcile_and_stop_stopping_computer(
     *,
     stop_attempts: int,
     stop_retry_s: float,
+    watch: ComputerStopWatch | None = None,
 ) -> tuple[str, bool, str | None]:
     """Reconcile a computer in ``stopping`` via existing recovery; stop it if it bounced back to ``running``."""
     from src.server.models.computer import ComputerStatus
 
     if not await check_active():
+        return (computer_id, False, "aborted")
+    if watch is not None and not await watch.before(computer_id):
         return (computer_id, False, "aborted")
     try:
         reconciled = await manager.reconcile_stopping_computer(computer_id)
@@ -324,9 +358,12 @@ async def _reconcile_and_stop_stopping_computer(
             check_active,
             stop_attempts=stop_attempts,
             stop_retry_s=stop_retry_s,
+            watch=watch,
         )
     if st in _TRANSIENT_COMPUTER_STATUSES:
         return (computer_id, False, f"computer still {st}")
+    if watch is not None and not await watch.after(computer_id, "unknown"):
+        return (computer_id, False, "aborted")
     return (computer_id, True, None)
 
 
@@ -336,6 +373,7 @@ async def _stop_active_computers(
     *,
     stop_attempts: int,
     stop_retry_s: float,
+    watch: ComputerStopWatch | None = None,
 ) -> tuple[int, list[str], list[str], bool]:
     from src.server.models.computer import ComputerStatus
     from src.server.services.computer_manager import ComputerManager
@@ -366,6 +404,7 @@ async def _stop_active_computers(
             check_active,
             stop_attempts=stop_attempts,
             stop_retry_s=stop_retry_s,
+            watch=watch,
         )
         for cid in active_ids
     ] + [
@@ -375,6 +414,7 @@ async def _stop_active_computers(
             check_active,
             stop_attempts=stop_attempts,
             stop_retry_s=stop_retry_s,
+            watch=watch,
         )
         for cid in stopping_ids
     ]
@@ -447,6 +487,7 @@ async def stop_removed_member_work(
     still_active: Callable[[], Awaitable[bool]] | None = None,
     stop_attempts: int = _STOP_ATTEMPTS,
     stop_retry_s: float = _STOP_RETRY_S,
+    watch: ComputerStopWatch | None = None,
 ) -> RuntimeStopReport:
     """Cancel all in-flight work of a removed member (no ``started_before`` filter),
     revoke preview capabilities, stop/reconcile computers, and verify durable quiescence.
@@ -593,6 +634,7 @@ async def stop_removed_member_work(
             check_active,
             stop_attempts=stop_attempts,
             stop_retry_s=stop_retry_s,
+            watch=watch,
         )
         report.stopped_computers = stopped
         report.failed_computers.extend(failed)

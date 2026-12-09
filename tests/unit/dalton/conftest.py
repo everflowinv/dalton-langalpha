@@ -43,6 +43,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_member_removal_ledger: keep the real dalton_member_removals DB query (no empty-ledger autouse stub)",
     )
+    config.addinivalue_line(
+        "markers",
+        "real_member_transfer: keep the real transferring-row claim in the member removal worker",
+    )
 
 
 async def _run_off_loop(
@@ -243,6 +247,24 @@ def _empty_member_removal_ledger_by_default(
             )
         yield
     removal_state.reset_member_removal_cache_for_test()
+
+
+@pytest.fixture(autouse=True)
+def _no_member_transfer_claim_by_default(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker tries the transferring-row claim after its other claims come up empty;
+    the worker suites' in-memory databases model only those, so it answers "none" here."""
+    if request.node.get_closest_marker("real_member_transfer"):
+        return
+    from src.dalton.services import member_transfer
+
+    monkeypatch.setattr(
+        member_transfer,
+        "claim_next_member_transfer",
+        create_autospec(member_transfer.claim_next_member_transfer, return_value=None),
+    )
 
 
 @pytest.fixture(autouse=True)
