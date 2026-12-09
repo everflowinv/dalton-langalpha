@@ -10,6 +10,8 @@ import {
   type NotifySectionTask,
 } from '@/components/dalton/AutomationNotifySection';
 import type { CapabilityId } from '@/hooks/useCapabilities';
+import { setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
+import { EVERFLOW_REPORT_PROFILE_CATALOG } from '@/lib/dalton/__tests__/reportProfileCatalogFixture';
 
 const h = vi.hoisted(() => ({
   capabilities: new Set<CapabilityId>(['channel_gateway', 'channel_feishu', 'channel_discord']),
@@ -136,6 +138,10 @@ function baseTask(over: Partial<NotifySectionTask> = {}): NotifySectionTask {
     ...over,
   };
 }
+
+beforeEach(() => {
+  setReportProfileCatalog(EVERFLOW_REPORT_PROFILE_CATALOG);
+});
 
 describe('AutomationNotifySection', () => {
   beforeEach(async () => {

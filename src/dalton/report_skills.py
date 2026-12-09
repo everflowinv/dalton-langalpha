@@ -17,6 +17,12 @@ A report skill declares, in its frontmatter:
 - ``unsupported_ticker_explainer: "<module>:<function>"`` (optional, ``ticker``
   skills) — returns the reason a ticker outside the skill's profiles is not
   supported. Whether a ticker is supported is decided by the profiles alone.
+- ``report_profile_labels: {<profile>: {zh-CN: ..., en-US: ...}}`` (optional) —
+  display names of the listed profiles (``report_profiles`` and
+  ``helper_report_profiles``) for the app's report-type picker;
+- ``report_radar: industry_weekly`` (optional) — the app offers one-click Radar
+  adds from this skill's reports. Skills with ``reads_owner_watchlist`` count
+  as ``owner_watchlist``.
 
 Core code only reads these fields; it never lists report skills by name. Only
 skills the registry currently exposes count: a skill stripped from the core
@@ -43,6 +49,8 @@ class ReportSkill:
     shared_helper_scripts: tuple[str, ...]
     helper_report_profiles: tuple[str, ...]
     unsupported_ticker_explainer: str | None = None
+    profile_labels: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+    radar: str | None = None
 
     @property
     def declares_profiles(self) -> bool:
@@ -59,6 +67,18 @@ def _str_tuple(raw: object) -> tuple[str, ...]:
     if not isinstance(raw, list | tuple):
         return ()
     return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def _labels(raw: object) -> Mapping[str, Mapping[str, str]]:
+    if not isinstance(raw, Mapping):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            str(profile): MappingProxyType({str(k): str(v) for k, v in names.items()})
+            for profile, names in raw.items()
+            if isinstance(names, Mapping)
+        }
+    )
 
 
 def _build(skills_dir: Path) -> Mapping[str, ReportSkill]:
@@ -78,8 +98,16 @@ def _build(skills_dir: Path) -> Mapping[str, ReportSkill]:
             helper_report_profiles=_str_tuple(meta.get("helper_report_profiles")),
             unsupported_ticker_explainer=str(meta.get("unsupported_ticker_explainer") or "").strip()
             or None,
+            profile_labels=_labels(meta.get("report_profile_labels")),
+            radar=str(meta.get("report_radar") or "").strip()
+            or ("owner_watchlist" if meta.get("reads_owner_watchlist") is True else None),
         )
-        if skill.declares_profiles or skill.helper_report_profiles or skill.shared_helper_scripts:
+        if (
+            skill.declares_profiles
+            or skill.helper_report_profiles
+            or skill.shared_helper_scripts
+            or skill.radar
+        ):
             skills[name] = skill
     return MappingProxyType(skills)
 
@@ -123,6 +151,35 @@ def shared_helper_script_paths() -> tuple[str, ...]:
             for path in skill.shared_helper_scripts
         )
     )
+
+
+def report_profile_catalog() -> dict[str, list[dict[str, object]]]:
+    """The report profiles and Radar skills of the exposed skills, for the app.
+
+    ``profiles`` lists each skill's ``report_profiles`` and ``helper_report_profiles``
+    with its display names and Radar kind; profiles from a provider (one per
+    configured ticker) are left out, the app names those itself.
+    """
+    profiles: list[dict[str, object]] = []
+    radar_skills: list[dict[str, object]] = []
+    for skill in _enabled_declarations():
+        for profile in skill.static_profiles:
+            profiles.append(_catalog_entry(skill, profile, skill.radar))
+        for profile in skill.helper_report_profiles:
+            profiles.append(_catalog_entry(skill, profile, None))
+        if skill.radar:
+            radar_skills.append({"skill": skill.name, "radar": skill.radar})
+    return {"profiles": profiles, "radar_skills": radar_skills}
+
+
+def _catalog_entry(skill: ReportSkill, profile: str, radar: str | None) -> dict[str, object]:
+    label = skill.profile_labels.get(profile)
+    return {
+        "profile": profile,
+        "skill": skill.name,
+        "label": dict(label) if label else None,
+        "radar": radar,
+    }
 
 
 def clear_report_skills_cache() -> None:

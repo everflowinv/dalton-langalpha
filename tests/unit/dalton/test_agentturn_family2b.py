@@ -277,7 +277,7 @@ def test_skill_frontmatter_and_registry() -> None:
         assert text.startswith("---\n")
         end = text.find("\n---\n", 4)
         meta = yaml.safe_load(text[4:end])
-        assert set(meta) - {"depends_on_skills", "requires_capabilities"} == {"name", "description", "report_profiles"}
+        assert set(meta) - {"depends_on_skills", "requires_capabilities", "report_profile_labels", "report_radar"} == {"name", "description", "report_profiles"}
         assert meta["name"] == name
         assert "触发词" not in meta["description"]
         assert len(meta["description"]) <= 120

@@ -7,37 +7,12 @@
 import type { Automation } from '@/types/automation';
 import { displaySpelling } from '@/lib/bars/exchanges';
 import type { ManageTask } from '@/pages/Automations/utils/taskKind';
-
-export const OWNER_WATCHLIST_PROFILES: ReadonlySet<string> = new Set([
-  'richard-coverage-weekly',
-  'richard-earnings',
-]);
-
-export const OWNER_WATCHLIST_SKILLS: readonly string[] = [
-  'dalton-richard-coverage-weekly',
-  'dalton-richard-earnings',
-];
-
-export const INDUSTRY_WEEKLY_PROFILES: ReadonlySet<string> = new Set([
-  'ai-app-weekly',
-  'tob-industry-weekly',
-  'china-consumer-weekly',
-  'global-consumer-weekly',
-  'mark-weekly-newenergy',
-  'humanoid-robot-weekly',
-  'us-weekly-movers',
-]);
-
-export const INDUSTRY_WEEKLY_SKILLS: readonly string[] = [
-  'dalton-ai-app-weekly-monitor',
-  'dalton-tob-industry-weekly',
-  'dalton-china-consumer-weekly',
-  'dalton-global-consumer-weekly',
-  'dalton-mark-weekly-newenergy',
-  'dalton-bdc-analyst',
-  'dalton-humanoid-robot-weekly',
-  'dalton-us-weekly-movers',
-];
+import {
+  getReportProfileCatalog,
+  radarProfiles,
+  radarSkills,
+  type ReportProfileCatalog,
+} from './reportProfileCatalog';
 
 const NON_TICKER_ACRONYMS: ReadonlySet<string> = new Set([
   'AI', 'ARR', 'ACV', 'ADR', 'AMC', 'API', 'ARPU', 'B2B', 'B2C', 'BDC', 'BMO', 'BPS',
@@ -58,7 +33,8 @@ function extractReportProfileName(metadata: Record<string, unknown> | null | und
   return '';
 }
 
-/** Return true only for Richard's two company automations that read an owner's personal watchlist.
+/** Return true only for company automations whose report skill reads the owner's personal watchlist
+ *  (`radar: owner_watchlist` in the report-profile catalog).
  *  Matches strictly by `metadata.report_profile` or skill name in `instruction` (never by task `name`).
  */
 export function isOwnerWatchlistCompanyTask(
@@ -67,26 +43,28 @@ export function isOwnerWatchlistCompanyTask(
     | ManageTask
     | null
     | undefined,
+  catalog: ReportProfileCatalog = getReportProfileCatalog(),
 ): boolean {
   if (!automation) return false;
   const scope = 'scope' in automation ? automation.scope : undefined;
   if (scope !== 'company') return false;
   const meta = 'metadata' in automation ? automation.metadata : undefined;
   const profile = extractReportProfileName(meta);
-  if (profile && OWNER_WATCHLIST_PROFILES.has(profile)) return true;
+  if (profile && radarProfiles('owner_watchlist', catalog).has(profile)) return true;
   const instruction = 'instruction' in automation ? String(automation.instruction ?? '').toLowerCase() : '';
-  return OWNER_WATCHLIST_SKILLS.some((skill) => instruction.includes(skill));
+  return radarSkills('owner_watchlist', catalog).some((skill) => instruction.includes(skill));
 }
 
-/** Return true when `automation` belongs to a vertical industry weekly report skill. */
+/** Return true when `automation` belongs to a skill declared `radar: industry_weekly`. */
 export function isIndustryWeeklyAutomation(
   automation: Pick<Automation, 'name' | 'instruction' | 'metadata'> | null | undefined,
+  catalog: ReportProfileCatalog = getReportProfileCatalog(),
 ): boolean {
   if (!automation) return false;
   const profile = extractReportProfileName(automation.metadata);
-  if (profile && INDUSTRY_WEEKLY_PROFILES.has(profile)) return true;
+  if (profile && radarProfiles('industry_weekly', catalog).has(profile)) return true;
   const hay = `${automation.name ?? ''} ${automation.instruction ?? ''}`.toLowerCase();
-  return INDUSTRY_WEEKLY_SKILLS.some((skill) => hay.includes(skill));
+  return radarSkills('industry_weekly', catalog).some((skill) => hay.includes(skill));
 }
 
 /** Normalize an extracted ticker using the app's canonical exchange/class-share spelling. */

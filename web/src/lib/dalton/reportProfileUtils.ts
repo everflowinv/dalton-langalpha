@@ -1,33 +1,17 @@
 import type { ReportProfileConfig } from '@/types/automation';
+import type { ReportProfileCatalog } from './reportProfileCatalog';
 
 export const GENERAL_CARD_REPORT_PROFILE = 'general-card-report';
 
-export const STATIC_REPORT_PROFILE_IDS = [
-  GENERAL_CARD_REPORT_PROFILE,
-  'market-digest-am',
-  'market-digest-pm',
-  'ai-finance-daily',
-  'us-weekly-movers',
-  'x-accounts-daily',
-  'humanoid-robot-weekly',
-  'weekly-trend-impact-scan',
-  'ct-semi-sentiment',
-  'china-consumer-weekly',
-  'global-consumer-weekly',
-  'daily-filing-alert',
-  'tob-industry-weekly',
-  'vip-news-alert',
-  'mark-weekly-newenergy',
-  'tmeet-weekly-minutes',
-  'ai-app-weekly',
-  'richard-earnings',
-  'richard-coverage-weekly',
-  'wiki-auto-ingest',
-  'podcast-weekly',
-  'market-alert-ta-screen',
-] as const;
+/** Profiles no skill declares; the skills' own come from the report-profile catalog. */
+export const STATIC_REPORT_PROFILE_IDS = [GENERAL_CARD_REPORT_PROFILE] as const;
 
 export const KNOWN_REPORT_PROFILE_IDS = new Set<string>(STATIC_REPORT_PROFILE_IDS);
+
+/** Static profiles first, then those the exposed skills declare. */
+export function selectableReportProfileIds(catalog: ReportProfileCatalog): string[] {
+  return [...new Set<string>([...STATIC_REPORT_PROFILE_IDS, ...catalog.profiles.map((item) => item.profile)])];
+}
 
 export function extractReportProfile(metadata: Record<string, unknown> | null | undefined): ReportProfileConfig | null {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;

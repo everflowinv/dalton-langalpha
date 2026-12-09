@@ -2,6 +2,8 @@
 name: dalton-us-weekly-movers
 description: "无人值守的美股周涨跌幅共性周报：按脚本榜单合并主题、核对催化，并用 automation_report 提交卡片。"
 report_profiles: [us-weekly-movers]
+report_profile_labels: {us-weekly-movers: {zh-CN: "美股周度异动", en-US: "US Weekly Movers"}}
+report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
 ---
