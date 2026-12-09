@@ -81,6 +81,9 @@ BACKEND_CONTAINER="${DALTON_BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
 DRAIN_DEADLINE_MIN="${DALTON_DRAIN_DEADLINE_MIN:-15}"
 DRAIN_POLL_S="${DALTON_DRAIN_POLL_S:-30}"
 DRAIN_TARGET="${DALTON_DRAIN_TARGET:-default}"
+LONG_TASK_MIN="${DALTON_DRAIN_LONG_TASK_MIN:-30}"
+LONG_TASK_WAIT_MAX_MIN="${DALTON_DRAIN_LONG_TASK_WAIT_MAX_MIN:-60}"
+NO_WAIT_LONG_TASKS=0
 BACKEND_DRAIN_STARTED=0
 BACKEND_DRAIN_ID=""
 LOCAL_BUILD="${DALTON_LOCAL_BUILD:-0}"; BRIDGE=0; RESEARCH_HOST=0; GATEWAY=0; RECREATE=0; WAIT_FULL_IDLE=0; EXPECT=""; REUSE_BACKUP_MIN=""
@@ -129,7 +132,7 @@ _resolve_deploy_backup_root() {
 
 usage() {
   cat <<'EOF'
-Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--expect-migration dNNN] [--reuse-backup-minutes N]
+Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [--recreate] [--wait-full-idle] [--no-wait-long-tasks] [--expect-migration dNNN] [--reuse-backup-minutes N]
   Waits for backend idle, reads pre-deploy DB revisions, fetches origin once and pins
   TARGET=origin/dalton/main, verifies HEAD is an ancestor of TARGET and migration directories
   are clean (ignoring __pycache__/ and *.pyc), re-checks migration directories and heads right
@@ -177,6 +180,11 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
   --recreate                Recreate backend/crawler containers using explicit Compose files after config check.
   --wait-full-idle          Use legacy wait_backend_idle.sh full-idle waiting before backup and restart instead of
                             bounded Postgres backend drain mode (default deadline: DALTON_DRAIN_DEADLINE_MIN=15 min).
+  --no-wait-long-tasks      Skip two waits, each polling every DALTON_DRAIN_POLL_S for at most
+                            DALTON_DRAIN_LONG_TASK_WAIT_MAX_MIN (default 60) minutes before going on as usual:
+                            before research-host/bridge restarts, for running automations; before the backend
+                            drain, for conversations running longer than DALTON_DRAIN_LONG_TASK_MIN (default 30)
+                            minutes that still have active subagents. For urgent deploys.
   --bridge                  Update com.dalton.research-host (pin expected Guidepoint ownership + drain + kickstart
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
                             research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
@@ -203,6 +211,7 @@ parse_deploy_args() {
       --gateway) GATEWAY=1;;
       --recreate) RECREATE=1;;
       --wait-full-idle) WAIT_FULL_IDLE=1;;
+      --no-wait-long-tasks) NO_WAIT_LONG_TASKS=1;;
       --expect-migration)
         if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
           echo "ERROR: --expect-migration requires a revision argument (e.g. dNNN)" >&2
@@ -9924,6 +9933,79 @@ _print_interrupted_work_items() {
   done <<<"$item_lines"
 }
 
+# Wait while work that a restart would cut short is still running, so it can
+# finish first. Read-only. ``$2`` returns one ``WAIT|<label>|<detail>`` line per
+# item to wait on; only that detail (counts, minutes, short ids, never titles or
+# user text) is printed. Returns when nothing is left, at the
+# LONG_TASK_WAIT_MAX_MIN cap (one monotonic deadline bounds every query and
+# sleep), or when the query fails; the deploy then goes on as usual.
+_wait_for_running_work() {
+  local what="$1" sql="$2"
+  local max_min="${LONG_TASK_WAIT_MAX_MIN:-60}" poll_s="${DRAIN_POLL_S:-30}"
+  local out="" rc=0 line="" n=0 detail="" rem=0 deadline_mono=0 step=0
+  local _tag="" _item=""
+  if [[ "$max_min" =~ ^[0-9]+$ ]]; then max_min=$(( 10#$max_min )); else max_min=60; fi
+  if [[ "$poll_s" =~ ^[0-9]+$ ]] && [ "$(( 10#$poll_s ))" -gt 0 ]; then poll_s=$(( 10#$poll_s )); else poll_s=30; fi
+  deadline_mono=$(( $(_monotonic_now_s) + max_min * 60 ))
+  while :; do
+    rem=$(( deadline_mono - $(_monotonic_now_s) ))
+    if [ "$rem" -le 0 ]; then
+      echo "$(date '+%T') ${what} wait reached ${max_min}m${detail:+ with ${n} still running (${detail})}; proceeding"
+      return 0
+    fi
+    step=15
+    [ "$rem" -lt "$step" ] && step="$rem"
+    set +e
+    out=$(_run_cmd_bounded_timeout "$step" docker exec "${WAIT_BACKEND_IDLE_POSTGRES_CONTAINER:-dalton-langalpha-postgres-1}" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -At -c "$sql" 2>/dev/null)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+      echo "WARN: ${what} check failed (rc=${rc}); proceeding" >&2
+      return 0
+    fi
+    n=0
+    detail=""
+    while IFS= read -r line; do
+      case "$line" in
+        WAIT\|*)
+          IFS='|' read -r _tag _item <<<"$line"
+          n=$(( n + 1 ))
+          detail="${detail:+${detail}, }${_item}"
+          ;;
+      esac
+    done <<<"$out"
+    if [ "$n" -eq 0 ]; then
+      return 0
+    fi
+    rem=$(( deadline_mono - $(_monotonic_now_s) ))
+    [ "$rem" -le 0 ] && continue
+    echo "$(date '+%T') waiting for ${n} ${what} to finish: ${detail} (remaining=${rem}s; --no-wait-long-tasks skips)"
+    step="$poll_s"
+    [ "$rem" -lt "$step" ] && step="$rem"
+    sleep "$step" &
+    ACTIVE_SLEEP_PID=$!
+    wait "$ACTIVE_SLEEP_PID" 2>/dev/null || true
+    ACTIVE_SLEEP_PID=""
+  done
+}
+
+# Before the backend drain: conversations whose current work started more than
+# LONG_TASK_MIN minutes ago and still have subagents running. Only subagent runs
+# started within the last 3 hours count, so an in_progress row left behind by a
+# dead process does not hold every deploy.
+_wait_long_tasks_before_drain() {
+  local long_min="${LONG_TASK_MIN:-30}"
+  if [[ "$long_min" =~ ^[0-9]+$ ]] && [ "$(( 10#$long_min ))" -gt 0 ]; then long_min=$(( 10#$long_min )); else long_min=30; fi
+  _wait_for_running_work "long-running conversation(s)" "SET statement_timeout = '8000'; SELECT 'WAIT|' || left(sr.thread_id::text, 8) || ' ' || floor(EXTRACT(EPOCH FROM NOW() - min(cr.created_at)) / 60)::int || 'm subagents=' || count(*) FROM subagent_runs sr JOIN conversation_responses cr ON cr.conversation_response_id = sr.parent_run_id WHERE sr.status = 'in_progress' AND sr.started_at > NOW() - INTERVAL '3 hours' GROUP BY sr.thread_id HAVING min(cr.created_at) < NOW() - make_interval(mins => ${long_min}) ORDER BY min(cr.created_at);"
+}
+
+# Before research-host / bridge restarts: scheduled automation runs in progress,
+# whose data calls go through those hosts. Only runs whose executor still
+# heartbeats (every 60s) count, so a row left by a dead process does not wait.
+_wait_running_automations_before_host_restart() {
+  _wait_for_running_work "running automation(s)" "SET statement_timeout = '8000'; SELECT 'WAIT|' || left(automation_execution_id::text, 8) || ' ' || floor(EXTRACT(EPOCH FROM NOW() - COALESCE(started_at, created_at)) / 60)::int || 'm' FROM automation_executions WHERE status = 'running' AND heartbeat_at > NOW() - INTERVAL '5 minutes' ORDER BY COALESCE(started_at, created_at);"
+}
+
 _drain_backend_before_restart() {
   local backend_container="${BACKEND_CONTAINER:-dalton-langalpha-backend-1}"
   local probe_out="" probe_rc=1 probe_attempt=1
@@ -11013,6 +11095,9 @@ run_deploy_main() {
   fi
 
   if [ "$research_host_loaded" = "1" ] || [ "$BRIDGE" = "1" ] || [ "$bridge_should_restart" = "1" ] || [ "$host_task_daemon_loaded" = "1" ] || [ "${AUTO_ALPHAENGINE_MCP:-0}" = "1" ]; then
+    if [ "$NO_WAIT_LONG_TASKS" != "1" ]; then
+      _wait_running_automations_before_host_restart
+    fi
     if [ "$research_host_loaded" = "1" ]; then
       if ! EXPECTED_GUIDEPOINT_OWNER=$(_resolve_expected_guidepoint_owner); then
         echo "ERROR: cannot confirm Guidepoint ownership before restarting research-host: reverting (backend not restarted)" >&2
@@ -11110,6 +11195,10 @@ run_deploy_main() {
       fi
     fi
     if [ "$bridge_should_restart" = "1" ]; then
+      # An automation may have started while research-host restarted.
+      if [ "$NO_WAIT_LONG_TASKS" != "1" ]; then
+        _wait_running_automations_before_host_restart
+      fi
       echo "$(date '+%T') draining and restarting researchdata-bridge"
       local _br_pre_pid="" _br_drain_rc=0
       _br_pre_pid=$(_get_launchd_service_pid "com.dalton.researchdata-bridge" || true)
@@ -11237,6 +11326,9 @@ run_deploy_main() {
   # env, --bridge, and compose checks) so no new automatic work starts and the
   # interrupted-work summary reflects live state at restart time.
   if [ "$WAIT_FULL_IDLE" != "1" ]; then
+    if [ "$NO_WAIT_LONG_TASKS" != "1" ]; then
+      _wait_long_tasks_before_drain
+    fi
     if ! _drain_backend_before_restart; then
       echo "ERROR: backend drain failed to start: reverting (backend not restarted)" >&2
       revert_deploy
