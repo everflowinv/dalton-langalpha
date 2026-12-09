@@ -297,18 +297,28 @@ async def chief_of_staff_threads(
     workspace_id: str | None = None,
     thread_id: str | None = None,
     run_id: str | None = None,
+    # DALTON-HOOK(cos-thread-settings): new title for action="rename"
+    title: str | None = None,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
+    # DALTON-HOOK(cos-thread-settings): this turn's messages, for the user-turn check on writes
+    state: Annotated[dict | None, InjectedState] = None,
 ) -> Command:
-    """List the user's threads, stop the turn one is running, or delete one once the user confirms.
+    """List the user's threads, stop the turn one is running, rename, pin or archive one, or delete one once the user confirms.
 
     Args:
-        action: "list", "stop" or "delete". "stop" ends the turn within a few seconds;
-            the thread and what it produced so far stay.
+        action: "list", "stop", "rename", "pin", "unpin", "archive", "unarchive" or
+            "delete". "stop" ends the turn within a few seconds; the thread and what it
+            produced so far stay. "archive" moves the thread out of the thread list and
+            ends its scratchpad, wakeups and running commands; "unarchive" brings it back.
+            A running thread, this one included, is archived from the web. Rename, pin,
+            unpin, archive and unarchive run on a turn the user started, on threads
+            the user started.
         workspace_id: For "list", only this workspace's threads; all of them without it.
-        thread_id: The thread to stop or delete; required for both.
+        thread_id: The thread to act on; required for every action except "list".
         run_id: For "stop", the run_id from the hand-off's delegate_to_analyst result, so
             the stop never ends a turn started there since; omit it to stop whatever the
             thread is running.
+        title: For "rename", the new title, up to 255 characters.
     """
     configurable = config.get("configurable", {})
     user_id = configurable.get("user_id")
@@ -328,8 +338,23 @@ async def chief_of_staff_threads(
         )
     if action == "delete":
         return await threads_delete(user_id, thread_id, tool_call_id)
+    # DALTON-HOOK(cos-thread-settings): rename / pin / archive through the web's PATCH handler
+    from src.dalton.tools.thread_settings import THREAD_UPDATE_ACTIONS, threads_update
+
+    if action == "rename" or action in THREAD_UPDATE_ACTIONS:
+        return await threads_update(
+            user_id,
+            thread_id,
+            action,
+            title,
+            tool_call_id,
+            config=config,
+            messages=list((state or {}).get("messages") or []),
+        )
     return error_command(
-        f"Unknown action: {action}. Use list, stop or delete.", tool_call_id
+        f"Unknown action: {action}. Use list, stop, rename, pin, unpin, archive, "
+        "unarchive or delete.",
+        tool_call_id,
     )
 
 

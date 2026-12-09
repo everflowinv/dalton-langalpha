@@ -318,6 +318,28 @@ class ThreadModelSwitchResult:
     summary_handoff: bool | None = None
 
 
+async def refuse_shared_workspace_thread(thread_id: str) -> dict[str, Any] | None:
+    """Read the thread's auth meta; raise 403 ``shared_thread_setting`` when it
+    sits in a shared workspace, whose model, reasoning effort and fast mode are
+    chosen with each message."""
+    from src.server.database.shared_workspaces import is_holder
+
+    meta = await threads_read.get_thread_auth_meta(thread_id)
+    if meta is not None and (
+        is_holder(meta.get("user_id"))
+        or is_holder(meta.get("workspace_owner_id"))
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "type": "shared_thread_setting",
+                "message": "In a shared workspace a thread's model and "
+                "settings are chosen with each message.",
+            },
+        )
+    return meta
+
+
 async def prepare_thread_model_switch(
     user_id: str,
     thread_id: str,
@@ -340,24 +362,10 @@ async def prepare_thread_model_switch(
     ``effective_default_model``. When ``llm_model`` is NULL, records the
     resolved default model ID as ``pending_previous_model``.
     """
-    from src.server.database.shared_workspaces import is_holder
-
     if model is not None:
         await require_selectable_model(user_id, model)
 
-    meta = await threads_read.get_thread_auth_meta(thread_id)
-    if meta is not None and (
-        is_holder(meta.get("user_id"))
-        or is_holder(meta.get("workspace_owner_id"))
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "type": "shared_thread_setting",
-                "message": "In a shared workspace a thread's model and "
-                "settings are chosen with each message.",
-            },
-        )
+    meta = await refuse_shared_workspace_thread(thread_id)
     switched_from = meta.get("llm_model") if meta is not None else None
     ws_id = str(meta["workspace_id"]) if meta and meta.get("workspace_id") else None
 

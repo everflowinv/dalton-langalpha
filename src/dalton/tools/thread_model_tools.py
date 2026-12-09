@@ -1,5 +1,6 @@
-"""`switch_thread_model`: let the main agent switch the current thread's model
-when explicitly asked by the user in a user-initiated turn.
+"""`switch_thread_model`: let the main agent change the current thread's model,
+reasoning effort and fast mode when explicitly asked by the user in a
+user-initiated turn.
 """
 
 from __future__ import annotations
@@ -15,9 +16,14 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
 from src.dalton.llm.providers import ProviderDisabledError, ensure_provider_enabled
-from src.dalton.llm.thread_model_dalton import switch_thread_model
+from src.dalton.llm.thread_model_dalton import (
+    refuse_shared_workspace_thread,
+    switch_thread_model,
+)
+from src.dalton.tools.thread_settings import http_error_text, patch_thread
 from src.llms.llm import LLM as LLMFactory
 from src.llms.preferences import custom_model, custom_model_names
+from src.llms.reasoning import REASONING_LEVELS
 from src.server.services.llm import user_models
 from src.server.services.llm.claude_code import is_claude_code_model, rows_available
 from src.tools.wakeups.quiet import _last_boundary, _user_steer
@@ -326,40 +332,112 @@ def create_thread_model_tools() -> list[BaseTool]:
 
     @tool("switch_thread_model")
     async def _switch_thread_model(
-        model: str,
         config: RunnableConfig,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        fast_mode: bool | None = None,
         state: Annotated[Optional[dict[str, Any]], InjectedState] = None,
     ) -> str:
-        """Switch only the current thread's model when the user explicitly asks to change it.
-        Do not call this on automated, scheduled, wakeup, report-back, or delegated turns unless the user explicitly asked in a steering message on this turn, and do not use this when only a subagent or delegated task needs a different model (pass the `model` parameter on that call instead).
+        """Change the current thread's model, reasoning effort or fast mode when the user explicitly asks for it.
+        Call it on a turn the user started, or after the user asked for the change in a steering message on this turn; automated, scheduled, wakeup, report-back and delegated turns are refused. When only a subagent or delegated task needs a different model, pass `model` on that call instead.
 
         Args:
-            model: Available model ID or the exact display name of a single model entry (case-insensitive). Built-in Antigravity models use effort-suffixed IDs (e.g. `gemini-4-neon-high-oauth`); if the user gives only a series name (such as `Gemini 4 Neon`) without an effort level, confirm the effort level first.
+            model: Available model ID or the exact display name of a single model entry (case-insensitive). Built-in Antigravity models use effort-suffixed IDs (e.g. `gemini-4-neon-high-oauth`); if the user gives only a series name (such as `Gemini 4 Neon`) without an effort level, confirm the effort level first. Leave it out to keep the current model.
+            reasoning_effort: The thread's reasoning effort: "none", "minimal", "low", "medium", "high", "xhigh" or "max"; "default" returns the thread to the user's Settings. A level the model lacks runs at the nearest level it offers. Leave it out to keep the current setting.
+            fast_mode: True turns the thread's fast mode on, False turns it off. Leave it out to keep the current setting.
 
         Returns:
-            Short status confirmation with the selected model and when it takes effect, or an error listing available models.
+            Short status confirmation of what changed and when it takes effect, or an error explaining why (listing available models or valid effort levels when relevant).
 
-        Tell the user the switch applies from their next message onward and this reply still finishes on the current model.
+        Pass at least one of the three. Tell the user the change applies from their next message onward and this reply still finishes on the current settings.
         """
         messages = list((state or {}).get("messages") or [])
         if not _is_direct_user_turn(config, messages):
             return (
-                "拒绝切换模型：只能在用户本轮明确要求时切换当前对话的模型"
-                "（自动任务、定时唤醒、任务汇报、助手派发和子代理轮次不可调用）。"
+                "拒绝修改：仅在用户本轮明确要求时可修改当前对话的模型、思考强度或快速模式"
+                "（自动任务、定时唤醒、任务汇报、助手派发和子智能体轮次除外）。"
             )
 
         user_id, thread_id = _extract_run_identity(config)
         if not user_id or not thread_id:
-            return "切换模型失败：缺少用户标识或对话标识，无法确定目标对话。"
+            return "修改失败：缺少用户标识或对话标识，无法确定目标对话。"
 
+        if model is None and reasoning_effort is None and fast_mode is None:
+            return "修改失败：请至少传入 model、reasoning_effort 或 fast_mode 之一。"
+
+        tuning: dict[str, Any] = {}
+        if reasoning_effort is not None:
+            effort = reasoning_effort.strip().lower()
+            if effort != "default" and effort not in REASONING_LEVELS:
+                return (
+                    f"修改失败：思考强度 '{reasoning_effort}' 无效，可选："
+                    f"{', '.join(REASONING_LEVELS)}，或 default（恢复设置中的默认值）。"
+                )
+            tuning["reasoning_effort"] = None if effort == "default" else effort
+        if fast_mode is not None:
+            tuning["fast_mode"] = fast_mode
+
+        # Tuning first, so a refused PATCH leaves the model as it was.
+        tuning_parts: list[str] = []
+        if tuning:
+            try:
+                await refuse_shared_workspace_thread(thread_id)
+                await patch_thread(user_id, thread_id, tuning)
+            except HTTPException as exc:
+                detail = exc.detail
+                if isinstance(detail, dict) and detail.get("type") == "shared_thread_setting":
+                    return (
+                        "修改失败：共享工作区中的对话，模型、思考强度和快速模式均需在每条消息里选择，"
+                        "本次未改动模型与对话设置。"
+                    )
+                return f"修改思考强度 / 快速模式失败：{http_error_text(exc)}"
+            if "reasoning_effort" in tuning:
+                effort_value = tuning["reasoning_effort"]
+                tuning_parts.append(
+                    f"思考强度设为 {effort_value}"
+                    if effort_value
+                    else "思考强度恢复为设置中的默认值"
+                )
+            if "fast_mode" in tuning:
+                tuning_parts.append("快速模式已开启" if fast_mode else "快速模式已关闭")
+
+        if model is None:
+            return (
+                f"{'，'.join(tuning_parts)}，从用户的下一条消息起生效；"
+                "本轮仍按当前设置完成。"
+            )
+        changed, label, model_note, row = await _switch_model(
+            config, user_id, thread_id, model
+        )
+        if not tuning_parts:
+            return model_note
+        if changed and tuning.get("reasoning_effort") and not (row or {}).get(
+            "reasoning_effort"
+        ):
+            # A built-in variant carries its own effort; the switch cleared ours.
+            tuning_parts[0] = "所选模型的思考强度随模型固定，未单独设置"
+        if changed:
+            tuning_parts.append(f"模型切换到 {label}")
+        summary = (
+            f"{'，'.join(tuning_parts)}，从用户的下一条消息起生效；"
+            "本轮仍按当前设置完成。"
+        )
+        return summary if changed else f"{summary}{model_note}"
+
+    async def _switch_model(
+        config: RunnableConfig, user_id: str, thread_id: str, model: str
+    ) -> tuple[bool, str, str, dict[str, Any] | None]:
+        """Switch the thread's model: ``(changed, display_label, message, row)``,
+        ``row`` the thread as written; ``changed`` is False when it was refused
+        or already in use."""
         pref = await user_models.get_model_preference(user_id)
         resolved_key, display_label, err = _resolve_model_target(model, pref)
         if err is not None or resolved_key is None or display_label is None:
-            return err or f"未找到模型 '{model}'。"
+            return False, model, err or f"未找到模型 '{model}'。", None
 
         if not _is_runtime_enabled(resolved_key, pref=pref):
             candidates = _format_candidates(_selectable_entries(pref))
-            return f"切换模型失败：模型 {display_label} 在当前服务中未启用。可选模型：{candidates}。"
+            return False, model, f"切换模型失败：模型 {display_label} 在当前服务中未启用。可选模型：{candidates}。", None
 
         try:
             running_run_id = _running_run_id(config)
@@ -378,13 +456,13 @@ def create_thread_model_tools() -> list[BaseTool]:
             msg = detail.get("message") if isinstance(detail, dict) else str(detail)
             if isinstance(detail, dict) and detail.get("type") == "model_unavailable":
                 candidates = _format_candidates(_selectable_entries(pref))
-                return f"切换模型失败：{msg} 可选模型：{candidates}。"
-            return f"切换模型失败：{msg}"
+                return False, model, f"切换模型失败：{msg} 可选模型：{candidates}。", None
+            return False, model, f"切换模型失败：{msg}", None
 
         if not result.changed:
-            return f"当前对话已在使用模型 {display_label}，无需切换。"
+            return False, display_label, f"当前对话已在使用模型 {display_label}，无需切换。", None
 
-        return f"已切换到 {display_label}，从用户的下一条消息起生效；本轮仍由当前模型完成。"
+        return True, display_label, f"已切换到 {display_label}，从用户的下一条消息起生效；本轮仍由当前模型完成。", result.thread
 
     return [_switch_thread_model]
 
