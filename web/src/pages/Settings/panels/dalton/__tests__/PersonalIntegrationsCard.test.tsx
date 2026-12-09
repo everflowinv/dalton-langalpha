@@ -768,16 +768,14 @@ describe('PersonalIntegrationsCard', () => {
     const googleRow = await screen.findByTestId('personal-integration-row-google-calendar');
     const feishuRow = screen.getByTestId('personal-integration-row-feishu-calendar');
 
-    // Read-only copy across card description and both calendar subtitles
+    // Card description and Google subtitle offer confirmed writes; Feishu stays view-only
     expect(
       screen.getByText(
-        '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程和空闲时间。',
+        '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程；Google 日历还可在你确认后新建、修改或删除日程。',
       ),
     ).toBeInTheDocument();
-    expect(googleRow).toHaveTextContent('在私密对话中查看日程和空闲时间。');
+    expect(googleRow).toHaveTextContent('在私密对话中查看日程，并在你确认后新建、修改或删除日程。');
     expect(feishuRow).toHaveTextContent('在私密对话中查看日程和空闲时间。');
-    expect(document.body.textContent).not.toContain('创建、修改或删除日程');
-    expect(document.body.textContent).not.toContain('管理个人日程');
 
     // LangSmith tracing mutual exclusion badge, message, and disabled connect buttons
     expect(googleRow).toHaveTextContent('不可用');
@@ -1316,7 +1314,7 @@ describe('PersonalIntegrationsCard', () => {
     const googleRow = screen.getByTestId('personal-integration-row-google-calendar');
     expect(googleRow.querySelector('.settings-row-label')).toHaveTextContent('Google 日历');
     expect(googleRow.querySelector('.settings-row-desc')).toHaveTextContent(
-      '在私密对话中查看日程和空闲时间。',
+      '在私密对话中查看日程，并在你确认后新建、修改或删除日程。',
     );
   });
 
@@ -1702,7 +1700,8 @@ describe('PersonalIntegrationsCard', () => {
     const googleRow = await screen.findByTestId('personal-integration-row-google-calendar');
     const feishuRow = screen.getByTestId('personal-integration-row-feishu-calendar');
     expect(within(googleRow).getByText('Read-only')).toBeInTheDocument();
-    expect(within(feishuRow).getByText('Can edit')).toBeInTheDocument();
+    // Feishu stays view-only: no writable badge and no grant button.
+    expect(within(feishuRow).queryByText('Can edit')).not.toBeInTheDocument();
     expect(within(feishuRow).queryByTestId('calendar-write-grant')).not.toBeInTheDocument();
 
     fireEvent.click(within(googleRow).getByTestId('calendar-write-grant'));
@@ -1714,7 +1713,7 @@ describe('PersonalIntegrationsCard', () => {
       }),
     );
   });
-  it('shows a Feishu partial write grant as read-only and keeps the grant button', async () => {
+  it('shows no write state or grant button on a Feishu calendar row', async () => {
     h.apiGet.mockResolvedValue({
       data: {
         connectors: [makeConnector('feishu', 'calendar')],
@@ -1734,10 +1733,37 @@ describe('PersonalIntegrationsCard', () => {
         has_personal_integrations: true,
       },
     });
+
+    renderCard();
+
+    const feishuRow = await screen.findByTestId('personal-integration-row-feishu-calendar');
+    expect(within(feishuRow).queryByText('Read-only')).not.toBeInTheDocument();
+    expect(within(feishuRow).queryByText('Can edit')).not.toBeInTheDocument();
+    expect(within(feishuRow).queryByTestId('calendar-write-grant')).not.toBeInTheDocument();
+  });
+  it('re-authorizing a writable calendar does not send the explicit write opt-in', async () => {
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [makeConnector('google', 'calendar')],
+        connections: [
+          makeConnection('google', 'calendar', {
+            client_rotated: true,
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events',
+            ],
+            has_calendar_write_scope: true,
+            preferences: { calendar_write_authorized: true },
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
     h.apiPost.mockResolvedValue({
       data: {
         authorize_url: '',
-        provider: 'feishu',
+        provider: 'google',
         service: 'calendar',
         intent: 'reauth',
         expires_in: 600,
@@ -1746,16 +1772,54 @@ describe('PersonalIntegrationsCard', () => {
 
     renderCard();
 
-    const feishuRow = await screen.findByTestId('personal-integration-row-feishu-calendar');
-    expect(within(feishuRow).getByText('Read-only')).toBeInTheDocument();
-    expect(within(feishuRow).queryByText('Can edit')).not.toBeInTheDocument();
-    fireEvent.click(within(feishuRow).getByTestId('calendar-write-grant'));
+    const googleRow = await screen.findByTestId('personal-integration-row-google-calendar');
+    fireEvent.click(within(googleRow).getByRole('button', { name: '重新授权' }));
     await waitFor(() =>
-      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/feishu/calendar/authorize', {
+      expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar/authorize', {
         switch_account: false,
-        allow_calendar_write: true,
         return_to: '/settings?tab=integrations',
       }),
     );
+  });
+  it.each([
+    { googleOn: true, label: 'on' },
+    { googleOn: false, label: 'off' },
+  ])('Google write description and grant button follow the google_calendar capability ($label)', async ({ googleOn }) => {
+    h.capabilities = new Set<CapabilityId>(
+      googleOn ? ['google_calendar', 'feishu_calendar'] : ['feishu_calendar'],
+    );
+    h.apiGet.mockResolvedValue({
+      data: {
+        // A cached connector flag still says Google is enabled.
+        connectors: [
+          makeConnector('google', 'calendar', { enabled: true }),
+          makeConnector('feishu', 'calendar'),
+        ],
+        connections: [
+          makeConnection('google', 'calendar', {
+            granted_scopes: [
+              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+              'https://www.googleapis.com/auth/calendar.events.readonly',
+            ],
+            has_calendar_write_scope: false,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+
+    renderCard();
+
+    const googleRow = await screen.findByTestId('personal-integration-row-google-calendar');
+    const writeText = 'Google 日历还可在你确认后新建、修改或删除日程';
+    if (googleOn) {
+      expect(within(googleRow).getByTestId('calendar-write-grant')).toBeInTheDocument();
+      expect(document.body.textContent).toContain(writeText);
+    } else {
+      expect(within(googleRow).queryByTestId('calendar-write-grant')).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toContain(writeText);
+      expect(within(googleRow).queryByText(/新建、修改或删除日程/)).not.toBeInTheDocument();
+    }
   });
 });

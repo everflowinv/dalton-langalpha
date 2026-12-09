@@ -516,11 +516,21 @@ def test_r4_subagent_transcript_sanitizes_manifest_description_and_body() -> Non
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
 @pytest.mark.asyncio
 async def test_r4_google_form_saved_then_interrupted_rechecks_version_before_resumed_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Step 2 opens Google writes; this connection is authorized for writes.
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(db_mod.get_connection, return_value=_sample_conn(provider="google")),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     tid = str(uuid4())
     rid = str(uuid4())
     g_cli = create_autospec(GoogleCalendarClientProtocol, instance=True)
@@ -771,7 +781,8 @@ async def test_r4_unconfirmed_create_rejects_fuzzy_title_time_match_and_requires
         return res
 
     idem_key = "dalton-cal:appr-unique-1"
-    # Verify build_google_event_write_args writes extendedProperties.private.dalton_idempotency_key
+    # The Google MCP create_event schema has no extendedProperties, so nothing is sent; a
+    # Google create whose result is unknown is reported as unconfirmed (Case A).
     spec, err = _normalize_calendar_write_request(
         provider="google",
         action="create_event",
@@ -793,10 +804,7 @@ async def test_r4_unconfirmed_create_rejects_fuzzy_title_time_match_and_requires
         idempotency_key=idem_key,
     )
     assert err is None and spec is not None
-    assert (
-        spec["write_payload"]["extendedProperties"]["private"]["dalton_idempotency_key"]
-        == idem_key
-    )
+    assert "extendedProperties" not in spec["write_payload"]
 
     # Case A: Remote has an existing same-title, same-minute event WITHOUT our unique key -> MUST return write_result_unconfirmed!
     g_cli.call_mcp_tool.return_value = {

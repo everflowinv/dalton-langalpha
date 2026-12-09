@@ -76,7 +76,7 @@ const SERVICE_META: Record<
 > = {
   'google:calendar': {
     title: 'Google 日历',
-    subtitle: '在私密对话中查看日程和空闲时间。',
+    subtitle: '在私密对话中查看日程，并在你确认后新建、修改或删除日程。',
     capability: 'google_calendar',
   },
   'feishu:calendar': {
@@ -843,7 +843,10 @@ export function PersonalIntegrationsCard() {
           provider: k.split(':')[0] as PersonalIntegrationProvider,
           service: k.split(':')[1] as PersonalIntegrationService,
           title: meta.title,
-          subtitle: meta.subtitle,
+          subtitle:
+            k === 'google:calendar' && !hasCapability('google_calendar')
+              ? '在私密对话中查看日程。'
+              : meta.subtitle,
           capOn,
           connector,
           connection,
@@ -979,11 +982,15 @@ export function PersonalIntegrationsCard() {
   const hasVisibleGoogleMail = visibleRows.some(
     (row) => row.provider === 'google' && row.service === 'mail',
   );
+  // Google calendar writes follow the live capability only, never a cached connector flag.
+  const googleCalendarWriteOn = hasCapability('google_calendar');
   const cardDescription = hasVisibleGoogleMail
     ? '授权连接你的个人日历或邮箱，查看连接与授权状态。'
     : hasVisibleFeishuMail
       ? '授权连接你的个人日历或飞书邮箱，管理连接与授权状态。'
-      : '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程和空闲时间。';
+      : googleCalendarWriteOn
+        ? '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程；Google 日历还可在你确认后新建、修改或删除日程。'
+        : '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程。';
 
   if (!anyCapEnabled && !hasExistingHistory && !displayBanner && !isLoading) {
     return null;
@@ -1079,8 +1086,14 @@ export function PersonalIntegrationsCard() {
             const calendarWriteGranted = Boolean(
               row.service === 'calendar' && conn?.has_calendar_write_scope,
             );
+            // Feishu calendar stays view-only until its write step opens, so only
+            // Google shows the read-only / writable state and the grant button.
             const showCalendarWriteState = Boolean(
-              row.service === 'calendar' && row.capOn && conn && conn.status === 'connected',
+              row.service === 'calendar' &&
+                row.provider === 'google' &&
+                googleCalendarWriteOn &&
+                conn &&
+                conn.status === 'connected',
             );
             const showCalendarWriteGrantBtn = Boolean(
               showCalendarWriteState && !conn?.client_rotated && !calendarWriteGranted,
@@ -1304,7 +1317,6 @@ export function PersonalIntegrationsCard() {
                               service: row.service,
                               allowTrackerCalendarWrite:
                                 showTrackerWriteCheckbox && grantTrackerWrite,
-                              allowCalendarWrite: calendarWriteGranted,
                             })
                           }
                         >

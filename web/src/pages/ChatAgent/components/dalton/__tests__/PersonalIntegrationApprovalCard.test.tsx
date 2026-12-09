@@ -83,6 +83,81 @@ describe('PersonalIntegrationApprovalCard', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows the main calendar name, attendees, and invite notice on a delete card', () => {
+    const data: ToolApprovalState = {
+      toolName: 'dalton_calendar',
+      server: '',
+      tool: 'dalton_calendar',
+      actionType: 'dalton_calendar_delete_event',
+      approvalId: 'appr-del-2',
+      payloadSha256: 'sha-del-2',
+      riskLevel: 'L2',
+      requiresSecondConfirm: true,
+      actionIndex: 0,
+      actionCount: 1,
+      status: 'pending',
+      reason: null,
+      args: {
+        provider: 'google',
+        provider_label: 'Google 日历',
+        calendar_id: 'primary',
+        summary: 'Partner Call',
+        external_attendees: ['bob@partner.com'],
+        before: {
+          summary: 'Partner Call',
+          location: 'Room 5',
+          attendees: [{ email: 'alice@example.com', self: true }, { email: 'bob@partner.com' }],
+        },
+      },
+    };
+
+    render(<PersonalIntegrationApprovalCard data={data} onApprove={vi.fn()} onReject={vi.fn()} />);
+
+    expect(screen.getByText('日历：主日历')).toBeInTheDocument();
+    expect(screen.getByTestId('calendar-approval-delete-attendees')).toHaveTextContent(
+      '参会人：bob@partner.com',
+    );
+    expect(screen.getByTestId('l2-attendees-warning')).toHaveTextContent(
+      '确认后会向以下参会人发送日程通知',
+    );
+  });
+
+  it('shows the series scope and rules on a recurring delete card and skips empty fields', () => {
+    const data: ToolApprovalState = {
+      toolName: 'dalton_calendar',
+      server: '',
+      tool: 'dalton_calendar',
+      actionType: 'dalton_calendar_delete_event',
+      approvalId: 'appr-del-3',
+      payloadSha256: 'sha-del-3',
+      riskLevel: 'L1',
+      requiresSecondConfirm: false,
+      actionIndex: 0,
+      actionCount: 1,
+      status: 'pending',
+      reason: null,
+      args: {
+        provider: 'google',
+        provider_label: 'Google 日历',
+        calendar_id: 'primary',
+        summary: 'Weekly',
+        location: '',
+        description: '',
+        recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+        recurrence_scope: 'series',
+        before: { summary: 'Weekly' },
+      },
+    };
+
+    render(<PersonalIntegrationApprovalCard data={data} onApprove={vi.fn()} onReject={vi.fn()} />);
+
+    const recurrence = screen.getByTestId('calendar-approval-recurrence');
+    expect(recurrence).toHaveTextContent('这是重复日程：将删除整个系列');
+    expect(recurrence).toHaveTextContent('重复规则：RRULE:FREQ=WEEKLY;BYDAY=MO');
+    expect(screen.queryByTestId('calendar-approval-location')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('calendar-approval-description')).not.toBeInTheDocument();
+  });
+
   it('displays cleared description, removed reminders, and default reminder toggles on update_event card', () => {
     const baseArgs = {
       provider: 'google',
@@ -269,6 +344,45 @@ describe('PersonalIntegrationApprovalCard', () => {
     expect(diffBlock).toHaveTextContent('新增参会人：dave@example.com');
     expect(diffBlock).toHaveTextContent('移除参会人：carol@example.com');
     expect(diffBlock).toHaveTextContent('变更后参会人：bob@example.com、dave@example.com');
+  });
+
+  it('does not show clearing all attendees when the update sends no attendee change', () => {
+    render(
+      <PersonalIntegrationApprovalCard
+        data={{
+          toolName: 'dalton_calendar',
+          server: '',
+          tool: 'dalton_calendar',
+          actionType: 'dalton_calendar_update_event',
+          approvalId: 'appr-upd-noop-att',
+          payloadSha256: 'sha-upd-noop-att',
+          riskLevel: 'L1',
+          requiresSecondConfirm: false,
+          actionIndex: 0,
+          actionCount: 1,
+          status: 'pending',
+          reason: null,
+          args: {
+            provider: 'google',
+            provider_label: 'Google 日历',
+            calendar_id: 'primary',
+            summary: 'Solo Focus',
+            attendees: [],
+            attendees_set: true,
+            attendees_added: [],
+            attendees_removed: [],
+            attendees_cleared: false,
+            before_attendees: [],
+          },
+        }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('calendar-approval-attendees')).not.toHaveTextContent(
+      '清空全部参会人',
+    );
   });
 
   it('prompts user to verify in calendar when approved write returns write_result_unconfirmed', () => {

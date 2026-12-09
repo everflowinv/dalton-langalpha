@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import create_autospec
@@ -185,10 +186,14 @@ def _callback_prefs(
 async def test_allow_calendar_write_requests_write_scopes_and_sets_bit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_db(monkeypatch, [])
+    insert = _patch_db(monkeypatch, [])
 
     g_scopes, _ = await _start("google", allow_calendar_write=True)
     assert GOOGLE_SCOPE_CALENDAR_EVENTS in g_scopes
+    # The explicit tick is recorded on the OAuth state for the callback to read.
+    assert insert.call_args.kwargs["calendar_write_requested"] is True
+    await _start("google")
+    assert insert.call_args.kwargs["calendar_write_requested"] is False
     f_scopes, _ = await _start("feishu", allow_calendar_write=True)
     assert set(FEISHU_CALENDAR_WRITE_SCOPES) <= f_scopes
 
@@ -260,13 +265,27 @@ async def test_read_only_connection_upgrades_in_place_and_keeps_write(
     assert GOOGLE_SCOPE_CALENDAR_EVENTS not in scopes
     assert set(GOOGLE_CALENDAR_MIN_SCOPES) <= scopes
 
-    # 4. Feishu re-authorization keeps write for an authorized connection.
+    # 4. Feishu calendar stays read-only for now: re-authorization carries no write scopes.
     _patch_db(
         monkeypatch,
         [_row("feishu", FEISHU_RW, preferences={"calendar_write_authorized": True})],
     )
     f_scopes, _ = await _start("feishu")
-    assert set(FEISHU_CALENDAR_WRITE_SCOPES) <= f_scopes
+    assert not set(FEISHU_CALENDAR_WRITE_SCOPES) & f_scopes
+
+    # 5. A writable connection that needs re-authorization (or whose OAuth client rotated)
+    #    keeps write on the same account, without counting as an explicit opt-in.
+    for changed in (
+        {"status": IntegrationStatus.NEEDS_REAUTH},
+        {"oauth_client_id": "rotated-client.apps.googleusercontent.com"},
+    ):
+        stale = dc_replace(_row("google", GOOGLE_RW, preferences=prefs), **changed)
+        insert = _patch_db(monkeypatch, [stale])
+        scopes, _ = await _start("google")
+        assert GOOGLE_SCOPE_CALENDAR_EVENTS in scopes
+        assert insert.call_args.kwargs["calendar_write_requested"] is False
+        kept, _ = _callback_prefs("google", " ".join(scopes), GOOGLE_RW)
+        assert kept["calendar_write_authorized"] is True
 
 
 def test_bit_clears_when_write_scope_disappears_or_after_reconnect() -> None:
@@ -383,20 +402,26 @@ def test_bit_false_with_write_scope_in_token_is_not_authorized() -> None:
 
 
 @pytest.mark.parametrize(
-    ("old_account_authorized", "b_scopes", "expect_write", "expect_partial"),
+    ("old_account_authorized", "ticked", "b_scopes", "expect_write", "expect_partial"),
     [
         # A holds write; default re-authorization keeps write in the request; user picks B.
-        (True, GOOGLE_RW, False, False),
+        (True, False, GOOGLE_RW, False, False),
         # Same, and B declines write on the consent page: the partial grant is still reported.
-        (True, GOOGLE_RO, False, True),
+        (True, False, GOOGLE_RO, False, True),
         # A is read-only; the member explicitly asks for write and picks B.
-        (False, GOOGLE_RW, True, False),
+        (False, True, GOOGLE_RW, True, False),
+        # The member ticks write while A already holds it: B keeps write.
+        (True, True, GOOGLE_RW, True, False),
+        # Race: A's row turned read-only after the request started without a tick; the
+        # callback reads only the OAuth state, so B still starts read-only.
+        (False, False, GOOGLE_RW, False, False),
     ],
 )
 @pytest.mark.asyncio
 async def test_account_change_on_reauth_does_not_carry_write(
     monkeypatch: pytest.MonkeyPatch,
     old_account_authorized: bool,
+    ticked: bool,
     b_scopes: str,
     expect_write: bool,
     expect_partial: bool,
@@ -439,6 +464,7 @@ async def test_account_change_on_reauth_does_not_carry_write(
         baseline_oauth_client_id=GOOGLE_CLIENT_ID,
         baseline_provider_account_id="sub-a",
         baseline_auth_epoch=1,
+        calendar_write_requested=ticked,
     )
     monkeypatch.setattr(
         oauth_mod,
@@ -514,3 +540,137 @@ async def test_account_change_on_reauth_does_not_carry_write(
         explicit_write_requested=staged["_tracker_write_requested"],
     )
     assert confirmed["calendar_write_authorized"] is expect_write
+
+
+@pytest.mark.asyncio
+async def test_same_account_reauth_keeps_personal_write_without_enabling_tracker_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Tracker owner, personal write on, tracker write off; the OAuth client rotated and the
+    # member re-authorizes the same account without ticking anything.
+    set_active_snapshot(
+        build_snapshot(
+            revision=1,
+            rows={
+                GOOGLE_OAUTH_CLIENT_ID_KEY: GOOGLE_CLIENT_ID,
+                GOOGLE_OAUTH_CLIENT_SECRET_KEY: "g-secret",
+            },
+        )
+    )
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "unit-test-encryption-key-0123456789")
+    monkeypatch.setattr(
+        oauth_mod,
+        "is_tracker_calendar_owner",
+        create_autospec(oauth_mod.is_tracker_calendar_owner, return_value=True),
+    )
+    now = datetime.now(UTC)
+    old_row = dc_replace(
+        _row(
+            "google",
+            GOOGLE_RW,
+            preferences={
+                "calendar_write_authorized": True,
+                "tracker_calendar_write_authorized": False,
+            },
+            account="sub-a",
+        ),
+        oauth_client_id="old-client.apps.googleusercontent.com",
+    )
+    state = OAuthStateRow(
+        state_hash="b" * 64,
+        user_id="user-1",
+        auth_mode="supabase",
+        session_id="sess-1",
+        user_email="alice@example.com",
+        provider="google",
+        service="calendar",
+        oauth_client_id=GOOGLE_CLIENT_ID,
+        intent="reauth",
+        requested_scopes=GOOGLE_RW,
+        redirect_uri="https://dalton.example.com/api/v1/dalton/integrations/google/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier",
+        expected_provider_account_id="sub-a",
+        baseline_existed=True,
+        baseline_oauth_client_id="old-client.apps.googleusercontent.com",
+        baseline_provider_account_id="sub-a",
+        baseline_auth_epoch=1,
+        calendar_write_requested=False,
+    )
+    monkeypatch.setattr(
+        oauth_mod,
+        "_claim_google_oauth_state_coordinated",
+        create_autospec(
+            oauth_mod._claim_google_oauth_state_coordinated, return_value=(state, False, False)
+        ),
+    )
+    monkeypatch.setattr(
+        oauth_mod,
+        "_verify_original_session_for_callback",
+        create_autospec(oauth_mod._verify_original_session_for_callback, return_value=None),
+    )
+    for name, value in (
+        ("has_running_local_purge_for_service", False),
+        ("has_inflight_google_revoke_for_project_sub", False),
+        ("has_other_user_google_account_claim", False),
+        ("get_connection", old_row),
+        ("list_user_connections", [old_row]),
+        ("delete_oauth_state", None),
+    ):
+        monkeypatch.setattr(
+            oauth_mod.db, name, create_autospec(getattr(db_mod, name), return_value=value)
+        )
+    finalize_spy = create_autospec(oauth_mod._finalize_connection)
+    stage_spy = create_autospec(oauth_mod._stage_pending_confirmation)
+    monkeypatch.setattr(oauth_mod, "_finalize_connection", finalize_spy)
+    monkeypatch.setattr(oauth_mod, "_stage_pending_confirmation", stage_spy)
+    monkeypatch.setattr(
+        oauth_mod,
+        "_revoke_abandoned_google_token",
+        create_autospec(oauth_mod._revoke_abandoned_google_token),
+    )
+
+    g_client = create_autospec(GoogleOAuthClient, instance=True)
+    g_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token="at-a",
+        refresh_token="rt-a",
+        expires_at=now + timedelta(hours=1),
+        scope=GOOGLE_RW,
+        id_token="id.token.a",
+    )
+    g_client.verify_id_token.return_value = GoogleIdTokenClaims(
+        sub="sub-a",
+        email="alice@example.com",
+        email_verified=True,
+        aud=GOOGLE_CLIENT_ID,
+        iss="https://accounts.google.com",
+        exp=int((now + timedelta(hours=1)).timestamp()),
+    )
+
+    res = await oauth_mod.handle_oauth_callback(
+        provider="google",
+        code="code-a",
+        state="raw-state",
+        google_client=g_client,
+        revoker=create_autospec(RemoteRevoker, instance=True),
+    )
+    assert res.status == "confirmation_required"
+    finalize_spy.assert_not_awaited()
+    staged = stage_spy.call_args.kwargs["preferences"]
+    assert staged["calendar_write_authorized"] is True
+    assert staged["tracker_calendar_write_authorized"] is False
+
+    # Confirmation re-converges exactly as confirm_pending_integration does.
+    confirmed, _ = oauth_mod._converge_preferences_for_scopes(
+        "google",
+        "calendar",
+        GOOGLE_RW.split(),
+        {k: v for k, v in staged.items() if not k.startswith("_")},
+        user_id="user-1",
+        explicit_write_requested=staged["_tracker_write_requested"],
+        tracker_write_requested=staged.get("_tracker_only_requested"),
+    )
+    assert confirmed["calendar_write_authorized"] is True
+    assert confirmed["tracker_calendar_write_authorized"] is False

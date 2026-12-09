@@ -990,17 +990,19 @@ async def test_dalton_calendar_dual_provider_read_merges_with_labels_and_write_a
     assert get_res["needs_provider_choice"] is True
     assert set(get_res["available_providers"]) == {"google", "feishu"}
 
-    # Batch 1 read-only: write actions are rejected at entry
+    # Writes with both platforms connected ask the user to pick a platform first
     write_cmd = await tool_obj.coroutine(
         action="create_event",
         provider="auto",
+        summary="Sync",
+        start_time="2026-12-02T08:00:00+08:00",
+        end_time="2026-12-02T09:00:00+08:00",
         config=cfg,
         tool_call_id="tc-write",
     )
     write_res = _tool_payload(write_cmd)
     assert write_res["ok"] is False
-    assert write_res["error"] == "write_actions_disabled"
-    assert write_res["message"] == "当前版本只支持查看日程和空闲时间"
+    assert write_res["needs_provider_choice"] is True
 
 
 def test_dalton_calendar_check_availability_computes_busy_and_free_slots() -> None:
@@ -1032,7 +1034,7 @@ def test_dalton_calendar_check_availability_computes_busy_and_free_slots() -> No
     assert res["free"][1]["duration_minutes"] == 90
 
 
-@pytest.mark.skip(reason="Batch 1 personal calendar is read-only; write actions deferred to next batch")
+@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_dalton_calendar_write_l1_and_l2_attendees_hitl_confirmation_flow(
     monkeypatch: pytest.MonkeyPatch,
