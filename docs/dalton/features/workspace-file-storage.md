@@ -90,7 +90,7 @@
      2. **按桶角色区分三条受管生命周期规则（`src/dalton/storage_bucket_rules.py:18-28, 151-205`）**：
         - **主桶 `ROLE_MAIN`（Everflow `dalton-main`、核心安装 `dalton-storage`）**：① `<prefix>uploads/` 当前版本 2 天过期；② 全桶非当前版本 `NoncurrentVersionExpiration: 30 天`（保障本机拉取窗口与 14 天日备镜像池按需补拉）；③ `ExpiredObjectDeleteMarker: true` 清理孤立删除标记。
         - **辅桶 `ROLE_SECONDARY`（Everflow `dalton-asr`、核心安装 `chat-uploads`）**：① `<prefix>transcriptions/` 当前版本 7 天过期（回收超龄转写源音频，同时保留聊天附件 `chat-uploads/` 长期可读）；② 全桶非当前版本 30 天过期；③ 清理孤立删除标记（省略主桶专用的 `<prefix>uploads/` 2 天过期）。
-   - **边缘网关与浏览器外链收口**：双形态 `Caddyfile` 仅只读反代 `GET/HEAD /storage/avatars/*`（剥离 `versionId` 查询参数），其余 `/storage/*` 返 `404`；通过 `# DALTON-HOOK(storage-private-bucket-urls)`（默认 `workspace_files.public_bucket_urls: false`）收口 `download_link.py`、`image_capture.py`（`src/ptc_agent/agent/middleware/image_capture.py` 与 `src/server/services/persistence/image_capture.py`）及 `multimodal_context.py` 三处浏览器直链。
+   - **边缘网关与浏览器外链收口**：双形态 `Caddyfile` 仅只读反代 `GET/HEAD /storage/avatars/*`（剥离 `versionId` 查询参数），其余 `/storage/*` 返 `404`；通过 `# DALTON-HOOK(storage-private-bucket-urls)` 固定走私有模式，`download_link.py` 恒返回 `None` 改由后端 `dl_token` 与鉴权流接口提供下载，`image_capture.py`（`src/harness/agent/middleware/image_capture.py` 与 `src/server/services/persistence/image_capture.py`）与 `multimodal_context.py` 仅写入 `private-media/` 内部对象键并由 AU1 受控媒体路由重写为鉴权后端地址。
 
 ---
 
@@ -244,7 +244,7 @@ flowchart LR
 | `data/research_cache` | 2.7 GB | 可能含已消耗付费配额拉取的研报切片 | 首批保留，逐脚本核实后再评估 |
 | `cn_screening_*/data`、`hkus_shr_*/data` | 4.6 GB | 命名宽泛，可能混有手工股票池与因子权重 | 首批保留，后续引导写入 `*/data/cache/` 后按通配符排除 |
 
-在 `src/ptc_agent/core/sandbox/wsfiles_transfer_runtime.py:288` 的 `_Exclusions` 新增 Glob（通配符路径匹配）字段 `exclude_rel_globs`（硬编码保护 `.git` 与 `work/uploads`），经 `# DALTON-HOOK(workspace-file-exclusions)` 注入 `transfer.py:515` 的 `exclusion_spec()`；在 `dalton.yaml` 与 `dalton.core.yaml` 配置空列表 `workspace_files: { public_bucket_urls: false, write_inline_only: false, exclude_dir_names: [], exclude_rel_dirs: [], exclude_rel_globs: [] }`（支持 `DALTON_WSFILES_EXCLUDE_REL_DIRS` / `DALTON_WSFILES_EXCLUDE_REL_GLOBS` 覆盖）。
+在 `src/ptc_agent/core/sandbox/wsfiles_transfer_runtime.py:288` 的 `_Exclusions` 新增 Glob（通配符路径匹配）字段 `exclude_rel_globs`（硬编码保护 `.git` 与 `work/uploads`），经 `# DALTON-HOOK(workspace-file-exclusions)` 注入 `transfer.py:515` 的 `exclusion_spec()`；在 `dalton.yaml` 与 `dalton.core.yaml` 配置空列表 `workspace_files: { write_inline_only: false, exclude_dir_names: [], exclude_rel_dirs: [], exclude_rel_globs: [] }`（支持 `DALTON_WSFILES_EXCLUDE_REL_DIRS` / `DALTON_WSFILES_EXCLUDE_REL_GLOBS` 覆盖）。
 
 ---
 

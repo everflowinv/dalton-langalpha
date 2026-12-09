@@ -31,6 +31,13 @@ def _held(events, *, moving=False):
 _PATHS = {'report/charts/x.png'}
 
 
+# DALTON-HOOK(storage-private-bucket-urls): bridge private key refs to upstream get_public_url assertion
+@pytest.fixture(autouse=True)
+def _bridge_public_image_url(monkeypatch):
+    from tests.unit.dalton._upstream_url_bridge import bridge_captured_image_url
+    bridge_captured_image_url(monkeypatch)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('late', [False, True])
 async def test_capture_reads_the_project_folder_outside_the_run_context(monkeypatch, late):
@@ -48,8 +55,6 @@ async def test_capture_reads_the_project_folder_outside_the_run_context(monkeypa
     project = ProjectContext('ws-a', 'alpha-ab12')
     assert current_project() is None
     monkeypatch.setattr('src.server.services.persistence.image_capture.is_storage_enabled', lambda: True)
-    # DALTON-HOOK(storage-private-bucket-urls): opt into public bucket URLs to exercise upstream late capture
-    monkeypatch.setenv('DALTON_WSFILES_PUBLIC_BUCKET_URLS', '1')
     monkeypatch.setattr('harness.agent.middleware.image_capture.upload_bytes', lambda *args: True)
     monkeypatch.setattr('harness.agent.middleware.image_capture.get_public_url', lambda key: 'https://images.example/'+key)
     placement = AsyncMock(return_value=SimpleNamespace(

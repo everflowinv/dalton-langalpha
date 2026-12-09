@@ -29,7 +29,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage
 from langgraph.config import get_config
 
-from src.utils.storage import get_public_url, is_storage_enabled, upload_bytes
+from src.utils.storage import is_storage_enabled, upload_bytes  # DALTON-HOOK(storage-private-bucket-urls)
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +132,9 @@ async def capture_sandbox_images(
             # upload_bytes is sync (boto3) — run in thread to avoid blocking
             if await asyncio.to_thread(upload_bytes, key, content, content_type):
                 logger.info(f"[IMAGE_CAPTURE] Uploaded {path} → {key}")
-                # DALTON-HOOK(storage-private-bucket-urls): store private key ref (served via AU1 media route) when public_bucket_urls=false
+                # DALTON-HOOK(storage-private-bucket-urls): store private key ref (served via AU1 media route)
                 from src.dalton.private_bucket_urls import format_captured_image_ref
-                return path, format_captured_image_ref(key, public_url_fn=get_public_url)
+                return path, format_captured_image_ref(key)
         except Exception as e:
             logger.warning(f"[IMAGE_CAPTURE] Failed to capture {path}: {e}")
         return None

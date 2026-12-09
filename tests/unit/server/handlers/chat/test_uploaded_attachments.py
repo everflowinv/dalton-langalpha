@@ -23,6 +23,13 @@ from src.server.utils.multimodal_context import build_attachment_metadata
 
 pytestmark = pytest.mark.asyncio
 
+
+# DALTON-HOOK(storage-private-bucket-urls): bridge private object_key metadata to upstream url assertions
+@pytest.fixture(autouse=True)
+def _bridge_attachment_url(monkeypatch):
+    from tests.unit.dalton._upstream_url_bridge import bridge_attachment_url
+    bridge_attachment_url(monkeypatch)
+
 USER = "user-1"
 IMAGE_ID = "00000000-0000-4000-8000-000000000001"
 CSV_ID = "00000000-0000-4000-8000-000000000002"
@@ -239,9 +246,7 @@ async def test_an_id_that_resolves_to_nothing_is_said_and_the_rest_still_goes_in
     assert len(sandbox.files) == 1
 
 
-async def test_history_links_a_stored_upload_without_storing_it_again(monkeypatch):
-    # DALTON-HOOK(storage-private-bucket-urls): opt into public bucket URLs when exercising upstream attachment links
-    monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
+async def test_history_links_a_stored_upload_without_storing_it_again():
     request = _request(("file", CSV_ID, "prices.csv"), ("pdf", IMAGE_ID, "memo.pdf"))
     rows = [
         _stored(CSV_ID, "prices.csv", "text/csv", 40),
@@ -382,9 +387,7 @@ async def test_a_steer_naming_uploaded_files_is_allowed_to_steer():
     assert steer_allowed(inline, dispatched=False, steerable=True)
 
 
-async def test_a_history_link_keeps_a_name_with_url_characters_whole(monkeypatch):
-    # DALTON-HOOK(storage-private-bucket-urls): opt into public bucket URLs when exercising upstream link encoding
-    monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
+async def test_a_history_link_keeps_a_name_with_url_characters_whole():
     key = f"attachments/{CSV_ID}/chart#1 v2?.png"
     attachments = TurnAttachments([turns._from_row(_stored(CSV_ID, "chart#1 v2?.png", "image/png", 4) | {"object_key": key}, None)])
     with patch("src.server.utils.multimodal_context.get_public_url", lambda k: f"https://cdn.invalid/{k}"):
@@ -444,9 +447,7 @@ def test_a_file_the_browser_sent_without_a_type_takes_the_type_its_name_implies(
     assert declared_type("", "blob.unknownext") == "application/octet-stream"
 
 
-async def test_two_inline_files_of_one_name_are_two_objects(monkeypatch):
-    # DALTON-HOOK(storage-private-bucket-urls): opt into public bucket URLs when exercising upstream attachment uploads
-    monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
+async def test_two_inline_files_of_one_name_are_two_objects():
     data = "data:text/csv;base64," + base64.b64encode(b"a,b\n").decode()
     ctx = [{"type": "file", "data": data, "description": "same.csv"}] * 2
     attachments = await turns.resolve_turn_attachments(ctx, USER)

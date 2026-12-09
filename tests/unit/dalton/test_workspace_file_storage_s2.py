@@ -1298,13 +1298,12 @@ class TestDownloadTicket:
         mock_dl.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_download_link_sign_skips_when_browser_endpoint_empty(
+    async def test_download_link_sign_always_skips_in_private_mode(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         mock_signed = create_autospec(
             download_link.get_signed_url, return_value="https://browser.example.com/signed"
         )
-        monkeypatch.setenv("DALTON_WSFILES_PUBLIC_BUCKET_URLS", "1")
         monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "")
         with patch.object(download_link, "get_signed_url", mock_signed):
             res_empty = await download_link._sign("u-1", "a" * 64, "big.bin")
@@ -1314,8 +1313,8 @@ class TestDownloadTicket:
         monkeypatch.setenv("STORAGE_BROWSER_ENDPOINT_URL", "https://browser.example.com")
         with patch.object(download_link, "get_signed_url", mock_signed):
             res_set = await download_link._sign("u-1", "a" * 64, "big.bin")
-        assert res_set == "https://browser.example.com/signed"
-        mock_signed.assert_called_once()
+        assert res_set is None
+        mock_signed.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_download_url_ticket_issuance_boundaries(
@@ -1661,14 +1660,12 @@ class TestExclusionGlobs:
         assert "workspace_files" in raw_everflow
         assert "workspace_files" in raw_core
         assert raw_everflow["workspace_files"] == {
-            "public_bucket_urls": False,
             "write_inline_only": False,
             "exclude_dir_names": [],
             "exclude_rel_dirs": [],
             "exclude_rel_globs": [],
         }
         assert raw_core["workspace_files"] == {
-            "public_bucket_urls": False,
             "write_inline_only": False,
             "exclude_dir_names": [],
             "exclude_rel_dirs": [],

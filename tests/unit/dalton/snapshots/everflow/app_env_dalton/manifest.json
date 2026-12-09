@@ -41,35 +41,13 @@
       "enabled": false
     },
     "autonomy": {
-      "backoff": {
-        "base_hours": 24.0,
-        "max_days": 30.0
-      },
       "data_health_timeout_s": 600.0,
       "enabled": true,
-      "est_cost_by_kind": {
-        "bullbear": 2.5,
-        "earnings_deep": 6.0,
-        "earnings_flash": 1.2,
-        "earnings_preview": 2.5,
-        "filing_review": 1.5,
-        "full_coverage": 12.0,
-        "initial_coverage": 4.5,
-        "question_followup": 1.5,
-        "stock_move": 1.2,
-        "thesis_delta": 1.0,
-        "topic_research": 5.0,
-        "weekly_review": 4.0
-      },
-      "event_reserve_ratio": 0.2,
-      "min_wake_usd": 0.5,
       "preflight_timeout_s": 45.0,
       "preflight_timeout_streak": 3,
-      "reserve_for_events_usd": 5.0,
       "timezone": "Asia/Shanghai",
       "unattended_cash_fallback_enabled": false,
-      "unattended_cash_fallback_models": [],
-      "vendor_quota_alert_ratio": 0.8
+      "unattended_cash_fallback_models": []
     },
     "budget": {
       "admission_floor_usd": 0.25,
@@ -92,7 +70,6 @@
     "computer_cli_tokens": {
       "enabled": false
     },
-    "configured_pm_user_ids": [],
     "conversations": {
       "embedding_dimensions": 3072,
       "embedding_model": "gemini-embedding-2-preview",
@@ -180,10 +157,6 @@
       "audit_prompt_version": "audit_v1",
       "audit_timeout_s": 300.0,
       "audit_total_timeout_s": 1800.0,
-      "consensus_providers": [
-        "estimates:",
-        "yf_analysis"
-      ],
       "enabled": true,
       "language_model": "",
       "max_file_bytes": 20971520,

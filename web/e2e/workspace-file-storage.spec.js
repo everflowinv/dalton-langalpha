@@ -1,6 +1,6 @@
 /**
  * Playwright E2E acceptance tests for Workspace File Storage Batch 1 Step 4:
- *   1. Private bucket containment (`public_bucket_urls=false`):
+ *   1. Private bucket containment (fixed private mode):
  *      - Stopped workspace large-file download uses 60-second `dl_token`
  *        (`/api/v1/dalton/workspace-files/download?dl_token=...`), never a
  *        direct object-storage or presigned S3 URL.

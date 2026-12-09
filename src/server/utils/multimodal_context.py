@@ -175,7 +175,7 @@ async def build_attachment_metadata(
         else f"private-media/attachments/{batch_id}"
     )
 
-    # DALTON-HOOK(storage-private-bucket-urls): store AU1-verifiable object_key instead of direct bucket URL when public_bucket_urls=false
+    # DALTON-HOOK(storage-private-bucket-urls): store AU1-verifiable object_key (served via AU1 media route)
     from src.dalton.private_bucket_urls import attach_private_attachment_ref
 
     async def entry(att: TurnAttachment) -> Dict[str, Any]:
@@ -187,7 +187,6 @@ async def build_attachment_metadata(
                     meta,
                     object_key=source.object_key,
                     attachment_id=source.attachment_id,
-                    public_url_fn=_object_url,
                 )
             return meta
         if is_storage_enabled():
@@ -205,11 +204,7 @@ async def build_attachment_metadata(
                     content_type=served_type(normalize_mime(att.mime_type)),
                 )
                 if stored:
-                    attach_private_attachment_ref(
-                        meta,
-                        object_key=storage_key,
-                        public_url_fn=_object_url,
-                    )
+                    attach_private_attachment_ref(meta, object_key=storage_key)  # DALTON-HOOK(storage-private-bucket-urls)
             except Exception:
                 logger.warning("Failed to upload attachment %r", safe_key, exc_info=True)
         return meta
