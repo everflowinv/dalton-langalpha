@@ -54,6 +54,8 @@ from src.dalton.workflows.contracts import (
     validate_contract,
 )
 
+pytestmark = pytest.mark.usefixtures("yaml_mandate_without_db")
+
 MIGRATION_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"

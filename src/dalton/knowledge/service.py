@@ -17,6 +17,7 @@ from src.dalton.database.knowledge import VersionConflict
 from src.dalton.knowledge.ops import (
     OpError,
     _ensure_nested_ids_and_defaults,
+    apply_hurdles_snapshot,
     apply_ops,
     diff_documents,
     repair_knowledge_ops,
@@ -795,6 +796,21 @@ async def write_version_files_to_backend(
     return notes
 
 
+async def thesis_hurdles_baseline(workspace_id: str) -> tuple[dict[str, Any] | None, Any]:
+    """``(old_doc, mandate)`` for the thesis hurdles snapshot (§12.9).
+
+    The latest valid thesis keeps its snapshot (``old_doc``); only a thesis with
+    no valid version yet takes the workspace's effective hurdles (``mandate``).
+    """
+    row = await db_knowledge.latest_valid_version(workspace_id, "thesis")
+    content = row.get("content") if isinstance(row, dict) else None
+    if isinstance(content, dict) and "_raw" not in content:
+        return content, None
+    from src.dalton.mandate import get_effective_mandate
+
+    return None, await get_effective_mandate(workspace_id)
+
+
 async def apply_update(
     *,
     user_id: str,
@@ -888,6 +904,14 @@ async def apply_update(
         if existing_raw:
             try:
                 parsed = json.loads(existing_raw)
+                if doc_key == "thesis" and isinstance(parsed, dict):
+                    # Imported as the first version: a new thesis, so the
+                    # server snapshots the effective hurdles (file values ignored).
+                    from src.dalton.mandate import get_effective_mandate
+
+                    apply_hurdles_snapshot(
+                        parsed, None, await get_effective_mandate(workspace_id)
+                    )
                 init_models_doc: dict[str, Any] | None = None
                 init_agenda_doc: dict[str, Any] | None = None
                 init_debate_doc: dict[str, Any] | None = None
@@ -1015,6 +1039,11 @@ async def apply_update(
         else None
     )
 
+    thesis_mandate = None
+    hurdles_base: dict[str, Any] | None = None
+    if doc_key == "thesis":
+        hurdles_base, thesis_mandate = await thesis_hurdles_baseline(workspace_id)
+
     # Step 3: Repair & apply ops -> server fields -> validate schema & 3 hard invariants
     try:
         repaired_ops, repair_warnings = repair_knowledge_ops(doc_key, base_doc, ops)
@@ -1045,7 +1074,10 @@ async def apply_update(
             reason=reason,
             now=now,
             evidence_ids=ev_ids or None,
+            mandate=thesis_mandate,
         )
+        if doc_key == "thesis":
+            apply_hurdles_snapshot(new_doc, hurdles_base, thesis_mandate)
     except OpError as e:
         op_problems = [{"code": e.code, "path": e.path, "message": e.message}]
         schema_hint = _format_expected_structures(doc_key, op_problems)
@@ -1126,7 +1158,10 @@ async def apply_update(
                 now=now,
                 old_doc=valid_base_doc,
                 evidence_ids=ev_ids or None,
+                mandate=thesis_mandate,
             )
+            if doc_key == "thesis":
+                apply_hurdles_snapshot(new_doc, hurdles_base, thesis_mandate)
             val = validate_update(
                 doc_key,
                 valid_base_doc,

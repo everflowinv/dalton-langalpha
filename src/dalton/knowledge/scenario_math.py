@@ -21,6 +21,17 @@ STANDARD_B_ROWS: tuple[float, ...] = (0.25, 0.50)
 MAX_STATE_WIDTH_RATIO = 0.25
 
 
+def _mandate_defaults() -> dict[str, float]:
+    """Hurdle defaults from ``dalton.yaml`` ``mandate:`` (the single default table)."""
+    from src.dalton.settings import get_dalton_mandate_settings
+
+    return {k: float(v) for k, v in get_dalton_mandate_settings().model_dump().items()}
+
+
+def _mandate_value(value: float | None, key: str) -> float:
+    return float(value) if value is not None else _mandate_defaults()[key]
+
+
 def _to_float(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
@@ -236,10 +247,12 @@ def validate_states_order(states_by_name: dict[str, dict[str, Any]]) -> dict[str
 def compute_long_hurdle(
     p0: float,
     horizon_months: int | float,
-    long_hurdle_annual: float = 0.15,
-    min_total_return: float = 0.10,
+    long_hurdle_annual: float | None = None,
+    min_total_return: float | None = None,
 ) -> float:
     """Compute Long terminal hurdle `H_L = P0 * max((1 + h_L)^T, 1 + min_total_return)` (§4.2, §12.1)."""
+    long_hurdle_annual = _mandate_value(long_hurdle_annual, "long_hurdle_annual")
+    min_total_return = _mandate_value(min_total_return, "min_total_return")
     t_years = float(horizon_months) / 12.0
     compounded = (1.0 + float(long_hurdle_annual)) ** t_years
     floor_mult = 1.0 + float(min_total_return)
@@ -249,7 +262,7 @@ def compute_long_hurdle(
 def compute_short_hurdle(
     p0: float,
     horizon_months: int | float,
-    short_hurdle_annual: float = 0.20,
+    short_hurdle_annual: float | None = None,
     borrow_cost_annual: float = 0.0,
     dividend_yield: float = 0.0,
 ) -> float:
@@ -257,6 +270,7 @@ def compute_short_hurdle(
 
     `H_S = P0 * (1 - min(short_hurdle_annual * T, 0.5) - borrow_cost * T - dividend_yield * T)`
     """
+    short_hurdle_annual = _mandate_value(short_hurdle_annual, "short_hurdle_annual")
     t_years = float(horizon_months) / 12.0
     drop_req = min(float(short_hurdle_annual) * t_years, 0.5)
     drag = (float(borrow_cost_annual) + float(dividend_yield)) * t_years
@@ -708,7 +722,7 @@ def compute_adverse_move(
     p0: float,
     bear_v_tr_lo: float | None = None,
     bull_price_hi: float | None = None,
-    max_adverse_move_act_now: float = 0.25,
+    max_adverse_move_act_now: float | None = None,
     *,
     bear_price_lo: float | None = None,
     bear_cash_return: float = 0.0,
@@ -720,6 +734,7 @@ def compute_adverse_move(
     - Long checks bear lower endpoint including cash return: `(V_D.lo + cash_return - P0) / P0 >= -max_adverse_move_act_now`
     - Short checks bull upper price endpoint: `(V_U.hi - P0) / P0 <= max_adverse_move_act_now`
     """
+    max_adverse_move_act_now = _mandate_value(max_adverse_move_act_now, "max_adverse_move_act_now")
     if p0 <= 0:
         return {"stance": stance, "adverse_move": math.inf, "ok_for_act_now": False}
     if stance == "long":
@@ -767,9 +782,10 @@ def check_entry_band(
     p0: float,
     bear_price_lo: float,
     bull_price_hi: float,
-    max_entry_distance: float = 0.25,
+    max_entry_distance: float | None = None,
 ) -> dict[str, Any]:
     """Validate `entry_band` directional bounds and distance to anchor price `P0` (§2.3, §12.1, §12.4)."""
+    max_entry_distance = _mandate_value(max_entry_distance, "max_entry_distance")
     if not isinstance(entry_band, dict) or "lo" not in entry_band or "hi" not in entry_band:
         return {
             "present": False,
@@ -1083,10 +1099,12 @@ def check_anchor_staleness(
     *,
     now_date: str | date | None = None,
     current_price: float | None = None,
-    anchor_stale_days: int = 14,
-    anchor_stale_move: float = 0.15,
+    anchor_stale_days: int | None = None,
+    anchor_stale_move: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate anchor time and price-drift staleness against today's date (`now_date`) and `current_price` (§12.8)."""
+    anchor_stale_days = int(_mandate_value(anchor_stale_days, "anchor_stale_days"))
+    anchor_stale_move = _mandate_value(anchor_stale_move, "anchor_stale_move")
     if not isinstance(anchor, dict):
         return {"is_stale": False, "reasons": [], "days_elapsed": None, "price_move": None}
 
@@ -1129,26 +1147,15 @@ def resolve_hurdles(
     underwriting: dict[str, Any] | None,
     mandate_overrides: dict[str, Any] | None = None,
 ) -> dict[str, float]:
-    """Resolve effective hurdle parameters from `underwriting.hurdles` snapshot or defaults (§5, §12.9)."""
-    defaults: dict[str, float] = {
-        "long_hurdle_annual": 0.15,
-        "short_hurdle_annual": 0.20,
-        "min_total_return": 0.10,
-        "max_adverse_move_act_now": 0.25,
-        "max_entry_distance": 0.25,
-        "call_hurdle_annual": 0.15,
-        "anchor_stale_days": 14.0,
-        "anchor_stale_move": 0.15,
-    }
+    """Resolve effective hurdle parameters from `underwriting.hurdles` snapshot or defaults (§5, §12.9).
+
+    A thesis keeps the hurdles snapshotted when it was saved; keys an older
+    snapshot lacks fall back to the ``dalton.yaml`` defaults.
+    """
+    defaults = _mandate_defaults()
     if isinstance(underwriting, dict) and isinstance(underwriting.get("hurdles"), dict):
         snap = underwriting["hurdles"]
-        for k in (
-            "long_hurdle_annual",
-            "short_hurdle_annual",
-            "min_total_return",
-            "max_adverse_move_act_now",
-            "horizon_months",
-        ):
+        for k in (*defaults, "horizon_months"):
             if snap.get(k) is not None:
                 defaults[k] = float(snap[k])
         if "max_adverse_move_act_now" not in snap and snap.get("max_bear_loss_act_now") is not None:
@@ -1445,12 +1452,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--current-price",
         type=float,
         default=None,
-        help="Optional latest market price to check anchor price-drift staleness (>15%% move).",
+        help="Optional latest market price to check anchor price-drift staleness (mandate anchor_stale_move).",
     )
     parser.add_argument(
         "--now",
         default=None,
-        help="Optional ISO date (YYYY-MM-DD) to check anchor age staleness (>14 days).",
+        help="Optional ISO date (YYYY-MM-DD) to check anchor age staleness (mandate anchor_stale_days).",
     )
     parser.add_argument(
         "--indent",

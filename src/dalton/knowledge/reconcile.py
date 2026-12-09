@@ -52,6 +52,28 @@ from src.server.services.persistence.resolve import resolve_file_text_or_none
 logger = logging.getLogger(__name__)
 
 
+async def _apply_thesis_hurdles(
+    doc: dict[str, Any],
+    latest_valid: dict[str, Any] | None,
+    latest: dict[str, Any] | None,
+    workspace_id: str,
+) -> None:
+    from src.dalton.knowledge.ops import apply_hurdles_snapshot
+
+    old_doc = None
+    for row in (latest_valid, latest):
+        content = row.get("content") if isinstance(row, dict) else None
+        if isinstance(content, dict) and "_raw" not in content:
+            old_doc = content
+            break
+    mandate = None
+    if old_doc is None and isinstance(doc.get("underwriting"), dict):
+        from src.dalton.mandate import get_effective_mandate
+
+        mandate = await get_effective_mandate(workspace_id)
+    apply_hurdles_snapshot(doc, old_doc, mandate)
+
+
 def same_content(a: Any, b: Any) -> bool:
     """Compare two documents as parsed JSON, so key order and whitespace never count."""
     if a is None or b is None:
@@ -286,11 +308,6 @@ async def detect_direct_edits(
                             raise ValueError("top-level JSON value must be an object")
                         content_to_store = parsed
                         parse_error = None
-                        # Canonical, so the hash names the content, not the file's bytes.
-                        _, store_sha = canonical_json(parsed)
-                        unchanged = latest is not None and same_content(
-                            parsed, latest.get("content")
-                        )
                     except Exception as parse_err:
                         content_to_store = {"_raw": raw_text[:65536]}
                         parse_error = parse_err
@@ -302,6 +319,22 @@ async def detect_direct_edits(
                             and isinstance(latest.get("content"), dict)
                             and "_raw" in latest["content"]
                             and latest.get("content_sha256") == raw_sha
+                        )
+
+                    if parse_error is None:
+                        if doc_key == "thesis":
+                            # The hurdles snapshot is server-owned here as in
+                            # knowledge_update, applied before hashing and the
+                            # comparison so a hand-edited snapshot is not
+                            # re-recorded every pass. A mandate read failure
+                            # propagates (retried next pass).
+                            await _apply_thesis_hurdles(
+                                parsed, latest_valid, latest, workspace_id
+                            )
+                        # Canonical, so the hash names the content, not the file's bytes.
+                        _, store_sha = canonical_json(parsed)
+                        unchanged = latest is not None and same_content(
+                            parsed, latest.get("content")
                         )
 
                     if unchanged:

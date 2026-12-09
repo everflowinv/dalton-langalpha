@@ -546,7 +546,8 @@ def test_scenario_math_cli_and_mandate_settings() -> None:
 
     snap = settings.snapshot_hurdles(horizon_months=18)
     assert snap["horizon_months"] == 18
-    assert "max_entry_distance" not in snap
+    assert snap["max_entry_distance"] == pytest.approx(0.25)
+    assert snap["anchor_stale_days"] == 14
 
     legacy_cfg = DaltonMandateSettings.model_validate({"max_bear_loss_act_now": -0.30})
     assert legacy_cfg.max_adverse_move_act_now == pytest.approx(0.30)
@@ -574,7 +575,8 @@ def test_v2_validation_consistency_matrix_and_i3_downgrade() -> None:
     assert created_doc["underwriting"]["hurdles"]["long_hurdle_annual"] == pytest.approx(0.15)
     assert created_doc["underwriting"]["hurdles"]["max_adverse_move_act_now"] == pytest.approx(0.25)
     assert created_doc["underwriting"]["hurdles"]["horizon_months"] == 12
-    assert "max_entry_distance" not in created_doc["underwriting"]["hurdles"]
+    assert created_doc["underwriting"]["hurdles"]["max_entry_distance"] == pytest.approx(0.25)
+    assert created_doc["underwriting"]["hurdles"]["anchor_stale_move"] == pytest.approx(0.15)
 
     val_ok = validate_update("thesis", None, created_doc, reason="Validate v2 thesis")
     assert val_ok.ok, val_ok.format_problems()
@@ -1355,6 +1357,7 @@ async def test_debate_drivers_agenda_v2_and_rendering() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("yaml_mandate_without_db")
 async def test_reconcile_direct_edit_passes_cross_doc_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Round 4 Fix 5: reconcile.detect_direct_edits passes agenda/debate/models to validate_update."""
     import hashlib
