@@ -1,6 +1,11 @@
 ---
 name: dalton-bullbear-tracker
 description: "无人值守的公司日常多空跟踪（按 config/<TICKER>.json 支持任意已配置公司）：读工作底稿和本轮材料，判断重要变化；有重要变化时生成卡片，并在接收方确认发送后本地提交（commit）；无重要变化时本地提交并静默。"
+report_profiles_provider: "src.dalton.bullbear_tickers:bullbear_report_profiles"
+report_profile_inference: ticker
+unsupported_ticker_explainer: "src.dalton.bullbear_tickers:explain_unsupported_bullbear_ticker"
+shared_helper_scripts: [scripts/md_to_report_cards.py]
+helper_report_profiles: [market-alert-ta-screen]
 ---
 
 # 公司日常多空跟踪（`dalton-bullbear-tracker`）

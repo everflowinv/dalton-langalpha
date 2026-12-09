@@ -13,6 +13,7 @@ import pytest
 from starlette.requests import Request
 
 from src.dalton.database import automation_reports as reports_db
+from src.dalton.report_skills import report_skills
 from src.dalton.services import report_delivery as rd_svc
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import report_delivery_tools as rd_tools
@@ -3911,7 +3912,7 @@ def test_bullbear_profile_inference_accepts_legacy_ant_and_spcx(
     ticker: str, expected_profile: str
 ) -> None:
     inst = "完整读取并执行 dalton-bullbear-tracker/SKILL.md"
-    assert expected_profile in rd_svc.MULTI_PROFILE_SKILLS["dalton-bullbear-tracker"]
+    assert expected_profile in report_skills()["dalton-bullbear-tracker"].profiles()
     assert expected_profile in rd_svc.allowed_profiles_for_instruction(inst)
 
     by_meta, _ = rd_svc.infer_report_profile(inst, metadata={"ticker": ticker})
@@ -3986,7 +3987,7 @@ def test_bullbear_delivery_supports_new_config_ticker_without_code_change(
     monkeypatch.setattr(bullbear_tickers, "BULLBEAR_SKILL_DIR", skill_dir)
 
     inst = "完整读取并执行 dalton-bullbear-tracker/SKILL.md"
-    assert rd_svc.MULTI_PROFILE_SKILLS["dalton-bullbear-tracker"] == ("newco-tracker",)
+    assert report_skills()["dalton-bullbear-tracker"].profiles() == ("newco-tracker",)
     assert rd_svc.allowed_profiles_for_instruction(inst) == ["newco-tracker"]
     inferred, candidates = rd_svc.infer_report_profile(inst, metadata={"ticker": "NEWCO"})
     assert inferred == "newco-tracker"

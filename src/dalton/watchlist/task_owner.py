@@ -1,8 +1,8 @@
 """Company-task personal watchlist owner resolution, admin rebind notice, and isolated input writer.
 
 Batch 4 (Decision 11 & 12):
-- Company-scoped cross-ticker tasks (e.g. ``richard-2.json`` / ``richard-coverage-weekly`` and
-  ``richard.json`` / ``richard-earnings``) bind their watchlist owner via
+- Company-scoped tasks whose report skill declares ``reads_owner_watchlist: true`` in its
+  ``SKILL.md`` frontmatter bind their watchlist owner via
   ``automations.metadata.watchlist_owner_user_id``.
 - Before execution, the owner's three-tier personal watchlist (Core / Watch / Radar) is rendered
   into a per-run isolated input file ``state/watchlist_input/<run_id>.yaml`` in the task workspace
@@ -35,6 +35,7 @@ from src.dalton.company_identity import (
     is_company_system_user,
 )
 from src.dalton.coverage.models import row_to_company
+from src.dalton.report_skills import report_skills
 from src.dalton.database import coverage as coverage_db
 
 logger = logging.getLogger(__name__)
@@ -44,19 +45,6 @@ ISOLATED_WATCHLIST_INPUT_DIR = "state/watchlist_input"
 ISOLATED_WATCHLIST_MAX_AGE_MINUTES = 24 * 60
 WATCHLIST_OWNER_REBIND_NOTICE_SOURCE = "watchlist_owner_rebind_notice"
 _RUN_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-OWNER_WATCHLIST_REPORT_PROFILES: frozenset[str] = frozenset(
-    {
-        "richard-coverage-weekly",
-        "richard-earnings",
-    }
-)
-OWNER_WATCHLIST_SKILLS: frozenset[str] = frozenset(
-    {
-        "dalton-richard-coverage-weekly",
-        "dalton-richard-earnings",
-    }
-)
 
 OwnerStatus = Literal["ok", "owner_unbound", "owner_inactive"]
 
@@ -120,7 +108,7 @@ def isolated_watchlist_input_rel(execution_id: str | None = None) -> str:
 
 
 def automation_uses_owner_watchlist(automation: Mapping[str, Any] | None) -> bool:
-    """Return True only for Richard's two company tasks that read an owner's personal watchlist.
+    """Return True only for company tasks whose report skill declares ``reads_owner_watchlist``.
 
     Matches strictly by ``metadata.report_profile`` or skill name in ``instruction``
     (never by task display ``name``).
@@ -131,14 +119,12 @@ def automation_uses_owner_watchlist(automation: Mapping[str, Any] | None) -> boo
     user_id = str(automation.get("user_id") or "").strip()
     if scope != "company" and not is_company_system_user(user_id):
         return False
-    meta = automation.get("metadata")
-    if _extract_report_profile_name(meta) in OWNER_WATCHLIST_REPORT_PROFILES:
+    owner_skills = [s for s in report_skills().values() if s.reads_owner_watchlist]
+    profile = _extract_report_profile_name(automation.get("metadata"))
+    if profile and any(profile in s.profiles() for s in owner_skills):
         return True
     instruction = str(automation.get("instruction") or "").lower()
-    for skill in OWNER_WATCHLIST_SKILLS:
-        if skill in instruction:
-            return True
-    return False
+    return any(s.name in instruction for s in owner_skills)
 
 
 async def _check_user_standing(user_id: str) -> Literal["active", "suspended", "check_failed"]:
@@ -515,9 +501,9 @@ def _is_company_home_workspace(workspace_id: str | None) -> bool:
 
 
 def _minimize_company_for_task_input(comp: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Project a company record strictly to fields read by Richard's two skill scripts.
+    """Project a company record strictly to fields the owner-watchlist skill scripts read.
 
-    Fields read by ``screen_movers.py`` / ``richard_earnings.py``:
+    Fields read by those skills' scripts:
     ``ticker``, ``name``, ``tier``, ``market``, ``peer_group``, ``sheet_section``,
     ``peers``, ``etfs``, ``aliases.search_names``, ``aliases.earnings_tracker``,
     ``earnings.group``, ``earnings.fiscal_year_end``, ``earnings.note``.
@@ -591,7 +577,7 @@ async def render_minimal_owner_watchlist_yaml(
     *,
     conn: Any = None,
 ) -> str:
-    """Render minimal YAML containing only fields read by Richard's two skills."""
+    """Render minimal YAML containing only fields the owner-watchlist skills read."""
     rows = await coverage_db.list_coverage_rows(owner_user_id, conn=conn)
     companies: list[dict[str, Any]] = []
     for row in rows:

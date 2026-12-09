@@ -41,7 +41,6 @@ from uuid import uuid4
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
-from src.dalton.bullbear_tickers import bullbear_report_profiles
 from src.dalton.capabilities import (
     CapabilityId,
     has_capability,
@@ -60,6 +59,7 @@ from src.dalton.notify.card_validate import (
     sanitize_rejection_error_text,
 )
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
+from src.dalton.report_skills import declared_report_profiles
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -104,31 +104,9 @@ GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE = (
 GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE = (
     "通用卡片报告的卡片只发给报告卡片目标，请至少配置一个飞书卡片目标（report_targets）。"
 )
-_STATIC_REPORT_PROFILES = frozenset(
-    {
-        "market-digest-am",
-        "market-digest-pm",
-        "ai-finance-daily",
-        "us-weekly-movers",
-        "x-accounts-daily",
-        "humanoid-robot-weekly",
-        "weekly-trend-impact-scan",
-        "ct-semi-sentiment",
-        "china-consumer-weekly",
-        "global-consumer-weekly",
-        "daily-filing-alert",
-        "tob-industry-weekly",
-        "vip-news-alert",
-        "mark-weekly-newenergy",
-        "tmeet-weekly-minutes",
-        "ai-app-weekly",
-        "richard-earnings",
-        "richard-coverage-weekly",
-        "wiki-auto-ingest",
-        "podcast-weekly",
-        "market-alert-ta-screen",
-    }
-)
+# Report profiles come from the report skills' own declarations
+# (``src/dalton/report_skills.py``); the only profile core adds itself is the
+# capability-gated ``GENERAL_CARD_REPORT_PROFILE``.
 
 
 def is_general_card_report_enabled() -> bool:
@@ -137,14 +115,14 @@ def is_general_card_report_enabled() -> bool:
 
 
 class _DynamicReportProfiles(AbstractSet[str]):
-    """Set view of static report profiles, capability-gated general card report, and bull/bear tracker profiles."""
+    """Set view of skill-declared report profiles plus the capability-gated general card report."""
 
     @classmethod
     def _from_iterable(cls, it: Any) -> frozenset[str]:
         return frozenset(it)
 
     def _all(self) -> frozenset[str]:
-        profiles = _STATIC_REPORT_PROFILES | frozenset(bullbear_report_profiles())
+        profiles = declared_report_profiles()
         if is_general_card_report_enabled():
             return profiles | {GENERAL_CARD_REPORT_PROFILE}
         return profiles
@@ -152,9 +130,7 @@ class _DynamicReportProfiles(AbstractSet[str]):
     def __contains__(self, item: object) -> bool:
         if item == GENERAL_CARD_REPORT_PROFILE:
             return is_general_card_report_enabled()
-        if item in _STATIC_REPORT_PROFILES:
-            return True
-        return item in bullbear_report_profiles()
+        return item in declared_report_profiles()
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._all())

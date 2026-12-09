@@ -1,6 +1,7 @@
 ---
 name: dalton-podcast-weekly
 description: Execute podcast weekly secondary proofreading, Feishu doc publishing, and tracking report delivery.
+report_profiles: [podcast-weekly]
 ---
 
 # dalton-podcast-weekly

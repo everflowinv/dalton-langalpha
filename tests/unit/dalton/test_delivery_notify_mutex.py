@@ -738,6 +738,8 @@ async def test_core_profile_without_channel_gateway_allows_web_delivery_but_keep
     """When CapabilityId.CHANNEL_GATEWAY is off (core profile), generic Dalton mutex is inactive while report_profile stays guarded."""
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.delenv("DALTON_CAP_CHANNEL_GATEWAY", raising=False)
+    # Report profiles are declared by report skills, which need fund_automations.
+    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
     auto_id = "99999999-9999-4999-8999-999999999999"
 
     from src.dalton.notify.delivery_mutex import (

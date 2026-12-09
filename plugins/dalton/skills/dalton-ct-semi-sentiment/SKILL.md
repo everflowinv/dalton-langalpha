@@ -1,6 +1,7 @@
 ---
 name: dalton-ct-semi-sentiment
 description: "无人值守的 CT 半导体情绪日报：汇总十个固定账号过去二十四小时的观点和温度，并用 automation_report 提交纯文本。"
+report_profiles: [ct-semi-sentiment]
 ---
 
 # CT 半导体情绪日报

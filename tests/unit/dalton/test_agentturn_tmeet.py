@@ -169,7 +169,7 @@ def test_frontmatter_registry_profile_and_hard_rule() -> None:
     assert text.startswith("---\n")
     end = text.find("\n---\n", 4)
     meta = yaml.safe_load(text[4:end])
-    assert set(meta) == {"name", "description"}
+    assert set(meta) == {"name", "description", "report_profiles"}
     assert meta["name"] == SKILL_NAME
     description = meta["description"].strip()
     assert description == "无人值守的腾讯会议周会纪要：只读拉取录制与转写，写成纪要并提交纯文本。"

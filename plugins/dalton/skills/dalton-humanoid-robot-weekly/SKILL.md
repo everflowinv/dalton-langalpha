@@ -1,6 +1,7 @@
 ---
 name: dalton-humanoid-robot-weekly
 description: "无人值守的人形机器人行业周报：按证据门槛扫描模型、部署、经济性与社区信号，并用 automation_report 提交卡片。"
+report_profiles: [humanoid-robot-weekly]
 ---
 
 # 人形机器人行业周报

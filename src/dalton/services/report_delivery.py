@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import importlib
 import json
 import logging
 import os
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -21,11 +23,6 @@ import httpx
 from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import get_user_tier
-from src.dalton.bullbear_tickers import (
-    bullbear_report_profiles,
-    explain_unsupported_bullbear_ticker,
-    supported_bullbear_tickers,
-)
 from src.dalton.channel_targets import parse_channel_target
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
@@ -59,6 +56,7 @@ from src.dalton.notify.dispatch import (
     send_dalton_gateway_notice,
 )
 from src.dalton.deployment_credentials import resolve_feishu_app_credentials
+from src.dalton.report_skills import report_skills, shared_helper_script_paths
 from src.dalton.services.company_automations import (
     AutomationVersionConflictError,
     automation_history_context,
@@ -116,60 +114,23 @@ _FEISHU_TOKEN_REFRESH_MARGIN_S = 300
 # Process-local cache of Feishu tenant_access_token keyed by (app_id, secret_digest) -> (token, expires_at_mono)
 _FEISHU_TENANT_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 
-EXACT_SKILL_TO_PROFILE: dict[str, str] = {
-    "dalton-ai-finance-daily": "ai-finance-daily",
-    "dalton-us-weekly-movers": "us-weekly-movers",
-    "dalton-x-accounts-daily": "x-accounts-daily",
-    "dalton-humanoid-robot-weekly": "humanoid-robot-weekly",
-    "dalton-weekly-trend-impact-scan": "weekly-trend-impact-scan",
-    "dalton-ct-semi-sentiment": "ct-semi-sentiment",
-    "dalton-china-consumer-weekly": "china-consumer-weekly",
-    "dalton-global-consumer-weekly": "global-consumer-weekly",
-    "dalton-daily-filing-alert": "daily-filing-alert",
-    "dalton-tob-industry-weekly": "tob-industry-weekly",
-    "dalton-vip-news-alert": "vip-news-alert",
-    "dalton-mark-weekly-newenergy": "mark-weekly-newenergy",
-    "dalton-tmeet-weekly-minutes": "tmeet-weekly-minutes",
-    "dalton-ai-app-weekly-monitor": "ai-app-weekly",
-    "dalton-richard-earnings": "richard-earnings",
-    "dalton-richard-coverage-weekly": "richard-coverage-weekly",
-    "dalton-wiki-auto-ingest": "wiki-auto-ingest",
-    "dalton-podcast-weekly": "podcast-weekly",
-}
-
-_MARKET_DIGEST_PROFILES: tuple[str, ...] = (
-    "market-digest-am",
-    "market-digest-pm",
-)
-
-
-class _MultiProfileSkills(Mapping[str, tuple[str, ...]]):
-    """Mapping from multi-profile skill name to its currently supported profiles."""
-
-    def __getitem__(self, key: str) -> tuple[str, ...]:
-        if key == "dalton-bullbear-tracker":
-            return bullbear_report_profiles()
-        if key == "dalton-market-digest":
-            return _MARKET_DIGEST_PROFILES
-        raise KeyError(key)
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(("dalton-bullbear-tracker", "dalton-market-digest"))
-
-    def __len__(self) -> int:
-        return 2
-
-
-MULTI_PROFILE_SKILLS: Mapping[str, tuple[str, ...]] = _MultiProfileSkills()
-
-_ALL_REPORT_SKILLS = frozenset(EXACT_SKILL_TO_PROFILE) | frozenset(MULTI_PROFILE_SKILLS)
-_SKILL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (
-        skill,
-        re.compile(rf"(?<![a-z0-9-]){re.escape(skill)}(?![a-z0-9-])", re.IGNORECASE),
+@lru_cache(maxsize=8)
+def _compile_skill_token_patterns(
+    skills: tuple[str, ...],
+) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    return tuple(
+        (
+            skill,
+            re.compile(rf"(?<![a-z0-9-]){re.escape(skill)}(?![a-z0-9-])", re.IGNORECASE),
+        )
+        for skill in skills
     )
-    for skill in sorted(_ALL_REPORT_SKILLS)
-)
+
+
+def _skill_token_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    return _compile_skill_token_patterns(tuple(sorted(report_skills())))
+
+
 _DIRECT_AUTOMATION_REPORT_RE = re.compile(
     r"(?<![a-z0-9_])automation_report(?![a-z0-9_])",
     re.IGNORECASE,
@@ -178,15 +139,23 @@ _NO_AUTOMATION_REPORT_RE = re.compile(
     r"(?:不要?|禁止|勿)调用\s*`?automation_report`?(?![a-z0-9_])",
     re.IGNORECASE,
 )
-# `md_to_report_cards.py` lives inside `dalton-bullbear-tracker/scripts/` so it
-# stays co-located with the shared `render_card.py` under `FUND_AUTOMATIONS`.
-# Automations (such as `market-alert-ta-screen`) that only invoke this shared
-# Markdown-to-card helper script are not running the bull/bear tracker skill,
-# so exclude this single script path when inferring report skills from text.
-_SHARED_REPORT_HELPER_SCRIPT_RE = re.compile(
-    r"(?<![a-z0-9-])dalton-bullbear-tracker/scripts/md_to_report_cards\.py(?![a-z0-9_.-])",
-    re.IGNORECASE,
-)
+@lru_cache(maxsize=8)
+def _compile_shared_helper_script_re(paths: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not paths:
+        return None
+    alternatives = "|".join(re.escape(p) for p in paths)
+    return re.compile(
+        rf"(?<![a-z0-9-])(?:{alternatives})(?![a-z0-9_.-])",
+        re.IGNORECASE,
+    )
+
+
+def _strip_shared_helper_scripts(text: str) -> str:
+    """Drop declared shared helper script paths: calling one does not run its skill."""
+    pattern = _compile_shared_helper_script_re(shared_helper_script_paths())
+    return pattern.sub(" ", text) if pattern is not None else text
+
+
 _FEISHU_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
 _FEISHU_USER_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
 
@@ -215,8 +184,8 @@ def extract_report_skills(instruction: str | None) -> list[str]:
     text = str(instruction or "")
     if not text:
         return []
-    scrubbed = _SHARED_REPORT_HELPER_SCRIPT_RE.sub(" ", text)
-    return [skill for skill, pat in _SKILL_TOKEN_PATTERNS if pat.search(scrubbed)]
+    scrubbed = _strip_shared_helper_scripts(text)
+    return [skill for skill, pat in _skill_token_patterns() if pat.search(scrubbed)]
 
 
 def instruction_uses_report_skill(instruction: str | None) -> bool:
@@ -232,13 +201,16 @@ def allowed_profiles_for_instruction(instruction: str | None) -> list[str]:
     skills = extract_report_skills(instruction)
     if not skills:
         return sorted(REPORT_PROFILES)
+    declared = report_skills()
     profiles: set[str] = set()
     for skill in skills:
-        if skill in EXACT_SKILL_TO_PROFILE:
-            profiles.add(EXACT_SKILL_TO_PROFILE[skill])
-        elif skill in MULTI_PROFILE_SKILLS:
-            profiles.update(MULTI_PROFILE_SKILLS[skill])
+        profiles.update(declared[skill].profiles())
     return sorted(profiles)
+
+
+def _skills_with_inference(skills: Sequence[str], inference: str) -> bool:
+    declared = report_skills()
+    return any(declared[skill].inference == inference for skill in skills)
 
 
 def _explicit_metadata_ticker(metadata: Mapping[str, Any] | None) -> str | None:
@@ -248,30 +220,53 @@ def _explicit_metadata_ticker(metadata: Mapping[str, Any] | None) -> str | None:
     return raw or None
 
 
-def _infer_bullbear_profile(
+def _ticker_profiles(skills: Sequence[str]) -> dict[str, str]:
+    """``{TICKER: profile}`` from the declared profiles of ``ticker``-inference skills.
+
+    A ticker skill's profiles are ``<ticker>-<suffix>``; the ticker is everything
+    before the last hyphen.
+    """
+    declared = report_skills()
+    mapping: dict[str, str] = {}
+    for skill in skills:
+        if declared[skill].inference != "ticker":
+            continue
+        for profile in declared[skill].profiles():
+            ticker, sep, _suffix = profile.rpartition("-")
+            if sep and ticker:
+                mapping[ticker.upper()] = profile
+    return mapping
+
+
+def _infer_ticker_profile(
     instruction: str,
-    metadata: Mapping[str, Any] | None,
     name: str | None,
+    ticker_profiles: Mapping[str, str],
 ) -> str | None:
-    tickers = supported_bullbear_tickers()
-    ticker_set = set(tickers)
-    explicit = _explicit_metadata_ticker(metadata)
-    if explicit is not None:
-        if explicit in ticker_set:
-            return f"{explicit.lower()}-tracker"
-        return None
-    ticker_candidates: set[str] = set()
+    found: set[str] = set()
     combined = f"{name or ''}\n{instruction}"
-    for ticker in tickers:
+    for ticker in ticker_profiles:
         flags = 0 if len(ticker) <= 4 else re.IGNORECASE
         if re.search(rf"(?<![A-Za-z0-9]){re.escape(ticker)}(?![A-Za-z0-9])", combined, flags):
-            ticker_candidates.add(ticker)
-    if len(ticker_candidates) == 1:
-        return f"{next(iter(ticker_candidates)).lower()}-tracker"
+            found.add(ticker)
+    if len(found) == 1:
+        return ticker_profiles[next(iter(found))]
     return None
 
 
-def _infer_market_digest_profile(instruction: str, name: str | None) -> str | None:
+def _unsupported_ticker_message(skills: Sequence[str], ticker: str) -> str:
+    declared = report_skills()
+    for skill in skills:
+        explainer = declared[skill].unsupported_ticker_explainer
+        if declared[skill].inference == "ticker" and explainer:
+            module_name, _, attr = explainer.partition(":")
+            return str(getattr(importlib.import_module(module_name), attr)(ticker))
+    return f"不支持的 ticker {ticker!r}"
+
+
+def _infer_am_pm_profile(
+    instruction: str, name: str | None, candidates: Sequence[str]
+) -> str | None:
     combined = f"{name or ''}\n{instruction}"
     has_am = bool(
         re.search(r"(?<![A-Za-z])AM(?![A-Za-z])|morning|晨报|早报|盘前", combined, re.IGNORECASE)
@@ -279,11 +274,11 @@ def _infer_market_digest_profile(instruction: str, name: str | None) -> str | No
     has_pm = bool(
         re.search(r"(?<![A-Za-z])PM(?![A-Za-z])|evening|晚报|收盘|盘后", combined, re.IGNORECASE)
     )
-    if has_am and not has_pm:
-        return "market-digest-am"
-    if has_pm and not has_am:
-        return "market-digest-pm"
-    return None
+    if has_am == has_pm:
+        return None
+    suffix = "-am" if has_am else "-pm"
+    matches = [p for p in candidates if p.endswith(suffix)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def infer_report_profile(
@@ -297,21 +292,20 @@ def infer_report_profile(
     if not skills:
         return None, sorted(REPORT_PROFILES)
     candidates = allowed_profiles_for_instruction(instruction)
-    if "dalton-bullbear-tracker" in skills:
+    ticker_profiles = _ticker_profiles(skills)
+    if ticker_profiles:
         explicit = _explicit_metadata_ticker(metadata)
         if explicit is not None:
-            if explicit in set(supported_bullbear_tickers()):
-                return f"{explicit.lower()}-tracker", candidates
-            return None, candidates
+            return ticker_profiles.get(explicit), candidates
     if len(candidates) == 1:
         return candidates[0], candidates
     if len(skills) == 1:
-        skill = skills[0]
+        inference = report_skills()[skills[0]].inference
         text = str(instruction or "")
-        if skill == "dalton-bullbear-tracker":
-            return _infer_bullbear_profile(text, metadata, name), candidates
-        if skill == "dalton-market-digest":
-            return _infer_market_digest_profile(text, name), candidates
+        if inference == "ticker":
+            return _infer_ticker_profile(text, name, ticker_profiles), candidates
+        if inference == "am_pm":
+            return _infer_am_pm_profile(text, name, candidates), candidates
     return None, candidates
 
 
@@ -348,11 +342,12 @@ def resolve_report_profile_id(
             )
         return cleaned
 
-    if "dalton-bullbear-tracker" in skills:
+    ticker_profiles = _ticker_profiles(skills)
+    if ticker_profiles or _skills_with_inference(skills, "ticker"):
         explicit = _explicit_metadata_ticker(metadata)
-        if explicit is not None and explicit not in set(supported_bullbear_tickers()):
+        if explicit is not None and explicit not in ticker_profiles:
             raise ReportDeliveryError(
-                explain_unsupported_bullbear_ticker(explicit),
+                _unsupported_ticker_message(skills, explicit),
                 code="unsupported_ticker",
             )
 
@@ -377,7 +372,7 @@ def resolve_report_profile_id(
 
 def report_skill_sql_regex() -> str:
     """PostgreSQL case-insensitive regex matching instructions that reference any report skill."""
-    tokens = sorted(_ALL_REPORT_SKILLS) + ["automation_report"]
+    tokens = sorted(report_skills()) + ["automation_report"]
     return "(" + "|".join(re.escape(tok) for tok in tokens) + ")"
 
 
