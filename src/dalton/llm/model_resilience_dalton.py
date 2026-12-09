@@ -15,7 +15,7 @@ import asyncio
 import math
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -2101,3 +2101,374 @@ async def maybe_switch_channel_quota_fallback(
             records=records,
         )
     return None
+
+
+class DaltonUpstream(NamedTuple):
+    """Upstream helpers of ``model_resilience`` the Dalton methods build on,
+    handed in by the middleware class (this module never imports it)."""
+
+    attempt_record_cls: Any
+    answering_ctx: Any
+    refuse_unfinished: Any
+    stripped_ids: Any
+
+
+class DaltonResilienceMixin:
+    """Dalton methods of ``ModelResilienceMiddleware``: OAuth client refresh,
+    fallback identity, Antigravity capacity budget, quota cooldown (local and
+    Redis) and channel subscription fallback. The upstream class inherits it
+    and supplies ``_dalton_upstream`` (read at call time, so a patch on the
+    upstream module's helpers still applies) and ``_quota_redis_key``; the
+    upstream retry loop calls these."""
+
+    def _dalton_init_state(self, *, user_id: str | None, channel_quota_fallback: Any) -> None:
+        self.user_id = user_id
+        # Optional per-turn channel chat $0 subscription fallback controller.
+        self._channel_quota_fallback = channel_quota_fallback
+        # Clients rebuilt after a mid-turn 401, keyed by the id of the client
+        # they replace (kept alongside, so the id cannot be reused). Lives on
+        # this per-build instance only; every later call of the turn uses the
+        # fresh one.
+        self._oauth_replacements: dict[int, tuple[Any, Any]] = {}
+        # Candidates this run has judged out of quota — a 402 balance refusal
+        # or a quota 429 whose reset outlasts every backoff — as
+        # ``name -> (refills_at_monotonic, refusal)``. Instance state, like the
+        # OAuth replacements above: the instance is built per turn and shared
+        # with its subagents, so the memory lasts exactly one run and crosses
+        # no process boundary. A named horizon re-admits the candidate once it
+        # has elapsed, so a short Retry-After never benches a model for a
+        # whole turn.
+        self._quota_exhausted: dict[str, tuple[float, Exception]] = {}
+        # (lane, benched, switched-to) pairs a bench-driven switch has already
+        # announced this run.
+        self._quota_notified: set[tuple[str, str, str]] = set()
+
+    def _current_client(self, client: Any) -> Any:
+        hit = self._oauth_replacements.get(id(client))
+        return hit[1] if hit is not None and hit[0] is client else client
+
+    async def _refresh_oauth_client(self, base: Any, failed: Any) -> Any | None:
+        from src.dalton.llm.oauth_refresh import rebuild_oauth_client
+
+        fresh = await rebuild_oauth_client(failed)
+        if fresh is not None:
+            self._oauth_replacements[id(base)] = (base, fresh)
+        return fresh
+
+    def _with_fallback_identity(
+        self,
+        req: ModelRequest,
+        original_request: ModelRequest,
+        fallback_name: str,
+        fallback_client: Any,
+    ) -> ModelRequest:
+        return with_fallback_identity(self, req, original_request, fallback_name, fallback_client)
+
+    @staticmethod
+    def _turn_deadline_remaining_s() -> float | None:
+        return turn_deadline_remaining_s()
+
+    def _fits_capacity_retry_budget(self, delay: float, waited_s: float) -> bool:
+        return fits_capacity_retry_budget(self, delay, waited_s)
+
+    def _build_benched_refusal(
+        self, primary_name: str, remembered: tuple[float, Exception]
+    ) -> tuple[Exception, int | None]:
+        return build_benched_refusal(self, primary_name, remembered)
+
+    def _raise_run_exhausted(
+        self,
+        records: list[Any],
+        candidates: list[tuple[str, Any | None]],
+        request: ModelRequest,
+        *,
+        primary_skipped: bool | None = None,
+        raised: Exception | None = None,
+    ) -> NoReturn:
+        return raise_run_exhausted(
+            self,
+            records,
+            candidates,
+            request,
+            attempt_record_cls=self._dalton_upstream.attempt_record_cls,
+            primary_skipped=primary_skipped,
+            raised=raised,
+        )
+
+    @staticmethod
+    def _credit_gate_exhausted() -> bool:
+        return credit_gate_exhausted()
+
+    def _retry_budget_s(self) -> float:
+        """The whole backoff this middleware could wait out on one candidate,
+        without jitter — the yardstick a quota reset horizon is weighed
+        against."""
+        return sum(
+            min(self.initial_delay * (self.backoff_factor**i), self.max_delay)
+            for i in range(self.max_retries)
+        )
+
+    def _quota_horizon_s(self, exc: Exception) -> float | None:
+        return quota_horizon_s(exc)
+
+    def _local_quota_skipped(self, scope_key: str) -> bool:
+        """Whether ``scope_key`` is still benched locally in this middleware instance."""
+        benched = self._quota_exhausted.get(scope_key)
+        return benched is not None and time.monotonic() < benched[0]
+
+    _EXPLICIT_SUBSCRIPTION_QUOTA_PHRASES = _EXPLICIT_SUBSCRIPTION_QUOTA_PHRASES
+
+    @staticmethod
+    def _is_confirmed_subscription_quota(exc: BaseException, orig_refusal: Any) -> bool:
+        return is_confirmed_subscription_quota(exc, orig_refusal)
+
+    @staticmethod
+    def _freeze_cooldown_refusal(
+        exc: Exception,
+        horizon: float,
+        *,
+        now_epoch: float | None = None,
+        orig_refusal: Any = None,
+    ) -> tuple[Any, float | None]:
+        return freeze_cooldown_refusal(
+            exc, horizon, now_epoch=now_epoch, orig_refusal=orig_refusal
+        )
+
+    @staticmethod
+    def _parse_provider_reset_value(raw: Any, now_epoch: float) -> Any:
+        return parse_provider_reset_value(raw, now_epoch)
+
+    @staticmethod
+    def _extract_provider_reset_at(
+        exc: BaseException, orig_refusal: Any, *, now_epoch: float
+    ) -> Any:
+        return extract_provider_reset_at(exc, orig_refusal, now_epoch=now_epoch)
+
+    def _evaluate_cooldown(
+        self, exc: Exception, *, now_epoch: float | None = None
+    ) -> tuple[float | None, Any, float | None]:
+        return evaluate_cooldown(self, exc, now_epoch=now_epoch)
+
+    @staticmethod
+    def _serialize_provider_refusal(refusal: Any) -> dict[str, Any] | None:
+        return serialize_provider_refusal(refusal)
+
+    @staticmethod
+    def _deserialize_provider_refusal(
+        raw: Any,
+        *,
+        status_code: int | None,
+        expires_at: float | None,
+    ) -> Any:
+        return deserialize_provider_refusal(
+            raw, status_code=status_code, expires_at=expires_at
+        )
+
+    def _apply_remote_quota_state(self, scope_key: str, name: str, data: Any) -> bool:
+        return apply_remote_quota_state(self, scope_key, name, data)
+
+    @staticmethod
+    def _build_quota_redis_payload(
+        name: str,
+        horizon: float,
+        exc: Exception,
+        *,
+        frozen_refusal: Any = None,
+        frozen_expires_at: float | None = None,
+        now_epoch: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        return build_quota_redis_payload(
+            name,
+            horizon,
+            exc,
+            frozen_refusal=frozen_refusal,
+            frozen_expires_at=frozen_expires_at,
+            now_epoch=now_epoch,
+        )
+
+    @staticmethod
+    def _run_sync_cache_call(coro_fn: Callable[[], Awaitable[Any]]) -> Any:
+        return run_sync_cache_call(coro_fn)
+
+    def _sync_redis_get(self, redis_key: str) -> Any:
+        return sync_redis_get(self, redis_key)
+
+    def _sync_redis_set(
+        self,
+        redis_key: str,
+        payload: dict[str, Any],
+        ttl_s: int,
+        *,
+        now_epoch: float | None = None,
+    ) -> None:
+        return sync_redis_set(self, redis_key, payload, ttl_s, now_epoch=now_epoch)
+
+    def _quota_skipped(self, name: str, client: Any = None) -> bool:
+        return quota_skipped(self, name, client)
+
+    def _quota_scope_key(self, name: str, client: Any = None) -> str:
+        """Unified local/Redis cooldown scope key; falls back to ``local:model:<name>``."""
+        redis_key = self._quota_redis_key(name, client)
+        return redis_key if redis_key is not None else f"local:model:{name}"
+
+    async def _aquota_skipped(self, name: str, client: Any = None) -> bool:
+        return await aquota_skipped(self, name, client)
+
+    def _remember_quota_exhausted_local(
+        self,
+        scope_key: str,
+        horizon: float,
+        exc: Exception,
+        *,
+        frozen_refusal: Any = None,
+        frozen_expires_at: float | None = None,
+        now_epoch: float | None = None,
+    ) -> None:
+        return remember_quota_exhausted_local(
+            self,
+            scope_key,
+            horizon,
+            exc,
+            frozen_refusal=frozen_refusal,
+            frozen_expires_at=frozen_expires_at,
+            now_epoch=now_epoch,
+        )
+
+    def _remember_quota_exhausted(
+        self,
+        name: str,
+        horizon: float,
+        exc: Exception,
+        client: Any = None,
+        *,
+        frozen_refusal: Any = None,
+        frozen_expires_at: float | None = None,
+        now_epoch: float | None = None,
+    ) -> None:
+        return remember_quota_exhausted(
+            self,
+            name,
+            horizon,
+            exc,
+            client,
+            frozen_refusal=frozen_refusal,
+            frozen_expires_at=frozen_expires_at,
+            now_epoch=now_epoch,
+        )
+
+    async def _aremember_quota_exhausted(
+        self,
+        name: str,
+        horizon: float,
+        exc: Exception,
+        client: Any = None,
+        *,
+        frozen_refusal: Any = None,
+        frozen_expires_at: float | None = None,
+        now_epoch: float | None = None,
+    ) -> None:
+        return await aremember_quota_exhausted(
+            self,
+            name,
+            horizon,
+            exc,
+            client,
+            frozen_refusal=frozen_refusal,
+            frozen_expires_at=frozen_expires_at,
+            now_epoch=now_epoch,
+        )
+
+    async def _anext_tried(
+        self,
+        request: ModelRequest,
+        candidates: list[tuple[str, Any | None]],
+        index: int,
+        refused_at: float | None,
+    ) -> int | None:
+        return await anext_tried(self, request, candidates, index, refused_at)
+
+    def _lane(self) -> str:
+        return current_lane()
+
+    def _emit_fallback_once(
+        self,
+        record: Any,
+        to_model: str,
+        to_client: Any,
+        request: ModelRequest,
+        *,
+        from_is_primary: bool,
+    ) -> None:
+        return emit_fallback_once(
+            self, record, to_model, to_client, request, from_is_primary=from_is_primary
+        )
+
+    def _notify_bench_switch(
+        self,
+        request: ModelRequest,
+        candidates: list[tuple[str, Any | None]],
+        index: int,
+    ) -> None:
+        return notify_bench_switch(
+            self,
+            request,
+            candidates,
+            index,
+            attempt_record_cls=self._dalton_upstream.attempt_record_cls,
+        )
+
+    async def _acall_single_candidate(
+        self,
+        *,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        name: str,
+        client: Any,
+        index: int,
+    ) -> tuple[ModelCallResult | None, Any | None]:
+        upstream = self._dalton_upstream
+        return await acall_single_candidate(
+            self,
+            request=request,
+            handler=handler,
+            name=name,
+            client=client,
+            index=index,
+            answering_ctx=upstream.answering_ctx,
+            refuse_unfinished=upstream.refuse_unfinished,
+            stripped_ids=upstream.stripped_ids,
+            attempt_record_cls=upstream.attempt_record_cls,
+        )
+
+    async def _try_channel_quota_fallback(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        *,
+        primary_name: str,
+        primary_client: Any,
+        primary_exc: Exception,
+        records: list[Any],
+        initial_tried: set[str] | None = None,
+    ) -> ModelCallResult | None:
+        return await try_channel_quota_fallback(
+            self,
+            request,
+            handler,
+            primary_name=primary_name,
+            primary_client=primary_client,
+            primary_exc=primary_exc,
+            records=records,
+            attempt_record_cls=self._dalton_upstream.attempt_record_cls,
+            initial_tried=initial_tried,
+        )
+
+
+def scrub_error_text(text: str) -> str:
+    """Fallback error text with credentials scrubbed, for logs and checkpoints."""
+    try:
+        from src.utils.error_text import sanitize_error_text
+
+        return sanitize_error_text(text)
+    except Exception:
+        return text
