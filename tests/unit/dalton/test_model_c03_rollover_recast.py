@@ -32,6 +32,7 @@ import zipfile
 from lxml import etree
 import openpyxl
 from openpyxl.styles import Font, PatternFill
+from openpyxl.workbook.defined_name import DefinedName
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -628,6 +629,81 @@ def test_forecast_driver_input_transitions_and_negative_guards(tmp_path: Path) -
     assert "K5" in act_by_cell
     assert "L10" in act_by_cell
     assert "L5" in act_by_cell
+
+
+def test_yoy_fallback_formula_reported_only_when_it_can_only_fall_back_to_prior_quarter(tmp_path: Path) -> None:
+    """IF(ISNUMBER(t-4),t-4,t-1)*(1+YoY) is QoQ only when t-4 is empty and no other base is referenced."""
+    base = _build_segment_workbook(tmp_path / "base.xlsx")
+    cases: dict[str, tuple[str, Any]] = {
+        "empty_t4": ("=IF(ISNUMBER(G4),G4,J4)*(1+K6)", None),
+        "text_t4": ("=IF(ISNUMBER(G4),G4,J4)*(1+K6)", "n/a"),
+        "text_formula_t4": ("=IF(ISNUMBER(G4),G4,J4)*(1+K6)", '="n.a."'),
+        "present_t4": ("=IF(ISNUMBER(G4),G4,J4)*(1+K6)", "keep"),
+        "cross_sheet_base": ("=IF(ISNUMBER(G4),G4,IF(ISNUMBER(History!$C$4),History!$C$4,J4))*(1+K6)", None),
+        "same_sheet_other_row_base": ("=IF(ISNUMBER(G4),G4,IF(ISNUMBER(G20),G20,J4))*(1+K6)", None),
+        "numeric_t4": ("=IF(ISNUMBER(G4),G4,J4)*(1+K6)", 950.0),
+        "named_range_base": ("=IF(ISNUMBER(G4),G4,IF(ISNUMBER(PriorYearRevenue),PriorYearRevenue,J4))*(1+K6)", None),
+        "index_whole_column_base": (
+            "=IF(ISNUMBER(G4),G4,IF(ISNUMBER(INDEX(History!$C:$C,4)),INDEX(History!$C:$C,4),J4))*(1+K6)",
+            None,
+        ),
+    }
+    flagged: dict[str, bool] = {}
+    for name, (k4_formula, g4) in cases.items():
+        cand = tmp_path / f"cand_{name}.xlsx"
+        shutil.copyfile(base, cand)
+        wb = openpyxl.load_workbook(cand, data_only=False)
+        ws = wb["Model - ACME"]
+        if "History" not in wb.sheetnames:
+            wb.create_sheet("History")["C4"] = 850.0
+        if name == "named_range_base":
+            wb.defined_names["PriorYearRevenue"] = DefinedName("PriorYearRevenue", attr_text="History!$C$4")
+        ws["K6"] = 0.22
+        _style_driver(ws["K6"])
+        ws["K4"] = k4_formula
+        if g4 != "keep":
+            ws["G4"] = g4
+        wb.save(cand)
+        wb.close()
+        if name == "text_formula_t4":
+            _set_cached_text(cand, "Model - ACME", "G4", "n.a.")
+        chk = mchk.run_checks(candidate_path=cand, baseline_path=base, ticker="ACME", mode="update")
+        flagged[name] = any(f["cell"] == "K6" and "QoQ" in f["message"] for f in _c03_actionable(chk))
+    assert flagged == {
+        "empty_t4": True,
+        "text_t4": True,
+        "text_formula_t4": True,
+        "present_t4": False,
+        "cross_sheet_base": False,
+        "same_sheet_other_row_base": False,
+        "numeric_t4": False,
+        "named_range_base": False,
+        "index_whole_column_base": False,
+    }
+
+
+def _set_cached_text(path: Path, sheet_name: str, coord: str, text: str) -> None:
+    """Give a formula cell a cached string result, as Excel leaves after recalculation."""
+    sml = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    wb = openpyxl.load_workbook(path, read_only=True)
+    sheet_idx = wb.sheetnames.index(sheet_name) + 1
+    wb.close()
+    part = f"xl/worksheets/sheet{sheet_idx}.xml"
+    with zipfile.ZipFile(path, "r") as zin:
+        infos = zin.infolist()
+        entries = {info.filename: zin.read(info.filename) for info in infos}
+    root = etree.fromstring(entries[part])
+    for c_el in root.iter(f"{{{sml}}}c"):
+        if c_el.get("r") == coord:
+            c_el.set("t", "str")
+            v_el = c_el.find(f"{{{sml}}}v")
+            if v_el is None:
+                v_el = etree.SubElement(c_el, f"{{{sml}}}v")
+            v_el.text = text
+    entries[part] = etree.tostring(root, encoding="UTF-8", xml_declaration=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in infos:
+            zout.writestr(info, entries[info.filename])
 
 
 @pytest.mark.skipif(
