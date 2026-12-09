@@ -106,6 +106,7 @@ class World:
         self.demoted_in_retire = False
         self.retire_fenced = False
         self.sandboxes_busy_once = False
+        self.dropped_archives: list[str] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         world = self
@@ -361,6 +362,14 @@ class World:
             world.retired.append("automations")
             return 1
 
+        async def _skill_keys(c: Any, user_id: str) -> list[str]:
+            assert user_id == TARGET
+            return ["user-skills/k.zip"]
+
+        async def _drop_archives(user_id: str, keys: list[str]) -> None:
+            world.retired.append("archives")
+            world.dropped_archives.extend(keys)
+
         async def _rows(c: Any, **kw: Any) -> dict[str, int]:
             world.retired.append("rows")
             world.retire_rows_calls.append(kw)
@@ -384,6 +393,8 @@ class World:
             (content_purge, "delete_plan_threads", _threads),
             (content_purge, "delete_unreferenced_objects", _objects),
             (transfer_mod, "_restore_transferred_automations", _restore),
+            (transfer_mod.purge_sql, "select_skill_archive_keys", _skill_keys),
+            (content_purge, "drop_skill_archives", _drop_archives),
         ):
             monkeypatch.setattr(mod, name, create_autospec(getattr(mod, name), side_effect=fake))
         monkeypatch.setattr(transfer_mod, "get_db_connection", _get_conn)
@@ -1024,7 +1035,9 @@ async def test_retire_freezes_the_plan_then_deletes_in_order_and_completes(
         "automations",
         "rows",
         "done",
+        "archives",
     ]
+    assert world.dropped_archives == ["user-skills/k.zip"]
     assert (world.row["phase"], world.row["step"]) == ("completed", "done")
     assert world.row["summary_json"]["content_plan"] == world.plan.to_dict()
     (rows,) = world.retire_rows_calls

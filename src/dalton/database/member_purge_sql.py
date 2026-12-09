@@ -349,6 +349,11 @@ _PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER: tuple[tuple[str, str], ...] = (
     ("user_ssh_keys", "user_id"),
     ("ssh_tunnels", "user_id"),
     ("user_mcp_servers", "user_id"),
+    # Personal skills before the plugins that own some of them (``ON DELETE RESTRICT``);
+    # ``plugin_subagents`` go with their plugin. The skills' archive objects are dropped
+    # after commit (``select_skill_archive_keys``).
+    ("user_skills", "user_id"),
+    ("user_plugins", "user_id"),
     # Personal settings & preferences
     ("user_preferences", "user_id"),
     ("dalton_user_settings", "user_id"),
@@ -360,6 +365,18 @@ _PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER: tuple[tuple[str, str], ...] = (
     ("dalton_budget_task_caps", "user_id"),
     ("dalton_budget_config", "user_id"),
 )
+
+
+async def select_skill_archive_keys(conn: Any, user_id: str) -> list[str]:
+    """Object keys of the member's skill archives, read before ``execute_purge_db_in_tx``
+    deletes their rows, for the caller to drop once that commits."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT DISTINCT archive_key FROM user_skills"
+            " WHERE user_id = %s AND archive_key IS NOT NULL ORDER BY archive_key",
+            (str(user_id),),
+        )
+        return [str(r["archive_key"]) for r in await cur.fetchall()]
 
 
 async def execute_purge_db_in_tx(
@@ -533,4 +550,5 @@ __all__ = [
     "execute_purge_content_in_tx",
     "execute_purge_db_in_tx",
     "lock_live_member_purge",
+    "select_skill_archive_keys",
 ]

@@ -842,6 +842,7 @@ async def retire_runtime(test_db_uri: str, live_conn: Any, monkeypatch: pytest.M
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
     import src.dalton.chat_upload_storage as chat_upload_storage
+    import src.server.services.skill_archive_storage as skill_archive_storage
     import src.server.services.writer_guard as writer_guard
     import src.utils.storage as main_storage
     from src.server.services.workspace_manager import WorkspaceManager
@@ -899,6 +900,16 @@ async def retire_runtime(test_db_uri: str, live_conn: Any, monkeypatch: pytest.M
     )
     for name in ("invalidate_member_removal_cache", "publish_member_removal_changed"):
         monkeypatch.setattr(transfer_mod, name, create_autospec(getattr(transfer_mod, name)))
+
+    async def _delete_archive(storage_key: str | None) -> bool:
+        deleted.append(str(storage_key))
+        return True
+
+    monkeypatch.setattr(
+        skill_archive_storage,
+        "delete_archive",
+        create_autospec(skill_archive_storage.delete_archive, side_effect=_delete_archive),
+    )
     try:
         yield SimpleNamespace(manager=manager, deleted=deleted)
     finally:
@@ -918,11 +929,30 @@ async def _seed_retire(live_conn: Any) -> SimpleNamespace:
     s.upload = str(uuid.uuid4())
     s.upload_key = f"private-media/chat-uploads/{s.own_ws}/{s.upload}/big.zip"
     s.memo_key = f"memos/{s.target}/q3.pdf"
+    s.plugin = str(uuid.uuid4())
+    s.skill_key = f"user-skills/{s.target}/{'2' * 64}.zip"
     async with live_conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             "INSERT INTO computers (computer_id, user_id, name, kind, status, is_primary)"
             " VALUES (%s::uuid, %s, 'Cloud', 'daytona', 'stopped', TRUE)",
             (s.computer, s.target),
+        )
+        # A personal plugin with a skill of its own, and an uploaded skill whose
+        # archive sits in object storage.
+        await cur.execute(
+            "INSERT INTO user_plugins (user_plugin_id, user_id, name, source_type, manifest,"
+            " content_hash) VALUES (%s::uuid, %s, 'tools', 'zip', '{}'::jsonb, 'h')",
+            (s.plugin, s.target),
+        )
+        await cur.execute(
+            "INSERT INTO user_skills (user_id, name, plugin_id, content_hash, archive_blob)"
+            " VALUES (%s, 'plugged', %s::uuid, %s, '\\x00'::bytea)",
+            (s.target, s.plugin, "sha256:" + "1" * 64),
+        )
+        await cur.execute(
+            "INSERT INTO user_skills (user_id, name, content_hash, archive_key)"
+            " VALUES (%s, 'uploaded', %s, %s)",
+            (s.target, "sha256:" + "2" * 64, s.skill_key),
         )
         for prefix, key, value in (
             (f"{dana}.memory", "prefs.md", {"content": "personal"}),
@@ -1006,6 +1036,8 @@ async def _cleanup_retire(live_conn: Any, s: SimpleNamespace) -> None:
         await cur.execute("DELETE FROM chat_attachments WHERE user_id = %s", (s.target,))
         await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE user_id = %s", (s.target,))
         await cur.execute("DELETE FROM checkpoints WHERE thread_id = %s", (s.own_personal,))
+        await cur.execute("DELETE FROM user_skills WHERE user_id = %s", (s.target,))
+        await cur.execute("DELETE FROM user_plugins WHERE user_id = %s", (s.target,))
 
 
 async def _thread_ids(live_conn: Any, s: SimpleNamespace) -> set[str]:
@@ -1166,8 +1198,26 @@ async def test_retire_source_user_runs_on_from_transfer_db_to_completed(
             live_conn, "SELECT 1 FROM dalton_chat_file_uploads WHERE upload_id = %s", (s.upload,)
         ) != []
 
+        # Personal skills and plugins are gone, the uploaded skill's archive with them.
+        for table in ("user_skills", "user_plugins"):
+            assert await _fetch(
+                live_conn, f"SELECT 1 FROM {table} WHERE user_id = %s", (s.target,)
+            ) == [], table
+        assert s.skill_key in retire_runtime.deleted
+
         # Settled: no transfer claim takes it again.
         assert await transfer_mod.claim_next_member_transfer(worker_id="w-357-after") is None
+
+        # The old UUID stays blocked (an /auth/sync in flight cannot recreate the
+        # account); the same email under a new UUID is not.
+        import src.dalton.database.member_removals as member_removals_db
+
+        assert await member_removals_db.get_active_removal_phase(s.target) == "completed"
+        assert (
+            await member_removals_db.get_active_removal_phase_by_email(f"{s.target}@example.com")
+            is None
+        )
+        assert await member_removals_db.get_active_removal_phase(str(uuid.uuid4())) is None
     finally:
         await _cleanup_retire(live_conn, s)
 

@@ -60,6 +60,7 @@ from psycopg.rows import dict_row
 
 from harness.core.sandbox.providers import MACHINE_KINDS
 from src.dalton.auth.supabase_admin import delete_supabase_user, is_supabase_admin_mode
+from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import member_transfer_sql as transfer_sql
 from src.dalton.services import member_content_purge as content_purge
@@ -628,6 +629,7 @@ async def _step_retire_source_user(row: dict[str, Any], *, lease_seconds: int) -
         automations = await _restore_transferred_automations(
             conn, actor_uid, current.get("automation_snapshot")
         )
+        skill_archives = await purge_sql.select_skill_archive_keys(conn, target_uid)
         db_stats = await transfer_sql.retire_source_user_rows(
             conn,
             target_user_id=target_uid,
@@ -647,6 +649,7 @@ async def _step_retire_source_user(row: dict[str, Any], *, lease_seconds: int) -
                     "threads": threads,
                     "storage": storage_stats,
                     "automations_restored": automations,
+                    "skill_archives": len(skill_archives),
                     **db_stats,
                     "drive_spaces": "skipped_until_drive_on",
                 }
@@ -656,7 +659,8 @@ async def _step_retire_source_user(row: dict[str, Any], *, lease_seconds: int) -
             raise TransferLeaseLostError(
                 f"fenced out completing retire_source_user removal_id={removal_id}"
             )
-        return updated
+    await content_purge.drop_skill_archives(target_uid, skill_archives)
+    return updated
 
 
 # ---------------------------------------------------------------------------

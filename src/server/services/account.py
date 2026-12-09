@@ -353,7 +353,7 @@ async def serves_public_links(owner_id: str | None) -> bool:
     if not owner_id:
         return False
     # DALTON-HOOK(member-removal): close public links of an owner being removed or removed
-    # (transferring/sealed/trashed/purging/purged, the UUID-blocking phases)
+    # (transferring/sealed/trashed/purging/purged/completed, the UUID-blocking phases)
     from src.dalton.services.member_removal_state import (
         get_user_active_removal_phase,
     )

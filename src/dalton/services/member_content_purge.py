@@ -314,6 +314,15 @@ async def delete_plan_threads(plan: ContentPlan, *, renew: Renew) -> int:
     return len(plan.delete_thread_ids)
 
 
+async def drop_skill_archives(user_id: str, keys: list[str]) -> None:
+    """Drop the member's skill archive objects once their rows are deleted, the way a
+    skill delete does (``drop_archive_if_unused``: only a key no row still names)."""
+    from src.server.services.user_skills.materialize import drop_archive_if_unused
+
+    for key in keys:
+        await drop_archive_if_unused(user_id, key)
+
+
 OBJECTS_PER_RENEW = 50
 
 # Plan records that hold a candidate's object; deleted once their objects are.
