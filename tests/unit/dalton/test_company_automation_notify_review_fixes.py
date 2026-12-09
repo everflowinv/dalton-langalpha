@@ -796,7 +796,6 @@ async def test_real_settlement_tool_only_placeholder_excerpt_skips_notify_empty_
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
-    monkeypatch.setattr("src.dalton.settings.is_strict_deliverable_text_enabled", lambda: True)
     monkeypatch.setattr("src.dalton.settings.is_failure_notice_enabled", lambda: False)
     monkeypatch.setattr(
         "src.dalton.services.personal_integration_guard.is_thread_personal_private",

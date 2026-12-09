@@ -262,9 +262,7 @@ def _span_texts(
 def _main_text(items: Iterable[dict[str, Any]], *, legacy_archive: bool = False) -> str:
     # DALTON-HOOK(deliverable-text): extract final deliverable text via unified extractor
     from src.dalton.channels.deliverable_text import extract_deliverable_text_from_archived_events, extract_deliverable_text_from_events
-    from src.dalton.settings import is_strict_deliverable_text_enabled
-    if is_strict_deliverable_text_enabled():
-        return (extract_deliverable_text_from_archived_events(items) if legacy_archive else extract_deliverable_text_from_events(items)).text
+    return (extract_deliverable_text_from_archived_events(items) if legacy_archive else extract_deliverable_text_from_events(items)).text
     return "".join(
         d["content"]
         for i in items

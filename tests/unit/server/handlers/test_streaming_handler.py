@@ -1090,8 +1090,10 @@ class TestCompactionChunkRouting:
 # ---------------------------------------------------------------------------
 
 
+# DALTON-HOOK(deliverable-text): mixed-phase chunks are split per phase (docstring and two cases below)
 class TestTextPhasePassthrough:
-    """`phase` rides the text event when known and is omitted when it isn't."""
+    """`phase` rides the text event when known and is omitted when it isn't;
+    a chunk mixing phases is split into one text event per phase (Dalton)."""
 
     def _handler(self):
         from src.server.services.runs.sse_producer import RunSSEProducer
@@ -1149,25 +1151,28 @@ class TestTextPhasePassthrough:
         assert len(payloads) == 1
         assert payloads[0]["phase"] == "final_answer"
 
-    def test_disagreeing_blocks_omit_the_key(self):
+    # DALTON-HOOK(deliverable-text): a chunk mixing phases is split into one text event per phase
+    def test_disagreeing_blocks_are_split_per_phase(self):
         handler = self._handler()
         payloads = self._text_payloads(self._drain(handler, self._chunk([
             {"type": "text", "text": "a", "phase": "commentary"},
             {"type": "text", "text": "b", "phase": "final_answer"},
         ])))
-        assert len(payloads) == 1
-        assert "phase" not in payloads[0]
+        assert [(p["content"], p.get("phase")) for p in payloads] == [
+            ("a", "commentary"),
+            ("b", "final_answer"),
+        ]
 
-    def test_a_phaseless_block_beside_a_phased_one_omits_the_key(self):
-        # Live and replay share one rule: a block with no phase is its own
-        # answer, so the chunk has no single phase to carry.
+    def test_a_phaseless_block_beside_a_phased_one_is_split(self):
         handler = self._handler()
         payloads = self._text_payloads(self._drain(handler, self._chunk([
             {"type": "text", "text": "a", "phase": "commentary"},
             {"type": "text", "text": "b"},
         ])))
-        assert len(payloads) == 1
-        assert "phase" not in payloads[0]
+        assert [(p["content"], p.get("phase")) for p in payloads] == [
+            ("a", "commentary"),
+            ("b", None),
+        ]
 
     def test_plain_string_content_omits_the_key(self):
         handler = self._handler()

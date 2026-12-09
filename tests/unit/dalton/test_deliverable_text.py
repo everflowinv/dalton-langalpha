@@ -386,22 +386,15 @@ async def test_read_run_answer_strips_thinking_and_does_not_fallback_to_preamble
     )
 
 
-def test_automation_final_text_prefers_extracted_text_over_sent(monkeypatch) -> None:
+def test_automation_final_text_prefers_extracted_text_over_sent() -> None:
     from src.dalton.channels.deliverable_text import resolve_automation_final_text
 
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
     assert (
         resolve_automation_final_text(RunAnswer(text="正式最终结论", sent="较早的发送参数"))
         == "正式最终结论"
     )
     assert resolve_automation_final_text(RunAnswer(text=None, sent="直发内容")) == "直发内容"
     assert resolve_automation_final_text(RunAnswer(text="", sent=None)) is None
-
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "0")
-    assert (
-        resolve_automation_final_text(RunAnswer(text="正式最终结论", sent="较早的发送参数"))
-        == "较早的发送参数"
-    )
 
 
 def test_automation_excerpt_files_only_ignores_failed_text_send_and_text_send_uses_text_wording() -> None:
@@ -535,7 +528,7 @@ def test_sandbox_image_links_consistent_across_live_replay_output_and_checkpoint
 
 
 @pytest.mark.asyncio
-async def test_thread_output_does_not_attach_previous_turn_when_latest_empty(monkeypatch) -> None:
+async def test_thread_output_does_not_attach_previous_turn_when_latest_empty() -> None:
     from src.server.services import thread_output as to_mod
 
     rows = [
@@ -549,7 +542,6 @@ async def test_thread_output_does_not_attach_previous_turn_when_latest_empty(mon
     async def _committed(_tid: str, turns_map):
         return {rid: ("上一轮正文" if rid == "r-prev" else "") for rid in turns_map}
 
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
     with (
         patch.object(to_mod, "get_thread_by_id", create_autospec(to_mod.get_thread_by_id, return_value={"workspace_id": None, "current_status": "completed"})),
         patch.object(to_mod.tl_db, "get_active_run", create_autospec(to_mod.tl_db.get_active_run, return_value=None)),
@@ -562,20 +554,6 @@ async def test_thread_output_does_not_attach_previous_turn_when_latest_empty(mon
     assert out.answer == ""
     assert "上一轮正文" not in out.text
     assert "no text" in out.text
-
-    # Rollback switch DALTON_STRICT_DELIVERABLE_TEXT=0 restores legacy lookback.
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "0")
-    with (
-        patch.object(to_mod, "get_thread_by_id", create_autospec(to_mod.get_thread_by_id, return_value={"workspace_id": None, "current_status": "completed"})),
-        patch.object(to_mod.tl_db, "get_active_run", create_autospec(to_mod.tl_db.get_active_run, return_value=None)),
-        patch.object(to_mod, "get_recent_responses_for_thread", create_autospec(to_mod.get_recent_responses_for_thread, side_effect=_recent)),
-        patch.object(to_mod, "committed_texts", create_autospec(to_mod.committed_texts, side_effect=_committed)),
-    ):
-        legacy_out = await to_mod.extract_text_from_thread("th-empty-curr", turns=1)
-
-    assert legacy_out is not None
-    assert "上一轮正文" in legacy_out.text
-    assert legacy_out.answer == ""
 
 
 @pytest.mark.asyncio
@@ -778,7 +756,7 @@ async def test_r3_automation_excerpt_uses_generic_text_notice_on_binding_failure
 
 
 @pytest.mark.asyncio
-async def test_r3_committed_archived_stream_runs_strict_extraction_on_retained_fields(monkeypatch) -> None:
+async def test_r3_committed_archived_stream_runs_strict_extraction_on_retained_fields() -> None:
     from src.server.services.history import committed
 
     archive = [
@@ -789,21 +767,12 @@ async def test_r3_committed_archived_stream_runs_strict_extraction_on_retained_f
     ]
     rows = {"r-arch": {"replay_facts": {"archive": archive}}}
 
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "1")
     with (
         patch.object(committed, "get_branch_pointer", AsyncMock(return_value=None)),
         patch.object(committed, "get_replay_responses", AsyncMock(return_value=rows)),
     ):
         strict_texts = await committed.committed_texts("t-arch", {"r-arch": 0})
     assert strict_texts == {"r-arch": "最终归档结论"}
-
-    monkeypatch.setenv("DALTON_STRICT_DELIVERABLE_TEXT", "0")
-    with (
-        patch.object(committed, "get_branch_pointer", AsyncMock(return_value=None)),
-        patch.object(committed, "get_replay_responses", AsyncMock(return_value=rows)),
-    ):
-        legacy_texts = await committed.committed_texts("t-arch", {"r-arch": 0})
-    assert legacy_texts == {"r-arch": "先查一下工具。过程解说最终归档结论"}
 
 
 @pytest.mark.asyncio

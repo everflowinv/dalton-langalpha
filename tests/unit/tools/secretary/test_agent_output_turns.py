@@ -56,6 +56,7 @@ async def test_agent_output_defaults_to_one_turn():
         "workspace_id": WORKSPACE_ID,
         "status": "completed",
         "text": "ok",
+        "answer": "",  # DALTON-HOOK(deliverable-text): current turn's own answer
     }
     assert not is_pending_read(result.update["messages"][0])
 

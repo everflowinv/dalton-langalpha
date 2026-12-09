@@ -360,7 +360,10 @@ class TestTheSendRequest:
         assert str(request.url) == f"{GATEWAY}/agent/send"
         assert request.headers["X-Service-Token"] == TOKEN
         assert request.headers["X-User-Id"] == "user-1"
-        assert json.loads(request.content) == {
+        body = json.loads(request.content)
+        # DALTON-HOOK(deliverable-text): Dalton adds the send's payload digest for retry dedup
+        assert body.pop("payload_digest")
+        assert body == {
             "thread_id": "thread-1",
             "run_id": "run-1",
             "tool_call_id": "call-7",

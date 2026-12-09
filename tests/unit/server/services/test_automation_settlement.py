@@ -1268,9 +1268,9 @@ async def test_a_finished_held_run_hands_its_answer_to_the_messaging_service():
 
 
 @pytest.mark.asyncio
-async def test_a_held_run_that_sent_its_result_hands_over_what_it_sent():
-    """Its last words are a sign-off saying where it sent the result; a chat
-    it didn't reach gets the result."""
+async def test_a_held_run_hands_over_its_own_final_text_before_what_it_sent():
+    """Its last words are the run's own final text, so a chat it didn't reach
+    gets that text; what it sent is only the fallback when it wrote none."""
     run = _ended("completed", **automation_delivery.run_metadata(_HELD))
     with _finished(run, _automation("cron")) as fx:
         fx.excerpt.return_value = RunAnswer(
@@ -1279,7 +1279,8 @@ async def test_a_held_run_that_sent_its_result_hands_over_what_it_sent():
         await _settle_finished_run(_finalize_job())
         await settlement_mod._finish_held_run(_finish_job(fx))
 
-    assert fx.finish.await_args.kwargs["final_text"] == "**Markets** rose."
+    # DALTON-HOOK(deliverable-text): the turn's own final text wins over the earlier send
+    assert fx.finish.await_args.kwargs["final_text"] == "Sent the brief to #demo."
     assert fx.db.settle_execution.await_args.kwargs["result_excerpt"] == (
         "Sent the brief to #demo."
     )

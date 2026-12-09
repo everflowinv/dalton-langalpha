@@ -41,6 +41,7 @@ async def test_output_reads_the_latest_turns_in_the_users_zone():
         "workspace_id": "ws-1",
         "status": "completed",
         "text": "Margins rose.",
+        "answer": "",  # DALTON-HOOK(deliverable-text): current turn's own answer
     }
     # Before the read and again after it: the read is by id alone.
     assert owner.await_count == 2

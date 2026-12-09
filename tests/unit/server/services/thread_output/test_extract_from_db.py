@@ -21,7 +21,6 @@ import pytest
 
 from src.server.services.thread_output import (
     MAX_OUTPUT_CHARS,
-    _EMPTY_LATEST_FALLBACK_TURNS,
     _MAX_HISTORY_TURNS,
     _TURN_SEPARATOR,
     _join_recent_turns,
@@ -130,40 +129,7 @@ async def test_no_runs_returns_empty_without_a_second_read():
     recent.assert_awaited_once_with("t-1", limit=1)
 
 
-@pytest.mark.asyncio
-async def test_text_less_latest_brings_the_newest_run_with_text_beside_it():
-    """A text-less newest run is shown with the newest earlier run that has
-    text, not replaced by it: the old text must not pass as the new run's."""
-    latest_only = [_response(9, status="error")]
-    window = [_response(7, "real answer"), _response(8), _response(9, status="error")]
-    recent = AsyncMock(side_effect=[latest_only, window])
-
-    with patch(_RECENT, recent):
-        runs = await _runs_to_read("t-1", turns=1)
-
-    assert _ids(runs) == ["r-7", "r-9"]
-    assert recent.await_args_list[0].kwargs == {"limit": 1}
-    assert recent.await_args_list[1].kwargs == {"limit": _EMPTY_LATEST_FALLBACK_TURNS}
-
-
-@pytest.mark.asyncio
-async def test_text_less_window_returns_only_the_newest_run():
-    recent = AsyncMock(side_effect=[[_response(9)], [_response(8), _response(9)]])
-
-    with patch(_RECENT, recent):
-        runs = await _runs_to_read("t-1", turns=1)
-
-    assert _ids(runs) == ["r-9"]
-
-
-@pytest.mark.asyncio
-async def test_a_run_that_settled_between_the_reads_stands_alone():
-    recent = AsyncMock(side_effect=[[_response(9)], [_response(9), _response(10, "new")]])
-
-    with patch(_RECENT, recent):
-        runs = await _runs_to_read("t-1", turns=1)
-
-    assert _ids(runs) == ["r-10"]
+# DALTON-HOOK(deliverable-text): an empty newest turn is read alone (no earlier-turn fallback); covered in tests/unit/dalton/test_deliverable_text.py
 
 
 @pytest.mark.asyncio
@@ -352,26 +318,3 @@ async def test_a_run_reads_the_text_its_turn_committed():
         runs = await _runs_to_read("t-1")
     assert runs[0]["main_text"] == "committed text"
     committed.assert_awaited_once_with("t-1", {"r-1": 1})
-
-
-@pytest.mark.asyncio
-async def test_a_long_report_before_a_turn_with_no_text_is_cut_to_fit_not_dropped():
-    """The newest run wrote nothing, so the read shows the last run that did;
-    that report is what the read is for, so a long one keeps its start."""
-    from src.server.services.thread_output import extract_text_from_thread
-
-    report = "Margins widened. " * 1000  # well over the cap on its own
-    window = [_response(4, report), _response(5)]
-    recent = AsyncMock(side_effect=lambda _t, limit: window[-limit:])
-
-    with (
-        patch(_RECENT, recent),
-        patch("src.server.services.thread_output.get_thread_by_id", AsyncMock(return_value={"workspace_id": None})),
-        patch("src.server.services.thread_output.tl_db.get_active_run", AsyncMock(return_value=None)),
-    ):
-        out = await extract_text_from_thread("t-1")
-
-    assert "Margins widened." in out.text
-    assert "[truncated — full output available in workspace]" in out.text
-    assert "earlier turns truncated" not in out.text
-    assert len(out.text) <= MAX_OUTPUT_CHARS

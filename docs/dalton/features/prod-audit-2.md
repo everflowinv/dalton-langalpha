@@ -149,7 +149,7 @@
 ### 1.6 风险与回退
 
 - **风险**：阶段二对候选版本执行一次入口字节哈希与回环探测，单面板总核验耗时约 10–40 毫秒；运行专属 `frozen_dir` 随版本保留周期同步清理，磁盘占用极小。
-- **回退**：新增列均为兼容增量列；通过 `src/dalton/settings.py` 将 `monitors.verify_readback_enabled` 设为 `false` 即可切回原提交流程。
+- **回退**：新增列均为兼容增量列。三段式核验已是唯一发布流程，原 `monitors.verify_readback_enabled` 开关已于 2026-12 配置清理时删除。
 
 ---
 
@@ -555,7 +555,7 @@ stateDiagram-v2
 ### 5.6 风险与回退
 
 - **风险**：若个别技能习惯把结论写在最后一个查询工具之前且工具返回后留空，渠道将展示明确的「已完成工具执行，可回复继续获取结论」提示而非误导性的工具前计划话术，行为清晰可预期。
-- **回退**：通过 `src/dalton/settings.py` 将 `channels.strict_deliverable_text_enabled` 设为 `false`（或 `DALTON_STRICT_DELIVERABLE_TEXT=0`）即可切回旧模式。
+- **回退**：严格提取已是唯一模式，原 `DALTON_STRICT_DELIVERABLE_TEXT` 开关已于 2026-12 配置清理时删除，回退需回滚代码。
 
 ---
 
@@ -646,7 +646,7 @@ stateDiagram-v2
 ### 6.6 风险与回退
 
 - **风险**：长提示词下偶发未命中豁免词的极罕见孤立单字最多触发 1 次补答调用；跨类型混合序列由外层 `max_retries = 2` 封顶（最多 3 次调用），终局提示完全确定。
-- **回退**：通过 `src/dalton/settings.py` 将 `llm.near_empty_retry_enabled` 设为 `false`（或 `DALTON_NEAR_EMPTY_RETRY_ENABLED=0`）即可单独关闭近似空检测。
+- **回退**：近似空检测始终开启，原 `DALTON_NEAR_EMPTY_RETRY_ENABLED` 开关已于 2026-12 配置清理时删除，回退需回滚代码。
 
 ---
 
