@@ -4,7 +4,7 @@
 
 团队自动化目录（`src/dalton/services/company_task_read.py:1-125`）包含两类公司公共任务：
 
-1. **数据 / 脚本任务（`engine_kind="script"`）**：由 Manifest（任务清单文件，`src/dalton/data_jobs/manifest.yaml`）静态声明，运行配置存于表 `dalton_data_task_defs`（建表于迁移 `src/dalton/migrations/versions/d029_data_tasks.py:48`，公司通知与软删除列扩展于 `src/dalton/migrations/versions/d035_company_automations.py:348-388`），对外标识为 `data:<job_key>`。Chief of Staff（研究总监，运行在用户 `Home` 目录下的全局协调角色）已能通过工具 `dalton_system_jobs`（`src/dalton/tools/director_tools.py:2019-2718`）完成查看、启停、调整时间与推送目标、版本回滚及立即运行。
+1. **数据 / 脚本任务（`engine_kind="script"`）**：由 Manifest（任务清单文件，`plugins/dalton_data/data_jobs/manifest.yaml`）静态声明，运行配置存于表 `dalton_data_task_defs`（建表于迁移 `src/dalton/migrations/versions/d029_data_tasks.py:48`，公司通知与软删除列扩展于 `src/dalton/migrations/versions/d035_company_automations.py:348-388`），对外标识为 `data:<job_key>`。Chief of Staff（研究总监，运行在用户 `Home` 目录下的全局协调角色）已能通过工具 `dalton_system_jobs`（`src/dalton/tools/director_tools.py:2019-2718`）完成查看、启停、调整时间与推送目标、版本回滚及立即运行。
 2. **公司 Agent（智能体）任务（`engine_kind="agent"`）**：存于表 `automations`，固定满足 `scope='company'` 且属主 `user_id=COMPANY_SYSTEM_USER_ID`（常量值 `"system:dalton-company"`，`src/dalton/company_identity.py:18`），对外标识为 UUID（通用唯一识别码）。表级检查约束 `automations_company_owner_check`（`d035_company_automations.py:264-269`）强制绑定 `scope='company'` 与 `COMPANY_SYSTEM_USER_ID`；约束 `automations_company_notify_mode_check`（`d035_company_automations.py:254-256`）强制公司任务使用行级通知存储模式 `notify_storage_mode='task_row'`。
 
 对公司 Agent 任务现有读写链路的核实结果如下：

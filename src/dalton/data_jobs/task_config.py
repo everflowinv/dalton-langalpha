@@ -10,7 +10,6 @@ Keep this module stdlib-only so both backend code and standalone helpers can imp
 
 from __future__ import annotations
 
-import importlib.util
 import os
 from pathlib import Path
 from typing import Mapping
@@ -18,27 +17,12 @@ from typing import Mapping
 GENERIC_CONTAINER_HOME = "/home/dalton"
 GENERIC_WORKSPACE_DIR = "/workspace"
 WORKSPACE_PLACEHOLDER = "${DALTON_DATA_TASK_WORKSPACE}"
-_EVERFLOW_WORKSPACE_OVERLAY = Path(__file__).resolve().parent / "workspace.dalton.yaml"
-_EVERFLOW_DEFAULTS_FILE = Path(__file__).resolve().parent / "everflow_defaults.yaml"
-
-
-def _is_everflow_profile() -> bool:
-    try:
-        from src.dalton.profile import DeploymentProfile, resolve_profile
-
-        return resolve_profile() is DeploymentProfile.EVERFLOW
-    except ImportError:
-        profile_path = Path(__file__).resolve().parents[1] / "profile.py"
-        if not profile_path.is_file():
-            return False
-        spec = importlib.util.spec_from_file_location("_dalton_profile_standalone", profile_path)
-        if spec is None or spec.loader is None:
-            return False
-        profile_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(profile_mod)
-        return profile_mod.resolve_profile() is profile_mod.DeploymentProfile.EVERFLOW
-    except Exception:
-        return False
+# Deployment-specific data-task files live with the deployment's data plugin, which
+# Standalone Core releases strip (scripts/standalone/release_exclusions.py); each file
+# is read when it exists.
+DEPLOYMENT_DATA_JOBS_DIR = Path(__file__).resolve().parents[3] / "plugins" / "dalton_data" / "data_jobs"
+_EVERFLOW_WORKSPACE_OVERLAY = DEPLOYMENT_DATA_JOBS_DIR / "workspace.dalton.yaml"
+_EVERFLOW_DEFAULTS_FILE = DEPLOYMENT_DATA_JOBS_DIR / "everflow_defaults.yaml"
 
 
 def _read_simple_yaml_mapping(yaml_path: Path) -> dict[str, str]:
@@ -60,24 +44,17 @@ def _read_simple_yaml_mapping(yaml_path: Path) -> dict[str, str]:
 
 
 def _read_everflow_workspace_overlay() -> dict[str, str]:
-    """Read optional Everflow-only ``workspace.dalton.yaml`` when profile is Everflow."""
-    if not _is_everflow_profile():
-        return {}
+    """Read the deployment's ``workspace.dalton.yaml`` when it exists."""
     return _read_simple_yaml_mapping(_EVERFLOW_WORKSPACE_OVERLAY)
 
 
 def load_everflow_data_task_defaults() -> dict[str, str]:
-    """Load Everflow-only ``everflow_defaults.yaml`` when ``src.dalton.profile`` is Everflow.
-
-    Under ``core`` profile this always returns an empty dict and never reads the file.
-    """
-    if not _is_everflow_profile():
-        return {}
+    """Load the deployment's ``everflow_defaults.yaml``; empty when the file is absent (Core)."""
     return _read_simple_yaml_mapping(_EVERFLOW_DEFAULTS_FILE)
 
 
 def get_everflow_data_task_default(key: str) -> str:
-    """Return the Everflow-only default for ``key``, or ``""`` under Core / when unset."""
+    """Return the deployment default for ``key``, or ``""`` when the file or key is absent."""
     return load_everflow_data_task_defaults().get(key, "").strip()
 
 

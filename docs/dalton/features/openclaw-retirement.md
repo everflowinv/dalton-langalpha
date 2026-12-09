@@ -12,7 +12,7 @@ OpenClaw 已于 2026-11-19 全部停用，宿主机 `~/.openclaw` 已归档移�
 | **研究运行时与桥接** | `DALTON_RESEARCH_CODE`（代码与 `venv`）+ `DALTON_RESEARCH_HOME`（运行态数据与配置）双目录模式，`researchdata_bridge.py` 提供 `xueqiu`/`employee`/`last30days`/`x-timeline` 与 AlphaEngine 缓存 | `scripts/dalton/researchdata_bridge.py`、`scripts/dalton/research_runtime/` |
 | **周期分析报告与投递** | Dalton 技能（`plugins/dalton/skills/dalton-*`）+ 公司自动化 + `automation_report` + `dalton-channel-gateway` 飞书/Discord 投递 | `plugins/dalton/skills/`、`src/dalton/services/company_automations.py` |
 | **外部群消息交互与通道** | 独立网关 `dalton-channel-gateway` 承担飞书（含互动卡片）、Discord 与微信 iLink | `integrations/dalton-channel-gateway/` |
-| **数据资产与静态看板** | 仓库内置 `scripts/dalton/data_assets/`，经 `seed_openclaw_data.sh` 安装进 `var/dalton/openclaw-data/`，由 `src/dalton/data_jobs/` 与 `FeedDaemon` 驱动 | `scripts/dalton/data_assets/`、`src/dalton/data_jobs/manifest.yaml`、`scripts/dalton/monitor_feeds/` |
+| **数据资产与静态看板** | 仓库内置 `scripts/dalton/data_assets/`，经 `seed_openclaw_data.sh` 安装进 `var/dalton/openclaw-data/`，由 `src/dalton/data_jobs/` 与 `FeedDaemon` 驱动 | `scripts/dalton/data_assets/`、`plugins/dalton_data/data_jobs/manifest.yaml`、`scripts/dalton/monitor_feeds/` |
 
 ## 2. 已移除的 OpenClaw 专用组件
 

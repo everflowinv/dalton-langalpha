@@ -4,7 +4,7 @@
 
 ## 1. 三个已迁入的看板与数据源
 
-三个看板在 `src/dalton/data_jobs/manifest.yaml` 里分别对应任务 `pm-market-state`、`cn-intraday`、`hk-momentum`（合入时默认 **`enabled: false`**，由管理员按上线步骤验完再手动打开）：
+三个看板在 `plugins/dalton_data/data_jobs/manifest.yaml` 里分别对应任务 `pm-market-state`、`cn-intraday`、`hk-momentum`（合入时默认 **`enabled: false`**，由管理员按上线步骤验完再手动打开）：
 
 | 看板 / 数据任务 ID | 目标面板 Slug | 数据源与采集实现 | 静态与实时产出 |
 |---|---|---|---|
