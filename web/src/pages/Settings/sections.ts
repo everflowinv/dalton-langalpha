@@ -26,61 +26,15 @@ import {
   type CapabilityRequirement,
 } from '@/hooks/useCapabilities';
 import { canDesktopSettings } from '@/lib/desktop';
-// DALTON-HOOK(settings-section): shared visibility context and predicates from Dalton card modules
-// DALTON-HOOK(team-memory-toggle): Home Team Memory user-level switch setting entry
-// DALTON-HOOK(settings-reorg): Personal vs Team Management groups, minTier guards, and legacy anchor resolution
-import {
-  canShowDaltonCosSharingCard,
-  type DaltonSettingVisibilityContext,
-} from './panels/dalton/DaltonCosSharingCard';
-import { canShowDaltonHomeTeamMemoryCard } from './panels/dalton/DaltonHomeTeamMemoryCard';
-import { canShowDaltonInviteAdminCard } from './panels/dalton/DaltonInvitesCard';
-import { canShowDaltonMembersCard } from './panels/dalton/DaltonMembersCard'; // DALTON-HOOK(settings-section)
-import { canShowDaltonFeishuScopesCard } from './panels/dalton/FeishuReadScopesCard';
-import { canShowDaltonWeixinBindCard } from './panels/dalton/weixinVisibility'; // DALTON-HOOK(weixin-multi-account)
+// DALTON-HOOK(settings-section): Dalton card visibility context and predicates (team-memory-toggle, settings-reorg entries read them) live in panels/dalton/settingsVisibility
+import { canShowDaltonCosSharingCard, canShowDaltonDiscordChannelsCard, canShowDaltonFeishuScopesCard, canShowDaltonHomeTeamMemoryCard, canShowDaltonInviteAdminCard, canShowDaltonMembersCard, canShowDaltonOpsNotifyTargetsCard, canShowDaltonWeixinBindCard, type DaltonSettingVisibilityContext } from './panels/dalton/settingsVisibility';
 import { buildDeploymentCredentialsSearchKeywords } from './panels/dalton/deploymentCredentialsVisibility'; // DALTON-HOOK(deployment-credentials)
 import { readPortalPage } from '@/components/AccountPortal/portalPaths';
 import { KeyOwners, mergeSlot, type Placed } from '@/packs/merge';
 import { BASE_OWNER, PackClash } from '@/packs/types';
 import { BUILD_PACKS, ownerOffered, type OfferedPacks } from '@/packs/offered';
 
-/** Discord channels card & search visibility: requires verified admin tier and channel_discord capability. */
-export function canShowDaltonDiscordChannelsCard(
-  ctx?: DaltonSettingVisibilityContext | null,
-): boolean {
-  if (!ctx) return false;
-  if (!hasRequiredCapability(ctx.capabilities, 'channel_discord')) return false;
-  if (ctx.discordChannelsAdmin !== undefined) {
-    return ctx.discordChannelsAdmin;
-  }
-  return ctx.callerTier === 'admin';
-}
-
-// DALTON-HOOK(settings-section): ops notify targets card visibility predicate
-// DALTON-HOOK(standalone-core): require admin tier + channel_gateway + at least one enabled channel
-/** Global ops notification targets card & search visibility: requires admin tier, channel_gateway, and an enabled sub-channel. */
-export function canShowDaltonOpsNotifyTargetsCard(
-  ctx?: DaltonSettingVisibilityContext | null,
-): boolean {
-  if (!ctx || ctx.capabilitiesLoading) return false;
-  if (ctx.callerTier !== 'admin') return false;
-  if (!hasRequiredCapability(ctx.capabilities, 'channel_gateway')) return false;
-  return hasRequiredCapability(ctx.capabilities, [
-    'channel_feishu',
-    'channel_discord',
-    'channel_weixin',
-  ]);
-}
-
-export {
-  canShowDaltonCosSharingCard,
-  canShowDaltonHomeTeamMemoryCard,
-  canShowDaltonInviteAdminCard,
-  canShowDaltonMembersCard, // DALTON-HOOK(settings-section)
-  canShowDaltonFeishuScopesCard,
-  canShowDaltonWeixinBindCard, // DALTON-HOOK(weixin-multi-account)
-  type DaltonSettingVisibilityContext,
-};
+export * from './panels/dalton/settingsVisibility'; // DALTON-HOOK(settings-section)
 
 export type SettingsTierRequirement = 'internal' | 'admin';
 export interface SectionMeta {
