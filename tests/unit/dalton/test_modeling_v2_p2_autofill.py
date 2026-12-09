@@ -3026,25 +3026,35 @@ def test_r3_3_prior_round_pending_cell_recorded_and_blocked_as_next_round_subtra
         encoding="utf-8",
     )
 
-    # Round 1: plan & apply for FY2026Q2 (rolls over 2Q26E -> 2Q26, records Model!D5 in pending_cells)
+    # Round 1: plan & apply for FY2026Q2 (plan is read-only on mapping.json; reconcile-pending at delivery records Model!D5)
     plan1_p = ws / "out" / "plan1.json"
     r1 = _run_cli(
         "plan", "--workspace-dir", str(ws), "--ticker", "PND", "--model", str(v1_model),
         "--periods", "FY2026Q2", "--out", str(plan1_p),
     )
     assert r1.returncode == 0, r1.stderr
-    map_after_r1 = json.loads(map_p.read_text(encoding="utf-8"))
-    assert "Model!D5" in (map_after_r1.get("pending_cells") or [])
-    assert "Model!D4" not in (map_after_r1.get("pending_cells") or [])
+    map_after_plan = json.loads(map_p.read_text(encoding="utf-8"))
+    assert "pending_cells" not in map_after_plan  # plan NEVER mutates mapping.json!
 
     v2_model = ws / "model" / "PND-model-v02.xlsx"
+    cm1_p = ws / "out" / "cm1.json"
     r_app = _run_model_edit_apply(
         workspace_dir=ws, ticker="PND", baseline=v1_model, plan_path=plan1_p, out_path=v2_model,
-        coord_map_out=ws / "out" / "cm1.json",
+        coord_map_out=cm1_p,
     )
     assert r_app.returncode == 0, r_app.stderr
     # Simulate recalc leaving cached value 200.0 on the untouched forecast formula D5 ("=C5*2")
     _inject_cached_values(v2_model, {"Model": {"D5": ("=C5*2", "200.0")}})
+
+    # Settle pending_cells ONCE at delivery against final v2_model + cumulative coord_map
+    r_rec = _run_cli(
+        "reconcile-pending", "--workspace-dir", str(ws), "--ticker", "PND",
+        "--model", str(v2_model), "--coord-map", str(cm1_p),
+    )
+    assert r_rec.returncode == 0, r_rec.stderr
+    map_after_r1 = json.loads(map_p.read_text(encoding="utf-8"))
+    assert "Model!D5" in (map_after_r1.get("pending_cells") or [])
+    assert "Model!D4" not in (map_after_r1.get("pending_cells") or [])
 
     # Round 2 snapshot (2026Q3): Revenue direct=140, OCF only 9M=600 (needs model 1Q26+2Q26 = C5+D5)
     (snap_dir / "2026Q3.snapshot.json").write_text(
@@ -3527,3 +3537,59 @@ def test_r4_3_formula_cell_never_used_as_diff_subtrahend_even_with_cached_value_
     assert res["skipped"] is True and res["filled_cells"] == 0
     assert "D4" in res["report_md"] and "无论有无缓存均不作差分减数" in res["report_md"]
 
+
+
+def test_reconcile_pending_skips_write_when_mapping_changed_since_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If mapping.json changes between read and write, reconcile leaves it untouched."""
+    import hashlib
+    import types
+
+    ws = tmp_path / "ws_reconcile_race"
+    map_p = ws / "data" / "actuals" / "ACME" / "mapping.json"
+    map_p.parent.mkdir(parents=True, exist_ok=True)
+    map_p.write_text(
+        json.dumps({"schema_version": 1, "ticker": "ACME", "rows": [], "pending_cells": ["Model!D5", "Model!D6"]}),
+        encoding="utf-8",
+    )
+    original_bytes = map_p.read_bytes()
+    fp_doc: dict[str, Any] = {
+        "sheets": {
+            "Model": {
+                "period_axis": {"columns": {"D": {"header": "3Q26", "is_forecast": False}}},
+                "cells": {
+                    "D5": {"category": "input", "subcategory": "hist_actual", "formula": None, "cached_value": 0.25},
+                    "D6": {
+                        "category": "input",
+                        "subcategory": "consensus_snapshot",
+                        "formula": None,
+                        "cached_value": 300.0,
+                    },
+                },
+            }
+        }
+    }
+
+    real_sha256 = hashlib.sha256
+    calls: list[bytes] = []
+
+    def _sha256(data: bytes = b"") -> Any:
+        calls.append(data)
+        # Second hash (just before writing) sees different content: another run rewrote the file.
+        return real_sha256(data if len(calls) == 1 else data + b"changed")
+
+    fake_sha256 = create_autospec(_sha256, side_effect=_sha256)
+    monkeypatch.setattr(model_actuals_autofill, "hashlib", types.SimpleNamespace(sha256=fake_sha256))
+
+    res = model_actuals_autofill.reconcile_pending_cells(
+        workspace_dir=ws,
+        ticker="ACME",
+        fingerprint=fp_doc,
+        coord_map={"touched_cells": {"Model": ["D5", "D6"]}},
+    )
+    assert fake_sha256.call_count == 2
+    assert res["ok"] is False
+    assert res["updated"] is False
+    assert "mapping.json changed since it was read" in res["error"]
+    assert map_p.read_bytes() == original_bytes

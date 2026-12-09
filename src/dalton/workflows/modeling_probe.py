@@ -8,6 +8,7 @@ cause an already-written candidate workbook on disk to be discarded.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -409,6 +410,7 @@ if want_rid:
 
     run_matched = False
     coord_map_matched = None if not cm_arg else False
+    actuals_prefill_applied = None
     if ok and sha:
         if model_edit is not None:
             rp = model_edit.publish_receipt_path(p)
@@ -481,6 +483,8 @@ if want_rid:
                                     pass
                         cm_rid = str(cm_doc.get('run_id') or '').strip() if isinstance(cm_doc, dict) else ''
                         cm_cand_sha = str(cm_doc.get('candidate_sha256') or '').strip().lower() if isinstance(cm_doc, dict) else ''
+                        if isinstance(cm_doc, dict):
+                            actuals_prefill_applied = bool(cm_doc.get('actuals_prefill_applied'))
                         cm_meta_ok = bool(
                             isinstance(cm_doc, dict)
                             and cm_rid in allowed_rids
@@ -639,6 +643,7 @@ print(json.dumps({
     'run_matched': run_matched,
     'receipt_run_id': receipt_rid,
     'coord_map_matched': coord_map_matched,
+    'actuals_prefill_applied': actuals_prefill_applied if (cm_arg and coord_map_matched) else None,
     'unchanged_prior_pair': unchanged_prior_pair,
     'ledger_matched': ledger_matched,
     'ledger_run_id': ledger_run_id,
@@ -832,6 +837,7 @@ async def _probe_via_local_fs(
 
         rp = workspace_root / _publish_receipt_rel_path(norm)
         coord_map_matched: bool | None = False if coord_map_norm else None
+        actuals_prefill_applied: bool | None = None
         if rp.is_file():
             try:
                 rd = json.loads(rp.read_text(encoding="utf-8"))
@@ -917,6 +923,8 @@ async def _probe_via_local_fs(
                             if isinstance(cm_doc, dict)
                             else ""
                         )
+                        if isinstance(cm_doc, dict):
+                            actuals_prefill_applied = bool(cm_doc.get("actuals_prefill_applied"))
                         cm_meta_ok = bool(
                             isinstance(cm_doc, dict)
                             and cm_rid in allowed_rids
@@ -1023,6 +1031,7 @@ async def _probe_via_local_fs(
                     coord_map_matched = False
     else:
         coord_map_matched = False if (want_rid and coord_map_norm) else None
+        actuals_prefill_applied = None
 
     ledger_matched: bool | None = None
     ledger_run_id: str | None = None
@@ -1098,6 +1107,7 @@ async def _probe_via_local_fs(
         "run_matched": run_matched if want_rid else None,
         "receipt_run_id": receipt_rid,
         "coord_map_matched": coord_map_matched,
+        "actuals_prefill_applied": actuals_prefill_applied if (coord_map_norm and coord_map_matched) else None,
         "unchanged_prior_pair": unchanged_prior_pair,
         "ledger_matched": ledger_matched,
         "ledger_run_id": ledger_run_id,
@@ -1118,6 +1128,285 @@ async def _run_modeling_helper_action(
     workspace_dir = str(spec.get("workspace_dir") or ".")
     execute = getattr(backend, "aexecute", None)
     ws_root_raw = getattr(backend, "workspace_dir", None) or getattr(backend, "root_dir", None)
+    raw_timeout = spec.get("timeout_seconds")
+    step_timeout: float | None = (
+        float(raw_timeout)
+        if isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and raw_timeout > 0
+        else None
+    )
+
+    async def _run_bounded(coro: Any) -> Any:
+        if step_timeout is not None:
+            async with asyncio.timeout(step_timeout):
+                return await coro
+        return await coro
+
+    if action == "reconcile_actuals_pending":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        cm_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir)
+        tk = str(spec.get("ticker") or "").strip().upper()
+        if not norm or not tk:
+            return {"ok": True, "updated": False, "cleared": [], "added": [], "remaining": [], "note": "missing_args"}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py reconcile-pending",
+                "--workspace-dir .",
+                f"--ticker {shlex.quote(tk)}",
+                f"--model {shlex.quote(norm)}",
+            ]
+            if cm_norm:
+                parts.append(f"--coord-map {shlex.quote(cm_norm)}")
+            try:
+                resp = await _run_bounded(execute(" ".join(parts)))
+                exit_code = int(getattr(resp, "exit_code", 1))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if exit_code == 0 and output:
+                    for line in reversed(output.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{") and line.endswith("}"):
+                            return json.loads(line)
+                    return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": f"输出无法解析：{output[:160]}"}
+                return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": f"命令退出码 {exit_code}: {output[:160]}"}
+            except TimeoutError:
+                return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": f"待定格收尾同步超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": str(exc)}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_actuals_autofill  # type: ignore[import-not-found]
+            import model_fingerprint  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            model_p = (ws_p / norm).resolve()
+            if not model_p.is_file() or not model_p.is_relative_to(ws_p):
+                return {"ok": True, "updated": False, "cleared": [], "added": [], "remaining": [], "note": "model_missing"}
+            cm_doc_local: dict[str, Any] | None = None
+            if cm_norm:
+                cm_p = (ws_p / cm_norm).resolve()
+                if cm_p.is_file() and cm_p.is_relative_to(ws_p):
+                    try:
+                        loaded = json.loads(cm_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            cm_doc_local = loaded
+                    except Exception:
+                        cm_doc_local = None
+            try:
+                def _do_reconcile() -> dict[str, Any]:
+                    fp_local = model_fingerprint.build_fingerprint(model_p, ticker=tk)
+                    return model_actuals_autofill.reconcile_pending_cells(
+                        workspace_dir=ws_p,
+                        ticker=tk,
+                        fingerprint=fp_local,
+                        coord_map=cm_doc_local,
+                    )
+
+                return await _run_bounded(asyncio.to_thread(_do_reconcile))
+            except TimeoutError:
+                return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": f"待定格收尾同步超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                return {"ok": False, "updated": False, "cleared": [], "added": [], "remaining": [], "error": str(exc)}
+        return {"ok": True, "updated": False, "cleared": [], "added": [], "remaining": [], "note": "no_backend"}
+
+    if action == "check_actuals_used":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        plan_norm = _norm_rel_path(spec.get("plan_path"), workspace_dir)
+        cm_norm = _norm_rel_path(spec.get("coord_map_path"), workspace_dir)
+        if not norm or not plan_norm:
+            return {"ok": False, "used": False, "reason": "缺少最终候选或预填计划路径"}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py check-applied",
+                "--workspace-dir .",
+                f"--model {shlex.quote(norm)}",
+                f"--plan {shlex.quote(plan_norm)}",
+            ]
+            if cm_norm:
+                parts.append(f"--coord-map {shlex.quote(cm_norm)}")
+            try:
+                resp = await _run_bounded(execute(" ".join(parts)))
+                exit_code = int(getattr(resp, "exit_code", 1))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if exit_code == 0 and output:
+                    for line in reversed(output.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{") and line.endswith("}"):
+                            return json.loads(line)
+                    return {"ok": False, "used": False, "reason": f"预填判定输出无法解析：{output[:160]}"}
+                return {"ok": False, "used": False, "reason": f"预填判定命令失败（退出码 {exit_code}）：{output[:160]}"}
+            except TimeoutError:
+                return {"ok": False, "used": False, "reason": f"预填判定超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                return {"ok": False, "used": False, "reason": f"预填判定异常：{exc}"}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_actuals_autofill  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            model_p = (ws_p / norm).resolve()
+            plan_p = (ws_p / plan_norm).resolve()
+            if not model_p.is_file() or not model_p.is_relative_to(ws_p):
+                return {"ok": False, "used": False, "reason": "最终候选文件不存在"}
+            if not plan_p.is_file() or not plan_p.is_relative_to(ws_p):
+                return {"ok": False, "used": False, "reason": "预填计划文件不存在"}
+            cm_doc_local = None
+            if cm_norm:
+                cm_p = (ws_p / cm_norm).resolve()
+                if cm_p.is_file() and cm_p.is_relative_to(ws_p):
+                    try:
+                        loaded = json.loads(cm_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            cm_doc_local = loaded
+                    except Exception:
+                        cm_doc_local = None
+            try:
+                return await _run_bounded(
+                    asyncio.to_thread(
+                        model_actuals_autofill.check_prefill_applied,
+                        model_path=model_p,
+                        plan_path=plan_p,
+                        coord_map=cm_doc_local,
+                    )
+                )
+            except TimeoutError:
+                return {"ok": False, "used": False, "reason": f"预填判定超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                return {"ok": False, "used": False, "reason": f"预填判定异常：{exc}"}
+        return {"ok": False, "used": False, "reason": "当前后端不支持最终模型预填判定"}
+
+    if action == "verify_actuals":
+        norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
+        rep_norm = _norm_rel_path(spec.get("report_path"), workspace_dir)
+        tk = str(spec.get("ticker") or "").strip().upper()
+        periods_raw = spec.get("periods")
+        periods_list = [
+            str(p).strip()
+            for p in (periods_raw if isinstance(periods_raw, list) else [])
+            if isinstance(p, str) and str(p).strip()
+        ]
+        if not norm or not tk:
+            return {"ok": False, "status": "failed", "reason": "缺少最终候选路径或代码"}
+        if callable(execute):
+            parts = [
+                f"{_workspace_cd(backend)}python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py verify",
+                "--workspace-dir .",
+                f"--ticker {shlex.quote(tk)}",
+                f"--model {shlex.quote(norm)}",
+            ]
+            for per in periods_list:
+                parts.append(f"--periods {shlex.quote(per)}")
+            if rep_norm:
+                parts.append(f"--report {shlex.quote(rep_norm)}")
+            try:
+                resp = await _run_bounded(execute(" ".join(parts)))
+                exit_code = int(getattr(resp, "exit_code", 1))
+                output = str(getattr(resp, "output", "") or "").strip()
+                if exit_code == 0 and output:
+                    for line in reversed(output.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{") and line.endswith("}"):
+                            data = json.loads(line)
+                            if isinstance(data, dict):
+                                if data.get("warning") and not data.get("checked"):
+                                    return {"ok": False, "status": "failed", "reason": str(data["warning"])}
+                                return {
+                                    "ok": True,
+                                    "status": "ok",
+                                    "checked": int(data.get("checked") or 0),
+                                    "matched": int(data.get("matched") or 0),
+                                    "mismatched": int(data.get("mismatched") or 0),
+                                    "uncalculated": int(data.get("uncalculated") or 0),
+                                    "missing_disclosed": int(data.get("missing_disclosed") or 0),
+                                    "report_path": data.get("report_path") or rep_norm,
+                                    "reason": None,
+                                }
+                    return {"ok": False, "status": "failed", "reason": "核对命令无有效 JSON 输出"}
+                err_cat = classify_workflow_error(None, output)
+                prefix = "核对超时" if err_cat == "timeout" else f"核对命令退出码 {exit_code}"
+                return {"ok": False, "status": "failed", "reason": f"{prefix}{('：' + output[:160]) if output else ''}"}
+            except TimeoutError:
+                return {"ok": False, "status": "failed", "reason": f"核对超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                err_txt = str(exc) or type(exc).__name__
+                err_cat = classify_workflow_error(None, err_txt)
+                prefix = "核对超时" if err_cat == "timeout" else "核对执行异常"
+                return {"ok": False, "status": "failed", "reason": f"{prefix}：{err_txt}"}
+        if ws_root_raw:
+            import sys as _sys
+
+            scripts_dir = str(
+                Path(__file__).resolve().parents[3]
+                / "plugins"
+                / "dalton"
+                / "skills"
+                / "dalton-model"
+                / "scripts"
+            )
+            if scripts_dir not in _sys.path:
+                _sys.path.insert(0, scripts_dir)
+            import model_actuals_autofill  # type: ignore[import-not-found]
+            import model_fingerprint  # type: ignore[import-not-found]
+
+            ws_p = Path(str(ws_root_raw)).expanduser().resolve()
+            model_p = (ws_p / norm).resolve()
+            if not model_p.is_file() or not model_p.is_relative_to(ws_p):
+                return {"ok": False, "status": "failed", "reason": "最终候选文件不存在"}
+            rep_p = (ws_p / rep_norm).resolve() if rep_norm else model_actuals_autofill.default_fill_report_path(ws_p, tk)
+            try:
+                def _do_verify() -> dict[str, Any]:
+                    fp_local = model_fingerprint.build_fingerprint(model_p, ticker=tk)
+                    res_v = model_actuals_autofill.run_verify(
+                        workspace_dir=ws_p,
+                        ticker=tk,
+                        fingerprint=fp_local,
+                        periods_args=periods_list or None,
+                    )
+                    model_actuals_autofill._upsert_verify_section_in_report(rep_p, res_v["ticker"], res_v["section_md"])
+                    return res_v
+
+                res_v = await _run_bounded(asyncio.to_thread(_do_verify))
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "checked": int(res_v.get("checked") or 0),
+                    "matched": int(res_v.get("matched") or 0),
+                    "mismatched": int(res_v.get("mismatched") or 0),
+                    "uncalculated": int(res_v.get("uncalculated") or 0),
+                    "missing_disclosed": int(res_v.get("missing_disclosed") or 0),
+                    "report_path": rep_norm or model_actuals_autofill._rel_workspace_path(rep_p, ws_p),
+                    "reason": None,
+                }
+            except TimeoutError:
+                return {"ok": False, "status": "failed", "reason": f"核对超时（超过 {int(step_timeout or 0)} 秒）"}
+            except Exception as exc:
+                err_txt = str(exc) or type(exc).__name__
+                err_cat = classify_workflow_error(None, err_txt)
+                prefix = "核对超时" if err_cat == "timeout" else "核对执行异常"
+                return {"ok": False, "status": "failed", "reason": f"{prefix}：{err_txt}"}
+        return {"ok": False, "status": "failed", "reason": "当前后端不支持合计行核对"}
 
     if action == "cleanup_temp_files":
         norm = _norm_rel_path(spec.get("candidate_path") or spec.get("path"), workspace_dir)
@@ -1584,6 +1873,9 @@ async def probe_model_candidate(
         "update_p1",
         "read_audit_report",
         "verify_review_attachments",
+        "reconcile_actuals_pending",
+        "check_actuals_used",
+        "verify_actuals",
     ):
         return await _run_modeling_helper_action(backend, spec)
     workspace_dir = str(spec.get("workspace_dir") or ".")
@@ -1755,6 +2047,7 @@ async def probe_model_candidate(
         "run_matched": run_matched,
         "receipt_run_id": receipt_rid,
         "coord_map_matched": parsed.get("coord_map_matched"),
+        "actuals_prefill_applied": parsed.get("actuals_prefill_applied"),
         "unchanged_prior_pair": bool(parsed.get("unchanged_prior_pair")),
         "ledger_matched": parsed.get("ledger_matched"),
         "ledger_run_id": parsed.get("ledger_run_id"),

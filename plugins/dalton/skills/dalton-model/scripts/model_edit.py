@@ -752,13 +752,48 @@ def _resolve_and_validate_output_path(
     ticker: str,
     naming_mode: str,
     in_place: bool,
+    staging: bool = False,
 ) -> tuple[Path, Path, Path]:
-    """Resolve ``cand`` and verify its real path resides under explicit ``<workspace>/model/``."""
+    """Resolve ``cand`` and verify its real path resides under ``<workspace>/model/``
+    (or under ``<workspace>/research/.../model_dump/`` when ``staging=True``)."""
     if workspace_dir is None or not str(workspace_dir).strip():
         raise ValueError(
             "Refusing edit without explicit --workspace-dir: workspace root is required to restrict output under <workspace>/model/"
         )
     ws_root = Path(workspace_dir).expanduser().resolve()
+    if staging:
+        if output_path is None or not str(output_path).strip():
+            raise ValueError("Refusing --staging edit without explicit --out under <workspace>/research/.../model_dump/")
+        raw_res_dir = ws_root / "research"
+        if raw_res_dir.is_symlink():
+            raise ValueError(f"Refusing symlink workspace research/ directory: {raw_res_dir}")
+        p_out = Path(output_path).expanduser()
+        if p_out.is_absolute():
+            raw_cand = p_out
+            cand = p_out.resolve()
+        else:
+            cand_cwd = p_out.resolve()
+            if cand_cwd.is_relative_to(ws_root):
+                raw_cand = p_out
+                cand = cand_cwd
+            else:
+                raw_cand = ws_root / p_out
+                cand = raw_cand.resolve()
+        if raw_cand.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink staging path: {raw_cand}")
+        if cand.suffix.lower() != ".xlsx":
+            raise ValueError(f"Refusing non-.xlsx staging output path: {cand}")
+        res_root = raw_res_dir.resolve()
+        if not cand.is_relative_to(res_root) or not cand.is_relative_to(ws_root):
+            raise ValueError(
+                f"Refusing --staging output path outside workspace research/: {cand} (expected under {res_root}/.../model_dump/)"
+            )
+        rel_parts = cand.relative_to(res_root).parts
+        if "model_dump" not in rel_parts[:-1]:
+            raise ValueError(
+                f"Refusing --staging output path outside model_dump/: {cand} (expected under <research_dir>/model_dump/)"
+            )
+        return cand, ws_root, cand.parent
     raw_model_dir = ws_root / "model"
     if raw_model_dir.is_symlink():
         raise ValueError(f"Refusing symlink workspace model/ directory: {raw_model_dir}")
@@ -1878,6 +1913,9 @@ def _merge_coord_maps(
     ]
     if prior_cm.get("mode"):
         merged["mode"] = prior_cm["mode"]
+    if prior_cm.get("actuals_prefill_applied") or delta_cm.get("actuals_prefill_applied"):
+        merged["actuals_prefill_applied"] = True
+    merged.pop("staging", None)
     return merged
 
 
@@ -1918,6 +1956,7 @@ def apply_edit_plan(
     recalc_mod_override: Any | None = None,
     mode: str = "auto",
     in_place: bool = False,
+    staging: bool = False,
     prior_coord_map: dict[str, Any] | None = None,
     run_id: str | None = None,
     progress_path: str | Path | None = None,
@@ -1941,6 +1980,7 @@ def apply_edit_plan(
             recalc_mod_override=recalc_mod_override,
             mode=mode,
             in_place=in_place,
+            staging=staging,
             prior_coord_map=prior_coord_map,
             run_id=run_id,
             progress_path=progress_path,
@@ -1973,12 +2013,15 @@ def _apply_edit_plan_core(
     recalc_mod_override: Any | None = None,
     mode: str = "auto",
     in_place: bool = False,
+    staging: bool = False,
     prior_coord_map: dict[str, Any] | None = None,
     run_id: str | None = None,
     progress_path: str | Path | None = None,
     _cleanup_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Core implementation of ``apply_edit_plan``."""
+    if staging and in_place:
+        raise ValueError("Refusing --staging combined with --in-place")
     base_raw = Path(baseline_path).expanduser()
     if in_place and base_raw.is_symlink():
         raise ValueError(f"Refusing --in-place edit on symlink baseline workbook: {base_raw}")
@@ -2015,7 +2058,7 @@ def _apply_edit_plan_core(
         or base.name == "default_model_template.xlsx"
     )
     is_template_build = is_explicit_new_build or _is_empty_cache_workbook(base)
-    if is_template_build and skip_recalc:
+    if is_template_build and skip_recalc and not staging:
         raise ValueError(
             "Refusing --skip-recalc on default-template / build mode: recalculation is required so formulas do not ship with empty cached values"
         )
@@ -2027,6 +2070,7 @@ def _apply_edit_plan_core(
         ticker=ticker,
         naming_mode=fp.get("naming_mode", "auto"),
         in_place=in_place,
+        staging=staging,
     )
     if in_place and cand != base:
         raise ValueError(
@@ -2038,17 +2082,31 @@ def _apply_edit_plan_core(
         orig_base_raw = prior_coord_map.get("baseline_path")
         if orig_base_raw and Path(str(orig_base_raw)).expanduser().resolve() == cand:
             raise ValueError("Refusing to overwrite original read-only baseline workbook in place")
-    if not in_place and (cand.exists() or cand.is_symlink()):
+    if not in_place and not staging and (cand.exists() or cand.is_symlink()):
         raise ValueError(f"Refusing to overwrite existing model version: {cand}")
     cand.parent.mkdir(parents=True, exist_ok=True)
     # Re-verify real path after directory creation in case an intermediate component was a symlink.
-    if (ws_root / "model").is_symlink():
-        raise ValueError(f"Refusing symlink workspace model/ directory: {ws_root / 'model'}")
-    real_cand = cand.parent.resolve() / cand.name
-    if real_cand == model_root or not real_cand.is_relative_to(model_root) or not real_cand.is_relative_to(ws_root):
-        raise ValueError(
-            f"Refusing output path outside workspace model/: {real_cand} (expected under {model_root})"
-        )
+    if staging:
+        if (ws_root / "research").is_symlink():
+            raise ValueError(f"Refusing symlink workspace research/ directory: {ws_root / 'research'}")
+        real_cand = cand.parent.resolve() / cand.name
+        res_root = (ws_root / "research").resolve()
+        if (
+            not real_cand.is_relative_to(res_root)
+            or not real_cand.is_relative_to(ws_root)
+            or "model_dump" not in real_cand.relative_to(res_root).parts[:-1]
+        ):
+            raise ValueError(
+                f"Refusing --staging output path outside <workspace>/research/.../model_dump/: {real_cand}"
+            )
+    else:
+        if (ws_root / "model").is_symlink():
+            raise ValueError(f"Refusing symlink workspace model/ directory: {ws_root / 'model'}")
+        real_cand = cand.parent.resolve() / cand.name
+        if real_cand == model_root or not real_cand.is_relative_to(model_root) or not real_cand.is_relative_to(ws_root):
+            raise ValueError(
+                f"Refusing output path outside workspace model/: {real_cand} (expected under {model_root})"
+            )
 
     norm_run_id = _resolve_run_id(run_id, progress_path, ws_root)
     run_tok = _safe_run_token(norm_run_id)
@@ -2136,7 +2194,7 @@ def _apply_edit_plan_core(
                 raise RuntimeError(f"insert.py failed on {op}: {rep}")
 
     round_temp_files: list[str] = []
-    if not donor_out:
+    if not donor_out and not staging:
         try:
             round_temp_files.append(donor_path.relative_to(ws_root).as_posix())
         except ValueError:
@@ -2710,6 +2768,60 @@ def _apply_edit_plan_core(
             wb_recast.close()
 
     pre_recalc_sha = model_fingerprint.file_sha256(editing_tmp)
+    cp_resolved = Path(coord_map_out).expanduser().resolve() if coord_map_out is not None else None
+
+    if staging:
+        # Intermediate staging file (e.g. <R>/model_dump/actuals_prefill.xlsx):
+        # never writes into model/, never creates a publish receipt, and preserves original <calcPr>.
+        ok_read, read_msg = model_readable.check_workbook_readable(editing_tmp)
+        if not ok_read:
+            editing_tmp.unlink(missing_ok=True)
+            raise ValueError(f"staged prefill workbook unreadable: {read_msg} ({cand})")
+        os.replace(editing_tmp, cand)
+        if _cleanup_state is not None:
+            _cleanup_state["editing_tmp"] = None
+            _cleanup_state["published_receipt"] = True
+        coord_map["run_id"] = norm_run_id
+        coord_map["candidate_sha256"] = pre_recalc_sha
+        coord_map["publish_receipt_path"] = None
+        coord_map["donor_cache_restored"] = True
+        coord_map["kept_cache_count"] = donor_restore_res.get("kept_cache_count", 0)
+        coord_map["staging"] = True
+        coord_map["actuals_prefill_applied"] = True
+        coord_map["recalc_result"] = {
+            "status": "skipped" if skip_recalc else "staging_deferred",
+            "engine": "libreoffice",
+            "donor_cache_restored": True,
+            "kept_cache_count": donor_restore_res.get("kept_cache_count", 0),
+        }
+        if prior_coord_map is not None:
+            coord_map = _merge_coord_maps(prior_coord_map, coord_map, invalidated_recast=invalidated_prior_recast)
+            coord_map["run_id"] = norm_run_id
+            coord_map["staging"] = True
+            coord_map["actuals_prefill_applied"] = True
+            coord_map["publish_receipt_path"] = None
+        if cp_resolved is not None:
+            cp_resolved.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cm = cp_resolved.with_name(f".{cp_resolved.name}.{edit_uid}.staging.tmp")
+            tmp_cm.write_text(json.dumps(coord_map, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_cm, cp_resolved)
+        return {
+            "status": "ok",
+            "staging": True,
+            "candidate_path": str(cand),
+            "candidate_sha256": pre_recalc_sha,
+            "run_id": norm_run_id,
+            "publish_receipt_path": None,
+            "baseline_path": str(coord_map.get("baseline_path") or base),
+            "baseline_sha256": str(coord_map.get("baseline_sha256") or base_sha),
+            "cache_donor_path": str(coord_map.get("cache_donor_path") or donor_path),
+            "donor_cache_restored": True,
+            "recalc_status": coord_map["recalc_result"]["status"],
+            "recalc_result": coord_map["recalc_result"],
+            "coord_map_path": str(cp_resolved) if cp_resolved is not None else None,
+            "coord_map": coord_map,
+        }
+
     pub_rcpt_expected = publish_receipt_path(cand)
     coord_map["run_id"] = norm_run_id
     coord_map["candidate_sha256"] = pre_recalc_sha
@@ -2717,8 +2829,6 @@ def _apply_edit_plan_core(
     coord_map["donor_cache_restored"] = True
     coord_map["kept_cache_count"] = donor_restore_res.get("kept_cache_count", 0)
     coord_map["recalc_result"] = {"status": "pending"}
-
-    cp_resolved = Path(coord_map_out).expanduser().resolve() if coord_map_out is not None else None
     pre_cm_sha = (
         model_fingerprint.file_sha256(cp_resolved)
         if (cp_resolved is not None and cp_resolved.is_file())
@@ -3452,6 +3562,7 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--coord-map-out", default=None)
     p_apply.add_argument("--prior-coord-map", default=None)
     p_apply.add_argument("--in-place", action="store_true")
+    p_apply.add_argument("--staging", action="store_true", help="Write intermediate prefill workbook under <research_dir>/model_dump/ without publish receipt or model/ version slot")
     p_apply.add_argument("--donor-out", default=None)
     p_apply.add_argument("--spec-out", default=None)
     p_apply.add_argument("--expected-baseline-sha256", default=None)
@@ -3540,6 +3651,7 @@ def main(argv: list[str] | None = None) -> int:
                 recalc_timeout=args.recalc_timeout,
                 mode=args.mode,
                 in_place=args.in_place,
+                staging=args.staging,
                 prior_coord_map=prior_cm,
                 run_id=args.run_id,
                 progress_path=args.progress_path,

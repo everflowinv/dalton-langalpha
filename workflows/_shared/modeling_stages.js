@@ -21,6 +21,24 @@ const _MODEL_PREP_SCHEMA = {
   required: ['files', 'summary', 'mode'],
 }
 
+// Optional isolated actuals-autofill prep (Stage 1b): failure or timeout never fails required prep.
+const _MODEL_ACTUALS_PREP_SCHEMA = {
+  type: 'object',
+  properties: {
+    files: { type: 'array', items: { type: 'string', minLength: 1 } },
+    summary: { type: 'string', minLength: 1 },
+    actuals_plan_path: { type: ['string', 'null'] },
+    actuals_report_path: { type: ['string', 'null'] },
+    actuals_periods: { type: 'array', items: { type: 'string' } },
+    actuals_period_end: { type: ['string', 'null'] },
+    actuals_filled_cells: { type: ['integer', 'null'] },
+    actuals_derived_cells: { type: ['integer', 'null'] },
+    actuals_pending_rows: { type: ['integer', 'null'] },
+    actuals_skipped_reason: { type: ['string', 'null'] },
+  },
+  required: ['summary'],
+}
+
 // Replayable planned output-path binding (written to an independent JSON artifact so resume
 // keeps the exact same planned --out path and never increments the model version again).
 const _MODEL_NEXT_PATH_SCHEMA = {
@@ -82,6 +100,8 @@ const _MODEL_STAGE2A_SCHEMA = {
     candidate_path: { type: ['string', 'null'] },
     model_sha256: { type: ['string', 'null'] },
     recalc_status: { type: ['string', 'null'] },
+    actuals_applied: { type: ['boolean', 'null'] },
+    actuals_skipped_reason: { type: ['string', 'null'] },
   },
   required: ['files', 'summary', 'candidate_path'],
 }
@@ -416,6 +436,121 @@ async function _mCleanupReceiptTempFiles(candidatePath, W, runId) {
   }
 }
 
+const _ACTUALS_FINALIZE_RESERVE_S = 90
+const _ACTUALS_FINALIZE_STEP_CAP_S = 30
+
+function _mActualsStepTimeout(runDeadlineAt) {
+  if (typeof runDeadlineAt !== 'number' || !Number.isFinite(runDeadlineAt) || runDeadlineAt <= 0) {
+    return _ACTUALS_FINALIZE_STEP_CAP_S
+  }
+  const rem = runDeadlineAt - Date.now() / 1000
+  if (rem <= _ACTUALS_FINALIZE_RESERVE_S) {
+    return 0
+  }
+  const avail = Math.floor(rem - _ACTUALS_FINALIZE_RESERVE_S)
+  if (avail < 1) {
+    return 0
+  }
+  return Math.min(_ACTUALS_FINALIZE_STEP_CAP_S, avail)
+}
+
+async function _mReconcileActualsPending(candidatePath, coordMapPath, ticker, W, timeoutSeconds = null) {
+  if (!candidatePath || !ticker || typeof probeModelCandidate !== 'function') {
+    return { ok: true, skipped: true }
+  }
+  try {
+    const res = await probeModelCandidate({
+      action: 'reconcile_actuals_pending',
+      candidate_path: candidatePath,
+      coord_map_path: coordMapPath || null,
+      ticker,
+      workspace_dir: W || '.',
+      timeout_seconds: timeoutSeconds || null,
+    })
+    if (!res || typeof res !== 'object') {
+      return { ok: false, error: '待定格收尾同步无返回结果' }
+    }
+    if (res.ok === false) {
+      return { ok: false, error: String(res.error || '待定格收尾同步失败') }
+    }
+    return res
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e)
+    log(`[modeling] 更新映射 pending_cells 跳过：${msg}`)
+    return { ok: false, error: msg }
+  }
+}
+
+async function _mCheckActualsUsedOnFinalModel(candidatePath, planPath, coordMapPath, W, timeoutSeconds = null) {
+  if (!candidatePath || !planPath) {
+    return { ok: false, used: false, reason: '缺少最终候选或预填计划路径' }
+  }
+  if (typeof probeModelCandidate !== 'function') {
+    return { ok: false, used: false, reason: '当前运行环境不支持最终模型预填核对' }
+  }
+  try {
+    const res = await probeModelCandidate({
+      action: 'check_actuals_used',
+      candidate_path: candidatePath,
+      plan_path: planPath,
+      coord_map_path: coordMapPath || null,
+      workspace_dir: W || '.',
+      timeout_seconds: timeoutSeconds || null,
+    })
+    if (!res || typeof res !== 'object') {
+      return { ok: false, used: false, reason: '最终模型预填核对无返回结果' }
+    }
+    return {
+      ok: Boolean(res.ok),
+      used: Boolean(res.ok && res.used === true),
+      matched_cells: typeof res.matched_cells === 'number' ? res.matched_cells : 0,
+      total_planned_cells: typeof res.total_planned_cells === 'number' ? res.total_planned_cells : 0,
+      reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
+    }
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e)
+    log(`[modeling] 最终模型预填核对异常：${msg}`)
+    return { ok: false, used: false, reason: `最终模型预填核对失败：${msg}` }
+  }
+}
+
+async function _mVerifyActualsOnDelivery(candidatePath, periods, reportPath, ticker, W, timeoutSeconds = null) {
+  if (!candidatePath || !ticker) {
+    return { ok: false, status: 'failed', reason: '缺少最终候选路径或代码' }
+  }
+  if (typeof probeModelCandidate !== 'function') {
+    return { ok: false, status: 'failed', reason: '当前运行环境不支持合计行核对' }
+  }
+  try {
+    const res = await probeModelCandidate({
+      action: 'verify_actuals',
+      candidate_path: candidatePath,
+      periods: Array.isArray(periods) ? periods : [],
+      report_path: reportPath || null,
+      ticker,
+      workspace_dir: W || '.',
+      timeout_seconds: timeoutSeconds || null,
+    })
+    if (!res || typeof res !== 'object') {
+      return { ok: false, status: 'failed', reason: '合计行核对无输出' }
+    }
+    if (!res.ok || res.status !== 'ok') {
+      return {
+        ok: false,
+        status: 'failed',
+        reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : '合计行核对失败',
+      }
+    }
+    return res
+  } catch (e) {
+    const msg = String(e && e.message ? e.message : e)
+    const cat = _mClassifyError('error', msg)
+    const prefix = cat === 'timeout' ? '合计行核对超时' : '合计行核对异常'
+    log(`[modeling] ${prefix}（仅作提示，不影响建模结论）：${msg}`)
+    return { ok: false, status: 'failed', reason: `${prefix}：${msg}` }
+  }
+}
+
 async function _mCheckHistTouched(candidatePath, coordMapPath, ticker, W, opts = {}) {
   if (!candidatePath) {
     return { ok: false, touched_historical: true, can_reuse_audit: false, cells: [] }
@@ -647,7 +782,14 @@ function _mServerBoundRunContext(ctx) {
     ctx && typeof ctx.workspaceDir === 'string' ? ctx.workspaceDir : null,
     ctx && typeof ctx.workspaceRoot === 'string' ? ctx.workspaceRoot : null
   )
-  return { runId, runDir, resumedFrom, workspaceRoot }
+  const rawDeadline =
+    (ctx && typeof ctx.runDeadlineAt === 'number' && Number.isFinite(ctx.runDeadlineAt) && ctx.runDeadlineAt > 0
+      ? ctx.runDeadlineAt
+      : null) ||
+    (a && typeof a.__run_deadline_at === 'number' && Number.isFinite(a.__run_deadline_at) && a.__run_deadline_at > 0
+      ? a.__run_deadline_at
+      : null)
+  return { runId, runDir, resumedFrom, workspaceRoot, runDeadlineAt: rawDeadline }
 }
 
 function _mProgressReadCmd(progressPath) {
@@ -796,6 +938,8 @@ async function _mProbeCandidateOnDisk(
             typeof hostRes.receipt_run_id === 'string' && hostRes.receipt_run_id.trim()
               ? hostRes.receipt_run_id.trim()
               : null,
+          actuals_prefill_applied:
+            typeof hostRes.actuals_prefill_applied === 'boolean' ? hostRes.actuals_prefill_applied : null,
           unchanged_prior_pair: Boolean(hostRes.unchanged_prior_pair),
           error: hostRes.error || null,
           error_category: hostRes.error_category || (hostRes.error ? _mClassifyError(null, hostRes.error) : null),
@@ -1436,6 +1580,37 @@ function _mConsensusSourceHint() {
 }
 /* /DALTON_CAP */
 
+/* DALTON_CAP:cn_hk */
+function _mActualsSourceHint() {
+  /* DALTON_CAP:batch4_connectors */
+  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。港股与 A 股法定公告原文可调用 dalton_cnhk.filings 获取并存盘（仅用公告原文）。'
+  /* DALTON_CAP_ELSE */
+  /* DALTON_CAP:researchdata_bridge */
+  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。港股与 A 股法定公告原文可调用 researchdata.finance(route="cn-hk", operation="filings", ...) 获取并存盘（仅用公告原文）。'
+  /* DALTON_CAP_ELSE */
+  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。'
+  /* /DALTON_CAP */
+  /* /DALTON_CAP */
+}
+/* DALTON_CAP_ELSE */
+function _mActualsSourceHint() {
+  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。'
+}
+/* /DALTON_CAP */
+
+function _mEmptyActuals(reason) {
+  return {
+    used: false,
+    period: null,
+    period_end: null,
+    filled_cells: null,
+    derived_cells: null,
+    pending_rows: null,
+    report_path: null,
+    skipped_reason: typeof reason === 'string' && reason.trim() ? reason.trim() : null,
+  }
+}
+
 async function writeFallbackLedger(ctx) {
   const W = ctx.workspaceDir || '.'
   const T = String(ctx.ticker || '').trim().toUpperCase()
@@ -1650,6 +1825,7 @@ async function runModelingPipeline(ctx) {
       remaining_issues_path: null,
       summary_10lines: '本次未传入起点模型，跳过模型更新。',
       run_id: null,
+      actuals: _mEmptyActuals('未传入起点模型'),
       failure_reason: null,
     }
   }
@@ -1675,6 +1851,11 @@ async function runModelingPipeline(ctx) {
   const auditMdPath = `${dumpDir}/model-audit.md`
   const consensusMdPath = `${dumpDir}/consensus-diff.md`
   const consensusJsonPath = `${dumpDir}/consensus-diff.json`
+  const actualsPlanDefaultPath = `${dumpDir}/actuals_plan.json`
+  const actualsMapReportPath = `${dumpDir}/actuals-mapping-report.md`
+  const actualsFillReportPath = `${dumpDir}/actuals-fill-report.md`
+  const prefillModelPath = `${dumpDir}/actuals_prefill.xlsx`
+  const prefillCoordMapPath = `${dumpDir}/actuals_prefill_coord_map.json`
   const remPath = `${dumpDir}/remaining-issues.md`
   const mappingPath = `${R}/mapping.md`
   const modelDeltaPath = `${R}/model-delta.md`
@@ -1696,12 +1877,13 @@ async function runModelingPipeline(ctx) {
     remaining_issues_path: extra.remaining_issues_path || null,
     summary_10lines: reason,
     run_id: extra.run_id || null,
+    actuals: extra.actuals || _mEmptyActuals(reason),
     failure_reason: reason,
     failure_category: extra.failure_category || _mClassifyError(null, reason),
   })
 
   // -------------------------------------------------------------------------
-  // 阶段 1：建模准备（核对起点模型与哈希、提取指纹、拉取财报材料与一致预期快照）
+  // 阶段 1a：建模必需准备（核对起点模型与哈希、提取指纹、拉取财报材料与一致预期快照）
   // -------------------------------------------------------------------------
   const p1 = setPhase('建模准备')
   const auditFilingHint = auditEnabled
@@ -1756,6 +1938,80 @@ async function runModelingPipeline(ctx) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 阶段 1b（可选、独立失败边界）：新披露期间实际值自动填充准备
+  // 仅在 update 模式且存在起点模型时尝试；超时、报错或无披露文件只记录 actuals.used=false，
+  // 绝不影响必需准备产物，也不记入 failedStages，照常进入阶段 2a。
+  // -------------------------------------------------------------------------
+  let actualsPlanPath = null
+  let actualsReportPath = null
+  let actualsPeriods = []
+  let actualsPrepMeta = null
+  let actualsInfo = _mEmptyActuals(
+    effMode === 'build' ? '新建模型先搭建结构，未在准备阶段生成预填计划' : '未生成自动填充计划'
+  )
+  if (effMode === 'update' && baselinePath) {
+    const actualsPrepPrompt = [
+      `${extraCtx}为 ${C}（${T}）执行可选的新披露期间实际值自动填充准备（起点模型：${baselinePath}，基线指纹：${fingerprintPath}${ctx.quarter ? `，目标财季：${ctx.quarter}` : ''}；全部命令仅读取模型或写中间文件，保持起点模型只读）。`,
+      `本步骤仅作辅助：缺少目标期间披露文件、任一步报错、映射尚无已确认行或用户指定手工时，直接将 actuals_plan_path 设为 null、在 actuals_skipped_reason 写明原因并正常返回，以继续后续建模。`,
+      `1) 披露取数：${_mActualsSourceHint()}`,
+      `2) 依次运行三条纯本地命令：`,
+      `   a) \`python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py snapshot --workspace-dir "${W}" --ticker "${T}" --period "<期间>" --input-dir "data/filings/${T}/<期间>"\`（生成披露快照到 data/actuals/${T}/<期间>.snapshot.json；若原文不在该目录，可用 --table <保留表格结构的Markdown或HTML文件> 显式传入）；`,
+      `   b) \`python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py map --workspace-dir "${W}" --ticker "${T}" --model "${baselinePath}" --fingerprint "${fingerprintPath}" --snapshots "data/actuals/${T}/" --report "${actualsMapReportPath}"\`（生成或复核行项映射 data/actuals/${T}/mapping.json；读过财报后能确定的待定行，可在该文件中将 status 改为 confirmed 并写一句依据，拿不准的保持原状）；`,
+      `   c) \`python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py plan --workspace-dir "${W}" --ticker "${T}" --model "${baselinePath}" --fingerprint "${fingerprintPath}" --periods "<期间>" --out "${actualsPlanDefaultPath}" --report "${actualsFillReportPath}"\`（只读生成预填计划与填充报告）。`,
+      `3) 若 plan 产出有效预填计划（skipped 为 false 且 plan_path 非空），按 plan 输出的 JSON 原样填入：actuals_plan_path（取 plan_path）、actuals_report_path（取 report_path）、actuals_periods（取 periods 字符串数组）、actuals_period_end（取 period_end，缺失填 null）、actuals_filled_cells（取 filled_cells）、actuals_derived_cells（取 derived_cells）、actuals_pending_rows（取 pending_items）；否则 actuals_plan_path 填 null，actuals_skipped_reason 写明原因，summary 写一句「本轮未使用自动填充：<原因>」。`,
+      `返回 JSON：files（可选）、summary、actuals_plan_path、actuals_report_path、actuals_periods、actuals_period_end、actuals_filled_cells、actuals_derived_cells、actuals_pending_rows、actuals_skipped_reason。`,
+    ].join('\n')
+
+    const actualsPrep = await _mSafeAgent(actualsPrepPrompt, {
+      agentType: 'general-purpose',
+      label: '实际值自动填充准备',
+      phase: p1,
+      schema: _MODEL_ACTUALS_PREP_SCHEMA,
+      checkFiles: false,
+    })
+    if (!actualsPrep) {
+      const apErr = _mGetLastError('实际值自动填充准备')
+      const apCat = apErr ? apErr.category : 'other'
+      const apReason =
+        apCat === 'timeout'
+          ? '实际值自动填充准备超时，已跳过并改走手工路径'
+          : apCat === 'quota_exhausted'
+            ? '实际值自动填充准备因额度受限跳过，已改走手工路径'
+            : '实际值自动填充准备未产出计划，已改走手工路径'
+      log(`[modeling] ${apReason}`)
+      actualsInfo = _mEmptyActuals(apReason)
+    } else {
+      const candPlan = _mNormPath(actualsPrep.actuals_plan_path, W)
+      const candReport = _mNormPath(actualsPrep.actuals_report_path, W)
+      const skipReason =
+        typeof actualsPrep.actuals_skipped_reason === 'string' && actualsPrep.actuals_skipped_reason.trim()
+          ? actualsPrep.actuals_skipped_reason.trim()
+          : null
+      if (candPlan) {
+        actualsPlanPath = candPlan
+        actualsReportPath = candReport || actualsFillReportPath
+        actualsPeriods = Array.isArray(actualsPrep.actuals_periods)
+          ? actualsPrep.actuals_periods.map((p) => String(p || '').trim()).filter(Boolean)
+          : []
+        actualsPrepMeta = {
+          period: actualsPeriods.length ? actualsPeriods[actualsPeriods.length - 1] : null,
+          period_end:
+            typeof actualsPrep.actuals_period_end === 'string' && actualsPrep.actuals_period_end.trim()
+              ? actualsPrep.actuals_period_end.trim()
+              : null,
+          filled_cells: typeof actualsPrep.actuals_filled_cells === 'number' ? actualsPrep.actuals_filled_cells : null,
+          derived_cells: typeof actualsPrep.actuals_derived_cells === 'number' ? actualsPrep.actuals_derived_cells : null,
+          pending_rows: typeof actualsPrep.actuals_pending_rows === 'number' ? actualsPrep.actuals_pending_rows : null,
+          report_path: actualsReportPath,
+        }
+        actualsInfo = _mEmptyActuals('预填计划尚未确认写入最终候选')
+      } else {
+        actualsInfo = _mEmptyActuals(skipReason || '准备阶段未生成自动填充计划')
+      }
+    }
+  }
+
   // 优先直接使用服务端绑定的 run_id（不从共享 .progress.json 读取）；仅无服务端绑定时回退读取
   let runId = serverRun.runId || (ctx.runId && String(ctx.runId).trim()) || null
   if (!runId) {
@@ -1797,27 +2053,42 @@ async function runModelingPipeline(ctx) {
   const editRunIdArg = serverRun.runId
     ? ` --run-id "${serverRun.runId}"`
     : (progressPath ? ` --progress-path "${progressPath}"` : '')
-  const stage2aPrompt = [
-    `${extraCtx}先读 .agents/skills/dalton-model/SKILL.md、.agents/skills/dalton-model/references/forecast-rules.md、.agents/skills/dalton-model/references/rollforward.md 与 .agents/skills/dalton-model/references/format-spec.md${modelSpecPath ? `，以及 ${modelSpecPath}` : ''}。`,
-    `目标公司：${C}（${T}）；模式：${effMode}；起点模型：${editSourcePath}；基线指纹：${fingerprintPath}；本轮绑定输出路径：${plannedCandPath}。`,
-    `执行独立建模与受控原地编辑（先落盘并确认可读候选模型，暂不写一致预期快照）：`,
-    `- 完整遵守既有建模约定：预测期金额全部用公式算出、由季度汇总的年度列按行项类型写公式、季度预测覆盖至下一财年 Q4、年度预测覆盖至少 3 个完整财年（下一财年各季度加之后两个完整财年），原模型保持只读；多公司行业整本只改 ${T} 所属工作表与变更记录，保留其他公司工作表原状。`,
-    `- 准备编辑计划 JSON，统一经由 \`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${editSourcePath}" --ticker "${T}" --plan "<edit_plan.json>"${stage2aOutArg} --workspace-dir "${W}" --fingerprint "${fingerprintPath}" --coord-map-out "${coordMapPath}" --mode "${effMode}"${editRunIdArg}${expectedBaseSha ? ` --expected-baseline-sha256 "${expectedBaseSha}"` : ''}\` 执行受控原地编辑、落盘前母本缓存恢复、落盘后可读性确认与 LibreOffice 临时副本复算写回。`,
-    `返回 JSON：files（含落盘后的候选模型路径与 ${coordMapPath}）、summary、candidate_path、model_sha256（64 位）、recalc_status。`,
-  ].join('\n')
+  const prefillFpPath = `${dumpDir}/${T}-prefill-fingerprint.json`
+  const buildStage2aPrompt = (withPrefill) => {
+    const editStepLines = withPrefill
+      ? [
+          `- 准备阶段已生成实际值预填计划 ${actualsPlanPath}${actualsReportPath ? `（填充报告见 ${actualsReportPath}）` : ''}，按「先生成预填稿、再增量落盘最终候选」两步执行（预填稿仅作中间文件，保留 model/ 版本号与发布回执给最终候选）：`,
+          `  1) 将预填计划应用到中间路径 ${prefillModelPath}（加 --staging --skip-recalc，保持原 <calcPr>）：\`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${editSourcePath}" --ticker "${T}" --plan "${actualsPlanPath}" --out "${prefillModelPath}" --workspace-dir "${W}" --fingerprint "${fingerprintPath}" --coord-map-out "${prefillCoordMapPath}" --mode "${effMode}"${expectedBaseSha ? ` --expected-baseline-sha256 "${expectedBaseSha}"` : ''} --staging --skip-recalc\`；`,
+          `  2) 对预填稿 ${prefillModelPath} 提取指纹：\`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py "${prefillModelPath}" --ticker "${T}" --out "${prefillFpPath}"\`；再以预填稿为 --baseline、合并 ${prefillCoordMapPath}，将完整建模编辑计划（补齐填充报告待定清单行项、转实际值列驱动假设改反算公式、扩展预测期并调整预测；省略 --skip-recalc 以触发复算）落盘到本轮绑定输出路径 ${plannedCandPath}：\`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${prefillModelPath}" --ticker "${T}" --plan "<edit_plan.json>"${stage2aOutArg} --workspace-dir "${W}" --fingerprint "${prefillFpPath}" --prior-coord-map "${prefillCoordMapPath}" --coord-map-out "${coordMapPath}" --mode "${effMode}"${editRunIdArg}\`。落盘复算完成后直接返回 JSON（填 actuals_applied=true、actuals_skipped_reason=null；合计行核对与待定格同步由流水线在交付前统一执行）；`,
+          `  3) 若预填应用失败，跳过预填，改按常规手工路径从起点模型 ${editSourcePath} 一次落盘至 ${plannedCandPath}（省略 --prior-coord-map），在返回 JSON 中填 actuals_applied=false 与 actuals_skipped_reason 并正常返回。`,
+        ]
+      : [
+          `- 准备编辑计划 JSON，统一经由 \`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${editSourcePath}" --ticker "${T}" --plan "<edit_plan.json>"${stage2aOutArg} --workspace-dir "${W}" --fingerprint "${fingerprintPath}" --coord-map-out "${coordMapPath}" --mode "${effMode}"${editRunIdArg}${expectedBaseSha ? ` --expected-baseline-sha256 "${expectedBaseSha}"` : ''}\` 执行受控原地编辑、落盘前母本缓存恢复、落盘后可读性确认与 LibreOffice 临时副本复算写回。`,
+        ]
+    return [
+      `${extraCtx}先读 .agents/skills/dalton-model/SKILL.md、.agents/skills/dalton-model/references/forecast-rules.md、.agents/skills/dalton-model/references/rollforward.md 与 .agents/skills/dalton-model/references/format-spec.md${modelSpecPath ? `，以及 ${modelSpecPath}` : ''}。`,
+      `目标公司：${C}（${T}）；模式：${effMode}；起点模型：${editSourcePath}；基线指纹：${fingerprintPath}；本轮绑定输出路径：${plannedCandPath}。`,
+      `执行独立建模与受控原地编辑（先落盘并确认可读候选模型，暂不写一致预期快照）：`,
+      `- 完整遵守既有建模约定：预测期金额全部用公式算出、由季度汇总的年度列按行项类型写公式、季度预测覆盖至下一财年 Q4、年度预测覆盖至少 3 个完整财年（下一财年各季度加之后两个完整财年），原模型保持只读；多公司行业整本只改 ${T} 所属工作表与变更记录，保留其他公司工作表原状。`,
+      ...editStepLines,
+      `返回 JSON：files（含落盘后的候选模型路径与 ${coordMapPath}）、summary、candidate_path、model_sha256（64 位）、recalc_status${withPrefill ? '、actuals_applied、actuals_skipped_reason' : ''}。`,
+    ].join('\n')
+  }
 
-  const stage2a = await _mSafeAgent(stage2aPrompt, {
+  let stage2aLabel = '模型构建与落盘'
+  let stage2a = await _mSafeAgent(buildStage2aPrompt(Boolean(actualsPlanPath)), {
     agentType: 'general-purpose',
-    label: '模型构建与落盘',
+    label: stage2aLabel,
     phase: p2,
     schema: _MODEL_STAGE2A_SCHEMA,
   })
   candidatePath = null
   let modelSha = null
   let verifiedPair = null
-  // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执
-  const stage2aErr = !stage2a ? _mGetLastError('模型构建与落盘') : null
-  const diskProbe = await _mProbeCandidateOnDisk(
+  // 无论子任务是否回传成功，更新 candidatePath 之前一律按预绑路径与本轮 run_id（或经日志复用的续跑链）确定性核验盘上可读性、哈希与发布回执；
+  // 预填稿写在中间路径 model_dump/actuals_prefill.xlsx，不写发布回执，绝不会被误采纳为最终候选。
+  let stage2aErr = !stage2a ? _mGetLastError(stage2aLabel) : null
+  let diskProbe = await _mProbeCandidateOnDisk(
     plannedCandPath,
     W,
     p2,
@@ -1825,12 +2096,52 @@ async function runModelingPipeline(ctx) {
     runId,
     true,
     progressPath,
-    '模型构建与落盘',
+    stage2aLabel,
     serverRun.runDir,
     serverRun.resumedFrom,
     transitionReceiptPath,
     coordMapPath
   )
+  let fellBackToManualStage2a = false
+  let stage2aActualsSkipReason = null
+  if (
+    actualsPlanPath &&
+    !(diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) &&
+    diskProbe.verified &&
+    !diskProbe.exists
+  ) {
+    // 预填阶段2a超时或中途失败且未在最终候选路径落盘：不采纳中间预填稿，改按常规手工路径从起点原模型重新建模。
+    const prefillFailCat = stage2aErr ? stage2aErr.category : 'other'
+    const prefillFailReason =
+      prefillFailCat === 'timeout'
+        ? '预填建模子任务超时且未产出最终候选，已回退手工路径'
+        : '预填建模未产出最终候选，已回退手工路径'
+    log(`[modeling] ${prefillFailReason}，改从起点原模型 ${editSourcePath} 直接落盘至 ${plannedCandPath}`)
+    fellBackToManualStage2a = true
+    actualsInfo = _mEmptyActuals(prefillFailReason)
+    stage2aLabel = '模型构建与落盘（手工回退）'
+    stage2a = await _mSafeAgent(buildStage2aPrompt(false), {
+      agentType: 'general-purpose',
+      label: stage2aLabel,
+      phase: p2,
+      schema: _MODEL_STAGE2A_SCHEMA,
+    })
+    stage2aErr = !stage2a ? _mGetLastError(stage2aLabel) : null
+    diskProbe = await _mProbeCandidateOnDisk(
+      plannedCandPath,
+      W,
+      p2,
+      '核验候选落盘',
+      runId,
+      true,
+      progressPath,
+      stage2aLabel,
+      serverRun.runDir,
+      serverRun.resumedFrom,
+      transitionReceiptPath,
+      coordMapPath
+    )
+  }
   const effectiveStage2aErr = stage2aErr || (diskProbe && diskProbe.dispatch_error) || null
   if (diskProbe.verified && diskProbe.readable && diskProbe.model_sha256 && diskProbe.run_matched) {
     candidatePath = plannedCandPath
@@ -1846,6 +2157,16 @@ async function runModelingPipeline(ctx) {
     if (!stage2a) {
       const errTag = effectiveStage2aErr ? _mErrorCategoryLabel(effectiveStage2aErr.category) : '未回传'
       log(`[modeling] 模型构建子任务${errTag}，但已绑定候选 ${candidatePath} 已由本轮落盘且回执与哈希核验通过，按 recalc 降级继续后续阶段`)
+    }
+    if (
+      actualsPlanPath &&
+      !fellBackToManualStage2a &&
+      stage2a &&
+      stage2a.actuals_applied === false &&
+      typeof stage2a.actuals_skipped_reason === 'string' &&
+      stage2a.actuals_skipped_reason.trim()
+    ) {
+      stage2aActualsSkipReason = stage2a.actuals_skipped_reason.trim()
     }
   }
   if (!candidatePath) {
@@ -2653,6 +2974,109 @@ async function runModelingPipeline(ctx) {
       }
       failedStages.splice(0, failedStages.length, ...nextFs)
     }
+    // 交付收尾结算（仅辅助，剩余时间不足安全余量时直接跳过、时间够时各自限超时，绝不拖到整体超时）：
+    // 1) 在交付时按最终模型实际单元格核对预填计划是否仍有至少一格保留预填值，据此判定 actuals.used
+    let checkUsedSkippedForBudget = false
+    if (actualsPlanPath && !fellBackToManualStage2a && candidatePath) {
+      const checkTimeout = _mActualsStepTimeout(serverRun.runDeadlineAt)
+      if (checkTimeout <= 0) {
+        const budgetReason = `剩余时间不足（不足 ${_ACTUALS_FINALIZE_RESERVE_S} 秒余量），已跳过最终模型预填核对`
+        log(`[modeling] ${budgetReason}`)
+        actualsInfo = _mEmptyActuals(budgetReason)
+        actualsInfo.check_used = { status: 'skipped', reason: budgetReason }
+        checkUsedSkippedForBudget = true
+      } else {
+        const usedCheck = await _mCheckActualsUsedOnFinalModel(
+          candidatePath,
+          actualsPlanPath,
+          coordMapPath,
+          W,
+          checkTimeout
+        )
+        if (usedCheck && usedCheck.ok && usedCheck.used && actualsPrepMeta) {
+          actualsInfo = {
+            used: true,
+            period: actualsPrepMeta.period,
+            period_end: actualsPrepMeta.period_end,
+            filled_cells: actualsPrepMeta.filled_cells,
+            derived_cells: actualsPrepMeta.derived_cells,
+            pending_rows: actualsPrepMeta.pending_rows,
+            report_path: actualsPrepMeta.report_path,
+            skipped_reason: null,
+          }
+          if (actualsPrepMeta.report_path) {
+            _mPushUnique(artifacts, actualsPrepMeta.report_path)
+          }
+        } else {
+          const notUsedReason =
+            (usedCheck && usedCheck.reason) ||
+            stage2aActualsSkipReason ||
+            '最终模型未保留预填计划写入的数值，已按未使用自动填充处理'
+          actualsInfo = _mEmptyActuals(notUsedReason)
+        }
+      }
+    }
+    // 2) 不论 actuals.used 为真还是为假，仅在交付前用最终候选与累计坐标图做一次坐标迁移并重算 mapping.json 的 pending_cells
+    if (candidatePath) {
+      const pendingTimeout = _mActualsStepTimeout(serverRun.runDeadlineAt)
+      if (pendingTimeout <= 0) {
+        const budgetReason = `剩余时间不足（不足 ${_ACTUALS_FINALIZE_RESERVE_S} 秒余量），已跳过待定格收尾同步`
+        log(`[modeling] ${budgetReason}`)
+        actualsInfo.pending_sync = { status: 'skipped', reason: budgetReason }
+      } else {
+        // No per-step timeout here: a timed-out write could still land after the
+        // next run updated mapping.json. It is a quick local file update; the
+        // budget check above already skips it when the run is near its deadline.
+        const pendingSyncRes = await _mReconcileActualsPending(
+          candidatePath,
+          coordMapPath,
+          T,
+          W,
+          null
+        )
+        if (pendingSyncRes && pendingSyncRes.ok === false) {
+          const syncErr = pendingSyncRes.error || '收尾同步待定格失败'
+          actualsInfo.pending_sync = { status: 'failed', reason: syncErr }
+          actualsInfo.pending_sync_reason = syncErr
+        }
+      }
+    }
+    // 3) 可选合计行核对（verify）在交付时独立执行：剩余时间不足则跳过，超时、报错或无输出仅记 actuals.verify 失败原因，不影响建模与 pass 判定
+    if (candidatePath && (actualsInfo.used || checkUsedSkippedForBudget)) {
+      const verifyTimeout = _mActualsStepTimeout(serverRun.runDeadlineAt)
+      if (checkUsedSkippedForBudget || verifyTimeout <= 0) {
+        const budgetReason = `剩余时间不足（不足 ${_ACTUALS_FINALIZE_RESERVE_S} 秒余量），已跳过合计行核对`
+        log(`[modeling] ${budgetReason}`)
+        actualsInfo.verify = { status: 'skipped', reason: budgetReason }
+      } else {
+        const verifyRep = actualsReportPath || actualsFillReportPath
+        const verifyRes = await _mVerifyActualsOnDelivery(
+          candidatePath,
+          actualsPeriods,
+          verifyRep,
+          T,
+          W,
+          verifyTimeout
+        )
+        if (verifyRes && verifyRes.ok && verifyRes.status === 'ok') {
+          actualsInfo.verify = {
+            status: 'ok',
+            checked: typeof verifyRes.checked === 'number' ? verifyRes.checked : 0,
+            matched: typeof verifyRes.matched === 'number' ? verifyRes.matched : 0,
+            mismatched: typeof verifyRes.mismatched === 'number' ? verifyRes.mismatched : 0,
+            uncalculated: typeof verifyRes.uncalculated === 'number' ? verifyRes.uncalculated : 0,
+            missing_disclosed: typeof verifyRes.missing_disclosed === 'number' ? verifyRes.missing_disclosed : 0,
+            report_path: verifyRes.report_path || verifyRep,
+            reason: null,
+          }
+        } else {
+          actualsInfo.verify = {
+            status: 'failed',
+            reason: (verifyRes && verifyRes.reason) || '合计行核对失败或无输出',
+          }
+        }
+      }
+    }
   }
 
   return {
@@ -2673,6 +3097,7 @@ async function runModelingPipeline(ctx) {
     remaining_issues_path: remainingIssuesPath,
     summary_10lines: summary10,
     run_id: runId,
+    actuals: actualsInfo,
     review_mode: reviewerMeta && reviewerMeta.review_mode ? reviewerMeta.review_mode : null,
     review_note: reviewerMeta && reviewerMeta.review_note ? reviewerMeta.review_note : null,
     failure_reason: null,
