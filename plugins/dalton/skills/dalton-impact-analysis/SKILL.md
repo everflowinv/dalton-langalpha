@@ -3,6 +3,7 @@ name: dalton-impact-analysis
 description: "将宏观、政策、利率、大宗商品、地缘或行业冲击沿明确传导渠道翻译为个股与板块财务敞口。分析关税、降息、油价或新规对标的影响时使用。"
 command: dalton-impact-analysis
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [impact-analysis]
 ---
 
 # Impact Analysis

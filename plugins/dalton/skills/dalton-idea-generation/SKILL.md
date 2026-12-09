@@ -3,6 +3,7 @@ name: dalton-idea-generation
 description: "跨股票池筛选多空候选标的：校验研究范围与股票池、运行原型筛选与主题扫描、分级筛选并产出想法卡。尚未锁定标的、需要找新机会时使用。"
 command: dalton-idea-generation
 depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [idea-generation]
 ---
 
 # Idea Generation

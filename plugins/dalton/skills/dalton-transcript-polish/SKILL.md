@@ -5,10 +5,6 @@ command: transcribe
 depends_on_skills: [dalton-conventions]
 requires_capabilities: [transcription]
 visible_with_capabilities: [transcription]
-profile_overrides:
-  everflow:
-    requires_capabilities: [researchdata_bridge]
-    visible_with_env: DALTON_TRANSCRIPTION_ENABLED
 ---
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.

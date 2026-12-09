@@ -16,8 +16,11 @@ from harness.agent.middleware.skills.dalton_registry import (
     _DALTON_SKILL_SPECS,
     DALTON_SKILL_CAPABILITY_MAP,
     DALTON_SKILLS_DIR,
+    SUPERSEDED_UPSTREAM_SKILLS,
+    UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
     build_dalton_skill_definitions,
     is_dalton_skill_enabled,
+    is_dalton_skill_hidden,
 )
 from src.dalton.capabilities import CapabilityId
 
@@ -154,6 +157,20 @@ _PINNED_CAPABILITIES: dict[str, tuple[str, ...]] = {
 }
 
 
+# Upstream skills hidden as superseded before Dalton skills declared them.
+_PINNED_SUPERSEDED: frozenset[str] = frozenset({
+    "catalyst-calendar", "check-deck", "company-profile", "competitive-analysis",
+    "earnings-analysis", "earnings-preview", "idea-generation", "impact-analysis",
+    "initiating-coverage", "morning-note", "sector-overview", "thesis-tracker",
+    "trade-pitch",
+})
+
+_PINNED_CAPABILITY_GATED_UPSTREAM: frozenset[str] = frozenset({
+    "3-statements", "check-model", "comps-analysis", "dcf-model", "market-watch",
+    "model-update", "onboarding", "portfolio-diagnosis", "research-conventions",
+})
+
+
 def _copy_skills(tmp_path: Path, drop: str) -> Path:
     dst = tmp_path / "skills"
     shutil.copytree(DALTON_SKILLS_DIR, dst)
@@ -172,6 +189,11 @@ def _set_profile(monkeypatch: pytest.MonkeyPatch, profile: str) -> None:
 
 def test_declared_specs_match_the_pinned_table():
     assert frozenset(_DALTON_SKILL_SPECS) == _PINNED_SPECS
+
+
+def test_declared_superseded_upstream_skills_match_the_pinned_set():
+    assert SUPERSEDED_UPSTREAM_SKILLS == _PINNED_SUPERSEDED
+    assert UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS == _PINNED_CAPABILITY_GATED_UPSTREAM
 
 
 def test_declared_capabilities_match_the_pinned_table():
@@ -201,6 +223,35 @@ def test_profile_override_replaces_required_capabilities(
         is_dalton_skill_enabled("dalton-transcript-polish", capabilities=frozenset(active))
         is enabled
     )
+
+
+@pytest.mark.parametrize(("profile", "hidden"), [("core", True), ("everflow", False)])
+def test_visibility_env_switch_comes_from_the_everflow_plugin_override(
+    monkeypatch: pytest.MonkeyPatch, profile: str, hidden: bool
+):
+    """The env switch shows the skill only where the plugin override declares it;
+    the shared SKILL.md carries no profile-specific field."""
+    from src.dalton import settings as dalton_settings
+
+    for key in (
+        "DALTON_CAP_TRANSCRIPTION",
+        "DALTON_ASR_STORAGE_ENDPOINT_URL",
+        "DALTON_ASR_STORAGE_BUCKET_NAME",
+        "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
+        "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    _set_profile(monkeypatch, profile)
+    dalton_settings.get_dalton_config.cache_clear()
+    try:
+        assert is_dalton_skill_hidden("dalton-transcript-polish") is hidden
+    finally:
+        dalton_settings.get_dalton_config.cache_clear()
+    skill_md = (DALTON_SKILLS_DIR / "dalton-transcript-polish" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "everflow" not in skill_md and "researchdata_bridge" not in skill_md
 
 
 def test_every_registered_skill_is_defined_from_the_repo():

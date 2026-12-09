@@ -11,11 +11,18 @@ import time. Fields this module reads besides ``description``:
 - ``requires_capabilities``: deployment capabilities that must all be on.
 - ``feature``: feature flag key (as upstream ``market-watch``).
 - ``hidden``: activated programmatically only, out of listings.
+- ``supersedes_upstream``: upstream skills this one replaces; they stay hidden.
 - ``visible_with_capabilities`` / ``visible_with_env``: the skill is hidden
   unless one of these capabilities is on or this env switch is set to an on
   value.
-- ``profile_overrides: {<profile>: {...}}``: replaces the fields above under
-  that deployment profile (``src.dalton.profile``).
+A deployment plugin may change a skill for one profile with a
+``plugins/<plugin>/skill_overrides.yaml`` file (``profile: <profile>`` plus
+``skills: {<skill>: {...}}``), applied while ``src.dalton.profile`` resolves to
+that profile. Its fields are ``requires_capabilities``,
+``visible_with_capabilities`` and ``visible_with_env``; an override's
+``requires_capabilities`` applies only when the skill's own
+``requires_capabilities`` is non-empty. A release package that strips the
+plugin strips its overrides.
 """
 
 from __future__ import annotations
@@ -42,6 +49,11 @@ from .registry import SkillDefinition
 # src/harness/agent/middleware/skills/dalton_registry.py -> repo root
 DALTON_SKILLS_DIR: Path = (
     Path(__file__).resolve().parents[5] / "plugins" / "dalton" / "skills"
+)
+
+# DALTON-HOOK(skills-registry): per-profile skill overrides shipped by deployment plugins.
+_SKILL_OVERRIDE_FILES: tuple[Path, ...] = tuple(
+    sorted(DALTON_SKILLS_DIR.parents[1].glob("*/skill_overrides.yaml"))
 )
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
@@ -74,24 +86,6 @@ UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = frozenset({
     "market-watch",
 })
 
-# Backward-compatible subset of upstream task skills superseded by Dalton workflows.
-# Always hidden in every Dalton profile (both Core and Everflow) via `_superseded_gate`.
-SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset({
-    "thesis-tracker",        # dalton-thesis-delta + dalton-knowledge + dalton-agenda
-    "earnings-analysis",     # dalton-earnings-flash + dalton-earnings-deep
-    "earnings-preview",      # dalton-earnings-preview
-    "morning-note",          # dalton-thesis-delta + dalton-stock-move + weekly push
-    "catalyst-calendar",     # dalton-earnings-calendar + agenda watch events
-    "initiating-coverage",   # dalton-initial-coverage + dalton-full-coverage
-    "company-profile",       # dalton-company-background + dalton-company-profile
-    "trade-pitch",           # dalton-call + dalton-bullbear
-    "sector-overview",       # dalton-init-sector + dalton-topic-research
-    "check-deck",            # dalton-check-deck
-    "idea-generation",       # dalton-idea-generation
-    "impact-analysis",       # dalton-impact-analysis
-    "competitive-analysis",  # dalton-competitive-analysis
-})
-
 # Upstream `onboarding` (in `langalpha-service`) fires at the exact same
 # first-run moment as `dalton-onboarding` and routes to brokerage connect.
 # Full set hidden in Everflow (all 21 `langalpha-research` skills + `onboarding`).
@@ -99,12 +93,6 @@ UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS
     "onboarding",
 })
 
-# Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
-# Everflow default off): the 8 non-superseded research skills plus `onboarding`.
-# The 13 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
-UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
-    UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
-) | frozenset({"onboarding"})
 
 def read_skill_frontmatter(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -> dict:
     """Read and parse the YAML frontmatter of ``<skills_dir>/<name>/SKILL.md``."""
@@ -145,12 +133,29 @@ def _capabilities(raw: object) -> tuple[CapabilityId, ...]:
     return tuple(CapabilityId(value) for value in _str_tuple(raw))
 
 
-def _for_profile(meta: Mapping) -> Mapping:
-    """*meta* with its ``profile_overrides`` entry for the active profile applied."""
-    overrides = meta.get("profile_overrides")
-    if not overrides:
+def _load_skill_overrides() -> dict[str, dict[str, dict]]:
+    """``{profile: {skill: fields}}`` from every plugin ``skill_overrides.yaml``."""
+    out: dict[str, dict[str, dict]] = {}
+    for path in _SKILL_OVERRIDE_FILES:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        skills = out.setdefault(str(data["profile"]), {})
+        for name, fields in (data.get("skills") or {}).items():
+            skills.setdefault(name, {}).update(fields or {})
+    return out
+
+
+_PROFILE_OVERRIDES: dict[str, dict[str, dict]] = _load_skill_overrides()
+_OVERRIDDEN_SKILLS: frozenset[str] = frozenset(
+    name for skills in _PROFILE_OVERRIDES.values() for name in skills
+)
+
+
+def _for_profile(name: str, meta: Mapping) -> Mapping:
+    """*meta* with the active profile's plugin override for *name* applied."""
+    if name not in _OVERRIDDEN_SKILLS:
         return meta
-    return {**meta, **(overrides.get(resolve_profile().value) or {})}
+    override = _PROFILE_OVERRIDES.get(resolve_profile().value, {}).get(name)
+    return {**meta, **override} if override else meta
 
 
 def loaded_dalton_skill_frontmatter(
@@ -175,6 +180,19 @@ _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = tuple
     (name, meta.get("command") or None, _str_tuple(meta.get("depends_on_skills")))
     for name, meta in _DECLARED.items()
 )
+
+# Upstream task skills a Dalton skill replaces (``supersedes_upstream``).
+# Always hidden in every Dalton profile (both Core and Everflow) via `_superseded_gate`.
+SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset(
+    upstream for meta in _DECLARED.values() for upstream in _str_tuple(meta.get("supersedes_upstream"))
+)
+
+# Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
+# Everflow default off): the 8 non-superseded research skills plus `onboarding`.
+# The 13 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
+UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
+    UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
+) | frozenset({"onboarding"})
 
 _HIDDEN_DALTON_SKILLS: frozenset[str] = frozenset(
     name for name, meta in _DECLARED.items() if meta.get("hidden") is True
@@ -219,12 +237,12 @@ def is_dalton_skill_enabled(
     if DALTON_SKILL_CAPABILITY_MAP.get(name) is None:
         return True
     active = effective_capabilities() if capabilities is None else capabilities
-    required = _capabilities(_for_profile(_DECLARED[name]).get("requires_capabilities"))
+    required = _capabilities(_for_profile(name, _DECLARED[name]).get("requires_capabilities"))
     return all(cap in active for cap in required)
 
 
-def _resolve_hidden(meta: Mapping, default_hidden: bool) -> bool:
-    declared = _for_profile(meta)
+def _resolve_hidden(name: str, meta: Mapping, default_hidden: bool) -> bool:
+    declared = _for_profile(name, meta)
     env_name = declared.get("visible_with_env")
     caps = _capabilities(declared.get("visible_with_capabilities"))
     if not env_name and not caps:
@@ -236,7 +254,7 @@ def _resolve_hidden(meta: Mapping, default_hidden: bool) -> bool:
 
 def is_dalton_skill_hidden(name: str, default_hidden: bool = False) -> bool:
     """Resolve the dynamic ``hidden`` flag from ``visible_with_*`` declarations."""
-    return _resolve_hidden(_DECLARED.get(name) or {}, default_hidden)
+    return _resolve_hidden(name, _DECLARED.get(name) or {}, default_hidden)
 
 
 def disabled_dalton_skills(
@@ -265,7 +283,7 @@ def _definitions(declared: Mapping[str, dict]) -> dict[str, SkillDefinition]:
             command=meta.get("command") or None,
             feature=str(meta["feature"]) if meta.get("feature") else None,
             requires=_str_tuple(meta.get("depends_on_skills")),
-            hidden=_resolve_hidden(meta, meta.get("hidden") is True),
+            hidden=_resolve_hidden(name, meta, meta.get("hidden") is True),
             system_gate=(
                 partial(is_dalton_skill_enabled, name)
                 if meta.get("requires_capabilities")

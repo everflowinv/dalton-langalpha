@@ -3,6 +3,7 @@ name: dalton-call
 description: "经六条证据门禁硬检后产出高确信度投资建议：含驱动级预期差三问、可证伪主张、三情景赔率卡与胜率裁决、仓位与对冲及退出条件（未达门禁则附赔率卡如实汇报缺口）。用户需要将研究转化为建仓/加仓/做空建议时使用；几分钟内可完成。"
 command: dalton-call
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [trade-pitch]
 ---
 
 # 高确信度投资建议（Conviction Call）

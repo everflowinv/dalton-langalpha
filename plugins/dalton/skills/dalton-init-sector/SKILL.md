@@ -2,6 +2,7 @@
 name: dalton-init-sector
 description: "为已绑定行业覆盖单元的工作区初始化行业知识层：创建 sector 文档与行业版 thesis / agenda / drivers，全部经 knowledge_update 落库。开始覆盖一个行业、主题或产业链时使用。"
 depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [sector-overview]
 ---
 
 # Dalton 行业覆盖初始化（`dalton-init-sector`）

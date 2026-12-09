@@ -7322,6 +7322,7 @@ name: dalton-call
 description: "经六条证据门禁硬检后产出高确信度投资建议：含驱动级预期差三问、可证伪主张、三情景赔率卡与胜率裁决、仓位与对冲及退出条件（未达门禁则附赔率卡如实汇报缺口）。用户需要将研究转化为建仓/加仓/做空建议时使用；几分钟内可完成。"
 command: dalton-call
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [trade-pitch]
 ---
 
 # 高确信度投资建议（Conviction Call）
@@ -7544,6 +7545,7 @@ name: dalton-check-deck
 description: "发布前审校投资演示文稿（.pptx）：核对数字一致性、图表与正文匹配、来源覆盖与语言表达，并给出可否外发裁决。路演或汇报前审稿时使用。"
 command: dalton-check-deck
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [check-deck]
 ---
 
 # Deck Check
@@ -11017,6 +11019,7 @@ name: dalton-company-profile
 description: "制作一页公司概览 pptx（业务、财务、股价图与关键事实四象限）或紧凑简介段，只做事实基线不给观点；需九节文字基本面速览用 dalton-company-background。"
 command: dalton-company-profile
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [company-profile]
 ---
 
 # Company Profile
@@ -11320,6 +11323,7 @@ name: dalton-competitive-analysis
 description: "竞争格局分析：梳理竞争定位、多维评分卡、护城河评估与市场份额变化趋势。需要评估同业竞争优势与格局演变时使用。"
 command: dalton-competitive-analysis
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [competitive-analysis]
 ---
 
 # Competitive Landscape Mapping
@@ -13686,6 +13690,7 @@ name: dalton-earnings-calendar
 description: "逐家核实覆盖名单下一次财报的公司官方披露日期，维护三态台账并为已确认标的自动排程财报前瞻、快讯与次日深度链任务。定期巡检或需要确认覆盖公司财报日期并排定跟踪计划时使用；几分钟内可完成。"
 command: dalton-earnings-calendar
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [catalyst-calendar]
 ---
 
 # Dalton 财报日历维护（`dalton-earnings-calendar`）
@@ -14688,6 +14693,7 @@ name: dalton-earnings-flash
 description: "在财报发布后快速产出业绩快讯：对比头条业绩与上季增速、关键 KPI、指引变化、电话会 Q&A 要点、卖方初评与交易台反馈，并对照前瞻给出事件五词初判。刚出财报、用户急需知道业绩成色与初步结论时使用；几分钟内可完成。"
 command: dalton-earnings-flash
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [earnings-analysis]
 ---
 
 # Dalton 财报快讯（`dalton-earnings-flash`）
@@ -14894,6 +14900,7 @@ name: dalton-earnings-preview
 description: "产出财报前瞻报告与可对账的结构化预测清单：厘清五类预期门槛（含买方 bogey）与高频数据、EPS 质量与指引隐含门槛、核心分歧及三情景反应框架。公司临近发榜、用户想明确预期门槛与看点时使用；需多源检索，几分钟内可完成。"
 command: dalton-earnings-preview
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [earnings-preview]
 ---
 
 # Dalton 财报前瞻（`dalton-earnings-preview`）
@@ -19867,6 +19874,7 @@ name: dalton-idea-generation
 description: "跨股票池筛选多空候选标的：校验研究范围与股票池、运行原型筛选与主题扫描、分级筛选并产出想法卡。尚未锁定标的、需要找新机会时使用。"
 command: dalton-idea-generation
 depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [idea-generation]
 ---
 
 # Idea Generation
@@ -20226,6 +20234,7 @@ name: dalton-impact-analysis
 description: "将宏观、政策、利率、大宗商品、地缘或行业冲击沿明确传导渠道翻译为个股与板块财务敞口。分析关税、降息、油价或新规对标的影响时使用。"
 command: dalton-impact-analysis
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [impact-analysis]
 ---
 
 # Impact Analysis
@@ -20669,6 +20678,7 @@ python3 .agents/skills/dalton-init-company/scripts/init_company.py \
 name: dalton-init-sector
 description: "为已绑定行业覆盖单元的工作区初始化行业知识层：创建 sector 文档与行业版 thesis / agenda / drivers，全部经 knowledge_update 落库。开始覆盖一个行业、主题或产业链时使用。"
 depends_on_skills: [dalton-conventions, dalton-knowledge]
+supersedes_upstream: [sector-overview]
 ---
 
 # Dalton 行业覆盖初始化（`dalton-init-sector`）
@@ -20822,6 +20832,7 @@ name: dalton-initial-coverage
 description: "并行执行公司背景、行业竞争、三把财务镜头与估值历史四条支线，产出一份买方 12 问初筛报告并建立公司初始知识层。将新标的纳入覆盖、需要在深入建模前全面评估商业质量与多空焦点时使用；属于多支线并行深度研究，耗时较长。"
 command: initial-coverage
 depends_on_skills: [dalton-conventions, dalton-comps-analysis, run-workflow]
+supersedes_upstream: [initiating-coverage]
 ---
 
 # Dalton 买方初次覆盖（`dalton-initial-coverage`）
@@ -27540,6 +27551,7 @@ name: dalton-thesis-delta
 description: "采集覆盖公司最新一致预期变化、新公告、内部研究库与卖方增量，对照现有知识层判断是否构成实质性变化，仅在有重要变化时写增量笔记并更新知识层。用于覆盖公司的日常增量跟踪或检查近期基本面有无边际变化；无实质变化时快速短路完成，有变化时需几分钟。"
 command: dalton-thesis-delta
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [thesis-tracker, morning-note]
 ---
 
 # Dalton 每日 Thesis 增量跟踪（`dalton-thesis-delta`）
@@ -29688,10 +29700,6 @@ command: transcribe
 depends_on_skills: [dalton-conventions]
 requires_capabilities: [transcription]
 visible_with_capabilities: [transcription]
-profile_overrides:
-  everflow:
-    requires_capabilities: [researchdata_bridge]
-    visible_with_env: DALTON_TRANSCRIPTION_ENABLED
 ---
 
 Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the first deliverable.
