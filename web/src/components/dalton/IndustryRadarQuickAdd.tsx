@@ -219,7 +219,7 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
       }}
       data-testid="industry-radar-quick-add"
     >
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5 pointer-coarse:gap-y-3">
         <span
           className="inline-flex items-center gap-1 font-medium"
           style={{ color: 'var(--color-text-secondary)' }}
@@ -235,7 +235,7 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
               type="button"
               disabled={added || busyKey !== null}
               onClick={() => void handleRequestAdd([ticker], ticker)}
-              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-60"
+              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 pointer-coarse:py-2 font-mono text-[11px] transition-colors disabled:opacity-60"
               style={{
                 borderColor: added ? 'var(--color-accent-primary)' : 'var(--color-border-default)',
                 color: added ? 'var(--color-accent-primary)' : 'var(--color-text-primary)',
@@ -259,7 +259,7 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
             type="button"
             disabled={busyKey !== null}
             onClick={() => void handleRequestAdd(remainingTickers, 'all')}
-            className="ml-auto inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-60"
+            className="ml-auto inline-flex items-center gap-1 rounded px-2 py-0.5 pointer-coarse:py-2 text-[11px] font-medium transition-colors disabled:opacity-60"
             style={{
               backgroundColor: 'var(--color-accent-soft)',
               color: 'var(--color-accent-primary)',
@@ -291,7 +291,7 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
               type="button"
               disabled={busyKey !== null}
               onClick={() => setPendingConfirm(null)}
-              className="rounded border px-2 py-0.5 text-[11px]"
+              className="rounded border px-2 py-0.5 pointer-coarse:py-2 text-[11px]"
               style={{ borderColor: 'var(--color-border-default)' }}
             >
               {t('common.cancel', { defaultValue: '取消' })}
@@ -300,7 +300,7 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
               type="button"
               disabled={busyKey !== null}
               onClick={() => void handleConfirmPending()}
-              className="rounded px-2 py-0.5 text-[11px] font-medium"
+              className="rounded px-2 py-0.5 pointer-coarse:py-2 text-[11px] font-medium"
               style={{
                 backgroundColor: 'var(--color-accent-primary)',
                 color: 'var(--color-bg-card)',

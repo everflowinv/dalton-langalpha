@@ -949,11 +949,12 @@ export default function SharedChatView({
                       >
                         {historyPage.hasMore && (
                           <div className="flex justify-center pb-4">
+                            {/* DALTON-HOOK(mobile-web): .tap-target widens the touch area under a coarse pointer only */}
                             <button
                               type="button"
                               onClick={() => void handleLoadOlder()}
                               disabled={loadingOlder}
-                              className="text-xs px-3 py-1.5 rounded-full border transition-colors hover:bg-(--color-border-muted) disabled:opacity-50"
+                              className="tap-target text-xs px-3 py-1.5 rounded-full border transition-colors hover:bg-(--color-border-muted) disabled:opacity-50"
                               style={{
                                 borderColor: 'var(--color-border-muted)',
                                 color: 'var(--color-text-secondary)',

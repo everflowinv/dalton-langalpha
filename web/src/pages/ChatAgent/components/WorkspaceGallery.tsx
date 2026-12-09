@@ -348,6 +348,8 @@ function WorkspaceGallery({ onWorkspaceSelect, prefetchThreads }: WorkspaceGalle
               onOpenComputer={(computerId) => openComputersPanel({ view: 'list', computerId })}
               onDuplicate={wsActions.openDuplicate}
               onMove={wsActions.openMove}
+              // DALTON-HOOK(workspace-share-entry): same sharing entry as the sidebar menu
+              onShare={wsActions.openShare}
               onDelete={wsActions.openDelete}
               prefetchThreads={prefetchThreads}
             />

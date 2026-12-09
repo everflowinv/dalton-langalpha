@@ -112,6 +112,7 @@ vi.mock('../TeamSharing', () => ({
 import NavigationPanel from '../../NavigationPanel';
 import { MobileNavDrawer } from '../../chatView/MobileNavDrawer';
 import { loadNavTreeKit } from '../../navTreeKit';
+import { WorkspaceCard } from '../../workspaceGallery/WorkspaceCard';
 
 const OWN_SHARING: WorkspaceSharingResponse = {
   workspace_id: WS_OWN,
@@ -363,5 +364,79 @@ describe('Sidebar workspace options menu — workspace sharing entry', () => {
     expect(
       view.container.querySelector(`[data-ws-id="${WS_OWN}"] button[data-nav-key="options"]`),
     ).toBeNull();
+  });
+});
+
+describe('Gallery workspace card menu — workspace sharing entry', () => {
+  function renderCard(
+    capabilities: string[],
+    workspace = { workspace_id: WS_OWN, name: 'NVDA Research', is_home: false, user_id: 'u-own' },
+  ) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.dalton.capabilities(), {
+      profile: capabilities.length > 0 ? 'everflow' : 'core',
+      capabilities,
+      ticker_logos: false,
+    });
+    const onShare = vi.fn();
+    renderWithProviders(
+      <WorkspaceCard
+        workspace={workspace}
+        now={Date.now()}
+        onSelect={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRenameStart={vi.fn()}
+        onDuplicate={vi.fn()}
+        onShare={onShare}
+        onDelete={vi.fn()}
+      />,
+      { queryClient },
+    );
+    return onShare;
+  }
+
+  it('offers sharing settings from the card menu and hands the workspace to onShare', async () => {
+    const user = userEvent.setup();
+    const onShare = renderCard(['colleague_sharing']);
+
+    await user.click(screen.getByTestId('workspace-card-menu'));
+    await user.click(await screen.findByTestId('workspace-menu-sharing'));
+
+    expect(onShare).toHaveBeenCalledWith(expect.objectContaining({ workspace_id: WS_OWN }));
+  });
+
+  it('hides the entry when the sharing capabilities are off', async () => {
+    const user = userEvent.setup();
+    renderCard([]);
+
+    await user.click(screen.getByTestId('workspace-card-menu'));
+    expect(await screen.findByText(/duplicate|复制/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-menu-sharing')).toBeNull();
+  });
+
+  it('hides the entry for an external member when only conversation_archive is on', async () => {
+    setExternalIdentity();
+    const user = userEvent.setup();
+    renderCard(['conversation_archive']);
+
+    await user.click(screen.getByTestId('workspace-card-menu'));
+    expect(await screen.findByText(/duplicate|复制/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-menu-sharing')).toBeNull();
+  });
+
+  it('hides the entry on a Home card', async () => {
+    const user = userEvent.setup();
+    renderCard(['colleague_sharing', 'conversation_archive'], {
+      workspace_id: WS_HOME,
+      name: 'Home',
+      is_home: true,
+      user_id: 'u-own',
+    });
+
+    await user.click(screen.getByTestId('workspace-card-menu'));
+    expect(await screen.findByText(/duplicate|复制/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-menu-sharing')).toBeNull();
   });
 });

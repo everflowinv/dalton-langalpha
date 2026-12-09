@@ -146,8 +146,8 @@ export function WorkspaceTrackingToggle({
             title={detailText}
             className={cn(
               TOOLBAR_CHIP_CLASS,
-              'press cursor-pointer hover:bg-(--color-bg-subtle)',
-              compact && 'tap-target gap-1 px-2',
+              'press cursor-pointer hover:bg-(--color-bg-subtle) tap-target',
+              compact && 'gap-1 px-2',
             )}
             style={toolbarChipStyle(tone)}
           >

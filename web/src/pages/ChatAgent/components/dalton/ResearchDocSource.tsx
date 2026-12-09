@@ -118,7 +118,7 @@ export function ResearchDocSource({
           onClick={handleCopyId}
           title={t('dalton.sources.copyId', { id: record.identifier })}
           aria-label={t('dalton.sources.copyId', { id: record.identifier })}
-          className="relative z-10 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] opacity-75 hover:opacity-100 hover:bg-(--color-bg-subtle) cursor-pointer"
+          className="tap-target relative z-10 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] opacity-75 hover:opacity-100 hover:bg-(--color-bg-subtle) cursor-pointer"
           style={{ color: 'var(--color-text-tertiary)' }}
         >
           <span className="max-w-[96px] truncate font-mono">{record.identifier}</span>

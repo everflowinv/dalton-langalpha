@@ -24,11 +24,13 @@ interface CardMenuProps {
   onRename: (workspace: WorkspaceRecord) => void;
   onDuplicate: (workspace: WorkspaceRecord) => void;
   onMove?: (workspace: WorkspaceRecord) => void;
+  // DALTON-HOOK(workspace-share-entry): the gallery card's menu offers sharing settings like the sidebar's
+  onShare?: (workspace: WorkspaceRecord) => void;
   onDelete: (workspace: WorkspaceRecord) => void;
 }
 
 /** Card menu dropdown (Pin / Rename / Duplicate / Move / Delete). */
-function CardMenu({ workspace, onTogglePin, onRename, onDuplicate, onMove, onDelete }: CardMenuProps) {
+function CardMenu({ workspace, onTogglePin, onRename, onDuplicate, onMove, onShare, onDelete }: CardMenuProps) {
   const { t } = useTranslation();
   return (
     <DropdownMenu modal={false}>
@@ -51,6 +53,7 @@ function CardMenu({ workspace, onTogglePin, onRename, onDuplicate, onMove, onDel
           onRename={onRename}
           onDuplicate={onDuplicate}
           onMove={onMove}
+          onShare={onShare}
           onDelete={onDelete}
         />
       </DropdownMenuContent>
@@ -74,6 +77,8 @@ interface WorkspaceCardProps {
   onOpenComputer?: (computerId: string) => void;
   onDuplicate: (workspace: WorkspaceRecord) => void;
   onMove?: (workspace: WorkspaceRecord) => void;
+  // DALTON-HOOK(workspace-share-entry)
+  onShare?: (workspace: WorkspaceRecord) => void;
   onDelete: (workspace: WorkspaceRecord) => void;
   prefetchThreads?: (wsId: string) => void;
   /** From the grid: whether and by what the card drags, and how it is drawn mid-drag. */
@@ -111,6 +116,7 @@ export function WorkspaceCard({
   onOpenComputer,
   onDuplicate,
   onMove,
+  onShare, // DALTON-HOOK(workspace-share-entry)
   onDelete,
   prefetchThreads,
   drag = RESTING,
@@ -130,6 +136,8 @@ export function WorkspaceCard({
       onRename={onRenameStart}
       onDuplicate={onDuplicate}
       onMove={onMove}
+      // DALTON-HOOK(workspace-share-entry)
+      onShare={onShare}
       onDelete={onDelete}
     />
   );

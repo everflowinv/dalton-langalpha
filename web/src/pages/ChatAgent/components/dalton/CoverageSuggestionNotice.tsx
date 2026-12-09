@@ -71,7 +71,7 @@ export function CoverageSuggestionNotice({
         <button
           type="button"
           {...buttonSlot('outline')}
-          className="cwm-dup-anyway-btn"
+          className="cwm-dup-anyway-btn tap-target"
           disabled={disabled}
           onClick={() => onCreateWithoutRegistering(requestedName)}
         >
@@ -81,7 +81,7 @@ export function CoverageSuggestionNotice({
           <button
             type="button"
             {...buttonSlot()}
-            className="cwm-dup-open-btn"
+            className="cwm-dup-open-btn tap-target"
             disabled={disabled || !canRegister}
             onClick={() => onRegisterAndCreate(requestedName)}
           >
