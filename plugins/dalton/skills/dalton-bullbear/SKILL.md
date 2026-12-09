@@ -1,6 +1,8 @@
 ---
 name: dalton-bullbear
 description: "梳理个股市场共识、2–3 个核心多空分歧、盈利预测修正轨迹与隐含费用空间、近期催化剂及改判条件。用户想弄清市场对某只股票在争什么、预期差在哪时使用；对话快速版几分钟可完成，若要求完整 v4.2 长稿则启动多阶段深度工作流。"
+command: bullbear
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # Dalton 个股多空讨论（`dalton-bullbear`）

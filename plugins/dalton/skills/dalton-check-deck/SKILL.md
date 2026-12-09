@@ -1,6 +1,8 @@
 ---
 name: dalton-check-deck
 description: "发布前审校投资演示文稿（.pptx）：核对数字一致性、图表与正文匹配、来源覆盖与语言表达，并给出可否外发裁决。路演或汇报前审稿时使用。"
+command: dalton-check-deck
+depends_on_skills: [dalton-conventions]
 ---
 
 # Deck Check

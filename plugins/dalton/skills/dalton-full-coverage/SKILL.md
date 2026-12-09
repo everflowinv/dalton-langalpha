@@ -1,6 +1,8 @@
 ---
 name: dalton-full-coverage
 description: "完成一手数字底表、四支线并行取证、15 页动态公式 Excel 三表与 DCF 模型、深度投资备忘录（一位写手成稿）及双审稿发布。对重点标的开展立项级深度建仓研究、需要完整估值模型与正式备忘录时使用；属于最重度完整深度研究。"
+command: full-coverage
+depends_on_skills: [dalton-conventions, dalton-model, dalton-comps-analysis, run-workflow]
 ---
 
 # Dalton 买方完整覆盖（`dalton-full-coverage`）

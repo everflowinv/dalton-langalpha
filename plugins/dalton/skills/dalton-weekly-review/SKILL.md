@@ -1,6 +1,8 @@
 ---
 name: dalton-weekly-review
 description: "在 Home 对全覆盖名单做周度异动筛选及盈利修正与估值归因，对核心覆盖逐家五源深挖、观察名单按命中定向检索，汇总一周观点变化与投资建议。用于每周复盘全组合覆盖标的的边际变化与投资机会；属于跨公司多支线深度工作流，耗时较长。"
+command: weekly-review
+depends_on_skills: [dalton-conventions, run-workflow]
 ---
 
 # Dalton 覆盖周报与周会启动器（`dalton-weekly-review`）

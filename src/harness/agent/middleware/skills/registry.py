@@ -348,11 +348,9 @@ def build_user_skill_definitions(
 
 def _is_hidden(skill: SkillDefinition) -> bool:
     """Resolve runtime hidden state for a skill (DALTON-HOOK(standalone-core))."""
-    if skill.name == "dalton-transcript-polish":
-        from .dalton_registry import is_dalton_skill_hidden
+    from .dalton_registry import is_dalton_skill_hidden
 
-        return is_dalton_skill_hidden(skill.name, skill.hidden)
-    return skill.hidden
+    return is_dalton_skill_hidden(skill.name, skill.hidden)
 
 
 def _resolve_live_skill(skill: SkillDefinition) -> SkillDefinition:

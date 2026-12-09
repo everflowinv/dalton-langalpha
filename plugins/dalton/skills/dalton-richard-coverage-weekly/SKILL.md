@@ -3,6 +3,7 @@ name: dalton-richard-coverage-weekly
 description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按相对同组异动筛选），生成飞书文档并在定时模式下提交简报"
 report_profiles: [richard-coverage-weekly]
 reads_owner_watchlist: true
+requires_capabilities: [fund_automations]
 ---
 
 # Richard 覆盖周报（Core 逐家深查 + Watch 异动筛选）

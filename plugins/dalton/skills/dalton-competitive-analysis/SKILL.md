@@ -1,6 +1,8 @@
 ---
 name: dalton-competitive-analysis
 description: "竞争格局分析：梳理竞争定位、多维评分卡、护城河评估与市场份额变化趋势。需要评估同业竞争优势与格局演变时使用。"
+command: dalton-competitive-analysis
+depends_on_skills: [dalton-conventions]
 ---
 
 # Competitive Landscape Mapping

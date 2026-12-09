@@ -1,6 +1,8 @@
 ---
 name: dalton-earnings-flash
 description: "在财报发布后快速产出业绩快讯：对比头条业绩与上季增速、关键 KPI、指引变化、电话会 Q&A 要点、卖方初评与交易台反馈，并对照前瞻给出事件五词初判。刚出财报、用户急需知道业绩成色与初步结论时使用；几分钟内可完成。"
+command: dalton-earnings-flash
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 财报快讯（`dalton-earnings-flash`）

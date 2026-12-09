@@ -1,6 +1,8 @@
 ---
 name: dalton-company-background
 description: "产出事实与观点分离的九节文字公司基本面速览，不跑重型工作流，几分钟内完成；只需一页 pptx 概览卡片且不给观点时用 dalton-company-profile。"
+command: dalton-company-background
+depends_on_skills: [dalton-conventions]
 ---
 
 # dalton-company-background — 公司背景速览（PS.3）

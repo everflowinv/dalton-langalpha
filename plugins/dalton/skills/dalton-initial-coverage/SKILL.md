@@ -1,6 +1,8 @@
 ---
 name: dalton-initial-coverage
 description: "并行执行公司背景、行业竞争、三把财务镜头与估值历史四条支线，产出一份买方 12 问初筛报告并建立公司初始知识层。将新标的纳入覆盖、需要在深入建模前全面评估商业质量与多空焦点时使用；属于多支线并行深度研究，耗时较长。"
+command: initial-coverage
+depends_on_skills: [dalton-conventions, dalton-comps-analysis, run-workflow]
 ---
 
 # Dalton 买方初次覆盖（`dalton-initial-coverage`）
