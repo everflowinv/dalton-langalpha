@@ -65,8 +65,6 @@ from src.utils.storage import is_storage_enabled
 
 logger = logging.getLogger(__name__)
 
-STRICT_MAIN_BUCKET_NAME = "dalton-main"
-
 STARTUP_STATEMENT_TIMEOUT = "5s"
 STARTUP_COUNT_CAP = 1000
 STRICT_BATCH_SIZE = 500
@@ -2138,9 +2136,6 @@ def _resolve_asr_expire_bucket_context(
     asr_prefix = (em.get("DALTON_ASR_STORAGE_KEY_PREFIX") or "").strip().strip("/")
     if not asr_bucket:
         return "", asr_prefix, None
-
-    if asr_bucket == STRICT_MAIN_BUCKET_NAME:
-        return asr_bucket, asr_prefix, ROLE_MAIN
 
     asr_ep = _normalize_endpoint_identity(
         em.get("DALTON_ASR_STORAGE_ENDPOINT_URL") or "http://minio:9000"

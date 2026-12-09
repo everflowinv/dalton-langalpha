@@ -52,11 +52,19 @@ from src.dalton.settings import (
     get_internal_service_token,
     is_dalton_multiuser_auth_enabled,
 )
+from src.dalton.storage_key_prefixes import (
+    ASR_BUCKET_KEY_ROOTS,
+    CHAT_UPLOAD_BUCKET_KEY_ROOTS,
+    MAIN_BUCKET_KEY_ROOTS,
+    PRIVATE_MEDIA_ROOT,
+    UPSTREAM_MEDIA_ROOTS,
+    with_trailing_slash,
+)
 from src.utils.mime import resolve_content_type
 
 logger = logging.getLogger(__name__)
 
-PRIVATE_MEDIA_PREFIX = "private-media/"
+PRIVATE_MEDIA_PREFIX = f"{PRIVATE_MEDIA_ROOT}/"
 OSS_MEDIA_SESSION_COOKIE = "dalton_oss_media_session"
 MEDIA_TOKEN_TTL_SECONDS = 3600
 _MEDIA_SANDBOX_CSP = "default-src 'none'; img-src 'self' data:; style-src 'none'; script-src 'none'; sandbox"
@@ -501,7 +509,7 @@ def strip_private_media_prefix(key: str) -> str:
     return cleaned
 
 
-_MIGRABLE_UPSTREAM_PREFIXES = ("response-images/", "attachments/", "widgets/")
+_MIGRABLE_UPSTREAM_PREFIXES = with_trailing_slash(UPSTREAM_MEDIA_ROOTS)
 
 
 def candidate_upstream_keys(key: str) -> tuple[str, ...]:
@@ -892,18 +900,7 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
             access_key_id=up["access_key_id"],
             secret_access_key=up["secret_access_key"],
             key_prefix=up["key_prefix"],
-            sensitive_subprefixes=(
-                "private-media/",
-                "blobs/",
-                "uploads/",
-                "provenance/",
-                "memo/",
-                "user-skills/",
-                "org-library/",
-                "response-images/",
-                "attachments/",
-                "widgets/",
-            ),
+            sensitive_subprefixes=with_trailing_slash(MAIN_BUCKET_KEY_ROOTS),
             public_url_bases=up["public_url_bases"],
         )
 
@@ -938,11 +935,7 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
             access_key_id=chat_store._access_key_id(),
             secret_access_key=chat_store._secret_access_key(),
             key_prefix=chat_store._key_prefix(),
-            sensitive_subprefixes=(
-                "private-media/",
-                "channel-snapshots/",
-                "chat-uploads/",
-            ),
+            sensitive_subprefixes=with_trailing_slash(CHAT_UPLOAD_BUCKET_KEY_ROOTS),
             public_url_bases=chat_bases,
         )
 
@@ -977,10 +970,7 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
             access_key_id=asr_store._access_key_id(),
             secret_access_key=asr_store._secret_access_key(),
             key_prefix=asr_store._key_prefix(),
-            sensitive_subprefixes=(
-                "transcriptions/",
-                "uploads/",
-            ),
+            sensitive_subprefixes=with_trailing_slash(ASR_BUCKET_KEY_ROOTS),
             public_url_bases=asr_bases,
         )
 
@@ -1449,7 +1439,7 @@ async def _verify_viewer_thread_read(thread_id: str, viewer_id: str) -> None:
 # THREAD MEDIA BINDINGS & URL REWRITING (ALLOW_FILES=TRUE & OWNER REPLAY)
 # =============================================================================
 
-_UPSTREAM_ROOT_SEGMENTS = frozenset({"response-images", "attachments", "widgets"})
+_UPSTREAM_ROOT_SEGMENTS = frozenset(UPSTREAM_MEDIA_ROOTS)
 
 
 def extract_upstream_key_from_url(url: str) -> str | None:
@@ -1485,7 +1475,7 @@ def extract_upstream_key_from_url(url: str) -> str | None:
     for idx, seg in enumerate(decoded_parts):
         low = seg.lower()
         if (
-            low == "private-media"
+            low == PRIVATE_MEDIA_ROOT
             and idx + 2 < n_parts
             and decoded_parts[idx + 1].lower() in _UPSTREAM_ROOT_SEGMENTS
         ):
@@ -1646,7 +1636,7 @@ def _is_thread_prefixed_upstream_key(thread_id: str, key: str) -> bool:
     if not thread_id or not _is_safe_object_key(key):
         return False
     cleaned = strip_private_media_prefix(key)
-    for prefix in ("response-images/", "attachments/", "widgets/"):
+    for prefix in _MIGRABLE_UPSTREAM_PREFIXES:
         if cleaned.startswith(f"{prefix}{thread_id}/"):
             return True
     return False
