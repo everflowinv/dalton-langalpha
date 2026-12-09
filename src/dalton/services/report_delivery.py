@@ -2465,7 +2465,8 @@ async def check_target_for_sender(
     if caller_tier == "admin" and owner_id != actor:
         if ctx.owner_tier is None:
             ctx.owner_tier = await (get_tier_fn or get_user_tier)(owner_id)
-        if ctx.owner_tier not in {"internal", "admin"}:
+        # A company task's owner is the company identity, which may use groups.
+        if ctx.owner_tier not in {"internal", "admin", "company"}:
             raise ReportDeliveryError(
                 "外部成员的任务不能设置群发送目标。",
                 code="owner_tier_forbidden",

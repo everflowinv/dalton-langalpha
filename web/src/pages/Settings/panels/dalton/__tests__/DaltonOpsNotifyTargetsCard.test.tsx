@@ -373,16 +373,17 @@ describe('DaltonOpsNotifyTargetsCard', () => {
     // Draft stays visible until admin refreshes
     expect(screen.getByTestId('dalton-ops-notify-row-feishu:user:ou_admin_001')).toBeInTheDocument();
 
-    // If refresh fails, draft is preserved and load error notice is shown
+    // If refresh fails, the conflict notice and the draft stay, with a load error beside them
     h.fetchOpsTargets.mockRejectedValueOnce(new Error('Network down'));
     fireEvent.click(screen.getByTestId('dalton-ops-notify-conflict-refresh'));
 
     expect(await screen.findByTestId('dalton-ops-notify-refresh-error')).toHaveTextContent(
       'settings:dalton.opsNotifyTargets.loadFailed',
     );
+    expect(screen.getByTestId('dalton-ops-notify-conflict')).toBeInTheDocument();
     expect(screen.getByTestId('dalton-ops-notify-row-feishu:user:ou_admin_001')).toBeInTheDocument();
 
-    // Subsequent successful refresh replaces draft with latest server targets and clears error
+    // Retrying from the header refresh keeps the draft and clears the load error
     h.fetchOpsTargets.mockResolvedValueOnce(
       makeSnapshot({
         revision: 7,
@@ -392,6 +393,22 @@ describe('DaltonOpsNotifyTargetsCard', () => {
     fireEvent.click(screen.getByTestId('dalton-ops-notify-refresh'));
 
     await waitFor(() => expect(h.fetchOpsTargets).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.queryByTestId('dalton-ops-notify-refresh-error')).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId('dalton-ops-notify-row-feishu:user:ou_admin_001')).toBeInTheDocument();
+    expect(screen.getByTestId('dalton-ops-notify-conflict')).toBeInTheDocument();
+
+    // The conflict notice's refresh replaces the draft with the latest server targets
+    h.fetchOpsTargets.mockResolvedValueOnce(
+      makeSnapshot({
+        revision: 7,
+        targets: ['discord:channel:1481256083589697566'],
+      }),
+    );
+    fireEvent.click(screen.getByTestId('dalton-ops-notify-conflict-refresh'));
+
+    await waitFor(() => expect(h.fetchOpsTargets).toHaveBeenCalledTimes(4));
     expect(
       await screen.findByTestId('dalton-ops-notify-row-discord:channel:1481256083589697566'),
     ).toBeInTheDocument();
@@ -471,6 +488,46 @@ describe('DaltonOpsNotifyTargetsCard', () => {
     ).toHaveTextContent(
       'settings:dalton.opsNotifyTargets.testFailedWithDetail(detail=Gateway timed out)',
     );
+
+    // A 422 shows the server's reason, not the generic HTTP text
+    h.testOpsTarget.mockRejectedValueOnce(
+      new ApiError('Request failed with status code 422', 'ERR_BAD_REQUEST', {
+        status: 422,
+        statusText: 'Unprocessable Entity',
+        headers: {},
+        data: {
+          code: 'validation_error',
+          errors: [{ setting_name: 'target', reason: 'channel_capability_disabled' }],
+        },
+      }),
+    );
+    fireEvent.click(feishuTestBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('dalton-ops-notify-test-err-feishu:chat:oc_example_ops_group'),
+      ).toHaveTextContent(
+        'settings:dalton.opsNotifyTargets.testFailedWithDetail(detail=settings:dalton.opsNotifyTargets.validationCapabilityDisabled)',
+      ),
+    );
+  });
+
+  it('offers a test send only for saved targets', async () => {
+    h.fetchOpsTargets.mockResolvedValueOnce(makeSnapshot());
+
+    renderCard();
+    await screen.findByTestId('dalton-ops-notify-row-feishu:chat:oc_example_ops_group');
+
+    fireEvent.change(screen.getByTestId('dalton-ops-notify-candidate-select'), {
+      target: { value: 'feishu:user:ou_admin_001' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-ops-notify-candidate-add'));
+
+    const unsavedBtn = screen.getByTestId('dalton-ops-notify-test-feishu:user:ou_admin_001');
+    expect(unsavedBtn).toBeDisabled();
+    expect(unsavedBtn).toHaveAttribute('title', 'settings:dalton.opsNotifyTargets.testSaveFirst');
+    expect(
+      screen.getByTestId('dalton-ops-notify-test-feishu:chat:oc_example_ops_group'),
+    ).not.toBeDisabled();
   });
 
   it('waits for capabilities to finish loading without fetching, hides when gateway is off, and guides login in OSS mode', () => {

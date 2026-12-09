@@ -506,6 +506,11 @@ class ChatRequest(BaseModel):
         description="Server-stamped flag for cross-user managed automation turns; "
         "ignores owner custom_models/custom_providers during LLM resolution.",
     )
+    # DALTON-HOOK(report-continuation): server-stamped by /retry; True when the retry replays a checkpoint the caller named
+    retry_checkpoint_explicit: bool = Field(
+        default=False,
+        description="Internal use only; overwritten by the /retry route.",
+    )
     # DALTON-HOOK(cos-settings-tools): server-stamped run id of the interrupted run being resumed after deployment restart
     restart_from_run_id: Optional[str] = Field(
         default=None,
