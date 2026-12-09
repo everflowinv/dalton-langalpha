@@ -1467,3 +1467,277 @@ def test_clear_notional_cache_read_removes_factory_cache_read_rate(
     assert np["estimated"] is True
     assert "cached_input" not in np
     assert "cache_read" not in np
+
+
+def test_overview_emits_resolved_notional_and_updates_when_referenced_cash_price_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overview exposes ``notional_pricing_resolved``, ``notional_from``, and ``price_source``
+    directly from ``CompiledCatalog.model_view``; updating a referenced API model's cash price
+    synchronously updates the referencing subscription model's delivered fields."""
+    from src.dalton.llm.notional_pricing import resolve_notional_card
+
+    upstream_models = {
+        **_sample_upstream_models(),
+        "gpt-5-sub-ref": {
+            "model_id": "gpt-5",
+            "provider": "claude-oauth",
+            "display_name": "GPT-5 Sub Ref",
+            "visible": True,
+        },
+        "gpt-5-sub-inline": {
+            "model_id": "gpt-5-inline",
+            "provider": "claude-oauth",
+            "display_name": "GPT-5 Sub Inline",
+            "visible": True,
+        },
+        "gpt-5-sub-dangling": {
+            "model_id": "gpt-5-dangling",
+            "provider": "claude-oauth",
+            "display_name": "GPT-5 Sub Dangling",
+            "visible": True,
+        },
+    }
+    base_payload: dict[str, Any] = {
+        "schema": CATALOG_SCHEMA,
+        "dalton_meta": {
+            "gpt-5-sub-ref": {
+                "billing": "subscription",
+                "notional_ref": "gpt-5",
+            },
+            "gpt-5-sub-inline": {
+                "billing": "subscription",
+                "notional_pricing": {
+                    "input": 1.2,
+                    "output": 4.8,
+                    "cached_input": 0.12,
+                    "source_kind": "estimated",
+                    "estimated": True,
+                },
+            },
+            "gpt-5-sub-dangling": {
+                "billing": "subscription",
+                "notional_ref": "nonexistent-api-model",
+            },
+        },
+    }
+
+    compiled_v1 = compile_catalog_from_payload(
+        base_payload,
+        revision=10,
+        oauth_sync_enabled=True,
+        native_overlay_override={},
+        upstream_models_override=upstream_models,
+        upstream_providers_override=_sample_upstream_providers(),
+    )
+    _patch_overview_dependencies(monkeypatch, compiled_v1)
+    overview_v1 = asyncio.run(service_mod.get_team_catalog_overview())
+    by_key_v1 = {m["model_key"]: m for m in overview_v1["models"]}
+
+    assert by_key_v1["gpt-5"]["billing_resolved"] == "cash"
+    assert by_key_v1["gpt-5"]["price_source"] == "official"
+    assert by_key_v1["gpt-5"]["notional_pricing_resolved"] is None
+    assert by_key_v1["gpt-5"]["notional_from"] is None
+
+    sub_ref_v1 = by_key_v1["gpt-5-sub-ref"]
+    assert sub_ref_v1["billing_resolved"] == "subscription"
+    assert sub_ref_v1["notional_pricing_resolved"] == {
+        "input": 2.5,
+        "output": 10.0,
+        "cached_input": 0.25,
+    }
+    assert sub_ref_v1["notional_from"] == "gpt-5"
+    assert sub_ref_v1["price_source"] == "official"
+    assert sub_ref_v1["notional_pricing_resolved"] == resolve_notional_card(
+        "gpt-5-sub-ref",
+        pricing_model_id="gpt-5",
+        pricing_provider="claude-oauth",
+        index=compiled_v1.notional_price_index,
+        model_config=compiled_v1.model_config,
+    )
+
+    sub_inline_v1 = by_key_v1["gpt-5-sub-inline"]
+    assert sub_inline_v1["notional_pricing_resolved"] == {
+        "input": 1.2,
+        "output": 4.8,
+        "cached_input": 0.12,
+    }
+    assert sub_inline_v1["notional_from"] == "inline"
+    assert sub_inline_v1["price_source"] == "estimated"
+
+    sub_dangling_v1 = by_key_v1["gpt-5-sub-dangling"]
+    assert sub_dangling_v1["notional_pricing_resolved"] is None
+    assert sub_dangling_v1["notional_from"] is None
+    assert sub_dangling_v1["price_source"] is None
+
+    # Update referenced API model's cash pricing & price source -> referencing subscription model updates in sync
+    updated_payload: dict[str, Any] = {
+        **base_payload,
+        "providers": {
+            "model_overrides": {
+                "openai": {
+                    "gpt-5": {
+                        "pricing": {"input": 4.0, "output": 16.0, "cached_input": 0.4},
+                        "pricing_meta": {"source_kind": "third_party", "estimated": False},
+                    }
+                }
+            }
+        },
+    }
+    compiled_v2 = compile_catalog_from_payload(
+        updated_payload,
+        revision=11,
+        oauth_sync_enabled=True,
+        native_overlay_override={},
+        upstream_models_override=upstream_models,
+        upstream_providers_override=_sample_upstream_providers(),
+    )
+    _patch_overview_dependencies(monkeypatch, compiled_v2)
+    overview_v2 = asyncio.run(service_mod.get_team_catalog_overview())
+    by_key_v2 = {m["model_key"]: m for m in overview_v2["models"]}
+
+    assert by_key_v2["gpt-5"]["price_source"] == "third_party"
+    sub_ref_v2 = by_key_v2["gpt-5-sub-ref"]
+    assert sub_ref_v2["notional_pricing_resolved"] == {
+        "input": 4.0,
+        "output": 16.0,
+        "cached_input": 0.4,
+    }
+    assert sub_ref_v2["notional_from"] == "gpt-5"
+    assert sub_ref_v2["price_source"] == "third_party"
+    assert sub_ref_v2["notional_pricing_resolved"] == resolve_notional_card(
+        "gpt-5-sub-ref",
+        pricing_model_id="gpt-5",
+        pricing_provider="claude-oauth",
+        index=compiled_v2.notional_price_index,
+        model_config=compiled_v2.model_config,
+    )
+
+
+def test_overview_billing_resolved_for_subscription_provider_without_dalton_meta_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model on a subscription provider with only ``notional_ref`` (no ``dalton_meta.billing``)
+    still receives ``billing_resolved='subscription'`` and its resolved notional pricing."""
+    upstream_models = {
+        **_sample_upstream_models(),
+        "sub-no-billing-flag": {
+            "model_id": "sub-no-billing-flag",
+            "provider": "claude-oauth",
+            "display_name": "Sub No Billing Flag",
+            "visible": True,
+        },
+    }
+    payload: dict[str, Any] = {
+        "schema": CATALOG_SCHEMA,
+        "dalton_meta": {
+            "sub-no-billing-flag": {
+                "notional_ref": "gpt-5",
+            },
+        },
+    }
+    compiled = compile_catalog_from_payload(
+        payload,
+        revision=12,
+        oauth_sync_enabled=True,
+        native_overlay_override={},
+        upstream_models_override=upstream_models,
+        upstream_providers_override=_sample_upstream_providers(),
+    )
+    _patch_overview_dependencies(monkeypatch, compiled)
+    overview = asyncio.run(service_mod.get_team_catalog_overview())
+    by_key = {m["model_key"]: m for m in overview["models"]}
+    item = by_key["sub-no-billing-flag"]
+    assert "billing" not in item["dalton_meta"]
+    assert item["billing_resolved"] == "subscription"
+    assert item["notional_pricing_resolved"] == {
+        "input": 2.5,
+        "output": 10.0,
+        "cached_input": 0.25,
+    }
+    assert item["notional_from"] == "gpt-5"
+    assert item["price_source"] == "official"
+
+
+def test_whitespace_notional_ref_preserves_legacy_lookup_order_and_snapshot_cost() -> None:
+    """A ``notional_ref`` with surrounding whitespace must keep the pre-refactor lookup order:
+    exact check in ``resolved_so_far`` first (miss), then manifest lookup (stripped), so
+    notional billing, ``model_view``, and turn snapshots keep identical cost figures."""
+    from src.dalton.llm.notional_pricing import calculate_notional_cost, resolve_notional_card
+    from src.dalton.services.team_model_catalog.snapshot import build_effective_catalog_snapshot
+
+    upstream_models = {
+        **_sample_upstream_models(),
+        "ref-target": {
+            "model_id": "ref-target",
+            "provider": "openai",
+            "display_name": "Ref Target",
+            "visible": True,
+        },
+        "sub-spaced-ref": {
+            "model_id": "sub-spaced-ref",
+            "provider": "claude-oauth",
+            "display_name": "Sub Spaced Ref",
+            "visible": True,
+        },
+    }
+    upstream_providers = _sample_upstream_providers()
+    upstream_providers["models"]["openai"].append(
+        {
+            "id": "ref-target",
+            "name": "Ref Target",
+            "pricing": {"input": 4.0, "output": 12.0, "cached_input": 0.4},
+            "pricing_meta": {"source_kind": "official", "estimated": False},
+        }
+    )
+    payload: dict[str, Any] = {
+        "schema": CATALOG_SCHEMA,
+        "dalton_meta": {
+            # Earlier entry in dalton_meta has inline $9/1M so a premature .strip()
+            # would hijack " ref-target " onto $9 instead of the $4 manifest cash card.
+            "ref-target": {
+                "billing": "cash",
+                "notional_pricing": {"input": 9.0, "output": 18.0, "cached_input": 0.9},
+            },
+            "sub-spaced-ref": {
+                "billing": "subscription",
+                "notional_ref": " ref-target ",
+            },
+        },
+    }
+    compiled = compile_catalog_from_payload(
+        payload,
+        revision=13,
+        oauth_sync_enabled=True,
+        native_overlay_override={},
+        upstream_models_override=upstream_models,
+        upstream_providers_override=upstream_providers,
+    )
+
+    billing_card = resolve_notional_card(
+        "sub-spaced-ref",
+        pricing_model_id="sub-spaced-ref",
+        pricing_provider="claude-oauth",
+        index=compiled.notional_price_index,
+        model_config=compiled.model_config,
+    )
+    assert billing_card == {"input": 4.0, "output": 12.0, "cached_input": 0.4}
+    cost_usd, _ = calculate_notional_cost(billing_card, input_tokens=1_000_000)
+    assert cost_usd == pytest.approx(4.0)
+    assert compiled.model_view["sub-spaced-ref"]["notional_pricing"] == billing_card
+
+    snap = build_effective_catalog_snapshot(["sub-spaced-ref", "ref-target"], compiled=compiled)
+    assert snap is not None
+    assert snap["models"]["sub-spaced-ref"]["notional_card"] == billing_card
+    # Cash model carrying legacy notional_pricing also preserves its notional_card in snapshots
+    assert snap["models"]["ref-target"]["billing"] == "cash"
+    assert snap["models"]["ref-target"]["pricing"] == {
+        "input": 4.0,
+        "output": 12.0,
+        "cached_input": 0.4,
+    }
+    assert snap["models"]["ref-target"]["notional_card"] == {
+        "input": 9.0,
+        "output": 18.0,
+        "cached_input": 0.9,
+    }

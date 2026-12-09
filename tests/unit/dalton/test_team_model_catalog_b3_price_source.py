@@ -39,7 +39,6 @@ from src.dalton.services.team_model_catalog.compiled import (
 from src.dalton.services.team_model_catalog.constants import empty_catalog_payload
 from src.dalton.services.team_model_catalog.service import (
     annotate_model_metadata_price_source,
-    clear_price_source_cache,
 )
 from src.llms.llm import LLM, ModelConfig
 from src.llms.pricing_utils import find_model_pricing
@@ -510,7 +509,6 @@ def test_cash_badge_requires_displayed_pricing_and_matches_get_list_rates_params
     assert "pricing" not in raw_meta["b3-input-only"]
     assert raw_meta["b3-full-cash"]["pricing"] == {"input": 2.0, "output": 8.0}
 
-    clear_price_source_cache()
     annotated_cached = annotate_model_metadata_price_source(
         raw_meta,
         model_config=compiled.model_config,
@@ -694,7 +692,8 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``GET /api/v1/models`` must perform zero DB queries during metadata & price-source
-    annotation, cache computed badges per catalog revision, and recompute when revision changes."""
+    annotation, read pre-computed badges directly from ``CompiledCatalog.model_view``,
+    and reflect revision changes immediately without recomputing."""
     import psycopg
 
     from src.dalton.database import team_model_catalog as db_catalog_mod
@@ -702,7 +701,6 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     from src.dalton.services.team_model_catalog import service as catalog_service_mod
     from src.server.database import pool as pool_mod
 
-    clear_price_source_cache()
     clear_tool_capability_cache()
     compiled_v7 = _build_b3_compiled_catalog(revision=7, cash_source_kind="third_party")
     compiled_v8 = _build_b3_compiled_catalog(revision=8, cash_source_kind="official")
@@ -754,33 +752,33 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     )
     monkeypatch.setattr(catalog_service_mod, "_compute_price_source_for_entries", compute_spy)
 
-    # 1st request on revision 7: computes once, 0 DB calls
+    # 1st request on revision 7: reads compiled.model_view directly (0 recomputations, 0 DB calls)
     res1 = client.get("/api/v1/models")
     assert res1.status_code == 200
     assert res1.json()["model_metadata"]["b3-cash-model"]["pricing_meta"] == {
         "source_kind": "third_party",
         "estimated": False,
     }
-    assert compute_spy.call_count == 1
+    assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
     assert head_sync_spy.call_count == 0
     assert row_sync_spy.call_count == 0
     assert pool_conn_spy.call_count == 0
 
-    # 2nd request on same revision 7: hits in-process revision cache (no recomputation, 0 DB calls)
+    # 2nd request on same revision 7: still 0 recomputations, 0 DB calls
     res2 = client.get("/api/v1/models")
     assert res2.status_code == 200
     assert res2.json()["model_metadata"]["b3-cash-model"]["pricing_meta"] == {
         "source_kind": "third_party",
         "estimated": False,
     }
-    assert compute_spy.call_count == 1
+    assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
     assert head_sync_spy.call_count == 0
     assert row_sync_spy.call_count == 0
     assert pool_conn_spy.call_count == 0
 
-    # 3rd request on revision 8: cache miss -> recomputes once with new source_kind, 0 DB calls
+    # 3rd request on revision 8: reflects compiled_v8.model_view immediately (0 recomputations, 0 DB calls)
     current_compiled["value"] = compiled_v8
     res3 = client.get("/api/v1/models")
     assert res3.status_code == 200
@@ -788,7 +786,7 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
         "source_kind": "official",
         "estimated": False,
     }
-    assert compute_spy.call_count == 2
+    assert compute_spy.call_count == 0
     assert psycopg_connect_spy.call_count == 0
     assert head_sync_spy.call_count == 0
     assert row_sync_spy.call_count == 0
@@ -1019,6 +1017,99 @@ def test_d054_single_alembic_head_and_upgrade_downgrade_sql() -> None:
         timeout=60,
         check=True,
     )
+    assert down_proc.stdout
     assert "CREATE TABLE IF NOT EXISTS dalton_model_price_alerts" in down_proc.stdout
     assert "CREATE INDEX IF NOT EXISTS ix_dalton_price_alerts_status" in down_proc.stdout
     assert "REFERENCES dalton_team_model_catalog_revisions(revision)" in down_proc.stdout
+
+
+def test_shared_provider_model_id_subscription_models_keep_own_notional_from_and_price_source() -> None:
+    """Two subscription models sharing ``(provider, model_id)`` with identical rates but
+    different provenance/sources must read both ``notional_from`` and ``price_source`` from
+    their own resolved entry rather than mixing per-key origin with shared pair-key source."""
+    payload = empty_catalog_payload()
+    payload["models"] = {
+        "cash-twin": {
+            "model_id": "cash-twin-id",
+            "provider": "openai",
+            "display_name": "Cash Twin",
+            "visible": True,
+        },
+        "sub-inline-shared": {
+            "model_id": "shared-sub-id",
+            "provider": "z-ai-cn-coding",
+            "display_name": "Sub Inline Shared",
+            "visible": True,
+        },
+        "sub-ref-shared": {
+            "model_id": "shared-sub-id",
+            "provider": "z-ai-cn-coding",
+            "display_name": "Sub Ref Shared",
+            "visible": True,
+        },
+    }
+    payload["providers"] = {
+        "models": {
+            "openai": [
+                {
+                    "id": "cash-twin-id",
+                    "pricing": {"input": 2.0, "output": 8.0, "cached_input": 0.2},
+                    "pricing_meta": {"source_kind": "third_party", "estimated": False},
+                }
+            ]
+        }
+    }
+    payload["dalton_meta"] = {
+        "sub-inline-shared": {
+            "billing": "subscription",
+            "notional_pricing": {
+                "input": 2.0,
+                "output": 8.0,
+                "cached_input": 0.2,
+                "source_kind": "official",
+                "estimated": False,
+            },
+        },
+        "sub-ref-shared": {
+            "billing": "subscription",
+            "notional_ref": "cash-twin",
+        },
+    }
+
+    compiled = compile_catalog_from_payload(payload, revision=41)
+
+    v_inline = compiled.model_view["sub-inline-shared"]
+    v_ref = compiled.model_view["sub-ref-shared"]
+    assert v_inline["notional_from"] == "inline"
+    assert v_inline["price_source"] == "official"
+    assert v_inline["price_source_meta"] == {"source_kind": "official", "estimated": False}
+
+    assert v_ref["notional_from"] == "cash-twin"
+    assert v_ref["price_source"] == "third_party"
+    assert v_ref["price_source_meta"] == {"source_kind": "third_party", "estimated": False}
+
+    raw_meta = {
+        "sub-inline-shared": {"provider": "z-ai-cn-coding", "model_id": "shared-sub-id"},
+        "sub-ref-shared": {"provider": "z-ai-cn-coding", "model_id": "shared-sub-id"},
+    }
+    for annotated in (
+        annotate_model_metadata_price_source(
+            raw_meta,
+            model_config=compiled.model_config,
+            dalton_meta=compiled.dalton_meta,
+            compiled_catalog=compiled,
+        ),
+        annotate_model_metadata_price_source(
+            raw_meta,
+            model_config=compiled.model_config,
+            dalton_meta=compiled.dalton_meta,
+        ),
+    ):
+        assert annotated["sub-inline-shared"]["notional_pricing"] == {
+            "source_kind": "official",
+            "estimated": False,
+        }
+        assert annotated["sub-ref-shared"]["notional_pricing"] == {
+            "source_kind": "third_party",
+            "estimated": False,
+        }

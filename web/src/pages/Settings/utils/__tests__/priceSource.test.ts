@@ -56,6 +56,33 @@ describe('priceSource shared resolver', () => {
     expect(resolvePriceSourceKindFromMeta(undefined)).toBeNull();
   });
 
+  it('prefers backend-provided price_source directly when present', () => {
+    expect(
+      resolvePriceSourceKind({
+        price_source: 'official',
+        dalton_meta: { billing: 'subscription' },
+        pricing_meta: null,
+      }),
+    ).toBe('official');
+    expect(
+      resolvePriceSourceKind({
+        price_source: 'third_party',
+        pricing_meta: { source_kind: 'official' },
+      }),
+    ).toBe('third_party');
+    expect(
+      resolvePriceSourceKind({
+        price_source: 'estimated',
+      }),
+    ).toBe('estimated');
+    expect(
+      resolvePriceSourceKind({
+        price_source: null,
+        pricing_meta: { source_kind: 'official' },
+      }),
+    ).toBeNull();
+  });
+
   it('maps each kind to its semantic tone and default-namespace label key', () => {
     expect(priceSourceBadgeTone('official')).toBe('success');
     expect(priceSourceBadgeTone('estimated')).toBe('warning');

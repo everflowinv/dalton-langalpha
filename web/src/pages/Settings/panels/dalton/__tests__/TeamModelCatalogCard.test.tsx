@@ -176,6 +176,10 @@ function makeOverview(
         pricing: { input: 2.5, cached_input: 0.25, output: 10, unit: 'per_1m_tokens' },
         pricing_meta: { source_kind: 'official', estimated: false, verified_at: '2026-11-24' },
         dalton_meta: { family: 'openai-gpt', billing: 'cash', tool_calling: true },
+        billing_resolved: 'cash',
+        notional_pricing_resolved: null,
+        notional_from: null,
+        price_source: 'official',
       },
       {
         model_key: 'gemini-4-neon-high-oauth',
@@ -211,6 +215,10 @@ function makeOverview(
             estimated: true,
           },
         },
+        billing_resolved: 'subscription',
+        notional_pricing_resolved: { input: 1.5, cached_input: 0.15, output: 6 },
+        notional_from: 'inline',
+        price_source: 'estimated',
       },
     ],
     retired: [
@@ -384,10 +392,10 @@ describe('TeamModelCatalogCard', () => {
     expect(await screen.findByTestId('retired-row-old-legacy-model')).toBeInTheDocument();
   });
 
-  it('shows a subscription model priced by reference with the referenced model rates', async () => {
+  it('displays backend-resolved notional pricing, price source badge, tiered rates, and unset fallback for referenced subscription models', async () => {
     const base = makeOverview();
     const gpt = base.models[0];
-    const sub = {
+    const subRef = {
       ...gpt,
       model_key: 'gpt-5-oauth',
       provider: 'codex-oauth',
@@ -395,13 +403,78 @@ describe('TeamModelCatalogCard', () => {
       pricing: null,
       pricing_meta: null,
       dalton_meta: { family: 'openai-gpt', billing: 'subscription' as const, tool_calling: true, notional_ref: 'gpt-5' },
+      billing_resolved: 'subscription' as const,
+      notional_pricing_resolved: { input: 2.5, output: 10, cached_input: 0.25 },
+      notional_from: 'gpt-5',
+      price_source: 'official' as const,
     };
-    h.fetchTeamModelCatalog.mockResolvedValue(makeOverview({ models: [...base.models, sub] }));
+    const subNoMetaBilling = {
+      ...gpt,
+      model_key: 'glm-plan-no-meta-billing',
+      provider: 'z-ai-cn-coding',
+      display_name: 'GLM Plan No Meta Billing',
+      pricing: { input: 0, output: 0 },
+      pricing_meta: null,
+      dalton_meta: { notional_ref: 'gpt-5' },
+      billing_resolved: 'subscription' as const,
+      notional_pricing_resolved: { input: 2.5, output: 10, cached_input: 0.25 },
+      notional_from: 'gpt-5',
+      price_source: 'official' as const,
+    };
+    const subTieredRef = {
+      ...gpt,
+      model_key: 'grok-4.7-oauth',
+      provider: 'xai-oauth',
+      display_name: 'Grok 4.7 (subscription)',
+      pricing: null,
+      pricing_meta: null,
+      dalton_meta: { family: 'xai-grok', billing: 'subscription' as const, tool_calling: true, notional_ref: 'grok-4.7' },
+      billing_resolved: 'subscription' as const,
+      notional_pricing_resolved: {
+        input_tiers: [{ max_tokens: 200000, rate: 2, cached_input: 0.5 }],
+        output_tiers: [{ max_tokens: 200000, rate: 6 }],
+      },
+      notional_from: 'grok-4.7',
+      price_source: 'third_party' as const,
+    };
+    const subDangling = {
+      ...gpt,
+      model_key: 'orphan-sub-oauth',
+      provider: 'codex-oauth',
+      display_name: 'Orphan Sub',
+      pricing: null,
+      pricing_meta: null,
+      dalton_meta: { family: 'openai-gpt', billing: 'subscription' as const, tool_calling: true, notional_ref: 'gpt-5' },
+      billing_resolved: 'subscription' as const,
+      notional_pricing_resolved: null,
+      notional_from: null,
+      price_source: null,
+    };
+    h.fetchTeamModelCatalog.mockResolvedValue(
+      makeOverview({ models: [...base.models, subRef, subNoMetaBilling, subTieredRef, subDangling] }),
+    );
     renderCard();
 
-    const row = await screen.findByTestId('catalog-model-row-gpt-5-oauth');
-    expect(row.textContent).toContain('$2.5 / $10');
-    expect(row.textContent).not.toContain('待设名义价');
+    const refRow = await screen.findByTestId('catalog-model-row-gpt-5-oauth');
+    expect(refRow.textContent).toContain('Notional $2.5 / $10');
+    expect(refRow.textContent).toContain('Official');
+    expect(refRow.textContent).not.toContain('Subscription (set notional rate)');
+
+    // Subscription provider model with only notional_ref (no dalton_meta.billing) uses billing_resolved
+    const noMetaBillingRow = screen.getByTestId('catalog-model-row-glm-plan-no-meta-billing');
+    expect(noMetaBillingRow.textContent).toContain('Notional $2.5 / $10');
+    expect(noMetaBillingRow.textContent).toContain('Official');
+    expect(noMetaBillingRow.textContent).not.toContain('$0 / $0');
+
+    const tieredRow = screen.getByTestId('catalog-model-row-grok-4.7-oauth');
+    expect(tieredRow.textContent).toContain('Notional $2 / $6');
+    expect(tieredRow.textContent).toContain('Third-party');
+
+    // Dangling ref (backend returns null) renders unset notional label and does NOT look up gpt-5 on frontend
+    const danglingRow = screen.getByTestId('catalog-model-row-orphan-sub-oauth');
+    expect(danglingRow.textContent).toContain('Subscription (set notional rate)');
+    expect(danglingRow.textContent).not.toContain('$2.5 / $10');
+    expect(danglingRow.textContent).not.toContain('Official');
   });
 
   it('copies defaults from sibling model on provider select, runs test call, and creates a new model', async () => {

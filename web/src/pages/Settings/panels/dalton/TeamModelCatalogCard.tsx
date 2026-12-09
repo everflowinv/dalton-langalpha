@@ -196,7 +196,7 @@ export function TeamModelCatalogCard() {
           displayName: m.provider_display_name || m.provider,
           isVariant: m.catalog_defined_provider,
           sdk: m.provider_sdk ?? undefined,
-          billing: m.dalton_meta?.billing === 'subscription' ? 'subscription' : 'cash',
+          billing: (m.billing_resolved ?? m.dalton_meta?.billing) === 'subscription' ? 'subscription' : 'cash',
         });
       } else if (m.provider_sdk && !map.get(m.provider)?.sdk) {
         const existing = map.get(m.provider)!;
@@ -326,26 +326,18 @@ export function TeamModelCatalogCard() {
     return <DaltonStatusBadge tone={priceSourceBadgeTone(kind)} label={t(priceSourceLabelKey(kind))} />;
   };
 
-  const pricingByKey = useMemo(() => {
-    const map = new Map<string, TeamCatalogModelItem['pricing']>();
-    for (const m of data?.models ?? []) map.set(m.model_key, m.pricing);
-    return map;
-  }, [data?.models]);
-
   const renderPricingText = (model: TeamCatalogModelItem) => {
-    const isSub = model.dalton_meta?.billing === 'subscription';
-    // A subscription model may price itself by reference to its API twin (notional_ref), as billing does.
-    const ref = model.dalton_meta?.notional_ref;
-    const card = isSub
-      ? (model.dalton_meta?.notional_pricing ?? (ref ? pricingByKey.get(ref) : undefined))
-      : model.pricing;
-    if (!card || (card.input == null && card.output == null)) {
+    const isSub = (model.billing_resolved ?? model.dalton_meta?.billing) === 'subscription';
+    const card = isSub ? model.notional_pricing_resolved : model.pricing;
+    const inputRate = card?.input ?? card?.input_tiers?.[0]?.rate;
+    const outputRate = card?.output ?? card?.output_tiers?.[0]?.rate;
+    if (!card || (inputRate == null && outputRate == null)) {
       return isSub
         ? t('settings:dalton.teamCatalog.subscriptionNotionalUnset')
         : '-';
     }
     const prefix = isSub ? `${t('settings:dalton.teamCatalog.notionalPrefix')} ` : '';
-    return `${prefix}${formatPriceRate(card.input)} / ${formatPriceRate(card.output)}`;
+    return `${prefix}${formatPriceRate(inputRate)} / ${formatPriceRate(outputRate)}`;
   };
 
   const renderModelBadges = (model: TeamCatalogModelItem) => (

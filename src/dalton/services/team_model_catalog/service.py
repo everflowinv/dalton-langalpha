@@ -16,8 +16,6 @@ import asyncio
 import copy
 import logging
 import math
-import threading
-from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -631,6 +629,7 @@ async def get_team_catalog_overview() -> dict[str, Any]:
         prov_info = mc.get_provider_info(prov)
         model_id = str(entry.get("model_id") or key)
         meta_entry = compiled.dalton_meta.get(key) or {}
+        view = compiled.model_view.get(key) or {}
         cash_card = mc.get_model_info(prov, model_id) or _find_provider_pricing_card(
             mc, prov, model_id
         )
@@ -683,6 +682,14 @@ async def get_team_catalog_overview() -> dict[str, Any]:
                 "pricing": (cash_card or {}).get("pricing") if isinstance(cash_card, Mapping) else None,
                 "pricing_meta": (cash_card or {}).get("pricing_meta") if isinstance(cash_card, Mapping) else None,
                 "dalton_meta": meta_entry,
+                "billing_resolved": view.get("billing"),
+                "notional_pricing_resolved": (
+                    copy.deepcopy(dict(view["notional_pricing"]))
+                    if isinstance(view.get("notional_pricing"), Mapping)
+                    else None
+                ),
+                "notional_from": view.get("notional_from"),
+                "price_source": view.get("price_source"),
             }
         )
 
@@ -1263,56 +1270,6 @@ def _find_provider_pricing_card(
     return None
 
 
-_PUBLIC_PRICE_SOURCE_KINDS = frozenset({"official", "estimated", "third_party"})
-
-
-def _extract_public_price_source(raw: Any) -> dict[str, Any]:
-    """Return read-only price source fields (``source_kind``, ``estimated``) only."""
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[str, Any] = {}
-    sk = raw.get("source_kind")
-    if isinstance(sk, str) and sk in _PUBLIC_PRICE_SOURCE_KINDS:
-        out["source_kind"] = sk
-    est = raw.get("estimated")
-    if isinstance(est, bool):
-        out["estimated"] = est
-    return out
-
-
-def _find_manifest_card_by_pricing_identity(
-    model_config: Any,
-    pricing_dict: Any,
-) -> Mapping[str, Any] | None:
-    """Locate the manifest card whose ``pricing`` field is the exact object returned by ``find_model_pricing``."""
-    if not isinstance(pricing_dict, Mapping) or not pricing_dict:
-        return None
-    manifest = getattr(model_config, "manifest", None)
-    manifest_models = manifest.get("models") if isinstance(manifest, Mapping) else None
-    if not isinstance(manifest_models, Mapping):
-        return None
-    for cards in manifest_models.values():
-        if not isinstance(cards, list):
-            continue
-        for card in cards:
-            if isinstance(card, Mapping) and card.get("pricing") is pricing_dict:
-                return card
-    return None
-
-
-_PRICE_SOURCE_CACHE_MAXSIZE = 8
-_PRICE_SOURCE_CACHE_LOCK = threading.Lock()
-_PRICE_SOURCE_CACHE: OrderedDict[
-    tuple[Any, ...], dict[str, tuple[str, dict[str, Any]]]
-] = OrderedDict()
-
-
-def clear_price_source_cache() -> None:
-    """Clear the process-local per-revision price-source annotation cache."""
-    with _PRICE_SOURCE_CACHE_LOCK:
-        _PRICE_SOURCE_CACHE.clear()
-
-
 def _compute_price_source_for_entries(
     entries: Mapping[str, Mapping[str, Any]],
     *,
@@ -1323,18 +1280,24 @@ def _compute_price_source_for_entries(
 ) -> dict[str, tuple[str, dict[str, Any]]]:
     """Compute ``{model_key: ("pricing_meta" | "notional_pricing", source_dict)}`` with zero DB queries."""
     from src.dalton.llm.notional_pricing import (
-        build_notional_price_index_for_catalog,
-        resolve_notional_card,
+        _build_notional_index_and_meta,
+        _canonical_card_signature,
+        _lookup_notional_index_key,
+        extract_public_price_source,
     )
     from src.dalton.services.team_model_catalog.billing import (
         bind_billing_dalton_meta,
         resolve_model_billing,
+    )
+    from src.dalton.services.team_model_catalog.compiled import (
+        _find_manifest_card_by_pricing_identity,
     )
     from src.llms.pricing_utils import find_model_pricing
 
     llm_cfg = getattr(model_config, "llm_config", None)
     llm_cfg_map = llm_cfg if isinstance(llm_cfg, Mapping) else {}
     notional_idx: dict[str, dict[str, Any]] | None = None
+    notional_sources: dict[str, dict[str, Any]] = {}
     result: dict[str, tuple[str, dict[str, Any]]] = {}
 
     with bind_billing_dalton_meta(dalton_meta_map):
@@ -1360,20 +1323,32 @@ def _compute_price_source_for_entries(
 
             if is_sub:
                 if notional_idx is None:
-                    notional_idx = build_notional_price_index_for_catalog(
+                    notional_idx, notional_sources, _ = _build_notional_index_and_meta(
                         model_config=model_config,
                         dalton_meta=dalton_meta_map,
                         oauth_sync_enabled=oauth_sync_enabled,
-                        include_source_meta=True,
+                        include_source_meta_in_index=False,
                     )
-                notional_card = resolve_notional_card(
+                matched_key = _lookup_notional_index_key(
                     model_key,
                     pricing_model_id=model_id,
                     pricing_provider=provider or None,
                     index=notional_idx,
                     model_config=model_config,
                 )
-                np_out = _extract_public_price_source(notional_card)
+                if matched_key is not None:
+                    meta_key = (
+                        model_key
+                        if (
+                            model_key in notional_idx
+                            and _canonical_card_signature(notional_idx[model_key])
+                            == _canonical_card_signature(notional_idx[matched_key])
+                        )
+                        else matched_key
+                    )
+                    np_out = dict(notional_sources.get(meta_key) or {})
+                else:
+                    np_out = {}
                 if np_out:
                     result[model_key] = ("notional_pricing", np_out)
                 continue
@@ -1391,7 +1366,7 @@ def _compute_price_source_for_entries(
                 model_config=model_config,
             )
             cash_card = _find_manifest_card_by_pricing_identity(model_config, pricing_dict)
-            pm_out = _extract_public_price_source(
+            pm_out = extract_public_price_source(
                 cash_card.get("pricing_meta") if isinstance(cash_card, Mapping) else None
             )
             if pm_out:
@@ -1411,16 +1386,12 @@ def annotate_model_metadata_price_source(
     """Attach read-only ``pricing_meta`` / ``notional_pricing`` source fields to ``/api/v1/models``.
 
     Exposes strictly ``source_kind`` and ``estimated`` (never numeric prices or internal notes):
-    - Billing classification delegates to ``resolve_model_billing`` using the request's
-      ``dalton_meta`` without any DB fallback.
+    - When ``compiled_catalog`` matches ``model_config`` (the standard runtime path), reads
+      directly from the compile-time ``compiled_catalog.model_view`` (cached per revision on
+      ``CompiledCatalog`` with zero extra computation or DB queries).
+    - Direct calls without ``compiled_catalog`` fall back to ``_compute_price_source_for_entries``.
     - Cash models attach ``pricing_meta`` ONLY when ``metadata[key]`` already displays a cash
-      ``pricing`` dict, calling unmodified ``find_model_pricing`` with the same parameters as
-      ``get_list_rates`` and matching the exact manifest card by object identity
-      (``card.get("pricing") is pricing_dict``).
-    - Subscription models resolve via ``resolve_notional_card(..., model_config=model_config)``
-      on an index built with the same ``oauth_sync_enabled`` flag as ``CompiledCatalog``.
-    - When ``compiled_catalog`` is provided and matches ``model_config``, computed source badges
-      are cached in-process keyed by catalog revision/identity and recomputed on revision change.
+      ``pricing`` dict.
     """
     if not isinstance(metadata, dict):
         return metadata
@@ -1435,6 +1406,45 @@ def annotate_model_metadata_price_source(
         )
     )
 
+    use_model_view = (
+        compiled_catalog is not None
+        and model_config is compiled_catalog.model_config
+        and bool(compiled_catalog.model_view)
+        and (dalton_meta is None or dalton_meta is compiled_catalog.dalton_meta)
+        and eff_oauth_sync == compiled_catalog.oauth_sync_enabled
+    )
+
+    if use_model_view:
+        out: dict[str, Any] = {}
+        changed = False
+        model_view = compiled_catalog.model_view
+        for model_key, entry in metadata.items():
+            if not isinstance(entry, dict):
+                out[model_key] = entry
+                continue
+            view = model_view.get(model_key)
+            if not isinstance(view, Mapping):
+                out[model_key] = entry
+                continue
+            source_payload = view.get("price_source_meta")
+            if not isinstance(source_payload, Mapping) or not source_payload:
+                out[model_key] = entry
+                continue
+            if view.get("billing") == "subscription":
+                field_name = "notional_pricing"
+            else:
+                if not (
+                    isinstance(entry.get("pricing"), Mapping) and bool(entry.get("pricing"))
+                ):
+                    out[model_key] = entry
+                    continue
+                field_name = "pricing_meta"
+            updated = dict(entry)
+            updated[field_name] = dict(source_payload)
+            out[model_key] = updated
+            changed = True
+        return out if changed else metadata
+
     raw_dalton_meta = (
         dalton_meta
         if isinstance(dalton_meta, Mapping)
@@ -1445,49 +1455,15 @@ def annotate_model_metadata_price_source(
         if isinstance(raw_dalton_meta, Mapping)
         else {}
     )
+    source_map = _compute_price_source_for_entries(
+        metadata,
+        model_config=model_config,
+        dalton_meta_map=dalton_meta_map,
+        oauth_sync_enabled=eff_oauth_sync,
+        require_entry_pricing_for_cash=True,
+    )
 
-    source_map: dict[str, tuple[str, dict[str, Any]]] | None = None
-    if compiled_catalog is not None and model_config is compiled_catalog.model_config:
-        cache_key = (
-            compiled_catalog.revision,
-            compiled_catalog.payload_sha256,
-            compiled_catalog.overlay_stamp,
-            eff_oauth_sync,
-            compiled_catalog.legacy_retired_fingerprint,
-            compiled_catalog.from_db,
-            id(compiled_catalog.model_config),
-        )
-        with _PRICE_SOURCE_CACHE_LOCK:
-            cached = _PRICE_SOURCE_CACHE.get(cache_key)
-            if cached is not None:
-                _PRICE_SOURCE_CACHE.move_to_end(cache_key)
-                source_map = cached
-        if source_map is None:
-            llm_cfg = getattr(model_config, "llm_config", None)
-            catalog_entries = llm_cfg if isinstance(llm_cfg, Mapping) else metadata
-            computed = _compute_price_source_for_entries(
-                catalog_entries,
-                model_config=model_config,
-                dalton_meta_map=dalton_meta_map,
-                oauth_sync_enabled=eff_oauth_sync,
-                require_entry_pricing_for_cash=False,
-            )
-            with _PRICE_SOURCE_CACHE_LOCK:
-                _PRICE_SOURCE_CACHE[cache_key] = computed
-                _PRICE_SOURCE_CACHE.move_to_end(cache_key)
-                while len(_PRICE_SOURCE_CACHE) > _PRICE_SOURCE_CACHE_MAXSIZE:
-                    _PRICE_SOURCE_CACHE.popitem(last=False)
-            source_map = computed
-    else:
-        source_map = _compute_price_source_for_entries(
-            metadata,
-            model_config=model_config,
-            dalton_meta_map=dalton_meta_map,
-            oauth_sync_enabled=eff_oauth_sync,
-            require_entry_pricing_for_cash=True,
-        )
-
-    out: dict[str, Any] = {}
+    out = {}
     changed = False
     for model_key, entry in metadata.items():
         if not isinstance(entry, dict):
