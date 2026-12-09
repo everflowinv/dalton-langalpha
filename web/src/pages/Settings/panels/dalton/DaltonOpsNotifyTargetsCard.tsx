@@ -757,7 +757,7 @@ export function DaltonOpsNotifyTargetsCard() {
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="h-7 text-xs"
+                      className="tap-target h-7 text-xs"
                       disabled={opsQuery.isFetching}
                       onClick={() => void handleRefresh()}
                       data-testid="dalton-ops-notify-conflict-refresh"

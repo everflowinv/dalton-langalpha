@@ -521,7 +521,7 @@ export function TeamModelCatalogCard() {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-6 px-1.5 text-[11px]"
+                          className="tap-target h-6 px-1.5 text-[11px]"
                           onClick={() =>
                             setEditSheet({ open: true, mode: 'edit_variant', revision, model: null, variant: v })
                           }
@@ -851,7 +851,7 @@ export function TeamModelCatalogCard() {
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 px-2 text-xs gap-1"
+                          className="tap-target h-7 px-2 text-xs gap-1"
                           onClick={() => openEditForModel(model, 'edit')}
                           data-testid={`edit-model-${model.model_key}-btn`}
                         >
@@ -862,7 +862,7 @@ export function TeamModelCatalogCard() {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-xs gap-1"
+                          className="tap-target h-7 px-2 text-xs gap-1"
                           onClick={() => openEditForModel(model, 'clone')}
                           data-testid={`clone-model-${model.model_key}-btn`}
                         >
@@ -873,7 +873,7 @@ export function TeamModelCatalogCard() {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-xs gap-1"
+                          className="tap-target h-7 px-2 text-xs gap-1"
                           disabled={visibilityMutation.isPending}
                           onClick={() => handleToggleVisibility(model)}
                           data-testid={`toggle-visibility-${model.model_key}-btn`}
@@ -894,7 +894,7 @@ export function TeamModelCatalogCard() {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-7 px-2 text-xs gap-1"
+                          className="tap-target h-7 px-2 text-xs gap-1"
                           onClick={() => setRetireTarget(model)}
                           data-testid={`retire-model-${model.model_key}-btn`}
                         >

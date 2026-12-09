@@ -482,7 +482,7 @@ export function TeamModelHistoryDialog({
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 text-xs gap-1"
+                          className="tap-target h-7 text-xs gap-1"
                           disabled={rollbackMutation.isPending}
                           onClick={() => void executeRollback(rev.revision)}
                           data-testid={`rollback-to-v${rev.revision}-btn`}

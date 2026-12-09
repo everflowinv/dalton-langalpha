@@ -348,7 +348,7 @@ export default function ChannelTargetPicker({
                 type="button"
                 onClick={() => toggleTarget(tgt)}
                 aria-label={t('automation:notifyRemoveTarget', { name: labelText })}
-                className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full hover:bg-black/10 disabled:opacity-50"
+                className="tap-target [--tap-target-w:28px] inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full hover:bg-black/10 disabled:opacity-50"
                 style={{ color: 'var(--color-text-tertiary)' }}
               >
                 <X className="h-2.5 w-2.5" aria-hidden="true" />
@@ -493,7 +493,7 @@ export default function ChannelTargetPicker({
                     type="button"
                     size="sm"
                     variant="secondary"
-                    className="h-7 shrink-0 px-2.5 text-xs"
+                    className="tap-target h-7 shrink-0 px-2.5 text-xs"
                     disabled={manualInput.trim().length === 0}
                     onClick={handleAddManual}
                   >
