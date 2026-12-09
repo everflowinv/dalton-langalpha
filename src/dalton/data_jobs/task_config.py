@@ -77,44 +77,19 @@ def resolve_default_workspace_dir() -> str:
 DEFAULT_CONTAINER_HOME = resolve_default_container_home()
 DEFAULT_WORKSPACE_DIR = resolve_default_workspace_dir()
 
-# Required Everflow data-task keys. Each tuple is `(canonical_key, alias1, alias2, ...)`.
-REQUIRED_EVERFLOW_KEY_SPECS: tuple[tuple[str, ...], ...] = (
-    ("DALTON_DATA_TASK_BBG_HOST", "DALTON_BBG_HOST"),
-    ("DALTON_DATA_TASK_BBG_CSV_REMOTE", "DALTON_BBG_CSV_REMOTE"),
-    ("DALTON_DATA_TASK_BBG_XLSX_REMOTE", "DALTON_BBG_XLSX_REMOTE"),
-    ("DALTON_DATA_TASK_BBG_REFRESH_CMD", "DALTON_BBG_REFRESH_CMD"),
-    ("DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID", "DALTON_FEISHU_TRACKING_CHAT_ID"),
-    ("DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID", "DALTON_FEISHU_SEMI_CHAT_ID"),
-    ("DALTON_DATA_TASK_FEISHU_ASIA_TARGET", "DALTON_FEISHU_ASIA_TARGET"),
-    ("DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET", "DALTON_MEGACAP_FEISHU_TARGET"),
-    (
-        "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID",
-        "DALTON_SENTIMENT_DIGEST_CHAT_ID",
-        "SENTIMENT_DIGEST_CHAT_ID",
-    ),
-    ("DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET",),
-    ("DALTON_DATA_TASK_DISCORD_DM_TARGET",),
-    ("DALTON_DATA_TASK_DISCORD_DEV_CHANNEL",),
-    ("DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL",),
+# Data-task keys every deployment forwards into task containers (canonical key first,
+# then aliases). Keys only a deployment's own tasks read are declared in its task
+# manifest (``forwarded_env`` and each task's ``message_target.env``).
+CORE_DATA_TASK_KEY_SPECS: tuple[tuple[str, ...], ...] = (
     ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"),
-    ("DALTON_DATA_TASK_GS_PB_PYTHON",),
-)
-
-# Optional data-task keys (including custom config file path) forwarded into task containers.
-OPTIONAL_DATA_TASK_KEY_SPECS: tuple[tuple[str, ...], ...] = (
     ("DALTON_DATA_TASKS_CONFIG",),
     ("DALTON_DATA_TASK_LEGACY_WORKSPACE_PREFIX",),
     ("DALTON_DATA_TASK_OPENCLAW_CONFIG", "DALTON_OPENCLAW_CONFIG"),
-    ("DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR",),
 )
 
-# Flat ordered tuple of every key (canonical + alias) forwarded into task containers.
+# Flat ordered tuple of every Core key (canonical + alias) forwarded into task containers.
 CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS: tuple[str, ...] = tuple(
-    dict.fromkeys(
-        key
-        for group in (*REQUIRED_EVERFLOW_KEY_SPECS, *OPTIONAL_DATA_TASK_KEY_SPECS)
-        for key in group
-    )
+    dict.fromkeys(key for group in CORE_DATA_TASK_KEY_SPECS for key in group)
 )
 
 
@@ -259,13 +234,15 @@ def collect_container_data_task_env(
     container_workspace_dir: Path | None = None,
 ) -> dict[str, str]:
     """Extract all non-empty data-task configuration keys to forward into a task container."""
+    from src.dalton.data_jobs.manifest import manifest_forwarded_env_keys
+
     src = os.environ if env_source is None else env_source
     forwarded: dict[str, str] = {}
     for profile_key in ("APP_ENV", "DALTON_PROFILE"):
         pval = str(src.get(profile_key) or "").strip()
         if pval:
             forwarded[profile_key] = pval
-    for key in CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS:
+    for key in dict.fromkeys((*CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS, *manifest_forwarded_env_keys())):
         val = str(src.get(key) or "").strip()
         if not val:
             continue

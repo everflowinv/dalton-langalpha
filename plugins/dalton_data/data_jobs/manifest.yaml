@@ -1,6 +1,33 @@
 # OC-1 deterministic data tasks manifest (36 tasks: phase 1, nine batch-3 script tasks, seven batch-4 watchlist scans, one batch-5 host task).
 # Fields match DESIGN_data_task_layer.FINAL_20261107.md §1.1 (TASK_BASELINE.md + approved changes for T28 & T44).
 # All tasks default to enabled: false in PR 0-1 so merging does not alter production behavior.
+
+# Settings the task scripts below read, forwarded into task containers (canonical key,
+# then aliases). Each task's message_target.env is forwarded too.
+forwarded_env:
+  - "DALTON_DATA_TASK_BBG_HOST"
+  - "DALTON_BBG_HOST"
+  - "DALTON_DATA_TASK_BBG_CSV_REMOTE"
+  - "DALTON_BBG_CSV_REMOTE"
+  - "DALTON_DATA_TASK_BBG_XLSX_REMOTE"
+  - "DALTON_BBG_XLSX_REMOTE"
+  - "DALTON_DATA_TASK_BBG_REFRESH_CMD"
+  - "DALTON_BBG_REFRESH_CMD"
+  - "DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID"
+  - "DALTON_FEISHU_TRACKING_CHAT_ID"
+  - "DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID"
+  - "DALTON_FEISHU_SEMI_CHAT_ID"
+  - "DALTON_DATA_TASK_FEISHU_ASIA_TARGET"
+  - "DALTON_FEISHU_ASIA_TARGET"
+  - "DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET"
+  - "DALTON_MEGACAP_FEISHU_TARGET"
+  - "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID"
+  - "DALTON_SENTIMENT_DIGEST_CHAT_ID"
+  - "SENTIMENT_DIGEST_CHAT_ID"
+  - "DALTON_DATA_TASK_DISCORD_DM_TARGET"
+  - "DALTON_DATA_TASK_GS_PB_PYTHON"
+  - "DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR"
+
 tasks:
   - task_code: "T1"
     job_key: "bbg-data-pull-asia"
@@ -555,6 +582,7 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    discord_mirror: true
     enabled: false
 
   - task_code: "T42"

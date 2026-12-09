@@ -16,7 +16,7 @@ import re
 from typing import Any
 from uuid import UUID
 
-from src.dalton.data_jobs.manifest import find_manifest_entry
+from src.dalton.data_jobs.manifest import discord_mirror_enabled, find_manifest_entry
 from src.dalton.data_jobs.runner_wrapper import DEFAULT_WORKSPACE_DIR, SecretRedactor
 from src.dalton.data_jobs.safe_fs import (
     SafeFsError,
@@ -2336,8 +2336,8 @@ def build_data_task_delivery_plan(
         raise DataTaskNotificationError("Run has no persisted notification outbox payload", code="empty_payload")
 
     if (
-        cleaned_job_key == "us-etf-monthly-flows"
-        and str(delivery_platform or "").strip().lower() == "discord"
+        str(delivery_platform or "").strip().lower() == "discord"
+        and discord_mirror_enabled(cleaned_job_key)
         and _etf_discord_mirror_applies(raw_outbox, run_artifacts_dir, delivery_target)
     ):
         return _build_etf_discord_mirror_plan(
