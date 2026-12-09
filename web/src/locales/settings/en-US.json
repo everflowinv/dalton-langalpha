@@ -1143,7 +1143,7 @@
         "min_total_return": "Short horizon: minimum total return",
         "max_adverse_move_act_now": "Act now: maximum adverse move",
         "max_entry_distance": "Wait for price: maximum entry distance",
-        "call_hurdle_annual": "Call option: required annual return",
+        "call_hurdle_annual": "Long conviction call: required annual return",
         "anchor_stale_days": "Anchor price stale after (days)",
         "anchor_stale_move": "Anchor price stale after a move of"
       }

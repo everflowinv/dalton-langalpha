@@ -570,3 +570,28 @@ async def test_admin_can_clear_undecryptable_row(store: _Store) -> None:
     store.fail_decrypt = True
     cleared = await mod.write_team_mandate({}, expected_revision=0, actor_user_id=_ADMIN)
     assert cleared.changed and mod.UNDERWRITING_MANDATE_SETTING_KEY not in store.rows
+
+
+def test_summary_shows_hurdles_and_judges_call_by_call_hurdle() -> None:
+    """The odds summary states the hurdles in use; a long conviction call reads `call_hurdle_annual`."""
+    from src.dalton.tools.knowledge_tools import _format_underwriting_summary
+
+    doc = _sample_v2_thesis()
+    doc["underwriting"]["hurdles"] = {
+        **get_dalton_mandate_settings().snapshot_hurdles(horizon_months=12),
+        "long_hurdle_annual": 0.15,
+        "call_hurdle_annual": 0.15,
+        "max_adverse_move_act_now": 0.3,
+    }
+    same = _format_underwriting_summary(doc)
+    assert "本论点使用的门槛：看多年化 15.0%" in same
+    assert "立即行动不利波动上限 30.0%" in same
+    assert "做多高确信推荐年化 15.0%（与看多门槛相同" in same
+    assert "- 做多高确信推荐（按年化" not in same
+
+    doc["underwriting"]["hurdles"]["call_hurdle_annual"] = 0.4
+    higher = _format_underwriting_summary(doc)
+    call_line = next(line for line in higher.splitlines() if line.startswith("- 做多高确信推荐（按年化 40.0%）"))
+    expected_h = evaluate_underwriting(doc, mandate_overrides={"long_hurdle_annual": 0.4})["hurdles"]["H_L"]
+    assert f"达标终值 {expected_h:.2f}" in call_line
+    assert expected_h > evaluate_underwriting(doc)["hurdles"]["H_L"]

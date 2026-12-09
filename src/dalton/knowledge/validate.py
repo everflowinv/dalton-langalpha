@@ -2164,7 +2164,7 @@ def _check_v2_semantics(
                             "code": "consistency_matrix_violation",
                             "path": "/house_view/actionability",
                             "message": (
-                                f"`house_view.actionability` 为 `act_now` 时，不利情景端点的逆向波动不得超过 {adv.get('max_adverse_move_act_now', 0.25):.0%} "
+                                f"`house_view.actionability` 为 `act_now` 时，不利情景端点的逆向波动不得超过 {float(eval_res['hurdles']['max_adverse_move_act_now']):.0%} "
                                 f"（做多看 `bear` 下限含现金回报跌幅，做空看 `bull` 价格上限涨幅；当前为 {adv.get('adverse_move', 0.0):.2%}）；"
                                 "请将 `actionability` 改为 `wait_price` 或 `wait_evidence`"
                             ),

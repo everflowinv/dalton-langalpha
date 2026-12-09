@@ -1234,7 +1234,7 @@
         "min_total_return": "短期限最低总回报",
         "max_adverse_move_act_now": "立即行动时不利波动上限",
         "max_entry_distance": "等待买点时买点偏离上限",
-        "call_hurdle_annual": "看涨期权年化门槛",
+        "call_hurdle_annual": "做多高确信推荐年化门槛",
         "anchor_stale_days": "锚价过期天数",
         "anchor_stale_move": "锚价偏离过期幅度"
       }

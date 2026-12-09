@@ -344,7 +344,7 @@ def _format_underwriting_summary(
 
     adv = ev.get("adverse_move") or {}
     adv_val = float(adv.get("adverse_move") or 0.0)
-    adv_lim = float(adv.get("max_adverse_move_act_now") or 0.25)
+    adv_lim = float(hurdles["max_adverse_move_act_now"])
     adv_ok = bool(adv.get("ok_for_act_now"))
     if stance == "long":
         adv_str = (
@@ -392,14 +392,38 @@ def _format_underwriting_summary(
     if has_error:
         err_text = "；".join(all_errors[:5]) if all_errors else "校验或计算未通过"
         lines.append(f"- 错误：{err_text}")
+    call_annual = float(hurdles["call_hurdle_annual"])
+    same_call = abs(call_annual - float(hurdles["long_hurdle_annual"])) <= 1e-9
     lines.extend(
         [
+            f"- 本论点使用的门槛：看多年化 {float(hurdles['long_hurdle_annual']):.1%}"
+            f"（期限较短时最低总回报 {float(hurdles['min_total_return']):.1%}）、"
+            f"看空年化 {float(hurdles['short_hurdle_annual']):.1%}、"
+            f"立即行动不利波动上限 {adv_lim:.1%}、等待买点偏离上限 {float(hurdles['max_entry_distance']):.1%}、"
+            f"做多高确信推荐年化 {call_annual:.1%}"
+            + ("（与看多门槛相同，按下面的看多结果判断）" if same_call else ""),
             f"- 三情景价格区间：{states_line}",
             f"- 盈亏平衡所需概率（测试权重，不是主观预测）：看多：{long_be_str}（价格区间下端也无需 bull 即可达标：{'是' if no_bull_lo else '否'}）｜"
             f"看空：{short_be_str}（价格区间上端也无需 bear 即可达标：{'是' if no_bear_hi else '否'}）",
             f"- 全部权重组合是否都过最低回报要求：{wb_str}｜{adv_str}｜估值倍数变动占目标回报比例：{m_str}",
         ]
     )
+    if not same_call:
+        # A long conviction call is judged against `call_hurdle_annual`: the same
+        # math with that rate in place of the long hurdle.
+        ev_call = evaluate_underwriting(thesis_doc, mandate_overrides={"long_hurdle_annual": call_annual})
+        call_wb = ev_call.get("weight_bounds_eval")
+        call_wb_str = (
+            ("是" if (call_wb.get("long") or {}).get("all_pass") else "否")
+            if isinstance(call_wb, dict) and call_wb.get("feasible")
+            else "未检查"
+        )
+        lines.append(
+            f"- 做多高确信推荐（按年化 {call_annual:.1%}）：达标终值 {float(ev_call['hurdles']['H_L']):.2f}，"
+            f"{_fmt_be_rows((ev_call.get('breakeven') or {}).get('long') or [], 'bull')}"
+            f"（价格区间下端也无需 bull 即可达标：{'是' if ev_call.get('no_bull_needed_all_lo') else '否'}）｜"
+            f"全部权重组合都过：{call_wb_str}"
+        )
     return "\n".join(lines)
 
 
@@ -642,7 +666,7 @@ def create_knowledge_tools(
         Ops address list items by id (or name/side in underwriting), e.g. {"op":"append","path":"/evidence","value":{...}},
         {"op":"set","path":"/pillars/P2/status","value":"watch"}. reason says why, in one or two sentences.
         When writing thesis v2 (underwriting or actionability), stance in long/short/neutral requires market_view, house_view.{horizon_months,actionability,binding_constraint,flip_conditions}, and underwriting.{anchor,states,protection,breakeven_verdict} (weight_bounds optional), and source.type="market_color" may only back market_view or expectations (never pillars, underwriting, or reported/guidance figures).
-        写 `thesis`（尤其包含 `underwriting` 赔率卡）时，请务必先传 `dry_run=True` 查看赔率计算摘要（含三情景价格区间、达标终值、`base` 权重占 25%/50% 时达标所需概率、全部权重组合是否都过最低回报要求、最不利情景相对基准股价的不利变动幅度、估值倍数变动占目标回报比例、基准股价是否过期），校验通过且数字无误后再传 `dry_run=False` 正式保存。
+        写 `thesis`（尤其包含 `underwriting` 赔率卡）时，请务必先传 `dry_run=True` 查看赔率计算摘要（含本论点使用的门槛、三情景价格区间、达标终值、`base` 权重占 25%/50% 时达标所需概率、全部权重组合是否都过最低回报要求、最不利情景相对基准股价的不利变动幅度、估值倍数变动占目标回报比例、基准股价是否过期），校验通过且数字无误后再传 `dry_run=False` 正式保存。
         On validation failure, the returned message includes the expected schema structure (失败时返回的信息里带有期望结构，照着补齐再提交).
         Returns: the new version and the rendered file (or dry-run preview/diff), plus the underwriting odds summary when doc="thesis" carries underwriting, or the list of problems to fix.
         """

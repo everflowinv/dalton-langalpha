@@ -65,7 +65,7 @@ MANDATE_FIELD_LABELS: dict[str, str] = {
     "min_total_return": "短期限最低总回报",
     "max_adverse_move_act_now": "立即行动时不利波动上限",
     "max_entry_distance": "等待买点时买点偏离上限",
-    "call_hurdle_annual": "看涨期权年化门槛",
+    "call_hurdle_annual": "做多高确信推荐年化门槛",
     "anchor_stale_days": "锚价过期天数",
     "anchor_stale_move": "锚价偏离过期幅度",
 }
@@ -113,7 +113,7 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
 
         Args:
             action: `"get"`、`"set"` 或 `"reset"`。
-            values: `set` 时要改的项（比例用小数，如 0.18 表示 18%）：`long_hurdle_annual`（多头年化要求回报）、`short_hurdle_annual`（空头年化要求跌幅）、`min_total_return`（短期限最低总回报）、`max_adverse_move_act_now`（立即行动时不利波动上限）、`max_entry_distance`（等待买点时买点偏离上限）、`call_hurdle_annual`（看涨期权年化门槛）、`anchor_stale_days`（锚价过期天数，整数 1–365）、`anchor_stale_move`（锚价偏离过期幅度）。
+            values: `set` 时要改的项（比例用小数，如 0.18 表示 18%）：`long_hurdle_annual`（多头年化要求回报）、`short_hurdle_annual`（空头年化要求跌幅）、`min_total_return`（短期限最低总回报）、`max_adverse_move_act_now`（立即行动时不利波动上限）、`max_entry_distance`（等待买点时买点偏离上限）、`call_hurdle_annual`（做多高确信推荐年化门槛）、`anchor_stale_days`（锚价过期天数，整数 1–365）、`anchor_stale_move`（锚价偏离过期幅度）。
 
         Returns:
             `get` 返回门槛数值；`set` / `reset` 返回改前、改后与写入结果。
