@@ -26,13 +26,17 @@ def read_report_continuation(raw: Any) -> dict[str, str] | None:
 
 
 def carried_report_continuation(request: Any, prior: Any) -> dict[str, str] | None:
-    """The execution a retry of a failed automation turn, or an approval resume
-    of an interrupted one, reports for; None for any other turn.
+    """The execution a default retry of a failed automation turn, or an approval
+    resume of an interrupted one, reports for; None for any other turn.
 
     ``run_id`` is the run the execution recorded, which the report check
     compares against the execution row.
     """
     if getattr(request, "retry_of_run_id", None):
+        # An explicit checkpoint may belong to another run; only the default
+        # retry replays the run whose execution it names.
+        if getattr(request, "retry_checkpoint_explicit", False):
+            return None
         prev = getattr(prior, "retried", None)
         if not isinstance(prev, Mapping) or prev.get("status") in ("completed", "in_progress"):
             return None

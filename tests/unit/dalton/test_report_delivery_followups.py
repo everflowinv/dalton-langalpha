@@ -25,6 +25,7 @@ from src.dalton.database.automation_reports import (
 from src.dalton.notify.dispatch import dispatch_automation_report
 from src.dalton.services import report_delivery as rd_svc
 from src.dalton.tools import automation_report_tools as report_tools
+from src.dalton.tools import is_automation_tool_mount_turn
 
 _EXEC = "11111111-1111-4111-8111-111111111111"
 _AUTO = "22222222-2222-4222-8222-222222222222"
@@ -70,6 +71,28 @@ def test_retry_of_a_retry_carries_the_stamped_execution() -> None:
     }
     prior = SimpleNamespace(retried=retried, latest=retried)
     assert carried_report_continuation(request, prior) == _EXPECTED
+
+
+def test_retry_from_an_explicit_checkpoint_carries_nothing() -> None:
+    request = SimpleNamespace(
+        retry_of_run_id=_ROOT_RUN, retry_checkpoint_explicit=True, hitl_response=None
+    )
+    prior = SimpleNamespace(retried=_automation_attempt("error"), latest=None)
+    assert carried_report_continuation(request, prior) is None
+
+
+def test_a_continued_report_run_keeps_the_automation_tools_mounted() -> None:
+    # The approval resume failed; its run names no automation, only the marker.
+    resumed = {
+        "conversation_response_id": _RETRY_RUN,
+        "status": "interrupted",
+        "metadata": {REPORT_CONTINUATION_KEY: dict(_EXPECTED)},
+    }
+    assert is_automation_tool_mount_turn(hitl_resume=True, latest_attempt=resumed)
+    assert is_automation_tool_mount_turn(latest_attempt=resumed, between_turns=True)
+    assert not is_automation_tool_mount_turn(
+        latest_attempt={**resumed, "metadata": {}}, between_turns=True
+    )
 
 
 @pytest.mark.parametrize(

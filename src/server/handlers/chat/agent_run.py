@@ -1269,7 +1269,7 @@ async def astream_agent_workflow(
             retried_origin=retried_origin,
             hitl_resume=bool(request.hitl_response),
             latest_attempt=prior.latest,
-        )
+        ) or bool(report_continuation)  # DALTON-HOOK(report-continuation): a continued report run keeps automation_report
         # DALTON-HOOK(colleague-dispatch): strip Task/schedule_wakeup on post-revocation tail turn
         with bind_catalog_snapshot(_graph_snap) if _graph_snap is not None else nullcontext():
             agent_graph = await build_agent_graph_with_session(
