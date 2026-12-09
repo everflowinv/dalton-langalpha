@@ -27,9 +27,11 @@ from scripts.dalton.monitor_feeds.common import (
     is_trading_day,
     load_json_safe,
     make_source_result,
+    market_session_state,
     now_cn,
     now_us,
     pm_required_sources,
+    previous_trading_day,
     resolve_market_trade_date,
     resolve_state_dir,
 )
@@ -214,12 +216,15 @@ def fetch_us(
     px.to_csv(out_csv)
     last_date = str(px.index[-1].date())
     err_parts: list[str] = []
+    failure_categories: list[str] = []
     if insufficient:
         err_parts.append(f"部分标的样本不足: {', '.join(insufficient)}")
+        failure_categories.append("us_insufficient_samples")
     if stale_tickers:
         err_parts.append(
             f"美股行情未到达目标交易日 {target_str}（最新 {last_date}，滞后标的 {len(stale_tickers)} 只: {', '.join(stale_tickers[:5])}）"
         )
+        failure_categories.append("us_lag")
     reason = "；".join(err_parts) if err_parts else None
     is_clean = not bool(err_parts)
     notes: list[str] = []
@@ -236,10 +241,15 @@ def fetch_us(
         as_of=last_date,
         label="美股行情",
         note=combined_note,
+        source_lag_only=False,
+        failure_categories=failure_categories,
+        target_trade_date=target_str,
     )
     return {
         "ok": src_status.is_clean,
         "stale": src_status.stale,
+        "source_lag_only": False,
+        "failure_categories": failure_categories,
         "rows": int(px.shape[0]),
         "cols": int(px.shape[1]),
         "last_date": last_date,
@@ -388,6 +398,44 @@ def _extract_meta_publish_date(obj: Any) -> str | None:
     return None
 
 
+SOURCE_LAG_TARGET_DATE_ENV = "DALTON_SOURCE_LAG_TARGET_DATE"
+
+
+class _SwValuationLagError(RuntimeError):
+    """Raised strictly when Shenwan daily valuation has not yet published the target trade date."""
+
+
+def _resolve_cn_closed_trade_date(
+    *,
+    now: datetime | None = None,
+    as_of_date: date | str | None = None,
+) -> date:
+    """Resolve the latest closed CN trading day for daily EOD series (Shenwan close/valuation).
+
+    When ``as_of_date`` or ``DALTON_SOURCE_LAG_TARGET_DATE`` is provided (e.g. a same-day
+    source-lag retry pinning the triggering morning run's target trade date), that pinned date
+    is used directly regardless of wall-clock time. Otherwise, daily close/valuation series only
+    exist after CN market close (15:00 CST).
+    """
+    if as_of_date is not None:
+        return resolve_market_trade_date("cn", as_of_date=as_of_date)
+    pinned_raw = os.environ.get(SOURCE_LAG_TARGET_DATE_ENV, "").strip()
+    if pinned_raw:
+        return resolve_market_trade_date("cn", as_of_date=pinned_raw)
+    cur = (now or now_cn()).astimezone(CN_TZ)
+    sess = market_session_state("cn", cur)
+    if sess.get("calendar_error"):
+        return resolve_market_trade_date("cn", now=cur)
+    close_hm = sess.get("close_hm")
+    if (
+        sess.get("is_trading_day")
+        and close_hm is not None
+        and (cur.hour * 60 + cur.minute) >= int(close_hm)
+    ):
+        return cur.date()
+    return previous_trading_day("cn", cur.date())
+
+
 def fetch_cn(
     cfg: dict[str, Any],
     *,
@@ -413,7 +461,7 @@ def fetch_cn(
         else (as_of_date or cur_cn.date())
     )
     cn_trading_today, cn_cal_src, cn_cal_note = inspect_trading_day("cn", ref_day)
-    target_cn_day = resolve_market_trade_date("cn", now=cur_cn, as_of_date=as_of_date)
+    target_cn_day = _resolve_cn_closed_trade_date(now=cur_cn, as_of_date=as_of_date)
     target_cn_str = target_cn_day.isoformat()
     start_dt = cur_cn - timedelta(days=int(365.25 * years))
     start = start_dt.strftime("%Y-%m-%d")
@@ -468,8 +516,10 @@ def fetch_cn(
             bench_errors.append(
                 f"{tag}: 沪深300基准数据滞后（最新 {cand_last}，目标 {target_cn_str}）"
             )
+    failure_categories: set[str] = set()
     if not bench_map:
         errors.extend(bench_errors)
+        failure_categories.add("benchmark_error")
 
     prev_meta_ind = (load_json_safe(raw_dir / "cn_sw_meta.json", {}) or {}).get("industries") or {}
     inc_by_code, inc_by_name = load_sw_index_inception()
@@ -484,6 +534,7 @@ def fetch_cn(
     l1_seen: set[str] = set()
     l2_seen: set[str] = set()
     if "first" in levels:
+        err_before_l1 = len(errors)
         f = _retry(lambda: ak_module.sw_index_first_info(), "first_info", errors)
         l1_bad = 0
         l1_dups = 0
@@ -525,7 +576,10 @@ def fetch_cn(
             missing_l1 = sorted(prev_l1_codes - l1_seen)
             if missing_l1:
                 errors.append(f"申万一级行业列表缺失代码 {len(missing_l1)} 个: {', '.join(missing_l1[:5])}")
+        if len(errors) > err_before_l1:
+            failure_categories.add("sw_industry_list_error")
     if "second" in levels:
+        err_before_l2 = len(errors)
         s = _retry(lambda: _fetch_sw_index_second_info(), "second_info", errors)
         l2_raw = len(s) if s is not None else 0
         l2_bad = 0
@@ -571,6 +625,8 @@ def fetch_cn(
             missing_l2 = sorted(prev_l2_codes - l2_active)
             if missing_l2:
                 errors.append(f"申万二级行业列表缺失代码 {len(missing_l2)} 个: {', '.join(missing_l2[:5])}")
+        if len(errors) > err_before_l2:
+            failure_categories.add("sw_industry_list_error")
 
     hist_new: dict[str, dict[str, float]] = {}
     amount_new: dict[str, dict[str, float]] = {}
@@ -587,12 +643,16 @@ def fetch_cn(
         )
         if progress_fn is not None and (idx % 15 == 0 or idx == total_codes):
             progress_fn(f"[pm_cockpit] fetch_cn: {idx}/{total_codes}")
+        if len(errors) > err_before:
+            failure_categories.add("sw_hist_fetch_error")
         if h is None or not len(h):
             if len(errors) == err_before:
                 errors.append(f"hist {code}: 返回空历史")
+                failure_categories.add("sw_hist_invalid")
             continue
         if not {"日期", "收盘"}.issubset(h.columns):
             errors.append(f"hist {code}: 缺少必要列(日期/收盘)")
+            failure_categories.add("sw_hist_invalid")
             continue
         h = h.copy()
         h["日期"] = h["日期"].astype(str).str[:10]
@@ -605,6 +665,7 @@ def fetch_cn(
         }
         if not code_hist:
             errors.append(f"hist {code}: 无 {start} 至 {target_cn_str} 有效收盘记录")
+            failure_categories.add("sw_hist_invalid")
             continue
         code_last = max(code_hist.keys())
         if code_last != target_cn_str:
@@ -612,6 +673,7 @@ def fetch_cn(
             errors.append(
                 f"hist {code}: 申万行业日线滞后（最新 {code_last}，目标 {target_cn_str}）"
             )
+            failure_categories.add("sw_hist_lag")
             continue
         hist_new[code] = code_hist
         amt_col = h["成交额"] if "成交额" in h.columns else pd.Series(0.0, index=h.index)
@@ -627,6 +689,7 @@ def fetch_cn(
     missing_hist = sorted(set(info.keys()) - set(hist_new.keys()) - set(stale_hist_codes))
     if missing_hist:
         errors.append(f"申万行业历史缺失 {len(missing_hist)} 个: {', '.join(missing_hist[:5])}")
+        failure_categories.add("sw_hist_missing")
 
     filtered_meta = {k: v for k, v in info.items() if k in hist_new}
     filtered_meta[cn_cfg["benchmark_label"]] = {
@@ -658,6 +721,8 @@ def fetch_cn(
             indent=1,
         )
     reason = "; ".join(errors[:3]) if errors else None
+    sorted_categories = sorted(failure_categories)
+    source_lag_only = bool(errors and failure_categories == {"sw_hist_lag"})
     notes: list[str] = []
     if not cn_trading_today and not errors and last_date:
         notes.append(f"A股休市（{ref_day.isoformat()}），沿用最近交易日 {last_date} 数据")
@@ -672,10 +737,15 @@ def fetch_cn(
         as_of=last_date,
         label="申万行业行情",
         note=combined_note,
+        source_lag_only=source_lag_only,
+        failure_categories=sorted_categories,
+        target_trade_date=target_cn_str,
     )
     return {
         "ok": src_status.is_clean,
         "stale": src_status.stale,
+        "source_lag_only": source_lag_only,
+        "failure_categories": sorted_categories,
         "source": "akshare_sw_index",
         "bench_source": bench_source,
         "n_first": sum(1 for v in filtered_meta.values() if v.get("level") == 1),
@@ -733,18 +803,25 @@ def fetch_cn_val_latest(
 
     expected_by_sym = _expected_sw_codes_by_level(raw_dir)
     cur_cn = (now or now_cn()).astimezone(CN_TZ)
-    end_day = resolve_market_trade_date("cn", now=cur_cn, as_of_date=as_of_date)
+    end_day = _resolve_cn_closed_trade_date(now=cur_cn, as_of_date=as_of_date)
     target_str = end_day.isoformat()
     start_day = end_day - timedelta(days=lookback_days)
     frames: list[pd.DataFrame] = []
+    lag_errors: list[str] = []
+    other_errors: list[str] = []
     for sym in ("一级行业", "二级行业"):
-        d = ak_module.index_analysis_daily_sw(
-            symbol=sym,
-            start_date=start_day.strftime("%Y%m%d"),
-            end_date=end_day.strftime("%Y%m%d"),
-        )
+        try:
+            d = ak_module.index_analysis_daily_sw(
+                symbol=sym,
+                start_date=start_day.strftime("%Y%m%d"),
+                end_date=end_day.strftime("%Y%m%d"),
+            )
+        except Exception as exc:
+            other_errors.append(f"申万行业估值日报({sym})拉取失败: {exc}")
+            continue
         if d is None or not len(d):
-            raise RuntimeError(f"申万行业估值日报({sym})返回空数据")
+            other_errors.append(f"申万行业估值日报({sym})返回空数据")
+            continue
         target_rows: list[dict[str, Any]] = []
         target_codes: set[str] = set()
         all_codes: set[str] = set()
@@ -773,26 +850,34 @@ def fetch_cn_val_latest(
                     }
                 )
         if not all_codes:
-            raise RuntimeError(f"申万行业估值日报({sym})缺少有效代码或指标")
+            other_errors.append(f"申万行业估值日报({sym})缺少有效代码或指标")
+            continue
         if not target_codes:
             latest_seen = max(all_dates) if all_dates else "无"
-            raise RuntimeError(
+            lag_errors.append(
                 f"申万行业估值日报({sym})未到达目标交易日 {target_str}（最新仅到 {latest_seen}）"
             )
+            continue
         exp_sym = expected_by_sym.get(sym) or set()
         if exp_sym:
             missing = sorted(exp_sym - target_codes)
             if missing:
-                raise RuntimeError(
+                other_errors.append(
                     f"申万行业估值日报({sym})在目标交易日 {target_str} 缺失行业代码 {len(missing)} 个: {', '.join(missing[:5])}"
                 )
+                continue
         else:
             lagging = sorted(all_codes - target_codes)
             if lagging:
-                raise RuntimeError(
+                lag_errors.append(
                     f"申万行业估值日报({sym})在目标交易日 {target_str} 滞后行业代码 {len(lagging)} 个: {', '.join(lagging[:5])}"
                 )
+                continue
         frames.append(pd.DataFrame(target_rows))
+    if other_errors:
+        raise RuntimeError("; ".join(other_errors + lag_errors))
+    if lag_errors:
+        raise _SwValuationLagError("; ".join(lag_errors))
     out = pd.concat(frames, ignore_index=True)
     out = out.drop_duplicates(subset=["code"], keep="last").sort_values("code")
     if out.empty:
@@ -869,7 +954,7 @@ def fetch_cn_valuation(
     )
     if not api_weeks:
         raise RuntimeError("申万周频无符合起始日期的交易周")
-    target_cn_day = resolve_market_trade_date("cn", now=cur_cn, as_of_date=as_of_date)
+    target_cn_day = _resolve_cn_closed_trade_date(now=cur_cn, as_of_date=as_of_date)
     expected_weeks = completed_trading_weeks("cn", start, target_cn_day)
     latest_expected_week = expected_weeks[-1] if expected_weeks else None
     eligible_weeks = api_weeks[-max_weeks:] if max_weeks > 0 else api_weeks
@@ -1009,6 +1094,10 @@ def fetch_cn_valuation(
 
     atomic_write_json(prog_path, {"done": done_map}, indent=1)
 
+    failure_categories: set[str] = set()
+    if errs:
+        failure_categories.add("sw_weekly_valuation_error")
+
     latest = None
     latest_err: str | None = None
     try:
@@ -1018,9 +1107,14 @@ def fetch_cn_valuation(
             now=now,
             as_of_date=as_of_date,
         )
+    except _SwValuationLagError as exc:
+        latest_err = f"最新估值日报失败: {exc}"
+        errs.append(latest_err)
+        failure_categories.add("sw_val_daily_lag")
     except Exception as exc:
         latest_err = f"最新估值日报失败: {exc}"
         errs.append(latest_err)
+        failure_categories.add("sw_val_daily_error")
 
     all_required_weeks = sorted(set(eligible_weeks) | set(missing_latest_weeks))
     missing_pairs = [
@@ -1029,7 +1123,12 @@ def fetch_cn_valuation(
         for sym in levels
         if not _pair_finished(d, sym)
     ]
+    if missing_pairs:
+        failure_categories.add("sw_weekly_valuation_error")
     is_stale = bool(errs or missing_pairs)
+    sorted_categories = sorted(failure_categories)
+    source_lag_only = bool(is_stale and failure_categories == {"sw_val_daily_lag"})
+    target_cn_str = target_cn_day.isoformat()
     reason = "; ".join(errs[:3]) if errs else (f"存在 {len(missing_pairs)} 项未完成周频估值" if missing_pairs else None)
     as_of = (latest or {}).get("as_of") or (str(old["date"].max()) if len(old) else None)
     val_note = cn_cal_note if (cn_cal_src == "weekday_fallback" and cn_cal_note) else None
@@ -1041,10 +1140,16 @@ def fetch_cn_valuation(
         as_of=as_of,
         label="申万行业估值",
         note=val_note,
+        source_lag_only=source_lag_only,
+        failure_categories=sorted_categories,
+        target_trade_date=target_cn_str,
     )
     return {
         "ok": src_status.is_clean,
         "stale": src_status.stale,
+        "source_lag_only": source_lag_only,
+        "failure_categories": sorted_categories,
+        "target_trade_date": target_cn_str,
         "weeks_fetched_pairs": done_pairs,
         "weeks_empty_pairs": empty_pairs,
         "missing_weeks": missing_latest_weeks,
@@ -1115,9 +1220,15 @@ def collect_all(
             collected_statuses["us"] = _status_from_dict("us", "美股行情", meta["us"])
         except Exception as exc:
             collected_statuses["us"] = make_source_result(
-                "us", ok=False, stale=True, reason=str(exc), label="美股行情"
+                "us",
+                ok=False,
+                stale=True,
+                reason=str(exc),
+                label="美股行情",
+                source_lag_only=False,
+                failure_categories=("collect_exception",),
             )
-            meta["us"] = {"ok": False, "stale": True, "error": str(exc)}
+            meta["us"] = {"ok": False, "stale": True, "source_lag_only": False, "error": str(exc)}
 
     if which in ("all", "cn"):
         if progress_fn is not None:
@@ -1134,9 +1245,15 @@ def collect_all(
             collected_statuses["cn"] = _status_from_dict("cn", "申万行业行情", meta["cn"])
         except Exception as exc:
             collected_statuses["cn"] = make_source_result(
-                "cn", ok=False, stale=True, reason=str(exc), label="申万行业行情"
+                "cn",
+                ok=False,
+                stale=True,
+                reason=str(exc),
+                label="申万行业行情",
+                source_lag_only=False,
+                failure_categories=("collect_exception",),
             )
-            meta["cn"] = {"ok": False, "stale": True, "error": str(exc)}
+            meta["cn"] = {"ok": False, "stale": True, "source_lag_only": False, "error": str(exc)}
 
     if which in ("all", "cn", "cnval"):
         if progress_fn is not None:
@@ -1155,9 +1272,15 @@ def collect_all(
             )
         except Exception as exc:
             collected_statuses["cn_valuation"] = make_source_result(
-                "cn_valuation", ok=False, stale=True, reason=str(exc), label="申万行业估值"
+                "cn_valuation",
+                ok=False,
+                stale=True,
+                reason=str(exc),
+                label="申万行业估值",
+                source_lag_only=False,
+                failure_categories=("collect_exception",),
             )
-            meta["cn_valuation"] = {"ok": False, "stale": True, "error": str(exc)}
+            meta["cn_valuation"] = {"ok": False, "stale": True, "source_lag_only": False, "error": str(exc)}
 
     now_stamp = (now or now_cn()).astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S") + " 北京时间"
     req = list(pm_required_sources(which))

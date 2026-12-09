@@ -925,6 +925,10 @@ tasks:
     runner: "container"
     cron: "15 17 * * 1-5"
     timezone: "America/New_York"
+    source_lag_retry_crons:
+      - "30 12 * * *"
+      - "30 18 * * *"
+    source_lag_retry_timezone: "Asia/Shanghai"
     timeout_seconds: 2400
     no_output_timeout_seconds: 1800
     output_max_bytes: 50000

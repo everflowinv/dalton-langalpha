@@ -16,6 +16,8 @@
   "ownerLabel": "Published by {{owner}}",
   "lastPublishFailed": "Last update failed: {{time}}",
   "recentPublishIssue": "Latest update did not take effect; showing the previous verified version.",
+  "waitingForSource": "Waiting for data source",
+  "waitingForSourceWithRetry": "Waiting for data source, auto-retry at {{time}}",
   "forbiddenTitle": "Access denied",
   "forbiddenDesc": "You do not have permission to view this monitor.",
   "notFoundTitle": "Monitor not found",

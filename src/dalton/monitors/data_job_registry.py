@@ -247,46 +247,133 @@ def get_registered_monitor_binding_by_slug(
     return None
 
 
-def check_binding_source_health(
+def inspect_binding_source_health(
     data_root: Path,
     binding: MonitorDataJobBinding,
-) -> tuple[bool, str | None]:
-    """Evaluate per-panel source health declared on ``binding`` under ``data_root``."""
+) -> dict[str, object]:
+    """Evaluate per-panel source health declared on ``binding`` under ``data_root`` and return
+    structured health metadata (including ``source_lag_only``, ``failure_categories``, and
+    ``target_trade_date`` read strictly from ``status.json``)."""
     if binding.source_health_check is not None:
-        return binding.source_health_check(data_root)
+        ok, err = binding.source_health_check(data_root)
+        return {
+            "ok": bool(ok),
+            "error": err,
+            "source_lag_only": False,
+            "failure_categories": [],
+            "target_trade_date": None,
+        }
     if not binding.status_rel_path or not binding.required_status_sources:
-        return True, None
+        return {
+            "ok": True,
+            "error": None,
+            "source_lag_only": False,
+            "failure_categories": [],
+            "target_trade_date": None,
+        }
     parts = _split_clean_rel_parts(binding.status_rel_path, allow_leading_slash=False)
     if not parts:
-        return False, f"非法状态文件路径: {binding.status_rel_path}"
+        return {
+            "ok": False,
+            "error": f"非法状态文件路径: {binding.status_rel_path}",
+            "source_lag_only": False,
+            "failure_categories": ["invalid_status_path"],
+            "target_trade_date": None,
+        }
     status_path = data_root.joinpath(*parts)
     if status_path.is_symlink():
-        return False, f"状态文件不允许符号链接: {binding.status_rel_path}"
+        return {
+            "ok": False,
+            "error": f"状态文件不允许符号链接: {binding.status_rel_path}",
+            "source_lag_only": False,
+            "failure_categories": ["status_symlink"],
+            "target_trade_date": None,
+        }
     if not status_path.is_file():
-        return False, f"缺少面板数据源状态文件: {binding.status_rel_path}"
+        return {
+            "ok": False,
+            "error": f"缺少面板数据源状态文件: {binding.status_rel_path}",
+            "source_lag_only": False,
+            "failure_categories": ["missing_status_file"],
+            "target_trade_date": None,
+        }
     try:
         doc = json.loads(status_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return False, f"读取面板数据源状态失败: {exc}"
+        return {
+            "ok": False,
+            "error": f"读取面板数据源状态失败: {exc}",
+            "source_lag_only": False,
+            "failure_categories": ["status_read_error"],
+            "target_trade_date": None,
+        }
     if not isinstance(doc, dict):
-        return False, "面板数据源状态格式无效"
+        return {
+            "ok": False,
+            "error": "面板数据源状态格式无效",
+            "source_lag_only": False,
+            "failure_categories": ["invalid_status_format"],
+            "target_trade_date": None,
+        }
     sources = doc.get("sources")
     if not isinstance(sources, dict):
-        return False, "面板数据源状态缺少 sources 字段"
+        return {
+            "ok": False,
+            "error": "面板数据源状态缺少 sources 字段",
+            "source_lag_only": False,
+            "failure_categories": ["missing_sources_field"],
+            "target_trade_date": None,
+        }
     failures: list[str] = []
+    failing_lag_flags: list[bool] = []
+    failure_categories: list[str] = []
+    target_dates: list[str] = []
     for key in binding.required_status_sources:
         ent = sources.get(key)
         if not isinstance(ent, dict):
             failures.append(f"{key}：缺少源状态")
+            failing_lag_flags.append(False)
+            failure_categories.append(f"missing_source:{key}")
             continue
         if not ent.get("ok") or ent.get("stale"):
             label = str(ent.get("label") or key)
             reason = str(ent.get("reason") or "来源采集失败").strip()
             last_ok = str(ent.get("last_success_at") or "无").strip()
             failures.append(f"{label}未更新（上次成功：{last_ok}，原因：{reason}）")
+            failing_lag_flags.append(ent.get("source_lag_only") is True)
+            raw_cats = ent.get("failure_categories")
+            if isinstance(raw_cats, list):
+                for c in raw_cats:
+                    cs = str(c).strip()
+                    if cs and cs not in failure_categories:
+                        failure_categories.append(cs)
+            td = str(ent.get("target_trade_date") or "").strip()
+            if td and td not in target_dates:
+                target_dates.append(td)
     if failures:
-        return False, "；".join(failures)
-    return True, None
+        return {
+            "ok": False,
+            "error": "；".join(failures),
+            "source_lag_only": bool(failing_lag_flags) and all(failing_lag_flags),
+            "failure_categories": failure_categories,
+            "target_trade_date": target_dates[0] if target_dates else None,
+        }
+    return {
+        "ok": True,
+        "error": None,
+        "source_lag_only": False,
+        "failure_categories": [],
+        "target_trade_date": None,
+    }
+
+
+def check_binding_source_health(
+    data_root: Path,
+    binding: MonitorDataJobBinding,
+) -> tuple[bool, str | None]:
+    """Evaluate per-panel source health declared on ``binding`` under ``data_root``."""
+    info = inspect_binding_source_health(data_root, binding)
+    return bool(info["ok"]), info["error"] if isinstance(info["error"], str) else None
 
 
 def validate_monitor_data_job_registry() -> None:

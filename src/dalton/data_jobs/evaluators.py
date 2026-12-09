@@ -600,6 +600,37 @@ def evaluate_sentiment_dashboard_refresh(
     )
 
 
+def _extract_source_lag_metadata(last_obj: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract structured ``source_lag_only`` metadata from a failing monitor script's JSON summary."""
+    sources = last_obj.get("sources")
+    overall = last_obj.get("overall")
+    if not isinstance(sources, Mapping) or not isinstance(overall, Mapping):
+        return {}
+    stale_keys = overall.get("stale_sources")
+    if not isinstance(stale_keys, list) or not stale_keys:
+        return {}
+    stale_entries = [sources.get(k) for k in stale_keys]
+    if not all(isinstance(ent, Mapping) and ent.get("source_lag_only") is True for ent in stale_entries):
+        return {"source_lag_only": False}
+    meta: dict[str, Any] = {"source_lag_only": True}
+    for ent in stale_entries:
+        if isinstance(ent, Mapping):
+            td = str(ent.get("target_trade_date") or "").strip()
+            if len(td) == 10:
+                meta["source_lag_target_trade_date"] = td
+                break
+    raw_panels = last_obj.get("panels")
+    if isinstance(raw_panels, Mapping):
+        failed_panels = sorted(
+            str(slug).strip()
+            for slug, pinfo in raw_panels.items()
+            if isinstance(pinfo, Mapping) and pinfo.get("ok") is False and str(slug).strip()
+        )
+        if failed_panels:
+            meta["source_lag_panels"] = failed_panels
+    return meta
+
+
 def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
     """Run pre-checks (`timed_out`, wrapper exit codes 124/125, `oom_killed`, `exit_code == 0`) and dispatch."""
     if ctx.timed_out or ctx.exit_code in (EXIT_CODE_TOTAL_TIMEOUT, EXIT_CODE_NO_OUTPUT_TIMEOUT):
@@ -634,9 +665,13 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
                 if isinstance(raw_index_dates, dict)
                 else {}
             )
+            source_lag_meta = _extract_source_lag_metadata(last_obj)
             failure_summary = last_obj.get("failure_summary")
             if isinstance(failure_summary, str) and failure_summary.strip():
-                details_map: dict[str, Any] = {"failure_summary": failure_summary.strip()}
+                details_map: dict[str, Any] = {
+                    "failure_summary": failure_summary.strip(),
+                    **source_lag_meta,
+                }
                 if clean_index_dates:
                     details_map["index_dates"] = clean_index_dates
                 return TaskEvaluationResult(
@@ -657,7 +692,7 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
                 dates_suffix = f" | 数据日期: {', '.join(parts)}"
             if isinstance(err_reason, str) and err_reason.strip():
                 err_str = err_reason.strip()
-                details_map = {"raw_error": err_str}
+                details_map = {"raw_error": err_str, **source_lag_meta}
                 if clean_index_dates:
                     details_map["index_dates"] = clean_index_dates
                 return TaskEvaluationResult(
@@ -673,7 +708,7 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
                     status="failed",
                     failure_reason=f"exit_code_{ctx.exit_code}{dates_suffix}",
                     failure_code=f"exit_code_{ctx.exit_code}",
-                    details={"index_dates": clean_index_dates},
+                    details={"index_dates": clean_index_dates, **source_lag_meta},
                 )
         if ctx.job_key in (T1_JOB_KEY, T29_JOB_KEY, "T1", "T29"):
             if "openclaw_not_updated" in (ctx.stdout or ""):

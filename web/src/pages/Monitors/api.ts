@@ -42,6 +42,8 @@ export interface MonitorSummary {
   last_publish_error: string | null;
   last_publish_failed_at: string | null;
   has_recent_publish_issue?: boolean;
+  source_lag_waiting?: boolean;
+  source_lag_next_retry_time?: string | null;
   data_as_of: string | null;
   created_at: string;
   updated_at: string;
