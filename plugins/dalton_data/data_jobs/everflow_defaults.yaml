@@ -1,8 +1,8 @@
 # Everflow deployment defaults for data-task runtime wrappers and host bridge.
-# Loaded ONLY when src.dalton.profile resolves to "everflow"; any environment
+# Read by src/dalton/data_jobs/task_config.py when this file exists; any environment
 # variable or workspace config/data_tasks.env setting overrides these defaults.
-# Stripped from Standalone Core releases by scripts/standalone/package_release.sh
-# and rejected by scripts/standalone/verify_release_tarball.py.
+# plugins/dalton_data is stripped from Standalone Core releases
+# (scripts/standalone/release_exclusions.py).
 DALTON_DATA_TASK_DISCORD_DEV_CHANNEL: "channel:1481256083589697566"
 DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL: "channel:1480405100672581875"
 DALTON_DATA_TASK_DISCORD_DM_TARGET: "user:1134818575211839498"

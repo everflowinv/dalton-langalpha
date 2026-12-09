@@ -2,9 +2,9 @@
 
 本目录包含 Everflow 生产运维脚本（不随 Standalone Core 发行包分发）。
 
-仓库的通用脚本与核心发布产物中不包含任何 Everflow 专属真实值（飞书群/用户 ID、Discord 用户/频道、宿主机绝对路径、Windows 远端路径、公司邮箱等）。对于原来直接写在 `src/dalton/data_jobs/`（`batch3_messages.py` 与 `manifest.yaml`）里的 5 项默认值（T2/T38/T73/T83 通知目标与 T58 宿主机解释器路径），仓库仅存放在 Everflow 专属配置文件 `src/dalton/data_jobs/everflow_defaults.yaml` 中：
+仓库的通用脚本与核心发布产物中不包含任何 Everflow 专属真实值（飞书群/用户 ID、Discord 用户/频道、宿主机绝对路径、Windows 远端路径、公司邮箱等）。对于原来直接写在 `src/dalton/data_jobs/`（`batch3_messages.py` 与 `manifest.yaml`）里的 5 项默认值（T2/T38/T73/T83 通知目标与 T58 宿主机解释器路径），仓库仅存放在 Everflow 专属配置文件 `plugins/dalton_data/data_jobs/everflow_defaults.yaml` 中：
 
-- 该文件**仅在 `src.dalton.profile` 为 Everflow 时加载**，环境变量或 `config/data_tasks.env` 若设置则优先覆盖；Core 形态永不加载，且 `scripts/standalone/package_release.sh` 会剥离该文件（`verify_release_tarball.py` 同步拦截），确保常规部署无需改动生产 `.env` 即可保持 T2/T38/T58/T73/T83 行为不变。
+- 该文件存在就读，环境变量或 `config/data_tasks.env` 若设置则优先覆盖；核心发布包按 `scripts/standalone/release_exclusions.py` 剔除整个 `plugins/dalton_data/`（`verify_release_tarball.py` 同步拦截），所以 Core 读不到它；这样常规部署无需改动生产 `.env` 即可保持 T2/T38/T58/T73/T83 行为不变。
 - 当需要执行 `seed_openclaw_data.sh --apply` 同步版本化脚本到生产 `var/dalton/openclaw-data/scripts/` 时，请将下表全部必填键写入：
 
 - **`<var_data_root>/config/data_tasks.env`**（默认 `var/dalton/openclaw-data/config/data_tasks.env`，也可在 `<var_data_root>` 挂载目录内通过 `DALTON_DATA_TASKS_CONFIG` 指定自定义文件）——任务容器（通过数据卷挂载）、宿主机桥接（`researchdata_bridge.py`）与 `seed_openclaw_data.sh --apply` 预检统一以此为持久化配置源，重复键统一取最后一条；

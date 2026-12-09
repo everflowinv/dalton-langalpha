@@ -29,7 +29,6 @@ RELEASE_DENY_PATHS: tuple[str, ...] = (
     "scripts/standalone/package_release.sh",
     "scripts/standalone/verify_release_tarball.py",
     "scripts/standalone/release_exclusions.py",
-    "src/dalton/data_jobs/everflow_defaults.yaml",
     "web/.env.dalton",
     # `docs-site/astro.config.mjs` omits the Everflow sidebar section and Feishu guide
     # under Core, so stripping them keeps the Core release clean.

@@ -33,7 +33,17 @@ DEFAULT_WORKSPACE_DIR: str = _TASK_CONFIG.DEFAULT_WORKSPACE_DIR
 WORKSPACE_PLACEHOLDER: str = _TASK_CONFIG.WORKSPACE_PLACEHOLDER
 resolve_default_workspace_dir = _TASK_CONFIG.resolve_default_workspace_dir
 
-MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.yaml"
+# Core ships an empty manifest; a deployment's own manifest replaces it when present.
+CORE_MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.yaml"
+DEPLOYMENT_MANIFEST_PATH: Path = _TASK_CONFIG.DEPLOYMENT_DATA_JOBS_DIR / "manifest.yaml"
+
+
+def default_manifest_path() -> Path:
+    """Return the deployment manifest when it exists, else Core's empty one."""
+    return DEPLOYMENT_MANIFEST_PATH if DEPLOYMENT_MANIFEST_PATH.is_file() else CORE_MANIFEST_PATH
+
+
+MANIFEST_PATH = default_manifest_path()
 DEFAULT_TIMEOUT_SECONDS = 1800
 CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
 
@@ -136,8 +146,8 @@ def final_failure_alert_enabled(job_key: str) -> bool:
 
 @lru_cache(maxsize=4)
 def load_data_task_manifest(path: Path | str | None = None) -> DataTaskManifest:
-    """Load and validate ``src/dalton/data_jobs/manifest.yaml``."""
-    target = Path(path) if path is not None else MANIFEST_PATH
+    """Load and validate the data-task manifest (``default_manifest_path()`` unless ``path`` is given)."""
+    target = Path(path) if path is not None else default_manifest_path()
     raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
     return DataTaskManifest.model_validate(raw)
 

@@ -7677,6 +7677,15 @@ def test_task_container_mounts_host_scripts_read_only(monkeypatch: pytest.Monkey
     assert "/elsewhere/scripts/dalton:/app/scripts/dalton:ro" in paths.docker_binds("run-1")
 
 
+def test_task_container_mounts_deployment_data_jobs_dir_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.dalton.data_jobs.container_runner import build_path_map
+
+    monkeypatch.delenv("DALTON_HOST_SRC_DIR", raising=False)
+    paths = build_path_map(host_var_dir="/repo/var/dalton", backend_var_dir="/app/var/dalton")
+    bind = "/repo/plugins/dalton_data/data_jobs:/app/plugins/dalton_data/data_jobs:ro"
+    assert bind in paths.docker_binds("run-1")
+
+
 def test_wrapper_prewarms_yfinance_caches_before_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
     import yfinance.cache as yf_cache
 
