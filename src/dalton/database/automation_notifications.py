@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
@@ -18,6 +17,7 @@ from uuid import UUID
 
 from psycopg.rows import dict_row
 
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.database.channel_gateway import (
     _lock_weixin_account_for_key_share_in_tx,
 )
@@ -36,11 +36,6 @@ from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-_FEISHU_USER_RE = re.compile(r"^feishu:user:(ou_[A-Za-z0-9_-]+)$")
-_FEISHU_CHAT_RE = re.compile(r"^feishu:chat:(oc_[A-Za-z0-9_-]+)$")
-_DISCORD_USER_RE = re.compile(r"^discord:user:([0-9]+)$")
-_DISCORD_CHANNEL_RE = re.compile(r"^discord:channel:([0-9]{5,32})$")
-_WEIXIN_USER_RE = re.compile(r"^weixin:user:([^\s:]{1,255})$")
 _GATEWAY_NOTIFY_SOURCES = frozenset(
     {
         "automation_completion",
@@ -111,50 +106,19 @@ def _media_block_code(payload: Mapping[str, Any], card: Any) -> str | None:
 
 
 def _parse_target(target: str) -> dict[str, str] | None:
-    cleaned = (target or "").strip()
-    feishu_user = _FEISHU_USER_RE.match(cleaned)
-    if feishu_user:
-        recipient = feishu_user.group(1)
-        return {
-            "platform": "feishu",
-            "target_kind": "dm",
-            "canonical_target_address": cleaned,
-            "recipient_id": recipient,
-        }
-    feishu_chat = _FEISHU_CHAT_RE.match(cleaned)
-    if feishu_chat:
-        recipient = feishu_chat.group(1)
-        return {
-            "platform": "feishu",
-            "target_kind": "group",
-            "canonical_target_address": cleaned,
-            "recipient_id": recipient,
-        }
-    discord_user = _DISCORD_USER_RE.match(cleaned)
-    if discord_user:
-        return {
-            "platform": "discord",
-            "target_kind": "dm",
-            "canonical_target_address": "discord:@me",
-            "recipient_id": discord_user.group(1),
-        }
-    discord_channel = _DISCORD_CHANNEL_RE.match(cleaned)
-    if discord_channel:
-        return {
-            "platform": "discord",
-            "target_kind": "group",
-            "canonical_target_address": cleaned,
-            "recipient_id": discord_channel.group(1),
-        }
-    weixin_user = _WEIXIN_USER_RE.match(cleaned)
-    if weixin_user:
-        return {
-            "platform": "weixin",
-            "target_kind": "dm",
-            "canonical_target_address": "weixin:@me",
-            "recipient_id": weixin_user.group(1),
-        }
-    return None
+    parsed = parse_channel_target(target)
+    if parsed is None or parsed.is_self:
+        return None
+    if parsed.kind == "dm" and parsed.platform in ("discord", "weixin"):
+        canonical = f"{parsed.platform}:@me"
+    else:
+        canonical = parsed.canonical
+    return {
+        "platform": parsed.platform,
+        "target_kind": parsed.kind,
+        "canonical_target_address": canonical,
+        "recipient_id": parsed.ident,
+    }
 
 
 def _deny(

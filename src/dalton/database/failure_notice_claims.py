@@ -18,13 +18,13 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import logging
-import re
 from typing import Any
 from uuid import UUID
 
 from psycopg.rows import dict_row
 
 from src.dalton.capabilities import require_channel_platform_capability
+from src.dalton.channel_targets import parse_channel_target
 from src.dalton.notify.failure_receipts import (
     FAILURE_NOTICE_SUBJECT_KINDS,
     failure_notice_delivery_key,
@@ -33,12 +33,6 @@ from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
-
-_FEISHU_USER_RE = re.compile(r"^feishu:user:(ou_[A-Za-z0-9_-]+)$")
-_FEISHU_CHAT_RE = re.compile(r"^feishu:chat:(oc_[A-Za-z0-9_-]{3,128})$")
-_DISCORD_USER_RE = re.compile(r"^discord:user:([0-9]+)$")
-_DISCORD_CHANNEL_RE = re.compile(r"^discord:channel:([0-9]{5,32})$")
-_WEIXIN_USER_RE = re.compile(r"^weixin:user:([^\s:]{1,255})$")
 
 CLAIM_EXPIRED_OR_SUPERSEDED = "claim_expired_or_superseded"
 
@@ -54,32 +48,17 @@ def _normalize_uuid(raw: Any) -> str | None:
 
 
 def _parse_dm_target(target: str | None) -> dict[str, str] | None:
-    cleaned = str(target or "").strip()
-    m_fs = _FEISHU_USER_RE.match(cleaned)
-    if m_fs:
-        return {
-            "platform": "feishu",
-            "target_kind": "dm",
-            "canonical_target_address": cleaned,
-            "recipient_id": m_fs.group(1),
-        }
-    m_dc = _DISCORD_USER_RE.match(cleaned)
-    if m_dc:
-        return {
-            "platform": "discord",
-            "target_kind": "dm",
-            "canonical_target_address": "discord:@me",
-            "recipient_id": m_dc.group(1),
-        }
-    m_wx = _WEIXIN_USER_RE.match(cleaned)
-    if m_wx:
-        return {
-            "platform": "weixin",
-            "target_kind": "dm",
-            "canonical_target_address": "weixin:@me",
-            "recipient_id": m_wx.group(1),
-        }
-    return None
+    parsed = parse_channel_target(target)
+    if parsed is None or parsed.is_self or parsed.kind != "dm":
+        return None
+    return {
+        "platform": parsed.platform,
+        "target_kind": "dm",
+        "canonical_target_address": (
+            parsed.canonical if parsed.platform == "feishu" else f"{parsed.platform}:@me"
+        ),
+        "recipient_id": parsed.ident,
+    }
 
 
 def _parse_failure_notice_target(
@@ -92,26 +71,15 @@ def _parse_failure_notice_target(
         return dm
     if not allow_group:
         return None
-    cleaned = str(target or "").strip()
-    m_fc = _FEISHU_CHAT_RE.match(cleaned)
-    if m_fc:
-        chat_id = m_fc.group(1)
-        return {
-            "platform": "feishu",
-            "target_kind": "group",
-            "canonical_target_address": f"feishu:{chat_id}",
-            "recipient_id": chat_id,
-        }
-    m_dc = _DISCORD_CHANNEL_RE.match(cleaned)
-    if m_dc:
-        chan_id = m_dc.group(1)
-        return {
-            "platform": "discord",
-            "target_kind": "group",
-            "canonical_target_address": f"discord:{chan_id}",
-            "recipient_id": chan_id,
-        }
-    return None
+    parsed = parse_channel_target(target)
+    if parsed is None or parsed.kind != "group":
+        return None
+    return {
+        "platform": parsed.platform,
+        "target_kind": "group",
+        "canonical_target_address": f"{parsed.platform}:{parsed.ident}",
+        "recipient_id": parsed.ident,
+    }
 
 
 def _payload_dict(raw: Any) -> dict[str, Any]:

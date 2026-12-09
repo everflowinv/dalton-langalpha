@@ -1848,7 +1848,7 @@ async def test_process_due_failure_notices_claims_per_target_respecting_time_bud
         source_key=str(uuid4()),
         recipient_user_id="user-budget",
         failure_reason="plan_limit",
-        targets=["feishu:user:ou_t1", "discord:user:123456789012345678", "weixin:user:wx_t3"],
+        targets=["feishu:user:ou_t01", "discord:user:123456789012345678", "weixin:user:wx_t3"],
     )
     assert enq is not None and len(enq["target_receipt_ids"]) == 3
     tr_ids = list(enq["target_receipt_ids"])
