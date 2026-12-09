@@ -46,6 +46,8 @@ from harness.agent.middleware.background_subagent.spawn import (
 )
 # DALTON-HOOK(subagent-caps): surface queued status in Task tool results.
 from src.dalton.subagent_slots import format_task_launch_status
+# DALTON-HOOK(subagent-drain-gate): refuse new subagent runs while the backend drains.
+from src.dalton.subagent_drain_gate import DRAIN_REFUSAL, backend_draining
 from harness.config.agent import TaskAsk, TaskModel, TaskModelRefused
 from src.llms.model_identity import client_effort
 from src.llms.reasoning import DELEGATED_LEVELS, effort_shortfall
@@ -235,6 +237,11 @@ async def handle_task_action(
     current_run_id = (runtime_config.get("metadata") or {}).get(
         "run_id"
     ) or runtime_config.get("run_id")
+
+    # DALTON-HOOK(subagent-drain-gate): no new or resumed subagent run starts
+    # while the backend drains; nothing is registered, admitted or queued.
+    if action in ("init", "resume") and await backend_draining():
+        return _refusal(DRAIN_REFUSAL, tool_call_id)
 
     if action == "stop":
         return await _handle_stop(
