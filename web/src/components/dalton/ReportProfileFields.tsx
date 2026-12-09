@@ -286,7 +286,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
             aria-label={t('automation:reportDeliveryProfileCustomInputLabel', '自定义报告类型标识')}
             value={customProfileDraft}
             onChange={(e) => handleCustomProfileChange(e.target.value)}
-            placeholder="msft-tracker"
+            placeholder="<ticker>-tracker"
           />
         )}
         {selectProfileValue === GENERAL_CARD_REPORT_PROFILE && (

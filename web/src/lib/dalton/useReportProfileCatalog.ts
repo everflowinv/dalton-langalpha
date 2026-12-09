@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { api } from '@/api/client';
+import { isDaltonBuild } from '@/config/brand';
 import {
   catalogLoad,
   getReportProfileCatalog,
@@ -16,7 +17,9 @@ async function fetchCatalog(): Promise<ReportProfileCatalog> {
   };
 }
 
+/** Fetches only in a Dalton build; an upstream build keeps the empty catalog. */
 export function loadReportProfileCatalog(): Promise<void> {
+  if (!isDaltonBuild) return Promise.resolve();
   if (!catalogLoad.pending) {
     catalogLoad.pending = fetchCatalog().then(publishReportProfileCatalog, () => {
       // Static profiles only; a later mount tries again.

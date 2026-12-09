@@ -16,8 +16,6 @@ import { deviceTimezone } from '@/lib/deviceTimezone';
 import { DEFAULT_CRON } from './cron';
 import { rezone } from './moments';
 import { runsInHome } from './place';
-// DALTON-HOOK(watchlist): detect Richard owner-watchlist company automations for metadata.watchlist_owner_user_id editing
-import { isOwnerWatchlistCompanyTask } from '@/lib/dalton/industryReportRadar';
 import { INSTRUCTION_RULES, triggerForm } from './triggerForms';
 import { TRIGGER_CHOICES, isBaseTriggerType } from './triggerKinds';
 
@@ -116,14 +114,9 @@ export function automationToFormState(automation: Automation, timezone = deviceT
     ...Object.assign({}, ...packFields),
     // DALTON-HOOK(report-delivery): backfill saved metadata.report_profile when present
     ...(extractReportProfile(automation.metadata) ? { report_profile: extractReportProfile(automation.metadata) } : {}),
-    // DALTON-HOOK(watchlist): backfill saved metadata.watchlist_owner_user_id only for Richard owner-watchlist company automations
-    ...(isOwnerWatchlistCompanyTask(automation)
-      ? {
-          watchlist_owner_user_id:
-            typeof automation.metadata?.watchlist_owner_user_id === 'string'
-              ? automation.metadata.watchlist_owner_user_id.trim()
-              : '',
-        }
+    // DALTON-HOOK(watchlist): backfill saved metadata.watchlist_owner_user_id; the input shows only for reports whose skill reads the owner watchlist
+    ...(typeof automation.metadata?.watchlist_owner_user_id === 'string'
+      ? { watchlist_owner_user_id: automation.metadata.watchlist_owner_user_id.trim() }
       : {}),
   } as FormState;
 }

@@ -8,7 +8,17 @@ import { useReportProfileCatalog } from '../useReportProfileCatalog';
 import { selectableReportProfileIds } from '../reportProfileUtils';
 import { EVERFLOW_REPORT_PROFILE_CATALOG } from './reportProfileCatalogFixture';
 
-const h = vi.hoisted(() => ({ get: vi.fn() }));
+const h = vi.hoisted(() => ({ get: vi.fn(), dalton: true }));
+
+vi.mock('@/config/brand', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/config/brand')>();
+  return {
+    ...actual,
+    get isDaltonBuild() {
+      return h.dalton;
+    },
+  };
+});
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>();
@@ -18,6 +28,7 @@ vi.mock('@/api/client', async (importOriginal) => {
 beforeEach(async () => {
   resetReportProfileCatalog();
   h.get.mockReset();
+  h.dalton = true;
   await i18n.changeLanguage('zh-CN');
 });
 
@@ -91,5 +102,16 @@ describe('report profile catalog', () => {
     const retried = renderHook(() => useReportProfileCatalog());
     await waitFor(() => expect(retried.result.current.profiles).toHaveLength(5));
     expect(h.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('requests nothing in an upstream build and keeps the static profiles', async () => {
+    h.dalton = false;
+    h.get.mockResolvedValue({ data: EVERFLOW_REPORT_PROFILE_CATALOG });
+    const { result } = renderHook(() => useReportProfileCatalog());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(h.get).not.toHaveBeenCalled();
+    expect(selectableReportProfileIds(result.current)).toEqual(['general-card-report']);
   });
 });

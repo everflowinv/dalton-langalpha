@@ -14,7 +14,7 @@ import {
   isFormChanged,
 } from '@/pages/Automations/utils/form';
 import type { Automation } from '@/types/automation';
-import { setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
+import { resetReportProfileCatalog, setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
 import { EVERFLOW_REPORT_PROFILE_CATALOG } from '@/lib/dalton/__tests__/reportProfileCatalogFixture';
 
 const mocks = vi.hoisted(() => ({
@@ -240,7 +240,7 @@ describe('company automation watchlist_owner_user_id form handling', () => {
     } as unknown as Automation;
 
     const initial = automationToFormState(richardAuto, 'Asia/Shanghai');
-    expect(initial.watchlist_owner_user_id).toBe('');
+    expect(initial.watchlist_owner_user_id).toBeUndefined();
 
     const edited = { ...initial, watchlist_owner_user_id: 'user-internal-1' };
     expect(isFormChanged(initial, edited)).toBe(true);
@@ -259,5 +259,32 @@ describe('company automation watchlist_owner_user_id form handling', () => {
     } as unknown as Automation;
     const unrelatedInitial = automationToFormState(unrelatedCompanyAuto, 'Asia/Shanghai');
     expect(unrelatedInitial.watchlist_owner_user_id).toBeUndefined();
+  });
+
+  it('keeps the saved owner in the form state before the catalog arrives', () => {
+    resetReportProfileCatalog();
+    const saved = {
+      automation_id: 'auto-2',
+      user_id: 'system:dalton-company',
+      scope: 'company',
+      name: 'weekly',
+      description: '',
+      trigger_type: 'cron',
+      cron_expression: '0 9 * * 0',
+      timezone: 'Asia/Shanghai',
+      instruction: 'run weekly',
+      workspace_id: 'ws-1',
+      thread_strategy: 'new',
+      max_failures: 3,
+      status: 'active',
+      delivery_config: { methods: [] },
+      metadata: { report_profile: { profile: 'richard-earnings' }, watchlist_owner_user_id: ' user-9 ' },
+    } as unknown as Automation;
+
+    expect(isOwnerWatchlistCompanyTask(saved)).toBe(false);
+    const initial = automationToFormState(saved, 'Asia/Shanghai');
+    expect(initial.watchlist_owner_user_id).toBe('user-9');
+    expect(isFormChanged(initial, { ...initial })).toBe(false);
+    expect(formStateToUpdatePayload({ ...initial }, initial, saved, 'ws-1').metadata).toBeUndefined();
   });
 });
