@@ -24,6 +24,26 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 | `data/models.json` | `model/<TICKER>-model-v<NN>.xlsx` 版本登记与关键输出单元格 | `knowledge_update(doc="models", ...)` |
 | `verdicts.md` | 最近 60 条事件五词结论日志（全量在 `dalton_verdicts` 表） | `knowledge_append_verdict(...)` |
 
+### 模型登记的可选字段（公司与行业工作区通用）
+
+`data/models.json` 每个版本记录除 `id`、`path`、`created_at`、`reason` 外，可按需填写下列字段。字段都可省略，旧记录照常有效；完整样例见 `references/structured-write-example.md` 第 1 节。
+
+- **关键输出 `key_outputs[]`** 每项可加：
+  - `kind`（位置 `models.versions[].key_outputs[].kind`）：`output` 表示结果类数字，如收入、经营利润、稀释 EPS、每股价值；`driver` 表示驱动假设，如增速、利润率、资本开支。不写时按结果类读。
+  - `basis`：口径，如 GAAP（通用会计准则）、Non-GAAP（非通用会计准则）、公司披露、估算。
+  - `shared_id`：共用输出 id，只用小写字母、数字、下划线，如 equity_value。其他模型引用这个数时用它定位。
+- **`actuals_through`**：模型已填入实际财报的截止期间 `{period, period_end, source}`（`period` 必填，`period_end` 和 `source` 可省略）；登记时间看同一版本的 `created_at`。
+- **`shared_inputs[]`**：本模型引用的其他模型共用输出。每项只有 `name` 和 `ref` 必填，其余按需填写：
+  - `ref`：跨知识引用。`workspace_id` 填拥有方工作区 ID（目标已登记覆盖单元时可补 `unit_id`）；`doc_key` 填 models；`version_no` 填拥有方模型登记的知识版本号（`knowledge_read(doc="models")` 返回的版本号，与模型文件名里的 vNN 是两回事）；`entry_id` 填拥有方的 `shared_id`；`relation` 填 `assumes` 表示直接沿用，填 `derived_from` 表示换算后采用。
+  - `cell`：本模型里放这个数的输入格。
+  - `owner_label`：报告里显示的拥有方代码与模型文件版本，如 ABC v03。
+  - `owner_value`、`unit`、`period`：引用时拥有方的取值、单位与期间。
+  - `own_value`：本模型实际取值。
+  - `adopted`：`true` 表示采用拥有方的假设，按 `derived_from` 换算后继续采用也算 `true`；`false` 表示本模型另取了独立假设值，理由写在 `note`。
+  - `note`：换算口径，或另取独立值（`adopted` 为 `false`）的理由，一句话。
+- **关联议程**：写入模型共用假设的待复核问题时，`agenda.open_questions[].origin` 填 `model`（拥有方模型改版后，本模型复核是否继续采用）。
+- **`prior_forecast_check`**：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值，结构为 `{period, prior_version, items[]}`（三项均必填，`prior_version` 填上一版本的 id，如 v1）。`items[]` 每项必填 `name`、`forecast`（上一版预测）、`actual`；按需填写 `consensus`（财报前一致预期）、`unit`，以及 `closer`（位置 `models.versions[].prior_forecast_check.items[].closer`）：`house` 表示本方模型更接近实际，`consensus` 表示一致预期更接近，`tie` 表示一样接近。
+
 ## 1b. 行业工作区（sector profile，P1）
 
 工作区绑定了 **active 的 sector 覆盖单元**（`coverage_units.enabled` 开启且已登记）时，知识层切换为**行业 profile**；开关关闭或未登记一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
@@ -52,6 +72,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - **公司证据与行业观点矛盾**：在该证据的 `knowledge_refs` 记 `relation=contradicts`（指向行业条目）。行业 agenda 会收到一条"更新候选"（origin=company）；行业分析师核验代表性与适用范围后自行决定是否更新行业结论。
 - **行业引用公司证据**：行业 thesis 证据可记 `relation=supports` / `derived_from` 指向公司证据条目；多家公司引用同一份协会数据不算多份独立证据，口径与期间照实拆。
 - 同一事件只联动一次（按 源工作区+文档+版本+条目+关系 去重）；联动只在有权限的目标上发生（同一所有者或已有共享授权）。
+
 
 ## 2. 按需读取顺序
 

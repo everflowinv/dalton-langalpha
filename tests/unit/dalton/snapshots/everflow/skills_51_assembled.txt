@@ -21135,6 +21135,26 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 | `data/models.json` | `model/<TICKER>-model-v<NN>.xlsx` 版本登记与关键输出单元格 | `knowledge_update(doc="models", ...)` |
 | `verdicts.md` | 最近 60 条事件五词结论日志（全量在 `dalton_verdicts` 表） | `knowledge_append_verdict(...)` |
 
+### 模型登记的可选字段（公司与行业工作区通用）
+
+`data/models.json` 每个版本记录除 `id`、`path`、`created_at`、`reason` 外，可按需填写下列字段。字段都可省略，旧记录照常有效；完整样例见 `references/structured-write-example.md` 第 1 节。
+
+- **关键输出 `key_outputs[]`** 每项可加：
+  - `kind`（位置 `models.versions[].key_outputs[].kind`）：`output` 表示结果类数字，如收入、经营利润、稀释 EPS、每股价值；`driver` 表示驱动假设，如增速、利润率、资本开支。不写时按结果类读。
+  - `basis`：口径，如 GAAP（通用会计准则）、Non-GAAP（非通用会计准则）、公司披露、估算。
+  - `shared_id`：共用输出 id，只用小写字母、数字、下划线，如 equity_value。其他模型引用这个数时用它定位。
+- **`actuals_through`**：模型已填入实际财报的截止期间 `{period, period_end, source}`（`period` 必填，`period_end` 和 `source` 可省略）；登记时间看同一版本的 `created_at`。
+- **`shared_inputs[]`**：本模型引用的其他模型共用输出。每项只有 `name` 和 `ref` 必填，其余按需填写：
+  - `ref`：跨知识引用。`workspace_id` 填拥有方工作区 ID（目标已登记覆盖单元时可补 `unit_id`）；`doc_key` 填 models；`version_no` 填拥有方模型登记的知识版本号（`knowledge_read(doc="models")` 返回的版本号，与模型文件名里的 vNN 是两回事）；`entry_id` 填拥有方的 `shared_id`；`relation` 填 `assumes` 表示直接沿用，填 `derived_from` 表示换算后采用。
+  - `cell`：本模型里放这个数的输入格。
+  - `owner_label`：报告里显示的拥有方代码与模型文件版本，如 ABC v03。
+  - `owner_value`、`unit`、`period`：引用时拥有方的取值、单位与期间。
+  - `own_value`：本模型实际取值。
+  - `adopted`：`true` 表示采用拥有方的假设，按 `derived_from` 换算后继续采用也算 `true`；`false` 表示本模型另取了独立假设值，理由写在 `note`。
+  - `note`：换算口径，或另取独立值（`adopted` 为 `false`）的理由，一句话。
+- **关联议程**：写入模型共用假设的待复核问题时，`agenda.open_questions[].origin` 填 `model`（拥有方模型改版后，本模型复核是否继续采用）。
+- **`prior_forecast_check`**：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值，结构为 `{period, prior_version, items[]}`（三项均必填，`prior_version` 填上一版本的 id，如 v1）。`items[]` 每项必填 `name`、`forecast`（上一版预测）、`actual`；按需填写 `consensus`（财报前一致预期）、`unit`，以及 `closer`（位置 `models.versions[].prior_forecast_check.items[].closer`）：`house` 表示本方模型更接近实际，`consensus` 表示一致预期更接近，`tie` 表示一样接近。
+
 ## 1b. 行业工作区（sector profile，P1）
 
 工作区绑定了 **active 的 sector 覆盖单元**（`coverage_units.enabled` 开启且已登记）时，知识层切换为**行业 profile**；开关关闭或未登记一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
@@ -21163,6 +21183,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - **公司证据与行业观点矛盾**：在该证据的 `knowledge_refs` 记 `relation=contradicts`（指向行业条目）。行业 agenda 会收到一条"更新候选"（origin=company）；行业分析师核验代表性与适用范围后自行决定是否更新行业结论。
 - **行业引用公司证据**：行业 thesis 证据可记 `relation=supports` / `derived_from` 指向公司证据条目；多家公司引用同一份协会数据不算多份独立证据，口径与期间照实拆。
 - 同一事件只联动一次（按 源工作区+文档+版本+条目+关系 去重）；联动只在有权限的目标上发生（同一所有者或已有共享授权）。
+
 
 ## 2. 按需读取顺序
 
@@ -21367,10 +21388,17 @@ Three things per sector: the metrics a pillar can actually rest on, the warning 
 
 ## 1. `models` 写入样例（当 `calc.method = "reference"` 引用模型单元格时先行登记）
 
+`v1` 是最简登记；`v2` 示范可选字段（字段说明见 `SKILL.md`「模型登记的可选字段」）：
+
+- `key_outputs[]`：`kind`（`output` 结果类 / `driver` 驱动假设）、`basis`（口径）、`shared_id`（共用输出 id，供其他模型引用）；
+- `actuals_through`：模型已填入实际财报的截止期间；
+- `shared_inputs[]`：本模型引用的其他模型共用输出，每项只有 `name` 和 `ref` 必填。`ref` 的 `version_no` 是拥有方模型登记的知识版本号（样例中为 7），`owner_label` 里的 v03 是拥有方的模型文件版本，两者各记各的；`entry_id` 填拥有方的 `shared_id`；按 `derived_from` 换算后继续采用，`adopted` 填 `true`；
+- `prior_forecast_check`：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值。
+
 ```json
 {
   "schema_version": 1,
-  "current": "v1",
+  "current": "v2",
   "versions": [
     {
       "id": "v1",
@@ -21387,6 +21415,77 @@ Three things per sector: the metrics a pillar can actually rest on, the warning 
           "period": "FY2027"
         }
       ]
+    },
+    {
+      "id": "v2",
+      "path": "model/META-model-v02.xlsx",
+      "created_at": "2026-10-30T12:00:00Z",
+      "reason": "3Q26 业绩后更新：填入实际值并调整广告单价假设",
+      "recalculated": true,
+      "actuals_through": {"period": "3Q26", "period_end": "2026-09-30", "source": "3Q26 10-Q"},
+      "key_outputs": [
+        {
+          "name": "DCF 基准每股价值",
+          "cell": "DCF!G18",
+          "value": 690.0,
+          "unit": "USD",
+          "period": "FY2027",
+          "kind": "output"
+        },
+        {
+          "name": "稀释 EPS",
+          "cell": "Model!F42",
+          "value": 29.4,
+          "unit": "per_share",
+          "period": "FY2027",
+          "kind": "output",
+          "basis": "GAAP"
+        },
+        {
+          "name": "股权总价值",
+          "cell": "DCF!G16",
+          "value": 1750,
+          "unit": "USD_bn",
+          "period": "FY2027",
+          "kind": "output",
+          "shared_id": "equity_value"
+        },
+        {
+          "name": "广告单价同比增速",
+          "cell": "Model!F12",
+          "value": 9.0,
+          "unit": "pct",
+          "period": "FY2027",
+          "kind": "driver"
+        }
+      ],
+      "shared_inputs": [
+        {
+          "name": "被投公司股权总价值",
+          "cell": "Inputs!C8",
+          "ref": {
+            "workspace_id": "6f1c2a4e-8b3d-4c5a-9e7f-0a1b2c3d4e5f",
+            "doc_key": "models",
+            "version_no": 7,
+            "entry_id": "equity_value",
+            "relation": "derived_from"
+          },
+          "owner_label": "ABC v03",
+          "owner_value": 180,
+          "unit": "USD_bn",
+          "period": "FY2027",
+          "own_value": 3.6,
+          "adopted": true,
+          "note": "持股 2% × 股权总价值 = 本模型持股价值"
+        }
+      ],
+      "prior_forecast_check": {
+        "period": "3Q26",
+        "prior_version": "v1",
+        "items": [
+          {"name": "广告单价同比增速", "forecast": 8.0, "consensus": 6.0, "actual": 9.5, "unit": "pct", "closer": "house"}
+        ]
+      }
     }
   ]
 }

@@ -10,10 +10,17 @@
 
 ## 1. `models` 写入样例（当 `calc.method = "reference"` 引用模型单元格时先行登记）
 
+`v1` 是最简登记；`v2` 示范可选字段（字段说明见 `SKILL.md`「模型登记的可选字段」）：
+
+- `key_outputs[]`：`kind`（`output` 结果类 / `driver` 驱动假设）、`basis`（口径）、`shared_id`（共用输出 id，供其他模型引用）；
+- `actuals_through`：模型已填入实际财报的截止期间；
+- `shared_inputs[]`：本模型引用的其他模型共用输出，每项只有 `name` 和 `ref` 必填。`ref` 的 `version_no` 是拥有方模型登记的知识版本号（样例中为 7），`owner_label` 里的 v03 是拥有方的模型文件版本，两者各记各的；`entry_id` 填拥有方的 `shared_id`；按 `derived_from` 换算后继续采用，`adopted` 填 `true`；
+- `prior_forecast_check`：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值。
+
 ```json
 {
   "schema_version": 1,
-  "current": "v1",
+  "current": "v2",
   "versions": [
     {
       "id": "v1",
@@ -30,6 +37,77 @@
           "period": "FY2027"
         }
       ]
+    },
+    {
+      "id": "v2",
+      "path": "model/META-model-v02.xlsx",
+      "created_at": "2026-10-30T12:00:00Z",
+      "reason": "3Q26 业绩后更新：填入实际值并调整广告单价假设",
+      "recalculated": true,
+      "actuals_through": {"period": "3Q26", "period_end": "2026-09-30", "source": "3Q26 10-Q"},
+      "key_outputs": [
+        {
+          "name": "DCF 基准每股价值",
+          "cell": "DCF!G18",
+          "value": 690.0,
+          "unit": "USD",
+          "period": "FY2027",
+          "kind": "output"
+        },
+        {
+          "name": "稀释 EPS",
+          "cell": "Model!F42",
+          "value": 29.4,
+          "unit": "per_share",
+          "period": "FY2027",
+          "kind": "output",
+          "basis": "GAAP"
+        },
+        {
+          "name": "股权总价值",
+          "cell": "DCF!G16",
+          "value": 1750,
+          "unit": "USD_bn",
+          "period": "FY2027",
+          "kind": "output",
+          "shared_id": "equity_value"
+        },
+        {
+          "name": "广告单价同比增速",
+          "cell": "Model!F12",
+          "value": 9.0,
+          "unit": "pct",
+          "period": "FY2027",
+          "kind": "driver"
+        }
+      ],
+      "shared_inputs": [
+        {
+          "name": "被投公司股权总价值",
+          "cell": "Inputs!C8",
+          "ref": {
+            "workspace_id": "6f1c2a4e-8b3d-4c5a-9e7f-0a1b2c3d4e5f",
+            "doc_key": "models",
+            "version_no": 7,
+            "entry_id": "equity_value",
+            "relation": "derived_from"
+          },
+          "owner_label": "ABC v03",
+          "owner_value": 180,
+          "unit": "USD_bn",
+          "period": "FY2027",
+          "own_value": 3.6,
+          "adopted": true,
+          "note": "持股 2% × 股权总价值 = 本模型持股价值"
+        }
+      ],
+      "prior_forecast_check": {
+        "period": "3Q26",
+        "prior_version": "v1",
+        "items": [
+          {"name": "广告单价同比增速", "forecast": 8.0, "consensus": 6.0, "actual": 9.5, "unit": "pct", "closer": "house"}
+        ]
+      }
     }
   ]
 }
