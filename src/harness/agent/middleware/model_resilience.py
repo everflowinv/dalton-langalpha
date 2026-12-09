@@ -76,13 +76,14 @@ from src.observability.langsmith_run import stamp_run
 # DALTON-HOOK(quota-exhaustion): Dalton quota/cooldown, Antigravity capacity retry,
 # channel fallback, and middleware helpers extracted to src.dalton.llm.model_resilience_dalton.
 from src.dalton.llm.model_resilience_dalton import (
+    DaltonResilienceMixin,
+    DaltonUpstream,
     DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS as DEFAULT_QUOTA_EXHAUSTION_TTL_SECONDS,
     _ANTIGRAVITY_CAPACITY_MAX_STEP_DELAY,
     _ANTIGRAVITY_CAPACITY_MAX_TOTAL_WAIT_S as _ANTIGRAVITY_CAPACITY_MAX_TOTAL_WAIT_S,
     _ANTIGRAVITY_CAPACITY_MIN_BACKOFF_FACTOR,
     _ANTIGRAVITY_CAPACITY_MIN_INITIAL_DELAY,
     _COOLDOWN_REASON_RANK as _COOLDOWN_REASON_RANK,
-    _EXPLICIT_SUBSCRIPTION_QUOTA_PHRASES,
     _HKT as _HKT,
     _QUOTA_EXHAUSTED_REDIS_PREFIX as _QUOTA_EXHAUSTED_REDIS_PREFIX,
     _UPSERT_QUOTA_COOLDOWN_LUA as _UPSERT_QUOTA_COOLDOWN_LUA,
@@ -100,45 +101,16 @@ from src.dalton.llm.model_resilience_dalton import (
     _stable_lane as _stable_lane,
     _sync_refusal_dict_until as _sync_refusal_dict_until,
     _with_synced_refusal_until as _with_synced_refusal_until,
-    acall_single_candidate as _dalton_acall_single_candidate,
-    anext_tried as _dalton_anext_tried,
-    apply_remote_quota_state as _dalton_apply_remote_quota_state,
-    aquota_skipped as _dalton_aquota_skipped,
-    aremember_quota_exhausted as _dalton_aremember_quota_exhausted,
-    build_benched_refusal as _dalton_build_benched_refusal,
-    build_quota_redis_payload as _dalton_build_quota_redis_payload,
     check_oauth_quota_cooldown as check_oauth_quota_cooldown,
     check_oauth_quota_cooldown_info as check_oauth_quota_cooldown_info,
     classify_dalton_override as _dalton_classify_override,
-    credit_gate_exhausted as _dalton_credit_gate_exhausted,
-    current_lane as _dalton_current_lane,
-    deserialize_provider_refusal as _dalton_deserialize_provider_refusal,
-    emit_fallback_once as _dalton_emit_fallback_once,
-    evaluate_cooldown as _dalton_evaluate_cooldown,
-    extract_provider_reset_at as _dalton_extract_provider_reset_at,
-    fits_capacity_retry_budget as _dalton_fits_capacity_retry_budget,
     format_quota_cooldown_message as format_quota_cooldown_message,
-    freeze_cooldown_refusal as _dalton_freeze_cooldown_refusal,
     is_channel_fallback_eligible as _dalton_is_channel_fallback_eligible,
-    is_confirmed_subscription_quota as _dalton_is_confirmed_subscription_quota,
     maybe_switch_channel_quota_fallback as _dalton_maybe_switch_channel_quota_fallback,
-    notify_bench_switch as _dalton_notify_bench_switch,
-    parse_provider_reset_value as _dalton_parse_provider_reset_value,
-    quota_horizon_s as _dalton_quota_horizon_s,
-    quota_redis_key,
-    quota_skipped as _dalton_quota_skipped,
-    raise_run_exhausted as _dalton_raise_run_exhausted,
+    quota_redis_key as quota_redis_key,  # DALTON-HOOK(quota-exhaustion)
     record_model_failure_health as _dalton_record_model_failure_health,
-    remember_quota_exhausted as _dalton_remember_quota_exhausted,
-    remember_quota_exhausted_local as _dalton_remember_quota_exhausted_local,
     run_active_channel_fallback as _dalton_run_active_channel_fallback,
-    run_sync_cache_call as _dalton_run_sync_cache_call,
-    serialize_provider_refusal as _dalton_serialize_provider_refusal,
-    sync_redis_get as _dalton_sync_redis_get,
-    sync_redis_set as _dalton_sync_redis_set,
-    try_channel_quota_fallback as _dalton_try_channel_quota_fallback,
-    turn_deadline_remaining_s as _dalton_turn_deadline_remaining_s,
-    with_fallback_identity as _dalton_with_fallback_identity,
+    scrub_error_text,  # DALTON-HOOK(fallback-reason-log)
 )
 
 if TYPE_CHECKING:
@@ -257,14 +229,7 @@ def _refuse_unfinished(response: Any) -> None:
 
 def _summarize_error(exc: BaseException) -> str:
     text = str(exc) or type(exc).__name__
-    # DALTON-HOOK(fallback-reason-log): scrub credentials before logging or
-    # checkpointing fallback error text.
-    try:
-        from src.utils.error_text import sanitize_error_text
-
-        text = sanitize_error_text(text)
-    except Exception:
-        pass
+    text = scrub_error_text(text)  # DALTON-HOOK(fallback-reason-log)
     return text[:_ERROR_SUMMARY_MAX_CHARS]
 
 
@@ -359,7 +324,7 @@ class _AttemptRecord:
     attempts: int
 
 
-class ModelResilienceMiddleware(AgentMiddleware):
+class ModelResilienceMiddleware(DaltonResilienceMixin, AgentMiddleware):  # DALTON-HOOK(quota-exhaustion)
     """Retry + fallback across models with client-visible progress events.
 
     One instance is shared across the main and subagent stacks, so all loop
@@ -380,15 +345,12 @@ class ModelResilienceMiddleware(AgentMiddleware):
         max_delay: float = 60.0,
         jitter: bool = True,
         compacts_overflow: bool = False,
-        user_id: str | None = None,
-        # DALTON-HOOK(quota-exhaustion): optional per-turn channel chat $0 subscription fallback controller
-        channel_quota_fallback: Any = None,
+        user_id: str | None = None,  # DALTON-HOOK(quota-exhaustion)
+        channel_quota_fallback: Any = None,  # DALTON-HOOK(quota-exhaustion)
     ) -> None:
         super().__init__()
         self.primary_name = primary_name
         self.primary_client = primary_client
-        self.user_id = user_id
-        self._channel_quota_fallback = channel_quota_fallback  # DALTON-HOOK(quota-exhaustion)
         # Repeats only; the model a request targets is dropped per request,
         # as the instance is shared into subagents on other models.
         self.fallbacks = _distinct(list(fallbacks or []), None)
@@ -402,34 +364,17 @@ class ModelResilienceMiddleware(AgentMiddleware):
         # moves down the chain like any other refusal, where a fallback with a
         # longer window may take it.
         self.compacts_overflow = compacts_overflow
-        # DALTON-HOOK(oauth-dispatch): clients rebuilt after a mid-turn 401, keyed by the
-        # id of the client they replace (kept alongside, so the id cannot be reused). Lives
-        # on this per-build instance only; every later call of the turn uses the fresh one.
-        self._oauth_replacements: dict[int, tuple[Any, Any]] = {}
-        # DALTON-HOOK(quota-exhaustion): candidates this run has judged out of
-        # quota — a 402 balance refusal or a quota 429 whose reset outlasts
-        # every backoff below — as ``name -> (refills_at_monotonic, refusal)``.
-        # Instance state, like the OAuth replacements above: the instance is
-        # built per turn and shared with its subagents, so the memory lasts
-        # exactly one run and crosses no process boundary. A named horizon
-        # re-admits the candidate once it has elapsed, so a short Retry-After
-        # never benches a model for a whole turn.
-        self._quota_exhausted: dict[str, tuple[float, Exception]] = {}
-        # DALTON-HOOK(quota-exhaustion): (lane, benched, switched-to) pairs a
-        # bench-driven switch has already announced this run.
-        self._quota_notified: set[tuple[str, str, str]] = set()
+        self._dalton_init_state(  # DALTON-HOOK(quota-exhaustion)
+            user_id=user_id, channel_quota_fallback=channel_quota_fallback
+        )
 
-    def _current_client(self, client: Any) -> Any:  # DALTON-HOOK(oauth-dispatch)
-        hit = self._oauth_replacements.get(id(client))
-        return hit[1] if hit is not None and hit[0] is client else client
+    @property
+    def _dalton_upstream(self) -> DaltonUpstream:  # DALTON-HOOK(quota-exhaustion)
+        return DaltonUpstream(_AttemptRecord, _answering, _refuse_unfinished, _stripped_ids)
 
-    async def _refresh_oauth_client(self, base: Any, failed: Any) -> Any | None:  # DALTON-HOOK(oauth-dispatch)
-        from src.dalton.llm.oauth_refresh import rebuild_oauth_client
-
-        fresh = await rebuild_oauth_client(failed)
-        if fresh is not None:
-            self._oauth_replacements[id(base)] = (base, fresh)
-        return fresh
+    def _quota_redis_key(self, name: str, client: Any = None) -> str | None:  # DALTON-HOOK(quota-exhaustion)
+        target = self._current_client(self.primary_client if client is None else client)
+        return quota_redis_key(name, target, user_id=self.user_id)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -448,17 +393,6 @@ class ModelResilienceMiddleware(AgentMiddleware):
             self._catalog_name(request)
             or api_model_id(request.model)
             or type(request.model).__name__
-        )
-
-    def _with_fallback_identity(  # DALTON-HOOK(model-fallback-identity)
-        self,
-        req: ModelRequest,
-        original_request: ModelRequest,
-        fallback_name: str,
-        fallback_client: Any,
-    ) -> ModelRequest:
-        return _dalton_with_fallback_identity(
-            self, req, original_request, fallback_name, fallback_client
         )
 
     def _calculate_delay(
@@ -485,15 +419,6 @@ class ModelResilienceMiddleware(AgentMiddleware):
             if capacity_backoff:  # DALTON-HOOK(antigravity-capacity-retry)
                 delay = min(delay, cap)
         return delay
-
-    @staticmethod
-    def _turn_deadline_remaining_s() -> float | None:  # DALTON-HOOK(antigravity-capacity-retry)
-        return _dalton_turn_deadline_remaining_s()
-
-    def _fits_capacity_retry_budget(  # DALTON-HOOK(antigravity-capacity-retry)
-        self, delay: float, waited_s: float
-    ) -> bool:
-        return _dalton_fits_capacity_retry_budget(self, delay, waited_s)
 
     @staticmethod
     def _emit(payload: dict[str, Any]) -> None:
@@ -627,7 +552,7 @@ class ModelResilienceMiddleware(AgentMiddleware):
             # Exceptions with __slots__ reject arbitrary attributes; the
             # primary error still surfaces, just without the trace.
             pass
-        logger.warning(
+        logger.warning(  # DALTON-HOOK(fallback-reason-log)
             "[ModelResilience] Context overflow, left to compaction"
             if raised is not None and self._hands_up(raised)
             else "[ModelResilience] All models exhausted",
@@ -638,30 +563,6 @@ class ModelResilienceMiddleware(AgentMiddleware):
 
     def _hands_up(self, exc: Exception) -> bool:
         return self.compacts_overflow and is_context_overflow(exc)
-
-    def _build_benched_refusal(  # DALTON-HOOK(antigravity-series)
-        self, primary_name: str, remembered: tuple[float, Exception]
-    ) -> tuple[Exception, int | None]:
-        return _dalton_build_benched_refusal(self, primary_name, remembered)
-
-    def _raise_run_exhausted(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        records: list[_AttemptRecord],
-        candidates: list[tuple[str, Any | None]],
-        request: ModelRequest,
-        *,
-        primary_skipped: bool | None = None,
-        raised: Exception | None = None,
-    ) -> NoReturn:
-        return _dalton_raise_run_exhausted(
-            self,
-            records,
-            candidates,
-            request,
-            attempt_record_cls=_AttemptRecord,
-            primary_skipped=primary_skipped,
-            raised=raised,
-        )
 
     def _raise_overflow(self, records: list[_AttemptRecord], exc: Exception) -> NoReturn:
         """Hand an overflow up to compaction, which sits outside this middleware.
@@ -705,245 +606,6 @@ class ModelResilienceMiddleware(AgentMiddleware):
             ):
                 return j
         return None
-
-    @staticmethod
-    def _credit_gate_exhausted() -> bool:  # DALTON-HOOK(budget-gate)
-        return _dalton_credit_gate_exhausted()
-
-    def _retry_budget_s(self) -> float:  # DALTON-HOOK(quota-exhaustion)
-        """The whole backoff this middleware could wait out on one candidate,
-        without jitter — the yardstick a quota reset horizon is weighed
-        against."""
-        return sum(
-            min(self.initial_delay * (self.backoff_factor**i), self.max_delay)
-            for i in range(self.max_retries)
-        )
-
-    def _quota_horizon_s(self, exc: Exception) -> float | None:  # DALTON-HOOK(quota-exhaustion)
-        return _dalton_quota_horizon_s(exc)
-
-    def _local_quota_skipped(self, scope_key: str) -> bool:  # DALTON-HOOK(antigravity-series)
-        """Whether ``scope_key`` is still benched locally in this middleware instance."""
-        benched = self._quota_exhausted.get(scope_key)
-        return benched is not None and time.monotonic() < benched[0]
-
-    _EXPLICIT_SUBSCRIPTION_QUOTA_PHRASES = _EXPLICIT_SUBSCRIPTION_QUOTA_PHRASES  # DALTON-HOOK(antigravity-series)
-
-    @staticmethod
-    def _is_confirmed_subscription_quota(  # DALTON-HOOK(antigravity-series)
-        exc: BaseException, orig_refusal: Any
-    ) -> bool:
-        return _dalton_is_confirmed_subscription_quota(exc, orig_refusal)
-
-    @staticmethod
-    def _freeze_cooldown_refusal(  # DALTON-HOOK(antigravity-series)
-        exc: Exception,
-        horizon: float,
-        *,
-        now_epoch: float | None = None,
-        orig_refusal: Any = None,
-    ) -> tuple[Any, float | None]:
-        return _dalton_freeze_cooldown_refusal(
-            exc, horizon, now_epoch=now_epoch, orig_refusal=orig_refusal
-        )
-
-    @staticmethod
-    def _parse_provider_reset_value(  # DALTON-HOOK(quota-exhaustion)
-        raw: Any, now_epoch: float
-    ) -> Any:
-        return _dalton_parse_provider_reset_value(raw, now_epoch)
-
-    @staticmethod
-    def _extract_provider_reset_at(  # DALTON-HOOK(quota-exhaustion)
-        exc: BaseException, orig_refusal: Any, *, now_epoch: float
-    ) -> Any:
-        return _dalton_extract_provider_reset_at(exc, orig_refusal, now_epoch=now_epoch)
-
-    def _evaluate_cooldown(  # DALTON-HOOK(antigravity-series)
-        self, exc: Exception, *, now_epoch: float | None = None
-    ) -> tuple[float | None, Any, float | None]:
-        return _dalton_evaluate_cooldown(self, exc, now_epoch=now_epoch)
-
-    @staticmethod
-    def _serialize_provider_refusal(refusal: Any) -> dict[str, Any] | None:  # DALTON-HOOK(antigravity-series)
-        return _dalton_serialize_provider_refusal(refusal)
-
-    @staticmethod
-    def _deserialize_provider_refusal(  # DALTON-HOOK(antigravity-series)
-        raw: Any,
-        *,
-        status_code: int | None,
-        expires_at: float | None,
-    ) -> Any:
-        return _dalton_deserialize_provider_refusal(
-            raw, status_code=status_code, expires_at=expires_at
-        )
-
-    def _apply_remote_quota_state(  # DALTON-HOOK(antigravity-series)
-        self, scope_key: str, name: str, data: Any
-    ) -> bool:
-        return _dalton_apply_remote_quota_state(self, scope_key, name, data)
-
-    @staticmethod
-    def _build_quota_redis_payload(  # DALTON-HOOK(quota-exhaustion)
-        name: str,
-        horizon: float,
-        exc: Exception,
-        *,
-        frozen_refusal: Any = None,
-        frozen_expires_at: float | None = None,
-        now_epoch: float | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        return _dalton_build_quota_redis_payload(
-            name,
-            horizon,
-            exc,
-            frozen_refusal=frozen_refusal,
-            frozen_expires_at=frozen_expires_at,
-            now_epoch=now_epoch,
-        )
-
-    @staticmethod
-    def _run_sync_cache_call(coro_fn: Callable[[], Awaitable[Any]]) -> Any:  # DALTON-HOOK(quota-exhaustion)
-        return _dalton_run_sync_cache_call(coro_fn)
-
-    def _sync_redis_get(self, redis_key: str) -> Any:  # DALTON-HOOK(quota-exhaustion)
-        return _dalton_sync_redis_get(self, redis_key)
-
-    def _sync_redis_set(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        redis_key: str,
-        payload: dict[str, Any],
-        ttl_s: int,
-        *,
-        now_epoch: float | None = None,
-    ) -> None:
-        return _dalton_sync_redis_set(
-            self, redis_key, payload, ttl_s, now_epoch=now_epoch
-        )
-
-    def _quota_skipped(  # DALTON-HOOK(antigravity-series)
-        self, name: str, client: Any = None
-    ) -> bool:
-        return _dalton_quota_skipped(self, name, client)
-
-    def _quota_redis_key(  # DALTON-HOOK(quota-exhaustion)
-        self, name: str, client: Any = None
-    ) -> str | None:
-        """Coordination key scoped by credential owner, provider, vendor/model, and subscription account."""
-        target = self._current_client(self.primary_client if client is None else client)
-        return quota_redis_key(name, target, user_id=self.user_id)
-
-    def _quota_scope_key(  # DALTON-HOOK(antigravity-series)
-        self, name: str, client: Any = None
-    ) -> str:
-        """Unified local/Redis cooldown scope key; falls back to ``local:model:<name>``."""
-        redis_key = self._quota_redis_key(name, client)
-        return redis_key if redis_key is not None else f"local:model:{name}"
-
-    async def _aquota_skipped(  # DALTON-HOOK(antigravity-series)
-        self, name: str, client: Any = None
-    ) -> bool:
-        return await _dalton_aquota_skipped(self, name, client)
-
-    def _remember_quota_exhausted_local(  # DALTON-HOOK(antigravity-series)
-        self,
-        scope_key: str,
-        horizon: float,
-        exc: Exception,
-        *,
-        frozen_refusal: Any = None,
-        frozen_expires_at: float | None = None,
-        now_epoch: float | None = None,
-    ) -> None:
-        return _dalton_remember_quota_exhausted_local(
-            self,
-            scope_key,
-            horizon,
-            exc,
-            frozen_refusal=frozen_refusal,
-            frozen_expires_at=frozen_expires_at,
-            now_epoch=now_epoch,
-        )
-
-    def _remember_quota_exhausted(  # DALTON-HOOK(antigravity-series)
-        self,
-        name: str,
-        horizon: float,
-        exc: Exception,
-        client: Any = None,
-        *,
-        frozen_refusal: Any = None,
-        frozen_expires_at: float | None = None,
-        now_epoch: float | None = None,
-    ) -> None:
-        return _dalton_remember_quota_exhausted(
-            self,
-            name,
-            horizon,
-            exc,
-            client,
-            frozen_refusal=frozen_refusal,
-            frozen_expires_at=frozen_expires_at,
-            now_epoch=now_epoch,
-        )
-
-    async def _aremember_quota_exhausted(  # DALTON-HOOK(antigravity-series)
-        self,
-        name: str,
-        horizon: float,
-        exc: Exception,
-        client: Any = None,
-        *,
-        frozen_refusal: Any = None,
-        frozen_expires_at: float | None = None,
-        now_epoch: float | None = None,
-    ) -> None:
-        return await _dalton_aremember_quota_exhausted(
-            self,
-            name,
-            horizon,
-            exc,
-            client,
-            frozen_refusal=frozen_refusal,
-            frozen_expires_at=frozen_expires_at,
-            now_epoch=now_epoch,
-        )
-
-    async def _anext_tried(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        request: ModelRequest,
-        candidates: list[tuple[str, Any | None]],
-        index: int,
-        refused_at: float | None,
-    ) -> int | None:
-        return await _dalton_anext_tried(self, request, candidates, index, refused_at)
-
-    def _lane(self) -> str:  # DALTON-HOOK(quota-exhaustion)
-        return _dalton_current_lane()
-
-    def _emit_fallback_once(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        record: _AttemptRecord,
-        to_model: str,
-        to_client: Any,
-        request: ModelRequest,
-        *,
-        from_is_primary: bool,
-    ) -> None:
-        return _dalton_emit_fallback_once(
-            self, record, to_model, to_client, request, from_is_primary=from_is_primary
-        )
-
-    def _notify_bench_switch(  # DALTON-HOOK(antigravity-series)
-        self,
-        request: ModelRequest,
-        candidates: list[tuple[str, Any | None]],
-        index: int,
-    ) -> None:
-        return _dalton_notify_bench_switch(
-            self, request, candidates, index, attempt_record_cls=_AttemptRecord
-        )
 
     def _candidates(self, request: ModelRequest) -> list[tuple[str, Any | None]]:
         primary = (self._primary_display_name(request), None)
@@ -1274,51 +936,6 @@ class ModelResilienceMiddleware(AgentMiddleware):
         # DALTON-HOOK(antigravity-series): forward request and primary_skipped flag.
         return self._raise_run_exhausted(
             records, candidates, request, primary_skipped=primary_skipped
-        )
-
-    async def _acall_single_candidate(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        *,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-        name: str,
-        client: Any,
-        index: int,
-    ) -> tuple[ModelCallResult | None, _AttemptRecord | None]:
-        return await _dalton_acall_single_candidate(
-            self,
-            request=request,
-            handler=handler,
-            name=name,
-            client=client,
-            index=index,
-            answering_ctx=_answering,
-            refuse_unfinished=_refuse_unfinished,
-            stripped_ids=_stripped_ids,
-            attempt_record_cls=_AttemptRecord,
-        )
-
-    async def _try_channel_quota_fallback(  # DALTON-HOOK(quota-exhaustion)
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-        *,
-        primary_name: str,
-        primary_client: Any,
-        primary_exc: Exception,
-        records: list[_AttemptRecord],
-        initial_tried: set[str] | None = None,
-    ) -> ModelCallResult | None:
-        return await _dalton_try_channel_quota_fallback(
-            self,
-            request,
-            handler,
-            primary_name=primary_name,
-            primary_client=primary_client,
-            primary_exc=primary_exc,
-            records=records,
-            attempt_record_cls=_AttemptRecord,
-            initial_tried=initial_tried,
         )
 
     async def awrap_model_call(
