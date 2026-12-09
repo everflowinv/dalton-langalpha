@@ -239,7 +239,7 @@ async def test_non_user_turn_is_refused(cfg):
             {"model": "gemini-4-neon-high-oauth"}, config=cfg
         )
 
-    assert "拒绝切换模型" in result
+    assert "拒绝修改" in result
     switch_spy.assert_not_awaited()
 
 
@@ -1587,7 +1587,7 @@ async def test_automation_turn_refuses_when_previous_turn_had_user_steer_without
             config=cfg,
         )
 
-    assert "拒绝切换模型" in result
+    assert "拒绝修改" in result
     switch_spy.assert_not_awaited()
 
 
@@ -2127,7 +2127,7 @@ async def test_retry_of_automation_turn_is_refused_by_tool():
             config=retry_graph_cfg,
         )
 
-    assert "拒绝切换模型" in result
+    assert "拒绝修改" in result
     switch_spy.assert_not_awaited()
 
 

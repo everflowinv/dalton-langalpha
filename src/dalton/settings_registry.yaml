@@ -645,31 +645,31 @@ settings:
   - key: thread.title
     stored_in: conversation_threads.title
     web_entry: 侧栏对话列表 → 重命名对话
-    cos: missing
+    cos: tool:manage_threads
     profiles: [everflow, core]
 
   - key: thread.is_pinned
     stored_in: conversation_threads.is_pinned
     web_entry: 侧栏对话列表 → 置顶/取消置顶
-    cos: missing
+    cos: tool:manage_threads
     profiles: [everflow, core]
 
   - key: thread.archived
     stored_in: conversation_threads.archived_at
     web_entry: 侧栏对话列表 → 归档/取消归档对话
-    cos: missing
+    cos: tool:manage_threads
     profiles: [everflow, core]
 
   - key: thread.reasoning_effort
     stored_in: conversation_threads.reasoning_effort
     web_entry: 对话输入区 → 单对话思考强度
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
 
   - key: thread.fast_mode
     stored_in: conversation_threads.fast_mode
     web_entry: 对话输入区 → 单对话快速模式
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
 
   - key: thread.subagents_allowed
