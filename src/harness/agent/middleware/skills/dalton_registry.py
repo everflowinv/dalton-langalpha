@@ -51,6 +51,20 @@ DALTON_SKILLS_DIR: Path = (
     Path(__file__).resolve().parents[5] / "plugins" / "dalton" / "skills"
 )
 
+# Written into the Core release package (`TRIMMED_SKILLS_FILE` in
+# scripts/standalone/release_exclusions.py): one name per line for each
+# built-in skill the package trims. Absent from a full checkout.
+RELEASE_TRIMMED_FILE: Path = DALTON_SKILLS_DIR / ".release_trimmed"
+_RELEASE_TRIMMED_SKILLS: frozenset[str] = frozenset(
+    line.strip()
+    for line in (
+        RELEASE_TRIMMED_FILE.read_text(encoding="utf-8").splitlines()
+        if RELEASE_TRIMMED_FILE.is_file()
+        else ()
+    )
+    if line.strip()
+)
+
 # DALTON-HOOK(skills-registry): per-profile skill overrides shipped by deployment plugins.
 _SKILL_OVERRIDE_FILES: tuple[Path, ...] = tuple(
     sorted(DALTON_SKILLS_DIR.parents[1].glob("*/skill_overrides.yaml"))
@@ -261,9 +275,10 @@ def disabled_dalton_skills(
     *,
     capabilities: frozenset[CapabilityId] | None = None,
 ) -> frozenset[str]:
-    """Return built-in Dalton skill names currently disabled by capabilities."""
+    """Return built-in Dalton skill names currently disabled by capabilities,
+    plus those the release package trimmed (a restored backup may still hold them)."""
     active = effective_capabilities() if capabilities is None else capabilities
-    return frozenset(
+    return _RELEASE_TRIMMED_SKILLS | frozenset(
         name
         for name in DALTON_SKILL_CAPABILITY_MAP
         if not is_dalton_skill_enabled(name, capabilities=active)

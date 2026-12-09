@@ -651,10 +651,9 @@ def shared_tier(entry):
     return entry.get("owner") == "platform" or entry.get("sourceType") == MANAGED_SOURCE_TYPE
 
 
-def unpin_shared_copies(served, own, disabled_managed=(), platform_skills=None):
+def unpin_shared_copies(served, own, disabled_managed=()):
     """Drop this tier's copies of skills the shared tier serves (or that are
-    capability-disabled managed skills, or platform skills this deployment no
-    longer has), entries and dirs alike.
+    capability-disabled managed skills), entries and dirs alike.
 
     They arrive with a backup taken while the workspace lived at the computer
     root, where the shared tier was its own. Left as real dirs they would
@@ -673,16 +672,8 @@ def unpin_shared_copies(served, own, disabled_managed=(), platform_skills=None):
         # only platform/managed copies (shared_tier) are ever unpinned.
         # DALTON-HOOK(standalone-core): drop capability-disabled managed copies
         # restored into a workspace tier so they cannot shadow core filtering.
-        # A platform-owned entry for a name outside ``platform_skills`` (e.g. a
-        # skill the release package strips) is stale too.
-        retired = (
-            platform_skills is not None
-            and isinstance(entry, dict)
-            and entry.get("owner") == "platform"
-            and name not in platform_skills
-        )
         if (
-            (name not in served and name not in disabled_managed and not retired)
+            (name not in served and name not in disabled_managed)
             or name in own
             or not isinstance(entry, dict)
             or not shared_tier(entry)
@@ -721,9 +712,6 @@ def run_link():
     prefix = ARGS["targetPrefix"]
     disabled = set(ARGS.get("disabled") or [])
     disabled_managed = set(ARGS.get("disabledManaged") or [])  # DALTON-HOOK(standalone-core)
-    platform_skills = ARGS.get("platformSkills")  # DALTON-HOOK(standalone-core)
-    if platform_skills is not None:
-        platform_skills = set(platform_skills)
     own = set(ARGS.get("own") or [])
     fh = acquire_flock()
     # The shared tier's own copies are the ones being linked to.
@@ -737,9 +725,7 @@ def run_link():
         finally:
             fcntl.flock(shared_fh, fcntl.LOCK_UN)
             shared_fh.close()
-    unpinned = [] if same_tier else unpin_shared_copies(
-        served, own, disabled_managed, platform_skills
-    )
+    unpinned = [] if same_tier else unpin_shared_copies(served, own, disabled_managed)
     # A real dir here is the workspace's own skill, which outranks anything
     # it shares a name with in the shared tier. So does a workspace row whose
     # dir is not here: a link would take the name its restore brings back.
@@ -750,7 +736,7 @@ def run_link():
         p = os.path.join(BASE, name)
         if os.path.isdir(p) and not os.path.islink(p):
             owned.add(name)
-    want = served - owned - own - disabled
+    want = served - owned - own - disabled - disabled_managed  # DALTON-HOOK(standalone-core)
     linked, relinked, pruned, blocked = [], [], [], []
     for name in sorted(want):
         link = os.path.join(BASE, name)
@@ -1059,9 +1045,6 @@ async def link_shared_skills(
     from harness.agent.middleware.skills.dalton_registry import (  # DALTON-HOOK(standalone-core)
         disabled_dalton_skills,
     )
-    from harness.agent.middleware.skills.registry import (  # DALTON-HOOK(standalone-core)
-        builtin_skills,
-    )
 
     payload = await _run(
         sandbox,
@@ -1072,7 +1055,6 @@ async def link_shared_skills(
             "targetPrefix": shared_link_target(base, user_base),
             "disabled": sorted(disabled),
             "disabledManaged": sorted(disabled_dalton_skills()),
-            "platformSkills": sorted(builtin_skills()),
             "own": sorted(own),
         },
         retry_policy=RetryPolicy.SAFE,

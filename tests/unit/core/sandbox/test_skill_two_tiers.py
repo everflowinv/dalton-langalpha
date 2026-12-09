@@ -421,23 +421,21 @@ class TestStaleSharedCopies:
     def test_a_copy_waits_until_the_shared_tier_serves_its_name(self, tiers):
         """A skill promoted to the user tier is ledgered as delivered before the
         asset sync delivers it; dropping the copy then leaves neither."""
-        # DALTON-HOOK(standalone-core): a platform copy waits only for a skill
-        # this deployment has; one it no longer has is dropped (lane 389).
         _skill(tiers.ws, "house-style")
-        _skill(tiers.ws, "run-workflow")
+        _skill(tiers.ws, "retired")
         _ledger(
             tiers.ws,
             {
                 "house-style": {"owner": "user", "sourceType": "langalpha-user"},
-                "run-workflow": _PLATFORM,
+                "retired": _PLATFORM,
             },
         )
 
         result = _link(tiers)
 
         assert result["unpinned"] == []
-        assert _entries(tiers.ws) == {"house-style": "dir", "run-workflow": "dir"}
-        assert _ledgered(tiers.ws) == {"house-style", "run-workflow"}
+        assert _entries(tiers.ws) == {"house-style": "dir", "retired": "dir"}
+        assert _ledgered(tiers.ws) == {"house-style", "retired"}
 
     def test_a_disabled_shared_skill_s_copy_is_dropped_unlinked(self, tiers):
         _skill(tiers.user, "pdf")
