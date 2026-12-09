@@ -290,6 +290,8 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     live_get_db_connection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Step 4b0 pause lifted explicitly so this case keeps holding once 4b lifts it.
+    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
     live_conn, local_pool = live_get_db_connection
     await _ensure_langgraph_tables(local_pool)
 
@@ -786,6 +788,8 @@ async def test_pg_supabase_503_retries_and_fenced_purge_db_rolls_back(
     live_get_db_connection,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Step 4b0 pause lifted explicitly so this case keeps holding once 4b lifts it.
+    monkeypatch.setattr(purge_mod, "_PURGE_PAUSED_UNTIL_CONTENT_DELETION", False)
     live_conn, _pool = live_get_db_connection
     admin_uid = f"test-admin-{uuid.uuid4()}"
     target_uid = f"test-retry-{uuid.uuid4()}"
