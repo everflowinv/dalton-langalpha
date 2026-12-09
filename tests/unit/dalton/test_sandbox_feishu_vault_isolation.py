@@ -37,7 +37,7 @@ from src.dalton.app.router import router as dalton_router
 from src.dalton.deployment_credentials import sandbox_scrub as scrub_mod
 from src.dalton.deployment_credentials import sandbox_scrub_store as scrub_store
 from src.dalton.deployment_credentials import snapshot as dc_snapshot
-from src.dalton.services import report_delivery as rd_svc
+from src.dalton.channels.feishu import membership as feishu_membership
 from src.server.database import user_vault_secrets as vault_db
 from src.server.models.computer import ComputerStatus
 from src.server.models.mcp_server import McpServerInput
@@ -1389,11 +1389,11 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
     client_mock.post.return_value = tok_resp
     client_mock.get.return_value = members_resp
 
-    ok, err = await rd_svc.verify_feishu_chat_member(
+    ok, err = await feishu_membership.verify_feishu_chat_member(
         "oc_group_1",
         "ou_member_1",
         get_credentials_fn=create_autospec(
-            rd_svc._resolve_feishu_app_credentials_dict,
+            feishu_membership._resolve_feishu_app_credentials_dict,
             return_value={
                 "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
                 "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,

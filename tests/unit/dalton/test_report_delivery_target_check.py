@@ -15,12 +15,18 @@ import pytest
 from src.dalton.channel_targets import parse_channel_target
 from src.dalton.channels.card_sender import GroupSenderDenial, TargetOption
 from src.dalton.channels.feishu import SENDER as FEISHU_SENDER
+from src.dalton.channels.feishu import membership as feishu_membership
 from src.dalton.services import report_delivery as rd_svc
+
+# Real functions, kept for specs after a test has patched the module.
+_REAL_VERIFY = feishu_membership.verify_feishu_chat_member
+_REAL_GET_OPEN_ID = feishu_membership.get_feishu_open_id_for_user
 
 _ACTOR = "user-internal-1"
 _OWN_DM = "feishu:user:ou_example_own_user"
 _OTHER_DM = "feishu:user:ou_example_other_user"
 _FEISHU_GROUP = "feishu:chat:oc_example_bound_group"
+_FEISHU_GROUP_2 = "feishu:chat:oc_example_second_group"
 _UNBOUND_GROUP = "feishu:chat:oc_example_unbound_group"
 _DISCORD_CHAN = "discord:channel:123456789012345678"
 
@@ -30,6 +36,13 @@ _BINDINGS = [
         "chat_address": "feishu:oc_example_bound_group",
         "target": _FEISHU_GROUP,
         "chat_name": "Bound Group",
+        "workspace_id": None,
+    },
+    {
+        "platform": "feishu",
+        "chat_address": "feishu:oc_example_second_group",
+        "target": _FEISHU_GROUP_2,
+        "chat_name": "Second Group",
         "workspace_id": None,
     },
     {
@@ -54,12 +67,18 @@ def _auto() -> dict[str, Any]:
 
 
 def _fns(
+    monkeypatch: pytest.MonkeyPatch,
     *,
     tier: str = "internal",
     is_member: bool = True,
     member_err: str | None = None,
     open_id: str = "ou_example_own_user",
 ) -> dict[str, Any]:
+    """Precheck keyword functions; also patches the Feishu account and membership lookups."""
+    verify = create_autospec(_REAL_VERIFY, return_value=(is_member, member_err))
+    get_open_id = create_autospec(_REAL_GET_OPEN_ID, return_value=open_id)
+    monkeypatch.setattr(feishu_membership, "verify_feishu_chat_member", verify)
+    monkeypatch.setattr(feishu_membership, "get_feishu_open_id_for_user", get_open_id)
     return {
         "get_tier_fn": create_autospec(rd_svc.get_user_tier, return_value=tier),
         "list_dm_identities_fn": create_autospec(
@@ -69,16 +88,12 @@ def _fns(
         "list_group_bindings_fn": create_autospec(
             rd_svc.list_authorized_group_bindings, return_value=list(_BINDINGS)
         ),
-        "verify_member_fn": create_autospec(
-            rd_svc.verify_feishu_chat_member, return_value=(is_member, member_err)
-        ),
-        "get_feishu_open_id_fn": create_autospec(
-            rd_svc.get_feishu_open_id_for_user, return_value=open_id
-        ),
     }
 
 
-async def _precheck_code(failure_targets: list[str], **fn_kwargs: Any) -> str:
+async def _precheck_code(
+    monkeypatch: pytest.MonkeyPatch, failure_targets: list[str], **fn_kwargs: Any
+) -> str:
     with pytest.raises(rd_svc.ReportDeliveryError) as exc_info:
         await rd_svc.precheck_report_profile_change(
             _ACTOR,
@@ -88,24 +103,27 @@ async def _precheck_code(failure_targets: list[str], **fn_kwargs: Any) -> str:
                 "report_targets": [_OWN_DM],
                 "failure_targets": failure_targets,
             },
-            **_fns(**fn_kwargs),
+            **_fns(monkeypatch, **fn_kwargs),
         )
     return exc_info.value.code
 
 
 @pytest.mark.asyncio
-async def test_precheck_refusal_codes_unchanged() -> None:
-    assert await _precheck_code([_FEISHU_GROUP], is_member=False) == "not_group_member"
-    assert await _precheck_code([_FEISHU_GROUP], open_id="") == "feishu_not_bound"
-    assert await _precheck_code([_DISCORD_CHAN]) == "admin_only_channel"
-    assert await _precheck_code([_UNBOUND_GROUP]) == "unauthorized_group"
-    assert await _precheck_code([_OTHER_DM]) == "dm_not_bound"
-    assert await _precheck_code([_OTHER_DM], tier="admin") == "dm_not_bound"
+async def test_precheck_refusal_codes_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    mp = monkeypatch
+    assert await _precheck_code(mp, [_FEISHU_GROUP], is_member=False) == "not_group_member"
+    assert await _precheck_code(mp, [_FEISHU_GROUP], open_id="") == "feishu_not_bound"
+    assert await _precheck_code(mp, [_DISCORD_CHAN]) == "admin_only_channel"
+    assert await _precheck_code(mp, [_UNBOUND_GROUP]) == "unauthorized_group"
+    assert await _precheck_code(mp, [_OTHER_DM]) == "dm_not_bound"
+    assert await _precheck_code(mp, [_OTHER_DM], tier="admin") == "dm_not_bound"
 
 
 @pytest.mark.asyncio
-async def test_precheck_non_member_keeps_membership_message() -> None:
-    fns = _fns(is_member=False, member_err="你不是该飞书群成员，无法将其设为报告发送对象")
+async def test_precheck_non_member_keeps_membership_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fns = _fns(monkeypatch, is_member=False, member_err="你不是该飞书群成员，无法将其设为报告发送对象")
     with pytest.raises(rd_svc.ReportDeliveryError) as exc_info:
         await rd_svc.precheck_report_profile_change(
             _ACTOR,
@@ -119,13 +137,13 @@ async def test_precheck_non_member_keeps_membership_message() -> None:
         )
     assert exc_info.value.code == "not_group_member"
     assert str(exc_info.value) == "你不是该飞书群成员，无法将其设为报告发送对象"
-    fns["verify_member_fn"].assert_awaited_once_with(
+    feishu_membership.verify_feishu_chat_member.assert_awaited_once_with(
         "oc_example_bound_group", "ou_example_own_user"
     )
 
 
 @pytest.mark.asyncio
-async def test_precheck_member_and_admin_channel_pass() -> None:
+async def test_precheck_member_and_admin_channel_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     res = await rd_svc.precheck_report_profile_change(
         _ACTOR,
         _auto(),
@@ -134,13 +152,13 @@ async def test_precheck_member_and_admin_channel_pass() -> None:
             "report_targets": [_OWN_DM],
             "failure_targets": [_FEISHU_GROUP],
         },
-        **_fns(),
+        **_fns(monkeypatch),
     )
     assert res.group_targets == [_FEISHU_GROUP]
     assert res.target_labels[_FEISHU_GROUP] == f"Bound Group（群，{_FEISHU_GROUP}）"
     assert res.target_labels[_OWN_DM] == f"{_OWN_DM}（本人私信）"
 
-    fns = _fns(tier="admin")
+    fns = _fns(monkeypatch, tier="admin")
     res_admin = await rd_svc.precheck_report_profile_change(
         _ACTOR,
         _auto(),
@@ -152,7 +170,7 @@ async def test_precheck_member_and_admin_channel_pass() -> None:
         **fns,
     )
     assert res_admin.group_targets == [_DISCORD_CHAN]
-    fns["verify_member_fn"].assert_not_awaited()
+    feishu_membership.verify_feishu_chat_member.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -173,30 +191,48 @@ async def test_check_target_for_sender_defaults_owner_to_actor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_precheck_looks_up_account_once_for_many_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fns = _fns(monkeypatch)
+    get_open_id = create_autospec(
+        _REAL_GET_OPEN_ID, side_effect=["ou_example_own_user", ""]
+    )
+    monkeypatch.setattr(feishu_membership, "get_feishu_open_id_for_user", get_open_id)
+    res = await rd_svc.precheck_report_profile_change(
+        _ACTOR,
+        _auto(),
+        {
+            "profile": "daily-filing-alert",
+            "report_targets": [_OWN_DM],
+            "failure_targets": [_FEISHU_GROUP, _FEISHU_GROUP_2],
+        },
+        **fns,
+    )
+    assert res.group_targets == [_FEISHU_GROUP, _FEISHU_GROUP_2]
+    get_open_id.assert_awaited_once_with(_ACTOR)
+    assert feishu_membership.verify_feishu_chat_member.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_feishu_sender_group_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     target = parse_channel_target(_FEISHU_GROUP)
     assert target is not None
-    fns = _fns(is_member=False, member_err=None)
-    denial = await FEISHU_SENDER.check_group_sender(
-        _ACTOR,
-        target,
-        verify_member_fn=fns["verify_member_fn"],
-        get_feishu_open_id_fn=fns["get_feishu_open_id_fn"],
+    _fns(monkeypatch, is_member=False, member_err=None)
+    assert await FEISHU_SENDER.check_group_sender("", target) == GroupSenderDenial(
+        code="feishu_not_bound",
+        message="你尚未绑定飞书账号（open_id），无法核对飞书群成员资格。",
     )
-    assert denial == GroupSenderDenial(
+    assert await FEISHU_SENDER.check_group_sender(
+        "ou_example_own_user", target
+    ) == GroupSenderDenial(
         code="not_group_member", message="你不是该飞书群成员，不能设置发送到此群。"
     )
 
-    ok_fns = _fns()
-    assert (
-        await FEISHU_SENDER.check_group_sender(
-            _ACTOR,
-            target,
-            verify_member_fn=ok_fns["verify_member_fn"],
-            get_feishu_open_id_fn=ok_fns["get_feishu_open_id_fn"],
-        )
-        is None
-    )
+    _fns(monkeypatch)
+    assert await FEISHU_SENDER.member_identity(_ACTOR) == "ou_example_own_user"
+    assert await FEISHU_SENDER.check_group_sender("ou_example_own_user", target) is None
+    assert FEISHU_SENDER.group_label == "群"
 
     list_mock = create_autospec(
         rd_svc.list_authorized_group_bindings, return_value=[_BINDINGS[0]]

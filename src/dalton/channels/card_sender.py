@@ -53,6 +53,8 @@ class ChannelCardSender(Protocol):
     platform: str
     capability: CapabilityId
     card_item_kind: str
+    group_label: str  # how a group of this channel is named in labels
+    unbound_status: str  # listing status when the member has no account here
 
     def supports_cards(self, target: ChannelTarget) -> bool: ...
 
@@ -66,10 +68,25 @@ class ChannelCardSender(Protocol):
         """Groups of this channel that are open for reports."""
         ...
 
+    async def member_identity(self, user_id: str) -> str:
+        """The member's account id on this channel, or ``""`` when none is bound."""
+        ...
+
     async def check_group_sender(
-        self, user_id: str, target: ChannelTarget
+        self, identity: str, target: ChannelTarget
     ) -> GroupSenderDenial | None:
-        """Whether a non-admin member may send to ``target``; ``None`` means yes."""
+        """Whether the member (``member_identity``) may send to ``target``; ``None`` means yes."""
+        ...
+
+    async def group_membership_statuses(
+        self,
+        identity: str,
+        targets: Sequence[ChannelTarget],
+        *,
+        concurrency: int,
+        total_timeout_s: float,
+    ) -> dict[str, tuple[bool, str, str | None]]:
+        """``{canonical: (is_member, status_code, message)}`` for a target listing."""
         ...
 
 

@@ -15,6 +15,7 @@ from starlette.requests import Request
 from src.dalton.database import automation_reports as reports_db
 from src.dalton.report_skills import report_skills
 from src.dalton.services import report_delivery as rd_svc
+from src.dalton.channels.feishu import membership as feishu_membership
 from src.dalton.tools import build_dalton_tools
 from src.dalton.tools import report_delivery_tools as rd_tools
 from src.dalton.tools.report_delivery_tools import create_report_delivery_tools
@@ -188,17 +189,17 @@ def _patch_common_set_deps(
     monkeypatch.setattr(rd_svc, "list_authorized_group_bindings", list_groups_mock)
 
     open_id_mock = create_autospec(
-        rd_svc.get_feishu_open_id_for_user,
+        feishu_membership.get_feishu_open_id_for_user,
         return_value="ou_chao_open_1",
     )
-    monkeypatch.setattr(rd_svc, "get_feishu_open_id_for_user", open_id_mock)
+    monkeypatch.setattr(feishu_membership, "get_feishu_open_id_for_user", open_id_mock)
 
     member_reason = None if is_feishu_member else "你不是该飞书群成员，无法将其设为报告发送对象"
     verify_member_mock = create_autospec(
-        rd_svc.verify_feishu_chat_member,
+        feishu_membership.verify_feishu_chat_member,
         return_value=(is_feishu_member, member_reason),
     )
-    monkeypatch.setattr(rd_svc, "verify_feishu_chat_member", verify_member_mock)
+    monkeypatch.setattr(feishu_membership, "verify_feishu_chat_member", verify_member_mock)
 
     sync_chats_mock = create_autospec(rd_svc.sync_owner_group_chat_settings, return_value=None)
     monkeypatch.setattr(rd_svc, "sync_owner_group_chat_settings", sync_chats_mock)
@@ -866,7 +867,7 @@ async def test_get_diagnostics_profile_inference_and_feishu_member_check(
     import httpx
 
     fake_creds = create_autospec(
-        rd_svc._resolve_feishu_app_credentials_dict,
+        feishu_membership._resolve_feishu_app_credentials_dict,
         return_value={"DALTON_FEISHU_APP_ID": "cli_1", "DALTON_FEISHU_APP_SECRET": "sec_1"},
     )
     client_mock = create_autospec(httpx.AsyncClient, instance=True)
@@ -892,7 +893,7 @@ async def test_get_diagnostics_profile_inference_and_feishu_member_check(
     client_mock.post.return_value = tok_resp
     client_mock.get.side_effect = [p1, p2]
 
-    ok, err = await rd_svc.verify_feishu_chat_member(
+    ok, err = await feishu_membership.verify_feishu_chat_member(
         "oc_group_auth_1",
         "ou_chao_open_1",
         get_credentials_fn=fake_creds,
@@ -1582,9 +1583,9 @@ async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_g
     import asyncio
     import httpx
 
-    rd_svc.clear_feishu_tenant_token_cache()
+    feishu_membership.clear_feishu_tenant_token_cache()
     fake_creds = create_autospec(
-        rd_svc._resolve_feishu_app_credentials_dict,
+        feishu_membership._resolve_feishu_app_credentials_dict,
         return_value={"DALTON_FEISHU_APP_ID": "cli_cache", "DALTON_FEISHU_APP_SECRET": "sec_cache"},
     )
     client_mock = create_autospec(httpx.AsyncClient, instance=True)
@@ -1602,14 +1603,14 @@ async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_g
     client_mock.get.return_value = mem_resp
 
     # Two calls with token cache enabled -> only 1 token POST!
-    ok1, _ = await rd_svc.verify_feishu_chat_member(
+    ok1, _ = await feishu_membership.verify_feishu_chat_member(
         "oc_group_auth_1",
         "ou_chao_open_1",
         get_credentials_fn=fake_creds,
         http_client_factory=lambda **kw: client_mock,
         use_token_cache=True,
     )
-    ok2, _ = await rd_svc.verify_feishu_chat_member(
+    ok2, _ = await feishu_membership.verify_feishu_chat_member(
         "oc_group_auth_2",
         "ou_chao_open_1",
         get_credentials_fn=fake_creds,
@@ -1618,7 +1619,7 @@ async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_g
     )
     assert ok1 is True and ok2 is True
     assert client_mock.post.await_count == 1
-    rd_svc.clear_feishu_tenant_token_cache()
+    feishu_membership.clear_feishu_tenant_token_cache()
 
     # get(automation_id=None) skips Feishu membership calls; total timeout marks check_timeout
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal")
@@ -1633,11 +1634,11 @@ async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_g
 
     monkeypatch.setattr(rd_svc, "resolve_dalton_notify_overrides", create_autospec(rd_svc.resolve_dalton_notify_overrides, return_value={}))
     monkeypatch.setattr(rd_svc, "resolve_dalton_notify_routes", create_autospec(rd_svc.resolve_dalton_notify_routes, return_value={}))
+    monkeypatch.setattr(feishu_membership, "verify_feishu_chat_member", _slow_verify)
     timeout_res = await rd_svc.get_report_delivery_config(
         caller_user_id=_OWNER,
         automation_id=_AUTO_UUID,
-        verify_member_fn=_slow_verify,
-        feishu_total_timeout_s=0.01,
+        group_check_total_timeout_s=0.01,
     )
     assert timeout_res["available_group_targets"][0]["membership_status"] == "check_timeout"
     assert timeout_res["available_group_targets"][0]["selectable"] is False
@@ -1864,8 +1865,8 @@ async def test_r3_3_5_9_db_audit_history_honest_route_update_and_schedule_rollba
     monkeypatch.setattr(rd_svc, "get_user_tier", rd_tier_mock)
     monkeypatch.setattr(rd_svc, "list_caller_dm_identities", create_autospec(rd_svc.list_caller_dm_identities, return_value=_caller_identities()))
     monkeypatch.setattr(rd_svc, "list_authorized_group_bindings", create_autospec(rd_svc.list_authorized_group_bindings, return_value=_authorized_bindings()))
-    monkeypatch.setattr(rd_svc, "get_feishu_open_id_for_user", create_autospec(rd_svc.get_feishu_open_id_for_user, return_value="ou_chao_open_1"))
-    monkeypatch.setattr(rd_svc, "verify_feishu_chat_member", create_autospec(rd_svc.verify_feishu_chat_member, return_value=(True, None)))
+    monkeypatch.setattr(feishu_membership, "get_feishu_open_id_for_user", create_autospec(feishu_membership.get_feishu_open_id_for_user, return_value="ou_chao_open_1"))
+    monkeypatch.setattr(feishu_membership, "verify_feishu_chat_member", create_autospec(feishu_membership.verify_feishu_chat_member, return_value=(True, None)))
 
     route_change = await rd_svc.validate_report_profile_change(
         _OWNER,
@@ -3471,14 +3472,14 @@ async def test_r5_1_audit_snapshot_reflects_post_sync_routes_on_create_and_updat
         create_autospec(rd_svc.list_authorized_group_bindings, return_value=_authorized_bindings()),
     )
     monkeypatch.setattr(
-        rd_svc,
+        feishu_membership,
         "get_feishu_open_id_for_user",
-        create_autospec(rd_svc.get_feishu_open_id_for_user, return_value="ou_chao_open_1"),
+        create_autospec(feishu_membership.get_feishu_open_id_for_user, return_value="ou_chao_open_1"),
     )
     monkeypatch.setattr(
-        rd_svc,
+        feishu_membership,
         "verify_feishu_chat_member",
-        create_autospec(rd_svc.verify_feishu_chat_member, return_value=(True, None)),
+        create_autospec(feishu_membership.verify_feishu_chat_member, return_value=(True, None)),
     )
     monkeypatch.setattr(
         rd_svc,
