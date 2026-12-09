@@ -52,7 +52,6 @@ from src.dalton.storage_bucket_rules import (
 )
 from src.dalton.storage_config import resolve as resolve_storage_config
 from src.dalton.storage_refs import (
-    STRICT_MAIN_BUCKET_NAME,
     TERMINAL_ASR_ARCHIVE_STATUSES,
     ExpiredByRuleObject,
     ReconcileReport,
@@ -2383,8 +2382,8 @@ async def run_consistent_backup(
     - Tolerates up to ``max_missing_referenced_objects`` (default 50, configurable via
       ``DALTON_BACKUP_MAX_MISSING_REFS``) missing snapshot-referenced objects on non-main
       buckets, recording them in ``result.missing_referenced_objects`` and reporting once
-      to logger + ``alert_fn``. Any missing object on the main bucket (``role='main'`` or
-      ``dalton-main``) or exceeding the threshold still fails with
+      to logger + ``alert_fn``. Any missing object on the main bucket (``role='main'``,
+      including any spec sharing its physical bucket) or exceeding the threshold still fails with
       :class:`MissingReferencedObjectsError`.
     - Releases both GC advisory locks before full-bucket versioned mirroring (or keeps
       them through unversioned bucket downloads, still capped by ``lock_phase_timeout_s``).
@@ -2541,7 +2540,7 @@ async def run_consistent_backup(
         primary_physical_buckets: set[tuple[str, str]] = {
             _physical_bucket_identity(spec)
             for spec in bucket_specs
-            if "main" in spec.roles or spec.bucket.strip() == STRICT_MAIN_BUCKET_NAME
+            if "main" in spec.roles
         }
         asr_spec = next((spec for spec in bucket_specs if "asr" in spec.roles), None)
         asr_bucket_target: tuple[str, str] | None = None
@@ -2691,7 +2690,6 @@ async def run_consistent_backup(
             is_strict_main_bucket = (
                 _physical_bucket_identity(spec) in primary_physical_buckets
                 or "main" in spec.roles
-                or spec.bucket.strip() == STRICT_MAIN_BUCKET_NAME
             )
             sel = select_bucket_object_versions(
                 bucket=spec.bucket,
@@ -2720,19 +2718,12 @@ async def run_consistent_backup(
             b_name, k_prefix = target
             full_k = _apply_bucket_prefix(ref.object_key, k_prefix)
             consumers_by_bucket_key.setdefault((b_name, full_k), set()).add(ref.consumer)
-            if (
-                ref.bucket_role == "main"
-                or ref.require_present
-                or b_name == STRICT_MAIN_BUCKET_NAME
-            ):
+            if ref.bucket_role == "main" or ref.require_present:
                 strict_role_pairs.add((b_name, full_k))
 
         missing_pairs_by_bucket: dict[str, set[str]] = {}
         for spec, sel in selections:
-            spec_is_primary = (
-                _physical_bucket_identity(spec) in primary_physical_buckets
-                or spec.bucket.strip() == STRICT_MAIN_BUCKET_NAME
-            )
+            spec_is_primary = _physical_bucket_identity(spec) in primary_physical_buckets
             for mkey in sel.missing_keys:
                 clean_k = str(mkey).strip().lstrip("/")
                 if not clean_k:
