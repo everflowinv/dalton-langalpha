@@ -202,14 +202,14 @@ async def test_real_postgres_data_jobs_end_to_end(
         manifest = load_data_task_manifest()
         async with conn.transaction():
             synced = await sync_manifest_to_db(conn, manifest)
-        assert synced == 36
+        assert synced == len(manifest.tasks)
 
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 "SELECT job_key, cron_expr, timezone, runner, enabled, required_secrets FROM dalton_data_task_defs ORDER BY job_key"
             )
             defs = await cur.fetchall()
-        assert len(defs) == 36
+        assert len(defs) == len(manifest.tasks)
         by_key = {row["job_key"]: row for row in defs}
         assert by_key["tw-leverage-daily"]["cron_expr"] == "40 9 * * 1-5"
         assert by_key["tw-leverage-daily"]["timezone"] == "America/New_York"
@@ -692,12 +692,17 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
         )
         # Route validation checks the actor's tier through access_tiers itself
         # (is_internal_or_admin), not through system_jobs' import of it.
-        import src.dalton.access_tiers as access_tiers_mod
-
         monkeypatch.setattr(
             access_tiers_mod,
             "get_user_tier",
             create_autospec(access_tiers_mod.get_user_tier, return_value="internal"),
+        )
+        # The primary admin is resolved from the role tables only when Dalton auth is on;
+        # pin it to the seeded PM so data-task writes have an owner.
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "get_primary_admin_user_id",
+            create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value=pm_user_id),
         )
         monkeypatch.setattr(
             system_jobs_mod,
@@ -812,6 +817,8 @@ async def test_real_postgres_concurrent_config_updates_and_multi_step_rollback(
         assert manual_row_after_cron["triggered_by_user_id"] == "internal-user-2"
 
         # 3) Three consecutive rollbacks: v4 -> v3 (writes v5) -> v2 (writes v6) -> v1 (writes v7)
+        # Rollbacks that restore notify settings are admin-only; the actors act as admins here.
+        system_jobs_mod.get_user_tier.return_value = "admin"
         rb1 = await system_jobs_mod.rollback_data_task_config(
             "internal-user-1", "cn-leverage-daily"
         )
@@ -996,6 +1003,13 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
             access_tiers_mod,
             "get_user_tier",
             create_autospec(access_tiers_mod.get_user_tier, return_value="admin"),
+        )
+        # The primary admin is resolved from the role tables only when Dalton auth is on;
+        # pin it to the seeded PM whose notify routes the dispatcher reads.
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "get_primary_admin_user_id",
+            create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value=pm_user_id),
         )
 
         path_map = build_path_map(
@@ -1675,6 +1689,13 @@ async def test_trial_run_blocks_enabling_until_finished(
             access_tiers_mod,
             "get_user_tier",
             create_autospec(access_tiers_mod.get_user_tier, return_value="internal"),
+        )
+        # The primary admin is resolved from the role tables only when Dalton auth is on;
+        # pin it to the seeded PM so data-task writes have an owner.
+        monkeypatch.setattr(
+            access_tiers_mod,
+            "get_primary_admin_user_id",
+            create_autospec(access_tiers_mod.get_primary_admin_user_id, return_value=pm_user_id),
         )
         monkeypatch.setattr(
             system_jobs_mod,
