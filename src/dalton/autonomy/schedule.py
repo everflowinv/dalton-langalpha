@@ -10,7 +10,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -458,117 +458,6 @@ def build_sector_watch_specs(
                 "sector_slug": s_slug,
                 "sector_name": name,
                 "research_tz": tz,
-            },
-        },
-    ]
-
-
-def _offset_trading_days(
-    dt: datetime,
-    trading_days: int,
-    *,
-    hour: int,
-    minute: int = 0,
-) -> datetime:
-    """Shift ``dt`` by ``trading_days`` (Mon–Fri only, skipping Sat/Sun) and set local time to ``hour:minute:00`` (P0I §5 #6)."""
-    step = 1 if trading_days >= 0 else -1
-    remaining = abs(int(trading_days))
-    cur = dt
-    while remaining > 0:
-        cur = cur + timedelta(days=step)
-        if cur.weekday() < 5:
-            remaining -= 1
-    while cur.weekday() >= 5:
-        cur = cur + timedelta(days=step)
-    return cur.replace(hour=hour, minute=minute, second=0, microsecond=0)
-
-
-def build_earnings_window_specs(
-    *,
-    ticker: str,
-    workspace_id: str,
-    period: str,
-    report_at: datetime | str,
-    timezone_name: str | None = None,
-) -> list[dict[str, Any]]:
-    """Build T-3d preview, T+0 flash, and T+1d deep-update one-shot automations for an earnings release."""
-    tz = timezone_name or get_dalton_settings().autonomy.timezone
-    t_upper = ticker.upper()
-    t_lower = ticker.lower()
-    p_slug = re.sub(r"[^a-z0-9]+", "", period.lower()) or "next"
-    if isinstance(report_at, str):
-        report_at = datetime.fromisoformat(report_at)
-    if report_at.tzinfo is None:
-        try:
-            report_at = report_at.replace(tzinfo=ZoneInfo(tz))
-        except Exception:
-            report_at = report_at.replace(tzinfo=UTC)
-    else:
-        try:
-            report_at = report_at.astimezone(ZoneInfo(tz))
-        except Exception:
-            pass
-
-    tm3_at = _offset_trading_days(report_at, -3, hour=8, minute=0)
-    t0_at = report_at + timedelta(minutes=30)
-    tp1_at = _offset_trading_days(report_at, 1, hour=20, minute=0)
-
-    return [
-        {
-            "name": f"dalton-{t_lower}-earn-{p_slug}-tm3",
-            "description": f"{t_upper} {period} 财报前瞻（T-3）",
-            "trigger_type": "once",
-            "next_run_at": tm3_at,
-            "timezone": tz,
-            "workspace_id": workspace_id,
-            "thread_strategy": "new",
-            "instruction": (
-                f"{t_upper} 将于 {report_at.date().isoformat()} 披露 {period} 财报。"
-                "请按 `.agents/skills/dalton-earnings-preview/SKILL.md` 生成财报前瞻草稿并更新 `agenda` 关注清单。"
-            ),
-            "metadata": {
-                "dalton_managed": True,
-                "dalton_kind": "earnings_tm3",
-                "ticker": t_upper,
-                "period": period,
-            },
-        },
-        {
-            "name": f"dalton-{t_lower}-earn-{p_slug}-t0",
-            "description": f"{t_upper} {period} 财报快评（T+0）",
-            "trigger_type": "once",
-            "next_run_at": t0_at,
-            "timezone": tz,
-            "workspace_id": workspace_id,
-            "thread_strategy": "new",
-            "instruction": (
-                f"{t_upper} {period} 财报已进入披露窗口。请按 `.agents/skills/dalton-earnings-flash/SKILL.md` 完成第一反应快评，"
-                "对比一致预期与核心 KPI，并追加 `knowledge_append_verdict`。"
-            ),
-            "metadata": {
-                "dalton_managed": True,
-                "dalton_kind": "earnings_t0",
-                "ticker": t_upper,
-                "period": period,
-            },
-        },
-        {
-            "name": f"dalton-{t_lower}-earn-{p_slug}-tp1",
-            "description": f"{t_upper} {period} 财报深度更新（T+1）",
-            "trigger_type": "once",
-            "next_run_at": tp1_at,
-            "timezone": tz,
-            "workspace_id": workspace_id,
-            "thread_strategy": "new",
-            "instruction": (
-                f"请按 `.agents/skills/dalton-earnings-deep/SKILL.md` 结合 {t_upper} {period} 10-Q/10-K 与电话会纪要，"
-                "完成模型更新、深度复盘草稿与知识层更新。"
-            ),
-            "metadata": {
-                "dalton_managed": True,
-                "dalton_kind": "earnings_tp1",
-                "ticker": t_upper,
-                "period": period,
             },
         },
     ]

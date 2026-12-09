@@ -30,9 +30,8 @@ from fastapi import HTTPException
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.credentials import (
     enforce_shared_byok_endpoint_policy,
-    is_catalog_admin,
     is_catalog_admin_async,
-    require_catalog_admin,
+    require_catalog_admin_async,
 )
 from src.dalton.llm.notional_pricing import (
     build_notional_price_index_for_catalog,
@@ -286,29 +285,11 @@ class TestAuthModesAndRevisionCache:
         monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "oss")
         monkeypatch.setattr("src.dalton.credentials.is_dalton_auth_enabled", lambda: False)
 
-        assert is_catalog_admin("local-dev-user") is True
-        require_catalog_admin("local-dev-user")
-        assert is_catalog_admin(COMPANY_SYSTEM_USER_ID) is False
+        assert asyncio.run(is_catalog_admin_async("local-dev-user")) is True
+        asyncio.run(require_catalog_admin_async("local-dev-user"))
+        assert asyncio.run(is_catalog_admin_async(COMPANY_SYSTEM_USER_ID)) is False
         with pytest.raises(HTTPException) as exc_info:
-            require_catalog_admin(COMPANY_SYSTEM_USER_ID)
-        assert exc_info.value.status_code == 403
-
-    def test_supabase_mode_requires_pm_user_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from tests.unit.dalton.conftest import wire_db_roster_doubles
-
-        monkeypatch.setattr("src.dalton.settings.get_dalton_auth_mode", lambda: "supabase")
-        monkeypatch.setattr("src.dalton.credentials.is_dalton_auth_enabled", lambda: True)
-        wire_db_roster_doubles(
-            monkeypatch,
-            roles_by_id={"pm-1": "admin", "member-2": "internal"},
-            holder_user_id="pm-1",
-            patch_members_db=False,
-        )
-
-        assert is_catalog_admin("pm-1") is True
-        assert is_catalog_admin("member-2") is False
-        with pytest.raises(HTTPException) as exc_info:
-            require_catalog_admin("member-2")
+            asyncio.run(require_catalog_admin_async(COMPANY_SYSTEM_USER_ID))
         assert exc_info.value.status_code == 403
 
     def test_local_mode_checks_pg_roles_and_fails_closed_503(

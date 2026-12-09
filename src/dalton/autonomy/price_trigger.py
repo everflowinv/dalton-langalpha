@@ -179,16 +179,6 @@ def is_dalton_price_move_automation(automation: Mapping[str, Any]) -> bool:
     return classify_dalton_price_move(automation) is not None
 
 
-def resolve_move_direction(
-    automation: Mapping[str, Any],
-    config: Optional[PriceTriggerConfig] = None,
-) -> str:
-    """Resolve trigger direction (``'up'`` or ``'down'``) using the same
-    classifier that identifies Dalton stock-move automations.
-    """
-    return classify_dalton_price_move(automation, config) or "move"
-
-
 def trading_session_date(
     bare_symbol: str,
     watched_market: Optional[MarketType],

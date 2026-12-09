@@ -14,7 +14,6 @@ import {
   rollbackTeamCatalog,
   setTeamCatalogModelVisibility,
   testCallTeamCatalogModel,
-  updateTeamCatalogCuratedSetup,
   updateTeamCatalogModel,
   updateTeamCatalogProviderVariant,
   type TeamCatalogLegacyResolvePayload,
@@ -263,18 +262,6 @@ export function useUpsertTeamCatalogProviderVariant() {
       isUpdate
         ? updateTeamCatalogProviderVariant(payload.provider_slug, payload)
         : createTeamCatalogProviderVariant(payload),
-    onSuccess: () => invalidateAfterCatalogWrite(queryClient),
-  });
-}
-
-export function useUpdateTeamCatalogCuratedSetup() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (payload: {
-      curated_setup: string[] | null;
-      expected_revision?: number;
-      comment?: string | null;
-    }) => updateTeamCatalogCuratedSetup(payload),
     onSuccess: () => invalidateAfterCatalogWrite(queryClient),
   });
 }

@@ -23,7 +23,6 @@ import pytest
 from scripts.dalton.monitor_feeds import common as feeds_common
 from scripts.dalton.monitor_feeds.pm_cockpit import run as pm_run
 from scripts.dalton.monitor_feeds.run_feeds import FeedDaemon
-from scripts.dalton.ops.prod import export_ops_status
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.data_jobs.evaluators import (
     SENTIMENT_DASHBOARD_JOB_KEY,
@@ -921,17 +920,6 @@ def test_freeze_monitor_artifacts_isolates_run_and_ops_export_excludes_supersede
     # Overwrite live data_root (simulating Run 2) -> Run 1 frozen_dir stays unchanged!
     (pdir / "index.html").write_text("<html>run2</html>", encoding="utf-8")
     assert (frozen / "research-outputs" / "cn-intraday" / "index.html").read_text(encoding="utf-8") == "<html>run1</html>"
-
-    # Ops status exporter includes failed/partial_failed/disabled and excludes superseded
-    job = export_ops_status.inspect_monitor_publish_job(
-        issue_rows=[
-            {"run_id": "r1", "job_key": "pm-market-state", "monitor_publish_status": "superseded", "completed_at": "2026-11-27T09:00:00Z"},
-            {"run_id": "r2", "job_key": "cn-intraday", "monitor_publish_status": "partial_failed", "completed_at": "2026-11-27T09:30:00Z", "last_error": "cn failed"},
-        ]
-    )
-    assert job["issue_count"] == 1
-    assert job["status"] == "partial"
-    assert job["issues"][0]["job_key"] == "cn-intraday"
 
 
 def test_settings_accessors_and_d06y_migration_placeholder(

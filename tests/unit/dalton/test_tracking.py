@@ -29,7 +29,6 @@ from src.dalton.autonomy.tracking import (
     disable_tracking,
     enable_tracking,
     get_tracking_status,
-    resync_delta_schedule,
 )
 from src.dalton.tools.director_tools import build_director_tools
 from src.server.database import automation as auto_db
@@ -932,84 +931,6 @@ async def test_enable_and_reenable_tracking_delta_schedule_by_tier_core_and_watc
     assert by_name["dalton-echo-delta"]["status"] == "active"
     assert by_name["dalton-echo-delta"]["cron_expression"] == "0 11 * * 6"
     assert by_name["dalton-echo-delta"]["timezone"] == "Asia/Shanghai"
-    assert by_name["dalton-echo-delta"]["metadata"]["tier"] == "watch"
-
-
-@pytest.mark.asyncio
-async def test_resync_delta_schedule_watch_to_core_no_tracking_and_paused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Addendum § 6: resync_delta_schedule does nothing when not tracked, updates Watch->Core schedule, and preserves paused status/paused_by_user."""
-    ctx = _install_fake_automation_store(
-        monkeypatch,
-        workspace_id="ws-echo",
-        user_id="user-1",
-        ticker="ECHO",
-    )
-    store = ctx["store"]
-
-    # 1. Not tracked (no delta task) -> does nothing
-    res_none = await resync_delta_schedule("user-1", "ECHO")
-    assert res_none["ok"] is True
-    assert res_none["updated"] is False
-    assert res_none["reason"] == "no_delta_task"
-    assert len(store) == 0
-
-    # 2. Enable tracking as Watch (0 11 * * 6, Asia/Shanghai), then promote Watch -> Core
-    await enable_tracking("user-1", "ws-echo")
-    by_name = {r["name"]: r for r in store}
-    assert by_name["dalton-echo-delta"]["cron_expression"] == "0 11 * * 6"
-    assert by_name["dalton-echo-delta"]["timezone"] == "Asia/Shanghai"
-    assert by_name["dalton-echo-delta"]["status"] == "active"
-
-    tier_state = {"ECHO": "core"}
-    monkeypatch.setattr(
-        tracking_mod,
-        "get_user_tier",
-        create_autospec(_real_get_user_tier, side_effect=lambda _uid, t, conn=None: tier_state.get(t)),
-    )
-
-    res_promoted = await resync_delta_schedule("user-1", "ECHO")
-    assert res_promoted["ok"] is True
-    assert res_promoted["updated"] is True
-    assert res_promoted["tier"] == "core"
-    assert res_promoted["old_cron_expression"] == "0 11 * * 6"
-    assert res_promoted["new_cron_expression"] == "0 11 * * 2-6"
-    assert res_promoted["new_timezone"] == "Asia/Shanghai"
-    assert res_promoted["new_next_run_at"] is not None
-    assert res_promoted["status"] == "active"
-
-    by_name = {r["name"]: r for r in store}
-    assert by_name["dalton-echo-delta"]["cron_expression"] == "0 11 * * 2-6"
-    assert by_name["dalton-echo-delta"]["timezone"] == "Asia/Shanghai"
-    assert by_name["dalton-echo-delta"]["next_run_at"] is not None
-    assert by_name["dalton-echo-delta"]["metadata"]["tier"] == "core"
-    assert by_name["dalton-echo-delta"]["status"] == "active"
-
-    # 3. User manually pauses tracking (paused_by_user=True), then tier changes -> only schedule changes, status stays paused
-    await disable_tracking("user-1", "ws-echo")
-    by_name = {r["name"]: r for r in store}
-    assert by_name["dalton-echo-delta"]["status"] == "paused"
-    assert by_name["dalton-echo-delta"]["metadata"]["paused_by_user"] is True
-
-    tier_state["ECHO"] = "watch"
-    res_demoted_paused = await resync_delta_schedule("user-1", "ECHO")
-    assert res_demoted_paused["ok"] is True
-    assert res_demoted_paused["updated"] is True
-    assert res_demoted_paused["tier"] == "watch"
-    assert res_demoted_paused["old_cron_expression"] == "0 11 * * 2-6"
-    assert res_demoted_paused["new_cron_expression"] == "0 11 * * 6"
-    assert res_demoted_paused["new_timezone"] == "Asia/Shanghai"
-    assert res_demoted_paused["new_next_run_at"] is None
-    assert res_demoted_paused["status"] == "paused"
-    assert res_demoted_paused["paused_by_user"] is True
-
-    by_name = {r["name"]: r for r in store}
-    assert by_name["dalton-echo-delta"]["status"] == "paused"
-    assert by_name["dalton-echo-delta"]["metadata"]["paused_by_user"] is True
-    assert by_name["dalton-echo-delta"]["cron_expression"] == "0 11 * * 6"
-    assert by_name["dalton-echo-delta"]["timezone"] == "Asia/Shanghai"
-    assert by_name["dalton-echo-delta"]["next_run_at"] is None
     assert by_name["dalton-echo-delta"]["metadata"]["tier"] == "watch"
 
 

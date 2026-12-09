@@ -410,14 +410,3 @@ def build_research_tracking_sql_predicate(alias: str = "a") -> str:
             )
         )
     )"""
-
-
-def build_scope_case_sql(alias: str = "a") -> str:
-    """Build a SQL CASE expression identical to ``classify_automation_scope``."""
-    rt_pred = build_research_tracking_sql_predicate(alias)
-    trimmed_uid = sql_trim_scope_text(f"{alias}.user_id")
-    return f"""CASE
-        WHEN LOWER({trimmed_uid}) = '{COMPANY_SYSTEM_USER_ID}' THEN 'company'
-        WHEN {rt_pred} THEN 'research_tracking'
-        ELSE 'personal'
-    END"""

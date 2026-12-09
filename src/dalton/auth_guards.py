@@ -121,30 +121,6 @@ def is_multiuser_guard_active(
     return False
 
 
-async def require_internal_member(
-    user_id: str | None,
-    *,
-    message: str = DEFAULT_EXTERNAL_MEMBER_FORBIDDEN_MESSAGE,
-    tier_fn: Callable[[str | None], Any] | None = None,
-    multiuser_enabled: bool | None = None,
-    conn: Any = None,
-) -> None:
-    """Ensure `user_id` is an internal or admin member when multi-user auth is enabled."""
-    custom_fn = tier_fn is not None and tier_fn is not _default_get_user_tier
-    if not is_multiuser_guard_active(
-        multiuser_enabled=multiuser_enabled,
-        custom_tier_fn=custom_fn,
-    ):
-        return
-    resolve = tier_fn or _default_get_user_tier
-    if conn is not None and resolve is _default_get_user_tier:
-        tier = await resolve(user_id, conn=conn)
-    else:
-        tier = await resolve(user_id)
-    if tier not in ("admin", "internal", "company"):
-        raise_external_member_forbidden(message)
-
-
 async def require_admin_member(
     user_id: str | None,
     *,
@@ -185,5 +161,4 @@ __all__ = [
     "raise_forbidden",
     "raise_invites_disabled_in_oss",
     "require_admin_member",
-    "require_internal_member",
 ]
