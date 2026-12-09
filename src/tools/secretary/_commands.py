@@ -94,6 +94,8 @@ _CARDS: dict[str, frozenset[str] | None] = {
     "dalton_mandate": frozenset({"set", "reset"}),
     # DALTON-HOOK(company-tasks-cos): dalton_company_tasks write actions pause on hitl_confirm via _HOLDS
     "dalton_company_tasks": frozenset({"create", "update", "pause", "resume", "delete"}),
+    # DALTON-HOOK(card-push): dalton_card_push push pauses on hitl_confirm
+    "dalton_card_push": frozenset({"push"}),
 }
 
 
