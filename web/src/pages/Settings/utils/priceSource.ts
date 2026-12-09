@@ -8,6 +8,8 @@ export interface PriceSourceMeta {
 }
 
 export interface PriceSourceInput {
+  /** Backend-resolved price source kind (takes precedence when present). */
+  price_source?: PriceSourceKind | string | null;
   pricing_meta?: PriceSourceMeta | null;
   notional_pricing?: PriceSourceMeta | null;
   dalton_meta?: {
@@ -44,6 +46,16 @@ export function resolvePriceSourceKind(
   model: PriceSourceInput | null | undefined,
 ): PriceSourceKind | null {
   if (!model) return null;
+  if (model.price_source !== undefined) {
+    if (
+      model.price_source === 'official' ||
+      model.price_source === 'estimated' ||
+      model.price_source === 'third_party'
+    ) {
+      return model.price_source;
+    }
+    return null;
+  }
   const isSub =
     model.dalton_meta?.billing === 'subscription' ||
     model.billing === 'subscription';

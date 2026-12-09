@@ -233,3 +233,66 @@ def test_cross_provider_inheritance_skips_key_placeholder_name() -> None:
     name = derive_catalog_model_display_name("acme-fast-plan", llm_config["acme-fast-plan"], llm_config)
     assert name != "acme-fast"
     assert name == derive_catalog_model_display_name("acme-fast", {"provider": "acme", "model_id": "acme-fast"}, llm_config)
+
+
+@pytest.mark.parametrize("oauth_sync_enabled", [True, False])
+def test_factory_compiled_catalog_notional_pricing_and_ref_guard(oauth_sync_enabled: bool) -> None:
+    """Data guard: every factory subscription model resolves notional pricing, every
+    ``notional_ref`` targets an existing model with cash pricing, and ``model_view``
+    matches ``notional_price_index`` (same producer)."""
+    from src.dalton.llm.notional_pricing import resolve_notional_card
+
+    compiled = compile_catalog_from_payload(
+        None,
+        oauth_sync_enabled=oauth_sync_enabled,
+        from_db=False,
+    )
+    mc = compiled.model_config
+    assert compiled.model_view
+    assert set(compiled.model_view.keys()) == set(mc.llm_config.keys())
+
+    sub_count = 0
+    ref_count = 0
+    for key, entry in mc.llm_config.items():
+        assert isinstance(entry, dict)
+        view = compiled.model_view[key]
+        prov = str(entry.get("provider") or "").strip() or None
+        mid = str(entry.get("model_id") or key).strip()
+
+        if view["billing"] == "subscription":
+            sub_count += 1
+            # 1) Every factory subscription model resolves a non-empty notional pricing card
+            assert isinstance(view["notional_pricing"], dict) and view["notional_pricing"], (
+                f"subscription model {key!r} failed to resolve notional_pricing"
+            )
+            # 2) model_view notional_pricing equals billing notional_price_index lookup
+            billing_card = resolve_notional_card(
+                key,
+                pricing_model_id=mid,
+                pricing_provider=prov,
+                index=compiled.notional_price_index,
+                model_config=mc,
+            )
+            assert view["notional_pricing"] == billing_card, (
+                f"model_view notional_pricing diverged from notional_price_index for {key!r}"
+            )
+        else:
+            assert view["notional_pricing"] is None
+            assert view["notional_from"] is None
+
+        # 3) Every notional_ref in factory metadata points to an existing model with cash pricing
+        meta = compiled.dalton_meta.get(key) or {}
+        ref = meta.get("notional_ref")
+        if ref:
+            ref_count += 1
+            ref_key = str(ref).strip()
+            assert ref_key in mc.llm_config, (
+                f"{key!r} notional_ref {ref_key!r} does not exist in compiled llm_config"
+            )
+            ref_view = compiled.model_view.get(ref_key)
+            assert isinstance(ref_view, dict) and isinstance(ref_view.get("pricing"), dict) and ref_view["pricing"], (
+                f"{key!r} notional_ref {ref_key!r} has no cash pricing card in compiled model_view"
+            )
+
+    assert sub_count > 0
+    assert ref_count > 0

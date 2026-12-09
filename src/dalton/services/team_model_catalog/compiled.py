@@ -79,6 +79,7 @@ class CompiledCatalog:
     payload: dict[str, Any] = field(default_factory=dict)
     factory_model_keys: frozenset[str] = field(default_factory=frozenset)
     from_db: bool = True
+    model_view: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def deep_merge_patch_with_null_delete(target: dict[str, Any], patch: Mapping[str, Any]) -> None:
@@ -485,6 +486,119 @@ def _normalize_compiled_models(
             entry[DERIVED_DISPLAY_NAME_MARKER] = True
 
 
+def _find_manifest_card_by_pricing_identity(
+    model_config: Any,
+    pricing_dict: Any,
+) -> Mapping[str, Any] | None:
+    """Locate the manifest card whose ``pricing`` field is the exact object returned by ``find_model_pricing``."""
+    if not isinstance(pricing_dict, Mapping) or not pricing_dict:
+        return None
+    manifest = getattr(model_config, "manifest", None)
+    manifest_models = manifest.get("models") if isinstance(manifest, Mapping) else None
+    if not isinstance(manifest_models, Mapping):
+        return None
+    for cards in manifest_models.values():
+        if not isinstance(cards, list):
+            continue
+        for card in cards:
+            if isinstance(card, Mapping) and card.get("pricing") is pricing_dict:
+                return card
+    return None
+
+
+def _build_model_view(
+    *,
+    model_config: Any,
+    dalton_meta: dict[str, dict[str, Any]],
+    resolved_notional: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Build compile-time per-model pricing view shared by overview, /api/v1/models, and snapshots."""
+    from src.dalton.llm.notional_pricing import (
+        extract_public_price_source,
+        resolve_price_source_kind,
+    )
+    from src.dalton.services.team_model_catalog.billing import (
+        bind_billing_dalton_meta,
+        resolve_model_billing,
+    )
+    from src.dalton.services.team_model_catalog.snapshot import _extract_cash_pricing_card
+    from src.llms.pricing_utils import find_model_pricing
+
+    llm_cfg = getattr(model_config, "llm_config", None) or {}
+    if not isinstance(llm_cfg, Mapping):
+        return {}
+
+    view: dict[str, dict[str, Any]] = {}
+    with bind_billing_dalton_meta(dalton_meta):
+        for key, entry in llm_cfg.items():
+            if not isinstance(entry, Mapping):
+                continue
+            key_str = str(key)
+            provider = str(entry.get("provider") or "").strip()
+            model_id = str(entry.get("model_id") or key_str).strip()
+            prov_info = model_config.get_provider_info(provider) if provider else {}
+            meta_entry = (
+                dalton_meta.get(key_str)
+                if isinstance(dalton_meta.get(key_str), Mapping)
+                else {}
+            )
+            billing = resolve_model_billing(
+                model_key=key_str,
+                provider=provider,
+                model_id=model_id,
+                model_config=model_config,
+                provider_info=prov_info,
+                dalton_meta=dalton_meta,
+                dalton_meta_entry=meta_entry,
+            )
+
+            ninfo = resolved_notional.get(key_str) or {}
+            raw_notional = ninfo.get("notional_pricing")
+            notional_card = (
+                copy.deepcopy(dict(raw_notional))
+                if isinstance(raw_notional, Mapping)
+                else None
+            )
+            notional_from = ninfo.get("notional_from")
+            notional_from_out = str(notional_from) if isinstance(notional_from, str) else None
+
+            if billing == "subscription":
+                raw_smeta = ninfo.get("price_source_meta")
+                price_source_meta = (
+                    dict(raw_smeta) if isinstance(raw_smeta, Mapping) and raw_smeta else None
+                )
+                view[key_str] = {
+                    "billing": billing,
+                    "pricing": None,
+                    "notional_pricing": notional_card,
+                    "notional_from": notional_from_out,
+                    "price_source": resolve_price_source_kind(price_source_meta),
+                    "price_source_meta": price_source_meta,
+                }
+            else:
+                cash_pricing = _extract_cash_pricing_card(model_config, provider, model_id)
+                pricing_dict = find_model_pricing(
+                    model_id,
+                    provider or None,
+                    _warn_on_miss=False,
+                    model_config=model_config,
+                )
+                cash_card = _find_manifest_card_by_pricing_identity(model_config, pricing_dict)
+                raw_smeta = extract_public_price_source(
+                    cash_card.get("pricing_meta") if isinstance(cash_card, Mapping) else None
+                )
+                price_source_meta = raw_smeta or None
+                view[key_str] = {
+                    "billing": billing,
+                    "pricing": cash_pricing,
+                    "notional_pricing": notional_card,
+                    "notional_from": notional_from_out,
+                    "price_source": resolve_price_source_kind(price_source_meta),
+                    "price_source_meta": price_source_meta,
+                }
+    return view
+
+
 def compile_catalog_from_payload(
     payload: Mapping[str, Any] | None,
     *,
@@ -501,7 +615,7 @@ def compile_catalog_from_payload(
 ) -> CompiledCatalog:
     """Compile the complete 3-layer ``CompiledCatalog`` for ``payload`` at ``revision``."""
     from src.dalton.llm.antigravity_series import build_antigravity_series_catalog
-    from src.dalton.llm.notional_pricing import build_notional_price_index_for_catalog
+    from src.dalton.llm.notional_pricing import build_catalog_notional_pricing
     from src.dalton.llm.overlay import (
         NATIVE_OVERLAY_PATH,
         _drop_retired_models,
@@ -665,10 +779,15 @@ def compile_catalog_from_payload(
     compiled_task_costs = _merge_task_costs(db_layer)
     compiled_mc.task_costs_override = compiled_task_costs
 
-    notional_index = build_notional_price_index_for_catalog(
+    notional_index, resolved_notional = build_catalog_notional_pricing(
         model_config=compiled_mc,
         dalton_meta=dalton_meta,
         oauth_sync_enabled=oauth_on,
+    )
+    model_view = _build_model_view(
+        model_config=compiled_mc,
+        dalton_meta=dalton_meta,
+        resolved_notional=resolved_notional,
     )
 
     series_catalog = (
@@ -715,6 +834,7 @@ def compile_catalog_from_payload(
         payload=normalized_payload,
         factory_model_keys=factory_available_keys,
         from_db=from_db,
+        model_view=model_view,
     )
 
 
@@ -817,12 +937,6 @@ def invalidate_compiled_catalog_cache() -> None:
 
         provider_catalog.cache_clear()
         key_candidates.cache_clear()
-    except Exception:
-        pass
-    try:
-        from src.dalton.services.team_model_catalog.service import clear_price_source_cache
-
-        clear_price_source_cache()
     except Exception:
         pass
     try:

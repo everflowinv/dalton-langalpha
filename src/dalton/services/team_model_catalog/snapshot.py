@@ -730,6 +730,8 @@ def build_effective_catalog_snapshot(
     by_identity: dict[str, dict[str, Any]] = {}
     ambiguous_identities: set[str] = set()
     variants_out: dict[str, dict[str, Any]] = {}
+    model_view = getattr(cat, "model_view", None)
+    model_view_map = model_view if isinstance(model_view, Mapping) else {}
 
     for key in unique_keys:
         entry = llm_cfg.get(key)
@@ -740,27 +742,38 @@ def build_effective_catalog_snapshot(
         prov_info = mc.get_provider_info(provider) if provider else {}
         is_catalog_variant = bool(prov_info.get("catalog_defined"))
 
-        meta_entry = meta_map.get(key) if isinstance(meta_map.get(key), Mapping) else {}
-        billing = resolve_model_billing(
-            model_key=key,
-            provider=provider,
-            model_id=model_id,
-            model_config=mc,
-            provider_info=prov_info,
-            dalton_meta=meta_map,
-            dalton_meta_entry=meta_entry,
-        )
-        cash_card = (
-            None
-            if billing == "subscription"
-            else _extract_cash_pricing_card(mc, provider, model_id)
-        )
-        notional_card = resolve_notional_card(
-            key,
-            pricing_model_id=model_id,
-            pricing_provider=provider,
-            index=cat.notional_price_index,
-        )
+        view = model_view_map.get(key)
+        if isinstance(view, Mapping):
+            billing = view["billing"]
+            raw_cash = view.get("pricing")
+            cash_card = copy.deepcopy(dict(raw_cash)) if isinstance(raw_cash, Mapping) else None
+            raw_notional = view.get("notional_pricing")
+            notional_card = (
+                copy.deepcopy(dict(raw_notional)) if isinstance(raw_notional, Mapping) else None
+            )
+        else:
+            meta_entry = meta_map.get(key) if isinstance(meta_map.get(key), Mapping) else {}
+            billing = resolve_model_billing(
+                model_key=key,
+                provider=provider,
+                model_id=model_id,
+                model_config=mc,
+                provider_info=prov_info,
+                dalton_meta=meta_map,
+                dalton_meta_entry=meta_entry,
+            )
+            cash_card = (
+                None
+                if billing == "subscription"
+                else _extract_cash_pricing_card(mc, provider, model_id)
+            )
+            notional_card = resolve_notional_card(
+                key,
+                pricing_model_id=model_id,
+                pricing_provider=provider,
+                index=cat.notional_price_index,
+                model_config=mc,
+            )
 
         modalities = entry.get("input_modalities")
         if not isinstance(modalities, list) or not modalities:

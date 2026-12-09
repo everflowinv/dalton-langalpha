@@ -1284,6 +1284,14 @@ export interface TeamCatalogModelItem {
   pricing: TeamCatalogPricingCard | null;
   pricing_meta: TeamCatalogPricingMeta | null;
   dalton_meta: TeamCatalogDaltonMeta;
+  /** Backend-resolved billing mode ("cash" | "subscription"). */
+  billing_resolved?: TeamCatalogBillingMode | null;
+  /** Backend-resolved notional pricing card (inline or via notional_ref). */
+  notional_pricing_resolved?: TeamCatalogPricingCard | null;
+  /** Origin of resolved notional pricing ("inline" or referenced model key). */
+  notional_from?: string | null;
+  /** Backend-resolved price source kind for display badges. */
+  price_source?: TeamCatalogPriceSourceKind | null;
   /** Read-only model fields returned by GET /api/v1/dalton/team-models for edit-mode echo (credentials stripped). */
   parameters?: Record<string, unknown> | null;
   extra_body?: Record<string, unknown> | null;
