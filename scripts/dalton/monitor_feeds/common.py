@@ -5,13 +5,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
-from functools import lru_cache
 import html
 import http.client
 import json
 import logging
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from typing import Any, Iterable, Literal
@@ -22,6 +22,11 @@ import requests
 logger = logging.getLogger("dalton.monitor_feeds.common")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.dalton import market_calendar as _market_calendar  # noqa: E402
+
 DEFAULT_STATE_BASE = REPO_ROOT / "var" / "dalton" / "monitor-feeds"
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
@@ -422,12 +427,12 @@ def pm_required_sources(mode: str) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
-class CalendarLookupError(RuntimeError):
-    """Raised when exchange calendar lookup fails instead of silently falling back."""
-
-
-EXTRA_HOLIDAYS_PATH = Path(__file__).resolve().parent / "market_holidays.json"
-_EXTRA_HOLIDAYS_CACHE: dict[str, tuple[int, dict[str, dict[str, str]]]] = {}
+CalendarLookupError = _market_calendar.CalendarLookupError
+EXTRA_HOLIDAYS_PATH = _market_calendar.EXTRA_HOLIDAYS_PATH
+_EXTRA_HOLIDAYS_CACHE = _market_calendar._EXTRA_HOLIDAYS_CACHE
+_is_calendar_out_of_bounds = _market_calendar._is_calendar_out_of_bounds
+_get_exchange_calendar = _market_calendar._get_exchange_calendar
+_calendar_name = _market_calendar._calendar_name
 
 
 def load_extra_holidays(path: str | Path | None = None) -> dict[str, dict[str, str]]:
@@ -436,68 +441,9 @@ def load_extra_holidays(path: str | Path | None = None) -> dict[str, dict[str, s
     Each market entry accepts either a list of ``YYYY-MM-DD`` date strings or a
     mapping of ``{"YYYY-MM-DD": "reason"}``.
     """
-    env_override = os.environ.get("DALTON_MONITOR_HOLIDAYS_PATH", "").strip()
-    target = (
-        Path(path).expanduser()
-        if path is not None and str(path).strip()
-        else (Path(env_override).expanduser() if env_override else EXTRA_HOLIDAYS_PATH)
-    )
-    key = str(target)
-    try:
-        st = target.stat()
-    except OSError:
-        _EXTRA_HOLIDAYS_CACHE.pop(key, None)
-        return {"cn": {}, "hk": {}, "us": {}}
-
-    cached = _EXTRA_HOLIDAYS_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-
-    raw = load_json_safe(target, {})
-    parsed: dict[str, dict[str, str]] = {"cn": {}, "hk": {}, "us": {}}
-    if isinstance(raw, dict):
-        for mk in ("cn", "hk", "us"):
-            val = raw.get(mk)
-            if isinstance(val, list):
-                for item in val:
-                    ds = str(item).strip()[:10]
-                    if ds:
-                        parsed[mk][ds] = ""
-            elif isinstance(val, dict):
-                for d_k, reason_v in val.items():
-                    ds = str(d_k).strip()[:10]
-                    if ds:
-                        parsed[mk][ds] = str(reason_v or "").strip()
-    _EXTRA_HOLIDAYS_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
-
-
-def _is_calendar_out_of_bounds(exc: Exception) -> bool:
-    if type(exc).__name__ == "DateOutOfBounds":
-        return True
-    try:
-        from exchange_calendars.errors import DateOutOfBounds
-
-        return isinstance(exc, DateOutOfBounds)
-    except Exception:
-        return False
-
-
-@lru_cache(maxsize=6)
-def _get_exchange_calendar(cal_name: str):
-    import exchange_calendars as xcals
-
-    return xcals.get_calendar(cal_name)
-
-
-def _calendar_name(market: MarketKind) -> str:
-    if market == "cn":
-        return "XSHG"
-    if market == "hk":
-        return "XHKG"
-    if market == "us":
-        return "XNYS"
-    raise ValueError(f"Unsupported market: {market!r}")
+    if path is None and not os.environ.get("DALTON_MONITOR_HOLIDAYS_PATH", "").strip():
+        return _market_calendar.load_extra_holidays(EXTRA_HOLIDAYS_PATH)
+    return _market_calendar.load_extra_holidays(path)
 
 
 def _market_tz(market: MarketKind) -> ZoneInfo:
@@ -540,22 +486,17 @@ def inspect_trading_day(market: MarketKind, day: date) -> tuple[bool, str, str |
       with a human-readable note instead of raising.
     - Other calendar failures still raise ``CalendarLookupError``.
     """
-    cal_name = _calendar_name(market)
-    day_str = day.isoformat()
-    extra = load_extra_holidays().get(market) or {}
-    if day_str in extra:
-        note = extra[day_str] or f"休市补充表标注 {day_str} 休市"
-        return False, "holiday_override", note
-    try:
-        cal = _get_exchange_calendar(cal_name)
-        return bool(cal.is_session(day_str)), "calendar", None
-    except Exception as exc:
-        if _is_calendar_out_of_bounds(exc):
-            note = f"交易日历 {cal_name} 未覆盖 {day_str}，按工作日兜底"
-            logger.warning("%s (%s)", note, exc)
-            return day.weekday() < 5, "weekday_fallback", note
-        logger.error("交易所日历 %s 查询交易日 %s 失败: %s", cal_name, day_str, exc)
-        raise CalendarLookupError(f"交易所日历 {cal_name} 查询 {day_str} 失败: {exc}") from exc
+    holidays_path = (
+        None
+        if os.environ.get("DALTON_MONITOR_HOLIDAYS_PATH", "").strip()
+        else EXTRA_HOLIDAYS_PATH
+    )
+    return _market_calendar.inspect_trading_day(
+        market,
+        day,
+        get_exchange_calendar=_get_exchange_calendar,
+        holidays_path=holidays_path,
+    )
 
 
 def is_trading_day(market: MarketKind, day: date) -> bool:

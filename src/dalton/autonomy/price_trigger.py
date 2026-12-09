@@ -21,6 +21,10 @@ from uuid import uuid4
 
 from market_protocol import AssetClass, InstrumentRef, MarketPhase, market_of, to_canonical
 from market_protocol.calendars import get_calendar
+from src.dalton.market_calendar import (
+    is_market_trading_day,
+    previous_market_trading_day,
+)
 from src.data_client.instrument_clock import clock_for_ref
 from src.server.models.automation import (
     MarketType,
@@ -194,11 +198,16 @@ def trading_session_date(
     trading hours on a trading day, else ``None``.
     """
     try:
-        clock = clock_for_ref(listing_ref(bare_symbol, watched_market))
+        ref = listing_ref(bare_symbol, watched_market)
+        clock = clock_for_ref(ref)
         if clock.phase(now) is not MarketPhase.REGULAR:
             return None
         day = now.astimezone(clock.tz).date()
-        if not clock.is_trading_day(day):
+        market = market_of(ref)
+        if market in _HK_CN_MARKETS:
+            if not is_market_trading_day(market, day, calendar=clock):
+                return None
+        elif not clock.is_trading_day(day):
             return None
         return day.isoformat()
     except Exception:
@@ -256,10 +265,17 @@ def _hk_cn_session_info(
             return None
         cal = get_calendar(ref.calendar_id)
         today_date = now.astimezone(cal.tz).date()
-        if not cal.is_trading_day(today_date):
-            return None
-        open_ms = cal.session_open_ms(today_date)
-        prev_date = cal.previous_session(today_date)
+        market = market_of(ref)
+        if market in _HK_CN_MARKETS:
+            if not is_market_trading_day(market, today_date, calendar=cal):
+                return None
+            open_ms = cal.session_open_ms(today_date)
+            prev_date = previous_market_trading_day(market, today_date, calendar=cal)
+        else:
+            if not cal.is_trading_day(today_date):
+                return None
+            open_ms = cal.session_open_ms(today_date)
+            prev_date = cal.previous_session(today_date)
         if open_ms is None or prev_date is None:
             return None
         return today_date.isoformat(), prev_date.isoformat(), open_ms, cal

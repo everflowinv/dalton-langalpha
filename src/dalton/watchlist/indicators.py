@@ -46,7 +46,9 @@ _EXCHANGE_MIC_BY_SUFFIX: tuple[tuple[str, str], ...] = (
 
 
 def _is_exchange_trading_day(d: date, symbol: str | None) -> bool:
-    """Use ``market_protocol.calendars`` for real holiday awareness, falling back to weekdays."""
+    """Check exchange trading day: CN/HK use Dalton holiday overrides before
+    upstream ``market_protocol.calendars``; other markets keep upstream behavior.
+    """
     sym = str(symbol or "").strip().upper()
     mic = "XNYS"
     for suffix, mapped_mic in _EXCHANGE_MIC_BY_SUFFIX:
@@ -54,6 +56,14 @@ def _is_exchange_trading_day(d: date, symbol: str | None) -> bool:
             mic = mapped_mic
             break
     try:
+        from src.dalton.market_calendar import (
+            is_market_trading_day,
+            market_for_calendar_id,
+        )
+
+        market = market_for_calendar_id(mic)
+        if market in ("cn", "hk"):
+            return is_market_trading_day(market, d)
         from market_protocol.calendars import get_calendar
 
         cal = get_calendar(mic)

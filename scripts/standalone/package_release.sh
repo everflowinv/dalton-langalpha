@@ -221,6 +221,7 @@ ALLOWLIST_REQUIRED=(
   "scripts/dalton/configure_minio.sh"
   "scripts/dalton/log_redaction.py"
   "scripts/dalton/sql/personal_integrations_restore_reset.sql"
+  "scripts/dalton/monitor_feeds/market_holidays.json"
   "web"
   "docs-site"
 )
