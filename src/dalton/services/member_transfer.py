@@ -1,4 +1,4 @@
-"""Internal member transfer (``transfer_to_admin``): Lane 245 Steps 4c-4d.
+"""Internal member transfer (``transfer_to_admin``): Lane 245 Steps 4c-4f.
 
 Claims ``phase = 'transferring'`` rows (which ``claim_next_member_removal`` never
 selects) under the same generational lease as the other removal work, and drives
@@ -27,8 +27,21 @@ the first two steps of ``docs/dalton/design/member-removal.md`` §3.3:
 
 3. ``transfer_db`` — one transaction (``transfer_sql.transfer_member_data``) hands
    the member's workspaces, automations, monitors, shared documents, coverage units
-   and threads to the recipient and advances the row; the row then waits at
-   ``transfer_store`` (Step 4e).
+   and threads to the recipient and advances the row.
+4. ``transfer_store`` — one transaction (``transfer_sql.transfer_member_store``)
+   moves the member's memos and the memory of the workspaces now the recipient's
+   to the recipient's store label. The member's Drive space is not handed over
+   yet: Drive is off, and that waits until it is turned on.
+5. ``retire_source_user`` — freezes the transfer version of the content plan
+   (``member_content_purge.compute_content_plan(transfer=True)``) once, then runs
+   the expired purge's own functions over it: the member's leftover workspaces and
+   computers, the threads holding personal integration data (no other thread is
+   deleted), and the unreferenced objects. One last transaction restores the
+   transferred automations from the Phase 1 snapshot, deletes the leftover rows,
+   the member's ``store`` prefixes and personal settings and the ``users`` row,
+   and settles the row at ``completed / done``. The member's personal Drive space
+   is not in the plan: what becomes of it is decided with the Drive handover once
+   Drive is turned on.
 
 Before every step the recipient is checked again (``transfer_db`` under the lock on
 its role row): an admin who has since been removed or demoted stops the transfer
@@ -43,10 +56,19 @@ import math
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
+from psycopg.rows import dict_row
+
 from harness.core.sandbox.providers import MACHINE_KINDS
+from src.dalton.auth.supabase_admin import delete_supabase_user, is_supabase_admin_mode
+from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import member_transfer_sql as transfer_sql
+from src.dalton.services import member_content_purge as content_purge
 from src.dalton.services.member_purge import compute_purge_backoff_seconds
+from src.dalton.services.member_removal_state import (
+    invalidate_member_removal_cache,
+    publish_member_removal_changed,
+)
 from src.dalton.services.member_runtime_stop import (
     _STOP_ATTEMPTS,
     _STOP_RETRY_S,
@@ -54,6 +76,7 @@ from src.dalton.services.member_runtime_stop import (
     stop_removed_member_work,
 )
 from src.server.database.blob_keys import blob_key
+from src.server.database.pool import get_db_connection
 from src.server.database.workspace_file_blobs import store_blob_by_copy
 
 logger = logging.getLogger(__name__)
@@ -62,7 +85,7 @@ _LOG = "[MemberTransfer]"
 
 DEFAULT_TRANSFER_LEASE_SECONDS: int = 120
 COPY_BATCH_SIZE: int = 200
-# How long a row waits that only a later step (transfer_store, Step 4e) or an admin can move on.
+# How long a row waits that only an admin can move on (a missing backup).
 PARKED_RETRY_SECONDS: int = 3600
 
 # How long ``stop_computer`` may wait for the machine lock before its own deadline starts
@@ -481,6 +504,166 @@ async def _step_transfer_db(row: dict[str, Any], *, lease_seconds: int) -> dict[
 
 
 # ---------------------------------------------------------------------------
+# Step 4: transfer_store
+# ---------------------------------------------------------------------------
+
+
+async def _step_transfer_store(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+    """Memos and workspace memory go to the recipient's store label; the member's
+    Drive space is not handed over until Drive is turned on (see
+    ``transfer_sql.transfer_member_store``)."""
+    try:
+        updated = await transfer_sql.transfer_member_store(
+            removal_id=str(row["removal_id"]),
+            expected_attempt_gen=int(row["attempt_gen"]),
+            target_user_id=str(row["target_user_id"]),
+            actor_user_id=str(row["actor_user_id"]),
+            lease_seconds=lease_seconds,
+        )
+    except transfer_sql.RecipientNotActiveAdminError as exc:
+        raise RecipientInvalidError(str(exc)) from exc
+    if updated is None:
+        raise TransferLeaseLostError(
+            f"fenced out in transfer_store removal_id={row['removal_id']}; nothing written"
+        )
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# Step 5: retire_source_user
+# ---------------------------------------------------------------------------
+
+
+async def _restore_transferred_automations(
+    conn: Any, actor_uid: str, automation_snapshot: Any
+) -> int:
+    """Put the automations ``transfer_db`` handed over back in the state Phase 1 paused
+    them from, now under the recipient (§3.3 item 4), as a restore does."""
+    from src.dalton.services.member_restore import (
+        _as_utc,
+        _restore_personal_automations_in_tx,
+    )
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute("SELECT clock_timestamp() AS db_now")
+        db_now = _as_utc((await cur.fetchone())["db_now"])
+        return await _restore_personal_automations_in_tx(
+            conn,
+            cur,
+            target_uid=actor_uid,
+            automation_snapshot=automation_snapshot,
+            db_now=db_now,
+        )
+
+
+async def _step_retire_source_user(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+    """Freeze the transfer plan once, delete what it lists, then the ``users`` row (§11.3)."""
+    removal_id = str(row["removal_id"])
+    gen = int(row["attempt_gen"])
+    target_uid = str(row["target_user_id"])
+    actor_uid = str(row["actor_user_id"])
+
+    async def _open(conn: Any) -> None:
+        # Recipient checked under its role row lock, then the ledger row locked.
+        try:
+            fenced_in = await transfer_sql.lock_retire_or_fenced(
+                conn,
+                removal_id=removal_id,
+                expected_attempt_gen=gen,
+                target_user_id=target_uid,
+                actor_user_id=actor_uid,
+            )
+        except transfer_sql.RecipientNotActiveAdminError as exc:
+            raise RecipientInvalidError(str(exc)) from exc
+        if not fenced_in:
+            raise TransferLeaseLostError(
+                f"fenced out in retire_source_user removal_id={removal_id}; nothing written"
+            )
+
+    async def _fence(conn: Any) -> None:
+        if not await transfer_sql.lock_live_member_transfer(
+            conn,
+            removal_id=removal_id,
+            expected_attempt_gen=gen,
+            expected_step="retire_source_user",
+        ):
+            raise TransferLeaseLostError(
+                f"claim taken over before a retire_source_user write removal_id={removal_id}"
+            )
+
+    async def _renew() -> None:
+        await _renew_or_raise(row, lease_seconds=lease_seconds)
+
+    current = row
+    frozen = (row.get("summary_json") or {}).get("content_plan")
+    if not isinstance(frozen, Mapping):
+        async with get_db_connection() as conn, conn.transaction():
+            await _open(conn)
+            plan = await content_purge.compute_content_plan(conn, target_uid, transfer=True)
+            updated = await transfer_sql.advance_member_transfer_step(
+                removal_id=removal_id,
+                expected_attempt_gen=gen,
+                expected_step="retire_source_user",
+                next_step="retire_source_user",
+                summary_patch={"content_plan": plan.to_dict()},
+                lease_seconds=lease_seconds,
+                conn=conn,
+            )
+            if updated is None:
+                raise TransferLeaseLostError(
+                    f"fenced out freezing the plan removal_id={removal_id}"
+                )
+            current = updated
+        frozen = current["summary_json"]["content_plan"]
+    plan = content_purge.ContentPlan.from_dict(frozen)
+
+    sandbox_results = await content_purge.purge_sandboxes(plan, renew=_renew, fence=_fence)
+    threads = await content_purge.delete_plan_threads(plan, renew=_renew)
+    rows, storage_stats = await content_purge.delete_unreferenced_objects(plan, renew=_renew)
+
+    await _renew()
+    async with get_db_connection() as conn, conn.transaction():
+        await _open(conn)
+        if is_supabase_admin_mode():
+            await delete_supabase_user(target_uid)
+        automations = await _restore_transferred_automations(
+            conn, actor_uid, current.get("automation_snapshot")
+        )
+        skill_archives = await purge_sql.select_skill_archive_keys(conn, target_uid)
+        db_stats = await transfer_sql.retire_source_user_rows(
+            conn,
+            target_user_id=target_uid,
+            workspace_ids=plan.delete_workspace_ids,
+            thread_ids=plan.delete_thread_ids,
+            automation_ids=plan.automation_ids,
+            store_prefixes=plan.store_prefixes,
+            candidate_rows=rows,
+        )
+        updated = await transfer_sql.commit_member_transfer_done(
+            conn,
+            removal_id=removal_id,
+            expected_attempt_gen=gen,
+            summary_patch={
+                "retire_source_user": {
+                    "sandbox_results": sandbox_results,
+                    "threads": threads,
+                    "storage": storage_stats,
+                    "automations_restored": automations,
+                    "skill_archives": len(skill_archives),
+                    **db_stats,
+                    "drive_spaces": "skipped_until_drive_on",
+                }
+            },
+        )
+        if updated is None:
+            raise TransferLeaseLostError(
+                f"fenced out completing retire_source_user removal_id={removal_id}"
+            )
+    await content_purge.drop_skill_archives(target_uid, skill_archives)
+    return updated
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -512,7 +695,8 @@ async def run_member_transfer_row(
     stop_event: asyncio.Event | None = None,
 ) -> TransferOutcome:
     """Drive an already-claimed ``transferring`` row through ``stop_and_backup``,
-    ``copy_ws_blobs`` and ``transfer_db``; it then waits at ``transfer_store``."""
+    ``copy_ws_blobs``, ``transfer_db``, ``transfer_store`` and ``retire_source_user``
+    to ``completed``."""
     current = dict(row)
     removal_id = str(current["removal_id"])
     mode = str(current.get("mode") or "").strip().lower()
@@ -549,15 +733,18 @@ async def run_member_transfer_row(
                 )
             elif step == "transfer_db":
                 current = await _step_transfer_db(current, lease_seconds=lease_seconds)
+            elif step == "transfer_store":
+                await _require_recipient(current)
+                current = await _step_transfer_store(current, lease_seconds=lease_seconds)
+            elif step == "retire_source_user":
+                await _require_recipient(current)
+                current = await _step_retire_source_user(current, lease_seconds=lease_seconds)
+                target_uid = str(current["target_user_id"])
+                invalidate_member_removal_cache(target_uid)
+                await publish_member_removal_changed(target_uid)
+                return "processed"
             else:
-                # transfer_store onwards arrives with Step 4e: park the row, no failure strike.
-                updated = await _release(
-                    current,
-                    error_message=None,
-                    backoff_seconds=PARKED_RETRY_SECONDS,
-                    increment_attempt=False,
-                )
-                return "lease_lost" if updated is None else "processed"
+                raise RuntimeError(f"unexpected transfer step {step!r}")
 
     except TransferLeaseLostError as exc:
         logger.info("%s standing down: %s", _LOG, exc)

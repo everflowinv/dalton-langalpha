@@ -67,7 +67,9 @@ SHARED_HOLDER_ID = "shared-88888888-bbbb-4888-8888-888888888888"
 TEST_SERVICE_TOKEN = "svc-step1b-resource-gates-token-at-least-32-chars!"
 BLOCKING_PHASES = ("transferring", "sealed", "trashed", "purging")
 HIDDEN_PHASES = ("sealed", "trashed", "purging")
-NON_BLOCKING_PHASES = ("restored", "completed", "purged")
+NON_BLOCKING_PHASES = ("restored",)
+# Settled removals (a finished purge or transfer): the old UUID stays blocked for good.
+SETTLED_PHASES = ("purged", "completed")
 
 
 class FakeRemovalLedger:
@@ -97,7 +99,8 @@ class FakeRemovalLedger:
         if self.raise_error is not None:
             raise self.raise_error
         phase = self.phases.get(str(user_id or "").strip())
-        if phase in member_removals_db.ACTIVE_BLOCKING_PHASE_SET:
+        # As the real query: the active phases and the settled ones block the UUID.
+        if phase in member_removals_db.UUID_BLOCKING_PHASE_SET:
             return phase
         return None
 
@@ -266,6 +269,13 @@ async def test_channel_internal_resolvers_allow_empty_and_reject_blocking_phases
     with pytest.raises(HTTPException) as exc_company_opt:
         await ch_router_mod._resolve_optional_internal_user_id(req_company_hdr, VIEWER_ID)
     assert exc_company_opt.value.status_code == 401
+
+    # A settled removal keeps the old UUID out
+    for phase in SETTLED_PHASES:
+        fake_ledger.set_phase(OWNER_ID, phase)
+        with pytest.raises(HTTPException) as exc_settled:
+            await ch_router_mod._resolve_internal_user_id(_make_request(), OWNER_ID)
+        assert exc_settled.value.status_code == 403
 
     # Non-blocking phases allow again
     for phase in NON_BLOCKING_PHASES:

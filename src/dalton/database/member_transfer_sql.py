@@ -1,13 +1,16 @@
-"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4d.
+"""Raw psycopg3 SQL for the internal member transfer (``transfer_to_admin``), Lane 245 Steps 4c-4f.
 
 The ledger claim and fenced step advance for ``phase = 'transferring'`` rows, the
-recipient check, the workspace blob listing for ``copy_ws_blobs``, and the one
-transaction of ``transfer_db`` that hands the member's data to the recipient
-(``docs/dalton/design/member-removal.md`` §3.3, §11.5).
+recipient check, the workspace blob listing for ``copy_ws_blobs``, the one
+transaction of ``transfer_db`` that hands the member's data to the recipient, and
+the one of ``transfer_store`` that moves their memos and workspace memory, and the
+fenced writes of ``retire_source_user`` that end with the ``users`` row deleted
+(``docs/dalton/design/member-removal.md`` §3.3, §11.3, §11.5).
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -15,6 +18,10 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from harness.agent.wire import store_label
+from src.dalton.auth.sessions import account_advisory_lock_key
+from src.dalton.database import member_content_sql as content_sql
+from src.dalton.database import member_purge_sql as purge_sql
 from src.dalton.database.member_removals import (
     _LEDGER_COLS,
     _normalize_row,
@@ -292,6 +299,31 @@ class RecipientNotActiveAdminError(RuntimeError):
     """Under its role row lock, the recipient is no longer an active admin."""
 
 
+async def _lock_active_recipient(cur: Any, actor: str) -> None:
+    """Lock the recipient's role row (level 0a, which their own removal locks first)
+    for the caller's transaction and confirm they are still an active admin."""
+    await cur.execute(
+        "SELECT tier FROM dalton_user_roles WHERE user_id = %(actor)s FOR UPDATE",
+        {"actor": actor},
+    )
+    role = await cur.fetchone()
+    await cur.execute(
+        f"""
+        SELECT EXISTS (
+            SELECT 1 FROM dalton_member_removals
+            WHERE target_user_id = %(actor)s AND phase IN {_REMOVED_PHASES_SQL}
+        ) AS removed
+        """,
+        {"actor": actor},
+    )
+    removed = (await cur.fetchone())["removed"]
+    if not role or role.get("tier") != "admin" or removed:
+        raise RecipientNotActiveAdminError(
+            f"recipient {actor} is no longer an active admin; "
+            "transfer halted, source assets kept"
+        )
+
+
 class _FencedOut(Exception):
     """The row moved on, or its lease lapsed, before ``transfer_db`` committed."""
 
@@ -461,27 +493,7 @@ async def transfer_member_data(
         async with get_db_connection(conn) as c, c.transaction():
             async with c.cursor(row_factory=dict_row) as cur:
                 await cur.execute("SET LOCAL lock_timeout = '5s'")
-                # Level 0a: the recipient's role row, which their own removal locks first.
-                await cur.execute(
-                    "SELECT tier FROM dalton_user_roles WHERE user_id = %(actor)s FOR UPDATE",
-                    ids,
-                )
-                role = await cur.fetchone()
-                await cur.execute(
-                    f"""
-                    SELECT EXISTS (
-                        SELECT 1 FROM dalton_member_removals
-                        WHERE target_user_id = %(actor)s AND phase IN {_REMOVED_PHASES_SQL}
-                    ) AS removed
-                    """,
-                    ids,
-                )
-                removed = (await cur.fetchone())["removed"]
-                if not role or role.get("tier") != "admin" or removed:
-                    raise RecipientNotActiveAdminError(
-                        f"recipient {actor} is no longer an active admin; "
-                        "transfer halted, source assets kept"
-                    )
+                await _lock_active_recipient(cur, actor)
                 await cur.execute(
                     """
                     SELECT 1 FROM dalton_member_removals
@@ -721,17 +733,332 @@ async def transfer_member_data(
         return None
 
 
+# ``former_memos``' listing row and its "filed in the Drive" mark (``_CATALOG``, ``_MOVED``).
+MEMO_CATALOG_KEY: str = "memo.md"
+MEMO_MOVED_KEY: str = "moved_to"
+
+
+def _key_tag(user_id: str, size: int | None = 8) -> str:
+    """The member's id as a store key may carry it (``validate_store_key``): its first
+    ``size`` letters and digits, or the whole id with ``size=None``."""
+    if size is None:
+        return re.sub(r"[^A-Za-z0-9_.@+~-]", "", str(user_id)).strip(".") or "member"
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))[:size] or "member"
+
+
+async def _move_store_rows(
+    cur: Any,
+    *,
+    match: str,
+    new_prefix: str,
+    renamed_keys: tuple[str, str],
+    value: str,
+    params: Mapping[str, Any],
+) -> tuple[int, int]:
+    """Move every ``store`` row ``match`` picks (alias ``s``) to ``new_prefix``: under
+    its own key where the recipient has none, else under the first of
+    ``renamed_keys`` that is free, else under the last (the member's whole id),
+    so no row stays behind for Step 4f to delete. Answers (moved, renamed)."""
+    counts: list[int] = []
+    for key in ("s.key", renamed_keys[0]):
+        await cur.execute(
+            f"""
+            UPDATE store s
+            SET prefix = {new_prefix}, key = {key}, value = {value}
+            WHERE {match}
+              AND NOT EXISTS (
+                  SELECT 1 FROM store d WHERE d.prefix = {new_prefix} AND d.key = {key}
+              )
+            """,
+            params,
+        )
+        counts.append(cur.rowcount)
+    await cur.execute(
+        f"UPDATE store s SET prefix = {new_prefix}, key = {renamed_keys[1]}, value = {value}"
+        f" WHERE {match}",
+        params,
+    )
+    return counts[0], counts[1] + cur.rowcount
+
+
+async def transfer_member_store(
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    target_user_id: str,
+    actor_user_id: str,
+    lease_seconds: int = 120,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Move the member's memos and workspace memory to the recipient's store label in
+    one transaction and advance the row to ``retire_source_user``; ``None`` when
+    fenced out, with nothing written.
+
+    - Workspace memory: every ``<member>.workspaces.<ws>.*`` namespace whose
+      workspace ``transfer_db`` gave the recipient is renamed to
+      ``<recipient>.workspaces.<ws>.*``, where ``/api/v1/memory`` and the agent
+      read it for the workspace's owner. The member's personal memory stays and is
+      deleted by ``retire_source_user`` (D4(a)).
+    - Memos (``former_memos.namespace``): the ``<member>.memos`` rows move to
+      ``<recipient>.memos`` without their ``moved_to`` mark, so the recipient's own
+      pass files them into their Drive once Drive is on. The stored original keeps
+      its object key and stays referenced from the recipient's row.
+    - Drive spaces (``drive_spaces``) are not handed over here: Drive is off, and
+      upstream migration 163 refuses the ``team`` kind the design used for a
+      member's space. That waits until Drive is turned on.
+
+    A key the recipient already holds is moved as ``from-<member>/<key>`` (memory)
+    or ``<key>-from-<member>`` (memos), ``<member>`` the first 8 characters of the
+    member's id, or the whole id when that is taken too; every row moves. A rerun
+    finds nothing left to move. The recipient's role row is locked and checked in
+    the same transaction, as ``transfer_db`` does.
+    """
+    from src.server.services.drive import former_memos
+
+    target = str(target_user_id)
+    actor = str(actor_user_id)
+    tag, full = _key_tag(target), _key_tag(target, size=None)
+    params = {
+        "target_label": store_label(target),
+        "actor_label": store_label(actor),
+        "ws_root": f"{store_label(target)}.workspaces.",
+        "actor": actor,
+        "memos_from": ".".join(former_memos.namespace(target)),
+        "memos_to": ".".join(former_memos.namespace(actor)),
+        "catalog": MEMO_CATALOG_KEY,
+        "memory_key": f"from-{tag}/",
+        "memo_suffix": f"-from-{tag}",
+        "memory_key_full": f"from-{full}/",
+        "memo_suffix_full": f"-from-{full}",
+        "moved_mark": MEMO_MOVED_KEY,
+    }
+    memory_match = (
+        "left(s.prefix, length(%(ws_root)s)) = %(ws_root)s"
+        " AND EXISTS (SELECT 1 FROM workspaces w"
+        " WHERE w.workspace_id::text = lower(split_part(s.prefix, '.', 3))"
+        " AND w.user_id = %(actor)s)"
+    )
+    memo_match = "s.prefix = %(memos_from)s AND s.key <> %(catalog)s"
+    try:
+        async with get_db_connection(conn) as c, c.transaction():
+            async with c.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SET LOCAL lock_timeout = '5s'")
+                await _lock_active_recipient(cur, actor)
+                await cur.execute(
+                    """
+                    SELECT 1 FROM dalton_member_removals
+                    WHERE removal_id = %(removal_id)s::uuid
+                      AND attempt_gen = %(gen)s
+                      AND phase = 'transferring'
+                      AND step = 'transfer_store'
+                      AND lease_expires_at > clock_timestamp()
+                    FOR UPDATE
+                    """,
+                    {"removal_id": str(removal_id), "gen": int(expected_attempt_gen)},
+                )
+                if await cur.fetchone() is None:
+                    raise _FencedOut()
+
+                memory = await _move_store_rows(
+                    cur,
+                    match=memory_match,
+                    new_prefix="%(actor_label)s || substr(s.prefix, length(%(target_label)s) + 1)",
+                    renamed_keys=("%(memory_key)s || s.key", "%(memory_key_full)s || s.key"),
+                    value="s.value",
+                    params=params,
+                )
+                memos = await _move_store_rows(
+                    cur,
+                    match=memo_match,
+                    new_prefix="%(memos_to)s",
+                    renamed_keys=("s.key || %(memo_suffix)s", "s.key || %(memo_suffix_full)s"),
+                    value="s.value - %(moved_mark)s",
+                    params=params,
+                )
+
+            updated = await advance_member_transfer_step(
+                removal_id=removal_id,
+                expected_attempt_gen=expected_attempt_gen,
+                expected_step="transfer_store",
+                next_step="retire_source_user",
+                summary_patch={
+                    "transfer_store": {
+                        "workspace_memory": memory[0] + memory[1],
+                        "workspace_memory_renamed": memory[1],
+                        "memos": memos[0] + memos[1],
+                        "memos_renamed": memos[1],
+                        "drive_spaces": "skipped_until_drive_on",
+                    }
+                },
+                lease_seconds=lease_seconds,
+                conn=c,
+            )
+            if updated is None:
+                raise _FencedOut()
+            return updated
+    except _FencedOut:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# retire_source_user (Step 4f)
+# ---------------------------------------------------------------------------
+
+
+async def lock_live_member_transfer(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    expected_step: str,
+) -> bool:
+    """Lock the ledger row in the caller's write transaction if this worker still holds
+    it at ``expected_step`` with a live lease; ``False`` means roll back."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT 1 FROM dalton_member_removals
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(gen)s
+              AND phase = 'transferring'
+              AND step = %(step)s
+              AND lease_expires_at > clock_timestamp()
+            FOR UPDATE
+            """,
+            {
+                "removal_id": str(removal_id),
+                "gen": int(expected_attempt_gen),
+                "step": str(expected_step),
+            },
+        )
+        return await cur.fetchone() is not None
+
+
+async def lock_retire_or_fenced(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    target_user_id: str,
+    actor_user_id: str,
+) -> bool:
+    """Open a ``retire_source_user`` write: the member's Supabase-sync and account
+    locks (taken before any role row, as Phase 1 takes them), then the recipient's
+    role row with the same check ``transfer_db`` makes (raises
+    ``RecipientNotActiveAdminError``), then the ledger row. ``False`` when fenced out."""
+    target = str(target_user_id)
+    await conn.execute("SET LOCAL lock_timeout = '5s'")
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('dalton_supabase_sync:' || %s))", (target,)
+    )
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(%s)", (account_advisory_lock_key(target),)
+    )
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await _lock_active_recipient(cur, str(actor_user_id))
+    return await lock_live_member_transfer(
+        conn,
+        removal_id=removal_id,
+        expected_attempt_gen=expected_attempt_gen,
+        expected_step="retire_source_user",
+    )
+
+
+async def retire_source_user_rows(
+    conn: Any,
+    *,
+    target_user_id: str,
+    workspace_ids: list[str],
+    thread_ids: list[str],
+    automation_ids: list[str],
+    store_prefixes: list[str],
+    candidate_rows: dict[str, list[str]],
+) -> dict[str, int]:
+    """The last writes of a transfer, in the caller's fenced transaction: the frozen
+    plan's leftover content rows, its ``store`` prefixes and the attachment / upload /
+    transcription rows whose objects are gone, the member's personal settings and
+    credentials (the expired purge's own deletes), then the ``users`` row itself.
+
+    Deleting ``users`` cascades what still hangs off it (§3.1), the member's personal
+    Drive space included: Drive is off and its handover waits until Drive is turned
+    on, so no Drive row is touched here by name.
+    """
+    target = str(target_user_id)
+    stats = await purge_sql.execute_purge_content_in_tx(
+        conn,
+        target_user_id=target,
+        workspace_ids=workspace_ids,
+        thread_ids=thread_ids,
+        drive_space_ids=[],
+        automation_ids=automation_ids,
+    )
+    stats["store_rows"] = await content_sql.delete_store_prefixes(conn, store_prefixes)
+    stats["candidate_rows"] = await content_sql.delete_candidate_rows(
+        conn, target, candidate_rows
+    )
+    stats.update(await purge_sql.execute_purge_db_in_tx(conn, target_user_id=target))
+    stats.pop("users_anonymized", None)
+    async with conn.cursor() as cur:
+        await cur.execute("DELETE FROM users WHERE user_id = %s", (target,))
+        stats["users_deleted"] = max(0, int(cur.rowcount or 0))
+    return stats
+
+
+async def commit_member_transfer_done(
+    conn: Any,
+    *,
+    removal_id: str,
+    expected_attempt_gen: int,
+    summary_patch: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """``transferring / retire_source_user`` -> ``completed / done`` under the generation
+    and live-lease fence; ``None`` when fenced out."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            f"""
+            UPDATE dalton_member_removals
+            SET phase = 'completed',
+                step = 'done',
+                supabase_synced = TRUE,
+                settled_at = clock_timestamp(),
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                attempt_count = 0,
+                last_error = NULL,
+                summary_json = COALESCE(summary_json, '{{}}'::jsonb) || %(patch)s::jsonb,
+                updated_at = clock_timestamp()
+            WHERE removal_id = %(removal_id)s::uuid
+              AND attempt_gen = %(gen)s
+              AND phase = 'transferring'
+              AND step = 'retire_source_user'
+              AND lease_expires_at > clock_timestamp()
+            RETURNING {_LEDGER_COLS}
+            """,
+            {
+                "removal_id": str(removal_id),
+                "gen": int(expected_attempt_gen),
+                "patch": Jsonb(dict(summary_patch or {})),
+            },
+        )
+        return _normalize_row(await cur.fetchone())
+
+
 __all__ = [
     "TRANSFER_ACTIVE_STEPS",
     "TRANSFER_STEP_ORDER",
     "RecipientNotActiveAdminError",
     "advance_member_transfer_step",
     "claim_due_transferring_member_removal",
+    "commit_member_transfer_done",
     "list_d3_workspace_orgs",
     "list_uncopied_workspace_blobs",
+    "lock_live_member_transfer",
+    "lock_retire_or_fenced",
     "plan_workspace_moves",
     "recipient_is_active_admin",
     "record_transfer_computer_backup",
+    "retire_source_user_rows",
     "transfer_member_data",
+    "transfer_member_store",
     "workspaces_backed_up_since",
 ]

@@ -73,6 +73,7 @@ import src.dalton.services.member_restore as restore_mod
 import src.dalton.storage_refs as storage_refs
 import src.server.database.pool as pool_mod
 import src.utils.storage as main_storage
+import src.server.services.skill_archive_storage as skill_archive_storage
 import src.server.services.writer_guard as writer_guard
 from harness.agent.backends.langgraph_store import store_label
 from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResult
@@ -384,6 +385,19 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     reservation_run_ref = str(uuid.uuid4())
     scope_key = f"dm:ou_{uuid.uuid4().hex[:8]}"
     store_prefix = f"{store_label(target_uid)}.memories"
+    plugin_id = str(uuid.uuid4())
+    skill_key = f"user-skills/{target_uid}/{'2' * 64}.zip"
+    dropped_archives: list[str] = []
+
+    async def _delete_archive(storage_key: str | None) -> bool:
+        dropped_archives.append(str(storage_key))
+        return True
+
+    monkeypatch.setattr(
+        skill_archive_storage,
+        "delete_archive",
+        create_autospec(skill_archive_storage.delete_archive, side_effect=_delete_archive),
+    )
     # Step 4b-2: a published workspace (kept whole) and the member's private content rows.
     ws_pub = str(uuid.uuid4())
     t_pub = str(uuid.uuid4())
@@ -500,6 +514,30 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         VALUES (%s, '{"theme":"dark"}'::jsonb)
                         """,
                         (target_uid,),
+                    )
+                    # A personal plugin with a skill of its own, and an uploaded skill
+                    # whose archive sits in object storage.
+                    await cur.execute(
+                        """
+                        INSERT INTO user_plugins (user_plugin_id, user_id, name, source_type,
+                                                  manifest, content_hash)
+                        VALUES (%s::uuid, %s, 'tools', 'zip', '{}'::jsonb, 'h')
+                        """,
+                        (plugin_id, target_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO user_skills (user_id, name, plugin_id, content_hash, archive_blob)
+                        VALUES (%s, 'plugged', %s::uuid, %s, '\\x00'::bytea)
+                        """,
+                        (target_uid, plugin_id, "sha256:" + "1" * 64),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO user_skills (user_id, name, content_hash, archive_key)
+                        VALUES (%s, 'uploaded', %s, %s)
+                        """,
+                        (target_uid, "sha256:" + "2" * 64, skill_key),
                     )
                     await cur.execute(
                         """
@@ -878,9 +916,13 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                     ("dalton_mcp_pats", "user_id"),
                     ("user_preferences", "user_id"),
                     ("dalton_channel_identities", "user_id"),
+                    ("user_skills", "user_id"),
+                    ("user_plugins", "user_id"),
                 ):
                     await cur.execute(f"SELECT COUNT(*) AS n FROM {tbl} WHERE {col} = %s", (target_uid,))
                     assert (await cur.fetchone())["n"] == 0, f"expected {tbl} to be emptied"
+                # The uploaded skill's archive object is dropped once its row is gone.
+                assert dropped_archives == [skill_key]
                 await cur.execute(
                     "SELECT COUNT(*) AS n FROM dalton_channel_weixin_context_tokens WHERE platform_user_id = %s",
                     (wx_platform_uid,),
@@ -1028,6 +1070,8 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 await cur.execute("DELETE FROM dalton_coverage WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM dalton_daily_plans WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM workspace_file_blobs WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM user_skills WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM user_plugins WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,))
                 await cur.execute(
                     "DELETE FROM dalton_members WHERE LOWER(BTRIM(email)) = ANY(%s::text[])",
