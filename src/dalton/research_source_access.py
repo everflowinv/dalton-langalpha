@@ -900,17 +900,6 @@ async def fetch_live_research_host_catalog(
     return None
 
 
-async def fetch_live_research_host_sources(
-    *,
-    timeout_s: float = 3.0,
-) -> list[dict[str, Any]] | None:
-    """Query ``GET /admin/sources`` on the live ``dalton-research-host``, or ``None``."""
-    fetched = await fetch_live_research_host_catalog(timeout_s=timeout_s)
-    if fetched is None:
-        return None
-    return fetched[0]
-
-
 async def _get_cached_live_host_catalog(
     *,
     force_refresh: bool = False,

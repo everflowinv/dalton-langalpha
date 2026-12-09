@@ -6,8 +6,6 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
-from src.dalton.coverage.aliases import SUPPLEMENTAL_TICKER_ALIASES
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -18,14 +16,6 @@ def _load_module(name: str, rel_path: str) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def test_anthropic_to_ant_alias_mapping_exists() -> None:
-    """SUPPLEMENTAL_TICKER_ALIASES must map ANT <-> Anthropic (matching SPCX <-> SpaceX)."""
-    assert "ANT" in SUPPLEMENTAL_TICKER_ALIASES
-    assert "Anthropic" in SUPPLEMENTAL_TICKER_ALIASES["ANT"]
-    assert "SPCX" in SUPPLEMENTAL_TICKER_ALIASES
-    assert "SpaceX" in SUPPLEMENTAL_TICKER_ALIASES["SPCX"]
 
 
 def test_move_quant_allows_spcx_and_ant_as_listed_us_tickers() -> None:

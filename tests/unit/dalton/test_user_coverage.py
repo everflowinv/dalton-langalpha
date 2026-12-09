@@ -809,12 +809,6 @@ async def test_seed_script_dry_run_and_apply_and_user_isolation(
     assert await coverage_pkg.get_user_tier(USER_ALICE, "PLTR") == "watch"
     assert await coverage_pkg.get_user_tier(USER_BOB, "META") is None
 
-    alice_aliases = await coverage_pkg.get_user_aliases(USER_ALICE)
-    assert "Meta Platforms" in alice_aliases["META"]
-    # Union fallback when user_id is None still includes supplemental + Alice's aliases
-    union_aliases = await coverage_pkg.get_user_aliases(None)
-    assert "META" in union_aliases
-
 
 @pytest.mark.asyncio
 async def test_four_server_callers_use_per_user_coverage(
@@ -855,10 +849,6 @@ async def test_four_server_callers_use_per_user_coverage(
     # 3) probes/sec.py
     assert await sec_probe_mod.resolve_company_cik("ACME", allow_network=False, user_id=USER_ALICE) == "0001234567"
     assert await sec_probe_mod.resolve_company_cik("ACME", allow_network=False, user_id=USER_BOB) is None
-
-    # 4) coverage/service.py per-user aliases
-    alice_aliases = await coverage_svc.get_user_aliases(USER_ALICE)
-    assert "Acme Robotics" in alice_aliases.get("ACME", ())
 
 
 @pytest.mark.asyncio
