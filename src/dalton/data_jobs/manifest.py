@@ -56,9 +56,6 @@ CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
 PayloadSource = Literal["outbox_file", "stdout_json", "stdout_markdown", "stdout_text", "none"]
 # Core success/failure checks a task may name; ``src/dalton/data_jobs/evaluators.py`` registers each.
 EvaluatorName = Literal["bbg_data_pull", "cn_leverage", "megacap_relative_signal", "sentiment_dashboard"]
-# How a run's text becomes the message to send; ``src/dalton/data_jobs/batch3_messages.py``
-# registers each (``MESSAGE_BUILDERS``).
-MessageBuilderName = Literal["plain_text", "announce_stdout", "fde_weekly", "semi_rescue"]
 
 
 class MonitorPanelDecl(BaseModel):
@@ -124,8 +121,13 @@ class DataTaskManifestEntry(BaseModel):
     monitor_panels: list[MonitorPanelDecl] = Field(default_factory=list)
     # Data-root folder whose ``index_meta.json`` / ``status.json`` explain a failed monitor run.
     monitor_failure_state_dir: str | None = None
-    message_builder: MessageBuilderName | None = None
+    # How a run's text becomes the message to send: a name in ``MESSAGE_BUILDERS``
+    # (``src/dalton/data_jobs/batch3_messages.py`` plus the deployment's ``builders.py``).
+    message_builder: str | None = None
     message_target: MessageTargetDecl | None = None
+    # The run's ``writeback/etf_mirror.json`` snapshot also goes to Discord after the
+    # main send (``etf_discord_mirror`` writeback); the gateway may fetch its files.
+    discord_mirror: bool = False
     enabled: bool = False
 
     @model_validator(mode="before")
@@ -180,6 +182,9 @@ class DataTaskManifest(BaseModel):
     """Collection of the 19 OC-1 deterministic data tasks."""
 
     tasks: list[DataTaskManifestEntry]
+    # Settings this deployment's task scripts read, forwarded into task containers
+    # alongside Core's own (``task_config.CORE_DATA_TASK_KEY_SPECS``).
+    forwarded_env: list[str] = Field(default_factory=list)
 
     def by_job_key(self) -> dict[str, DataTaskManifestEntry]:
         return {t.job_key: t for t in self.tasks}
@@ -201,6 +206,20 @@ def final_failure_alert_enabled(job_key: str) -> bool:
     """Return True when ``job_key`` is a manifest task whose ``final_failure_alert`` is on."""
     entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
     return bool(entry is not None and entry.final_failure_alert)
+
+
+def discord_mirror_enabled(job_key: str) -> bool:
+    """Return True when ``job_key`` is a manifest task that declares ``discord_mirror``."""
+    entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
+    return bool(entry is not None and entry.discord_mirror)
+
+
+def manifest_forwarded_env_keys() -> tuple[str, ...]:
+    """Return ``forwarded_env`` plus every task's ``message_target.env``, in manifest order."""
+    manifest = load_data_task_manifest()
+    keys = [*manifest.forwarded_env]
+    keys.extend(t.message_target.env for t in manifest.tasks if t.message_target is not None)
+    return tuple(dict.fromkeys(keys))
 
 
 @lru_cache(maxsize=4)

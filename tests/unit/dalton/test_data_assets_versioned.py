@@ -189,6 +189,7 @@ def test_data_assets_contain_no_everflow_identifiers_or_secrets() -> None:
         REPO_ROOT / "src" / "dalton" / "data_jobs" / "notification_payloads.py",
         REPO_ROOT / "src" / "dalton" / "data_jobs" / "scheduler.py",
         REPO_ROOT / "src" / "dalton" / "migrations" / "versions" / "d029_data_tasks.py",
+        REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "builders.py",
     ):
         rel = extra_path.relative_to(REPO_ROOT).as_posix()
         text = extra_path.read_text(encoding="utf-8", errors="replace")
@@ -973,6 +974,7 @@ def test_package_release_core_strict_scan_and_end_to_end_core_seed(tmp_path: Pat
         "plugins/dalton_data/data_jobs/manifest.yaml",
         "plugins/dalton_data/data_jobs/workspace.dalton.yaml",
         "plugins/dalton_data/data_jobs/everflow_defaults.yaml",
+        "plugins/dalton_data/data_jobs/builders.py",
         "src/dalton/data_jobs/batch3_messages.py",
         "src/dalton/data_jobs/container_runner.py",
         "src/dalton/data_jobs/runner_wrapper.py",

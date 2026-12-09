@@ -22,11 +22,11 @@ import psycopg
 import pytest
 
 from src.dalton.data_jobs.batch3_messages import (
+    DEPLOYMENT_BUILDERS,
     SUPPRESS_OUTBOX,
     adjust_batch3_payload,
     apply_confirmed_delivery_writeback,
     capture_delivery_writeback_snapshot,
-    fde_weekly_failure_text,
 )
 from src.dalton.data_jobs.container_runner import build_path_map
 from src.dalton.data_jobs.host_runner import DataTaskHostBridgeClient
@@ -469,7 +469,7 @@ def test_fde_weekly_and_semi_bottom_keep_stdout_bytes(
     assert plan.items[0].kind == "text"
     assert plan.items[0].text == success
 
-    err = fde_weekly_failure_text("2026-11-09", "boom line\n")
+    err = DEPLOYMENT_BUILDERS.fde_weekly_failure_text("2026-11-09", "boom line\n")
     assert err == "⚠️ FDE 周报生成失败（2026-11-09），最后 15 行错误：\nboom line\n"
     failed = _persist(tmp_path / "bad", "fde-hiring-weekly-report", err)
     assert failed is not None
@@ -682,7 +682,7 @@ def test_writeback_only_after_confirmed_dispatch(tmp_path: Path, monkeypatch: py
             "slot": "am",
         }
     }
-    import src.dalton.data_jobs.batch3_messages as messages
+    messages = DEPLOYMENT_BUILDERS  # the deployment's semi-rescue writeback reads its clock
 
     clock = {"now": 1_000.0, "calls": 0}
 
@@ -801,7 +801,7 @@ async def test_older_semi_writeback_does_not_overwrite_a_newer_run(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A fails, B writes, then A's retry must leave B's shared files alone."""
-    import src.dalton.data_jobs.batch3_messages as messages
+    messages = DEPLOYMENT_BUILDERS  # the deployment's semi-rescue writeback reads its clock
     import src.dalton.data_jobs.scheduler as scheduler_mod
 
     path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
@@ -930,7 +930,7 @@ async def test_older_semi_writeback_does_not_overwrite_a_newer_run(
     assert marker == {"started_at": b_started, "run_id": RUN_LATE}
 
     clock["now"] = 9_000.0
-    caplog.set_level(logging.WARNING, logger="src.dalton.data_jobs.batch3_messages")
+    caplog.set_level(logging.WARNING, logger=DEPLOYMENT_BUILDERS.__name__)
     apply_confirmed_delivery_writeback(
         captured_a, workspace, "dispatched", run_artifacts_dir=a_run
     )
@@ -1719,7 +1719,7 @@ async def test_confirmed_dispatch_retries_writeback_without_resending(
     late_conn = _ScriptedConn(
         [{"run_id": RUN_LATE, "job_key": "ai-chain-daily", "outbox_payload": late}]
     )
-    caplog.set_level(logging.WARNING, logger="src.dalton.data_jobs.batch3_messages")
+    caplog.set_level(logging.WARNING, logger=DEPLOYMENT_BUILDERS.__name__)
     overwritten = await retry_unfinished_delivery_writebacks(
         late_conn,
         lock_conn=_ScriptedConn(),

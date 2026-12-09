@@ -25,6 +25,7 @@ from src.dalton.data_jobs.container_runner import (
     build_path_map,
     read_validated_run_json_metadata,
 )
+from src.dalton.data_jobs.manifest import discord_mirror_enabled
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskArtifactError,
     DataTaskArtifactNotFoundError,
@@ -1969,7 +1970,7 @@ async def load_authorized_data_task_artifact(
             run_artifacts_dir=run_art_dir,
         )
     except DataTaskArtifactNotFoundError:
-        if job_key != "us-etf-monthly-flows":
+        if not discord_mirror_enabled(job_key):
             raise
         mirror_target = etf_discord_mirror_plan_target(raw_outbox, run_art_dir)
         if mirror_target is None:

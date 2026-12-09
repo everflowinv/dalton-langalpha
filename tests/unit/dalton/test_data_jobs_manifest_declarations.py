@@ -16,16 +16,25 @@ from pathlib import Path
 
 import pytest
 
+from src.dalton.data_jobs import batch3_messages
 from src.dalton.data_jobs.batch3_messages import (
+    DELIVERY_WRITEBACKS,
+    DEPLOYMENT_BUILDERS,
     MESSAGE_BUILDERS,
     SUPPRESS_OUTBOX,
     adjust_batch3_payload,
-    fde_weekly_failure_text,
 )
 from src.dalton.data_jobs.manifest import (
     CORE_MANIFEST_PATH,
-    MessageBuilderName,
+    DataTaskManifestEntry,
+    discord_mirror_enabled,
     load_data_task_manifest,
+    manifest_forwarded_env_keys,
+)
+from src.dalton.data_jobs.notification_payloads import build_data_task_delivery_plan
+from src.dalton.data_jobs.task_config import (
+    CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS,
+    collect_container_data_task_env,
 )
 from src.dalton.monitors import data_job_registry
 from src.dalton.monitors import service as monitor_service
@@ -57,7 +66,7 @@ _TARGETS = {
     "DALTON_DATA_TASK_DISCORD_DM_TARGET": "user:3",
     "DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET": "user:ou_x",
 }
-_FAIL_TEXT = fde_weekly_failure_text("2026-11-10", "boom\n")
+_FAIL_TEXT = DEPLOYMENT_BUILDERS.fde_weekly_failure_text("2026-11-10", "boom\n")
 
 # job_key: (channel, target, route_target or None, notify_on_failure for plain text,
 #           NO_REPLY suppressed, failure sentence sets notify_on_failure)
@@ -93,7 +102,13 @@ def test_message_builders_declared_for_the_same_tasks() -> None:
         "e-watch-intraday": "announce_stdout",
         "a-share-bottom-volume-watch": "announce_stdout",
     }
-    assert set(MESSAGE_BUILDERS) == set(MessageBuilderName.__args__)
+    assert set(MESSAGE_BUILDERS) == {"plain_text", "announce_stdout", "fde_weekly", "semi_rescue"}
+    assert set(DELIVERY_WRITEBACKS) == {"etf_discord_mirror", "ai_chain_daily_push", "semi_rescue_alert"}
+    # The two Everflow builders and writebacks come from the deployment's builders.py.
+    assert {MESSAGE_BUILDERS[n].__module__ for n in ("fde_weekly", "semi_rescue")} == {DEPLOYMENT_BUILDERS.__name__}
+    assert {
+        fn.__module__ for kind in ("ai_chain_daily_push", "semi_rescue_alert") for fn in DELIVERY_WRITEBACKS[kind]
+    } == {DEPLOYMENT_BUILDERS.__name__}
 
 
 @pytest.mark.parametrize("job_key", sorted(EXPECTED_MESSAGES))
@@ -207,3 +222,139 @@ def test_bad_manifest_keeps_core_panels_and_module_importable(
     finally:
         manifest_mod.load_data_task_manifest.cache_clear()
     assert list(fresh.MONITOR_DATA_JOB_REGISTRY) == ["monitor-live-demo"]
+
+
+def test_only_the_etf_task_declares_discord_mirror() -> None:
+    declared = [t.job_key for t in load_data_task_manifest().tasks if t.discord_mirror]
+    assert declared == ["us-etf-monthly-flows"]
+    assert discord_mirror_enabled("us-etf-monthly-flows") is True
+    assert discord_mirror_enabled("ai-chain-daily") is False
+    assert discord_mirror_enabled("not-a-task") is False
+
+
+def test_old_etf_run_without_writeback_kind_still_plans_its_mirror(tmp_path: Path) -> None:
+    """A run recorded before ``delivery_writeback.kind`` existed has only the snapshot file."""
+    import json
+    import uuid
+
+    run_dir = tmp_path / "run"
+    (run_dir / "writeback").mkdir(parents=True)
+    (run_dir / "writeback" / "etf_mirror.json").write_text(
+        json.dumps({"skipped": False, "messages": ["镜像正文"], "targets": ["discord:user:1"], "images": []}),
+        encoding="utf-8",
+    )
+    outbox = {"text": "飞书正文"}
+    run_id = str(uuid.uuid4())
+
+    def plan(job_key: str):
+        return build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=job_key,
+            raw_outbox=outbox,
+            run_artifacts_dir=run_dir,
+            delivery_platform="discord",
+            delivery_target="discord:user:1",
+        )
+
+    assert [item.text for item in plan("us-etf-monthly-flows").items] == ["镜像正文"]
+    assert "镜像正文" not in [item.text for item in plan("ai-chain-daily").items]
+
+
+# Every setting Core forwarded into task containers before the task-named ones moved to the
+# manifest (``task_config.REQUIRED_EVERFLOW_KEY_SPECS`` + ``OPTIONAL_DATA_TASK_KEY_SPECS``).
+_OLD_FORWARDED_ENV_KEYS = {
+    "DALTON_DATA_TASK_BBG_HOST", "DALTON_BBG_HOST",
+    "DALTON_DATA_TASK_BBG_CSV_REMOTE", "DALTON_BBG_CSV_REMOTE",
+    "DALTON_DATA_TASK_BBG_XLSX_REMOTE", "DALTON_BBG_XLSX_REMOTE",
+    "DALTON_DATA_TASK_BBG_REFRESH_CMD", "DALTON_BBG_REFRESH_CMD",
+    "DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID", "DALTON_FEISHU_TRACKING_CHAT_ID",
+    "DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID", "DALTON_FEISHU_SEMI_CHAT_ID",
+    "DALTON_DATA_TASK_FEISHU_ASIA_TARGET", "DALTON_FEISHU_ASIA_TARGET",
+    "DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET", "DALTON_MEGACAP_FEISHU_TARGET",
+    "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID", "DALTON_SENTIMENT_DIGEST_CHAT_ID", "SENTIMENT_DIGEST_CHAT_ID",
+    "DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET",
+    "DALTON_DATA_TASK_DISCORD_DM_TARGET",
+    "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL",
+    "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL",
+    "DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT",
+    "DALTON_DATA_TASK_GS_PB_PYTHON",
+    "DALTON_DATA_TASKS_CONFIG",
+    "DALTON_DATA_TASK_LEGACY_WORKSPACE_PREFIX",
+    "DALTON_DATA_TASK_OPENCLAW_CONFIG", "DALTON_OPENCLAW_CONFIG",
+    "DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR",
+}  # fmt: skip
+
+
+def test_container_forwards_the_same_settings_as_before() -> None:
+    assert set(CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS) | set(manifest_forwarded_env_keys()) == _OLD_FORWARDED_ENV_KEYS
+    assert not any("DISCORD" in k or "FEISHU" in k or "BBG" in k for k in CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS)
+    source = {key: f"v-{key}" for key in _OLD_FORWARDED_ENV_KEYS}
+    forwarded = collect_container_data_task_env(source)
+    for key in _OLD_FORWARDED_ENV_KEYS - {"DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"}:
+        assert forwarded[key] == f"v-{key}"
+
+
+@pytest.fixture
+def load_batch3_with_data_jobs_dir(monkeypatch: pytest.MonkeyPatch):
+    """Load a fresh ``batch3_messages`` whose deployment data-jobs folder is ``data_jobs_dir``."""
+    import importlib.util
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+    from src.dalton.data_jobs import task_config
+
+    def load(data_jobs_dir: Path):
+        monkeypatch.setattr(task_config, "DEPLOYMENT_DATA_JOBS_DIR", data_jobs_dir)
+        monkeypatch.setattr(manifest_mod, "DEPLOYMENT_MANIFEST_PATH", data_jobs_dir / "manifest.yaml")
+        manifest_mod.load_data_task_manifest.cache_clear()
+        spec = importlib.util.spec_from_file_location("_batch3_messages_fresh", batch3_messages.__file__)
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        return fresh
+
+    yield load
+    manifest_mod.load_data_task_manifest.cache_clear()
+
+
+def _core_check(fresh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert fresh.DEPLOYMENT_BUILDERS is None
+    assert set(fresh.MESSAGE_BUILDERS) == {"plain_text", "announce_stdout"}
+    assert set(fresh.DELIVERY_WRITEBACKS) == {"etf_discord_mirror"}
+    assert fresh.adjust_batch3_payload(job_key="fde-hiring-weekly-report", payload={"x": 1}, stdout_text="hi") is None
+    monkeypatch.setenv("CORE_SIM_TARGET", "channel:9")
+    entry = DataTaskManifestEntry.model_validate(
+        {
+            "task_code": "T1", "job_key": "job-a", "title": "a", "batch_no": 1, "cron": "0 1 * * *",
+            "timezone": "UTC", "command": "true", "command_argv": ["true"],
+            "message_builder": "plain_text", "message_target": {"channel": "discord", "env": "CORE_SIM_TARGET"},
+        }
+    )  # fmt: skip
+    out = fresh.MESSAGE_BUILDERS["plain_text"](entry, None, "hello\n", config_workspace_dir=tmp_path)
+    assert out["target"] == "channel:9" and out["text"] == "hello\n"
+    with pytest.raises(ValueError, match="未知写回类型"):
+        fresh.capture_delivery_writeback_snapshot(
+            {"delivery_writeback": {"kind": "semi_rescue_alert", "dir": "x"}},
+            workspace=tmp_path,
+            run_dir=tmp_path / "run",
+        )
+    assert manifest_forwarded_env_keys() == ()
+    forwarded = collect_container_data_task_env({"DALTON_DATA_TASK_BBG_HOST": "h", "DALTON_DATA_TASKS_CONFIG": "c"})
+    assert "DALTON_DATA_TASK_BBG_HOST" not in forwarded and forwarded["DALTON_DATA_TASKS_CONFIG"] == "c"
+
+
+def test_core_without_data_plugin_keeps_only_core_builders(
+    load_batch3_with_data_jobs_dir, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fresh = load_batch3_with_data_jobs_dir(tmp_path / "no-plugin")
+    _core_check(fresh, tmp_path, monkeypatch)
+
+
+def test_broken_builders_file_is_logged_and_core_builders_still_work(
+    load_batch3_with_data_jobs_dir, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "builders.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    fresh = load_batch3_with_data_jobs_dir(broken)
+    assert any("builders failed to load" in r.message for r in caplog.records)
+    _core_check(fresh, tmp_path, monkeypatch)
