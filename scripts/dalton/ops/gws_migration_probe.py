@@ -969,7 +969,12 @@ async def _run_prod_bridge_precheck(
             "database_name": db_name,
             "error": "owner google/calendar connection not found",
             "checks": [
-                _make_check("owner_connection", "failed", "未找到财报属主的 Google 日历连接记录")
+                _make_check(
+                    "owner_connection",
+                    "failed",
+                    "未找到财报属主的 Google 日历连接记录（断开或撤权清理后连接行已删除）："
+                    "请属主在设置页重新连接、授予财报写入权限并绑定子日历后重跑",
+                )
             ],
         }
 
@@ -1031,6 +1036,8 @@ async def _run_prod_bridge_precheck(
             "database_name": db_name,
             "owner_id": cleaned_owner,
             "provider_account_bound": bool(conn_row.provider_account_id),
+            "connection_status": str(conn_row.status),
+            "auth_epoch": conn_row.auth_epoch,
             "bridge_reachable": bridge_reachable,
             "account_matched": account_matched,
             "calendar_id_matched": calendar_id_matched,
@@ -1057,7 +1064,17 @@ async def _run_prod_bridge_precheck(
         "bridge_gcal_backend": bridge_gcal_backend,
         "has_read": has_tracker_read_scope(conn_row.granted_scopes),
         "has_write": is_tracker_calendar_write_authorized(conn_row, user_id=cleaned_owner),
+        "connection_status": str(conn_row.status),
     }
+
+
+async def _current_connection_status(owner_id: str) -> str:
+    from src.dalton.database import user_integrations as integrations_db
+
+    row = await integrations_db.get_connection(
+        owner_id, "google", "calendar", decrypt_tokens=False
+    )
+    return str(row.status) if row is not None else "missing"
 
 
 async def _acquire_pinned_probe_token(
@@ -1361,6 +1378,7 @@ async def run_prod_readonly_check(
         bridge_gcal_backend = pre["bridge_gcal_backend"]
         has_read = pre["has_read"]
         has_write = pre["has_write"]
+        connection_status = pre["connection_status"]
         pinned_target = PinnedTrackerTarget(
             oauth_client_id=conn_row.oauth_client_id,
             provider_account_id=conn_row.provider_account_id,
@@ -1424,10 +1442,20 @@ async def run_prod_readonly_check(
             and health_tz_ok
             and health_schema_ok
         )
+        if not health_ok:
+            # The executor refuses before any MCP call once the connection left
+            # ``connected``, and a refresh hitting ``invalid_grant`` flips it mid-run,
+            # so report the row as it stands now rather than the precheck snapshot.
+            connection_status = await _current_connection_status(cleaned_owner)
         if health_ok:
             health_reason = "官方 Calendar MCP health_check (pageSize=1, America/New_York) 连通且结构核验通过"
         elif health_payload.get("status") == "elicitation_required":
             health_reason = "官方 Calendar MCP health_check 触发交互确认拦截（请评估启动预案 A）"
+        elif connection_status != "connected":
+            health_reason = (
+                f"官方 Calendar MCP health_check 失败：属主连接状态为 {connection_status}"
+                "（needs_reauth 多为属主在 Google 账号里撤权或令牌失效）；请属主在设置页重新连接后重跑"
+            )
         elif not health_tz_ok:
             health_reason = "health_check 实际 MCP 请求缺少 America/New_York 本地时间参数或 pageSize=1"
         elif not health_schema_ok:
@@ -1693,6 +1721,8 @@ async def run_prod_readonly_check(
             "database_name": db_name,
             "owner_id": cleaned_owner,
             "provider_account_bound": bool(conn_row.provider_account_id),
+            "connection_status": connection_status,
+            "auth_epoch": conn_row.auth_epoch,
             "bridge_reachable": True,
             "bridge_gcal_backend": bridge_gcal_backend,
             "account_matched": True,
@@ -2731,9 +2761,10 @@ async def run_drain(
             _make_check(
                 "automation_executions_idle",
                 "passed" if rc_count == 0 else "failed",
-                "在途自动化执行已全部结案（running=0）"
+                "在途自动化执行已全部结案（pending/waiting/running 合计 0）"
                 if rc_count == 0
-                else f"排空超时，仍有 {rc_count} 条自动化执行处于 running 状态",
+                else f"排空超时，仍有 {rc_count} 条自动化执行未结案（pending/waiting/running）；"
+                "保持自动化暂停，等其结案后重跑 drain（退出码 2）",
                 running_count=rc_count,
             )
         ]
@@ -2780,7 +2811,7 @@ async def run_drain(
                             _make_check(
                                 "automation_executions_idle",
                                 "passed" if running_count == 0 else "failed",
-                                "在途自动化执行已全部结案（running=0）"
+                                "在途自动化执行已全部结案（pending/waiting/running 合计 0）"
                                 if running_count == 0
                                 else f"当前仍有 {running_count} 条自动化执行运行中",
                                 running_count=running_count,
