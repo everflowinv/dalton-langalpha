@@ -1264,7 +1264,7 @@ async def apply_update(
                 e,
             )
 
-    # 行业层 P2：thesis 落库后按跨知识引用联动（开关关闭时零开销、零查询）。
+    # 行业层 P2：thesis / models 落库后按跨知识引用联动（开关关闭时零开销、零查询）。
     # Effects are best-effort and never fail the committed write; the result
     # carries them only when something actually happened. A FAILED linkage is
     # surfaced in the message the tool returns and persisted as a gap in the
@@ -1272,20 +1272,31 @@ async def apply_update(
     # 用 backend=None 补写会和回合末对账互相覆盖，且跨所有者/直接编辑路径
     # 触发不到，自动补发已整体撤除）。
     cross_unit_effects: list[dict[str, Any]] = []
-    if doc_key == "thesis" and is_coverage_units_enabled():
+    # 模型登记（models）写入后同样联动：共用输出取值变化时提示引用方复核。
+    if doc_key in ("thesis", "models") and is_coverage_units_enabled():
         from src.dalton.knowledge.cross_unit import (
             persist_failed_linkage,
+            propagate_model_change,
             propagate_thesis_change,
         )
 
-        cross_unit_effects = await propagate_thesis_change(
-            user_id=user_id,
-            workspace_id=workspace_id,
-            old_doc=valid_base_doc,
-            new_doc=new_doc,
-            new_version_no=int(version_row["version_no"]),
-            profile=profile,
-        )
+        if doc_key == "thesis":
+            cross_unit_effects = await propagate_thesis_change(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                old_doc=valid_base_doc,
+                new_doc=new_doc,
+                new_version_no=int(version_row["version_no"]),
+                profile=profile,
+            )
+        else:
+            cross_unit_effects = await propagate_model_change(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                old_doc=valid_base_doc,
+                new_doc=new_doc,
+                new_version_no=int(version_row["version_no"]),
+            )
         persist_outcomes: list[bool] = []
         for effect in cross_unit_effects:
             # 准备阶段失败（replayable=False，目标无法确定）不进台账，也

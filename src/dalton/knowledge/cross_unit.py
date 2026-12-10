@@ -1,8 +1,8 @@
 """Cross-unit knowledge propagation (sector layer P2).
 
-Two directions, both triggered from the single knowledge write pipeline
-(``knowledge.service.apply_update``) after a thesis version commits, both
-gated on ``coverage_units.enabled``:
+Three directions, all triggered from the single knowledge write pipeline
+(``knowledge.service.apply_update``) after a thesis or models version
+commits, all gated on ``coverage_units.enabled``:
 
 - **Sector pillar changed -> company re-review**: when a sector thesis
   version changes a pillar, every company thesis that ``assumes`` that pillar
@@ -13,6 +13,12 @@ gated on ``coverage_units.enabled``:
   thesis adds evidence whose ``knowledge_refs`` carry ``relation=contradicts``
   against a sector subject, the sector workspace gets ONE open question
   (origin ``company``) in its agenda as an update candidate.
+- **Shared model output changed -> referencing model re-review**: when a
+  models registry write moves ``current`` to a new version and a
+  ``key_outputs[].shared_id`` value changed, every workspace whose current
+  model version lists it in ``shared_inputs`` at an older registry version
+  gets ONE open question (origin ``model``). Only a prompt: the referencing
+  model is never edited.
 
 Hard rules encoded here:
 
@@ -31,6 +37,7 @@ Hard rules encoded here:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Iterator, Mapping
 
 from fastapi import HTTPException
@@ -310,21 +317,24 @@ def _version_no(ref: Mapping[str, Any]) -> int | None:
 
 
 async def actor_can_write_workspace(user_id: str, workspace_id: str) -> bool:
-    """Same owner, or an existing sharing grant — exactly the CoS write rule."""
+    """Same owner, or an existing sharing grant — exactly the CoS write rule.
+
+    A real denial (403/404 and other 4xx) is ``False``. A lookup that could
+    not run (5xx, an owner tier that could not be read, or any other error)
+    is raised: callers record it as a failed, retryable effect instead of
+    reading it as "no access" and losing the linkage.
+    """
     from src.dalton.auth import verify_workspace_access
+    from src.dalton.sharing import OwnerTierUnavailable
 
     try:
         await verify_workspace_access(workspace_id, user_id, need="write", channel="cos")
-    except HTTPException:
-        return False
-    except Exception as exc:
-        logger.warning(
-            "[DALTON_CROSS_UNIT] access check failed for %s on %s: %s",
-            user_id,
-            workspace_id,
-            exc,
-        )
-        return False
+    except OwnerTierUnavailable:
+        raise
+    except HTTPException as exc:
+        if exc.status_code < 500:
+            return False
+        raise
     return True
 
 
@@ -750,6 +760,327 @@ async def _propagate_company_contradictions(
 
 
 # ---------------------------------------------------------------------------
+# Model direction: shared assumption changed -> referencing model re-review
+# ---------------------------------------------------------------------------
+
+
+MODEL_SCAN_KIND = "model_scan"
+
+
+def _current_model_version(doc: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The version entry ``current`` points at; no ``current`` means no current model."""
+    if not isinstance(doc, Mapping):
+        return None
+    cur = str(doc.get("current") or "").strip()
+    if not cur:
+        return None
+    for v in doc.get("versions") or []:
+        if isinstance(v, dict) and str(v.get("id") or "") == cur:
+            return v
+    return None
+
+
+def _shared_outputs(version: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """``{shared_id: key_output}`` of one model version."""
+    out: dict[str, dict[str, Any]] = {}
+    for ko in ((version or {}).get("key_outputs") or []):
+        if isinstance(ko, dict) and str(ko.get("shared_id") or "").strip():
+            out[str(ko["shared_id"]).strip()] = ko
+    return out
+
+
+def changed_shared_outputs(
+    old_doc: Mapping[str, Any] | None, new_doc: Mapping[str, Any] | None
+) -> dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]]:
+    """Shared outputs that changed when ``current`` moved to a new version.
+
+    Returns ``{shared_id: (old key_output or None, new key_output or None)}``.
+    An entry counts as changed when its presence, value or unit differs
+    between the previous current version and the new one. Empty when
+    ``current`` did not move (design §6.3 trigger).
+    """
+    old_cur = _current_model_version(old_doc)
+    new_cur = _current_model_version(new_doc)
+    if new_cur is None:
+        return {}
+    if old_cur is not None and str(old_cur.get("id") or "") == str(new_cur.get("id") or ""):
+        return {}
+    old_out = _shared_outputs(old_cur)
+    new_out = _shared_outputs(new_cur)
+
+    def _sig(ko: Mapping[str, Any] | None) -> tuple[Any, ...]:
+        return (ko is not None, (ko or {}).get("value"), (ko or {}).get("unit"))
+
+    return {
+        sid: (old_out.get(sid), new_out.get(sid))
+        for sid in set(old_out) | set(new_out)
+        if _sig(old_out.get(sid)) != _sig(new_out.get(sid))
+    }
+
+
+async def find_model_refs_to_owner(
+    *,
+    workspace_id: str,
+    entry_ids: set[str],
+    before_version: int,
+) -> dict[str, list[dict[str, Any]]]:
+    """Workspaces whose current model version references this owner's shared outputs.
+
+    Same shape as ``find_thesis_refs_to_subject``: each workspace's newest
+    valid ``models`` version first, then a parameterized ``strpos`` prefilter,
+    then an exact check of ``shared_inputs[].ref`` on the CURRENT model
+    version only. Returns ``{workspace_id: [matching shared_inputs items]}``;
+    the owner's own workspace is excluded.
+    """
+    from psycopg.rows import dict_row
+
+    from src.server.database.pool import get_db_connection
+
+    if not workspace_id or not entry_ids:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT workspace_id, version_no, content
+                FROM (
+                    SELECT DISTINCT ON (workspace_id)
+                           workspace_id::text AS workspace_id, version_no, content
+                    FROM dalton_knowledge_versions
+                    WHERE doc_key = 'models'
+                      AND schema_valid = TRUE
+                    ORDER BY workspace_id, version_no DESC
+                ) latest_models
+                WHERE strpos(latest_models.content::text, %s) > 0
+                """,
+                (str(workspace_id),),
+            )
+            rows = await cur.fetchall()
+    for row in rows:
+        ws = str(row.get("workspace_id") or "")
+        if not ws or ws == str(workspace_id):
+            continue
+        current = _current_model_version(row.get("content"))
+        matches: list[dict[str, Any]] = []
+        for item in ((current or {}).get("shared_inputs") or []):
+            ref = item.get("ref") if isinstance(item, dict) else None
+            if not isinstance(ref, dict):
+                continue
+            ref_no = _version_no(ref)
+            if (
+                str(ref.get("doc_key") or "") == "models"
+                and str(ref.get("entry_id") or "") in entry_ids
+                and ref_no is not None
+                and ref_no < before_version
+                and ref_matches_subject(ref, unit_id=None, workspace_id=workspace_id)
+            ):
+                matches.append(item)
+        if matches:
+            out[ws] = matches
+    return out
+
+
+async def referencer_can_read_owner(target_workspace_id: str, owner_workspace_id: str) -> bool:
+    """Whether the referencing workspace's owner can currently read the owner's workspace.
+
+    Uses the sharing read rule (``require_workspace_access``, CoS channel).
+    Any failure reads as ``False``: the reminder then goes out without values.
+    """
+    from src.dalton.sharing import require_workspace_access
+    from src.server.database.workspace import get_workspace
+
+    try:
+        target = await get_workspace(str(target_workspace_id))
+        reader = str((target or {}).get("user_id") or "").strip()
+        if not reader:
+            return False
+        await require_workspace_access(owner_workspace_id, reader, channel="cos", need="read")
+    except Exception as exc:
+        logger.info(
+            "[DALTON_CROSS_UNIT] %s cannot read models of %s; values omitted: %s",
+            target_workspace_id,
+            owner_workspace_id,
+            exc,
+        )
+        return False
+    return True
+
+
+def _fmt_value(value: Any, unit: Any) -> str:
+    if value is None:
+        return "（无）"
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return f"{value} {unit}" if unit else str(value)
+
+
+async def _propagate_model_change(
+    *,
+    user_id: str,
+    workspace_id: str,
+    old_doc: Mapping[str, Any] | None,
+    new_doc: Mapping[str, Any],
+    new_version_no: int,
+) -> list[dict[str, Any]]:
+    changed = changed_shared_outputs(old_doc, new_doc)
+    if not changed:
+        return []
+    new_model_version = str((_current_model_version(new_doc) or {}).get("id") or "")
+    referers = await find_model_refs_to_owner(
+        workspace_id=workspace_id,
+        entry_ids=set(changed),
+        before_version=new_version_no,
+    )
+    effects: list[dict[str, Any]] = []
+    for target_ws, items in sorted(referers.items()):
+        seen: set[tuple[Any, ...]] = set()
+        can_read: bool | None = None
+        for item in items:
+            ref = item["ref"]
+            sid = str(ref.get("entry_id"))
+            old_ko, new_ko = changed[sid]
+            source_ref: dict[str, Any] = {
+                "workspace_id": str(workspace_id),
+                "doc_key": "models",
+                "version_no": int(new_version_no),
+                "entry_id": sid,
+                "relation": str(ref.get("relation") or RELATION_ASSUMES),
+            }
+            key = source_ref_key(source_ref)
+            if key in seen:
+                continue
+            seen.add(key)
+            owner_label = str(item.get("owner_label") or "").strip()
+            owner_name = re.sub(r"\s*v\d+$", "", owner_label) or "拥有方"
+            name = str(item.get("name") or (new_ko or old_ko or {}).get("name") or sid)
+            still_on = owner_label or f"拥有方模型登记 v{ref.get('version_no')}"
+            effect: dict[str, Any] = {
+                "kind": "model_re_review",
+                "target_workspace_id": target_ws,
+                "entry_id": sid,
+                "origin": "model",
+                "source_ref": source_ref,
+            }
+            try:
+                if can_read is None:
+                    can_read = await referencer_can_read_owner(target_ws, workspace_id)
+                values = ""
+                if can_read:
+                    # Value and unit always come from the same record.
+                    if item.get("owner_value") is not None:
+                        old_val = item.get("owner_value")
+                        old_unit = item.get("unit")
+                    else:
+                        old_val = (old_ko or {}).get("value")
+                        old_unit = (old_ko or {}).get("unit")
+                    values = (
+                        f"，取值由 {_fmt_value(old_val, old_unit)} 到 "
+                        f"{_fmt_value((new_ko or {}).get('value'), (new_ko or {}).get('unit'))}"
+                    )
+                effect["question"] = (
+                    f"【模型】共用假设待复核：{owner_name} {name} 已更新到 {new_model_version}"
+                    f"{values}；本模型仍引用 {still_on}"
+                )
+                # Kept for a replay, which rechecks read access at delivery time.
+                effect["question_no_values"] = (
+                    f"【模型】共用假设待复核：{owner_name} {name} 已更新到 {new_model_version}；"
+                    f"本模型仍引用 {still_on}"
+                )
+                if not await actor_can_write_workspace(user_id, target_ws):
+                    logger.info(
+                        "[DALTON_CROSS_UNIT] model re-review to %s skipped: %s has no write access",
+                        target_ws,
+                        user_id,
+                    )
+                    effect["status"] = "skipped_no_access"
+                    effects.append(effect)
+                    continue
+                res = await _append_linkage_question(
+                    actor_user_id=user_id,
+                    target_workspace_id=target_ws,
+                    question=effect["question"],
+                    why=f"拥有方模型登记 v{new_version_no} 的共用输出 {sid} 有变，本模型引用旧版本",
+                    origin="model",
+                    source_ref=source_ref,
+                )
+                effect["status"] = res["status"]
+                if res.get("error"):
+                    effect["error"] = res["error"]
+                if res.get("version_no"):
+                    effect["agenda_version_no"] = res["version_no"]
+            except Exception as exc:
+                effect.setdefault(
+                    "question",
+                    f"【模型】共用假设待复核：{owner_name} {name} 已更新到 {new_model_version}；"
+                    f"本模型仍引用 {still_on}",
+                )
+                effect["status"] = "failed"
+                effect["error"] = str(exc) or type(exc).__name__
+                logger.warning(
+                    "[DALTON_CROSS_UNIT] model linkage to %s failed: %s", target_ws, exc
+                )
+            effects.append(effect)
+    return effects
+
+
+async def _replay_model_scan(
+    user_id: str, row: Mapping[str, Any], payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Re-run the model direction for a registry version whose scan failed.
+
+    The previous values come from the stored registry versions: the newest
+    valid ``models`` version before the one being replayed.
+    """
+    from src.dalton.database import cross_unit_requests as cur_db
+    from src.dalton.database import knowledge as db_knowledge
+
+    request_id = str(row.get("request_id") or "")
+    src = payload.get("source_ref") if isinstance(payload.get("source_ref"), dict) else {}
+    owner_ws = str(src.get("workspace_id") or "").strip()
+    version_no = _version_no(src)
+    if not owner_ws or version_no is None:
+        return {"request_id": request_id, "status": "skipped_malformed_row"}
+    entry: dict[str, Any] = {"request_id": request_id, "target_workspace_id": owner_ws}
+    try:
+        new_row = await db_knowledge.get_version(owner_ws, "models", version_no)
+        earlier = await db_knowledge.list_versions(owner_ws, "models", before=version_no)
+        old_row = next((r for r in earlier if r.get("schema_valid")), None)
+        effects = await _propagate_model_change(
+            user_id=user_id,
+            workspace_id=owner_ws,
+            old_doc=(old_row or {}).get("content"),
+            new_doc=(new_row or {}).get("content") or {},
+            new_version_no=version_no,
+        )
+    except Exception as exc:
+        entry.update(status="failed", error=f"replay failed, gap kept: {exc or type(exc).__name__}")
+        return entry
+    persisted = [
+        await persist_failed_linkage(user_id, e) for e in effects if e.get("status") == "failed"
+    ]
+    if not all(persisted):
+        entry.update(status="failed", error="some target gaps could not be recorded, gap kept")
+        return entry
+    entry["status"] = "replayed"
+    entry["effects"] = [
+        {"target_workspace_id": e.get("target_workspace_id"), "status": e.get("status")}
+        for e in effects
+    ]
+    try:
+        await cur_db.update_request(
+            request_id,
+            user_id,
+            status="fulfilled",
+            result=[{"retried": True, "replayed_effects": entry["effects"]}],
+        )
+    except Exception as exc:
+        entry["bookkeeping_failed"] = True
+        logger.warning("[DALTON_CROSS_UNIT] model replay bookkeeping failed: %s", exc)
+    return entry
+
+
+# ---------------------------------------------------------------------------
 # Failure persistence + retry (codex r1 #4)
 # ---------------------------------------------------------------------------
 
@@ -762,6 +1093,7 @@ def _retry_payload_from_effect(effect: Mapping[str, Any]) -> dict[str, Any]:
         "evidence_ids": effect.get("evidence_ids"),
         "error": effect.get("error"),
         "effect_kind": effect.get("kind"),
+        "question_no_values": effect.get("question_no_values"),
     }
 
 
@@ -858,6 +1190,9 @@ async def retry_linkage_rows(
     for row in rows:
         row_target = str(row.get("target_workspace_id") or "") or None
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        if payload.get("effect_kind") == MODEL_SCAN_KIND:
+            results.append(await _replay_model_scan(user_id, row, payload))
+            continue
         source_ref = payload.get("source_ref")
         if not isinstance(source_ref, dict) or not row_target:
             results.append(
@@ -907,15 +1242,34 @@ async def retry_linkage_rows(
         dedup_key: tuple[Any, ...] | None = None
         if isinstance(target_ref, dict):
             dedup_key = update_candidate_dedup_key(source_ref, target_ref)
-        if not await actor_can_write_workspace(user_id, row_target):
+        try:
+            can_write = await actor_can_write_workspace(user_id, row_target)
+        except Exception as exc:
+            results.append(
+                {
+                    "request_id": row.get("request_id"),
+                    "target_workspace_id": row_target,
+                    "status": "failed",
+                    "error": f"access check failed, gap kept: {exc or type(exc).__name__}",
+                }
+            )
+            continue
+        if not can_write:
             results.append({"request_id": row.get("request_id"), "status": "skipped_no_access"})
             continue
         gap_evidence = [str(e) for e in (payload.get("evidence_ids") or [])]
+        question = str(row.get("question") or "")
+        # A model re-review gap carries values the referencer may no longer
+        # be allowed to read: recheck now and fall back to the valueless text.
+        if payload.get("question_no_values") and not await referencer_can_read_owner(
+            row_target, str(source_ref.get("workspace_id") or "")
+        ):
+            question = str(payload["question_no_values"])
         try:
             res = await _append_linkage_question(
                 actor_user_id=user_id,
                 target_workspace_id=row_target,
-                question=str(row.get("question") or ""),
+                question=question,
                 why=f"重试联动缺口（原失败原因：{payload.get('error') or 'unknown'}）",
                 origin=str(payload.get("origin") or "sector"),
                 source_ref=dict(source_ref),
@@ -1093,5 +1447,61 @@ async def propagate_thesis_change(
                 "status": "failed",
                 "error": str(exc) or type(exc).__name__,
                 "replayable": False,
+            }
+        ]
+
+
+async def propagate_model_change(
+    *,
+    user_id: str,
+    workspace_id: str,
+    old_doc: Mapping[str, Any] | None,
+    new_doc: Mapping[str, Any],
+    new_version_no: int,
+) -> list[dict[str, Any]]:
+    """Run the model direction for one committed models registry version.
+
+    Same contract as ``propagate_thesis_change``: flag re-checked here, never
+    raises into the caller. A scan failure comes back as one failed
+    ``model_scan`` effect that the caller saves as a replayable gap.
+    """
+    from src.dalton.settings import is_coverage_units_enabled
+
+    if not is_coverage_units_enabled():
+        return []
+    try:
+        return await _propagate_model_change(
+            user_id=user_id,
+            workspace_id=workspace_id,
+            old_doc=old_doc,
+            new_doc=new_doc,
+            new_version_no=new_version_no,
+        )
+    except Exception as exc:
+        # The scan has no per-target context, but the owner workspace and the
+        # committed registry version are enough to replay the whole direction
+        # later (``_replay_model_scan``), so this one IS a retryable gap.
+        logger.error(
+            "[DALTON_CROSS_UNIT] model propagation scan failed for %s models v%s "
+            "(recorded as a retryable gap): %s",
+            workspace_id,
+            new_version_no,
+            exc,
+        )
+        return [
+            {
+                "kind": MODEL_SCAN_KIND,
+                "status": "failed",
+                "error": str(exc) or type(exc).__name__,
+                "origin": "model",
+                "target_workspace_id": str(workspace_id),
+                "question": (
+                    f"【模型】共用假设联动待补发：模型登记 v{new_version_no} 的引用方查找失败"
+                ),
+                "source_ref": {
+                    "workspace_id": str(workspace_id),
+                    "doc_key": "models",
+                    "version_no": int(new_version_no),
+                },
             }
         ]
