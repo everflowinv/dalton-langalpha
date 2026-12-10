@@ -1104,6 +1104,49 @@
       "readOnlyHint": "当前为只读连接。点击「允许新建 / 修改 / 删除日程」完成授权后，就能在私密对话中经你确认后管理日程。",
       "writableHint": "已允许在私密对话中经你确认后新建、修改或删除日程；断开连接即可同时撤销该权限。"
     },
+    "personalIntegrations": {
+      "cancel": "取消",
+      "trackerCalendar": {
+        "label": "专用财报子日历：",
+        "placeholder": "选择一个日历",
+        "loading": "正在读取日历列表…",
+        "loadError": "读取日历列表失败，请稍后刷新页面重试。",
+        "primarySuffix": "（主日历）",
+        "currentNotListed": "{{id}}（当前值）",
+        "save": "保存子日历",
+        "saving": "保存中..."
+      },
+      "preSwitch": {
+        "title": "确认更换 Google 账号",
+        "body": "换账号会清除旧账号在对话中留下的个人数据，随后跳转到 Google 选择并授权新账号。",
+        "continue": "继续选择新账号"
+      },
+      "confirmSwitch": {
+        "title": "确认切换为新的 Google 账号",
+        "previous": "原账号：{{email}}",
+        "next": "新账号：{{email}}",
+        "body": "确认后将断开原账号、清除原账号在对话中留下的个人数据，并立即启用新账号连接。",
+        "confirm": "确认换账号"
+      },
+      "disconnect": {
+        "title": "断开 {{service}}",
+        "body": "断开后会立即清除该连接在私密对话中留下的个人数据，清理完成后原对话可继续使用。",
+        "googleSiblingNote": "同一 Google 账号同时连接了另一项服务。仅断开当前服务时，保留服务的刷新令牌仍带原并集权限（服务端会按当前连接行隔离工具访问），也可对保留服务重新发起单服务授权以收窄权限。",
+        "serviceOnly": "仅断开此项服务（保留另一服务可用）",
+        "allGoogle": "断开全部 Google 服务并在 Google 撤销授权",
+        "remoteRevoke": "断开并在 Google 撤销授权（推荐）",
+        "localOnly": "仅在本地断开",
+        "googlePermissions": "前往 Google 账号权限页管理授权",
+        "feishuNote": "确认后将立即销毁本地令牌并清理关联对话内容；已签发的短期访问令牌最长在 7,200 秒内自然失效，可按需在飞书客户端移除应用授权。",
+        "confirm": "确认断开"
+      },
+      "services": {
+        "googleCalendar": "Google 日历",
+        "feishuCalendar": "飞书日历",
+        "feishuMail": "飞书邮箱",
+        "googleMail": "Gmail"
+      }
+    },
     "channelBindingsLabel": "飞书与 Discord 账号绑定",
     "channelBindingsDesc": "绑定你自己的飞书或 Discord 账号。在这里生成一次性绑定码，再私聊发送 /bind 命令给 Dalton 机器人（请勿发到群聊）。",
     "channelBindingsLabelFeishu": "飞书账号绑定",

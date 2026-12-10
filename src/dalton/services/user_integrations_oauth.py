@@ -96,7 +96,6 @@ from src.dalton.integrations.oauth_clients import (
     get_google_remote_revoker,
 )
 from src.dalton.invites import is_team_member
-from src.dalton.profile import is_core_profile
 from src.dalton.services.integration_revoke import (
     RemoteRevoker,
     process_revoke,
@@ -709,9 +708,7 @@ async def _check_unexpected_google_write_scopes(
 
 
 def is_tracker_calendar_owner(user_id: str | None) -> bool:
-    """Return True iff non-core profile, ``FUND_AUTOMATIONS`` is enabled, and ``user_id`` is the configured tracker calendar owner."""
-    if is_core_profile():
-        return False
+    """Return True iff ``FUND_AUTOMATIONS`` is enabled and ``user_id`` is the configured tracker calendar owner."""
     if not has_capability(CapabilityId.FUND_AUTOMATIONS):
         return False
     owner_id = get_tracker_calendar_owner_id()
@@ -730,7 +727,7 @@ def is_tracker_calendar_write_authorized(
     """Return True iff the connection is actively authorized for tracker calendar writes.
 
     Requires ALL of:
-    1. Non-core profile + ``FUND_AUTOMATIONS`` enabled + caller is the current tracker owner.
+    1. ``FUND_AUTOMATIONS`` enabled + caller is the current tracker owner.
     2. Connection is ``google/calendar``.
     3. Write permission was explicitly requested and authorized
        (``preferences["tracker_calendar_write_authorized"] is True``).
@@ -1094,12 +1091,6 @@ async def start_oauth_authorization(
                 "财报日历写入权限仅适用于 Google 日历连接。",
                 code="invalid_scope_request",
                 status_code=400,
-            )
-        if is_core_profile():
-            raise PersonalIntegrationError(
-                "独立核心安装不支持财报日历写入授权。",
-                code="tracker_calendar_write_not_allowed",
-                status_code=403,
             )
         if not has_capability(CapabilityId.FUND_AUTOMATIONS):
             raise PersonalIntegrationError(
