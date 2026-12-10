@@ -1,8 +1,9 @@
 import React, { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Plus, X } from 'lucide-react';
+import { ChevronDown, Plus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { CheckboxChoice } from '@/components/ui/choice';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useCapabilities } from '@/hooks/useCapabilities';
@@ -279,6 +280,183 @@ export function useChannelTargetDirectory(
   };
 }
 
+export interface TargetPickerOption {
+  target: string;
+  label: string;
+  checked: boolean;
+}
+
+export interface TargetPickerSection {
+  id: string;
+  title: string;
+  options: TargetPickerOption[];
+}
+
+const CHIP_STYLE: React.CSSProperties = {
+  borderColor: 'var(--color-border-muted)',
+  backgroundColor: 'var(--color-bg-subtle, var(--color-bg-elevated))',
+  color: 'var(--color-text-primary)',
+};
+
+/** One selected target. Without `onRemove` it is read-only. */
+export function TargetChip({
+  label,
+  title,
+  onRemove,
+  removeDisabled = false,
+}: {
+  label: string;
+  title?: string;
+  onRemove?: () => void;
+  removeDisabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <span
+      title={title ?? label}
+      className="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs"
+      style={CHIP_STYLE}
+    >
+      <span className="max-w-[200px] truncate">{label}</span>
+      {onRemove && (
+        <button
+          type="button"
+          onClick={onRemove}
+          disabled={removeDisabled}
+          aria-label={t('automation:notifyRemoveTarget', { name: label })}
+          className="tap-target [--tap-target-w:28px] -my-0.5 -mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full hover:bg-(--color-bg-hover) disabled:opacity-50"
+          style={{ color: 'var(--color-text-tertiary)' }}
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
+        </button>
+      )}
+    </span>
+  );
+}
+
+/**
+ * The "pick targets" button and its checklist, shared by every place that
+ * picks push targets. Callers decide which targets are offered and what a
+ * toggle saves; this only draws them.
+ */
+export function TargetPickerPopover({
+  open,
+  onOpenChange,
+  triggerId,
+  triggerAriaLabel,
+  triggerDisabled = false,
+  hint,
+  notice,
+  sections,
+  onToggle,
+  optionsDisabled = false,
+  empty,
+  footer,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  triggerId?: string;
+  triggerAriaLabel: string;
+  triggerDisabled?: boolean;
+  hint: string;
+  notice?: React.ReactNode;
+  sections: TargetPickerSection[];
+  onToggle: (target: string) => void;
+  optionsDisabled?: boolean;
+  /** Shown in place of the list when no section has an option. */
+  empty?: React.ReactNode;
+  footer?: React.ReactNode;
+}) {
+  const { t } = useTranslation();
+  // Each target appears once, so every row has its own key and current state.
+  const visible = sections
+    .map((section) => {
+      const seen = new Set<string>();
+      return {
+        ...section,
+        options: section.options.filter((opt) => {
+          if (seen.has(opt.target)) return false;
+          seen.add(opt.target);
+          return true;
+        }),
+      };
+    })
+    .filter((section) => section.options.length > 0);
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>
+        <button
+          id={triggerId}
+          type="button"
+          disabled={triggerDisabled}
+          aria-label={triggerAriaLabel}
+          className="inline-flex items-center gap-1 rounded-full border border-dashed px-2.5 py-0.5 text-xs hover:bg-(--color-bg-hover) disabled:opacity-50"
+          style={{
+            borderColor: 'var(--color-border-muted)',
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          <Plus className="h-3 w-3" aria-hidden="true" />
+          <span>{t('automation:notifyPickTargets')}</span>
+          <ChevronDown className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-72 p-1.5">
+        <p className="px-2 py-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+          {hint}
+        </p>
+        {notice}
+        {visible.length > 0 ? (
+          <div className="max-h-60 overflow-y-auto" aria-busy={optionsDisabled || undefined}>
+            {visible.map((section, index) => (
+              <div key={section.id} className={index > 0 ? 'mt-1.5' : undefined}>
+                <p
+                  className="px-2 pt-1 pb-0.5 text-[11px] font-semibold"
+                  style={{ color: 'var(--color-text-secondary)' }}
+                >
+                  {section.title}
+                </p>
+                <div className="flex flex-col">
+                  {section.options.map((opt) => (
+                    <CheckboxChoice
+                      key={opt.target}
+                      checked={opt.checked}
+                      disabled={optionsDisabled}
+                      onCheckedChange={() => onToggle(opt.target)}
+                      className="min-h-10 items-start gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-(--color-bg-hover)"
+                      markClassName="mt-0.5"
+                    >
+                      <span className="flex min-w-0 flex-col">
+                        <span
+                          className="line-clamp-2 break-words"
+                          title={opt.label}
+                          style={{ color: 'var(--color-text-primary)' }}
+                        >
+                          {opt.label}
+                        </span>{' '}
+                        <span
+                          className="line-clamp-2 break-all font-mono text-[11px]"
+                          title={opt.target}
+                          style={{ color: 'var(--color-text-tertiary)' }}
+                        >
+                          {opt.target}
+                        </span>
+                      </span>
+                    </CheckboxChoice>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          empty
+        )}
+        {footer}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export default function ChannelTargetPicker({
   value,
   onChange,
@@ -332,33 +510,16 @@ export default function ChannelTargetPicker({
         const resolved = resolveTargetLabel(tgt);
         const labelText = resolved ?? tgt;
         return (
-          <span
+          <TargetChip
             key={tgt}
+            label={labelText}
             title={resolved ? `${labelText} (${tgt})` : tgt}
-            className="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs"
-            style={{
-              borderColor: 'var(--color-border-muted)',
-              backgroundColor: 'var(--color-bg-subtle, var(--color-bg-elevated))',
-              color: 'var(--color-text-primary)',
-            }}
-          >
-            <span className="max-w-[200px] truncate">{labelText}</span>
-            {!disabled && (
-              <button
-                type="button"
-                onClick={() => toggleTarget(tgt)}
-                aria-label={t('automation:notifyRemoveTarget', { name: labelText })}
-                className="tap-target [--tap-target-w:28px] inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full hover:bg-black/10 disabled:opacity-50"
-                style={{ color: 'var(--color-text-tertiary)' }}
-              >
-                <X className="h-2.5 w-2.5" aria-hidden="true" />
-              </button>
-            )}
-          </span>
+            onRemove={disabled ? undefined : () => toggleTarget(tgt)}
+          />
         );
       })}
 
-      <Popover
+      <TargetPickerPopover
         open={open}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) {
@@ -368,99 +529,32 @@ export default function ChannelTargetPicker({
           }
           setOpen(nextOpen);
         }}
-      >
-        <PopoverTrigger asChild>
-          <button
-            id={id}
-            type="button"
-            disabled={disabled}
-            aria-label={
-              ariaLabel
-                ? `${ariaLabel} · ${t('automation:notifyPickTargets')}`
-                : t('automation:notifyPickTargets')
-            }
-            className="inline-flex items-center gap-1 rounded-full border border-dashed px-2.5 py-0.5 text-xs hover:bg-black/5 disabled:opacity-50"
-            style={{
-              borderColor: 'var(--color-border-muted)',
-              color: 'var(--color-text-secondary)',
-            }}
-          >
-            <Plus className="h-3 w-3" aria-hidden="true" />
-            <span>{t('automation:notifyPickTargets')}</span>
-            <ChevronDown className="h-3 w-3" aria-hidden="true" />
-          </button>
-        </PopoverTrigger>
-        <PopoverContent align="start" className="w-72 p-1.5">
-          <p className="px-2 py-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('automation:channelTargetPopoverHint')}
+        triggerId={id}
+        triggerDisabled={disabled}
+        triggerAriaLabel={
+          ariaLabel
+            ? `${ariaLabel} · ${t('automation:notifyPickTargets')}`
+            : t('automation:notifyPickTargets')
+        }
+        hint={t('automation:channelTargetPopoverHint')}
+        sections={groups.map((group) => ({
+          id: group.id,
+          title: group.title,
+          options: group.options.map((opt) => ({
+            target: opt.target,
+            label: opt.label,
+            checked: value.includes(opt.target),
+          })),
+        }))}
+        onToggle={toggleTarget}
+        empty={
+          <p className="px-2 py-1.5 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+            {isLoading
+              ? t('automation:channelTargetLoading')
+              : t('automation:channelTargetEmptyHint')}
           </p>
-
-          {groups.length > 0 ? (
-            <div className="max-h-60 overflow-y-auto">
-              {groups.map((group, groupIndex) => (
-                <div key={group.id} className={groupIndex > 0 ? 'mt-1.5' : undefined}>
-                  <p
-                    className="px-2 pt-1 pb-0.5 text-[11px] font-semibold"
-                    style={{ color: 'var(--color-text-secondary)' }}
-                  >
-                    {group.title}
-                  </p>
-                  <div className="flex flex-col">
-                    {group.options.map((opt) => {
-                      const checked = value.includes(opt.target);
-                      return (
-                        <button
-                          key={opt.target}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={checked}
-                          onClick={() => toggleTarget(opt.target)}
-                          className="flex items-start gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent/50"
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm border"
-                            style={{
-                              borderColor: 'var(--color-border-muted)',
-                              backgroundColor: checked
-                                ? 'var(--color-accent-primary)'
-                                : 'transparent',
-                            }}
-                          >
-                            {checked && <Check className="h-3 w-3 text-white" />}
-                          </span>
-                          <span className="flex min-w-0 flex-col">
-                            <span
-                              className="truncate"
-                              title={opt.label}
-                              style={{ color: 'var(--color-text-primary)' }}
-                            >
-                              {opt.label}
-                            </span>
-                            {' '}
-                            <span
-                              className="truncate font-mono text-[11px]"
-                              title={opt.target}
-                              style={{ color: 'var(--color-text-tertiary)' }}
-                            >
-                              {opt.target}
-                            </span>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="px-2 py-1.5 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-              {isLoading
-                ? t('automation:channelTargetLoading')
-                : t('automation:channelTargetEmptyHint')}
-            </p>
-          )}
-
+        }
+        footer={
           <div
             className="mt-1.5 border-t pt-1.5"
             style={{ borderColor: 'var(--color-border-muted)' }}
@@ -508,7 +602,7 @@ export default function ChannelTargetPicker({
               <button
                 type="button"
                 onClick={() => setManualOpen(true)}
-                className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-accent/50"
+                className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-(--color-bg-hover)"
                 style={{ color: 'var(--color-text-secondary)' }}
               >
                 <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -516,8 +610,8 @@ export default function ChannelTargetPicker({
               </button>
             )}
           </div>
-        </PopoverContent>
-      </Popover>
+        }
+      />
     </div>
   );
 }
