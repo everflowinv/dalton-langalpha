@@ -634,6 +634,12 @@ export const queryKeys = {
     watchlistTierPolicies: () => [...queryKeys.dalton.all, 'watchlist', 'tier-policies'],
     // DALTON-HOOK(personal-integrations): personal calendar & mail OAuth connections and active purges
     personalIntegrations: () => [...queryKeys.dalton.all, 'personal-integrations'],
+    // DALTON-HOOK(personal-integrations): calendars of the caller's own connected Google account
+    personalGoogleCalendars: (accountKey: string) => [
+      ...queryKeys.dalton.all,
+      'personal-google-calendars',
+      accountKey,
+    ],
   },
   // DALTON-HOOK(monitors): query keys for Dalton Monitors list, detail, artifact lookup, shared documents, and company members
   daltonMonitors: {

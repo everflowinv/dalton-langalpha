@@ -2811,6 +2811,7 @@ DALTON_ROUTE_CAPABILITY_REGISTRY: Mapping[
         ("integrations_router.py", "oauth_callback_personal_integration_endpoint"): CORE_CAPABILITY,
         ("integrations_router.py", "confirm_personal_integration_endpoint"): CORE_CAPABILITY,
         ("integrations_router.py", "update_personal_integration_preferences_endpoint"): CORE_CAPABILITY,
+        ("integrations_router.py", "list_personal_google_calendars_endpoint"): CapabilityId.GOOGLE_CALENDAR,
         ("integrations_router.py", "disconnect_personal_integration_service_endpoint"): CORE_CAPABILITY,
         ("integrations_router.py", "disconnect_personal_integration_provider_endpoint"): CORE_CAPABILITY,
         ("integrations_router.py", "retry_personal_integration_revoke_endpoint"): CORE_CAPABILITY,

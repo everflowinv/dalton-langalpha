@@ -28,6 +28,10 @@ DALTON_MCP_CLIENT_VERSION = "1.0.0"
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
 
 
+# calendarList pages followed per call (Google returns up to 100 calendars per page).
+_CALENDAR_LIST_MAX_PAGES = 5
+
+
 class GoogleCalendarAPIError(RuntimeError):
     """Error returned by Google Calendar MCP or CalendarList API (never contains tokens)."""
 
@@ -452,39 +456,49 @@ class GoogleCalendarMCPClient:
             "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
         }
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.get(self._calendar_list_url, headers=headers)
-        except httpx.HTTPError as exc:
-            raise GoogleCalendarAPIError(
-                f"Failed to contact Google Calendar API ({type(exc).__name__}).",
-                error_code="network_error",
-            ) from None
-
-        if resp.status_code >= 400:
-            raise GoogleCalendarAPIError(
-                f"Google Calendar list request failed with HTTP {resp.status_code}.",
-                status_code=resp.status_code,
-                error_code="http_error",
-            )
-        data = resp.json()
-        items = data.get("items") if isinstance(data, Mapping) else []
         calendars: list[dict[str, Any]] = []
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, Mapping):
-                    continue
-                calendars.append(
-                    {
-                        "provider": "google",
-                        "provider_label": "[Google 日历]",
-                        "calendar_id": str(item.get("id") or ""),
-                        "summary": str(item.get("summary") or ""),
-                        "primary": bool(item.get("primary")),
-                        "time_zone": item.get("timeZone"),
-                        "access_role": item.get("accessRole"),
-                    }
+        page_token: str | None = None
+        for _ in range(_CALENDAR_LIST_MAX_PAGES):
+            params = {"pageToken": page_token} if page_token else None
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    resp = await client.get(
+                        self._calendar_list_url, headers=headers, params=params
+                    )
+            except httpx.HTTPError as exc:
+                raise GoogleCalendarAPIError(
+                    f"Failed to contact Google Calendar API ({type(exc).__name__}).",
+                    error_code="network_error",
+                ) from None
+
+            if resp.status_code >= 400:
+                raise GoogleCalendarAPIError(
+                    f"Google Calendar list request failed with HTTP {resp.status_code}.",
+                    status_code=resp.status_code,
+                    error_code="http_error",
                 )
+            data = resp.json()
+            items = data.get("items") if isinstance(data, Mapping) else []
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    calendars.append(
+                        {
+                            "provider": "google",
+                            "provider_label": "[Google 日历]",
+                            "calendar_id": str(item.get("id") or ""),
+                            "summary": str(item.get("summary") or ""),
+                            "primary": bool(item.get("primary")),
+                            "time_zone": item.get("timeZone"),
+                            "access_role": item.get("accessRole"),
+                        }
+                    )
+            page_token = (
+                str(data.get("nextPageToken") or "") if isinstance(data, Mapping) else ""
+            ) or None
+            if page_token is None:
+                break
         return calendars
 
     async def call_mcp_tool(

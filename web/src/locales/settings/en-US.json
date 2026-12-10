@@ -1013,6 +1013,49 @@
       "readOnlyHint": "This connection is read-only. Click \"Allow creating, editing, and deleting events\" to manage events in private chats after you confirm each change.",
       "writableHint": "Events can be created, edited, or deleted in private chats after you confirm each change. Disconnecting also removes this permission."
     },
+    "personalIntegrations": {
+      "cancel": "Cancel",
+      "trackerCalendar": {
+        "label": "Earnings sub-calendar:",
+        "placeholder": "Choose a calendar",
+        "loading": "Loading your calendars…",
+        "loadError": "Couldn't load your calendars. Reload the page to try again.",
+        "primarySuffix": " (primary)",
+        "currentNotListed": "{{id}} (current)",
+        "save": "Save sub-calendar",
+        "saving": "Saving..."
+      },
+      "preSwitch": {
+        "title": "Switch Google account",
+        "body": "Switching clears the personal data the old account left in conversations, then takes you to Google to choose and authorize the new account.",
+        "continue": "Choose new account"
+      },
+      "confirmSwitch": {
+        "title": "Switch to the new Google account",
+        "previous": "Current account: {{email}}",
+        "next": "New account: {{email}}",
+        "body": "Confirming disconnects the current account, clears the personal data it left in conversations, and turns on the new account right away.",
+        "confirm": "Switch account"
+      },
+      "disconnect": {
+        "title": "Disconnect {{service}}",
+        "body": "Disconnecting clears the personal data this connection left in private conversations right away; those conversations stay usable once the cleanup finishes.",
+        "googleSiblingNote": "This Google account is also connected to another service. If you disconnect only this service, the remaining service's refresh token keeps the combined permissions (the server limits tool access to the current connection); you can re-authorize the remaining service on its own to narrow them.",
+        "serviceOnly": "Disconnect this service only (keep the other)",
+        "allGoogle": "Disconnect all Google services and revoke access at Google",
+        "remoteRevoke": "Disconnect and revoke access at Google (recommended)",
+        "localOnly": "Disconnect here only",
+        "googlePermissions": "Manage access on your Google account permissions page",
+        "feishuNote": "Confirming destroys the local tokens right away and cleans up related conversation content; short-lived access tokens already issued expire within 7,200 seconds, and you can remove the app's authorization in the Feishu client.",
+        "confirm": "Disconnect"
+      },
+      "services": {
+        "googleCalendar": "Google Calendar",
+        "feishuCalendar": "Feishu Calendar",
+        "feishuMail": "Feishu Mail",
+        "googleMail": "Gmail"
+      }
+    },
     "channelBindingsLabel": "Feishu & Discord account links",
     "channelBindingsDesc": "Link your own Feishu or Discord account. Generate a one-time code here and send the /bind command in a private DM to the Dalton bot—never in a group chat.",
     "channelBindingsLabelFeishu": "Feishu account link",
