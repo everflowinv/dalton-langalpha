@@ -47,11 +47,17 @@ from src.dalton.auth.dispatch import (
     is_trusted_oss_local_owner,
 )
 from src.dalton.settings import (
+    get_asr_storage_env,
+    get_chat_upload_storage_env,
     get_dalton_auth_mode,
     get_dalton_bridge_admin_token,
+    get_dalton_chat_upload_signing_secret,
+    get_dalton_media_signing_secret,
+    get_dalton_trusted_app_origins,
     get_internal_service_token,
+    get_jwt_signing_secret,
+    get_storage_object_acl_env_mode,
     is_dalton_multiuser_auth_enabled,
-    parse_env_bool,
 )
 from src.dalton.storage_key_prefixes import (
     ASR_BUCKET_KEY_ROOTS,
@@ -143,15 +149,7 @@ def _resolve_object_acl_config(*, endpoint_url: str | None = None) -> str:
     (default ``auto``). Legacy ``DALTON_STORAGE_DISABLE_OBJECT_ACL`` /
     ``STORAGE_DISABLE_OBJECT_ACL`` remain supported and act as ``off``.
     """
-    for env_name in ("DALTON_STORAGE_DISABLE_OBJECT_ACL", "STORAGE_DISABLE_OBJECT_ACL"):
-        if parse_env_bool(os.getenv(env_name)):
-            return "off"
-    mode = (os.getenv("DALTON_STORAGE_OBJECT_ACL") or "auto").strip().lower()
-    if mode in ("off", "0", "false", "no"):
-        return "off"
-    if parse_env_bool(mode):
-        return "on"
-    return "auto"
+    return get_storage_object_acl_env_mode()
 
 
 def _is_object_acl_disabled(*, endpoint_url: str | None = None) -> bool:
@@ -912,7 +910,7 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
         region = chat_store._region()
         style = chat_store._addressing_style()
         chat_bases: list[str] = []
-        explicit_chat_pub = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_PUBLIC_URL_BASE") or "").strip().rstrip("/")
+        explicit_chat_pub = get_chat_upload_storage_env()["public_url_base"].rstrip("/")
         if explicit_chat_pub:
             chat_bases.append(explicit_chat_pub)
         chat_ep_base = format_storage_endpoint_base(
@@ -947,7 +945,7 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
         region = asr_store._region()
         style = asr_store._addressing_style()
         asr_bases: list[str] = []
-        explicit_asr_pub = (os.getenv("DALTON_ASR_STORAGE_PUBLIC_URL_BASE") or "").strip().rstrip("/")
+        explicit_asr_pub = get_asr_storage_env()["public_url_base"].rstrip("/")
         if explicit_asr_pub:
             asr_bases.append(explicit_asr_pub)
         asr_ep_base = format_storage_endpoint_base(
@@ -999,9 +997,9 @@ def resolve_active_storage_targets() -> list[ActiveStorageTarget]:
 
 def _media_hmac_key() -> bytes:
     seed = (
-        (os.getenv("DALTON_MEDIA_SIGNING_SECRET") or "").strip()
-        or (os.getenv("JWT_SIGNING_SECRET") or "").strip()
-        or (os.getenv("DALTON_CHAT_UPLOAD_SIGNING_SECRET") or "").strip()
+        get_dalton_media_signing_secret()
+        or get_jwt_signing_secret()
+        or get_dalton_chat_upload_signing_secret()
         or get_internal_service_token()
         or get_dalton_bridge_admin_token()
         or _EPHEMERAL_MEDIA_SECRET
@@ -1032,7 +1030,7 @@ def get_trusted_app_origins() -> frozenset[str]:
         getattr(env, "PUBLIC_APP_URL", ""),
         getattr(env, "SERVER_BASE_URL", ""),
         *(get_allowed_origins() or ()),
-        *(os.getenv("DALTON_TRUSTED_APP_ORIGINS", "").split(",")),
+        *get_dalton_trusted_app_origins(),
     ):
         cand = str(candidate or "").strip()
         if not cand or "*" in cand:

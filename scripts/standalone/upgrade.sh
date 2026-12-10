@@ -1120,6 +1120,7 @@ from pathlib import Path
 env_path, mode, key_arg = sys.argv[1], sys.argv[2], sys.argv[3]
 PLACEHOLDER_VALUES = {"langalpha-local-dev-encryption-key"}
 TARGET_KEYS = ("DALTON_RESEARCH_HOST_TOKEN", "DALTON_RESEARCH_ADMIN_TOKEN")
+# Same truthy set as src.dalton.profile.parse_env_bool (the backend's one boolean parser).
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 LINE_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*[=:])(.*)$")
@@ -1474,7 +1475,7 @@ elif mode == "wiki-enabled":
         if "DALTON_ENABLED" in f_unc or "DALTON_CAP_COMPANY_WIKI" in f_unc:
             return True
         if "DALTON_ENABLED" in f_env:
-            if f_env["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
+            if f_env["DALTON_ENABLED"].strip().lower() not in TRUTHY_VALUES:
                 return False
         if "DALTON_CAP_COMPANY_WIKI" in f_env:
             cleaned = f_env["DALTON_CAP_COMPANY_WIKI"].strip().lower()

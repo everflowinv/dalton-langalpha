@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os  # DALTON-HOOK(workspace-file-gc-kill): rollback env switch read in start()
 
 from src.server.database.workspace_file_blobs import sweep_blob_garbage
 from src.utils.storage import is_storage_enabled
@@ -43,7 +42,9 @@ class WorkspaceFileGCService:
             return
         # DALTON-HOOK(workspace-file-gc-kill): a rollback to pre-upgrade code
         # must not sweep blobs the newer schema still references.
-        if os.environ.get("DALTON_WORKSPACE_FILE_GC_DISABLED") == "1":
+        from src.dalton.settings import is_workspace_file_gc_disabled
+
+        if is_workspace_file_gc_disabled():
             logger.warning("[WorkspaceFileGC] disabled by DALTON_WORKSPACE_FILE_GC_DISABLED=1; not started")
             return
         if not is_storage_enabled():

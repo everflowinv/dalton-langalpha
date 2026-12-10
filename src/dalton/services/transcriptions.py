@@ -22,7 +22,6 @@ import hmac
 import json
 import logging
 import math
-import os
 import re
 import time
 from pathlib import Path
@@ -48,6 +47,7 @@ from src.dalton.settings import (
     get_dalton_transcription_ticket_hmac_key,
     get_dalton_transcription_token,
     has_explicit_transcription_service_url,
+    is_transcription_reconcile_env_enabled,
 )
 from src.dalton.transcription_storage import (
     abort_multipart_upload,
@@ -3022,8 +3022,7 @@ def is_transcription_reconciliation_enabled() -> bool:
         return False
     if not get_dalton_settings().enabled:
         return False
-    env_flag = os.getenv("DALTON_TRANSCRIPTION_RECONCILE_ENABLED", "1").strip().lower()
-    return env_flag not in ("0", "false", "no", "off")
+    return is_transcription_reconcile_env_enabled()
 
 
 async def reconcile_active_transcription_jobs_once(

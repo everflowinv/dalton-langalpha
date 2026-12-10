@@ -39,6 +39,7 @@ from src.dalton.profile import is_core_profile
 from src.dalton.settings import (
     get_chat_upload_part_idle_timeout_s,
     get_chat_upload_part_total_timeout_s,
+    get_dalton_chat_upload_signing_secret,
     get_dalton_settings,
     get_internal_service_token,
     is_chat_upload_cleanup_enabled,
@@ -146,7 +147,7 @@ def _get_sandbox_object_hmac_key() -> bytes | None:
     callers fail closed with HTTP 503.
     """
     for raw_seed in (
-        os.getenv("DALTON_CHAT_UPLOAD_SIGNING_SECRET") or "",
+        get_dalton_chat_upload_signing_secret(),
         get_internal_service_token(),
     ):
         seed = raw_seed.strip()

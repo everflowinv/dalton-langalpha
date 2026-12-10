@@ -32,6 +32,7 @@ from src.dalton.settings import (
     get_dalton_trusted_proxies,
     get_dalton_trusted_proxy_hops,
     get_jwt_signing_secret,
+    get_refresh_session_ttl_seconds,
     is_dalton_local_auth_enabled,
 )
 
@@ -39,7 +40,6 @@ LOCAL_JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_TTL_SECONDS = 15 * 60  # 15 minutes
 WS_TICKET_TTL_SECONDS = 60  # 60 seconds
 WS_TICKET_HMAC_DOMAIN = b"dalton-local-ws-ticket-v1"
-DEFAULT_REFRESH_SESSION_TTL_DAYS = 14
 REFRESH_COOKIE_NAME = "dalton_refresh_token"
 REFRESH_COOKIE_PATH = "/api/v1/dalton/auth"
 REFRESH_TOKEN_ENTROPY_BYTES = 48
@@ -54,18 +54,6 @@ class LocalAccessClaims:
     issued_at: int
     expires_at: int
     jti: str = ""
-
-
-def get_refresh_session_ttl_seconds() -> int:
-    """Return configured refresh session TTL in seconds (clamped to 1..90 days)."""
-    raw = os.getenv("DALTON_LOCAL_SESSION_TTL_DAYS", "").strip()
-    days = DEFAULT_REFRESH_SESSION_TTL_DAYS
-    if raw:
-        try:
-            days = max(1, min(90, int(raw)))
-        except ValueError:
-            days = DEFAULT_REFRESH_SESSION_TTL_DAYS
-    return days * 24 * 60 * 60
 
 
 def _require_signing_secret() -> str:

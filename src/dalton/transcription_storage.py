@@ -14,15 +14,16 @@ bridge reads, so any divergence is an object the bridge cannot find.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from typing import Any
+
+from src.dalton.settings import get_asr_storage_env
 
 logger = logging.getLogger(__name__)
 
 
 def _endpoint_url() -> str:
-    return (os.getenv("DALTON_ASR_STORAGE_ENDPOINT_URL") or "").strip().rstrip("/")
+    return get_asr_storage_env()["endpoint_url"].rstrip("/")
 
 
 def signing_endpoint_url() -> str:
@@ -35,37 +36,32 @@ def signing_endpoint_url() -> str:
     ``http://host.docker.internal:9000`` in Everflow production), and falls back
     to ``DALTON_ASR_STORAGE_ENDPOINT_URL`` when neither is set.
     """
-    for env_name in (
-        "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT",
-        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
-    ):
-        explicit = (os.getenv(env_name) or "").strip().rstrip("/")
+    env = get_asr_storage_env()
+    for field in ("s3_public_endpoint", "signing_endpoint_url"):
+        explicit = env[field].rstrip("/")
         if explicit:
             return explicit
     return _endpoint_url()
 
 
 def _bucket_name() -> str:
-    return (os.getenv("DALTON_ASR_STORAGE_BUCKET_NAME") or "").strip()
+    return get_asr_storage_env()["bucket_name"]
 
 
 def _access_key_id() -> str:
-    return (os.getenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID") or "").strip()
+    return get_asr_storage_env()["access_key_id"]
 
 
 def _secret_access_key() -> str:
-    return (os.getenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY") or "").strip()
+    return get_asr_storage_env()["secret_access_key"]
 
 
 def _region() -> str:
-    return (os.getenv("DALTON_ASR_STORAGE_REGION") or "").strip() or "us-east-1"
+    return get_asr_storage_env()["region"] or "us-east-1"
 
 
 def _addressing_style() -> str:
-    return (
-        (os.getenv("DALTON_ASR_STORAGE_ADDRESSING_STYLE") or "").strip().lower()
-        or "path"
-    )
+    return get_asr_storage_env()["addressing_style"].lower() or "path"
 
 
 def is_transcription_storage_configured() -> bool:
@@ -79,7 +75,7 @@ def is_transcription_storage_configured() -> bool:
 
 
 def _key_prefix() -> str:
-    raw = (os.getenv("DALTON_ASR_STORAGE_KEY_PREFIX") or "").strip().strip("/")
+    raw = get_asr_storage_env()["key_prefix"].strip("/")
     return f"{raw}/" if raw else ""
 
 
