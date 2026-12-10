@@ -4328,7 +4328,8 @@
       "loadFailed": "Failed to load, please try again",
       "saveFailed": "Failed to save, please try again",
       "adminOnlyHint": "Admins only",
-      "noData": "No data"
+      "noData": "No data",
+      "advanced": "Advanced"
     },
     "cosSharing": {
       "enabledBadge": "Sharing enabled",
@@ -4493,9 +4494,9 @@
       "platformWeixin": "Personal WeChat",
       "customTargetsTitle": "Other configured destinations",
       "customTargetsDesc": "Group chats or custom destinations added previously or by an admin.",
-      "manualAddTitle": "Admin manual target input",
-      "manualAddDesc": "For personal targets only (feishu:user:ou_xxx or discord:user:id); group chat pushes are configured per task.",
-      "manualAddDescWithWeixin": "For personal targets only (feishu:user:ou_xxx, discord:user:id, or your connected weixin:user:id); group chat pushes are configured per task.",
+      "manualAddTitle": "Advanced: add a target by ID (admins)",
+      "manualAddDesc": "Add a personal target as feishu:user:ou_xxx or discord:user:id. Pick group chats and channels in each task's \"Send results to\".",
+      "manualAddDescWithWeixin": "Add a personal target as feishu:user:ou_xxx, discord:user:id, or your connected weixin:user:id. Pick group chats and channels in each task's \"Send results to\".",
       "manualAddPlaceholder": "e.g. feishu:user:ou_xxx or discord:user:123",
       "manualAddPlaceholderWithWeixin": "e.g. feishu:user:ou_xxx, discord:user:123, or weixin:user:id",
       "manualAddButton": "Add target",

@@ -4,14 +4,14 @@ import { useCapabilities } from '@/hooks/useCapabilities';
 import { DaltonLoadingRow } from '@/components/dalton/primitives';
 import { DaltonDiscordChannelsCard } from './DaltonDiscordChannelsCard';
 import { DaltonFeishuGroupsCard } from './DaltonFeishuGroupsCard';
-import { DaltonNotifyTargetsCard } from './DaltonNotifyTargetsCard';
 import { DaltonOpsNotifyTargetsCard } from './DaltonOpsNotifyTargetsCard';
 import { DaltonSystemJobsCard } from './DaltonSystemJobsCard';
 import { DaltonWeixinBotCard } from './DaltonWeixinBotCard';
 
 /**
  * Team Management -> Team Channels & Ops panel:
- * - Admin-only: Global ops notification destinations, Team WeChat channel management, Discord report channels, manual notify target override.
+ * - Admin-only: Global ops notification destinations, Team WeChat channel management, Discord report channels.
+ * Personal notify targets (and the admin's manual target input) live in Messaging & Channels.
  * - Internal+: Feishu team groups, team research system jobs.
  */
 export function DaltonTeamOpsPanel() {
@@ -36,9 +36,6 @@ export function DaltonTeamOpsPanel() {
       {canChannelFeishu && <DaltonFeishuGroupsCard />}
       {isAdmin && canChannelDiscord && <DaltonDiscordChannelsCard />}
       {canDataJobs && <DaltonSystemJobsCard />}
-      {isAdmin && hasAnyChannel && (
-        <DaltonNotifyTargetsCard allowManualInput />
-      )}
     </div>
   );
 }

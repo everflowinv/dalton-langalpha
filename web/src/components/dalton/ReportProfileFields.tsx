@@ -1,9 +1,10 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { usePreferences } from '@/hooks/usePreferences';
+import { modelPrefs } from '@/lib/modelPreferences';
 import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import {
   GENERAL_CARD_REPORT_PROFILE,
@@ -12,19 +13,10 @@ import {
 import type { ReportProfileConfig } from '@/types/automation';
 import { formatReportProfileLabel } from './AutomationNotifySection';
 import ChannelTargetPicker, { type ChannelTargetChannel } from './ChannelTargetPicker';
+import { DaltonAdvancedFold } from './primitives/DaltonAdvancedFold';
 
 const REPORT_CARD_CHANNELS: readonly ChannelTargetChannel[] = ['feishu'];
-const CUSTOM_PROFILE_OPTION = '__custom__';
-const CUSTOM_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i;
-
-function isValidCustomProfileId(raw: string, allowGeneralCardReport: boolean): boolean {
-  const trimmed = raw.trim();
-  if (!CUSTOM_PROFILE_ID_RE.test(trimmed)) return false;
-  if (!allowGeneralCardReport && trimmed.toLowerCase() === GENERAL_CARD_REPORT_PROFILE) {
-    return false;
-  }
-  return true;
-}
+const PERSONAL_FEISHU_TARGET_PREFIX = 'feishu:user:';
 
 interface ReportProfileFieldsProps {
   value: ReportProfileConfig | null | undefined;
@@ -55,18 +47,14 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
     return canGeneralCardReport ? ids : ids.filter((id) => id !== GENERAL_CARD_REPORT_PROFILE);
   }, [canGeneralCardReport, reportProfileCatalog]);
   const selectableProfileSet = useMemo(() => new Set<string>(selectableProfileIds), [selectableProfileIds]);
+  // New delivery starts with the caller's own Feishu push targets as card targets.
+  const { preferences } = usePreferences();
+  const personalTargets = modelPrefs(preferences).dalton_notify_targets;
+  const defaultReportTargets = Array.isArray(personalTargets)
+    ? personalTargets.filter((tgt) => tgt.startsWith(PERSONAL_FEISHU_TARGET_PREFIX))
+    : [];
   const uid = useId();
   const [expanded, setExpanded] = useState(!!value);
-  const preservedProfileRef = useRef<string>(value?.profile?.trim() ?? '');
-  const restoringPreservedRef = useRef<boolean>(false);
-  const [customProfileMode, setCustomProfileMode] = useState<boolean>(() => {
-    const initial = value?.profile?.trim().toLowerCase() ?? '';
-    return Boolean(initial) && !selectableProfileSet.has(initial);
-  });
-  const [customProfileDraft, setCustomProfileDraft] = useState<string>(() => {
-    const initial = value?.profile?.trim() ?? '';
-    return initial && !selectableProfileSet.has(initial.toLowerCase()) ? initial : '';
-  });
   const [textMode, setTextMode] = useState<TextTargetMode>(() => deriveTextMode(value?.text_targets));
   const [failureMode, setFailureMode] = useState<FailureTargetMode>(() => deriveFailureMode(value?.failure_targets));
   const [customTextDraft, setCustomTextDraft] = useState<string[]>(() =>
@@ -75,34 +63,6 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
   const [customFailureDraft, setCustomFailureDraft] = useState<string[]>(() =>
     value?.failure_targets && value.failure_targets.length > 0 ? value.failure_targets : [],
   );
-
-  useEffect(() => {
-    if (restoringPreservedRef.current) {
-      restoringPreservedRef.current = false;
-      return;
-    }
-    const incomingRaw = value?.profile?.trim() ?? '';
-    if (!incomingRaw) {
-      if (!value) {
-        preservedProfileRef.current = '';
-        setCustomProfileMode(false);
-        setCustomProfileDraft('');
-      }
-      return;
-    }
-    const incomingLower = incomingRaw.toLowerCase();
-    if (selectableProfileSet.has(incomingLower)) {
-      preservedProfileRef.current = incomingRaw;
-      setCustomProfileMode(false);
-      setCustomProfileDraft('');
-      return;
-    }
-    if (!preservedProfileRef.current) {
-      preservedProfileRef.current = incomingRaw;
-    }
-    setCustomProfileMode(true);
-    setCustomProfileDraft((prev) => (prev.trim() === incomingRaw ? prev : incomingRaw));
-  }, [value, value?.profile, selectableProfileSet]);
 
   useEffect(() => {
     const incoming = value?.failure_targets;
@@ -143,20 +103,17 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         className="tap-target h-7 px-2 text-xs"
         onClick={() => {
           setExpanded(true);
-          preservedProfileRef.current = '';
-          setCustomProfileMode(false);
-          setCustomProfileDraft('');
           setTextMode('inherit');
           setFailureMode('inherit');
           setCustomTextDraft([]);
           setCustomFailureDraft([]);
           onChange({
             profile: '',
-            report_targets: [],
+            report_targets: defaultReportTargets,
           });
         }}
       >
-        {t('automation:reportDeliveryConfigure', '配置报告外发对象')}
+        {t('automation:reportDeliveryConfigure', '设置报告卡片推送')}
       </Button>
     );
   }
@@ -206,49 +163,18 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
     onChange({ ...current, failure_targets: customFailureDraft });
   };
 
-  const normalizedProfile = current.profile.trim().toLowerCase();
+  const savedProfile = current.profile.trim();
+  const normalizedProfile = savedProfile.toLowerCase();
   const isKnownProfile = selectableProfileSet.has(normalizedProfile);
-  const selectProfileValue = customProfileMode
-    ? CUSTOM_PROFILE_OPTION
-    : isKnownProfile
-      ? normalizedProfile
-      : '';
+  // A saved profile outside the catalog (e.g. a per-ticker tracker) stays selectable as itself.
+  const selectProfileValue = isKnownProfile ? normalizedProfile : savedProfile;
 
   const handleProfileSelectChange = (selected: string) => {
-    if (selected === CUSTOM_PROFILE_OPTION) {
-      if (current.profile.trim()) {
-        preservedProfileRef.current = current.profile.trim();
-      }
-      setCustomProfileMode(true);
-      setCustomProfileDraft(isKnownProfile ? '' : current.profile);
-      return;
-    }
-    if (!selected) {
-      if (preservedProfileRef.current) return;
-      setCustomProfileMode(false);
-      setCustomProfileDraft('');
-      onChange({ ...current, profile: '' });
-      return;
-    }
-    preservedProfileRef.current = selected;
-    setCustomProfileMode(false);
-    setCustomProfileDraft('');
+    if (!selected) return;
     onChange({ ...current, profile: selected });
   };
 
-  const handleCustomProfileChange = (nextRaw: string) => {
-    setCustomProfileDraft(nextRaw);
-    const trimmed = nextRaw.trim();
-    if (isValidCustomProfileId(trimmed, canGeneralCardReport)) {
-      onChange({ ...current, profile: trimmed });
-      return;
-    }
-    const fallbackProfile = preservedProfileRef.current;
-    if (current.profile !== fallbackProfile) {
-      restoringPreservedRef.current = true;
-      onChange({ ...current, profile: fallbackProfile });
-    }
-  };
+  const hasAdvancedOverride = textMode !== 'inherit' || failureMode !== 'inherit';
 
   return (
     <div className="space-y-2.5 max-w-md">
@@ -268,27 +194,20 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
             color: 'var(--color-text-primary)',
           }}
         >
-          <option value="" disabled={Boolean(current.profile.trim())}>
+          <option value="" disabled={Boolean(savedProfile)}>
             {t('automation:reportDeliveryProfilePlaceholder', '请选择报告类型')}
           </option>
+          {savedProfile && !isKnownProfile && (
+            <option value={savedProfile}>
+              {formatReportProfileLabel(savedProfile, t, reportProfileCatalog)}
+            </option>
+          )}
           {selectableProfileIds.map((profileId) => (
             <option key={profileId} value={profileId}>
               {formatReportProfileLabel(profileId, t, reportProfileCatalog)}
             </option>
           ))}
-          <option value={CUSTOM_PROFILE_OPTION}>
-            {t('automation:reportDeliveryProfileCustom', '其他类型（手动输入）')}
-          </option>
         </select>
-        {customProfileMode && (
-          <Input
-            id={`${uid}-profile-custom`}
-            aria-label={t('automation:reportDeliveryProfileCustomInputLabel', '自定义报告类型标识')}
-            value={customProfileDraft}
-            onChange={(e) => handleCustomProfileChange(e.target.value)}
-            placeholder="<ticker>-tracker"
-          />
-        )}
         {selectProfileValue === GENERAL_CARD_REPORT_PROFILE && (
           <p className="text-[11px] leading-relaxed" style={{ color: 'var(--color-text-tertiary)' }}>
             {t(
@@ -314,6 +233,10 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         />
       </div>
 
+      <DaltonAdvancedFold
+        defaultOpen={hasAdvancedOverride}
+        testId="report-delivery-advanced"
+      >
       <div className="space-y-1.5">
         <label htmlFor={`${uid}-text-mode`} className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
           {t('automation:reportDeliveryConfirmTextTargets', '纯文本目标')}
@@ -383,6 +306,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           />
         )}
       </div>
+      </DaltonAdvancedFold>
 
       <div>
         <Button
@@ -392,9 +316,6 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
           className="tap-target h-7 px-2 text-xs"
           onClick={() => {
             setExpanded(false);
-            preservedProfileRef.current = '';
-            setCustomProfileMode(false);
-            setCustomProfileDraft('');
             setTextMode('inherit');
             setFailureMode('inherit');
             setCustomTextDraft([]);
@@ -402,7 +323,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
             onChange(null);
           }}
         >
-          {t('automation:reportDeliveryClear', '清除报告外发配置')}
+          {t('automation:reportDeliveryClear', '移除报告卡片推送')}
         </Button>
       </div>
     </div>

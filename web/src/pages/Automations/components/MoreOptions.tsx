@@ -434,7 +434,7 @@ export default function MoreOptions({
 
         {/* DALTON-HOOK(report-delivery): optional report_profile delivery targets gated on channel_gateway capability */}
         {!omitDelivery && hasCapability('channel_gateway') && (
-          <FormRow label={t('automation:reportDeliverySection', '报告外发')}>
+          <FormRow label={t('automation:reportDeliverySection', '推送到')}>
             <ReportProfileFields
               value={form.report_profile}
               onChange={(next) => patch('report_profile', next)}

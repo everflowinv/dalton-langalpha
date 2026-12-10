@@ -480,13 +480,14 @@ describe('Mobile P1 surfaces: PaletteField, GeneralPanel /help, FileHeaderAction
     renderWithProviders(
       <>
         <FeishuReadScopesCard />
-        <DaltonNotifyTargetsCard allowManualInput />
+        <DaltonNotifyTargetsCard />
       </>,
       { queryClient: qcOn },
     );
     expect(await screen.findByTestId('dalton-feishu-scopes-card')).toBeInTheDocument();
-    expect(await screen.findByTestId('dalton-notify-targets-admin-card')).toBeInTheDocument();
-    const manualInput = screen.getByTestId('dalton-notify-manual-input');
+    expect(await screen.findByTestId('dalton-notify-targets-card')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('dalton-notify-manual-fold-toggle'));
+    const manualInput = await screen.findByTestId('dalton-notify-manual-input');
     expect(manualInput.className).toContain('w-full');
     expect(manualInput.className).toContain('md:w-72');
   });
