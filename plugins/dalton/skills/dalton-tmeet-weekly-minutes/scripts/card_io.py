@@ -1,4 +1,4 @@
-"""Workspace path checks for the Mark weekly new-energy skill.
+"""Workspace path checks for the tmeet weekly minutes skill.
 
 Writes go through a new temp file so an existing symlink is not followed.
 A symlink in any parent directory is refused, including one that points outside.

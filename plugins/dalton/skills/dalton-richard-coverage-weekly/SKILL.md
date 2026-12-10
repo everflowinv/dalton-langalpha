@@ -4,6 +4,7 @@ description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按�
 report_profiles: [richard-coverage-weekly]
 reads_owner_watchlist: true
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # Richard 覆盖周报（Core 逐家深查 + Watch 异动筛选）

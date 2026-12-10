@@ -641,6 +641,7 @@ name: dalton-ai-app-weekly-monitor
 description: "AI 应用周度监控：补库与变化周报，四表筛选、原话与专家口径入库，飞书成稿并提交文字摘要。"
 report_profiles: [ai-app-weekly]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # AI 应用行业周度监控
@@ -22324,6 +22325,7 @@ name: dalton-mark-weekly-newenergy
 description: "无人值守的新能源与中概股周报：按35家公司取数、校验并发布飞书文档，改写模式再提交纯文本摘要。"
 report_profiles: [mark-weekly-newenergy]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 新能源与中概股周度动态
@@ -24609,6 +24611,7 @@ description: "Richard 覆盖周报（Core 核心逐家深查 + Watch 观察按�
 report_profiles: [richard-coverage-weekly]
 reads_owner_watchlist: true
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # Richard 覆盖周报（Core 逐家深查 + Watch 异动筛选）
@@ -26415,6 +26418,7 @@ description: "无人值守的 Richard 财报日期周扫：按本轮输入名单
 report_profiles: [richard-earnings]
 reads_owner_watchlist: true
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # Richard 财报日期周扫
@@ -27751,6 +27755,7 @@ name: dalton-tmeet-weekly-minutes
 description: "无人值守的腾讯会议周会纪要：只读拉取录制与转写，写成纪要并提交纯文本。"
 report_profiles: [tmeet-weekly-minutes]
 requires_capabilities: [fund_automations, feishu_docs]
+release: everflow_only
 ---
 
 # 腾讯会议周会纪要
