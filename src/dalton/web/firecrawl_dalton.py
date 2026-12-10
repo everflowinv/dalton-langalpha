@@ -491,9 +491,7 @@ def _classify_402_credit_info(
 def _firecrawl_402_error(
     e: httpx.HTTPStatusError, *, multi_key: Optional[bool] = None
 ) -> Optional[WebError]:
-    from src.dalton.settings import is_dalton_enabled
-
-    if e.response.status_code != 402 or not is_dalton_enabled():
+    if e.response.status_code != 402:
         return None
     is_insufficient, is_per_request, body, resets_at, remaining = _classify_402_credit_info(e)
     if not is_insufficient:

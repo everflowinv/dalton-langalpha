@@ -113,18 +113,13 @@ async def settle_task_run(task_run_id: str, *, conn) -> bool:
 
 
 async def _has_dalton_reservations_table(cur: Any) -> bool:
-    """Return True only when Dalton is enabled and `dalton_budget_reservations` exists
-    in the connection's active schema.
+    """Return True only when `dalton_budget_reservations` exists in the connection's
+    active schema.
 
-    DALTON-HOOK(budget): upstream-only deployments (Dalton disabled or only upstream
-    migrations applied) lack `dalton_budget_reservations`; fall back to the verbatim
-    upstream sweep so abandoned settlement never fails with UndefinedTable or alters
-    upstream-only settlement timing.
+    DALTON-HOOK(budget): a database with only upstream migrations applied lacks
+    `dalton_budget_reservations`; fall back to the verbatim upstream sweep so
+    abandoned settlement never fails with UndefinedTable.
     """
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
-        return False
     await cur.execute(
         "SELECT to_regclass('dalton_budget_reservations') AS reg"  # resolved by search_path, like the queries that use it
     )
@@ -138,7 +133,7 @@ async def _has_dalton_reservations_table(cur: Any) -> bool:
 
 async def _settle_abandoned_upstream(cur: Any, kind: RunKind) -> int:
     # DALTON-HOOK(budget): Verbatim upstream/main:src/server/database/runs/credit_ledger.py:149-180
-    # used unchanged whenever Dalton is disabled or `dalton_budget_reservations` is absent.
+    # used unchanged whenever `dalton_budget_reservations` is absent.
     table, _ = _TABLES[kind]
     guard = (
         f"""
@@ -185,10 +180,9 @@ async def settle_abandoned(kind: RunKind) -> int:
     ``dalton_finalized_at`` let each child's own ``finalized_at`` govern its
     grace instead of restarting a 30-minute clock from ``usage_settled_at``.
 
-    DALTON-HOOK(budget): when Dalton is disabled or ``dalton_budget_reservations``
-    does not exist in the connection's active schema, this runs the verbatim
-    upstream sweep unchanged. When Dalton is enabled and the reservations table
-    exists, scope is restricted to rows that carry in-flight platform spend
+    DALTON-HOOK(budget): when ``dalton_budget_reservations`` does not exist in the
+    connection's active schema, this runs the verbatim upstream sweep unchanged.
+    When the reservations table exists, scope is restricted to rows that carry in-flight platform spend
     (``in_flight_credits > 0 AND user_id IS NOT NULL``), rows finalized after
     this deploy (``metadata->>'dalton_finalized_at'``), or rows backed by a
     budget reservation (``dalton_budget_reservations.reserved_usd IS NOT NULL``;
@@ -205,8 +199,8 @@ async def settle_abandoned(kind: RunKind) -> int:
     table, _ = _TABLES[kind]
     async with pool.get_db_connection() as conn:
         async with conn.cursor() as cur:
-            # DALTON-HOOK(budget): use the extended Dalton sweep only when Dalton is enabled
-            # and `dalton_budget_reservations` exists; otherwise run the verbatim upstream sweep.
+            # DALTON-HOOK(budget): use the extended Dalton sweep when
+            # `dalton_budget_reservations` exists; otherwise run the verbatim upstream sweep.
             if not await _has_dalton_reservations_table(cur):
                 return await _settle_abandoned_upstream(cur, kind)
             if kind == "task":

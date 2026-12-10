@@ -21,7 +21,6 @@ from src.dalton.llm.role_policy import DaltonStartupConfigError
 from src.dalton.settings import (
     get_dalton_settings,
     is_dalton_budget_gate_enabled,
-    is_dalton_enabled,
 )
 from harness.agent.middleware.credit_gate import CreditGateState, CreditLease
 from src.server.database.pool import get_db_connection
@@ -35,7 +34,7 @@ def local_gate_enabled() -> bool:
     """Return True when running in OSS mode with `DALTON_BUDGET_GATE=1` (R2-6)."""
     global _WARNED_GATE_DISABLED
     enabled = HOST_MODE == "oss" and is_dalton_budget_gate_enabled()
-    if not enabled and not _WARNED_GATE_DISABLED and HOST_MODE == "oss" and is_dalton_enabled():
+    if not enabled and not _WARNED_GATE_DISABLED and HOST_MODE == "oss":
         _WARNED_GATE_DISABLED = True
         logger.warning(
             "[DaltonBudget] 本地预算闸门未启用 (DALTON_BUDGET_GATE != 1); "

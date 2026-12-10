@@ -123,7 +123,7 @@ async def test_a_task_sweep_waits_out_the_grace_and_a_response_sweep_does_not(
     mock_connection, mock_cursor
 ):
     """DALTON-HOOK(budget): Without `dalton_budget_reservations` (upstream mode),
-    task sweeps wait 30m while response sweeps do not. With Dalton enabled and
+    task sweeps wait 30m while response sweeps do not. With
     `dalton_budget_reservations` present (Dalton mode), both wait out the 30m grace
     (responses from `dalton_finalized_at`, falling back to `created_at + execution_time`)."""
     # Upstream mode (default mock_cursor.fetchone returns None -> no Dalton table).
@@ -139,13 +139,11 @@ async def test_a_task_sweep_waits_out_the_grace_and_a_response_sweep_does_not(
     assert "UPDATE subagent_runs" in task_sql
     assert "UPDATE conversation_responses" in run_sql
 
-    # Dalton mode (Dalton enabled + dalton_budget_reservations present).
+    # Dalton mode (dalton_budget_reservations present).
     mock_cursor.fetchone = AsyncMock(
         return_value={"reg": "public.dalton_budget_reservations"}
     )
-    with _pool_of(mock_connection), patch(
-        "src.dalton.settings.is_dalton_enabled", return_value=True
-    ):
+    with _pool_of(mock_connection):
         await credit_ledger.settle_abandoned("task")
         dalton_task_sql = _sql(mock_cursor)
         await credit_ledger.settle_abandoned("run")
@@ -334,7 +332,7 @@ async def test_a_task_sweep_waits_out_the_grace_from_the_parent_going_terminal(
     """DALTON-HOOK(budget): Both modes require a billing-settled parent
     (`r.usage_settled_at IS NULL` blocks). Without `dalton_budget_reservations`
     (upstream mode), parent grace is measured from `r.usage_settled_at`. With
-    Dalton enabled and `dalton_budget_reservations` present (Dalton mode),
+    `dalton_budget_reservations` present (Dalton mode),
     parent grace is measured from `dalton_finalized_at` rather than
     `r.usage_settled_at` so a fallback stamp on the parent never restarts a
     second 30-minute wait."""
@@ -347,13 +345,11 @@ async def test_a_task_sweep_waits_out_the_grace_from_the_parent_going_terminal(
     assert "r.usage_settled_at > NOW() - INTERVAL '30 minutes'" in upstream_sql
     assert "dalton_finalized_at" not in upstream_sql
 
-    # Dalton mode (Dalton enabled + dalton_budget_reservations present).
+    # Dalton mode (dalton_budget_reservations present).
     mock_cursor.fetchone = AsyncMock(
         return_value={"reg": "public.dalton_budget_reservations"}
     )
-    with _pool_of(mock_connection), patch(
-        "src.dalton.settings.is_dalton_enabled", return_value=True
-    ):
+    with _pool_of(mock_connection):
         await credit_ledger.settle_abandoned("task")
 
     dalton_sql = " ".join(_executable(_sql(mock_cursor)).split())
