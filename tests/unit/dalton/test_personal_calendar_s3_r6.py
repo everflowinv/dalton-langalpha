@@ -84,6 +84,7 @@ from src.server.database.runs import lifecycle as tl_db
 from src.server.handlers.chat import request_prep as request_prep_mod
 from src.server.models.chat import ChatRequest
 from src.server.services.report_back.handoff import carry
+from tests.fakes.notify_sender import post_notify_spec
 
 
 @pytest.fixture(autouse=True)
@@ -597,7 +598,7 @@ async def test_r6_private_completion_notify_blocks_unbound_or_other_users_dm_in_
     targets_fn = create_autospec(resolve_dalton_notify_targets, return_value=[other_dm])
     routes_fn = create_autospec(resolve_dalton_notify_routes, return_value=routes)
     admin_fn = create_autospec(notify_dispatch_mod._default_notify_admin, return_value=True)
-    post_spy = create_autospec(notify_dispatch_mod.post_bridge_notify, return_value={"ok": True})
+    post_spy = create_autospec(post_notify_spec, return_value={"ok": True})
     claim_spy = create_autospec(notify_dispatch_mod.claim_target_delivery, return_value=True)
     mark_spy = create_autospec(notify_dispatch_mod.mark_target_delivery, return_value=None)
 

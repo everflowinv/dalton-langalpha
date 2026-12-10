@@ -2633,7 +2633,6 @@ async def test_report_text_targets_notify_test_plan_and_per_target_completion_tr
 
     monkeypatch.setattr(dispatch_mod, "claim_target_delivery_with_attempt", _fake_claim_gw)
     monkeypatch.setattr(dispatch_mod, "post_automation_gateway_notify", _fake_gw_post)
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", _fake_bridge_post)
     monkeypatch.setattr(
         dispatch_mod,
         "resolve_active_dalton_weixin_targets",

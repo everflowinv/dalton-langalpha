@@ -25,6 +25,7 @@ from src.dalton.llm.model_prefs import (
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.notify.channel_transport import post_data_task_gateway_notify
 from src.dalton.settings import get_dalton_frontend_url
+from tests.fakes.notify_sender import post_notify_spec
 
 
 def _card(content: str) -> dict[str, Any]:
@@ -839,7 +840,7 @@ async def test_validated_report_profile_settles_without_generic_notification(
         create_autospec(reports.read_execution_report_confirmed, side_effect=reader),
     )
     post = create_autospec(
-        notify_dispatch.post_bridge_notify,
+        post_notify_spec,
         side_effect=AssertionError("generic notification"),
     )
     automation = {
@@ -897,7 +898,7 @@ async def test_ordinary_settlement_still_sends_generic_notification(
     claim = create_autospec(notify_dispatch.claim_target_delivery, return_value=True)
     mark = create_autospec(notify_dispatch.mark_target_delivery, return_value=None)
     post = create_autospec(
-        notify_dispatch.post_bridge_notify,
+        post_notify_spec,
         return_value={
             "ok": True,
             "results": [{"target": "feishu:user:ou_analyst_a", "ok": True}],
@@ -1015,8 +1016,23 @@ async def test_retry_scan_includes_failure_alerts_and_a_separate_catchup(
         create_autospec(notify_dispatch.get_db_connection, side_effect=_connection),
     )
     notify = create_autospec(post_data_task_gateway_notify)
+    from src.dalton.database import automation_notifications as auto_notify_db
+
+    monkeypatch.setattr(
+        auto_notify_db,
+        "reconcile_uncertain_automation_notify_deliveries",
+        create_autospec(
+            auto_notify_db.reconcile_uncertain_automation_notify_deliveries,
+            return_value=0,
+        ),
+    )
+
+    async def _no_reconcile(**_kwargs: Any) -> int:
+        return 0
+
     sent = await notify_dispatch.retry_failed_notify_deliveries(
-        post_notify_fn=notify,
+        data_task_notify_fn=notify,
+        reconcile_data_tasks_fn=_no_reconcile,
         max_attempts=4,
         lookback_hours=24,
         stale_pending_minutes=10,

@@ -54,6 +54,7 @@ from src.dalton.database import data_task_notifications as dtn_db
 from src.dalton.notify import channel_transport as ct_mod
 from src.dalton.notify import dispatch as notify_dispatch_mod
 from src.dalton.settings import get_dalton_channel_gateway_url
+from tests.fakes.notify_sender import post_notify_spec
 
 SERVICE_TOKEN = "t" * 40
 
@@ -881,12 +882,12 @@ async def test_gateway_transport_and_wrapping_layers_preserve_uncertain_state_an
     assert marked_calls[0]["status"] == "pending"
     assert marked_calls[0]["error_code"] == "in_flight"
 
-    # 4. Non-data notification (`on_automation_settled`) still uses `post_bridge_notify` and never uses data-task transport
+    # 4. Non-data notification (`on_automation_settled`) uses its injected sender and never uses data-task transport
     data_task_gw_spy = create_autospec(notify_dispatch_mod.post_data_task_gateway_notify)
     monkeypatch.setattr(notify_dispatch_mod, "post_data_task_gateway_notify", data_task_gw_spy)
 
     bridge_double = create_autospec(
-        notify_dispatch_mod.post_bridge_notify,
+        post_notify_spec,
         return_value={"ok": True, "status_code": 200, "results": [{"target": target, "ok": True}]},
     )
     settled_ok = await notify_dispatch_mod.on_automation_settled(

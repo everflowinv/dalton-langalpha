@@ -365,8 +365,14 @@ async def test_retry_worker_leaves_failed_push_rows_alone(
         seen.append(str(kwargs.get("run_id") or ""))
         return {"ok": False, "status": "failed", "results": []}
 
+    monkeypatch.setattr(
+        notify_dispatch,
+        "post_automation_gateway_notify",
+        create_autospec(
+            notify_dispatch.post_automation_gateway_notify, side_effect=_record
+        ),
+    )
     await notify_dispatch.retry_failed_notify_deliveries(
-        post_notify_fn=create_autospec(notify_dispatch.post_bridge_notify, side_effect=_record),
         data_task_notify_fn=create_autospec(post_data_task_gateway_notify, side_effect=_record),
         resolve_enabled_fn=world.resolve_enabled,
         resolve_overrides_fn=world.resolve_overrides,

@@ -13,7 +13,6 @@ from typing import Any
 from unittest.mock import create_autospec
 from uuid import uuid4
 
-import httpx
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 import pytest
@@ -48,7 +47,6 @@ from src.dalton.notify.dispatch import (  # noqa: E402
     mark_target_delivery,
     on_automation_settled,
     populate_automation_notify_state,
-    post_bridge_notify,
     resolve_automation_notify_state,
     retry_failed_notify_deliveries,
 )
@@ -61,6 +59,7 @@ from src.dalton.settings import (  # noqa: E402
 from src.llms.preferences import TuningError  # noqa: E402
 import src.server.database.pool as pool_mod  # noqa: E402
 from src.server.models.automation import AutomationResponse  # noqa: E402
+from tests.fakes.notify_sender import post_notify_spec
 
 
 def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> rb.ResearchDataBridge:
@@ -124,7 +123,7 @@ async def test_classify_automation_four_categories_and_watch_delta_excluded() ->
     ):
         assert classify_automation_for_notify({"name": excluded_name}) is None
 
-    post_fn = create_autospec(post_bridge_notify, return_value={"ok": True, "results": []})
+    post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
     res = await on_automation_settled(
         automation={"name": "dalton-googl-watch", "user_id": "u-1"},
         execution_id="exec-watch-1",
@@ -157,7 +156,7 @@ async def test_price_move_no_change_or_missing_verdict_is_not_pushed_and_verdict
     claim_fn = create_autospec(claim_target_delivery, return_value=True)
     mark_fn = create_autospec(mark_target_delivery, return_value=None)
     post_fn = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={
             "ok": True,
             "results": [{"target": "feishu:user:ou_analyst_a", "ok": True}],
@@ -242,7 +241,7 @@ async def test_unconfigured_notify_targets_does_not_push(
     targets_fn = create_autospec(resolve_dalton_notify_targets, return_value=[])
     verdict_fn = create_autospec(get_verdict_for_execution, return_value={"word": "THESIS_STRENGTHENED"})
     claim_fn = create_autospec(claim_target_delivery, return_value=True)
-    post_fn = create_autospec(post_bridge_notify, return_value={"ok": True, "results": []})
+    post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
 
     pushed = await on_automation_settled(
         automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-no-target"},
@@ -286,51 +285,12 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
 ) -> None:
     """Verify:
     - Each target is dispatched via its own single-target bridge request (`[target]`).
-    - HTTP timeout is derived from `FEISHU_SEND_CARD_TIMEOUT_S + 5s` (when set to 60, HTTP timeout is 65).
     - When claiming the 2nd target raises an exception, the 1st already-claimed target is marked `failed` (never left in `pending`) and can be retried.
     """
     monkeypatch.delenv("FEISHU_SEND_CARD_TIMEOUT_S", raising=False)
     assert FEISHU_SEND_CARD_TIMEOUT_S == 15.0
     assert get_feishu_send_card_timeout_s() == 15.0
     assert get_notify_http_timeout_s() == 20.0
-
-    captured_http_timeouts: list[Any] = []
-    fake_http_resp = create_autospec(httpx.Response, instance=True)
-    fake_http_resp.is_success = True
-    fake_http_resp.status_code = 200
-    fake_http_resp.content = b'{"ok":true,"results":[{"target":"feishu:user:ou_target_1","ok":true}]}'
-    fake_http_resp.json.return_value = {
-        "ok": True,
-        "results": [{"target": "feishu:user:ou_target_1", "ok": True}],
-    }
-    fake_http_client = create_autospec(httpx.AsyncClient, instance=True)
-
-    async def _client_aenter() -> Any:
-        return fake_http_client
-
-    async def _client_aexit(*args: object) -> None:
-        _ = args
-
-    fake_http_client.__aenter__.side_effect = _client_aenter
-    fake_http_client.__aexit__.side_effect = _client_aexit
-    fake_http_client.post.return_value = fake_http_resp
-
-    def _make_async_client(*args: object, **kwargs: object) -> Any:
-        _ = args
-        captured_http_timeouts.append(kwargs.get("timeout"))
-        return fake_http_client
-
-    async_client_spy = create_autospec(
-        httpx.AsyncClient, side_effect=_make_async_client
-    )
-
-    monkeypatch.setenv("FEISHU_SEND_CARD_TIMEOUT_S", "60")
-    with monkeypatch.context() as m_http:
-        m_http.setattr(dispatch_mod.httpx, "AsyncClient", async_client_spy)
-        await post_bridge_notify(["feishu:user:ou_target_1"], "ping")
-    assert captured_http_timeouts == [65.0]
-    assert rb.BridgeConfig().feishu_send_card_timeout_s == 60.0
-    monkeypatch.delenv("FEISHU_SEND_CARD_TIMEOUT_S", raising=False)
 
     enabled_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
     overrides_fn = create_autospec(resolve_dalton_notify_overrides, return_value={})
@@ -412,7 +372,7 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
             "results": [{"target": t, "ok": True} for t in targets],
         }
 
-    post_fn = create_autospec(post_bridge_notify, side_effect=_fake_post_notify)
+    post_fn = create_autospec(post_notify_spec, side_effect=_fake_post_notify)
 
     # First run: target 1 is claimed as 'pending', target 2 claim raises -> target 1 MUST become 'failed'
     res_crash = await on_automation_settled(
@@ -521,6 +481,65 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
     )
 
 
+async def _no_reconcile(**_kwargs: Any) -> int:
+    return 0
+
+
+from src.dalton.database import automation_notifications as _auto_notify_db  # noqa: E402
+from src.dalton.database import data_task_notifications as _data_notify_db  # noqa: E402
+from src.dalton.notify import channel_transport as _transport_mod  # noqa: E402
+
+# Real signatures, read before any test patches the module attributes.
+_REAL_RECONCILE_AUTOMATION = _auto_notify_db.reconcile_uncertain_automation_notify_deliveries
+_REAL_RECONCILE_DATA_ROW = _data_notify_db.reconcile_single_data_task_delivery_row
+
+
+def _route_retry_through(
+    monkeypatch: pytest.MonkeyPatch, post: Any
+) -> dict[str, Any]:
+    """Send the retry scan's gateway calls to ``post`` and stub its DB reconcilers.
+
+    Returns the keyword arguments to pass to ``retry_failed_notify_deliveries``.
+    """
+    monkeypatch.setattr(
+        _auto_notify_db,
+        "reconcile_uncertain_automation_notify_deliveries",
+        create_autospec(
+            _REAL_RECONCILE_AUTOMATION,
+            return_value=0,
+        ),
+    )
+    monkeypatch.setattr(
+        _data_notify_db,
+        "reconcile_single_data_task_delivery_row",
+        create_autospec(
+            _REAL_RECONCILE_DATA_ROW,
+            return_value=False,
+        ),
+    )
+
+    async def _gateway(delivery_id: str, *, target: str, **_kwargs: Any) -> Any:
+        _ = delivery_id
+        return await post([target], "")
+
+    async def _data_gateway(targets: list[str], **_kwargs: Any) -> Any:
+        return await post(list(targets), "")
+
+    monkeypatch.setattr(
+        dispatch_mod,
+        "post_automation_gateway_notify",
+        create_autospec(
+            _transport_mod.post_automation_gateway_notify, side_effect=_gateway
+        ),
+    )
+    return {
+        "reconcile_data_tasks_fn": _no_reconcile,
+        "data_task_notify_fn": create_autospec(
+            _transport_mod.post_data_task_gateway_notify, side_effect=_data_gateway
+        ),
+    }
+
+
 @pytest.mark.asyncio
 async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans_stale_pending(
     monkeypatch: pytest.MonkeyPatch,
@@ -618,7 +637,15 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
 
     async def _cursor_fetchall() -> list[dict[str, Any]]:
         if last_mode["val"] == "select":
-            return list(candidate_rows)
+            # Rows saved by the gateway path carry ``transport=gateway``.
+            return [
+                {
+                    "delivery_id": str(uuid4()),
+                    **r,
+                    "payload_json": {"transport": "gateway", **r["payload_json"]},
+                }
+                for r in candidate_rows
+            ]
         return []
 
     async def _cursor_fetchone() -> dict[str, Any] | None:
@@ -688,7 +715,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
 
     mark_fn = create_autospec(mark_target_delivery, side_effect=_fake_mark)
     post_fn = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={
             "ok": True,
             "results": [{"target": "feishu:user:ou_keep", "ok": True}],
@@ -718,13 +745,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
     )
 
     sent_1 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_off_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_1 == 0
     post_fn.assert_not_called()
@@ -756,13 +782,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
     ]
     enabled_on_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
     sent_2 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_on_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_2 == 0
     post_fn.assert_not_called()
@@ -808,13 +833,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         },
     ]
     sent_3 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_on_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_3 == 1
     post_fn.assert_called_once()
@@ -843,13 +867,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         }
     ]
     sent_4 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_on_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_4 == 0
     post_fn.assert_not_called()
@@ -863,7 +886,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         )
     ]
 
-    # Case 5: Event-controlled cancellation after claiming row -> row is marked 'failed' (never left 'pending')
+    # Case 5: Cancellation while the gateway send is in flight -> row stays 'pending' as delivery_uncertain
     recorded_marks.clear()
     recorded_expected_statuses.clear()
     candidate_rows = [
@@ -902,30 +925,30 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         return await never_done
 
     blocking_post_fn = create_autospec(
-        post_bridge_notify, side_effect=_blocking_post_notify
+        post_notify_spec, side_effect=_blocking_post_notify
     )
     retry_task = asyncio.create_task(
         retry_failed_notify_deliveries(
-            post_notify_fn=blocking_post_fn,
+            **_route_retry_through(monkeypatch, blocking_post_fn),
             mark_delivery_fn=mark_fn,
             resolve_enabled_fn=enabled_on_fn,
             resolve_overrides_fn=overrides_fn,
             resolve_targets_fn=targets_fn,
             limit=5,
-            max_duration_s=30.0,
         )
     )
     await post_started.wait()
     retry_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await retry_task
+    # The gateway request may already be out, so the row stays pending as uncertain.
     assert recorded_marks == [
         (
             "exec-cancelled-after-claim",
             "feishu",
             "feishu:user:ou_keep",
-            "failed",
-            "CancelledError",
+            "pending",
+            "delivery_uncertain",
         )
     ]
     assert recorded_expected_statuses == ["pending"]
@@ -952,7 +975,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         }
     ]
     err_post_fn = create_autospec(
-        post_bridge_notify, side_effect=RuntimeError("bridge network boom")
+        post_notify_spec, side_effect=RuntimeError("bridge network boom")
     )
     mark_entered = asyncio.Event()
     never_mark_done: asyncio.Future[None] = (
@@ -992,13 +1015,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
     )
     err_cancel_task = asyncio.create_task(
         retry_failed_notify_deliveries(
-            post_notify_fn=err_post_fn,
+            **_route_retry_through(monkeypatch, err_post_fn),
             mark_delivery_fn=cancellable_mark_fn,
             resolve_enabled_fn=enabled_on_fn,
             resolve_overrides_fn=overrides_fn,
             resolve_targets_fn=targets_fn,
             limit=5,
-            max_duration_s=30.0,
         )
     )
     await mark_entered.wait()
@@ -1059,13 +1081,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         },
     ]
     sent_7 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_on_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_7 == 0
     post_fn.assert_not_called()
@@ -1111,13 +1132,12 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
         },
     ]
     sent_8 = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        **_route_retry_through(monkeypatch, post_fn),
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_off_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
         limit=5,
-        max_duration_s=30.0,
     )
     assert sent_8 == 0
     post_fn.assert_not_called()
@@ -1333,11 +1353,11 @@ async def test_retry_skips_a_deleted_parent_and_does_not_send(
 
     mark = create_autospec(mark_target_delivery, side_effect=_mark)
     post = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={"ok": True, "results": []},
     )
     sent = await retry_failed_notify_deliveries(
-        post_notify_fn=post,
+        **_route_retry_through(monkeypatch, post),
         mark_delivery_fn=mark,
         limit=5,
     )
@@ -1420,7 +1440,15 @@ async def test_retry_claim_fails_when_the_parent_is_deleted_after_the_check(
 
     async def _fetchall() -> list[dict[str, Any]]:
         if state.mode == "scan":
-            return list(candidates)
+            # Rows saved by the gateway path carry ``transport=gateway``.
+            return [
+                {
+                    "delivery_id": str(uuid4()),
+                    **r,
+                    "payload_json": {"transport": "gateway", **r["payload_json"]},
+                }
+                for r in candidates
+            ]
         return []
 
     async def _fetchone() -> dict[str, Any] | None:
@@ -1493,10 +1521,10 @@ async def test_retry_claim_fails_when_the_parent_is_deleted_after_the_check(
     async def _admin(_user_id: str | None = None) -> bool:
         return True
 
-    post = create_autospec(post_bridge_notify, side_effect=_post)
+    post = create_autospec(post_notify_spec, side_effect=_post)
     mark = create_autospec(mark_target_delivery, side_effect=_mark)
     sent = await retry_failed_notify_deliveries(
-        post_notify_fn=post,
+        **_route_retry_through(monkeypatch, post),
         mark_delivery_fn=mark,
         resolve_enabled_fn=create_autospec(
             resolve_dalton_notify_enabled,
@@ -2370,7 +2398,7 @@ async def test_master_switch_default_false_and_error_log_hygiene(
         resolve_dalton_notify_targets, return_value=["feishu:user:ou_analyst_a"]
     )
     claim_fn = create_autospec(claim_target_delivery, return_value=True)
-    post_fn = create_autospec(post_bridge_notify, return_value={"ok": True, "results": []})
+    post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
 
     pushed = await on_automation_settled(
         automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-default"},
@@ -2394,7 +2422,7 @@ async def test_master_switch_default_false_and_error_log_hygiene(
     verdict_fn = create_autospec(get_verdict_for_execution, return_value={"word": "THESIS_STRENGTHENED"})
     mark_fn = create_autospec(mark_target_delivery, return_value=None)
     post_err_fn = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         side_effect=RuntimeError(f"HTTP 500 body={sensitive_body}"),
     )
     with caplog.at_level(logging.ERROR):
@@ -2722,7 +2750,7 @@ async def test_on_automation_settled_skips_empty_body_and_marks_skipped(
     claim_fn = create_autospec(claim_target_delivery, return_value=True)
     mark_fn = create_autospec(mark_target_delivery, return_value=True)
     post_fn = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={"ok": True, "results": [{"target": "feishu:user:ou_1", "ok": True}]},
     )
 
@@ -3144,7 +3172,7 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
     claim_fn = create_autospec(claim_target_delivery, return_value=True)
     mark_fn = create_autospec(mark_target_delivery, return_value=None)
     post_fn = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={
             "ok": True,
             "results": [{"target": "feishu:user:ou_analyst_inline", "ok": True}],

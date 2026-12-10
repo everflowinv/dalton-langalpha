@@ -31,7 +31,6 @@ from src.dalton.notify.dispatch import (
     format_notify_message,
     mark_target_delivery,
     on_automation_settled,
-    post_bridge_notify,
 )
 from src.dalton.settings import get_dalton_frontend_url
 from src.dalton.tools import check_done_tools
@@ -48,6 +47,7 @@ from tests.unit.dalton.test_check_done import (
     _patch_verdicts,
     _verdict_row,
 )
+from tests.fakes.notify_sender import post_notify_spec
 
 
 def _patch_run_start(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,7 +163,7 @@ def _dispatch_stubs() -> dict[str, Any]:
         "claim_fn": create_autospec(claim_target_delivery, return_value=True),
         "mark_fn": create_autospec(mark_target_delivery, return_value=None),
         "post_fn": create_autospec(
-            post_bridge_notify,
+            post_notify_spec,
             return_value={
                 "ok": True,
                 "results": [{"target": "feishu:user:ou_analyst_a", "ok": True}],

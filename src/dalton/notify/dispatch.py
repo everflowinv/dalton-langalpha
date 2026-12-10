@@ -49,8 +49,6 @@ from src.dalton.notify.channel_transport import (
     resolve_gateway_delivery_read_timeout_s,
 )
 from src.dalton.settings import (
-    get_dalton_bridge_base_url,
-    get_dalton_bridge_admin_token,
     get_dalton_frontend_url,
     get_deployment_timezone,
     get_notify_http_timeout_s,
@@ -3690,123 +3688,6 @@ async def claim_execution_notify(
     return bool(await claim_target_delivery(execution_id, channel, target))
 
 
-async def post_bridge_notify(
-    targets: list[str],
-    text: str,
-    card: dict[str, Any] | None = None,
-    *,
-    images: list[dict[str, Any]] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Call the host bridge ``POST /notify`` endpoint using configured bridge URL and token.
-
-    HTTP timeout is derived as ``get_feishu_send_card_timeout_s() + 5.0`` (``get_notify_http_timeout_s()``).
-    Never logs response bodies or bridge tokens; returns structured status on non-2xx or invalid JSON.
-    """
-    from src.dalton.capabilities import (
-        CapabilityId,
-        has_capability,
-        is_channel_target_enabled,
-    )
-
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return {
-            "ok": False,
-            "status_code": 503,
-            "error_code": "capability_disabled",
-            "results": [
-                {"target": t, "ok": False, "error": "capability_disabled"}
-                for t in targets
-            ],
-        }
-    allowed_targets = [t for t in targets if is_channel_target_enabled(t)]
-    disabled_targets = [t for t in targets if not is_channel_target_enabled(t)]
-    if not allowed_targets:
-        return {
-            "ok": False,
-            "status_code": 503,
-            "error_code": "capability_disabled",
-            "results": [
-                {"target": t, "ok": False, "error": "capability_disabled"}
-                for t in disabled_targets
-            ],
-        }
-    base_url = get_dalton_bridge_base_url().rstrip("/")
-    if not base_url:
-        return {
-            "ok": False,
-            "status_code": 503,
-            "error_code": "bridge_url_unconfigured",
-            "results": [],
-        }
-    token = get_dalton_bridge_admin_token()  # DALTON-HOOK(bridge-admin-token): /notify is an admin route
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["X-Dalton-Bridge-Token"] = token
-
-    body: dict[str, Any] = {"targets": list(allowed_targets), "text": text}
-    if card is not None:
-        body["card"] = card
-    if images:
-        body["images"] = [dict(img) for img in images if isinstance(img, Mapping)]
-    if run_id:
-        body["run_id"] = str(run_id)
-
-    http_timeout = get_notify_http_timeout_s()
-    async with httpx.AsyncClient(
-        timeout=http_timeout, trust_env=False
-    ) as client:
-        resp = await client.post(
-            f"{base_url}/notify",
-            json=body,
-            headers=headers,
-        )
-        if not resp.is_success:
-            return {
-                "ok": False,
-                "status_code": resp.status_code,
-                "error_code": f"http_{resp.status_code}",
-                "results": [],
-            }
-        try:
-            data = resp.json() if resp.content else {}
-        except ValueError:
-            return {
-                "ok": False,
-                "status_code": resp.status_code,
-                "error_code": "invalid_json",
-                "results": [],
-            }
-        if not isinstance(data, dict):
-            return {
-                "ok": False,
-                "status_code": resp.status_code,
-                "error_code": "invalid_shape",
-                "results": [],
-            }
-        if disabled_targets:
-            existing_results = list(data.get("results") or []) if isinstance(data.get("results"), list) else []
-            existing_results.extend(
-                {"target": t, "ok": False, "error": "capability_disabled"}
-                for t in disabled_targets
-            )
-            data = {**data, "results": existing_results}
-        return data
-
-
-setattr(post_bridge_notify, "__dalton_bridge_notify__", True)
-
-
-def _post_notify_is_bridge(fn: Callable[..., Any]) -> bool:
-    """Return whether ``fn`` is the Bridge ``/notify`` sender.
-
-    The marker lives on the function object. Replacing the module global with a
-    test double does not copy it, so an injected sender stays on the Bridge path.
-    """
-    return bool(getattr(fn, "__dalton_bridge_notify__", False))
-
-
 async def send_dalton_notify_test(
     user_id: str | None,
     target: str,
@@ -4697,7 +4578,6 @@ async def _fetch_data_task_def_notify_state(job_key: str) -> dict[str, Any] | No
         return None
 
 
-RETRY_MIN_REQUEST_TIMEOUT_S = 1.0
 RETRY_CLIENT_CLASSIFY_SLACK_S = 0.5
 RETRY_DB_FINALIZE_RESERVE_S = 3.0
 # R13 (Codex #4 / Grok med): Before claiming a gateway retry item, require enough
@@ -5011,7 +4891,6 @@ async def _retry_parent_is_deleted(row: Mapping[str, Any]) -> bool:
 
 async def retry_failed_notify_deliveries(
     *,
-    post_notify_fn: Callable[..., Awaitable[dict[str, Any]]] = post_bridge_notify,
     data_task_notify_fn: Callable[..., Awaitable[dict[str, Any]]] = post_data_task_gateway_notify,
     reconcile_data_tasks_fn: Callable[..., Awaitable[int]] | None = None,
     mark_delivery_fn: Callable[..., Awaitable[Any]] = mark_target_delivery,
@@ -5040,13 +4919,15 @@ async def retry_failed_notify_deliveries(
     report row stays on the reconciliation scan. Processes bounded batches within
     ``max_duration_s`` seconds. A card row already at the attempt cap is not on
     that send page; the same scan inserts its failure notice when the saved
-    card delivery is a certain terminal failure. 会传播 ``CancelledError``，其他异常不抛出。
+    card delivery is a certain terminal failure. Every other row is resent through
+    the channel gateway. An older automation row saved without
+    ``transport=gateway`` is not retried: the old bridge may already have
+    delivered it, and the gateway has no record to stop a second send. 会传播
+    ``CancelledError``，其他异常不抛出。
     """
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if post_notify_fn is post_bridge_notify and not has_capability(
-        CapabilityId.CHANNEL_GATEWAY
-    ):
+    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
         return 0
     sent_count = 0
     started_at = time.monotonic()
@@ -5054,38 +4935,35 @@ async def retry_failed_notify_deliveries(
     custom_mark = (
         mark_delivery_fn if mark_delivery_fn is not mark_target_delivery else None
     )
-    reconciler_used = False
     try:
-        if reconcile_data_tasks_fn is not None or post_notify_fn is post_bridge_notify:
-            reconciler = reconcile_data_tasks_fn
-            if reconciler is None:
-                from src.dalton.database.data_task_notifications import (
-                    reconcile_uncertain_data_task_deliveries,
-                )
-
-                reconciler = reconcile_uncertain_data_task_deliveries
-            reconciler_used = True
-            sent_count += await reconciler(
-                limit=limit,
-                max_duration_s=max_duration_s,
-                started_at=started_at,
-                mark_delivery_fn=custom_mark,
-            )
-            if time.monotonic() - started_at >= max_duration_s:
-                return sent_count
-            from src.dalton.database.automation_notifications import (
-                reconcile_uncertain_automation_notify_deliveries,
+        reconciler = reconcile_data_tasks_fn
+        if reconciler is None:
+            from src.dalton.database.data_task_notifications import (
+                reconcile_uncertain_data_task_deliveries,
             )
 
-            sent_count += await reconcile_uncertain_automation_notify_deliveries(
-                limit=limit,
-                max_duration_s=max_duration_s,
-                started_at=started_at,
-                mark_delivery_fn=custom_mark,
-                get_connection=get_db_connection,
-            )
-            if time.monotonic() - started_at >= max_duration_s:
-                return sent_count
+            reconciler = reconcile_uncertain_data_task_deliveries
+        sent_count += await reconciler(
+            limit=limit,
+            max_duration_s=max_duration_s,
+            started_at=started_at,
+            mark_delivery_fn=custom_mark,
+        )
+        if time.monotonic() - started_at >= max_duration_s:
+            return sent_count
+        from src.dalton.database.automation_notifications import (
+            reconcile_uncertain_automation_notify_deliveries,
+        )
+
+        sent_count += await reconcile_uncertain_automation_notify_deliveries(
+            limit=limit,
+            max_duration_s=max_duration_s,
+            started_at=started_at,
+            mark_delivery_fn=custom_mark,
+            get_connection=get_db_connection,
+        )
+        if time.monotonic() - started_at >= max_duration_s:
+            return sent_count
 
         from src.dalton.capabilities import disabled_channel_names
 
@@ -5192,6 +5070,15 @@ async def retry_failed_notify_deliveries(
                               'automation_report_failure_alert'
                           )
                           OR d.attempt_count < %s
+                      )
+                      AND (
+                          COALESCE(d.automation_id, '') LIKE 'data:%%'
+                          OR COALESCE(d.payload_json ->> 'route_key', '') LIKE 'data:%%'
+                          OR COALESCE(d.payload_json ->> 'source', '') IN (
+                              'automation_report',
+                              'automation_report_failure_alert'
+                          )
+                          OR COALESCE(d.payload_json ->> 'transport', '') = 'gateway'
                       ){channel_filter_sql}
                     ORDER BY d.updated_at ASC, d.created_at ASC
                     LIMIT %s
@@ -5355,7 +5242,7 @@ async def retry_failed_notify_deliveries(
                     continue
                 if is_data_task_row and is_uncertain_notify_error_code(row_error_code):
                     continue
-                if is_data_task_row and reconciler_used:
+                if is_data_task_row:
                     from src.dalton.database.data_task_notifications import (
                         reconcile_single_data_task_delivery_row,
                     )
@@ -5520,7 +5407,7 @@ async def retry_failed_notify_deliveries(
                     personal_ok,
                     personal_skip_reason,
                     allow_personal_dm_redirect,
-                    is_personal_group_notice_row,
+                    _is_personal_group_notice_row,
                 ) = await _evaluate_personal_private_delivery_target(
                     row=row,
                     payload=payload,
@@ -5589,40 +5476,24 @@ async def retry_failed_notify_deliveries(
                 if not is_channel_target_enabled(tgt, channel=ch):
                     continue
 
-                row_transport = str(payload.get("transport") or "").strip().lower()
-                automation_gateway = (
-                    row_transport == "gateway"
-                    and not is_data_task_row
-                    and row_source
-                    not in {
-                        "automation_report",
-                        "automation_report_failure_alert",
-                        "notify_test",
-                    }
-                )
-                use_gateway_transport = (
-                    (is_data_task_row and post_notify_fn is post_bridge_notify)
-                    or automation_gateway
-                )
-                request_timeout_s = _remaining_retry_request_budget_s(
-                    started_at, max_duration_s
-                )
+                # Automation and data-task rows both retry through the channel
+                # gateway. An old automation row without ``transport=gateway``
+                # is left alone and ages out of the retry window.
+                automation_gateway = not is_data_task_row
+                if automation_gateway and (
+                    str(payload.get("transport") or "").strip().lower() != "gateway"
+                ):
+                    continue
+                use_gateway_transport = True
                 if (
                     _remaining_retry_wall_budget_s(started_at, max_duration_s)
                     < RETRY_GATEWAY_MIN_REMAINING_BUDGET_S
-                    if use_gateway_transport
-                    else request_timeout_s < RETRY_MIN_REQUEST_TIMEOUT_S
                 ):
                     break
                 async with get_db_connection() as conn:
                     if (
                         _remaining_retry_wall_budget_s(started_at, max_duration_s)
                         < RETRY_GATEWAY_MIN_REMAINING_BUDGET_S
-                        if use_gateway_transport
-                        else _remaining_retry_request_budget_s(
-                            started_at, max_duration_s
-                        )
-                        < RETRY_MIN_REQUEST_TIMEOUT_S
                     ):
                         break
                     async with conn.cursor(row_factory=dict_row) as cur:
@@ -5770,8 +5641,6 @@ async def retry_failed_notify_deliveries(
                 insufficient_budget = (
                     _remaining_retry_wall_budget_s(started_at, max_duration_s)
                     < RETRY_GATEWAY_MIN_REMAINING_BUDGET_S
-                    if use_gateway_transport
-                    else request_timeout_s < RETRY_MIN_REQUEST_TIMEOUT_S
                 )
                 if insufficient_budget:
                     restored_code = (
@@ -5795,36 +5664,13 @@ async def retry_failed_notify_deliveries(
                     )
                     break
 
-                if is_personal_group_notice_row:
-                    from src.dalton.services.personal_integration_guard import (
-                        PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE,
-                    )
-
-                    text = PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE
-                    card = (
-                        _build_feishu_personal_redirect_notice_card(
-                            PERSONAL_INTEGRATION_GROUP_REDIRECT_NOTICE
-                        )
-                        if ch == "feishu"
-                        else None
-                    )
-                else:
-                    text = str(payload.get("text") or "")
-                    card = (
-                        payload.get("card")
-                        if isinstance(payload.get("card"), dict)
-                        else None
-                    )
-                wait_for_timeout_s = (
-                    request_timeout_s + RETRY_CLIENT_CLASSIFY_SLACK_S
-                )
                 gateway_request_timeout_s = resolve_gateway_delivery_read_timeout_s(
                     request_timeout_s
                 )
                 gateway_wait_for_timeout_s = (
                     gateway_request_timeout_s + RETRY_CLIENT_CLASSIFY_SLACK_S
                 )
-                if use_gateway_transport and automation_gateway:
+                if automation_gateway:
                     raw_delivery_id = str(row.get("delivery_id") or "").strip()
                     if not raw_delivery_id:
                         native_send_started = False
@@ -5849,7 +5695,7 @@ async def retry_failed_notify_deliveries(
                         ),
                         timeout=gateway_wait_for_timeout_s,
                     )
-                elif use_gateway_transport:
+                else:
                     native_send_started = True
                     gateway_kwargs: dict[str, Any] = {"run_id": exec_id}
                     if _callable_accepts_kwarg(
@@ -5859,19 +5705,6 @@ async def retry_failed_notify_deliveries(
                     bridge_res = await asyncio.wait_for(
                         data_task_notify_fn([tgt], **gateway_kwargs),
                         timeout=gateway_wait_for_timeout_s,
-                    )
-                else:
-                    bridge_res = await asyncio.wait_for(
-                        dispatch_target_with_payload(
-                            post_notify_fn,
-                            [tgt],
-                            text,
-                            card,
-                            payload,
-                            run_id=exec_id,
-                            channel=ch,
-                        ),
-                        timeout=wait_for_timeout_s,
                     )
                 uncertain_code = extract_target_uncertain_code(tgt, bridge_res)
                 if uncertain_code is not None:
@@ -7115,7 +6948,7 @@ async def on_automation_settled(
     claim_target_fn: Callable[..., Awaitable[bool]] = claim_target_delivery,
     mark_target_fn: Callable[..., Awaitable[None]] = mark_target_delivery,
     claim_execution_fn: Callable[[str], Awaitable[bool]] | None = None,
-    post_notify_fn: Callable[..., Awaitable[dict[str, Any]]] = post_bridge_notify,
+    post_notify_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     frontend_url_fn: Callable[[], str] = get_dalton_frontend_url,
     report_status_fn: Callable[..., Awaitable[bool]] | None = None,
 ) -> bool:
@@ -7125,7 +6958,7 @@ async def on_automation_settled(
     The return value is whether this execution's saved report is fully sent.
     A missing or quiet report is not sent.
 
-    Otherwise dispatches one bridge ``/notify`` request per target and records
+    Otherwise sends one channel gateway request per target and records
     per-target status in ``dalton_notify_deliveries`` without touching
     ``automation_executions.delivery_result``. Any failure after claiming a
     target marks all unfinalized claimed targets as ``failed``. Returns ``True``
@@ -7133,7 +6966,7 @@ async def on_automation_settled(
     """
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if post_notify_fn is post_bridge_notify and not has_capability(
+    if post_notify_fn is None and not has_capability(
         CapabilityId.CHANNEL_GATEWAY
     ):
         return False
@@ -7402,7 +7235,7 @@ async def on_automation_settled(
                 len(empty_targets),
             )
             if claim_execution_fn is None:
-                skip_via_gateway = _post_notify_is_bridge(post_notify_fn)
+                skip_via_gateway = post_notify_fn is None
                 skip_auto_id = (
                     str(automation.get("automation_id") or "").strip() or None
                 )
@@ -7485,7 +7318,7 @@ async def on_automation_settled(
         )
         card_dict, _ = normalize_feishu_card(card_dict, strip_inline_code=True)
         via_gateway = (
-            _post_notify_is_bridge(post_notify_fn) and claim_execution_fn is None
+            post_notify_fn is None and claim_execution_fn is None
         )
         base_payload_record = {
             "text": message_text,

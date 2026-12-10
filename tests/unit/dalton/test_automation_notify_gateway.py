@@ -45,10 +45,10 @@ from src.dalton.notify.dispatch import (
     claim_target_delivery,
     mark_target_delivery,
     on_automation_settled,
-    post_bridge_notify,
     send_dalton_notify_test,
 )
 from src.dalton.settings import get_dalton_frontend_url
+from tests.fakes.notify_sender import post_notify_spec
 
 FEISHU_TARGET = "feishu:user:ou_analyst_a"
 DISCORD_TARGET = "discord:user:123456789012345678"
@@ -322,6 +322,24 @@ async def test_automation_gateway_posts_only_delivery_id_and_classifies_outcomes
         assert result["results"][0]["target"] == FEISHU_TARGET
 
 
+async def _no_reconcile(**kwargs: Any) -> int:
+    return 0
+
+
+def _stub_retry_reconcilers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the retry scan's built-in reconcilers off the fake connection."""
+    from src.dalton.database import automation_notifications as auto_notify_db
+
+    monkeypatch.setattr(
+        auto_notify_db,
+        "reconcile_uncertain_automation_notify_deliveries",
+        create_autospec(
+            auto_notify_db.reconcile_uncertain_automation_notify_deliveries,
+            return_value=0,
+        ),
+    )
+
+
 class _RetryCursor:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
@@ -415,9 +433,9 @@ async def test_uncertain_pending_and_notify_test_rows_are_not_retried(
     )
     gateway = create_autospec(post_automation_gateway_notify)
     monkeypatch.setattr(notify_dispatch, "post_automation_gateway_notify", gateway)
-    bridge = create_autospec(post_bridge_notify)
+    _stub_retry_reconcilers(monkeypatch)
     sent = await notify_dispatch.retry_failed_notify_deliveries(
-        post_notify_fn=bridge,
+        reconcile_data_tasks_fn=_no_reconcile,
         max_attempts=4,
         lookback_hours=24,
         stale_pending_minutes=10,
@@ -425,7 +443,6 @@ async def test_uncertain_pending_and_notify_test_rows_are_not_retried(
     )
     assert sent == 0
     gateway.assert_not_called()
-    bridge.assert_not_called()
     select_sql, select_params = cursor.executed[0]
     assert "SELECT d.execution_id" in select_sql
     assert "d.delivery_id" in select_sql
@@ -435,6 +452,119 @@ async def test_uncertain_pending_and_notify_test_rows_are_not_retried(
     assert "COALESCE(d.error_code, '') <> ALL(%s)" in select_sql
     assert select_sql.count("%s") == 6
     assert select_params[1] == sorted(UNCERTAIN_NOTIFY_ERROR_CODES)
+
+
+class _ClaimingRetryCursor(_RetryCursor):
+    """Scan returns ``rows``; a retry claim UPDATE returns the claimed row."""
+
+    async def fetchone(self) -> dict[str, Any] | None:  # type: ignore[override]
+        sql, params = self.executed[-1] if self.executed else ("", None)
+        if "UPDATE dalton_notify_deliveries" in sql and "RETURNING attempt_count" in sql:
+            row = next(r for r in self.rows if r["execution_id"] == params[0])
+            return {"attempt_count": 2, "payload_json": dict(row["payload_json"])}
+        return None
+
+
+def _retry_completion_row(execution_id: str, delivery_id: str, transport: str | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "source": "automation_completion",
+        "text": "正文",
+        "card": CARD,
+        "automation_name": "dalton-googl-earn-2026q1-t0",
+    }
+    if transport is not None:
+        payload["transport"] = transport
+    return {
+        "delivery_id": delivery_id,
+        "execution_id": execution_id,
+        "automation_id": "auto-legacy",
+        "user_id": "user-1",
+        "channel": "feishu",
+        "target": FEISHU_TARGET,
+        "status": "failed",
+        "attempt_count": 1,
+        "error_code": "http_502",
+        "updated_at": None,
+        "payload_json": payload,
+        "automation_name": "dalton-googl-earn-2026q1-t0",
+        "automation_metadata": {},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_transport", [None, "bridge"])
+async def test_retry_leaves_old_automation_row_alone_and_sends_gateway_row(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_transport: str | None,
+) -> None:
+    """A completion row saved before the gateway path (no ``transport``, or
+    ``transport=bridge``) is not claimed or sent; the old bridge may already have
+    delivered it. A ``transport=gateway`` row in the same scan is claimed and sent."""
+    cursor = _ClaimingRetryCursor(
+        [
+            _retry_completion_row("exec-legacy", str(uuid4()), legacy_transport),
+            _retry_completion_row("exec-gateway", DELIVERY_ID, "gateway"),
+        ]
+    )
+
+    @asynccontextmanager
+    async def _connection(_conn: Any = None):
+        yield _RetryConnection(cursor)
+
+    monkeypatch.setattr(
+        notify_dispatch,
+        "get_db_connection",
+        create_autospec(notify_dispatch.get_db_connection, side_effect=_connection),
+    )
+    _stub_retry_reconcilers(monkeypatch)
+    gateway = create_autospec(
+        post_automation_gateway_notify,
+        return_value={
+            "ok": True,
+            "status": "sent",
+            "uncertain": False,
+            "results": [{"target": FEISHU_TARGET, "ok": True, "status": "sent"}],
+        },
+    )
+    monkeypatch.setattr(notify_dispatch, "post_automation_gateway_notify", gateway)
+    mark = create_autospec(mark_target_delivery, return_value=True)
+    sent = await notify_dispatch.retry_failed_notify_deliveries(
+        reconcile_data_tasks_fn=_no_reconcile,
+        mark_delivery_fn=mark,
+        resolve_enabled_fn=create_autospec(
+            resolve_dalton_notify_enabled, return_value=True
+        ),
+        resolve_overrides_fn=create_autospec(
+            resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_targets_fn=create_autospec(
+            resolve_dalton_notify_targets, return_value=[FEISHU_TARGET]
+        ),
+        resolve_routes_fn=create_autospec(
+            resolve_dalton_notify_routes, return_value={}
+        ),
+        is_admin_fn=create_autospec(
+            notify_dispatch._default_notify_admin, return_value=False
+        ),
+        limit=5,
+    )
+    assert sent == 1
+    gateway.assert_awaited_once()
+    assert gateway.await_args.args == (DELIVERY_ID,)
+    assert gateway.await_args.kwargs["target"] == FEISHU_TARGET
+    claimed = [
+        params[0]
+        for sql, params in cursor.executed
+        if "RETURNING attempt_count" in sql
+    ]
+    assert claimed == ["exec-gateway"]
+    assert all(
+        "jsonb_build_object('transport'" not in sql for sql, _ in cursor.executed
+    )
+    scan_sql = cursor.executed[0][0]
+    assert "OR COALESCE(d.payload_json ->> 'transport', '') = 'gateway' ) ORDER BY" in scan_sql
+    assert [c.args[0] for c in mark.await_args_list] == ["exec-gateway"]
+    assert mark.await_args.kwargs["status"] == "sent"
 
 
 @pytest.mark.asyncio
@@ -493,7 +623,7 @@ async def test_claim_returns_delivery_id_without_reclaiming_uncertain_rows(
 
 
 def _settlement_kwargs(post: Any, claim: Any, mark: Any) -> dict[str, Any]:
-    return {
+    kwargs: dict[str, Any] = {
         "automation": {
             "name": "dalton-googl-earn-2026q1-t0",
             "user_id": "user-1",
@@ -525,14 +655,18 @@ def _settlement_kwargs(post: Any, claim: Any, mark: Any) -> dict[str, Any]:
             get_dalton_frontend_url, return_value="https://dalton.example.com"
         ),
     }
+    if post is None:
+        # No injected sender: settlement uses the channel gateway.
+        del kwargs["post_notify_fn"]
+    return kwargs
 
 
 @pytest.mark.asyncio
-async def test_settlement_unmarked_sender_uses_bridge_and_bridge_sender_posts_delivery_id(
+async def test_settlement_injected_sender_is_used_and_default_posts_delivery_id_via_gateway(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bridge = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         return_value={
             "ok": True,
             "results": [{"target": FEISHU_TARGET, "ok": True}],
@@ -550,11 +684,6 @@ async def test_settlement_unmarked_sender_uses_bridge_and_bridge_sender_posts_de
     assert payload["source"] == "automation_completion"
     assert payload["transport"] == "bridge"
 
-    marked_bridge = create_autospec(
-        post_bridge_notify,
-        return_value={"ok": True, "results": [{"target": FEISHU_TARGET, "ok": True}]},
-    )
-    marked_bridge.__dalton_bridge_notify__ = True
     claim_with_id = create_autospec(
         notify_dispatch.claim_target_delivery_with_attempt,
         return_value=ClaimAttempt(True, 1, DELIVERY_ID),
@@ -579,10 +708,9 @@ async def test_settlement_unmarked_sender_uses_bridge_and_bridge_sender_posts_de
     )
     mark_on = create_autospec(mark_target_delivery, return_value=True)
     pushed_on = await on_automation_settled(
-        **_settlement_kwargs(marked_bridge, legacy_claim, mark_on)
+        **_settlement_kwargs(None, legacy_claim, mark_on)
     )
     assert pushed_on is True
-    marked_bridge.assert_not_called()
     legacy_claim.assert_not_called()
     assert gateway_on.await_args.args == (DELIVERY_ID,)
     assert gateway_on.await_args.kwargs == {"target": FEISHU_TARGET}
@@ -597,8 +725,6 @@ async def test_settlement_unmarked_sender_uses_bridge_and_bridge_sender_posts_de
 async def test_gateway_settlement_keeps_connect_failure_and_uncertain_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bridge = create_autospec(post_bridge_notify)
-    bridge.__dalton_bridge_notify__ = True
     claim = create_autospec(
         notify_dispatch.claim_target_delivery_with_attempt,
         return_value=ClaimAttempt(True, 1, DELIVERY_ID),
@@ -625,7 +751,7 @@ async def test_gateway_settlement_keeps_connect_failure_and_uncertain_results(
     monkeypatch.setattr(notify_dispatch, "post_automation_gateway_notify", gateway)
     mark = create_autospec(mark_target_delivery, return_value=True)
     await on_automation_settled(
-        **_settlement_kwargs(bridge, create_autospec(claim_target_delivery), mark)
+        **_settlement_kwargs(None, create_autospec(claim_target_delivery), mark)
     )
     assert mark.await_args.kwargs["status"] == "failed"
     assert mark.await_args.kwargs["error_code"] == "ConnectError"
@@ -649,7 +775,7 @@ async def test_gateway_settlement_keeps_connect_failure_and_uncertain_results(
     mark_uncertain = create_autospec(mark_target_delivery, return_value=True)
     await on_automation_settled(
         **_settlement_kwargs(
-            bridge, create_autospec(claim_target_delivery), mark_uncertain
+            None, create_autospec(claim_target_delivery), mark_uncertain
         )
     )
     assert mark_uncertain.await_args.kwargs["status"] == "pending"
