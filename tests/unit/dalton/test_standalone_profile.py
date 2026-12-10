@@ -328,7 +328,7 @@ class TestCoreAndEverflowOverlayParity:
             "yfinance",
             "fmp",
         ]
-        assert agent_dalton["search_api"] == "gemini_grounding"
+        assert agent_dalton["search_api"] == "serper"
         assert agent_dalton["llm"]["name"] == "claude-opus-5-5-oauth"
         assert dalton_cfg_dalton.data_jobs.enabled is True
         assert dalton_cfg_dalton.conversations.enabled is True

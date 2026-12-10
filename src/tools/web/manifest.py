@@ -173,17 +173,13 @@ def get_web_providers() -> Mapping[str, WebProviderSpec]:
 
     Read-only mapping: the lru_cache shares one object across all callers.
     """
-    from src.config.tool_settings import get_search_api  # DALTON-HOOK(web-search-gemini)
 
-    search_api = get_search_api()
     base = _load_base_web_providers()
-    if search_api.strip() == "gemini_grounding":  # DALTON-HOOK(web-search-gemini)
-        from src.dalton.web_search_spec import (  # DALTON-HOOK(web-search-gemini)
-            register_gemini_grounding_web_provider,
-        )
+    from src.dalton.web_search_spec import (  # DALTON-HOOK(web-search-gemini)
+        register_gemini_grounding_web_provider,
+    )
 
-        return register_gemini_grounding_web_provider(base)  # DALTON-HOOK(web-search-gemini)
-    return base
+    return register_gemini_grounding_web_provider(base)  # DALTON-HOOK(web-search-gemini)
 
 
 get_web_providers.cache_clear = _load_base_web_providers.cache_clear  # type: ignore[attr-defined]  # DALTON-HOOK(web-search-gemini)

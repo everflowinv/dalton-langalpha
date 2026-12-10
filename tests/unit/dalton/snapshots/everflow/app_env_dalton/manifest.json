@@ -20,7 +20,7 @@
     },
     "sandbox_offered_providers": [],
     "sandbox_provider": "docker",
-    "search_api": "gemini_grounding",
+    "search_api": "serper",
     "subagents_definition_models": {
       "data-prep": "grok-4.7-oauth",
       "general-purpose": "grok-4.7-oauth",
@@ -171,7 +171,7 @@
     "stop_backup_total_timeout_s": 120.0,
     "timezone": "Asia/Shanghai",
     "web_search": {
-      "gemini_grounding_model": "gemini-2.5-flash",
+      "gemini_grounding_model": "gemini-3.5-flash-lite",
       "x_search_model": "grok-4.3"
     },
     "weixin": {

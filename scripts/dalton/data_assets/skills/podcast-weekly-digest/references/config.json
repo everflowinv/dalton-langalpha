@@ -1,7 +1,7 @@
 {
   "models": {
-    "video_model": "gemini-4-neon",
+    "video_model": "gemini-4-hydrogen",
     "text_model": "gemini-4-hydrogen-high-oauth",
-    "gemini_fallback_text_model": "gemini-4-neon"
+    "gemini_fallback_text_model": "gemini-4-hydrogen"
   }
 }

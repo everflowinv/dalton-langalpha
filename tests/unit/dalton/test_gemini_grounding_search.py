@@ -357,21 +357,21 @@ async def test_missing_key_does_not_call_http(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_dalton_yaml_selects_gemini_grounding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The overlay selects Gemini Grounding, and the selector returns the
-    Gemini tool when ``search_api`` is ``gemini_grounding``.
+    """The overlay's default engine is Serper; Gemini Grounding stays a member choice,
+    and the selector returns the Gemini tool when ``search_api`` is ``gemini_grounding``.
     """
     import yaml
 
     from src.tools.web.search import get_web_search_tool
 
     data = yaml.safe_load((REPO_ROOT / "agent_config.dalton.yaml").read_text(encoding="utf-8"))
-    assert data["search_api"] == "gemini_grounding"
+    assert data["search_api"] == "serper"
     assert data["x_search"]["enabled"] is True
     assert "model" not in (data.get("web_search") or {})
 
     from src.dalton.web_search.gemini_grounding import configured_gemini_search_model
 
-    assert configured_gemini_search_model() == "gemini-2.5-flash"
+    assert configured_gemini_search_model() == "gemini-3.5-flash-lite"
 
     monkeypatch.setattr("src.tools.web.search.get_search_api", lambda: "gemini_grounding")
     monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "gemini_grounding")
@@ -384,12 +384,15 @@ def test_gemini_provider_is_registered_only_when_selected(monkeypatch: pytest.Mo
     from src.tools.web.manifest import get_web_providers
     from src.tools.web.search import _PROVIDER_BUILDERS
 
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "tavily")
+    get_web_providers.cache_clear()
     assert "gemini_grounding" not in get_web_providers()
     assert "gemini_grounding" not in _PROVIDER_BUILDERS
     assert "openclaw" not in get_web_providers()
 
     monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "gemini_grounding")
+    get_web_providers.cache_clear()
     spec = get_web_providers()["gemini_grounding"]
     assert spec.env_key == "GEMINI_API_KEY"
     assert spec.display_name == "Gemini Grounding"
@@ -450,7 +453,7 @@ def test_gemini_grounding_default_model_reads_from_dalton_config(
         configured_gemini_search_model,
     )
 
-    assert DEFAULT_GEMINI_SEARCH_MODEL == "gemini-2.5-flash"
+    assert DEFAULT_GEMINI_SEARCH_MODEL == "gemini-3.5-flash-lite"
 
     base_cfg = get_dalton_config()
     custom_cfg = base_cfg.model_copy(
@@ -484,4 +487,4 @@ def test_gemini_grounding_default_model_reads_from_dalton_config(
         "src.config.tool_settings._get_tool_config",
         lambda key, default=None: default,
     )
-    assert configured_gemini_search_model() == "gemini-2.5-flash"
+    assert configured_gemini_search_model() == "gemini-3.5-flash-lite"

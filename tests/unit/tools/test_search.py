@@ -67,7 +67,7 @@ class TestGetWebSearchToolRouting:
 
         with (
             patch("src.tools.web.search.get_search_api", return_value="serper"),
-            patch.dict("sys.modules", {"src.tools.web.providers.serper": mock_module}),
+            patch.dict("sys.modules", {"src.dalton.web_search.serper_dated": mock_module}),  # DALTON-HOOK(web-search-serper): serper builds the Dalton date-window tool
             patch("src.tools.web.search.create_logged_tool", return_value=mock_tool) as mock_create,
         ):
             from src.tools.web.search import get_web_search_tool
@@ -129,7 +129,7 @@ class TestGetWebSearchToolProviderOverride:
         mock_tool = MagicMock()
         with (
             patch("src.tools.web.search.get_search_api", return_value="tavily"),
-            patch.dict("sys.modules", {"src.tools.web.providers.serper": mock_module}),
+            patch.dict("sys.modules", {"src.dalton.web_search.serper_dated": mock_module}),  # DALTON-HOOK(web-search-serper): serper builds the Dalton date-window tool
             patch("src.tools.web.search.create_logged_tool", return_value=mock_tool) as mock_create,
         ):
             from src.tools.web.search import get_web_search_tool
@@ -190,7 +190,7 @@ class TestGetWebSearchToolProviderOverride:
         mock_tool = MagicMock()
         with (
             patch("src.tools.web.search.get_search_api", return_value="serper"),
-            patch.dict("sys.modules", {"src.tools.web.providers.serper": mock_module}),
+            patch.dict("sys.modules", {"src.dalton.web_search.serper_dated": mock_module}),  # DALTON-HOOK(web-search-serper): serper builds the Dalton date-window tool
             patch("src.tools.web.search.create_logged_tool", return_value=mock_tool) as mock_create,
             caplog.at_level(logging.WARNING, logger="src.tools.web.search"),
         ):
@@ -218,7 +218,7 @@ class TestGetWebSearchToolProviderOverride:
         with (
             patch("src.tools.web.search.get_search_api", return_value="serper"),
             patch("src.tools.web.search._PROVIDER_BUILDERS", builders),
-            patch.dict("sys.modules", {"src.tools.web.providers.serper": mock_module}),
+            patch.dict("sys.modules", {"src.dalton.web_search.serper_dated": mock_module}),  # DALTON-HOOK(web-search-serper): serper builds the Dalton date-window tool
             patch("src.tools.web.search.create_logged_tool", return_value=mock_tool) as mock_create,
             caplog.at_level(logging.WARNING, logger="src.tools.web.search"),
         ):
@@ -308,7 +308,7 @@ class TestGetWebSearchToolDepth:
         mock_tool = MagicMock()
         with (
             patch("src.tools.web.search.get_search_api", return_value="serper"),
-            patch.dict("sys.modules", {"src.tools.web.providers.serper": mock_module}),
+            patch.dict("sys.modules", {"src.dalton.web_search.serper_dated": mock_module}),  # DALTON-HOOK(web-search-serper): serper builds the Dalton date-window tool
             patch("src.tools.web.search.create_logged_tool", return_value=mock_tool) as mock_create,
         ):
             from src.tools.web.search import get_web_search_tool

@@ -4105,10 +4105,11 @@ class TestBatch2DeploymentCredentials:
         with pytest.raises(ValueError, match="Unsupported search engine: unknown_provider"):
             get_web_search_tool(max_search_results=3)
 
-        # 4. Runtime registry has search_api="tavily" while agent_config.search_api=" gemini_grounding ":
-        # GET does NOT synthesize unregistered gemini_grounding, matching runtime registries.
+        # 4. Runtime registry has search_api="tavily" and no GEMINI_API_KEY while
+        # agent_config.search_api=" gemini_grounding ": Gemini Grounding is not offered (a set
+        # key would offer it as a member choice), and GET does NOT synthesize it.
         runtime_cfg["search_api"] = "tavily"
-        monkeypatch.setenv("GEMINI_API_KEY", "gemini-padded-test-key-0001")
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.setattr(
             server_runtime,
             "agent_config",

@@ -78,7 +78,7 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     # (tools.web.search via Gemini API, xSearch.model); they are tool backends,
     # not conversation model selection. dalton.yaml configures them; settings.py
     # holds Pydantic defaults when the keys are omitted; agent_config web_search.model overrides.
-    ("settings.py", "gemini-2.5-flash"): "Default Gemini grounding search model in DaltonWebSearchConfig",
+    ("settings.py", "gemini-3.5-flash-lite"): "Default Gemini grounding search model in DaltonWebSearchConfig",
     ("settings.py", "grok-4.3"): "Default x_search backend model in DaltonWebSearchConfig",
     ("web_search/x_search_direct.py", "xai-oauth"): "OAuth provider ID for the admin x_search token",
     # Provider IDs (OAuth and API providers)

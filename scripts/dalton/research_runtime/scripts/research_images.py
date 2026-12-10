@@ -287,7 +287,7 @@ class ImageStore:
 
     def describe(self,document):
         result=self.read(document);d=result['document'];digest=d['asset_sha256']
-        model='gemini-2.5-flash'
+        model='gemini-4-hydrogen'
         prompt='逐字提取图中文字、表格和单位，并描述图表关系。逐项保留正负号、小数点、百分号及 bps 等单位，尤其核对靠近数字的细小负号；不要按文字颜色判断正负。区分原文与视觉估读；模糊数字或符号标为无法确认，不猜数。用原文语言和 Markdown 输出。'
         key=sha(prompt.encode())
         with self.connect() as c:old=c.execute('SELECT content FROM descriptions WHERE sha=? AND model=? AND prompt_sha=?',(digest,model,key)).fetchone()

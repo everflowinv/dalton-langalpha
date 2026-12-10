@@ -94,10 +94,11 @@ subagents:
     general-purpose:
       model: "grok-4.7-oauth"
 
-# Gemini API + Google Search grounding (OC-5). The backend reads GEMINI_API_KEY from .env.
-# Default model comes from src/dalton/dalton.yaml (web_search.gemini_grounding_model);
-# users can still override via web_search.model in their own config.
-search_api: "gemini_grounding"
+# Default web search: Serper (Google results). The key is SERPER_API_KEY, saved in the
+# admin deployment settings. Gemini grounding stays available as a member choice while
+# GEMINI_API_KEY is set; its model comes from src/dalton/dalton.yaml
+# (web_search.gemini_grounding_model).
+search_api: "serper"
 
 # Direct xAI Responses x_search. Independent of search_api. Absent means off.
 x_search:

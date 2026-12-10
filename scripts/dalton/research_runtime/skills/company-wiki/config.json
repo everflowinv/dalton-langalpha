@@ -546,7 +546,7 @@
     "proxy_port": 7897
   },
   "vision": {
-    "model": "gemini-2.5-flash"
+    "model": "gemini-4-hydrogen"
   },
   "embedding": {
     "model": "gemini-embedding-2-preview",

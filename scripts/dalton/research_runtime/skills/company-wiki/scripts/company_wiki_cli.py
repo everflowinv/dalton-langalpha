@@ -905,7 +905,7 @@ def extract_from_image(file_path, config):
     import base64
 
     client = get_genai_client()
-    vision_model = config.get("vision", {}).get("model", "gemini-2.5-flash")
+    vision_model = config.get("vision", {}).get("model", "gemini-4-hydrogen")
 
     suffix = file_path.suffix.lower()
     mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
