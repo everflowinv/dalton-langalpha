@@ -5304,7 +5304,7 @@ class TestChatLargeUploadRealInfra:
             #     without recreating the file or returning a saved-file reminder!
             from contextlib import suppress
             from harness.core.sandbox._shared import TRANSFER_RUNTIME_SANDBOX_NAME
-            from src.server.services.persistence.transfer import _script_path
+            from src.server.services.persistence.runtime_call import _script_path
 
             transfer_script = _script_path(docker_ptc_sandbox)
             for mat_mode in ("direct", "chunked"):

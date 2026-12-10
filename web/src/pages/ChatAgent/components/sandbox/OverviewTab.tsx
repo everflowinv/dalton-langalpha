@@ -97,18 +97,12 @@ interface OverviewTabProps {
   // --- DALTON-HOOK(cos-settings-tools): end ---
 }
 
-<<<<<<< HEAD
-export function OverviewTab({ stats, isRunning, actionLoading, refreshing, onStartStop, canStop = true, onRefresh, computerName, dirName, recoverableCreating = false, preparing = false, archivable, onArchiveClick }: OverviewTabProps) {
+export function OverviewTab({ stats, isRunning, actionLoading, refreshing, onStartStop, canStop = true, onRefresh, computer, dirName, archivable, onArchiveClick }: OverviewTabProps) {
   const { t } = useTranslation();
   const locale = useLocale();
   // DALTON-HOOK(cos-settings-tools): show Archive only when provider supports cold archiving (archivable === true)
   const canArchive = (archivable ?? stats.archivable === true) === true;
-=======
-export function OverviewTab({ stats, isRunning, actionLoading, refreshing, onStartStop, canStop = true, onRefresh, computer, dirName }: OverviewTabProps) {
-  const { t } = useTranslation();
-  const locale = useLocale();
   // A computer row still `creating` can be started again, so it does not spin.
->>>>>>> upstream/main
   const isTransitioning =
     actionLoading || (!!stats.state && !TERMINAL_STATES.has(stats.state) &&
       !(stats.state === 'creating' && !!computer));
@@ -216,12 +210,8 @@ export function OverviewTab({ stats, isRunning, actionLoading, refreshing, onSta
               )
               : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
           </button>
-<<<<<<< HEAD
           {/* DALTON-HOOK(cos-settings-tools): gate Archive button on archivable === true and open confirmation dialog */}
-          {canArchive && !isRunning && stats.state === 'stopped' && (
-=======
-          {offersPower && !isRunning && stats.state === 'stopped' && (
->>>>>>> upstream/main
+          {canArchive && offersPower && !isRunning && stats.state === 'stopped' && (
             <button
               onClick={() => (onArchiveClick ? onArchiveClick() : onStartStop('archive'))}
               disabled={isTransitioning}

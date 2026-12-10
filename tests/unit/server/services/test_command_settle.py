@@ -212,6 +212,11 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
     from contextlib import asynccontextmanager
     from unittest.mock import create_autospec
 
+    from types import SimpleNamespace
+
+    from psycopg.pq import TransactionStatus
+
+    from harness.core.sandbox.jobs.outbox_routes import CHART_LAYER_KIND
     from harness.core.sandbox.jobs.protocol import Outbox
     from libs.chartkit.tests.samples import sample
     from src.dalton import channel_chart_snapshots as ccs
@@ -233,17 +238,25 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
         async def __aexit__(self, *args): ...
 
     class _ConnProto:
+        info: object
+
         def cursor(self, *args, **kwargs): ...
         def transaction(self): ...
 
     class _RuntimeProto:
         exec: object
 
-    staged = await ChartLayerOutbox().stage(Outbox((json.dumps(sample("intraday")),)), "ws-1")
+    # The chart-layer kind's staging is the joined outbox's caption (#970); the
+    # hook reads its layers there, so an empty read fails here.
+    monkeypatch.setattr(job_outbox, "kind_takers", lambda: {CHART_LAYER_KIND: ChartLayerOutbox()})
+    joined = await job_outbox.stage(Outbox((json.dumps(sample("intraday")),)), "ws-1")
+    assert isinstance(joined, job_outbox.JoinedOutbox)
+    staged = joined.caption
     assert isinstance(staged, StagedLayers)
     expected_bodies = staged.layer_bodies()
     assert len(expected_bodies) == 1
     assert expected_bodies == staged.command_outbox.rows == staged.staged.bodies
+    assert list(job_outbox.extract_layer_bodies(joined)) == list(expected_bodies)
 
     finalized_row = {
         "command_id": "bg-000000000099",
@@ -280,6 +293,7 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
     conn = create_autospec(_ConnProto, instance=True)
     conn.cursor.return_value = cur
     conn.transaction.return_value = tx
+    conn.info = SimpleNamespace(transaction_status=TransactionStatus.IDLE)
 
     @asynccontextmanager
     async def _fake_db_conn():
@@ -317,7 +331,7 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
         {"command_id": "bg-000000000099", "stopped_by": None},
         Outcome("completed", exit_code=0),
         tail="",
-        outbox=staged,
+        outbox=joined,
     )
     assert ended is not None
     assert len(inserted_rows) == 1
@@ -338,10 +352,10 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
         return None, Outbox((json.dumps(sample("intraday")),))
 
     async def _fake_stage(outbox_obj, ws_id):
-        return staged
+        return joined
 
     async def _fake_finalize(*args, **kwargs):
-        assert kwargs["outbox"] is staged
+        assert kwargs["outbox"] is joined
         return ended
 
     async def _fake_discard(*args, **kwargs):
@@ -375,3 +389,57 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
     assert render_calls[0]["thread_id"] == "thread-1"
     assert render_calls[0]["run_id"] == "run-1"
     assert render_calls[0]["user_id"] == "user-1"
+
+
+# DALTON-HOOK(channel-chart-snapshot): the in-turn path hands the chart-layer
+# kind's lines to publish_outbox with the turn identity, found by kind (#970).
+@pytest.mark.asyncio
+async def test_job_outbox_publishes_chart_layers_with_turn_identity(monkeypatch):
+    import json
+    from unittest.mock import create_autospec
+
+    from harness.agent.parts import OutboxPublished
+    from harness.agent.tools import command_handoff as ch
+    from harness.core.sandbox.jobs.outbox_routes import CHART_LAYER_KIND
+    from harness.core.sandbox.jobs.protocol import Outbox
+    from src.tools.chart_annotation import layers
+
+    async def _pack_take(lines, workspace_id):
+        raise AssertionError("the chart-layer kind goes through publish_outbox with the turn identity")
+
+    async def _other_take(lines, workspace_id):
+        return OutboxPublished(text=f"other:{len(lines.lines)}:{workspace_id}")
+
+    monkeypatch.setattr(
+        ch, "job_outbox_takers", lambda: {CHART_LAYER_KIND: _pack_take, "found_page": _other_take}
+    )
+    publish = create_autospec(
+        layers.publish_outbox, return_value=layers.Published("stored", [{"ref": "r1"}])
+    )
+    monkeypatch.setattr(layers, "publish_outbox", publish)
+
+    outbox = Outbox((
+        json.dumps({"chart": "SPY"}),
+        json.dumps({"kind": "found_page", "url": "https://example.com"}),
+    ))
+    call = ch.CommandCall(
+        tool="execute_code",
+        command="chart.publish()",
+        description=None,
+        config={
+            "configurable": {
+                "workspace_id": "ws-1",
+                "thread_id": "thread-1",
+                "run_id": "run-1",
+                "user_id": "user-1",
+            }
+        },
+    )
+    published = await ch.take_job_outbox(outbox, call)
+
+    publish.assert_awaited_once()
+    (lines, workspace_id), kwargs = publish.await_args
+    assert len(lines.lines) == 1 and workspace_id == "ws-1"
+    assert kwargs == {"thread_id": "thread-1", "run_id": "run-1", "user_id": "user-1"}
+    assert published.artifact == {"chart_layers": [{"ref": "r1"}]}
+    assert "other:1:ws-1" in published.text

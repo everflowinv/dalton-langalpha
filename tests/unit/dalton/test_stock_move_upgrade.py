@@ -149,8 +149,8 @@ class TestExtendedHoursPassThrough:
         ]
         # DALTON-HOOK(market-data-fallback): yfinance sits ahead of FMP in the
         # chain; this test pins what FMP receives, so the yfinance leg misses.
-        with patch.object(pd_mcp._ginlix, "fetch_stock_data", autospec=True) as mock_ginlix_fetch, patch.object(pd_mcp, "_yf_fetch_history", new=create_autospec(pd_mcp._yf_fetch_history, return_value=[])), patch("plugins.langalpha_market_data.price_data_mcp_server.get_fmp_client", autospec=True) as mock_get_fmp:
-            mock_ginlix_fetch.return_value = None
+        with patch.object(pd_mcp._langalpha_data, "fetch_stock_data", autospec=True) as mock_langalpha_data_fetch, patch.object(pd_mcp, "_yf_fetch_history", new=create_autospec(pd_mcp._yf_fetch_history, return_value=[])), patch("plugins.langalpha_market_data.price_data_mcp_server.get_fmp_client", autospec=True) as mock_get_fmp:
+            mock_langalpha_data_fetch.return_value = None
             mock_get_fmp.return_value = mock_fmp
             res = await pd_mcp.get_stock_data(
                 "GOOGL",

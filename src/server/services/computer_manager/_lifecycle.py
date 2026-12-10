@@ -649,6 +649,7 @@ class SessionLifecycleMixin:
                 workspace_user_id=workspace_user_id,
                 on_state_observed=on_state_observed,
                 attempt=_attempt,
+                stop_waits=_stop_waits,  # DALTON-HOOK(acquire-retry-bound)
                 assets_later=assets_later,
                 skills_signature=skills_signature,
                 wait_by=join_by,
@@ -710,8 +711,8 @@ class SessionLifecycleMixin:
 
         Runs with no lock held, so the retry is a plain re-entry into
         acquisition instead of the hand-built session the in-lock version had
-<<<<<<< HEAD
-        to assemble for a corrected row.
+        to assemble for a corrected row. The stop wait has bounds of its own;
+        ``wait_by`` only rides into the retry, whose start wait it bounds.
 
         DALTON-HOOK(acquire-retry-bound): the bound is on STOP-WAITS, counted
         separately from ``attempt`` (A3 review): a start-failure retry bumps
@@ -723,10 +724,6 @@ class SessionLifecycleMixin:
         failing, forever). The CAS itself stays: it is what keeps a stop claimed
         on another worker from being stomped. The machine's actual state rides
         the error so the drill report says what was inconsistent."""
-=======
-        to assemble for a corrected row. The stop wait has bounds of its own;
-        ``wait_by`` only rides into the retry, whose start wait it bounds."""
->>>>>>> upstream/main
         refuse_start(binding.computer_id)
         workspace_id = binding.workspace_id
         if stop_waits > 0:
@@ -831,21 +828,17 @@ class SessionLifecycleMixin:
                     computer_id,
                 )
                 return
-<<<<<<< HEAD
-        # --- DALTON-HOOK(cos-settings-tools): begin ---
-        from src.dalton.services.archive_lifecycle import (
-            archive_claim_in_grace_window,
-            suppress_daytona_raw_spans,
-        )
+            # --- DALTON-HOOK(cos-settings-tools): begin ---
+            from src.dalton.services.archive_lifecycle import (
+                archive_claim_in_grace_window,
+                suppress_daytona_raw_spans,
+            )
 
-        if heartbeat is False and archive_claim_in_grace_window(
-            await get_computer(computer_id), heartbeat=False
-        ):
-            return
-        with suppress_daytona_raw_spans():
-            await self._reconcile_provider_stop(binding)
-        # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
+            if heartbeat is False and archive_claim_in_grace_window(
+                await get_computer(computer_id), heartbeat=False
+            ):
+                return
+            # --- DALTON-HOOK(cos-settings-tools): end ---
             # The read above may have come just before a real stopper set its
             # heartbeat, which this failed write cannot see, and that stopper's
             # provider still says running until its stop lands.
@@ -862,7 +855,9 @@ class SessionLifecycleMixin:
             deadline = asyncio.timeout(_STOP_DEADLINE_S)
             try:
                 async with deadline:
-                    await self._reconcile_provider_stop(binding, observed=observed)
+                    # DALTON-HOOK(cos-settings-tools): quiet Daytona raw spans during the probe
+                    with suppress_daytona_raw_spans():
+                        await self._reconcile_provider_stop(binding, observed=observed)
             except TimeoutError:
                 if not deadline.expired():
                     raise
@@ -872,7 +867,6 @@ class SessionLifecycleMixin:
                     computer_id,
                     _STOP_DEADLINE_S,
                 )
->>>>>>> upstream/main
 
     async def reconcile_stopping_computer(
         self, computer_id: str
@@ -998,21 +992,19 @@ class SessionLifecycleMixin:
         # the start's reconnect is what recovers it or rebuilds from the backup,
         # so a row left 'stopping' would refuse that start forever. An archive
         # in progress only ends down, and one has been seen to run for days.
-<<<<<<< HEAD
         # --- DALTON-HOOK(cos-settings-tools): begin ---
         if state == "archiving":
             await self._settle_machine_stop(
-                computer_id, ComputerStatus.STOPPED, clear_archiving=False
+                computer_id,
+                ComputerStatus.STOPPED,
+                clear_archiving=False,
+                observed=observed,
             )
         # --- DALTON-HOOK(cos-settings-tools): end ---
         elif state in ("stopped", "archived", "error"):
-            await self._settle_machine_stop(computer_id, ComputerStatus.STOPPED)
-=======
-        if state in ("stopped", "archived", "archiving", "error"):
             await self._settle_machine_stop(
                 computer_id, ComputerStatus.STOPPED, observed=observed
             )
->>>>>>> upstream/main
         elif state == "running":
             if await self._settle_machine_stop(
                 computer_id, ComputerStatus.RUNNING, observed=observed
@@ -1061,34 +1053,6 @@ class SessionLifecycleMixin:
             ) from e
         wait_status = ws_done["status"]
         if wait_status == "running":
-<<<<<<< HEAD
-            try:
-                async with self._observed_lock(
-                    binding.computer_id, "workspace.session.attach"
-                ):
-                    session, _ = await self._attach_running_session(
-                        binding,
-                        ws_done,
-                        workspace_user_id,
-                        on_state_observed,
-                        mark,
-                        assets_later=assets_later,
-                    )
-            except _MachineLeftRunning:
-                # The stop-wait count rides along (acquire-retry-bound): a
-                # start-failure retry above may have bumped `attempt`, but its
-                # FIRST genuine stop-wait still waits, as before.
-                return await self._await_stop_and_retry(
-                    binding,
-                    user_id=user_id,
-                    workspace_user_id=workspace_user_id,
-                    on_state_observed=on_state_observed,
-                    attempt=attempt,
-                    stop_waits=stop_waits,
-                    assets_later=assets_later,
-                )
-            return session
-=======
             # Through the acquire again rather than an attach of its own: a
             # sibling's attach on this worker may have initialized the shared
             # session first, and the acquire then still syncs this workspace
@@ -1096,16 +1060,16 @@ class SessionLifecycleMixin:
             # attach that found the session initialized. A running row goes
             # straight to one of those, and a stop that wins meanwhile is
             # waited out there.
-            return await self._acquire_session(
+            return await self._acquire_session(  # DALTON-HOOK(acquire-retry-bound)
                 workspace_id,
                 user_id=user_id,
                 on_state_observed=on_state_observed,
                 skills_signature=skills_signature,
                 _attempt=attempt,
+                _stop_waits=stop_waits,
                 assets_later=assets_later,
                 _wait_by=start_by,
             )
->>>>>>> upstream/main
         if wait_status == "stopped" and attempt == 0:
             # Retry full acquisition once to reuse claim, sync and promotion after owner failure.
             logger.info(
@@ -1130,6 +1094,7 @@ class SessionLifecycleMixin:
                 workspace_user_id=workspace_user_id,
                 on_state_observed=on_state_observed,
                 attempt=attempt,
+                stop_waits=stop_waits,  # DALTON-HOOK(acquire-retry-bound)
                 assets_later=assets_later,
                 skills_signature=skills_signature,
                 wait_by=start_by,
@@ -2363,11 +2328,7 @@ class SessionLifecycleMixin:
             # DALTON-HOOK(stop-backup-attach): scale stop deadline & heartbeat when Dalton backup budget exceeds 15m
             stop_deadline_s = _effective_stop_deadline_s()
             async with computer_stop_heartbeat(
-<<<<<<< HEAD
                 computer_id, max_hold_s=stop_deadline_s + _STOP_HEARTBEAT_GRACE_S
-=======
-                computer_id, max_hold_s=_STOP_HEARTBEAT_MAX_S
->>>>>>> upstream/main
             ):
                 try:
                     async with asyncio.timeout(stop_deadline_s):

@@ -193,29 +193,17 @@ async def test_stop_wait_after_a_start_failure_retry_still_waits(
 
 
 @pytest.mark.asyncio
-async def test_in_flight_start_attach_failure_uses_first_stop_wait(
+async def test_in_flight_start_running_reenters_acquire_with_budgets_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The full chain: start finishes 'running', the attach loses its CAS
-    (`_MachineLeftRunning`), and the resulting stop-wait is the chain's first —
-    it waits (machine already settled) and retries acquisition once."""
+    """Start finishes 'running': the wait re-enters acquisition (upstream #959)
+    rather than attaching itself, carrying the attempt and the stop-wait count
+    unchanged, so a stop-wait the re-entered acquire meets is still the chain's
+    first and the start-retry's attempt does not consume the stop budget."""
     _stopped_computer(monkeypatch)
 
     async def _fake_wait_start(self: Any, workspace_id: str) -> dict[str, Any]:
         return {"status": "running"}
-
-    async def _fake_attach(*args: Any, **kwargs: Any) -> Any:
-        raise lifecycle_mod._MachineLeftRunning("cmp-1")
-
-    def _fake_lock(computer_id: str, reason: str, **kwargs: Any):
-        class _NullLock:
-            async def __aenter__(self) -> None:
-                return None
-
-            async def __aexit__(self, *exc: Any) -> None:
-                return None
-
-        return _NullLock()
 
     retried: list[tuple[int, int]] = []
 
@@ -235,11 +223,6 @@ async def test_in_flight_start_attach_failure_uses_first_stop_wait(
     monkeypatch.setattr(
         SessionLifecycleMixin, "_wait_for_start_completion", _fake_wait_start
     )
-    monkeypatch.setattr(SessionLifecycleMixin, "_attach_running_session", _fake_attach)
-    # _observed_lock lives on another mixin: patch it on the stub instance
-    # (raising=False — the stub itself never had it), where the plain function
-    # binds nothing (matches the call shape).
-    monkeypatch.setattr(_STUB_SELF, "_observed_lock", _fake_lock, raising=False)
     monkeypatch.setattr(SessionLifecycleMixin, "_acquire_session", _fake_acquire_session)
 
     result = await SessionLifecycleMixin._await_in_flight_start(
@@ -248,11 +231,8 @@ async def test_in_flight_start_attach_failure_uses_first_stop_wait(
         user_id="u1",
         workspace_user_id="u1",
         on_state_observed=None,
-        mark=lambda name: None,
         attempt=1,  # already bumped by the owner-failure retry
         stop_waits=0,
     )
     assert result == "session"
-    # First stop-wait waited (no error) and re-entered acquisition with
-    # stop_waits=1 — the start-retry's attempt did NOT consume the stop budget.
-    assert retried == [(2, 1)]
+    assert retried == [(1, 0)]

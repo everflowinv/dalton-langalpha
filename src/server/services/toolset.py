@@ -36,6 +36,7 @@ from uuid import uuid4
 from harness.core.sandbox import toolset_table
 from harness.core.sandbox._shared import TOOLSET_SOURCE_DIR
 from harness.core.sandbox.root_package import SHIP_TIMEOUT_S, RootPackage
+from harness.core.sandbox.toolset_runtime import units  # DALTON-HOOK(browser-kill-switch)
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,6 @@ _ELSEWHERE_RECHECK_S: Final = 60.0
 _CONVERGES: set[asyncio.Task[None]] = set()
 
 
-<<<<<<< HEAD
 def _browser_enabled() -> bool:
     """DALTON-HOOK(browser-kill-switch): whether deployment enables
     ``features.browser``; when off, browser-only units are filtered out of the
@@ -135,13 +135,13 @@ def _excluded_units() -> tuple[str, ...]:
     converged and not retired) when ``features.browser`` is off."""
     if _browser_enabled():
         return ()
-    present = {u["name"] for u in units.load().units}
+    present = {u["name"] for u in toolset_table.table().units}
     return tuple(sorted(units.BROWSER_UNITS & present))
 
 
 def _table() -> units.Table:
     """DALTON-HOOK(browser-kill-switch): active tool table for this deployment."""
-    table = units.load()
+    table = toolset_table.table()
     excluded = _excluded_units()
     return units.without(table, excluded) if excluded else table
 
@@ -159,12 +159,6 @@ def target() -> str:
     """The version of the tool table this server ships, which a current
     machine answers with."""
     return units.version(_table())  # DALTON-HOOK(browser-kill-switch)
-=======
-def target() -> str:
-    """The version of the tool table this server ships, which a current
-    machine answers with."""
-    return toolset_table.table().version
->>>>>>> upstream/main
 
 
 @functools.cache

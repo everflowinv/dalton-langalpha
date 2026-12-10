@@ -516,7 +516,6 @@ async def computer_remove(
     await gate(request, principal, build)
 
 
-<<<<<<< HEAD
 # --- DALTON-HOOK(cos-settings-tools): begin ---
 async def computer_archive(
     request: Request,
@@ -566,7 +565,8 @@ async def computer_archive(
 
     await gate(request, principal, build)
 # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
+
+
 # -- the vault -------------------------------------------------------------------
 
 
@@ -661,7 +661,6 @@ async def secret_delete(request: Request, principal: Principal, name: str) -> st
     # The gate's last build matched the approved digest, so this is the write
     # the user said yes to.
     return approved
->>>>>>> upstream/main
 
 
 # -- work started on another computer ---------------------------------------------

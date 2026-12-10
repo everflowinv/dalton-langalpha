@@ -75,6 +75,11 @@ class StagedOutbox(Protocol):
         """Tell the live stream what was stored: only after the commit, and
         only when its store did not fail."""
 
+    # DALTON-HOOK(channel-chart-snapshot): generic accessor for staged layer payloads across outbox implementations
+    def layer_bodies(self) -> Sequence[Any]:
+        """Staged layer payloads for snapshot registration and rendering."""
+        ...
+
 
 @dataclass(frozen=True)
 class StagedReport:
@@ -91,11 +96,6 @@ class StagedReport:
 
     def emit(self) -> None:
         return None
-
-    # DALTON-HOOK(channel-chart-snapshot): generic accessor for staged layer payloads across outbox implementations
-    def layer_bodies(self) -> Sequence[Any]:
-        """Staged layer payloads for snapshot registration and rendering."""
-        ...
 
 
 class CommandOutboxTaker(Protocol):
@@ -141,19 +141,6 @@ async def stage(outbox: Outbox, workspace_id: str | None) -> JoinedOutbox | None
     nothing, or nothing it left comes to anything."""
     if not outbox:
         return None
-<<<<<<< HEAD
-    return await taker.stage(outbox, workspace_id)
-
-
-# DALTON-HOOK(channel-chart-snapshot): read staged layer payloads through StagedOutbox without naming pack types
-def extract_layer_bodies(outbox: StagedOutbox | None) -> Sequence[Any]:
-    if outbox is None:
-        return ()
-    getter = getattr(outbox, "layer_bodies", None)
-    if callable(getter):
-        return getter() or ()
-    return ()
-=======
     taken, notes = await take_routes(
         outbox, kind_takers(), lambda taker, lines: taker.stage(lines, workspace_id)
     )
@@ -230,4 +217,17 @@ def _unsaved(part: StagedOutbox) -> str:
         f"The {part.label or 'records'} this run published could not be saved, "
         "so they were NOT published. Publish them again in a moment."
     )
->>>>>>> upstream/main
+
+
+# DALTON-HOOK(channel-chart-snapshot): read staged layer payloads through StagedOutbox without naming pack types
+def extract_layer_bodies(outbox: JoinedOutbox | StagedOutbox | None) -> Sequence[Any]:
+    """The chart layers a job's outbox staged: those of the chart-layer kind's
+    staging, which a joined outbox keeps as its caption."""
+    if isinstance(outbox, JoinedOutbox):
+        outbox = outbox.caption
+    if outbox is None:
+        return ()
+    getter = getattr(outbox, "layer_bodies", None)
+    if callable(getter):
+        return getter() or ()
+    return ()

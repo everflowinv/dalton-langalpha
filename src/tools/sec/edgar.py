@@ -33,14 +33,10 @@ from edgar_engine.statements import Financials
 from edgar_engine.submission import TruncatedSubmission
 
 from src.data_client.edgar_access import apply_edgar_identity
-<<<<<<< HEAD
-from src.data_client.ginlix_data.sec_filings import FilingCalendar, sec_filings_client
+from src.data_client.langalpha_data.sec_filings import FilingCalendar, sec_filings_client
 # DALTON-HOOK(standalone-core): unify SEC_USER_AGENT / EDGAR_IDENTITY resolution with Dalton settings
 # DALTON-HOOK(deployment-credentials): defer EDGAR_IDENTITY env sync until call time (no import-time mutation)
 from src.dalton.sec_identity import ensure_edgar_identity_env
-=======
-from src.data_client.langalpha_data.sec_filings import FilingCalendar, sec_filings_client
->>>>>>> upstream/main
 
 from . import indexed
 from .metering import note_cache
@@ -159,14 +155,10 @@ def _shared(key: Callable[..., str]) -> Callable[[Callable[..., T]], Callable[..
     def wrap(fn: Callable[..., T]) -> Callable[..., Awaitable[T]]:
         @wraps(fn)
         async def shared(*args: Any) -> T:
-<<<<<<< HEAD
             # DALTON-HOOK(deployment-credentials): keep EDGAR_IDENTITY aligned with active SEC identity snapshot
             ensure_edgar_identity_env(logger)
             apply_edgar_identity()
-            k = key(*args) + (":without-ginlix" if indexed.cut_off() else "")
-=======
             k = key(*args) + (":without-langalpha-data" if indexed.cut_off() else "")
->>>>>>> upstream/main
             with _inflight_lock:
                 fut = _inflight.get(k)
                 owner = fut is None

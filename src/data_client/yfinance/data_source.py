@@ -1,14 +1,9 @@
 """MarketDataSource implementation backed by yfinance.
 
-<<<<<<< HEAD
 Free provider requiring no API key. In the market-data chain it is the
 fallback ahead of FMP wherever both can serve
 (DALTON-HOOK(market-data-fallback)), and the only source in deployments
-without ginlix-data or an FMP key.
-=======
-Free fallback provider — requires no API key. Used when both LangAlpha Data
-and FMP are unavailable (e.g. OSS / self-hosted deployments).
->>>>>>> upstream/main
+without LangAlpha Data or an FMP key.
 """
 
 from __future__ import annotations

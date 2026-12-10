@@ -71,7 +71,8 @@ async def _upload_runtime(sandbox: Any) -> None:
     after a deploy; a warm sandbox between those two moments still needs it.
     """
     script = _script_path(sandbox)
-    source = _TRANSFER_RUNTIME_SOURCE.read_bytes()
+    # DALTON-HOOK(event-loop-offload): offload runtime script read off the event loop
+    source = await asyncio.to_thread(_TRANSFER_RUNTIME_SOURCE.read_bytes)
     await sandbox._upload_call(source, script, retry_policy=RetryPolicy.SAFE)
     logger.info(f"Uploaded the file transfer runtime to {script}")
 

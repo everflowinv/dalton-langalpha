@@ -72,11 +72,8 @@ from src.server.services.activity import Action
 from src.server.services.account import refuse_machine_use
 from src.server.services.computer_usage.events import note_start_failure, note_start_path
 from src.server.contracts.computer_errors import (
-<<<<<<< HEAD
     ApprovalScopeChangedError,  # DALTON-HOOK(cos-settings-tools)
-=======
     MachineLockTimeout,
->>>>>>> upstream/main
     NeedsComputer,
     ProviderNotOffered,
     UnknownResourceTier,
@@ -885,61 +882,34 @@ class MachineLifecycleMixin:
             )
         return claimed
 
-<<<<<<< HEAD
     # --- DALTON-HOOK(cos-settings-tools): begin ---
-=======
->>>>>>> upstream/main
     async def _settle_machine_stop(
         self,
         computer_id: str,
         status: str,
         *,
-<<<<<<< HEAD
         clear_archiving: bool = True,
         expected_archiving_owner: str | None = None,
-    ) -> None:
-        from src.dalton.services.archive_lifecycle import settle_machine_stop_impl
-
-        await settle_machine_stop_impl(
-            self,
-            computer_id,
-            status,
-            clear_archiving=clear_archiving,
-            expected_archiving_owner=expected_archiving_owner,
-        )
-    # --- DALTON-HOOK(cos-settings-tools): end ---
-=======
         observed: datetime | None = None,
     ) -> bool:
         """CAS from 'stopping' so a teardown's tail cannot stomp a peer's transition.
 
         observed is the ``updated_at`` of the stopping row a correction probed.
         Every stop claim rewrites it, so a newer stop on the same sandbox fails
-        the fence, before anything is revoked, instead of being settled."""
-        fence: dict[str, Any] = {}
-        if status == ComputerStatus.STOPPED:
-            if observed is not None:
-                observed = await self._hold_observed_stop(computer_id, observed)
-                if observed is None:
-                    return False
-            # While the row still reads 'stopping', so no start can have minted
-            # a token this would end.
-            await self._revoke_computer_tokens(computer_id)
-            await self._revoke_livefs(computer_id)
-        if observed is not None:
-            fence["updated_before"] = observed
-        if (
-            await update_computer_status(
-                computer_id, status, expected="stopping", **fence
-            )
-            is None
-        ):
-            logger.info(
-                f"Computer {computer_id} was moved out of 'stopping' by another "
-                f"worker; leaving it rather than writing {status!r}"
-            )
-            return False
-        return True
+        the fence, before anything is revoked, instead of being settled. The
+        archive fence (``config.archiving``) is Dalton's
+        (``settle_machine_stop_impl``)."""
+        from src.dalton.services.archive_lifecycle import settle_machine_stop_impl
+
+        return await settle_machine_stop_impl(
+            self,
+            computer_id,
+            status,
+            clear_archiving=clear_archiving,
+            expected_archiving_owner=expected_archiving_owner,
+            observed=observed,
+        )
+    # --- DALTON-HOOK(cos-settings-tools): end ---
 
     async def _hold_observed_stop(
         self, computer_id: str, observed: datetime
@@ -961,7 +931,6 @@ class MachineLifecycleMixin:
             )
             return None
         return held["updated_at"]
->>>>>>> upstream/main
 
     async def _retain_machine_stop_claim(self, computer_id: str) -> bool:
         """Fence provider stop against a row another worker has recovered."""

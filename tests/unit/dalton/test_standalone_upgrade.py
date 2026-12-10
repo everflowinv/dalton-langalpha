@@ -1226,9 +1226,12 @@ exit 0
     assert int(poll_count_file.read_text(encoding="utf-8").strip()) == 2
 
 
-def test_upgrade_backfills_missing_research_host_tokens_and_verifies_wiki_mcp(tmp_path: Path):
+def test_upgrade_backfills_missing_research_host_tokens_and_verifies_wiki_mcp(tmp_path: Path, monkeypatch):
     """Item #2: upgrade.sh backfills missing research-host tokens without overwriting existing ones,
     and runs an authenticated /mcp/company-wiki tools/list probe."""
+    # sync19: upstream tests/conftest.py sets PYTHON_DOTENV_DISABLED for unit runs;
+    # this test reads the .env files it writes, so it turns the switch back off.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     from dotenv import dotenv_values
     from fastapi.testclient import TestClient
 

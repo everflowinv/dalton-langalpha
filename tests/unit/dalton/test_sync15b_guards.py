@@ -21,7 +21,7 @@ from mcp_servers._ownership_tools import (
     prune_hosted_only_tools,
     register as register_ownership_tools,
 )
-from data_client.ginlix_data import mcp_client as ginlix_mcp_client
+from data_client.langalpha_data import mcp_client as langalpha_data_mcp_client
 from harness.config.core import MCPServerConfig
 from harness.core.mcp_registry import MCPServerConnector
 from harness.core.sandbox.sandbox import Sandbox
@@ -193,7 +193,7 @@ class TestHostedSecStoreToolPruning:
         ):
             monkeypatch.delenv(key, raising=False)
         token_file = tmp_path / ".mcp_tokens.json"
-        monkeypatch.setattr(ginlix_mcp_client, "TOKEN_FILE", token_file)
+        monkeypatch.setattr(langalpha_data_mcp_client, "TOKEN_FILE", token_file)
         return token_file
 
     @pytest.mark.asyncio
@@ -475,7 +475,9 @@ class TestEditCommentMessageGuards:
 class TestMigrationHeads:
     def test_upstream_and_dalton_chains_have_single_expected_heads(self) -> None:
         upstream_dir = ScriptDirectory(str(REPO_ROOT / "migrations"))
-        assert upstream_dir.get_heads() == ["163"]
+        assert upstream_dir.get_heads() == ["164"]
+        rev_164 = upstream_dir.get_revision("164")
+        assert rev_164 is not None and rev_164.down_revision == "163"
         rev_163 = upstream_dir.get_revision("163")
         assert rev_163 is not None and rev_163.down_revision == "162"
         rev_162 = upstream_dir.get_revision("162")

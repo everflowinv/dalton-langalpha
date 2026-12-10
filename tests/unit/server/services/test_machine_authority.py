@@ -1053,21 +1053,15 @@ class TestStopOwnershipFence(_Base):
 
         if settles:
             await manager._reconcile_provider_stop(_binding("ws-1"))
-<<<<<<< HEAD
             # DALTON-HOOK(cos-settings-tools): keep config.archiving fence while provider state is 'archiving'
             if state == "archiving":
                 manager._settle_machine_stop.assert_awaited_once_with(
-                    COMPUTER_ID, "stopped", clear_archiving=False
+                    COMPUTER_ID, "stopped", clear_archiving=False, observed=None
                 )
             else:
                 manager._settle_machine_stop.assert_awaited_once_with(
-                    COMPUTER_ID, "stopped"
+                    COMPUTER_ID, "stopped", observed=None
                 )
-=======
-            manager._settle_machine_stop.assert_awaited_once_with(
-                COMPUTER_ID, "stopped", observed=None
-            )
->>>>>>> upstream/main
         else:
             with pytest.raises(RuntimeError, match="transient state"):
                 await manager._reconcile_provider_stop(_binding("ws-1"))

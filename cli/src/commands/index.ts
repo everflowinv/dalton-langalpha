@@ -11,8 +11,7 @@ import { threads } from "./threads.js";
 import { vault } from "./vault.js";
 import { workspaces } from "./workspaces.js";
 
-<<<<<<< HEAD
-export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...models, ...apps];
+export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...vault, ...models, ...apps];
 
 const DRIVE_COMMANDS = new Set<Command>(drive);
 const DRIVE_MEMO_COMMANDS = new Set<Command>(driveMemo);
@@ -38,6 +37,3 @@ export function availableCommands(env: NodeJS.ProcessEnv = process.env): readonl
     return true;
   });
 }
-=======
-export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...vault, ...models, ...apps];
->>>>>>> upstream/main

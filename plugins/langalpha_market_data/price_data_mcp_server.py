@@ -56,15 +56,9 @@ from data_client.normalize import (  # DALTON-HOOK(market-data-fallback)
     series_labels,
     symbol_timezone,
 )
-<<<<<<< HEAD
-from data_client.ginlix_data.cn_source import GinlixDataCnSource
-from data_client.ginlix_data.directory import NameDirectory
-from market_protocol import (  # DALTON-HOOK(stock-move-upgrade)
-=======
 from data_client.langalpha_data.cn_source import LangAlphaDataCnSource
 from data_client.langalpha_data.directory import NameDirectory
-from market_protocol import (
->>>>>>> upstream/main
+from market_protocol import (  # DALTON-HOOK(stock-move-upgrade)
     InstrumentRef,
     index_families,
     is_family_index,
@@ -129,16 +123,11 @@ logger = logging.getLogger(__name__)
 
 _langalpha_data = get_langalpha_data_mcp_client()
 
-<<<<<<< HEAD
-# Intervals served by each family. Stock/index route through the ginlix-data
+# Intervals served by each family. Stock/index route through the LangAlpha Data
 # (CN daily, US) + yfinance + FMP (global) fetch clients, which cover intraday
 # + daily only.
 # DALTON-HOOK(market-data-fallback): yfinance sits ahead of FMP (Dalton's
 # market_data.providers order; see the _yf import block).
-=======
-# Intervals served by each family. Stock/index route through the LangAlpha Data
-# (CN daily, US) + FMP (global) fetch clients, which cover intraday + daily only.
->>>>>>> upstream/main
 _STOCK_INTRADAY = {"1min", "5min", "15min", "30min", "1hour", "4hour"}
 _STOCK_INTERVALS = _STOCK_INTRADAY | {"1day"}
 # FMP commodity/crypto/forex intraday coverage is narrower.
@@ -587,14 +576,10 @@ async def _fetch_stock_series(
     *,
     extended_hours: bool = False,  # DALTON-HOOK(stock-move-upgrade)
 ) -> tuple[Optional[dict], Optional[dict]]:
-<<<<<<< HEAD
-    """Fetch stock OHLCV: ginlix-data (CN daily, then US) → yfinance → FMP fallback (global).
+    """Fetch stock OHLCV: LangAlpha Data (CN daily, then US) → yfinance → FMP fallback (global).
 
     DALTON-HOOK(market-data-fallback): the yfinance-before-FMP order matches
     Dalton's market_data.providers (see the _yf import block).
-=======
-    """Fetch stock OHLCV: LangAlpha Data (CN daily, then US) → FMP fallback (global).
->>>>>>> upstream/main
 
     Returns ``(make_response_kwargs, None)`` on success or ``(None, error)``.
     The success kwargs carry canonical ``symbol``/``interval``, ``currency``,

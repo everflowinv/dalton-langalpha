@@ -2766,16 +2766,13 @@ def _start_supervisor(path: str) -> bool:
             "PTC_WORKSPACE_CONFIG",
             "LANGALPHA_ALLOWED_SERVERS",
             "PTC_ALLOWED_SERVERS",
-<<<<<<< HEAD
             "DALTON_CALLER_TOKEN",
             "DALTON_CALLER_USER",
             "DALTON_CALLER_WORKSPACE",
             "DALTON_CALLER_THREAD",
             "DALTON_CALLER_RUN_ORIGIN",
-=======
             "LANGALPHA_OUTBOX_FILE",
             "PTC_CHART_FILE",
->>>>>>> upstream/main
         )
         env = {k: v for k, v in os.environ.items() if k not in _CALLER_ONLY_ENV}
         existing = env.get("PYTHONPATH") or ""

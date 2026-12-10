@@ -64,7 +64,6 @@ RUN set -e; \
     extras=""; \
     if [ "$INSTALL_OBSERVABILITY" = "true" ]; then extras="$extras --extra observability"; fi; \
     if [ "$INSTALL_CLAUDE_CODE" = "true" ]; then extras="$extras --extra claude-code"; fi; \
-<<<<<<< HEAD
     if [ -n "$DALTON_PYPI_MIRROR" ]; then \
         uv venv /app/.venv \
         && uv export --frozen --no-dev $extras --no-emit-workspace --no-emit-local --no-header --no-annotate -o /tmp/requirements.lock.txt \
@@ -118,12 +117,9 @@ RUN set -e; \
     else \
         uv sync --frozen --no-dev $extras; \
     fi
-=======
-    uv sync --frozen --no-dev $extras
 # Every later `uv run` syncs the project first; without this it adds the dev
 # group back, and with it the Claude Code SDK the build argument above left out.
 ENV UV_NO_DEV=1
->>>>>>> upstream/main
 
 # Install browsers for Scrapling crawling (--with-deps pulls OS libraries)
 # patchright: Chromium for DynamicFetcher (Tier 2)

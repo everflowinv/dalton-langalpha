@@ -731,25 +731,17 @@ class TestCapabilityRouting:
     """intraday/daily/snapshot market overrides + duplicate priority entries."""
 
     def _chain(self):
-<<<<<<< HEAD
-        ginlix = FakeSource("ginlix")
-        ts = FakeSource("tushare")
-=======
         langalpha_data = FakeSource("us-feed")
->>>>>>> upstream/main
+        ts = FakeSource("tushare")
         yf = FakeSource("yf")
         fmp = FakeSource("fmp")
         # Mirrors config.yaml's market_data.providers order.
         # DALTON-HOOK(market-data-fallback)
         provider = MarketDataProvider([
-<<<<<<< HEAD
-            ProviderEntry("langalpha-data", ginlix, {"us"}),
+            ProviderEntry("langalpha-data", langalpha_data, {"us"}),
             ProviderEntry(
                 "tushare", ts, {"cn"}, intraday_markets=set(), snapshot_markets={"cn"}
             ),
-=======
-            ProviderEntry("langalpha-data", langalpha_data, {"us"}),
->>>>>>> upstream/main
             ProviderEntry("yfinance", yf, set(), intraday_markets={"non-us"}),
             ProviderEntry("yfinance", yf, {"all"}),
             ProviderEntry("fmp", fmp, {"all"}),

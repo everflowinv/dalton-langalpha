@@ -40,11 +40,15 @@ from src.server.contracts.computer_errors import (
 )
 from src.server.services.path_lock_coordination import (
     STOP_HEARTBEAT_TTL_S,
-    STOP_HEARTBEAT_UNAVAILABLE_RECOVERY_S,
     computer_stop_heartbeat_present,
 )
 
 logger = logging.getLogger(__name__)
+
+# A provider stop is bounded at 120 seconds. When Redis cannot answer, wait
+# beyond that bound before treating a durable archiving claim as abandoned.
+# (Upstream dropped its copy in #959 for its own stop-claim bound.)
+STOP_HEARTBEAT_UNAVAILABLE_RECOVERY_S = 180
 
 _SUPPRESS_DAYTONA_RAW_SPANS: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_suppress_daytona_raw_spans", default=False
@@ -347,22 +351,33 @@ async def settle_machine_stop_impl(
     *,
     clear_archiving: bool = True,
     expected_archiving_owner: str | None = None,
-) -> None:
+    observed: datetime | None = None,
+) -> bool:
     """CAS from 'stopping' so a teardown's tail cannot stomp a peer's transition.
 
     ``clear_archiving`` defaults to True so ordinary stops and terminal
-    reconciliations keep the upstream 2-argument call contract and clear
-    any residual ``config.archiving`` fence. Pass ``clear_archiving=False``
-    only while the provider still reports ``archiving``.
+    reconciliations keep the upstream call contract and clear any residual
+    ``config.archiving`` fence. Pass ``clear_archiving=False`` only while the
+    provider still reports ``archiving``.
+
+    ``observed`` is the ``updated_at`` of the stopping row a correction
+    probed (upstream #959): a newer stop on the same sandbox fails the fence
+    before anything is revoked. Returns whether this call settled the row.
     """
     from src.server.services.computer_manager import _machines
 
     if status == ComputerStatus.STOPPED:
+        if observed is not None:
+            observed = await manager._hold_observed_stop(computer_id, observed)
+            if observed is None:
+                return False
         # While the row still reads 'stopping', so no start can have minted
         # a token this would end.
         await manager._revoke_computer_tokens(computer_id)
         await manager._revoke_livefs(computer_id)
     kwargs: dict[str, Any] = {"expected": "stopping"}
+    if observed is not None:
+        kwargs["updated_before"] = observed
     if clear_archiving:
         kwargs["drop_config_key"] = "archiving"
     if expected_archiving_owner is not None:
@@ -390,6 +405,8 @@ async def settle_machine_stop_impl(
             computer_id,
             status,
         )
+        return False
+    return True
 
 
 async def archive_machine_impl(

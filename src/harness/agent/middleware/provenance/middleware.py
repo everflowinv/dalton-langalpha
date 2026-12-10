@@ -361,7 +361,6 @@ class ProvenanceMiddleware(AgentMiddleware):
         handler: Callable[[Any], Awaitable[Any]],
     ) -> Any:
         """Run the tool, then emit provenance events for its accessed sources."""
-<<<<<<< HEAD
         # DALTON-HOOK(public-stdio-metrics): capture direct-bound dalton_sec/dalton_macro call exceptions/timeouts
         direct_stamp = direct_tool_meta(getattr(request, "tool", None))
         try:
@@ -380,12 +379,9 @@ class ProvenanceMiddleware(AgentMiddleware):
                         error_code="timeout" if is_to else type(exc).__name__,
                     )
             raise
-=======
-        result = await handler(request)
         if self._refresh is not None:
             call = getattr(request, "tool_call", None)
             await self._refresh(call.get("id") if isinstance(call, dict) else None)
->>>>>>> upstream/main
 
         try:
             tool_call = request.tool_call

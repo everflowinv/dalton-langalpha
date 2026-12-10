@@ -282,7 +282,6 @@ def workspace_response(workspace: dict) -> WorkspaceResponse:
         files_restore_incomplete=bool(workspace.get("files_restore_incomplete")),
         files_restore_offered_at=workspace.get("files_restore_offered_at"),
         files_backed_up_at=workspace.get("files_backed_up_at"),
-<<<<<<< HEAD
         # DALTON-HOOK(colleague-dispatch): pass caller's effective_web_access and colleague_dispatch_enabled.
         effective_web_access=workspace.get("effective_web_access"),
         colleague_dispatch_enabled=workspace.get("colleague_dispatch_enabled"),
@@ -295,9 +294,7 @@ def workspace_response(workspace: dict) -> WorkspaceResponse:
         coverage_unit_warning_detail=workspace.get("coverage_unit_warning_detail"),
         dedup_warning=workspace.get("dedup_warning"),
         dedup_warning_code=workspace.get("dedup_warning_code"),
-=======
         files_backup_failing=files_backup_failing(workspace),
->>>>>>> upstream/main
     )
 
 

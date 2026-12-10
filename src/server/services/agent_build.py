@@ -262,24 +262,22 @@ async def build_agent_graph_with_session(
         ),
     )
 
-<<<<<<< HEAD
+    vault_refresh = None
     # DALTON-HOOK(colleague-dispatch): merge workspace owner B's and caller A's vault secrets for leak detection
     from src.server.database.shared_workspaces import is_holder
 
     eff_owner_id = workspace_owner_id or owner_id or user_id
     if workspace_id and eff_owner_id:
-=======
-    vault_refresh = None
-    if workspace_id and owner_id:
->>>>>>> upstream/main
         from src.server.database.user_vault_secrets import get_user_secrets_decrypted
         from src.server.services import vault_generation
 
         # Leak detection redacts the owner's whole vault, read fresh: every
         # workspace can read every secret, and the sandbox's cached copy is
         # process-local, so a rotation handled by another worker leaves it stale.
-<<<<<<< HEAD
+        # The generation first, so a write landing between the two reads is read again.
+        generation = await vault_generation.read(eff_owner_id)
         vault_secrets = dict(await get_user_secrets_decrypted(eff_owner_id) or {})
+        vault_refresh = vault_generation.follower(eff_owner_id, generation)
         if (
             not is_holder(eff_owner_id)
             and user_id
@@ -293,12 +291,6 @@ async def build_agent_graph_with_session(
                     vault_secrets[f"{k}#caller"] = v
                 else:
                     vault_secrets.setdefault(k, v)
-=======
-        # The generation first, so a write landing between the two reads is read again.
-        generation = await vault_generation.read(owner_id)
-        vault_secrets = await get_user_secrets_decrypted(owner_id)
-        vault_refresh = vault_generation.follower(owner_id, generation)
->>>>>>> upstream/main
     else:
         vault_secrets = dict(getattr(session.sandbox, "vault_secrets", None) or {})
     # DALTON-HOOK(dalton-tools): the caller's tier gates internal-only Dalton

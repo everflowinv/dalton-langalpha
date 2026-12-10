@@ -17,15 +17,11 @@ import base64
 import codecs
 import contextlib
 import errno
-<<<<<<< HEAD
 # DALTON-HOOK(chat-large-upload): advisory flock coordination for staging and target publication
 try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
-=======
-import fcntl
->>>>>>> upstream/main
 import fnmatch
 import functools
 import hashlib

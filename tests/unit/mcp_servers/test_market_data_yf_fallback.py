@@ -42,9 +42,9 @@ def _fmp_client() -> FMPClient:
     return create_autospec(FMPClient, instance=True)
 
 
-def _ginlix_miss(mod):
-    return patch.object(mod._ginlix, "fetch_stock_data", new=create_autospec(
-        mod._ginlix.fetch_stock_data, return_value=None
+def _langalpha_data_miss(mod):
+    return patch.object(mod._langalpha_data, "fetch_stock_data", new=create_autospec(
+        mod._langalpha_data.fetch_stock_data, return_value=None
     ))
 
 
@@ -60,7 +60,7 @@ class TestGetStockDataOrder:
 
         client = _fmp_client()
         client.get_stock_price.return_value = []
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, return_value=list(_YF_ROWS)
              )), \
@@ -81,7 +81,7 @@ class TestGetStockDataOrder:
         client.get_intraday_chart.return_value = [
             {"date": "2025-01-02 10:00:00", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
         ]
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch(f"{_PRICE_MOD}.get_fmp_client", return_value=client):
             # 4hour: yfinance has no such bar, so the leg is skipped entirely.
             result = await mod.get_stock_data(
@@ -99,7 +99,7 @@ class TestGetStockDataOrder:
         client.get_stock_price.return_value = [
             {"date": "2025-01-02", "open": 100, "high": 105, "low": 99, "close": 103, "volume": 1000},
         ]
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, side_effect=RuntimeError("yahoo down")
              )), \
@@ -116,7 +116,7 @@ class TestGetStockDataOrder:
         client.get_stock_price.side_effect = FMPRequestError(
             "FMP API request failed (402)", status_code=402
         )
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, return_value=[]
              )), \
@@ -156,7 +156,7 @@ class TestGetStockDataOrder:
         ticker_cls = create_autospec(mod._yf.Ticker, return_value=ticker_inst)
         client = _fmp_client()
 
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=_REAL_YF_FETCH), \
              patch.object(mod._yf, "Ticker", new=ticker_cls), \
              patch(f"{_PRICE_MOD}.get_fmp_client", return_value=client):
@@ -208,7 +208,7 @@ class TestGetStockDataOrder:
         ticker_cls = create_autospec(mod._yf.Ticker, return_value=ticker_inst)
         client = _fmp_client()
 
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=_REAL_YF_FETCH), \
              patch.object(mod._yf, "Ticker", new=ticker_cls), \
              patch(f"{_PRICE_MOD}.get_fmp_client", return_value=client):
@@ -258,7 +258,7 @@ class TestGetStockDataOrder:
         ticker_cls = create_autospec(mod._yf.Ticker, return_value=ticker_inst)
         client = _fmp_client()
 
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=_REAL_YF_FETCH), \
              patch.object(mod._yf, "Ticker", new=ticker_cls), \
              patch(f"{_PRICE_MOD}.get_fmp_client", return_value=client):
@@ -287,7 +287,7 @@ class TestGetStockDataOrder:
             {"date": "2026-10-01 09:30:00", "open": 95.0, "high": 96.0, "low": 94.0, "close": 95.5, "volume": 800},
             {"date": "2026-10-20 09:30:00", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 500},
         ]
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, return_value=partial_rows
              )), \
@@ -315,7 +315,7 @@ class TestGetStockDataOrder:
         client.get_intraday_chart.side_effect = FMPRequestError(
             "FMP API request failed (402)", status_code=402
         )
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, return_value=partial_rows
              )), \
@@ -344,7 +344,7 @@ class TestGetStockDataOrder:
         ]
         client = _fmp_client()
         client.get_intraday_chart.return_value = []
-        with _ginlix_miss(mod), \
+        with _langalpha_data_miss(mod), \
              patch.object(mod, "_yf_fetch_history", new=create_autospec(
                  _REAL_YF_FETCH, return_value=partial_rows
              )), \

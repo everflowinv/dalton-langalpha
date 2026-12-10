@@ -4419,20 +4419,7 @@ class TestSandboxRecovery:
                 stop_waits=1,  # one stop already waited: this one is the bound
             )
 
-<<<<<<< HEAD
         manager._acquire_session.assert_not_awaited()
-=======
-        assert result is session
-        manager._acquire_session.assert_awaited_once_with(
-            "ws-a",
-            user_id="user-1",
-            on_state_observed=None,
-            skills_signature=None,
-            _attempt=2,
-            assets_later=False,
-            _wait_by=None,
-        )
->>>>>>> upstream/main
 
     @pytest.mark.asyncio  # DALTON-HOOK(acquire-retry-bound): next test resumes the suite
     @cm_patch("db_get_workspace")

@@ -28,7 +28,7 @@ from src.config.env import (
     PLATFORM_SERVICE_URL,
 )
 # DALTON-HOOK(standalone-core): share whitespace/placeholder check with MCP ownership tools
-from src.data_client.ginlix_data.mcp_client import is_configured_value
+from src.data_client.langalpha_data.mcp_client import is_configured_value
 from src.server.auth import computer_token_core
 from src.server.database import computer_data_tokens as db
 from src.server.database.shared_workspaces import is_holder

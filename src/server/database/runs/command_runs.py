@@ -447,19 +447,14 @@ async def finalize(
                 )
                 return None
             row = dict(row)
-<<<<<<< HEAD
-            if store is not None:
-                await _store_outbox(conn, row, outbox, store)
+            if outbox is not None:
+                await _store_outbox(conn, row, outbox, prepared, saved)
                 # DALTON-HOOK(channel-chart-snapshot): persist pending DM chart snapshots in the same finalize tx
-                if row.get("outbox_layers") and outbox is not None:
-                    get_layers = getattr(outbox, "layer_bodies", None)
+                if row.get("outbox_layers") and outbox.caption is not None:
+                    get_layers = getattr(outbox.caption, "layer_bodies", None)
                     layer_bodies = get_layers() if callable(get_layers) else ()
                     if layer_bodies:
                         await _register_pending_command_chart_snapshots(conn, row, layer_bodies)
-=======
-            if outbox is not None:
-                await _store_outbox(conn, row, outbox, prepared, saved)
->>>>>>> upstream/main
             if oom_kill_on is not None:
                 await _count_oom_kill(conn, oom_kill_on, command_id)
             if outcome.report != "none":
@@ -527,7 +522,6 @@ async def _store_outbox(
         )
 
 
-<<<<<<< HEAD
 async def _register_pending_command_chart_snapshots(
     conn, row: Dict[str, Any], bodies: Any
 ) -> None:
@@ -563,7 +557,8 @@ async def _register_pending_command_chart_snapshots(
             f"[command_runs] registering pending DM chart snapshots for {row.get('command_id')} failed",
             exc_info=True,
         )
-=======
+
+
 async def _stored(conn, command_id: str, part: StagedOutbox, store: OutboxStore) -> bool:
     """Whether ``store`` ran to its end in a savepoint of its own. A store
     that caught a database error and returned would leave the savepoint
@@ -581,7 +576,6 @@ async def _stored(conn, command_id: str, part: StagedOutbox, store: OutboxStore)
             exc_info=True,
         )
         return False
->>>>>>> upstream/main
 
 
 async def _count_oom_kill(conn, oom_kill_on: Tuple[str, str], command_id: str) -> None:

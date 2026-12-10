@@ -109,6 +109,10 @@ RUN set -e; \
         uv sync --no-cache --frozen --no-dev $extras; \
     fi \
     && rm -rf /root/.cache/uv
+# sync19 (#972): the dev group now pulls the test tools and the Claude Code SDK;
+# without this every later `uv run` (in this build and in the entrypoint)
+# syncs the dev group back in.
+ENV UV_NO_DEV=1
 
 ARG INSTALL_BROWSER_CRAWLER=true
 ARG INSTALL_FULL_CHROMIUM=true

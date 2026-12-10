@@ -2202,10 +2202,13 @@ async def test_binary_attachments_pdf_docx_png_and_atomic_audit_retry(
 
 @pytest.mark.asyncio
 async def test_shared_capability_env_disables_backend_and_research_host_together(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Decisions #4 & #5 (r6): backend (`src.config`) and `research_host.__main__` parse `.env` identically
     (including inline comments), host env cannot inject/override capabilities, and zero env leaks to process."""
+    # sync19: upstream tests/conftest.py sets PYTHON_DOTENV_DISABLED for unit runs;
+    # this test reads the .env files it writes, so it turns the switch back off.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     from src.dalton.research_host.__main__ import build_config_from_env
 
     shared_env = tmp_path / ".env"
@@ -2904,6 +2907,9 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
 ) -> None:
     """Items #1 (API), #3, #4: pause-writes admin API, shared .env variable interpolation parity,
     host env allowlist with warnings, Core /healthz & package_release.sh & commercial lock gating."""
+    # sync19: upstream tests/conftest.py sets PYTHON_DOTENV_DISABLED for unit runs;
+    # this test reads the .env files it writes, so it turns the switch back off.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     import fcntl
     import logging
 

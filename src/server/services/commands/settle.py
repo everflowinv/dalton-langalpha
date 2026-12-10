@@ -239,7 +239,6 @@ async def settle(
     )
     if ended is None:
         return None
-<<<<<<< HEAD
     # DALTON-HOOK(public-stdio-metrics): record real dalton_sec/dalton_macro calls from settled background command trace once
     if trace:
         try:
@@ -253,30 +252,27 @@ async def settle(
                 f"[COMMANDS] recording public stdio metrics for {row['command_id']} failed",
                 exc_info=True,
             )
-    if staged is not None and ended.get("outbox_layers"):
-        staged.emit()
-        # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
-        staged_bodies = job_outbox.extract_layer_bodies(staged)
-        if ended.get("_pending_chart_snapshots") and staged_bodies:
-            try:
-                from src.dalton.channel_chart_snapshots import (
-                    schedule_chart_snapshots_render,
-                )
+    # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
+    # (the finalize already streamed what it stored).
+    staged_bodies = job_outbox.extract_layer_bodies(staged)
+    if ended.get("_pending_chart_snapshots") and staged_bodies:
+        try:
+            from src.dalton.channel_chart_snapshots import (
+                schedule_chart_snapshots_render,
+            )
 
-                schedule_chart_snapshots_render(
-                    thread_id=str(ended["conversation_thread_id"]),
-                    run_id=str(ended["run_id"]),
-                    user_id=str(ended.get("user_id") or ""),
-                    bodies=staged_bodies,
-                    registered_entries=ended.get("_pending_chart_snapshots"),
-                )
-            except Exception:
-                logger.warning(
-                    f"[COMMANDS] scheduling DM chart snapshot render for {row['command_id']} failed",
-                    exc_info=True,
-                )
-=======
->>>>>>> upstream/main
+            schedule_chart_snapshots_render(
+                thread_id=str(ended["conversation_thread_id"]),
+                run_id=str(ended["run_id"]),
+                user_id=str(ended.get("user_id") or ""),
+                bodies=staged_bodies,
+                registered_entries=ended.get("_pending_chart_snapshots"),
+            )
+        except Exception:
+            logger.warning(
+                f"[COMMANDS] scheduling DM chart snapshot render for {row['command_id']} failed",
+                exc_info=True,
+            )
     if found:
         try:
             await jobs.discard_jobs(runtime.exec, [ref])

@@ -289,7 +289,6 @@ class WorkspaceResponse(BaseModel):
     files_backed_up_at: Optional[datetime] = Field(
         None, description="When the last complete backup of the folder ran"
     )
-<<<<<<< HEAD
     # DALTON-HOOK(colleague-dispatch): caller's effective web access ('owner' | 'ro' | 'rw' | 'thread_only') and master switch.
     effective_web_access: Optional[str] = Field(
         None,
@@ -328,7 +327,7 @@ class WorkspaceResponse(BaseModel):
     dedup_warning_code: Optional[str] = Field(
         None,
         description="Structured code when company workspace deduplication check was unavailable",
-=======
+    )
     files_backup_failing: Optional[FilesBackupFailing] = Field(
         None,
         description=(
@@ -336,7 +335,6 @@ class WorkspaceResponse(BaseModel):
             "explains it: null once one completes, while the computer's "
             "backups are off, and while a restore offer holds them"
         ),
->>>>>>> upstream/main
     )
 
     model_config = ConfigDict(from_attributes=True)

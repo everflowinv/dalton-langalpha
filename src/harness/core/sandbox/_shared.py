@@ -368,7 +368,6 @@ def _internal_package_uploads(
         files.append((livefs_file, Path(LIVEFS_SANDBOX_PACKAGE) / livefs_file.name, None))
     # The engine's config file ships beside the modules: the wrapper points the
     # engine at it, and an engine handed a config path that is not there fails.
-<<<<<<< HEAD
     # DALTON-HOOK(browser-kill-switch): gate browser_runtime & wrapper upload on features.browser
     if browser:
         for browser_file in package_files(_BROWSER_SOURCE_DIR):
@@ -377,21 +376,11 @@ def _internal_package_uploads(
         # Run by Chrome from its PATH (``launch.APP_LINKS``), so executable.
         app_links = Path("app_links", "xdg-settings")
         files.append((_BROWSER_SOURCE_DIR / app_links, Path(browser_protocol.PACKAGE_NAME) / app_links, 0o755))
-    for toolset_file in package_files(TOOLSET_SOURCE_DIR):
-        files.append((toolset_file, Path(TOOLSET_SOURCE_DIR.name) / toolset_file.name, None))
-=======
-    for browser_file in package_files(_BROWSER_SOURCE_DIR):
-        files.append((browser_file, Path(browser_protocol.PACKAGE_NAME) / browser_file.name, None))
-    files.append((_BROWSER_SOURCE_DIR / "agent-browser", Path(_CLI_BIN, "agent-browser"), 0o755))
-    # Run by Chrome from its PATH (``launch.APP_LINKS``), so executable.
-    app_links = Path("app_links", "xdg-settings")
-    files.append((_BROWSER_SOURCE_DIR / app_links, Path(browser_protocol.PACKAGE_NAME) / app_links, 0o755))
     # As root's package ships it, its table with the installed parts' wheels.
     from harness.core.sandbox import toolset_table
 
     for name, data in toolset_table.package():
         files.append((data, Path(TOOLSET_SOURCE_DIR.name) / name, None))
->>>>>>> upstream/main
     cli_bundle = src_dir.parent / "cli" / "dist" / "la.mjs"
     if cli_bundle.is_file():
         files.append((cli_bundle, Path(_CLI_BIN.parent, "la.mjs"), None))

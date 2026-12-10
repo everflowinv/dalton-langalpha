@@ -29,6 +29,16 @@ DECK = copies.Blob(USER, "d" * 64, 9)
 CHART = copies.Blob(USER, "c" * 64, 5)
 
 
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
+
+
 class _Tx:
     def __init__(self) -> None:
         self.trial = False

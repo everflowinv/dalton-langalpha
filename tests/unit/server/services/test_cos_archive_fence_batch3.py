@@ -56,6 +56,12 @@ FAKE_SECRET_BODY = (
 )
 
 
+@asynccontextmanager
+async def _held_stop_heartbeat(*_a, **_kw):
+    """The correction takes the stop heartbeat itself (upstream #959)."""
+    yield True
+
+
 def _computer_row(
     cid: str = COMP_A,
     *,
@@ -413,10 +419,10 @@ async def test_reconcile_provider_stop_clears_archiving_only_on_terminal_state(
     )
     await cm._reconcile_provider_stop(binding)
     if expected_clear:
-        settle_mock.assert_awaited_once_with(COMP_A, expected_status)
+        settle_mock.assert_awaited_once_with(COMP_A, expected_status, observed=None)
     else:
         settle_mock.assert_awaited_once_with(
-            COMP_A, expected_status, clear_archiving=False
+            COMP_A, expected_status, clear_archiving=False, observed=None
         )
 
 
@@ -1716,6 +1722,7 @@ async def test_reconcile_stopping_computer_sanitizes_raw_exception_before_real_t
         "computer_stop_heartbeat_present",
         create_autospec(_lifecycle.computer_stop_heartbeat_present, return_value=False),
     )
+    monkeypatch.setattr(_lifecycle, "computer_stop_heartbeat", _held_stop_heartbeat)
 
     caplog.set_level(logging.WARNING)
     caplog.clear()
@@ -2103,6 +2110,7 @@ async def test_docker_normal_stop_reconcile_failure_preserves_original_error_and
         "computer_stop_heartbeat_present",
         create_autospec(_lifecycle.computer_stop_heartbeat_present, return_value=False),
     )
+    monkeypatch.setattr(_lifecycle, "computer_stop_heartbeat", _held_stop_heartbeat)
 
     app = FastAPI()
     app.add_exception_handler(SandboxGoneError, errors_app._sandbox_failure_handler)
@@ -2327,6 +2335,7 @@ async def test_await_stop_and_retry_and_failed_stop_reconcile_suppress_daytona_r
         "computer_stop_heartbeat_present",
         create_autospec(_lifecycle.computer_stop_heartbeat_present, return_value=False),
     )
+    monkeypatch.setattr(_lifecycle, "computer_stop_heartbeat", _held_stop_heartbeat)
     monkeypatch.setattr(
         _lifecycle,
         "refuse_start",

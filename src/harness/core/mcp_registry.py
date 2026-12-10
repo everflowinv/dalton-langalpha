@@ -334,7 +334,7 @@ class MCPServerConnector:
         # token issuance is configured so fundamentals MCP discovery and sandbox
         # startup use the same predicate without leaking INTERNAL_SERVICE_TOKEN.
         if "LANGALPHA_DATA_URL" in base_env:
-            from src.data_client.ginlix_data.mcp_client import is_configured_value
+            from src.data_client.langalpha_data.mcp_client import is_configured_value
             from src.server.services import data_tokens
 
             if is_configured_value(base_env.get("LANGALPHA_DATA_URL")) and data_tokens.configured():

@@ -1765,9 +1765,12 @@ def test_drift_check_derived_baseline_writes_zero_bytecode_files(tmp_path: Path)
 
 
 def test_seed_core_initialized_release_with_only_dotenv_resolves_core_profile(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R3 Codex 中6: initialized Core release with only .env (no shell DALTON_PROFILE) resolves core profile."""
+    # sync19: upstream tests/conftest.py sets PYTHON_DOTENV_DISABLED for unit runs;
+    # this test reads the .env files it writes, so it turns the switch back off.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     core_install = tmp_path / "core_release_tree"
     for rel_src in (
         "src/dalton/__init__.py",

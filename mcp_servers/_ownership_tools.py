@@ -15,13 +15,9 @@ from __future__ import annotations
 import os
 from typing import Any
 
-<<<<<<< HEAD
-from data_client.ginlix_data import get_ginlix_mcp_client
-# DALTON-HOOK(standalone-core): share configured-value check with host data_tokens.configured()
-from data_client.ginlix_data.mcp_client import is_configured_value as _is_configured_value
-=======
 from data_client.langalpha_data import get_langalpha_data_mcp_client
->>>>>>> upstream/main
+# DALTON-HOOK(standalone-core): share configured-value check with host data_tokens.configured()
+from data_client.langalpha_data.mcp_client import is_configured_value as _is_configured_value
 from market_protocol.enums import AssetClass
 from market_protocol.symbology import market_of, to_canonical, to_display
 from mcp_servers._envelope import make_error
@@ -427,10 +423,14 @@ def has_hosted_sec_store() -> bool:
     if _has_deployment_hosted_access():
         return True
     try:
-        from data_client.ginlix_data.mcp_client import _load_tokens
+        from data_client.langalpha_data.mcp_client import _load_tokens
 
         tokens = _load_tokens()
-        url = tokens.get("ginlix_data_url") or os.getenv("LANGALPHA_DATA_URL")
+        url = (
+            tokens.get("langalpha_data_url")
+            or tokens.get("ginlix_data_url")
+            or os.getenv("LANGALPHA_DATA_URL")
+        )
         access_token = tokens.get("access_token")
         return _is_configured_value(url) and _is_configured_value(access_token)
     except Exception:  # noqa: BLE001

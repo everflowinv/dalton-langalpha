@@ -79,29 +79,21 @@ def test_the_print_time_is_the_last_trade_in_ms():
     # measured, and a declared realtime tier then reads live on a weekend.
     raw = _raw_snapshot()
     raw["last_trade"]["last_updated"] = 1_789_000_000_123_456_789
-<<<<<<< HEAD:tests/unit/data_client/test_ginlix_data_source.py
-    normalized = GinlixDataSource._normalize_snapshot(raw)
+    normalized = LangAlphaDataSource._normalize_snapshot(raw)
     assert normalized["as_of"] == 1_789_000_000_123
     assert normalized["last_trade_at"] == 1_789_000_000_123
 
     raw["last_quote"] = {"last_updated": 1_789_000_900_000_000_000}
-    quote_ahead = GinlixDataSource._normalize_snapshot(raw)
+    quote_ahead = LangAlphaDataSource._normalize_snapshot(raw)
     assert quote_ahead["as_of"] == 1_789_000_900_000
     assert quote_ahead["last_trade_at"] == 1_789_000_000_123
-=======
-    assert LangAlphaDataSource._normalize_snapshot(raw)["as_of"] == 1_789_000_000_123
->>>>>>> upstream/main:tests/unit/data_client/test_langalpha_data_source.py
 
     index = {"ticker": "I:TST", "session": {"close": 1.0}, "last_updated": 1_789_000_000_000_000_000}
     assert LangAlphaDataSource._normalize_snapshot(index, "indices")["as_of"] == 1_789_000_000_000
 
-<<<<<<< HEAD:tests/unit/data_client/test_ginlix_data_source.py
-    empty_row = GinlixDataSource._normalize_snapshot({"ticker": "TST", "session": {}})
+    empty_row = LangAlphaDataSource._normalize_snapshot({"ticker": "TST", "session": {}})
     assert empty_row["as_of"] is None
     assert empty_row["last_trade_at"] is None
-=======
-    assert LangAlphaDataSource._normalize_snapshot({"ticker": "TST", "session": {}})["as_of"] is None
->>>>>>> upstream/main:tests/unit/data_client/test_langalpha_data_source.py
 
 
 def test_a_class_share_row_comes_back_in_our_spelling():

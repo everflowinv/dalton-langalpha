@@ -1799,8 +1799,10 @@ def test_dockerfile_installs_the_toolset_as_the_recipe_does():
     copied = sorted(path.name for source in sources for path in _ROOT.glob(source))
     assert copied == list(step.files)
     assert {(_ROOT / source).parent for source in sources} == {step.source}
-<<<<<<< HEAD
-    (command,) = run.commands
+    # The file's own units, strictly: the Docker image installs no part's wheels,
+    # which a Docker computer gets at its first converge.
+    command = run.commands[0]
+    assert command.endswith(" converge --strict")
     # DALTON-HOOK(browser-kill-switch): Dockerfile.sandbox gates the toolset
     # converge on ARG INSTALL_AGENT_BROWSER=1 (upstream default=1 runs the
     # exact recipe command; Dalton builds pass INSTALL_AGENT_BROWSER=0 to skip).
@@ -1809,12 +1811,6 @@ def test_dockerfile_installs_the_toolset_as_the_recipe_does():
         f'\nRUN if [ "${{INSTALL_AGENT_BROWSER}}" = "1" ]; then {command}; fi\n'
         in _DOCKERFILE
     )
-=======
-    # The file's own units, strictly: the Docker image installs no part's wheels,
-    # which a Docker computer gets at its first converge.
-    assert f"\nRUN {run.commands[0]}\n" in _DOCKERFILE
-    assert run.commands[0].endswith(" converge --strict")
->>>>>>> upstream/main
     # The browser's pins live in the table now, not beside the Dockerfile.
     assert "AGENT_BROWSER_VERSION" not in _DOCKERFILE
     assert "AGENT_BROWSER_SHA256" not in _DOCKERFILE
