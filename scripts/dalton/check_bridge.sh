@@ -30,7 +30,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 ENV_FILE="${DALTON_BRIDGE_ENV_FILE:-${HOME}/.config/dalton/researchdata-bridge.env}"
-if [[ ! -f "${ENV_FILE}" ]]; then
+# The legacy bridge env file is only required while com.dalton.researchdata-bridge is loaded in launchd.
+if [[ ! -f "${ENV_FILE}" ]] && launchctl print "gui/$(id -u)/com.dalton.researchdata-bridge" >/dev/null 2>&1; then
     echo "ERROR: ${ENV_FILE} not found; run scripts/dalton/install_bridge.sh first." >&2
     exit 1
 fi
@@ -112,10 +113,35 @@ if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
         "(DALTON_BATCH4_CONNECTORS_ENABLED vs DALTON_BRIDGE_MCP_MODE -> cutover_mode_conflict)"
     )
 
-host = merged_env.get("DALTON_BRIDGE_HOST", "127.0.0.1")
-port = int(merged_env.get("DALTON_BRIDGE_PORT", "8960"))
+
+
+def _launchd_loaded(label: str) -> bool:
+    try:
+        return (
+            subprocess.run(
+                ["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            ).returncode
+            == 0
+        )
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return False
+
+
+_B4_STATES = (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY)
+# Legacy bridge (:8960) checks run only while com.dalton.researchdata-bridge is loaded in launchd.
+bridge_loaded = _launchd_loaded("com.dalton.researchdata-bridge")
+if not bridge_loaded and cutover_state not in _B4_STATES:
+    raise SystemExit(
+        f"ERROR: com.dalton.researchdata-bridge is not loaded in launchd, but state={cutover_state.value} "
+        "still serves research routes from it"
+    )
+
 token = merged_env.get("DALTON_BRIDGE_TOKEN", "")
-if not token:
+if bridge_loaded and not token:
     raise SystemExit("ERROR: DALTON_BRIDGE_TOKEN missing in env file")
 
 research_host_url = (
@@ -127,29 +153,40 @@ research_host_token = (
     or token
 )
 
-base_url = f"http://{host}:{port}"
-mcp_url = f"{base_url}/mcp/{token}"
+base_url = mcp_url = ""
+if bridge_loaded:
+    host = merged_env.get("DALTON_BRIDGE_HOST", "127.0.0.1")
+    port = int(merged_env.get("DALTON_BRIDGE_PORT", "8960"))
+    base_url = f"http://{host}:{port}"
+    mcp_url = f"{base_url}/mcp/{token}"
 
 # 0a. Legacy bridge /healthz check
-with urllib.request.urlopen(f"{base_url}/healthz", timeout=10) as resp:
-    health = json.loads(resp.read().decode("utf-8"))
-assert health.get("ok") is True, f"bridge healthz failed: {health}"
-print(
-    f"[0a] GET {base_url}/healthz OK: state={cutover_state.value} "
-    f"server_version={health.get('server_version')} mcp_mode={health.get('mcp_mode')}"
-)
-
-if cutover_state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY):
-    expected_mode = (
-        "discord_only"
-        if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY
-        else "forward_migrated"
+if bridge_loaded:
+    with urllib.request.urlopen(f"{base_url}/healthz", timeout=10) as resp:
+        health = json.loads(resp.read().decode("utf-8"))
+    assert health.get("ok") is True, f"bridge healthz failed: {health}"
+    print(
+        f"[0a] GET {base_url}/healthz OK: state={cutover_state.value} "
+        f"server_version={health.get('server_version')} mcp_mode={health.get('mcp_mode')}"
     )
-    actual_mode = str(health.get("mcp_mode") or "").strip().lower()
-    if actual_mode:
-        assert actual_mode == expected_mode, (
-            f"Expected bridge mcp_mode={expected_mode!r}, got {actual_mode!r}"
+else:
+    print(
+        f"[0a] com.dalton.researchdata-bridge is not loaded in launchd; "
+        f"skipping legacy bridge checks (state={cutover_state.value})"
+    )
+
+if cutover_state in _B4_STATES:
+    if bridge_loaded:
+        expected_mode = (
+            "discord_only"
+            if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY
+            else "forward_migrated"
         )
+        actual_mode = str(health.get("mcp_mode") or "").strip().lower()
+        if actual_mode:
+            assert actual_mode == expected_mode, (
+                f"Expected bridge mcp_mode={expected_mode!r}, got {actual_mode!r}"
+            )
     with urllib.request.urlopen(f"{research_host_url}/healthz", timeout=10) as rh_resp:
         rh_health = json.loads(rh_resp.read().decode("utf-8"))
     assert rh_health.get("ok") is True, f"research-host healthz failed: {rh_health}"
@@ -157,19 +194,7 @@ if cutover_state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.
     print(f"[0a-host] GET {research_host_url}/healthz OK: draining={rh_health.get('draining')}")
 
 # 0a-daemon. Optional host-task-daemon (:8952) /healthz check when loaded in launchd
-try:
-    _htd_loaded = (
-        subprocess.run(
-            ["launchctl", "print", f"gui/{os.getuid()}/com.dalton.host-task-daemon"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=5,
-        ).returncode
-        == 0
-    )
-except (FileNotFoundError, OSError, subprocess.SubprocessError):
-    _htd_loaded = False
+_htd_loaded = _launchd_loaded("com.dalton.host-task-daemon")
 
 if _htd_loaded:
     _daemon_port = int(merged_env.get("DALTON_HOST_TASK_DAEMON_PORT") or "8952")
@@ -200,19 +225,20 @@ else:
         "skipping host-task-daemon /healthz check"
     )
 
-# 0b. Bad token -> 401 (matches researchdata_bridge.py _is_valid_mcp_token rejection)
-bad_req = urllib.request.Request(
-    f"{base_url}/mcp/invalid-token-probe",
-    data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
-    headers={"Content-Type": "application/json"},
-    method="POST",
-)
-try:
-    urllib.request.urlopen(bad_req, timeout=5)
-    raise AssertionError("Expected HTTP 401 for bad token, got 200")
-except urllib.error.HTTPError as e:
-    assert e.code == 401, f"Expected 401 for bad token, got {e.code}"
-print("[0b] Bad token probe returned HTTP 401 as expected")
+if bridge_loaded:
+    # 0b. Bad token -> 401 (matches researchdata_bridge.py _is_valid_mcp_token rejection)
+    bad_req = urllib.request.Request(
+        f"{base_url}/mcp/invalid-token-probe",
+        data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(bad_req, timeout=5)
+        raise AssertionError("Expected HTTP 401 for bad token, got 200")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, f"Expected 401 for bad token, got {e.code}"
+    print("[0b] Bad token probe returned HTTP 401 as expected")
 
 
 def _build_ingest_preview_payload(kind: str) -> bytes:
@@ -287,203 +313,204 @@ def host_rpc(endpoint_path: str, method: str, params: dict, req_id: int = 1) -> 
         return json.loads(r.read().decode("utf-8"))
 
 
-# 1. tools/list verification according to unified cutover state
-tl = rpc("tools/list", {}, 1)
-tools = {t["name"]: t for t in tl["result"]["tools"]}
-if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY:
-    assert set(tools.keys()) == {"research"}, (
-        f"Expected discord_only bridge tools/list to expose only ['research'], got {sorted(tools.keys())}"
-    )
-    research_routes = (
-        tools["research"].get("inputSchema", {}).get("properties", {}).get("route", {}).get("enum")
-    )
-    if research_routes is not None:
-        assert research_routes == ["discord-history"], (
-            f"Expected discord_only research route enum=['discord-history'], got {research_routes}"
+if bridge_loaded:
+    # 1. tools/list verification according to unified cutover state
+    tl = rpc("tools/list", {}, 1)
+    tools = {t["name"]: t for t in tl["result"]["tools"]}
+    if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY:
+        assert set(tools.keys()) == {"research"}, (
+            f"Expected discord_only bridge tools/list to expose only ['research'], got {sorted(tools.keys())}"
         )
-
-    # 1a. Verify controlled Discord read-message succeeds on legacy bridge
-    probe_channel = (merged_env.get("DALTON_DISCORD_PROBE_CHANNEL_ID") or "").strip()
-    if not probe_channel:
-        whitelist_raw = merged_env.get("DALTON_DISCORD_HISTORY_CHANNELS") or ""
-        whitelist = [part.strip() for part in whitelist_raw.split(",") if part.strip()]
-        probe_channel = whitelist[0] if whitelist else ""
-    assert probe_channel, (
-        "DALTON_DISCORD_PROBE_CHANNEL_ID or DALTON_DISCORD_HISTORY_CHANNELS is required "
-        "to verify Discord message reading in b4_discord_only mode"
-    )
-    r_disc = rpc(
-        "tools/call",
-        {
-            "name": "research",
-            "arguments": {
-                "route": "discord-history",
-                "operation": "list_messages",
-                "channel_id": probe_channel,
-                "limit": 1,
-            },
-        },
-        11,
-    )
-    assert "error" not in r_disc and r_disc.get("result", {}).get("isError") is not True, (
-        f"discord-history MCP error in b4_discord_only: {r_disc}"
-    )
-    p_disc = json.loads(r_disc["result"]["content"][0]["text"])
-    assert p_disc.get("ok") is True, (
-        f"Expected discord-history list_messages ok=true in b4_discord_only, got {p_disc}"
-    )
-
-    # 1b. Confirm migrated MCP routes are rejected with `bridge_mcp_discord_only`
-    for probe_id, tool_name, args_obj in (  # b3b_steady-compat (negative cutover-exit probes)
-        (10, "research", {"route": "alphaengine", "operation": "search_library", "query": "probe"}),
-        (12, "finance", {"route": "estimates", "operation": "consensus", "ticker": "META"}),
-    ):
-        rej = rpc(
-            "tools/call",
-            {"name": tool_name, "arguments": args_obj},
-            probe_id,
+        research_routes = (
+            tools["research"].get("inputSchema", {}).get("properties", {}).get("route", {}).get("enum")
         )
-        rej_payload = json.loads(rej["result"]["content"][0]["text"])
-        assert rej_payload.get("ok") is False and rej_payload.get("error_code") == "bridge_mcp_discord_only", (
-            f"Expected bridge_mcp_discord_only rejection for {tool_name}({args_obj.get('route')}), got {rej_payload}"
-        )
-
-    # 1c. Confirm BOTH legacy ingest endpoints return HTTP 410 + `route_migrated`
-    admin_token = (merged_env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
-    assert admin_token, (
-        "DALTON_BRIDGE_ADMIN_TOKEN is required in env to verify legacy ingest endpoints return route_migrated"
-    )
-    for ingest_kind, ingest_path in (("wiki", "/wiki/ingest"), ("sales-notes", "/sales-notes/ingest")):  # b3b_steady-compat (negative cutover-exit probes)
-        ing_req = urllib.request.Request(
-            f"{base_url}{ingest_path}",
-            data=_build_ingest_preview_payload(ingest_kind),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {admin_token}",
-                "X-Dalton-Bridge-Token": admin_token,
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(ing_req, timeout=15) as ing_resp:
-                raise AssertionError(
-                    f"Expected HTTP 410 route_migrated for legacy {ingest_path} in b4_discord_only, "
-                    f"got HTTP {ing_resp.status}"
-                )
-        except urllib.error.HTTPError as e:
-            raw_err = e.read().decode("utf-8", errors="replace")
-            try:
-                err_payload = json.loads(raw_err)
-            except ValueError as exc:
-                raise AssertionError(
-                    f"Non-JSON response from legacy {ingest_path} (HTTP {e.code}): {raw_err[:200]}"
-                ) from exc
-            assert e.code == 410 and err_payload.get("ok") is False and err_payload.get("error_code") == "route_migrated", (
-                f"Expected HTTP 410 + error_code='route_migrated' for legacy {ingest_path}, "
-                f"got HTTP {e.code}: {err_payload}"
+        if research_routes is not None:
+            assert research_routes == ["discord-history"], (
+                f"Expected discord_only research route enum=['discord-history'], got {research_routes}"
             )
 
-    print(
-        "[1/6] b4_discord_only bridge checks OK: tools/list=[research(discord-history)], "
-        "discord read OK, migrated MCP routes rejected (bridge_mcp_discord_only), "
-        "and legacy wiki/sales-notes ingest endpoints returned 410 route_migrated"
-    )
-else:
-    assert len(tools) == 6, f"Expected 6 tools in {cutover_state.value}, got {list(tools.keys())}"
-    news_routes = tools["news"]["inputSchema"]["properties"]["route"]["enum"]
-    comm_routes = tools["community"]["inputSchema"]["properties"]["route"]["enum"]
-    allowed_comm_routes = {"xueqiu", "employee", "last30days", "x-timeline"}
-    migrated_routes = {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "all"}
-    assert news_routes == [], f"Expected empty news route enum, got {news_routes}"
-    unexpected_comm = [
-        r for r in comm_routes if r not in allowed_comm_routes or r in migrated_routes
-    ]
-    assert not unexpected_comm, (
-        f"Unexpected or migrated routes in community route enum: {unexpected_comm} (full={comm_routes})"
-    )
-    print(
-        f"[1/6] tools/list OK ({cutover_state.value}): 6 tools ({', '.join(tools.keys())}); "
-        f"news stripped, community routes={comm_routes}"
-    )
-    if cutover_state is ConnectorCutoverState.B4_FORWARDING:
-        # 1a-fwd. Controlled-probe forward check on legacy bridge MCP (Batch 4 forwarded route succeeds)
-        r_fwd = rpc(  # b3b_steady-compat (forward_migrated controlled probe)
+        # 1a. Verify controlled Discord read-message succeeds on legacy bridge
+        probe_channel = (merged_env.get("DALTON_DISCORD_PROBE_CHANNEL_ID") or "").strip()
+        if not probe_channel:
+            whitelist_raw = merged_env.get("DALTON_DISCORD_HISTORY_CHANNELS") or ""
+            whitelist = [part.strip() for part in whitelist_raw.split(",") if part.strip()]
+            probe_channel = whitelist[0] if whitelist else ""
+        assert probe_channel, (
+            "DALTON_DISCORD_PROBE_CHANNEL_ID or DALTON_DISCORD_HISTORY_CHANNELS is required "
+            "to verify Discord message reading in b4_discord_only mode"
+        )
+        r_disc = rpc(
             "tools/call",
             {
                 "name": "research",
-                "arguments": {"route": "alphaengine", "operation": "search_library", "query": "Meta", "limit": 1},  # b3b_steady-compat
+                "arguments": {
+                    "route": "discord-history",
+                    "operation": "list_messages",
+                    "channel_id": probe_channel,
+                    "limit": 1,
+                },
             },
-            13,
-            controlled_probe=True,
+            11,
         )
-        assert "error" not in r_fwd and r_fwd.get("result", {}).get("isError") is not True, (
-            f"forward_migrated controlled probe failed on alphaengine: {r_fwd}"
+        assert "error" not in r_disc and r_disc.get("result", {}).get("isError") is not True, (
+            f"discord-history MCP error in b4_discord_only: {r_disc}"
         )
-        # 1b-fwd. Structured reject check on legacy bridge MCP (catalog returns route_migrated)
-        r_cat = rpc(
-            "tools/call",
-            {"name": "catalog", "arguments": {}},
-            14,
-            controlled_probe=True,
+        p_disc = json.loads(r_disc["result"]["content"][0]["text"])
+        assert p_disc.get("ok") is True, (
+            f"Expected discord-history list_messages ok=true in b4_discord_only, got {p_disc}"
         )
-        cat_payload = json.loads(r_cat["result"]["content"][0]["text"])
-        assert cat_payload.get("ok") is False and cat_payload.get("error_code") == "route_migrated", (
-            f"Expected route_migrated for catalog in b4_forwarding, got {cat_payload}"
+
+        # 1b. Confirm migrated MCP routes are rejected with `bridge_mcp_discord_only`
+        for probe_id, tool_name, args_obj in (  # b3b_steady-compat (negative cutover-exit probes)
+            (10, "research", {"route": "alphaengine", "operation": "search_library", "query": "probe"}),
+            (12, "finance", {"route": "estimates", "operation": "consensus", "ticker": "META"}),
+        ):
+            rej = rpc(
+                "tools/call",
+                {"name": tool_name, "arguments": args_obj},
+                probe_id,
+            )
+            rej_payload = json.loads(rej["result"]["content"][0]["text"])
+            assert rej_payload.get("ok") is False and rej_payload.get("error_code") == "bridge_mcp_discord_only", (
+                f"Expected bridge_mcp_discord_only rejection for {tool_name}({args_obj.get('route')}), got {rej_payload}"
+            )
+
+        # 1c. Confirm BOTH legacy ingest endpoints return HTTP 410 + `route_migrated`
+        admin_token = (merged_env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+        assert admin_token, (
+            "DALTON_BRIDGE_ADMIN_TOKEN is required in env to verify legacy ingest endpoints return route_migrated"
         )
-        # 1c-fwd. Verify direct :8951/ingest/* and controlled-probe :8960/{wiki,sales-notes}/ingest forwarding (mandatory)
-        rh_admin_tok = (merged_env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
-        assert rh_admin_tok, (
-            "DALTON_RESEARCH_ADMIN_TOKEN is required in env/research-host.env to verify direct :8951 ingest preview in b4_forwarding mode"
-        )
-        for ing_kind, rh_ing in (("wiki", "/ingest/wiki"), ("sales-notes", "/ingest/sales-notes")):
-            req_ing = urllib.request.Request(
-                f"{research_host_url}{rh_ing}",
-                data=_build_ingest_preview_payload(ing_kind),
+        for ingest_kind, ingest_path in (("wiki", "/wiki/ingest"), ("sales-notes", "/sales-notes/ingest")):  # b3b_steady-compat (negative cutover-exit probes)
+            ing_req = urllib.request.Request(
+                f"{base_url}{ingest_path}",
+                data=_build_ingest_preview_payload(ingest_kind),
                 headers={
                     "Content-Type": "application/json",
-                    "Authorization": f"Bearer {rh_admin_tok}",
-                    "X-Dalton-Ops-Controlled-Probe": "1",
+                    "Authorization": f"Bearer {admin_token}",
+                    "X-Dalton-Bridge-Token": admin_token,
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req_ing, timeout=15) as ing_r:
-                assert ing_r.status == 200, f"Expected 200 from {rh_ing}, got {ing_r.status}"
-                ing_body = json.loads(ing_r.read().decode("utf-8"))
-                assert isinstance(ing_body, dict) and ing_body.get("ok") is True, (
-                    f"Expected ok=true preview response from {rh_ing}, got {ing_body}"
+            try:
+                with urllib.request.urlopen(ing_req, timeout=15) as ing_resp:
+                    raise AssertionError(
+                        f"Expected HTTP 410 route_migrated for legacy {ingest_path} in b4_discord_only, "
+                        f"got HTTP {ing_resp.status}"
+                    )
+            except urllib.error.HTTPError as e:
+                raw_err = e.read().decode("utf-8", errors="replace")
+                try:
+                    err_payload = json.loads(raw_err)
+                except ValueError as exc:
+                    raise AssertionError(
+                        f"Non-JSON response from legacy {ingest_path} (HTTP {e.code}): {raw_err[:200]}"
+                    ) from exc
+                assert e.code == 410 and err_payload.get("ok") is False and err_payload.get("error_code") == "route_migrated", (
+                    f"Expected HTTP 410 + error_code='route_migrated' for legacy {ingest_path}, "
+                    f"got HTTP {e.code}: {err_payload}"
                 )
-                assert ing_body.get("status") == "preview" or ing_body.get("dry_run") is True, (
-                    f"Expected preview/dry_run confirmation from {rh_ing}, got {ing_body}"
-                )
-        bridge_admin_tok = (merged_env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
-        assert bridge_admin_tok, (
-            "DALTON_BRIDGE_ADMIN_TOKEN is required in env/researchdata-bridge.env to verify forwarded :8960 ingest preview in b4_forwarding mode"
-        )
-        for ing_kind, legacy_ing in (("wiki", "/wiki/ingest"), ("sales-notes", "/sales-notes/ingest")):  # b3b_steady-compat (forward_migrated controlled probe)
-            req_fwd_ing = urllib.request.Request(
-                f"{base_url}{legacy_ing}",
-                data=_build_ingest_preview_payload(ing_kind),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {bridge_admin_tok}",
-                    "X-Dalton-Bridge-Token": bridge_admin_tok,
-                    "X-Dalton-Ops-Controlled-Probe": "1",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req_fwd_ing, timeout=15) as fwd_r:
-                assert fwd_r.status == 200, f"Expected 200 from forwarded {legacy_ing}, got {fwd_r.status}"
-                fwd_body = json.loads(fwd_r.read().decode("utf-8"))
-                assert isinstance(fwd_body, dict) and fwd_body.get("ok") is True, (
-                    f"Expected ok=true preview response from forwarded {legacy_ing}, got {fwd_body}"
-                )
-                assert fwd_body.get("status") == "preview" or fwd_body.get("dry_run") is True, (
-                    f"Expected preview/dry_run confirmation from forwarded {legacy_ing}, got {fwd_body}"
-                )
+
         print(
-            "[1b/6] b4_forwarding three-state & ingest checks OK: "
-            "forwarded alphaengine search_library OK, catalog route_migrated, ingest direct/forward verified"
+            "[1/6] b4_discord_only bridge checks OK: tools/list=[research(discord-history)], "
+            "discord read OK, migrated MCP routes rejected (bridge_mcp_discord_only), "
+            "and legacy wiki/sales-notes ingest endpoints returned 410 route_migrated"
         )
+    else:
+        assert len(tools) == 6, f"Expected 6 tools in {cutover_state.value}, got {list(tools.keys())}"
+        news_routes = tools["news"]["inputSchema"]["properties"]["route"]["enum"]
+        comm_routes = tools["community"]["inputSchema"]["properties"]["route"]["enum"]
+        allowed_comm_routes = {"xueqiu", "employee", "last30days", "x-timeline"}
+        migrated_routes = {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "all"}
+        assert news_routes == [], f"Expected empty news route enum, got {news_routes}"
+        unexpected_comm = [
+            r for r in comm_routes if r not in allowed_comm_routes or r in migrated_routes
+        ]
+        assert not unexpected_comm, (
+            f"Unexpected or migrated routes in community route enum: {unexpected_comm} (full={comm_routes})"
+        )
+        print(
+            f"[1/6] tools/list OK ({cutover_state.value}): 6 tools ({', '.join(tools.keys())}); "
+            f"news stripped, community routes={comm_routes}"
+        )
+        if cutover_state is ConnectorCutoverState.B4_FORWARDING:
+            # 1a-fwd. Controlled-probe forward check on legacy bridge MCP (Batch 4 forwarded route succeeds)
+            r_fwd = rpc(  # b3b_steady-compat (forward_migrated controlled probe)
+                "tools/call",
+                {
+                    "name": "research",
+                    "arguments": {"route": "alphaengine", "operation": "search_library", "query": "Meta", "limit": 1},  # b3b_steady-compat
+                },
+                13,
+                controlled_probe=True,
+            )
+            assert "error" not in r_fwd and r_fwd.get("result", {}).get("isError") is not True, (
+                f"forward_migrated controlled probe failed on alphaengine: {r_fwd}"
+            )
+            # 1b-fwd. Structured reject check on legacy bridge MCP (catalog returns route_migrated)
+            r_cat = rpc(
+                "tools/call",
+                {"name": "catalog", "arguments": {}},
+                14,
+                controlled_probe=True,
+            )
+            cat_payload = json.loads(r_cat["result"]["content"][0]["text"])
+            assert cat_payload.get("ok") is False and cat_payload.get("error_code") == "route_migrated", (
+                f"Expected route_migrated for catalog in b4_forwarding, got {cat_payload}"
+            )
+            # 1c-fwd. Verify direct :8951/ingest/* and controlled-probe :8960/{wiki,sales-notes}/ingest forwarding (mandatory)
+            rh_admin_tok = (merged_env.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+            assert rh_admin_tok, (
+                "DALTON_RESEARCH_ADMIN_TOKEN is required in env/research-host.env to verify direct :8951 ingest preview in b4_forwarding mode"
+            )
+            for ing_kind, rh_ing in (("wiki", "/ingest/wiki"), ("sales-notes", "/ingest/sales-notes")):
+                req_ing = urllib.request.Request(
+                    f"{research_host_url}{rh_ing}",
+                    data=_build_ingest_preview_payload(ing_kind),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {rh_admin_tok}",
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ing, timeout=15) as ing_r:
+                    assert ing_r.status == 200, f"Expected 200 from {rh_ing}, got {ing_r.status}"
+                    ing_body = json.loads(ing_r.read().decode("utf-8"))
+                    assert isinstance(ing_body, dict) and ing_body.get("ok") is True, (
+                        f"Expected ok=true preview response from {rh_ing}, got {ing_body}"
+                    )
+                    assert ing_body.get("status") == "preview" or ing_body.get("dry_run") is True, (
+                        f"Expected preview/dry_run confirmation from {rh_ing}, got {ing_body}"
+                    )
+            bridge_admin_tok = (merged_env.get("DALTON_BRIDGE_ADMIN_TOKEN") or "").strip()
+            assert bridge_admin_tok, (
+                "DALTON_BRIDGE_ADMIN_TOKEN is required in env/researchdata-bridge.env to verify forwarded :8960 ingest preview in b4_forwarding mode"
+            )
+            for ing_kind, legacy_ing in (("wiki", "/wiki/ingest"), ("sales-notes", "/sales-notes/ingest")):  # b3b_steady-compat (forward_migrated controlled probe)
+                req_fwd_ing = urllib.request.Request(
+                    f"{base_url}{legacy_ing}",
+                    data=_build_ingest_preview_payload(ing_kind),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {bridge_admin_tok}",
+                        "X-Dalton-Bridge-Token": bridge_admin_tok,
+                        "X-Dalton-Ops-Controlled-Probe": "1",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_fwd_ing, timeout=15) as fwd_r:
+                    assert fwd_r.status == 200, f"Expected 200 from forwarded {legacy_ing}, got {fwd_r.status}"
+                    fwd_body = json.loads(fwd_r.read().decode("utf-8"))
+                    assert isinstance(fwd_body, dict) and fwd_body.get("ok") is True, (
+                        f"Expected ok=true preview response from forwarded {legacy_ing}, got {fwd_body}"
+                    )
+                    assert fwd_body.get("status") == "preview" or fwd_body.get("dry_run") is True, (
+                        f"Expected preview/dry_run confirmation from forwarded {legacy_ing}, got {fwd_body}"
+                    )
+            print(
+                "[1b/6] b4_forwarding three-state & ingest checks OK: "
+                "forwarded alphaengine search_library OK, catalog route_migrated, ingest direct/forward verified"
+            )
 
 # 2. dalton_company_wiki search (via dalton-research-host)
 r2 = host_rpc(
@@ -630,5 +657,8 @@ else:
     assert s6[0]["identity"] == "street_estimate"
     print(f"[6/6] finance(estimates, consensus) OK: status={p6.get('status')} declared_sources={len(s6)} first={s6[0]['document_id']}")
 
-print(f"ALL 6 BRIDGE CHECKS PASSED. state={cutover_state.value}")
+if bridge_loaded:
+    print(f"ALL 6 BRIDGE CHECKS PASSED. state={cutover_state.value}")
+else:
+    print(f"ALL RESEARCH-HOST CHECKS PASSED (legacy bridge not loaded, skipped). state={cutover_state.value}")
 PY

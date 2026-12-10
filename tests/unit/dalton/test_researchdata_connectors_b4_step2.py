@@ -52,6 +52,9 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Fake `launchctl`: only the legacy researchdata-bridge is loaded (check_bridge.sh runs its :8960 checks).
+_FAKE_LAUNCHCTL_BRIDGE_LOADED = "#!/bin/sh\ncase \"$*\" in *com.dalton.researchdata-bridge*) exit 0;; esac\nexit 113\n"
 SCRIPTS_DALTON = REPO_ROOT / "scripts" / "dalton"
 RESEARCH_RUNTIME_SCRIPTS = SCRIPTS_DALTON / "research_runtime" / "scripts"
 
@@ -3500,7 +3503,7 @@ def test_r3_check_bridge_sh_discord_only_verifies_discord_read_and_legacy_ingest
         fake_lctl_bin = tmp_path / "fake_launchctl_bin"
         fake_lctl_bin.mkdir(exist_ok=True)
         fake_lctl = fake_lctl_bin / "launchctl"
-        fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+        fake_lctl.write_text(_FAKE_LAUNCHCTL_BRIDGE_LOADED, encoding="utf-8")
         fake_lctl.chmod(0o755)
         orig_argv = list(sys.argv)
         orig_urlopen = urllib.request.urlopen

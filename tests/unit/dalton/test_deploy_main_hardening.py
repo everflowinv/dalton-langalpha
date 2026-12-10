@@ -620,6 +620,7 @@ case "${{1:-}}" in
     fi
     ;;
   print)
+    [[ "$*" == *"com.dalton.researchdata-bridge"* ]] && exit 0
     exit 1
     ;;
   list)

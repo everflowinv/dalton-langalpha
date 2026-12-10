@@ -21,6 +21,9 @@ from scripts.dalton.ops.prod import export_ops_status as ops_status_mod
 from scripts.dalton.research_runtime import legacy_shared
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Fake `launchctl`: only the legacy researchdata-bridge is loaded (check_bridge.sh runs its :8960 checks).
+_FAKE_LAUNCHCTL_BRIDGE_LOADED = "#!/bin/sh\ncase \"$*\" in *com.dalton.researchdata-bridge*) exit 0;; esac\nexit 113\n"
 CHECK_BRIDGE_SH = REPO_ROOT / "scripts" / "dalton" / "check_bridge.sh"
 
 
@@ -367,7 +370,7 @@ def test_check_bridge_sh_normalizes_research_host_url_off_docker(
     fake_lctl_bin = tmp_path / "fake_launchctl_bin"
     fake_lctl_bin.mkdir(exist_ok=True)
     fake_lctl = fake_lctl_bin / "launchctl"
-    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.write_text(_FAKE_LAUNCHCTL_BRIDGE_LOADED, encoding="utf-8")
     fake_lctl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_lctl_bin}:{os.environ.get('PATH', '')}")
     urlopen_stub = create_autospec(urllib.request.urlopen, side_effect=_urlopen_side_effect)
