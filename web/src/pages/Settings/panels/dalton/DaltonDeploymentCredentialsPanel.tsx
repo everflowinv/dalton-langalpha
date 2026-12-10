@@ -35,7 +35,7 @@ import {
   DaltonStatusBadge,
   type DaltonStatusTone,
 } from '@/components/dalton/primitives';
-import { isDaltonAuth } from '@/config/daltonAuth';
+import { DEFAULT_DALTON_INVITE_EMAIL_DOMAIN, isDaltonAuth } from '@/config/daltonAuth';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import {
@@ -1531,8 +1531,7 @@ export default function DaltonDeploymentCredentialsPanel() {
       }
       const targetRevision = res.revision;
       const savedAtSeq = snapshotSeqRef.current;
-      const gatewayActiveOnDeployment =
-        profile === 'everflow' || currentFields.some((f) => f.section === 'channels');
+      const gatewayActiveOnDeployment = currentFields.some((f) => f.section === 'channels');
       if (gatewayActiveOnDeployment) {
         const touchedGatewayField = submittedKeys.some((key) => {
           if (GATEWAY_HINT_KEYS.has(key)) return true;
@@ -1900,8 +1899,8 @@ export default function DaltonDeploymentCredentialsPanel() {
   const embeddingConcurrencyField = findField(fields, DALTON_EMBED_MAX_CONCURRENCY_KEY);
   const embeddingSource = resolveGroupSource(fields, 'embedding');
   const embeddingReadonly = embeddingSource === 'env';
-  const defaultEmbeddingProvider: EmbeddingProviderOption =
-    profile === 'everflow' ? 'gemini' : 'openai';
+  const defaultEmbeddingProvider = (data.defaults?.embedding_provider ||
+    'openai') as EmbeddingProviderOption;
   const effectiveEmbeddingProvider = (
     (DALTON_EMBEDDING_PROVIDER_KEY in drafts
       ? drafts[DALTON_EMBEDDING_PROVIDER_KEY]
@@ -2621,11 +2620,11 @@ export default function DaltonDeploymentCredentialsPanel() {
   const generalPolicyPlaceholder = (key: string): string => {
     switch (key) {
       case BRAND_NAME_KEY:
-        return profile === 'core' ? 'Dalton' : brandName;
+        return data.defaults?.brand_name ?? '';
       case DALTON_TIMEZONE_KEY:
-        return profile === 'core' ? 'UTC' : 'Asia/Shanghai';
+        return data.defaults?.timezone ?? '';
       case DALTON_INVITE_EMAIL_DOMAIN_KEY:
-        return 'team.dalton.local';
+        return DEFAULT_DALTON_INVITE_EMAIL_DOMAIN;
       case DALTON_DISABLED_PROVIDERS_KEY:
         return 'provider-a,provider-b';
       case DALTON_ASSIST_FALLBACK_MODEL_KEY:
@@ -3640,9 +3639,9 @@ export default function DaltonDeploymentCredentialsPanel() {
           description={t('settings:dalton.deploymentCredentials.cardBDesc')}
         >
           <div className="space-y-5">
-            <DaltonInlineNotice tone="info" testId="web-search-routing-hint">
-              {searchRouting
-                ? searchRouting.primary_provider
+            {searchRouting && (
+              <DaltonInlineNotice tone="info" testId="web-search-routing-hint">
+                {searchRouting.primary_provider
                   ? t('settings:dalton.deploymentCredentials.searchRoutingHintResolved', {
                       primary:
                         searchRouting.primary_display_name || searchRouting.primary_provider,
@@ -3650,11 +3649,9 @@ export default function DaltonDeploymentCredentialsPanel() {
                     })
                   : t('settings:dalton.deploymentCredentials.searchRoutingHintNone', {
                       configured: searchRouting.configured_search_api,
-                    })
-                : profile === 'core'
-                  ? t('settings:dalton.deploymentCredentials.searchRoutingHintCore')
-                  : t('settings:dalton.deploymentCredentials.searchRoutingHintEverflow')}
-            </DaltonInlineNotice>
+                    })}
+              </DaltonInlineNotice>
+            )}
 
             <div className="space-y-4">
               {SEARCH_ROWS.map(renderFieldRow)}

@@ -712,8 +712,6 @@
       "marketSecEffectNotice": "Takes effect immediately on the backend. Newly created or recreated workspace computers use the new key (existing Docker and cloud computers retain their creation-time environment across normal stop/start; use \"Manage computers -> Change spec (back up & change spec)\" to recreate a computer, or create a new one; local and trusted SSH computers sync automatically on their next reconnect or start).",
       "cardBTitle": "Web Search & Crawl",
       "cardBDesc": "Configure web search engine API keys and the ordered Firecrawl crawl rotation key pool.",
-      "searchRoutingHintCore": "Standalone Core routes web search to Tavily by default (or the first configured provider when Tavily is unset). Changes apply from the next new chat turn.",
-      "searchRoutingHintEverflow": "This deployment uses Gemini Grounding as the default search provider; configured providers below are selectable by members in Settings -> Chat & Assistant -> Web Search Engine starting on the next new turn.",
       "searchRoutingHintResolved": "Active default primary search provider: {{primary}} (configured search_api: {{configured}}). Other configured providers below are selectable by members in Settings -> Chat & Assistant -> Web Search Engine starting on the next new turn.",
       "searchRoutingHintNone": "No active primary web search provider is configured yet (configured search_api: {{configured}}). Configure any search engine API key below to enable web search starting on the next new turn.",
       "searchRouteDefaultPrimary": "Default primary search",

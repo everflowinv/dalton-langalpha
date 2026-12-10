@@ -8,6 +8,10 @@ export interface DaltonPublicConfig {
   brand_name?: string;
   brand_mark?: PublicBrandMark;
   invite_email_domain?: string;
+  /** Language for an account that never picked one; `''` follows the browser. */
+  default_user_locale?: string;
+  /** Whether the onboarding interview starts on its own (absent: wait for a click). */
+  onboarding_auto_start?: boolean;
   supabase_url?: string;
   supabase_publishable_key?: string;
   auth_user_id?: string;
@@ -55,6 +59,25 @@ export function resolveDaltonProfile(runtimeProfile?: string | null): PublicProf
   return (import.meta.env.VITE_DALTON_PROFILE as string | undefined)?.trim().toLowerCase() === 'core'
     ? 'core'
     : 'everflow';
+}
+
+/** Everflow's language for an account that never picked one. */
+export const DALTON_DEFAULT_USER_LOCALE = 'zh-CN';
+
+/**
+ * The deployment's language for an account with no saved one: public-config
+ * `default_user_locale` (a locale, or `''` to follow the browser / `locale`
+ * cookie). Without it, the build's install keeps its previous default:
+ * Everflow zh-CN, core follows the browser.
+ */
+export function resolveDefaultUserLocale(): string {
+  if (config.default_user_locale !== undefined) return config.default_user_locale;
+  return resolveDaltonProfile() === 'core' ? '' : DALTON_DEFAULT_USER_LOCALE;
+}
+
+/** Whether the onboarding interview starts on its own; only when the server says so. */
+export function isOnboardingAutoStart(): boolean {
+  return config.onboarding_auto_start === true;
 }
 
 export function getPublicConfigLoadStatus(): PublicConfigLoadStatus {
@@ -224,6 +247,14 @@ function parsePublicConfig(raw: unknown): DaltonPublicConfig {
 
   const inviteDomain = readStr(data.invite_email_domain)?.toLowerCase().replace(/^@+/, '');
   if (inviteDomain) out.invite_email_domain = inviteDomain;
+
+  if (typeof data.default_user_locale === 'string') {
+    out.default_user_locale = data.default_user_locale.trim();
+  }
+
+  if (typeof data.onboarding_auto_start === 'boolean') {
+    out.onboarding_auto_start = data.onboarding_auto_start;
+  }
 
   const supabaseUrl = readStr(data.supabase_url)?.replace(/\/+$/, '');
   if (supabaseUrl) out.supabase_url = supabaseUrl;

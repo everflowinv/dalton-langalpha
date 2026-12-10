@@ -1185,7 +1185,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "update"],
       ["new", "create"],
       ["stop", "create"],
-      ["转入 Everflow 研判", "create"],
+      ["转入 Dalton 研判", "create"],
     ]);
     expect(previewRes.preservedCommands).toEqual([
       { name: "help", remoteId: "cmd_legacy_help", commandType: 1 },
@@ -1440,7 +1440,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       {
         id: "cmd_ctx",
         type: 3,
-        name: "转入 Everflow 研判",
+        name: "转入 Dalton 研判",
         integration_types: [0],
         contexts: [0, 1],
       },
@@ -1546,7 +1546,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "skipped"],
       ["new", "skipped"],
       ["stop", "skipped"],
-      ["转入 Everflow 研判", "skipped"],
+      ["转入 Dalton 研判", "skipped"],
     ]);
   });
 
@@ -1590,7 +1590,7 @@ describe("Discord API v10 native command registration (local HTTP server)", () =
       ["workspace", "skipped"],
       ["new", "skipped"],
       ["stop", "skipped"],
-      ["转入 Everflow 研判", "skipped"],
+      ["转入 Dalton 研判", "skipped"],
     ]);
   });
 });
@@ -1863,7 +1863,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       {
         id: "g_ctx",
         type: 3,
-        name: "转入 Everflow 研判",
+        name: "转入 Dalton 研判",
         integration_types: [0],
         contexts: [0, 1],
       },
@@ -1897,7 +1897,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       {
         id: "guild_ctx",
         type: 3,
-        name: "转入 Everflow 研判",
+        name: "转入 Dalton 研判",
       },
     ];
 
@@ -2079,7 +2079,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       {
         id: "dc_ctx",
         type: 3,
-        name: "转入 Everflow 研判",
+        name: "转入 Dalton 研判",
         integration_types: [0],
         contexts: [0, 1],
       },
@@ -2451,7 +2451,7 @@ describe("Localization query preservation, PATCH verification, partial-apply out
       ["workspace", "created", "dc_created_ws"],
       ["new", "failed", undefined],
       ["stop", "skipped", undefined],
-      ["转入 Everflow 研判", "skipped", undefined],
+      ["转入 Dalton 研判", "skipped", undefined],
     ]);
     expect(dcJsonOut.text()).not.toContain(TEST_DISCORD_BOT_TOKEN);
     expect(dcJsonErr.text()).not.toContain(TEST_DISCORD_BOT_TOKEN);
@@ -3409,7 +3409,7 @@ describe("Structured result sanitization, JSON integrity, and dynamic token scru
       ["workspace", "id_ws_[REDACTED]"],
       ["new", "id_new_[REDACTED]"],
       ["stop", "id_stop_[REDACTED]"],
-      ["转入 Everflow 研判", "id_转入_Everflow_研判_[REDACTED]"],
+      ["转入 Dalton 研判", "id_转入_Dalton_研判_[REDACTED]"],
     ]);
   });
 

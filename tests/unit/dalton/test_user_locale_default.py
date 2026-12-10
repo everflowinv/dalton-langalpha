@@ -118,8 +118,8 @@ def test_failed_profile_read_stays_none_in_both_profiles(
 
 
 def test_frontend_default_matches():
-    ts = pathlib.Path(__file__).resolve().parents[3] / "web/src/lib/dalton/userLocale.ts"
-    assert f"DALTON_DEFAULT_USER_LOCALE: Locale = '{DEFAULT_USER_LOCALE}'" in ts.read_text()
+    ts = pathlib.Path(__file__).resolve().parents[3] / "web/src/config/publicConfig.ts"
+    assert f"DALTON_DEFAULT_USER_LOCALE = '{DEFAULT_USER_LOCALE}'" in ts.read_text()
 
 
 def test_ptc_run_applies_default_to_prompt_profile():

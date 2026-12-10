@@ -803,8 +803,6 @@
       "marketSecEffectNotice": "保存后在后端立即生效；新建或重新创建的工作区电脑使用新密钥（存量 Docker 与云端电脑保留创建时的环境配置，普通停止再启动仍沿用原实例，可通过「管理计算机 → 更改规格（备份并更改规格）」重新创建电脑，或直接新建计算机；本机与受信任 SSH 电脑在下一次重连或启动时自动同步更新）。",
       "cardBTitle": "网页搜索与抓取",
       "cardBDesc": "按需配置搜索引擎密钥与 Firecrawl 网页抓取轮换密钥池。",
-      "searchRoutingHintCore": "独立核心版默认主搜索路由为 Tavily（未配置 Tavily 时自动选用首个已配置密钥的服务商）；保存后从下一轮新对话起生效。",
-      "searchRoutingHintEverflow": "当前部署默认主搜索为 Gemini Grounding；以下已配置密钥的服务商可供成员在「设置 → 对话与助手 → 网络搜索引擎」切换选用，从下一轮新对话起生效。",
       "searchRoutingHintResolved": "当前生效默认主搜索服务商为 {{primary}}（配置 search_api：{{configured}}）；其余已配置密钥的服务商可供成员在「设置 → 对话与助手 → 网络搜索引擎」切换选用，保存后从下一轮新对话起生效。",
       "searchRoutingHintNone": "当前尚未配置可用的默认主搜索服务商（配置 search_api：{{configured}}）；配置任意搜索引擎密钥后将自动生效，并从下一轮新对话起启用。",
       "searchRouteDefaultPrimary": "当前默认主搜索",

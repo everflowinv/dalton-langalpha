@@ -108,6 +108,12 @@ export interface DeploymentSettingsResponse {
   channel_subordinate_switch_states?: Record<string, boolean>;
   model_catalog_available?: boolean;
   whisper_worker_eligible?: boolean;
+  /** What an empty field falls back to on this install. */
+  defaults?: {
+    brand_name?: string;
+    timezone?: string;
+    embedding_provider?: string;
+  };
 }
 
 export interface DeploymentSettingsKeyPoolsPayload {

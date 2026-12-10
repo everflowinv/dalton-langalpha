@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { applyDaltonPublicConfig, resetDaltonPublicConfig } from '@/config/publicConfig';
 import { DaltonOnboardingRedirect, daltonInterviewKickoff } from '../interview';
 
 const mockResolveChatWorkspace = vi.fn();
@@ -44,6 +45,8 @@ describe('daltonInterviewKickoff & DaltonOnboardingRedirect', () => {
     mockCapabilitiesState.profile = 'everflow';
     mockCapabilitiesState.isLoading = false;
     mockCapabilitiesState.brandName = 'Everflow';
+    resetDaltonPublicConfig();
+    applyDaltonPublicConfig({ onboarding_auto_start: true });
   });
 
   it('loads dalton-onboarding skill (and never upstream onboarding) in daltonInterviewKickoff', () => {
@@ -107,6 +110,7 @@ describe('daltonInterviewKickoff & DaltonOnboardingRedirect', () => {
 
   it('does not auto-send in Core profile and waits for user click on Start setup', async () => {
     mockCapabilitiesState.profile = 'core';
+    applyDaltonPublicConfig({ onboarding_auto_start: false });
     mockCapabilitiesState.brandName = 'Dalton';
     mockResolveChatWorkspace.mockResolvedValue('ws-home-core');
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

@@ -641,3 +641,45 @@ describe('publicConfig runtime loading and fallback', () => {
     ]);
   });
 });
+
+describe('publicConfig user-locale default and onboarding auto-start', () => {
+  it('parses default_user_locale (keeping "") and onboarding_auto_start from the server', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.resetModules();
+    const publicConfig = await import('../publicConfig');
+
+    publicConfig.applyDaltonPublicConfig({ default_user_locale: 'zh-CN', onboarding_auto_start: true });
+    expect(publicConfig.getDaltonPublicConfig().default_user_locale).toBe('zh-CN');
+    expect(publicConfig.resolveDefaultUserLocale()).toBe('zh-CN');
+    expect(publicConfig.isOnboardingAutoStart()).toBe(true);
+
+    publicConfig.applyDaltonPublicConfig({ default_user_locale: '', onboarding_auto_start: false });
+    expect(publicConfig.getDaltonPublicConfig().default_user_locale).toBe('');
+    expect(publicConfig.resolveDefaultUserLocale()).toBe('');
+    expect(publicConfig.isOnboardingAutoStart()).toBe(false);
+
+    publicConfig.applyDaltonPublicConfig({ default_user_locale: 42, onboarding_auto_start: 'yes' });
+    expect(publicConfig.getDaltonPublicConfig().default_user_locale).toBeUndefined();
+    expect(publicConfig.getDaltonPublicConfig().onboarding_auto_start).toBeUndefined();
+  });
+
+  it.each([
+    ['core', ''],
+    ['everflow', 'zh-CN'],
+  ])(
+    'on a failed load a %s build keeps its previous language default and waits for a click to start onboarding',
+    async (profile, expectedLocale) => {
+      vi.stubEnv('VITE_DALTON_AUTH', 'local');
+      vi.stubEnv('VITE_DALTON_PROFILE', profile);
+      vi.resetModules();
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+
+      const publicConfig = await import('../publicConfig');
+      await publicConfig.loadDaltonPublicConfig();
+
+      expect(publicConfig.getPublicConfigLoadStatus()).toBe('failed');
+      expect(publicConfig.resolveDefaultUserLocale()).toBe(expectedLocale);
+      expect(publicConfig.isOnboardingAutoStart()).toBe(false);
+    },
+  );
+});

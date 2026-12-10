@@ -546,12 +546,35 @@ def get_yaml_capabilities(profile: DeploymentProfile | None = None) -> dict[str,
     return out
 
 
+_NEUTRAL_BRAND_NAME = "Dalton"
+_NEUTRAL_BRAND_MARK = "langalpha"
+
+
+def _yaml_brand_value(key: str) -> str:
+    """Return ``brand.<key>`` from the merged profile YAML, or ``""``."""
+    brand = _load_profile_dalton_raw(resolve_profile()).get("brand")
+    if not isinstance(brand, dict):
+        return ""
+    value = brand.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def get_default_brand_name() -> str:
+    """Return the profile's brand name before any ``BRAND_NAME`` override (``brand.name`` in the profile YAML)."""
+    return _yaml_brand_value("name") or _NEUTRAL_BRAND_NAME
+
+
 def get_brand_name() -> str:
-    """Return the deployment public brand name (``BRAND_NAME`` env, else ``Dalton`` in core / ``Everflow`` in everflow)."""
+    """Return the deployment public brand name (``BRAND_NAME`` env, else :func:`get_default_brand_name`)."""
     explicit = os.getenv("BRAND_NAME", "").strip()
     if explicit:
         return explicit
-    return "Dalton" if resolve_profile() is DeploymentProfile.CORE else "Everflow"
+    return get_default_brand_name()
+
+
+def get_brand_mark() -> str:
+    """Return the logo key the frontend shows (``brand.mark`` in the profile YAML)."""
+    return _yaml_brand_value("mark") or _NEUTRAL_BRAND_MARK
 
 
 def get_profile_dalton_config(profile: DeploymentProfile) -> DaltonConfig:

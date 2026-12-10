@@ -4,6 +4,7 @@ import type { Mock } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { useSyncUserLocale } from '../useSyncUserLocale';
 import { getLocaleCookie, setLocaleCookie } from '../../lib/locale';
+import { applyDaltonPublicConfig, resetDaltonPublicConfig } from '../../config/publicConfig';
 
 vi.mock('../useUser', () => ({
   useUser: vi.fn(),
@@ -65,6 +66,7 @@ describe('useSyncUserLocale', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    resetDaltonPublicConfig();
   });
 
   it('seeds locale from the server on first render (no cookie yet)', async () => {
@@ -170,7 +172,7 @@ describe('useSyncUserLocale', () => {
 
   // DALTON-HOOK(i18n): in core profile, unset users.locale follows English browser and persists en-US once
   it('in core profile, a user with no saved locale follows English browser language and saves en-US once', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    applyDaltonPublicConfig({ default_user_locale: '' });
     Object.defineProperty(navigator, 'language', { value: 'en-US', configurable: true });
     mockUseUser.mockReturnValue({ user: { user_id: 'u-core-en', locale: null } });
 
@@ -189,7 +191,7 @@ describe('useSyncUserLocale', () => {
 
   // DALTON-HOOK(i18n): in core profile, unset users.locale follows Chinese browser and persists zh-CN once
   it('in core profile, a user with no saved locale follows Chinese browser language and saves zh-CN once', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    applyDaltonPublicConfig({ default_user_locale: '' });
     Object.defineProperty(navigator, 'language', { value: 'zh-CN', configurable: true });
     mockUseUser.mockReturnValue({ user: { user_id: 'u-core-zh', locale: null } });
 
@@ -203,7 +205,7 @@ describe('useSyncUserLocale', () => {
 
   // DALTON-HOOK(i18n): in core profile, unset users.locale respects an existing locale cookie and persists it
   it('in core profile, a user with no saved locale keeps an existing locale cookie and persists it', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    applyDaltonPublicConfig({ default_user_locale: '' });
     Object.defineProperty(navigator, 'language', { value: 'en-US', configurable: true });
     setLocaleCookie('zh-CN');
     mockUseUser.mockReturnValue({ user: { user_id: 'u-core-cookie', locale: null } });
@@ -217,7 +219,7 @@ describe('useSyncUserLocale', () => {
 
   // DALTON-HOOK(i18n): in core profile, an explicit saved users.locale still outranks cookie and skips writing back
   it('in core profile, a saved locale outranks an existing cookie and does not write back', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    applyDaltonPublicConfig({ default_user_locale: '' });
     setLocaleCookie('en-US');
     mockUseUser.mockReturnValue({ user: { user_id: 'u-core-saved', locale: 'zh-CN' } });
 
@@ -230,7 +232,7 @@ describe('useSyncUserLocale', () => {
 
   // DALTON-HOOK(i18n): in core profile, a failed initial locale save logs a warning without breaking the page
   it('in core profile, logs a warning and does not throw when saving initial locale fails', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    applyDaltonPublicConfig({ default_user_locale: '' });
     Object.defineProperty(navigator, 'language', { value: 'zh-CN', configurable: true });
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     mockUpdateCurrentUser.mockRejectedValueOnce(new Error('network down'));

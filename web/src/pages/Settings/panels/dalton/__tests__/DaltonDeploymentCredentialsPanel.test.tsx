@@ -40,6 +40,7 @@ vi.mock('@/pages/ChatAgent/hooks/computerPanelStore', async (importOriginal) => 
 });
 
 vi.mock('@/config/daltonAuth', () => ({
+  DEFAULT_DALTON_INVITE_EMAIL_DOMAIN: 'team.dalton.local',
   get DALTON_AUTH_MODE() {
     return mocks.authMode;
   },
