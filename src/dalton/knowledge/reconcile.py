@@ -415,20 +415,31 @@ async def detect_direct_edits(
                             # thesis 版本同样触发跨单元联动——否则手改支柱/
                             # 反证只入账不传播，下一次工具更新已以它为旧
                             # 文档，事件永远补发不了。开关关闭零调用。
-                            if doc_key == "thesis" and is_coverage_units_enabled():
+                            # 模型登记（models）的直接编辑同样走模型方向联动。
+                            if doc_key in ("thesis", "models") and is_coverage_units_enabled():
                                 try:
                                     from src.dalton.knowledge.cross_unit import (
+                                        propagate_model_change,
                                         propagate_thesis_change,
                                     )
 
-                                    linkage_effects = await propagate_thesis_change(
-                                        user_id=user_id,
-                                        workspace_id=workspace_id,
-                                        old_doc=old_valid_content,
-                                        new_doc=new_row.get("content"),
-                                        new_version_no=int(new_row["version_no"]),
-                                        profile=profile,
-                                    )
+                                    if doc_key == "thesis":
+                                        linkage_effects = await propagate_thesis_change(
+                                            user_id=user_id,
+                                            workspace_id=workspace_id,
+                                            old_doc=old_valid_content,
+                                            new_doc=new_row.get("content"),
+                                            new_version_no=int(new_row["version_no"]),
+                                            profile=profile,
+                                        )
+                                    else:
+                                        linkage_effects = await propagate_model_change(
+                                            user_id=user_id,
+                                            workspace_id=workspace_id,
+                                            old_doc=old_valid_content,
+                                            new_doc=new_row.get("content") or {},
+                                            new_version_no=int(new_row["version_no"]),
+                                        )
                                     for effect in linkage_effects:
                                         if effect.get("status") == "failed":
                                             from src.dalton.knowledge.cross_unit import (
@@ -438,8 +449,9 @@ async def detect_direct_edits(
                                             await persist_failed_linkage(user_id, effect)
                                 except Exception as exc:
                                     logger.warning(
-                                        "[dalton.reconcile] thesis linkage after direct"
+                                        "[dalton.reconcile] %s linkage after direct"
                                         " edit failed for %s: %s",
+                                        doc_key,
                                         workspace_id,
                                         exc,
                                     )
