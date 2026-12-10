@@ -312,12 +312,9 @@ async def create_automation(
     its own, and a clash on it raises ``UniqueViolation``.
     """
     # DALTON-HOOK(company-automations): enforce non-company ownership, canonical scope, and v1 audit_history on create
-    import contextlib
     from datetime import timezone as _dt_tz
-    from unittest.mock import NonCallableMock
     from src.dalton.company_identity import is_company_system_user
     from src.dalton.database.company_automations import (
-        _is_real_db_conn,
         _to_iso_str,
         build_create_history_columns,
         lock_and_fetch_user_preferences_for_snapshot,
@@ -358,10 +355,8 @@ async def create_automation(
 
     clashes = 0
     async with get_db_connection(conn) as conn:
-        is_real_conn = _is_real_db_conn(conn)
-        outer_tx = conn.transaction() if is_real_conn else contextlib.nullcontext()
         # DALTON-HOOK(company-automations): lock user_preferences, build v1 snapshot, and insert in one transaction
-        async with outer_tx:
+        async with conn.transaction():
             if (
                 coalesce_state is not None
                 and coalesce_state.prelocked_pref_row is not None
@@ -416,7 +411,7 @@ async def create_automation(
                 desired_status=initial_desired_status,
                 pref_row=pref_row,
                 changed_at_iso=now_iso,
-                conn=conn if not isinstance(conn, NonCallableMock) else None,
+                conn=conn,
             )
             while True:
                 chosen = file_name or await _free_file_name(user_id, name, conn)
@@ -730,7 +725,6 @@ async def update_automation(
     """
     # DALTON-HOOK(company-automations): extract version check and history recording options
     from datetime import timezone as _dt_tz
-    from unittest.mock import NonCallableMock
     from src.dalton.database.company_automations import (
         _to_iso_str,
         lock_and_fetch_user_preferences_for_snapshot,
@@ -884,10 +878,9 @@ async def update_automation(
     returning = [c.strip() for c in returning]
 
     async with get_db_connection(conn) as conn:
-        is_mock_conn = isinstance(conn, NonCallableMock)
         # DALTON-HOOK(dalton-notify): ensure locked_row_reconciler always runs inside the tx holding lock_user_preferences before automations FOR UPDATE
         has_reconciler = hist_ctx is not None and hist_ctx.locked_row_reconciler is not None
-        if not is_mock_conn and (should_record or expected_cv is not None or has_reconciler):
+        if should_record or expected_cv is not None or has_reconciler:
             now_iso = datetime.now(_dt_tz.utc).isoformat()
             async with conn.transaction():
                 # DALTON-HOOK(company-automations): lock user_preferences inside transaction before locking automations row
@@ -1056,7 +1049,7 @@ async def update_automation(
                         )
                     return dict(result) if result else None
 
-        # Fallback for mock connections or non-history runtime updates
+        # Non-history runtime updates
         builder = _build_query_from_kwargs(kwargs)
         if not builder.has_updates():
             return await get_automation(automation_id, user_id, conn=conn)
