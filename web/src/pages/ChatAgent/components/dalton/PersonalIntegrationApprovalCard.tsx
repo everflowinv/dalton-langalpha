@@ -470,7 +470,7 @@ export function PersonalIntegrationApprovalCard({
       {recurrenceScopeLabel && (
         <div
           data-testid="calendar-approval-recurrence"
-          className="rounded-md p-2 bg-amber-500/10 text-(--color-text-primary) space-y-0.5"
+          className="rounded-md p-2 bg-(--color-warning-soft) text-(--color-text-primary) space-y-0.5"
         >
           <div className="font-medium">{recurrenceScopeLabel}</div>
           {recurrenceRules.length > 0 && <div>重复规则：{recurrenceRules.join('；')}</div>}
@@ -554,7 +554,7 @@ export function PersonalIntegrationApprovalCard({
       {externalAttendees.length > 0 && (
         <div
           data-testid="l2-attendees-warning"
-          className="mt-2 rounded-md p-2.5 space-y-1 bg-amber-500/10 text-(--color-text-primary)"
+          className="mt-2 rounded-md p-2.5 space-y-1 bg-(--color-warning-soft) text-(--color-text-primary)"
         >
           <div className="flex items-center gap-1.5 font-medium">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
@@ -594,7 +594,7 @@ export function PersonalIntegrationApprovalCard({
           {unconfirmedWriteNotice && (
             <div
               data-testid="calendar-write-unconfirmed-notice"
-              className="rounded-md p-2.5 text-xs bg-amber-500/10 text-(--color-text-primary) flex items-start gap-1.5"
+              className="rounded-md p-2.5 text-xs bg-(--color-warning-soft) text-(--color-text-primary) flex items-start gap-1.5"
             >
               <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
               <span>{unconfirmedWriteNotice}</span>

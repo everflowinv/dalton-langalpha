@@ -578,13 +578,13 @@ export function TeamModelCatalogCard() {
                       )}
                       style={{
                         borderColor: active
-                          ? 'var(--color-accent-primary)'
+                          ? 'var(--color-border-default)'
                           : 'var(--color-border-muted)',
                         backgroundColor: active
-                          ? 'color-mix(in srgb, var(--color-accent-primary) 12%, transparent)'
+                          ? 'var(--color-bg-hover)'
                           : 'var(--color-bg-elevated)',
                         color: active
-                          ? 'var(--color-accent-primary)'
+                          ? 'var(--color-text-primary)'
                           : 'var(--color-text-secondary)',
                       }}
                     >

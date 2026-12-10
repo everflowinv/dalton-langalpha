@@ -2791,13 +2791,13 @@ export function TeamModelEditSheet({
                                 className="tap-target rounded-full border px-3 py-1 text-xs font-medium transition-colors"
                                 style={{
                                   borderColor: active
-                                    ? 'var(--color-accent-primary)'
+                                    ? 'var(--color-border-default)'
                                     : 'var(--color-border-muted)',
                                   backgroundColor: active
-                                    ? 'color-mix(in srgb, var(--color-accent-primary) 14%, transparent)'
+                                    ? 'var(--color-bg-hover)'
                                     : 'var(--color-bg-elevated)',
                                   color: active
-                                    ? 'var(--color-accent-primary)'
+                                    ? 'var(--color-text-primary)'
                                     : 'var(--color-text-secondary)',
                                 }}
                                 aria-pressed={active}
@@ -2832,13 +2832,13 @@ export function TeamModelEditSheet({
                                   className="tap-target rounded-full border px-2.5 py-1 text-xs"
                                   style={{
                                     borderColor: active
-                                      ? 'var(--color-accent-primary)'
+                                      ? 'var(--color-border-default)'
                                       : 'var(--color-border-muted)',
                                     backgroundColor: active
-                                      ? 'color-mix(in srgb, var(--color-accent-primary) 14%, transparent)'
+                                      ? 'var(--color-bg-hover)'
                                       : 'var(--color-bg-elevated)',
                                     color: active
-                                      ? 'var(--color-accent-primary)'
+                                      ? 'var(--color-text-primary)'
                                       : 'var(--color-text-secondary)',
                                   }}
                                   aria-pressed={active}

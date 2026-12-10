@@ -1519,7 +1519,7 @@ function ChatInput({
             <div
               role="status"
               data-testid="in-flight-draft-notice"
-              className="flex flex-col gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-(--color-text-secondary)"
+              className="flex flex-col gap-1.5 rounded-lg border border-(--color-warning)/30 bg-(--color-warning-soft) px-2.5 py-1.5 text-xs text-(--color-text-secondary)"
             >
               {(copiesExpanded ? inFlightCopies : inFlightCopies.slice(0, 3)).map((copy) => (
                 <div key={copy.id} className="flex flex-col gap-1.5" data-testid="in-flight-draft-entry">
@@ -1571,7 +1571,7 @@ function ChatInput({
             <div
               role="status"
               data-testid="attachments-lost-notice"
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-(--color-text-secondary)"
+              className="rounded-lg border border-(--color-warning)/30 bg-(--color-warning-soft) px-2.5 py-1.5 text-xs text-(--color-text-secondary)"
             >
               {t('chat.composer.draftAttachmentsRestored')}
             </div>

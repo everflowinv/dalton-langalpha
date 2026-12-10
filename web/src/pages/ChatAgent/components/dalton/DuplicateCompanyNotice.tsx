@@ -1,7 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
-import { buttonSlot } from '@/components/ui/button-class';
+import { Button } from '@/components/ui/button';
 import type { DuplicateWorkspaceMatch } from '@/types/api';
 import './DuplicateCompanyNotice.css';
 
@@ -135,10 +135,11 @@ export function DuplicateCompanyNotice({
                       {t('workspace.duplicateCompany.unboundUnit', 'No workspace bound yet')}
                     </span>
                   ) : match.can_read && match.workspace_id ? (
-                    <button
+                    <Button
                       type="button"
-                      {...buttonSlot('outline')}
-                      className="cwm-dup-open-btn tap-target"
+                      variant="outline"
+                      size="sm"
+                      className="tap-target"
                       onClick={() =>
                         handleOpenExistingWorkspace(
                           match.workspace_id!,
@@ -147,7 +148,7 @@ export function DuplicateCompanyNotice({
                       }
                     >
                       {t('workspace.duplicateCompany.openWorkspace', 'Open this workspace')}
-                    </button>
+                    </Button>
                   ) : (
                     <span className="cwm-dup-unreadable">
                       {t('workspace.duplicateCompany.askOwnerShare', 'Ask the owner to share access')}
@@ -160,15 +161,16 @@ export function DuplicateCompanyNotice({
         </ul>
       )}
       <div className="cwm-dup-footer">
-        <button
+        <Button
           type="button"
-          {...buttonSlot('outline')}
-          className="cwm-dup-anyway-btn tap-target"
+          variant="outline"
+          size="sm"
+          className="tap-target"
           disabled={disabled}
           onClick={() => onCreateAnyway(requestedName)}
         >
           {t('workspace.duplicateCompany.createAnyway', 'Create anyway')}
-        </button>
+        </Button>
       </div>
     </div>
   );

@@ -38,7 +38,9 @@
   color: var(--color-text-primary);
 }
 
+/* One control height for every button, link and select in the top bar. */
 .monitors-topbar {
+  --monitors-control-h: 30px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -69,7 +71,7 @@
 }
 
 .monitors-version-select select {
-  height: 30px;
+  height: var(--monitors-control-h);
 }
 
 .monitors-frame-host {
@@ -142,6 +144,7 @@
   }
 
   .monitors-topbar {
+    --monitors-control-h: 36px;
     flex-wrap: wrap;
     padding: 8px 12px;
     row-gap: 6px;
@@ -157,8 +160,4 @@
     gap: 8px;
   }
 
-  .monitors-version-select,
-  .monitors-version-select select {
-    height: 36px;
-  }
 }

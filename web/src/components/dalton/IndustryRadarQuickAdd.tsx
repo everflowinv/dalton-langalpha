@@ -11,6 +11,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Plus, Radar } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/use-toast';
 import { normalizeIndustryRadarTicker } from '@/lib/dalton/industryReportRadar';
 import {
@@ -255,21 +256,18 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
           );
         })}
         {remainingTickers.length > 1 && (
-          <button
+          <Button
             type="button"
+            size="sm"
             disabled={busyKey !== null}
             onClick={() => void handleRequestAdd(remainingTickers, 'all')}
-            className="ml-auto inline-flex items-center gap-1 rounded px-2 py-0.5 pointer-coarse:py-2 text-[11px] font-medium transition-colors disabled:opacity-60"
-            style={{
-              backgroundColor: 'var(--color-accent-soft)',
-              color: 'var(--color-accent-primary)',
-            }}
+            className="ml-auto h-auto gap-1 px-2 py-0.5 pointer-coarse:py-2 text-[11px]"
           >
             {t('automation:radarQuickAddAll', {
               count: remainingTickers.length,
               defaultValue: `全部加入雷达 (${remainingTickers.length})`,
             })}
-          </button>
+          </Button>
         )}
       </div>
 
@@ -296,18 +294,15 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
             >
               {t('common.cancel', { defaultValue: '取消' })}
             </button>
-            <button
+            <Button
               type="button"
+              size="sm"
               disabled={busyKey !== null}
               onClick={() => void handleConfirmPending()}
-              className="rounded px-2 py-0.5 pointer-coarse:py-2 text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--color-accent-primary)',
-                color: 'var(--color-bg-card)',
-              }}
+              className="h-auto px-2 py-0.5 pointer-coarse:py-2 text-[11px]"
             >
               {t('automation:radarQuickAddConfirmBtn', { defaultValue: '确认加入雷达' })}
-            </button>
+            </Button>
           </div>
         </div>
       )}

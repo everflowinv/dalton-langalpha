@@ -7,6 +7,7 @@ import { withCopy } from '@/i18n';
 import { isMarkdownFile } from '@/lib/dalton/sharedMarkdown';
 import { downloadServedFile } from '@/pages/SharedChat/api';
 import { Button } from '@/components/ui/button';
+import { buttonClass, buttonSlot } from '@/components/ui/button-class';
 import { Loader } from '@/components/ui/loader';
 import { Select } from '@/components/ui/select';
 import { toast } from '@/components/ui/use-toast';
@@ -379,7 +380,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
             variant="outline"
             size="sm"
             data-testid="monitor-visibility-trigger"
-            className="tap-target h-[28px] shrink-0 gap-1 px-2 text-xs"
+            className="tap-target h-(--monitors-control-h) shrink-0 gap-1 px-2 text-xs"
             onClick={() => setVisibilityDialogOpen(true)}
             title={t('monitors:visibilityDialog.trigger')}
             aria-label={t('monitors:visibilityDialog.editAria', {
@@ -428,7 +429,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
                 type="button"
                 variant="outline"
                 size="sm"
-                className="tap-target h-[30px] gap-1.5 px-2.5 text-xs"
+                className="tap-target h-(--monitors-control-h) gap-1.5 px-2.5 text-xs"
                 aria-label={rawSource ? t('monitors:markdown.viewRendered') : t('monitors:markdown.viewRaw')}
                 onClick={() => setRawSource((v) => !v)}
               >
@@ -441,7 +442,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
                 type="button"
                 variant="outline"
                 size="sm"
-                className="tap-target h-[30px] gap-1.5 px-2.5 text-xs"
+                className="tap-target h-(--monitors-control-h) gap-1.5 px-2.5 text-xs"
                 aria-label={t('monitors:markdown.download')}
                 disabled={downloading}
                 onClick={handleDownloadMarkdown}
@@ -456,7 +457,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
             type="button"
             variant="outline"
             size="sm"
-            className="tap-target h-[30px] gap-1.5 px-2.5 text-xs"
+            className="tap-target h-(--monitors-control-h) gap-1.5 px-2.5 text-xs"
             aria-label={t('monitors:copyLink')}
             onClick={() => void copyLink()}
           >
@@ -469,12 +470,13 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
               href={permalink}
               target="_blank"
               rel="noopener noreferrer"
-              className="tap-target inline-flex h-[30px] items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium hover:bg-(--color-bg-hover)"
+              {...buttonSlot('outline')}
+              className={buttonClass({
+                variant: 'outline',
+                size: 'sm',
+                className: 'tap-target h-(--monitors-control-h) gap-1.5 px-2.5 text-xs',
+              })}
               aria-label={t('monitors:openInNewWindow')}
-              style={{
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-primary)',
-              }}
             >
               <ExternalLink className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t('monitors:openInNewWindow')}</span>
@@ -486,7 +488,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
               type="button"
               variant="outline"
               size="sm"
-              className="tap-target h-[30px] gap-1.5 px-2.5 text-xs"
+              className="tap-target h-(--monitors-control-h) gap-1.5 px-2.5 text-xs"
               aria-label={t('monitors:goToSource')}
               onClick={() => {
                 const target = monitor.entry_path
@@ -506,7 +508,7 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
               variant="ghost"
               size="icon"
               data-testid="monitor-delete-trigger"
-              className="monitor-topbar-remove tap-target h-[28px] w-[28px] shrink-0"
+              className="monitor-topbar-remove tap-target h-(--monitors-control-h) w-(--monitors-control-h) shrink-0"
               title={t('monitors:deleteDialog.deleteAria', { title: monitor.title })}
               aria-label={t('monitors:deleteDialog.deleteAria', { title: monitor.title })}
               onClick={() => setDeleteDialogOpen(true)}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { buttonSlot } from '@/components/ui/button-class';
+import { Button } from '@/components/ui/button';
 import type { CoverageUnitKindChoice, DedupCoverageSuggestion } from '@/types/api';
 import './DuplicateCompanyNotice.css';
 
@@ -68,25 +68,26 @@ export function CoverageSuggestionNotice({
     <div className="cwm-dup-card" role="alert">
       <div className="cwm-dup-message">{summaryText}</div>
       <div className="cwm-dup-footer" style={{ gap: '8px' }}>
-        <button
+        <Button
           type="button"
-          {...buttonSlot('outline')}
-          className="cwm-dup-anyway-btn tap-target"
+          variant="outline"
+          size="sm"
+          className="tap-target"
           disabled={disabled}
           onClick={() => onCreateWithoutRegistering(requestedName)}
         >
           {t('workspace.coverageSuggestion.createWithoutRegistering', 'Create without registering')}
-        </button>
+        </Button>
         {registrable && (
-          <button
+          <Button
             type="button"
-            {...buttonSlot()}
-            className="cwm-dup-open-btn tap-target"
+            size="sm"
+            className="tap-target"
             disabled={disabled || !canRegister}
             onClick={() => onRegisterAndCreate(requestedName)}
           >
             {t('workspace.coverageSuggestion.registerAndCreate', 'Register & Create')}
-          </button>
+          </Button>
         )}
       </div>
     </div>

@@ -216,7 +216,7 @@ export function useSharedMarkdownView({
       <button
         type="button"
         className="tap-target inline-flex items-center gap-1 font-medium hover:underline cursor-pointer"
-        style={{ color: 'var(--color-accent-primary)' }}
+        style={{ color: 'var(--color-text-primary)' }}
         onClick={() => setNavState({ baseKey, subPath: null })}
       >
         <ArrowLeft className="h-3.5 w-3.5" />

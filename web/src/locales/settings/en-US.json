@@ -1100,6 +1100,7 @@
     "systemJobsDesc": "See how team jobs such as knowledge sync, report scans and company check-ins are running.",
     "weixinBindLabel": "My WeChat",
     "weixinBindDesc": "Scan a QR code to connect your personal WeChat for private Dalton chats and proactive notifications.",
+    "weixinBindMobileScanHint": "Scan with another device, or press and hold to save the QR code",
     "weixinBotLabel": "Team WeChat channel management",
     "weixinBotDesc": "Manage team personal WeChat access switches, gateway slots, and member connections.",
     "feishuGroupsLabel": "Feishu team groups",
