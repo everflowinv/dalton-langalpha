@@ -20,7 +20,7 @@
 3. **个人可配置的「各档监控策略」与双端同源入口**：
    - `核心（Core）`、`跟踪（Watch）`、`雷达（Radar）` 三档运行哪些后台任务（盘中盯盘、论点增量〔Thesis Delta〕、涨跌异动快评、财报自动写稿）及频率均由个人设置：`Core` 与 `Watch` 默认沿用现网频率，`Radar` 默认关闭后台研究任务；
    - **网页设置界面**：位于设置页「覆盖结构」（`coverage` 分组）内顶部的「各档监控策略」卡片（`#dalton-tier-policies`），支持开关任务、选择常用预设或展开「高级」填写 5 段 Cron（定时时间表达式，按任务生效时区及夏令时〔DST：Daylight Saving Time〕校验盘中盯盘相邻触发间隔 `≥ 30 分钟`、`delta` 每日最多一次且相邻间隔 `≥ 23 小时`），行情中心关注列表页顶部提供快捷跳转按钮；
-   - **生效边界**：调档或改策略时，对本人已有研究工作区的公司按单工作区独立加锁事务同步任务（保留 `paused_by_user` 手动暂停与 `replaced_by_tracker` 多空跟踪接替状态）；尚无研究工作区的公司显示 **「待建工作区」**，在后续运行 `dalton-init-company` 初始化工作区时自动挂载当前档位策略任务；运行在本人 `Home` 的财报日历对三档全部上市股票立即生效。
+   - **生效边界**：调档或改策略时，对本人已有研究工作区的公司按单工作区独立加锁事务同步任务（保留 `paused_by_user` 手动暂停）；尚无研究工作区的公司显示 **「待建工作区」**，在后续运行 `dalton-init-company` 初始化工作区时自动挂载当前档位策略任务；运行在本人 `Home` 的财报日历对三档全部上市股票立即生效。
 4. **服务端确认快照持久化与事务级待同步补偿（Outbox，事务发件箱）**：
    - 网页端、旧 `/coverage` 写接口、规则组刷新与研究总监（Chief of Staff）`dalton_coverage` 工具**共用同一套预览、校验与执行服务**；
    - 研究总监侧完整接入服务端快照持久化（`StandingApprovalMiddleware`）、恢复端会话与快照核验（`checkpoint_handler.py`）及按 `tool_call_id` 关联的实时与历史四态卡片结算；网页端预览弹窗同样携带服务端签发的版本与范围摘要参与事务复核；
@@ -96,7 +96,7 @@ flowchart TD
    - **论点增量（`dalton-<t>-delta`）**：`src/dalton/autonomy/schedule.py:30-45, 216-236` 固定 `DELTA_TIMEZONE = "Asia/Shanghai"`，`core` 用 `"0 11 * * 2-6"`，其余所有分档（`schedule.py:41-44`）统一落入 `"0 11 * * 6"`。
    - **涨跌异动快评（`dalton-<t>-move-up` / `move-down`）**：`src/dalton/autonomy/schedule.py:237-306` 采用价格触发器 `trigger_type = "price"`（`next_run_at = None`，条件存于 `trigger_config.conditions[0].value = ±4.0`、冷却 `86400` 秒）。
    - **财报自动写稿链**：`plugins/dalton/skills/dalton-earnings-calendar/scripts/calendar_state.py:32-35, 223-227, 687-688` 定义 `CHAIN_BY_TIER = {"core": ["tm3", "t0", "tp1"], "watch": ["t0"]}`，且 `CHAIN_BY_TIER.get(tier.lower(), ["tm3", "t0", "tp1"])` 对未知分档默认排入三阶段全链写稿。
-   - **现存多种暂停原因与锁边界**：除整公司手动暂停 `metadata.paused_by_user` 与单任务暂停（`src/dalton/autonomy/tracking.py:1633-1717, 1791-1800`）外，还存在由多空跟踪接替的 `metadata.replaced_by_tracker = True`（`tracking.py:1685-1698, 2045-2055`，改档时保持暂停）及覆盖单元交接暂停 `handoff_paused_reason`（`schedule.py:1680-1695`）。同时，`user_automations_lock(uid, conn=..., prelock_ws=...)`（`schedule.py:79-128`）在 `conn is None` 时自开事务并按 `acquire_catalog_shared_lock -> dalton_coverage_units FOR SHARE（单工作区，database/coverage_units.py:9-39）-> auto_db.lock_user_automations` 顺序加锁，传入外部 `conn` 时则跳过加锁直接复用连接；排队执行跳过函数 `skip_unstarted_executions_for_automations`（`src/server/database/automation_executions.py:2033-2070`）原生支持传入同一事务连接 `conn`。
+   - **现存多种暂停原因与锁边界**：除整公司手动暂停 `metadata.paused_by_user` 与单任务暂停（`src/dalton/autonomy/tracking.py:1633-1717, 1791-1800`）外，还存在覆盖单元交接暂停 `handoff_paused_reason`（`schedule.py:1680-1695`）。同时，`user_automations_lock(uid, conn=..., prelock_ws=...)`（`schedule.py:79-128`）在 `conn is None` 时自开事务并按 `acquire_catalog_shared_lock -> dalton_coverage_units FOR SHARE（单工作区，database/coverage_units.py:9-39）-> auto_db.lock_user_automations` 顺序加锁，传入外部 `conn` 时则跳过加锁直接复用连接；排队执行跳过函数 `skip_unstarted_executions_for_automations`（`src/server/database/automation_executions.py:2033-2070`）原生支持传入同一事务连接 `conn`。
 3. **设置页「覆盖结构」可见性与研究总监确认恢复现状**：
    - **设置页可见性**：`web/src/pages/Settings/sections.ts:97, 136, 300` 与 `web/src/pages/Settings/Settings.tsx:77, 117, 125-129` 对 `SECTIONS.coverage` 整节设了 `coverageUnitsOnly: true`，且 `web/src/pages/Settings/components/SettingsRail.tsx:25-45` 中 `coverageUnitsEnabled` 直接取自 `useDaltonCoverageUnits` 接口的 `enabled` 字段而非 `useCapabilities()`。
    - **研究总监工具与确认恢复链路**：`dalton_coverage`（`src/dalton/tools/coverage_tools.py:56-233`）目前包含 7 个普通 JSON 返回动作，规则组确认仅靠提示词约定（`:73-87, 113-189`）。而在服务端确认框架中，`StandingApprovalMiddleware.aafter_model`（`src/tools/secretary/approvals.py:159-201, 408-457`）当前仅对工作区创建/归档生成 `approval_snapshots[tool_call_id]`，恢复入口 `src/server/handlers/checkpoint_handler.py:279-298, 345-374` 也通过固定白名单 `WEB_CONFIRM_ACTION_TYPES` 与 `_snapshot_matches_action` 校验网页会话与快照一致性，前端投影则分布于 `web/src/pages/ChatAgent/session/interrupts/buckets.ts:20-60`、`fromLiveEvent.ts:78-120` 与 `fromHistoryEvent.ts:90-160`。
@@ -115,7 +115,7 @@ flowchart TD
 | 4 | Richard 财报日期周扫（`dalton-richard-earnings`） | 实例 `richard.json`；`plugins/dalton/skills/dalton-richard-earnings/SKILL.md:1-45`；`references/watchlist_universe.json:1-107`；`scripts/richard_earnings.py:21-27, 161-193, 249-268` | 技能内静态 105 家 JSON + 工作区 `state/richard-earnings/watchlist.json` | **迁入任务所有者个人关注列表，与通用财报日历独立并存（第 4 批，决定 12）**：改由任务专用隔离输入文件读取任务所有者个人关注列表，继续独立维护 `state/richard-earnings/` 台账、写 Google 日历并提交纯文本汇总，与 `dalton-earnings-calendar` 互不改写（边界详见 §3.2）。 |
 | 5 | 每周覆盖复盘、论点增量、异动归因、公司初始化、13F 跟踪 | `plugins/dalton/skills/dalton-weekly-review/scripts/screen_movers.py:42, 169-215`；`dalton-thesis-delta/scripts/collect.py:231-265`；`dalton-stock-move/scripts/move_quant.py:189-198`；`dalton-init-company/scripts/init_company.py:482-518`；`dalton-13f-tracker/scripts/13f_skill.py:919-925, 3241-3254`（13F：美国机构季度持仓披露表） | 读取个人 `../Home/dalton/coverage.yaml` | **平滑兼容三档**：`dalton-init-company` 在第 1 批支持按本人当前三档策略挂载初始任务；其余技能识别 `'radar'` 分档并清理 `screen_movers.py:42` 旧字典。 |
 | 6 | 覆盖池公告日报（`dalton-daily-filing-alert`） | 实例 `automation-8.json`；`plugins/dalton/skills/dalton-daily-filing-alert/SKILL.md:14`；`watchlist.txt:1-84`；`watchlist_cn_hk.txt:1-10` | 技能内两份团队覆盖池名单（美股 SEC〔美国证券交易委员会〕与中港公告），投递至团队飞书群 | **保持现有技能内团队覆盖池（决定 11）**：该任务属团队级群发报告，继续读取技能自带的 `watchlist.txt` 与 `watchlist_cn_hk.txt`；后续如需网页化管理，可独立设计「团队覆盖池」。 |
-| 7 | 多空跟踪（`dalton-bullbear-tracker`） | `src/dalton/bullbear_tickers.py:15-92`；`plugins/dalton/skills/dalton-bullbear-tracker/scripts/tracker_config.py:25-195` | 针对 AMZN / GOOGL / META / MSFT / ant / spcx 等指定单公司独立配置运行 | **保持现有单公司配置（决定 11）**：每个任务只针对特定单家公司深度跟踪，维持现有单公司工作区 `config.json` 与 `BULLBEAR_TICKER_META`；被其接替的 `delta` 任务继续保留 `replaced_by_tracker` 标记。 |
+| 7 | 多空跟踪（`dalton-bullbear-tracker`） | `src/dalton/bullbear_tickers.py:15-92`；`plugins/dalton/skills/dalton-bullbear-tracker/scripts/tracker_config.py:25-195` | 针对 AMZN / GOOGL / META / MSFT / ant / spcx 等指定单公司独立配置运行 | **保持现有单公司配置（决定 11）**：每个任务只针对特定单家公司深度跟踪，维持现有单公司工作区 `config.json` 与 `BULLBEAR_TICKER_META`；被其接替的 `delta` 任务带 `replaced_by_tracker` 标记、处于手动暂停状态；开启跟踪（`enable_tracking`）时跳过它，用户手动恢复时按普通任务恢复。 |
 | 8 | 仪表盘「自选股」与「持仓」 | `migrations/versions/001_initial_schema.py:165-235`；`src/server/app/watchlist.py:41-306`；`src/server/app/portfolio.py:28-151` | PostgreSQL `watchlists` / `watchlist_items` 与 `user_portfolios` | **独立并存（决定 3）**：保持现有数据表、接口与用户数据原样运行，在仪表盘投资组合卡片中与新增首标签 `[关注列表]` 并列。 |
 | 9 | 宏观情绪看板与垂直赛道百股级行业周报池 | `scripts/dalton/data_assets/skills/sentiment-dashboard/`；`plugins/dalton/skills/dalton-ai-app-weekly-monitor/references/universe.json:19`（290 家）；`dalton-tob-industry-weekly/references/universe.json:33`（120 家）；`dalton-china-consumer-weekly/SKILL.md:29`；`dalton-global-consumer-weekly/SKILL.md:20`；`dalton-mark-weekly-newenergy/SKILL.md:19`；`dalton-bdc-analyst/SKILL.md:77`（BDC：商业发展公司） | 各看板与赛道技能内独立样本池（合计逾 900 家） | **保持独立样本池 + 一键加入本人 `Radar` 档（决定 4）**：各行业周报继续在技能内维护全集样本池，筛出的重点异动公司支持通过研究总监或快捷入口一键加入本人 `Radar`（雷达）档。 |
 
@@ -358,10 +358,9 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 
 | 暂停状态标识（存于 `automations.metadata`） | 产生场景 | 档位策略开启或升档时的行为 | 允许恢复为 `active` 的条件 |
 |---|---|---|---|
-| `replaced_by_tracker == True` | 该公司的 `delta` 任务已由多空跟踪接替（`tracking.py:1685-1698, 2045-2055`） | **保持 `paused` 且 `next_run_at = None`**，仅在元数据记录目标档位最新 Cron 供日后解绑参考 | 仅当多空跟踪任务停用解绑时恢复 |
 | `handoff_paused_reason` 非空 | 覆盖单元交接期间暂停（`schedule.py:1680-1695`） | **保持 `paused` 且 `next_run_at = None`**，同步更新触发参数 | 仅当覆盖单元交接完成流程显式清除该原因时恢复 |
 | `paused_by_user == True` | 用户通过单公司开关或任务面板手动暂停（`tracking.py:1639, 1791-1800`） | 默认**保持 `paused` 且 `next_run_at = None`**（仅同步新 Cron 或异动阈值） | 用户在单公司/单任务面板手动恢复，或在确认弹窗/工具中显式指定 `override_user_pause = True` |
-| `paused_by_policy == True` | 因调入 `radar`、关闭某档任务开关或从关注列表移除公司而由策略自动暂停 | 当目标有效策略重新开启该任务且无上述三类阻塞标记时，**自动清除 `paused_by_policy` 并恢复 `status = 'active'`** | 有效策略为开启态且无 `replaced_by_tracker` / `handoff_paused_reason` / `paused_by_user` |
+| `paused_by_policy == True` | 因调入 `radar`、关闭某档任务开关或从关注列表移除公司而由策略自动暂停 | 当目标有效策略重新开启该任务且无上述两类阻塞标记时，**自动清除 `paused_by_policy` 并恢复 `status = 'active'`** | 有效策略为开启态且无 `handoff_paused_reason` / `paused_by_user` |
 
 - **价格触发器与 Cron 触发器分别更新规则**：
   - `next_run_at` 仅对 **`trigger_type == "cron"` 且目标 `status == "active"`** 的任务调用 `AutomationScheduler.calculate_first_run`（`src/server/services/automation_scheduler.py:16-18`）计算；所有处于 `paused` 状态的任务及 `trigger_type == "price"` 的任务始终保持 `next_run_at = None`；
@@ -536,7 +535,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 1. **空库安装与含复杂元数据的存量升级验证**：
    - 空库全新执行 `alembic upgrade head` 一次建齐全部表与三档约束；
    - 存量数据库升级保留全部 `'core'` 与 `'watch'` 值、`name`、`earnings`、规则组 `group_id` 及 `extra` 内的 `_manual_workspace_id`、`_synced_workspace_id`、`note`、`etfs`、`group_ids`；自动将存量 `SPCX` 等未上市公司回填 `is_private = TRUE`；用包含 `SPCX`、手动工作区绑定及动态规则组的存量样本验证升级与含 `'radar'` 行时的 `downgrade` 往返。
-2. **默认策略与单股调档平滑衔接**：未自定义 `dalton_watchlist_tier_policies` 时，`core` 与 `watch` 与现网排期完全一致，已有任务零抖动；第 1 批单股调入 `radar` 时立即按默认策略暂停受管任务并保留手动暂停与多空跟踪接替状态。
+2. **默认策略与单股调档平滑衔接**：未自定义 `dalton_watchlist_tier_policies` 时，`core` 与 `watch` 与现网排期完全一致，已有任务零抖动；第 1 批单股调入 `radar` 时立即按默认策略暂停受管任务并保留手动暂停状态。
 3. **跨股票公司任务逐项核实绑定**：第 4 批上线前对 `richard-2.json` 与 `richard.json` 逐项核实负责人账号后写入 `metadata.watchlist_owner_user_id`，未核实任务保留 `owner_unbound` 待绑定保护态。
 
 ---
@@ -562,7 +561,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 
 - **交付内容**：
   1. **数据库迁移与三档全链路同步**：顺接当时唯一迁移头新增迁移（如 `d055_personal_watchlist.py`），建齐 `dalton_watchlist_tier_policies`、`dalton_watchlist_reconcile_jobs`、`dalton_watchlist_views` 并回填存量 `is_private`；同步更新 `models.py`、`coverage/service.py`、旧 `/coverage` 路由、`dalton-init-company`、`schedule.py`、`tracking.py` 与 `calendar_state.py`（`radar` 默认不跑任务，未知分档默认空链 `[]`，无工作区股票直接进入本人财报日历）。
-  2. **默认策略下的单股调档/删票任务同步、服务端确认与失败恢复**：上线共享 `WatchlistMutationService` 与 `TierPolicyReconciler`（同事务 Outbox + 单公司独立取锁提交 + 同连接跳过排队执行 + 完整保留 `paused_by_user` / `replaced_by_tracker` / `handoff_paused_reason` + `/reconcile` 恢复）；网页端与研究总监 `dalton_coverage`（新增 `radar`、批量增删、调档、删票）凡涉及改变已有任务的操作同步启用服务端确认快照（`StandingApprovalMiddleware` + `checkpoint_handler.py` 恢复核验 + 前端 `WatchlistConfirmCard`）。
+  2. **默认策略下的单股调档/删票任务同步、服务端确认与失败恢复**：上线共享 `WatchlistMutationService` 与 `TierPolicyReconciler`（同事务 Outbox + 单公司独立取锁提交 + 同连接跳过排队执行 + 完整保留 `paused_by_user` / `handoff_paused_reason` + `/reconcile` 恢复）；网页端与研究总监 `dalton_coverage`（新增 `radar`、批量增删、调档、删票）凡涉及改变已有任务的操作同步启用服务端确认快照（`StandingApprovalMiddleware` + `checkpoint_handler.py` 恢复核验 + 前端 `WatchlistConfirmCard`）。
   3. **行情中心完整页基础指标与 K 线跳转**：上线 `/market` 关注列表完整页（现价、`1D/1W/1M/3M/YTD/1Y`、`52W` 位置、自包含 `14D/30D` Wilder RSI、市值、下次财报日，`≤ 200` 分块与并发限流，热缓存立返 + 冷缓存渐进填充）；K 线地址保留 `?symbol=` 兼容深链接与前进后退；右侧对话区在本人工作区与 `Home` 会话内支持关注列表统计问答。
   4. **仪表盘 `[关注列表][自选股][持仓]` 精简标签与门禁登记**：保留已保存 `defaultTab`，补齐计数、加载态、上下文导出与前 50 只实时报价上限；登记 `ALLOWED_HOOKS`（`watchlist`）与 `DALTON_ROUTE_CAPABILITY_REGISTRY`（`CORE_CAPABILITY`）。
 - **主要涉及文件**：
@@ -594,7 +593,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 2. **后端单测（`tests/unit/dalton/watchlist/`）**：
    - 验证三档在 `models.py`、`coverage/service.py`、`schedule.py`、`tracking.py`、`calendar_state.py` 中的全链路一致性（`radar` 零误排任务、无工作区股票进财报日历）；
    - 验证同事务 Outbox、单公司 `user_automations_lock` 锁序、旧批次遇到新 `policy_version` 不倒退、同连接跳过排队执行、进程中断后 `/reconcile` 幂等恢复；
-   - 验证 `replaced_by_tracker`、`handoff_paused_reason`、`paused_by_user`、`paused_by_policy` 四类暂停状态转换、异动价格触发器阈值更新及跨夏令时 Cron 校验；
+   - 验证 `handoff_paused_reason`、`paused_by_user`、`paused_by_policy` 三类暂停状态转换、异动价格触发器阈值更新及跨夏令时 Cron 校验；
    - 验证 `StandingApprovalMiddleware` 快照生成、`checkpoint_handler.py` 会话恢复核验、`scope_changed` 零写库中止、本人数据范围（`own_data`）与跨人工作区的 `<watchlist_context>` 边界及自定义列 AST 拒绝未知字段/超深树/循环引用/跨用户列引用；
    - 测量 300 只标的在热缓存、冷缓存及模拟上游 `429` 限流下的分块并发与响应表现。
 3. **前端测试与仓库门禁**：`vitest` 覆盖 `/market` 与 `/market?symbol=NVDA`（含 `tf/ws/thread/returnTo` 与前进后退）、仪表盘保留已存 `defaultTab` 与 50 只报价上限及上下文导出、确认卡片实时与历史四态回放；全仓通过 `bash scripts/dalton/check_hooks.sh --strict` 与 `pnpm typecheck`。

@@ -41,7 +41,6 @@ const CHANGE_LABEL_KEY: Record<string, string> = {
   resume: 'chat.watchlistConfirm.changeLabels.resume',
   pause: 'chat.watchlistConfirm.changeLabels.pause',
   preserve_user_pause: 'chat.watchlistConfirm.changeLabels.preserveUserPause',
-  preserve_replaced_by_tracker: 'chat.watchlistConfirm.changeLabels.preserveTracker',
   preserve_handoff_pause: 'chat.watchlistConfirm.changeLabels.preserveHandoff',
 };
 

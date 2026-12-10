@@ -332,7 +332,6 @@ export interface WatchlistTaskSummary {
   resume_count?: number;
   pause_count?: number;
   preserved_user_pause_count?: number;
-  preserved_tracker_count?: number;
   preserved_handoff_count?: number;
 }
 

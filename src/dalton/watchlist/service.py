@@ -56,7 +56,6 @@ from src.dalton.watchlist.reconciler import (
     _has_policy_pause,
     _has_user_pause,
     _is_future_earn_once,
-    _is_replaced_by_tracker,
     resolve_company_workspace_id,
 )
 
@@ -172,7 +171,6 @@ def _estimate_workspace_task_changes(
         "resume_count": 0,
         "pause_count": 0,
         "preserved_user_pause_count": 0,
-        "preserved_tracker_count": 0,
         "preserved_handoff_count": 0,
     }
     changes: list[dict[str, Any]] = []
@@ -237,10 +235,6 @@ def _estimate_workspace_task_changes(
             continue
         status_now = str(existing.get("status") or "active").strip().lower()
         if status_now == "disabled":
-            continue
-        if _is_replaced_by_tracker(existing):
-            counts["preserved_tracker_count"] += 1
-            changes.append({"name": s_name, "change": "preserve_replaced_by_tracker"})
             continue
         if _has_handoff_pause(existing):
             counts["preserved_handoff_count"] += 1
@@ -658,8 +652,7 @@ class WatchlistMutationService:
             "resume_count": 0,
             "pause_count": 0,
             "preserved_user_pause_count": 0,
-            "preserved_tracker_count": 0,
-            "preserved_handoff_count": 0,
+                "preserved_handoff_count": 0,
         }
 
         for sym in norm_tickers:

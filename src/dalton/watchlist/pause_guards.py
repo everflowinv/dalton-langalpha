@@ -141,16 +141,14 @@ def build_locked_resume_reconciler(
             effective_kwargs["next_run_at"] = None
             return
 
-        # Never auto-resume replaced_by_tracker or handoff-paused rows
-        if locked_meta.get("replaced_by_tracker") is True or bool(
-            str(locked_meta.get("handoff_paused_reason") or "").strip()
-        ):
+        # Never auto-resume handoff-paused rows
+        if bool(str(locked_meta.get("handoff_paused_reason") or "").strip()):
             effective_kwargs["status"] = "paused"
             effective_kwargs["next_run_at"] = None
             merged = dict(locked_meta)
             if isinstance(effective_kwargs.get("metadata"), Mapping):
                 merged.update(dict(effective_kwargs["metadata"]))
-            for key in ("replaced_by_tracker", "handoff_paused_reason", "paused_by_user", "paused_by_policy"):
+            for key in ("handoff_paused_reason", "paused_by_user", "paused_by_policy"):
                 if key in locked_meta:
                     merged[key] = locked_meta[key]
             effective_kwargs["metadata"] = merged

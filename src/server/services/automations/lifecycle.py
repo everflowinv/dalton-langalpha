@@ -160,38 +160,7 @@ _MANAGED_UNIT_PROTECTED_METADATA_KEYS: Final = (
     "dalton_kind",
     "dalton_managed",
     "subject_kind",
-    "replaced_by_tracker",
 )
-
-
-def _has_replaced_by_tracker_marker(meta: Any) -> bool:
-    if not isinstance(meta, Mapping):
-        return False
-    raw = meta.get("replaced_by_tracker")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        return bool(raw.strip())
-    return False
-
-
-def _assert_replaced_by_tracker_preserved(
-    existing_meta: Any,
-    updated_meta: Any,
-) -> None:
-    """Forbid adding, removing, or mutating ``replaced_by_tracker`` via generic endpoints."""
-    old_map = existing_meta if isinstance(existing_meta, Mapping) else {}
-    new_map = updated_meta if isinstance(updated_meta, Mapping) else {}
-    in_old = "replaced_by_tracker" in old_map
-    in_new = "replaced_by_tracker" in new_map
-    if in_old != in_new or (in_old and new_map.get("replaced_by_tracker") != old_map.get("replaced_by_tracker")):
-        raise TargetRefused(
-            HTTPException(
-                status_code=403,
-                detail="受管覆盖单元自动任务的元数据键 'replaced_by_tracker' 不可通过通用接口新增、修改或删除。",
-            ),
-            field="metadata",
-        )
 
 
 def _assert_managed_unit_metadata_preserved(
@@ -804,21 +773,13 @@ async def create_automation(
             model_pref=model_pref,
         )
 
-    # DALTON-HOOK(coverage-units): generic creation never writes replaced_by_tracker; serialize managed writes FOR SHARE
-    if isinstance(data.metadata, Mapping) and "replaced_by_tracker" in data.metadata:
-        raise TargetRefused(
-            HTTPException(
-                status_code=403,
-                detail="受管覆盖单元自动任务的元数据键 'replaced_by_tracker' 不可通过通用创建接口写入。",
-            ),
-            field="metadata",
-        )
     # DALTON-HOOK(cos-settings-tools): client create requests may never set server-managed llm_model_system_only
     create_metadata = data.metadata
     if isinstance(create_metadata, Mapping) and _LLM_MODEL_SYSTEM_ONLY_KEY in create_metadata:
         create_metadata = {
             k: v for k, v in create_metadata.items() if k != _LLM_MODEL_SYSTEM_ONLY_KEY
         }
+    # DALTON-HOOK(coverage-units): serialize managed writes FOR SHARE
     from src.dalton.coverage.units import lock_and_assert_managed_unit_write_allowed
     from src.dalton.settings import is_coverage_units_enabled
     from src.server.database.pool import get_db_connection
@@ -1357,23 +1318,10 @@ def apply_locked_pause_schedule(
     apply_manual_pause_metadata(locked_row, effective_kwargs, from_locked_row=True)
 
 
-def _replaced_by_tracker_refusal(row: Any) -> AutomationRefusal | None:
-    """Refuse resuming an automation replaced by long-short tracker monitoring."""
-    meta = row.get("metadata") if isinstance(row, Mapping) else getattr(row, "metadata", None)
-    if _has_replaced_by_tracker_marker(meta):
-        return AutomationRefusal(
-            "该任务已由多空跟踪替代，无法恢复执行。",
-            field="metadata",
-        )
-    return None
-
-
 def resume_refusal(current: Dict[str, Any]) -> AutomationRefusal | None:
     """Why ``current`` cannot be resumed, or None: only a paused or disabled
     row of a type this server fires, and a paused one-time row only while
     its time is still ahead."""
-    if (replaced := _replaced_by_tracker_refusal(current)) is not None:
-        return replaced
     if current["status"] not in ("paused", "disabled"):
         return AutomationRefusal(
             f"Cannot resume automation in '{current['status']}' status "
@@ -1437,8 +1385,6 @@ def apply_locked_resume_schedule(
     locked_row: Any, effective_kwargs: Dict[str, Any]
 ) -> None:
     """Re-apply resume schedule rules to the locked row."""
-    if (replaced := _replaced_by_tracker_refusal(locked_row)) is not None:
-        raise replaced
     if locked_row.get("status") not in ("paused", "disabled"):
         raise AutomationRefusal(
             f"Cannot resume automation in '{locked_row.get('status')}' status "
@@ -1673,12 +1619,6 @@ async def update_automation(
                 else:
                     effective_kwargs.pop("scope", None)
 
-        if effective_kwargs.get("metadata") is not None:
-            _assert_replaced_by_tracker_preserved(
-                locked_row.get("metadata"),
-                effective_kwargs.get("metadata"),
-            )
-
         from src.dalton.coverage.units import lock_and_assert_managed_unit_write_allowed
         from src.dalton.settings import is_coverage_units_enabled
 
@@ -1764,11 +1704,6 @@ async def update_automation(
 
         if needs_catalog_lock and not skip_lock:
             await acquire_catalog_shared_lock(write_conn)
-        if update_kwargs.get("metadata") is not None:
-            _assert_replaced_by_tracker_preserved(
-                current.get("metadata"),
-                update_kwargs.get("metadata"),
-            )
         if is_coverage_units_enabled() and candidate_ws_list:
             existing_unit: dict[str, Any] | None = None
             for cws in candidate_ws_list:

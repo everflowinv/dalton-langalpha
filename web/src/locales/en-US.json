@@ -2118,7 +2118,6 @@
         "resume": "Resume",
         "pause": "Pause",
         "preserveUserPause": "keep manual pause",
-        "preserveTracker": "managed by tracker",
         "preserveHandoff": "keep handoff pause"
       }
     },
