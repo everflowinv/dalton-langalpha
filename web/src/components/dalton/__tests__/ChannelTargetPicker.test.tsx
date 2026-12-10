@@ -192,6 +192,31 @@ describe('ChannelTargetPicker', () => {
     ]);
   });
 
+  it('wraps long names to two lines in the list and gives the chip remove button a larger hit area', async () => {
+    const longName = 'TMT 半导体与 AI 产业链核心跟踪研究讨论群（长名称用于检查折行）';
+    h.groups = [{ chat_id: 'oc_long_1', name: longName }];
+    const onChangeSpy = vi.fn();
+    renderWithProviders(<StatefulPicker onChangeSpy={onChangeSpy} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /选择目标/ }));
+    const option = await screen.findByRole('checkbox', { name: new RegExp(longName) });
+    expect(option).not.toBeChecked();
+    const row = option.closest('label') as HTMLElement;
+    const name = within(row).getByText(longName);
+    expect(name).toHaveClass('line-clamp-2');
+    expect(name).not.toHaveClass('truncate');
+    expect(row).toHaveClass('min-h-10');
+
+    fireEvent.click(option);
+    expect(onChangeSpy).toHaveBeenLastCalledWith(['feishu:chat:oc_long_1']);
+    expect(screen.getByRole('checkbox', { name: new RegExp(longName) })).toBeChecked();
+
+    const remove = screen.getByRole('button', { name: `移除 ${longName}` });
+    expect(remove).toHaveClass('tap-target');
+    fireEvent.click(remove);
+    expect(onChangeSpy).toHaveBeenLastCalledWith([]);
+  });
+
   it('keeps unknown target IDs intact and renders their raw ID on chips', async () => {
     const onChangeSpy = vi.fn();
     renderWithProviders(
