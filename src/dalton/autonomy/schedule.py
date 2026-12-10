@@ -1877,9 +1877,7 @@ async def schedule_dalton_automation_helper(
         from src.server.database.home_workspace import is_home_id
         from src.server.services.automations.lifecycle import (
             AutomationRefusal,
-            _assert_replaced_by_tracker_preserved,
             _reconcile_reasoning_effort,
-            _replaced_by_tracker_refusal,
             check_claude_code_hosted,
         )
         from src.server.services.llm import user_models
@@ -1937,30 +1935,14 @@ async def schedule_dalton_automation_helper(
             }
 
         if existing:
-            if (replaced_refusal := _replaced_by_tracker_refusal(existing)) is not None:
-                return {
-                    "ok": False,
-                    "error": str(replaced_refusal),
-                    "message": str(replaced_refusal),
-                }
             existing_meta = (
                 dict(existing.get("metadata") or {})
                 if isinstance(existing.get("metadata"), dict)
                 else {}
             )
             merged_meta = {**existing_meta, **meta}
-            try:
-                _assert_replaced_by_tracker_preserved(existing_meta, merged_meta)
-            except HTTPException as exc:
-                if via_rest:
-                    raise
-                return {
-                    "ok": False,
-                    "error": "forbidden_replaced_by_tracker",
-                    "message": str(exc.detail),
-                }
             for mk, mv in list(merged_meta.items()):
-                if mv is None and mk != "replaced_by_tracker":
+                if mv is None:
                     merged_meta.pop(mk, None)
 
             target_model_for_effort = (
@@ -2237,8 +2219,7 @@ async def schedule_dalton_automation_helper(
                         if mk == "report_profile":
                             continue
                         if mv is None:
-                            if mk != "replaced_by_tracker":
-                                base_meta.pop(mk, None)
+                            base_meta.pop(mk, None)
                         else:
                             base_meta[mk] = mv
                 final_meta = _apply_system_only_metadata(
@@ -2456,16 +2437,6 @@ async def schedule_dalton_automation_helper(
                 return result
 
         if pending_result is None:
-            try:
-                _assert_replaced_by_tracker_preserved({}, meta)
-            except HTTPException as exc:
-                if via_rest:
-                    raise
-                return {
-                    "ok": False,
-                    "error": "forbidden_replaced_by_tracker",
-                    "message": str(exc.detail),
-                }
             if (
                 units_on
                 and unit is not None

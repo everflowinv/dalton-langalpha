@@ -1622,10 +1622,10 @@ async def test_round4_item10_report_authorize_blocks_post_handoff_and_group_targ
 
 
 @pytest.mark.asyncio
-async def test_round6_item1_item2_schedule_helper_pause_resume_lifecycle_and_replaced_by_tracker(
+async def test_round6_item1_item2_schedule_helper_pause_resume_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 6 Items 1 & 2: schedule helper reuses lifecycle pause/resume rules and refuses replaced_by_tracker."""
+    """Round 6 Items 1 & 2: schedule helper reuses lifecycle pause/resume rules."""
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta, timezone
     from unittest.mock import create_autospec
@@ -1687,18 +1687,6 @@ async def test_round6_item1_item2_schedule_helper_pause_resume_lifecycle_and_rep
             "timezone": "UTC",
             "next_run_at": past_once,
             "metadata": {"dalton_kind": "earnings_t0"},
-        },
-        "auto-replaced": {
-            "automation_id": "auto-replaced",
-            "user_id": "owner-a",
-            "name": "dalton-nvda-delta",
-            "workspace_id": ws_id,
-            "status": "paused",
-            "trigger_type": "cron",
-            "cron_expression": "0 9 * * *",
-            "timezone": "UTC",
-            "next_run_at": None,
-            "metadata": {"dalton_kind": "company_watch", "replaced_by_tracker": True},
         },
     }
 
@@ -1810,19 +1798,6 @@ async def test_round6_item1_item2_schedule_helper_pause_resume_lifecycle_and_rep
     assert err_done["ok"] is False
     update_spy.assert_not_awaited()
 
-    # 5. Resume replaced_by_tracker refused with generic wording and without writing DB
-    update_spy.reset_mock()
-    err_rep = await sched_mod.schedule_dalton_automation_helper(
-        "dalton-nvda-delta",
-        {"action": "resume"},
-        user_id="owner-a",
-        workspace_id=ws_id,
-        action="resume",
-    )
-    assert err_rep["ok"] is False
-    assert "多空跟踪替代" in err_rep["error"]
-    update_spy.assert_not_awaited()
-
 
 @pytest.mark.asyncio
 async def test_round7_item1_item2_window_execution_entry_and_notify_reject_stale_unit_ref(
@@ -1925,17 +1900,15 @@ async def test_round7_item1_item2_window_execution_entry_and_notify_reject_stale
 
 
 @pytest.mark.asyncio
-async def test_round7_item3_item4_upsert_blocks_replaced_delta_and_schedule_rechecks_under_lock(
+async def test_round7_item4_schedule_rechecks_under_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 7 Items 3 & 4: upsert refuses replaced_by_tracker deltas identically to resume,
-    and pause/resume re-verify locked_row via apply_locked_{pause,resume}_schedule."""
+    """Round 7 Item 4: pause/resume re-verify locked_row via apply_locked_{pause,resume}_schedule."""
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta, timezone
     from unittest.mock import create_autospec
 
     from src.dalton import settings as dalton_settings
-    from src.dalton.app import router as dalton_router
     from src.dalton.autonomy import schedule as sched_mod
     from src.dalton.database import coverage_units as cu_db
     from src.dalton.services.company_automations import get_current_history_context
@@ -1946,18 +1919,6 @@ async def test_round7_item3_item4_upsert_blocks_replaced_delta_and_schedule_rech
     past_once = datetime.now(timezone.utc) - timedelta(minutes=5)
 
     rows_by_name: dict[str, dict[str, Any]] = {
-        "dalton-nvda-delta": {
-            "automation_id": "auto-replaced",
-            "user_id": "owner-a",
-            "name": "dalton-nvda-delta",
-            "workspace_id": ws_id,
-            "status": "paused",
-            "trigger_type": "cron",
-            "cron_expression": "0 9 * * *",
-            "timezone": "UTC",
-            "next_run_at": None,
-            "metadata": {"dalton_kind": "weekly_delta", "ticker": "NVDA", "replaced_by_tracker": "tracker-1"},
-        },
         "dalton-nvda-earn-q1-t0": {
             "automation_id": "auto-once",
             "user_id": "owner-a",
@@ -2025,36 +1986,6 @@ async def test_round7_item3_item4_upsert_blocks_replaced_delta_and_schedule_rech
         ),
     )
 
-    # Item 3: upsert (schedule helper & REST PUT) on replaced_by_tracker delta returns resume refusal without writing
-    upsert_err = await sched_mod.schedule_dalton_automation_helper(
-        "dalton-nvda-delta",
-        {"status": "active", "cron_expression": "0 10 * * 1-5", "instruction": "revive"},
-        user_id="owner-a",
-        workspace_id=ws_id,
-        action="upsert",
-    )
-    assert upsert_err["ok"] is False
-    assert "多空跟踪替代" in upsert_err["error"]
-    update_spy.assert_not_awaited()
-
-    monkeypatch.setattr(
-        dalton_router,
-        "_verify_workspace_access",
-        create_autospec(dalton_router._verify_workspace_access, return_value={"workspace_id": ws_id, "user_id": "owner-a"}),
-    )
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
-    rest_err = await dalton_router.put_dalton_automation_endpoint(
-        name="dalton-nvda-delta",
-        body=dalton_router.DaltonAutomationWriteRequest(
-            workspace_id=ws_id,
-            spec={"status": "active", "cron_expression": "0 10 * * 1-5"},
-        ),
-        user_id="owner-a",
-    )
-    assert rest_err["ok"] is False
-    assert rest_err["error"] == upsert_err["error"]
-    update_spy.assert_not_awaited()
-
     # Item 4a: pre-read sees active, but locked_row became completed -> locked reconciler refuses pause
     locked_override = {**rows_by_name["dalton-nvda-earn-q1-t0"], "status": "completed", "next_run_at": None}
     pause_raced = await sched_mod.schedule_dalton_automation_helper(
@@ -2082,14 +2013,13 @@ async def test_round7_item3_item4_upsert_blocks_replaced_delta_and_schedule_rech
 
 
 @pytest.mark.asyncio
-async def test_round9_item3_kept_guards_and_replaced_by_tracker_protection(
+async def test_round9_item3_kept_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 9 Item 3 kept protections (without two-phase stage cleanup window):
     - new company watch specs stamp unit_id
     - create_execution_for_live_parent acquires FOR SHARE on unit lookups and refuses mismatched/archived unit_id
     - AutomationFile / lifecycle / schedule refuse non-lead or direct edits on active unit automations
-    - schedule upsert & PUT protect replaced_by_tracker (add/mutate/None preservation) via lifecycle helper
     """
     from contextlib import asynccontextmanager
     from datetime import datetime, timezone
@@ -2098,11 +2028,9 @@ async def test_round9_item3_kept_guards_and_replaced_by_tracker_protection(
     from fastapi import HTTPException
     from src.server.agent_files.db_json_route import ReadOnlyStoreError
     from src.dalton import settings as dalton_settings
-    from src.dalton.app import router as dalton_router
     from src.dalton.autonomy import schedule as sched_mod
     from src.dalton.coverage import units as units_mod
     from src.dalton.database import coverage_units as cu_db
-    from src.server.database import automation as auto_db
     from src.server.database import automation_executions as exec_db
     from src.server.services.automations import file as auto_file
 
@@ -2215,123 +2143,6 @@ async def test_round9_item3_kept_guards_and_replaced_by_tracker_protection(
     assert exc_live.value.status_code == 403
     cu_db.get_coverage_unit.assert_awaited()
     assert cu_db.get_coverage_unit.await_args.kwargs.get("for_share") is True
-
-    # 4. schedule upsert & REST PUT protect replaced_by_tracker (add, mutate, and preserve None)
-    @asynccontextmanager
-    async def _ordered_lock(_uid, conn=None):
-        yield object()
-
-    monkeypatch.setattr(dalton_settings, "is_coverage_units_enabled", lambda: False)
-    monkeypatch.setattr(
-        sched_mod,
-        "verify_workspace_access",
-        create_autospec(
-            sched_mod.verify_workspace_access,
-            return_value={"workspace_id": ws_old, "user_id": "owner-a", "is_home": False},
-        ),
-    )
-    monkeypatch.setattr(
-        "src.server.database.home_workspace.get_home_workspace_id",
-        lambda _uid: "99999999-9999-4999-8999-999999999999",
-    )
-    from src.dalton.database import company_automations as comp_auto_db
-
-    monkeypatch.setattr(
-        comp_auto_db,
-        "resolve_automation_scope_for_write",
-        create_autospec(comp_auto_db.resolve_automation_scope_for_write, return_value="research_tracking"),
-    )
-    monkeypatch.setattr(sched_mod, "user_automations_lock", _ordered_lock)
-    plain_row = {
-        "automation_id": "auto-plain-1",
-        "user_id": "owner-a",
-        "name": "dalton-custom-delta",
-        "workspace_id": ws_old,
-        "status": "active",
-        "trigger_type": "cron",
-        "cron_expression": "0 9 * * *",
-        "timezone": "UTC",
-        "instruction": "v1",
-        "metadata": {"note": "v1"},
-        "scope": "personal",
-    }
-    null_marked_row = {
-        **plain_row,
-        "automation_id": "auto-null-rbt",
-        "name": "dalton-custom-null-rbt",
-        "metadata": {"note": "v1", "replaced_by_tracker": None},
-    }
-    written_metas: list[Any] = []
-
-    async def _cap_update(aid, uid, **kw):
-        written_metas.append(kw.get("metadata"))
-        return {**null_marked_row, "metadata": kw.get("metadata") or null_marked_row["metadata"]}
-
-    monkeypatch.setattr(
-        sched_mod,
-        "list_all_user_automations",
-        create_autospec(sched_mod.list_all_user_automations, return_value=[plain_row, null_marked_row]),
-    )
-    monkeypatch.setattr(
-        auto_db,
-        "update_automation",
-        create_autospec(auto_db.update_automation, side_effect=_cap_update),
-    )
-    create_spy = create_autospec(auto_db.create_automation, return_value={"automation_id": "new-1"})
-    monkeypatch.setattr(auto_db, "create_automation", create_spy)
-
-    # 4a. Adding replaced_by_tracker on create or ordinary update refused (helper & REST 403)
-    res_add_create = await sched_mod.schedule_dalton_automation_helper(
-        "dalton-new-task",
-        {"cron": "0 9 * * *", "instruction": "hi", "metadata": {"replaced_by_tracker": "t1"}},
-        user_id="owner-a",
-        workspace_id=ws_old,
-        action="upsert",
-    )
-    assert res_add_create["ok"] is False and res_add_create["error"] == "forbidden_replaced_by_tracker"
-    res_add_update = await sched_mod.schedule_dalton_automation_helper(
-        "dalton-custom-delta",
-        {"instruction": "v2", "metadata": {"replaced_by_tracker": None}},
-        user_id="owner-a",
-        workspace_id=ws_old,
-        action="upsert",
-    )
-    assert res_add_update["ok"] is False and res_add_update["error"] == "forbidden_replaced_by_tracker"
-
-    # 4b. Updating existing row carrying replaced_by_tracker=None preserves the key with None value
-    res_ok_none = await sched_mod.schedule_dalton_automation_helper(
-        "dalton-custom-null-rbt",
-        {"instruction": "v2", "metadata": {"note": "v2"}},
-        user_id="owner-a",
-        workspace_id=ws_old,
-        action="upsert",
-    )
-    assert res_ok_none["ok"] is True
-    assert written_metas[-1]["note"] == "v2"
-    assert "replaced_by_tracker" in written_metas[-1] and written_metas[-1]["replaced_by_tracker"] is None
-
-    # 4c. Mutating replaced_by_tracker=None -> "t1" refused via REST PUT with 403
-    monkeypatch.setattr(
-        dalton_router,
-        "_verify_workspace_access",
-        create_autospec(
-            dalton_router._verify_workspace_access,
-            return_value={"workspace_id": ws_old, "user_id": "owner-a"},
-        ),
-    )
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
-    with pytest.raises(HTTPException) as exc_put_rbt:
-        await dalton_router.put_dalton_automation_endpoint(
-            name="dalton-custom-null-rbt",
-            body=dalton_router.DaltonAutomationWriteRequest(
-                workspace_id=ws_old,
-                spec={"instruction": "v3", "metadata": {"replaced_by_tracker": "t1"}},
-            ),
-            user_id="owner-a",
-        )
-    assert exc_put_rbt.value.status_code == 403
-    create_spy.assert_not_awaited()
-
 
 async def _async_ret(val):
     return val

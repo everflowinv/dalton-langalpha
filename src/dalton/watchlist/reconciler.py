@@ -15,7 +15,6 @@ from src.dalton.autonomy.schedule import (
     schedule_dalton_automation_helper,
 )
 from src.dalton.autonomy.tracking import (
-    _replaced_by_tracker,
     resolve_workspace_id_by_ticker,
     resolve_workspace_tracking_owner,
 )
@@ -260,13 +259,6 @@ def _has_policy_pause(row: Mapping[str, Any]) -> bool:
     if not isinstance(meta, Mapping):
         return False
     return bool(meta.get("paused_by_policy"))
-
-
-def _is_replaced_by_tracker(row: Mapping[str, Any]) -> bool:
-    if _replaced_by_tracker(dict(row)):
-        return True
-    meta = row.get("metadata")
-    return isinstance(meta, Mapping) and meta.get("replaced_by_tracker") is True
 
 
 def _can_override_user_pause(
@@ -877,30 +869,7 @@ class TierPolicyReconciler:
                         override_pause_versions=override_pause_versions,
                     )
 
-                    # Pause state matrix (§5.1):
-                    # 1. replaced_by_tracker -> keep paused, next_run_at=None, record target cron in metadata only
-                    if _is_replaced_by_tracker(existing):
-                        if is_cron:
-                            new_meta["target_policy_cron"] = spec["cron_expression"]
-                            new_meta["target_policy_timezone"] = spec["timezone"]
-                        with automation_history_context(
-                            actor_user_id=uid,
-                            action="update",
-                            skip_if_unchanged=True,
-                        ):
-                            await auto_db.update_automation(
-                                auto_id,
-                                uid,
-                                status="paused",
-                                next_run_at=None,
-                                metadata=new_meta,
-                                **conn_kw,
-                            )
-                        actions_taken.append(
-                            {"name": s_name, "op": "preserve_paused", "reason": "replaced_by_tracker"}
-                        )
-                        continue
-
+                    # Pause state matrix (§5.1)
                     # Build trigger update payload (shared by handoff_paused, paused_by_user, and active/resume)
                     trigger_kwargs: dict[str, Any] = {}
                     if is_cron:
@@ -918,7 +887,7 @@ class TierPolicyReconciler:
                         )
                         price_touched = True
 
-                    # 2. handoff_paused_reason -> keep paused, next_run_at=None, sync trigger params
+                    # 1. handoff_paused_reason -> keep paused, next_run_at=None, sync trigger params
                     if _has_handoff_pause(existing):
                         with automation_history_context(
                             actor_user_id=uid,
@@ -939,7 +908,7 @@ class TierPolicyReconciler:
                         )
                         continue
 
-                    # 3. paused_by_user (without valid version-bound override) -> keep paused, next_run_at=None
+                    # 2. paused_by_user (without valid version-bound override) -> keep paused, next_run_at=None
                     if _has_user_pause(existing) and not eff_override:
                         new_meta.pop("paused_by_policy", None)
                         with automation_history_context(
@@ -961,7 +930,7 @@ class TierPolicyReconciler:
                         )
                         continue
 
-                    # 4. Active, paused_by_policy (no blockers), or authorized override -> resume/update active
+                    # 3. Active, paused_by_policy (no blockers), or authorized override -> resume/update active
                     resuming = existing_status == "paused" and (
                         _has_policy_pause(existing) or eff_override
                     )

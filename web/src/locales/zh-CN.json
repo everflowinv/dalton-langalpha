@@ -2099,7 +2099,6 @@
         "resume": "恢复",
         "pause": "暂停",
         "preserveUserPause": "保留手动暂停",
-        "preserveTracker": "由多空跟踪接管",
         "preserveHandoff": "保留交接暂停"
       }
     },

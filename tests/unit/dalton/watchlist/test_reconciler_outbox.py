@@ -464,7 +464,7 @@ async def test_reconciler_pause_matrix_four_states_and_same_conn_skip(
         status="paused",
         metadata={"paused_by_policy": True, "tier": "radar"},
     )
-    # 2. delta -> replaced_by_tracker (MUST stay paused, next_run_at=None, record target_policy_cron)
+    # 2. delta -> paused with no marker (MUST stay paused, next_run_at=None, cron synced)
     d_row = infra.add_automation(
         user_id=uid,
         workspace_id=ws_id,
@@ -472,7 +472,7 @@ async def test_reconciler_pause_matrix_four_states_and_same_conn_skip(
         cron_expression="0 11 * * 6",
         timezone_name="Asia/Shanghai",
         status="paused",
-        metadata={"replaced_by_tracker": "tracker-uuid-1", "tier": "watch"},
+        metadata={"tier": "watch"},
     )
     # 3. move-up -> paused_by_user (MUST stay paused when override_user_pause=False, params synced)
     mu_row = infra.add_automation(
@@ -510,12 +510,11 @@ async def test_reconciler_pause_matrix_four_states_and_same_conn_skip(
     assert w_now["next_run_at"] is not None
     assert "paused_by_policy" not in w_now["metadata"]
 
-    # 2. replaced_by_tracker -> stayed paused, next_run_at=None, target cron recorded
+    # 2. paused with no marker -> stayed paused, next_run_at=None, cron synced to the tier
     d_now = infra.automations[d_row["automation_id"]]
     assert d_now["status"] == "paused"
     assert d_now["next_run_at"] is None
-    assert d_now["metadata"]["replaced_by_tracker"] == "tracker-uuid-1"
-    assert d_now["metadata"]["target_policy_cron"] == "0 11 * * 2-6"
+    assert d_now["cron_expression"] == "0 11 * * 2-6"
 
     # 3. paused_by_user -> stayed paused, threshold synced to 4.0%
     mu_now = infra.automations[mu_row["automation_id"]]
@@ -538,7 +537,7 @@ async def test_reconciler_pause_matrix_four_states_and_same_conn_skip(
     assert infra.automations[mu_row["automation_id"]]["status"] == "paused"
 
     # Explicit version-authorized override_user_pause=True resumes paused_by_user (price stays next_run_at=None),
-    # while STILL keeping replaced_by_tracker and handoff_paused_reason paused!
+    # while STILL keeping the unmarked paused delta and handoff_paused_reason paused!
     await rec.reconcile_company(
         uid,
         "NVDA",

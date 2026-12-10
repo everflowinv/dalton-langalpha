@@ -1336,8 +1336,6 @@ async def _enable_sector_tracking(
         spec_copy = dict(spec)
         s_name = str(spec_copy["name"])
         existing_s = by_name_current.get(s_name)
-        if existing_s and _replaced_by_tracker(existing_s):
-            continue
         spec_meta = dict(spec_copy.get("metadata") or {})
         spec_meta["paused_by_user"] = None
         spec_copy["metadata"] = spec_meta
@@ -1367,7 +1365,7 @@ async def _enable_sector_tracking(
         row_ws = str(r.get("workspace_id") or "").strip()
         if row_ws and row_ws != ws_id:
             continue
-        if r_name in expected_sector_names or _replaced_by_tracker(r):
+        if r_name in expected_sector_names:
             continue
         if str(r.get("status") or "").lower() == "paused" and r.get("automation_id"):
             resume_res = await schedule_dalton_automation_helper(
