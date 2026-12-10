@@ -27,6 +27,7 @@ from src.dalton.database.member_removals import (
     _normalize_row,
 )
 from src.server.database import automation as auto_db
+from src.server.database.home_away import OWED_SQL, stand_in_lock_key
 from src.server.database.home_workspace import (
     HOME_STAND_IN_KEY,
     get_home_stand_in_id,
@@ -324,6 +325,58 @@ async def _lock_active_recipient(cur: Any, actor: str) -> None:
         )
 
 
+class HomeHandbackPendingError(RuntimeError):
+    """Files Home's turns wrote on the cloud stand-in are not on Home yet; the
+    transfer, which tombstones the stand-in, waits and retries."""
+
+
+# Whether files Home's turns wrote on the member's cloud stand-in are only there:
+# a hand-back still owed (``OWED_SQL``), or the latest hand-back on the computer the
+# stand-in is on now left files there, because it gave up or found files too large
+# or unreadable. A gave-up notice counts only while no hand-back has finished after
+# it: one that finished later moves ``handed_back_through`` past the notice's
+# ``created_at`` and carried those files too, though it keeps the old notice when it
+# had nothing new to report. Params: ``uid``, ``stand_in``.
+HOME_HANDBACK_PENDING_SQL = f"""
+    SELECT (
+        EXISTS (
+            SELECT 1 FROM home_away
+            WHERE home_away.user_id = %(uid)s AND {OWED_SQL}
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM workspaces s
+            JOIN computers c ON c.computer_id = s.computer_id
+            JOIN home_away h ON h.user_id = %(uid)s
+            WHERE s.workspace_id = %(stand_in)s
+              AND s.status <> 'deleted'
+              AND c.status <> 'deleted'
+              AND h.last_handback->>'cloud_computer_id' = c.computer_id::text
+              AND (
+                  (COALESCE((h.last_handback->>'failed')::boolean, false)
+                   AND (h.handed_back_through IS NULL
+                        OR h.handed_back_through
+                           <= (h.last_handback->>'created_at')::timestamptz))
+                  OR jsonb_array_length(
+                      COALESCE(h.last_handback->'left_on_cloud', '[]'::jsonb)) > 0
+                  OR jsonb_array_length(
+                      COALESCE(h.last_handback->'unreadable', '[]'::jsonb)) > 0
+              )
+        )
+    ) AS pending
+"""
+
+
+async def home_handback_pending(cur: Any, target_user_id: str) -> bool:
+    """``HOME_HANDBACK_PENDING_SQL`` for ``target_user_id`` on the caller's cursor."""
+    uid = str(target_user_id)
+    await cur.execute(
+        HOME_HANDBACK_PENDING_SQL, {"uid": uid, "stand_in": get_home_stand_in_id(uid)}
+    )
+    row = await cur.fetchone()
+    return bool(isinstance(row, Mapping) and row.get("pending"))
+
+
 class _FencedOut(Exception):
     """The row moved on, or its lease lapsed, before ``transfer_db`` committed."""
 
@@ -508,6 +561,22 @@ async def transfer_member_data(
                 )
                 if await cur.fetchone() is None:
                     raise _FencedOut()
+
+                # The stand-in is tombstoned below. Hold its lock alone to the end of
+                # this transaction, as a computer's retirement does (``stand_in_held``):
+                # a Home turn being admitted holds the shared side while it marks the
+                # member away (``mark_away``), and one after this is refused. Then
+                # read again what Phase 1 read; files only on the cloud wait.
+                await cur.execute(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS held",
+                    (stand_in_lock_key(target),),
+                )
+                if not (await cur.fetchone())["held"]:
+                    raise HomeHandbackPendingError("a Home turn is being admitted onto the stand-in")
+                if await home_handback_pending(cur, target):
+                    raise HomeHandbackPendingError(
+                        "files on the Home stand-in are not handed back yet; retrying later"
+                    )
 
                 for uid in sorted({target, actor}):
                     await auto_db.lock_user_automations(uid, conn=c)

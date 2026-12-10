@@ -8,19 +8,24 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import type { DaltonMemberItem } from '@/pages/Settings/utils/daltonApi';
+import type {
+  DaltonMemberItem,
+  DaltonMemberRemovalMode,
+} from '@/pages/Settings/utils/daltonApi';
 
 export interface MemberRemoveDialogProps {
   member: DaltonMemberItem | null;
   internalTransferEnabled?: boolean;
   busy?: boolean;
   confirmDisabled?: boolean;
-  onConfirm: (keepData: boolean) => void | Promise<void>;
+  /** ``expectedMode`` is the outcome this dialog showed; the server refuses a different one. */
+  onConfirm: (keepData: boolean, expectedMode: DaltonMemberRemovalMode) => void | Promise<void>;
   onOpenChange: (open: boolean) => void;
 }
 
 /**
- * Confirmation dialog for removing a team member (external seal or 30-day trash).
+ * Confirmation dialog for removing a team member: keep data (external seal, or
+ * transfer to the acting admin for internal members) or 30-day trash.
  * Uses plain confirmation without requiring typed member names.
  */
 export function MemberRemoveDialog({
@@ -50,9 +55,14 @@ export function MemberRemoveDialog({
 
   const handleConfirm = async () => {
     if (!member || busy || confirmDisabled) return;
-    const effectiveKeepData = isExternal ? keepData : false;
+    const effectiveKeepData = hasMultipleOptions ? keepData : false;
+    const expectedMode: DaltonMemberRemovalMode = !effectiveKeepData
+      ? 'trash_30d'
+      : isExternal
+        ? 'seal_external'
+        : 'transfer_to_admin';
     setOverrideKeepData(null);
-    await onConfirm(effectiveKeepData);
+    await onConfirm(effectiveKeepData, expectedMode);
   };
 
   return (
@@ -103,14 +113,29 @@ export function MemberRemoveDialog({
                     className="block text-sm font-medium"
                     style={{ color: 'var(--color-text-primary)' }}
                   >
-                    {t('settings:dalton.members.removeOptionKeepExternalTitle')}
+                    {isExternal
+                      ? t('settings:dalton.members.removeOptionKeepExternalTitle')
+                      : t('settings:dalton.members.removeOptionKeepInternalTitle')}
                   </span>
                   <span
                     className="block text-xs leading-5"
                     style={{ color: 'var(--color-text-secondary)' }}
                   >
-                    {t('settings:dalton.members.removeOptionKeepExternalDesc')}
+                    {isExternal
+                      ? t('settings:dalton.members.removeOptionKeepExternalDesc')
+                      : t('settings:dalton.members.removeOptionKeepInternalDesc')}
                   </span>
+                  {!isExternal && (
+                    <ul
+                      data-testid="dalton-member-remove-transfer-details"
+                      className="list-disc pl-4 text-xs leading-5 space-y-0.5"
+                      style={{ color: 'var(--color-text-secondary)' }}
+                    >
+                      <li>{t('settings:dalton.members.removeOptionKeepInternalTransferred')}</li>
+                      <li>{t('settings:dalton.members.removeOptionKeepInternalDeleted')}</li>
+                      <li>{t('settings:dalton.members.removeOptionKeepInternalConditions')}</li>
+                    </ul>
+                  )}
                 </span>
               </label>
 
@@ -144,7 +169,9 @@ export function MemberRemoveDialog({
                     className="block text-xs leading-5"
                     style={{ color: 'var(--color-text-secondary)' }}
                   >
-                    {t('settings:dalton.members.removeOptionTrashDescExternal')}
+                    {isExternal
+                      ? t('settings:dalton.members.removeOptionTrashDescExternal')
+                      : t('settings:dalton.members.removeOptionTrashDescInternal')}
                   </span>
                 </span>
               </label>

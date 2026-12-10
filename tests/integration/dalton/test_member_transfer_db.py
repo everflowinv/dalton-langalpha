@@ -568,6 +568,58 @@ async def test_recipient_demoted_before_transfer_db_writes_nothing(live_conn: An
     assert own["user_id"] == s.target
 
 
+async def test_transfer_db_waits_while_home_stand_in_files_are_owed(live_conn: Any) -> None:
+    """A Home turn marked the member away after Phase 1: ``transfer_db`` reads it again
+    under the stand-in lock, tombstones nothing and is retried later."""
+    from src.server.database.home_workspace import HOME_STAND_IN_KEY, get_home_stand_in_id
+
+    s = await _seed(live_conn)
+    stand_in = get_home_stand_in_id(s.target)
+    computer = str(uuid.uuid4())
+    async with live_conn() as conn, conn.transaction(), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO computers (computer_id, user_id, name, kind, status, is_primary)"
+            " VALUES (%s::uuid, %s, 'Cloud', 'daytona', 'stopped', FALSE)",
+            (computer, s.target),
+        )
+        await cur.execute(
+            "INSERT INTO workspaces (workspace_id, user_id, name, config, computer_id,"
+            " dir_name, status) VALUES (%s, %s, 'Home', %s::jsonb, %s::uuid,"
+            " '.home-stand-in', 'stopped')",
+            (stand_in, s.target, Jsonb({HOME_STAND_IN_KEY: True}), computer),
+        )
+        await cur.execute(
+            "INSERT INTO home_away (user_id, away_since, last_away_at)"
+            " VALUES (%s, NOW(), NOW())",
+            (s.target,),
+        )
+    try:
+        assert await _claim_and_run(live_conn, s.removal_id) == "failed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step, last_error, attempt_count, next_retry_at > NOW() AS later"
+            " FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "transfer_db"
+        assert "not handed back" in ledger["last_error"]
+        assert ledger["attempt_count"] == 1
+        assert ledger["later"] is True
+        rows = await _fetch(
+            live_conn,
+            "SELECT workspace_id::text AS wid, user_id, status FROM workspaces"
+            " WHERE workspace_id = ANY(%s::uuid[])",
+            ([stand_in, s.own_ws],),
+        )
+        assert {r["wid"]: (r["user_id"], r["status"]) for r in rows} == {
+            stand_in: (s.target, "stopped"),
+            s.own_ws: (s.target, "stopped"),
+        }
+    finally:
+        async with live_conn() as conn:
+            await conn.execute("DELETE FROM home_away WHERE user_id = %s", (s.target,))
+
+
 # ---------------------------------------------------------------------------
 # Step 4e: transfer_store
 # ---------------------------------------------------------------------------
