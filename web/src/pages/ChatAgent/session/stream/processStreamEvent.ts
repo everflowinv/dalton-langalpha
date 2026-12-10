@@ -135,6 +135,8 @@ export interface StreamRouterDeps {
   onAdmittedTurn?: (bubbleId: string, turnIndex: number) => void;
   /** The bubble as the transcript holds it now, writes included. */
   readMessage?: (bubbleId: string) => ChatMessage | undefined;
+  /** DALTON-HOOK(account-defaults): hears each tool result's call id, after the result is folded in. */
+  onToolResult?: (toolCallId: string) => void;
 }
 
 /**
@@ -1320,6 +1322,9 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
       if (preapprovedReportBack(event.content)) deps.armReportBack();
 
       if (isWorkspaceChangingToolSuccess(event.content)) deps.refreshWorkspaces();
+
+      // DALTON-HOOK(account-defaults): hand the result's call id out (the account-defaults cache refresh reads it)
+      if (toolCallId) deps.onToolResult?.(toolCallId);
 
       const refresh = toolCallId ? pendingRefreshCalls.get(toolCallId) : undefined;
       if (refresh) {

@@ -18,12 +18,17 @@ import src.server.database.user as user_db
 from src.dalton.channel_action_tokens import NOTIFY_CONFIRM_TOKEN_ACTIONS
 from src.dalton.llm import account_defaults
 from src.dalton.llm.account_defaults import validate_account_defaults
-from src.dalton.llm.thread_model_dalton import refuse_shared_workspace_thread
+from src.dalton.llm.thread_model_dalton import (
+    continued_run_of,
+    refuse_shared_workspace_thread,
+    resolve_retried_turn_origin,
+)
 from src.dalton.tools import thread_model_tools as tool_mod
 from src.dalton.tools.thread_model_tools import (
     ACCOUNT_DEFAULTS_ACTION_TYPE,
     create_thread_model_tools,
 )
+from src.dalton.turn_origin import TURN_SENDER_TOKEN_KEY, is_user_started_turn
 from src.llms.llm import ModelConfig
 from src.tools.secretary._commands import hitl_confirm as real_hitl_confirm
 from src.tools.secretary._commands import puts_card
@@ -52,8 +57,10 @@ def _catalog() -> ModelConfig:
 THREAD_ID = "11111111-1111-1111-1111-111111111111"
 
 
-def _config(origin: str = "user", thread_id: str | None = None) -> dict[str, Any]:
-    configurable = {"user_id": USER_ID}
+def _config(
+    origin: str = "user", thread_id: str | None = None, extra: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    configurable = {"user_id": USER_ID, **(extra or {})}
     if thread_id:
         configurable["thread_id"] = thread_id
     return {"configurable": configurable, "metadata": {"origin": origin}}
@@ -72,6 +79,8 @@ async def _run(
     thread_id: str | None = None,
     shared: bool = False,
     call_id: str = "call-1",
+    extra: dict[str, Any] | None = None,
+    write_error: HTTPException | None = None,
 ):
     tool = create_thread_model_tools()[0]
     refuse = create_autospec(
@@ -86,6 +95,7 @@ async def _run(
     write = create_autospec(
         users_app.update_preferences,
         return_value=SimpleNamespace(threads_reassigned=0),
+        side_effect=write_error,
     )
     with (
         patch(f"{tool_mod.__name__}.LLMFactory.get_model_config", return_value=_catalog()),
@@ -104,7 +114,7 @@ async def _run(
     ):
         message = await tool.ainvoke(
             {"name": "switch_thread_model", "args": args, "id": call_id, "type": "tool_call"},
-            config=_config(origin, thread_id),
+            config=_config(origin, thread_id, extra),
         )
     return message.content, write
 
@@ -401,3 +411,156 @@ async def test_a_followed_background_default_changed_before_the_click_writes_not
         )
     assert "确认校验未通过" in text
     write.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # An automation's turn answered through ask_user_question: the resume
+        # keeps the automation's origin though the request came from the web.
+        {"retried_origin": "automation"},
+        {"automation_execution_id": "exec-1"},
+        # Sent by a token: `la threads send` from a computer, a PAT, an OAuth client.
+        {TURN_SENDER_TOKEN_KEY: "computer"},
+        {TURN_SENDER_TOKEN_KEY: "pat"},
+        {TURN_SENDER_TOKEN_KEY: "oauth"},
+    ],
+)
+async def test_automation_and_token_turns_put_no_card(extra: dict[str, Any]) -> None:
+    confirm = create_autospec(real_hitl_confirm, side_effect=AssertionError("no card"))
+    text, write = await _run(
+        {"action": "set_account_default", "model": "model-b"}, confirm=confirm, extra=extra
+    )
+    assert text.startswith("拒绝修改")
+    write.assert_not_awaited()
+    assert not is_user_started_turn(_config("user", extra=extra))
+
+
+def test_the_users_own_web_turn_is_user_started() -> None:
+    assert is_user_started_turn(_config("user"))
+    assert is_user_started_turn(_config("user", extra={"retried_origin": "turn"}))
+    assert not is_user_started_turn(_config("system"))
+    assert not is_user_started_turn(
+        {**_config("user"), "configurable": {"checkpoint_ns": "task:abc|x"}}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_or_retried_token_turn_keeps_its_origin() -> None:
+    run = {"metadata": {TURN_SENDER_TOKEN_KEY: "computer", "run_origin": "turn"}}
+    assert await resolve_retried_turn_origin(THREAD_ID, run) == "cli"
+    automation = {"metadata": {"run_origin": "automation"}}
+    assert await resolve_retried_turn_origin(THREAD_ID, automation) == "automation"
+
+
+@pytest.mark.asyncio
+async def test_a_setting_saved_elsewhere_after_the_check_is_kept() -> None:
+    """The card's token matches on resume, then another save lands before the
+    write takes the lock: the write expects the values the card showed, the
+    handler refuses, and the newer value stays."""
+    approve = create_autospec(real_hitl_confirm, side_effect=_approve)
+    changed = HTTPException(
+        status_code=409,
+        detail={"code": "preference_changed", "message": "changed", "keys": ["preferred_model"]},
+    )
+    text, write = await _run(
+        {"action": "set_account_default", "model": "model-b"},
+        confirm=approve,
+        write_error=changed,
+    )
+    assert text.startswith("设置已被修改，请重新确认")
+    body = write.await_args.args[0]
+    assert body.expect_model_preference == {"preferred_model": "model-a"}
+    assert body.expect_other_preference is None
+
+
+@pytest.mark.asyncio
+async def test_a_token_answer_on_a_web_turn_outranks_the_carried_user_origin() -> None:
+    """A web turn's question answered by a PAT: that run carries
+    ``retried_origin="turn"`` and the token; the next resume or retry reads
+    ``cli``. A carried non-user origin still comes first."""
+    answered_by_pat = {"metadata": {"retried_origin": "turn", TURN_SENDER_TOKEN_KEY: "pat"}}
+    assert await resolve_retried_turn_origin(THREAD_ID, answered_by_pat) == "cli"
+    automation_by_pat = {
+        "metadata": {"retried_origin": "automation", TURN_SENDER_TOKEN_KEY: "pat"}
+    }
+    assert await resolve_retried_turn_origin(THREAD_ID, automation_by_pat) == "automation"
+    web = {"metadata": {"retried_origin": "turn"}}
+    assert await resolve_retried_turn_origin(THREAD_ID, web) == "turn"
+
+
+@pytest.mark.parametrize(
+    "status, continues", [("interrupted", True), ("error", True), ("cancelled", True), ("completed", False)]
+)
+def test_an_answer_resent_after_a_failed_resume_keeps_that_runs_origin(
+    status: str, continues: bool
+) -> None:
+    latest = {"status": status, "metadata": {"retried_origin": "automation"}}
+    prior = SimpleNamespace(latest=latest, retried=None)
+    answer = SimpleNamespace(retry_of_run_id=None, hitl_response={"iid": {}})
+    assert (continued_run_of(answer, prior) is latest) is continues
+    message = SimpleNamespace(retry_of_run_id=None, hitl_response=None)
+    assert continued_run_of(message, prior) is None
+    retried = {"status": "error"}
+    retry = SimpleNamespace(retry_of_run_id="run-1", hitl_response=None)
+    assert continued_run_of(retry, SimpleNamespace(latest=latest, retried=retried)) is retried
+
+
+@pytest.mark.asyncio
+async def test_a_followed_background_card_holds_the_default_model_under_the_lock() -> None:
+    """The card showed the Background model following the default model A, so
+    the write expects A as well: a default saved as C before the lock is a 409."""
+    approve = create_autospec(real_hitl_confirm, side_effect=_approve)
+    _text, write = await _run(
+        {"action": "set_account_default", "background_model": "model-b"}, confirm=approve
+    )
+    assert write.await_args.args[0].expect_model_preference == {
+        "preferred_background_model": None,
+        "background_follows": None,
+        "preferred_model": "model-a",
+    }
+
+
+def test_a_failed_message_sent_meanwhile_does_not_lend_its_origin_to_the_answer() -> None:
+    """The user's own web turn waits on a question; a PAT's plain message on
+    the same thread then fails. The user's answer keeps no origin from it."""
+    failed_pat_message = {"status": "error", "metadata": {TURN_SENDER_TOKEN_KEY: "pat"}}
+    prior = SimpleNamespace(latest=failed_pat_message, retried=None)
+    answer = SimpleNamespace(retry_of_run_id=None, hitl_response={"iid": {}})
+    assert continued_run_of(answer, prior) is None
+    cancelled = {"status": "cancelled", "metadata": {}}
+    assert continued_run_of(answer, SimpleNamespace(latest=cancelled, retried=None)) is None
+
+
+@pytest.mark.asyncio
+async def test_an_auto_background_card_does_not_hold_the_default_model() -> None:
+    """Background on Auto (``background_follows="deployment"``): the card shows
+    「未设置」, so a change of the default model elsewhere neither moves the
+    card's token nor refuses the write."""
+    row = {
+        "model_preference": {"preferred_model": "model-a", "background_follows": "deployment"},
+        "other_preference": {},
+    }
+    approve = create_autospec(real_hitl_confirm, side_effect=_approve)
+    _text, write = await _run(
+        {"action": "set_account_default", "background_model": "model-b"}, confirm=approve, row=row
+    )
+    assert approve.call_args.args[1]["args"]["后台模型"].startswith("未设置（使用系统默认）")
+    assert write.await_args.args[0].expect_model_preference == {
+        "preferred_background_model": None,
+        "background_follows": "deployment",
+    }
+
+    shown = create_autospec(real_hitl_confirm, return_value=(False, {}))
+    other_default = {
+        "model_preference": {"preferred_model": "model-c", "background_follows": "deployment"},
+        "other_preference": {},
+    }
+    with patch.dict(CATALOG, {"model-c": {"display_name": "Model C", "visible": True, "provider": "p"}}):
+        await _run(
+            {"action": "set_account_default", "background_model": "model-b"},
+            confirm=shown,
+            row=other_default,
+        )
+    assert shown.call_args.args[1]["confirm_token"] == approve.call_args.args[1]["confirm_token"]

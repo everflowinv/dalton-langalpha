@@ -528,14 +528,18 @@ async def astream_agent_workflow(
                 # The attempts this turn may continue, read once for all it carries.
                 prior = await carry.prior_attempt(request, thread_id)
                 # DALTON-HOOK(agent-switch-model): preserve retried run's persisted origin for tool-level gating
+                # DALTON-HOOK(account-defaults): an answer to a card or question keeps the origin of the turn it resumes
+                from src.dalton.llm.thread_model_dalton import continued_run_of
+
                 retried_origin: str | None = None
-                if request.retry_of_run_id and prior.retried is not None:
+                continued_run = continued_run_of(request, prior)
+                if continued_run is not None:
                     from src.server.services.llm.thread_model import (
                         resolve_retried_turn_origin,
                     )
 
                     retried_origin = await resolve_retried_turn_origin(
-                        thread_id, prior.retried
+                        thread_id, continued_run
                     )
                 disk_free_mb, disk_known = await read_disk_notice(runs_in)
                 # Read once: the prompt states only what ``stated`` keeps, and a
