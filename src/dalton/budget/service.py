@@ -15,6 +15,10 @@ from zoneinfo import ZoneInfo
 from psycopg.rows import dict_row
 
 from src.config.env import USD_TO_CREDITS_RATE
+from src.dalton.budget.team_defaults import (
+    read_team_new_member_daily_cap,
+    write_team_new_member_daily_cap,
+)
 from src.dalton.database.budget import (
     _UNSET,
     _conservative_pricing_floor_usd,
@@ -475,7 +479,8 @@ def default_unattended_cash_daily_cap_usd(user_id: str) -> Decimal:
 async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     """Read user budget config from DB, falling back to `dalton.yaml`.
 
-    If no DB row exists and `default_daily_cap_usd` is null, `daily_cap_usd` is 0 (fail-closed)
+    Without a DB row the new-member default applies: the team value saved on the budget
+    page, else `default_daily_cap_usd`. If neither is set, `daily_cap_usd` is 0 (fail-closed)
     and `configured` is False.
     """
     row = await fetch_budget_config(conn, user_id)
@@ -505,10 +510,13 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
             "configured": True,
         }
 
-    if settings.default_daily_cap_usd is not None:
+    default_daily_cap = await read_team_new_member_daily_cap(conn)
+    if default_daily_cap is None and settings.default_daily_cap_usd is not None:
+        default_daily_cap = Decimal(str(settings.default_daily_cap_usd))
+    if default_daily_cap is not None:
         return {
             "user_id": user_id,
-            "daily_cap_usd": Decimal(str(settings.default_daily_cap_usd)),
+            "daily_cap_usd": default_daily_cap,
             "default_task_cap_usd": (
                 Decimal(str(settings.default_task_cap_usd))
                 if settings.default_task_cap_usd is not None
@@ -858,9 +866,14 @@ async def get_budget_settings(
         cfg = await resolve_user_budget_config(conn, user_id)
         tcaps = await list_task_caps(conn, user_id)
         company_ucash: float | None = None
+        new_member_cap: Decimal | None = None
         if include_company:
             company_cfg = await resolve_user_budget_config(conn, COMPANY_SYSTEM_USER_ID)
             company_ucash = float(company_cfg["unattended_cash_daily_cap_usd"])
+            new_member_cap = await read_team_new_member_daily_cap(conn)
+            yaml_default = get_dalton_settings().budget.default_daily_cap_usd
+            if new_member_cap is None and yaml_default is not None:
+                new_member_cap = Decimal(str(yaml_default))
         out: dict[str, Any] = {
             "daily_cap_usd": float(cfg["daily_cap_usd"]) if cfg["configured"] else None,
             "default_task_cap_usd": (
@@ -890,6 +903,9 @@ async def get_budget_settings(
         }
         if include_company:
             out["company_unattended_cash_daily_cap_usd"] = company_ucash
+            out["new_member_daily_cap_usd"] = (
+                float(new_member_cap) if new_member_cap is not None else None
+            )
         return out
 
 
@@ -920,24 +936,34 @@ async def update_unattended_cash_daily_cap(
 async def save_budget_settings(
     user_id: str,
     *,
-    daily_cap_usd: float | Decimal,
-    default_task_cap_usd: float | Decimal | None = None,
+    daily_cap_usd: Any = _UNSET,
+    default_task_cap_usd: Any = _UNSET,
     unattended_cash_daily_cap_usd: Any = _UNSET,
     company_unattended_cash_daily_cap_usd: Any = _UNSET,
+    new_member_daily_cap_usd: Any = _UNSET,
     include_company: bool = False,
 ) -> dict[str, Any]:
+    """Save the fields that were sent; an omitted field keeps its value.
+
+    The caller's own budget row is written only when one of its fields is sent, so
+    an admin who changes only a team value does not get a personal row.
+    """
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 
-    cap_dec = Decimal(str(daily_cap_usd))
-    if cap_dec < 0:
-        raise ValueError("daily_cap_usd must be >= 0")
-    task_dec = (
-        Decimal(str(default_task_cap_usd))
-        if default_task_cap_usd is not None
-        else None
-    )
-    if task_dec is not None and task_dec <= 0:
-        raise ValueError("default_task_cap_usd must be > 0 when set")
+    cap_dec: Decimal | None = None
+    if daily_cap_usd is not _UNSET:
+        cap_dec = Decimal(str(daily_cap_usd))
+        if cap_dec < 0:
+            raise ValueError("daily_cap_usd must be >= 0")
+    task_dec: Any = _UNSET
+    if default_task_cap_usd is not _UNSET:
+        task_dec = (
+            Decimal(str(default_task_cap_usd))
+            if default_task_cap_usd is not None
+            else None
+        )
+        if task_dec is not None and task_dec <= 0:
+            raise ValueError("default_task_cap_usd must be > 0 when set")
 
     ucash_arg: Any = _UNSET
     if unattended_cash_daily_cap_usd is not _UNSET:
@@ -949,13 +975,27 @@ async def save_budget_settings(
                 raise ValueError("unattended_cash_daily_cap_usd must be >= 0")
             ucash_arg = ucash_dec
 
-    await upsert_budget_config(
-        user_id,
-        cap_dec,
-        task_dec,
-        str(get_dalton_settings().timezone),
-        unattended_cash_daily_cap_usd=ucash_arg,
-    )
+    # The team value goes first: it checks its value and the encryption key, so a
+    # refused save leaves the other fields untouched.
+    if new_member_daily_cap_usd is not _UNSET:
+        await write_team_new_member_daily_cap(
+            new_member_daily_cap_usd, actor_user_id=user_id
+        )
+    if cap_dec is not None or task_dec is not _UNSET or ucash_arg is not _UNSET:
+        if cap_dec is None or task_dec is _UNSET:
+            async with get_db_connection() as conn:
+                current = await resolve_user_budget_config(conn, user_id)
+            if cap_dec is None:
+                cap_dec = current["daily_cap_usd"]
+            if task_dec is _UNSET:
+                task_dec = current["default_task_cap_usd"]
+        await upsert_budget_config(
+            user_id,
+            cap_dec,
+            task_dec,
+            str(get_dalton_settings().timezone),
+            unattended_cash_daily_cap_usd=ucash_arg,
+        )
     if company_unattended_cash_daily_cap_usd is not _UNSET:
         await update_unattended_cash_daily_cap(
             COMPANY_SYSTEM_USER_ID,
@@ -963,7 +1003,9 @@ async def save_budget_settings(
         )
     return await get_budget_settings(
         user_id,
-        include_company=include_company or company_unattended_cash_daily_cap_usd is not _UNSET,
+        include_company=include_company
+        or company_unattended_cash_daily_cap_usd is not _UNSET
+        or new_member_daily_cap_usd is not _UNSET,
     )
 
 

@@ -380,6 +380,13 @@ async def _resolve_system_job_owner_ws(
     return None
 
 
+CASH_CAP_SETTINGS_PAGE_MESSAGE = (
+    "这个上限在网页「设置 → 用量与预算 → 个人每日美元预算」里修改，"
+    "对应「订阅额度用完后，自动任务每天最多花多少现金」一项；"
+    "公司自动任务的同类上限在同一张卡片里，由管理员修改。"
+)
+
+
 def _build_system_jobs_description(
     *,
     data_jobs_enabled: bool,
@@ -434,9 +441,9 @@ def _build_system_jobs_description(
     )
     ops_prefix = "Ops jobs (`ops-*`) are strictly read-only. " if ops_jobs_enabled else ""
     action_desc = (
-        '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.'
+        '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"update"`, `"rollback"`, `"run_now"`, or `"get_cash_fallback_cap"`.'
         if data_jobs_enabled
-        else '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"run_now"`, `"get_cash_fallback_cap"`, or `"set_cash_fallback_cap"`.'
+        else '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"run_now"`, or `"get_cash_fallback_cap"`.'
     )
     key_examples = ['`"dalton-data-health"`', '`"company:NVDA"`']
     if data_jobs_enabled:
@@ -464,17 +471,16 @@ def _build_system_jobs_description(
         "Use when the user asks to view all scheduled jobs, enable/disable global Home tasks\n"
         f"({home_tasks_str}),\n"
         f"manage company auto-tracking (`company:<TICKER>`),{data_use_line}\n"
-        'or read/update the unattended cash fallback daily cap (`action="get_cash_fallback_cap"` / `action="set_cash_fallback_cap"`,\n'
-        f'`scope="personal" | "company"`, `cap_usd >= 0`, Chief of Staff only; company scope requires admin).{data_detail_block}\n'
+        'or read the cash cap for automated tasks once subscription quota runs out (`action="get_cash_fallback_cap"`).\n'
+        "Money settings are read-only here; the user changes them on the settings page\n"
+        f"(设置 → 用量与预算).{data_detail_block}\n"
         f'{ops_prefix}When `action="run_now"` succeeds, always inform the user\n'
         "that the job runs asynchronously in the background and state where to check the result (`where_to_check`).\n\n"
         "Args:\n"
         f"    action: {action_desc}\n"
-        f'    key: Job key (e.g. {key_examples_str}). Required except for `"list"`, `"get_cash_fallback_cap"`, `"set_cash_fallback_cap"`.{data_args_block}\n'
-        '    scope: Optional scope for cash fallback daily cap (`"personal"` or `"company"`).\n'
-        '    cap_usd: Optional non-negative USD daily cap for `action="set_cash_fallback_cap"` (`0` disables cash fallback for that subject).\n\n'
+        f'    key: Job key (e.g. {key_examples_str}). Required except for `"list"` and `"get_cash_fallback_cap"`.{data_args_block}\n\n'
         "Returns:\n"
-        f"    JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`),{version_clause} async `run_now` dispatch details (`async`, `where_to_check`, `message`), or unattended cash fallback daily cap settings."
+        f"    JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`),{version_clause} async `run_now` dispatch details (`async`, `where_to_check`, `message`), or the cash cap settings."
     )
 
 
@@ -2022,8 +2028,6 @@ def build_director_tools(
         cron_expr: str | None = None,
         timezone: str | None = None,
         notify_routes: list[str] | None = None,
-        scope: str | None = None,
-        cap_usd: float | None = None,
         config: RunnableConfig = None,
     ) -> str:
         from src.dalton.autonomy.system_jobs import (
@@ -2055,7 +2059,7 @@ def build_director_tools(
                 {
                     "ok": False,
                     "error": "invalid_action",
-                    "message": "action 必须为 list、status、enable、disable、update、rollback、run_now、get_cash_fallback_cap 或 set_cash_fallback_cap",
+                    "message": "action 必须为 list、status、enable、disable、update、rollback、run_now 或 get_cash_fallback_cap",
                 },
                 ensure_ascii=False,
             )
@@ -2071,91 +2075,41 @@ def build_director_tools(
                     {
                         "ok": False,
                         "error": "forbidden",
-                        "message": "仅研究总监可读写无人值守现金保底每日上限。",
+                        "message": CASH_CAP_SETTINGS_PAGE_MESSAGE,
+                    },
+                    ensure_ascii=False,
+                )
+            if act == "set_cash_fallback_cap":
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "settings_page_only",
+                        "message": CASH_CAP_SETTINGS_PAGE_MESSAGE,
                     },
                     ensure_ascii=False,
                 )
             from src.dalton.access_tiers import is_admin_user
-            from src.dalton.budget.service import (
-                get_budget_settings,
-                update_unattended_cash_daily_cap,
-            )
-            from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+            from src.dalton.budget.service import get_budget_settings
             from src.dalton.settings import is_dalton_auth_enabled
 
             caller_is_admin = (
                 await is_admin_user(user_id) if is_dalton_auth_enabled() else True
             )
-            if act == "get_cash_fallback_cap":
-                settings_out = await get_budget_settings(
-                    user_id, include_company=caller_is_admin
-                )
-                payload: dict[str, Any] = {
-                    "ok": True,
-                    "unattended_cash_daily_cap_usd": settings_out.get(
-                        "unattended_cash_daily_cap_usd"
-                    ),
-                }
-                if caller_is_admin:
-                    payload["company_unattended_cash_daily_cap_usd"] = settings_out.get(
-                        "company_unattended_cash_daily_cap_usd"
-                    )
-                return json.dumps(payload, ensure_ascii=False, default=str)
-
-            target_scope = str(scope or "personal").strip().lower() or "personal"
-            if target_scope not in ("personal", "company"):
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "invalid_scope",
-                        "message": "scope 必须为 personal 或 company。",
-                    },
-                    ensure_ascii=False,
-                )
-            if target_scope == "company" and not caller_is_admin:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "forbidden",
-                        "message": "仅管理员可修改公司主体现金保底每日上限。",
-                    },
-                    ensure_ascii=False,
-                )
-            if cap_usd is None:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "invalid_cap",
-                        "message": "请提供非负美元金额 cap_usd（设为 0 表示停用保底）。",
-                    },
-                    ensure_ascii=False,
-                )
-            subject_id = (
-                COMPANY_SYSTEM_USER_ID if target_scope == "company" else user_id
+            settings_out = await get_budget_settings(
+                user_id, include_company=caller_is_admin
             )
-            try:
-                updated = await update_unattended_cash_daily_cap(subject_id, cap_usd)
-            except ValueError as exc:
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": "invalid_cap",
-                        "message": str(exc),
-                    },
-                    ensure_ascii=False,
+            payload: dict[str, Any] = {
+                "ok": True,
+                "unattended_cash_daily_cap_usd": settings_out.get(
+                    "unattended_cash_daily_cap_usd"
+                ),
+                "where_to_change": CASH_CAP_SETTINGS_PAGE_MESSAGE,
+            }
+            if caller_is_admin:
+                payload["company_unattended_cash_daily_cap_usd"] = settings_out.get(
+                    "company_unattended_cash_daily_cap_usd"
                 )
-            return json.dumps(
-                {
-                    "ok": True,
-                    "scope": target_scope,
-                    "subject_id": subject_id,
-                    "unattended_cash_daily_cap_usd": updated.get(
-                        "unattended_cash_daily_cap_usd"
-                    ),
-                },
-                ensure_ascii=False,
-                default=str,
-            )
+            return json.dumps(payload, ensure_ascii=False, default=str)
         current_ws = str(configurable.get("workspace_id") or "").strip() or None
         raw_key = str(key or "").strip() or None
 

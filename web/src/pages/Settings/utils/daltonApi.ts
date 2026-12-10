@@ -21,6 +21,8 @@ export interface DaltonBudgetSettings {
   default_task_cap_usd: number | null;
   unattended_cash_daily_cap_usd?: number | null;
   company_unattended_cash_daily_cap_usd?: number | null;
+  /** Returned to admins only. */
+  new_member_daily_cap_usd?: number | null;
   unattended_cash_fallback_enabled?: boolean;
   timezone: string;
   configured: boolean;
@@ -319,11 +321,13 @@ export async function fetchDaltonBudget(): Promise<DaltonBudgetSettings> {
   return data;
 }
 
+/** Fields left out keep their saved values. */
 export async function updateDaltonBudget(payload: {
-  daily_cap_usd: number;
-  default_task_cap_usd: number | null;
+  daily_cap_usd?: number;
+  default_task_cap_usd?: number | null;
   unattended_cash_daily_cap_usd?: number | null;
   company_unattended_cash_daily_cap_usd?: number | null;
+  new_member_daily_cap_usd?: number | null;
 }): Promise<DaltonBudgetSettings> {
   const { data } = await api.put<DaltonBudgetSettings>('/api/v1/dalton/budget', payload);
   return data;

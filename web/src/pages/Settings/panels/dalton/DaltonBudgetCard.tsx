@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { apiErrorDetail } from '@/api/errors';
 import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/Disclosure';
 import { Input } from '@/components/ui/input';
@@ -16,6 +17,7 @@ import {
   useUpdateDaltonBudget,
   useUpsertDaltonTaskCap,
 } from '../../hooks/useOpenClaw';
+import type { DaltonBudgetSettings } from '../../utils/daltonApi';
 import { SettingRow } from '@/pages/Settings/components/SettingsLayout';
 import {
   DaltonActionConfirmButton,
@@ -56,6 +58,7 @@ export function DaltonBudgetCard() {
   const [companyUnattendedCashCapInput, setCompanyUnattendedCashCapInput] = useState('');
   const [unattendedCashCapDirty, setUnattendedCashCapDirty] = useState(false);
   const [companyUnattendedCashCapDirty, setCompanyUnattendedCashCapDirty] = useState(false);
+  const [newMemberCapInput, setNewMemberCapInput] = useState('');
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('');
   const [wsCapInput, setWsCapInput] = useState('');
@@ -71,45 +74,63 @@ export function DaltonBudgetCard() {
     return items.filter((w) => !w.is_home);
   }, [workspacesQuery.data?.workspaces]);
 
-  useEffect(() => {
-    if (!settings) return;
+  // What the inputs were last set from: the loaded budget, then each save's response.
+  // A save sends only the fields that differ from it. A ref, read only when saving,
+  // so setting it never re-renders.
+  const baselineRef = useRef<DaltonBudgetSettings | null>(null);
+
+  const applySettings = useCallback((loaded: DaltonBudgetSettings) => {
+    baselineRef.current = loaded;
     setDailyCapInput(
-      settings.daily_cap_usd != null ? String(settings.daily_cap_usd) : '0',
+      loaded.daily_cap_usd != null ? String(loaded.daily_cap_usd) : '0',
     );
     setDefaultTaskCapInput(
-      settings.default_task_cap_usd != null ? String(settings.default_task_cap_usd) : '',
+      loaded.default_task_cap_usd != null ? String(loaded.default_task_cap_usd) : '',
     );
     setUnattendedCashCapInput(
-      settings.unattended_cash_daily_cap_usd != null
-        ? String(settings.unattended_cash_daily_cap_usd)
+      loaded.unattended_cash_daily_cap_usd != null
+        ? String(loaded.unattended_cash_daily_cap_usd)
         : '2',
     );
-    if (settings.company_unattended_cash_daily_cap_usd !== undefined) {
+    if (loaded.company_unattended_cash_daily_cap_usd !== undefined) {
       setCompanyUnattendedCashCapInput(
-        settings.company_unattended_cash_daily_cap_usd != null
-          ? String(settings.company_unattended_cash_daily_cap_usd)
+        loaded.company_unattended_cash_daily_cap_usd != null
+          ? String(loaded.company_unattended_cash_daily_cap_usd)
           : '10',
       );
     } else {
       setCompanyUnattendedCashCapInput('');
     }
+    setNewMemberCapInput(
+      loaded.new_member_daily_cap_usd != null ? String(loaded.new_member_daily_cap_usd) : '',
+    );
     setUnattendedCashCapDirty(false);
     setCompanyUnattendedCashCapDirty(false);
-  }, [settings]);
+  }, []);
+
+  useEffect(() => {
+    if (settings) applySettings(settings);
+  }, [settings, applySettings]);
 
   const cashFallbackEnabled = settings?.unattended_cash_fallback_enabled === true;
   const showCompanyCashCap =
     cashFallbackEnabled &&
     (isAdmin || settings?.company_unattended_cash_daily_cap_usd !== undefined);
+  // The backend returns the team value to admins only.
+  const showNewMemberCap = settings?.new_member_daily_cap_usd !== undefined;
 
   const handleSaveBudget = async () => {
     setBudgetSaved(false);
     setBudgetError(null);
+    const baseline = baselineRef.current;
     const parsedDaily = Number(dailyCapInput.trim() || '0');
     if (!Number.isFinite(parsedDaily) || parsedDaily < 0) {
       setBudgetError(t('settings:dalton.budget.errors.invalidCap'));
       return;
     }
+    // Personal fields are sent only when changed, so saving a team value alone
+    // leaves the caller's own budget untouched.
+    const dailyChanged = parsedDaily !== (baseline?.daily_cap_usd ?? 0);
     let parsedTaskCap: number | null = null;
     if (defaultTaskCapInput.trim() !== '') {
       const n = Number(defaultTaskCapInput.trim());
@@ -119,6 +140,7 @@ export function DaltonBudgetCard() {
       }
       parsedTaskCap = n;
     }
+    const taskCapChanged = parsedTaskCap !== (baseline?.default_task_cap_usd ?? null);
     let parsedUnattendedCashCap: number | undefined;
     if (cashFallbackEnabled && unattendedCashCapDirty) {
       const trimmed = unattendedCashCapInput.trim();
@@ -129,8 +151,8 @@ export function DaltonBudgetCard() {
           return;
         }
         if (
-          settings?.unattended_cash_daily_cap_usd == null ||
-          n !== settings.unattended_cash_daily_cap_usd
+          baseline?.unattended_cash_daily_cap_usd == null ||
+          n !== baseline.unattended_cash_daily_cap_usd
         ) {
           parsedUnattendedCashCap = n;
         }
@@ -146,29 +168,51 @@ export function DaltonBudgetCard() {
           return;
         }
         if (
-          settings?.company_unattended_cash_daily_cap_usd == null ||
-          n !== settings.company_unattended_cash_daily_cap_usd
+          baseline?.company_unattended_cash_daily_cap_usd == null ||
+          n !== baseline.company_unattended_cash_daily_cap_usd
         ) {
           parsedCompanyUnattendedCashCap = n;
         }
       }
     }
+    let parsedNewMemberCap: number | null | undefined;
+    if (showNewMemberCap) {
+      const trimmed = newMemberCapInput.trim();
+      let n: number | null = null;
+      if (trimmed !== '') {
+        n = Number(trimmed);
+        if (!Number.isFinite(n) || n < 0) {
+          setBudgetError(t('settings:dalton.budget.errors.invalidCap'));
+          return;
+        }
+      }
+      if (n !== (baseline?.new_member_daily_cap_usd ?? null)) {
+        parsedNewMemberCap = n;
+      }
+    }
     try {
-      await updateBudget.mutateAsync({
-        daily_cap_usd: parsedDaily,
-        default_task_cap_usd: parsedTaskCap,
+      const saved = await updateBudget.mutateAsync({
+        ...(dailyChanged ? { daily_cap_usd: parsedDaily } : {}),
+        ...(taskCapChanged ? { default_task_cap_usd: parsedTaskCap } : {}),
         ...(parsedUnattendedCashCap !== undefined
           ? { unattended_cash_daily_cap_usd: parsedUnattendedCashCap }
           : {}),
         ...(parsedCompanyUnattendedCashCap !== undefined
           ? { company_unattended_cash_daily_cap_usd: parsedCompanyUnattendedCashCap }
           : {}),
+        ...(parsedNewMemberCap !== undefined
+          ? { new_member_daily_cap_usd: parsedNewMemberCap }
+          : {}),
       });
-      setUnattendedCashCapDirty(false);
-      setCompanyUnattendedCashCapDirty(false);
+      applySettings(saved);
       setBudgetSaved(true);
-    } catch {
-      setBudgetError(t('settings:dalton.budget.errors.saveFailed'));
+    } catch (err) {
+      const detail = apiErrorDetail(err);
+      setBudgetError(
+        typeof detail === 'string' && detail.trim()
+          ? detail
+          : t('settings:dalton.budget.errors.saveFailed'),
+      );
     }
   };
 
@@ -363,6 +407,29 @@ export function DaltonBudgetCard() {
                   onChange={(e) => {
                     setCompanyUnattendedCashCapInput(e.target.value);
                     setCompanyUnattendedCashCapDirty(true);
+                    setBudgetSaved(false);
+                  }}
+                  className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"
+                />
+              </SettingRow>
+            )}
+
+            {showNewMemberCap && (
+              <SettingRow
+                id="dalton-budget-new-member-cap"
+                label={t('settings:dalton.budget.newMemberDailyCapLabel')}
+                description={t('settings:dalton.budget.newMemberDailyCapHint')}
+                htmlFor="dalton-budget-new-member-cap-input"
+              >
+                <Input
+                  id="dalton-budget-new-member-cap-input"
+                  data-testid="dalton-budget-new-member-cap-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={newMemberCapInput}
+                  onChange={(e) => {
+                    setNewMemberCapInput(e.target.value);
                     setBudgetSaved(false);
                   }}
                   className="w-full md:w-36 h-9 md:h-8 text-xs tabular-nums"

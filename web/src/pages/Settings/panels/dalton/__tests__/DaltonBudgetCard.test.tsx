@@ -2,21 +2,22 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DaltonBudgetSettings } from '../../../utils/daltonApi';
 import { DaltonBudgetCard } from '../DaltonBudgetCard';
 
 const h = vi.hoisted(() => ({
   isAdmin: true,
-  mutateAsync: vi.fn(async () => ({})),
+  mutateAsync: vi.fn(async (_payload: unknown): Promise<unknown> => ({})),
   budgetData: {
     daily_cap_usd: 100,
-    default_task_cap_usd: null as number | null,
+    default_task_cap_usd: null,
     unattended_cash_daily_cap_usd: 2,
-    company_unattended_cash_daily_cap_usd: 10 as number | undefined,
-    unattended_cash_fallback_enabled: true as boolean | undefined,
+    company_unattended_cash_daily_cap_usd: 10,
+    unattended_cash_fallback_enabled: true,
     timezone: 'Asia/Shanghai',
     configured: true,
     task_caps: [],
-  },
+  } as DaltonBudgetSettings,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -62,7 +63,11 @@ vi.mock('../../../hooks/useOpenClaw', () => ({
     refetch: vi.fn(),
   }),
   useUpdateDaltonBudget: () => ({
-    mutateAsync: h.mutateAsync,
+    // Echo the saved fields back as the server's PUT response does.
+    mutateAsync: async (payload: unknown) => {
+      await h.mutateAsync(payload);
+      return { ...h.budgetData, ...(payload as object) };
+    },
     isPending: false,
   }),
   useUpsertDaltonTaskCap: () => ({
@@ -125,10 +130,7 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
     fireEvent.click(screen.getByTestId('dalton-budget-save'));
 
     await waitFor(() => {
-      expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
-      });
+      expect(h.mutateAsync).toHaveBeenCalledWith({});
     });
   });
 
@@ -141,10 +143,7 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
     fireEvent.click(screen.getByTestId('dalton-budget-save'));
 
     await waitFor(() => {
-      expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
-      });
+      expect(h.mutateAsync).toHaveBeenCalledWith({});
     });
   });
 
@@ -158,8 +157,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
         unattended_cash_daily_cap_usd: 3.5,
       });
     });
@@ -175,8 +172,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
         company_unattended_cash_daily_cap_usd: 15,
       });
     });
@@ -197,8 +192,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
         unattended_cash_daily_cap_usd: 3.5,
         company_unattended_cash_daily_cap_usd: 15,
       });
@@ -231,10 +224,120 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
-        daily_cap_usd: 100,
-        default_task_cap_usd: null,
         unattended_cash_daily_cap_usd: 0,
       });
     });
+  });
+});
+
+describe('DaltonBudgetCard new member default daily budget', () => {
+  beforeEach(() => {
+    h.mutateAsync.mockClear();
+    h.budgetData = {
+      daily_cap_usd: 100,
+      default_task_cap_usd: null,
+      unattended_cash_daily_cap_usd: 2,
+      unattended_cash_fallback_enabled: false,
+      new_member_daily_cap_usd: 100,
+      timezone: 'Asia/Shanghai',
+      configured: true,
+      task_caps: [],
+    };
+  });
+
+  it('shows the team value when the backend returns it and saves only after an edit', async () => {
+    renderCard();
+
+    const input = screen.getByTestId('dalton-budget-new-member-cap-input');
+    expect(input).toHaveValue(100);
+
+    fireEvent.change(input, { target: { value: '50' } });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        new_member_daily_cap_usd: 50,
+      });
+    });
+  });
+
+  it('does not send the value when the admin edits it back to where it started', async () => {
+    renderCard();
+
+    const input = screen.getByTestId('dalton-budget-new-member-cap-input');
+    fireEvent.change(input, { target: { value: '50' } });
+    fireEvent.change(input, { target: { value: '100' } });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({});
+    });
+  });
+
+  it('sends only the personal daily cap when only that changed', async () => {
+    renderCard();
+
+    fireEvent.change(document.getElementById('dalton-budget-daily-cap-input') as HTMLInputElement, {
+      target: { value: '80' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({ daily_cap_usd: 80 });
+    });
+  });
+
+  it('compares a second save against the first save\'s response, not the stale load', async () => {
+    renderCard();
+
+    fireEvent.change(screen.getByTestId('dalton-budget-new-member-cap-input'), {
+      target: { value: '50' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({ new_member_daily_cap_usd: 50 });
+    });
+
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledTimes(2);
+    });
+    expect(h.mutateAsync).toHaveBeenLastCalledWith({});
+  });
+
+  it('shows the server\'s message when a save is refused', async () => {
+    h.mutateAsync.mockRejectedValueOnce({
+      response: { status: 400, data: { detail: '服务器未配置加密密钥，无法保存「新成员默认日预算」' } },
+    });
+    renderCard();
+
+    fireEvent.change(screen.getByTestId('dalton-budget-new-member-cap-input'), {
+      target: { value: '50' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    expect(await screen.findByText('服务器未配置加密密钥，无法保存「新成员默认日预算」')).toBeInTheDocument();
+  });
+
+  it('sends null when the admin clears the field, so the deployment default applies', async () => {
+    renderCard();
+
+    fireEvent.change(screen.getByTestId('dalton-budget-new-member-cap-input'), {
+      target: { value: '' },
+    });
+    fireEvent.click(screen.getByTestId('dalton-budget-save'));
+
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenCalledWith({
+        new_member_daily_cap_usd: null,
+      });
+    });
+  });
+
+  it('hides the field when the backend leaves it out (non-admin)', () => {
+    delete h.budgetData.new_member_daily_cap_usd;
+    renderCard();
+
+    expect(screen.queryByTestId('dalton-budget-new-member-cap-input')).not.toBeInTheDocument();
   });
 });
