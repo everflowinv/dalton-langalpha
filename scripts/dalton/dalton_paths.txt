@@ -283,6 +283,9 @@ web/e2e/mobile-p2-touch.spec.js
 # External member permissions Batch 2: unified caller identity hook and permission convergence tests.
 web/src/hooks/useCallerIdentity.ts
 web/src/hooks/__tests__/useCallerIdentity.test.tsx
+web/src/test/mocks/
+web/src/pages/MarketView/hooks/__tests__/useChartComments.capability.test.tsx
+web/src/pages/Setup/__tests__/CustomProviderConnectHint.test.tsx
 web/src/pages/ChatAgent/components/__tests__/ThreadSharePanel.permissions.test.tsx
 web/src/pages/SharedChat/__tests__/OwnerArtifactView.test.tsx
 # Channel sandbox link rewriting: unauthenticated deep-link login redirect & agentPaths parity tests (DALTON-HOOK(channel-links)).

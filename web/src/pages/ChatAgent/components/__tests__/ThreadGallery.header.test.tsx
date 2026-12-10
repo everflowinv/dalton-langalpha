@@ -5,6 +5,8 @@
  * inert, rather than loading for good.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { localAuthMock } from '@/test/mocks/auth'; // DALTON-HOOK(test-isolation)
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal)); // DALTON-HOOK(test-isolation)
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';

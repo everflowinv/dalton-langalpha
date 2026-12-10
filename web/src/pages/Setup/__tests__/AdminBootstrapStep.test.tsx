@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 
 const h = vi.hoisted(() => ({
   isDaltonLocalAuth: true,
@@ -15,11 +16,11 @@ const h = vi.hoisted(() => ({
   fetchBootstrapStatus: vi.fn(),
 }));
 
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   get isDaltonLocalAuth() {
     return h.isDaltonLocalAuth;
   },
-}));
+})); // DALTON-HOOK(test-isolation)
 
 vi.mock('@/config/hostMode', () => ({
   APP_ENTRY_PATH: '/',

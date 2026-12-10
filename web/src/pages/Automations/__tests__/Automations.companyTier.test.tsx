@@ -2,6 +2,7 @@
 // This file runs the real useTeamCredentials hook. isDaltonAuth is true only here;
 // the other automation tests stay on the OSS path, where an unset tier still requests company.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock, daltonBuildMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { act, screen, waitFor } from '@testing-library/react';
 import type { QueryClient } from '@tanstack/react-query';
 import i18n from '@/i18n';
@@ -29,15 +30,12 @@ vi.mock('@/pages/ChatAgent/utils/api/workspaces', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getHomeWorkspace: home.getHomeWorkspace,
 }));
-vi.mock('@/config/daltonAuth', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/config/daltonAuth')>();
-  return {
-    ...actual,
-    get isDaltonAuth() {
-      return daltonAuthState.isDaltonAuth;
-    },
-  };
-});
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
+  get isDaltonAuth() {
+    return daltonAuthState.isDaltonAuth;
+  },
+})); // DALTON-HOOK(test-isolation)
+vi.mock('@/config/brand', (importOriginal) => daltonBuildMock(importOriginal, () => daltonAuthState.isDaltonAuth)); // DALTON-HOOK(test-isolation)
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>();
   return {

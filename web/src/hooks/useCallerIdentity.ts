@@ -1,18 +1,17 @@
-import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import {
   QueryClient,
-  QueryClientContext,
   useQuery,
+  useQueryClient,
   type QueryState,
 } from '@tanstack/react-query';
-import { api } from '@/api/client';
 import { isClientError } from '@/api/errors';
 import { isDaltonBuild } from '@/config/brand';
-import * as daltonAuthModule from '@/config/daltonAuth';
+import { DALTON_AUTH_MODE } from '@/config/daltonAuth';
 import { isPlatformMode } from '@/config/hostMode';
-import { hasAuthEnv, LOCAL_USER_ID } from '@/config/localUser';
-import * as authModule from '@/contexts/AuthContext';
-import * as teamCredentialsModule from '@/hooks/useTeamCredentials';
+import { hasAuthEnv } from '@/config/localUser';
+import { useAuth } from '@/contexts/AuthContext';
+import { fetchTeamCredentialsStatus } from '@/hooks/useTeamCredentials';
 import type { TeamCredentialsStatus } from '@/hooks/useTeamCredentials';
 import { queryKeys } from '@/lib/queryKeys';
 
@@ -87,15 +86,6 @@ interface RevalidationState {
 }
 
 const revalidationRegistry = new WeakMap<QueryClient, Map<string, RevalidationState>>();
-
-const FALLBACK_QUERY_CLIENT = new QueryClient({
-  defaultOptions: {
-    queries: {
-      enabled: false,
-      retry: false,
-    },
-  },
-});
 
 const PLATFORM_READY_SNAPSHOT: CallerIdentitySnapshot = Object.freeze({
   tier: 'admin',
@@ -289,12 +279,11 @@ export function resolveCallerIdentitySnapshot({
     return isRevalidating ? { ...ERROR_SNAPSHOT, isConfirming: true } : ERROR_SNAPSHOT;
   }
 
-  const daltonAuthMode = getDaltonAuthMode();
   const authMode: ServerDaltonAuthMode | null =
     data.auth_mode === 'supabase' || data.auth_mode === 'local'
       ? data.auth_mode
-      : daltonAuthMode === 'supabase' || daltonAuthMode === 'local'
-        ? daltonAuthMode
+      : DALTON_AUTH_MODE === 'supabase' || DALTON_AUTH_MODE === 'local'
+        ? DALTON_AUTH_MODE
         : null;
   const isAdmin = tier === 'admin';
   const isInternal = tier === 'admin' || tier === 'internal';
@@ -323,72 +312,16 @@ export function resolveCallerIdentitySnapshot({
   };
 }
 
-function fallbackFetchTeamCredentialsStatus(context?: {
-  signal?: AbortSignal;
-}): Promise<TeamCredentialsStatus> {
-  return api
-    .get<TeamCredentialsStatus>('/api/v1/dalton/credentials/status', {
-      signal: context?.signal,
-    })
-    .then((r) => r.data);
-}
-
-function getDaltonAuthMode(): string {
-  const mod = daltonAuthModule as Partial<typeof daltonAuthModule>;
-  if ('DALTON_AUTH_MODE' in mod && typeof mod.DALTON_AUTH_MODE === 'string') {
-    return mod.DALTON_AUTH_MODE;
-  }
-  if ('isDaltonLocalAuth' in mod && mod.isDaltonLocalAuth) {
-    return 'local';
-  }
-  if ('isDaltonSupabaseAuth' in mod && mod.isDaltonSupabaseAuth) {
-    return 'supabase';
-  }
-  return 'isDaltonAuth' in mod && mod.isDaltonAuth ? 'local' : 'oss';
-}
-
-function getIsDaltonAuth(): boolean {
-  const mod = daltonAuthModule as Partial<typeof daltonAuthModule>;
-  return 'isDaltonAuth' in mod ? Boolean(mod.isDaltonAuth) : false;
-}
-
-function getCredentialsQueryFn(): (context?: {
-  signal?: AbortSignal;
-}) => Promise<TeamCredentialsStatus> {
-  const mod = teamCredentialsModule as Partial<typeof teamCredentialsModule>;
-  return 'fetchTeamCredentialsStatus' in mod &&
-    typeof mod.fetchTeamCredentialsStatus === 'function'
-    ? mod.fetchTeamCredentialsStatus
-    : fallbackFetchTeamCredentialsStatus;
-}
-
-function useSafeAuthUserId(): string | null {
-  try {
-    return authModule.useAuth().userId ?? null;
-  } catch {
-    return LOCAL_USER_ID;
-  }
-}
-
 export function useCallerIdentity(options?: UseCallerIdentityOptions): CallerIdentity {
   const enabled = options?.enabled ?? true;
-  const contextClient = useContext(QueryClientContext);
-  const queryClient = contextClient ?? FALLBACK_QUERY_CLIENT;
-  const userId = useSafeAuthUserId();
+  const queryClient = useQueryClient();
+  const userId = useAuth().userId ?? null;
 
-  // Upstream platform mode (`!isDaltonBuild || isPlatformMode`), while still letting
-  // Dalton unit tests that toggle `isDaltonAuth` without mocking `brand.ts` run the
-  // Dalton identity path.
-  const daltonAuthMode = getDaltonAuthMode();
-  const isDaltonAuthFlag = getIsDaltonAuth();
-  const isPlatformIdentityMode =
-    isPlatformMode ||
-    (!isDaltonBuild &&
-      !isDaltonAuthFlag &&
-      daltonAuthMode !== 'supabase' &&
-      daltonAuthMode !== 'local');
+  // Upstream platform mode; a core build without the Dalton UI but with account auth
+  // still reads the caller's tier from the server.
+  const isPlatformIdentityMode = isPlatformMode || (!isDaltonBuild && DALTON_AUTH_MODE === 'oss');
   const isMisconfiguredSupabase =
-    !isPlatformIdentityMode && daltonAuthMode === 'supabase' && !hasAuthEnv;
+    !isPlatformIdentityMode && DALTON_AUTH_MODE === 'supabase' && !hasAuthEnv;
   const isSensitiveOpen =
     enabled &&
     !isPlatformIdentityMode &&
@@ -406,14 +339,12 @@ export function useCallerIdentity(options?: UseCallerIdentityOptions): CallerIde
     enabled &&
     !isPlatformIdentityMode &&
     !isMisconfiguredSupabase &&
-    contextClient !== undefined &&
     Boolean(userId);
 
-  const credentialsQueryFn = getCredentialsQueryFn();
   const query = useQuery<TeamCredentialsStatus>(
     {
       queryKey,
-      queryFn: credentialsQueryFn,
+      queryFn: fetchTeamCredentialsStatus,
       enabled: queryEnabled,
       staleTime: 5 * 60_000,
       retry: (failureCount, err) => failureCount < 1 && !isClientError(err),
@@ -448,7 +379,7 @@ export function useCallerIdentity(options?: UseCallerIdentityOptions): CallerIde
   );
 
   const revalidate = useCallback(async (): Promise<void> => {
-    if (!enabled || isPlatformIdentityMode || isMisconfiguredSupabase || contextClient === undefined || !userId) {
+    if (!enabled || isPlatformIdentityMode || isMisconfiguredSupabase || !userId) {
       return;
     }
     const entry = getRevalidationEntry(queryClient, keyId, true);
@@ -459,7 +390,7 @@ export function useCallerIdentity(options?: UseCallerIdentityOptions): CallerIde
       await queryClient.cancelQueries({ queryKey });
       await queryClient.fetchQuery({
         queryKey,
-        queryFn: getCredentialsQueryFn(),
+        queryFn: fetchTeamCredentialsStatus,
         staleTime: 0,
         retry: false,
       });
@@ -477,7 +408,6 @@ export function useCallerIdentity(options?: UseCallerIdentityOptions): CallerIde
     enabled,
     isPlatformIdentityMode,
     isMisconfiguredSupabase,
-    contextClient,
     userId,
     queryClient,
     keyId,

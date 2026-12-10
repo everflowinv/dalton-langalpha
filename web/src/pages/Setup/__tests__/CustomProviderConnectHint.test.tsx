@@ -1,5 +1,6 @@
 // DALTON-HOOK(standalone-core): Vitest coverage for CustomProviderConnect surfacing Core format hint on save
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
@@ -21,9 +22,9 @@ vi.mock('@/config/brand', () => ({
   faviconHref: () => '/logo-favicon.svg',
 }));
 
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   isDaltonAuth: false,
-}));
+})); // DALTON-HOOK(test-isolation)
 
 // DALTON-HOOK(team-credentials): export shared fetchTeamCredentialsStatus alongside useTeamCredentials mock
 vi.mock('@/hooks/useTeamCredentials', () => ({

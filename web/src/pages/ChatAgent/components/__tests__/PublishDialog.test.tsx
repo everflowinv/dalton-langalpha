@@ -10,6 +10,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { daltonAuthMock, daltonBuildMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient } from '@tanstack/react-query';
@@ -103,15 +104,12 @@ vi.mock('@/pages/ChatAgent/utils/api', async (importOriginal) => {
   };
 });
 
-vi.mock('@/config/daltonAuth', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/config/daltonAuth')>();
-  return {
-    ...actual,
-    get isDaltonAuth() {
-      return pauseMocks.isDaltonAuth;
-    },
-  };
-});
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
+  get isDaltonAuth() {
+    return pauseMocks.isDaltonAuth;
+  },
+})); // DALTON-HOOK(test-isolation)
+vi.mock('@/config/brand', (importOriginal) => daltonBuildMock(importOriginal, () => pauseMocks.isDaltonAuth)); // DALTON-HOOK(test-isolation)
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>();

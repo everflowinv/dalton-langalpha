@@ -1,5 +1,6 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth';
 import { render, screen } from '@testing-library/react';
 import { __resetStaleBuildForTests } from '@/lib/staleBuild';
 
@@ -9,7 +10,7 @@ vi.mock('@/lib/supabase', async (importOriginal) => ({
   getSupabaseClient: () => null,
 }));
 
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   isDaltonAuth: true,
   isDaltonLocalAuth: true,
   isDaltonSupabaseAuth: false,

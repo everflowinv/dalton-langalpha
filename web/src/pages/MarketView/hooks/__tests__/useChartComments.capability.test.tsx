@@ -3,7 +3,7 @@
  * chart comment controls require the deployment file-comments switch, a confirmed
  * non-external caller identity, and an owned (non-colleague) workspace.
  */
-import { renderHook } from '@testing-library/react';
+import { renderHookWithProviders as renderHook } from '@/test/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChartCommentsHost } from '@/packs/finance/chartComments/ChartComments';
 import { useChartComments } from '../useChartComments';

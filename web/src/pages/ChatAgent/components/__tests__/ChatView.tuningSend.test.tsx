@@ -6,6 +6,8 @@
  * composer shows.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { localAuthMock } from '@/test/mocks/auth'; // DALTON-HOOK(test-isolation)
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal)); // DALTON-HOOK(test-isolation)
 import '@testing-library/jest-dom';
 import type React from 'react';
 import { act, render, waitFor } from '@testing-library/react';
