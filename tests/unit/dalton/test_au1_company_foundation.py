@@ -30,6 +30,10 @@ from src.dalton.autonomy.classification import (
     normalize_scope_text,
 )
 from src.dalton.autonomy import schedule as schedule_mod
+# Imported here, before any test patches ``schedule_mod``: both bind names
+# from it at import, so a first import under a patch keeps the double.
+from src.dalton.autonomy import system_jobs as system_jobs_mod
+from src.dalton.autonomy import tracking as tracking_mod
 from src.dalton.budget.service import resolve_user_budget_config
 from src.dalton.company_identity import (
     COMPANY_SYSTEM_EMAIL,
@@ -1659,7 +1663,8 @@ async def test_schedule_upsert_uses_saved_workspace_for_legacy_null_ws_rows(
     )
     monkeypatch.setattr(auto_db, "create_automation", create_spy)
     monkeypatch.setattr(
-        "src.dalton.autonomy.tracking._resolve_workspace_ticker",
+        tracking_mod,
+        "_resolve_workspace_ticker",
         lambda _ws: _async_val("NVDA"),
     )
     analyst_created = await schedule_mod.schedule_dalton_automation_helper(
@@ -1679,7 +1684,7 @@ async def test_schedule_upsert_uses_saved_workspace_for_legacy_null_ws_rows(
     assert not captured_updates
 
     # 2. Non-PM chief_of_staff cannot touch legacy null-workspace row -> forbidden_pm
-    monkeypatch.setattr("src.dalton.autonomy.system_jobs.is_pm_user", lambda _u: False)
+    monkeypatch.setattr(system_jobs_mod, "is_pm_user", lambda _u: False)
     non_pm_refused = await schedule_mod.schedule_dalton_automation_helper(
         name="dalton-nvda-legacy-custom",
         workspace_id=WS_ON_COMP_A,
@@ -1693,7 +1698,7 @@ async def test_schedule_upsert_uses_saved_workspace_for_legacy_null_ws_rows(
 
     # 3. PM chief_of_staff upserts legacy null-workspace row (even passing covered WS_ON_COMP_A):
     #    patch does NOT modify workspace_id, so scope uses existing None workspace -> personal!
-    monkeypatch.setattr("src.dalton.autonomy.system_jobs.is_pm_user", lambda u: u == ADMIN_UID)
+    monkeypatch.setattr(system_jobs_mod, "is_pm_user", lambda u: u == ADMIN_UID)
     pm_ok = await schedule_mod.schedule_dalton_automation_helper(
         name="dalton-nvda-legacy-custom",
         workspace_id=WS_ON_COMP_A,

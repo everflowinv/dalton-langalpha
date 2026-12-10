@@ -1721,6 +1721,7 @@ async def test_authenticated_fork_replay_rewrites_and_serves_borrowed_screenshot
     assert exc_denied.value.status_code == 403
 
 
+@pytest.mark.pack("finance")
 def test_chart_annotation_skill_gates_reply_to_comment_on_artifact_comments_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

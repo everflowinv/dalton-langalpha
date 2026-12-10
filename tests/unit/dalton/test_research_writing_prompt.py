@@ -31,6 +31,7 @@ from harness.core.project_context import ProjectContext
 from harness.core.sandbox.sandbox import Sandbox
 from harness.core.session import Session
 from src.server.services.plugins.bundled import bundled_agent_plans
+from tests.unit.packs.deployment import runs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COMPONENT_TITLE = "# 研究判断与写作规则"
@@ -101,20 +102,23 @@ async def test_research_writing_prompt_switch_on_and_off(
 
     all_defs = _dalton_subagent_definitions()
 
+    # equity-analyst and data-prep are the finance pack's subagents.
+    finance = runs("finance")
     writing_subagents = (
         "report-builder",
         "research",
-        "equity-analyst",
+        *(("equity-analyst",) if finance else ()),
         "general-purpose",
         "dalton-evidence",
         "dalton-reviewer",
     )
+    data_only_subagents = ("data-prep",) if finance else ()
 
     compiler_off = SubagentCompiler(
         config=fake_config,
         research_writing_enabled=False,
     )
-    for name in (*writing_subagents, "data-prep"):
+    for name in (*writing_subagents, *data_only_subagents):
         compiled_off = compiler_off.compile(all_defs[name])
         assert COMPONENT_TITLE not in compiled_off["system_prompt"], name
         assert "<research_writing>" not in compiled_off["system_prompt"], name
@@ -129,9 +133,10 @@ async def test_research_writing_prompt_switch_on_and_off(
         assert "<research_writing>" in compiled_on["system_prompt"], name
 
     # Pure data-fetching/code subagent (data-prep) never includes research_writing
-    data_prep_on = compiler_on.compile(all_defs["data-prep"])
-    assert COMPONENT_TITLE not in data_prep_on["system_prompt"]
-    assert "<research_writing>" not in data_prep_on["system_prompt"]
+    for name in data_only_subagents:
+        data_prep_on = compiler_on.compile(all_defs[name])
+        assert COMPONENT_TITLE not in data_prep_on["system_prompt"], name
+        assert "<research_writing>" not in data_prep_on["system_prompt"], name
 
     # 4) Dalton runtime turn builder passes research_writing_enabled=True to AgentBuilder.create_agent
     fake_agent = create_autospec(AgentBuilder, instance=True)

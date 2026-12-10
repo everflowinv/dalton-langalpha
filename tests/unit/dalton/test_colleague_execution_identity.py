@@ -9,6 +9,10 @@ import pytest
 from langgraph.store.base import BaseStore
 from sqlalchemy.engine import Connection, Result
 
+# Imported here, before any test patches ``src.dalton.settings`` or
+# ``schedule``: it binds names from them at import, so a first import under a
+# patch keeps the double.
+from src.dalton.autonomy import system_jobs as system_jobs_mod
 from src.dalton.knowledge import reconcile as knowledge_reconcile
 from src.dalton.knowledge import service as knowledge_service
 from src.dalton.migrations.versions import d020_colleague_dispatch_threads as d020
@@ -1252,7 +1256,8 @@ async def test_round4_item9_schedule_db_metadata_and_pm_target_resolution(
         lambda: type("S", (), {"pm_user_ids": ["pm-1"], "timezone": "Asia/Shanghai"})(),
     )
     monkeypatch.setattr(
-        "src.dalton.autonomy.system_jobs.is_pm_user",
+        system_jobs_mod,
+        "is_pm_user",
         lambda uid: str(uid) == "pm-1",
     )
     monkeypatch.setattr(
@@ -1290,6 +1295,8 @@ async def test_round4_item9_schedule_db_metadata_and_pm_target_resolution(
         "name": "dalton-nvda-watch",
         "workspace_id": ws_id,
         "status": "paused",
+        "trigger_type": "cron",
+        "cron_expression": "0 9 * * 1-5",
         "metadata": {"dalton_kind": "company_watch", "ticker": "NVDA"},
         "scope": "research_tracking",
     }
@@ -1371,7 +1378,7 @@ async def test_round5_pm_resume_recomputes_next_run_and_refuses_concurrent_unbin
         "get_dalton_settings",
         lambda: type("S", (), {"pm_user_ids": ["pm-1"], "timezone": "Asia/Shanghai"})(),
     )
-    monkeypatch.setattr("src.dalton.autonomy.system_jobs.is_pm_user", lambda uid: uid == "pm-1")
+    monkeypatch.setattr(system_jobs_mod, "is_pm_user", lambda uid: uid == "pm-1")
     monkeypatch.setattr(invites_mod, "is_invite_pm", lambda uid: uid == "pm-1")
     monkeypatch.setattr(
         access_tiers_mod,

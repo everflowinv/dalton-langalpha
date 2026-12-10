@@ -36,6 +36,7 @@ from src.server.services import automation_computer_wait
 from src.server.services.automation_scheduler import AutomationScheduler
 from src.server.services.price_monitor import PriceMonitorService
 from src.server.services.wakeups.sweep import WakeupSweeper
+from tests.unit.packs.deployment import runs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -486,19 +487,21 @@ async def test_wakeup_sweeper_captures_order_wakeups_while_pausing_slots_lapses_
         patch.object(finance_wakeup_fire_db, "fire_order_wakeups", orders_mock),
     ):
         counts_drain = await sweeper.sweep_once()
-        # Timer slots, lapses, and expiry stay paused during drain; order fills are still captured into outbox
+        # Timer slots, lapses, and expiry stay paused during drain; order fills
+        # (the finance pack's wakeup kinds) are still captured into outbox
+        finance = runs("finance")
         assert fire_due_mock.call_count == 0
         assert lapses_mock.call_count == 0
         assert expire_mock.call_count == 0
-        assert orders_mock.call_count == 1
-        assert counts_drain["orders"] == 1
+        assert orders_mock.call_count == (1 if finance else 0)
+        assert counts_drain["orders"] == (1 if finance else 0)
 
         drain_flag["active"] = False
         await sweeper.sweep_once()
         assert fire_due_mock.call_count == 1
-        assert lapses_mock.call_count == 1
+        assert lapses_mock.call_count == (1 if finance else 0)
         assert expire_mock.call_count == 1
-        assert orders_mock.call_count == 2
+        assert orders_mock.call_count == (2 if finance else 0)
 
 
 @pytest.mark.asyncio
