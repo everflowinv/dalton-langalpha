@@ -152,7 +152,7 @@ def test_registry_frontmatter_and_skill_refs() -> None:
     )
     from harness.agent.middleware.skills.registry import builtin_skills
 
-    assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
+    assert (SKILL_NAME, None, ("dalton-conventions",)) in _DALTON_SKILL_SPECS
     assert SKILL_NAME in DALTON_SKILL_DEFINITIONS
     assert SKILL_NAME in builtin_skills()
 

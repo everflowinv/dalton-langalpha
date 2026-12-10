@@ -47,6 +47,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import find_coverage_file
+
 ET = ZoneInfo("America/New_York")
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_THRESHOLDS_PATH = SKILL_DIR / "config" / "default-thresholds.json"
@@ -321,7 +324,7 @@ def load_thresholds(workspace_dir: Path) -> dict[str, Any]:
 
 
 def resolve_company_meta(ticker: str, workspace_dir: Path) -> dict[str, Any]:
-    """从工作区 data/company.json 或 ../Home/dalton/coverage.yaml 获取别名与基准 ETF。"""
+    """从工作区 data/company.json 或覆盖名单 coverage.yaml（查找顺序见 coverage_lookup）获取别名与基准 ETF。"""
     t = ticker.upper().strip()
     meta: dict[str, Any] = {
         "ticker": t,
@@ -345,28 +348,22 @@ def resolve_company_meta(ticker: str, workspace_dir: Path) -> dict[str, Any]:
             meta["ae_search_in"] = str(comp_json.get("search_in") or "").strip()
 
     # 尝试从 coverage.yaml 补充
-    cov_candidates = [
-        workspace_dir / "../Home/dalton/coverage.yaml",
-        workspace_dir / "dalton/coverage.yaml",
-        Path("config/dalton/coverage.yaml"),
-    ]
-    for cp in cov_candidates:
-        if cp.exists():
-            try:
-                import yaml  # type: ignore
-                cov = yaml.safe_load(cp.read_text(encoding="utf-8")) or {}
-                for c in cov.get("companies") or []:
-                    if str(c.get("ticker", "")).upper() == t:
-                        meta["name"] = c.get("name") or meta["name"]
-                        if isinstance(c.get("etfs"), list) and c["etfs"]:
-                            meta["benchmark"] = str(c["etfs"][0])
-                        als = (c.get("aliases") or {}).get("search_names") or []
-                        if als:
-                            meta["aliases"] = list(dict.fromkeys([t, meta["name"], *als]))
-                        break
-            except Exception:
-                pass
-            break
+    cp = find_coverage_file(workspace_dir=workspace_dir)
+    if cp is not None:
+        try:
+            import yaml  # type: ignore
+            cov = yaml.safe_load(cp.read_text(encoding="utf-8")) or {}
+            for c in cov.get("companies") or []:
+                if str(c.get("ticker", "")).upper() == t:
+                    meta["name"] = c.get("name") or meta["name"]
+                    if isinstance(c.get("etfs"), list) and c["etfs"]:
+                        meta["benchmark"] = str(c["etfs"][0])
+                    als = (c.get("aliases") or {}).get("search_names") or []
+                    if als:
+                        meta["aliases"] = list(dict.fromkeys([t, meta["name"], *als]))
+                    break
+        except Exception:
+            pass
 
     if meta["name"] not in meta["aliases"]:
         meta["aliases"].append(meta["name"])

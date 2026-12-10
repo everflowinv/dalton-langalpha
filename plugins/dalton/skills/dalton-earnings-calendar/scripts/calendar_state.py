@@ -26,6 +26,8 @@ import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import find_coverage_file
 
 MAX_MIRROR_BYTES = 1_048_576  # 1 MB
 
@@ -98,19 +100,8 @@ def _default_state_path() -> Path:
 
 
 def _default_coverage_path() -> Path | None:
-    env_path = os.environ.get("DALTON_COVERAGE_PATH")
-    if env_path and Path(env_path).exists():
-        return Path(env_path)
-    candidates = [
-        Path("Home/dalton/coverage.yaml"),
-        Path("dalton/coverage.yaml"),
-        Path("../Home/dalton/coverage.yaml"),
-        Path("config/dalton/coverage.yaml"),
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
+    # `Home/dalton/...` covers a run from the directory that holds Home/ (see _default_state_path).
+    return find_coverage_file(extra=(Path("Home/dalton/coverage.yaml"),))
 
 
 def _load_yaml_or_json(path: Path) -> dict:

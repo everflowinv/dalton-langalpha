@@ -28,7 +28,7 @@ EVERFLOW_ONLY = "dalton-ai-app-weekly-monitor"
 
 # (skill, command, depends_on_skills) before skills declared them (lane 389).
 _PINNED_SPECS: frozenset[tuple[str, str | None, tuple[str, ...]]] = frozenset({
-    ('dalton-13f-tracker', None, ()),
+    ('dalton-13f-tracker', None, ('dalton-conventions',)),
     ('dalton-agenda', None, ('dalton-conventions',)),
     ('dalton-ai-app-weekly-monitor', None, ()),
     ('dalton-ai-finance-daily', None, ()),
