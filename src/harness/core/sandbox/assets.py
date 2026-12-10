@@ -42,7 +42,6 @@ from ..tool_generator import MCP_CLIENT_CODEGEN_VERSION
 from ..project_context import ProjectContext, current_project
 from .tool_overlay import read_union_ledger
 from .tree_upload import upload_tree
-from .vault_helper import VAULT_MODULE_SOURCE
 from harness.core.sandbox._shared import (
     _LOCK_VOLATILE_KEYS,
     _MCP_SHARED_RUNTIME_FILES,
@@ -578,6 +577,7 @@ async def _compute_sandbox_manifest(
     mcp_files, internal_files = await asyncio.to_thread(_hash_host_assets)  # DALTON-HOOK(event-loop-offload)
     mcp_version = _hash_dict(mcp_files)
     modules["mcp_servers"] = {"version": mcp_version, "files": mcp_files}
+<<<<<<< HEAD
     if internal_files:
         # The vault helper ships in the same upload but is generated rather
         # than read from a file, so its source is hashed here; otherwise an
@@ -585,6 +585,19 @@ async def _compute_sandbox_manifest(
         internal_files["vault.py"] = hashlib.sha256(
             VAULT_MODULE_SOURCE.encode("utf-8")
         ).hexdigest()
+=======
+
+    # ── Module: internal_packages (src/data_client, market_protocol) ──
+    # One module for the whole set: the upload is all-or-nothing, so a single
+    # version is the honest re-upload gate. Hashes the exact file set the
+    # upload ships (same collection helper), so nothing can drift or drop.
+    repo_root = config_dir or Path.cwd()
+    src_dir = (repo_root / "src").resolve()
+    internal_files = {
+        str(rel): hashlib.sha256(local).hexdigest() if isinstance(local, bytes) else _sha256_file(local)
+        for local, rel in _internal_package_files(src_dir, type(sandbox.provider))
+    }
+>>>>>>> upstream/main
     modules["internal_packages"] = {
         "version": _hash_dict(internal_files),
         "files": internal_files,

@@ -8,11 +8,14 @@ of that computer's row.
 """
 
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.server.contracts.backup_failure import BackupFailure
 
 
 class WorkspaceStatus(str, Enum):
@@ -163,6 +166,16 @@ class WorkspaceQuotaResponse(BaseModel):
     )
 
 
+class FilesBackupFailing(BaseModel):
+    since: datetime = Field(
+        description=(
+            "The first failure of the run, so it says how long the backup "
+            "has been out of date"
+        )
+    )
+    reason: BackupFailure = Field(description="Why the latest backup failed")
+
+
 class WorkspaceResponse(BaseModel):
     """Response model for workspace details."""
 
@@ -276,6 +289,7 @@ class WorkspaceResponse(BaseModel):
     files_backed_up_at: Optional[datetime] = Field(
         None, description="When the last complete backup of the folder ran"
     )
+<<<<<<< HEAD
     # DALTON-HOOK(colleague-dispatch): caller's effective web access ('owner' | 'ro' | 'rw' | 'thread_only') and master switch.
     effective_web_access: Optional[str] = Field(
         None,
@@ -314,9 +328,47 @@ class WorkspaceResponse(BaseModel):
     dedup_warning_code: Optional[str] = Field(
         None,
         description="Structured code when company workspace deduplication check was unavailable",
+=======
+    files_backup_failing: Optional[FilesBackupFailing] = Field(
+        None,
+        description=(
+            "Set while the folder's backups keep failing and nothing else "
+            "explains it: null once one completes, while the computer's "
+            "backups are off, and while a restore offer holds them"
+        ),
+>>>>>>> upstream/main
     )
 
     model_config = ConfigDict(from_attributes=True)
+
+
+def files_backup_failing(workspace: Mapping[str, Any]) -> Optional[FilesBackupFailing]:
+    """The workspace row's backup failure, when it is still the owner's news.
+
+    The row keeps a failure until a complete backup clears it; the reasons
+    it stops mattering before then are read here, at the response, so no
+    writer has to clear it on their account.
+    """
+    since = workspace.get("files_backup_failed_at")
+    if since is None:
+        return None
+    # Off, no backup runs, and nothing asks the owner to act on one.
+    if workspace.get("computer_files_backup") is False:
+        return None
+    backed_up = workspace.get("files_backed_up_at")
+    if backed_up is not None and backed_up >= since:
+        return None
+    # The pass is held until the owner answers the restore offer, which is
+    # the notice that stands meanwhile (``folder_waits_on_owner``).
+    if workspace.get("files_restore_offered_at") is not None and not workspace.get(
+        "files_restore_incomplete"
+    ):
+        return None
+    reason = workspace.get("files_backup_error")
+    # A code this build does not know is a later build's, and still a failure.
+    return FilesBackupFailing(
+        since=since, reason=reason if reason in get_args(BackupFailure) else "failed"
+    )
 
 
 class FilesRestoreChoice(BaseModel):

@@ -5,8 +5,8 @@ worker and container shares parsed filings; a statements cache; one read per fil
 process want it at once (single flight); and a pool of its own, so reads waiting on SEC's rate limit never hold the
 event loop's default executor that the rest of the worker shares.
 
-With ginlix-data configured, the company, its filings, its fiscal labels and each parsed filing are read from
-ginlix-data first (see indexed), and each falls back to EDGAR on its own when ginlix-data does not answer for it.
+With LangAlpha Data configured, the company, its filings, its fiscal labels and each parsed filing are read from
+LangAlpha Data first (see indexed), and each falls back to EDGAR on its own when LangAlpha Data does not answer for it.
 """
 
 from __future__ import annotations
@@ -33,10 +33,14 @@ from edgar_engine.statements import Financials
 from edgar_engine.submission import TruncatedSubmission
 
 from src.data_client.edgar_access import apply_edgar_identity
+<<<<<<< HEAD
 from src.data_client.ginlix_data.sec_filings import FilingCalendar, sec_filings_client
 # DALTON-HOOK(standalone-core): unify SEC_USER_AGENT / EDGAR_IDENTITY resolution with Dalton settings
 # DALTON-HOOK(deployment-credentials): defer EDGAR_IDENTITY env sync until call time (no import-time mutation)
 from src.dalton.sec_identity import ensure_edgar_identity_env
+=======
+from src.data_client.langalpha_data.sec_filings import FilingCalendar, sec_filings_client
+>>>>>>> upstream/main
 
 from . import indexed
 from .metering import note_cache
@@ -129,9 +133,9 @@ def store() -> Store:
 
 
 def filing_store(cik: int) -> Store:
-    """store(), and ginlix-data's parsed filings behind it when ginlix-data is configured. cik names the filer of the
-    filings read through it, which ginlix-data's parsed reads take."""
-    return indexed.CacheThenGinlixStore(store(), cik) if sec_filings_client() else store()
+    """store(), and LangAlpha Data's parsed filings behind it when LangAlpha Data is configured. cik names the filer of the
+    filings read through it, which LangAlpha Data's parsed reads take."""
+    return indexed.CacheThenLangAlphaDataStore(store(), cik) if sec_filings_client() else store()
 
 
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sec")
@@ -155,10 +159,14 @@ def _shared(key: Callable[..., str]) -> Callable[[Callable[..., T]], Callable[..
     def wrap(fn: Callable[..., T]) -> Callable[..., Awaitable[T]]:
         @wraps(fn)
         async def shared(*args: Any) -> T:
+<<<<<<< HEAD
             # DALTON-HOOK(deployment-credentials): keep EDGAR_IDENTITY aligned with active SEC identity snapshot
             ensure_edgar_identity_env(logger)
             apply_edgar_identity()
             k = key(*args) + (":without-ginlix" if indexed.cut_off() else "")
+=======
+            k = key(*args) + (":without-langalpha-data" if indexed.cut_off() else "")
+>>>>>>> upstream/main
             with _inflight_lock:
                 fut = _inflight.get(k)
                 owner = fut is None
@@ -183,9 +191,9 @@ Rows = Callable[[list[str], bool], list[dict]]
 
 @dataclass(frozen=True)
 class Company:
-    """A filer and its filings table: filings is EDGAR's recent page, or ginlix-data's whole history of
+    """A filer and its filings table: filings is EDGAR's recent page, or LangAlpha Data's whole history of
     indexed.INDEXED_FORMS. rows(forms, full_history) reads the table for those forms, the whole history when asked,
-    which ginlix-data's always is. tickers: the company's tickers today; entity_type: SEC's (operating, investment,
+    which LangAlpha Data's always is. tickers: the company's tickers today; entity_type: SEC's (operating, investment,
     other); former_ticker: the symbol asked, when it is a ticker the company no longer has."""
     symbol: str
     name: str
@@ -257,14 +265,14 @@ class Calendar:
 
 @dataclass(frozen=True)
 class Filer:
-    """A company, the fiscal labels of its filings, and its filing calendar when ginlix-data holds one."""
+    """A company, the fiscal labels of its filings, and its filing calendar when LangAlpha Data holds one."""
     co: Company
     labels: Labels
     calendar: Calendar | None
 
 
 async def filer(symbol: str) -> Filer:
-    """The company with its fiscal labels and filing calendar, all asked of ginlix-data at once. Labels and a
+    """The company with its fiscal labels and filing calendar, all asked of LangAlpha Data at once. Labels and a
     calendar count only when they are of the company read: labels it does not answer for are computed from company
     facts, and a calendar it does not answer for is left out."""
     co, held, calendar = await asyncio.gather(company(symbol), indexed.labels(symbol), indexed.calendar(symbol))
@@ -279,7 +287,7 @@ async def filer(symbol: str) -> Filer:
 
 async def fiscal_labels(co: Company) -> Labels:
     """The fiscal year and period each of the company's filings declares in its XBRL facts, computed here from its
-    company facts (ginlix-data's, else EDGAR's)."""
+    company facts (LangAlpha Data's, else EDGAR's)."""
     found = await indexed.companyfacts_labels(co.cik)
     return found if found is not None else await run(companyfacts_labels, co.cik)
 

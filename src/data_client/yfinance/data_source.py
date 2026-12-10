@@ -1,9 +1,14 @@
 """MarketDataSource implementation backed by yfinance.
 
+<<<<<<< HEAD
 Free provider requiring no API key. In the market-data chain it is the
 fallback ahead of FMP wherever both can serve
 (DALTON-HOOK(market-data-fallback)), and the only source in deployments
 without ginlix-data or an FMP key.
+=======
+Free fallback provider — requires no API key. Used when both LangAlpha Data
+and FMP are unavailable (e.g. OSS / self-hosted deployments).
+>>>>>>> upstream/main
 """
 
 from __future__ import annotations
@@ -455,7 +460,7 @@ class YFinanceDataSource:
         # the originally-requested (bare) symbol — the caret was only for the
         # Yahoo query — so the provider chain matches on the requested ticker
         # instead of dropping "^GSPC" as unrequested. Keeps yfinance consistent
-        # with FMP/ginlix-data, which already return bare index symbols.
+        # with FMP/LangAlpha Data, which already return bare index symbols.
         out: list[dict[str, Any]] = []
         for (original, _), snap in zip(prepared, results):
             if snap is None:

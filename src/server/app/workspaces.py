@@ -84,6 +84,7 @@ from src.server.models.workspace import (
     WorkspaceResponse,
     WorkspaceSpecRequest,
     WorkspaceUpdate,
+    files_backup_failing,
 )
 from src.server.models.computer import (
     # DALTON-HOOK(cos-settings-tools): archive snapshot models
@@ -281,6 +282,7 @@ def workspace_response(workspace: dict) -> WorkspaceResponse:
         files_restore_incomplete=bool(workspace.get("files_restore_incomplete")),
         files_restore_offered_at=workspace.get("files_restore_offered_at"),
         files_backed_up_at=workspace.get("files_backed_up_at"),
+<<<<<<< HEAD
         # DALTON-HOOK(colleague-dispatch): pass caller's effective_web_access and colleague_dispatch_enabled.
         effective_web_access=workspace.get("effective_web_access"),
         colleague_dispatch_enabled=workspace.get("colleague_dispatch_enabled"),
@@ -293,6 +295,9 @@ def workspace_response(workspace: dict) -> WorkspaceResponse:
         coverage_unit_warning_detail=workspace.get("coverage_unit_warning_detail"),
         dedup_warning=workspace.get("dedup_warning"),
         dedup_warning_code=workspace.get("dedup_warning_code"),
+=======
+        files_backup_failing=files_backup_failing(workspace),
+>>>>>>> upstream/main
     )
 
 
@@ -676,7 +681,9 @@ async def update_workspace(
                 access.org_id, workspace_id, "updated"
             )
 
-        return workspace_response(updated)
+        # The write returns the workspace's own row; its computer's fields
+        # come from the read above.
+        return workspace_response({**workspace, **updated})
 
     except HTTPException:
         raise
@@ -979,7 +986,9 @@ async def set_workspace_spec(
         logger.info(
             f"Set workspace {workspace_id} spec to {request.tier!r} for user {x_user_id}"
         )
-        return workspace_response(updated)
+        # The write returns the workspace's own row; its computer's fields
+        # come from the read above.
+        return workspace_response({**workspace, **updated})
 
 
 @router.post("/{workspace_id}/always-on", response_model=WorkspaceResponse)
@@ -1040,7 +1049,7 @@ async def set_workspace_always_on(
             f"Set workspace {workspace_id} always-on to {request.enabled} "
             f"for user {x_user_id}"
         )
-        return workspace_response(updated)
+        return workspace_response({**workspace, **updated})
 
 
 @router.post(

@@ -2,29 +2,23 @@
 
 The runtime (``wsfiles_transfer_runtime.py``, shipped to
 ``_internal/src/wsfiles_transfer.py``) walks, hashes and moves workspace
-files inside the sandbox. This module hands it a JSON spec, runs it, and
-reads the JSON it writes back. The server never holds file bytes on this
-path; it holds paths, digests and presigned URLs.
-
-The two JSON files travel through ``_internal/`` with the raw runtime calls
-rather than the agent-facing upload helpers: ``_internal`` is on the agent's
-denylist by design, and this exchange is the server's, not the agent's.
+files inside the sandbox. This module holds the rules and budgets its ops
+run under and the spec and answer of each op; ``runtime_call.py`` makes the
+call. The server never holds file bytes on this path; it holds paths,
+digests and presigned URLs.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
 import shlex
-import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from typing import Any
 
 from harness.core.paths import (
@@ -36,15 +30,14 @@ from harness.core.paths import (
     WorkspaceLayout,
 )
 from harness.core.path_fold import BACKUP_EXCLUDE_AGENT_SUBDIRS
-from harness.core.sandbox._shared import (
-    _TRANSFER_RUNTIME_SOURCE,
-    TRANSFER_RUNTIME_SANDBOX_NAME,
-)
-from harness.core.sandbox.wsfiles_transfer_runtime import RESULT_MARKER
+from harness.core.sandbox import RetryPolicy
 from harness.core.sandbox.providers import MACHINE_KINDS
-from harness.core.sandbox.retry import RetryPolicy
-from harness.core.sandbox.runtime import SandboxTransientError
 from src.server.database.blob_keys import INLINE_MAX_BYTES, RELAY_MAX_BYTES
+from src.server.services.persistence.runtime_call import (
+    TransferRuntimeError,
+    run_transfer_op,
+    runtime_digest,
+)
 from src.utils.storage import get_blob_transfer_mode
 
 logger = logging.getLogger(__name__)
@@ -372,10 +365,6 @@ def held_bytes_budget() -> ByteBudget:
     return budget
 
 
-class TransferRuntimeError(Exception):
-    """The runtime itself could not run or answer; not a per-item failure."""
-
-
 @dataclass(slots=True)
 class ScanEntry:
     path: str
@@ -538,11 +527,6 @@ def exclusion_spec(
     return apply_wsfiles_exclusions(spec)
 
 
-@lru_cache(maxsize=1)
-def _runtime_digest() -> str:
-    return hashlib.sha256(_TRANSFER_RUNTIME_SOURCE.read_bytes()).hexdigest()
-
-
 @dataclass(frozen=True, slots=True)
 class ScanRules:
     """What a scan could see and store, as one fingerprint a mark can carry.
@@ -570,7 +554,7 @@ class ScanRules:
         canonical = json.dumps(
             {
                 "exclusions": exclusion_spec(max_file_bytes, max_history_bytes),
-                "runtime": _runtime_digest(),
+                "runtime": runtime_digest(),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -580,6 +564,7 @@ class ScanRules:
         )
 
 
+<<<<<<< HEAD
 def _script_path(sandbox: Any) -> str:
     layout = SandboxLayout(sandbox.working_dir)
     return f"{layout.internal_src}/{TRANSFER_RUNTIME_SANDBOX_NAME}"
@@ -704,6 +689,8 @@ async def run_transfer_op(
     return out
 
 
+=======
+>>>>>>> upstream/main
 async def scan_workspace(
     sandbox: Any,
     prior: dict[str, tuple[int, int, str]],
@@ -1020,17 +1007,34 @@ async def pack_direct(
     if not members:
         return {"chunks": [], "changed": []}
     total = sum(int(m.get("size") or 0) for m in members)
+    # Named here, so a rerun of the call writes over the chunks of an attempt
+    # whose answer was cut, and the last attempt's can be removed below.
+    op_dir = f"op-{uuid.uuid4().hex}"
     spec = {
         **_transfer_roots(layout),
         # ``out_dir`` rides along for a runtime that predates ``pack_root``.
         "out_dir": PACK_DIR,
+        "op_dir": op_dir,
         "max_bytes": PACK_MAX_BYTES,
         "members": members,
         "release": release or [],
     }
-    out = await run_transfer_op(
-        sandbox, "pack", spec, timeout_s=transfer_timeout_s(total)
-    )
+    try:
+        out = await run_transfer_op(
+            sandbox, "pack", spec, timeout_s=transfer_timeout_s(total)
+        )
+    except TransferRuntimeError:
+        # The chunks may be written without an answer naming them (cut, or
+        # a result file that did not check out), so no release list will
+        # ever hold them. Only this call's directory, which may hold nothing.
+        path = shlex.quote(f"{layout.root}/{PACK_DIR}/{op_dir}")
+        try:
+            await sandbox._exec_call(
+                f"rm -rf {path}", 30, retry_policy=RetryPolicy.SAFE, retries=1
+            )
+        except Exception as e:
+            logger.info(f"Could not remove the chunks of a pack whose answer was not read: {e}")
+        raise
     return {"chunks": out.get("chunks") or [], "changed": out.get("changed") or []}
 
 
