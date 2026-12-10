@@ -2402,3 +2402,38 @@ async def test_await_stop_and_retry_and_failed_stop_reconcile_suppress_daytona_r
         msg = rec.getMessage()
         for secret in ("DO_NOT_LOG", "sk-proj_", "s3cr3tP4ss", "AIzaSyA", "eyJhbGci"):
             assert secret not in msg, f"Leaked {secret!r} in log: {msg}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fenced", [True, False])
+async def test_settle_stop_lost_to_a_newer_stop_leaves_its_archiving_fence(
+    monkeypatch, fenced
+):
+    """A correction fenced on ``observed`` whose CAS loses (a newer stop on the
+    same sandbox restamped the row) returns False and leaves config.archiving
+    to that stop; without ``observed`` the residual fence is still cleared."""
+    from src.dalton.services import archive_lifecycle
+    from src.server.services.computer_manager import _machines
+
+    observed = datetime.now(timezone.utc) - timedelta(seconds=30)
+    cm = object.__new__(ComputerManager)
+    cm._hold_observed_stop = create_autospec(
+        cm._hold_observed_stop, return_value=observed
+    )
+    cm._revoke_computer_tokens = create_autospec(cm._revoke_computer_tokens)
+    cm._revoke_livefs = create_autospec(cm._revoke_livefs)
+    update_mock = create_autospec(computer_db.update_computer_status, return_value=None)
+    clear_mock = create_autospec(computer_db.clear_computer_archiving, return_value=True)
+    monkeypatch.setattr(_machines, "update_computer_status", update_mock)
+    monkeypatch.setattr(_machines, "clear_computer_archiving", clear_mock)
+
+    settled = await archive_lifecycle.settle_machine_stop_impl(
+        cm, COMP_A, "stopped", observed=observed if fenced else None
+    )
+
+    assert settled is False
+    if fenced:
+        assert update_mock.await_args.kwargs["updated_before"] == observed
+        clear_mock.assert_not_awaited()
+    else:
+        clear_mock.assert_awaited_once_with(COMP_A)

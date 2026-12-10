@@ -392,7 +392,8 @@ async def test_staged_layers_registers_and_schedules_dm_chart_snapshots(monkeypa
 
 
 # DALTON-HOOK(channel-chart-snapshot): the in-turn path hands the chart-layer
-# kind's lines to publish_outbox with the turn identity, found by kind (#970).
+# kind's lines to the registered taker (#970), which publishes them once with
+# the turn identity take_job_outbox puts in context.
 @pytest.mark.asyncio
 async def test_job_outbox_publishes_chart_layers_with_turn_identity(monkeypatch):
     import json
@@ -402,21 +403,20 @@ async def test_job_outbox_publishes_chart_layers_with_turn_identity(monkeypatch)
     from harness.agent.tools import command_handoff as ch
     from harness.core.sandbox.jobs.outbox_routes import CHART_LAYER_KIND
     from harness.core.sandbox.jobs.protocol import Outbox
+    from src.packs.finance.agent import _job_outbox
     from src.tools.chart_annotation import layers
-
-    async def _pack_take(lines, workspace_id):
-        raise AssertionError("the chart-layer kind goes through publish_outbox with the turn identity")
 
     async def _other_take(lines, workspace_id):
         return OutboxPublished(text=f"other:{len(lines.lines)}:{workspace_id}")
 
+    chart_take = _job_outbox()[CHART_LAYER_KIND]
     monkeypatch.setattr(
-        ch, "job_outbox_takers", lambda: {CHART_LAYER_KIND: _pack_take, "found_page": _other_take}
+        ch, "job_outbox_takers", lambda: {CHART_LAYER_KIND: chart_take, "found_page": _other_take}
     )
     publish = create_autospec(
-        layers.publish_outbox, return_value=layers.Published("stored", [{"ref": "r1"}])
+        layers._publish, return_value=layers.Published("stored", [{"ref": "r1"}])
     )
-    monkeypatch.setattr(layers, "publish_outbox", publish)
+    monkeypatch.setattr(layers, "_publish", publish)
 
     outbox = Outbox((
         json.dumps({"chart": "SPY"}),
@@ -443,3 +443,4 @@ async def test_job_outbox_publishes_chart_layers_with_turn_identity(monkeypatch)
     assert kwargs == {"thread_id": "thread-1", "run_id": "run-1", "user_id": "user-1"}
     assert published.artifact == {"chart_layers": [{"ref": "r1"}]}
     assert "other:1:ws-1" in published.text
+    assert layers.TURN_IDENTITY.get() is None

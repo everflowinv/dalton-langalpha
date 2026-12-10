@@ -236,3 +236,77 @@ async def test_in_flight_start_running_reenters_acquire_with_budgets_unchanged(
     )
     assert result == "session"
     assert retried == [(1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_joined_start_after_a_stop_wait_keeps_the_stop_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One acquire that already waited out a stop (`_stop_waits=1`) claims a
+    start, finds it still 'starting' when it joins (`_JoinedStartStarting`),
+    and the start then ends 'stopping': the second stop of the chain reports
+    the inconsistency instead of waiting again."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from src.server.services.account import refuse_machine_use
+    from src.server.services.computer_manager._attach_only import refuse_start
+    from src.server.database.workspace import get_workspace
+
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "get_computer",
+        create_autospec(
+            get_computer, return_value={"status": ComputerStatus.STOPPED, "config": {}}
+        ),
+    )
+    monkeypatch.setattr(
+        lifecycle_mod, "refuse_machine_use", create_autospec(refuse_machine_use)
+    )
+    monkeypatch.setattr(lifecycle_mod, "refuse_start", create_autospec(refuse_start))
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "db_get_workspace",
+        create_autospec(get_workspace, return_value={"status": ComputerStatus.STOPPED}),
+    )
+    sleep = create_autospec(lifecycle_mod.asyncio.sleep)
+    monkeypatch.setattr(lifecycle_mod.asyncio, "sleep", sleep)
+
+    async def _resolve_binding(workspace_id: str, **_: Any) -> ComputerBinding:
+        return _binding()
+
+    @asynccontextmanager
+    async def _lock(*_a: Any, **_kw: Any):
+        yield
+
+    async def _no_cached(binding: Any, mark: Any) -> None:
+        return None
+
+    async def _claim_and_restart(*_a: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(sandbox=object())
+
+    async def _joined_starting(*_a: Any, **_kw: Any) -> Any:
+        raise lifecycle_mod._JoinedStartStarting("still starting")
+
+    async def _start_ended_stopping(self: Any, workspace_id: str, **_: Any) -> dict[str, Any]:
+        return {"status": "stopping"}
+
+    machine = SimpleNamespace(session=None, phase2_event=None)
+    for name, fn in {
+        "resolve_binding": _resolve_binding,
+        "_machine": lambda computer_id: machine,
+        "_observed_lock": _lock,
+        "_take_valid_cached_session": _no_cached,
+        "_claim_and_restart": _claim_and_restart,
+        "_complete_phase2_sync": _joined_starting,
+    }.items():
+        monkeypatch.setattr(_STUB_SELF, name, fn, raising=False)
+    monkeypatch.setattr(
+        SessionLifecycleMixin, "_wait_for_start_completion", _start_ended_stopping
+    )
+
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        await SessionLifecycleMixin._acquire_session(
+            _STUB_SELF, "ws-1", user_id="u1", _stop_waits=1
+        )
+    sleep.assert_not_awaited()

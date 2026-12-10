@@ -40,7 +40,6 @@ from harness.agent.tools.command_wake import Wake
 from harness.agent.tools.waiting import is_waiting
 from harness.agent.tools.utils import mark_sandbox_failed, note_sandbox_exit
 from harness.core.sandbox.jobs.outbox_routes import TakeFailed, take_routes, well_formed
-from harness.core.sandbox.jobs.outbox_routes import CHART_LAYER_KIND  # DALTON-HOOK(channel-chart-snapshot)
 from harness.core.sandbox.jobs.protocol import Outbox
 from harness.core.sandbox.jobs.runner import (
     Arrival,
@@ -289,10 +288,18 @@ async def take_job_outbox(outbox: Outbox, call: CommandCall) -> OutboxPublished:
     cfg = (call.config or {}).get("configurable") or {}
     workspace = cfg.get("workspace_id")
     workspace_id = str(workspace) if workspace else None
-    takers = job_outbox_takers()
-    taken, notes = await take_routes(
-        outbox, takers, _take_with_turn_identity(takers, cfg, workspace_id)
-    )
+    # DALTON-HOOK(channel-chart-snapshot): the takers run with the turn's identity in
+    # context, so the registered chart taker persists DM snapshots with its layers.
+    from src.tools.chart_annotation.layers import TURN_IDENTITY
+
+    turn = tuple(str(cfg[k]) if cfg.get(k) else None for k in ("thread_id", "run_id", "user_id"))
+    token = TURN_IDENTITY.set(turn if any(turn) else None)
+    try:
+        taken, notes = await take_routes(
+            outbox, job_outbox_takers(), lambda take, lines: take(lines, workspace_id)
+        )
+    finally:
+        TURN_IDENTITY.reset(token)
     texts: list[str] = []
     artifact: dict[str, Any] = {}
     for route, published in taken:
@@ -308,37 +315,6 @@ async def take_job_outbox(outbox: Outbox, call: CommandCall) -> OutboxPublished:
             artifact[key] = value
     texts.extend(notes)
     return OutboxPublished(text=well_formed("\n\n".join(texts)), artifact=artifact)
-
-
-def _take_with_turn_identity(
-    takers: Mapping[str, JobOutbox], cfg: Mapping[str, Any], workspace_id: str | None
-) -> Callable[[JobOutbox, Outbox], Awaitable[OutboxPublished]]:
-    """DALTON-HOOK(channel-chart-snapshot): the chart-layer kind's lines are
-    published with the turn's identity, so DM chart snapshots persist pending in
-    the same transaction as the layers; every other kind goes to its taker."""
-    thread_id = str(cfg.get("thread_id")) if cfg.get("thread_id") else None
-    run_id = str(cfg.get("run_id")) if cfg.get("run_id") else None
-    user_id = str(cfg.get("user_id")) if cfg.get("user_id") else None
-    chart_take = takers.get(CHART_LAYER_KIND)
-
-    async def take(taker: JobOutbox, lines: Outbox) -> OutboxPublished:
-        if taker is chart_take and (thread_id or run_id or user_id):
-            from src.tools.chart_annotation.layers import publish_outbox
-
-            published = await publish_outbox(
-                lines,
-                workspace_id,
-                thread_id=thread_id,
-                run_id=run_id,
-                user_id=user_id,
-            )
-            return OutboxPublished(
-                text=published.text,
-                artifact={"chart_layers": published.layers} if published.layers else {},
-            )
-        return await taker(lines, workspace_id)
-
-    return take
 
 
 def job_outbox_takers() -> Mapping[str, JobOutbox]:

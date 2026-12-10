@@ -625,6 +625,7 @@ class SessionLifecycleMixin:
                 on_state_observed=on_state_observed,
                 skills_signature=skills_signature,
                 _attempt=_attempt + 1,
+                _stop_waits=_stop_waits,  # DALTON-HOOK(acquire-retry-bound)
                 assets_later=assets_later,
                 _wait_by=join_by,
             )
@@ -637,6 +638,7 @@ class SessionLifecycleMixin:
                 workspace_user_id=workspace_user_id,
                 on_state_observed=on_state_observed,
                 attempt=_attempt,
+                stop_waits=_stop_waits,  # DALTON-HOOK(acquire-retry-bound)
                 assets_later=assets_later,
                 skills_signature=skills_signature,
                 start_by=wait_by() if join_by is None else join_by,

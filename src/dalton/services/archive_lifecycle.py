@@ -397,7 +397,9 @@ async def settle_machine_stop_impl(
                     computer_id,
                     expected_archiving_owner=expected_archiving_owner,
                 )
-            else:
+            elif observed is None:
+                # A correction fenced on ``observed`` lost to a newer stop:
+                # the fence is that stop's, so it is left in place.
                 await _machines.clear_computer_archiving(computer_id)
         logger.info(
             "Computer %s was moved out of 'stopping' by another worker; "

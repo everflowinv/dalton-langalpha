@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextvars import ContextVar  # DALTON-HOOK(channel-chart-snapshot)
 from dataclasses import dataclass, field
 from typing import Any, assert_never
 
@@ -152,6 +153,14 @@ class Staged:
             )
 
 
+# DALTON-HOOK(channel-chart-snapshot): the turn a job's outbox is taken for
+# (thread_id, run_id, user_id), set by ``take_job_outbox`` around the installed
+# takers so the registered chart taker publishes with it.
+TURN_IDENTITY: ContextVar[tuple[str | None, str | None, str | None] | None] = ContextVar(
+    "chart_layers_turn_identity", default=None
+)
+
+
 async def publish_outbox(
     outbox: Outbox,
     workspace_id: str | None,
@@ -165,6 +174,10 @@ async def publish_outbox(
     the job has ended either way, and what went wrong is told in the text."""
     if not outbox:
         return Published()
+    # DALTON-HOOK(channel-chart-snapshot): the taken turn's identity when none is passed
+    turn = TURN_IDENTITY.get()
+    if turn is not None and not (thread_id or run_id or user_id):
+        thread_id, run_id, user_id = turn
     try:
         return await _publish(
             outbox,
