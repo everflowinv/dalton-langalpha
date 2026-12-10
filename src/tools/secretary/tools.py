@@ -59,6 +59,7 @@ _LISTED_WORKSPACE_FIELDS = (
     "status",
     "created_at",
     "last_activity_at",
+    "is_pinned",  # DALTON-HOOK(cos-workspace-switches): manage_workspaces pin / unpin reads it here
 )
 
 

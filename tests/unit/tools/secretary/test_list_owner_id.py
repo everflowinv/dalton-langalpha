@@ -37,6 +37,7 @@ async def test_workspace_list_rows_carry_only_what_a_hand_off_reads():
         "status": "running",
         "created_at": datetime(2026, 9, 30, 12, 0, tzinfo=timezone.utc),
         "last_activity_at": None,
+        "is_pinned": False,
         "config": {"mcp": {"servers": ["x"]}},
         "artifacts": [{"path": "report.md"}],
         "mcp_config_version": 4,
@@ -67,6 +68,7 @@ async def test_workspace_list_rows_carry_only_what_a_hand_off_reads():
             "status": "running",
             "created_at": "2026-09-30 12:00:00+00:00",
             "last_activity_at": None,
+            "is_pinned": False,
         }
     ]
 
