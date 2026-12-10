@@ -40,7 +40,6 @@ from src.dalton.services.member_removal_state import (
     MEMBER_REMOVAL_FORBIDDEN_DETAIL,
     is_user_access_revoked,
 )
-from src.dalton.settings import is_dalton_enabled
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -695,8 +694,6 @@ async def refuse_automation_if_member_removed(user_id: str | None) -> None:
     Raises :class:`src.server.services.account.AccountSuspended` so the executor settles the
     execution cleanly as ``Outcome.SUSPENDED`` (skipped, zero failure strike, no channel delivery).
     """
-    if not is_dalton_enabled():
-        return
     uid = str(user_id or "").strip()
     if not uid or is_company_system_user(uid):
         return
@@ -716,8 +713,6 @@ async def refuse_run_start_if_member_removed_tx(
     member is in an active blocking removal phase so START rolls back cleanly without
     truncating thread history or inserting conversation rows.
     """
-    if not is_dalton_enabled():
-        return
     uid = str(user_id or "").strip()
     if not uid or is_company_system_user(uid):
         return
@@ -737,8 +732,6 @@ async def is_notification_turn_blocked_by_member_removal(
     user_id: str | None,
 ) -> bool:
     """Upstream hook for ``post_notification_turn``: return True if ``user_id`` is in an active removal phase."""
-    if not is_dalton_enabled():
-        return False
     uid = str(user_id or "").strip()
     if not uid or is_company_system_user(uid):
         return False

@@ -141,12 +141,9 @@ async def read_thread_first_personal_segment(
     earliest ``turn_index`` in ``dalton_thread_integration_touches`` so later turns
     and task transcripts never leak personal calendar/mail content.
     """
-    from src.dalton.settings import is_dalton_enabled
     from src.server.database.pool import get_db_connection
     from src.server.utils.pg_sanitize import normalize_uuid
 
-    if not is_dalton_enabled():
-        return None
     tid = normalize_uuid(thread_id) if thread_id else None
     if tid is None:
         return None

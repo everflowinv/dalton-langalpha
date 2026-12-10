@@ -45,7 +45,6 @@ from src.dalton.services.purge_fence import (
 )
 from src.dalton.settings import (
     is_colleague_dispatch_enabled,
-    is_dalton_enabled,
     is_dalton_sharing_auth_enabled,
 )
 from src.server.database import pool as _db_pool
@@ -119,8 +118,6 @@ def mark_thread_personal_private_runtime(thread_id: str | None) -> None:
 
 def is_thread_personal_private_runtime(thread_id: str | None) -> bool:
     """Return True if ``thread_id`` is known in-process to carry personal integration data."""
-    if not is_dalton_enabled():
-        return False
     tid = _norm_runtime_thread_id(thread_id)
     if not tid:
         return False
@@ -143,8 +140,6 @@ async def is_thread_sse_log_redacted(
     conn: Any = None,
 ) -> bool:
     """Return True if SSE log payloads for ``thread_id`` must be omitted."""
-    if not is_dalton_enabled():
-        return False
     if is_thread_personal_private_runtime(thread_id):
         return True
     if not thread_id:
@@ -1030,8 +1025,6 @@ async def check_personal_thread_send_allowed(
     Only verified 1:1 DM destinations owned by ``caller_user_id`` are allowed;
     any group chat, Discord channel, or unverified destination is refused.
     """
-    if not is_dalton_enabled():
-        return True, None
     tid = normalize_uuid(thread_id) if thread_id else None
     uid = str(caller_user_id or "").strip()
     if tid is None or not uid:
@@ -1098,8 +1091,6 @@ async def check_personal_thread_dispatch_allowed(
     (no privacy-flag inheritance) with a clear user-facing explanation.
     """
     _ = target_workspace_id, target_thread_id
-    if not is_dalton_enabled():
-        return True, None
     src_tid = normalize_uuid(source_thread_id) if source_thread_id else None
     uid = str(caller_user_id or "").strip()
     if src_tid is None or not uid:
@@ -1173,8 +1164,6 @@ async def is_thread_personal_private(
     conn: Any = None,
 ) -> bool:
     """Return True iff ``conversation_threads.has_personal_integration_data`` is TRUE."""
-    if not is_dalton_enabled():
-        return False
     if meta is not None and "has_personal_integration_data" in meta:
         return bool(meta.get("has_personal_integration_data"))
     tid = normalize_uuid(thread_id)
@@ -1351,8 +1340,6 @@ async def enforce_personal_thread_owner_only(
     conn: Any = None,
 ) -> None:
     """Raise 404 ``Thread not found`` if a non-owner tries to access a personal-integration thread (§4.4 item 3)."""
-    if not is_dalton_enabled():
-        return
     uid = str(caller_user_id or "").strip()
     owner = str(
         thread_owner
@@ -1368,8 +1355,6 @@ async def enforce_personal_thread_owner_only(
 
 async def assert_thread_sharable_tx(conn: Any, thread_id: str) -> None:
     """Inside an active transaction, lock the thread row and refuse sharing if personal data is present."""
-    if not is_dalton_enabled():
-        return
     tid = normalize_uuid(thread_id)
     if tid is None:
         return

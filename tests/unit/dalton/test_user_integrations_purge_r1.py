@@ -18,7 +18,6 @@ from unittest.mock import create_autospec, patch
 import uuid
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-import psycopg
 import pytest
 
 from harness.agent.middleware.compaction.utils import (
@@ -74,23 +73,16 @@ from src.dalton.services.purge_fence import (
     PersonalDataPurgeInProgressError,
     assert_fork_source_not_purging_tx,
     assert_thread_not_purging_tx,
-    build_guarded_search_rows,
     check_thread_not_purging_fast,
-    check_writeback_fence_tx,
-    clip_purged_ranges_on_truncate_tx,
     clip_purged_turn_ranges,
     copy_personal_integration_state_for_fork_tx,
     fork_max_inclusive_turn,
-    is_personal_integration_thread,
     is_turn_in_purged_ranges,
     merge_turn_range,
     normalize_turn_ranges,
-    read_expected_purge_generation,
-    read_thread_purge_state,
     save_stored_transcript_fenced,
     should_skip_memory_extraction_for_thread,
     verify_writeback_fence_tx,
-    write_many_fenced,
 )
 from src.observability.private_query import (
     AccessLogQueryFilter,
@@ -1902,103 +1894,6 @@ async def test_partial_failures_decode_and_same_db_missing_checkpoints():
     ):
         with pytest.raises(RuntimeError, match="public.checkpoints"):
             await purge_mod.run_local_purge(pid)
-
-
-@pytest.mark.asyncio
-async def test_dalton_disabled_skips_all_purge_fence_sql(monkeypatch: pytest.MonkeyPatch):
-    """When DALTON_ENABLED=0, all upstream-facing purge_fence helpers execute zero Dalton SQL."""
-    from src.server.database import thread_transcripts as tt_db
-    from src.server.database.search import index as search_db
-
-    monkeypatch.setenv("DALTON_ENABLED", "0")
-    tid = str(uuid.uuid4())
-    dst_tid = str(uuid.uuid4())
-
-    conn = create_autospec(psycopg.AsyncConnection, instance=True)
-    cur = create_autospec(psycopg.AsyncCursor, instance=True)
-    conn.cursor.return_value.__aenter__.return_value = cur
-
-    class _NoSqlConn(_FakeConn):
-        async def execute(self, sql: str, params=None):
-            raise AssertionError(f"Unexpected SQL when DALTON_ENABLED=0: {sql}")
-
-    class _NoSqlCursor(_FakeCursor):
-        async def execute(self, sql: str, params=None):
-            raise AssertionError(f"Unexpected SQL when DALTON_ENABLED=0: {sql}")
-
-    no_sql_conn = _NoSqlConn(_NoSqlCursor())
-
-    @asynccontextmanager
-    async def _never_db(_conn=None):
-        yield no_sql_conn
-
-    with patch.object(purge_fence, "get_db_connection", _never_db):
-        for target_conn in (conn, no_sql_conn):
-            await check_thread_not_purging_fast(tid)
-            await assert_thread_not_purging_tx(target_conn, tid)
-            await assert_fork_source_not_purging_tx(target_conn, tid, cut_turn_index=0, expected_purge_gen=0)
-            assert await clip_purged_ranges_on_truncate_tx(target_conn, tid, 1) == []
-            await copy_personal_integration_state_for_fork_tx(
-                target_conn,
-                source_thread_id=tid,
-                target_thread_id=dst_tid,
-                cut=ThroughTurn(0),
-                kept_turn_indexes=[0],
-                run_map={},
-            )
-            assert await read_thread_purge_state(tid, conn=target_conn) is None
-            assert await read_expected_purge_generation(tid, conn=target_conn) is None
-            assert await verify_writeback_fence_tx(target_conn, tid, expected_purge_gen=0) is True
-            assert await check_writeback_fence_tx(target_conn, tid, expected_purge_gen=0) is True
-            assert await is_personal_integration_thread(tid, conn=target_conn) is False
-            assert await should_skip_memory_extraction_for_thread(tid, conn=target_conn) is False
-
-    conn.execute.assert_not_called()
-    cur.execute.assert_not_called()
-    assert no_sql_conn.executed == []
-    assert no_sql_conn._cursor.executed == []
-
-    # build_guarded_search_rows ignores purged ranges and returns expected_purge_gen=None
-    now = datetime.now(UTC)
-    src = search_db.TurnSource(0, str(uuid.uuid4()), "Q0", "user", now)
-    rows, gen = build_guarded_search_rows(
-        [src],
-        SimpleNamespace(texts={src.response_id: "A0"}, unread=set()),
-        (False, 5, [[0, 0]]),
-        lambda s: s or "",
-    )
-    assert gen is None
-    assert rows[0].user_text == "Q0"
-    assert rows[0].answer_text == "A0"
-
-    # save_stored_transcript_fenced skips fence SQL and calls save_stored directly
-    save_mock = create_autospec(tt_db.save_stored, return_value=True)
-    with patch.object(tt_db, "save_stored", save_mock):
-        assert await save_stored_transcript_fenced(
-            tid, "", "u1", SimpleNamespace(), {}, expected_purge_gen=0
-        ) is True
-    save_mock.assert_awaited_once()
-    assert "conn" not in save_mock.call_args.kwargs
-
-    # write_many_fenced runs plain executemany without calling verify_writeback_fence_tx
-    verify_mock = create_autospec(purge_fence.verify_writeback_fence_tx)
-    plain_cur = create_autospec(psycopg.AsyncCursor, instance=True)
-    plain_conn = create_autospec(psycopg.AsyncConnection, instance=True)
-    plain_conn.cursor.return_value.__aenter__.return_value = plain_cur
-
-    @asynccontextmanager
-    async def _plain_db(_conn=None):
-        yield plain_conn
-
-    from src.server.database import pool as pool_mod
-
-    with (
-        patch.object(pool_mod, "get_db_connection", _plain_db),
-        patch.object(purge_fence, "verify_writeback_fence_tx", verify_mock),
-    ):
-        await write_many_fenced("INSERT 1", [(1,)], "slice", thread_id=tid, expected_purge_gen=0)
-    verify_mock.assert_not_awaited()
-    plain_cur.executemany.assert_awaited_once()
 
 
 def test_restore_script_fails_before_any_mutation_when_reset_sql_missing(tmp_path: Path):

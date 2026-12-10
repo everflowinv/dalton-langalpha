@@ -999,11 +999,6 @@ async def test_start_boundary_serializes_with_phase1_and_refuses_before_fork_tru
     fake_db.patch_pools(monkeypatch)
     fake_db.add_removal(mode="trash_30d", phase="trashed", target_user_id=TARGET_UID)
 
-    monkeypatch.setattr(
-        runtime_stop_mod,
-        "is_dalton_enabled",
-        create_autospec(runtime_stop_mod.is_dalton_enabled, return_value=True),
-    )
 
     lock_ws_spy = create_autospec(ws_db.lock_run_workspace, return_value=False)
     truncate_spy = create_autospec(conv_db.truncate_thread_from_turn, return_value=0)
@@ -1040,11 +1035,6 @@ async def test_automation_executor_refuses_removed_member_as_suspended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``AutomationExecutor.execute()`` checks the removal ledger before starting delivery/turns and settles as ``Outcome.SUSPENDED``."""
-    monkeypatch.setattr(
-        runtime_stop_mod,
-        "is_dalton_enabled",
-        create_autospec(runtime_stop_mod.is_dalton_enabled, return_value=True),
-    )
     monkeypatch.setattr(
         runtime_stop_mod,
         "is_user_access_revoked",
@@ -1124,11 +1114,6 @@ async def test_post_notification_turn_drops_removed_and_checks_once_on_first_pos
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fix 6: ``post_notification_turn`` drops removed members with zero POSTs, and checks the ledger ONCE on a normal first POST."""
-    monkeypatch.setattr(
-        runtime_stop_mod,
-        "is_dalton_enabled",
-        create_autospec(runtime_stop_mod.is_dalton_enabled, return_value=True),
-    )
     import src.config.settings as app_settings_mod
 
     monkeypatch.setattr(
@@ -1906,11 +1891,6 @@ async def test_worker_local_mode_skips_supabase_http_and_lifecycle_start_stop(
         data_tokens_mod,
         "configured",
         create_autospec(data_tokens_mod.configured, return_value=False),
-    )
-    monkeypatch.setattr(
-        worker_mod,
-        "is_dalton_enabled",
-        create_autospec(worker_mod.is_dalton_enabled, return_value=True),
     )
     monkeypatch.setattr(
         worker_mod,
