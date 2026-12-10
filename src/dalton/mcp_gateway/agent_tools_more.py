@@ -39,7 +39,12 @@ from harness.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import service as coverage_service
 from src.dalton.coverage.workspace_create import create_workspace_for_web
-from src.dalton.mcp_gateway.guards import McpToolError, _release_redis_lock, run_tool
+from src.dalton.mcp_gateway.guards import (
+    McpToolError,
+    _release_redis_lock,
+    refused_dispatch,
+    run_tool,
+)
 from src.dalton.mcp_gateway.oauth import _db_get_grant, get_mcp_public_base_url
 from src.dalton.mcp_gateway.server import current_mcp_grant_id, current_mcp_principal
 from src.dalton.settings import get_dalton_public_app_url
@@ -1075,11 +1080,11 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     )
 
                 if status_code >= 400:
-                    raise McpToolError(
-                        "dispatch_failed",
-                        "后台建模任务派发失败，请稍后重试。",
-                        retryable=status_code >= 500,
-                        retry_after_s=10 if status_code >= 500 else None,
+                    raise await refused_dispatch(
+                        thread_id,
+                        request_key=request_key,
+                        status_code=status_code,
+                        message="后台建模任务派发失败，请稍后重试。",
                     )
 
                 resolved_tid = str(resp_data.get("thread_id") or thread_id)

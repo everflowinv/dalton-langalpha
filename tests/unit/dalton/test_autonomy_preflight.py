@@ -6124,6 +6124,7 @@ async def test_cnhk_31_filings_detected_as_truncated_across_script_and_probe(
             "announcementTitle": f"例行公告-{i:02d}",
             "announcementTime": ts_ms,
             "adjunctUrl": f"finalpage/2026-10-22/{i:02d}.PDF",
+            "announcementId": f"12000000{i:02d}",
         }
         for i in range(1, 31)
     ]
@@ -6153,6 +6154,7 @@ async def test_cnhk_31_filings_detected_as_truncated_across_script_and_probe(
     )
     assert script_out["ok"] is True
     assert script_out["count"] == 30
+    assert script_out["rows"][0]["announcement_id"] == "1200000001"
     assert script_out["page_size"] == 30
     assert script_out["pages_fetched"] == 1
     assert script_out["total_count"] == 31
@@ -6355,6 +6357,55 @@ def _load_cnhk_runtime_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
     dg_mod = importlib.util.module_from_spec(dg_spec)
     dg_spec.loader.exec_module(dg_mod)
     return fa_mod, dg_mod
+
+
+def test_cnhk_null_attachments_keep_distinct_rows_and_doc_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """adjunctUrl=null means no PDF; same-day same-title rows with different upstream ids stay apart."""
+    import importlib.util
+
+    fa_mod, _dg_mod = _load_cnhk_runtime_modules(monkeypatch)
+    real_resp_cls = fa_mod.requests.Response
+    ts_ms = int(datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    items = [
+        {
+            "announcementTitle": "董事会会议通告",
+            "announcementTime": ts_ms,
+            "adjunctUrl": None,
+            "announcementId": ann_id,
+        }
+        for ann_id in ("1200000101", "1200000102")
+    ]
+
+    def _fake_post(url: str, data: dict[str, Any] | None = None, headers: Any = None, timeout: float = 20) -> Any:
+        resp = create_autospec(real_resp_cls, instance=True)
+        resp.raise_for_status.return_value = None
+        if "topSearch" in url:
+            resp.json.return_value = [{"orgId": "9900000700"}]
+        else:
+            resp.json.return_value = {"announcements": items, "hasMore": False, "totalAnnouncement": 2}
+        return resp
+
+    monkeypatch.setattr(
+        fa_mod.requests, "post", create_autospec(fa_mod.requests.post, side_effect=_fake_post)
+    )
+    out = fa_mod.fetch_announcements(
+        "00700", limit=10, max_pages=1, date_from="2026-10-22", date_to="2026-10-22"
+    )
+    assert out["count"] == 2
+    assert [r["pdf_link"] for r in out["rows"]] == ["", ""]
+
+    ct_path = (
+        Path(__file__).resolve().parents[3]
+        / "scripts/dalton/research_runtime/extra_plugins/dalton-mcp-gateway/connector_tools.py"
+    )
+    ct_spec = importlib.util.spec_from_file_location("test_cnhk_connector_tools_null_pdf", ct_path)
+    assert ct_spec is not None and ct_spec.loader is not None
+    ct_mod = importlib.util.module_from_spec(ct_spec)
+    ct_spec.loader.exec_module(ct_mod)
+    doc_ids = [ct_mod._build_cnhk_doc_id("00700", r) for r in out["rows"]]
+    assert doc_ids[0] and doc_ids[1] and doc_ids[0] != doc_ids[1]
 
 
 @pytest.mark.asyncio

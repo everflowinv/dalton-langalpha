@@ -1139,6 +1139,95 @@ class TestRunCompanyModel:
         assert validated.request_key == str(parsed_uuid)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status_code", "expected_error", "deletes"),
+        [
+            (429, "rate_limited", True),
+            (500, "dispatch_failed", True),
+            (409, "conflict", False),
+        ],
+    )
+    async def test_refused_dispatch_removes_empty_thread_and_maps_error(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        expected_error: str,
+        deletes: bool,
+    ) -> None:
+        ws_id = str(uuid4())
+        created: list[dict[str, Any]] = []
+
+        async def _capture_thread(**kwargs: Any) -> dict[str, Any]:
+            created.append(kwargs)
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        monkeypatch.setattr(
+            agent_tools_more,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools_more.require_workspace_access,
+                spec_set=True,
+                return_value={"workspace_id": ws_id, "user_id": "ext-user-1", "is_home": False},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools_more.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools_more.tl_db.find_run_by_request_key,
+                spec_set=True,
+                return_value=None,
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools_more,
+            "_db_get_grant",
+            create_autospec(agent_tools_more._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools_more.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools_more.conv_db.create_thread,
+                spec_set=True,
+                side_effect=_capture_thread,
+            ),
+        )
+        delete_mock = create_autospec(
+            agent_tools_more.conv_db.delete_unused_thread, spec_set=True, return_value=True
+        )
+        monkeypatch.setattr(agent_tools_more.conv_db, "delete_unused_thread", delete_mock)
+        monkeypatch.setattr(
+            agent_tools_more,
+            "_dispatch_thread_message_asgi",
+            create_autospec(
+                agent_tools_more._dispatch_thread_message_asgi,
+                spec_set=True,
+                return_value=(status_code, {"detail": "refused"}),
+            ),
+        )
+
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("agent:run",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "run_company_model",
+                {"workspace_id": ws_id, "ticker": "NVDA", "mode": "update"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        assert _decode_result(res)["error"] == expected_error
+        assert len(created) == 1
+        if deletes:
+            delete_mock.assert_awaited_once()
+            assert delete_mock.await_args.args == (created[0]["conversation_thread_id"],)
+            assert delete_mock.await_args.kwargs["request_key"]
+        else:
+            delete_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_implicit_idempotency_and_task_concurrency_limit(
         self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
