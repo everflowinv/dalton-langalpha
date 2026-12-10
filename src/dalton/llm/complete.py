@@ -26,6 +26,7 @@ from src.dalton.budget.service import (
     resolve_user_budget_config,
 )
 from src.dalton.database.budget import (
+    _conservative_pricing_floor_usd,
     fetch_scoped_task_spend,
     resolve_effective_task_cap,
 )
@@ -212,17 +213,6 @@ def compute_invocation_id_and_hash(
     request_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     inv_digest = hashlib.sha256((f"{scope_ref}\n{canonical}").encode("utf-8")).hexdigest()[:40]
     return f"lj1:{inv_digest}", request_hash
-
-
-def _conservative_pricing_floor_usd() -> Decimal:
-    """Return the conservative USD floor retained when a one-shot cash call's pricing cannot be resolved."""
-    try:
-        floor = get_dalton_settings().budget.admission_floor_usd
-        if floor is not None and Decimal(str(floor)) > Decimal("0"):
-            return Decimal(str(floor)).quantize(Decimal("0.000001"))
-    except Exception:
-        pass
-    return Decimal("0.250000")
 
 
 async def _resolve_model_pricing_identity(
