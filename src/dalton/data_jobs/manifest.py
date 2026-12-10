@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import importlib.util
 import json
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -54,8 +55,6 @@ CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
 # - "stdout_text": the script prints a plain-text report to stdout
 # - "none": silent data refresh; stdout is never a notification
 PayloadSource = Literal["outbox_file", "stdout_json", "stdout_markdown", "stdout_text", "none"]
-# Core success/failure checks a task may name; ``src/dalton/data_jobs/evaluators.py`` registers each.
-EvaluatorName = Literal["bbg_data_pull", "cn_leverage", "megacap_relative_signal", "sentiment_dashboard"]
 
 
 class MonitorPanelDecl(BaseModel):
@@ -114,7 +113,12 @@ class DataTaskManifestEntry(BaseModel):
     payload_source: PayloadSource = "outbox_file"
     # Non-image files a report may attach (images are always allowed).
     text_attachments: list[Literal[".md", ".txt"]] = Field(default_factory=list)
-    evaluator: EvaluatorName | None = None
+    # A success/failure check registered in ``src/dalton/data_jobs/evaluators.py`` or the
+    # deployment's ``evaluators.py`` beside its manifest.
+    evaluator: str | None = None
+    # Text that, found in the output of a run that exited non-zero without a JSON reason,
+    # becomes the run's failure reason and code.
+    exit_failure_markers: list[str] = Field(default_factory=list)
     # Host tasks: "bridge" lets the host bridge pick its built-in command instead of
     # sending the manifest argv and cwd.
     host_command: Literal["manifest", "bridge"] = "manifest"
@@ -182,9 +186,17 @@ class DataTaskManifest(BaseModel):
     """Collection of the 19 OC-1 deterministic data tasks."""
 
     tasks: list[DataTaskManifestEntry]
-    # Settings this deployment's task scripts read, forwarded into task containers
-    # alongside Core's own (``task_config.CORE_DATA_TASK_KEY_SPECS``).
-    forwarded_env: list[str] = Field(default_factory=list)
+    # Settings this deployment's task scripts need, forwarded into task containers
+    # alongside Core's own (``task_config.CORE_DATA_TASK_KEY_SPECS``). An entry is a setting
+    # name, or a list of the setting followed by its older names. The seed preflight
+    # (``scripts/dalton/seed_openclaw_data.sh``) requires each one to be set.
+    forwarded_env: list[str | list[str]] = Field(default_factory=list)
+    # Settings forwarded the same way that a script falls back from when unset.
+    forwarded_env_optional: list[str] = Field(default_factory=list)
+    # A setting, then its older names, whose value is a Feishu group the deployment's own
+    # helper posts cards to and mirrors; automation completion notifications aimed at that
+    # group are skipped (``src/dalton/database/automation_notifications.py``).
+    automation_skip_chat_env: list[str] = Field(default_factory=list)
 
     def by_job_key(self) -> dict[str, DataTaskManifestEntry]:
         return {t.job_key: t for t in self.tasks}
@@ -214,12 +226,44 @@ def discord_mirror_enabled(job_key: str) -> bool:
     return bool(entry is not None and entry.discord_mirror)
 
 
-def manifest_forwarded_env_keys() -> tuple[str, ...]:
-    """Return ``forwarded_env`` plus every task's ``message_target.env``, in manifest order."""
+def manifest_required_env_specs() -> tuple[tuple[str, ...], ...]:
+    """Return each required setting as ``(name, *older_names)``.
+
+    ``forwarded_env`` entries first, then every task's ``message_target.env``, without repeats.
+    """
     manifest = load_data_task_manifest()
-    keys = [*manifest.forwarded_env]
-    keys.extend(t.message_target.env for t in manifest.tasks if t.message_target is not None)
+    specs: list[tuple[str, ...]] = []
+    for item in manifest.forwarded_env:
+        specs.append((item,) if isinstance(item, str) else tuple(item))
+    specs.extend((t.message_target.env,) for t in manifest.tasks if t.message_target is not None)
+    seen: set[str] = set()
+    unique: list[tuple[str, ...]] = []
+    for spec in specs:
+        if spec and spec[0] not in seen:
+            seen.add(spec[0])
+            unique.append(spec)
+    return tuple(unique)
+
+
+def manifest_forwarded_env_keys() -> tuple[str, ...]:
+    """Return every setting name the manifest forwards into task containers, in manifest order."""
+    keys = [key for spec in manifest_required_env_specs() for key in spec]
+    keys.extend(load_data_task_manifest().forwarded_env_optional)
     return tuple(dict.fromkeys(keys))
+
+
+def automation_skip_chat_id() -> str:
+    """Return the bare Feishu chat id named by ``automation_skip_chat_env``, or ``""``.
+
+    The first setting with a value wins; ``feishu:chat:<id>`` and a bare ``oc_`` id both work.
+    """
+    for key in load_data_task_manifest().automation_skip_chat_env:
+        raw = os.getenv(key, "").strip()
+        if raw.lower().startswith("feishu:chat:"):
+            raw = raw.split(":", 2)[-1].strip()
+        if raw:
+            return raw
+    return ""
 
 
 @lru_cache(maxsize=4)

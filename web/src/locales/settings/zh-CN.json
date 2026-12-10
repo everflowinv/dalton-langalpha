@@ -1433,11 +1433,14 @@
       "addVariantTitle": "新增提供商变体",
       "editVariantTitle": "编辑提供商变体：{{name}}",
       "sheetRevisionHint": "基于目录版本 v{{revision}} 修改",
-      "group1Title": "① 身份与提供商",
-      "group2Title": "② 价格、来源与任务成本",
-      "group3Title": "③ 窗口与输入模态",
-      "group4Title": "④ 思考强度与协议写法",
-      "group5Title": "⑤ 三项评分、所属系列与引导精选",
+      "basicGroupTitle": "常用",
+      "advancedToggle": "高级",
+      "advancedHint": "提示词与可见性、价格、输出上限、思考档位、评分等",
+      "group1Title": "提示词与可见性",
+      "group2Title": "价格、来源与任务成本",
+      "group3Title": "输出上限、压缩与输入模态",
+      "group4Title": "思考档位与协议写法",
+      "group5Title": "三项评分、所属系列与引导精选",
       "providerLabel": "提供商",
       "modelKeyLabel": "模型键（model_key）",
       "displayNameLabel": "展示名称",
@@ -1526,7 +1529,7 @@
       "editCommentPlaceholder": "例如：更新 2026-11 官方费率与评分",
       "requiredIdentityMissing": "请填写模型键、提供商和上游模型 ID。",
       "maxTokensExceedsContext": "最大输出 token 数需小于或等于上下文窗口。",
-      "cashPricingRequired": "现金计费模型请填写输入和输出单价。",
+      "cashPricingRequired": "现金计费模型请填写输入和输出单价（在「高级 → 价格、来源与任务成本」里）。",
       "modelSaveSuccess": "已保存「{{name}}」并立即生效。",
       "testCallAction": "测试调用",
       "testingCall": "正在探测…",
@@ -1663,5 +1666,6 @@
   "portal": {
     "unavailable": "账户页面无法在此处打开。",
     "openInNewTab": "在新标签页中打开"
-  }
+  },
+  "capabilitiesUnread": "无法读取部署设置，部分设置项暂时没有显示。"
 }

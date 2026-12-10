@@ -28,7 +28,8 @@
 | `notify_enabled` / `enabled` | 默认通知开关与初始启用状态 | 控制跑完要不要发通知、要不要自动排期 |
 | `payload_source` | `"outbox_file"`（默认）\| `"stdout_json"` \| `"stdout_markdown"` \| `"stdout_text"` \| `"none"` | 通知内容从哪取：脚本写的 outbox 文件、标准输出里的 JSON / Markdown / 纯文本；`"none"` 表示不从标准输出取通知内容（脚本自己写出的 outbox 仍会读取；发不发由 `notify_enabled` 等决定） |
 | `text_attachments` | 列表，取值 `".md"`、`".txt"`（默认空） | 通知可附带的非图片文件类型；图片总是可以附带 |
-| `evaluator` | `"bbg_data_pull"` \| `"cn_leverage"` \| `"megacap_relative_signal"` \| `"sentiment_dashboard"` \| `null`（默认） | 退出码 0 之后再做的成败核对，实现登记在 `src/dalton/data_jobs/evaluators.py`；留空时退出码 0 即成功 |
+| `evaluator` | 判定器名 \| `null`（默认） | 退出码 0 之后再做的成败核对。核心提供 `"cn_leverage"`、`"megacap_relative_signal"`、`"sentiment_dashboard"`（`src/dalton/data_jobs/evaluators.py:EVALUATOR_REGISTRY`）；部署在清单旁的 `evaluators.py` 里登记自己的判定器（`EVALUATORS`，如 Everflow 的 `"bbg_data_pull"`），核心按文件路径加载并合并。留空时退出码 0 即成功 |
+| `exit_failure_markers` | 字符串列表（默认空） | 运行以非零退出码结束、输出里又没有 JSON 失败原因时，输出中出现的第一个标记文本就是这次失败的原因和失败码 |
 | `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主机桥接；`"bridge"` 让桥接跑它内置的命令 |
 | `monitor_panels` | 面板列表（默认空），每项含 `slug`、`title`、`category`、`rel_dir` 等 | 任务跑完后发布哪些看板面板，字段见 [monitors.md](./monitors.md) §3 |
 | `monitor_failure_state_dir` | 数据目录下的相对路径 \| `null`（默认） | 面板发布失败时，从这个目录的 `index_meta.json`、`status.json` 读出数据日期与失败原因，补进失败提示 |
@@ -36,7 +37,11 @@
 | `message_target` | `{channel: "discord" \| "feishu", env: <设置名>}` \| `null` | 拼好的消息发到哪：`env` 写保存目标编号的设置名，取值依次读环境变量、工作区 `config/data_tasks.env`、部署默认值 `everflow_defaults.yaml` |
 | `discord_mirror` | 布尔（默认 `false`） | 主消息发出后，再把本次运行快照里的 Discord 副本（`writeback/etf_mirror.json`）发到快照记录的目标 |
 
-清单顶层的 `forwarded_env`（设置名列表）与各任务 `message_target.env` 一起，转发进临时任务容器；核心自己转发的设置名见 `task_config.CORE_DATA_TASK_KEY_SPECS`。
+清单顶层还有三个字段：
+
+- `forwarded_env`：任务脚本需要的设置。每项是一个设置名，或「设置名 + 旧名」的列表。它们与各任务的 `message_target.env` 一起转发进临时任务容器，也是 `scripts/dalton/seed_openclaw_data.sh` 预检要求写进 `config/data_tasks.env` 的必填键（`manifest.manifest_required_env_specs`）。核心自己转发的设置名见 `task_config.CORE_DATA_TASK_KEY_SPECS`。
+- `forwarded_env_optional`：同样转发进任务容器的设置名；脚本在没设置时用自己的默认值，预检不要求。
+- `automation_skip_chat_env`：一个设置名及其旧名，第一个有值的设置给出一个飞书群。部署自己的卡片脚本往这个群发卡片并负责镜像，所以发往这个群的自动化完成通知直接跳过（跳过码 `chat_mirror_pending`）。
 
 ## 3. 容器执行器与宿主机执行器
 

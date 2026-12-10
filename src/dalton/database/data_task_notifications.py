@@ -20,6 +20,7 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 
 from src.dalton.channel_targets import parse_channel_target
+from src.dalton.channels.card_sender import card_item_kinds
 from src.dalton.data_jobs.container_runner import (
     DataTaskPathMap,
     build_path_map,
@@ -324,6 +325,7 @@ def _resolved_plan_from_report_items(
 ) -> ResolvedDataTaskPlan | None:
     """Build an in-memory native plan from saved report items. No artifact files."""
     built: list[DataTaskDeliveryItem] = []
+    card_kinds = card_item_kinds()
     for raw in items:
         if not isinstance(raw, Mapping):
             return None
@@ -334,7 +336,7 @@ def _resolved_plan_from_report_items(
             return None
         if isinstance(raw.get("item_index"), bool):
             return None
-        if kind == "feishu_card":
+        if kind in card_kinds:
             card = raw.get("card")
             images = raw.get("images")
             if not isinstance(card, Mapping) or images not in (None, [], ()):
@@ -344,7 +346,7 @@ def _resolved_plan_from_report_items(
             built.append(
                 DataTaskDeliveryItem(
                     item_index=index,
-                    kind="feishu_card",
+                    kind=kind,
                     card=dict(card),
                     images=(),
                     artifact=None,

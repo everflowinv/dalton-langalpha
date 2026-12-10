@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ModalShell } from '@/components/ui/ModalShell';
+import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { DaltonInlineNotice, DaltonStatusBadge } from '@/components/dalton/primitives';
 import type { TeamCatalogModelItem } from '@/pages/Settings/utils/daltonApi';
@@ -18,7 +19,7 @@ export interface TeamModelRetireDialogProps {
   model: TeamCatalogModelItem | null;
   revision: number;
   activeModels: readonly TeamCatalogModelItem[];
-  isLastVisibleCuratedEverflow?: boolean;
+  isLastVisibleCuratedModel?: boolean;
   onRetired?: (modelKey: string, replacedCount: number) => void;
 }
 
@@ -29,7 +30,7 @@ export function TeamModelRetireDialog({
   model,
   revision,
   activeModels,
-  isLastVisibleCuratedEverflow = false,
+  isLastVisibleCuratedModel = false,
   onRetired,
 }: TeamModelRetireDialogProps) {
   const { t } = useTranslation();
@@ -73,7 +74,7 @@ export function TeamModelRetireDialog({
 
   const canSubmit =
     !retireMutation.isPending &&
-    (!isLastVisibleCuratedEverflow || confirmLastCurated) &&
+    (!isLastVisibleCuratedModel || confirmLastCurated) &&
     (!hasReplaceableRefs || Boolean(successorModel.trim()) || (onlySubagentRefs && clearSubagentModel));
 
   const handleSubmit = async () => {
@@ -145,7 +146,7 @@ export function TeamModelRetireDialog({
           <DaltonStatusBadge tone="neutral" label={model.provider_display_name || model.provider} />
         </div>
 
-        {isLastVisibleCuratedEverflow && (
+        {isLastVisibleCuratedModel && (
           <DaltonInlineNotice tone="warning" testId="retire-last-curated-warning">
             <div className="space-y-2">
               <div>{t('settings:dalton.teamCatalog.lastCuratedRetireWarning')}</div>
@@ -252,7 +253,7 @@ export function TeamModelRetireDialog({
           >
             {t('settings:dalton.teamCatalog.retireSuccessorLabel')}
           </label>
-          <select
+          <Select
             id="retire-successor-select"
             value={successorModel}
             disabled={retireMutation.isPending || clearSubagentModel}
@@ -261,12 +262,6 @@ export function TeamModelRetireDialog({
               if (e.target.value) setClearSubagentModel(false);
             }}
             data-testid="retire-successor-select"
-            className="w-full rounded-md border px-3 py-2 text-base md:text-sm"
-            style={{
-              backgroundColor: 'var(--color-bg-input)',
-              borderColor: 'var(--color-border-muted)',
-              color: 'var(--color-text-primary)',
-            }}
           >
             <option value="">{t('settings:dalton.teamCatalog.retireNoSuccessorOption')}</option>
             {successorOptions.map((opt) => (
@@ -274,7 +269,7 @@ export function TeamModelRetireDialog({
                 {opt.display_name} ({opt.model_key})
               </option>
             ))}
-          </select>
+          </Select>
           <p className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
             {t('settings:dalton.teamCatalog.retireSuccessorHint')}
           </p>

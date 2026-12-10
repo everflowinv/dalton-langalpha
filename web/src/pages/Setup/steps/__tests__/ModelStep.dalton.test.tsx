@@ -1,6 +1,6 @@
 // DALTON-HOOK(team-model-catalog): verify ModelStep holds non-admin members on contact-admin notice when Everflow curated setup is empty while preserving policy-permitted connections/subscriptions for admins
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AccountPolicy } from '@/types/api';
@@ -28,6 +28,41 @@ const h = vi.hoisted(() => ({
     retry: vi.fn(),
   },
 }));
+
+// DALTON-HOOK(standalone-core): Everflow capability fallback; `capsRead` lets a case make the read fail
+const capsRead = vi.hoisted(() => ({ status: 'ready' as 'ready' | 'failed', retry: vi.fn() }));
+// Capabilities as an Everflow deployment reports them (every capability except
+// the opt-in ones): the test build is an upstream one, which turns Dalton-only
+// capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  return {
+    ...actual,
+    useCapabilities: (): import('@/hooks/useCapabilities').UseCapabilitiesResult => ({
+      profile: 'everflow',
+      capabilities,
+      hasCapability: (req) => actual.hasRequiredCapability(capabilities, req),
+      capabilityState: (id) => (capsRead.status === 'failed' ? 'unknown' : capabilities.has(id) ? 'on' : 'off'),
+      status: capsRead.status,
+      retry: capsRead.retry,
+      brandName: 'Everflow',
+      fingerprint: null,
+      tickerLogosEnabled: true,
+      marketEnabled: true,
+      artifactCommentsEnabled: true,
+      deliveryDismissSupported: true,
+      isLoading: false,
+      isLoaded: true,
+      isCoreBuild: false,
+      isEverflowBuild: true,
+    }),
+  };
+});
 
 vi.mock('@/config/brand', () => ({
   isDaltonBuild: true,
@@ -122,6 +157,7 @@ function renderModelStep() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  capsRead.status = 'ready';
   h.models = 'langalpha_models';
   h.policy = null;
   h.planGroups = [];
@@ -193,6 +229,20 @@ describe('ModelStep (Dalton curated setup alignment)', () => {
     expect(screen.getByRole('button', { name: /Google Antigravity/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /ChatGPT/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Claude/i })).toBeInTheDocument();
+  });
+
+  // DALTON-HOOK(standalone-core): a failed capability read shows the unread prompt, whose retry re-reads capabilities
+  it('shows the capabilities-unread prompt with a retry on SubscriptionStep when capabilities could not be read', () => {
+    capsRead.status = 'failed';
+    h.models = 'subscription_or_key';
+    h.team.canManage = true;
+    h.team.daltonSetupCandidates = ['gemini-4-neon-high-oauth'];
+    h.team.daltonCuratedProviders = ['antigravity-oauth', 'claude-oauth', 'codex-oauth'];
+    renderModelStep();
+    expect(screen.getByTestId('capabilities-unread')).toHaveTextContent(/Couldn't read this deployment's settings|无法读取部署设置/);
+    expect(screen.queryByRole('button', { name: /Google Antigravity/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^(Retry|重试)$/ }));
+    expect(capsRead.retry).toHaveBeenCalledTimes(1);
   });
 
   it('advances Core profile to /setup/default when confirmed tool-calling fallback models are available', () => {

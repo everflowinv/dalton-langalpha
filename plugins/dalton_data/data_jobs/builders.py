@@ -9,6 +9,7 @@ exists beside the task manifest and merges ``MESSAGE_BUILDERS`` and
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import re
@@ -637,6 +638,132 @@ def _update_news_seen(path: Path, news: Mapping[str, Any], *, now: float) -> Non
     _atomic_write_bytes(path, _openclaw_json_bytes(seen, default=str))
 
 
+def _discord_target_from_mirror(raw: Mapping[str, Any]) -> str | None:
+    channel = str(raw.get("channel") or "").strip().lower()
+    target = str(raw.get("target") or "").strip()
+    if channel != "discord" or not target:
+        return None
+    if target.startswith("discord:"):
+        return target
+    if target.startswith("user:") or target.startswith("channel:"):
+        return f"discord:{target}"
+    return None
+
+
+def _load_eve_tracking_mirror(workspace: Path):
+    script = Path(workspace) / "scripts" / "eve_tracking_mirror.py"
+    if script.is_symlink() or not script.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("dalton_eve_tracking_mirror", script)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _snapshot_mirror_images(workspace: Path, snap_dir: Path, image_paths: Any) -> list[dict[str, Any]]:
+    saved: list[dict[str, Any]] = []
+    if not isinstance(image_paths, list):
+        return saved
+    for raw in image_paths:
+        try:
+            src = _contained(workspace, str(raw), must_exist=True)
+        except ValueError:
+            continue
+        if src.is_symlink() or not src.is_file():
+            continue
+        data = src.read_bytes()
+        if not data:
+            continue
+        filename = f"{len(saved)}-{src.name}"
+        _atomic_write_bytes(snap_dir / "media" / filename, data)
+        saved.append(
+            {
+                "filename": src.name,
+                "rel": f"writeback/media/{filename}",
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    return saved
+
+
+def _capture_etf_mirror(
+    payload: Mapping[str, Any],
+    spec: dict[str, Any],
+    workspace: Path,
+    snap_dir: Path,
+) -> None:
+    """Snapshot Discord text. A missing helper or a declined mirror does not raise."""
+    card: dict[str, Any] | None = None
+    cards = payload.get("feishu_cards")
+    if isinstance(cards, list) and cards and isinstance(cards[0], Mapping):
+        raw_card = cards[0].get("card")
+        if isinstance(raw_card, Mapping):
+            card = dict(raw_card)
+    module = _load_eve_tracking_mirror(workspace)
+    skipped = True
+    messages: list[str] = []
+    targets: list[str] = []
+    images: list[dict[str, Any]] = []
+    if module is None:
+        logger.warning("ETF Discord mirror helper is missing; Feishu card will still be sent")
+    elif card is None:
+        logger.warning("ETF Discord mirror has no card to copy; Feishu card will still be sent")
+    else:
+        try:
+            config = module.load_config()
+            chat_id = str(spec.get("chat_id") or "")
+            receive_id_type = str(spec.get("receive_id_type") or "chat_id")
+            if module.should_mirror(chat_id, receive_id_type, config):
+                text, image_paths = module.card_to_text(card)
+                messages = [str(item) for item in module.chunk(text) if str(item)]
+                for raw_target in config.get("targets") or []:
+                    if not isinstance(raw_target, Mapping):
+                        continue
+                    mapped = _discord_target_from_mirror(raw_target)
+                    if mapped and mapped not in targets:
+                        targets.append(mapped)
+                images = _snapshot_mirror_images(workspace, snap_dir, image_paths)
+                skipped = False
+        except Exception as exc:
+            logger.warning("ETF Discord mirror snapshot skipped: %s", exc)
+            skipped = True
+            messages = []
+            targets = []
+            images = []
+    record = {"skipped": skipped, "messages": messages, "targets": targets, "images": images}
+    _atomic_write_bytes(
+        snap_dir / "etf_mirror.json",
+        json.dumps(record, ensure_ascii=False).encode("utf-8"),
+    )
+    spec["mirror_skipped"] = skipped
+    spec["targets"] = targets
+    spec["snapshot_rel"] = "writeback/etf_mirror.json"
+
+
+
+def _etf_mirror_targets(
+    _workspace: Path, _spec: Mapping[str, Any], run_artifacts_dir: Path | None
+) -> list[str]:
+    snap_dir = _writeback_snapshot_dir(run_artifacts_dir)
+    raw = _read_json_file(snap_dir / "etf_mirror.json")
+    if not isinstance(raw, dict):
+        raise ValueError("ETF Discord 快照不是对象")
+    if raw.get("skipped") is True:
+        return []
+    targets = raw.get("targets")
+    if not isinstance(targets, list):
+        raise ValueError("ETF Discord 快照缺少目标")
+    cleaned: list[str] = []
+    for item in targets:
+        text = str(item or "").strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
 # Names a task may give in the manifest's ``message_builder``.
 MESSAGE_BUILDERS = {
     "fde_weekly": _build_fde_weekly,
@@ -647,4 +774,6 @@ MESSAGE_BUILDERS = {
 DELIVERY_WRITEBACKS = {
     "ai_chain_daily_push": (_capture_ai_chain_snapshot, _write_ai_chain_sent),
     "semi_rescue_alert": (_capture_semi_snapshot, _write_semi_rescue_state),
+    # The ETF card's Discord copy, made by the workspace's mirror helper (``discord_mirror`` in the manifest).
+    "etf_discord_mirror": (_capture_etf_mirror, _etf_mirror_targets),
 }

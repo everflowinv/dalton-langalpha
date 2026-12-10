@@ -20,8 +20,15 @@ from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import get_user_tier
-from src.dalton.channel_targets import ChannelTarget, parse_channel_target
-from src.dalton.channels.card_sender import card_sender_for
+from src.dalton.channel_targets import (
+    PLATFORMS,
+    TARGET_FORMATS,
+    is_group_target,
+    is_unprompted_dm,
+    parse_channel_target,
+    target_format_error,
+)
+from src.dalton.channels.card_sender import card_sender_for, card_senders
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
     GENERAL_CARD_REPORT_PROFILE,
@@ -389,7 +396,7 @@ def _format_dm_target(platform: str, platform_user_id: str) -> str | None:
     uid = str(platform_user_id or "").strip()
     if not uid:
         return None
-    if plat in {"feishu", "discord", "weixin"}:
+    if plat in PLATFORMS:
         return f"{plat}:user:{uid}"
     return None
 
@@ -400,16 +407,6 @@ def _binding_to_notify_target(platform: str, chat_address: str) -> str | None:
     if parsed is None or parsed.platform != plat or parsed.kind != "group":
         return None
     return parsed.canonical
-
-
-_MALFORMED_TARGET_LABELS = (
-    ("feishu:oc_", "飞书群"),
-    ("feishu:chat:", "飞书群"),
-    ("feishu:user:", "飞书私信"),
-    ("discord:channel:", "Discord 频道"),
-    ("discord:user:", "Discord 私信"),
-    ("weixin:user:", "微信私信"),
-)
 
 
 def parse_delivery_target(raw_target: str) -> tuple[str, str, str, str]:
@@ -424,21 +421,7 @@ def parse_delivery_target(raw_target: str) -> tuple[str, str, str, str]:
     parsed = parse_channel_target(cleaned)
     if parsed is not None and not parsed.is_self:
         return parsed.canonical, parsed.platform, parsed.kind, parsed.ident
-    for prefix, label in _MALFORMED_TARGET_LABELS:
-        if cleaned.startswith(prefix):
-            raise ReportDeliveryError(f"非法的{label}目标格式: {raw_target!r}", code="invalid_target")
-
-    # Group-shaped identifiers from unsupported or generic channels must not be
-    # treated as authorized groups.
-    if ":chat:" in cleaned or ":channel:" in cleaned or cleaned.endswith(":@me"):
-        raise ReportDeliveryError(
-            f"暂不支持该目标格式 {raw_target!r}；仅支持 feishu:chat:oc_* / feishu:user:ou_* / discord:channel:* / discord:user:* / weixin:user:*",
-            code="invalid_target",
-        )
-    raise ReportDeliveryError(
-        f"非法的发送目标格式 {raw_target!r}；应使用 feishu:chat:oc_* / feishu:user:ou_* / discord:user:* / discord:channel:* / weixin:user:*",
-        code="invalid_target",
-    )
+    raise ReportDeliveryError(target_format_error(raw_target), code="invalid_target")
 
 
 async def list_caller_dm_identities(
@@ -490,9 +473,10 @@ async def list_caller_dm_identities(
                 "platform": plat,
                 "platform_user_id": puid,
                 "target": target,
-                "supports_report_cards": plat == "feishu",
-                "supports_text_targets": plat in {"feishu", "discord", "weixin"},
-                "supports_failure_targets": plat in {"feishu", "discord", "weixin"},
+                # Report cards need the channel's card sender; every channel takes text.
+                "supports_report_cards": card_sender_for(target, enabled_only=False) is not None,
+                "supports_text_targets": True,
+                "supports_failure_targets": True,
             }
         )
     return result
@@ -694,7 +678,7 @@ def _group_targets_from_profile(profile: Mapping[str, Any] | None) -> list[str]:
             continue
         for item in vals:
             s = str(item or "").strip()
-            if (s.startswith("feishu:chat:") or s.startswith("discord:channel:")) and s not in seen:
+            if is_group_target(s) and s not in seen:
                 seen.add(s)
                 groups.append(s)
     return groups
@@ -722,7 +706,7 @@ async def _resolve_admin_target_map(
                 targets = [
                     str(item["target"])
                     for item in identities
-                    if item.get("platform") in {"feishu", "discord"} and item.get("target")
+                    if item.get("target") and is_unprompted_dm(str(item["target"]))
                 ]
             except Exception:
                 targets = []
@@ -1259,7 +1243,7 @@ async def notify_owner_missing_report_profile_once(
     def _collect(items: Sequence[str]) -> None:
         for item in items:
             s = str(item or "").strip()
-            if (s.startswith("feishu:user:") or s.startswith("discord:user:")) and s not in seen:
+            if is_unprompted_dm(s) and s not in seen:
                 seen.add(s)
                 dm_targets.append(s)
 
@@ -1274,7 +1258,7 @@ async def notify_owner_missing_report_profile_once(
                 [
                     str(item["target"])
                     for item in identities
-                    if item.get("platform") in {"feishu", "discord"} and item.get("target")
+                    if item.get("target") and is_unprompted_dm(str(item["target"]))
                 ]
             )
         except Exception:
@@ -2489,8 +2473,9 @@ async def check_target_for_sender(
                     )
 
     parsed = parse_channel_target(canonical)
-    # Checking a saved target does not depend on the channel switch.
-    sender = card_sender_for(parsed, enabled_only=False) if parsed else None
+    # Only a channel that is on checks membership (and calls its API); the label
+    # does not depend on the switch.
+    sender = card_sender_for(parsed) if parsed else None
     if caller_tier != "admin" or require_group_membership:
         if sender is None:
             raise ReportDeliveryError(
@@ -2504,7 +2489,8 @@ async def check_target_for_sender(
             raise ReportDeliveryError(denial.message, code=denial.code)
 
     chat_name = str(binding.get("chat_name") or "").strip()
-    kind_label = sender.group_label if sender is not None else "频道"
+    label_sender = card_sender_for(parsed, enabled_only=False) if parsed else None
+    kind_label = label_sender.group_label if label_sender is not None else "频道"
     label = (
         f"{chat_name}（{kind_label}，{canonical}）"
         if chat_name and chat_name != canonical
@@ -2627,8 +2613,12 @@ async def precheck_report_profile_change(
 
     parsed_ok, parse_err = parse_report_profile({"report_profile": new_profile})
     if parse_err or parsed_ok is None:
+        card_formats = " / ".join(
+            fmt for sender in card_senders(enabled_only=False) for fmt in sender.card_target_formats
+        )
         raise ReportDeliveryError(
-            "发送目标格式与 report_profile 规则不兼容：report_targets 仅支持 feishu:chat:oc_* / feishu:user:ou_*，text_targets 与 failure_targets 支持飞书/Discord/微信，且至少需有一个有效报告/文字目标。",
+            f"发送目标格式与 report_profile 规则不兼容：report_targets 仅支持 {card_formats or '卡片渠道的目标'}，"
+            f"text_targets 与 failure_targets 支持 {' / '.join(TARGET_FORMATS)}，且至少需有一个有效报告/文字目标。",
             code="profile_invalid",
         )
 
@@ -2866,7 +2856,10 @@ async def get_report_delivery_config(
     caller_identities: dict[str, str] = {}
 
     available_groups: list[dict[str, Any]] = []
-    to_verify: dict[str, tuple[Any, list[ChannelTarget]]] = {}
+    # Per channel: the sender, and the entries waiting for its membership answer by
+    # canonical target (two bindings of one group written in different address
+    # forms share one target and one check).
+    to_verify: dict[str, tuple[Any, dict[str, list[dict[str, Any]]]]] = {}
     for binding in bindings:
         plat = binding["platform"]
         entry: dict[str, Any] = {
@@ -2876,8 +2869,9 @@ async def get_report_delivery_config(
             "workspace_id": binding["workspace_id"],
         }
         parsed = parse_channel_target(binding["target"])
+        # A channel that is off has no sender here, so its API is not called.
         sender = (
-            card_sender_for(parsed, enabled_only=False)
+            card_sender_for(parsed)
             if parsed is not None and caller_tier != "admin"
             else None
         )
@@ -2904,26 +2898,26 @@ async def get_report_delivery_config(
                     entry["selectable"] = False
                     entry["membership_status"] = "workspace_forbidden"
                 else:
-                    to_verify.setdefault(sender.platform, (sender, []))[1].append(parsed)
+                    pending = to_verify.setdefault(sender.platform, (sender, {}))[1]
+                    pending.setdefault(binding["target"], []).append(entry)
         else:
             entry["selectable"] = False
             entry["membership_status"] = "admin_only_channel"
         available_groups.append(entry)
 
-    entries_by_target = {entry["target"]: entry for entry in available_groups}
-    for platform, (sender, group_targets) in to_verify.items():
+    for platform, (sender, pending) in to_verify.items():
         checked = await sender.group_membership_statuses(
             caller_identities[platform],
-            group_targets,
+            [parse_channel_target(target) for target in pending],
             concurrency=group_check_concurrency,
             total_timeout_s=group_check_total_timeout_s,
         )
         for target_key, (ok, status_code, err_msg) in checked.items():
-            entry = entries_by_target[target_key]
-            entry["selectable"] = ok
-            entry["membership_status"] = status_code
-            if not ok and err_msg and status_code != "not_member":
-                entry["membership_error"] = err_msg
+            for entry in pending.get(target_key, []):
+                entry["selectable"] = ok
+                entry["membership_status"] = status_code
+                if not ok and err_msg and status_code != "not_member":
+                    entry["membership_error"] = err_msg
 
     default_failure_targets: list[str] = []
     if caller_tier == "admin":

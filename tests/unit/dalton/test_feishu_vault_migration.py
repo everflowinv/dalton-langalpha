@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from typing import Any
 from unittest.mock import create_autospec
 
-import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -444,7 +443,6 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
     monkeypatch.delenv("DALTON_FEISHU_APP_SECRET", raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
     reset_active_snapshot_for_test()
-    feishu_membership.clear_feishu_tenant_token_cache()
 
     try:
         set_active_snapshot(
@@ -475,32 +473,17 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
             }
         }
 
-        # 2. report_delivery.py uses resolve_feishu_app_credentials() by default (no Vault call)
-        client_mock = create_autospec(httpx.AsyncClient, instance=True)
-        client_mock.__aenter__.return_value = client_mock
-        client_mock.__aexit__.return_value = False
-        tok_resp = create_autospec(httpx.Response, instance=True)
-        tok_resp.status_code = 200
-        tok_resp.json.return_value = {"code": 0, "tenant_access_token": "t-d068-tok"}
-        mem_resp = create_autospec(httpx.Response, instance=True)
-        mem_resp.status_code = 200
-        mem_resp.json.return_value = {
-            "code": 0,
-            "data": {"has_more": False, "items": [{"member_id": "ou_member_d068"}]},
-        }
-        client_mock.post.return_value = tok_resp
-        client_mock.get.return_value = mem_resp
-
-        ok, err = await feishu_membership.verify_feishu_chat_member(
-            "oc_group_d068",
-            "ou_member_d068",
-            http_client_factory=lambda **_kw: client_mock,
-            use_token_cache=False,
+        # 2. The report-target membership check asks the channel gateway and sends no app credentials.
+        bridge = create_autospec(
+            feishu_membership.post_bridge_feishu, return_value={"ok": True, "is_member": True}
         )
+        monkeypatch.setattr(feishu_membership, "post_bridge_feishu", bridge)
+        ok, err = await feishu_membership.verify_feishu_chat_member("oc_group_d068", "ou_member_d068")
         assert ok is True
         assert err is None
-        assert client_mock.post.call_args.kwargs["json"]["app_id"] == FAKE_APP_ID
-        assert client_mock.post.call_args.kwargs["json"]["app_secret"] == FAKE_APP_SECRET
+        bridge.assert_awaited_once_with(
+            "chat-member", {"chat_id": "oc_group_d068", "open_id": "ou_member_d068"}
+        )
 
         # 3. When unset in snapshot, legacy endpoint returns 503 vault_credentials_missing
         set_active_snapshot(build_snapshot(6, {}))
@@ -514,4 +497,3 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
         assert resp_missing.json()["code"] == "vault_credentials_missing"
     finally:
         reset_active_snapshot_for_test()
-        feishu_membership.clear_feishu_tenant_token_cache()

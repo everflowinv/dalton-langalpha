@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import i18n from '@/i18n';
 import { renderWithProviders } from '@/test/utils';
@@ -201,6 +201,12 @@ describe('AutomationNotifySection', () => {
     const groupOption = await screen.findByRole('checkbox', {
       name: /TMT 半导体与 AI 产业链核心跟踪研究讨论群/,
     });
+    // Long names wrap to two lines in the list instead of being cut off.
+    const groupName = within(groupOption.closest('label') as HTMLElement).getByText(
+      'TMT 半导体与 AI 产业链核心跟踪研究讨论群',
+    );
+    expect(groupName).toHaveClass('line-clamp-2');
+    expect(groupName).not.toHaveClass('truncate');
     fireEvent.click(groupOption);
 
     await waitFor(() => {
@@ -218,6 +224,7 @@ describe('AutomationNotifySection', () => {
       name: '移除 TMT 半导体与 AI 产业链核心跟踪研究讨论群',
     });
     expect(removeBtn.closest('[title="TMT 半导体与 AI 产业链核心跟踪研究讨论群"]')).toBeInTheDocument();
+    expect(removeBtn).toHaveClass('tap-target');
 
     fireEvent.click(removeBtn);
     await waitFor(() => {
@@ -469,7 +476,7 @@ describe('AutomationNotifySection', () => {
     fireEvent.click(pickerBtn);
 
     const discordOpt = await screen.findByRole('checkbox', { name: /投研同步频道/ });
-    expect(discordOpt).toHaveAttribute('aria-checked', 'true');
+    expect(discordOpt).toBeChecked();
 
     // Remove the Discord channel from route — it must remain in candidate list as unchecked
     fireEvent.click(discordOpt);
@@ -480,17 +487,105 @@ describe('AutomationNotifySection', () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getByRole('checkbox', { name: /投研同步频道/ })).toHaveAttribute(
-        'aria-checked',
-        'false',
-      );
+      expect(screen.getByRole('checkbox', { name: /投研同步频道/ })).not.toBeChecked();
     });
 
     // Personal targets from account settings are also available as unchecked candidates
-    expect(screen.getByRole('checkbox', { name: /AdminDiscord/ })).toHaveAttribute(
-      'aria-checked',
-      'false',
+    expect(screen.getByRole('checkbox', { name: /AdminDiscord/ })).not.toBeChecked();
+  });
+
+  it('lets an admin pick, remove and read long names for company task targets', async () => {
+    h.isAdmin = true;
+    const longName = 'TMT 半导体与 AI 产业链核心跟踪研究讨论群';
+    const companyTask = baseTask({
+      automation_id: 'company-agent-3',
+      name: '行业周报',
+      scope: 'company',
+      notify_storage_mode: 'task_row',
+      dalton_notify_source: 'task_row',
+      dalton_notify_effective: true,
+      dalton_notify_route_targets: ['feishu:chat:oc_long_group'],
+      config_version: 5,
+    });
+    renderWithProviders(<AutomationNotifySection automation={companyTask} expectedConfigVersion={5} />);
+
+    // Chip shows the readable name; its remove button has the enlarged hit area.
+    const removeBtn = await screen.findByRole('button', { name: `移除 ${longName}` });
+    expect(removeBtn).toHaveClass('tap-target');
+
+    fireEvent.click(screen.getByRole('button', { name: /选择目标/ }));
+    const longOpt = await screen.findByRole('checkbox', { name: new RegExp(longName) });
+    expect(longOpt).toBeChecked();
+    const name = within(longOpt.closest('label') as HTMLElement).getByText(longName);
+    expect(name).toHaveClass('line-clamp-2');
+    expect(name).not.toHaveClass('truncate');
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /投研晨会群/ }));
+    await waitFor(() => {
+      expect(h.updateCompanyNotify).toHaveBeenCalledWith('company-agent-3', {
+        notify_routes: ['feishu:chat:oc_long_group', 'feishu:chat:oc_morning'],
+        expected_config_version: 5,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: `移除 ${longName}` })).not.toBeDisabled(),
     );
+    fireEvent.click(screen.getByRole('button', { name: `移除 ${longName}` }));
+    await waitFor(() => {
+      expect(h.updateCompanyNotify).toHaveBeenLastCalledWith('company-agent-3', {
+        notify_routes: ['feishu:chat:oc_morning'],
+        expected_config_version: 6,
+      });
+    });
+  });
+
+  it('lists an unnamed group once and keeps other targets when it is removed', async () => {
+    h.groups = [
+      { chat_id: 'oc_a', name: '' },
+      { chat_id: 'oc_b', name: 'B 群' },
+    ];
+    h.preferences = {
+      ...h.preferences,
+      model_preference: {
+        ...h.preferences.model_preference,
+        dalton_notify_targets: [],
+        dalton_notify_overrides: { 'automation:auto-custom-1': true },
+        dalton_notify_routes: { 'automation:auto-custom-1': ['feishu:chat:oc_a'] },
+      },
+    };
+    renderWithProviders(
+      <AutomationNotifySection automation={baseTask({ dalton_notify_route_targets: ['feishu:chat:oc_a'] })} />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /选择目标/ }));
+    await screen.findByRole('checkbox', { name: /B 群/ });
+    // Still in the group: one row under its fallback name, not a second "left the group" row.
+    const aRows = screen.getAllByRole('checkbox', { name: /feishu:chat:oc_a/ });
+    expect(aRows).toHaveLength(1);
+    expect(aRows[0]).toBeChecked();
+    expect(screen.queryByText(/已退群/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /B 群/ }));
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenLastCalledWith({
+        model_preference: {
+          dalton_notify_routes: { 'automation:auto-custom-1': ['feishu:chat:oc_a', 'feishu:chat:oc_b'] },
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: /feishu:chat:oc_a/ })).not.toBeDisabled(),
+    );
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /feishu:chat:oc_a/ }));
+    await waitFor(() => {
+      expect(h.mutateAsync).toHaveBeenLastCalledWith({
+        model_preference: {
+          dalton_notify_routes: { 'automation:auto-custom-1': ['feishu:chat:oc_b'] },
+        },
+      });
+    });
   });
 
   it('localizes report profile names in en-US', async () => {

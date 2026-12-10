@@ -94,11 +94,7 @@ import {
   type SharedDocumentSummary,
 } from '../api';
 import { unshareArtifact } from '@/pages/ChatAgent/utils/api/artifacts';
-import {
-  CORE_DEFAULT_CAPABILITY_SET,
-  EVERFLOW_DEFAULT_CAPABILITY_SET,
-  type UseCapabilitiesResult,
-} from '@/hooks/useCapabilities';
+import { type UseCapabilitiesResult } from '@/hooks/useCapabilities';
 import Monitors from '../Monitors';
 import PublicMonitorPage from '../PublicMonitorPage';
 
@@ -108,12 +104,13 @@ const capabilitiesMock = vi.hoisted(() => ({
 
 vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  // Everflow's usual set (every capability except the opt-in ones) and Core's.
+  const everflowCapabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(actual.CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)));
+  const coreCapabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(['company_wiki', 'upstream_research_skills']);
   return {
     ...actual,
     useCapabilities: (): UseCapabilitiesResult => {
-      const caps = capabilitiesMock.enabled
-        ? actual.EVERFLOW_DEFAULT_CAPABILITY_SET
-        : actual.CORE_DEFAULT_CAPABILITY_SET;
+      const caps = capabilitiesMock.enabled ? everflowCapabilities : coreCapabilities;
       return {
         profile: capabilitiesMock.enabled ? 'everflow' : 'core',
         capabilities: caps,
@@ -485,8 +482,6 @@ describe('Monitors page (Checklist 8)', () => {
 
     expect(await screen.findByText('Workspace Coverage Dashboard')).toBeInTheDocument();
     expect(screen.queryByText('Internal Data Job Monitor')).not.toBeInTheDocument();
-    expect(CORE_DEFAULT_CAPABILITY_SET.has('data_jobs')).toBe(false);
-    expect(EVERFLOW_DEFAULT_CAPABILITY_SET.has('data_jobs')).toBe(true);
   });
 
   it('viewer visibly displays publish failure details and per-index data dates instead of only exit_code_1', async () => {

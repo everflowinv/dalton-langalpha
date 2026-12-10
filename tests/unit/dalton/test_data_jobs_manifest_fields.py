@@ -10,15 +10,12 @@ some tasks, e.g. ``T1`` fell through to ``outbox_file``).
 
 from __future__ import annotations
 
-import typing
-
 from pydantic import ValidationError
 import pytest
 
 from src.dalton.data_jobs.evaluators import EVALUATOR_REGISTRY, get_evaluator
 from src.dalton.data_jobs.manifest import (
     DataTaskManifestEntry,
-    EvaluatorName,
     load_data_task_manifest,
 )
 from src.dalton.data_jobs.notification_payloads import _text_artifact_suffixes
@@ -92,7 +89,8 @@ def test_unlisted_job_gets_the_defaults() -> None:
 
 
 def test_every_evaluator_name_is_registered() -> None:
-    assert set(typing.get_args(EvaluatorName)) == set(EVALUATOR_REGISTRY)
+    named = {t.evaluator for t in load_data_task_manifest().tasks if t.evaluator}
+    assert named <= set(EVALUATOR_REGISTRY)
 
 
 _MINIMAL_ENTRY = {
@@ -112,7 +110,6 @@ _MINIMAL_ENTRY = {
     [
         ("payload_source", "stdout_html"),
         ("text_attachments", [".pdf"]),
-        ("evaluator", "no_such_evaluator"),
         ("host_command", "ssh"),
     ],
 )

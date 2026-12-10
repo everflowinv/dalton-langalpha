@@ -8,8 +8,7 @@ import { SkeletonBar } from '@/components/ui/skeleton';
 import { isPlatformMode } from '@/config/hostMode';
 // DALTON-HOOK(team-credentials): team-shared credentials hint & PM disconnect guard
 import { isDaltonAuth } from '@/config/daltonAuth';
-// DALTON-HOOK(standalone-core): gate subscription section & connect button on native_oauth_sync in Core builds only
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): gate subscription section & connect button on native_oauth_sync
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useTeamCredentials } from '@/hooks/useTeamCredentials';
 import { formatUnitList } from '@/lib/format';
@@ -166,9 +165,11 @@ export function ModelAccessSection({
   // A rule may keep the user's own keys or sign-ins off: what they saved
   // stays listed, unused and removable, and nothing new can be added.
   const { policy } = useAccount();
-  // DALTON-HOOK(standalone-core): gate subscription group and connect-subscription button only in Core builds when native_oauth_sync is off
-  const { hasCapability } = useCapabilities();
-  const nativeOAuthEnabled = !(isCoreProfileBuild && !hasCapability('native_oauth_sync'));
+  // DALTON-HOOK(standalone-core): connect-subscription button only once native_oauth_sync is known on; the
+  // subscription group stays as a placeholder (loading, or status unknown) until it is known
+  const { capabilityState } = useCapabilities();
+  const nativeOAuthState = capabilityState('native_oauth_sync');
+  const nativeOAuthEnabled = nativeOAuthState === 'on';
   const ownKeys = allows(policy, RULE.ownApiKeys);
   const ownSubscriptions = allows(policy, RULE.ownSubscriptions) && nativeOAuthEnabled;
   const [opened, setSheet] = useState<Sheet | null>(null);
@@ -381,8 +382,8 @@ export function ModelAccessSection({
         </p>
       )}
 
-      {/* DALTON-HOOK(standalone-core): hide Subscriptions group when native_oauth_sync is disabled */}
-      {nativeOAuthEnabled && (
+      {/* DALTON-HOOK(standalone-core): hide Subscriptions group when native_oauth_sync is off */}
+      {nativeOAuthState !== 'off' && (
       <SummaryTable on={!!summary && showPersonalClaudeCode}>
       <Group subgrid={!!summary && showPersonalClaudeCode} title={t('modelAccess.subscriptions')} empty={statusLoading ? '' : statusError ? t('modelAccess.status.unknownLong') : t('modelAccess.noneSubscriptions')}>
         {[

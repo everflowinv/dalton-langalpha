@@ -233,7 +233,7 @@ async def test_closed_switch_removed_target_and_eve_chat_are_skipped(
         admin=True,
     )
     assert eve["status"] == "skipped"
-    assert eve["code"] == "eve_tracking_mirror_pending"
+    assert eve["code"] == "chat_mirror_pending"
 
     monkeypatch.setattr(
         notify_dispatch,

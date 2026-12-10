@@ -1,7 +1,7 @@
 """OC-1 batch-3 message construction and post-confirm writeback.
 
-Core keeps the shared builders (``plain_text``, ``announce_stdout``) and the ETF-style
-Discord mirror writeback. A deployment adds its own builders and writeback kinds in
+Core keeps the shared builders (``plain_text``, ``announce_stdout``) and the writeback
+snapshot/apply steps. A deployment adds its own builders and writeback kinds in
 ``builders.py`` beside its task manifest (``plugins/dalton_data/data_jobs/``), loaded
 by file path at import when the file exists.
 """
@@ -9,7 +9,6 @@ by file path at import when the file exists.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import logging
 import os
@@ -22,6 +21,7 @@ from src.dalton.data_jobs.notification_payloads import DataTaskNotificationPrepE
 from src.dalton.data_jobs.task_config import (
     DEPLOYMENT_DATA_JOBS_DIR,
     get_everflow_data_task_default,
+    load_deployment_data_jobs_module,
     parse_data_tasks_env_file,
 )
 
@@ -349,9 +349,7 @@ def capture_delivery_writeback_snapshot(
     """Copy this run's writeback inputs under ``run_dir/writeback`` and mark pending.
 
     A later confirm reads only these files. ``delivery_writeback.kind`` picks the
-    capture in ``DELIVERY_WRITEBACKS``; a missing required source raises. A missing
-    ETF mirror helper does not: the Feishu card still goes out and the mirror is
-    recorded as skipped.
+    capture in ``DELIVERY_WRITEBACKS``; a missing required source raises.
     """
     if not isinstance(outbox, Mapping):
         raise ValueError("写回 outbox 不是对象")
@@ -375,111 +373,6 @@ def capture_delivery_writeback_snapshot(
     return payload
 
 
-def _discord_target_from_mirror(raw: Mapping[str, Any]) -> str | None:
-    channel = str(raw.get("channel") or "").strip().lower()
-    target = str(raw.get("target") or "").strip()
-    if channel != "discord" or not target:
-        return None
-    if target.startswith("discord:"):
-        return target
-    if target.startswith("user:") or target.startswith("channel:"):
-        return f"discord:{target}"
-    return None
-
-
-def _load_eve_tracking_mirror(workspace: Path):
-    script = Path(workspace) / "scripts" / "eve_tracking_mirror.py"
-    if script.is_symlink() or not script.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("dalton_eve_tracking_mirror", script)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _snapshot_mirror_images(workspace: Path, snap_dir: Path, image_paths: Any) -> list[dict[str, Any]]:
-    saved: list[dict[str, Any]] = []
-    if not isinstance(image_paths, list):
-        return saved
-    for raw in image_paths:
-        try:
-            src = _contained(workspace, str(raw), must_exist=True)
-        except ValueError:
-            continue
-        if src.is_symlink() or not src.is_file():
-            continue
-        data = src.read_bytes()
-        if not data:
-            continue
-        filename = f"{len(saved)}-{src.name}"
-        _atomic_write_bytes(snap_dir / "media" / filename, data)
-        saved.append(
-            {
-                "filename": src.name,
-                "rel": f"writeback/media/{filename}",
-                "size_bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
-        )
-    return saved
-
-
-def _capture_etf_mirror(
-    payload: Mapping[str, Any],
-    spec: dict[str, Any],
-    workspace: Path,
-    snap_dir: Path,
-) -> None:
-    """Snapshot Discord text. A missing helper or a declined mirror does not raise."""
-    card: dict[str, Any] | None = None
-    cards = payload.get("feishu_cards")
-    if isinstance(cards, list) and cards and isinstance(cards[0], Mapping):
-        raw_card = cards[0].get("card")
-        if isinstance(raw_card, Mapping):
-            card = dict(raw_card)
-    module = _load_eve_tracking_mirror(workspace)
-    skipped = True
-    messages: list[str] = []
-    targets: list[str] = []
-    images: list[dict[str, Any]] = []
-    if module is None:
-        logger.warning("ETF Discord mirror helper is missing; Feishu card will still be sent")
-    elif card is None:
-        logger.warning("ETF Discord mirror has no card to copy; Feishu card will still be sent")
-    else:
-        try:
-            config = module.load_config()
-            chat_id = str(spec.get("chat_id") or "")
-            receive_id_type = str(spec.get("receive_id_type") or "chat_id")
-            if module.should_mirror(chat_id, receive_id_type, config):
-                text, image_paths = module.card_to_text(card)
-                messages = [str(item) for item in module.chunk(text) if str(item)]
-                for raw_target in config.get("targets") or []:
-                    if not isinstance(raw_target, Mapping):
-                        continue
-                    mapped = _discord_target_from_mirror(raw_target)
-                    if mapped and mapped not in targets:
-                        targets.append(mapped)
-                images = _snapshot_mirror_images(workspace, snap_dir, image_paths)
-                skipped = False
-        except Exception as exc:
-            logger.warning("ETF Discord mirror snapshot skipped: %s", exc)
-            skipped = True
-            messages = []
-            targets = []
-            images = []
-    record = {"skipped": skipped, "messages": messages, "targets": targets, "images": images}
-    _atomic_write_bytes(
-        snap_dir / "etf_mirror.json",
-        json.dumps(record, ensure_ascii=False).encode("utf-8"),
-    )
-    spec["mirror_skipped"] = skipped
-    spec["targets"] = targets
-    spec["snapshot_rel"] = "writeback/etf_mirror.json"
-
-
 def apply_confirmed_delivery_writeback(
     outbox: Mapping[str, Any] | None,
     workspace: Path | str,
@@ -487,7 +380,7 @@ def apply_confirmed_delivery_writeback(
     *,
     run_artifacts_dir: Path | None = None,
 ) -> list[str]:
-    """Apply this run's snapshotted writeback. Return ETF Discord targets still to send.
+    """Apply this run's snapshotted writeback. Return Discord mirror targets still to send.
 
     No-op unless delivery is confirmed. A second call for the same run does not
     append another history line, refresh ``news_seen`` timestamps, or flip
@@ -509,26 +402,6 @@ def apply_confirmed_delivery_writeback(
     return list(handlers[1](root, spec, run_artifacts_dir) or [])
 
 
-def _etf_mirror_targets(
-    _workspace: Path, _spec: Mapping[str, Any], run_artifacts_dir: Path | None
-) -> list[str]:
-    snap_dir = _writeback_snapshot_dir(run_artifacts_dir)
-    raw = _read_json_file(snap_dir / "etf_mirror.json")
-    if not isinstance(raw, dict):
-        raise ValueError("ETF Discord 快照不是对象")
-    if raw.get("skipped") is True:
-        return []
-    targets = raw.get("targets")
-    if not isinstance(targets, list):
-        raise ValueError("ETF Discord 快照缺少目标")
-    cleaned: list[str] = []
-    for item in targets:
-        text = str(item or "").strip()
-        if text and text not in cleaned:
-            cleaned.append(text)
-    return cleaned
-
-
 # Builders a task may name in the manifest's ``message_builder``.
 MESSAGE_BUILDERS: dict[str, Callable[..., dict[str, Any] | _SuppressOutbox | None]] = {
     "plain_text": _build_plain_text,
@@ -538,34 +411,18 @@ MESSAGE_BUILDERS: dict[str, Callable[..., dict[str, Any] | _SuppressOutbox | Non
 # ``delivery_writeback.kind`` -> (capture before send, apply after a confirmed send).
 # Capture is ``(outbox, spec, workspace, snapshot_dir)``; apply is
 # ``(workspace, spec, run_artifacts_dir)`` and returns Discord mirror targets still to send.
-DELIVERY_WRITEBACKS: dict[str, tuple[Callable[..., None], Callable[..., list[str] | None]]] = {
-    "etf_discord_mirror": (_capture_etf_mirror, _etf_mirror_targets),
-}
+DELIVERY_WRITEBACKS: dict[str, tuple[Callable[..., None], Callable[..., list[str] | None]]] = {}
 
 DEPLOYMENT_BUILDERS_PATH = DEPLOYMENT_DATA_JOBS_DIR / "builders.py"
 
 
 def load_deployment_builders(path: Path = DEPLOYMENT_BUILDERS_PATH) -> ModuleType | None:
-    """Merge a deployment's ``MESSAGE_BUILDERS`` / ``DELIVERY_WRITEBACKS`` from ``path``.
-
-    Core has no such file and gets None. A file that fails to load is logged and
-    skipped, so Core's own builders stay usable.
-    """
-    if not path.is_file():
+    """Merge a deployment's ``MESSAGE_BUILDERS`` / ``DELIVERY_WRITEBACKS`` from ``path``."""
+    module = load_deployment_data_jobs_module(path, "dalton_deployment_data_job_builders")
+    if module is None:
         return None
-    try:
-        spec = importlib.util.spec_from_file_location("dalton_deployment_data_job_builders", path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot load {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        builders = dict(getattr(module, "MESSAGE_BUILDERS", {}))
-        writebacks = dict(getattr(module, "DELIVERY_WRITEBACKS", {}))
-    except Exception:
-        logger.exception("Deployment data-task builders failed to load from %s", path)
-        return None
-    MESSAGE_BUILDERS.update(builders)
-    DELIVERY_WRITEBACKS.update(writebacks)
+    MESSAGE_BUILDERS.update(getattr(module, "MESSAGE_BUILDERS", {}))
+    DELIVERY_WRITEBACKS.update(getattr(module, "DELIVERY_WRITEBACKS", {}))
     return module
 
 

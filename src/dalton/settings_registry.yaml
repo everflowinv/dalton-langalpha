@@ -376,9 +376,10 @@ settings:
   - key: user_preferences.model_preference.dalton_notify_enabled
     stored_in: user_preferences.model_preference.dalton_notify_enabled
     web_entry: 设置 → 消息与渠道 → 自动推送与接收账号 → 自动推送总开关
-    cos: missing
+    cos: tool:dalton_notify_settings
     profiles: [everflow]
     capability: channel_gateway
+    note: 仅内部成员及管理员可用（min_tier=non_external）；set_enabled 不带 automation 时经确认开关本人的总开关
 
   - key: user_preferences.model_preference.dalton_notify_targets
     stored_in: user_preferences.model_preference.dalton_notify_targets
@@ -386,15 +387,15 @@ settings:
     cos: tool:dalton_notify_settings
     profiles: [everflow]
     capability: channel_gateway
-    note: 仅内部成员及管理员可用（min_tier=non_external）；工具支持确认后新增个人目标（add_personal_target），删除目标在网页设置页完成
+    note: 仅内部成员及管理员可用（min_tier=non_external）；工具经确认新增（add_personal_target）或移除（remove_personal_target）本人的默认个人目标，单独设置过路由的任务保留各自目标（与设置页相同）
 
   - key: user_preferences.model_preference.dalton_notify_overrides
     stored_in: user_preferences.model_preference.dalton_notify_overrides
     web_entry: 设置 → 消息与渠道 → 自动推送与接收账号（及自动化任务推送开关）
-    cos: missing
+    cos: tool:dalton_notify_settings
     profiles: [everflow]
     capability: channel_gateway
-    note: dalton_notify_settings 仅在 set_route 设置非空目标时附带将对应键置为 true，尚不支持单独关闭某任务的推送开关
+    note: 仅内部成员及管理员可用（min_tier=non_external）；set_enabled 带 automation 时经确认开关本人单个任务的推送；公司任务的推送开关由管理员经 dalton_company_tasks 修改
 
   - key: user_preferences.model_preference.dalton_notify_target_labels
     stored_in: user_preferences.model_preference.dalton_notify_target_labels
@@ -402,7 +403,7 @@ settings:
     cos: tool:dalton_notify_settings
     profiles: [everflow]
     capability: channel_gateway
-    note: 仅内部成员及管理员可用（min_tier=non_external）
+    note: 仅内部成员及管理员可用（min_tier=non_external）；rename_target 经确认修改本人个人目标的名称
 
   - key: user_preferences.model_preference.dalton_notify_routes
     stored_in: user_preferences.model_preference.dalton_notify_routes

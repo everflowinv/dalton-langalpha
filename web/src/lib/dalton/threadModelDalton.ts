@@ -629,8 +629,9 @@ export function sanitizeDaltonSendEffort(
  * sanitizer so upstream `useChatMessages.ts` only carries thin hook calls.
  */
 export function useDaltonQueuedSendTuning() {
-  const { hasCapability } = useCapabilities({ enabled: isDaltonBuild });
-  const antigravityEnabled = hasCapability('native_oauth_sync');
+  // While capabilities are unknown, the model catalog decides: a `*-oauth` model it lists is usable.
+  const { capabilityState } = useCapabilities({ enabled: isDaltonBuild });
+  const antigravityEnabled = capabilityState('native_oauth_sync') !== 'off';
 
   const resolveQueuedOptions = useCallback(
     <T extends QueuedTuningOptions>(

@@ -109,6 +109,9 @@ vi.mock('@/api/client', async (importOriginal) => {
     if (url === '/api/v1/users/me/onboarding') {
       return ok({ ...s.progress } as T);
     }
+    if (url === '/api/v1/dalton/capabilities') {
+      return ok({ profile: 'everflow', capabilities: ['native_oauth_sync'] } as T);
+    }
     if (url === '/api/v1/users/me/preferences') {
       return ok({ ...s.preferences } as T);
     }

@@ -2,9 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { ArrowUpRight, Check, ChevronDown, Plus, X } from 'lucide-react';
+import { ArrowUpRight } from 'lucide-react';
 import i18n from '@/i18n';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
@@ -37,6 +36,7 @@ import {
 } from '@/lib/dalton/reportProfileCatalog';
 import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import type { Automation } from '@/types/automation';
+import { TargetChip, TargetPickerPopover, type TargetPickerSection } from './ChannelTargetPicker';
 
 const NOTIFY_CHANNEL_CAPABILITIES = [
   'channel_gateway',
@@ -428,6 +428,11 @@ export function AutomationNotifySection({
   const groups: DaltonFeishuGroup[] = groupsQuery.data?.groups ?? [];
   const groupNames = new Map(groups.map((g) => [g.chat_id, g.name]));
   const groupName = (target: string) => groupNames.get(target.replace(/^feishu:chat:/, '')) ?? '';
+  // Whether the bot is still in a group is decided by its ID; an empty name only changes the label.
+  const isLeftGroup = (target: string) => !groupNames.has(target.replace(/^feishu:chat:/, ''));
+
+  const staleChatLabel = (target: string): string =>
+    `${target.replace(/^feishu:chat:/, '')}（${t('dalton.notify.targetsGroupLeft', '已退群')}）`;
 
   const formatTargetLabel = (target: string): string => {
     if (effectiveLabels[target]) return effectiveLabels[target];
@@ -480,80 +485,8 @@ export function AutomationNotifySection({
       : t('automation:notifySaveFailed');
   };
 
-  const renderChip = (
-    target: string,
-    labelText: string,
-    removable: boolean,
-    onRemove?: () => void,
-  ) => (
-    <span
-      key={target}
-      title={labelText}
-      className="inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs"
-      style={{
-        borderColor: 'var(--color-border-muted)',
-        backgroundColor: 'var(--color-bg-subtle, var(--color-bg-elevated))',
-        color: 'var(--color-text-primary)',
-      }}
-    >
-      <span className="max-w-[200px] truncate">{labelText}</span>
-      {removable && onRemove && (
-        <button
-          type="button"
-          onClick={onRemove}
-          disabled={saving}
-          aria-label={t('automation:notifyRemoveTarget', { name: labelText })}
-          className="tap-target [--tap-target-w:28px] inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full hover:bg-black/10 disabled:opacity-50"
-          style={{ color: 'var(--color-text-tertiary)' }}
-        >
-          <X className="h-2.5 w-2.5" aria-hidden="true" />
-        </button>
-      )}
-    </span>
-  );
-
-  const renderOptionRow = (
-    key: string,
-    title: string,
-    sub: string,
-    checked: boolean,
-    onToggle: () => void,
-    ariaLabel: string,
-  ) => (
-    <button
-      key={key}
-      type="button"
-      role="checkbox"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      onClick={onToggle}
-      disabled={saving}
-      aria-busy={saving}
-      className="flex items-start gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-popover disabled:opacity-60"
-    >
-      <span
-        aria-hidden="true"
-        className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm border"
-        style={{
-          borderColor: 'var(--color-border-muted)',
-          backgroundColor: checked ? 'var(--color-accent-primary)' : 'transparent',
-        }}
-      >
-        {checked && <Check className="h-3 w-3 text-white" />}
-      </span>
-      <span className="flex min-w-0 flex-col">
-        <span className="truncate" title={title} style={{ color: 'var(--color-text-primary)' }}>
-          {title}
-        </span>
-        <span
-          className="truncate font-mono text-[11px]"
-          title={sub}
-          style={{ color: 'var(--color-text-tertiary)' }}
-        >
-          {sub}
-        </span>
-      </span>
-    </button>
+  const renderChip = (target: string, labelText: string, onRemove?: () => void) => (
+    <TargetChip key={target} label={labelText} onRemove={onRemove} removeDisabled={saving} />
   );
 
   const contentDescriptionBlock = (
@@ -585,7 +518,7 @@ export function AutomationNotifySection({
     const effectiveVersion =
       localCompanyVersion ?? expectedConfigVersion ?? automation.config_version ?? null;
     const versionReady = effectiveVersion != null;
-    const staleCompanyChats = companyChats.filter((tgt) => !groupName(tgt));
+    const staleCompanyChats = companyChats.filter(isLeftGroup);
 
     const saveCompanyPatch = (patch: { notify_enabled?: boolean; notify_routes?: string[] }) => {
       if (saving || !canAdminEdit) return;
@@ -623,6 +556,49 @@ export function AutomationNotifySection({
       ];
       saveCompanyPatch({ notify_routes: nextRoutes });
     };
+
+    const companySections: TargetPickerSection[] = [
+      {
+        id: 'feishu',
+        title: t('automation:notifyFeishuGroups'),
+        options: [
+          ...groups.map((group) => {
+            const tgt = `feishu:chat:${group.chat_id}`;
+            return {
+              target: tgt,
+              label: group.name || t('automation:notifyUnnamedGroup'),
+              checked: companyChats.includes(tgt),
+            };
+          }),
+          ...staleCompanyChats.map((tgt) => ({
+            target: tgt,
+            label: staleChatLabel(tgt),
+            checked: true,
+          })),
+        ],
+      },
+      {
+        id: 'discord',
+        title: t('automation:notifyDiscordChannels'),
+        options: companyDiscordOptions.map((tgt) => ({
+          target: tgt,
+          label:
+            effectiveLabels[tgt] ||
+            discordChannelNames.get(tgt) ||
+            `Discord #${tgt.replace(/^discord:channel:/, '')}`,
+          checked: companyDiscordChannels.includes(tgt),
+        })),
+      },
+      {
+        id: 'personal',
+        title: t('automation:notifyPersonalGroup'),
+        options: companyPersonalOptions.map((tgt) => ({
+          target: tgt,
+          label: effectiveLabels[tgt] || tgt,
+          checked: companyPersonalTargets.includes(tgt),
+        })),
+      },
+    ];
 
     return (
       <section className="automation-inspector-section" data-testid="automation-notify-section">
@@ -666,7 +642,6 @@ export function AutomationNotifySection({
                     renderChip(
                       tgt,
                       formatTargetLabel(tgt),
-                      canAdminEdit,
                       canAdminEdit ? () => toggleCompanyTarget(tgt) : undefined,
                     ),
                   )
@@ -680,120 +655,21 @@ export function AutomationNotifySection({
                   </span>
                 )}
                 {canAdminEdit && (
-                  <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-                    <PopoverTrigger asChild>
-                      <button
-                        type="button"
-                        disabled={saving || !versionReady}
-                        aria-label={`${t('automation:notifyPickTargets')} ${automation.name}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-dashed px-2.5 py-0.5 text-xs hover:bg-black/5 disabled:opacity-50"
-                        style={{
-                          borderColor: 'var(--color-border-muted)',
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
-                        <Plus className="h-3 w-3" aria-hidden="true" />
-                        <span>{t('automation:notifyPickTargets')}</span>
-                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                      </button>
-                    </PopoverTrigger>
-                    <PopoverContent align="start" className="w-72 p-1.5">
-                      <p className="px-2 py-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                        {t('automation:notifyPopoverHint')}
+                  <TargetPickerPopover
+                    open={popoverOpen}
+                    onOpenChange={setPopoverOpen}
+                    triggerDisabled={saving || !versionReady}
+                    triggerAriaLabel={`${t('automation:notifyPickTargets')} ${automation.name}`}
+                    hint={t('automation:notifyPopoverHint')}
+                    sections={companySections}
+                    onToggle={toggleCompanyTarget}
+                    optionsDisabled={saving}
+                    empty={
+                      <p className="px-2 py-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                        {t('automation:notifyNoTargetsConfigured')}
                       </p>
-                      {(groups.length > 0 || staleCompanyChats.length > 0) && (
-                        <>
-                          <p
-                            className="px-2 pt-1 pb-0.5 text-[11px] font-semibold"
-                            style={{ color: 'var(--color-text-secondary)' }}
-                          >
-                            {t('automation:notifyFeishuGroups')}
-                          </p>
-                          <div className="flex flex-col">
-                            {groups.map((group) => {
-                              const tgt = `feishu:chat:${group.chat_id}`;
-                              return renderOptionRow(
-                                tgt,
-                                group.name || t('automation:notifyUnnamedGroup'),
-                                tgt,
-                                companyChats.includes(tgt),
-                                () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyFeishuGroups')} ${group.name || group.chat_id}`,
-                              );
-                            })}
-                            {staleCompanyChats.map((tgt) => {
-                              const id = tgt.replace(/^feishu:chat:/, '');
-                              return renderOptionRow(
-                                tgt,
-                                `${id}（${t('dalton.notify.targetsGroupLeft', '已退群')}）`,
-                                tgt,
-                                true,
-                                () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyFeishuGroups')} ${id}`,
-                              );
-                            })}
-                          </div>
-                        </>
-                      )}
-                      {companyDiscordOptions.length > 0 && (
-                        <>
-                          <p
-                            className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
-                            style={{ color: 'var(--color-text-secondary)' }}
-                          >
-                            {t('automation:notifyDiscordChannels')}
-                          </p>
-                          <div className="flex flex-col">
-                            {companyDiscordOptions.map((tgt) => {
-                              const id = tgt.replace(/^discord:channel:/, '');
-                              const label =
-                                effectiveLabels[tgt] ||
-                                discordChannelNames.get(tgt) ||
-                                `Discord #${id}`;
-                              return renderOptionRow(
-                                tgt,
-                                label,
-                                tgt,
-                                companyDiscordChannels.includes(tgt),
-                                () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyDiscordChannels')} ${label}`,
-                              );
-                            })}
-                          </div>
-                        </>
-                      )}
-                      {companyPersonalOptions.length > 0 && (
-                        <>
-                          <p
-                            className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
-                            style={{ color: 'var(--color-text-secondary)' }}
-                          >
-                            {t('automation:notifyPersonalGroup')}
-                          </p>
-                          <div className="flex flex-col">
-                            {companyPersonalOptions.map((tgt) =>
-                              renderOptionRow(
-                                tgt,
-                                effectiveLabels[tgt] || tgt,
-                                tgt,
-                                companyPersonalTargets.includes(tgt),
-                                () => toggleCompanyTarget(tgt),
-                                `${t('automation:notifyPersonalGroup')} ${effectiveLabels[tgt] || tgt}`,
-                              ),
-                            )}
-                          </div>
-                        </>
-                      )}
-                      {groups.length === 0 &&
-                        staleCompanyChats.length === 0 &&
-                        companyDiscordOptions.length === 0 &&
-                        companyPersonalOptions.length === 0 && (
-                          <p className="px-2 py-2 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                            {t('automation:notifyNoTargetsConfigured')}
-                          </p>
-                        )}
-                    </PopoverContent>
-                  </Popover>
+                    }
+                  />
                 )}
               </div>
             </div>
@@ -839,7 +715,7 @@ export function AutomationNotifySection({
       : automation.name;
   const routeKey = autoId ? `automation:${autoId}` : automation.name;
 
-  const stalePersonalChats = selectedPersonalChats.filter((tgt) => !groupName(tgt));
+  const stalePersonalChats = selectedPersonalChats.filter(isLeftGroup);
   const selectedTargets = [
     ...(selectedPersonal ?? []),
     ...selectedPersonalChats,
@@ -920,6 +796,45 @@ export function AutomationNotifySection({
       .finally(() => setSaving(false));
   };
 
+  const personalSections: TargetPickerSection[] = [
+    {
+      id: 'personal',
+      title: t('automation:notifyPersonalGroup'),
+      options: personalOptions.map((tgt) => ({
+        target: tgt,
+        label:
+          effectiveLabels[tgt] ||
+          (globalTargets.includes(tgt) ? t('automation:notifyUnnamedTarget') : tgt),
+        checked:
+          selectedPersonal === null ? globalTargets.includes(tgt) : selectedPersonal.includes(tgt),
+      })),
+    },
+    {
+      id: 'feishu',
+      title: t('automation:notifyFeishuGroups'),
+      options: [
+        ...groups.map((group) => {
+          const tgt = `feishu:chat:${group.chat_id}`;
+          return {
+            target: tgt,
+            label: group.name || t('automation:notifyUnnamedGroup'),
+            checked: selectedPersonalChats.includes(tgt),
+          };
+        }),
+        ...stalePersonalChats.map((tgt) => ({ target: tgt, label: staleChatLabel(tgt), checked: true })),
+      ],
+    },
+    {
+      id: 'discord',
+      title: t('automation:notifyDiscordChannels'),
+      options: selectedPersonalDiscordChannels.map((tgt) => ({
+        target: tgt,
+        label: effectiveLabels[tgt] || `Discord #${tgt.replace(/^discord:channel:/, '')}`,
+        checked: routeList.includes(tgt),
+      })),
+    },
+  ];
+
   const defaultPersonalTooltip =
     globalTargets.length > 0
       ? globalTargets.map((tgt) => effectiveLabels[tgt] || tgt).join('、')
@@ -970,14 +885,10 @@ export function AutomationNotifySection({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {usesDefaultPersonal
-                    ? renderChip(
-                        'default-personal',
-                        t('automation:notifyDefaultPersonalTargets'),
-                        false,
-                      )
+                    ? renderChip('default-personal', t('automation:notifyDefaultPersonalTargets'))
                     : selectedTargets.length > 0
                       ? selectedTargets.map((tgt) =>
-                          renderChip(tgt, formatTargetLabel(tgt), false),
+                          renderChip(tgt, formatTargetLabel(tgt)),
                         )
                       : (
                         <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
@@ -1029,50 +940,27 @@ export function AutomationNotifySection({
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {usesDefaultPersonal ? (
-                  <span
+                  <TargetChip
+                    label={t('automation:notifyDefaultPersonalTargets')}
                     title={defaultPersonalTooltip}
-                    className="inline-flex max-w-full items-center rounded-full border px-2.5 py-0.5 text-xs"
-                    style={{
-                      borderColor: 'var(--color-border-muted)',
-                      backgroundColor: 'var(--color-bg-subtle, var(--color-bg-elevated))',
-                      color: 'var(--color-text-primary)',
-                    }}
-                  >
-                    <span className="max-w-[200px] truncate">
-                      {t('automation:notifyDefaultPersonalTargets')}
-                    </span>
-                  </span>
+                  />
                 ) : selectedTargets.length > 0 ? (
                   selectedTargets.map((tgt) =>
-                    renderChip(tgt, formatTargetLabel(tgt), true, () => togglePersonalTarget(tgt)),
+                    renderChip(tgt, formatTargetLabel(tgt), () => togglePersonalTarget(tgt)),
                   )
                 ) : (
                   <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
                     {t('automation:notifyPickTargetsHint')}
                   </span>
                 )}
-                <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-                  <PopoverTrigger asChild>
-                    <button
-                      type="button"
-                      disabled={!prefsReady || saving}
-                      aria-label={`${t('automation:notifyPickTargets')} ${automation.name}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-dashed px-2.5 py-0.5 text-xs hover:bg-black/5 disabled:opacity-50"
-                      style={{
-                        borderColor: 'var(--color-border-muted)',
-                        color: 'var(--color-text-secondary)',
-                      }}
-                    >
-                      <Plus className="h-3 w-3" aria-hidden="true" />
-                      <span>{t('automation:notifyPickTargets')}</span>
-                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-72 p-1.5">
-                    <p className="px-2 py-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                      {t('automation:notifyPopoverHint')}
-                    </p>
-                    {inheritsCategory && (
+                <TargetPickerPopover
+                  open={popoverOpen}
+                  onOpenChange={setPopoverOpen}
+                  triggerDisabled={!prefsReady || saving}
+                  triggerAriaLabel={`${t('automation:notifyPickTargets')} ${automation.name}`}
+                  hint={t('automation:notifyPopoverHint')}
+                  notice={
+                    inheritsCategory && (
                       <p
                         className="px-2 pb-1 text-[11px]"
                         style={{ color: 'var(--color-text-tertiary)' }}
@@ -1080,93 +968,12 @@ export function AutomationNotifySection({
                       >
                         {t('dalton.notify.targetsInheritCategory')}
                       </p>
-                    )}
-                    {personalOptions.length > 0 && (
-                      <>
-                        <p
-                          className="px-2 pt-1 pb-0.5 text-[11px] font-semibold"
-                          style={{ color: 'var(--color-text-secondary)' }}
-                        >
-                          {t('automation:notifyPersonalGroup')}
-                        </p>
-                        <div className="flex flex-col">
-                          {personalOptions.map((tgt) =>
-                            renderOptionRow(
-                              tgt,
-                              effectiveLabels[tgt] ||
-                                (globalTargets.includes(tgt)
-                                  ? t('automation:notifyUnnamedTarget')
-                                  : tgt),
-                              tgt,
-                              selectedPersonal === null
-                                ? globalTargets.includes(tgt)
-                                : selectedPersonal.includes(tgt),
-                              () => togglePersonalTarget(tgt),
-                              `${t('automation:notifyPersonalGroup')} ${tgt}`,
-                            ),
-                          )}
-                        </div>
-                      </>
-                    )}
-                    {(groups.length > 0 || stalePersonalChats.length > 0) && (
-                      <>
-                        <p
-                          className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
-                          style={{ color: 'var(--color-text-secondary)' }}
-                        >
-                          {t('automation:notifyFeishuGroups')}
-                        </p>
-                        <div className="flex flex-col">
-                          {groups.map((group) => {
-                            const tgt = `feishu:chat:${group.chat_id}`;
-                            return renderOptionRow(
-                              tgt,
-                              group.name || t('automation:notifyUnnamedGroup'),
-                              tgt,
-                              selectedPersonalChats.includes(tgt),
-                              () => togglePersonalTarget(tgt),
-                              `${t('automation:notifyFeishuGroups')} ${group.name || group.chat_id}`,
-                            );
-                          })}
-                          {stalePersonalChats.map((tgt) => {
-                            const id = tgt.replace(/^feishu:chat:/, '');
-                            return renderOptionRow(
-                              tgt,
-                              `${id}（${t('dalton.notify.targetsGroupLeft', '已退群')}）`,
-                              tgt,
-                              true,
-                              () => togglePersonalTarget(tgt),
-                              `${t('automation:notifyFeishuGroups')} ${id}`,
-                            );
-                          })}
-                        </div>
-                      </>
-                    )}
-                    {selectedPersonalDiscordChannels.length > 0 && (
-                      <>
-                        <p
-                          className="px-2 pt-2 pb-0.5 text-[11px] font-semibold"
-                          style={{ color: 'var(--color-text-secondary)' }}
-                        >
-                          {t('automation:notifyDiscordChannels')}
-                        </p>
-                        <div className="flex flex-col">
-                          {selectedPersonalDiscordChannels.map((tgt) => {
-                            const id = tgt.replace(/^discord:channel:/, '');
-                            return renderOptionRow(
-                              tgt,
-                              effectiveLabels[tgt] || `Discord #${id}`,
-                              tgt,
-                              routeList.includes(tgt),
-                              () => togglePersonalTarget(tgt),
-                              `${t('automation:notifyDiscordChannels')} ${id}`,
-                            );
-                          })}
-                        </div>
-                      </>
-                    )}
-                  </PopoverContent>
-                </Popover>
+                    )
+                  }
+                  sections={personalSections}
+                  onToggle={togglePersonalTarget}
+                  optionsDisabled={saving}
+                />
               </div>
             </div>
           )

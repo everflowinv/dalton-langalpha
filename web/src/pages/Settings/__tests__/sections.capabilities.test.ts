@@ -5,11 +5,14 @@ import { zhCN, lookup } from '@/test/catalogs';
 // in the shared vmThreads worker (or a local web/.env) never flips `isPlatformMode` to true.
 vi.mock('@/config/hostMode', () => ({ HOST_MODE: 'oss', isPlatformMode: false }));
 
-import {
-  EVERFLOW_DEFAULT_CAPABILITY_SET,
-  CORE_DEFAULT_CAPABILITY_SET,
-  type CapabilityId,
-} from '@/hooks/useCapabilities';
+import { CAPABILITY_IDS, type CapabilityId } from '@/hooks/useCapabilities';
+
+// Each deployment's usual capability set: Core's defaults, and Everflow's
+// (every capability except the opt-in ones).
+const CORE_DEFAULT_CAPABILITY_SET: ReadonlySet<CapabilityId> = new Set<CapabilityId>(['company_wiki', 'upstream_research_skills']);
+const EVERFLOW_DEFAULT_CAPABILITY_SET: ReadonlySet<CapabilityId> = new Set<CapabilityId>(
+  CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)),
+);
 import {
   searchableSettings,
   sectionDescKey,

@@ -401,16 +401,6 @@ def test_group_a_frontend_capability_enum_1_to_1_sync() -> None:
     be_ids = {cap.value for cap in CapabilityId}
     assert fe_ids == be_ids, f"Frontend/Backend CapabilityId mismatch: diff={fe_ids ^ be_ids}"
 
-    defaults_match = re.search(
-        r"export const EVERFLOW_DEFAULT_CAPABILITIES:\s*readonly CapabilityId\[\]\s*=\s*\[(.*?)\];",
-        text,
-        re.S,
-    )
-    assert defaults_match is not None
-    fe_everflow_defaults = set(re.findall(r"'([a-z0-9_]+)'", defaults_match.group(1)))
-    assert "problem_reports" not in fe_everflow_defaults
-    assert {"estimates", "cn_hk", "community_sources"}.issubset(fe_everflow_defaults)
-
 
 # ---------------------------------------------------------------------------
 # (b) AlphaEngine Lock Enforcement, Standby JSON-Only, Concurrent HTTP Handoff,

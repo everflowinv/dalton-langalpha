@@ -1,6 +1,9 @@
 """Per-task core success/failure evaluators and registry for OC-1 data tasks (§3.4.3).
 
 A manifest task names its evaluator with ``evaluator:``; tasks without one succeed on exit code 0.
+A deployment adds its own evaluators in ``evaluators.py`` beside its task manifest
+(``plugins/dalton_data/data_jobs/``, an ``EVALUATORS`` name-to-function table), loaded
+by file path at import when the file exists.
 """
 
 from __future__ import annotations
@@ -11,16 +14,18 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from src.dalton.data_jobs.manifest import EvaluatorName, find_manifest_entry
+from src.dalton.data_jobs.manifest import find_manifest_entry
 from src.dalton.data_jobs.runner_wrapper import (
     DEFAULT_WORKSPACE_DIR,
     EXIT_CODE_NO_OUTPUT_TIMEOUT,
     EXIT_CODE_TOTAL_TIMEOUT,
     extract_last_json_object,
 )
+from src.dalton.data_jobs.task_config import DEPLOYMENT_DATA_JOBS_DIR, load_deployment_data_jobs_module
 from src.dalton.market_calendar import previous_market_trading_day
 
 TerminalRunStatus = Literal["succeeded", "failed", "timed_out"]
@@ -117,11 +122,11 @@ class TaskEvaluationResult:
 
 EvaluatorFn = Callable[[TaskEvaluationContext], TaskEvaluationResult]
 
-# Keyed by evaluator name (``EvaluatorName``); a manifest task picks one with ``evaluator:``.
+# Keyed by evaluator name; a manifest task picks one with ``evaluator:``.
 EVALUATOR_REGISTRY: dict[str, EvaluatorFn] = {}
 
 
-def register_evaluator(name: EvaluatorName) -> Callable[[EvaluatorFn], EvaluatorFn]:
+def register_evaluator(name: str) -> Callable[[EvaluatorFn], EvaluatorFn]:
     """Register a core evaluator under the name manifest entries use in ``evaluator:``."""
 
     def _decorator(fn: EvaluatorFn) -> EvaluatorFn:
@@ -423,55 +428,6 @@ def evaluate_t18_megacap_relative_signal_monitor(
     )
 
 
-@register_evaluator("bbg_data_pull")
-def evaluate_t1_t29_bbg_data_pull(
-    ctx: TaskEvaluationContext,
-) -> TaskEvaluationResult:
-    """Core evaluator ``bbg_data_pull`` for the Bloomberg data pulls (§3.4.3).
-
-    Checks that the last JSON object in ``stdout`` has ``ok == true`` and ``lines >= 252``.
-    """
-    payload = extract_last_json_object(ctx.stdout)
-    if not isinstance(payload, dict):
-        return TaskEvaluationResult(
-            ok=False,
-            status="failed",
-            failure_reason="bbg_stdout_missing_json_object",
-        )
-    if payload.get("ok") is not True:
-        reason = payload.get("reason") or payload.get("error")
-        if reason == "openclaw_not_updated":
-            return TaskEvaluationResult(
-                ok=False,
-                status="failed",
-                failure_reason="openclaw_not_updated",
-            )
-        return TaskEvaluationResult(
-            ok=False,
-            status="failed",
-            failure_reason=f"bbg_json_ok_false:{reason or payload.get('ok')}",
-        )
-
-    lines_val = payload.get("lines")
-    if isinstance(lines_val, bool) or not isinstance(lines_val, int) or lines_val < 252:
-        return TaskEvaluationResult(
-            ok=False,
-            status="failed",
-            failure_reason=f"bbg_insufficient_lines:{lines_val}",
-        )
-
-    return TaskEvaluationResult(
-        ok=True,
-        status="succeeded",
-        details={
-            "lines": lines_val,
-            "source": payload.get("source"),
-            "path": payload.get("path"),
-            "timestamp": payload.get("timestamp"),
-        },
-    )
-
-
 @register_evaluator("sentiment_dashboard")
 def evaluate_sentiment_dashboard_refresh(
     ctx: TaskEvaluationContext,
@@ -697,13 +653,14 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
                     failure_code=f"exit_code_{ctx.exit_code}",
                     details={"index_dates": clean_index_dates, **source_lag_meta},
                 )
-        if _manifest_evaluator_name(ctx.job_key) == "bbg_data_pull":
-            if "openclaw_not_updated" in (ctx.stdout or ""):
+        entry = find_manifest_entry(ctx.job_key)
+        for marker in entry.exit_failure_markers if entry is not None else ():
+            if marker in (ctx.stdout or ""):
                 return TaskEvaluationResult(
                     ok=False,
                     status="failed",
-                    failure_reason="openclaw_not_updated",
-                    failure_code="openclaw_not_updated",
+                    failure_reason=marker,
+                    failure_code=marker,
                 )
         return TaskEvaluationResult(
             ok=False,
@@ -712,7 +669,27 @@ def evaluate_task_run(ctx: TaskEvaluationContext) -> TaskEvaluationResult:
             failure_code=f"exit_code_{ctx.exit_code}",
         )
 
-    evaluator = get_evaluator(ctx.job_key)
-    if evaluator is None:
+    name = _manifest_evaluator_name(ctx.job_key)
+    if not name:
         return TaskEvaluationResult(ok=True, status="succeeded")
+    evaluator = EVALUATOR_REGISTRY.get(name)
+    if evaluator is None:
+        # e.g. the deployment's evaluators.py failed to load: never pass a run its check did not see.
+        reason = f"evaluator_unavailable:{name}"
+        return TaskEvaluationResult(ok=False, status="failed", failure_reason=reason, failure_code=reason)
     return evaluator(ctx)
+
+
+DEPLOYMENT_EVALUATORS_PATH = DEPLOYMENT_DATA_JOBS_DIR / "evaluators.py"
+
+
+def load_deployment_evaluators(path: Path = DEPLOYMENT_EVALUATORS_PATH) -> ModuleType | None:
+    """Merge a deployment's ``EVALUATORS`` from ``path`` into ``EVALUATOR_REGISTRY``."""
+    module = load_deployment_data_jobs_module(path, "dalton_deployment_data_job_evaluators")
+    if module is None:
+        return None
+    EVALUATOR_REGISTRY.update(getattr(module, "EVALUATORS", {}))
+    return module
+
+
+DEPLOYMENT_EVALUATORS = load_deployment_evaluators()
