@@ -419,24 +419,19 @@ class TestRefresh:
 
 
 class TestSelfHostedOnly:
-    # DALTON-HOOK(dalton-auth): these tests pin upstream non-Dalton self-hosted behavior
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-
+    # DALTON-HOOK(dalton-auth): under Dalton, self_hosted() stays False and /api/v1/setup/* is disabled
     def test_the_server_mounts_it_only_when_self_hosted(self):
         import subprocess
         import sys
 
         from src.server.services.setup_settings import lifecycle as setup_settings
 
-        assert setup_settings.self_hosted()
+        assert setup_settings.self_hosted() is False
         with patch("src.config.settings.HOST_MODE", "platform"):
-            assert not setup_settings.self_hosted()
+            assert setup_settings.self_hosted() is False
 
         # DALTON-HOOK(dalton-auth): rebuild src.server.app.setup in clean processes
-        # under both non-Dalton OSS and Dalton OSS configs instead of reusing
-        # module-import routes from whichever env happened to import setup.py first.
+        # and confirm /api/v1/setup/* stays unmounted under Dalton.
         repo_root = Path(__file__).resolve().parents[5]
         probe = (
             "from src.server.app.setup import app; "
@@ -461,8 +456,8 @@ class TestSelfHostedOnly:
             )
             return proc.stdout.strip().splitlines()[-1] == "True"
 
-        assert _mounted_with({"DALTON_ENABLED": "0"}) is True
-        assert _mounted_with({"DALTON_ENABLED": "1", "APP_ENV": "dalton"}) is False
+        assert _mounted_with({}) is False
+        assert _mounted_with({"APP_ENV": "dalton"}) is False
 
     @pytest.mark.asyncio
     async def test_a_hosted_server_reads_no_saved_settings(self):
@@ -477,37 +472,14 @@ class TestSelfHostedOnly:
         assert reading.autodetect is False
         load.assert_not_awaited()
 
-    def test_saving_with_nothing_to_encrypt_with_says_so(self, monkeypatch):
-        monkeypatch.delenv("BYOK_ENCRYPTION_KEY", raising=False)
+    def test_setup_routes_are_refused_under_dalton(self):
+        # DALTON-HOOK(dalton-auth): defense in depth — even if deployment_setup.router is mounted directly,
+        # _owner_only refuses all /api/v1/setup/* requests with 403.
         app = FastAPI()
         app.include_router(deployment_setup.router)
-        response = TestClient(app).put("/api/v1/setup/keys", json={"keys": {}})
-        assert response.status_code == 503
-        assert "BYOK_ENCRYPTION_KEY" in response.json()["detail"]
-
-    def test_only_the_app_reaches_it(self, monkeypatch):
-        from src.server.auth import owner_requests
-
-        monkeypatch.setenv(owner_requests.OWNER_SECRET_ENV, "s3cret")
-        app = FastAPI()
-        app.include_router(deployment_setup.router)
-        save = AsyncMock()
-        with patch.object(step, "save_keys", save):
-            response = TestClient(app).put("/api/v1/setup/keys", json={"keys": {"FMP_API_KEY": "x"}})
-        assert response.status_code == 401
-        save.assert_not_awaited()
-        with patch.object(step, "read_status", AsyncMock(return_value={"completed": False})):
-            answered = TestClient(app).get(
-                "/api/v1/setup/status", headers={"X-LangAlpha-Owner": "s3cret"}
-            )
-        assert answered.json() == {"completed": False}
-
-    def test_the_status_route_answers(self):
-        app = FastAPI()
-        app.include_router(deployment_setup.router)
-        with patch.object(step, "read_status", AsyncMock(return_value={"completed": False})):
-            response = TestClient(app).get("/api/v1/setup/status")
-        assert response.json() == {"completed": False}
+        client = TestClient(app)
+        assert client.get("/api/v1/setup/status").status_code == 403
+        assert client.put("/api/v1/setup/keys", json={"keys": {}}).status_code == 403
 
 
 class TestWebDist:

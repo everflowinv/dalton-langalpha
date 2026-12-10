@@ -220,16 +220,9 @@ async def update_share_link(
         await refuse_link_change(access)
         try:
             # DALTON-HOOK(monitors): atomically downgrade any public monitor to 'own' when unsharing
-            from src.dalton.settings import is_dalton_enabled
-
-            if is_dalton_enabled():
-                artifact = await artifacts_db.unshare_artifact_and_downgrade_public_monitor(
-                    user_id=owner_id, artifact_id=link.artifact_id or ""
-                )
-            else:
-                artifact = await artifacts_db.unshare(
-                    user_id=owner_id, artifact_id=link.artifact_id or ""
-                )
+            artifact = await artifacts_db.unshare_artifact_and_downgrade_public_monitor(
+                user_id=owner_id, artifact_id=link.artifact_id or ""
+            )
         except artifacts_db.ArtifactNotFound:
             raise HTTPException(status_code=404, detail="Share link not found") from None
         record_unshared(x_user_id, artifact)

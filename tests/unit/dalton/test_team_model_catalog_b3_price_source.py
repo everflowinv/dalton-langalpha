@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 import subprocess
 import sys
@@ -625,9 +624,7 @@ def _mount_models_test_client(
     monkeypatch: pytest.MonkeyPatch,
     *,
     compiled: CompiledCatalog,
-    dalton_enabled: bool,
 ) -> TestClient:
-    from src.dalton import settings as dalton_settings_mod
     from src.server.app import api_keys as api_keys_mod
 
     monkeypatch.setattr(LLM, "_model_config", LLM._model_config)
@@ -640,15 +637,6 @@ def _mount_models_test_client(
             side_effect=AsyncMock(return_value=compiled),
         ),
     )
-    monkeypatch.setattr(
-        dalton_settings_mod,
-        "is_dalton_enabled",
-        create_autospec(
-            dalton_settings_mod.is_dalton_enabled,
-            spec_set=True,
-            return_value=dalton_enabled,
-        ),
-    )
 
     app = FastAPI()
     app.include_router(api_keys_mod.router)
@@ -659,7 +647,7 @@ def test_http_get_models_anonymous_only_exposes_source_fields_and_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     compiled = _build_b3_compiled_catalog()
-    client = _mount_models_test_client(monkeypatch, compiled=compiled, dalton_enabled=True)
+    client = _mount_models_test_client(monkeypatch, compiled=compiled)
 
     res = client.get("/api/v1/models")
     assert res.status_code == 200
@@ -706,7 +694,7 @@ def test_http_get_models_zero_db_queries_and_caches_by_catalog_revision(
     current_compiled = {"value": compiled_v7}
 
     real_get_compiled_async = compiled_mod.confirmed_catalog
-    client = _mount_models_test_client(monkeypatch, compiled=compiled_v7, dalton_enabled=True)
+    client = _mount_models_test_client(monkeypatch, compiled=compiled_v7)
     monkeypatch.setattr(
         compiled_mod,
         "confirmed_catalog",
@@ -827,117 +815,6 @@ def test_resolve_model_billing_outside_scope_keeps_load_dalton_meta_path(
     assert load_spy.call_count == 2
 
 
-def test_http_get_models_full_response_identical_when_dalton_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When Dalton is disabled, the full `/api/v1/models` response must match the exact
-    pre-Batch-3 (`f0e5497ba`) response shape without calling `annotate_model_metadata_price_source`."""
-    from harness.config.agent import COMPACTION_PROFILES
-    from src.config.settings import get_prompt_guidance_default
-    from src.dalton.llm.role_policy import annotate_model_metadata_tool_calling
-    from src.dalton.profile import resolve_profile
-    from src.dalton.services.team_model_catalog import service as catalog_service_mod
-    from src.dalton.services.team_model_catalog.service import derive_curated_setup_for_catalog
-    from src.llms.gateway_names import gateway_index
-    from src.llms.llm import get_configured_llm_models
-    from src.llms.task_costs import task_cost_baseline
-    from src.server import runtime as runtime_mod
-    from src.server.services.llm.config import system_default_models
-    from src.server.services.llm.provider_catalog import (
-        build_key_candidates,
-        build_provider_catalog,
-    )
-    from src.tools.web.manifest import (
-        CAPABILITY_SEARCH,
-        providers_with_capability,
-        resolve_min_tier,
-    )
-
-    compiled = _build_b3_compiled_catalog()
-    client = _mount_models_test_client(monkeypatch, compiled=compiled, dalton_enabled=False)
-    real_annotate = catalog_service_mod.annotate_model_metadata_price_source
-
-    spy = create_autospec(
-        real_annotate,
-        spec_set=True,
-        side_effect=AssertionError("must not be called when Dalton is disabled"),
-    )
-    monkeypatch.setattr(catalog_service_mod, "annotate_model_metadata_price_source", spy)
-
-    # Single HTTP call to the endpoint under test
-    res_disabled = client.get("/api/v1/models")
-    assert res_disabled.status_code == 200
-    assert spy.call_count == 0
-    body_disabled = res_disabled.json()
-
-    # Independently construct the exact pre-change (`f0e5497ba`) expected payload
-    cfg = compiled.model_config
-    models_by_provider = get_configured_llm_models(model_config=cfg)
-    llm_cfg = (
-        runtime_mod.agent_config.llm
-        if runtime_mod.agent_config and runtime_mod.agent_config.llm
-        else None
-    )
-    search_providers = {
-        name: {
-            "display_name": spec.display_name,
-            "min_tier": resolve_min_tier(cap),
-            "default_depth": cap.default_level,
-            "depths": [
-                {
-                    "name": lv.name,
-                    "display_name": lv.display_name,
-                    "min_tier": resolve_min_tier(lv),
-                }
-                for lv in cap.levels
-            ],
-        }
-        for name, spec in providers_with_capability(CAPABILITY_SEARCH).items()
-        if (cap := spec.capability(CAPABILITY_SEARCH)) is not None
-    }
-    expected_f0e5497ba_payload = json.loads(
-        json.dumps(
-            {
-                "models": {
-                    provider: {
-                        "display_name": cfg.get_display_name(provider),
-                        "models": model_list,
-                    }
-                    for provider, model_list in models_by_provider.items()
-                },
-                "model_metadata": annotate_model_metadata_tool_calling(
-                    cfg.get_model_metadata(), dalton_meta=compiled.dalton_meta
-                ),
-                "system_defaults": {
-                    **system_default_models(),
-                    "compaction_model": (llm_cfg.compaction or "") if llm_cfg else "",
-                    "summarization_model": (llm_cfg.compaction or "") if llm_cfg else "",
-                    "fetch_model": (llm_cfg.fetch_name or "") if llm_cfg else "",
-                    "fallback_models": (llm_cfg.fallback or []) if llm_cfg else [],
-                    "prompt_guidance": get_prompt_guidance_default(),
-                },
-                "compaction_profiles": COMPACTION_PROFILES,
-                "task_cost_baseline": task_cost_baseline(costs=compiled.task_costs),
-                "search_providers": search_providers,
-                "provider_catalog": build_provider_catalog(cfg),
-                "key_candidates": build_key_candidates(cfg),
-                "gateway_index": gateway_index(cfg),
-                "antigravity_series": compiled.antigravity_series,
-                "team_catalog_enabled": False,
-                "catalog_revision": compiled.revision,
-                **derive_curated_setup_for_catalog(compiled),
-                "dalton_profile": resolve_profile().value,
-            }
-        )
-    )
-
-    assert body_disabled == expected_f0e5497ba_payload
-    assert body_disabled["team_catalog_enabled"] is False
-    assert body_disabled["model_metadata"]["b3-cash-model"]["pricing"] == {"input": 2.0, "output": 8.0}
-    assert "pricing_meta" not in body_disabled["model_metadata"]["b3-cash-model"]
-    assert "notional_pricing" not in body_disabled["model_metadata"]["b3-sub-inline"]
-
-
 def test_http_get_models_degrades_gracefully_if_price_source_annotation_raises(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -945,7 +822,7 @@ def test_http_get_models_degrades_gracefully_if_price_source_annotation_raises(
     from src.dalton.services.team_model_catalog import service as catalog_service_mod
 
     compiled = _build_b3_compiled_catalog()
-    client = _mount_models_test_client(monkeypatch, compiled=compiled, dalton_enabled=True)
+    client = _mount_models_test_client(monkeypatch, compiled=compiled)
     monkeypatch.setattr(
         catalog_service_mod,
         "annotate_model_metadata_price_source",

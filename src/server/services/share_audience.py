@@ -144,15 +144,10 @@ async def admits_member(viewer_id: str | None, owner_id: str | None) -> bool:
     if not viewer_id or not owner_id:
         return False
     # DALTON-HOOK(member-removal): reject removed/sealed viewer or owner across both Dalton and platform branches
-    from src.dalton.services.member_removal_state import is_user_access_revoked
-    from src.dalton.settings import is_dalton_enabled
+    from src.dalton.services.member_removal_state import any_user_access_revoked
 
-    if is_dalton_enabled():
-        try:
-            if await is_user_access_revoked(viewer_id) or await is_user_access_revoked(owner_id):
-                return False
-        except Exception as exc:
-            raise AccountUnknown() from exc
+    if await any_user_access_revoked(viewer_id, owner_id, on_error=lambda _: AccountUnknown()):
+        return False
     if not teams_door_open():
         # DALTON-HOOK(external-share-guard): in Dalton multi-user auth mode, organization links admit internal/admin members only
         if _dalton_multiuser_audience_active():

@@ -1487,6 +1487,40 @@ def annotate_model_metadata_price_source(
     return out if changed else metadata
 
 
+def build_annotated_model_metadata(
+    model_config: Any,
+    *,
+    compiled_catalog: CompiledCatalog,
+    llm_is_mocked: bool = False,
+    log: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Bind compiled catalog billing metadata and attach tool-calling & price-source annotations.
+
+    Degrades gracefully if price-source annotation raises, logging a warning and returning
+    the tool-calling-annotated metadata unchanged.
+    """
+    from src.dalton.llm.role_policy import annotate_model_metadata_tool_calling
+    from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
+
+    bound_meta = None if llm_is_mocked else compiled_catalog.dalton_meta
+    with bind_billing_dalton_meta(bound_meta):
+        model_metadata = annotate_model_metadata_tool_calling(
+            model_config.get_model_metadata(),
+            dalton_meta=compiled_catalog.dalton_meta,
+        )
+        try:
+            return annotate_model_metadata_price_source(
+                model_metadata,
+                model_config=model_config,
+                dalton_meta=compiled_catalog.dalton_meta,
+                compiled_catalog=None if llm_is_mocked else compiled_catalog,
+                oauth_sync_enabled=compiled_catalog.oauth_sync_enabled,
+            )
+        except Exception as exc:
+            (log or logger).warning("Failed to annotate model price source metadata: %s", exc)
+            return model_metadata
+
+
 async def update_catalog_model(
     *,
     actor_user_id: str,

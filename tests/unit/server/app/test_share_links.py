@@ -18,7 +18,6 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
-from src.dalton import settings as dalton_settings  # DALTON-HOOK(monitors): spec target for is_dalton_enabled
 from src.server.app.share_links import owner_router as share_link_owner_router
 from src.server.app.share_links import router as share_links_router
 from src.server.database import artifacts as artifacts_db  # DALTON-HOOK(monitors): spec target for unshare helpers
@@ -43,9 +42,8 @@ _OWNED_DBWS = "src.server.services.workspace_files.db_get_workspace"
 _GET_LINK = f"{_M}.get_link"
 _CREATE = f"{_M}.artifacts_db.ensure_record"
 _UNSHARE = f"{_M}.artifacts_db.unshare"
-# DALTON-HOOK(monitors): verify unshare routes dispatch to atomic monitor downgrade when Dalton is enabled
+# DALTON-HOOK(monitors): verify unshare routes dispatch to atomic monitor downgrade
 _UNSHARE_DALTON = f"{_M}.artifacts_db.unshare_artifact_and_downgrade_public_monitor"
-_DALTON_ENABLED = "src.dalton.settings.is_dalton_enabled"
 _CHANGED = f"{_M}.publish_artifact_change"
 _SET_PRIVATE = f"{_M}.set_private"
 _AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -135,31 +133,20 @@ async def test_patch_share_on_a_file_link_points_to_publish(client):
     unshare.assert_not_awaited()
 
 
-# DALTON-HOOK(monitors): parametrize file unshare across Dalton disabled/enabled paths
-@pytest.mark.parametrize("dalton_enabled", [False, True])
-async def test_patch_stop_on_a_file_link_unshares_its_artifact(client, dalton_enabled):
+# DALTON-HOOK(monitors): file unshare always dispatches to atomic monitor downgrade
+async def test_patch_stop_on_a_file_link_unshares_its_artifact(client):
     shared = _link(files=("report.html",), shared_at=_AT)
-    target = _UNSHARE_DALTON if dalton_enabled else _UNSHARE
-    other = _UNSHARE if dalton_enabled else _UNSHARE_DALTON
-    target_fn = (
-        artifacts_db.unshare_artifact_and_downgrade_public_monitor
-        if dalton_enabled
-        else artifacts_db.unshare
-    )
-    other_fn = (
-        artifacts_db.unshare
-        if dalton_enabled
-        else artifacts_db.unshare_artifact_and_downgrade_public_monitor
-    )
     with (
-        patch(
-            _DALTON_ENABLED,
-            create_autospec(dalton_settings.is_dalton_enabled, return_value=dalton_enabled),
-        ),
         patch(_OWNED_DBWS, AsyncMock(return_value=_workspace())),
         patch(_GET_LINK, AsyncMock(side_effect=[shared, _link()])),
-        patch(target, create_autospec(target_fn, return_value=_artifact())) as unshare,
-        patch(other, create_autospec(other_fn)) as unused_unshare,
+        patch(
+            _UNSHARE_DALTON,
+            create_autospec(
+                artifacts_db.unshare_artifact_and_downgrade_public_monitor,
+                return_value=_artifact(),
+            ),
+        ) as unshare,
+        patch(_UNSHARE, create_autospec(artifacts_db.unshare)) as unused_unshare,
         patch(_CHANGED, AsyncMock()) as changed,
         patch(_SET_PRIVATE, AsyncMock()) as set_private,
     ):
@@ -175,23 +162,18 @@ async def test_patch_stop_on_a_file_link_unshares_its_artifact(client, dalton_en
     assert body["artifact_id"] == _ARTIFACT
 
 
-# DALTON-HOOK(monitors): parametrize missing artifact unshare across Dalton disabled/enabled paths
-@pytest.mark.parametrize("dalton_enabled", [False, True])
-async def test_patch_stop_on_a_record_gone_since_is_404(client, dalton_enabled):
-    target = _UNSHARE_DALTON if dalton_enabled else _UNSHARE
-    target_fn = (
-        artifacts_db.unshare_artifact_and_downgrade_public_monitor
-        if dalton_enabled
-        else artifacts_db.unshare
-    )
+# DALTON-HOOK(monitors): missing artifact unshare surfaces 404 from atomic monitor downgrade
+async def test_patch_stop_on_a_record_gone_since_is_404(client):
     with (
-        patch(
-            _DALTON_ENABLED,
-            create_autospec(dalton_settings.is_dalton_enabled, return_value=dalton_enabled),
-        ),
         patch(_OWNED_DBWS, AsyncMock(return_value=_workspace())),
         patch(_GET_LINK, AsyncMock(return_value=_link())),
-        patch(target, create_autospec(target_fn, side_effect=ArtifactNotFound(_ARTIFACT))),
+        patch(
+            _UNSHARE_DALTON,
+            create_autospec(
+                artifacts_db.unshare_artifact_and_downgrade_public_monitor,
+                side_effect=ArtifactNotFound(_ARTIFACT),
+            ),
+        ),
     ):
         resp = await client.patch(f"{_BASE}/{_CODE}", json={"shared": False})
     assert resp.status_code == 404

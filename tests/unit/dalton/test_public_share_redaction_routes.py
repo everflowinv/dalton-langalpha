@@ -162,11 +162,10 @@ async def test_unkeyed_oss_unified_identity_loopback_gate(
     assert await jwt_bearer.verify_jwt_token(request=good_req, credentials=None) == jwt_bearer.LOCAL_DEV_USER_ID
     assert messaging_app._is_service_request(good_req) is True
 
-    # deployment_setup._owner_only also rejects remote when Dalton disabled
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    # deployment_setup._owner_only unconditionally refuses setup routes under Dalton (403)
     with pytest.raises(HTTPException) as exc_setup:
         deployment_setup._owner_only(_make_request(bad_scopes[0]))
-    assert exc_setup.value.status_code == 401
+    assert exc_setup.value.status_code == 403
 
 
 @pytest.mark.asyncio

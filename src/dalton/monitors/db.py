@@ -3547,3 +3547,16 @@ async def list_company_members() -> list[CompanyMember]:
                 )
             )
     return members
+
+
+def build_list_shared_with_monitors_sql(*, columns: str, links_filter: str) -> str:
+    """Build the workspace shared-links SQL that also includes historical public monitor artifacts."""
+    return (
+        f"SELECT {columns} "
+        "FROM share_links l "
+        "LEFT JOIN dalton_monitors m "
+        "  ON m.artifact_id = l.artifact_id AND m.visibility = 'public' "
+        "WHERE l.workspace_id = %s "
+        f"  AND (l.shared_at IS NOT NULL OR m.monitor_id IS NOT NULL) AND {links_filter} "
+        "ORDER BY COALESCE(l.shared_at, m.updated_at, l.created_at) DESC"
+    )

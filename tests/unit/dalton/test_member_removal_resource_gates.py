@@ -843,10 +843,6 @@ async def test_serves_public_links_closes_for_hidden_owner_and_fails_closed(
         fake_ledger.set_phase(OWNER_ID, phase)
         assert await account_service.serves_public_links(OWNER_ID) is False
 
-    # DALTON_ENABLED=0 skips the removal ledger
-    monkeypatch.setenv("DALTON_ENABLED", "0")
-    assert await account_service.serves_public_links(OWNER_ID) is True
-
 
 @pytest.mark.asyncio
 async def test_admits_member_blocks_viewer_and_owner_on_both_dalton_and_platform_branches(
@@ -1469,3 +1465,51 @@ async def test_claim_due_automations_skips_ledger_users_and_preserves_empty_ledg
     by_user = {r["user_id"]: r for r in mixed_rows}
     for blocked_uid in (sealed_u, trashed_u, purging_u, transferring_u):
         assert by_user[blocked_uid]["next_run_at"] == past
+
+
+@pytest.mark.asyncio
+async def test_any_user_access_revoked_shared_helper_semantics(
+    fake_ledger: FakeRemovalLedger,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    # Empty / blank IDs are skipped without querying the ledger
+    assert await removal_state.any_user_access_revoked(None, "", "   ") is False
+
+    # Active users pass
+    assert await removal_state.any_user_access_revoked(VIEWER_ID, OWNER_ID) is False
+
+    # First revoked user returns True and emits optional refusal_log
+    fake_ledger.set_phase(OWNER_ID, "sealed")
+    with caplog.at_level(logging.INFO, logger=removal_state.logger.name):
+        assert (
+            await removal_state.any_user_access_revoked(
+                VIEWER_ID,
+                OWNER_ID,
+                refusal_log="Refusing request: owner in removal ledger",
+            )
+            is True
+        )
+    assert any("Refusing request: owner in removal ledger" in r.message for r in caplog.records)
+
+    # DB outage without on_error fails closed (returns True) and logs a warning
+    fake_ledger.clear()
+    fake_ledger.raise_error = RuntimeError("db down")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=removal_state.logger.name):
+        assert (
+            await removal_state.any_user_access_revoked(
+                OWNER_ID, context="serves_public_links owner_id=u-1"
+            )
+            is True
+        )
+    assert any("serves_public_links owner_id=u-1" in r.message for r in caplog.records)
+
+    # DB outage with on_error raises the mapped exception chained from the cause
+    class _CustomUnavailable(Exception):
+        pass
+
+    with pytest.raises(_CustomUnavailable, match="member removal state unreadable: db down") as exc_info:
+        await removal_state.any_user_access_revoked(OWNER_ID, on_error=_CustomUnavailable)
+    assert isinstance(exc_info.value.__cause__, RuntimeError)

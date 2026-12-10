@@ -2394,18 +2394,7 @@ async def test_r4_1_normal_preferences_save_without_unbound_local_error(
     )
     record_spy.assert_not_awaited()
 
-    # 5. When DALTON_ENABLED=0, even automation:<uuid> route write skips record_pending_report_route_changes_in_tx
-    monkeypatch.setenv("DALTON_ENABLED", "0")
-    await users_app.update_preferences(
-        UserPreferencesUpdate(
-            model_preference={"dalton_notify_routes": {f"automation:{_AUTO_UUID}": [_CALLER_FEISHU_DM]}}
-        ),
-        user_id=_OWNER,
-    )
-    record_spy.assert_not_awaited()
-
-    # 6. When DALTON_ENABLED=1 and a report automation route actually changed, it IS called in tx
-    monkeypatch.setenv("DALTON_ENABLED", "1")
+    # 5. When a report automation route actually changed, record_pending_report_route_changes_in_tx IS called in tx
     stored_prefs["model_preference"]["dalton_notify_routes"] = {}
     await users_app.update_preferences(
         UserPreferencesUpdate(

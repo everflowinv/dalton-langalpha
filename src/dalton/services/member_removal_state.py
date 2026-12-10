@@ -16,7 +16,7 @@ Multi-worker contract (``src/server/AGENTS.md`` & ``docs/dalton/design/member-re
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import logging
 import threading
@@ -53,6 +53,7 @@ __all__ = [
     "MEMBER_REMOVAL_UNAVAILABLE_DETAIL",
     "REMOVAL_CACHE_TTL_S",
     "admit_member_not_removed",
+    "any_user_access_revoked",
     "get_invalidation_epoch",
     "get_user_active_removal_phase",
     "handle_member_removal_changed_message",
@@ -282,6 +283,39 @@ async def is_user_access_revoked(
         )
         is not None
     )
+
+
+async def any_user_access_revoked(
+    *user_ids: str | None,
+    on_error: Callable[[str], Exception] | None = None,
+    context: str = "",
+    refusal_log: str | None = None,
+    log: logging.Logger | None = None,
+) -> bool:
+    """Return True if any non-empty user in ``user_ids`` is in an active blocking removal phase.
+
+    On ledger lookup errors:
+    - If ``on_error`` is provided, raises ``on_error(msg)`` chained from the underlying error.
+    - Otherwise fails closed by logging a warning and returning ``True``.
+    """
+    active_log = log or logger
+    try:
+        for raw_uid in user_ids:
+            uid = str(raw_uid or "").strip()
+            if uid and await is_user_access_revoked(uid):
+                if refusal_log:
+                    active_log.info(refusal_log)
+                return True
+    except Exception as exc:
+        if on_error is not None:
+            raise on_error(f"member removal state unreadable: {exc}") from exc
+        active_log.warning(
+            "Failed to verify member removal ledger%s (fail-closed)",
+            f" for {context}" if context else "",
+            exc_info=True,
+        )
+        return True
+    return False
 
 
 async def require_member_access_not_revoked(
