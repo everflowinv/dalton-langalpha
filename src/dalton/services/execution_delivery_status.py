@@ -27,7 +27,6 @@ from src.dalton.notify.dispatch import (
     NON_RETRYABLE_TERMINAL_ERROR_CODES,
     is_card_limit_not_allowed,
 )
-from src.dalton.settings import is_dalton_enabled
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -948,7 +947,7 @@ async def enrich_executions_with_delivery_summary(
 
     notify_by_exec: dict[str, list[dict[str, Any]]] = {}
     failure_notice_by_exec: dict[str, dict[str, Any]] = {}
-    if exec_ids and is_dalton_enabled():
+    if exec_ids:
         try:
             notify_by_exec = await load_execution_notify_rows(exec_ids, conn=conn)
         except asyncio.CancelledError:
@@ -1143,8 +1142,6 @@ async def try_dismiss_delivery_failed_execution(
     execution_id: str,
 ) -> bool:
     """Allow dismissing a completed agent execution whose message delivery failed."""
-    if not is_dalton_enabled():
-        return False
     try:
         async with get_db_connection() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:

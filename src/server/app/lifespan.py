@@ -952,14 +952,11 @@ async def _lifespan(
 
     # DALTON-HOOK(team-model-catalog): load the confirmed team catalog before due automations resolve models
     try:
-        from src.dalton.settings import is_dalton_enabled
+        from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
 
-        if is_dalton_enabled():
-            from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
-
-            await asyncio.wait_for(
-                confirmed_catalog(), timeout=_TEAM_CATALOG_PREWARM_TIMEOUT_S
-            )
+        await asyncio.wait_for(
+            confirmed_catalog(), timeout=_TEAM_CATALOG_PREWARM_TIMEOUT_S
+        )
     except Exception as exc:  # includes TimeoutError: start serving on the in-memory catalog
         logger.warning(f"Team model catalog startup prewarm failed: {exc!r}")
 
@@ -1103,14 +1100,12 @@ async def _lifespan(
         )
 
     # DALTON-HOOK(watchlist): one-shot startup scan to drain unfinished watchlist outbox jobs
-    from src.dalton.settings import is_dalton_enabled
     from src.dalton.watchlist.reconciler import run_startup_reconcile_scan
 
-    if is_dalton_enabled():
-        _dalton_watchlist_reconcile_startup_task = asyncio.create_task(
-            run_startup_reconcile_scan(),
-            name="dalton-startup-watchlist-reconcile",
-        )
+    _dalton_watchlist_reconcile_startup_task = asyncio.create_task(
+        run_startup_reconcile_scan(),
+        name="dalton-startup-watchlist-reconcile",
+    )
 
     # DALTON-HOOK(personal-integrations): start personal integration purge-resume, revoke-retry, and 12h health-sweep loops
     from src.dalton.services.integration_background import (
@@ -1119,27 +1114,20 @@ async def _lifespan(
         run_personal_purge_resume_loop,
     )
 
-    _dalton_personal_purge_resume_task = (
-        asyncio.create_task(run_personal_purge_resume_loop(), name="dalton-personal-purge-resume")
-        if is_dalton_enabled()
-        else None
+    _dalton_personal_purge_resume_task = asyncio.create_task(
+        run_personal_purge_resume_loop(), name="dalton-personal-purge-resume"
     )
-    _dalton_integration_revoke_retry_task = (
-        asyncio.create_task(run_integration_revoke_retry_loop(), name="dalton-integration-revoke-retry")
-        if is_dalton_enabled()
-        else None
+    _dalton_integration_revoke_retry_task = asyncio.create_task(
+        run_integration_revoke_retry_loop(), name="dalton-integration-revoke-retry"
     )
-    _dalton_integration_health_sweep_task = (
-        asyncio.create_task(run_integration_health_sweep_loop(), name="dalton-integration-health-sweep")
-        if is_dalton_enabled()
-        else None
+    _dalton_integration_health_sweep_task = asyncio.create_task(
+        run_integration_health_sweep_loop(), name="dalton-integration-health-sweep"
     )
 
-    # DALTON-HOOK(member-removal): start MemberRemovalWorker generational-lease background loop when Dalton is enabled
+    # DALTON-HOOK(member-removal): start MemberRemovalWorker generational-lease background loop
     from src.dalton.services.member_removal_worker import MemberRemovalWorker
 
-    if is_dalton_enabled():
-        MemberRemovalWorker.get_instance().start()
+    MemberRemovalWorker.get_instance().start()
 
     # DALTON-HOOK(transcriptions-reconcile): start 5-minute background reconciliation loop when Dalton & ASR reconciliation are enabled
     from src.dalton.services.transcriptions import (

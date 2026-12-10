@@ -357,7 +357,6 @@ async def list_company_automations(
     from src.dalton.services.execution_delivery_status import (
         enrich_automations_with_delivery_summary,
     )
-    from src.dalton.settings import is_dalton_enabled
 
     await require_company_scope_read_access(principal)
     keys = await _require_complete_manifest()
@@ -369,23 +368,18 @@ async def list_company_automations(
     )
 
     if attention_mode:
-        dalton_enabled = is_dalton_enabled()
-        report_skill_regex: str | None = None
-        if dalton_enabled:
-            from src.dalton.services.report_delivery import report_skill_sql_regex
+        from src.dalton.services.report_delivery import report_skill_sql_regex
 
-            report_skill_regex = report_skill_sql_regex()
+        report_skill_regex = report_skill_sql_regex()
 
         dismissed_ids = list(dismissals.keys())
         agent_rows = await company_data_db.list_company_attention_agent_rows(
             dismissed_execution_ids=dismissed_ids,
-            include_dalton=dalton_enabled,
             report_skill_regex=report_skill_regex,
         )
         script_rows = await company_data_db.list_company_attention_script_rows(
             keys,
             dismissed_execution_ids=dismissed_ids,
-            include_dalton=dalton_enabled,
         )
         if not agent_rows and not script_rows:
             return AutomationsListResponse(automations=[], total=0, truncated=False)
@@ -519,7 +513,6 @@ async def dismiss_company_agent_execution(
         enrich_automations_with_delivery_summary,
         enrich_executions_with_delivery_summary,
     )
-    from src.dalton.settings import is_dalton_enabled
 
     company_row = await company_data_db.get_company_agent_detail(automation_id)
     if company_row is None:
@@ -536,7 +529,7 @@ async def dismiss_company_agent_execution(
 
     run_status = str(exec_row.get("status") or "").strip().lower()
     dismissable = run_status in ("failed", "timeout")
-    if not dismissable and run_status == "completed" and is_dalton_enabled():
+    if not dismissable and run_status == "completed":
         probe = dict(exec_row)
         await enrich_executions_with_delivery_summary([probe])
         summary = probe.get("delivery_summary")
@@ -570,7 +563,6 @@ async def dismiss_company_script_execution(
     from src.dalton.services.execution_delivery_status import (
         enrich_executions_with_delivery_summary,
     )
-    from src.dalton.settings import is_dalton_enabled
 
     await require_company_scope_read_access(principal)
     _require_known_manifest_key(job_key)
@@ -588,7 +580,7 @@ async def dismiss_company_script_execution(
 
     run_status = str(run_row.get("status") or "").strip().lower()
     dismissable = run_status in ("failed", "timed_out", "timeout")
-    if not dismissable and run_status == "succeeded" and is_dalton_enabled():
+    if not dismissable and run_status == "succeeded":
         probe = dict(run_row)
         await enrich_executions_with_delivery_summary([probe])
         summary = probe.get("delivery_summary")

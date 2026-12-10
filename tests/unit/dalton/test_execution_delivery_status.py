@@ -33,7 +33,6 @@ from src.tools.thread_status import listing as ts_listing
 from src.tools.thread_status import tool as ts_tool
 
 _ORIG_GET_DB_CONNECTION = eds.get_db_connection
-_ORIG_IS_DALTON_ENABLED = eds.is_dalton_enabled
 
 
 def _utc(hour: int, minute: int = 0) -> datetime:
@@ -84,11 +83,6 @@ def _mock_db_connection(
         eds,
         "get_db_connection",
         create_autospec(_ORIG_GET_DB_CONNECTION, side_effect=_conn_cm),
-    )
-    monkeypatch.setattr(
-        eds,
-        "is_dalton_enabled",
-        create_autospec(_ORIG_IS_DALTON_ENABLED, return_value=True),
     )
     return executed_sql
 

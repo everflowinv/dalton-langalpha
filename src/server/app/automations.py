@@ -170,12 +170,9 @@ async def create_automation(
     """Create a new scheduled automation."""
     user_id = principal.user_id
     await cli_approval.automation_runs(http_request, principal, "create", body=request)
-    # DALTON-HOOK(report-delivery): enforce unified report_profile rules & atomic route sync on REST create when Dalton is enabled
-    from src.dalton.settings import is_dalton_enabled
-
-    dalton_enabled = is_dalton_enabled()
+    # DALTON-HOOK(report-delivery): enforce unified report_profile rules & atomic route sync on REST create
     report_profile_plan = None
-    if dalton_enabled and isinstance(request.metadata, dict) and "report_profile" in request.metadata:
+    if isinstance(request.metadata, dict) and "report_profile" in request.metadata:
         from src.dalton.services.report_delivery import (
             ReportDeliveryError,
             execute_report_profile_rest_mutation,
@@ -235,13 +232,12 @@ async def create_automation(
 
     await populate_automation_notify_state(user_id, [resp])
     # DALTON-HOOK(report-delivery): warn when a newly created report-skill automation has no report_profile or unsynced route
-    if dalton_enabled:
-        from src.dalton.services.report_delivery import build_missing_report_profile_warning
+    from src.dalton.services.report_delivery import build_missing_report_profile_warning
 
-        resp.report_delivery_warning = build_missing_report_profile_warning(
-            resp.instruction, resp.metadata
-        )
-        resp.route_warning = route_warning
+    resp.report_delivery_warning = build_missing_report_profile_warning(
+        resp.instruction, resp.metadata
+    )
+    resp.route_warning = route_warning
     return resp
 
 
@@ -597,14 +593,11 @@ async def update_automation(
     await cli_approval.automation_runs(
         http_request, principal, "edit", automation_id=agent_id, body=request
     )
-    # DALTON-HOOK(report-delivery): validate REST metadata.report_profile changes via shared rule when Dalton is enabled
-    from src.dalton.settings import is_dalton_enabled
-
-    dalton_enabled = is_dalton_enabled()
+    # DALTON-HOOK(report-delivery): validate REST metadata.report_profile changes via shared rule
     report_profile_plan = None
     existing_is_company = False
     unchanged_rp_observed_cv: int | None = None
-    if dalton_enabled and request.metadata is not None:
+    if request.metadata is not None:
         from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
 
         existing_row = await auto_db.get_automation(agent_id, user_id)
@@ -788,13 +781,12 @@ async def update_automation(
 
         await populate_automation_notify_state(user_id, [resp])
         # DALTON-HOOK(report-delivery): warn when an updated report-skill automation has no valid report_profile or unsynced route
-        if dalton_enabled:
-            from src.dalton.services.report_delivery import build_missing_report_profile_warning
+        from src.dalton.services.report_delivery import build_missing_report_profile_warning
 
-            resp.report_delivery_warning = build_missing_report_profile_warning(
-                resp.instruction, resp.metadata
-            )
-            resp.route_warning = route_warning
+        resp.report_delivery_warning = build_missing_report_profile_warning(
+            resp.instruction, resp.metadata
+        )
+        resp.route_warning = route_warning
         return resp
     # DALTON-HOOK(company-automations): a miss on the caller may be an existing company row
     from src.dalton.services.company_agent_writes import update_company_agent
@@ -810,12 +802,11 @@ async def update_automation(
         raise_not_found("Automation")
     company_resp = _company_write_response(company_row)
     # DALTON-HOOK(report-delivery): warn when an updated company report-skill automation has no valid report_profile
-    if dalton_enabled:
-        from src.dalton.services.report_delivery import build_missing_report_profile_warning
+    from src.dalton.services.report_delivery import build_missing_report_profile_warning
 
-        company_resp.report_delivery_warning = build_missing_report_profile_warning(
-            company_resp.instruction, company_resp.metadata
-        )
+    company_resp.report_delivery_warning = build_missing_report_profile_warning(
+        company_resp.instruction, company_resp.metadata
+    )
     return company_resp
 
 

@@ -1203,10 +1203,7 @@ async def claim_due_automations(
                 return []
             async with conn.cursor(row_factory=dict_row) as cur:
                 # DALTON-HOOK(member-removal): skip due automations for users in an active removal phase
-                from src.dalton.settings import is_dalton_enabled
-
-                member_removal_filter_sql = (
-                    """
+                member_removal_filter_sql = """
                       AND NOT EXISTS (
                           SELECT 1
                           FROM dalton_member_removals r
@@ -1214,9 +1211,6 @@ async def claim_due_automations(
                             AND r.phase IN ('transferring', 'sealed', 'trashed', 'purging')
                       )
                     """
-                    if is_dalton_enabled()
-                    else ""
-                )
                 # Lock and fetch due automations
                 await cur.execute(f"""
                     SELECT {AUTOMATION_COLUMNS}

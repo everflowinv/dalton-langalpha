@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from src.dalton import capabilities as dalton_capabilities
 from src.dalton.database import company_automations as company_auto_db
 from src.dalton.database import company_data_tasks as company_data_db
+from src.dalton.llm import model_prefs
 from src.dalton.services import (
     company_automations,
     company_task_read,
@@ -273,7 +274,6 @@ async def test_route_warning_recomputed_consistently_on_list_and_attention_reope
     )
     monkeypatch.setattr(company_auto_db, "list_automations_for_scope_db", list_regular_mock)
     monkeypatch.setattr(company_auto_db, "list_scope_attention_candidates_db", list_attention_mock)
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
     monkeypatch.setattr("src.dalton.notify.dispatch.populate_automation_notify_state", AsyncMock(return_value=None))
     monkeypatch.setattr(report_delivery, "resolve_dalton_notify_enabled", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -374,9 +374,7 @@ async def test_scope_attention_enriches_delivery_from_real_notify_ledger_and_bou
             return _FakeCursor()
 
     monkeypatch.setattr(company_auto_db, "get_db_connection", lambda _conn=None: _FakeConn())
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
     monkeypatch.setattr("src.dalton.settings.is_failure_notice_enabled", lambda: False)
-    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: True)
     monkeypatch.setattr(
         "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
         AsyncMock(return_value=False),
@@ -472,7 +470,6 @@ async def test_company_attention_uses_bounded_db_queries_not_full_catalog(
     )
     monkeypatch.setattr(company_data_db, "list_company_attention_agent_rows", attn_agents_mock)
     monkeypatch.setattr(company_data_db, "list_company_attention_script_rows", attn_scripts_mock)
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
 
     principal = SimpleNamespace(user_id="internal-1", computer_id=None)
     resp = await company_task_read.list_company_automations(
@@ -544,7 +541,11 @@ async def test_company_agent_and_script_viewer_scoped_dismiss(
     monkeypatch.setattr(company_data_db, "record_viewer_company_dismissal", _record)
     monkeypatch.setattr(company_data_db, "load_viewer_company_dismissals", _load)
     monkeypatch.setattr(execution_delivery_status, "enrich_automations_with_delivery_summary", AsyncMock(return_value=None))
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "enrich_executions_with_delivery_summary",
+        create_autospec(execution_delivery_status.enrich_executions_with_delivery_summary, return_value=None),
+    )
 
     viewer = SimpleNamespace(user_id="member-1", computer_id=None)
     agent_resp = await company_task_read.dismiss_company_agent_execution(
@@ -664,7 +665,6 @@ def test_capabilities_exposes_delivery_dismiss_support_matching_dalton_flag(
 async def test_try_dismiss_delivery_failed_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: True)
 
     class _FakeCursor:
         def __init__(self, *, row: dict | None, rowcount: int = 1) -> None:
@@ -827,8 +827,12 @@ async def test_attention_returns_older_failure_behind_101_healthy_report_profile
             return _FakeCursor()
 
     monkeypatch.setattr(company_auto_db, "get_db_connection", lambda _conn=None: _FakeConn())
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
-    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "load_execution_notify_rows",
+        create_autospec(execution_delivery_status.load_execution_notify_rows, return_value={}),
+    )
+    monkeypatch.setattr("src.dalton.settings.is_failure_notice_enabled", lambda: False)
     monkeypatch.setattr(
         "src.dalton.notify.dispatch.populate_automation_notify_state",
         AsyncMock(return_value=None),
@@ -884,7 +888,10 @@ async def test_attention_hard_cap_300_sets_truncated_for_scope_and_company(
         "list_scope_attention_candidates_db",
         create_autospec(company_auto_db.list_scope_attention_candidates_db, return_value=disabled_rows),
     )
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.dalton.llm.model_prefs.resolve_dalton_notify_enabled",
+        create_autospec(model_prefs.resolve_dalton_notify_enabled, return_value=False),
+    )
     monkeypatch.setattr(
         "src.dalton.notify.dispatch.populate_automation_notify_state",
         AsyncMock(return_value=None),
@@ -957,7 +964,6 @@ async def test_waiting_price_task_with_route_warning_enters_attention_candidates
 ) -> None:
     """A triggered price task in executing+waiting with route_warning enters attention candidates."""
     sql_predicate, _params = company_auto_db.build_agent_attention_sql_predicate(
-        include_dalton=True,
         include_route_warning_candidates=True,
     )
     assert "COALESCE(le.last_execution->>'status', '') = 'waiting'" in sql_predicate
@@ -998,8 +1004,12 @@ async def test_waiting_price_task_with_route_warning_enters_attention_candidates
         "list_scope_attention_candidates_db",
         create_autospec(company_auto_db.list_scope_attention_candidates_db, return_value=[waiting_row]),
     )
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
-    monkeypatch.setattr(execution_delivery_status, "is_dalton_enabled", lambda: False)
+    monkeypatch.setattr(
+        execution_delivery_status,
+        "load_execution_notify_rows",
+        create_autospec(execution_delivery_status.load_execution_notify_rows, return_value={}),
+    )
+    monkeypatch.setattr("src.dalton.settings.is_failure_notice_enabled", lambda: False)
     monkeypatch.setattr(
         "src.dalton.notify.dispatch.populate_automation_notify_state",
         AsyncMock(return_value=None),

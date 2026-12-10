@@ -201,7 +201,6 @@ async def test_rest_create_and_patch_save_and_clear_reasoning_effort(monkeypatch
             return_value=None,
         ),
     )
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.is_coverage_units_enabled", lambda: False)
 
     principal = Principal(user_id=USER, auth="user")
@@ -330,7 +329,6 @@ async def test_rest_antigravity_keeps_null_clears_stale_and_refuses_conflict_422
             return_value=None,
         ),
     )
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.is_coverage_units_enabled", lambda: False)
 
     principal = Principal(user_id=USER, auth="user")
