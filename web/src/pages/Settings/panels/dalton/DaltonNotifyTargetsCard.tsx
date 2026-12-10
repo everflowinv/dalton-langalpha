@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ToggleSwitch } from '@/components/ui/switch';
 import ConfirmDialog from '@/components/ui/confirm-dialog';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { usePreferences } from '@/hooks/usePreferences';
 import { useUpdatePreferences } from '@/hooks/useUpdatePreferences';
@@ -21,6 +22,7 @@ import type { Automation } from '@/types/automation';
 import { SettingRow } from '@/pages/Settings/components/SettingsLayout';
 import {
   DaltonActionConfirmButton,
+  DaltonAdvancedFold,
   DaltonInlineNotice,
   DaltonItemRow,
   DaltonKeyValueList,
@@ -201,11 +203,6 @@ export function countDistinctWeixinRouteTasks(
   return dedupedKeys.size;
 }
 
-export interface DaltonNotifyTargetsCardProps {
-  /** Only admins in Team Channels & Ops can manually enter raw target IDs. */
-  allowManualInput?: boolean;
-}
-
 interface BoundCandidate {
   platform: 'feishu' | 'discord' | 'weixin';
   target: string;
@@ -218,10 +215,10 @@ interface BoundCandidate {
  * Replaces raw `feishu:user:ou_xxx` text entry for members by deriving bound accounts
  * from `fetchDaltonChannelBindings()`.
  */
-export function DaltonNotifyTargetsCard({
-  allowManualInput = false,
-}: DaltonNotifyTargetsCardProps) {
+export function DaltonNotifyTargetsCard() {
   const { t } = useTranslation();
+  // Admins may also add a raw personal target ID, folded under "Advanced".
+  const { isAdmin } = useCallerIdentity();
   const queryClient = useQueryClient();
   const { hasCapability } = useCapabilities();
   const canFeishu = hasCapability('channel_feishu');
@@ -514,7 +511,6 @@ export function DaltonNotifyTargetsCard({
       }
     },
     enabled:
-      !allowManualInput &&
       canWeixin &&
       pendingDisable?.platform === 'weixin' &&
       cachedAutomations === null,
@@ -553,26 +549,14 @@ export function DaltonNotifyTargetsCard({
 
   return (
     <DaltonSettingsCard
-      id={allowManualInput ? 'dalton-notify-targets-admin' : 'dalton-notify-targets'}
-      testId={allowManualInput ? 'dalton-notify-targets-admin-card' : 'dalton-notify-targets-card'}
-      title={
-        allowManualInput
-          ? t('dalton.notifyTargets.manualAddTitle')
-          : t('dalton.notifyTargets.title')
-      }
-      description={
-        allowManualInput
-          ? t(
-              canWeixin
-                ? 'dalton.notifyTargets.manualAddDescWithWeixin'
-                : 'dalton.notifyTargets.manualAddDesc',
-            )
-          : t('dalton.notifyTargets.description')
-      }
+      id="dalton-notify-targets"
+      testId="dalton-notify-targets-card"
+      title={t('dalton.notifyTargets.title')}
+      description={t('dalton.notifyTargets.description')}
       layout="padded"
       bodyClassName="space-y-4"
       action={
-        !allowManualInput && !prefsLoading && isLoaded ? (
+        !prefsLoading && isLoaded ? (
           <DaltonStatusBadge
             dot
             tone={masterEnabled ? 'success' : 'neutral'}
@@ -591,8 +575,6 @@ export function DaltonNotifyTargetsCard({
         <DaltonInlineNotice tone="error">{t('dalton.notifyTargets.loadFailed')}</DaltonInlineNotice>
       ) : (
         <>
-          {!allowManualInput && (
-            <>
               <div
                 className="rounded-md border"
                 style={{
@@ -714,11 +696,20 @@ export function DaltonNotifyTargetsCard({
                   </DaltonKeyValueList>
                 )}
               </div>
-            </>
-          )}
 
-          {allowManualInput && (
-            <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <DaltonAdvancedFold
+              label={t('dalton.notifyTargets.manualAddTitle')}
+              testId="dalton-notify-manual-fold"
+            >
+              <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                {t(
+                  canWeixin
+                    ? 'dalton.notifyTargets.manualAddDescWithWeixin'
+                    : 'dalton.notifyTargets.manualAddDesc',
+                )}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
               <Input
                 value={manualInput}
                 onChange={(e) => setManualInput(e.target.value)}
@@ -741,12 +732,12 @@ export function DaltonNotifyTargetsCard({
               >
                 {t('dalton.notifyTargets.manualAddButton')}
               </Button>
-            </div>
+              </div>
+            </DaltonAdvancedFold>
           )}
 
-          {(allowManualInput ? targets : customTargets).length > 0 && (
+          {customTargets.length > 0 && (
             <div className="space-y-2">
-              {!allowManualInput && (
                 <div>
                   <h4
                     className="text-xs font-medium"
@@ -761,9 +752,8 @@ export function DaltonNotifyTargetsCard({
                     {t('dalton.notifyTargets.customTargetsDesc')}
                   </p>
                 </div>
-              )}
               <DaltonKeyValueList>
-                {(allowManualInput ? targets : customTargets).map((target) => {
+                {customTargets.map((target) => {
                   const isTesting =
                     testMutation.isPending && testMutation.variables === target;
                   return (

@@ -59,6 +59,11 @@ const h = vi.hoisted(() => ({
   sendTest: vi.fn<(target: string) => Promise<DaltonNotifyTestResponse>>(),
   capabilities: new Set<string>(['channel_feishu', 'channel_discord', 'channel_weixin']),
   automations: null as Automation[] | null,
+  isAdmin: false,
+}));
+
+vi.mock('@/hooks/useCallerIdentity', () => ({
+  useCallerIdentity: () => ({ isAdmin: h.isAdmin }),
 }));
 
 vi.mock('@/hooks/useCapabilities', () => ({
@@ -103,15 +108,21 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-function renderCard(allowManualInput = false) {
+/** `isAdmin` renders the card for an admin and opens the folded manual-input section. */
+function renderCard(isAdmin = false) {
+  h.isAdmin = isAdmin;
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  const result = render(
     <QueryClientProvider client={client}>
-      <DaltonNotifyTargetsCard allowManualInput={allowManualInput} />
+      <DaltonNotifyTargetsCard />
     </QueryClientProvider>,
   );
+  if (isAdmin) {
+    fireEvent.click(screen.getByTestId('dalton-notify-manual-fold-toggle'));
+  }
+  return result;
 }
 
 describe('DaltonNotifyTargetsCard', () => {
@@ -135,6 +146,7 @@ describe('DaltonNotifyTargetsCard', () => {
     renderCard(false);
 
     expect(screen.queryByTestId('dalton-notify-manual-input')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dalton-notify-manual-fold')).not.toBeInTheDocument();
     const feishuRow = await screen.findByTestId('dalton-notify-bound-feishu');
     expect(feishuRow).toHaveTextContent('Ada Feishu');
 
@@ -171,7 +183,7 @@ describe('DaltonNotifyTargetsCard', () => {
     });
   });
 
-  it('requires confirmation before removing custom target in admin manual mode and supports test push', async () => {
+  it('folds the admin manual input under Advanced and requires confirmation before removing a custom target', async () => {
     h.prefs.model_preference.dalton_notify_targets = ['feishu:chat:oc_team1'];
     renderCard(true);
 

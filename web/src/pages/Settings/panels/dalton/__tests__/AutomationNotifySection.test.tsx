@@ -252,6 +252,8 @@ describe('AutomationNotifySection', () => {
     expect(screen.getByTestId('automation-notify-content-desc')).toHaveTextContent(
       '推送内容：按《AI + 金融日报》固定格式',
     );
+    // The report cards' targets are listed in the same "Send results to" section.
+    expect(screen.getByTestId('automation-notify-report-targets')).toHaveTextContent('oc_morning');
     expect(screen.queryByTestId('automation-notify-price-move-note')).not.toBeInTheDocument();
 
     rerender(

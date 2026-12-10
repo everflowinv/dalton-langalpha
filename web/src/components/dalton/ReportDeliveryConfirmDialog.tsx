@@ -110,12 +110,12 @@ export default function ReportDeliveryConfirmDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2" style={{ color: 'var(--color-text-primary)' }}>
             <AlertTriangle className="h-4 w-4 shrink-0" style={{ color: 'var(--color-warning)' }} />
-            {t('automation:reportDeliveryConfirmTitle', '确认定时报告外发对象')}
+            {t('automation:reportDeliveryConfirmTitle', '确认推送到的对象')}
           </DialogTitle>
           <DialogDescription style={{ color: 'var(--color-text-secondary)' }}>
             {t(
               'automation:reportDeliveryConfirmDesc',
-              '本次配置包含群聊/频道或非本人私信接收对象。请核对以下信息并确认后再提交。',
+              '「推送到」里包含群聊、频道或他人的私聊。请核对下面的对象，确认后再提交。',
             )}
           </DialogDescription>
         </DialogHeader>

@@ -318,6 +318,7 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
     expect(within(reportGroup).getByText('feishu:chat:oc_group_2')).toBeTruthy();
 
     // Explicitly choose "Do not send plain text" -> sends text_targets: [] instead of omitting it.
+    fireEvent.click(screen.getByTestId('report-delivery-advanced-toggle'));
     const textModeSelect = screen.getByLabelText(label('automation:reportDeliveryTextMode'));
     fireEvent.change(textModeSelect, { target: { value: 'none' } });
 
@@ -456,6 +457,7 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
       'feishu:chat:oc_group_1',
     );
 
+    fireEvent.click(screen.getByTestId('report-delivery-advanced-toggle'));
     const failureModeSelect = screen.getByLabelText(
       label('automation:reportDeliveryFailureMode'),
     ) as HTMLSelectElement;
@@ -618,6 +620,7 @@ describe('Automations report delivery confirmation dialog (AD5)', () => {
       'feishu:chat:oc_group_1',
     );
 
+    fireEvent.click(screen.getByTestId('report-delivery-advanced-toggle'));
     const failureModeSelect = screen.getByLabelText(label('automation:reportDeliveryFailureMode'));
 
     // Switch to "none" (explicit []) then to "custom" with a group target

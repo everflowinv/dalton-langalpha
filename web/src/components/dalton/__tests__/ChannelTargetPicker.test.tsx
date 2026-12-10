@@ -448,7 +448,10 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
 
     renderWithProviders(<Host />);
 
-    fireEvent.click(screen.getByRole('button', { name: '配置报告外发对象' }));
+    const configure = screen.getByRole('button', { name: '设置报告卡片推送' });
+    // Enabled once preferences and the caller's bindings have loaded.
+    await waitFor(() => expect(configure).toBeEnabled());
+    fireEvent.click(configure);
     fireEvent.change(screen.getByLabelText('报告类型'), {
       target: { value: 'daily-filing-alert' },
     });
@@ -460,6 +463,10 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
     fireEvent.click(await screen.findByRole('checkbox', { name: /Eve tracking/ }));
     expect(within(reportGroup).getByText('Eve tracking')).toBeInTheDocument();
     fireEvent.click(reportTrigger);
+
+    // Plain-text and failure settings sit in the folded "Advanced" section
+    expect(screen.queryByLabelText('纯文本发送方式')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('report-delivery-advanced-toggle'));
 
     // Plain-text mode starts as inherit (no custom picker shown)
     expect(screen.queryByRole('group', { name: '纯文本目标' })).not.toBeInTheDocument();
@@ -597,8 +604,8 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
     expect(screen.getByRole('button', { name: '手动输入目标' })).toBeInTheDocument();
   });
 
-  it('gates general-card-report on fund_automations and preserves saved profile during manual custom entry', async () => {
-    // 1. With fund_automations disabled, general-card-report is hidden and rejected in custom input
+  it('gates general-card-report on fund_automations and offers catalog profiles only', async () => {
+    // 1. With fund_automations disabled, general-card-report is hidden; no manual profile entry
     h.capabilities = new Set<CapabilityId>(['channel_gateway', 'channel_feishu']);
     const snapshotsOff: Array<ReportProfileConfig | null> = [];
     function HostOff() {
@@ -621,22 +628,24 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
     const selectOff = screen.getByLabelText('报告类型') as HTMLSelectElement;
     expect(within(selectOff).queryByRole('option', { name: '通用卡片报告' })).not.toBeInTheDocument();
 
-    // Selecting "其他类型（手动输入）" keeps the saved report_profile intact (never sends empty/null)
-    fireEvent.change(selectOff, { target: { value: '__custom__' } });
+    expect(within(selectOff).queryByRole('option', { name: /手动输入/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /报告类型/ })).not.toBeInTheDocument();
     expect(snapshotsOff).toHaveLength(0);
-    const customInputOff = screen.getByLabelText('自定义报告类型标识');
-    // Invalid / incomplete input or gated general-card-report keeps the original saved profile
-    fireEvent.change(customInputOff, { target: { value: 'abc' } });
-    expect(snapshotsOff).toHaveLength(0);
-    fireEvent.change(customInputOff, { target: { value: 'general-card-report' } });
-    expect(snapshotsOff).toHaveLength(0);
-    // Valid custom tracker profile replaces it
-    fireEvent.change(customInputOff, { target: { value: 'msft-tracker' } });
-    expect(snapshotsOff[snapshotsOff.length - 1]?.profile).toBe('msft-tracker');
-    // Clearing custom input back to empty restores preserved profile instead of clearing to ''/null
-    fireEvent.change(customInputOff, { target: { value: '' } });
-    expect(snapshotsOff[snapshotsOff.length - 1]?.profile).toBe('daily-filing-alert');
     unmount();
+
+    // A saved profile outside the catalog stays the current value, shown by its tracker label
+    function HostTracker() {
+      const [cfg, setCfg] = React.useState<ReportProfileConfig | null>({
+        profile: 'msft-tracker',
+        report_targets: ['feishu:chat:oc_eve_1'],
+      });
+      return <ReportProfileFields value={cfg} onChange={setCfg} />;
+    }
+    const tracker = renderWithProviders(<HostTracker />);
+    const trackerSelect = screen.getByLabelText('报告类型') as HTMLSelectElement;
+    expect(trackerSelect.value).toBe('msft-tracker');
+    expect(within(trackerSelect).getByRole('option', { name: 'MSFT 多空跟踪报告' })).toBeInTheDocument();
+    tracker.unmount();
 
     // 2. With fund_automations enabled, general-card-report is selectable in zh-CN and en-US
     h.capabilities = new Set<CapabilityId>(['channel_gateway', 'channel_feishu', 'fund_automations']);
@@ -655,7 +664,10 @@ describe('ReportProfileFields with ChannelTargetPicker', () => {
     }
 
     renderWithProviders(<HostOn />);
-    fireEvent.click(screen.getByRole('button', { name: '配置报告外发对象' }));
+    const configure = screen.getByRole('button', { name: '设置报告卡片推送' });
+    // Enabled once preferences and the caller's bindings have loaded.
+    await waitFor(() => expect(configure).toBeEnabled());
+    fireEvent.click(configure);
     const profileSelect = screen.getByLabelText('报告类型') as HTMLSelectElement;
     expect(within(profileSelect).getByRole('option', { name: '通用卡片报告' })).toHaveValue(
       'general-card-report',

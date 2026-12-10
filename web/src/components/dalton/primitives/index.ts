@@ -42,3 +42,8 @@ export {
   type DaltonToolbarChipProps,
   type DaltonToolbarChipTone,
 } from './DaltonToolbarPill';
+
+export {
+  DaltonAdvancedFold,
+  type DaltonAdvancedFoldProps,
+} from './DaltonAdvancedFold';

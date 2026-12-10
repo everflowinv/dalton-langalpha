@@ -7,6 +7,8 @@ skill stripped from the core release package is simply absent.
 from __future__ import annotations
 
 import shutil
+import sys
+import types
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -335,6 +337,13 @@ def test_catalog_matches_former_app_tables_in_everflow() -> None:
     catalog = report_profile_catalog()
     profiles = {p["profile"]: p for p in catalog["profiles"]}
     assert len(profiles) == len(catalog["profiles"])
+    # Provider profiles (one per configured ticker) come on top of the former tables.
+    provided = {
+        name for skill in report_skills().values() if skill.profiles_provider for name in skill.profiles()
+    }
+    assert provided and all(name.endswith("-tracker") for name in provided)
+    assert all(profiles[name]["radar"] is None for name in provided)
+    profiles = {name: entry for name, entry in profiles.items() if name not in provided}
     # The picker lists these plus the static general-card-report, as before.
     assert set(profiles) == _FORMER_APP_SKILL_PROFILES
     assert {
@@ -385,3 +394,35 @@ def test_report_profiles_route_returns_catalog() -> None:
     response = TestClient(app).get("/api/v1/dalton/report-profiles")
     assert response.status_code == 200
     assert response.json() == report_profile_catalog()
+
+
+def test_catalog_lists_provider_profiles_and_skips_a_failing_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import report_skills as rs
+
+    def skill(name: str, provider: str) -> rs.ReportSkill:
+        return rs.ReportSkill(
+            name=name,
+            static_profiles=(),
+            profiles_provider=provider,
+            inference="ticker",
+            reads_owner_watchlist=False,
+            shared_helper_scripts=(),
+            helper_report_profiles=(),
+        )
+
+    ok = skill("acme-tracker", "acme_tracker_mod:profiles")
+    broken = skill("broken-tracker", "acme_tracker_mod:boom")
+    def boom() -> tuple[str, ...]:
+        raise RuntimeError("config missing")
+
+    module = types.ModuleType("acme_tracker_mod")
+    module.profiles = lambda: ("ibm-tracker",)
+    module.boom = boom
+    monkeypatch.setitem(sys.modules, "acme_tracker_mod", module)
+    monkeypatch.setattr(rs, "_enabled_declarations", lambda: [broken, ok])
+
+    assert rs.report_profile_catalog()["profiles"] == [
+        {"profile": "ibm-tracker", "skill": "acme-tracker", "label": None, "radar": None}
+    ]
