@@ -259,7 +259,7 @@ const loop = await runReviewLoop({
     `第 ${r} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理，流程终止`,
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, lang2Done } = loop
+const { review } = loop
 let { rounds, finalReview, lang2Sha, reviewPassed } = loop
 currentSha = loop.currentSha
 
@@ -277,32 +277,21 @@ if (reportOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（校准/对账笔记未完成两轮语言审查）')
 }
 
-// 第 2 轮语言审查：若首审直接通过（尚未润色），在此执行一次；
-// 改了稿且未达 3 轮上限时补一次终稿审稿（若 revise 则进入正常修订分支）。
-const preLang2Sha = currentSha
-const lang2 = !reportOk || !reviewPassed || lang2Done ? null : await runLang2(currentSha)
-if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
-if (reportOk && reviewPassed && lang2Sha === null) {
-  incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
-  reviewPassed = false
-} else if (reportOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
-  currentSha = lang2Sha
-  const finalRes = await loop.runFinalReviewCheck({
-    runFinalReview: () =>
-      agent(
-        `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
-        { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
-      ),
-    currentSha: lang2Sha,
-    incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
-  })
-  if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
-  finalReview = finalRes.finalReview
-  rounds = finalRes.rounds
-  currentSha = finalRes.currentSha
-  if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
-  reviewPassed = finalRes.reviewPassed
-}
+const closing = await runClosingReview({
+  ok: reportOk,
+  loop,
+  state: { currentSha, lang2Sha, reviewPassed, finalReview, rounds },
+  runLang2,
+  runFinalReview: (lang2Sha) =>
+    agent(
+      `终稿审稿（语言修改后）：审阅 ${reportPath}（被审草稿 sha256：${lang2Sha}）及 ${R}/ 下的对账与校准文件${modelPath ? `、最终模型 ${modelPath}` : ''}（只读不改任何文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+      { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '审稿', schema: VERDICT, reviewDraft: reportPath }
+    ),
+  reviewTracker,
+  incomplete,
+})
+if (closing.earlyReturn !== null) return closing.earlyReturn
+;({ currentSha, lang2Sha, reviewPassed, finalReview, rounds } = closing)
 
 const kp = await agent(
   `${base} 先核对 ${reportPath} 的 sha256 是否与修订后（${
