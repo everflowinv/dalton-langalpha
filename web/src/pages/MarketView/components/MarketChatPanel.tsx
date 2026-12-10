@@ -68,8 +68,7 @@ import { setMarketThreadId } from '../utils/threadPersistence';
 import { useMarketThreadRoute, type WidgetFirstSend } from '../hooks/useMarketThreadRoute';
 import { buildMarketSendContexts } from '../utils/marketSend';
 import { layerAskContext } from '../utils/layerAsk';
-// DALTON-HOOK(composer-drafts): clear new-chat draft on explicit New Chat action
-import { clear as clearChatDraft } from '@/lib/dalton/chatDrafts';
+import { draftKeys } from '@/lib/composerDrafts';
 // DALTON-HOOK(watchlist): live watchlist tool result event type for MarketView watchlist synchronization
 import type { WatchlistChatToolEvent } from '@/lib/dalton/watchlist';
 import { useChartAskHandler, useChartComposer } from '@/components/chart/chartComposer';
@@ -190,13 +189,6 @@ function MarketChatScope(props: MarketChatPanelProps): React.ReactElement {
   // The thread the keyed `<ChatBody>` mounts on: a change remounts it, so the
   // SSE engine re-initialises on the other thread.
   const route = useMarketThreadRoute(activeWorkspaceId, symbol);
-  const handleStartNewChat = useCallback(() => {
-    // DALTON-HOOK(composer-drafts): clear new-chat draft and cancel pending save on explicit New Chat
-    if (activeWorkspaceId) {
-      clearChatDraft(`market:panel:${activeWorkspaceId}:${(symbol || 'default').toUpperCase()}`);
-    }
-    route.startNewChat();
-  }, [activeWorkspaceId, symbol, route.startNewChat]);
 
   if (scope === 'workspace' && !activeWorkspaceId) {
     return (
@@ -218,7 +210,7 @@ function MarketChatScope(props: MarketChatPanelProps): React.ReactElement {
         activeWorkspaceId={activeWorkspaceId}
         initialThreadId={route.threadId}
         onSelectThread={route.selectThread}
-        onStartNewChat={handleStartNewChat}
+        onStartNewChat={route.startNewChat}
         onStartThread={route.startThread}
         firstSend={route.firstSend}
       />
@@ -1022,8 +1014,7 @@ function ChatBody(props: ChatBodyProps): React.ReactElement {
       {/* Input */}
       <ChatInput
         ref={chatInputRef}
-        // DALTON-HOOK(composer-drafts): persist draft per market panel thread or workspace+symbol
-        draftKey={threadId && threadId !== '__default__' ? `market:panel:${threadId}` : `market:panel:${activeWorkspaceId}:${(symbol || 'default').toUpperCase()}`}
+        draftKey={threadId && threadId !== '__default__' ? draftKeys.thread(threadId) : draftKeys.market}
         // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
         retryTargetId={retryTargetId}
         onSend={handleSend}

@@ -78,6 +78,7 @@ import { CoverageAffiliationBar } from './dalton/CoverageAffiliationBar';
 import { DURATION, EASE_OUT, TWEEN } from '@/lib/motion';
 import { PaletteSearchButton } from '@/components/nav/PaletteSearchButton';
 import { useBrowserViews } from './filePanel/useBrowserView';
+import { draftKeys } from '@/lib/composerDrafts';
 
 /** Placeholder rows while the list is read: the first screen's worth. */
 const THREAD_SKELETON_ROWS = 5;
@@ -866,9 +867,10 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
                 />
               ) : (
                 <ChatInput
+                  // Each workspace keeps its own new thread's draft.
+                  key={workspaceId}
                   ref={chatInputRef}
-                  // DALTON-HOOK(composer-drafts): persist draft per workspace gallery or home gallery
-                  draftKey={isHome ? 'home:gallery' : (workspaceId ? `ws:${workspaceId}:gallery` : undefined)}
+                  draftKey={draftKeys.newThread(workspaceId)}
                   onSend={({ message, files, commands, modelOptions }: ComposerSend) => handleSendMessage(message, files, commands, modelOptions)}
                   disabled={isSendingMessage || !workspaceId}
                   files={ownFiles}

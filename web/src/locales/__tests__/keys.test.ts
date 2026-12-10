@@ -21,11 +21,7 @@ const SRC_DIR = resolve(REPO_ROOT, 'src');
 // resolves here and nowhere at runtime.
 const MAIN_SECTIONS = new Set(Object.keys(enUSMain as Record<string, unknown>));
 const NAMESPACES = new Set(Object.keys(enUS));
-// DALTON-HOOK(composer-drafts): composer draftKey sentinel that shares the `dashboard:` prefix
-const NOT_LOCALE_KEYS = new Set(['dashboard:new']);
-
 function isLocaleKey(candidate: string): boolean {
-  if (NOT_LOCALE_KEYS.has(candidate)) return false;
   const cut = candidate.search(/[.:]/);
   return cut > 0 && NAMESPACES.has(candidate.slice(0, cut));
 }

@@ -203,6 +203,7 @@ import type { SubagentInfo } from './messageList/types';
 import { ThreadPrivacyRow } from './chatView/threadPrivacy';
 import { useThreadPrivacy } from './chatView/useThreadPrivacy';
 import { withCopy } from '@/i18n';
+import { draftKeys } from '@/lib/composerDrafts';
 
 
 // Clears the composer floating over the transcript's bottom edge (its height
@@ -633,6 +634,17 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // to the panel would give every unsent chat in a workspace one shared strip.
   const liveThreadId = currentThreadId || threadId;
   const panelThreadId = liveThreadId && liveThreadId !== '__default__' ? liveThreadId : undefined;
+  // Where the composer's unsent words are kept (`lib/composerDrafts`). Out of
+  // sight, nowhere: the draft is the visible composer's. A new chat holds the
+  // workspace's new-thread draft only until a first message leaves, its own or
+  // one another page brought, which that draft has nothing to do with.
+  const composerDraftKey = !isActive
+    ? null
+    : panelThreadId
+      ? draftKeys.thread(panelThreadId)
+      : messages.length === 0 && !landingNav && !kickoffSending
+        ? draftKeys.newThread(workspaceId)
+        : null;
   // The host keys this view by chat instance, so this lives as long as the
   // chat, across the panel's own remounts. What the chat held goes to its
   // thread once it has one, whether or not the panel is open, and the rest
@@ -672,7 +684,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   // Status tab (useRightPanel). The tray reads the same snapshot for its chip.
   const showWatchChip = (marketWatch?.symbols?.length ?? 0) > 0;
 
-  useComposerGiveBack(chatInputRef, chat);
+  useComposerGiveBack(chatInputRef, chat, isActive);
 
   // Read by the unmount cleanup, whose own closure holds a stale thread id
   const readCurrentThreadId = useEffectEvent(() => currentThreadId);
@@ -2389,8 +2401,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                       <div data-handoff="composer">
                         <ChatInput
                           ref={chatInputRef}
-                          // DALTON-HOOK(composer-drafts): persist draft per thread or per workspace new chat
-                          draftKey={panelThreadId ? `thread:${panelThreadId}` : (workspaceId ? `ws:${workspaceId}:new` : undefined)}
+                          draftKey={composerDraftKey}
                           // DALTON-HOOK(automation-effort): scope explicit retry effort picks to the active failed reply
                           retryTargetId={retryTargetId}
                           onSend={handleSendWithAttachments}

@@ -37,8 +37,6 @@ const NOT_KEYS = [
   /(["'`])settings:modelMode\1/g, // Settings/panels/ModelsPanel
   /`dashboard:brief\.height\.\$\{/g, // Dashboard/components/AIDailyBriefCard
   /`dashboard:\$\{[\w$]+\}\.rows`/g, // Dashboard/widgets/definitions/_holdingsPrimitives
-  // DALTON-HOOK(composer-drafts): composer draftKey sentinel, not an i18n key
-  /(["'`])dashboard:new\1/g, // Dashboard/components/ChatInputCard, ConversationWidget
   // DALTON-HOOK(settings-section): Dalton notify override map key, not an i18n key
   /`automation:\$\{[^}]+\}`/g, // lib/modelPreferences, Settings/panels/dalton/AutomationNotify*
 ];
