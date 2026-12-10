@@ -189,7 +189,9 @@
       "hidden": false,
       "in_list_skills": true,
       "in_sandbox": true,
-      "requires": []
+      "requires": [
+        "dalton-conventions"
+      ]
     },
     "dalton-agenda": {
       "command": null,

@@ -2,6 +2,7 @@
 name: dalton-13f-tracker
 description: "查询美股机构 SEC（美国证监会）13F 季度持仓、对比持仓变化并按 China Book / AI/Semi/US SaaS / Other US Book 分类生成固定格式中文报告，适用于机构持仓追踪与组合拆解"
 requires_capabilities: [fund_automations]
+depends_on_skills: [dalton-conventions]
 ---
 
 # 13F 机构持仓追踪（dalton-13f-tracker）

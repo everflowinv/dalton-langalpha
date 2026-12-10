@@ -13,9 +13,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import find_coverage_file
 
 TEMPLATE_VERSION = "0.1"
 
@@ -40,8 +44,6 @@ as you work. The system prompt has full guidelines on what to maintain.
 """
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
-REPO_ROOT = Path(__file__).resolve().parents[5]
-DEFAULT_REPO_COVERAGE_YAML = REPO_ROOT / "config" / "dalton" / "coverage.yaml"
 
 BUILTIN_TICKER_CIKS: dict[str, str] = {
     "META": "0001326801",
@@ -484,10 +486,8 @@ def apply(
 
 def load_coverage_entry(coverage_path: Path | None, ticker: str) -> dict[str, Any] | None:
     """Load a single ticker's entry from `coverage.yaml` (using PyYAML if available, or stdlib fallback)."""
-    eff_path = coverage_path
-    if (eff_path is None or not eff_path.is_file()) and DEFAULT_REPO_COVERAGE_YAML.is_file():
-        eff_path = DEFAULT_REPO_COVERAGE_YAML
-    if eff_path is None or not eff_path.is_file():
+    eff_path = find_coverage_file(coverage_path)
+    if eff_path is None:
         cik = resolve_ticker_cik(ticker)
         return {"ticker": ticker.upper(), "cik": cik} if cik else None
     text = eff_path.read_text(encoding="utf-8")
@@ -517,8 +517,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--coverage",
         type=Path,
-        default=Path("../Home/dalton/coverage.yaml"),
-        help="Path to coverage.yaml",
+        default=None,
+        help="Path to coverage.yaml (default: dalton/coverage.yaml, then ../Home/dalton/coverage.yaml)",
     )
     parser.add_argument("--name", help="Override company display name")
     parser.add_argument("--tier", help="Override tier (core|watch|radar)")

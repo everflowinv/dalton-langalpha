@@ -23,6 +23,9 @@ from typing import Any
 
 import pandas as pd
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import coverage_candidates
+
 # Lazy-loaded so offline callers (e.g. audit_13f_run.py) never trigger edgartools cache init.
 Company: Any = None
 set_identity: Any = None
@@ -3232,21 +3235,18 @@ def _load_coverage_roster(
     coverage_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str | None]:
     """Read user Dalton portfolio & coverage list; never silently fall back to repo defaults."""
-    candidates: list[Path] = []
-    if coverage_path:
-        candidates.append(Path(coverage_path))
-    else:
-        if workspace_dir is not None:
-            candidates.extend([
-                workspace_dir / "dalton" / "coverage.yaml",
-                workspace_dir / "state" / "dalton-13f-tracker" / "coverage.yaml",
-                workspace_dir / "state" / "dalton-13f-tracker" / "portfolio_coverage.json",
-                workspace_dir.parent / "Home" / "dalton" / "coverage.yaml",
-            ])
-        candidates.extend([
-            Path("dalton/coverage.yaml"),
-            Path("../Home/dalton/coverage.yaml"),
-        ])
+    # The task's own state files sit between <ws>/dalton and <ws>/../Home, so the
+    # workspace candidates are passed whole as ``extra`` to keep that order.
+    ws_candidates: list[Path] = []
+    if workspace_dir is not None:
+        state_dir = workspace_dir / "state" / "dalton-13f-tracker"
+        ws_candidates = [
+            workspace_dir / "dalton" / "coverage.yaml",
+            state_dir / "coverage.yaml",
+            state_dir / "portfolio_coverage.json",
+            workspace_dir.parent / "Home" / "dalton" / "coverage.yaml",
+        ]
+    candidates = coverage_candidates(coverage_path, extra=ws_candidates, repo_fallback=False)
 
     cov_file = next((p for p in candidates if p.is_file()), None)
     if cov_file is None:

@@ -33,6 +33,9 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import coverage_candidates
+
 warnings.filterwarnings("ignore")
 
 PRIVATE_TICKERS: set[str] = set()
@@ -79,12 +82,8 @@ def load_universe_from_coverage(coverage_path: str | None) -> tuple[list[dict[st
     返回 (entries, peer_groups_map, skipped_private)
     每个 entry: {name, ticker, group, section, tier, held, workspace_dir, etfs, explicit_peers}
     """
-    candidates = [Path(coverage_path)] if coverage_path else [
-        Path("dalton/coverage.yaml"),
-        Path("../Home/dalton/coverage.yaml"),
-        Path("config/dalton/coverage.yaml"),
-    ]
-    cov_file = next((p for p in candidates if p.exists()), None)
+    candidates = coverage_candidates(coverage_path)
+    cov_file = next((p for p in candidates if p.is_file()), None)
     if cov_file is None:
         searched = ", ".join(str(p) for p in candidates)
         raise FileNotFoundError(

@@ -38,6 +38,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+sys.path.append(str(Path(__file__).resolve().parents[2] / "dalton-conventions" / "scripts"))
+from coverage_lookup import find_coverage_file
+
 # ── 判定阈值常量（PS.10 统一标准，第一次周会后可按误报率微调） ──────────────────
 BETA_MAX_EXCESS_PP = 3.0     # |窗口超额| < 3 个百分点
 BETA_MAX_Z = 1.5             # 且 |窗口 z| < 1.5 -> sector_beta
@@ -205,20 +208,7 @@ SECTOR_ETF_MAP: dict[str, str] = {
 
 def load_coverage_yaml(path: str | Path | None) -> list[dict[str, Any]]:
     """读取 coverage.yaml 中的 companies 列表；支持 PyYAML 或轻量回退解析。"""
-    candidates: list[Path] = []
-    if path:
-        candidates.append(Path(path))
-    else:
-        candidates.extend([
-            Path("../Home/dalton/coverage.yaml"),
-            Path("dalton/coverage.yaml"),
-            Path("config/dalton/coverage.yaml"),
-        ])
-    target_path: Path | None = None
-    for c in candidates:
-        if c.exists():
-            target_path = c
-            break
+    target_path = find_coverage_file(path)
     if not target_path:
         return []
 
@@ -1779,7 +1769,7 @@ def main() -> int:
     p_an.add_argument("--peers", help="覆盖同组列表（逗号分隔，如 GOOGL,AMZN,MSFT）")
     p_an.add_argument("--etf", help="覆盖板块 ETF（如 XLK, QQQ）")
     p_an.add_argument("--futures", help="覆盖指数期货列表（逗号分隔，默认 NQ=F,ES=F）")
-    p_an.add_argument("--coverage", help="coverage.yaml 路径（默认自动查找 ../Home/dalton/coverage.yaml）")
+    p_an.add_argument("--coverage", help="coverage.yaml 路径（默认按 coverage_lookup 的顺序自动查找 dalton/coverage.yaml、../Home/dalton/coverage.yaml）")
     p_an.add_argument("--end", help="指定窗口终点日期 YYYY-MM-DD")
     p_an.add_argument("--out", help="将 JSON 结果同时写入指定文件路径")
     p_an.add_argument("--json", action="store_true", dest="sub_json", help="输出 JSON 格式")
