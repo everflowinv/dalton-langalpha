@@ -13,7 +13,7 @@ import type { OnboardingModels, OnboardingProgress, OnboardingProgressPatch, Onb
 // DALTON-HOOK(dalton-setup): Dalton builds never require the Claude Code model step and only advance from /setup/model on curated-candidate subscriptions
 // DALTON-HOOK(team-model-catalog): keep Everflow empty-curated check pure (no daltonSetup/api/client import) so node-env tests can load setupSteps and gate
 import { isDaltonBuild } from '@/config/brand';
-import { resolveDaltonProfile } from '@/config/publicConfig'; // DALTON-HOOK(standalone-core)
+import { curatedEmptyMeansNoModels } from '@/config/publicConfig'; // DALTON-HOOK(team-model-catalog)
 
 /** Providers whose OAuth subscription can supply at least one model in `DALTON_SETUP_CANDIDATES`. */
 export const DALTON_CURATED_PROVIDERS: ReadonlySet<string> = new Set([
@@ -32,14 +32,12 @@ export function resolveDaltonCuratedProviders(
   return DALTON_CURATED_PROVIDERS;
 }
 
-// DALTON-HOOK(team-model-catalog): true when Everflow's live catalog revision defines zero curated setup candidates (`dalton_setup_candidates: []`)
-export function isDaltonEverflowCuratedEmpty(
-  daltonProfile?: string | null,
+// DALTON-HOOK(team-model-catalog): true when the live catalog revision defines zero curated setup candidates
+// (`dalton_setup_candidates: []`) and the server says an empty curated list leaves members no setup models
+export function isDaltonCuratedEmpty(
   daltonSetupCandidates?: readonly string[] | null,
 ): boolean {
-  if (!isDaltonBuild) return false;
-  // DALTON-HOOK(standalone-core): the deployment form comes from the one resolver
-  if (resolveDaltonProfile(daltonProfile) === 'core') return false;
+  if (!isDaltonBuild || !curatedEmptyMeansNoModels()) return false;
   return Array.isArray(daltonSetupCandidates) && daltonSetupCandidates.length === 0;
 }
 

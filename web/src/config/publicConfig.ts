@@ -7,11 +7,15 @@ export interface DaltonPublicConfig {
   profile?: PublicProfile;
   brand_name?: string;
   brand_mark?: PublicBrandMark;
+  /** The chat bot's name in UI copy; `''` follows the brand name. */
+  bot_name?: string;
   invite_email_domain?: string;
   /** Language for an account that never picked one; `''` follows the browser. */
   default_user_locale?: string;
   /** Whether the onboarding interview starts on its own (absent: wait for a click). */
   onboarding_auto_start?: boolean;
+  /** Whether an empty curated setup list leaves members with no setup models. */
+  curated_empty_means_no_models?: boolean;
   supabase_url?: string;
   supabase_publishable_key?: string;
   auth_user_id?: string;
@@ -73,6 +77,28 @@ export const DALTON_DEFAULT_USER_LOCALE = 'zh-CN';
 export function resolveDefaultUserLocale(): string {
   if (config.default_user_locale !== undefined) return config.default_user_locale;
   return resolveDaltonProfile() === 'core' ? '' : DALTON_DEFAULT_USER_LOCALE;
+}
+
+/**
+ * Whether an empty curated setup list leaves members with no setup models:
+ * the server's `curated_empty_means_no_models`, else the build's install
+ * (Everflow yes, core no).
+ */
+export function curatedEmptyMeansNoModels(): boolean {
+  if (config.curated_empty_means_no_models !== undefined) return config.curated_empty_means_no_models;
+  return resolveDaltonProfile() !== 'core';
+}
+
+/** Everflow's chat bot name, which differs from its brand. */
+export const DALTON_EVERFLOW_BOT_NAME = 'Dalton';
+
+/**
+ * The chat bot's name from the server (`bot_name`), else the build's install
+ * (Everflow "Dalton", core `''`). `''` follows the brand name.
+ */
+export function resolveBotName(): string {
+  if (config.bot_name !== undefined) return config.bot_name;
+  return resolveDaltonProfile() === 'core' ? '' : DALTON_EVERFLOW_BOT_NAME;
 }
 
 /** Whether the onboarding interview starts on its own; only when the server says so. */
@@ -245,6 +271,8 @@ function parsePublicConfig(raw: unknown): DaltonPublicConfig {
     out.brand_mark = brandMark;
   }
 
+  if (typeof data.bot_name === 'string') out.bot_name = data.bot_name.trim();
+
   const inviteDomain = readStr(data.invite_email_domain)?.toLowerCase().replace(/^@+/, '');
   if (inviteDomain) out.invite_email_domain = inviteDomain;
 
@@ -254,6 +282,10 @@ function parsePublicConfig(raw: unknown): DaltonPublicConfig {
 
   if (typeof data.onboarding_auto_start === 'boolean') {
     out.onboarding_auto_start = data.onboarding_auto_start;
+  }
+
+  if (typeof data.curated_empty_means_no_models === 'boolean') {
+    out.curated_empty_means_no_models = data.curated_empty_means_no_models;
   }
 
   const supabaseUrl = readStr(data.supabase_url)?.replace(/\/+$/, '');

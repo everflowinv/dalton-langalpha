@@ -10,6 +10,7 @@ timezone: "UTC"
 brand:
   name: "Dalton"
   mark: "langalpha"
+  bot_name: ""
 
 colleague_dispatch:
   enabled: false

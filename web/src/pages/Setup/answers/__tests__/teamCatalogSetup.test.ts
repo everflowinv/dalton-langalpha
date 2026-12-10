@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import type { AvailableModels, ModelsResponse } from '@/api/model';
 import type { Payer } from '@/lib/modelPayer';
+import { applyDaltonPublicConfig, resetDaltonPublicConfig } from '@/config/publicConfig';
 import {
   filterDaltonCuratedModels,
   getDaltonModelStepConfig,
@@ -14,7 +15,7 @@ import {
 import { defaultChoices, type DefaultChoicesInput } from '../defaultChoices';
 import {
   DALTON_CURATED_PROVIDERS,
-  isDaltonEverflowCuratedEmpty,
+  isDaltonCuratedEmpty,
   needsModelStep,
   nextSetupStep,
   resolveDaltonCuratedProviders,
@@ -311,10 +312,13 @@ describe('team catalog setup alignment (dalton_setup_candidates & dalton_curated
     const savedTeamAnswers = { models: 'langalpha_models' as const, runsOn: 'cloud' as const };
 
     // Everflow with empty curated candidates -> teamModelsEmpty: true keeps /setup/model in rail and stops at 'model'
-    expect(isDaltonEverflowCuratedEmpty('everflow', [])).toBe(true);
-    expect(isDaltonEverflowCuratedEmpty('everflow', ['gemini-4-neon-high-oauth'])).toBe(false);
-    expect(isDaltonEverflowCuratedEmpty('everflow', undefined)).toBe(false);
-    expect(isDaltonEverflowCuratedEmpty('core', [])).toBe(false);
+    applyDaltonPublicConfig({ curated_empty_means_no_models: true });
+    expect(isDaltonCuratedEmpty([])).toBe(true);
+    expect(isDaltonCuratedEmpty(['gemini-4-neon-high-oauth'])).toBe(false);
+    expect(isDaltonCuratedEmpty(undefined)).toBe(false);
+    applyDaltonPublicConfig({ curated_empty_means_no_models: false });
+    expect(isDaltonCuratedEmpty([])).toBe(false);
+    resetDaltonPublicConfig();
     expect(needsModelStep(savedTeamAnswers, false, true)).toBe(true);
     expect(setupRail(savedTeamAnswers, null, false, true)).toEqual(['model', 'default']);
     expect(

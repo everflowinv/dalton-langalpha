@@ -572,6 +572,11 @@ def get_brand_name() -> str:
     return get_default_brand_name()
 
 
+def get_bot_name() -> str:
+    """Return the chat bot's name in UI copy (``brand.bot_name`` in the profile YAML); ``""`` follows the brand name."""
+    return _yaml_brand_value("bot_name")
+
+
 def get_brand_mark() -> str:
     """Return the logo key the frontend shows (``brand.mark`` in the profile YAML)."""
     return _yaml_brand_value("mark") or _NEUTRAL_BRAND_MARK

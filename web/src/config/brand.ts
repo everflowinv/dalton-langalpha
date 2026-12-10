@@ -1,6 +1,7 @@
 import {
   getDaltonPublicConfig,
   getRuntimeBrandName,
+  resolveBotName,
   resolveDaltonProfile,
   subscribePublicConfig,
 } from './publicConfig';
@@ -24,6 +25,11 @@ export function getBrandName(): string {
     (import.meta.env.VITE_BRAND_NAME as string | undefined)?.trim() ||
     (getIsCoreProfileBuild() ? 'Dalton' : 'LangAlpha')
   );
+}
+
+/** The chat bot's name in UI copy: `resolveBotName()`, else the brand name. */
+export function getBotName(): string {
+  return resolveBotName() || getBrandName();
 }
 
 export function getBrandMark(): BrandMarkKind {

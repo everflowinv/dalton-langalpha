@@ -280,6 +280,7 @@ async def get_public_config_endpoint(
     from src.config import settings as app_settings
     from src.dalton.profile import DeploymentProfile, resolve_profile
     from src.dalton.settings import (
+        get_bot_name,
         get_brand_mark,
         get_brand_name,
         get_dalton_auth_mode,
@@ -303,12 +304,17 @@ async def get_public_config_endpoint(
         "profile": profile.value,
         "brand_name": get_brand_name(),
         "brand_mark": get_brand_mark(),
+        # "" follows the brand name (the frontend resolves it, so a runtime rename carries over).
+        "bot_name": get_bot_name(),
         "invite_email_domain": get_dalton_invite_email_domain(),
         # Language for an account that never picked one; "" follows the browser.
         "default_user_locale": default_user_locale(profile) or "",
         # Only Everflow starts the onboarding interview on its own; Core runs it on
         # the user's own keys, so it waits for a click (also the frontend default).
         "onboarding_auto_start": profile is DeploymentProfile.EVERFLOW,
+        # Everflow members get setup models only from the curated list, so an
+        # empty list leaves them none; Core members bring their own keys.
+        "curated_empty_means_no_models": profile is DeploymentProfile.EVERFLOW,
         "cookie_domain": get_public_cookie_domain(),
         "contact_emails": get_public_contact_emails(),
         "privacy_url": get_public_privacy_url(),
