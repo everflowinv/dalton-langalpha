@@ -404,7 +404,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -589,7 +588,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
         seen_keys: List[str] = []
@@ -691,7 +689,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -739,7 +736,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -778,7 +774,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, _ = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -854,7 +849,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -946,7 +940,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, _ = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -1151,7 +1144,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -1237,7 +1229,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -1397,7 +1388,6 @@ class TestMultiKeyFailoverAndCooldown:
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
         monkeypatch.setenv("FIRECRAWL_API_KEY_2", SECRET_KEY_2)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -1735,7 +1725,6 @@ class TestSingleKeyPreservesOriginalBehavior:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 
@@ -1826,7 +1815,6 @@ class TestSingleKeyPreservesOriginalBehavior:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", SECRET_KEY_1)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         cache, store = _make_fake_redis_cache()
         monkeypatch.setattr(redis_cache_mod, "get_cache_client", lambda: cache)
 

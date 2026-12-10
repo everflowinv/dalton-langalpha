@@ -413,8 +413,7 @@ async def settle_abandoned_runs_without_ptc_sql(
 ) -> int:
     """Bounded fallback settlement for terminal runs past `_ABANDONED_SETTLE_GRACE` with no `ptc` usage row.
 
-    Skipped cleanly (returns 0) when Dalton is disabled or when `dalton_budget_reservations`
-    has not been migrated in an upstream-only deployment.
+    Skipped cleanly (returns 0) when `dalton_budget_reservations` has not been migrated.
 
     Treats platform (`in_flight_credits > 0`) and BYOK (`in_flight_credits = 0`) runs identically:
     1. Stamps `conversation_responses.usage_settled_at = NOW()` (scoped to in-flight, post-deploy
@@ -427,10 +426,6 @@ async def settle_abandoned_runs_without_ptc_sql(
        - All other runs without a `ptc` usage row settle conservatively at
          `GREATEST(reserved_usd, observed_usd, usage_usd)` without releasing `reserved_usd`.
     """
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
-        return 0
     async with conn.cursor() as cur:
         if check_table_exists and not await _dalton_reservations_table_exists(cur):
             return 0

@@ -3941,15 +3941,9 @@ async def test_r4_item2_fail_open_run_explicit_no_model_calls_across_callers(mon
 
 @pytest.mark.asyncio
 async def test_r4_item3_upstream_only_deployment_skips_dalton_tables_cleanly(monkeypatch):
-    """R4 Item 3:
-    - When `is_dalton_enabled()` is False, neither `credit_ledger.settle_abandoned` nor
-      `settle_abandoned_runs_without_ptc_sql` nor `RecoveryScanner.settle_abandoned_usage`
-      queries `dalton_budget_reservations` (or even `to_regclass`).
-    - When `is_dalton_enabled()` is True but `dalton_budget_reservations` does not exist
-      (upstream-only migrations), both sweeps skip the Dalton reservation SQL cleanly
-      without raising UndefinedTable."""
-    from src.server.services.runs.recovery import RecoveryScanner
-
+    """R4 Item 3: when `dalton_budget_reservations` does not exist (upstream-only
+    migrations), both sweeps skip the Dalton reservation SQL cleanly without raising
+    UndefinedTable."""
     db = _FakeBudgetAndLifecycleDB(has_dalton_reservations_table=False)
 
     @asynccontextmanager
@@ -3969,11 +3963,8 @@ async def test_r4_item3_upstream_only_deployment_skips_dalton_tables_cleanly(mon
         "metadata": {},
     }
 
-    # Capture the real function BEFORE replacing the module attribute for the scanner spy.
     real_fallback = budget_db.settle_abandoned_runs_without_ptc_sql
 
-    # Case A: Dalton disabled (`is_dalton_enabled() == False`) -> verbatim upstream SQL
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
     recent = db.now - timedelta(minutes=5)
     db.responses["run-up-recent"] = {
         "conversation_response_id": "run-up-recent",
@@ -3995,33 +3986,8 @@ async def test_r4_item3_upstream_only_deployment_skips_dalton_tables_cleanly(mon
         "execution_time": 1.0,
         "metadata": {"dalton_finalized_at": old.isoformat().replace("+00:00", "Z")},
     }
-    db.executed_sql.clear()
-    # Verbatim upstream run sweep settles both positive-credit responses immediately (no 30m wait)
-    # and ignores zero-credit rows.
-    assert await credit_ledger_db.settle_abandoned("run") == 2
-    assert db.responses["run-up-recent"]["usage_settled_at"] is not None
-    assert db.responses["run-up-zero"]["usage_settled_at"] is None
-    assert await credit_ledger_db.settle_abandoned("task") == 0
-    assert await real_fallback(db.make_conn(), Decimal("1000")) == 0
-    assert all("dalton_budget_reservations" not in s for s in db.executed_sql)
-    assert all("dalton_finalized_at" not in s for s in db.executed_sql)
-    assert all("to_regclass" not in s for s in db.executed_sql)
-
-    # RecoveryScanner also skips settle_abandoned_runs_without_ptc_sql when Dalton is disabled.
-    # Scope the spy strictly to this scanner assertion so `budget_db` is immediately restored.
-    fallback_spy = AsyncMock(return_value=0)
-    with monkeypatch.context() as mp:
-        mp.setattr(budget_db, "settle_abandoned_runs_without_ptc_sql", fallback_spy)
-        scanner = RecoveryScanner()
-        await scanner.settle_abandoned_usage()
-    fallback_spy.assert_not_awaited()
-    assert budget_db.settle_abandoned_runs_without_ptc_sql is real_fallback
-
-    # Case B: Dalton enabled (`is_dalton_enabled() == True`), but `dalton_budget_reservations` table absent
-    # -> schema-qualified `to_regclass` returns None and both sweeps fall back to verbatim upstream SQL.
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
-    db.responses["run-up-only"]["usage_settled_at"] = None
-    db.responses["run-up-recent"]["usage_settled_at"] = None
+    # `dalton_budget_reservations` table absent -> schema-qualified `to_regclass`
+    # returns None and both sweeps fall back to verbatim upstream SQL.
     db.executed_sql.clear()
     assert await credit_ledger_db.settle_abandoned("run") == 2
     assert await credit_ledger_db.settle_abandoned("task") == 0

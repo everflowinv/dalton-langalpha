@@ -42,7 +42,6 @@ class TestFirecrawlNoAutoToStealthDoubleCharge:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         seen_proxies: list[str | None] = []
 
         async def _fake_scrape(
@@ -70,45 +69,6 @@ class TestFirecrawlNoAutoToStealthDoubleCharge:
         assert resp.results[0].error is not None
         assert resp.results[0].error.type == WebErrorType.ANTI_BOT
         assert seen_proxies == ["auto"]
-
-    async def test_dalton_disabled_auto_403_keeps_upstream_stealth_retry(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-        seen_proxies: list[str | None] = []
-
-        async def _fake_scrape(
-            self: fc_mod.FirecrawlAPI,
-            url: str,
-            proxy: str | None = None,
-            max_age_seconds: int | None = None,
-        ) -> dict[str, Any]:
-            seen_proxies.append(proxy)
-            if proxy == "stealth":
-                return {
-                    "success": True,
-                    "data": {
-                        "markdown": "# Bypassed\n\nFull page text after stealth.",
-                        "metadata": {"title": "Bypassed", "sourceURL": url, "statusCode": 200},
-                    },
-                }
-            return {
-                "success": True,
-                "data": {"markdown": "", "metadata": {"statusCode": 403}},
-            }
-
-        monkeypatch.setattr(
-            fc_mod.FirecrawlAPI,
-            "scrape",
-            create_autospec(fc_mod.FirecrawlAPI.scrape, side_effect=_fake_scrape),
-        )
-
-        router = FetchRouter(["firecrawl"])
-        resp = await router.fetch(FetchRequest(urls=["https://protected.example/doc"]))
-
-        assert resp.results[0].ok
-        assert seen_proxies == ["auto", "stealth"]
 
 
 @pytest.mark.asyncio
@@ -168,7 +128,6 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         expected_msg: str,
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         url = "https://target.example/report"
         response = httpx.Response(
             402,
@@ -231,7 +190,6 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         response = httpx.Response(
             402,
             json={
@@ -263,48 +221,10 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         assert "本月额度已用完" not in err.message
         assert "platform_managed_credits" in err.message
 
-    async def test_402_not_rewritten_when_dalton_disabled(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-        response = httpx.Response(
-            402,
-            json={
-                "success": False,
-                "code": "insufficient_credits",
-                "error": "Insufficient credits",
-                "resets_at": "2026-11-26T00:00:00Z",
-            },
-            request=httpx.Request("POST", "https://api.firecrawl.dev/v2/scrape"),
-        )
-
-        async def _raise_402(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            raise httpx.HTTPStatusError(
-                f"Firecrawl API error 402: {response.text}",
-                request=response.request,
-                response=response,
-            )
-
-        monkeypatch.setattr(
-            fc_mod.FirecrawlAPI,
-            "scrape",
-            create_autospec(fc_mod.FirecrawlAPI.scrape, side_effect=_raise_402),
-        )
-
-        router = FetchRouter(["firecrawl"])
-        resp = await router.fetch(FetchRequest(urls=["https://target.example/doc"]))
-        err = resp.results[0].error
-        assert err is not None
-        assert err.type == WebErrorType.BUDGET_EXCEEDED
-        assert "本月额度已用完" not in err.message
-        assert "Insufficient credits" in err.message
-
     async def test_crawl_402_distinguishes_exhausted_vs_positive_remaining(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         adapter = fc_mod.FirecrawlCrawlAdapter()
 
         resp_exceeded = httpx.Response(
@@ -338,7 +258,6 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         response = httpx.Response(
             402,
             json={
@@ -412,7 +331,6 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         response = httpx.Response(
             402,
             json={
@@ -508,7 +426,6 @@ class TestFirecrawl402MessagesAndBreakerNotice:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         resp_402 = httpx.Response(
             402,
             json={
@@ -602,7 +519,6 @@ async def test_generic_402_keeps_a_notice_and_a_later_success_clears_it(monkeypa
     breaker; once traffic flows again, a success clears it, so a later trip that
     is not about credits does not resurface the stale notice."""
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     resp_402 = httpx.Response(
         402,
         json={"success": False, "error": "Insufficient credits to perform this request."},
@@ -648,7 +564,6 @@ async def test_batch_trip_keeps_the_monthly_notice_over_a_generic_402(monkeypatc
     """When one batch carries a generic 402 before a monthly-exhaustion 402, the
     stored notice is the one with the reset date."""
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     req = httpx.Request("POST", "https://api.firecrawl.dev/v2/scrape")
     generic = httpx.Response(402, json={"success": False, "error": "Payment required"}, request=req)
     monthly = httpx.Response(

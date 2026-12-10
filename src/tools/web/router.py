@@ -318,14 +318,11 @@ class FetchRouter:
                         entry.capability.tracking_key(level), count=charged
                     )
             # DALTON-HOOK(firecrawl-budget): Firecrawl's auto proxy already escalates to enhanced;
-            # skip a second stealth request when auto returns anti_bot in Dalton mode.
+            # skip a second stealth request when auto returns anti_bot.
             # Known limitation: non-default fetch_chain configs with duplicate "firecrawl" entries are not deduplicated.
-            from src.dalton.settings import is_dalton_enabled
-
             skip_auto_to_stealth = (
                 entry.adapter.name == "firecrawl"
                 and level.native_params.get("proxy") == "auto"
-                and is_dalton_enabled()
             )
             escalate: List[str] = []
             for result in batch:
@@ -400,11 +397,9 @@ class FetchRouter:
             # DALTON-HOOK(firecrawl-budget): in multi-key mode, fast-fail only when all
             # configured Firecrawl keys are in cooldown, and clear stale budget notice
             # + breaker state once any key recovers.
-            from src.dalton.settings import is_dalton_enabled
-
             firecrawl_all_cooled = False
             firecrawl_resets_at: Optional[str] = None
-            if is_dalton_enabled() and entry.adapter.name == "firecrawl":
+            if entry.adapter.name == "firecrawl":
                 from src.dalton.web.firecrawl_dalton import (
                     get_firecrawl_pool_cooldown_state,
                     load_firecrawl_api_keys,
@@ -448,7 +443,7 @@ class FetchRouter:
             if entry.breaker.is_open():
                 logger.debug("fetch: skipping %s (breaker open)", entry.adapter.name)
                 # DALTON-HOOK(firecrawl-budget): preserve 402 reset notice for URLs skipped by Firecrawl's open breaker.
-                if is_dalton_enabled() and entry.adapter.name in self._budget_errors:
+                if entry.adapter.name in self._budget_errors:
                     skipped_budget_error = self._budget_errors[entry.adapter.name]
                     skipped_budget_urls.update(urls_now)
                 _trace_attempt(
@@ -498,11 +493,8 @@ class FetchRouter:
                     # notice lifetime follows the open-breaker state rather than a single batch's errors.
                     # Known limitation: assumes Dalton default order ["inhouse", "firecrawl"] (if Firecrawl
                     # precedes inhouse, a later inhouse failure may overwrite last_error).
-                    from src.dalton.settings import is_dalton_enabled
-
                     if (
-                        is_dalton_enabled()
-                        and entry.adapter.name == "firecrawl"
+                        entry.adapter.name == "firecrawl"
                         and not entry.breaker.is_open()
                     ):
                         budget_402s = [
