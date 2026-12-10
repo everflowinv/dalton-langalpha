@@ -52,7 +52,7 @@ from src.dalton.integrations import tracker_calendar as tracker_cal_mod
 from src.dalton.profile import DeploymentProfile
 from src.dalton.research_host.__main__ import load_shared_and_host_env
 from src.dalton.research_host.app import ResearchHostConfig, create_app
-from src.dalton.research_host.auth import _CALLER_TOKEN_HKDF_INFO
+from src.dalton.sandbox_caller_identity import _CALLER_TOKEN_HKDF_INFO
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
