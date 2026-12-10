@@ -37,6 +37,7 @@ from harness.agent.parts import AgentPart, JobOutbox, OutboxPublished, merge_by_
 from harness.agent.parts import installed as installed_parts
 from harness.agent.tools.command_shelf import Aside, CommandShelf, current_shelf, unfollow
 from harness.agent.tools.command_wake import Wake
+from harness.agent.tools.turn_identity import TURN_IDENTITY  # DALTON-HOOK(channel-chart-snapshot)
 from harness.agent.tools.waiting import is_waiting
 from harness.agent.tools.utils import mark_sandbox_failed, note_sandbox_exit
 from harness.core.sandbox.jobs.outbox_routes import TakeFailed, take_routes, well_formed
@@ -290,8 +291,6 @@ async def take_job_outbox(outbox: Outbox, call: CommandCall) -> OutboxPublished:
     workspace_id = str(workspace) if workspace else None
     # DALTON-HOOK(channel-chart-snapshot): the takers run with the turn's identity in
     # context, so the registered chart taker persists DM snapshots with its layers.
-    from src.tools.chart_annotation.layers import TURN_IDENTITY
-
     turn = tuple(str(cfg[k]) if cfg.get(k) else None for k in ("thread_id", "run_id", "user_id"))
     token = TURN_IDENTITY.set(turn if any(turn) else None)
     try:

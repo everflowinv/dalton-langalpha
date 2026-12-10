@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextvars import ContextVar  # DALTON-HOOK(channel-chart-snapshot)
 from dataclasses import dataclass, field
 from typing import Any, assert_never
 
@@ -46,6 +45,7 @@ from chartkit.schema import (
     VLineDrawing,
     parse_layer,
 )
+from harness.agent.tools.turn_identity import TURN_IDENTITY  # DALTON-HOOK(channel-chart-snapshot)
 from harness.core.sandbox.jobs.protocol import OUTBOX_READ_MAX, Outbox
 from src.packs.finance.database.chart_annotation import add_layers
 from src.server.models.chart_layer import (
@@ -153,14 +153,6 @@ class Staged:
             )
 
 
-# DALTON-HOOK(channel-chart-snapshot): the turn a job's outbox is taken for
-# (thread_id, run_id, user_id), set by ``take_job_outbox`` around the installed
-# takers so the registered chart taker publishes with it.
-TURN_IDENTITY: ContextVar[tuple[str | None, str | None, str | None] | None] = ContextVar(
-    "chart_layers_turn_identity", default=None
-)
-
-
 async def publish_outbox(
     outbox: Outbox,
     workspace_id: str | None,
@@ -241,6 +233,9 @@ async def _publish(
                 return staged.unsaved()
             staged.emit()
             if registered_snapshots and user_id:
+                # DALTON-HOOK(channel-chart-snapshot): the detached render starts
+                # outside the taken turn, so it does not inherit its identity.
+                cleared = TURN_IDENTITY.set(None)
                 try:
                     schedule_chart_snapshots_render(
                         thread_id=thread_id,
@@ -254,6 +249,8 @@ async def _publish(
                         "[chart_layers] scheduling DM chart snapshot render failed",
                         exc_info=True,
                     )
+                finally:
+                    TURN_IDENTITY.reset(cleared)
             return staged.stored()
     try:
         await add_layers(staged.bodies)
