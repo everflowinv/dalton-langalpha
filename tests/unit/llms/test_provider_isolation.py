@@ -117,6 +117,9 @@ CUSTOM_ROUTES = {
 
 _KEY = "sk-placeholder-not-a-key"
 
+# DALTON-HOOK(llm-overlay): walk the raw upstream manifest, not Dalton's merged catalog.
+pytestmark = pytest.mark.usefixtures("upstream_manifest_only")
+
 
 def _build(target: str):
     if target in CUSTOM_ROUTES:

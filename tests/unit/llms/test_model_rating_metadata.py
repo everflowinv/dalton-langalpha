@@ -14,6 +14,9 @@ from src.llms.task_costs import task_cost_baseline, task_cost_estimate
 
 MANIFEST = Path(__file__).resolve().parents[3] / "src/llms/manifest/models.json"
 
+# DALTON-HOOK(llm-overlay): check the raw upstream manifest, not Dalton's merged catalog.
+pytestmark = pytest.mark.usefixtures("upstream_manifest_only")
+
 
 @pytest.fixture(scope="module")
 def manifest() -> dict:
@@ -21,7 +24,7 @@ def manifest() -> dict:
 
 
 @pytest.fixture(scope="module")
-def metadata() -> dict:
+def metadata(upstream_manifest_only) -> dict:  # DALTON-HOOK(llm-overlay): raw manifest, no overlay
     # Every visible row, Claude Code's included, which only a deployment that
     # runs Claude Code turns lists.
     with patch("src.llms.claude_code.rows_available", return_value=True):
