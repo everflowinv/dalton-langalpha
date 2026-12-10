@@ -47,6 +47,7 @@ from src.dalton.settings import (
     get_dalton_auth_mode,
     is_dalton_local_auth_enabled,
     is_dalton_supabase_auth_enabled,
+    parse_env_bool,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,8 +229,7 @@ def _read_local_session_from_request(request: Request | None) -> str | None:
 
 def _allow_ws_query_token() -> bool:
     """Return True ONLY when ``DALTON_WS_ALLOW_QUERY_TOKEN`` is explicitly enabled (default False)."""
-    raw = os.getenv("DALTON_WS_ALLOW_QUERY_TOKEN", "false").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return parse_env_bool(os.getenv("DALTON_WS_ALLOW_QUERY_TOKEN"))
 
 
 def get_ws_session_recheck_seconds() -> float:

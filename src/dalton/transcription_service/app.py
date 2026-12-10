@@ -44,6 +44,8 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from src.dalton.profile import parse_env_bool
+
 from .jobs import AsrJobManager
 from .owner_lock import (
     DEFAULT_OWNER_LOCK_TIMEOUT_S,
@@ -75,7 +77,6 @@ STARTUP_RUNTIME_CREDENTIAL_KEYS: frozenset[str] = frozenset(
         "DALTON_WHISPER_ALLOW_NO_AUTH",
     }
 )
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 def fetch_and_apply_startup_runtime_credentials(
@@ -223,10 +224,6 @@ def default_asr_jobs_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "var" / "dalton" / "asr_jobs"
 
 
-def _parse_bool(raw: str | None) -> bool:
-    return str(raw or "").strip().lower() in _TRUTHY
-
-
 @dataclass
 class TranscriptionServiceConfig:
     """Runtime configuration for ``dalton-transcription``."""
@@ -264,7 +261,7 @@ class TranscriptionServiceConfig:
         worker_mode = (
             str(env.get("DALTON_ASR_WORKER_MODE") or "auto").strip().lower() or "auto"
         )
-        disabled = _parse_bool(env.get("DALTON_TRANSCRIPTION_DISABLED"))
+        disabled = parse_env_bool(env.get("DALTON_TRANSCRIPTION_DISABLED"))
 
         raw_lock_to = str(env.get("DALTON_ASR_LOCK_TIMEOUT_S") or "").strip()
         if raw_lock_to:

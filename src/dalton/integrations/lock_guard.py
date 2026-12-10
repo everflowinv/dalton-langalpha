@@ -22,6 +22,8 @@ from contextvars import ContextVar
 import logging
 import os
 
+from src.dalton.profile import parse_env_bool
+
 logger = logging.getLogger(__name__)
 
 _held_advisory_locks: ContextVar[tuple[tuple[str, int], ...]] = ContextVar(
@@ -62,7 +64,7 @@ def is_advisory_lock_http_guard_enabled() -> bool:
     if _default_guard_enabled:
         return True
     env_flag = os.environ.get("DALTON_INTEGRATION_LOCK_HTTP_GUARD", "").strip().lower()
-    if env_flag in ("1", "true", "yes", "on"):
+    if parse_env_bool(env_flag):
         return True
     if env_flag in ("0", "false", "no", "off"):
         return False

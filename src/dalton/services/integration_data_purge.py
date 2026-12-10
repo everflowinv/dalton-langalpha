@@ -2983,7 +2983,9 @@ async def _run_local_purge_body(
                 )
                 tracker_reconcile_needed = True
         else:
-            configured_owner = (os.getenv("DALTON_TRACKER_CALENDAR_OWNER_ID") or "").strip()
+            from src.dalton.settings import get_tracker_calendar_owner_id
+
+            configured_owner = get_tracker_calendar_owner_id() or ""
             if (
                 configured_owner
                 and ledger.user_id == configured_owner

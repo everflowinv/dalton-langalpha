@@ -1477,11 +1477,7 @@ async def test_symlinked_podcast_root_dir_rejected_before_resolve(
         "get_dalton_host_var_dir",
         create_autospec(store.get_dalton_host_var_dir, return_value=target_var_dir),
     )
-    monkeypatch.setattr(
-        store,
-        "get_dalton_backend_var_dir",
-        create_autospec(store.get_dalton_backend_var_dir, return_value=tmp_path / "missing_backend_var"),
-    )
+    monkeypatch.setattr(store, "CONTAINER_VAR_DIR", tmp_path / "missing_backend_var")
 
     async def _is_internal(uid: str) -> bool:
         return uid == "usr_internal"

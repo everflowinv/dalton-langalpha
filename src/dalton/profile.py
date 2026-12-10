@@ -31,6 +31,18 @@ class ProfileConfigError(DaltonStartupConfigError, ValueError):
     """Raised when ``APP_ENV`` and ``DALTON_PROFILE`` conflict or are invalid."""
 
 
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def parse_env_bool(raw: str | None) -> bool:
+    """The one Dalton boolean env parser: ``1`` / ``true`` / ``yes`` / ``on`` (trimmed, any case) is True.
+
+    Lives here because this module is stdlib-only, so the capability registry, the
+    transcription service and host bridges can use it; ``src.dalton.settings`` re-exports it.
+    """
+    return raw is not None and str(raw).strip().lower() in _TRUTHY_VALUES
+
+
 _VALID_DALTON_PROFILES = frozenset({"", DeploymentProfile.EVERFLOW.value, DeploymentProfile.CORE.value})
 
 

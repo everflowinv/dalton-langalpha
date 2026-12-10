@@ -112,7 +112,7 @@ from src.dalton.deployment_credentials.snapshot import (
     validate_discord_bot_token_value,
 )
 from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
-from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
 from src.dalton.sec_identity import validate_sec_user_agent_value
 from src.dalton.settings import get_dalton_public_app_url
 from src.dalton.transcription_service.whisper_worker import (
@@ -1253,7 +1253,7 @@ async def write_settings(
                 if colleague_keys_touched:
                     raw_dispatch = merged_env.get(DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY)
                     if raw_dispatch is not None:
-                        dispatch_on = raw_dispatch.strip().lower() in ("1", "true", "yes")
+                        dispatch_on = parse_env_bool(raw_dispatch)
                     else:
                         from src.dalton.settings import get_profile_dalton_config
 

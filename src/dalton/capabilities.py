@@ -33,7 +33,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar
 
-from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
 
 logger = logging.getLogger(__name__)
 _ServerT = TypeVar("_ServerT")
@@ -42,7 +42,6 @@ _ServerT = TypeVar("_ServerT")
 # not require any optional capability.
 CORE_CAPABILITY: None = None
 
-_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 
 HOST_PLATFORM_MACOS = "macos"
@@ -354,7 +353,7 @@ def _parse_explicit_cap_env(name: str, raw: str | None) -> bool | None:
     cleaned = raw.strip().lower()
     if not cleaned:
         return None
-    if cleaned in _TRUTHY_VALUES:
+    if parse_env_bool(cleaned):
         return True
     if cleaned in _FALSY_VALUES:
         return False
@@ -402,7 +401,7 @@ def _legacy_env_override(
         cleaned = raw.strip().lower()
         if not cleaned:
             return False
-        return cleaned in _TRUTHY_VALUES
+        return parse_env_bool(cleaned)
 
     if cap is CapabilityId.RESEARCHDATA_BRIDGE:
         if _is_concrete_url_env(env.get("DALTON_RESEARCHDATA_URL")) or _is_concrete_url_env(
@@ -456,7 +455,7 @@ def effective_capabilities(
 
     if dalton_enabled is None:
         if environ is not None and "DALTON_ENABLED" in env:
-            dalton_on = env["DALTON_ENABLED"].strip().lower() in ("1", "true", "yes")
+            dalton_on = parse_env_bool(env["DALTON_ENABLED"])
         else:
             dalton_on = is_dalton_enabled()
     else:
@@ -624,7 +623,7 @@ def is_langsmith_tracing_active(
         "LANGCHAIN_TRACING",
     ):
         raw = env.get(key)
-        if raw is not None and raw.strip().lower() in _TRUTHY_VALUES:
+        if parse_env_bool(raw):
             return True
     if environ is None:
         try:
@@ -1619,7 +1618,7 @@ def resolve_connector_cutover_state(
     b4_cleaned = str(raw_b4 or "").strip().lower()
     if not b4_cleaned:
         b4_enabled = False
-    elif b4_cleaned in _TRUTHY_VALUES:
+    elif parse_env_bool(b4_cleaned):
         b4_enabled = True
     elif b4_cleaned in _FALSY_VALUES:
         b4_enabled = False
@@ -1727,7 +1726,7 @@ def is_extra_plugin_enabled(
     """
     env = os.environ if environ is None else environ
     if "DALTON_ENABLED" in env:
-        dalton_on = str(env["DALTON_ENABLED"]).strip().lower() in ("1", "true", "yes")
+        dalton_on = parse_env_bool(env["DALTON_ENABLED"])
     else:
         try:
             from src.dalton.settings import is_dalton_enabled
@@ -1774,7 +1773,7 @@ def is_extra_plugin_enabled(
         raw_override = env.get(spec.enabled_env)
         if raw_override is not None and raw_override.strip():
             cleaned = raw_override.strip().lower()
-            if cleaned in _TRUTHY_VALUES:
+            if parse_env_bool(cleaned):
                 return True
             if cleaned in _FALSY_VALUES:
                 return False
@@ -2126,7 +2125,7 @@ def is_upstream_research_skills_enabled(
     from src.dalton.settings import is_dalton_enabled
 
     if environ is not None and "DALTON_ENABLED" in environ:
-        if environ["DALTON_ENABLED"].strip().lower() not in ("1", "true", "yes"):
+        if not parse_env_bool(environ["DALTON_ENABLED"]):
             return True
     elif not is_dalton_enabled():
         return True

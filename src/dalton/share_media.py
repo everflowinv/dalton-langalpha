@@ -51,6 +51,7 @@ from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_internal_service_token,
     is_dalton_multiuser_auth_enabled,
+    parse_env_bool,
 )
 from src.dalton.storage_key_prefixes import (
     ASR_BUCKET_KEY_ROOTS,
@@ -143,13 +144,12 @@ def _resolve_object_acl_config(*, endpoint_url: str | None = None) -> str:
     ``STORAGE_DISABLE_OBJECT_ACL`` remain supported and act as ``off``.
     """
     for env_name in ("DALTON_STORAGE_DISABLE_OBJECT_ACL", "STORAGE_DISABLE_OBJECT_ACL"):
-        raw = (os.getenv(env_name) or "").strip().lower()
-        if raw in ("1", "true", "yes", "on"):
+        if parse_env_bool(os.getenv(env_name)):
             return "off"
     mode = (os.getenv("DALTON_STORAGE_OBJECT_ACL") or "auto").strip().lower()
     if mode in ("off", "0", "false", "no"):
         return "off"
-    if mode in ("on", "1", "true", "yes"):
+    if parse_env_bool(mode):
         return "on"
     return "auto"
 

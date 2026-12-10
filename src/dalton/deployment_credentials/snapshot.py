@@ -62,6 +62,7 @@ from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT
 from src.dalton.settings import (
     get_dalton_public_app_url,
     is_dalton_enabled,
+    parse_env_bool,
     resolve_runtime_boolean_setting,
 )
 from src.server.services.setup_settings import environment as setup_env
@@ -804,7 +805,7 @@ def _resolve_snapshot_bool(
     raw = _resolve_snapshot_scalar(name, snap=snap, at_start=at_start)
     if raw is None or raw == "":
         return default
-    return raw.lower() in ("1", "true", "yes", "on")
+    return parse_env_bool(raw)
 
 
 def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
