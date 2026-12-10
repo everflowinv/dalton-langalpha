@@ -606,10 +606,6 @@ def _is_valid_uuid(raw: Any) -> bool:
         return False
 
 
-def _conn_has_cursor(conn: Any) -> bool:
-    return conn is not None and callable(getattr(conn, "cursor", None))
-
-
 async def sync_owner_group_chat_settings(
     owner_user_id: str,
     bindings: Sequence[Mapping[str, Any]],
@@ -909,8 +905,6 @@ async def claim_admin_group_notice_slot(
     cleaned_aid = str(automation_id or "").strip()
     if not cleaned_aid:
         return False
-    if conn is not None and not _conn_has_cursor(conn):
-        return True
 
     async def _run_in_tx(db_conn: Any) -> bool:
         now = datetime.now(timezone.utc)
@@ -983,13 +977,10 @@ async def notify_admins_group_target_change(
     if not skip_throttle_check:
         try:
             async with _use_conn(conn) as db_conn:
-                if _conn_has_cursor(db_conn):
-                    async with db_conn.transaction():
-                        claimed = await claim_admin_group_notice_slot(
-                            db_conn, automation_id, window_s=coalesce_window_s
-                        )
-                else:
-                    claimed = True
+                async with db_conn.transaction():
+                    claimed = await claim_admin_group_notice_slot(
+                        db_conn, automation_id, window_s=coalesce_window_s
+                    )
         except RuntimeError as exc:
             if "pool is not open" not in str(exc):
                 raise
@@ -1170,12 +1161,8 @@ async def check_existing_missing_profile_gateway_notice(
     attempt is in-flight/uncertain on the gateway, or ``None`` otherwise.
     """
     notice_id = missing_profile_notice_id(automation_id)
-    if conn is not None and not _conn_has_cursor(conn):
-        return None
     try:
         async with _use_conn(conn) as db_conn:
-            if not _conn_has_cursor(db_conn):
-                return None
             async with db_conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -1217,7 +1204,7 @@ async def reset_missing_profile_notice_deliveries(
 ) -> None:
     """Archive prior ``report-profile-missing:<automation_id>`` delivery keys on ``clear``."""
     cleaned_aid = str(automation_id or "").strip()
-    if not cleaned_aid or not _conn_has_cursor(conn):
+    if not cleaned_aid or conn is None:
         return
     notice_id = missing_profile_notice_id(cleaned_aid)
     async with conn.transaction():
@@ -1641,7 +1628,7 @@ async def append_report_delivery_route_audit_in_tx(
     Leaves ``automations.metadata`` untouched and omits ``metadata_after``
     (marking ``metadata_unchanged=True`` / ``"路由变更、metadata 未变"``).
     """
-    if not _conn_has_cursor(conn) or not _is_valid_uuid(change.automation_id):
+    if conn is None or not _is_valid_uuid(change.automation_id):
         return None
     from src.dalton.database.company_automations import prepare_update_history_columns
     from src.server.database.automation import AUTOMATION_COLUMNS
@@ -1723,12 +1710,8 @@ async def _update_report_delivery_audit_field_in_history(
     """Best-effort update of a field inside ``report_delivery_audit`` on the target history entry."""
     if not _is_valid_uuid(automation_id):
         return
-    if conn is not None and not _conn_has_cursor(conn):
-        return
 
     async def _update(db_conn: Any) -> None:
-        if not _conn_has_cursor(db_conn):
-            return
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -1781,8 +1764,6 @@ async def _update_report_delivery_audit_field_in_history(
         return
     try:
         async with _use_conn(None) as db_conn:
-            if not _conn_has_cursor(db_conn):
-                return
             async with db_conn.transaction():
                 await _update(db_conn)
     except RuntimeError as exc:
@@ -2250,8 +2231,6 @@ async def issue_report_delivery_confirmation(
     expires_at = now + timedelta(seconds=max(30, int(ttl_seconds)))
 
     async with _use_conn(conn) as db_conn:
-        if not _conn_has_cursor(db_conn):
-            raise ReportDeliveryError("数据库不可用，无法签发确认凭据。", code="internal_error")
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -2321,8 +2300,6 @@ async def consume_report_delivery_confirmation(
     token_hash = _hash_confirmation_token(cleaned_token)
 
     async with _use_conn(conn) as db_conn:
-        if not _conn_has_cursor(db_conn):
-            raise ReportDeliveryError(CONFIRMATION_INVALID_MESSAGE, code="confirmation_invalid")
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -3088,7 +3065,7 @@ async def refresh_report_audit_snapshot_in_tx(
     pref_row: Mapping[str, Any] | None = None,
 ) -> None:
     """Recompute the version's ``audit_history`` snapshot & diff from post-sync preferences in tx."""
-    if not _conn_has_cursor(db_conn) or not _is_valid_uuid(automation_id):
+    if db_conn is None or not _is_valid_uuid(automation_id):
         return
     from src.dalton.database.company_automations import (
         fetch_user_preferences_unlocked,

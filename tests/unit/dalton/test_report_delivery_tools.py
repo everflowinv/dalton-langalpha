@@ -188,6 +188,30 @@ def _patch_hitl_snapshot_store(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[st
     return store
 
 
+def _stub_report_audit_db_writes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Stub the in-transaction audit / notice SQL helpers for tests whose fake connections run no SQL."""
+    mocks = {
+        "reset_missing_profile_notice_deliveries": create_autospec(
+            rd_svc.reset_missing_profile_notice_deliveries, return_value=None
+        ),
+        "refresh_report_audit_snapshot_in_tx": create_autospec(
+            rd_svc.refresh_report_audit_snapshot_in_tx, return_value=None
+        ),
+        "claim_admin_group_notice_slot": create_autospec(
+            rd_svc.claim_admin_group_notice_slot, return_value=True
+        ),
+        "append_report_delivery_route_audit_in_tx": create_autospec(
+            rd_svc.append_report_delivery_route_audit_in_tx, return_value=None
+        ),
+        "_update_report_delivery_audit_field_in_history": create_autospec(
+            rd_svc._update_report_delivery_audit_field_in_history, return_value=None
+        ),
+    }
+    for name, mock in mocks.items():
+        monkeypatch.setattr(rd_svc, name, mock)
+    return mocks
+
+
 def _patch_common_set_deps(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -345,6 +369,7 @@ async def test_internal_set_authorized_group_member_succeeds_archives_and_notifi
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal", is_feishu_member=True)
     hitl_calls = _patch_hitl_approve(monkeypatch)
     tool = create_report_delivery_tools()[0]
@@ -435,6 +460,7 @@ async def test_internal_rejects_discord_channel_admin_allows(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal")
     _patch_hitl_approve(monkeypatch)
     tool = create_report_delivery_tools()[0]
@@ -523,6 +549,7 @@ async def test_dm_targets_require_no_confirmation_and_skip_admin_notify(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal")
     hitl_spy = create_autospec(rd_tools.hitl_confirm)
     monkeypatch.setattr(rd_tools, "hitl_confirm", hitl_spy)
@@ -550,6 +577,7 @@ async def test_clear_archives_clears_profile_and_notifies_admin_when_groups_pres
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     existing_row = _make_automation_row(
         metadata={
             "report_profile": {
@@ -917,6 +945,7 @@ async def test_unified_validation_blocks_rest_groups_and_prefs_routes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from fastapi import HTTPException
     from pydantic import ValidationError
     from src.dalton.llm import model_prefs as model_prefs_mod
@@ -1839,6 +1868,7 @@ async def test_r3_2_task_dm_targets_bypass_global_list_and_survive_global_save(
 async def test_r3_3_5_9_db_audit_history_honest_route_update_and_schedule_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from src.dalton.autonomy import schedule as sched_mod
     from src.dalton.autonomy import tracking as tracking_mod
     from src.dalton.database import company_automations as company_auto_db
@@ -1975,6 +2005,7 @@ async def test_r3_4_10_missing_profile_stable_notice_id_gateway_dedup_and_clear_
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    audit_mocks = _stub_report_audit_db_writes(monkeypatch)
     from src.dalton.database import automation_notifications as auto_notif_db
 
     # 1. check_existing_missing_profile_gateway_notice prevents duplicate send when gateway already has 'sent'
@@ -2049,8 +2080,7 @@ async def test_r3_4_10_missing_profile_stable_notice_id_gateway_dedup_and_clear_
         }
     )
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal", auto_row=row_with_notice)
-    reset_mock = create_autospec(rd_svc.reset_missing_profile_notice_deliveries, return_value=None)
-    monkeypatch.setattr(rd_svc, "reset_missing_profile_notice_deliveries", reset_mock)
+    reset_mock = audit_mocks["reset_missing_profile_notice_deliveries"]
     await rd_svc.clear_report_delivery_config(caller_user_id=_OWNER, automation_id=_AUTO_UUID)
     cleared_meta = mocks["update_auto"].await_args.kwargs["metadata"]
     assert "report_profile_missing_notified_at" not in cleared_meta
@@ -2143,6 +2173,7 @@ async def test_r3_7_8_populate_notify_state_classified_report_task_rest_route_sy
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from datetime import datetime, timezone
     from src.dalton.llm import model_prefs as model_prefs_mod
     from src.dalton.notify import dispatch as dispatch_mod
@@ -2265,6 +2296,7 @@ async def test_r3_7_8_populate_notify_state_classified_report_task_rest_route_sy
 async def test_r4_1_normal_preferences_save_without_unbound_local_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from contextlib import nullcontext
     from datetime import datetime, timezone
     from types import SimpleNamespace
@@ -2468,6 +2500,7 @@ async def test_r4_1_normal_preferences_save_without_unbound_local_error(
 async def test_r4_2_dalton_rest_put_automation_syncs_routes_and_returns_route_warning_and_deliverable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -3004,6 +3037,7 @@ async def test_r4_5_rest_create_persists_normalized_after_metadata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from datetime import datetime, timezone
     from src.dalton.notify import dispatch as notify_dispatch
 
@@ -4112,6 +4146,7 @@ async def test_ad5_hitl_approve_decline_and_ignores_model_user_confirmed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal", is_feishu_member=True)
     tool = create_report_delivery_tools()[0]
 
@@ -4308,6 +4343,7 @@ async def test_ad5_non_caller_dm_requires_confirmation_on_tool_and_rest(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    _stub_report_audit_db_writes(monkeypatch)
     from fastapi import HTTPException
 
     colleague_dm = "feishu:user:ou_colleague_other_9"
@@ -4950,6 +4986,7 @@ async def test_ad5_r2_hitl_verified_targets_locked_no_owner_binding_drift(
     """AD5 r2: after HITL confirmation, normalized targets (including derived failure_targets)
     are persisted and passed explicitly to write, re-checking auth against those targets
     instead of re-reading owner Discord bindings."""
+    _stub_report_audit_db_writes(monkeypatch)
     old_discord = "discord:user:111111111111111111"
     new_discord = "discord:user:999999999999999999"
     row = _make_automation_row(user_id=_OTHER_USER)
@@ -5585,6 +5622,7 @@ async def test_ad5_r3_patch_report_profile_null_clears_config_and_routes_without
     """AD5 r3 (Lead #4 / Codex #4): PATCH with metadata.report_profile=None passes
     AutomationUpdate validation (no 422), strips report_profile from saved metadata,
     and clears the automation:<id> route & override via server clear logic."""
+    _stub_report_audit_db_writes(monkeypatch)
     from datetime import datetime, timezone
     from pydantic import ValidationError
     from src.dalton.notify import dispatch as dispatch_mod
@@ -5929,6 +5967,7 @@ async def test_general_card_report_profile_inference_skill_bypass_group_confirm_
     tmp_path: Path,
 ) -> None:
     """general-card-report works without a report skill, never auto-infers, and keeps all guardrails."""
+    _stub_report_audit_db_writes(monkeypatch)
     plain_inst = "每日 09:00 / 18:00 增量整理机构会议入库，有新增时构造飞书卡片调用 automation_report 推送，0 新增静默。"
     general_id = reports_db.GENERAL_CARD_REPORT_PROFILE
     assert general_id == "general-card-report"
