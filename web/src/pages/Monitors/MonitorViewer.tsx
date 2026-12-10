@@ -66,8 +66,9 @@ export function MonitorViewer({ slug, publicMode = false }: MonitorViewerProps):
   // Anonymous public viewers must not hit authenticated /api/v1/dalton/capabilities
   // (which 401s under Supabase auth); GET /api/v1/dalton/monitors/public/{slug} already
   // enforces data_jobs server-side and returns 404 when disabled.
-  const { hasCapability, isLoading: capsLoading } = useCapabilities({ enabled: !publicMode });
-  const dataJobsEnabled = hasCapability('data_jobs');
+  // Hidden only when data_jobs is known off; the server already refuses a disabled one.
+  const { capabilityState, isLoading: capsLoading } = useCapabilities({ enabled: !publicMode });
+  const dataJobsEnabled = capabilityState('data_jobs') !== 'off';
 
   const detailQuery = useQuery<MonitorDetail>({
     queryKey: publicMode ? ['dalton', 'monitors', 'public', slug] : queryKeys.daltonMonitors.detail(slug),

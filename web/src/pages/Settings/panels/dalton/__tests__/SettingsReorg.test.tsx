@@ -6,6 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Settings from '../../../Settings';
 import { LEGACY_ANCHORS, readSection, sectionShown, searchableSettings, settingAt } from '../../../sections';
 import { DaltonBudgetCard } from '../DaltonBudgetCard';
+import { CAPABILITY_IDS, type CapabilityId } from '@/hooks/useCapabilities';
+// Capabilities as an Everflow deployment reports them (every capability except the opt-in ones).
+const EVERFLOW_CAPS = new Set<CapabilityId>(
+  CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)),
+);
 
 const h = vi.hoisted(() => ({
   isDaltonAuth: true,
@@ -31,6 +36,40 @@ const h = vi.hoisted(() => ({
     other_preference: {},
   } as Record<string, unknown>,
 }));
+
+// DALTON-HOOK(standalone-core): Everflow capability fallback
+// Capabilities as an Everflow deployment reports them (every capability except
+// the opt-in ones): the test build is an upstream one, which turns Dalton-only
+// capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  return {
+    ...actual,
+    useCapabilities: (): import('@/hooks/useCapabilities').UseCapabilitiesResult => ({
+      profile: 'everflow',
+      capabilities,
+      hasCapability: (req) => actual.hasRequiredCapability(capabilities, req),
+      capabilityState: (id) => (capabilities.has(id) ? 'on' : 'off'),
+      status: 'ready',
+      retry: () => {},
+      brandName: 'Everflow',
+      fingerprint: null,
+      tickerLogosEnabled: true,
+      marketEnabled: true,
+      artifactCommentsEnabled: true,
+      deliveryDismissSupported: true,
+      isLoading: false,
+      isLoaded: true,
+      isCoreBuild: false,
+      isEverflowBuild: true,
+    }),
+  };
+});
 
 vi.mock('@/config/daltonAuth', () => ({
   get isDaltonAuth() {
@@ -296,24 +335,24 @@ describe('Settings reorganization (groups, minTier guards, legacy links, dropdow
   });
 
   it('filters rail sections and search results uniformly by minTier and coverageUnitsEnabled', () => {
-    expect(sectionShown('teamModels', { callerTier: 'admin' })).toBe(true);
-    expect(sectionShown('teamModels', { callerTier: 'internal' })).toBe(false);
-    expect(sectionShown('teamMembers', { callerTier: 'internal' })).toBe(true);
-    expect(sectionShown('teamMembers', { callerTier: 'external' })).toBe(false);
-    expect(sectionShown('teamChannels', { callerTier: null })).toBe(false);
+    expect(sectionShown('teamModels', { capabilities: EVERFLOW_CAPS, callerTier: 'admin' })).toBe(true);
+    expect(sectionShown('teamModels', { capabilities: EVERFLOW_CAPS, callerTier: 'internal' })).toBe(false);
+    expect(sectionShown('teamMembers', { capabilities: EVERFLOW_CAPS, callerTier: 'internal' })).toBe(true);
+    expect(sectionShown('teamMembers', { capabilities: EVERFLOW_CAPS, callerTier: 'external' })).toBe(false);
+    expect(sectionShown('teamChannels', { capabilities: EVERFLOW_CAPS, callerTier: null })).toBe(false);
     // Coverage section is always visible for personal tier policies; team coverage units card is gated inside by colleague_sharing + coverageUnitsEnabled.
-    expect(sectionShown('coverage', { callerTier: 'internal', coverageUnitsEnabled: false })).toBe(true);
-    expect(sectionShown('coverage', { callerTier: 'internal', coverageUnitsEnabled: true })).toBe(true);
-    const covWithoutUnits = searchableSettings(false, { callerTier: 'internal', coverageUnitsEnabled: false }).map((s) => s.anchor);
+    expect(sectionShown('coverage', { capabilities: EVERFLOW_CAPS, callerTier: 'internal', coverageUnitsEnabled: false })).toBe(true);
+    expect(sectionShown('coverage', { capabilities: EVERFLOW_CAPS, callerTier: 'internal', coverageUnitsEnabled: true })).toBe(true);
+    const covWithoutUnits = searchableSettings(false, { capabilities: EVERFLOW_CAPS, callerTier: 'internal', coverageUnitsEnabled: false }).map((s) => s.anchor);
     expect(covWithoutUnits).toContain('dalton-tier-policies');
     expect(covWithoutUnits).not.toContain('dalton-coverage');
 
-    const internalSearch = searchableSettings(false, { callerTier: 'internal' }).map((s) => s.anchor);
+    const internalSearch = searchableSettings(false, { capabilities: EVERFLOW_CAPS, callerTier: 'internal' }).map((s) => s.anchor);
     expect(internalSearch).not.toContain('dalton-providers');
     expect(internalSearch).toContain('dalton-invites');
     expect(internalSearch).toContain('dalton-system-jobs');
 
-    const failClosedSearch = searchableSettings(false, { callerTier: null }).map((s) => s.anchor);
+    const failClosedSearch = searchableSettings(false, { capabilities: EVERFLOW_CAPS, callerTier: null }).map((s) => s.anchor);
     expect(failClosedSearch).not.toContain('dalton-invites');
     expect(failClosedSearch).not.toContain('dalton-system-jobs');
     expect(failClosedSearch).not.toContain('dalton-providers');
@@ -411,10 +450,10 @@ describe('Settings reorganization (groups, minTier guards, legacy links, dropdow
     h.isPm = true;
     h.coverageEnabled = true;
 
-    expect(sectionShown('teamMembers', { callerTier: 'admin' })).toBe(false);
-    expect(sectionShown('teamModels', { callerTier: 'admin' })).toBe(true);
-    expect(sectionShown('teamChannels', { callerTier: 'admin' })).toBe(true);
-    expect(sectionShown('coverage', { callerTier: 'admin', coverageUnitsEnabled: true })).toBe(true);
+    expect(sectionShown('teamMembers', { capabilities: EVERFLOW_CAPS, callerTier: 'admin' })).toBe(false);
+    expect(sectionShown('teamModels', { capabilities: EVERFLOW_CAPS, callerTier: 'admin' })).toBe(true);
+    expect(sectionShown('teamChannels', { capabilities: EVERFLOW_CAPS, callerTier: 'admin' })).toBe(true);
+    expect(sectionShown('coverage', { capabilities: EVERFLOW_CAPS, callerTier: 'admin', coverageUnitsEnabled: true })).toBe(true);
 
     renderSettings('/settings?tab=teamModels#dalton-providers');
     expect(await screen.findByTestId('mounted-team-models-panel')).toBeInTheDocument();

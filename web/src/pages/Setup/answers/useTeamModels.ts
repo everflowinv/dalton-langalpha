@@ -163,6 +163,8 @@ function useDaltonTeamModelsImpl(): DaltonTeamModelsState {
       queryClient.invalidateQueries({ queryKey: queryKeys.oauth.all }),
       queryClient.invalidateQueries({ queryKey: queryKeys.features.all }),
       queryClient.invalidateQueries({ queryKey: queryKeys.user.preferences() }),
+      // DALTON-HOOK(standalone-core): re-read capabilities so a failed read no longer hides the subscription row
+      queryClient.invalidateQueries({ queryKey: queryKeys.dalton.capabilities() }),
     ]).then(async () => {
       // DALTON-HOOK(dalton-setup): bail out if a newer retry superseded this one while invalidations were in flight
       if (getDaltonTeamModelsRetryGeneration(queryClient) !== retryGen) return;

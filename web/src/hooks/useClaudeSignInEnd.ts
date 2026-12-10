@@ -1,6 +1,5 @@
 import type { SignInLifecycle } from '@/api/oauth';
-// DALTON-HOOK(standalone-core): skip Claude OAuth status query only in Core builds when native_oauth_sync is disabled
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): query Claude OAuth status only once native_oauth_sync is known on
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useOAuthStatus } from '@/hooks/useConfiguredProviders';
 import { useLocale } from '@/hooks/useLocale';
@@ -13,9 +12,10 @@ import { formatCalendarDay } from '@/lib/format';
  * set no day.
  */
 export function useClaudeSignInEnd(): { endsOn: string; date: string } | null {
-  const { hasCapability } = useCapabilities();
+  // DALTON-HOOK(standalone-core): no end-day notice until native_oauth_sync is known on
+  const { capabilityState } = useCapabilities();
   const { data } = useOAuthStatus('claude-oauth', {
-    enabled: !(isCoreProfileBuild && !hasCapability('native_oauth_sync')),
+    enabled: capabilityState('native_oauth_sync') === 'on',
   });
   const locale = useLocale();
   const endsOn = data?.connected ? data.ends_on : null;
@@ -26,10 +26,11 @@ export function useClaudeSignInEnd(): { endsOn: string; date: string } | null {
  *  with it: once the deployment set an end day, every place that shows it
  *  marks it legacy. */
 export function useClaudeSignInLifecycle(): SignInLifecycle {
-  const { hasCapability } = useCapabilities();
+  // DALTON-HOOK(standalone-core): read as `active` until native_oauth_sync is known on
+  const { capabilityState } = useCapabilities();
   return (
     useOAuthStatus('claude-oauth', {
-      enabled: !(isCoreProfileBuild && !hasCapability('native_oauth_sync')),
+      enabled: capabilityState('native_oauth_sync') === 'on',
     }).data?.lifecycle ?? 'active'
   );
 }

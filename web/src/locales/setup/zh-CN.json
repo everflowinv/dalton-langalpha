@@ -499,5 +499,6 @@
   "xaiStep2Desc": "用你的 xAI 账号登录，并批准这里显示的代码。",
   "xaiStep3Title": "完成",
   "xaiStep3Desc": "批准后，本页面会自动识别。",
-  "usageCountsXai": "请求计入你的 SuperGrok 订阅额度，与在 Grok CLI 中使用时完全相同。"
+  "usageCountsXai": "请求计入你的 SuperGrok 订阅额度，与在 Grok CLI 中使用时完全相同。",
+  "capabilitiesUnread": "无法读取部署设置，订阅登录暂时没有显示。"
 }

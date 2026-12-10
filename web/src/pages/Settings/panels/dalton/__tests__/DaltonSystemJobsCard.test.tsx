@@ -23,6 +23,40 @@ const h = vi.hoisted(() => ({
   runJob: vi.fn<(key: string) => Promise<DaltonSystemJobRunResponse>>(),
 }));
 
+// DALTON-HOOK(standalone-core): Everflow capability fallback
+// Capabilities as an Everflow deployment reports them (every capability except
+// the opt-in ones): the test build is an upstream one, which turns Dalton-only
+// capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  return {
+    ...actual,
+    useCapabilities: (): import('@/hooks/useCapabilities').UseCapabilitiesResult => ({
+      profile: 'everflow',
+      capabilities,
+      hasCapability: (req) => actual.hasRequiredCapability(capabilities, req),
+      capabilityState: (id) => (capabilities.has(id) ? 'on' : 'off'),
+      status: 'ready',
+      retry: () => {},
+      brandName: 'Everflow',
+      fingerprint: null,
+      tickerLogosEnabled: true,
+      marketEnabled: true,
+      artifactCommentsEnabled: true,
+      deliveryDismissSupported: true,
+      isLoading: false,
+      isLoaded: true,
+      isCoreBuild: false,
+      isEverflowBuild: true,
+    }),
+  };
+});
+
 vi.mock('@/hooks/useTeamCredentials', () => ({
   fetchTeamCredentialsStatus: vi.fn(async () => ({
     sharing: 'team',

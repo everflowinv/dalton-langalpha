@@ -1,6 +1,5 @@
 import { useTranslation } from 'react-i18next';
-// DALTON-HOOK(standalone-core): skip OAuth status queries in Core builds when native_oauth_sync is disabled
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): query OAuth status only once native_oauth_sync is known on
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useOAuthStatus } from '@/hooks/useConfiguredProviders';
 import { useAvailableModels } from '@/hooks/useProviderModels';
@@ -15,9 +14,9 @@ import { FactRow, ModelChips, StatusLabel } from './parts';
 export function SubscriptionSummary({ provider }: { provider: SubscriptionProvider }) {
   const { t } = useTranslation();
   const key = subscriptionKey(provider);
-  // DALTON-HOOK(standalone-core): do not query OAuth status in Core builds when native_oauth_sync is disabled
-  const { hasCapability } = useCapabilities();
-  const oauthEnabled = !(isCoreProfileBuild && !hasCapability('native_oauth_sync'));
+  // DALTON-HOOK(standalone-core): query OAuth status only once native_oauth_sync is known on
+  const { capabilityState } = useCapabilities();
+  const oauthEnabled = capabilityState('native_oauth_sync') === 'on';
   const status = useOAuthStatus(provider, { enabled: oauthEnabled }).data;
   const connected = status?.state === 'connected';
   const list = useAvailableModels(provider, { enabled: connected });

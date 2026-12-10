@@ -809,7 +809,7 @@ def _check_frontend_capability_gating(dist_root: Path) -> None:
         encoding="utf-8"
     )
     assert "/api/v1/dalton/capabilities" in caps_ts
-    assert "EVERFLOW_DEFAULT_CAPABILITIES" in caps_ts and "CORE_DEFAULT_CAPABILITIES" in caps_ts
+    assert "capabilityState" in caps_ts
 
     sections_ts = (dist_root / "web" / "src" / "pages" / "Settings" / "sections.ts").read_text(
         encoding="utf-8"

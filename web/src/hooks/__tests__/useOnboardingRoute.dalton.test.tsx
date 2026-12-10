@@ -87,6 +87,9 @@ vi.mock('@/api/client', async (importOriginal) => {
     if (url === '/api/v1/users/me/account') {
       return ok({ policy: null } as T);
     }
+    if (url === '/api/v1/dalton/capabilities') {
+      return ok({ profile: 'everflow', capabilities: ['native_oauth_sync'] } as T);
+    }
     if (url === '/api/v1/dalton/credentials/status') {
       return ok({
         sharing: s.teamSharingEnabled ? 'team' : 'off',

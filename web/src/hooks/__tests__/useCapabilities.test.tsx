@@ -32,13 +32,13 @@ afterEach(() => {
 });
 
 describe('useCapabilities build-time initial state and server authority', () => {
-  it('renders Everflow defaults immediately on first paint without waiting when VITE_DALTON_PROFILE is not core', async () => {
+  it('guesses nothing on first paint in an Everflow build: loading, all capabilities off, then the server answer', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.stubEnv('VITE_BRAND_MARK', 'everflow');
     vi.resetModules();
 
-    // Never resolves during first paint: Everflow build must not wait or flash loading state.
+    // Pending during first paint: there is no build default table to stand in.
     let resolveFetch!: (val: unknown) => void;
     mockApiGet.mockImplementation(
       () =>
@@ -66,11 +66,11 @@ describe('useCapabilities build-time initial state and server authority', () => 
     render(<Probe />, { wrapper: createWrapper() });
 
     // Immediate first paint assertions (no waitFor):
-    expect(screen.getByTestId('loading')).toHaveTextContent('false');
+    expect(screen.getByTestId('loading')).toHaveTextContent('true');
     expect(screen.getByTestId('profile')).toHaveTextContent('everflow');
     expect(screen.getByTestId('brand')).toHaveTextContent('Everflow');
-    expect(screen.getByTestId('feishu')).toHaveTextContent('true');
-    expect(screen.getByTestId('data-jobs')).toHaveTextContent('true');
+    expect(screen.getByTestId('feishu')).toHaveTextContent('false');
+    expect(screen.getByTestId('data-jobs')).toHaveTextContent('false');
     expect(screen.getByTestId('transcription')).toHaveTextContent('false');
 
     // Once backend responds, server payload becomes authoritative.
@@ -83,6 +83,8 @@ describe('useCapabilities build-time initial state and server authority', () => 
     });
 
     await waitFor(() => {
+      expect(screen.getByTestId('loading')).toHaveTextContent('false');
+      expect(screen.getByTestId('feishu')).toHaveTextContent('true');
       expect(screen.getByTestId('data-jobs')).toHaveTextContent('false');
       expect(screen.getByTestId('transcription')).toHaveTextContent('true');
     });
@@ -218,8 +220,9 @@ describe('useCapabilities build-time initial state and server authority', () => 
     });
   });
 
-  it('falls back to build-time defaults without throwing when no QueryClientProvider is mounted', async () => {
+  it('reports unknown capabilities without throwing or requesting when no QueryClientProvider is mounted', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.stubEnv('VITE_DALTON_UI', 'true');
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.resetModules();
 
@@ -231,6 +234,7 @@ describe('useCapabilities build-time initial state and server authority', () => 
         <div>
           <span data-testid="loading">{String(caps.isLoading)}</span>
           <span data-testid="oauth">{String(caps.hasCapability('native_oauth_sync'))}</span>
+          <span data-testid="oauth-state">{caps.capabilityState('native_oauth_sync')}</span>
           <span data-testid="profile">{caps.profile}</span>
         </div>
       );
@@ -238,29 +242,26 @@ describe('useCapabilities build-time initial state and server authority', () => 
 
     render(<BareProbe />);
     expect(screen.getByTestId('loading')).toHaveTextContent('false');
-    expect(screen.getByTestId('oauth')).toHaveTextContent('true');
+    expect(screen.getByTestId('oauth')).toHaveTextContent('false');
+    expect(screen.getByTestId('oauth-state')).toHaveTextContent('unknown');
     expect(screen.getByTestId('profile')).toHaveTextContent('everflow');
     expect(mockApiGet).not.toHaveBeenCalled();
   });
 
-  it('includes Batch 3 research connector capabilities in CAPABILITY_IDS and EVERFLOW_DEFAULT_CAPABILITIES while CORE_DEFAULT_CAPABILITIES includes company_wiki', async () => {
+  it('includes research connector capabilities in CAPABILITY_IDS and evaluates OR-list requirements', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'core');
     vi.resetModules();
 
     const mod = await import('../useCapabilities');
-    for (const cap of ['company_wiki', 'sales_notes', 'tmtb', 'funda_ai', 'fund_automations'] as const) {
+    for (const cap of [
+      'company_wiki', 'sales_notes', 'tmtb', 'funda_ai', 'fund_automations',
+      'estimates', 'cn_hk', 'community_sources', 'problem_reports', 'upstream_research_skills',
+    ] as const) {
       expect(mod.CAPABILITY_IDS).toContain(cap);
-      expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).toContain(cap);
     }
-    for (const cap of ['estimates', 'cn_hk', 'community_sources'] as const) {
-      expect(mod.CAPABILITY_IDS).toContain(cap);
-      expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).toContain(cap);
-    }
-    expect(mod.CAPABILITY_IDS).toContain('problem_reports');
-    expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).not.toContain('problem_reports');
-    expect(mod.CAPABILITY_IDS).toContain('upstream_research_skills');
-    expect(mod.EVERFLOW_DEFAULT_CAPABILITIES).not.toContain('upstream_research_skills');
-    expect(mod.CORE_DEFAULT_CAPABILITIES).toEqual(['company_wiki', 'upstream_research_skills']);
+    // Nothing known counts as off; there is no build default table to fall back on.
+    expect(mod.hasRequiredCapability(null, 'company_wiki')).toBe(false);
+    expect(mod.hasRequiredCapability(undefined, null)).toBe(true);
     expect(
       mod.hasRequiredCapability(new Set(['company_wiki']), ['company_wiki', 'sales_notes']),
     ).toBe(true);
@@ -370,8 +371,8 @@ describe('useCapabilities status, capabilityState and saved answer', () => {
 
     expect(screen.getByTestId('status')).toHaveTextContent('loading');
     expect(probe.current.state('data_jobs')).toBe('unknown');
-    // Existing callers keep the build default table until step 2.
-    expect(probe.current.has('data_jobs')).toBe(true);
+    // No build default stands in: `hasCapability` answers off until the server does.
+    expect(probe.current.has('data_jobs')).toBe(false);
     expect(mockApiGet).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
   });
 
@@ -432,6 +433,8 @@ describe('useCapabilities status, capabilityState and saved answer', () => {
     expect(screen.getByTestId('status')).toHaveTextContent('upstream');
     expect(probe.current.state('native_oauth_sync')).toBe('on');
     expect(probe.current.state('data_jobs')).toBe('off');
+    expect(probe.current.has('native_oauth_sync')).toBe(true);
+    expect(probe.current.has('data_jobs')).toBe(false);
     probe.current.retry();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mockApiGet).not.toHaveBeenCalled();
@@ -478,8 +481,8 @@ describe('useCapabilities status, capabilityState and saved answer', () => {
     expect(screen.getByTestId('brand')).toHaveTextContent('Dalton');
     expect(screen.getByTestId('ticker')).toHaveTextContent('false');
     expect(screen.getByTestId('loaded')).toHaveTextContent('false');
-    // A saved set shows only as `cached`; the Core loading placeholder still waits for the server.
-    expect(screen.getByTestId('loading')).toHaveTextContent('true');
+    // A saved set stands in for the answer, so no loading placeholder is held.
+    expect(screen.getByTestId('loading')).toHaveTextContent('false');
   });
 
   it('ignores a corrupt saved entry without throwing', async () => {

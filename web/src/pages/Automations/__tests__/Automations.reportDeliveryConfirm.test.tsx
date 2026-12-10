@@ -30,6 +30,8 @@ vi.mock('@/hooks/useCapabilities', () => ({
   useCapabilities: () => ({
     capabilities: { channel_gateway: true },
     hasCapability: (cap: string) => cap === 'channel_gateway',
+    capabilityState: (cap: string) => (cap === 'channel_gateway' ? 'on' : 'off'),
+    status: 'ready',
     isLoading: false,
   }),
 }));

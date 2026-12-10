@@ -9,6 +9,7 @@ import { toast } from '@/components/ui/use-toast';
 import { ListEmpty, ListError, ListSkeleton, MetaText, SectionHeader, TagBadge } from '@/components/mcp/McpPrimitives';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { CapabilitiesUnread } from '@/components/dalton/CapabilitiesUnread';
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
@@ -259,6 +260,7 @@ export function MonitorsList(): React.ReactElement {
         <div className="automations-scroll">
           <div className="automations-frame flex flex-col gap-7">
 
+          <CapabilitiesUnread ns="monitors" />
           {isLoading || capsLoading ? (
             <ListSkeleton rows={4} />
           ) : isError ? (

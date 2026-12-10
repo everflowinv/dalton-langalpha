@@ -24,6 +24,11 @@ import type {
   DaltonDiscordChannelEntryRequest,
   DaltonDiscordChannelVerifyResponse,
 } from '@/pages/Settings/utils/daltonApi';
+import { CAPABILITY_IDS, type CapabilityId } from '@/hooks/useCapabilities';
+// Capabilities as an Everflow deployment reports them (every capability except the opt-in ones).
+const EVERFLOW_CAPS = new Set<CapabilityId>(
+  CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)),
+);
 
 const h = vi.hoisted(() => ({
   fetchBindings: vi.fn<() => Promise<DaltonChannelBindingsResponse>>(),
@@ -39,6 +44,40 @@ const h = vi.hoisted(() => ({
   isConfirming: false,
   isPm: true,
 }));
+
+// DALTON-HOOK(standalone-core): Everflow capability fallback
+// Capabilities as an Everflow deployment reports them (every capability except
+// the opt-in ones): the test build is an upstream one, which turns Dalton-only
+// capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  return {
+    ...actual,
+    useCapabilities: (): import('@/hooks/useCapabilities').UseCapabilitiesResult => ({
+      profile: 'everflow',
+      capabilities,
+      hasCapability: (req) => actual.hasRequiredCapability(capabilities, req),
+      capabilityState: (id) => (capabilities.has(id) ? 'on' : 'off'),
+      status: 'ready',
+      retry: () => {},
+      brandName: 'Everflow',
+      fingerprint: null,
+      tickerLogosEnabled: true,
+      marketEnabled: true,
+      artifactCommentsEnabled: true,
+      deliveryDismissSupported: true,
+      isLoading: false,
+      isLoaded: true,
+      isCoreBuild: false,
+      isEverflowBuild: true,
+    }),
+  };
+});
 
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
@@ -752,12 +791,12 @@ describe('DaltonDiscordChannelsCard', () => {
   it('shows card and search entry only for verified admin in both Dalton auth and OSS local mode', async () => {
     // 1. Search visibility predicate (sections.ts)
     expect(
-      searchableSettings(false, { callerTier: 'admin', discordChannelsAdmin: true }).map(
+      searchableSettings(false, { capabilities: EVERFLOW_CAPS, callerTier: 'admin', discordChannelsAdmin: true }).map(
         (e) => e.anchor,
       ),
     ).toContain('dalton-discord-channels');
     expect(
-      searchableSettings(false, { callerTier: 'admin', discordChannelsAdmin: false }).map(
+      searchableSettings(false, { capabilities: EVERFLOW_CAPS, callerTier: 'admin', discordChannelsAdmin: false }).map(
         (e) => e.anchor,
       ),
     ).not.toContain('dalton-discord-channels');
